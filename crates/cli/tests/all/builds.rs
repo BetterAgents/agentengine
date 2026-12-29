@@ -168,6 +168,18 @@ fn voice_checks_its_options_before_building() {
     says(&project.bad(2, &["voice", "--test", "--from", "a.wav"]), &["`--test` listens to the microphone"]);
     says(&project.bad(2, &["voice", "--from", "a.wav", "--loss", "much"]), &["`--loss` needs a number"]);
     says(&project.bad(2, &["voice", "--from", "a.wav", "--los=3"]), &["no option `--los`", "did you mean `--loss`?"]);
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--loss", "nan"]), &["`--loss` cannot be NaN"]);
+    says(
+        &project.bad(2, &["voice", "--from", "a.wav", "--jitter", "2.5"]),
+        &["`--jitter` cannot be 2.5", "whole milliseconds"],
+    );
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--out", "none/b.wav"]), &["cannot write a file"]);
+    project.write("a.wav", "speech");
+    for option in ["--from", "--game"] {
+        let other = if option == "--from" { "--game" } else { "--from" };
+        let both = ["voice", option, "a.wav", other, "b.wav", "--out", "./a.wav"];
+        says(&project.bad(2, &both), &[&format!("`--out` would write over the file of `{option}`")]);
+    }
     says(&project.bad(5, &["voice", "--from", "a.wav"]), &["could not find `Cargo.toml`"]);
 }
 

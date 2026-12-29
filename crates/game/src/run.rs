@@ -133,15 +133,16 @@ fn start<G: Game>(
         println!("{}", crate::cook_motions(&args.folder(), name)?);
         return Ok(true);
     }
-    #[cfg(not(feature = "packaged"))]
+    #[cfg(all(feature = "voice", not(feature = "packaged")))]
     if let Some(options) = &args.voice {
-        #[cfg(feature = "voice")]
         println!("{}", crate::net::voice::trial::run(options)?);
-        #[cfg(not(feature = "voice"))]
-        return Err(Fault::new(format!("this game has no voice for {options}"))
-            .fix("add \"voice\" to the features of agentengine-game in Cargo.toml"));
-        #[cfg(feature = "voice")]
         return Ok(true);
+    }
+    #[cfg(all(not(feature = "voice"), not(feature = "packaged")))]
+    if args.voice.is_some() {
+        return Err(
+            Fault::new("this game has no voice").fix("add \"voice\" to the features of agentengine-game in Cargo.toml")
+        );
     }
     #[cfg(not(feature = "packaged"))]
     if let Some(out) = &args.export {

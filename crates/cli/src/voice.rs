@@ -5,11 +5,19 @@ use crate::out::Context;
 use crate::problem::{Kind, Problem, Result};
 use crate::{calls, compile, suite};
 use serde_json::{Value, json};
+use std::path::Path;
 
 pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let target = compile::target(args)?;
     let test = args.flag("--test");
-    let mut options = json!({"loss": args.number::<f64>("--loss")?, "jitter": args.number::<f64>("--jitter")?,
+    let (loss, jitter) = (args.number::<f64>("--loss")?, args.number::<f64>("--jitter")?);
+    if let Some(loss) = loss.filter(|loss| !(0. ..=100.).contains(loss)) {
+        return Err(Problem::usage(format!("`--loss` cannot be {loss}")).fix("so many of 100 packets, from 0 to 100"));
+    }
+    if let Some(jitter) = jitter.filter(|ms| !(0. ..=500.).contains(ms) || ms.fract() != 0.) {
+        return Err(Problem::usage(format!("`--jitter` cannot be {jitter}")).fix("whole milliseconds, from 0 to 500"));
+    }
+    let mut options = json!({"loss": loss, "jitter": jitter,
         "seed": args.number::<u64>("--seed")?});
     for (option, key) in [("--from", "from"), ("--game", "game"), ("--out", "out")] {
         if let Some(file) = args.text(option)? {
@@ -28,6 +36,9 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
             "name a WAV: `agentengine voice --from a.wav --loss 10 --jitter 40`. \
              `agentengine voice --test` opens the microphone",
         ));
+    }
+    if let Some(out) = options["out"].as_str() {
+        writable(Path::new(out), &options)?;
     }
     let built = compile::build(context, &target)?;
     context.is_built();
@@ -68,6 +79,24 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     Ok(())
 }
 
+/// Before a build and a trial that would be for nothing, or that would write over the speech itself.
+fn writable(out: &Path, options: &Value) -> Result<()> {
+    let real = |path: &Path| path.canonicalize().ok();
+    let folder = out.parent().and_then(real).filter(|folder| folder.is_dir());
+    let (Some(folder), Some(name), false) = (folder, out.file_name(), out.is_dir()) else {
+        return Err(Problem::usage(format!("cannot write a file {}", out.display()))
+            .fix("name a file in a folder that is there: `--out heard.wav`"));
+    };
+    let there = real(out).unwrap_or_else(|| folder.join(name));
+    for key in ["from", "game"] {
+        if options[key].as_str().and_then(|file| real(Path::new(file))).is_some_and(|file| file == there) {
+            return Err(Problem::usage(format!("`--out` would write over the file of `--{key}`"))
+                .fix("name another file: `--out heard.wav`"));
+        }
+    }
+    Ok(())
+}
+
 /// What `--test` has heard. Only the numbers are known, and not why a microphone is silent.
 fn devices(answer: &Value) -> Vec<String> {
     let number = |key: &str| answer[key].as_f64().unwrap_or_default();
@@ -103,12 +132,14 @@ fn lines(answer: &Value) -> Vec<String> {
         answer["jitter_ms"],
         answer["seed"]
     )];
-    lines.push(if answer["delay_ms"].is_null() {
-        "delay      cannot be told, as nothing that arrives is like what was said".into()
+    let (found, all) = (&answer["pieces"]["found"], &answer["pieces"]["all"]);
+    if answer["delay_ms"].is_null() {
+        lines.push("delay      too few pieces were found again to tell the delay".into());
     } else {
         let (usual, most) = (&answer["delay_ms"], &answer["longest_delay_ms"]);
-        format!("delay      usually {usual} ms from mouth to ear, at most {most} ms, plus the way and the devices")
-    });
+        lines.push(format!("delay      usually {usual} ms from mouth to ear, at most {most} ms, plus way and devices"));
+    }
+    lines.push(format!("           {found} of {all} pieces of 0.2 s with speech were found again"));
     lines.push(format!(
         "packets    {} sent, {} lost and {} too late. {} repaired, {} waited for, {} filled",
         packets["sent"], packets["lost"], packets["late"], packets["repaired"], packets["waited"], packets["filled"]
@@ -120,7 +151,11 @@ fn lines(answer: &Value) -> Vec<String> {
     if let Some(echo) = answer["echo_db"].as_f64() {
         // The game measures no further.
         let more = if echo >= 90. { " or more" } else { "" };
-        lines.push(format!("echo       {echo} dB{more} below what the microphone picks up"));
+        lines.push(format!(
+            "echo       {echo} dB{more} below what the microphone picks up, while the speaker is silent"
+        ));
+    } else if let Some(reason) = answer["no_echo"].as_str() {
+        lines.push(format!("echo       not measured: {reason}"));
     }
     let clipped = &answer["clipped"];
     lines.push(match (clipped["microphone"].as_u64(), clipped["heard"].as_u64()) {
@@ -133,16 +168,20 @@ fn lines(answer: &Value) -> Vec<String> {
 #[test]
 fn a_report_tells_only_what_was_measured() {
     let mut answer = json!({"seconds": 3.0, "loss": 10.0, "jitter_ms": 40, "seed": 1, "delay_ms": 71,
-        "longest_delay_ms": 90, "distance_db": 5.5, "clean_distance_db": 4.0, "echo_db": 41.5,
+        "longest_delay_ms": 90, "pieces": {"found": 14, "all": 15}, "distance_db": 5.5, "clean_distance_db": 4.0, "echo_db": 41.5,
         "packets": {"sent": 150, "lost": 14, "late": 1, "repaired": 12, "waited": 2, "filled": 1},
         "clipped": {"microphone": 0, "heard": 0}});
     let text = lines(&answer).join("\n");
-    for part in ["usually 71 ms", "150 sent, 14 lost", "5.5 dB from", "41.5 dB below", "clipping   none"] {
+    for part in
+        ["usually 71 ms", "14 of 15 pieces", "150 sent, 14 lost", "5.5 dB from", "41.5 dB below", "clipping   none"]
+    {
         assert!(text.contains(part), "{part}: {text}");
     }
     (answer["echo_db"], answer["delay_ms"], answer["clipped"]["heard"]) = (Value::Null, Value::Null, 3.into());
     let text = lines(&answer).join("\n");
-    assert!(!text.contains("echo") && text.contains("cannot be told") && text.contains("3 heard"), "{text}");
+    assert!(!text.contains("echo") && text.contains("too few pieces") && text.contains("3 heard"), "{text}");
+    answer["no_echo"] = "the game is silent".into();
+    assert!(lines(&answer).join("\n").contains("echo       not measured: the game is silent"));
 }
 
 #[test]

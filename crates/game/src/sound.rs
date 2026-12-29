@@ -33,7 +33,7 @@ pub use score::{FOLDER as MUSIC, Piece, has_music, has_stinger, mistakes, read};
 pub use space::{Around, hit_in, wall_in};
 pub use speaker::Speaker;
 
-/// A file for a test, with one channel.
+/// A WAV with one channel, for tests and for what `agentengine voice` writes.
 #[cfg(any(test, all(feature = "voice", not(feature = "packaged"))))]
 pub fn wav(rate: u32, samples: &[i16]) -> Vec<u8> {
     let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();

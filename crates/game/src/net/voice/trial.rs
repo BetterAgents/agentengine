@@ -135,7 +135,12 @@ pub(super) fn db(samples: &[f32]) -> f32 {
     10. * (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32 + 1e-12).log10()
 }
 
-/// How much later each fifth of a second of speech is heard, in samples. None if it cannot be found again.
+/// So many packets of this are louder than [`QUIET`].
+fn loud(samples: &[f32]) -> usize {
+    samples.chunks_exact(FRAME).filter(|frame| db(frame) > QUIET).count()
+}
+
+/// How much later each fifth of a second is heard, in samples. None if it is silent or cannot be found again.
 fn delays(said: &[f32], heard: &[f32]) -> Vec<Option<usize>> {
     let thin = |samples: &[f32]| -> Vec<f32> {
         samples.chunks_exact(THIN).map(|chunk| chunk.iter().sum::<f32>() / THIN as f32).collect()
@@ -145,6 +150,9 @@ fn delays(said: &[f32], heard: &[f32]) -> Vec<Option<usize>> {
     let find = |(i, window): (usize, &[f32])| {
         let energy = |samples: &[f32]| samples.iter().map(|s| s * s).sum::<f32>();
         let own = energy(window);
+        if db(window) <= QUIET {
+            return None;
+        }
         let mut best = (0.5, None);
         for lag in 0..SECOND * 2 / 5 / THIN {
             let Some(there) = heard.get(i * size + lag..(i + 1) * size + lag) else { break };
@@ -210,11 +218,13 @@ fn sorted(mut delays: Vec<usize>) -> Option<(usize, usize)> {
 
 /// The numbers for these samples, and what the listener hears.
 fn measure(said: &[f32], game: Option<&[f32]>, way: Way) -> Result<(Value, Vec<f32>)> {
-    if !said.chunks_exact(FRAME).any(|frame| db(frame) > QUIET) {
-        return Err(Fault::new(format!("there is no speech louder than {QUIET} dB"))
-            .fix("record it louder, with peaks near half of full scale"));
+    // A shorter piece cannot be found again on the other side.
+    if loud(said) * FRAME < WINDOW {
+        return Err(Fault::new(format!("there is less than 0.2 s of speech louder than {QUIET} dB"))
+            .fix("record more of it, with peaks near half of full scale"));
     }
     let noise = game.map(|game| echo(game, said.len()));
+    let unheard = noise.as_deref().is_some_and(|noise| loud(noise) == 0);
     let mix = |echo: &[f32]| said.iter().zip(echo).map(|(a, b)| (a + b).clamp(-1., 1.)).collect();
     let mic: Vec<f32> = noise.as_deref().map_or_else(|| said.to_vec(), mix);
     let clips = |samples: &[f32]| samples.iter().filter(|s| s.abs() >= 0.999).count();
@@ -225,30 +235,39 @@ fn measure(said: &[f32], game: Option<&[f32]>, way: Way) -> Result<(Value, Vec<f
     let like = |carried: &Carried| {
         let delays = delays(said, &carried.heard);
         let found = sorted(delays.iter().flatten().copied().collect());
-        (found, distance(said, &carried.heard, &delays, found.map_or(0, |(usual, _)| usual)))
+        let pieces = delays.iter().flatten().count();
+        (found, pieces, distance(said, &carried.heard, &delays, found.map_or(0, |(usual, _)| usual)))
     };
     let (main, clean, left) = std::thread::scope(|scope| {
-        let main = scope.spawn(|| carry(mic, game, way).map(|carried| (like(&carried), carried)));
-        let clean = scope.spawn(|| carry(said.to_vec(), None, perfect).map(|carried| like(&carried).1));
+        let main = scope.spawn(|| carry(mic.clone(), game, way).map(|carried| (like(&carried), carried)));
+        let clean = scope.spawn(|| carry(mic.clone(), game, perfect).map(|carried| like(&carried).2));
         let left = scope.spawn(|| -> Result<Option<f32>> {
-            let (Some(noise), Some(game)) = (&noise, game) else { return Ok(None) };
+            let (Some(noise), Some(game), false) = (&noise, game, unheard) else { return Ok(None) };
             let heard = carry(noise.clone(), Some(game), perfect)?.heard;
             Ok(Some((db(noise) - db(&heard)).min(90.)))
         });
-        let ended = |_| Fault::new("the voice trial ended early");
+        let ended = |_| {
+            Fault::new("the voice trial ended early").fix("this is a mistake in the engine: report what it said before")
+        };
         (main.join().map_err(ended), clean.join().map_err(ended), left.join().map_err(ended))
     });
-    let ((found, distance), carried) = main??;
+    let ((found, pieces, distance), carried) = main??;
+    // A few pieces that look alike by chance would give any delay.
+    let all = said.chunks_exact(WINDOW).filter(|window| db(window) > QUIET).count();
+    let found = found.filter(|_| pieces * 2 >= all);
     let Carried { heard, sent, lost, report } = carried;
     let ms = |samples: usize| samples * 1000 / SECOND;
     let round = |value: f32| (f64::from(value) * 10.).round() / 10.;
     let value = json!({
         "seconds": round(said.len() as f32 / RATE as f32), "loss": round(way.loss * 100.), "jitter_ms": way.jitter,
         "seed": way.seed, "delay_ms": found.map(|(usual, _)| ms(usual)), "longest_delay_ms": found.map(|(_, most)| ms(most)),
+        "pieces": {"found": pieces, "all": all},
         "packets": {"sent": sent, "lost": lost, "late": report.late, "repaired": report.repaired,
             "waited": report.held, "filled": report.filled - report.held},
         "distance_db": round(distance), "clean_distance_db": round(clean??),
-        "echo_db": left??.map(round), "clipped": {"microphone": clipping, "heard": clips(&heard)},
+        "echo_db": left??.map(round),
+        "no_echo": unheard.then(|| format!("what comes back of the game sound is never louder than {QUIET} dB")),
+        "clipped": {"microphone": clipping, "heard": clips(&heard)},
     });
     Ok((value, heard))
 }
@@ -256,7 +275,8 @@ fn measure(said: &[f32], game: Option<&[f32]>, way: Way) -> Result<(Value, Vec<f
 fn wav(path: &Path) -> Result<Vec<f32>> {
     let bytes = std::fs::read(path)
         .map_err(|e| Fault::new(format!("cannot read {}: {e}", path.display())).fix("name a WAV file that is there"))?;
-    let mut file = File::wav(&bytes).map_err(|fault| fault.at(path.display().to_string(), 0))?;
+    let mut file = File::wav(&bytes)
+        .map_err(|fault| Fault::new("this WAV cannot be read").fix(fault.fix).at(path.display().to_string(), 0))?;
     let mut samples = Vec::new();
     let mut block = [0.; BLOCK];
     loop {
@@ -279,15 +299,16 @@ pub(crate) fn run(options: &str) -> Result<Value> {
     if options == json!({"test": true}) {
         return super::check::run();
     }
-    let number = |key: &str, most: f64| match &options[key] {
+    let number = |key: &str, whole: bool, most: f64| match &options[key] {
         Value::Null => Ok(0.),
-        value => value.as_f64().filter(|n| (0. ..=most).contains(n)).ok_or_else(|| {
-            Fault::new(format!("`--{key}` cannot be {value}")).fix(format!("use a number from 0 to {most}"))
+        value => value.as_f64().filter(|n| (0. ..=most).contains(n) && !(whole && n.fract() != 0.)).ok_or_else(|| {
+            Fault::new(format!("`--{key}` cannot be {value}"))
+                .fix(format!("use a {}number from 0 to {most}", if whole { "whole " } else { "" }))
         }),
     };
     let way = Way {
-        loss: number("loss", 100.)? as f32 / 100.,
-        jitter: number("jitter", 500.)? as u32,
+        loss: number("loss", false, 100.)? as f32 / 100.,
+        jitter: number("jitter", true, 500.)? as u32,
         seed: options["seed"].as_u64().unwrap_or(1),
     };
     let from = options["from"]
@@ -344,6 +365,14 @@ pub(super) mod tests {
         assert!(bad["delay_ms"].as_u64() > good["delay_ms"].as_u64(), "{bad}");
         assert!(bad["longest_delay_ms"].as_u64() < Some(150), "{bad}");
         assert_eq!((bad, heard), trial(0.1, 40)?);
+        // The game in the room says nothing about the line: both take the same way.
+        assert_eq!(good["distance_db"], good["clean_distance_db"], "{good}");
+        assert_eq!(good["pieces"]["found"], good["pieces"]["all"], "{good}");
+        let (torn, _) = trial(0., 500)?;
+        assert!(torn["delay_ms"].is_null() && torn["pieces"]["all"].as_u64() > Some(5), "{torn}");
+        // Without an echo there is nothing to remove.
+        let (still, _) = measure(&said, Some(&[0.; SECOND]), Way { loss: 0., jitter: 0, seed: 3 })?;
+        assert!(still["echo_db"].is_null() && still["no_echo"].is_string() && good["no_echo"].is_null(), "{still}");
         let (gone, heard) = trial(1., 0)?;
         assert!(gone["delay_ms"].is_null() && heard.iter().all(|s| *s == 0.), "{gone}");
         Ok(())
@@ -359,6 +388,8 @@ pub(super) mod tests {
         };
         save("a.wav", &words(170.)[..SECOND])?;
         save("still.wav", &[0.; SECOND])?;
+        save("short.wav", &words(170.)[..SECOND / 8])?;
+        std::fs::write(file("no.wav"), "text")?;
         let answer = run(&json!({"from": file("a.wav"), "out": file("b.wav"), "loss": 5}).to_string())?;
         assert!(answer["echo_db"].is_null() && answer["seconds"] == 1., "{answer}");
         assert!(wav(Path::new(&file("b.wav")))?.iter().any(|s| s.abs() > 0.05));
@@ -366,7 +397,10 @@ pub(super) mod tests {
             (json!({"from": file("none.wav")}), "none.wav"),
             (json!({"from": file("still.wav")}), "louder than"),
             (json!({"from": file("a.wav"), "loss": 130}), "`--loss` cannot be 130"),
+            (json!({"from": file("short.wav")}), "less than 0.2 s"),
             (json!({"from": file("a.wav"), "jitter": -1}), "0 to 500"),
+            (json!({"from": file("a.wav"), "jitter": 1.5}), "whole number"),
+            (json!({"from": file("a.wav"), "game": file("no.wav")}), "this WAV cannot be read"),
             (json!({}), "no speech"),
         ] {
             let fault = run(&wrong.to_string()).unwrap_err();

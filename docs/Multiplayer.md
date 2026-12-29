@@ -432,7 +432,7 @@ and no second player, and goes the way of a live room from the cleaning to the m
 
 ```sh
 agentengine voice --from a.wav --loss 10 --jitter 40 --out heard.wav
-agentengine voice --from a.wav --game b.wav    # b.wav plays in the room of the speaker: how much echo is left?
+agentengine voice --from a.wav --game b.wav    # b.wav plays in the room of the speaker: how much echo is left while nobody speaks?
 ```
 
 It prints the delay from mouth to ear, what became of the packets and how far the sound is from the

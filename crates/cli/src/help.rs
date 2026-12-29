@@ -197,7 +197,8 @@ voice --test
   Sends the speech in A.wav, at most a minute, the way of a live room: cleaned, encoded, in packets, through the
   buffer and the mixer. It takes simulated time and needs no microphone, no loudspeaker and no second player.
   --loss 10     so many of 100 packets never arrive. --jitter 40: each comes 0 to 40 ms later than it could
-  --game B.wav  plays in the room of the speaker, and its echo gets into the microphone. How much of it is left?
+  --game B.wav  plays in the room of the speaker, and its echo gets into the microphone. How much of it is left
+                is measured while the speaker is silent
   --out FILE    writes what the listener hears. Another --seed loses other packets
   Prints the delay from mouth to ear (add the way of a packet and the devices), the packets, how far the sound is
   from the original in dB (less is better, and the same line without faults for comparison), echo and clipping.
