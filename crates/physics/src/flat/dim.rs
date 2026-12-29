@@ -229,8 +229,8 @@ pub fn configure_limb(
     _: RigidBodyHandle,
     _: RigidBodyHandle,
     _: f32,
-) -> Result<(), Refusal> {
-    Ok(())
+) -> Result<bool, Refusal> {
+    Ok(false)
 }
 pub fn remove_joint(joints: &mut ImpulseJointSet, handle: ImpulseJointHandle) {
     joints.remove(handle, true);

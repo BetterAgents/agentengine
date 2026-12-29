@@ -359,7 +359,10 @@ pub enum JointKind {
         #[reflect(default)]
         length: Option<f32>,
     },
-    /// A ball joint with a cone for the swing and a separate limit on the twist.
+    /// A ball joint with a cone for the swing and a separate limit on the twist. It is for the parts of a figure.
+    /// Both of its bodies look one step ahead from then on, so that the solver stops them together with their
+    /// neighbours. They keep this when the joint breaks or is removed. So do not hang a vehicle or a crate on it
+    /// that should move like any other body: use [`Ball`](Self::Ball) for those.
     Limb {
         /// Rotation of this body relative to the other at the centre of the cone.
         #[reflect(default)]

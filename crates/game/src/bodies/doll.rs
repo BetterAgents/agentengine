@@ -246,7 +246,7 @@ fn spawn(
             velocity,
             spin,
             mass: limb.mass,
-            inertia: limb.inertia * size * size,
+            inertia: STEADY * limb.inertia * size * size,
             damping: 0.05,
             spin_damping: 1.,
             iterations: 4,
@@ -343,6 +343,10 @@ fn follow(world: &mut World, physics: &Physics, carrier: Entity, doll: &mut Doll
 }
 
 const SLOW: f64 = 0.35;
+/// Added inertia, in shares of the plan's. It keeps a heavy chest from folding a light spine, which the solver cannot
+/// hold in a few rounds: in a pile of 30 a spine stayed bent past its limit with 2, and never from 2.4 to 4.2.
+/// It stands here and not in the plan, because a saved fall knows its plan by all the numbers in it.
+const STEADY: f32 = 3.;
 
 fn slow(world: &World, doll: &Doll, speed: f64) -> bool {
     let spin = (speed * 5.).to_degrees();

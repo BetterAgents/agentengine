@@ -11,7 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 mod tests;
 
 const REST: u32 = 360;
+/// Degrees and millimetres that nobody sees at rest, and in the short moment of a hard hit. They are for figures
+/// about as large as a person.
 const END: f32 = 5.;
+const BEND: f32 = 25.;
 const GAP: f64 = 80.;
 /// A limb that moves almost a metre in a single tick may have been shot away at handover.
 const FAST: f64 = 50.;
@@ -146,7 +149,6 @@ struct Observed {
     fall: Fall,
     plan: u64,
     limbs: Vec<Entity>,
-    limit: f32,
     joints: Vec<WatchedJoint>,
     broken: Option<(Missing, u64)>,
     awake: Option<(String, u64)>,
@@ -224,7 +226,6 @@ impl Falls {
                     plan: plan.id,
                     limbs: doll.limbs.clone(),
                     joints: vec![WatchedJoint::default(); plan.limbs.len()],
-                    limit: if animator.model == "mannequin" { 40. } else { 25. },
                     ..Observed::default()
                 });
                 index
@@ -398,7 +399,7 @@ impl Observed {
                 fix,
             );
         }
-        if let Some(a) = fall.initial.as_ref().filter(|a| a.over >= self.limit) {
+        if let Some(a) = fall.initial.as_ref().filter(|a| a.over >= BEND) {
             bad(
                 "start",
                 a.tick,
@@ -413,7 +414,7 @@ impl Observed {
             );
         }
         // What the pose at handover explains is a note. What the fall adds to it is a fault.
-        let moving = fall.added.as_ref().filter(|a| a.added >= self.limit);
+        let moving = fall.added.as_ref().filter(|a| a.added >= BEND);
         let rest = fall.rest_angle.as_ref().filter(|a| a.over >= END);
         if let Some(a) = rest.or(moving) {
             let when = if rest.is_some() { "at rest" } else { "in the fall" };

@@ -360,9 +360,7 @@ impl DollPlan {
         let Selected { bones, turns: samples } = select(rig, &rest, &mut points, size, &mut plan.notes)?;
 
         let height = if span.y > 1e-6 { span.y } else { size };
-        // It keeps a heavy chest from folding a light spine, which the solver cannot hold in a few rounds.
-        // In a pile of 30 a spine stayed bent past its limit with 0.08, and never from 0.096 to 0.17.
-        let inertia = 0.12 * (rules.mass / 70.) * (height / 1.8) * (height / 1.8);
+        let inertia = 0.04 * (rules.mass / 70.) * (height / 1.8) * (height / 1.8);
         let mut capsules = Vec::new();
         for (i, &bone) in bones.iter().enumerate() {
             let scale = rest[bone].basis.get_scale().abs();

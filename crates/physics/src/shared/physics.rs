@@ -9,6 +9,7 @@ use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, World};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 
 #[path = "unchanged.rs"]
 mod unchanged;
@@ -61,7 +62,10 @@ pub(super) struct State {
     // A clone keeps this hint with the same islands. Loading a save,
     // including into an existing Physics, checks the active set once.
     #[serde(skip)]
-    sleep_checked: bool,
+    pub sleep_checked: bool,
+    /// Whether there is any limb. `None` after a load and when one came or went: look again.
+    #[serde(skip)]
+    pub limbs: Option<bool>,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -250,7 +254,7 @@ impl Physics {
             &mut self.work.multibodies,
             &mut self.work.soft,
             &mut self.work.ccd,
-            &Rules(parameters, &state.groups),
+            &Rules { step: parameters, groups: &state.groups, through: Mutex::default() },
             &listener,
         );
         for (handle, previous) in pending {

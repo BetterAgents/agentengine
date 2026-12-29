@@ -616,3 +616,98 @@ fn a_limb_that_passes_an_edge_is_neither_heard_nor_turned_aside() {
     }
     assert!(seen, "the edge was never near, so nothing was tried");
 }
+
+#[test]
+fn a_limb_that_turns_back_inside_a_one_way_platform_is_not_lifted_onto_it() {
+    let (mut inside, mut above) = (0, 0);
+    for speed in (25..75).map(|tenths| f64::from(tenths) * 0.1) {
+        let (mut scene, parts) = thrown(Vec3::UP * speed);
+        scene.physics.gravity = Vec3::DOWN * 9.81;
+        let board = scene.world.spawn("board");
+        let shape = Collider::cuboid(Vec3::new(9., 0.4, 9.)).one_way();
+        scene.world.with(board, Transform::at(Vec3::UP * 5.)).with(board, shape);
+        let height = |scene: &Scene, i: usize| scene.world.get::<Transform>(parts[i]).unwrap().position.y;
+        let reach = 3.85 + speed * speed / (2. * 9.81);
+        for step in 0..150 {
+            scene.step();
+            let middle = f64::from(height(&scene, 0) + height(&scene, 1)) * 0.5;
+            assert!(middle < reach + 0.02, "{speed} m/s: lifted to {middle} m of {reach} on step {step}");
+        }
+        let lowest = height(&scene, 1).min(height(&scene, 0));
+        // Both ends of the pair came out at the top, or none did.
+        if reach > 5.2 + 0.36 {
+            above += 1;
+            assert!(lowest > 5.2, "{speed} m/s: fell back through the board to {lowest} m");
+        } else if reach < 5.2 - 0.36 {
+            inside += 1;
+            assert!(lowest < 4.8, "{speed} m/s: stays in the board at {lowest} m");
+        }
+    }
+    assert!(inside > 3 && above > 3, "{inside} turned back inside and {above} landed on it");
+}
+
+#[test]
+fn a_limb_that_its_joint_held_back_is_heard_when_it_arrives_also_without_the_joint() {
+    let mut late = 0;
+    for phase in 0..16 {
+        let (mut scene, parts) = thrown(Vec3::DOWN * 20.);
+        let joint = scene.world.remove::<Joint>(parts[1]).unwrap();
+        scene.step();
+        assert_eq!((soft(&scene, parts[1]), scene.physics.state.limbs), (0., Some(false)));
+        scene.world.insert(parts[1], joint);
+        scene.step();
+        // It would reach the floor in the next step, but the limb above it takes half of its speed.
+        scene.world.get_mut::<Body>(parts[0]).unwrap().velocity = Vec3::ZERO;
+        let below = scene.world.get::<Transform>(parts[1]).unwrap().position.y - 0.16;
+        let floor = scene.world.spawn("floor");
+        let top = below - 0.18 - phase as f32 * 0.01;
+        scene.world.with(floor, Transform::at(Vec3::new(0., top - 0.5, 0.)));
+        scene.world.insert(floor, Collider::cuboid(Vec3::new(9., 1., 9.)));
+        let mut hits = Vec::new();
+        for step in 0..20 {
+            let mut other = scene.reload();
+            scene.step();
+            other.step();
+            assert_eq!(state_hash(&scene), state_hash(&other), "{phase}: step {step}");
+            hits.extend(scene.physics.entered(parts[1]).filter(|touch| touch.b == floor).map(|_| step));
+            scene.world.remove::<Joint>(parts[1]);
+        }
+        assert_eq!(hits.len(), 1, "{phase}: {hits:?}");
+        late += u32::from(hits[0] > 0);
+        // The last limb takes the search with it.
+        for part in parts {
+            scene.world.despawn(part);
+        }
+        scene.step();
+        scene.step();
+        assert_eq!(scene.physics.state.limbs, Some(false));
+    }
+    assert!(late > 3, "only {late} came later than they seemed to");
+}
+
+#[test]
+fn a_sleeper_that_becomes_a_limb_goes_on_like_its_loaded_copy() {
+    let mut scene = Scene::new();
+    let mut ball = |x: f32, y: f32| {
+        let ball = scene.world.spawn("ball");
+        scene
+            .world
+            .with(ball, Transform::at(Vec3::new(x, y, 0.)))
+            .with(ball, Collider::ball(0.5))
+            .with(ball, Body::dynamic());
+        ball
+    };
+    let (lower, upper, other) = (ball(0., 1.), ball(0., 2.2), ball(1., 1.));
+    scene.world.get_mut::<Body>(other).unwrap().can_sleep = false;
+    scene.step();
+    scene.physics.sleep(&mut scene.world, lower);
+    scene.physics.sleep(&mut scene.world, upper);
+    scene.step();
+    scene.world.insert(lower, Joint { to: Some(upper), kind: limb(), ..Joint::default() }.at(Vec3::UP * 0.6));
+    let mut loaded = scene.reload();
+    for step in 0..30 {
+        scene.step();
+        loaded.step();
+        assert_eq!(state_hash(&scene), state_hash(&loaded), "step {step}");
+    }
+}
