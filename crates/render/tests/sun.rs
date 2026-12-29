@@ -16,6 +16,11 @@ fn view() -> View {
     view
 }
 
+/// 16 pixels per metre instead of 8, for which the camera wants the full mesh of [`heavy`].
+fn close() -> View {
+    View { projection: Projection::Orthographic { height: 4. }, ..view() }
+}
+
 fn surface() -> Surface {
     Surface {
         positions: vec![Vec3::new(-0.5, -0.5, 0.), Vec3::new(0., 0.5, 0.), Vec3::new(0.5, -0.5, 0.)],
@@ -29,13 +34,13 @@ fn renderer(gpu: &Gpu, samples: u32) -> Result<Renderer> {
 }
 
 #[test]
-fn finer_than_the_camera_only_where_the_sun_needs_it() -> Result<()> {
+fn as_simple_as_each_map_allows_but_never_finer_than_the_camera() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
     let mut scene = Scene::new();
-    // The camera has 8 pixels per metre. The narrower texel in each sun
-    // map gives about 9 and 3 per metre. At half a texel the first map
-    // therefore needs the original mesh, even when the camera does not.
+    // The narrower texel in each sun map gives about 9 and 3 per metre. At
+    // half a texel the first map therefore needs the original mesh and the
+    // second does not. With 8 pixels per metre the camera does not either.
     let mesh = Mesh::single(Surface {
         indices: [0, 1, 2].repeat(4),
         lods: vec![Lod { pixels: 10., indices: vec![0, 1, 2] }],
@@ -48,20 +53,23 @@ fn finer_than_the_camera_only_where_the_sun_needs_it() -> Result<()> {
         spot: Some(Spot { shadow: true, angle: 45., attenuation: 1. }),
         ..Default::default()
     });
-    for samples in [1, 4] {
+    let far = [(0., [1, 1]), (0.5, [1, 1]), (2., [1, 1]), (0., [1, 1])];
+    let near = [(0., [4, 4]), (0.5, [4, 1]), (2., [1, 1]), (0., [4, 4])];
+    for (samples, (mut view, own, counts)) in
+        [1, 4].into_iter().flat_map(|n| [(view(), 1, far), (close(), 4, near)].map(|case| (n, case)))
+    {
         let mut renderer = renderer(&gpu, samples)?;
-        let mut view = view();
         renderer.load(&gpu, &scene, &view)?;
         renderer.finish_loading();
         let made = gpu.pipelines_made();
         let mut first: Option<Vec<u8>> = None;
-        for (error, expected) in [(0., [1, 1]), (0.5, [4, 1]), (2., [1, 1]), (0., [1, 1])] {
+        for (error, expected) in counts {
             view.environment.shadows.as_mut().unwrap().error = error;
             let (frame, stats) = renderer.draw(&gpu, &mut graph, &scene, &view)?;
             frame.wait(&gpu)?;
-            assert_eq!(stats.visible, 1);
+            assert_eq!(stats.visible, own);
             assert_eq!(stats.sun_triangles, expected);
-            assert_eq!(stats.shadow, expected.into_iter().sum::<u64>() + 1, "the spot keeps its mesh");
+            assert_eq!(stats.shadow, expected.into_iter().sum::<u64>() + own, "the spot keeps its mesh");
             let rgba = renderer.read_back(&gpu)?;
             assert!(rgba.chunks_exact(4).any(|p| p[0] > p[2]), "the camera sees the triangle");
             assert!(first.get_or_insert_with(|| rgba.clone()) == &rgba);
@@ -96,7 +104,7 @@ fn copy(x: f32, scale: f32) -> Instance {
 fn a_copy_gets_the_detail_that_its_own_size_needs() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
-    let mut view = view();
+    let mut view = close();
     view.environment.shadows.as_mut().unwrap().error = 0.5;
     let copies = |large: f32| vec![copy(-1.5, 0.1), copy(-1., 0.1), copy(0., large), copy(1.5, 0.1)];
     // With few triangles all take the detail of the largest.
@@ -170,7 +178,7 @@ fn small_things_together_keep_their_shadow() -> Result<()> {
 fn copies_that_arrive_later_get_their_own_detail() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
-    let mut view = view();
+    let mut view = close();
     view.environment.shadows.as_mut().unwrap().error = 0.5;
     let mut scene = Scene::new();
     let id = scene.add(MultiMesh::new(heavy(1024)?, vec![copy(-1.5, 0.1), copy(-1., 0.1)]));
@@ -205,5 +213,64 @@ fn copies_that_arrive_later_get_their_own_detail() -> Result<()> {
         assert_eq!(count(&mut renderer, &scene)?, [after; 2]);
         before = after;
     }
+    Ok(())
+}
+
+/// To allow an error saves triangles or changes nothing. It never costs any, however small the picture is.
+#[test]
+fn an_error_never_adds_triangles() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let lod = |pixels: f32, times: usize| Lod { pixels, indices: [0, 1, 2].repeat(times) };
+    let mut scene = Scene::new();
+    // The third has more triangles than the one before it.
+    let lods = vec![lod(100., 700), lod(30., 200), lod(15., 400), lod(4., 1)];
+    let mesh = Mesh::single(Surface { indices: [0, 1, 2].repeat(1500), lods, ..surface() })?;
+    let copies = |z: f32| {
+        let copy = |i: i32| {
+            let mut copy = copy(0.4 * i as f32 - 1.2, [0.1, 1., 0.3, 5., 0.02, 2., 0.1][i as usize]);
+            copy.transform.origin.z = z;
+            copy
+        };
+        (0..7).map(copy).collect::<Vec<_>>()
+    };
+    for z in [-2., -12., -30.] {
+        scene.add(MultiMesh::new(mesh.clone(), copies(z)));
+        let single = scene.add(mesh.clone());
+        scene[single].transform.origin.z = z;
+    }
+    let mut saved = [0; 2];
+    for size in [16, 64, 512] {
+        let quality = Quality { size: [size; 2], shadow_size: 256, samples: 1, ..Default::default() };
+        let mut renderer = Renderer::new(&gpu, "", quality)?;
+        for projection in [
+            Projection::Orthographic { height: 4. },
+            Projection::Orthographic { height: 40. },
+            View::default().projection,
+        ] {
+            for split in [0.05, 0.4] {
+                let mut view = View { projection, ..view() };
+                let mut before = [0; 2];
+                for error in [0., 0.1, 0.5, 2.] {
+                    let shadows = view.environment.shadows.as_mut().unwrap();
+                    (shadows.split, shadows.error) = (split, error);
+                    let (frame, stats) = renderer.draw(&gpu, &mut graph, &scene, &view)?;
+                    frame.wait(&gpu)?;
+                    if error == 0. {
+                        before = stats.sun_triangles;
+                    }
+                    for map in 0..2 {
+                        let (now, most) = (stats.sun_triangles[map], before[map]);
+                        assert!(
+                            now <= most,
+                            "map {map}: {now} over {most} with {error} at {size}, {split}, {projection:?}"
+                        );
+                        saved[map] += most - now;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saved.iter().all(|&n| n > 10_000), "{saved:?}");
     Ok(())
 }

@@ -812,7 +812,8 @@ pub struct Sky {
     #[reflect(added)]
     pub foliage: Option<bool>,
     /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. Try 0.5 on
-    /// detailed models. Zero uses the same mesh as the camera. Does not simplify cutout shadows.
+    /// detailed models. Each copy in a group counts by its own size. Zero uses the same mesh as the
+    /// camera, and more never draws a finer one. Does not simplify cutouts or moving vertices.
     #[reflect(added, min = 0, max = 2)]
     pub shadow_error: f32,
     /// Soft sun shadows. Pick high, medium or low to keep back-facing ridges from leaking

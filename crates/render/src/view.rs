@@ -33,7 +33,8 @@ pub struct Shadows {
     pub bias: f64,
     pub normal_bias: f64,
     pub opacity: f32,
-    /// How far a simpler sun caster can differ in texels. Zero uses the camera's detail.
+    /// How far a simpler sun caster can differ in texels. Each copy of a [`MultiMesh`](crate::MultiMesh) of up to 4096
+    /// counts by its own size. Zero uses the camera's detail, and no other number draws more triangles than that.
     pub error: f32,
     /// Samples per pixel used to find blockers of a wide sun, from 1 to 10. The soft edge
     /// uses twice as many. Only pixels facing the sun share their results. None preserves

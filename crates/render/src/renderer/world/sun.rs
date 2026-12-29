@@ -26,23 +26,17 @@ impl Stretches {
     }
 }
 
-/// The number of the version with the fewest triangles that is off by no more than `limit`. 0 is the full mesh. Not
-/// starting from the choice of the camera: what stands behind it can throw a shadow just in front.
-fn level(part: &Part, limit: f64) -> usize {
-    let fine = part.lods.iter().take_while(|lod| lod.edge_length <= limit);
+/// The version with the fewest triangles that is off by no more than `limit`, or `seen`, which the camera chose, if none
+/// has fewer. So an allowed error only ever saves triangles. With 0 the detail follows the camera too, and what is far
+/// from it, or behind it, throws no finer shadow for a larger number.
+fn best(part: &Part, seen: &Range<u32>, limit: f64) -> Range<u32> {
+    let near = part.lods.iter().take_while(|lod| lod.edge_length <= limit).map(|lod| &lod.triangles.shape);
     // An authored version can have more triangles than the one before.
-    let (best, _) = fine.enumerate().fold((0, part.triangles.shape.len()), |best, (i, lod)| {
-        let count = lod.triangles.shape.len();
-        if count < best.1 { (i + 1, count) } else { best }
-    });
-    best
-}
-fn shape(part: &Part, level: usize) -> &Range<u32> {
-    level.checked_sub(1).map_or(&part.triangles.shape, |i| &part.lods[i].triangles.shape)
+    near.fold(seen, |best, shape| if shape.len() < best.len() { shape } else { best }).clone()
 }
 
 /// Draw a caster with versions that are off by no more than `limit` in the space of the node. Copies of one mesh can take
-/// different ones.
+/// different ones. The call comes with the version that the camera chose.
 pub fn levels(
     list: &mut Vec<Call>,
     call: Call,
@@ -53,39 +47,39 @@ pub fn levels(
     planes: &[Plane],
 ) {
     let Some(copies) = &source.multimesh else {
-        return append(list, Call { indices: shape(part, level(part, limit)).clone(), ..call });
+        return append(list, Call { indices: best(part, &call.indices, limit), ..call });
     };
     let known = source.stretches.get_or_init(|| Arc::new(Stretches::new(copies)));
     // All as the largest needs it, where a draw for some costs more than their triangles.
-    if known.each.len() > 4096 || part.triangles.shape.len() < WORTH {
-        let indices = shape(part, level(part, limit / known.most)).clone();
+    if known.each.len() > 4096 || call.indices.len() < WORTH {
+        let indices = best(part, &call.indices, limit / known.most);
         return visible(list, Call { indices, ..call }, bounds, planes);
     }
-    let count = |(level, rows): &(usize, Range<u32>)| shape(part, *level).len() * rows.len();
-    let mut draw = |(level, rows): (usize, Range<u32>)| {
-        append(list, Call { indices: shape(part, level).clone(), instances: rows, ..call.clone() });
+    let count = |indices: &Range<u32>, rows: &Range<u32>| indices.len() * rows.len();
+    let mut draw = |(indices, instances): (Range<u32>, Range<u32>)| {
+        append(list, Call { indices, instances, ..call.clone() });
     };
-    let mut held: Option<(usize, Range<u32>)> = None;
-    let mut settle = |run: (usize, Range<u32>)| {
+    let mut held: Option<(Range<u32>, Range<u32>)> = None;
+    let mut settle = |run: (Range<u32>, Range<u32>)| {
         // Some triangles too many cost less than another draw.
-        if let Some(held) = &mut held
-            && held.1.end == run.1.start
-            && held.0 <= run.0
-            && count(&(held.0, run.1.clone())) < count(&run) + WORTH
+        if let Some((indices, rows)) = &mut held
+            && rows.end == run.1.start
+            && indices.len() >= run.0.len()
+            && count(indices, &run.1) < count(&run.0, &run.1) + WORTH
         {
-            held.1.end = run.1.end;
+            rows.end = run.1.end;
         } else if let Some(before) = held.replace(run) {
             draw(before);
         }
     };
-    let mut run: Option<(usize, Range<u32>)> = None;
+    let mut run: Option<(Range<u32>, Range<u32>)> = None;
     for (i, (row, stretch)) in call.instances.clone().zip(&known.each).enumerate() {
         if bounds.is_some_and(|b| !b[i].inside(planes)) {
             continue;
         }
-        let next = level(part, limit / stretch);
+        let next = best(part, &call.indices, limit / stretch);
         match &mut run {
-            Some((level, rows)) if *level == next && rows.end == row => rows.end += 1,
+            Some((indices, rows)) if *indices == next && rows.end == row => rows.end += 1,
             _ => run.replace((next, row..row + 1)).into_iter().for_each(&mut settle),
         }
     }

@@ -48,11 +48,11 @@ Replace an image with a new texture to change its pixels. This costs a full uplo
 `Assembly` holds up to 200,000 parts. `set(i, Some(part))?` replaces or
 appends at len, `set(i, None)?` leaves a vacant slot. Reuse vacant slots.
 
-`View` uses vertical FOV in degrees or orthographic height in metres, a
-world-space camera Pose and an Environment with sky, fog, ambient, sun,
-optional shadows, fill and lens. +Z points to the sun. Use Light nodes for omni
-and spot lights, and `Node::casts` for their shadows. [Lamps](Lamps.md) says how
-many a picture can have. The default target is the window. [Pixel motion](Motion.md) follows each view.
+`View` uses vertical FOV in degrees or orthographic height in metres, a world-space camera Pose and an Environment
+with sky, fog, ambient, sun, optional shadows, fill and lens. +Z points to the sun. `Shadows::error` allows simpler
+meshes in the sun's maps, and never finer ones than the camera's. Use Light nodes for omni and spot lights, and
+`Node::casts` for their shadows. [Lamps](Lamps.md) says how many a picture can have. The default target is the window.
+[Pixel motion](Motion.md) follows each view.
 
 ## Places
 
