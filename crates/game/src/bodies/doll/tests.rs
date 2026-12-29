@@ -506,6 +506,72 @@ fn a_pull_that_first_reaches_the_floor_at_the_grandchild_moves_the_hips() {
 }
 
 #[test]
+fn a_foot_slides_on_the_floor_when_the_hips_meet_a_wall() {
+    slide_at_corner(false);
+}
+
+#[test]
+fn the_parent_can_slide_on_the_floor_when_the_child_meets_a_wall() {
+    slide_at_corner(true);
+}
+
+fn slide_at_corner(parent_on_floor: bool) {
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(2);
+    plan.apart = vec![(0, 1)];
+    plan.limbs[1].parent = Some(0);
+    plan.limbs[1].middle = Quat::IDENTITY;
+    figures.add_doll_plan("mannequin", "move", plan);
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    scene.tick(&figures);
+    let world = &mut scene.world;
+    let mut doll = world.get::<Doll>(figure).unwrap().clone();
+    doll.phase = DollPhase::Lying;
+    let (parent, child) = (doll.limbs[0], doll.limbs[1]);
+    let (low, high) = if parent_on_floor { (parent, child) } else { (child, parent) };
+    let wall = world.spawn("wall");
+    world.with(wall, Transform::at(Vec3::new(0.08, 0.5, 0.))).with(wall, Collider::cuboid(Vec3::new(0.08, 1., 2.)));
+    for (limb, at) in [(low, Vec3::new(-0.05, 0.05, 0.)), (high, Vec3::new(0., 0.59, 0.))] {
+        world.with(limb, Collider::capsule(0.04, 0.10)).with(limb, Transform::at(at));
+    }
+    // Both diagonal pulls are blocked immediately. The low end can
+    // still slide 15 cm left and the high end 1 cm up.
+    let down = Vec3::new(-0.20, -0.55, 0.);
+    let joint = world.get_mut::<Joint>(child).unwrap();
+    joint.anchor = Vec3::ZERO;
+    joint.to_anchor = Some(if parent_on_floor { -down } else { down });
+    scene.solver.sync(world);
+    constrain(world, &scene.solver, &figures, figure, &doll);
+    let low = world.global(low).origin;
+    let high = world.global(high).origin;
+    let gap = low.distance_to(high + down);
+    assert!(gap < 0.005, "gap {gap}, low {low:?}, high {high:?}");
+    assert!(low.y >= 0.0499 && high.x <= 0.0001, "low {low:?}, high {high:?}");
+}
+
+#[test]
+fn a_twist_about_the_long_axis_turns_the_whole_way() {
+    let mut scene = Scene::new();
+    let arm = scene.world.spawn("arm");
+    let mut shape = Collider::capsule(0.02, 0.54).at(Vec3::RIGHT * 0.25);
+    shape.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
+    let mut place = Transform::at(Vec3::UP * 0.2);
+    scene.world.with(arm, place).with(arm, shape).with(arm, Body::dynamic());
+    scene.solver.sync(&mut scene.world);
+    // Both caps stay on the twist axis even when the whole arm has turned.
+    for angle in [146., -158.] {
+        place.rotation = Quat::from_axis_angle(Vec3::UP, 0.6);
+        let to = (place.rotation * Quat::from_axis_angle(Vec3::RIGHT, f64::to_radians(angle))).normalized();
+        turn_clear(&scene.world, &scene.solver, arm, &mut place, to);
+        assert_eq!(place.rotation, to);
+        assert_eq!(place.position, Vec3::UP * 0.2);
+    }
+}
+
+#[test]
 fn a_turn_and_a_pull_leave_room_for_the_far_end_of_the_limb() {
     turn_above_floor(1., 0.54, 0.20);
 }

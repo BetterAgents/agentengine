@@ -345,8 +345,22 @@ fn follow(world: &mut World, physics: &Physics, carrier: Entity, doll: &mut Doll
 /// How much of a joint correction the limb can make without a new collision.
 /// The solver still holds the initial positions until the whole chain is ready.
 fn clear(physics: &Physics, limb: Entity, from: &Transform, motion: Vec3) -> Vec3 {
-    let Some(hit) = physics.sweep(limb, from, motion, &Filter::all().still()) else { return motion };
-    motion.normalized() * f64::from(hit.distance)
+    // A foot may still slide along the floor when the hips are against a wall.
+    // Sweep each remaining component too, up to a face and then an edge.
+    let mut at = *from;
+    let mut moved = Vec3::ZERO;
+    let mut left = motion;
+    for _ in 0..3 {
+        let Some(hit) = physics.sweep(limb, &at, left, &Filter::all().still()) else { return moved + left };
+        let step = left.normalized() * f64::from(hit.distance);
+        moved += step;
+        left = (left - step).slide(hit.normal);
+        if left.length_squared() < 1e-14 {
+            break;
+        }
+        at.position = from.position + moved;
+    }
+    moved
 }
 
 // After a large turn the closest way out of a thin surface can be through
@@ -358,7 +372,11 @@ fn turn_clear(world: &World, physics: &Physics, limb: Entity, place: &mut Transf
     if let Some((a, b, radius)) = world.get::<Collider>(limb).and_then(|c| c.capsule_at(place))
         && radius > 0.
     {
-        let reach = place.position.distance_to(a).max(place.position.distance_to(b));
+        // Only distance across the rotation axis contributes to the arc.
+        // A twist need not move either cap, even on a long limb.
+        let axis = (to * from.inverse()).get_axis().normalized();
+        let reach = |cap: Vec3| (cap - place.position).cross(axis).length();
+        let reach = reach(a).max(reach(b));
         steps = ((from.angle_to(to) * reach / (0.75 * f64::from(radius))).ceil() as u32).max(1);
     }
     // Bound work on very long, narrow shapes. Finish the turn on later ticks.

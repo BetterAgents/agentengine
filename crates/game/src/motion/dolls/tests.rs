@@ -6,6 +6,8 @@ use agentengine_animation::mannequin;
 enum Case {
     Fall,
     PullHead,
+    FrozenHead,
+    FrozenOther,
     Implicit,
     RemoveJoint,
     MovedLoss,
@@ -83,6 +85,15 @@ impl Game for DropTest {
                 (Case::Leap, 3) => world.get_mut::<Transform>(figure).unwrap().position.y += 1.,
                 (Case::FromHeight, 3) => step.limp(world, figure, Blow { at: Vec3::UP, way: Vec3::ZERO }),
                 (Case::Leap | Case::FromHeight, _) => {}
+                (Case::FrozenHead | Case::FrozenOther, 3) => {
+                    let child = head(world);
+                    world.get_mut::<Transform>(child).unwrap().position.x += 0.15;
+                    step.freeze(world, 1);
+                    if self.case == Case::FrozenOther {
+                        step.physics(world, &mut self.unused);
+                        return;
+                    }
+                }
                 (Case::Implicit, 7) => {
                     let child = head(world);
                     world.get_mut::<Joint>(child).unwrap().to_anchor = None;
@@ -406,6 +417,81 @@ fn recording_a_moved_world_preserves_the_save_and_hash_across_rollback() {
     assert_eq!(play.hash(), end_hash);
     assert!(play.save_bytes() == after);
     assert!(play.host.session.state.order.dolls.is_none());
+}
+
+#[test]
+fn a_frozen_head_gap_is_measured_whether_or_not_the_watch_saw_the_solve() {
+    for skip in [2, 0] {
+        let (_folder, mut play) = start();
+        play.game_mut().case = Case::FrozenHead;
+        play.step(skip);
+        let report = play
+            .motion(|p| {
+                p.step(3 - skip);
+            })
+            .unwrap();
+        let game = play.game();
+        let world = &game.world;
+        let child = head(world);
+        let joint = world.get::<Joint>(child).unwrap();
+        let (here, there) = game.physics.joint_anchors(child, joint).unwrap();
+        let expected = (world.global(child) * here).distance_to(world.global(joint.to.unwrap()) * there) * 1000.;
+        assert!(expected > 100., "{expected}");
+        assert_eq!(report.dolls.len(), 1);
+        let fall = &report.dolls[0];
+        assert_eq!((fall.ticks, fall.steps), ([if skip == 2 { 3 } else { 2 }, 3], 1));
+        let gap = fall.gap.as_ref().unwrap_or_else(|| panic!("{report}"));
+        assert_eq!((&*gap.bone, gap.tick), ("head", 3));
+        assert!((gap.size - expected).abs() < 0.001, "{report}");
+        let bad = report.find(About::Dolls).unwrap();
+        assert_eq!((bad.fault, bad.ticks), ("gap", [3; 2]));
+        assert!(!report.to_string().contains("no joints"));
+        if skip == 2 {
+            assert!(fall.first.is_none() && fall.initial.is_none() && fall.sank.is_none(), "{report}");
+        }
+    }
+}
+
+#[test]
+fn a_frozen_tick_cannot_borrow_the_previous_solvers_anchors() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::FrozenOther;
+    let report = play
+        .motion(|p| {
+            p.step(3);
+        })
+        .unwrap();
+    let fall = &report.dolls[0];
+    assert_eq!(fall.ticks, [2, 3]);
+    assert_eq!(fall.gap.as_ref().unwrap().tick, 2, "{report}");
+    assert!(report.find(About::Dolls).is_none(), "{report}");
+}
+
+#[test]
+fn a_watch_started_frozen_measures_an_implicit_joint_at_its_fastening_scale() {
+    let (_folder, mut play) = start();
+    play.game_mut().case = Case::Implicit;
+    play.step(7);
+    let game = play.game_mut();
+    let world = &mut game.world;
+    let child = head(world);
+    let joint = world.get::<Joint>(child).unwrap();
+    assert!(joint.to_anchor.is_none());
+    let parent = joint.to.unwrap();
+    let (here, there) = game.physics.joint_anchors(child, joint).unwrap();
+    let aligned = world.global(parent) * there - world.global(child) * here;
+    world.get_mut::<Transform>(child).unwrap().position += aligned + Vec3::RIGHT * 0.15;
+    world.get_mut::<Transform>(parent).unwrap().scale = Vec3::ONE * 2.;
+    crate::freeze::begin(world, 1);
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    let gap = report.dolls[0].gap.as_ref().unwrap_or_else(|| panic!("{report}"));
+    assert_eq!((&*gap.bone, gap.tick), ("head", 8));
+    assert!((gap.size - 150.).abs() < 0.001, "{report}");
+    assert_eq!(report.find(About::Dolls).unwrap().fault, "gap");
 }
 
 #[test]
@@ -747,7 +833,7 @@ fn an_implicit_joint_can_be_refused_after_a_good_solve() {
 }
 
 #[test]
-fn a_watch_started_frozen_has_no_evidence_of_the_fastening_scale() {
+fn without_a_solver_or_a_previous_sample_the_fastening_scale_is_unknown() {
     let mut sample = fastened(false);
     sample.falls = Falls::default();
     sample.falls.record(&sample.world, &sample.library, None, &Beat { tick: 8, ..Beat::default() });

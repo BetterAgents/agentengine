@@ -501,6 +501,10 @@ fn a_sweep_can_leave_a_floor_and_stops_short_of_a_second_surface() {
     assert_eq!(sweep(0.).entity, top);
     near(sweep(0.).distance, 0.6, 0.001);
     near(sweep(0.2).distance, 0.4, 0.001);
+    let down = scene.physics.sweep(actor, &at(0., 0.2, 0.), Vec3::DOWN, &filter).unwrap();
+    assert_eq!(down.entity, floor);
+    assert_eq!(down.distance, 0.);
+    assert!(down.normal.y > 0.999);
     let mut found = Vec::new();
     scene.physics.penetrations(actor, None, &filter, |e, normal, depth| found.push((e, normal, depth)));
     assert_eq!(found.len(), 1);

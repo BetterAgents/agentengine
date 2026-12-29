@@ -29,6 +29,8 @@ struct WorldStep {
     lost: Vec<Lost>,
     // Lookups only. The order of measurements comes from the world and the limb plan.
     solved: HashMap<Entity, Solved>,
+    // The two ends of each joint that was still held while physics stood still.
+    frozen: HashMap<(Entity, Entity), Held>,
 }
 
 struct Solved {
@@ -96,6 +98,7 @@ impl DollObservation {
             step.token = None;
             step.lost.clear();
             step.solved.clear();
+            step.frozen.clear();
         }
     }
 
@@ -145,6 +148,27 @@ impl DollObservation {
                 let joint = Missing { bone: bone.name.clone(), problem, angles };
                 self.sample(world).lost.push(Lost { figure, plan: plan.id, limbs: doll.limbs.clone(), joint });
                 break;
+            }
+        }
+    }
+
+    /// A recording can start in the middle of a freeze. Read the held frames without
+    /// counting another solve or replaying sleep, contacts or the initial handover.
+    pub(crate) fn frozen(&mut self, world: &World, physics: &Physics) {
+        if world.first::<Doll>().is_none() {
+            return;
+        }
+        let token = world.observation_token();
+        let step = self.sample(world);
+        step.frozen.clear();
+        for (_, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
+            for &entity in &doll.limbs {
+                let Some(joint) = world.get::<Joint>(entity) else { continue };
+                let (Some(parent), JointKind::Limb { axis, .. }) = (joint.to, &joint.kind) else { continue };
+                let Some(offsets) = physics.joint_anchors(entity, joint) else { continue };
+                let held =
+                    Held { world: token, axis: *axis, anchor: joint.anchor, to_anchor: joint.to_anchor, offsets };
+                step.frozen.insert((entity, parent), held);
             }
         }
     }
@@ -319,8 +343,8 @@ impl Falls {
                 if let Some(Joint { anchor, to_anchor, kind: JointKind::Limb { aim, axis, .. }, .. }) = joint {
                     // The solver bakes the scale at fastening and can choose the parent offset itself.
                     // A new solve supersedes the old frames even when it refused the joint.
-                    watch.held = if observation.is_some() {
-                        solved.and_then(|s| s.anchors).map(|offsets| Held {
+                    watch.held = if let Some(solved) = solved {
+                        solved.anchors.map(|offsets| Held {
                             world: token,
                             axis: *axis,
                             anchor: *anchor,
@@ -328,7 +352,12 @@ impl Falls {
                             offsets,
                         })
                     } else {
-                        old.filter(|h| {
+                        // Only a tick without a physics observation can reuse the previous frames.
+                        let held = match observation {
+                            Some(step) => step.frozen.get(&(entity, parent)).copied(),
+                            None => old,
+                        };
+                        held.filter(|h| {
                             h.world == token && h.axis == *axis && h.anchor == *anchor && h.to_anchor == *to_anchor
                         })
                     };

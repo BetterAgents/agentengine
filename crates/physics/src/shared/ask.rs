@@ -60,7 +60,8 @@ impl Filter {
 pub struct Hit {
     pub entity: Entity,
     pub point: Point,
-    /// Away from what was hit. Zero if it started inside.
+    /// Away from what was hit. Rays and casts report zero when starting inside.
+    /// A collider sweep keeps the contact normal even at zero distance.
     pub normal: Point,
     /// From the start, and 0 inside.
     pub distance: f32,
@@ -275,8 +276,7 @@ impl Physics {
                 one_way(solid).is_none_or(|up| motion.dot(up) <= 0. && normal.dot(up) > 0.7)
             })?;
             let solid = self.state.colliders.get(stop.solid)?;
-            let normal = if stop.time == 0. { Vector::ZERO } else { stop.normal };
-            Some(Hit::new(solid, stop.point, normal, stop.time * motion.length()))
+            Some(Hit::new(solid, stop.point, stop.normal, stop.time * motion.length()))
         })
     }
 
