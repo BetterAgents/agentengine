@@ -139,7 +139,7 @@ fn reload_room(
     let fitted = crate::ground::fitted(world);
     let changes = scenes.reload_with_derived(world, edits, removed_solid)?;
     #[cfg(feature = "physics")]
-    fitted.retire(world);
+    fitted.retire(world, scenes).map_err(|fault| vec![fault])?;
     Ok(changes)
 }
 

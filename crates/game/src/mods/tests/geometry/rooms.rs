@@ -190,6 +190,11 @@ fn remove_hill(parts: &str) -> Result<(tempfile::TempDir, Play<Room>)> {
     Pixels { width: 4, height: 4, rgba: vec![255; 64] }.write_png(layer.join("heights/field.png"))?;
     let mut play = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["hill"]))?;
     assert!((distance(play.step(1)) - 6.).abs() < 0.001);
+    if !parts.is_empty() {
+        let world = &mut play.game_mut().world;
+        let id = world.find("platform").unwrap();
+        world.get_mut::<Collider>(id).unwrap().friction = 0.25;
+    }
     fs::remove_file(layer.join(change))?;
     play.host.session.reload_scenes().unwrap();
     Ok((root, play))
@@ -201,6 +206,8 @@ fn removing_a_terrain_override_restores_the_authored_collider() -> Result<()> {
     let mut fresh = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["hill"]))?;
     assert!((distance(fresh.step(1)) - 9.).abs() < 0.001);
     assert_eq!(distance(play.step(1)), distance(&fresh));
+    let world = &play.game().world;
+    assert_eq!(world.get::<Collider>(world.find("platform").unwrap()).unwrap().friction, 0.25);
     Ok(())
 }
 

@@ -171,16 +171,27 @@ mod solid {
 
     #[cfg(feature = "mods")]
     impl Fitted {
-        pub(crate) fn retire(self, world: &mut World) {
+        pub(crate) fn retire(self, world: &mut World, scenes: &agentengine_scene::Scenes) -> Result<()> {
             for (id, old) in self.0 {
                 if !world.has::<Terrain>(id)
                     && !world.has::<Scatter>(id)
                     && let Some(Collider { shape: Shape::Model { name, hull: false }, .. }) = world.get::<Collider>(id)
                     && *name == old
                 {
-                    world.remove::<Collider>(id);
+                    // Fit borrowed only the shape. A collider authored in
+                    // both revisions was unchanged as far as reload knew.
+                    let path = format!("{}/collider", world.label(id));
+                    if let Ok(source) = scenes.where_from(world, &path) {
+                        let original = agentengine_reflect::parse::<Collider>(&source.value)?;
+                        if let Some(collider) = world.get_mut::<Collider>(id) {
+                            collider.shape = original.shape;
+                        }
+                    } else {
+                        world.remove::<Collider>(id);
+                    }
                 }
             }
+            Ok(())
         }
     }
 
