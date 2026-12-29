@@ -1,8 +1,17 @@
 //! An application for the Mac: a folder that looks like one file, and opens by a double click.
 use super::{Plan, fresh, icon};
 use agentengine_core::{Fault, Result};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+
+/// Whether this game can open a microphone.
+const VOICE: bool = cfg!(all(feature = "voice", feature = "p2p"));
+const MICROPHONE: &str = "com.apple.security.device.audio-input";
+const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+                    \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n";
+const TAIL: &str = "</dict>\n</plist>\n";
 
 /// Where the parts of it are.
 pub struct Bundle {
@@ -34,19 +43,60 @@ impl Bundle {
         std::fs::write(self.contents.join("Info.plist"), list(plan, &name.to_string_lossy()))?;
         // The linker has signed the program for this Mac, but not what lies around it. Without a seal around all of it
         // a copy on another Mac counts as damaged.
-        let seal = Command::new("codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&self.folder)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| {
-                Fault::new(format!("codesign does not start: {e}")).fix("it is a part of macOS: look at PATH")
-            })?;
+        let mut codesign = Command::new("codesign");
+        codesign.args(["--force", "--sign", "-"]);
+        // With the hardened runtime the system ends a program that asks for the microphone without this right. Whoever
+        // signs the application again keeps it with `--preserve-metadata=entitlements`.
+        let rights = if VOICE { Some(Rights::new()?) } else { None };
+        if let Some(Rights(file)) = &rights {
+            codesign.arg("--entitlements").arg(file);
+        }
+        let seal = codesign.arg(&self.folder).stdin(Stdio::null()).output().map_err(|e| {
+            Fault::new(format!("codesign does not start: {e}")).fix("it is a part of macOS: look at PATH")
+        })?;
         if !seal.status.success() {
             let cause = String::from_utf8_lossy(&seal.stderr).trim().to_owned();
             return Err(Fault::new(format!("codesign: {cause}")).fix(format!("remove {}", self.folder.display())));
         }
         Ok(())
+    }
+}
+
+/// What the seal shall allow, for codesign to read. The file has a name of its own, away from those of the user, and
+/// goes away with this.
+struct Rights(PathBuf);
+
+impl Rights {
+    fn new() -> Result<Self> {
+        Self::with(|mut file| file.write_all(format!("{HEAD}\t<key>{MICROPHONE}</key>\n\t<true/>\n{TAIL}").as_bytes()))
+    }
+
+    fn with(write: impl Fn(std::fs::File) -> std::io::Result<()>) -> Result<Self> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let name = format!("agentengine-{}-{}.entitlements", std::process::id(), NEXT.fetch_add(1, Relaxed));
+            let path = std::env::temp_dir().join(name);
+            let fault = |e| {
+                Fault::new(format!("cannot write {}: {e}", path.display()))
+                    .fix("make room in the folder for temporary files, or name another in TMPDIR")
+            };
+            match std::fs::File::create_new(&path) {
+                Ok(file) => {
+                    let rights = Self(path.clone());
+                    write(file).map_err(fault)?;
+                    return Ok(rights);
+                }
+                // One that an earlier program with this number left behind.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(fault(e)),
+            }
+        }
+    }
+}
+
+impl Drop for Rights {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -65,23 +115,20 @@ fn list(plan: &Plan, program: &str) -> String {
         ("LSApplicationCategoryType", "public.app-category.games"),
         ("LSMinimumSystemVersion", "11.0"),
     ];
-    let mut out = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
-         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n",
-    );
+    let mut out = HEAD.to_owned();
     for (key, text) in texts {
         let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         out += &format!("\t<key>{key}</key>\n\t<string>{text}</string>\n");
     }
     // A program that opens the microphone without a reason is ended. The player reads it when the system asks.
-    if cfg!(all(feature = "voice", feature = "p2p")) {
+    if VOICE {
         out +=
             "\t<key>NSMicrophoneUsageDescription</key>\n\t<string>Talk to the other players in your room.</string>\n";
     }
     // Without this it is drawn with half of the pixels and enlarged.
     out += "\t<key>NSHighResolutionCapable</key>\n\t<true/>\n";
-    out += "\t<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>\n</dict>\n</plist>\n";
-    out
+    out += "\t<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>\n";
+    out + TAIL
 }
 
 #[test]
@@ -102,4 +149,46 @@ fn a_bundle_has_a_name_that_a_file_can_have() {
     assert!(list.contains(
         "<key>NSMicrophoneUsageDescription</key>\n\t<string>Talk to the other players in your room.</string>"
     ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_right_to_the_microphone_is_in_the_seal_and_stays_in_the_next_one() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    let bundle = Bundle::new(folder.path(), "Talk")?;
+    let plan = Plan {
+        title: "Talk".into(),
+        id: "local.talk".into(),
+        version: "1.0.0".into(),
+        icon: crate::picture::Pixels { width: 1, height: 1, rgba: vec![0; 4] },
+    };
+    // Somebody may keep rights of their own beside it, and export twice at once.
+    let own = folder.path().join("Talk.entitlements");
+    std::fs::write(&own, "mine")?;
+    let twin = Bundle::new(folder.path(), "Twin")?;
+    std::thread::scope(|scope| {
+        let other = scope.spawn(|| twin.finish(&plan, Path::new("/usr/bin/true")));
+        bundle.finish(&plan, Path::new("/usr/bin/true")).and(other.join().unwrap())
+    })?;
+    let codesign = |args: &[&str]| Command::new("codesign").args(args).arg(&bundle.folder).output();
+    let has = || -> Result<bool> {
+        let shown = codesign(&["-d", "--entitlements", "-", "--xml"])?;
+        Ok(String::from_utf8_lossy(&shown.stdout).contains(MICROPHONE))
+    };
+    assert_eq!(has()?, VOICE);
+    // As somebody with an identity signs it for others.
+    let again = ["--force", "--sign", "-", "--options", "runtime", "--preserve-metadata=entitlements"];
+    assert!(codesign(&again)?.status.success() && codesign(&["--verify", "--strict"])?.status.success());
+    assert_eq!(has()?, VOICE);
+    // Nothing but the two applications has come.
+    assert_eq!((std::fs::read_to_string(own)?.as_str(), std::fs::read_dir(folder.path())?.count()), ("mine", 3));
+    let rights = Rights::new()?;
+    let file = rights.0.clone();
+    assert!(std::fs::read_to_string(&file)?.contains(MICROPHONE));
+    drop(rights);
+    assert!(!file.exists());
+    // A disk that is full in the middle of it.
+    let full = Rights::with(|_| Err(std::io::ErrorKind::StorageFull.into())).err().unwrap();
+    assert!(full.fix.contains("make room"), "{full}");
+    Ok(())
 }

@@ -202,6 +202,8 @@ impl<G: Multiplayer> NetPlay<G> {
     pub fn join(&mut self, network: Network) -> Result<PeerId> {
         let id = self.authority.next();
         self.connect(id, network)?;
+        #[cfg(feature = "voice")]
+        self.meet()?;
         Ok(id)
     }
     /// Discard this connection and all its pending messages. Rejoining gives a new identity.
@@ -356,7 +358,7 @@ impl<G: Multiplayer> NetPlay<G> {
         let now = self.tick().next();
         #[cfg(feature = "voice")]
         if let Some(mut voice) = self.voice.take() {
-            let result = voice.tick(self, now);
+            let result = voice.tick(self);
             self.voice = Some(voice);
             result?;
         }

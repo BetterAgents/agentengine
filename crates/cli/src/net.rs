@@ -97,7 +97,7 @@ fn steps(context: &Context, script: &str, trace: &mut Option<Value>) -> Result<V
 
 const PLAYER: &[&str] = &[
     "hold", "release", "press", "axis", "predict", "leave", "link", "shot", "trace", "state", "stats", "expect",
-    "until",
+    "until", "speak", "hears",
 ];
 const ROOM: &[&str] = &["step", "back", "join", "record", "stats", "check"];
 
@@ -160,6 +160,22 @@ fn action(context: &Context, words: Vec<Word>, trace: &mut Option<Value>) -> Res
                 _ => return Err(Problem::usage("use predict on or predict off")),
             }
         }
+        "speak" => {
+            data["enabled"] = match args.maybe()?.map(|w| w.text).as_deref() {
+                None | Some("on") => true.into(),
+                Some("off") => false.into(),
+                _ => return Err(Problem::usage("use speak or speak off")),
+            }
+        }
+        "hears" => {
+            data["not"] = args.flag("--not").into();
+            data["max"] = args.number::<u64>("--max")?.unwrap_or(0).into();
+            let speaker = args.need("the number of the player who speaks")?.text.parse::<u32>().ok();
+            data["speaker"] = speaker
+                .filter(|&id| id > 0)
+                .ok_or_else(|| Problem::usage("hears needs a positive player number").fix("try peer 1 hears 2"))?
+                .into();
+        }
         "link" => data["link"] = link(&mut args)?,
         "join" if options => data["link"] = link(&mut args)?,
         "join" | "check" | "stats" | "leave" => {}
@@ -212,6 +228,12 @@ mod tests {
         assert_eq!(parsed[4]["do"], "check");
         assert_eq!(parse("peer 3 until hits/1 >= 2 --max 30").unwrap()[0]["max"], 30);
         assert_eq!(parse("peer 2 link --up-ms 50 --loss 1").unwrap()[0]["link"]["up"], 50);
+        assert_eq!(parse("peer 2 speak").unwrap()[0], json!({"do":"speak","peer":2,"enabled":true}));
+        assert_eq!(parse("peer 2 speak off").unwrap()[0]["enabled"], false);
+        assert_eq!(
+            parse("peer 3 hears 2 --not --max 40").unwrap()[0],
+            json!({"do":"hears","peer":3,"speaker":2,"not":true,"max":40})
+        );
         assert_eq!(parse("join --rtt-ms 93").unwrap()[0]["link"]["down"], 46);
         for bad in [
             "hold right",
@@ -222,6 +244,9 @@ mod tests {
             "peer 2 link --rtt-ms 3001",
             "peer 2 trace a.net; peer 3 trace b.net",
             "peer 2 predict maybe",
+            "peer 2 speak a.wav",
+            "peer 2 hears",
+            "peer 2 hears everyone",
             "peer 2 send move",
             "peer 2 axis move NaN",
             "check extra",
