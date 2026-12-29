@@ -354,7 +354,7 @@ fn play() -> Result<ExitCode> {
     }
     println!("ball starts with seed {}", game.driver.sim().seed);
     game.publish();
-    let options = Options { root: game.root.clone(), build: String::new() };
+    let options = Options { root: game.root.clone(), build: String::new(), held };
     let (server, mut port, mut render) = Server::start(options, "ball")?;
     let mut picture = picture::Screen::new(screen);
     std::thread::spawn(move || {
@@ -363,9 +363,6 @@ fn play() -> Result<ExitCode> {
             std::thread::sleep(Duration::from_millis(1));
         }
     });
-    if held {
-        port.hold();
-    }
     while !game.over && game.driver.tick().0 < ticks {
         if port.serve(&mut game) == Flow::Run {
             game.step();

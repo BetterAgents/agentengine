@@ -78,7 +78,12 @@ impl Poses {
         let poses = map(&figures, |(_, animator, machine, own)| machine.pose(animator, own));
         let mut old = std::mem::take(&mut self.0);
         for ((entity, _, machine, ..), now) in figures.into_iter().zip(poses) {
-            let before = old.remove(&entity).filter(|kept| kept.now.bones.len() == now.bones.len());
+            let before = old.remove(&entity).filter(|kept| {
+                let (from, to) = (&kept.machine.rig, &machine.rig);
+                // A replacement with the same number of bones can have a different
+                // order of joints or put a smile where the previous blink was.
+                Arc::ptr_eq(from, to) || (from.skeleton == to.skeleton && from.morphs == to.morphs)
+            });
             let before = before.map_or_else(|| now.clone(), |kept| kept.now);
             self.0.insert(entity, Kept { machine, before, now });
         }

@@ -19,7 +19,7 @@ pub(crate) fn pursue(skeleton: &Skeleton, bone: usize, goal: &Goal, place: &Tran
     let inward = place.affine_inverse();
     let target = inward * goal.target;
     if goal.kind == GoalKind::Look {
-        return look(skeleton, bone, target, weight, pose);
+        return look(skeleton, bone, target, weight, pose, Vec3::FORWARD);
     }
     let whole = space::unit(place.basis.get_rotation_quaternion());
     let heading = pose.heading(skeleton, Some(bone));
@@ -153,11 +153,11 @@ fn chain(skeleton: &Skeleton, end: usize, bones: usize, target: Vec3, weight: f3
 const WIDEST: f32 = 1.3;
 
 /// Turn the front of a bone to `target`, which is in the space of the model. The two bones above help.
-fn look(skeleton: &Skeleton, bone: usize, target: Vec3, weight: f32, pose: &mut Pose) {
+pub(crate) fn look(skeleton: &Skeleton, bone: usize, target: Vec3, weight: f32, pose: &mut Pose, rest_front: Vec3) {
     // What is the front of the bone while the model stands at rest.
     let front = |pose: &Pose| {
         let rest = skeleton.rest.heading(skeleton, Some(bone));
-        let own = turn(space::conjugate(rest), Vec3::FORWARD);
+        let own = turn(space::conjugate(rest), rest_front);
         turn(pose.heading(skeleton, Some(bone)), own)
     };
     let wanted = direction(target - pose.position(skeleton, bone), Vec3::FORWARD);

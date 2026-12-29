@@ -80,7 +80,7 @@ impl Host<Sum> for Remote {
 #[test]
 fn on_a_real_worker() {
     let folder = tempfile::tempdir().unwrap();
-    let options = Options { root: folder.path().into(), build: String::new() };
+    let options = Options { root: folder.path().into(), build: String::new(), held: false };
     let (_server, port, _) = Server::start(options, "sum").unwrap();
     let worker = Worker::start_with(Driver::new(Sum(0), Tick(0), Clock::default()), Remote(port)).unwrap();
     let mut client = entries(folder.path())[0].connect().unwrap().unwrap();
