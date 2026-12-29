@@ -244,14 +244,60 @@ fn offline_prefetch_keeps_a_looping_stream_in_phase_through_rate_and_pitch_chang
 }
 
 #[test]
-fn a_forced_stop_shortens_an_arrival_fade_in_progress() {
+fn a_second_stop_preserves_every_sample_of_a_legacy_fade() {
+    let fade = |repeat, at| {
+        let (mut c, mut m) = Mixer::new(48000);
+        let play = c.play(Player::default(), constant()).unwrap();
+        mixed(&mut m, 700);
+        c.stop_at(&[0], at, 2.).unwrap();
+        mixed(&mut m, 753);
+        if repeat {
+            c.stop(0).unwrap();
+        }
+        let out = mixed(&mut m, 96000 - 753 - 1);
+        assert!(play.playing());
+        mixed(&mut m, 1);
+        assert!(!play.playing());
+        out
+    };
+    let expected = fade(false, None);
+    // A moment on a missing leader is also now, via the scheduled path.
+    for at in [None, Some(Moment { id: 1, seconds: 3. })] {
+        assert!(fade(true, at) == expected);
+    }
+    // A volume glide to silence already has the same target, too.
+    let (mut c, mut m) = Mixer::new(48000);
+    c.play(Player::default(), constant()).unwrap();
+    mixed(&mut m, 700);
+    c.update(Player { volume_db: f32::NEG_INFINITY, glide: 2., ..Player::default() }).unwrap();
+    mixed(&mut m, 753);
+    c.stop(0).unwrap();
+    assert!(mixed(&mut m, expected.len()) == expected);
+}
+
+#[test]
+fn an_immediate_arrival_fade_starts_before_a_second_stop_is_scheduled() {
     let (mut c, mut m) = Mixer::new(48000);
     let play = c.play(Player::default(), constant()).unwrap();
-    c.stop_after(0, 0.01, 2.).unwrap();
-    assert!(mixed(&mut m, 750)[749][0] > 0.49);
-    c.stop(0).unwrap();
-    assert_eq!(mixed(&mut m, 513)[512][0], 0.);
+    mixed(&mut m, 700);
+    c.stop_after(0, 0., 0.).unwrap();
+    c.stop_after(0, 1., 0.).unwrap();
+    assert_eq!(mixed(&mut m, 513)[512], [0.; 2]);
     assert!(!play.playing());
+}
+
+#[test]
+fn a_forced_stop_shortens_an_arrival_fade_in_progress() {
+    for after in [0., 0.01] {
+        let (mut c, mut m) = Mixer::new(48000);
+        let play = c.play(Player::default(), constant()).unwrap();
+        mixed(&mut m, 700);
+        c.stop_after(0, after, 2.).unwrap();
+        assert!(mixed(&mut m, 750)[749][0] > 0.49);
+        c.stop(0).unwrap();
+        assert_eq!(mixed(&mut m, 513)[512][0], 0.);
+        assert!(!play.playing());
+    }
 }
 
 #[test]

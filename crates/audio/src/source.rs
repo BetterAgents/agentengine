@@ -391,6 +391,8 @@ pub struct Cursor {
     started: bool,
     remainder: f64,
     device: u32,
+    /// Source frames per output frame, before fixed-point clock rounding.
+    live_ratio: f32,
 }
 impl Cursor {
     pub fn seek(&mut self, source: &mut Source, seconds: f64) {
@@ -433,7 +435,9 @@ impl Cursor {
             self.device = output;
         }
         let output = f64::from(output);
-        let total = units.clamp(output, (ONE * MAX_STEP as u64) as f64 * output) + self.remainder;
+        let advance = units.clamp(output, (ONE * MAX_STEP as u64) as f64 * output);
+        self.live_ratio = (advance / (ONE as f64 * output)) as f32;
+        let total = advance + self.remainder;
         let step = (total / output) as u64;
         self.remainder = total - step as f64 * output;
         step
@@ -486,7 +490,7 @@ impl Cursor {
         match &mut source.data {
             Data::Samples(c) => self.clip_frame(c),
             Data::Live(reader) => {
-                let frame = reader.next(source.rate, step)?;
+                let frame = reader.next(source.rate, self.live_ratio, step)?;
                 self.index += 1;
                 Some(frame)
             }

@@ -286,6 +286,7 @@ impl Controller {
                 begin: 0,
                 end: None,
                 stopping: false,
+                arrival_fade: false,
                 paused: false,
                 first: true,
             })));
@@ -318,8 +319,7 @@ impl Controller {
             return Err(Fault::new(format!("invalid stop time for player {id}"))
                 .fix("use a delay from 0 to 10 seconds and a fade from 0 to 600 seconds"));
         }
-        let when = (after > 0.).then_some(When::After(Delay(f64::from(after))));
-        self.send(Command::Stop(id, when, fade))
+        self.send(Command::Stop(id, Some(When::After(Delay(f64::from(after)))), fade))
     }
 
     /// Lets players fall silent within `fade` seconds, from a moment on. All of them at the same sample.
@@ -509,22 +509,27 @@ struct Voice {
     /// When it stops, how fast, and where in the block that is.
     end: Option<(When, f32, usize)>,
     stopping: bool,
+    /// Only a fade begun by stop_after can be cut short by a forced stop.
+    arrival_fade: bool,
     paused: bool,
     first: bool,
 }
 impl Voice {
-    fn stop(&mut self, frames: usize) {
+    fn stop(&mut self, when: Option<When>, frames: usize) {
+        // A volume glide or an earlier stop may already be heading to zero.
+        // In that case the new command did not start the fade.
+        let arrival_fade = matches!(when, Some(When::After(_))) && self.gain.target != [0.; 2];
         self.stopping = true;
         self.end = None;
         for ramp in [&mut self.gain, &mut self.sent] {
-            // A forced stop also shortens a longer fade already in progress.
-            if ramp.target == [0.; 2] && ramp.left > frames.max(BLOCK) {
+            if self.arrival_fade && ramp.left > frames.max(BLOCK) {
                 ramp.left = frames.max(BLOCK);
                 ramp.step = ramp.value.map(|x| -x / ramp.left as f32);
             } else {
                 ramp.within([0.; 2], frames);
             }
         }
+        self.arrival_fade |= arrival_fade;
     }
     fn finish(&self) {
         self.source.stop();
@@ -537,9 +542,10 @@ impl Voice {
         if self.stopping && self.gain.left == 0 {
             return false;
         }
-        // Paused voices do not read samples, even to discover the end of
-        // a live stream. The scheduling pass discarded its last packet.
-        if self.paused && self.gain.left == 0 && self.source.live_drained() {
+        // A gated or paused voice cannot discover EOF by reading samples.
+        // A started voice still needs to play its gap fade and cubic tail.
+        let waiting = self.first || self.player.at.is_some() || self.paused && self.gain.left == 0;
+        if waiting && self.source.live_drained() {
             return false;
         }
         let mut from = self.begin;
@@ -564,12 +570,12 @@ impl Voice {
             }
         }
         if end < n
-            && let Some((_, fade, _)) = self.end.take()
+            && let Some((when, fade, _)) = self.end.take()
         {
             if self.first {
                 return false;
             }
-            self.stop((fade * around.rate as f32) as usize);
+            self.stop(Some(when), (fade * around.rate as f32) as usize);
             return self.mix(&mut output[end..], [&mut one[end..], &mut other[end..]], around);
         }
         true
@@ -809,7 +815,7 @@ impl Mixer {
                 for v in self.voices.iter_mut().rev().filter(|v| v.player.id == p.id && !v.stopping) {
                     count += 1;
                     if count > p.polyphony {
-                        v.stop(BLOCK);
+                        v.stop(None, BLOCK);
                     }
                 }
                 if self.voices.len() == VOICES {
@@ -853,12 +859,12 @@ impl Mixer {
                 }
             }
             Command::Stop(id, at, fade) => {
+                let immediate = at.is_none() || matches!(at, Some(When::After(delay)) if delay.0 == 0.);
                 for v in self.voices.iter_mut().filter(|v| v.player.id == id) {
-                    match at {
-                        // One that already fades goes on with it.
-                        Some(at) if !v.stopping => v.end = Some((at, fade, 0)),
-                        Some(_) => {}
-                        None => v.stop((fade * self.rate as f32) as usize),
+                    if immediate {
+                        v.stop(at, (fade * self.rate as f32) as usize);
+                    } else if !v.stopping {
+                        v.end = at.map(|when| (when, fade, 0));
                     }
                 }
             }

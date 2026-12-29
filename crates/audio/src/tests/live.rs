@@ -80,6 +80,32 @@ fn live_downsampling_rejects_tones_above_the_device_band() {
 }
 
 #[test]
+fn a_live_pitch_close_to_unity_does_not_switch_filters_with_the_fractional_clock() {
+    let (mut c, mut m) = Mixer::new(48000);
+    let (mut input, source) = live(48000, 0.3);
+    let wave: Vec<_> = (0..12000).map(|i| (std::f64::consts::TAU * f64::from(i) / 48.).sin() as f32 * 0.5).collect();
+    assert_eq!(input.push(&wave), wave.len());
+    // The step alternates between unity and one 16.16 unit above it.
+    let pitch = 1. + 0.75 / 65536.;
+    let play = c.play(Player { pitch, ..Player::default() }, source).unwrap();
+    let out = mixed(&mut m, 3000);
+    let steady = (std::f32::consts::PI / 48.).sin();
+    let largest = jump(&out[512..]);
+    assert!(loudness(&out[512..]) > 0.34);
+    assert!(largest < 1.03 * steady, "constant pitch step {largest}");
+    let mut previous = pitch;
+    for target in [0.98, 1.02, 0.98, 1.1, 0.9] {
+        play.set_air(Air { pitch: target, ..Air::default() });
+        let out = mixed(&mut m, 1600);
+        assert!(loudness(&out) > 0.34);
+        let largest = jump(&out);
+        let limit = 1.03 * previous.max(target) * steady;
+        assert!(largest < limit, "glide to {target} stepped by {largest}, limit {limit}");
+        previous = target;
+    }
+}
+
+#[test]
 fn live_keeps_the_source_clock_at_fractional_rates_and_through_device_changes() {
     // 16.16 rounding without carrying the remainder drifts several samples.
     for rate in [16000, 44100, 48000] {
@@ -208,6 +234,30 @@ fn paused_live_samples_do_not_play_on_resume() {
     assert_eq!(input.waiting(), 0);
     input.push(&[-0.2; 600]);
     assert!(mixed(&mut m, 400)[399][0] < -0.19);
+}
+
+#[test]
+fn an_empty_live_voice_can_end_behind_a_closed_gate() {
+    let (mut c, mut m) = Mixer::new(48000);
+    let quiet = Clip::generated(48000, vec![[0.; 2]; 4096]).unwrap();
+    c.play(Player { id: 1, ..Player::default() }, quiet).unwrap();
+    c.pause(1, true).unwrap();
+    let at = Some(Moment { id: 1, seconds: 0.01 });
+    let (input, source) = live(48000, 0.05);
+    let empty = c.play(Player { at, ..Player::default() }, source).unwrap();
+    let (mut packet, source) = live(48000, 0.05);
+    packet.push(&[0.25; 960]);
+    let buffered = c.play(Player { id: 2, at, ..Player::default() }, source).unwrap();
+    mixed(&mut m, 512);
+    assert!(empty.playing() && buffered.playing());
+    drop((input, packet));
+    crate::allocation::no_heap(|| m.mix(&mut [[0.; 2]; 77]));
+    assert!(!empty.playing());
+    assert!(buffered.playing());
+    c.pause(1, false).unwrap();
+    let out = mixed(&mut m, 2000);
+    assert_eq!(out[1000], [0.25; 2]);
+    assert!(!buffered.playing());
 }
 
 #[test]

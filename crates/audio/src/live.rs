@@ -107,17 +107,27 @@ pub(crate) struct Reader {
 #[derive(Default)]
 struct Band {
     ratio: f32,
+    wet: f32,
     filters: [Filter; 4],
 }
 
 impl Band {
+    const WIDTH: f32 = 0.05;
+
+    fn weight(ratio: f32) -> f32 {
+        ((ratio - 1.) / Self::WIDTH).clamp(0., 1.)
+    }
+
     fn sample(&mut self, x: f32, rate: u32, ratio: f32) -> f32 {
-        if ratio <= 1. {
+        // Blend in a fixed filter over the first 5% above unity. Limit the
+        // change to 1/128 per sample even on a sudden change of device.
+        self.wet += (Self::weight(ratio) - self.wet).clamp(-1. / 128., 1. / 128.);
+        if self.wet == 0. {
             self.ratio = 0.;
             return x;
         }
-        // Follow a glide in small steps. Fractional clock rounding alone
-        // must not force a new set of coefficients on every sample.
+        let ratio = ratio.max(1. + Self::WIDTH);
+        // Follow a glide in small steps above the transition band.
         if (ratio - self.ratio).abs() > 0.01 * ratio {
             // Eighth-order Butterworth, cutoff at 84% of output Nyquist.
             // The four Q values are 1 / (2 cos((2k + 1) pi / 16)).
@@ -135,7 +145,7 @@ impl Band {
         for filter in &mut self.filters {
             frame = filter.process(frame);
         }
-        frame[0]
+        if self.wet == 1. { frame[0] } else { x + (frame[0] - x) * self.wet }
     }
 }
 
@@ -183,7 +193,10 @@ impl Reader {
 
     // Keep the live filter's registers and stack out of ordinary clip reads.
     #[inline(never)]
-    pub fn next(&mut self, rate: u32, step: u64) -> Option<Frame> {
+    pub fn next(&mut self, rate: u32, ratio: f32, step: u64) -> Option<Frame> {
+        // A reference cursor can supply just a step. In the mixer use the
+        // continuous ratio, even when the clock alternates adjacent steps.
+        let ratio = if ratio == 0. { step as f32 / ONE as f32 } else { ratio };
         let sample = if self.read < self.end { self.receive.pop().ok() } else { None };
         self.read += u64::from(sample.is_some());
         if sample.is_none() && !self.edge.sound && self.edge.left == 0 && self.drained() {
@@ -196,8 +209,9 @@ impl Reader {
             edge.left = self.fade;
             edge.start = edge.last;
             self.band.ratio = 0.;
+            self.band.wet = Band::weight(ratio);
         }
-        let value = sample.map_or(0., |x| self.band.sample(x, rate, step as f32 / ONE as f32));
+        let value = sample.map_or(0., |x| self.band.sample(x, rate, ratio));
         edge.last = if edge.left == 0 {
             value
         } else {
