@@ -199,6 +199,8 @@ fn a_shot_reports_the_room_and_reuses_its_walls_when_a_lamp_changes() -> Result<
 
     let root = tempfile::tempdir()?;
     let mut host = Host::new(Session::<Room>::new(1, None, root.path().into())?);
+    let help = crate::describe::describe::<Room>(&host.session.state.base, "mirror_room")?;
+    assert!(help.contains("overlay mirrors") && help.contains("movable"), "{help}");
     let world = &mut host.session.state.game.world;
     let [room, camera, plate, wall, lamp, sky] =
         ["room", "eye", "mirror", "wall", "lamp", "sky"].map(|name| world.spawn(name));
@@ -230,5 +232,15 @@ fn a_shot_reports_the_room_and_reuses_its_walls_when_a_lamp_changes() -> Result<
     assert_eq!(report["mirrors"]["captured"], 0);
     assert_eq!(report["mirrors"]["lit"], 1);
     assert!(off.rgba[center] < lit.rgba[center]);
+    // A new game can use the saved surfaces even with its lamp already off.
+    #[cfg(not(feature = "packaged"))]
+    {
+        let mut again = Host::new(Session::<Room>::new(1, None, root.path().into())?);
+        again.session.state.game.world = host.session.state.game.world.clone();
+        assert!(again.take(&shot)?.rgba == off.rgba);
+        let report = again.painter()?.drawn();
+        assert_eq!(report["mirrors"]["loaded"], 1);
+        assert_eq!(report["mirrors"]["masked"], 0);
+    }
     Ok(())
 }
