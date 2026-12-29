@@ -553,9 +553,12 @@ impl<'a> Ground<'a> {
         let ways = samples.iter().enumerate().map(|(i, sample)| {
             // The ends stay, so that a loop closes.
             let near = if i == 0 || i == keys { [i, i] } else { [i - 1, i + 1] };
-            let soft = 0.5 * sample.up + 0.25 * (samples[near[0]].up + samples[near[1]].up);
+            let soft =
+                |of: fn(&Sample) -> f32| 0.5 * of(sample) + 0.25 * (of(&samples[near[0]]) + of(&samples[near[1]]));
+            // A figure can go down within a key or two, and an arm that comes near the floor must not throw it up again.
+            let (lies, low) = (soft(|sample| sample.lies), soft(|sample| sample.up));
             let even = mean(i).max(most - worst).min(least + worst);
-            let up = Vec3::new(0.0, sample.lies * soft + (1.0 - sample.lies) * even, 0.0);
+            let up = Vec3::new(0.0, lies * low + (1.0 - lies) * even, 0.0);
             sample.above.map_or(up, |above| above * up)
         });
         Some(Lift { bone, ways: ways.collect() })
@@ -937,6 +940,19 @@ mod floor {
             borrowed(&body(TALL, &[]), SHORT, "grave", &[[0.0, -3.0, BACK, 0.0, 0.0], [1.0, -3.0, BACK, 0.0, 0.0]])
         {
             assert!(heights(&rig, "grave")[30][1] < -1.5);
+        }
+    }
+
+    #[test]
+    fn who_sits_down_at_once_is_brought_to_the_floor_in_steps() {
+        let sits = |time| [time, FLAT, 0.0, -BACK, 0.0];
+        let keys = [STAND, [1.0, 1.0, 0.0, 0.0, 0.0], sits(31.0 / 30.0), sits(2.0)];
+        for rig in borrowed(&body(TALL, &[]), SHORT, "drop", &keys) {
+            let (now, old) = (heights(&rig, "drop"), heights(&plain(&rig, "drop"), "drop"));
+            let shift = |i: usize| now[i][0] - old[i][0];
+            let whole = shift(60) - shift(0);
+            let most = (1..=60).map(|i| ((shift(i) - shift(i - 1)) / whole).abs()).fold(0.0, f32::max);
+            assert!(whole.abs() > 0.2 && most < 0.55, "{whole} {most}");
         }
     }
 
