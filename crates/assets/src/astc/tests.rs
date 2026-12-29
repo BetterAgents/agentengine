@@ -39,9 +39,13 @@ fn native_block_validation_agrees_with_decoding_every_mode() {
 
 #[test]
 fn exactly_forty_db_fails_and_a_single_changed_alpha_fails_on_every_level() {
-    let rgba = [0, 0, 0, 255].repeat(400);
+    let mut rgba = [0, 0, 0, 255].repeat(400);
     let mut changed = rgba.clone();
     changed[..3].fill(51); // 3 * 51² / (400 * 3) = 255² / 10000.
+    assert!(!fits(&rgba, &changed, true));
+    // One translucent pixel should not change the threshold for the same RGB data.
+    rgba[7] = 192;
+    changed[7] = 192;
     assert!(!fits(&rgba, &changed, true));
     changed[0] -= 1;
     assert!(fits(&rgba, &changed, true));

@@ -70,13 +70,11 @@ pub(crate) fn decode(format: Format, w: u32, h: u32, bytes: &[u8]) -> Result<Vec
 /// Compare the visible pixels, without the repeated edge of a partial block. The material can multiply
 /// alpha or choose its own cut, so a count of pixels on one side of a fixed threshold is insufficient.
 fn fits(original: &[u8], decoded: &[u8], largest: bool) -> bool {
-    let mut opaque = true;
     let mut error = 0u64;
     for (a, b) in original.as_chunks::<4>().0.iter().zip(decoded.as_chunks::<4>().0) {
         if a[3] != b[3] {
             return false;
         }
-        opaque &= a[3] == 255;
         if largest {
             for i in 0..3 {
                 error += u64::from(a[i].abs_diff(b[i])).pow(2);
@@ -84,7 +82,8 @@ fn fits(original: &[u8], decoded: &[u8], largest: bool) -> bool {
         }
     }
     // Strictly above 40 dB on the largest level of each layer. Use integers to decide on every machine.
-    let count = (original.len() / 4) as u64 * if opaque { 3 } else { 4 };
+    // An exact alpha channel must not dilute a colour error, even on a single translucent pixel.
+    let count = (original.len() / 4) as u64 * 3;
     error * 10_000 < count * 255 * 255
 }
 

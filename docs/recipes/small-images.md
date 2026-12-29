@@ -53,7 +53,7 @@ agentengine run "step 2; expect world/print/material/tile == 3; shot --view deta
 ```
 
 Use sides divisible by both 4 and 6, such as 768, to give the cooker both choices.
-It checks the largest level of every layer for more than 40 dB and all levels for unchanged alpha.
+It checks the largest level of every layer for more than 40 dB in RGB and all levels for unchanged alpha.
 If a format misses, it can use 4 by 4 ASTC, BC7 or the original pixels. The picture keeps its size and UVs.
 Use `"normal"` for bumps. A `[[model]]` can also ask for `"small"` for the large color pictures inside it.
 
