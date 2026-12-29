@@ -39,7 +39,7 @@ pub struct Table {
 }
 
 fn bad(cause: impl Into<String>) -> Fault {
-    Fault::new(cause).fix("bake again with `agentengine echo --at X,Y,Z --bake NAME` inside the room")
+    Fault::new(cause).fix("use a recording of the place instead, as a WAV of the same name")
 }
 
 impl Table {

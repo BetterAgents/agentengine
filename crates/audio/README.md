@@ -33,7 +33,8 @@ listener transforms. The simulation has no audio dependency.
   places to a size or a time. Networks fade out before replacement.
 - `Place::Response` takes `Response::from_samples(stereo, rate)` or
   `Response::from_energy(&energy, &bounces, rate, seconds)`. It uses up to six
-  seconds at 48 kHz with automatic rate conversion. During play, call
+  seconds at 48 kHz with automatic rate conversion. Leave the direct sound out of
+  the samples of a room, as the mixer plays the dry one beside them. During play, call
   `Response::prepare(energy, bounces, rate, seconds, controller.load())` and poll
   `try_recv`. Above half device load, a new response lasts at most two seconds.
   `controller.response_stats(slot)` gives the accepted seconds and limit flag.

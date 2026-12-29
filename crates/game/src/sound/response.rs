@@ -11,6 +11,8 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
+const FITTED: &str = "response_exact = false";
+
 #[derive(Default)]
 pub(super) struct Responses {
     cache: Option<Box<Cache>>,
@@ -127,7 +129,7 @@ impl Responses {
             let Some(file) = &files[i] else { return (None, Some(Model::Missing), None) };
             let source = source(file);
             let reason = if !exact {
-                "response_exact = false"
+                FITTED
             } else if cache.busy {
                 "mixer load"
             } else {
@@ -186,7 +188,19 @@ impl Responses {
     }
 }
 
-pub(super) fn source(file: &Echo) -> &'static str {
+/// What plays once it is ready, on a mixer that is not busy.
+pub(super) fn wanted(file: &Echo, exact: bool) -> Model {
+    let source = source(file);
+    match (&file.source, exact) {
+        (_, false) => Model::Fitted { source, reason: FITTED },
+        (echo::Source::Recording(samples), _) => {
+            Model::Exact { source, seconds: samples.len() as f32 / echo::RATE as f32, limited: false }
+        }
+        (echo::Source::Baked(table), _) => Model::Exact { source, seconds: table.seconds, limited: false },
+    }
+}
+
+fn source(file: &Echo) -> &'static str {
     match file.source {
         echo::Source::Recording(_) => "recording",
         echo::Source::Baked(_) => "baked",

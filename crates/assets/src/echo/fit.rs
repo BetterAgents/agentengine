@@ -38,18 +38,18 @@ impl Fit {
         Self { size, delay, decay, early: early.sqrt().min(4.) as f32, late: late.sqrt().min(4.) as f32 }
     }
 
-    pub(super) fn recording(samples: &[[f32; 2]], filter_delay: usize) -> Self {
+    pub(super) fn recording(samples: &[[f32; 2]], attack: usize) -> Self {
         let peak = samples.iter().flatten().map(|x| x.abs()).fold(0., f32::max);
-        // Allow one millisecond for the direct impulse and the resampling filter.
+        // Allow one millisecond for the impulse, if it has stayed, and its resampling.
         let gap = samples
             .iter()
             .enumerate()
-            .skip(filter_delay + RATE as usize / 1000)
+            .skip(attack + RATE as usize / 1000)
             .find(|(_, frame)| frame.iter().any(|x| x.abs() >= peak * 0.03))
-            .map_or(0., |(i, _)| (i - filter_delay) as f32 / RATE as f32);
+            .map_or(0., |(i, _)| (i - attack) as f32 / RATE as f32);
         let decay = [125., 1000., 6000.].map(|hz| band_decay(samples, hz));
         let energy = |f: &[[f32; 2]]| f.iter().flatten().map(|&x| f64::from(x).powi(2)).sum::<f64>();
-        let (first, rest) = samples.split_at(samples.len().min(filter_delay + RATE as usize / 20));
+        let (first, rest) = samples.split_at(samples.len().min(attack + RATE as usize / 20));
         let (early, late) = (energy(first), energy(rest));
         // The recording renderer sets the total impulse energy of the two ears to 0.25.
         let scale = 0.25 / (early + late);

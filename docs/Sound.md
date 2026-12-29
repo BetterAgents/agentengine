@@ -24,7 +24,7 @@ surface = "wood"                                   # Whoever has `sounds` walks 
 
 | | |
 | --- | --- |
-| `room` | Whoever hears is in it, and a sound has the echo of the place where it is. From one to the next it goes smoothly, `edge` metres wide. Kinds: `small_room`, `hall`, `cave`, `cathedral`, `forest`, `street`, `metal_corridor`, `underwater`. A larger `size` sounds longer, `decay` says how long in seconds |
+| `room` | Whoever hears is in it, and a sound has the echo of the place where it is. From one to the next it goes smoothly, `edge` metres wide. Kinds: `small_room`, `hall`, `cave`, `cathedral`, `forest`, `street`, `metal_corridor`, `underwater`. A larger `size` sounds longer, `decay` says how long in seconds. `response` is the recording of a real place, see below |
 | `hearing` | A few rays of the physics go from the ear to each sound that is near and loud enough. Behind something solid it is dull and quieter, beside a door less so. Where no `room` is, the distances to the walls tell how large the place is. `ear = "player"` is for a camera that is not where the player is. For all scenes of a game: `settings.hearing = Some(Hearing::default())` |
 | `surface` | For steps, jumps, landings and hits: `step-wood`, `jump-wood`, `land-wood`, `thud-wood` if there is such a sound, or else the plain one. The engine has steps on wood, stone, metal, grass, sand, snow and water |
 | `sound`, `sounds` | One that goes on, and those of steps, jumps, landings, hits and events of an animation |
@@ -53,6 +53,34 @@ Without physics, set `open = false` in `opening` when the door shuts.
 In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
 listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
 `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+
+## The echo of a real place
+
+Put a recording of the place into `assets/echo`, here `assets/echo/church.wav`, and name it in the room:
+
+```toml
+[entities.church]
+room = { size = [18, 6, 26], response = "church" }
+```
+
+The recording is the answer of a church, a spring or a pipe to one short impulse, such as a clap, a balloon or a
+deconvolved sweep. It is a WAV with one or two channels, 8 to 192 kHz, at most 16 MiB, and at most 6 seconds long from
+the impulse on. All that comes before the impulse is cut. The impulse itself is left out too, because the game plays
+the dry sound already. Only a radio or a small speaker, which has no echo later than 10 ms, keeps it. Cut the
+tail yourself where it disappears in the noise, or the noise becomes a part of the echo and makes it seem longer.
+
+`kind` and `decay` count for nothing in such a room, `level` does. The bare sweep, or a sound that swells, is refused
+with the place to cut. A file in `assets/echo` is no sound, so `step.sound("church", at)` cannot play it.
+
+`response_exact = false` plays a cheaper echo that is fitted to the recording. It also plays for the first moments and
+while the computer is too busy. `inspect` tells under `echo` what is heard: `plays` is `"recording"`, `"fitted"` with
+the reason in `because`, or `"nothing"` with the `problem`. `length` is how much of the recording is used, `seconds`
+the time in which it falls by 60 dB. `pending` means that the mixer has not taken the room yet.
+
+Free recordings, each with its licence: the
+[BUT database](https://speech.fit.vut.cz/software/but-speech-fit-reverb-database) has offices, stairs and lecture halls
+under CC BY 4.0. [OpenAIR](https://www.openair.hosted.york.ac.uk) has churches and caves, with a licence for each. For a
+game that is sold, EchoThief needs a paid licence, and the MIT survey names none.
 
 ## Start partway through a sound
 

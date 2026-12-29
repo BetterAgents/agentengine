@@ -3,6 +3,7 @@ use super::made::{LOOPS, SOUNDS};
 use super::parts::{Music, Room, SoundSource, Sounds};
 use super::score::Score;
 use crate::library::Library;
+use agentengine_assets::Kind;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Random, World};
@@ -23,6 +24,14 @@ pub fn find(name: &str, library: &Library) -> Result<()> {
         return Ok(());
     }
     let found = library.sound(name).map(drop);
+    if found.is_err()
+        && let Some(path) = library.path(Kind::Echo, name)
+    {
+        let cause = format!("`{name}` is no sound: assets/{path} is the echo of a room, as all in that folder");
+        return Err(Fault::new(cause).fix(format!(
+            "move the file out of assets/echo to play it, or write `room = {{ response = \"{name}\" }}` to be in that room"
+        )));
+    }
     if name.contains('.') {
         return found;
     }

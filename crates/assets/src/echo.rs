@@ -2,8 +2,9 @@
 //!
 //! Put one of `echo/NAME.wav` and `echo/NAME.echo` below the asset root. A recording is mono
 //! or stereo PCM (8, 16, 24 or 32 bits) or 32-bit float, at 8 to 192 kHz. Keep at most six
-//! seconds after leading silence. Cooking converts both ears together and fits a cheaper
-//! network of delays. The baked format is described on [`Table`].
+//! seconds from the impulse on. Cooking cuts what comes before it, takes the impulse itself out,
+//! converts both ears together and fits a cheaper network of delays. The baked format is described
+//! on [`Table`].
 
 mod fit;
 mod table;
@@ -57,11 +58,30 @@ pub(crate) fn cook(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         Table::read(bytes)?;
         return blob::pack(&Header::Baked, bytes.to_vec());
     }
-    let (samples, delay) = wav::read(bytes)?;
-    let fit = Fit::recording(&samples, delay);
+    let (mut samples, attack) = wav::read(bytes)?;
+    leave_out_direct(&mut samples, attack);
+    let fit = Fit::recording(&samples, attack);
     let header = Header::Recording { frames: samples.len() as u32, fit };
     let data = samples.iter().flatten().flat_map(|s| s.to_le_bytes()).collect();
     blob::pack(&header, data)
+}
+
+/// The game plays the dry sound itself. The impulse on its straight way to the microphone would be a
+/// second one, and from close by it has most of the energy. Fade in 2 to 3 ms after it, before anything
+/// is scaled. A radio or a loudspeaker answers with nothing else: what is below -35 dB of its peak
+/// after 10 ms stays whole.
+fn leave_out_direct(samples: &mut [[f32; 2]], attack: usize) {
+    let ms = RATE as usize / 1000;
+    let peak = |part: &[[f32; 2]]| part.iter().flatten().fold(0f32, |peak, x| peak.max(x.abs()));
+    if peak(samples.get(attack + 10 * ms..).unwrap_or_default()) < 0.0178 * peak(samples) {
+        return;
+    }
+    let silent = attack + 2 * ms;
+    samples[..silent].fill([0.; 2]);
+    for (i, pair) in samples[silent..silent + ms].iter_mut().enumerate() {
+        let part = i as f32 / ms as f32;
+        *pair = pair.map(|x| x * part * part * (3. - 2. * part));
+    }
 }
 
 impl Asset for Echo {

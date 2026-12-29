@@ -207,7 +207,7 @@ fn sweep(frames: &[[f32; 2]], rate: usize, peak: f32) -> bool {
     })
 }
 
-/// Stereo samples and the common delay of the resampling filter, in output frames.
+/// Stereo samples from just before the impulse, and the frame where it has reached half the peak.
 pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
     let mut wave = Wave::parse(bytes)?;
     let mut peak = 0f32;
@@ -221,7 +221,11 @@ pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
         return Err(Fault::new("the room recording is silent or below -100 dB")
             .fix("use a recording of a clear impulse and its echo"));
     }
-    let start = wave.frames().take_while(|&frame| loudest(frame) <= peak * 1e-5).count();
+    // Noise and the air before the direct sound are no part of the answer. Cut both ears together, a
+    // millisecond before the first of them is above -30 dB, or where digital silence ends.
+    let reaches = |level: f32| wave.frames().position(|frame| loudest(frame) > level).unwrap_or(0);
+    let start = reaches(peak * 1e-5).max(reaches(peak * 0.0316).saturating_sub(wave.rate / 1000));
+    let attack = wave.frames().position(|frame| loudest(frame) >= 0.5 * peak).unwrap_or(0) - start;
     wave.data = &wave.data[start * wave.stride..];
     let count = wave.data.len() / wave.stride;
     if count > wave.rate * 6 {
@@ -235,11 +239,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
     // An impulse has a strong attack, followed by a falling envelope.
     let frames: Vec<_> = wave.frames().collect();
     let first = &frames[..(wave.rate / 100).min(count)];
+    let late = attack > wave.rate / 200;
     let power =
         |span: &[[f32; 2]]| span.iter().map(|&f| f64::from(loudest(f)).powi(2)).sum::<f64>() / span.len() as f64;
     // Compare whole halves of each stretch of sound. Dips between beats
     // of two room modes belong to the same decay. Only split below -40 dB.
-    let attack = power(first);
+    let beginning = power(first);
     let quiet = (0.01 * f64::from(peak)).powi(2);
     let dense = 0.05 * f64::from(peak).powi(2);
     // Average at least one cycle at 20 Hz. Shorter slices can turn a
@@ -252,10 +257,10 @@ pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
         }
         let mean = |part: &[f64]| part.iter().sum::<f64>() / part.len() as f64;
         let (before, after) = run.split_at(run.len() / 2);
-        mean(after) > (0.5 * mean(before).max(attack)).max(2. * dense)
+        mean(after) > (0.5 * mean(before).max(beginning)).max(2. * dense)
     });
-    let problem = if !first.iter().any(|&f| loudest(f) >= 0.5 * peak) {
-        Some("the room recording has no loud start in its first 10 ms")
+    let problem = if late {
+        Some("the room recording has no loud start: more than 5 ms pass between -30 dB and half its peak")
     } else if sweep(&frames, wave.rate, peak) {
         Some("a swept tone continues after the loud start of the room recording")
     } else if sustained {
@@ -264,11 +269,15 @@ pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
         None
     };
     if let Some(cause) = problem {
-        return Err(Fault::new(cause)
-            .fix("use an impulse response. For a sweep, deconvolve the recording with the original sweep first"));
+        let cut = (start + attack) as f64 / wave.rate as f64 - 0.001;
+        let cut = if late { format!("cut the first {cut:.3} s, up to the impulse. ") } else { String::new() };
+        return Err(Fault::new(cause).fix(format!(
+            "{cut}Use the answer of the room to a clap, a shot or a balloon. For a sweep, deconvolve the recording with \
+             the original sweep first. A sound to play belongs in another folder than `echo`"
+        )));
     }
     if wave.rate == RATE as usize {
-        return Ok((frames, 0));
+        return Ok((frames, attack));
     }
     let (mut out, delay) = convert(&frames, wave.rate, peak);
     let peak = out.iter().copied().map(loudest).fold(0., f32::max);
@@ -279,7 +288,7 @@ pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
     if peak > 1. {
         out.iter_mut().flatten().for_each(|x| *x /= peak);
     }
-    Ok((out, delay))
+    Ok((out, delay + (attack * RATE as usize + wave.rate / 2) / wave.rate))
 }
 
 // A windowed sinc at the lower Nyquist frequency. Interpolate the same table for

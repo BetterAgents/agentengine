@@ -432,6 +432,13 @@ impl Speaker {
                     _ => model,
                 };
                 self.responses[slot] = answers[slot].zip(model).map(|(answer, model)| (answer.whose, model));
+                if let Some(now) = around.now {
+                    let named = |(whose, model)| {
+                        let Whose::Room(who) = whose else { return None };
+                        Some((whose, around.world?.get::<super::Room>(who)?.response.as_deref()?, model))
+                    };
+                    now.accepted(slot, self.responses[slot].and_then(named));
+                }
             } else if let Some(owner) = &mut self.space.slots[slot]
                 && owner.admitted
                 && (owner.response || model.is_some())

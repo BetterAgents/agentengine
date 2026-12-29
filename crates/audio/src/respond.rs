@@ -233,14 +233,14 @@ impl Response {
     }
 
     /// Prepare an already trimmed recording off the game and mixer threads. Accepts up to six
-    /// seconds, shares the two workers with [`Self::prepare`] and returns the result the same way.
+    /// seconds as they are, shares the two workers with [`Self::prepare`] and returns the result the same way.
     pub fn prepare_samples(stereo: Arc<[Frame]>, rate: u32) -> Result<Receiver<Result<Self>>> {
         checked_rate(rate)?;
         if stereo.is_empty() || stereo.len() > SECONDS * rate as usize {
             return Err(Fault::new(format!("{} response frames at {rate} Hz", stereo.len()))
                 .fix("supply a nonempty recording of up to six seconds after trimming"));
         }
-        Self::worker(move || Self::from_samples(&stereo, rate))
+        Self::worker(move || Self::recorded(&stereo, rate, false))
     }
 
     fn worker(make: impl FnOnce() -> Result<Self> + Send + 'static) -> Result<Receiver<Result<Self>>> {
@@ -260,7 +260,12 @@ impl Response {
     /// Prepare a stereo recording at 8 to 192 kHz. Trim leading silence (100 dB
     /// below the peak) and keep up to six seconds at up to 48 kHz. Scale both
     /// ears together to a combined impulse energy of 0.25, close to [`Reverb::HALL`].
+    /// Leave the direct sound out of a room: the mixer plays the dry one beside it.
     pub fn from_samples(stereo: &[Frame], rate: u32) -> Result<Self> {
+        Self::recorded(stereo, rate, true)
+    }
+
+    fn recorded(stereo: &[Frame], rate: u32, trim: bool) -> Result<Self> {
         let internal = checked_rate(rate)?;
         let mut peak = 0f32;
         for (i, frame) in stereo.iter().enumerate() {
@@ -273,6 +278,7 @@ impl Response {
         let start = stereo.iter().position(|s| s[0].abs().max(s[1].abs()) > silence).ok_or_else(|| {
             Fault::new("the room recording is silent").fix("give it an impulse and its answer in the room")
         })?;
+        let start = if trim { start } else { 0 };
         let end = stereo.len().min(start + SECONDS * rate as usize);
         let mut samples = if rate > RATE {
             convolve::downsample(&stereo[start..end], rate, peak)
@@ -751,6 +757,11 @@ mod tests {
         assert_eq!(click(&limited, RATE, 98000, 19), click(&two, RATE, 98000, 512));
         let bad = Response::prepare_samples(Arc::from([[f32::NAN; 2]]), RATE).unwrap();
         assert!(!bad.recv().unwrap().unwrap_err().fix.is_empty());
+        // Nothing is trimmed, so the first echo keeps its distance from the dry sound.
+        let mut late = vec![[0.; 2]; 600];
+        late[480] = [1., 0.];
+        let prepared = Response::prepare_samples(late.into(), RATE).unwrap().recv().unwrap().unwrap();
+        assert!(click(&prepared, RATE, 2048, 512).iter().position(|frame| frame[0] > 0.4) == Some(512 + 480));
         let samples = Arc::from([[1., -0.5], [0.2, -0.2]]);
         let prepared = Response::prepare_samples(samples, RATE).unwrap().recv().unwrap().unwrap();
         assert_eq!(prepared, Response::from_samples(&[[1., -0.5], [0.2, -0.2]], RATE).unwrap());

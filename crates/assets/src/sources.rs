@@ -31,7 +31,11 @@ impl Source {
                 "cut the recording to six seconds and remove unused metadata",
             )
         } else if self.name.starts_with("echo/") && self.name.ends_with(".echo") {
-            (crate::echo::Table::MAX_BYTES, "oversized baked response", "bake it again with agentengine echo")
+            (
+                crate::echo::Table::MAX_BYTES,
+                "oversized baked response",
+                "use a recording of the place instead, as a WAV of the same name",
+            )
         } else {
             return std::fs::read(&self.path).map_err(failed);
         };

@@ -394,7 +394,7 @@ impl Library {
                 let names = known.iter().filter_map(|path| path.strip_prefix("echo/")?.rsplit_once('.').map(|p| p.0));
                 let near = closest(name, names);
                 fault.fix = if near.is_empty() {
-                    "put a WAV in assets/echo or use `agentengine echo --at X,Y,Z --bake NAME`".into()
+                    "put the recording of a place into assets/echo, such as assets/echo/church.wav for `church`".into()
                 } else {
                     near
                 };

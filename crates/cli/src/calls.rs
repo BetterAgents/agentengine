@@ -34,7 +34,7 @@ fn is_long(command: &str, words: &[Word]) -> bool {
     let has = |option: &str| words.iter().any(|word| word.text == option);
     let asks = has("--help") || has("-h");
     match command {
-        "run" | "restart" | "check" | "cook" | "echo" | "test" | "critic" | "playtest" | "watch" | "replay" | "net"
+        "run" | "restart" | "check" | "cook" | "test" | "critic" | "playtest" | "watch" | "replay" | "net"
         | "sweep" => !asks,
         "describe" => matches!(words, [one] if one.text=="net"),
         // It waits for a build that runs.
@@ -75,7 +75,7 @@ pub fn execute(context: &mut Context, command: &str, mut words: Vec<Word>) -> Re
     }
     // A sweep can still have `--measure` after its script.
     let input = match command {
-        "cook" | "echo" => None,
+        "cook" => None,
         "sweep" => words.iter_mut().find(|w| !w.quoted && w.text == "-"),
         _ => words.last_mut(),
     };

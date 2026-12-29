@@ -387,6 +387,114 @@ fn dense_falling_tails_and_separate_loud_returns_are_valid() {
     }
 }
 
+/// What a pair of microphones takes home from a hall: noise all the time, `lead` ms of air, the
+/// direct sound, which reaches the second ear 12 frames later, and `echo` dB below it a tail of 1.2 s.
+fn hall(rate: usize, noise: f64, lead: usize, echo: f64) -> Vec<u8> {
+    let mut seed = 13u32;
+    let mut white = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f64::from(seed) / f64::from(u32::MAX) * 2. - 1.
+    };
+    let level = |db: f64| real::pow(10., db / 20.);
+    let start = rate * lead / 1000;
+    let mut data = Vec::new();
+    for i in 0..start + 2 * rate {
+        for ear in 0..2 {
+            let at = (i as f64 - start as f64 - 12. * ear as f64) / rate as f64;
+            let mut x = level(noise) * white();
+            // The loudspeaker rings for a moment.
+            if at >= 0. {
+                x += real::cos(at * 9000.) * real::pow(10., -3. * at / 0.002);
+            }
+            if at >= 0.012 {
+                x += level(echo) * white() * real::pow(10., -3. * at / 1.2);
+            }
+            data.extend(((x * 0.9 * 32767.).clamp(-32767., 32767.) as i16).to_le_bytes());
+        }
+    }
+    wave(1, 16, 2, rate as u32, &data)
+}
+
+#[test]
+fn a_recording_with_noise_and_air_before_the_sound_is_cut_to_just_before_it() {
+    for rate in [44100, 48000, 96000] {
+        for (noise, lead) in [-60., -80.].into_iter().flat_map(|noise| [5, 30, 200].map(|lead| (noise, lead))) {
+            let (out, attack) = wav::read(&hall(rate, noise, lead, -15.))
+                .unwrap_or_else(|fault| panic!("{rate} Hz, noise {noise} dB, {lead} ms: {fault}"));
+            // At most a millisecond of air is left, besides what a change of rate adds.
+            assert!(attack <= 48 + 32, "{rate} Hz, noise {noise} dB, {lead} ms: {attack}");
+            let peak = out.iter().flatten().fold(0f32, |peak, x| peak.max(x.abs()));
+            let first = |ear: usize| out.iter().position(|pair| pair[ear].abs() > 0.5 * peak).unwrap();
+            assert!(first(0).abs_diff(attack) <= 1, "{} {attack}", first(0));
+            let apart = (first(1) - first(0)) as f64 * rate as f64 / f64::from(RATE);
+            assert!((apart - 12.).abs() < 1.5, "{rate} Hz: the ears are {apart} frames apart");
+        }
+    }
+}
+
+#[test]
+fn a_sound_that_swells_is_refused_and_told_where_to_cut() {
+    // Somebody speaks before the clap.
+    let mut samples = vec![0i16; 48000];
+    for (i, x) in samples[4800..9600].iter_mut().enumerate() {
+        *x = (3000. * real::sin(i as f64 * 0.05)) as i16;
+    }
+    samples[24000] = 30000;
+    let fault = wav::read(&mono(RATE, &samples)).unwrap_err();
+    assert!(fault.cause.contains("loud start") && fault.fix.contains("cut the first 0.499 s"), "{fault}");
+    assert!(wav::read(&mono(RATE, &samples[23952..])).is_ok());
+}
+
+#[test]
+fn the_direct_sound_is_left_out_of_a_place_but_not_of_a_radio() {
+    let energy = |part: &[[f32; 2]]| part.iter().flatten().map(|x| f64::from(*x).powi(2)).sum::<f64>();
+    let cooked = |bytes: &[u8]| {
+        let (whole, attack) = wav::read(bytes).unwrap();
+        let mut left = whole.clone();
+        leave_out_direct(&mut left, attack);
+        assert_eq!(left.len(), whole.len());
+        (whole, left, attack)
+    };
+    for echo in [-10., -20., -30.] {
+        let (whole, left, attack) = cooked(&hall(48000, -80., 30, echo));
+        assert!(left[..attack + 96].iter().all(|pair| *pair == [0.; 2]));
+        assert_eq!(left[attack + 144..], whole[attack + 144..], "nothing else changes, and no gap closes");
+        let direct = 1. - energy(&left[attack..]) / energy(&whole);
+        eprintln!("first echoes at {echo} dB: the direct sound had {:.0} % of the energy", 100. * direct);
+        let fit = Fit::recording(&left, attack);
+        assert!((fit.delay - 0.012).abs() < 0.001, "{fit:?}");
+    }
+    // 300 to 3400 Hz, over in a few milliseconds.
+    let radio: Vec<_> = (0..4800)
+        .map(|i| {
+            let t = f64::from(i) / 48000.;
+            (30000. * real::cos(12000. * t) * real::pow(10., -t / 0.001)) as i16
+        })
+        .collect();
+    let (whole, left, _) = cooked(&mono(RATE, &radio));
+    assert_eq!(whole, left);
+    // Each pass through a spring is a longer chirp from high to low, and nothing of it is direct.
+    let mut spring = vec![0i16; 96000];
+    for k in 1..14 {
+        let length = 288 * k;
+        for i in 0..length {
+            let t = i as f64 / 48000.;
+            let cycles = 4000. * t - 1800. * t * t / (length as f64 / 48000.);
+            let x = real::pow(0.75, k as f64) * real::sin(std::f64::consts::TAU * cycles);
+            spring[1584 * (k - 1) + i] += (20000. * x) as i16;
+        }
+    }
+    let (whole, left, _) = cooked(&mono(RATE, &spring));
+    assert!(energy(&left) > 0.9 * energy(&whole));
+    // The far end of a pipe sends the sound back, turned over.
+    let mut pipe = vec![0i16; 48000];
+    for k in 0..40 {
+        pipe[k * 420] = (30000. * real::pow(-0.8, k as f64)) as i16;
+    }
+    let (whole, left, _) = cooked(&mono(RATE, &pipe));
+    assert_eq!((left[0], &left[420..]), ([0.; 2], &whole[420..]));
+}
+
 #[test]
 fn a_final_return_has_priority_over_filter_padding_at_six_seconds() {
     for (rate, last) in [(8000, 47999), (96000, 575998), (192000, 1151999)] {

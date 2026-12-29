@@ -28,7 +28,8 @@ fn files(stage: &mut Stage) {
     stage.file("click.wav", wav(RATE, &click));
     let mut recording = vec![0; 4801];
     recording[0] = 20000;
-    recording[4800] = 10000;
+    recording[2400] = 10000;
+    recording[4800] = 5000;
     stage.file("echo/stone.wav", wav(RATE, &recording));
     let table = Table {
         seconds: 0.25,
@@ -56,8 +57,11 @@ fn a_room_plays_its_recording_or_bake_and_only_the_fitted_network_under_load() {
     let original = click(&mut stage);
     let dry = original.iter().position(|frame| frame[0].abs() > 1e-5).unwrap();
     let peak = |at, samples: &[Frame]| loud(&samples[at..at + 20]);
-    let first = peak(dry + 512, &original);
-    let last = peak(dry + 512 + 4800, &original);
+    // The impulse of the recording is no second dry sound.
+    assert!(loud(&original[dry + 240..dry + 512 + 2300]) < 1e-7);
+    let echo = dry + 512 + 2400;
+    let first = peak(echo, &original);
+    let last = peak(echo + 2400, &original);
     assert!(first > 0.0001 && (last / first - 0.5).abs() < 0.001, "{first} {last}");
     assert!(loud(&original[6000..]) < 1e-7);
 
@@ -66,7 +70,7 @@ fn a_room_plays_its_recording_or_bake_and_only_the_fitted_network_under_load() {
         stage.listen(1);
         assert_eq!(response(&stage), exact);
         let heard = click(&mut stage);
-        assert!((peak(dry + 512, &heard) / first - level).abs() < 0.001);
+        assert!((peak(echo, &heard) / first - level).abs() < 0.001);
         assert!((peak(dry, &heard) - peak(dry, &original)).abs() < 1e-6);
     }
 
@@ -80,19 +84,19 @@ fn a_room_plays_its_recording_or_bake_and_only_the_fitted_network_under_load() {
     assert_eq!(response(&stage), busy);
     let cheaper = click(&mut stage);
     assert!(loud(&cheaper[6000..]) > 1e-7);
-    assert!(peak(dry + 512, &cheaper) < first * 0.01);
+    assert!(peak(echo, &cheaper) < first * 0.01);
     for (value, expected) in [(0.75, busy), (0.5001, busy), (0.5, exact), (0.75, exact)] {
         load(&mut stage, value);
         assert_eq!(response(&stage), expected, "load {value}");
     }
-    assert!((peak(dry + 512, &click(&mut stage)) - first).abs() < 1e-6);
+    assert!((peak(echo, &click(&mut stage)) - first).abs() < 1e-6);
 
     stage.world.get_mut::<Room>(room).unwrap().response_exact = false;
     stage.listen(1);
     assert_eq!(response(&stage), Model::Fitted { source: "recording", reason: "response_exact = false" });
     let chosen = click(&mut stage);
     assert!(loud(&chosen[6000..]) > 1e-7);
-    assert!(peak(dry + 512, &chosen) < first * 0.01);
+    assert!(peak(echo, &chosen) < first * 0.01);
 
     // A table has its own early arrival, with direction and no transform delay.
     stage.world.with(room, Room { response: Some("stone-baked".into()), ..Room::default() });
@@ -110,6 +114,75 @@ fn a_room_plays_its_recording_or_bake_and_only_the_fitted_network_under_load() {
     stage.listen(1);
     assert!(stage.speaker.responses.iter().all(Option::is_none));
     assert!(loud(&click(&mut stage)[512..]) < 1e-7);
+}
+
+#[test]
+fn inspect_tells_which_response_plays_and_not_the_kind_of_the_room() {
+    fn echo(stage: &mut Stage) -> agentengine_reflect::Value {
+        stage.around(|_, around, _, library, now| Now::echo(&Around { now: Some(now), ..*around }, library)[0].clone())
+    }
+    fn picture(stage: &mut Stage, load: f32) {
+        stage.around(|speaker, around, wanted, library, now| {
+            let around = Around { now: Some(now), ..*around };
+            speaker.listen(&around, wanted, library, 1. / 60.);
+            speaker.install(&around, library, load, speaker.space.slots);
+        });
+        stage.room.advance(PICTURE);
+    }
+    let _worker = RECORDING.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut stage = Stage::new();
+    files(&mut stage);
+    let room = stage.at(0., 0., 0.);
+    stage.world.with(room, Room { kind: Echo::Cathedral, response: Some("stone".into()), ..Room::default() });
+    // Without a loudspeaker: what one would play.
+    let told = echo(&mut stage);
+    assert_eq!(
+        (&told["response"], &told["plays"], &told["length"]),
+        (&"stone".into(), &"recording".into(), &0.1.into())
+    );
+    assert!(told["seconds"].as_f64() < Some(0.5) && told.get("size").is_none(), "{told}");
+    picture(&mut stage, 0.);
+    let told = echo(&mut stage);
+    assert_eq!((&told["plays"], &told["because"]), (&"fitted".into(), &"preparing".into()));
+    stage.speaker.space.responses.finish();
+    picture(&mut stage, 0.);
+    assert_eq!(echo(&mut stage)["plays"], "recording");
+    // A full queue leaves the recording there, whatever was asked for.
+    assert!((0..10000).any(|_| stage.speaker.controller.stop(999).is_err()));
+    picture(&mut stage, 0.9);
+    assert_eq!(echo(&mut stage)["plays"], "recording");
+    picture(&mut stage, 0.9);
+    assert_eq!(echo(&mut stage)["because"], "mixer load");
+    // An edit is not heard before the next picture.
+    stage.world.get_mut::<Room>(room).unwrap().response = Some("stnoe".into());
+    let told = echo(&mut stage);
+    assert!(told["pending"] == true && told.get("plays").is_none(), "{told}");
+    for speaker in [true, false] {
+        if speaker {
+            picture(&mut stage, 0.)
+        } else {
+            stage.now.leave_world()
+        }
+        let told = echo(&mut stage);
+        assert!(told["plays"] == "nothing" && told.get("seconds").is_none(), "{told}");
+        assert!(told["problem"].as_str().unwrap().contains("stone"), "{told}");
+    }
+    // Any other room is told as before.
+    stage.world.get_mut::<Room>(room).unwrap().response = None;
+    let told = echo(&mut stage);
+    assert!(told["seconds"].as_f64() > Some(2.) && told["size"].is_array() && told.get("plays").is_none(), "{told}");
+}
+
+#[test]
+fn a_file_among_the_echoes_is_no_sound_and_says_so() {
+    let mut stage = Stage::new();
+    files(&mut stage);
+    for name in ["stone", "stone.wav", "echo/stone.wav"] {
+        let fault = find(name, &stage.library).unwrap_err();
+        assert!(fault.cause.contains("assets/echo/stone.wav is the echo of a room"), "{fault}");
+        assert!(fault.fix.contains("move the file"), "{fault}");
+    }
+    assert!(!find("stnoe", &stage.library).unwrap_err().cause.contains("echo"));
 }
 
 #[test]
@@ -378,6 +451,7 @@ fn rejected_swaps_keep_the_recordings_pending_return() {
     files(&mut stage);
     let mut recording = vec![0; 24001];
     recording[0] = 20000;
+    recording[4800] = 10000;
     recording[24000] = 10000;
     stage.file("echo/long.wav", wav(RATE, &recording));
     let room = stage.at(0., 0., 0.);
