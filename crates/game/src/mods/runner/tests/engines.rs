@@ -9,7 +9,7 @@ fn on(root: &TempDir, sandbox: &dyn Sandbox) -> Play<Town> {
     let base = session.base().clone();
     let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, &base).0;
     let one = &mut runner.mods[0];
-    let limits = Limits { fuel: one.fuel, ..Limits::default() };
+    let limits = one.share.limits;
     one.module = Some(sandbox.compile(&one.program.as_ref().unwrap().wasm, limits).unwrap());
     session.run_mods(&["lamps".to_owned()], Box::new(runner));
     play
