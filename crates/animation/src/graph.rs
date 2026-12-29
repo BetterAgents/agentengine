@@ -175,6 +175,10 @@ pub struct ClipRules {
     /// Speed over the ground in metres per second at which its feet do not slide. Measured if not given.
     #[reflect(min = 0)]
     pub pace: Option<f64>,
+    /// Whether a body with other proportions than that of the file is brought to the floor in it. Known from the name if
+    /// not given: `swim`, `float` and `dive` have none. A clip of the model itself is played as it is.
+    #[reflect(added)]
+    pub floor: Option<bool>,
     /// It ends instead of beginning again.
     pub once: bool,
 }

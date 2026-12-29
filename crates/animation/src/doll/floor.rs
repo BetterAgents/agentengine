@@ -1,6 +1,6 @@
 //! The way from the limbs that lie there to the clip, along the ground.
 use super::rise::{FADE, ROWS, add, movement};
-use crate::retarget::{holding, role};
+use crate::retarget::{holds_up, role};
 use crate::space::{self, By, direction, dot, length, turn_to};
 use crate::{Pose, Rig, Skeleton};
 use agentengine_core::{Quat, Transform3D, Vec3, math::real};
@@ -27,7 +27,7 @@ impl Skin {
             matches!(part, Some("upper_arm" | "forearm" | "thigh" | "shin"))
         };
         let (mut trunk, mut limbs) = (Points::new(), BTreeMap::<usize, Points>::new());
-        for (bone, points) in holding(rig).into_iter().filter(|(_, points)| !points.is_empty()) {
+        for (bone, points) in holds_up(rig).into_iter().flatten().filter(|(_, points)| !points.is_empty()) {
             match std::iter::successors(Some(bone), |bone| skeleton.bones[*bone].parent).find(turns) {
                 Some(joint) => limbs.entry(joint).or_default().push((bone, points)),
                 None => trunk.push((bone, points)),

@@ -33,12 +33,17 @@ fn model(path: &str) -> Model {
 }
 
 fn figures(path: &str) -> animation::Library {
+    figures_with(path, "")
+}
+/// With more to say about both clips to stand up with.
+fn figures_with(path: &str, more: &str) -> animation::Library {
     let mut figures = animation::Library::new();
     let mesh = model(path);
     figures.add("mannequin", &mesh);
     figures.share_clips("person", &model(PERSON));
-    let graph = "clips_from = 'person'\n[clips.rise]\nroot = 'keep'\n[clips.rise_back]\nroot = 'keep'\n[doll]";
-    figures.add_graph("move", "move.toml", graph).unwrap();
+    let clips = ["rise", "rise_back"].map(|clip| format!("[clips.{clip}]\nroot = 'keep'\n{more}\n"));
+    let graph = format!("clips_from = 'person'\n{}[doll]", clips.concat());
+    figures.add_graph("move", "move.toml", &graph).unwrap();
     let plan = figures.make_doll_plan("mannequin", "move", &mesh).unwrap();
     figures.add_doll_plan("mannequin", "move", plan);
     figures
@@ -168,6 +173,13 @@ fn figures_come_to_the_clip_over_the_ground_and_not_through_it() {
             rise(&figures, scene, figure, normal, [0.06, if tilt == 0. { 0.045 } else { 0.055 }]);
         }
     }
+}
+
+#[test]
+fn a_clip_that_has_no_floor_lets_a_figure_stand_up() {
+    let figures = figures_with(MODELS[1].1, "floor = false");
+    let (scene, figure) = fallen(&figures, "strike", 2);
+    rise(&figures, scene, figure, Vec3::UP, [0.06, 0.045]);
 }
 
 #[test]

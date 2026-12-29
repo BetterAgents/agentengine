@@ -1,10 +1,11 @@
 //! Clips of one skeleton for another one.
+use crate::Graph;
 use crate::clip::{Clip, Lift, Seat};
 use crate::rig::{Rig, says, side};
 use crate::skeleton::{Skeleton, plain};
 use crate::space::By;
 use crate::space::{self, conjugate, direction, turn, turn_to};
-use agentengine_assets::{Interpolation, Path};
+use agentengine_assets::{Interpolation, Model, Path};
 use agentengine_core::math::real;
 use agentengine_core::{Basis, Fault, Quat, Result, Transform3D, Vec3};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -18,6 +19,9 @@ const SAMPLES: usize = 4 * 1024 * 1024;
 
 /// Half a second of such keys.
 const WINDOW: usize = 15;
+
+/// How often in a second the height of the hips can be added or taken away, unless the clip itself is faster.
+const FASTEST: f32 = 2.0;
 
 /// All clips of `from` for the skeleton of `to`.
 pub(crate) fn clips(from: &Rig, to: &Rig) -> Result<Vec<Clip>> {
@@ -268,29 +272,6 @@ fn digit(skeleton: &Skeleton, bone: usize) -> bool {
         && std::iter::successors(Some(bone), |bone| skeleton.bones[*bone].parent).any(limb)
 }
 
-/// What holds a body up, with its outermost points for each bone: the known parts with what is between them, the fingers
-/// and the toes. A tail, a cape or a thing in the hand may sink in, and so may the hem of a cloak, which hangs from the
-/// trunk to below the knees.
-pub(crate) fn holding(rig: &Rig) -> Vec<(usize, Vec<Vec3>)> {
-    let skeleton = &*rig.skeleton;
-    let part_of = |bone: usize| role(&skeleton.bones[bone].name).map(|(role, _)| role);
-    let mut holds = vec![false; skeleton.len()];
-    for bone in (0..skeleton.len()).filter(|bone| part_of(*bone).is_some() || digit(skeleton, *bone)) {
-        std::iter::successors(Some(bone), |bone| skeleton.bones[*bone].parent).for_each(|bone| holds[bone] = true);
-    }
-    let places = skeleton.rest.places(skeleton);
-    let knee = part(skeleton, "shin", Some(0)).map_or(f32::NEG_INFINITY, |bone| places[bone].origin.y);
-    let trunk = |bone: usize| matches!(part_of(bone), Some("hips" | "spine" | "chest"));
-    let bones = rig.hull.chunk_by(|a, b| a.0 == b.0).filter(|points| holds[points[0].0]);
-    bones
-        .map(|points| {
-            let bone = points[0].0;
-            let points = points.iter().map(|(_, point)| *point);
-            (bone, points.filter(|point| !trunk(bone) || (places[bone] * *point).y > knee).collect())
-        })
-        .collect()
-}
-
 /// Whether both skeletons are the same as far as the clips touch them.
 fn same(from: &Skeleton, to: &Skeleton, pairs: &[Option<usize>], moved: impl Fn(usize) -> bool) -> bool {
     (0..from.len()).filter(|bone| moved(*bone)).all(|bone| {
@@ -460,9 +441,8 @@ impl<'a> Ground<'a> {
             Some(space::length(place(skeleton, a?) - place(skeleton, b?))).filter(|wide| *wide > 1e-3)
         };
         let thick = wide(there).zip(wide(here)).map_or(1.0 / size, |(a, b)| a / b);
-        let places = here.rest.places(here);
         let mut skin = Vec::new();
-        for (bone, points) in holding(to) {
+        for (bone, points) in holds_up(to)? {
             // A limb is as long as its bone.
             let mut below = here.children(bone).filter(|child| pairs[*child].is_some());
             let (mut way, mut more) = (Vec3::ZERO, 0.0);
@@ -476,16 +456,10 @@ impl<'a> Ground<'a> {
             let guess = |point: Vec3| point.by(thick) + way.by(space::dot(point, way) * more);
             skin.push((bone, pairs[bone], points.into_iter().map(|point| [guess(point), point]).collect()));
         }
-        let covers = |wanted: &[&str]| {
-            skin.iter().any(|(bone, ..)| role(&here.bones[*bone].name).is_some_and(|(p, _)| wanted.contains(&p)))
-        };
-        if !covers(&["hips", "spine", "chest"]) || !covers(&["foot", "toe"]) {
-            return None;
-        }
         let floor = pairs.iter().flatten().map(|bone| high(*bone)).fold(f32::INFINITY, f32::min);
         let tall = [source, top].map(|bone| high(bone) - floor);
         let mut ground = Self { from, to, hips, source, size, thick, top, floor, tall, skin, rest: [0.0; 2] };
-        ground.rest = ground.lowest(&there.rest.places(there), &places);
+        ground.rest = ground.lowest(&there.rest.places(there), &here.rest.places(here));
         ground.tall.iter().all(|high| *high > 0.0).then_some(ground)
     }
 
@@ -503,17 +477,14 @@ impl<'a> Ground<'a> {
         low
     }
 
-    /// Give what was made of a clip the floor of its body.
+    /// Give what was made of a clip the floor of its body. Who swims has water below. The height tells nothing, as a
+    /// fall ends as deep, so the name does, and a graph can say otherwise.
     pub(crate) fn seek(ground: Option<&Self>, clip: &Clip, made: Clip) -> Clip {
         let lift = ground.and_then(|ground| ground.lift(clip, &made));
-        made.lifted(lift)
+        made.lifted(lift).with_floor(water(&clip.name).is_none())
     }
 
     fn lift(&self, clip: &Clip, made: &Clip) -> Option<Lift> {
-        // Who swims has water below. The height tells nothing, as a fall ends as deep.
-        if says(&clip.name, &["swim", "float", "dive"]) {
-            return None;
-        }
         let (there, here) = (&*self.from.skeleton, &*self.to.skeleton);
         let bone = std::iter::successors(Some(self.hips), |bone| here.bones[*bone].parent).find(|b| made.shifts(*b))?;
         let keys = (clip.length * RATE).ceil().max(1.0) as usize;
@@ -547,6 +518,7 @@ impl<'a> Ground<'a> {
                 lies,
                 on_floor: gap <= 0.0 && lies < 0.5,
                 above: here.bones[bone].parent.map(|parent| places[parent].basis.inverse()),
+                high: places[self.hips].origin.y,
             });
         }
         // To follow each foot would shake the hips. So who stands gets the mean of what the floor asks for in the half
@@ -574,7 +546,7 @@ impl<'a> Ground<'a> {
             }
             sum / stood.max(0.5 * all)
         };
-        let ways = samples.iter().enumerate().map(|(i, sample)| {
+        let ups = samples.iter().enumerate().map(|(i, sample)| {
             // The ends stay, so that a loop closes.
             let near = if i == 0 || i == keys { [i, i] } else { [i - 1, i + 1] };
             let soft =
@@ -582,10 +554,16 @@ impl<'a> Ground<'a> {
             // A figure can go down within a key or two, and an arm that comes near the floor must not throw it up again.
             let (lies, low) = (soft(|sample| sample.lies), soft(|sample| sample.up));
             let even = mean(i).max(most - worst).min(least + worst);
-            let up = Vec3::new(0.0, lies * low + (1.0 - lies) * even, 0.0);
+            lies * low + (1.0 - lies) * even
+        });
+        // A long arm that goes through the floor for a moment sinks in and does not throw the body up.
+        let fastest = samples.windows(2).map(|two| (two[1].high - two[0].high).abs()).fold(0.0, f32::max);
+        let pace = fastest.max(FASTEST * self.size * self.tall[0] * clip.length / keys as f32);
+        let ways = slowed(ups.collect(), pace, closed).into_iter().zip(&samples).map(|(up, sample)| {
+            let up = Vec3::new(0.0, up, 0.0);
             sample.above.map_or(up, |above| above * up)
         });
-        Some(Lift { bone, ways: ways.collect() })
+        Some(Lift { bone, ways: ways.collect(), on: true })
     }
 }
 
@@ -599,6 +577,66 @@ struct Sample {
     on_floor: bool,
     /// From the space of the model to that of the parent.
     above: Option<Basis>,
+    /// How high the keys alone put the hips.
+    high: f32,
+}
+
+/// The highest line below these numbers that never changes by more than `most` from one to the next.
+fn slowed(mut all: Vec<f32>, most: f32, closed: bool) -> Vec<f32> {
+    let last = all.len() - 1;
+    let apart = all[last] - all[0];
+    // In a loop the second time goes on over its ends.
+    for _ in 0..if closed { 2 } else { 1 } {
+        if closed {
+            all[0] = all[0].min(all[last] - apart);
+            all[last] = all[0] + apart;
+        }
+        (1..=last).for_each(|i| all[i] = all[i].min(all[i - 1] + most));
+        (0..last).rev().for_each(|i| all[i] = all[i].min(all[i + 1] + most));
+    }
+    all
+}
+
+/// The word in the name of a clip that says that there is no floor below it.
+fn water(name: &str) -> Option<&'static str> {
+    ["swim", "float", "dive"].into_iter().find(|word| says(name, &[word]))
+}
+
+/// The clips that are played as they are though the body has other proportions, and what says so.
+pub(crate) fn tell(_: &Model, rig: &Rig, _: Option<&Graph>) -> Vec<String> {
+    let clips = rig.clips.iter().filter(|clip| clip.floor() == Some(false)).map(|clip| &clip.name);
+    clips
+        .map(|name| match water(name) {
+            Some(word) => format!(
+                "clip `{name}` has no floor, as its name has the word `{word}`. If it has one: `[clips.{name}]` with `floor = true` in the graph"
+            ),
+            None => format!("clip `{name}` has no floor, as the graph says `floor = false`"),
+        })
+        .collect()
+}
+
+/// The outermost points of the skin that can hold a body up, for each bone in its space. `None` if this is not the skin
+/// of a whole body, such as the arms that somebody sees of themselves.
+pub(crate) fn holds_up(rig: &Rig) -> Option<Vec<(usize, Vec<Vec3>)>> {
+    let skeleton = &*rig.skeleton;
+    // Its known parts with what is between them, the fingers and the toes. A tail, a cape or a thing in the hand may
+    // sink in, and so may the hem of a cloak, which hangs from the trunk to below the knees.
+    let part_of = |bone: usize| role(&skeleton.bones[bone].name).map(|(role, _)| role);
+    let mut holds = vec![false; skeleton.len()];
+    for bone in (0..skeleton.len()).filter(|bone| part_of(*bone).is_some() || digit(skeleton, *bone)) {
+        std::iter::successors(Some(bone), |bone| skeleton.bones[*bone].parent).for_each(|bone| holds[bone] = true);
+    }
+    let places = skeleton.rest.places(skeleton);
+    let knee = part(skeleton, "shin", Some(0)).map_or(f32::NEG_INFINITY, |bone| places[bone].origin.y);
+    let trunk = |bone: usize| matches!(part_of(bone), Some("hips" | "spine" | "chest"));
+    let mut skin = Vec::new();
+    for points in rig.hull.chunk_by(|a, b| a.0 == b.0).filter(|points| holds[points[0].0]) {
+        let bone = points[0].0;
+        let points = points.iter().map(|(_, point)| *point);
+        skin.push((bone, points.filter(|point| !trunk(bone) || (places[bone] * *point).y > knee).collect()));
+    }
+    let covers = |wanted: &[&str]| skin.iter().any(|(bone, _)| part_of(*bone).is_some_and(|p| wanted.contains(&p)));
+    (covers(&["hips", "spine", "chest"]) && covers(&["foot", "toe"])).then_some(skin)
 }
 
 /// From 0 to 1 without a corner.
@@ -814,17 +852,23 @@ mod floor {
 
     /// What two ways to borrow a clip give to a body: the same keys, and new ones.
     fn borrowed(to: &Model, from: Body, name: &str, keys: &[Key]) -> [Arc<Rig>; 2] {
+        ruled(to, from, name, keys, "")
+    }
+
+    /// The same for a graph that says something about the clip.
+    fn ruled(to: &Model, from: Body, name: &str, keys: &[Key], rules: &str) -> [Arc<Rig>; 2] {
         let from = body(from, &[(name, keys)]);
         let mut library = Library::new();
         library.add("own", to).add("shared", to).share_clips("clips", &from);
         library.add_clips("own", "clips", &from).unwrap();
-        let graph = Graph::parse("graph.toml", "clips_from = 'clips'").unwrap();
-        let shared = library.rig_for("shared", &graph, &mut Problems::default()).unwrap();
-        [shared, Arc::new(library.rig("own").unwrap().clone())]
+        [("shared", "clips_from = 'clips'"), ("own", "")].map(|(model, files)| {
+            let graph = Graph::parse("graph.toml", &format!("{files}\n{rules}")).unwrap();
+            library.rig_for(model, &graph, &mut Problems::default()).unwrap()
+        })
     }
 
     fn is_plain(rig: &Rig) -> bool {
-        rig.clips.iter().all(|clip| **clip == (**clip).clone().lifted(None))
+        rig.clips.iter().all(|clip| heights(rig, &clip.name) == heights(&plain(rig, &clip.name), &clip.name))
     }
 
     /// For each moment the height of the hips and that of the lowest point.
@@ -982,6 +1026,8 @@ mod floor {
             let whole = shift(60) - shift(0);
             let most = (1..=60).map(|i| ((shift(i) - shift(i - 1)) / whole).abs()).fold(0.0, f32::max);
             assert!(whole.abs() > 0.2 && most < 0.55, "{whole} {most}");
+            // The clip is fast itself, so there is no other limit.
+            assert!(now[..29].iter().chain(&now[33..]).all(|[_, low]| low.abs() < 1e-4), "{:?}", &now[24..36]);
         }
     }
 
@@ -997,6 +1043,96 @@ mod floor {
         for name in ["nosedive", "aswim"] {
             assert!(!borrowed(&body(TALL, &[]), SHORT, name, &down()).iter().any(|rig| is_plain(rig)), "{name}");
         }
+    }
+
+    #[test]
+    fn a_graph_says_that_a_clip_has_a_floor_or_has_none() {
+        let said = |name: &str, rules: &str| {
+            let rigs = ruled(&body(TALL, &[]), SHORT, name, &down(), rules);
+            rigs.map(|rig| (is_plain(&rig), tell(&body(TALL, &[]), &rig, None)))
+        };
+        for (plain, lines) in said("Drown", "[clips.drown]\nfloor = false") {
+            assert!(plain && lines == ["clip `Drown` has no floor, as the graph says `floor = false`"], "{lines:?}");
+        }
+        for (plain, lines) in said("dive_roll", "") {
+            assert!(plain && lines.len() == 1, "{lines:?}");
+            assert!(lines[0].contains("`dive_roll`") && lines[0].contains("the word `dive`"), "{lines:?}");
+            assert!(lines[0].contains("`[clips.dive_roll]` with `floor = true`"), "{lines:?}");
+        }
+        for (name, rules) in [("dive_roll", "[clips.dive_roll]\nfloor = true"), ("drown", "[clips.drown]\nonce = true")]
+        {
+            assert!(said(name, rules).iter().all(|(plain, lines)| !plain && lines.is_empty()), "{name}");
+        }
+        // As the floor of the clip that has always had one.
+        let [there, here] = [("roll", ""), ("dive_roll", "[clips.dive_roll]\nfloor = true")]
+            .map(|(name, rules)| heights(&ruled(&body(TALL, &[]), SHORT, name, &down(), rules)[0], name));
+        assert_eq!(there, here);
+    }
+
+    #[test]
+    fn the_report_of_a_model_names_the_clips_without_a_floor() {
+        let hero = body(TALL, &[]);
+        let mut library = Library::new();
+        library.add("hero", &hero).share_clips("clips", &body(SHORT, &[("swim", &down()), ("drop", &down())]));
+        library.add_graph("hero", "graph.toml", "clips_from = 'clips'\n[states.a]\nclip = 'swim'").unwrap();
+        let text = library.review_model("hero", "hero", &hero, &Default::default()).unwrap();
+        assert!(text.contains("clip `swim` has no floor") && !text.contains("clip `drop` has no floor"), "{text}");
+    }
+
+    #[test]
+    fn one_graph_does_not_take_the_floor_from_another() {
+        let mut library = Library::new();
+        library.add("hero", &body(TALL, &[])).share_clips("clips", &body(SHORT, &[("drown", &down())]));
+        let plain = ["[clips.drown]\nfloor = false", "", "[clips.drown]\nfloor = false"].map(|rules| {
+            let graph = Graph::parse("graph.toml", &format!("clips_from = 'clips'\n{rules}")).unwrap();
+            is_plain(&library.rig_for("hero", &graph, &mut Problems::default()).unwrap())
+        });
+        assert_eq!(plain, [true, false, true]);
+    }
+
+    #[test]
+    fn a_graph_that_names_no_clip_with_its_floor_hears_of_the_closest() {
+        let mut library = Library::new();
+        library.add("hero", &body(TALL, &[])).share_clips("clips", &body(SHORT, &[("drown", &down())]));
+        let text = "clips_from = 'clips'\n[states.a]\nclip = 'drown'\n[clips.drwon]\nfloor = false";
+        library.add_graph("hero", "graph.toml", text).unwrap();
+        let faults = library.check("hero", "hero").unwrap_err();
+        assert!(faults.len() == 1 && faults[0].cause.contains("no clip `drwon`"), "{faults:?}");
+        assert!(faults[0].fix.contains("`drown`") && faults[0].line == 4, "{faults:?}");
+    }
+
+    #[test]
+    fn a_limb_that_goes_through_the_floor_for_a_moment_does_not_throw_the_body_up() {
+        // Who lies on the back kicks downwards, and the long shins here would lift the hips by their length.
+        let lies = |time, knees| [time, FLAT, BACK, 0.0, knees];
+        let keys = [lies(0.0, 0.0), lies(0.9, 0.0), lies(1.0, BACK), lies(1.1, 0.0), lies(2.0, 0.0)];
+        for rig in borrowed(&body(TALL, &[]), SHORT, "kick", &keys) {
+            let hips = heights(&rig, "kick").iter().map(|[hips, _]| *hips).collect::<Vec<_>>();
+            let fastest = (1..=60).map(|i| (hips[i] - hips[i - 1]).abs()).fold(0.0, f32::max);
+            assert!(fastest <= FASTEST * 0.965 / 30.0 + 1e-4 && fastest > 0.04, "{fastest}");
+            assert!((0..=60).filter(|i| !(26..=34).contains(i)).all(|i| (hips[i] - 0.05).abs() < 1e-4), "{hips:?}");
+            assert!((0.1..0.35).contains(&hips[30]), "it is lifted as far as there is time: {}", hips[30]);
+        }
+        // A loop that begins and ends in the kick has as little time at its start as at its end.
+        let keys = [lies(0.0, BACK), lies(0.1, 0.0), lies(1.2, 0.0), lies(1.4, BACK), lies(2.0, BACK)];
+        for rig in borrowed(&body(TALL, &[]), SHORT, "kick", &keys) {
+            let hips = heights(&rig, "kick");
+            assert!((hips[0][0] - hips[60][0]).abs() < 1e-5 && hips[50][0] > hips[0][0] + 0.05, "{hips:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_changes_faster_than_allowed_and_a_loop_closes() {
+        let line = |all: [f32; 9], closed| slowed(all.to_vec(), 0.25, closed);
+        let peak = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        assert_eq!(line(peak, false), [0.0, 0.0, 0.0, 0.25, 0.5, 0.25, 0.0, 0.0, 0.0]);
+        let calm = [0.0, 0.25, 0.5, 0.75, 1.0, 0.75, 0.75, 0.5, 0.5];
+        assert_eq!(line(calm, false), calm);
+        let open = [0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.75, 0.75, 0.75];
+        assert_eq!(line(open, true), open, "ends that are apart stay so");
+        let hole = [1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+        assert_eq!(line(hole, false), [0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(line(hole, true), [0.25, 0.0, 0.25, 0.5, 0.75, 1.0, 0.75, 0.5, 0.25]);
     }
 
     #[test]
