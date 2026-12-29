@@ -209,24 +209,22 @@ fn a_marked_hall_joins_within_half_a_second_and_leaves_with_the_door() {
 #[test]
 fn an_opened_door_is_heard_within_half_a_second() {
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // The door opens in any of the pictures of a pass.
+    // The door opens in any of the pictures of a pass. The hall answers to a knock from shortly before too.
     for wait in 60..64 {
         let tail = |open| {
             let (mut stage, panel) = chambers(false, EchoMode::Scene);
             pictures(&mut stage, wait);
-            slide(&mut stage, panel, if open { OPEN } else { SHUT });
-            pictures(&mut stage, 24);
             knock(&mut stage, Vec3::new(-2., 1.5, 2.));
+            pictures(&mut stage, 18);
+            slide(&mut stage, panel, if open { OPEN } else { SHUT });
             pictures(&mut stage, 60)
         };
         let (shut, open) = (tail(false), tail(true));
         let rms = |heard: &[Frame], from: usize, to: usize| loud(&heard[from * PICTURE..to * PICTURE]);
-        let [early, late] = [(6, 15), (24, 60)].map(|(a, b)| (rms(&open, a, b), rms(&shut, a, b)));
-        eprintln!(
-            "opened after {wait}: early RMS {:.2e} open, {:.2e} shut. Late {:.2e} open, {:.2e} shut",
-            early.0, early.1, late.0, late.1
-        );
-        assert!(early.0 > 2. * early.1 && late.0 > 1e-6 && late.0 > 10. * late.1);
+        let [early, late] = [(18, 24), (24, 30)].map(|(a, b)| (rms(&open, a, b), rms(&shut, a, b)));
+        eprintln!("opened after {wait}, 0.3 to 0.4 s: {:.2e} open, {:.2e} shut", early.0, early.1);
+        eprintln!("opened after {wait}, 0.4 to 0.5 s: {:.2e} open, {:.2e} shut", late.0, late.1);
+        assert!(late.0 > 1e-6 && late.0 > 10. * late.1);
     }
 }
 

@@ -28,6 +28,26 @@ pub(super) struct Field {
 }
 
 impl Field {
+    /// Take in another pass, one of `n` that count the same.
+    pub fn add(&mut self, pass: &Self, n: usize) {
+        self.chords += pass.chords;
+        self.length += pass.length;
+        self.escaped += pass.escaped;
+        self.direction += pass.direction;
+        self.first = self.first.into_iter().chain(pass.first).reduce(f32::min);
+        self.late.resize(self.late.len().max(pass.late.len()), [0.; 4]);
+        let powers = self.late.iter_mut().zip(&pass.late).chain([(&mut self.total, &pass.total)]);
+        let powers = powers.chain(self.early.iter_mut().flatten().zip(pass.early.iter().flatten()));
+        for (sum, new) in powers {
+            for (sum, new) in sum.iter_mut().zip(new) {
+                *sum += new / n as f32;
+            }
+        }
+        for (sum, new) in self.kept.iter_mut().zip(pass.kept) {
+            *sum += new;
+        }
+    }
+
     pub fn chord(&mut self, length: f32, keep: [f32; 4]) {
         self.chords += 1;
         self.length += length;

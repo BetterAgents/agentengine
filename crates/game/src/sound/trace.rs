@@ -13,12 +13,15 @@ use super::space::Around;
 use crate::library::Library;
 use agentengine_audio::{Bounce, Energy};
 use agentengine_core::{Fault, Result, Vec3};
+use field::{Field, encode};
 pub(super) use live::{Info, RAYS, Scene, Target};
 use materials::Materials;
 use std::cell::Cell;
 use walk::Round;
 
+/// So many directions has a pass, and so many passes in a row have directions of their own.
 const FIRST: u32 = 64;
+const PARTS: usize = 4;
 const SPEED: f32 = 343.;
 const FAR: f32 = 120.;
 const TAPS: usize = 24;
@@ -33,7 +36,6 @@ pub(crate) struct Survey {
     pub(crate) size: [f32; 3],
     pub(crate) decay: [f32; 4],
     pub(crate) open: f32,
-    pub(crate) rays: u32,
     pub(crate) seconds: f32,
 }
 
@@ -48,10 +50,40 @@ pub(crate) fn survey(around: &Around, library: &Library, at: Vec3, bake: bool) -
         return Err(Fault::new("there is no physics to measure")
             .fix("add Physics and step it with the scene's solid walls before measuring"));
     }
-    let mut round = Round::new(at, if bake { FIRST * 100 } else { FIRST }, true);
+    let count = FIRST * if bake { 100 } else { PARTS as u32 };
+    let mut round = Round::new(at, count, (0, 1), true);
     round.advance(&ask, &Materials::read(library)?);
     if round.inside {
         return Err(Fault::new("the listening point is in a solid").fix("move the point away from the wall"));
     }
-    Ok(round.finish())
+    Ok(Survey::of(&round, [&round].into_iter()))
+}
+
+impl Survey {
+    /// All passes count the same. What depends on the very place of the ear is only from those at that of the last one.
+    fn of<'a>(last: &Round, passes: impl Iterator<Item = &'a Round> + Clone) -> Self {
+        let n = passes.clone().count();
+        let mut fields: [Field; 2] = Default::default();
+        for pass in passes.clone() {
+            for (sum, new) in fields.iter_mut().zip(&pass.fields) {
+                sum.add(new, n);
+            }
+        }
+        let here = passes.clone().filter(|pass| pass.ear == last.ear);
+        let mut early: Vec<_> = here.flat_map(|pass| &pass.early).cloned().collect();
+        early.sort_by(|a, b| a.delay.total_cmp(&b.delay));
+        early.dedup_by(|a, b| (a.delay - b.delay).abs() < 1e-5 && a.from.distance_to(b.from) < 0.02);
+        early.truncate(TAPS);
+        let (energy, decay, seconds) = encode(&fields);
+        let landed: u32 = passes.clone().map(|pass| pass.landed).sum();
+        let count: u32 = passes.map(|pass| pass.count).sum();
+        Self {
+            energy,
+            early,
+            size: std::array::from_fn(|i| last.spans[2 * i] + last.spans[2 * i + 1]),
+            decay,
+            open: 1. - landed as f32 / count as f32,
+            seconds,
+        }
+    }
 }

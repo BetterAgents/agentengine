@@ -46,7 +46,6 @@ fn baking_in_an_initialized_session_leaves_the_game_alone() -> agentengine_core:
     let result = session.heard_from(Ear::Space(Transform3D::IDENTITY), |around| {
         survey(around, &session.base().library, Vec3::new(1.2, 1.6, 2.), true)
     })?;
-    assert!(result.rays > FIRST * 1000);
     assert_eq!(result.early.len(), 6);
     assert!(result.decay.windows(2).all(|pair| pair[0] > pair[1]));
     assert_eq!(play.hash(), before);
@@ -146,7 +145,6 @@ fn real_bedroom_hall_and_tunnel_decay_in_all_four_bands() {
         level.at(ear, |around| {
             let result = survey(around, &library, ear, false).unwrap();
             assert_eq!(result.open, 0.);
-            assert!(result.rays > FIRST * 2 && result.rays <= FIRST * walk::LEGS * 2 + TAPS as u32);
             for (actual, side) in result.size.into_iter().zip(size) {
                 assert!((actual - side).abs() < 0.002);
             }
@@ -171,20 +169,32 @@ fn real_bedroom_hall_and_tunnel_decay_in_all_four_bands() {
     }
 }
 
+/// The whole pass at once.
+fn pass(around: &Around, library: &Library, ear: Vec3, part: (u32, u32), directed: bool) -> Round {
+    let mut round = Round::new(ear, FIRST, part, directed);
+    assert!(round.advance(&Rays::limited(around, &Cell::new(0), 2000), &Materials::read(library).unwrap()));
+    round
+}
+
+fn alone(round: &Round) -> Survey {
+    Survey::of(round, [round].into_iter())
+}
+
 #[test]
 fn a_pass_can_stop_after_every_ray_and_repeats_itself() {
     let (_dir, library) = library("");
     let (level, ear) = Level::closed(BOXES[0].1, 1.);
     level.at(ear, |around| {
-        let once = survey(around, &library, ear, false).unwrap();
+        let once = pass(around, &library, ear, (1, 4), true);
+        assert!(once.rays > FIRST * 2 && once.rays <= FIRST * walk::LEGS * 2 + TAPS as u32);
         let surfaces = Materials::read(&library).unwrap();
-        let mut round = Round::new(ear, FIRST, true);
+        let mut round = Round::new(ear, FIRST, (1, 4), true);
         for i in 1..=once.rays {
             let spent = Cell::new(0);
             assert_eq!(round.advance(&Rays::limited(around, &spent, 1), &surfaces), i == once.rays, "ray {i}");
             assert_eq!(spent.get(), 1);
         }
-        assert_eq!(round.finish(), once);
+        assert_eq!(alone(&round), alone(&once));
     });
 }
 
@@ -196,12 +206,7 @@ fn the_next_room_gets_its_only_direction_from_the_door() {
     level.world.despawn(panel);
     level.physics.sync(&mut level.world);
     level.at(ear, |around| {
-        let mut pass = |directed| {
-            let mut round = Round::new(ear, FIRST, directed);
-            assert!(round.advance(&Rays::limited(around, &Cell::new(0), 2000), &Materials::read(&library).unwrap()));
-            round.finish()
-        };
-        let (own, next) = (pass(true), pass(false));
+        let [own, next] = [true, false].map(|directed| alone(&pass(around, &library, ear, (0, 4), directed)));
         assert!(own.energy.from != [0; 3] && own.early.iter().all(|tap| tap.from.is_normalized()));
         assert!(next.energy.from == [0; 3] && next.early.iter().all(|tap| tap.from == Vec3::ZERO));
         assert!(next.energy.early.iter().flatten().all(|sides| *sides == [sides[0]; 4]));
@@ -215,7 +220,7 @@ fn empty_sky_has_no_reflections_or_imaginary_tail() {
     let level = Level { world: World::new(), physics: Physics::new() };
     level.at(Vec3::ZERO, |around| {
         let result = survey(around, &library, Vec3::ZERO, false).unwrap();
-        assert_eq!((result.open, result.rays), (1., FIRST));
+        assert_eq!(result.open, 1.);
         assert!(result.early.is_empty());
         assert_eq!(result.energy.early, [[[0; 4]; 20]; 4]);
         assert_eq!(result.energy.late, [[0; 92]; 4]);
@@ -254,7 +259,6 @@ fn explicit_point_and_physics_scale_apply_to_the_bake_too() {
     level.at(Vec3::splat(80.), |around| {
         let basic = survey(around, &library, ear, false).unwrap();
         let bake = survey(around, &library, ear, true).unwrap();
-        assert!(bake.rays > basic.rays * 95);
         assert_eq!(basic.early, bake.early);
         assert_eq!(bake.early.len(), 6);
         assert_eq!(bake.early[0].from, Vec3::UP);
@@ -317,4 +321,28 @@ fn an_unmarked_door_adds_a_second_slope_from_the_stone_hall() {
     assert_eq!(shut.energy.late[1][40], 0);
     assert!(open.energy.late[1][40] > 0);
     assert!(measured(&open.energy.late[1]) > 1.);
+}
+
+/// A pass alone can miss the hall by 8 dB, because one ray in fifty finds the door.
+#[test]
+fn four_passes_together_hear_the_hall_as_a_bake_does() {
+    let (_dir, library) = library("");
+    let mut level = Level { world: World::new(), physics: Physics::new() };
+    let (_, panel) = hall(&mut level.world);
+    level.world.get_mut::<Transform>(panel).unwrap().position.z = 1.4;
+    level.physics.sync(&mut level.world);
+    let mut most = 0_f32;
+    for (x, z) in [(-2.5, 1.5), (-1.5, 2.6), (-3., 4.), (-1., 1.), (-2., 3.), (-3.5, 0.5), (-1., 4.5)] {
+        let ear = Vec3::new(x, 1.6, z);
+        level.at(ear, |around| {
+            let four = [0, 1, 2, 3].map(|own| pass(around, &library, ear, (own, 4), true));
+            let level = |survey: &Survey| f32::from(survey.energy.late[1][8]) * 0.376;
+            let bake = level(&survey(around, &library, ear, true).unwrap());
+            let together = level(&Survey::of(&four[3], four.iter())) - bake;
+            let each = four.each_ref().map(|one| level(&alone(one)) - bake);
+            eprintln!("probe ear {x} {z}: {together:.1} dB together, alone {each:.1?}");
+            most = most.max(together.abs());
+        });
+    }
+    assert!(most < 4., "{most} dB");
 }

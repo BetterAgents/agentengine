@@ -1,7 +1,7 @@
 //! Sample the boundary first, then follow each path. This makes the distinction
 //! between this side of a wall and the space beyond a gap independent of ray order.
-use super::field::{Field, attenuate, encode};
-use super::{FAR, Materials, Rays, SPEED, Survey, TAPS};
+use super::field::{Field, attenuate};
+use super::{FAR, Materials, Rays, SPEED, TAPS};
 use agentengine_audio::Bounce;
 use agentengine_core::{Vec3, math::real};
 use agentengine_reflect::Hit;
@@ -11,22 +11,24 @@ const OFFSET: f32 = 0.002;
 const AXES: [Vec3; 6] = [Vec3::RIGHT, Vec3::LEFT, Vec3::UP, Vec3::DOWN, Vec3::BACK, Vec3::FORWARD];
 
 pub(super) struct Round {
-    ear: Vec3,
+    pub ear: Vec3,
     /// Otherwise the echo has no direction. That of the next room comes from its door.
     directed: bool,
-    rays: u32,
-    count: u32,
+    pub rays: u32,
+    /// Which part of the directions, and of how many.
+    part: (u32, u32),
+    pub count: u32,
     first: u32,
-    landed: u32,
-    spans: [f32; 6],
+    pub landed: u32,
+    pub spans: [f32; 6],
     /// The ear is in something solid, and has heard nothing of the place.
     pub inside: bool,
     panels: Vec<Panel>,
     checked: usize,
-    early: Vec<Bounce>,
+    pub early: Vec<Bounce>,
     starts: Vec<(Vec3, Hit)>,
     path: Option<Path>,
-    fields: [Field; 2],
+    pub fields: [Field; 2],
     seed: u32,
 }
 
@@ -49,12 +51,13 @@ struct Path {
 }
 
 impl Round {
-    /// The same directions each time, so an unchanged scene gives the very same answer.
-    pub fn new(ear: Vec3, count: u32, directed: bool) -> Self {
+    /// The same part has the same directions each time, so an unchanged scene gives the very same answer.
+    pub fn new(ear: Vec3, count: u32, part: (u32, u32), directed: bool) -> Self {
         Self {
             ear,
             directed,
             rays: 0,
+            part,
             count,
             first: 0,
             landed: 0,
@@ -66,13 +69,13 @@ impl Round {
             starts: Vec::with_capacity(count as usize),
             path: None,
             fields: Default::default(),
-            seed: 1729,
+            seed: 1729 + part.0,
         }
     }
 
     fn launch(&mut self, ask: &Rays) {
         let i = self.first;
-        let way = direction(i, self.count, ask.flat);
+        let way = direction(i, self.count, self.part, ask.flat);
         self.first += 1;
         let Some(hit) = ask.first_hit(self.ear, way, FAR * ask.metre) else { return };
         if hit.distance <= 0. || hit.normal == Vec3::ZERO {
@@ -224,31 +227,18 @@ impl Round {
             }
         }
     }
-
-    pub fn finish(mut self) -> Survey {
-        self.early.sort_by(|a, b| a.delay.total_cmp(&b.delay));
-        let (energy, decay, seconds) = encode(&self.fields);
-        Survey {
-            energy,
-            early: self.early,
-            size: std::array::from_fn(|i| self.spans[2 * i] + self.spans[2 * i + 1]),
-            decay,
-            open: 1. - self.landed as f32 / self.count as f32,
-            rays: self.rays,
-            seconds,
-        }
-    }
 }
 
 /// The six spans are actual probes. Equal-area strips and the golden angle
 /// distribute the other directions over the sphere independently of heading.
-fn direction(i: u32, count: u32, flat: bool) -> Vec3 {
+fn direction(i: u32, count: u32, (own, of): (u32, u32), flat: bool) -> Vec3 {
     let axes = if flat { 4 } else { 6 };
     if i < axes {
         return AXES[i as usize];
     }
-    let j = (i - axes) as f32;
-    let part = (j + 0.5) / (count - axes) as f32;
+    // Each part lies between the directions of the others.
+    let j = (i - axes) as f32 + own as f32 / of as f32;
+    let part = (j + 0.5 / of as f32) / (count - axes) as f32;
     if flat {
         let (s, c) = real::sincosf(std::f32::consts::TAU * part);
         return Vec3::new(c, s, 0.);

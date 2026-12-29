@@ -1,7 +1,8 @@
 //! Measure all the time, a few rays in each picture. A pass always comes to its end and is used, whatever
-//! moves meanwhile. The next one sends the very same rays, so a scene that has not changed gives the same
-//! answer and keeps its filter, and nobody has to find out what has moved.
-use super::{FIRST, Materials, Rays, Round, Survey};
+//! moves meanwhile. Four passes take turns, and the echo is that of the last four together, or else a door
+//! that only one ray in a pass finds would come and go. Each sends the very same rays again, so a scene
+//! that has not changed keeps its filter, and nobody has to find out what has moved.
+use super::{FIRST, Materials, PARTS, Rays, Round, Survey};
 use crate::library::Library;
 use crate::sound::Now;
 use crate::sound::response::network;
@@ -61,12 +62,14 @@ pub(in crate::sound) struct Scene {
     busy: bool,
 }
 
-/// One room: the pass that runs, the last one that has ended, the filter being made of it, and the one that plays.
+/// One room: the pass that runs, the last ones, what they say, the filter being made of it, and the one that plays.
 struct Lane {
     id: u64,
     target: Target,
     at: Option<Vec3>,
     pass: Option<Box<Round>>,
+    last: [Option<Box<Round>>; PARTS],
+    turn: usize,
     heard: Option<Survey>,
     building: Option<(Survey, Receiver<Result<Response>>)>,
     ready: Option<(Survey, Response)>,
@@ -103,6 +106,8 @@ impl Scene {
                     target: *target,
                     at: None,
                     pass: None,
+                    last: Default::default(),
+                    turn: 0,
                     heard: None,
                     building: None,
                     ready: None,
@@ -143,16 +148,21 @@ impl Lane {
         let pass = self.pass.get_or_insert_with(|| {
             // Small steps of the ear keep the filter.
             let old = self.at.filter(|old| old.distance_to(at) < STEP * f64::from(ask.metre));
-            Box::new(Round::new(*self.at.insert(old.unwrap_or(at)), FIRST, via.is_none()))
+            let part = (self.turn as u32, PARTS as u32);
+            Box::new(Round::new(*self.at.insert(old.unwrap_or(at)), FIRST, part, via.is_none()))
         });
         if !pass.advance(ask, materials) {
             return;
         }
-        match self.pass.take() {
-            Some(pass) if !pass.inside => self.heard = Some(pass.finish()),
+        let Some(pass) = self.pass.take().filter(|pass| !pass.inside) else {
             // The next pass begins where the ear is by then.
-            _ => self.at = None,
-        }
+            self.at = None;
+            return;
+        };
+        self.last[self.turn] = Some(pass);
+        let passes = self.last.iter().flatten().map(|pass| &**pass);
+        self.heard = self.last[self.turn].as_deref().map(|last| Survey::of(last, passes));
+        self.turn = (self.turn + 1) % PARTS;
     }
 
     fn build(&mut self, library: &Library, load: f32, busy: bool, seconds: f32) {

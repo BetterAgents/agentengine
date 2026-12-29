@@ -12,7 +12,7 @@ use crate::game::{Place, Sound};
 use crate::inspect::round;
 use crate::library::Library;
 use agentengine_audio::ROOMS;
-use agentengine_core::{Fault, Tick, Vec2};
+use agentengine_core::{Fault, Tick, Vec2, Vec3};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
