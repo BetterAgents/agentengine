@@ -560,3 +560,29 @@ fn a_blocker_stays_with_a_door_during_replacement() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_blocker_leaves_with_a_hidden_panel_though_the_rest_of_the_cell_is_drawn() -> Result<()> {
+    let mut stage = Stage::new()?;
+    let Rooms { mut scene, .. } = two_rooms()?;
+    let mut v = floor();
+    v.layers = 1 | 4;
+    Arc::make_mut(v.environment.probes.as_mut().unwrap()).layers = 1 | 2;
+    let mut add = |place| -> Result<_> {
+        let id = scene.add(Node::from(library::cuboid(Vec3::from(door(0.).half) * 2.)?).at(place));
+        scene[id].layers = 4;
+        scene.set_cell(id, Some(DrawCell { name: "hall".into(), door: false }));
+        Ok(id)
+    };
+    let (panel, _) = (add(at(0., 1., 0.))?, add(at(-2., 1., 0.))?);
+    v = with(&v, &[door(0.)]);
+    v.environment.blocker_panels = Some(Arc::new(HashMap::from([(door(0.).key, panel)])));
+    stage.renderer.load_cells(&stage.gpu, StreamBudget::default())?;
+    for (visible, blockers) in [(true, 1), (false, 0), (true, 1)] {
+        scene[panel].visible = visible;
+        assert!(stage.renderer.stream_cells(&stage.gpu, &scene, &[&v], true)?);
+        stage.draw(&scene, &v)?;
+        assert_eq!(stage.report().blockers, blockers);
+    }
+    Ok(())
+}

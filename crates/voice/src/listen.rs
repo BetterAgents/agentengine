@@ -37,6 +37,9 @@ pub struct Speaker {
     pub repaired: u64,
     /// Concealed by the decoder without repair data.
     pub filled: u64,
+    /// How many of those filled came late and played after all, as in the first
+    /// words on a line with jitter. They cost delay and no speech.
+    pub held: u64,
     /// First arrivals behind the playout cursor.
     pub late: u64,
     /// Repeated packets ignored without changing the delay estimate.
@@ -195,7 +198,8 @@ impl Listener {
     fn mute(&mut self, speaker: u8) {
         let index = usize::from(speaker);
         let slot = &self.slots[index];
-        let wait = slot.wait.muted(slot.played);
+        // What was concealed for a packet that may still come has been heard, too.
+        let wait = slot.wait.muted(slot.played.map(|played| played + i64::from(slot.held)));
         self.slots[index] = Slot { wait, ..Slot::default() };
         self.volume[index] = 0.;
         self.flush(speaker);
@@ -249,6 +253,8 @@ struct Slot {
     wait: Wait,
     packets: VecDeque<(i64, Packet)>,
     played: Option<i64>,
+    // Packets' worth of concealment played while the next one could still come.
+    held: u8,
     stream: Option<Box<Stream>>,
     // An unbuffered ear (e.g. a file) still needs sample-accurate deadlines.
     due: i64,
@@ -271,6 +277,7 @@ impl Slot {
                 self.packets.clear();
                 self.stream = None;
                 self.played = None;
+                self.held = 0;
                 self.due = now;
                 self.buffered = false;
                 self.queued = 0;
@@ -295,6 +302,7 @@ impl Slot {
             }
             self.played = self.packets.pop_front().map(|(n, _)| n);
             self.stream = None;
+            self.held = 0;
         }
         let index = self.packets.partition_point(|&(n, _)| n < seq);
         self.packets.insert(index, (seq, packet));
@@ -330,6 +338,15 @@ impl Slot {
     fn play(&mut self, now: i64, speaker: u8, volume: f32, report: &mut Speaker, ear: &mut dyn Ear) -> Result {
         if self.stream.is_none() && now >= self.due {
             report.level = 0.;
+        }
+        // What we waited for is lost after all, and its time is already filled.
+        while self.held > 0
+            && let Some(seq) = self.played.map(|n| n + 1)
+            && self.packets.front().is_none_or(|&(n, _)| n != seq)
+            && (self.stream.is_none() || !self.wait.may_come(seq, now))
+        {
+            self.played = Some(seq);
+            self.held -= 1;
         }
         let seq = if self.stream.is_some() {
             self.played.unwrap() + 1
@@ -388,7 +405,16 @@ impl Slot {
         } else if start >= now + STEP && (start > at || !present) {
             return Ok(());
         }
-        self.played = Some(seq);
+        // Skipping what is late would tear holes in the first words. Repair
+        // them if possible, or play on and let the delay grow to the jitter.
+        let repairs = self.packets.front().is_some_and(|(n, p)| *n == seq + 1 && redundancy(&p.data));
+        let hold = !present && !repairs && self.wait.may_come(seq, now);
+        if hold {
+            self.held += 1;
+        } else {
+            self.played = Some(seq);
+            report.held += u64::from(std::mem::take(&mut self.held));
+        }
         let packet = present.then(|| self.packets.pop_front().unwrap().1);
         let following = self.packets.front().filter(|(n, _)| *n == seq + 1).map(|(_, p)| p);
         if self.stream.is_none() {
@@ -401,7 +427,9 @@ impl Slot {
         let read = if now + STEP < deadline { bound.max(previous) } else { bound };
         let reserve = if self.buffered { (jitter - STEP).max(0) + read.min(RESERVE) as i64 } else { 0 };
         let delay = (start - earliest).max(0);
-        report.delay_ms = ((delay + stream.stretch.pending() as i64 + MS / 2) / MS) as u32;
+        if !hold {
+            report.delay_ms = ((delay + stream.stretch.pending() as i64 + MS / 2) / MS) as u32;
+        }
         let mut out = [0.; 2 * FRAME];
         // If the next packet cannot arrive by the next step, the ear
         // will have one step of this packet left, plus available audio.

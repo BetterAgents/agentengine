@@ -39,6 +39,8 @@ pub struct Args {
     pub cook_far: bool,
     /// Make the search table of one set of movements, or all sets for `*`.
     pub cook_motions: Option<String>,
+    /// What `agentengine voice` asks for, as JSON.
+    pub voice: Option<String>,
     /// Tell how the scene sounds at this point, and end. After at least `ticks`, and once its map is there.
     pub echo_at: Option<Vec3>,
     /// With `echo_at`: write that echo into `assets/echo` under this name.
@@ -74,6 +76,7 @@ impl Default for Args {
             export: None,
             cook_far: false,
             cook_motions: None,
+            voice: None,
             echo_at: None,
             bake: None,
             files: None,
@@ -84,7 +87,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 22] = [
+const NAMES: [&str; 23] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -103,6 +106,7 @@ const NAMES: [&str; 22] = [
     "--export",
     "--cook-far",
     "--cook-motions",
+    "--voice",
     "--echo-at",
     "--bake",
     "--playtest",
@@ -134,6 +138,7 @@ pub const HELP: &str = "\
                   the easy way to it
 --cook-far        prepare distant scenery for every map, without a window
 --cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
+--voice JSON      send speech from a file over a simulated line. Use `agentengine voice --from a.wav`
 --echo-at X,Y,Z   print how the scene sounds at a point, after at least --ticks. `agentengine echo` is easier
 --bake NAME       with --echo-at: write that echo into assets/echo/NAME.echo for a room
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
@@ -194,6 +199,7 @@ impl Args {
                     }
                     out.cook_motions = Some(set);
                 }
+                "--voice" if !cfg!(feature = "packaged") => out.voice = Some(value("its options as JSON")?),
                 "--echo-at" if !cfg!(feature = "packaged") => {
                     let text = value("a point X,Y,Z")?;
                     let numbers = text.split(',').map(|x| x.trim().parse().ok().filter(|x: &f32| x.is_finite()));
@@ -238,6 +244,7 @@ impl Args {
             (out.export.is_some(), "--export"),
             (out.cook_far, "--cook-far"),
             (out.cook_motions.is_some(), "--cook-motions"),
+            (out.voice.is_some(), "--voice"),
             (out.state.is_some(), "--state"),
         ];
         if out.echo_at.is_some()
@@ -373,7 +380,9 @@ fn an_echo_has_a_point_and_a_plain_name() {
         assert!(parse(&format!("--echo-at 1,2,3 --bake {wrong}")).unwrap_err().cause.contains("no name"), "{wrong}");
     }
     assert!(parse("--bake hall").unwrap_err().fix.contains("--echo-at"));
-    for other in ["--replay a", "--playtest {}", "--export a", "--cook-far", "--cook-motions a", "--state a"] {
+    for other in
+        ["--replay a", "--playtest {}", "--export a", "--cook-far", "--cook-motions a", "--voice {}", "--state a"]
+    {
         let fault = parse(&format!("--echo-at 1,2,3 {other}")).unwrap_err();
         assert!(fault.cause.contains(other.split(' ').next().unwrap()) && fault.fix.contains("--echo-at"), "{fault}");
     }

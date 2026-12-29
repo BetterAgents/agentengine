@@ -956,3 +956,163 @@ fn random_decode_for_sixty_seconds() {
     assert!(report.decoded > 0 && report.invalid > 0);
     eprintln!("{n} generated packets, {report:?}");
 }
+
+// One word of 20 packets for each entry of `starts`, given in packets since
+// joining. For each word the packets heard as sent or repaired, the packets'
+// worth filled while waiting, and the longest time from the end of a packet
+// at the speaker to its first sample in the ear, in ms.
+fn words(seed: u32, jitter: u32, loss: u32, starts: &[u16]) -> Vec<[usize; 3]> {
+    let mut rng = Random(seed);
+    let word = packets(20, true);
+    let mut arrivals = Vec::new();
+    for packet in
+        starts.iter().flat_map(|start| word.iter().map(move |p| Packet { number: start + p.number, ..p.clone() }))
+    {
+        let at = usize::from(packet.number) * 2 + rng.below(jitter / 10 + 1) as usize;
+        if rng.below(100) >= loss {
+            arrivals.push((at, packet));
+        }
+    }
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock::default();
+    let mut words = vec![[0; 3]; starts.len()];
+    for tick in 0..usize::from(starts[starts.len() - 1]) * 2 + 100 {
+        for (_, packet) in arrivals.iter().filter(|(at, _)| *at == tick) {
+            wire.offer(packet.clone());
+        }
+        let queued = ear.queued;
+        let before = listener.state()[0];
+        listener.step(&wire, &mut ear);
+        let now = listener.state()[0];
+        let [heard, held, delay] =
+            &mut words[starts.iter().rposition(|&start| tick >= usize::from(start) * 2).unwrap()];
+        *heard += (now.decoded + now.repaired - before.decoded - before.repaired) as usize;
+        *held += (now.held - before.held) as usize;
+        if now.decoded > before.decoded {
+            let number = listener.slots[0].played.unwrap() as usize % 65536;
+            *delay = (*delay).max(tick * 10 + queued / 48 - number * 20);
+        }
+        ear.queued = ear.queued.saturating_sub(STEP as usize);
+    }
+    words
+}
+
+/// Before the line is known a late packet is waited for, and after a silence
+/// its jitter is still known. A steady line pays nothing for either.
+#[test]
+fn the_first_word_after_joining_is_nearly_whole_and_the_one_after_a_silence_is_whole() {
+    let sum = |runs: &[Vec<[usize; 3]>], word: usize, i: usize| runs.iter().map(|run| run[word][i]).sum::<usize>();
+    let most = |runs: &[Vec<[usize; 3]>], word: usize| runs.iter().map(|run| run[word][2]).max().unwrap();
+    for (jitter, loss) in [(0, 0), (0, 12), (80, 0), (80, 12)] {
+        let runs: Vec<_> = (0..50).map(|seed| words(seed * 7919 + 1, jitter, loss, &[0, 320])).collect();
+        let heard = [0, 1].map(|word| sum(&runs, word, 0));
+        let least = runs.iter().flatten().map(|word| word[0]).min().unwrap();
+        let report = format!("jitter {jitter}, loss {loss}: {heard:?} of 1000, least {least}");
+        if jitter == 0 {
+            assert!(sum(&runs, 0, 1) <= 1 && sum(&runs, 1, 1) == 0, "{report}");
+            assert!(most(&runs, 0) <= 40 && most(&runs, 1) <= 40, "{report}");
+        } else {
+            // Without a pause inside, the second time.
+            assert_eq!(sum(&runs, 1, 1), 0, "{report}");
+            assert!(most(&runs, 0) < 150 && most(&runs, 1) < 150, "{report}");
+        }
+        if loss == 0 {
+            // Only packets that a later one has overtaken can be missing.
+            assert!(heard[0] >= 970 && heard[1] == 1000 && least >= 18, "{report}");
+        }
+    }
+}
+
+/// Each packet arrives at its tick, and the ear reads `block` samples whenever
+/// so many are due. The last report, its longest delay and the target of each tick.
+fn drive(mut arrivals: Vec<(usize, Packet)>, ticks: usize, block: usize) -> (Speaker, u32, Vec<u32>) {
+    arrivals.sort_by_key(|(at, _)| *at);
+    let mut arrivals = arrivals.into_iter().peekable();
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock { bound: Some(block + STEP as usize), ..Clock::default() };
+    let (mut due, mut most, mut targets) = (0, 0, Vec::new());
+    for tick in 0..ticks {
+        while let Some((_, packet)) = arrivals.next_if(|(at, _)| *at == tick) {
+            wire.offer(packet);
+        }
+        listener.step(&wire, &mut ear);
+        most = most.max(listener.state()[0].delay_ms);
+        targets.push(listener.state()[0].target_ms);
+        due += STEP as usize;
+        while due >= block {
+            due -= block;
+            ear.queued = ear.queued.saturating_sub(block);
+        }
+    }
+    (listener.state()[0], most, targets)
+}
+
+/// `count` packets from number `start`, each later by so many ticks.
+fn word(start: usize, count: usize, late: impl Fn(usize) -> usize) -> impl Iterator<Item = (usize, Packet)> {
+    let numbered = move |(i, p)| ((start + i) * 2 + late(i), Packet { number: (start + i) as u16, ..p });
+    packets(count, true).into_iter().enumerate().map(numbered)
+}
+
+#[test]
+fn one_late_packet_does_not_keep_the_target_up_while_only_short_words_are_said() {
+    // One packet comes 180 ms late. After seven seconds of silence follow steady words of so many packets, one
+    // every `turn`. Only a pause of more than five seconds makes the listener begin anew.
+    for (size, turn) in [(30, 350), (15, 200), (15, 240), (10, 150), (10, 200), (10, 240)] {
+        let mut all: Vec<_> = word(0, 30, |i| if i == 10 { 18 } else { 0 }).collect();
+        all.extend((0..8).flat_map(|n| word(350 + n * turn, size, |_| 0)));
+        let (_, _, targets) = drive(all, 2 * (350 + 8 * turn), 480);
+        let each: Vec<u32> = (0..8).map(|n| targets[2 * (350 + n * turn) + 16]).collect();
+        assert!(each[0] >= 100 && each[7] <= 40, "{size} packets every {turn}: {each:?}");
+        assert!(each.is_sorted_by(|a, b| a >= b), "{size} packets every {turn}: {each:?}");
+    }
+}
+
+#[test]
+fn a_target_from_before_a_silence_never_returns_once_the_line_is_learned() {
+    // After the silence come two steady seconds, then 0.2 s every 4 s.
+    let mut all: Vec<_> = word(0, 100, |i| if i % 4 == 1 { 14 } else { 0 }).collect();
+    all.extend(word(400, 100, |_| 0));
+    all.extend((0..6).flat_map(|n| word(700 + n * 200, 10, |_| 0)));
+    let (_, _, targets) = drive(all, 2 * 1950, 480);
+    let learned = targets[2 * 498];
+    let later: Vec<u32> = (0..6).map(|n| targets[2 * (700 + n * 200) + 16]).collect();
+    assert!(later.iter().all(|&target| target <= learned), "{learned}, {later:?}");
+}
+
+#[test]
+fn a_mute_while_waiting_also_discards_what_was_concealed() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock { bound: Some(960), ..Clock::default() };
+    let input = packets(20, true);
+    for tick in 0..14 {
+        if tick % 2 == 0 && tick < 8 {
+            wire.offer(input[tick / 2].clone());
+        }
+        listener.step(&wire, &mut ear);
+        ear.queued = ear.queued.saturating_sub(480);
+    }
+    assert!(listener.state()[0].filled > 0);
+    listener.set(0, 0.);
+    listener.set(0, 1.);
+    listener.step(&wire, &mut ear);
+    wire.offer(input[4].clone());
+    steps(&mut listener, &wire, &mut ear, 10);
+    assert_eq!(listener.state()[0].decoded, 0);
+}
+
+#[test]
+fn a_lost_packet_on_a_line_with_a_little_jitter_leaves_one_gap_and_no_delay() {
+    // One packet came 20 ms late. Another without repair is lost, and the next ones are there.
+    for block in [480, 1024] {
+        let run = |lose: Option<usize>| {
+            let all = packets(40, false).into_iter().enumerate().filter(|(i, _)| Some(*i) != lose);
+            drive(all.map(|(i, p)| (i * 2 + if i == 3 { 2 } else { 0 }, p)).collect(), 160, block)
+        };
+        let ((whole, before, _), (report, after, _)) = (run(None), run(Some(12)));
+        let told = format!("block {block}: {before} to {after} ms, filled {} to {}", whole.filled, report.filled);
+        assert!(report.filled <= whole.filled + 1 && after <= before + 20, "{told}");
+    }
+}
