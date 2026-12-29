@@ -29,9 +29,13 @@ pub fn all(library: &Library) -> String {
             let _ = writeln!(out, "{what}: {}", names.join(", "));
         }
     };
-    for (what, kind) in
-        [("Pictures", Kind::Texture), ("Models", Kind::Model), ("Sounds", Kind::Sound), ("Fonts", Kind::Font)]
-    {
+    for (what, kind) in [
+        ("Pictures", Kind::Texture),
+        ("Models", Kind::Model),
+        ("Sounds", Kind::Sound),
+        ("Echoes", Kind::Echo),
+        ("Fonts", Kind::Font),
+    ] {
         list(what, &library.list(kind, ""));
     }
     let folders = [

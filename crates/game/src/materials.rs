@@ -103,6 +103,11 @@ impl Materials {
         self.known.keys()
     }
 
+    /// Whether this material or the one it is like asks for `polish`. Free of the copy that `whole` makes.
+    pub(crate) fn polishes(&self, own: &Material) -> bool {
+        own.polish || own.like.as_ref().and_then(|name| self.known.get(name)).is_some_and(|base| base.polish)
+    }
+
     /// A material with all that it takes from others.
     pub fn whole<'a>(&self, own: &'a Material) -> Cow<'a, Material> {
         if names(own).next().is_none() {
@@ -289,7 +294,6 @@ impl Material {
     /// See [`hollow`].
     pub(crate) fn told(&self, value: &Value, reader: &mut Reader) {
         hollow(self.like.as_ref(), value, self, &Self::default(), &[], reader);
-        crate::look::lighting::read(self, value, reader);
     }
 }
 
