@@ -1,4 +1,4 @@
-//! A guest follows the host's joint anchors without creating any bodies.
+//! A guest of a network game shows the fall that its host simulates, without any body.
 use super::{Doll, DollPhase, DollPlan};
 use crate::library::Own;
 use crate::space::{join, unit};
@@ -6,18 +6,8 @@ use crate::{Library, Pose, Skeleton};
 use agentengine_core::{Basis, Quat, Transform3D, Vec3};
 use agentengine_world::{Entity, World};
 
-/// Handover data for a sampled figure. Offsets start at the second limb,
-/// measured in its physical parent's frame when the joint was created.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DollJoints {
-    pub offsets: Vec<Vec3>,
-    /// A child carries its own pose when the prefab root is stationary.
-    pub child: bool,
-}
-
 impl Library {
-    /// Refresh just what these remote figures carry, without advancing clips.
-    /// Include the last displayed figures for their first frame back on a clip.
+    /// Put what these figures carry at their bones, without advancing a clip.
     pub fn follow_sampled(&self, world: &mut World, figures: &[Entity]) {
         crate::attach::follow_for(world, self, |_, e| figures.contains(&e));
         crate::attach::span_for(world, self, |_, owner| owner.is_some_and(|e| figures.contains(&e)));
@@ -25,14 +15,14 @@ impl Library {
 }
 
 impl Doll {
-    /// A pose supplied by the host. A pending local fall has a start pose
-    /// instead, and a rising figure keeps local differences from its clip.
+    /// The pose comes from the host of a network game. A fall that begins here has a `start` instead,
+    /// and a figure that gets up keeps differences from its clip.
     pub fn sampled(&self) -> bool {
         self.limbs.is_empty()
             && self.start.is_none()
             && self.plan != 0
             && !self.kept.is_empty()
-            && matches!(self.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering)
+            && matches!(self.phase, DollPhase::Falling | DollPhase::Lying)
     }
 }
 
@@ -50,10 +40,10 @@ pub(super) fn apply(skeleton: &Skeleton, own: &Own, pose: &mut Pose, doll: &Doll
                 local.position = inverse * doll.hips;
             } else if let Some(parent) = limb.parent.map(usize::from).filter(|&p| p < part)
                 && let Some(up) = places.get(plan.limbs[parent].bone)
-                && let Some(&offset) = doll.guest.as_ref().and_then(|j| j.offsets.get(part - 1))
+                && let Some(&offset) = doll.anchors.get(part - 1)
             {
-                // The bone above this one in the skeleton can be unselected,
-                // or even a sibling of the physical parent.
+                // The bone above this one in the skeleton can have no limb, or be a sibling of the
+                // limb that carries it.
                 let origin = up.origin + Quat::from(doll.kept[parent]) * offset;
                 local.position = inverse * origin;
             }
@@ -76,7 +66,7 @@ mod tests {
         let mut library = Library::with_mannequin();
         library.add_graph("move", "move.toml", "[states.rest]\nclip = 'idle'\n[doll]").unwrap();
         let mut plan = library.make_doll_plan("mannequin", "move", mannequin()).unwrap();
-        let mut skeleton = library.rig("mannequin").unwrap().skeleton.clone();
+        let mut skeleton = library.rig("mannequin").unwrap().skeleton.as_ref().clone();
         skeleton.bones.truncate(4);
         skeleton.rest.bones.truncate(4);
         skeleton.rest.bones.fill(crate::Local { position: Vec3::ZERO, rotation: Quat::IDENTITY, scale: Vec3::ONE });
@@ -94,7 +84,7 @@ mod tests {
         let mut doll = Doll { phase: DollPhase::Falling, plan: plan.id, hips: Vec3::BACK, ..Doll::default() };
         let turns = [Quat::from_axis_angle(Vec3::BACK, std::f64::consts::FRAC_PI_2), Quat::IDENTITY, Quat::IDENTITY];
         doll.kept = turns.map(Quat::to_array).to_vec();
-        doll.guest = Some(Box::new(DollJoints { child: false, offsets: vec![Vec3::RIGHT, Vec3::UP] }));
+        doll.anchors = vec![Vec3::RIGHT, Vec3::UP];
         let expected = [doll.hips, doll.hips + Vec3::UP, doll.hips + Vec3::LEFT];
         let mut pose = skeleton.rest.clone();
         apply(&skeleton, &Own::of(&world, figure, &library, 1), &mut pose, &doll, &plan);
@@ -107,19 +97,14 @@ mod tests {
     }
 
     #[test]
-    fn staging_keeps_the_guest_joints_but_saves_and_hashes_omit_them() {
+    fn what_only_a_guest_has_is_in_no_save_and_no_hash() {
         let mut world = World::new();
         let figure = world.spawn("figure");
         world.insert(figure, Doll::default());
-        let saved = world.to_save();
-        let hash = state_hash(&world);
-        let joints = DollJoints { offsets: vec![Vec3::UP], child: true };
-        world.get_mut::<Doll>(figure).unwrap().guest = Some(Box::new(joints.clone()));
-        let staged = world.clone();
-        world.get_mut::<Doll>(figure).unwrap().guest = None;
-        assert_eq!(staged.get::<Doll>(figure).unwrap().guest.as_deref(), Some(&joints));
-        assert_eq!(staged.to_save(), saved);
-        assert_eq!(state_hash(&staged), hash);
+        let (saved, hash) = (world.to_save(), state_hash(&world));
+        world.get_mut::<Doll>(figure).unwrap().anchors = vec![Vec3::UP];
+        assert_eq!(world.to_save(), saved);
+        assert_eq!(state_hash(&world), hash);
     }
 
     #[test]
@@ -150,7 +135,7 @@ mod tests {
         let item = world.spawn("belt");
         let bone = &skeleton.bones[plan.limbs[0].bone].name;
         crate::attach_to_bone(&mut world, item, figure, bone).unwrap();
-        for phase in [DollPhase::Falling, DollPhase::Lying, DollPhase::Gathering] {
+        for phase in [DollPhase::Falling, DollPhase::Lying] {
             doll.phase = phase;
             world.insert(figure, doll.clone());
             library.follow_limbs(&mut world);

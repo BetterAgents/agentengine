@@ -3,8 +3,6 @@ mod fall;
 mod guest;
 mod plan;
 
-pub use guest::DollJoints;
-
 use crate::library::Own;
 use crate::machine::Machine;
 use crate::{Graph, Library, Names, Overlay, Pose, Rig};
@@ -54,8 +52,8 @@ pub struct Doll {
     pub since: u32,
     pub quiet: u32,
     pub grips: Vec<f32>,
-    /// Local differences while rising. On a sampled guest, the world
-    /// rotations in plan order while the host controls the limbs.
+    /// Differences from the pose of the clip, for getting up. On a guest that is shown the fall of
+    /// its host, the rotations of the limbs in the world, in plan order.
     pub kept: Vec<[f32; 4]>,
     pub hips: Vec3,
     pub clip: String,
@@ -75,9 +73,9 @@ pub struct Doll {
     /// A physics event waiting for the animator to clear the preceding tick.
     #[reflect(added, memory)]
     pub notice: String,
-    /// Only for presenting a remote pose. Never part of a save or a state hash.
+    /// Only on such a guest: where each limb after the first sits on its parent, in the frame of the parent.
     #[reflect(skip)]
-    pub guest: Option<Box<DollJoints>>,
+    pub anchors: Vec<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]

@@ -148,16 +148,12 @@ impl<G: Multiplayer> Plan<G> {
                 if world.get::<Owner>(entity) != Some(&Owner(peer)) {
                     continue;
                 }
-                // The reliable handover cuts the old motor. Do not depend on
-                // a lossy "stop" checkpoint, or wake a sleeping root at 20 Hz.
-                if kind.limp(world, entity)? {
-                    continue;
-                }
                 if packet.is_some() {
                     return Err(Fault::new(format!("player {peer} has two predicted roots"))
                         .fix("give a player one motor and interpolate their other roots"));
                 }
-                let bytes = (rule.capture)(game, entity)?.unwrap_or_default();
+                let down = super::doll::is_down(world, entity);
+                let bytes = if down { None } else { (rule.capture)(game, entity)? }.unwrap_or_default();
                 packet = Some(encode(OWNER, tick, &Checkpoint { revision, grant, id, bytes })?);
             }
         }
@@ -273,7 +269,7 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         {
             return Ok(false);
         }
-        if !replica.local.contains_key(&sample.id) || replica.dolls.contains_key(&sample.id) {
+        if !replica.local.contains_key(&sample.id) {
             return Err(malformed());
         }
         self.newest = Some((tick, sample));

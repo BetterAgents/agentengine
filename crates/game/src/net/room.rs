@@ -1,5 +1,5 @@
 use super::messages::{self, Emitted, Inbox, Requests};
-use super::replicate::{Objects, Projection, Replica, SAMPLE};
+use super::replicate::{Objects, Projection, Replica};
 use super::{HOST, Multiplayer, PLAYERS, PeerId, Plan, Wire};
 use super::{
     motion::{self, OwnerMotion},
@@ -9,8 +9,11 @@ use crate::any::Commands;
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
-use agentengine_net::{Arrival, History, Inputs, SNAPSHOT, decode, encode, stream::malformed};
+use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode, stream::malformed};
 use std::collections::BTreeMap;
+
+const SAMPLE: u8 = 3;
+use agentengine_net::Arrival;
 
 mod scenery;
 
@@ -240,7 +243,7 @@ impl<G: Multiplayer> Authority<G> {
             peer.changed = false;
         }
         let before = view.revision;
-        if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts, session.tick)? {
+        if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts)? {
             let mut packet = vec![messages::CHANGES];
             session.tick.0.write(&mut packet)?;
             view.revision.write(&mut packet)?;
@@ -275,57 +278,12 @@ impl<G: Multiplayer> Authority<G> {
             out.datagrams.push(packet);
         }
         if !baseline && sample_now {
-            for (kind, bytes) in view.samples(&self.objects, game, &self.plan, id, session.tick)? {
-                if kind == super::doll::KIND {
-                    if share_snapshot(&mut out.datagrams[0], &bytes)? {
-                        continue;
-                    }
-                    let header = STANDALONE | view.revision as u16;
-                    out.datagrams.push(encode(kind, session.tick, &Sample { header, bytes })?);
-                } else {
-                    out.datagrams.push(encode(kind, session.tick, &Sample { header: view.revision, bytes })?);
-                }
+            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick)? {
+                out.datagrams.push(encode(SAMPLE, session.tick, &Sample { revision: view.revision, bytes })?);
             }
         }
         Ok(out)
     }
-}
-
-// Immediately after the standard version, kind and tick:
-// 0 + length:15, full revision, poses, arrival, view
-// 1 + revision:15, poses (the view travels in its own full packet).
-// Baselines and rooms without moving figures keep their original bytes.
-const STANDALONE: u16 = 1 << 15;
-const PREFIX: usize = 10;
-
-fn share_snapshot(snapshot: &mut Vec<u8>, poses: &[u8]) -> Result<bool> {
-    if snapshot.get(1) != Some(&SNAPSHOT)
-        || snapshot.len() < PREFIX + 8
-        || snapshot.len() + 2 + poses.len() > agentengine_net::DATAGRAM
-    {
-        return Ok(false);
-    }
-    let body = snapshot.split_off(PREFIX);
-    snapshot[1] = super::doll::KIND;
-    (poses.len() as u16).write(snapshot)?;
-    snapshot.extend_from_slice(&body[..8]);
-    snapshot.extend_from_slice(poses);
-    snapshot.extend_from_slice(&body[8..]);
-    Ok(true)
-}
-
-/// Compare the complete packet, preserving only the already validated
-/// samples when reconstructing the view from the guest.
-pub(super) fn same_snapshot(mut rebuilt: Vec<u8>, packet: &[u8]) -> Result<bool> {
-    if packet.get(1) == Some(&super::doll::KIND) {
-        let mut body = packet.get(PREFIX..).ok_or_else(malformed)?;
-        let len = u16::read(&mut body)?;
-        agentengine_net::take(&mut body, 8)?;
-        if !share_snapshot(&mut rebuilt, agentengine_net::take(&mut body, usize::from(len))?)? {
-            return Ok(false);
-        }
-    }
-    Ok(rebuilt == packet)
 }
 
 struct Snapshot<T> {
@@ -353,18 +311,18 @@ pub(super) fn snapshot<G: Multiplayer>(
     encode(SNAPSHOT, session.tick, &Snapshot { revision, arrival, view: session.state.game.view_for(peer) })
 }
 
-struct Sample<H = u64> {
-    header: H,
+struct Sample {
+    revision: u64,
     bytes: Vec<u8>,
 }
-impl<H: Wire> Wire for Sample<H> {
+impl Wire for Sample {
     fn write(&self, out: &mut Vec<u8>) -> Result {
-        self.header.write(out)?;
+        self.revision.write(out)?;
         out.extend(&self.bytes);
         Ok(())
     }
     fn read(bytes: &mut &[u8]) -> Result<Self> {
-        Ok(Self { header: H::read(bytes)?, bytes: std::mem::take(bytes).to_vec() })
+        Ok(Self { revision: u64::read(bytes)?, bytes: std::mem::take(bytes).to_vec() })
     }
 }
 
@@ -416,7 +374,7 @@ impl<G: Multiplayer> Client<G> {
         self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
         session.state.game.present(self.id);
         if !plan.kinds.is_empty() {
-            self.vis.show(session, plan, &self.replica, self.motion.entity(), now, delay);
+            self.vis.show(session, plan, &mut self.replica, self.motion.entity(), now, delay);
         }
         self.scenery.present(session, self.id)?;
         self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;
@@ -505,7 +463,7 @@ impl<G: Multiplayer> Client<G> {
         }
         if packet.get(1) == Some(&SAMPLE) {
             let (tick, value) = decode::<Sample>(SAMPLE, packet)?;
-            if self.replica.revision != value.header
+            if self.replica.revision != value.revision
                 || !self.replica.sample(
                     session.state.game.world_mut().ok_or_else(malformed)?,
                     plan,
@@ -517,34 +475,7 @@ impl<G: Multiplayer> Client<G> {
             }
             return Ok(());
         }
-        let (tick, snapshot) = if packet.get(1) == Some(&super::doll::KIND) {
-            let (tick, value) = decode::<Sample<u16>>(super::doll::KIND, packet)?;
-            if value.header & STANDALONE != 0 {
-                if !self.replica.accepts_pose(tick, value.header & !STANDALONE, self.confirmed)
-                    || !super::doll::receive(&mut self.replica.dolls, tick, &value.bytes)?
-                {
-                    self.obsolete += 1;
-                }
-                return Ok(());
-            }
-            let mut body = value.bytes.as_slice();
-            let revision = u64::read(&mut body)?;
-            if self.replica.revision != revision {
-                self.obsolete += 1;
-                return Ok(());
-            }
-            let poses = agentengine_net::take(&mut body, usize::from(value.header))?;
-            // Validate the entire tail before adding anything to the tracks.
-            let arrival = Arrival::read(&mut body)?;
-            let view = G::View::read(&mut body)?;
-            if !body.is_empty() {
-                return Err(malformed());
-            }
-            super::doll::receive(&mut self.replica.dolls, tick, poses)?;
-            (tick, Snapshot { revision, arrival, view })
-        } else {
-            decode::<Snapshot<G::View>>(SNAPSHOT, packet)?
-        };
+        let (tick, snapshot) = decode::<Snapshot<G::View>>(SNAPSHOT, packet)?;
         if snapshot.revision != self.replica.revision || self.confirmed.is_some_and(|old| old >= tick) {
             self.obsolete += 1;
             return Ok(());

@@ -24,7 +24,6 @@ pub(super) enum When {
     Spawn,
     Change,
     Sample,
-    Doll,
 }
 
 type Encode = Box<dyn Fn(&World, Entity, &Names) -> Result<Vec<u8>>>;
@@ -79,7 +78,6 @@ pub struct Prefab {
     pub(super) mark: fn(&mut World, Entity),
     pub(super) visible: fn(&World, Entity, PeerId) -> bool,
     pub(super) fields: Vec<Field>,
-    pub(super) doll: Option<String>,
 }
 impl Prefab {
     /// Filter before sending any part of the root, including its identifier in a reference.
@@ -166,17 +164,6 @@ impl<G: Multiplayer> Plan<G> {
             for field in &kind.fields {
                 unique(&mut fields, field.name, kind.marker)?;
             }
-            if kind.doll.is_some()
-                && !kind.fields.iter().any(|f| f.when == When::Sample && f.name == agentengine_world::Transform::NAME)
-            {
-                return Err(Fault::new(format!("no sampled transform for doll on `{}`", kind.marker))
-                    .fix("register .sample::<Transform>() alongside .doll() on the moving root"));
-            }
-            if kind.doll.as_ref().is_some_and(|part| !part.is_empty()) && kind.prefab.is_none() {
-                return Err(Fault::new(format!("no guest prefab for doll part on `{}`", kind.marker)).fix(
-                    "register the same prefab with plan.prefab, or put the animator on the root and use .doll()",
-                ));
-            }
         }
         for (what, types) in [
             ("request", plan.requests.iter().map(|r| r.name).collect::<Vec<_>>()),
@@ -252,7 +239,6 @@ impl<G: Multiplayer> Plan<G> {
             },
             visible: |_, _, _| true,
             fields: Vec::new(),
-            doll: None,
         });
         self.kinds.last_mut().expect("just added")
     }
@@ -272,6 +258,8 @@ impl<G: Multiplayer> Plan<G> {
             "host 1 owns state, net_owner names the player supplying movement".into(),
             "input and view use datagrams, requests to the host and events to guests are reliable".into(),
             "Spawn and Change are ordered, Sample uses absolute datagrams every third tick".into(),
+            "a figure of a root that goes limp is sent without registration, and its owner predicts nothing until it stands"
+                .into(),
             format!(
                 "limits {} players, {} visible roots, {} bytes per datagram, {} per reliable frame",
                 agentengine_net::PLAYERS,

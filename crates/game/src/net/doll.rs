@@ -1,826 +1,463 @@
-//! Physical limbs belong to the host. The reliable root carries the pose at each
-//! handover. Between handovers every datagram refers to that same reliable pose.
-use super::plan::{Field, When};
-use super::{Prefab, Wire};
-use agentengine_animation::doll::DollJoints;
-use agentengine_animation::{Animator, Doll, DollPhase, Limb};
+//! Guests see the fall that the host simulates. No game registers it: a replicated root that is limp,
+//! itself or in one of its parts, gets these bytes beside its fields, and every other root gets none.
+//!
+//! The start, the pose in which the body comes to rest and the end are reliable. While it moves, each sample
+//! of the root carries a complete pose, so that no packet depends on another one that can be lost.
+use super::plan::{Local, NetId};
+use crate::library::Library;
+use agentengine_animation::{Animator, Doll, DollPhase};
 use agentengine_core::{Fault, Quat, Result, Tick, Vec3, closest};
-use agentengine_net::stream::malformed;
-use agentengine_reflect::Component;
+use agentengine_net::predict::INTERVAL;
+use agentengine_net::stream::{get, malformed, put};
+use agentengine_net::{Wire, take};
 use agentengine_scene::Origin;
-use agentengine_sim::StateHash;
 use agentengine_world::{Entity, Transform, World};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
-pub(super) const KIND: u8 = 41;
+/// Follows the registered fields in a sample. A root has fewer than 255 of them.
+pub(super) const FIELD: u8 = u8::MAX;
 const LIMBS: usize = 24;
 
-impl Prefab {
-    /// Replicate a fall on this root, alongside `.sample::<Transform>()`.
-    /// Give the guest the same animator and graph in its prefab. Only the host
-    /// needs limbs, colliders or a solver. Prediction resumes when it gets up.
-    ///
-    /// The host supplies the physical limbs in the doll plan. Other bones keep
-    /// the guest's local animation. Their poses and attachments can differ if
-    /// the peers have different clip times, layer weights or grip targets.
-    /// A mapped descendant still follows its physical parent across such a bone.
-    pub fn doll(&mut self) -> &mut Self {
-        self.doll_on("")
-    }
+// What a reliable message says.
+const END: u8 = 0;
+const START: u8 = 1;
+const REST: u8 = 2;
 
-    /// As for [`doll`](Self::doll), with the animator on a direct prefab part.
-    /// Use `.doll_on("figure")` for `[parts.figure]`, even on unnamed copies.
-    pub fn doll_on(&mut self, part: &str) -> &mut Self {
-        self.doll = Some(part.to_owned());
-        let source = part.to_owned();
-        let target = part.to_owned();
-        let prefab = self.prefab.is_some();
-        self.fields.push(Field {
-            name: Doll::NAME,
-            format: format!(
-                "DollPose v3 on {part:?}: phase:2 count:6, child identity u64 and transform, flags, plan u64, \
-                 hips 3xf32, joint anchors u32, turns u32. Rest: hips and carrier 6xf32, turns u32. \
-                 20 Hz kind 41: length and revision u64 with snapshot, else revision u15, \
-                 slot u8, hips and ground 4xi16 mm, turns u24 (u18 above 19 limbs)"
-            ),
-            when: When::Doll,
-            private: false,
-            encode: Box::new(move |world, root, _| encode_pose(world, root, &source, prefab)),
-            decode: Box::new(move |bytes| decode_pose(bytes, &target, prefab)),
-        });
-        self
-    }
+// Bits for each of the three numbers of a rotation. With 7 a moving limb is less than 1.6 degrees off, with 10 a
+// resting one less than 0.2.
+const MOVING: u32 = 7;
+const RESTING: u32 = 10;
 
-    pub(super) fn limp(&self, world: &World, root: Entity) -> Result<bool> {
-        Ok(self.active(world, root)?.is_some())
-    }
-
-    fn active<'a>(&self, world: &'a World, root: Entity) -> Result<Option<(Entity, &'a Doll)>> {
-        let Some(part) = self.doll.as_deref() else { return Ok(None) };
-        let Some(entity) = binding(world, root, part, self.prefab.is_some())? else { return Ok(None) };
-        Ok(selected(world, entity).map(|d| (entity, d)))
-    }
+/// What stays the same until the figure gets up.
+struct Fall {
+    /// The name of the figure among the parts of the root. Empty for the root itself.
+    part: String,
+    plan: u64,
+    /// Where each limb after the first sits on its parent.
+    anchors: Vec<Vec3>,
 }
 
-// A guest prefab is anonymous and can occupy entirely different entity
-// indices. Origin retains its part names even on an unnamed instance.
-fn part_name(world: &World, root: Entity, entity: Entity) -> Option<&str> {
-    let base = world.get::<Origin>(root)?;
-    let child = world.get::<Origin>(entity)?;
-    if base.group != child.group {
-        return None;
-    }
-    if base.name.is_empty() {
-        Some(child.name.as_str())
-    } else {
-        child.name.strip_prefix(&base.name)?.strip_prefix('.')
-    }
-}
-
-fn missing(world: &World, root: Entity, part: &str) -> Fault {
-    let near = closest(part, world.children(root).iter().copied().filter_map(|e| part_name(world, root, e)));
-    Fault::new(format!("{} needs one direct prefab part `{part}` for its doll", world.label(root)))
-        .fix(format!("use the same part in both prefabs and .doll_on. {near}"))
-}
-
-fn lookup(world: &World, root: Entity, part: &str) -> Result<Option<Entity>> {
-    if part.is_empty() {
-        return Ok(Some(root));
-    }
-    let mut matching = world.children(root).iter().copied().filter(|&e| part_name(world, root, e) == Some(part));
-    let found = matching.next();
-    if matching.next().is_some() {
-        return Err(missing(world, root, part));
-    }
-    Ok(found)
-}
-
-fn figure(world: &World, root: Entity, part: &str) -> Result<Entity> {
-    lookup(world, root, part)?.ok_or_else(|| missing(world, root, part))
-}
-
-// Losing the selected child or its animator cancels the authority's fall.
-// A clear must be encodable even after the entity itself has gone away.
-fn binding(world: &World, root: Entity, part: &str, prefab: bool) -> Result<Option<Entity>> {
-    Ok(lookup(world, root, part)?.filter(|&e| !prefab || world.has::<Animator>(e)))
-}
-
-const CHILD: u8 = 1;
-const JOINTS: u8 = 2;
-const ANIMATOR: u8 = 4;
-
-fn encode_pose(world: &World, root: Entity, part: &str, prefab: bool) -> Result<Vec<u8>> {
-    let Some(entity) = binding(world, root, part, prefab)? else { return Ok(vec![0]) };
-    let mut bytes = vec![0];
-    if entity != root {
-        identity(world, entity, part)?.write(&mut bytes)?;
-        // Keep the child's final local placement on release as well.
-        world.get::<Transform>(entity).copied().write(&mut bytes)?;
-    }
-    let Some(doll) = selected(world, entity) else { return Ok(bytes) };
-    let phase = match doll.phase {
-        DollPhase::Falling => 1,
-        DollPhase::Lying => 2,
-        DollPhase::Gathering => 3,
-        _ => return Err(malformed()),
-    };
-    let pose = DollPose::of(world, entity, doll)?;
-    let child = carrier(world, root, entity, doll) != root;
-    let offsets = offsets(world, doll)?;
-    let flags = (u8::from(child) * CHILD)
-        | (u8::from(!offsets.is_empty()) * JOINTS)
-        | (u8::from(world.has::<Animator>(entity)) * ANIMATOR);
-    bytes[0] = (pose.turns.len() as u8) << 2 | phase;
-    flags.write(&mut bytes)?;
-    doll.plan.write(&mut bytes)?;
-    pose.hips.write(&mut bytes)?;
-    for offset in offsets {
-        pack_offset(offset)?.write(&mut bytes)?;
-    }
-    for turn in pose.turns {
-        pack(turn.into())?.write(&mut bytes)?;
-    }
-    Ok(bytes)
-}
-
-fn decode_pose(mut bytes: &[u8], part: &str, prefab: bool) -> Result<super::plan::Change> {
-    let tag = u8::read(&mut bytes)?;
-    let part = part.to_owned();
-    let absent = tag == 0 && bytes.is_empty();
-    let expected = (!part.is_empty() && !absent).then(|| u64::read(&mut bytes)).transpose()?;
-    let place = expected.map(|_| Option::<Transform>::read(&mut bytes)).transpose()?;
-    let pose = if tag == 0 {
-        if !bytes.is_empty() {
-            return Err(malformed());
-        }
-        None
-    } else {
-        let count = usize::from(tag >> 2);
-        let phase = match tag & 3 {
-            1 => DollPhase::Falling,
-            2 => DollPhase::Lying,
-            3 => DollPhase::Gathering,
-            _ => return Err(malformed()),
-        };
-        let flags = u8::read(&mut bytes)?;
-        let child = flags & CHILD != 0;
-        let animated = flags & ANIMATOR != 0;
-        let plan = u64::read(&mut bytes)?;
-        let hips = Vec3::read(&mut bytes)?;
-        if !(1..=LIMBS).contains(&count)
-            || plan == 0
-            || flags & !(CHILD | JOINTS | ANIMATOR) != 0
-            || (child && part.is_empty())
-            || (prefab && !animated)
-            || (count == 1 && flags & JOINTS != 0)
-        {
-            return Err(malformed());
-        }
-        let joints = if flags & JOINTS == 0 { 0 } else { count - 1 };
-        if bytes.len() != (count + joints) * 4 {
-            return Err(malformed());
-        }
-        let offsets = (0..joints).map(|_| unpack_offset(u32::read(&mut bytes)?)).collect::<Result<Vec<_>>>()?;
-        let mut kept = Vec::with_capacity(count);
-        while !bytes.is_empty() {
-            kept.push(unpack(u32::read(&mut bytes)?)?.to_array());
-        }
-        let guest = Some(Box::new(DollJoints { child, offsets }));
-        Some((Doll { phase, plan, hips, kept, guest, ..Doll::default() }, animated))
-    };
-    Ok(Box::new(move |world, root, _| {
-        if absent {
-            if let Some(entity) = lookup(world, root, &part)? {
-                world.remove::<Doll>(entity);
-            }
-            return Ok(());
-        }
-        let entity = figure(world, root, &part)?;
-        if let Some(key) = expected
-            && identity(world, entity, &part)? != key
-        {
-            return Err(Fault::new(format!("different doll animator on prefab part `{part}`"))
-                .fix("use the same model and graph on the host and guest and rejoin"));
-        }
-        if matches!(pose, Some((_, true))) && !world.has::<Animator>(entity) {
-            return Err(Fault::new(format!("{} has no animator for the host's doll", world.label(entity)))
-                .fix("give the guest prefab the same model and animation graph as the host"));
-        }
-        if let Some(place) = place {
-            if let Some(t) = place {
-                world.insert(entity, t);
-            } else {
-                world.remove::<Transform>(entity);
-            }
-        }
-        if let Some((doll, _)) = pose {
-            world.insert(entity, doll);
-        } else {
-            world.remove::<Doll>(entity);
-        }
-        Ok(())
-    }))
-}
-
-// A guest might have no physics code at all. The reliable handover tells
-// it which entity the host's physics moves, even after losing its motor.
-fn carrier(world: &World, root: Entity, figure: Entity, doll: &Doll) -> Entity {
-    if let Some(guest) = &doll.guest {
-        return if guest.child { figure } else { root };
-    }
-    #[cfg(feature = "physics")]
-    if !world.has::<crate::physics::Character>(figure) && world.has::<crate::physics::Character>(root) {
-        return root;
-    }
-    #[cfg(not(feature = "physics"))]
-    let _ = world;
-    figure
-}
-
-fn offsets(world: &World, doll: &Doll) -> Result<Vec<Vec3>> {
-    if let Some(guest) = &doll.guest {
-        return Ok(guest.offsets.clone());
-    }
-    #[cfg(feature = "physics")]
-    if doll.limbs.get(1).is_some_and(|&limb| world.has::<crate::physics::Joint>(limb)) {
-        return doll
-            .limbs
-            .iter()
-            .skip(1)
-            .map(|&limb| {
-                world.get::<crate::physics::Joint>(limb).and_then(|joint| joint.to_anchor).ok_or_else(|| {
-                    Fault::new(format!("{} has lost its joint anchor", world.label(limb)))
-                        .fix("keep every joint of the doll intact until the fall ends")
-                })
-            })
-            .collect();
-    }
-    #[cfg(not(feature = "physics"))]
-    let _ = world;
-    Ok(Vec::new())
-}
-
-// Three signed ten-bit coordinates with a common power of four. A joint
-// shorter than half a metre gets sub-millimetre steps. The largest scale
-// accommodates a separation of just under 32 metres on each axis.
-fn pack_offset(offset: Vec3) -> Result<u32> {
-    for scale in 0..4 {
-        let factor = (1024 >> (2 * scale)) as f32;
-        let values = offset.to_array().map(|v| (v * factor).round());
-        if values.iter().all(|v| (-511. ..=511.).contains(v)) {
-            let mut word = scale;
-            for v in values {
-                word = (word << 10) | (v as i32 + 511) as u32;
-            }
-            return Ok(word);
-        }
-    }
-    Err(Fault::new("a doll joint exceeds the 32 metre network range")
-        .fix("use finite joint offsets shorter than 32 metres"))
-}
-
-fn unpack_offset(mut word: u32) -> Result<Vec3> {
-    let mut values = [0.; 3];
-    for v in values.iter_mut().rev() {
-        let code = word & 1023;
-        if code == 1023 {
-            return Err(malformed());
-        }
-        *v = code as f32 - 511.;
-        word >>= 10;
-    }
-    let [x, y, z] = values;
-    Ok(Vec3::new(x, y, z) / f64::from(1024 >> (2 * word)))
-}
-
-fn identity(world: &World, figure: Entity, part: &str) -> Result<u64> {
-    let animator = world.get::<Animator>(figure).ok_or_else(|| {
-        Fault::new(format!("doll part `{part}` has no animator"))
-            .fix("give the part a model and animation graph in its prefab")
-    })?;
-    let mut hash = StateHash::new();
-    for name in [part, &animator.model, &animator.graph] {
-        hash.bytes(name.as_bytes());
-    }
-    Ok(hash.finish())
-}
-
-// A pending request has neither limbs nor rotations. Rising uses kept for local
-// differences and has already returned control to the character.
-fn selected(world: &World, entity: Entity) -> Option<&Doll> {
-    let doll = world.get::<Doll>(entity)?;
-    (doll.physical() || doll.sampled()).then_some(doll)
-}
-
-fn limb(world: &World, figure: Entity, part: usize, entity: Entity) -> Result<&Transform> {
-    world
-        .get::<Transform>(entity)
-        .filter(|_| world.get::<Limb>(entity) == Some(&Limb { of: figure, part: part as u16 }))
-        .ok_or_else(|| {
-            Fault::new(format!("{} is missing limb {part}", world.label(figure)))
-                .fix("keep the figure's limbs in plan order until it gets up, or remove the doll")
-        })
-}
-
-#[derive(Clone)]
-struct DollPose {
+#[derive(PartialEq)]
+struct Pose {
+    lying: bool,
     hips: Vec3,
     turns: Vec<[f32; 4]>,
+    /// Where a part stands on its root. Its physics moves it with the hips.
+    place: Option<Vec3>,
 }
 
-impl DollPose {
-    fn count(world: &World, entity: Entity, doll: &Doll) -> Result<usize> {
-        let count = if doll.limbs.is_empty() { doll.kept.len() } else { doll.limbs.len() };
-        if doll.plan == 0 || !(1..=LIMBS).contains(&count) {
-            return Err(Fault::new(format!("{} has an invalid doll plan with {count} limbs", world.label(entity)))
-                .fix("create the doll from a loaded plan with 1 to 24 limbs"));
-        }
-        Ok(count)
-    }
-
-    fn of(world: &World, entity: Entity, doll: &Doll) -> Result<Self> {
-        Self::count(world, entity, doll)?;
-        if doll.limbs.is_empty() {
-            return Ok(Self { hips: doll.hips, turns: doll.kept.clone() });
-        }
-        let hips = limb(world, entity, 0, doll.limbs[0])?.position;
-        let turns = doll
-            .limbs
-            .iter()
-            .enumerate()
-            .map(|(i, &e)| Ok(limb(world, entity, i, e)?.rotation.to_array()))
-            .collect::<Result<_>>()?;
-        Ok(Self { hips, turns })
+impl Pose {
+    fn of(world: &World, root: Entity, figure: Entity, doll: &Doll) -> Option<Self> {
+        let limbs = doll.limbs.iter().map(|&limb| world.get::<Transform>(limb)).collect::<Option<Vec<_>>>()?;
+        let hips = limbs.first().filter(|_| limbs.len() <= LIMBS)?.position;
+        let place = world.get::<Transform>(figure).filter(|_| figure != root).map(|t| t.position);
+        let known = hips.is_finite() && place.is_none_or(Vec3::is_finite);
+        let turns = limbs.iter().map(|t| t.rotation.to_array()).collect();
+        known.then_some(Self { lying: doll.phase == DollPhase::Lying, hips, turns, place })
     }
 }
 
-// Smallest three, divided by the largest. Its sign disappears with the
-// division. Leave that component strictly largest on the reliable wire so
-// decoding and encoding again gives identical bytes even at a tie.
-fn ratios(q: Quat) -> Result<(u32, [f32; 3])> {
-    if !q.is_normalized() {
-        return Err(Fault::new("a doll limb has no unit rotation").fix("normalize limb transforms before sending them"));
-    }
-    let mut values = q.to_array();
-    let mut largest = 0;
-    for i in 1..4 {
-        if values[i].abs() > values[largest].abs() {
-            largest = i;
-        }
-    }
-    values.swap(largest, 3);
-    let [x, y, z, w] = values;
-    Ok((largest as u32, [x / w, y / w, z / w]))
+/// One figure that is down on the host. All guests share it.
+pub(super) struct Body {
+    limbs: (Entity, Entity),
+    fall: Fall,
+    pose: Pose,
+    /// Grows with each change of the pose.
+    moves: u64,
+    /// The last tick has changed nothing.
+    still: bool,
 }
 
-fn turn(largest: u32, [x, y, z]: [f32; 3]) -> Quat {
-    let mut values = [x, y, z, 1.];
-    values.swap(largest as usize, 3);
-    Quat::from(values).normalized()
-}
-
-fn pack(q: Quat) -> Result<u32> {
-    let (mut word, values) = ratios(q)?;
-    for v in values {
-        let code = (v * 511.5).round().clamp(-511., 511.) as i32 + 511;
-        word = (word << 10) | code as u32;
-    }
-    Ok(word)
-}
-
-fn unpack(mut word: u32) -> Result<Quat> {
-    let mut values = [0.; 3];
-    for v in values.iter_mut().rev() {
-        let code = word & 1023;
-        if code == 1023 {
-            return Err(malformed());
-        }
-        *v = (code as f32 - 511.) / 511.5;
-        word >>= 10;
-    }
-    Ok(turn(word, values))
-}
-
-// Use two interleaved grids on a cube face. The curve
-// r = s sqrt(3 + s²) / 2 puts more points near the middle, where a step
-// in the ratios covers a larger angle. A large rig gets five bits per
-// axis during motion. Both handovers always keep ten bits per axis.
-fn axis_bits(count: usize) -> u32 {
-    if count <= 19 { 7 } else { 5 }
-}
-
-fn moving(q: Quat, bits: u32) -> Result<u32> {
-    let (largest, values) = ratios(q)?;
-    let last = ((1 << bits) - 1) as f32;
-    let point = values.map(|r| {
-        let s = r * (8. / ((9. + 16. * r * r).sqrt() + 3.)).sqrt();
-        (s + 1.) * (last / 2.)
-    });
-    // The half-step grid wins when the sum of the three squared errors
-    // falls, i.e. sum((0.5 - d)^2 - d^2) = 0.75 - sum(d) < 0.
-    let half = point.iter().map(|v| (v - v.round()).abs()).sum::<f32>() > 0.75;
-    let mut word = (largest << 1) | u32::from(half);
-    for x in point {
-        let code = if half { x.floor().min(last - 1.) } else { x.round() };
-        word = (word << bits) | code as u32;
-    }
-    Ok(word)
-}
-
-fn read_moving(mut word: u32, bits: u32) -> Result<Quat> {
-    let last = (1 << bits) - 1;
-    let half = word & (1 << (3 * bits)) != 0;
-    let mut values = [0.; 3];
-    for v in values.iter_mut().rev() {
-        let code = word & last;
-        if half && code == last {
-            return Err(malformed());
-        }
-        let s = (code as f32 + if half { 0.5 } else { 0. }) / (last as f32 / 2.) - 1.;
-        *v = s * (3. + s * s).sqrt() * 0.5;
-        word >>= bits;
-    }
-    Ok(turn(word >> 1, values))
-}
-
-fn write_turns(bytes: &mut Vec<u8>, turns: &[[f32; 4]]) -> Result {
-    let bits = axis_bits(turns.len());
-    let width = 3 * bits + 3;
-    let (mut word, mut used) = (0u32, 0);
-    for &rotation in turns {
-        word |= moving(rotation.into(), bits)? << used;
-        used += width;
-        while used >= 8 {
-            bytes.push(word as u8);
-            word >>= 8;
-            used -= 8;
-        }
-    }
-    if used != 0 {
-        bytes.push(word as u8);
-    }
-    Ok(())
-}
-
-fn read_turns(bytes: &mut &[u8], count: usize) -> Result<Vec<[f32; 4]>> {
-    let bits = axis_bits(count);
-    let width = 3 * bits + 3;
-    let (mut word, mut used) = (0u32, 0);
-    let mut turns = Vec::with_capacity(count);
-    for _ in 0..count {
-        while used < width {
-            word |= u32::from(u8::read(bytes)?) << used;
-            used += 8;
-        }
-        turns.push(read_moving(word & ((1 << width) - 1), bits)?.to_array());
-        word >>= width;
-        used -= width;
-    }
-    if word != 0 {
-        return Err(malformed());
-    }
-    Ok(turns)
-}
-
-/// A reliable pose is the origin for every sample until the next cut.
-/// No datagram refers to another datagram. Moving more than 32 metres
-/// just sends a new reliable origin, even in the middle of a fall.
+/// What one guest has been sent about a body.
 #[derive(Clone, Copy)]
-pub(super) struct Anchor {
-    tick: Tick,
-    root: Entity,
-    figure: Entity,
-    carrier: Entity,
-    first_limb: Option<Entity>,
-    root_place: Option<Transform>,
-    figure_place: Option<Transform>,
-    phase: DollPhase,
-    plan: u64,
-    count: usize,
-    hips: Vec3,
-    ground: f32,
-    rest: Option<u64>,
+pub(super) struct Sent {
+    limbs: (Entity, Entity),
+    safe: u64,
+    latest: u64,
 }
 
-impl Anchor {
-    pub fn figure(&self) -> Entity {
-        self.figure
+/// Read once after each step. One root shows one body.
+pub(super) fn bodies(
+    world: &World,
+    mut before: BTreeMap<Entity, Body>,
+    is_root: impl Fn(Entity) -> bool,
+) -> BTreeMap<Entity, Body> {
+    let mut now = BTreeMap::new();
+    for (figure, doll) in world.all::<Doll>().filter(|(_, doll)| doll.physical()) {
+        let mut above = std::iter::successors(Some(figure), |&e| world.parent(e));
+        let Some(root) = above.find(|&e| is_root(e)).filter(|root| !now.contains_key(root)) else { continue };
+        let Some(pose) = Pose::of(world, root, figure, doll) else { continue };
+        let limbs = (figure, doll.limbs[0]);
+        let body = match before.remove(&root).filter(|body| body.limbs == limbs) {
+            Some(mut body) => {
+                body.still = body.pose == pose;
+                body.moves += u64::from(!body.still);
+                Body { pose, ..body }
+            }
+            None => {
+                let anchors = doll.limbs[1..].iter().map(|&limb| anchor(world, limb)).collect();
+                let fall = Fall { part: part(world, root, figure).to_owned(), plan: doll.plan, anchors };
+                Body { limbs, fall, pose, moves: 0, still: false }
+            }
+        };
+        now.insert(root, body);
     }
+    now
+}
 
-    pub fn of(world: &World, root: Entity, kind: &Prefab, tick: Tick) -> Result<Option<Self>> {
-        let Some((figure, d)) = kind.active(world, root)? else {
+#[cfg(feature = "physics")]
+fn anchor(world: &World, limb: Entity) -> Vec3 {
+    world.get::<crate::physics::Joint>(limb).and_then(|joint| joint.to_anchor).unwrap_or_default()
+}
+#[cfg(not(feature = "physics"))]
+fn anchor(_: &World, _: Entity) -> Vec3 {
+    Vec3::ZERO
+}
+
+/// Whether a figure of this root is down or getting up. Its player gives no input then that a guest could replay.
+pub(super) fn is_down(world: &World, root: Entity) -> bool {
+    world
+        .all::<Doll>()
+        .filter(|(_, doll)| doll.phase != DollPhase::Held || doll.start.is_some())
+        .any(|(figure, _)| std::iter::successors(Some(figure), |&e| world.parent(e)).any(|e| e == root))
+}
+
+impl Body {
+    /// The reliable message that a guest needs after this tick, if any, and whether it begins a fall. `cut` for
+    /// a root that is new to the guest, or that did not move to its place but was put there.
+    pub fn reliable(&self, sent: Option<Sent>, cut: bool, cuts: &[Entity]) -> Result<Option<(Vec<u8>, Sent, bool)>> {
+        let sent = sent.filter(|sent| !cut && sent.limbs == self.limbs && !cuts.contains(&self.limbs.0));
+        if sent.is_some_and(|sent| !self.still || sent.safe == self.moves) {
             return Ok(None);
-        };
-        let carrier = carrier(world, root, figure, d);
-        let count = DollPose::count(world, figure, d)?;
-        let hips = if let Some(&first) = d.limbs.first() { limb(world, figure, 0, first)?.position } else { d.hips };
-        // A small nudge can settle again in the same step. Keep the final
-        // reliable pose current even when the phase did not change.
-        let rest = if d.phase == DollPhase::Lying && d.physical() {
-            let mut hash = StateHash::new();
-            for (i, &e) in d.limbs.iter().enumerate() {
-                hash.word(u64::from(pack(limb(world, figure, i, e)?.rotation)?));
-            }
-            Some(hash.finish())
-        } else {
-            None
-        };
-        Ok(Some(Self {
-            tick,
-            root,
-            figure,
-            carrier,
-            first_limb: d.limbs.first().copied(),
-            root_place: world.get::<Transform>(root).copied(),
-            figure_place: world.get::<Transform>(figure).copied(),
-            phase: d.phase,
-            plan: d.plan,
-            count,
-            hips,
-            ground: world.global(carrier).origin.y,
-            rest,
-        }))
-    }
-
-    pub fn validate(&self, world: &World, library: &crate::library::Library) -> Result {
-        if let Some(a) = world.get::<Animator>(self.figure) {
-            let figures = library.figures_of(world);
-            let key = figures.doll_plan(&a.model, &a.graph).map(|p| (p.id, p.limbs.len()));
-            if key != Some((self.plan, self.count)) {
-                return Err(Fault::new(format!(
-                    "{} needs the host's doll plan with {} limbs for `{}` and `{}`",
-                    world.label(self.figure),
-                    self.count,
-                    a.model,
-                    a.graph
-                ))
-                .fix("give both peers the same model and [doll] graph and rejoin"));
+        }
+        let mut out = vec![if sent.is_some() { REST } else { START }];
+        if sent.is_none() {
+            put(&mut out, self.fall.part.as_bytes())?;
+            self.fall.plan.write(&mut out)?;
+            (self.pose.turns.len() as u8).write(&mut out)?;
+            for &anchor in &self.fall.anchors {
+                pack_anchor(anchor).write(&mut out)?;
             }
         }
-        Ok(())
-    }
-
-    fn offsets(&self, now: &Self) -> [f32; 4] {
-        let d = now.hips - self.hips;
-        [d.x, d.y, d.z, now.ground - self.ground]
-    }
-
-    // A pose sample can move one carrier. The other transform, both
-    // rotations and scales, and component presence belong on the stream.
-    fn same_binding(&self, next: &Self) -> bool {
-        let same = |a: Option<Transform>, b: Option<Transform>, moving: bool| match (a, b) {
-            (Some(a), Some(b)) => {
-                a.rotation == b.rotation && a.scale == b.scale && (moving || a.position == b.position)
-            }
-            _ => a == b,
-        };
-        self.root == next.root
-            && self.figure == next.figure
-            && self.carrier == next.carrier
-            && self.first_limb == next.first_limb
-            && self.plan == next.plan
-            && self.count == next.count
-            && same(self.root_place, next.root_place, self.carrier == self.root)
-            && same(self.figure_place, next.figure_place, self.carrier == self.figure)
-    }
-
-    pub fn continuous(&self, next: &Self) -> bool {
-        self.phase != next.phase && self.same_binding(next) && self.offsets(next).iter().all(|d| d.abs() <= 32.)
-    }
-
-    pub fn resting(&self) -> bool {
-        self.phase == DollPhase::Lying
-    }
-
-    /// Only after a continuous transition. The ordered stream already
-    /// established the plan, carrier, fixed transforms and joint anchors.
-    pub fn write_rest(&self, world: &World, out: &mut Vec<u8>) -> Result {
-        let d = world.get::<Doll>(self.figure).ok_or_else(malformed)?;
-        let pose = DollPose::of(world, self.figure, d)?;
-        let place = world.global(self.carrier).origin;
-        Frame { tick: self.tick, phase: self.phase, hips: pose.hips, place, turns: pose.turns }.write_rest(out)
-    }
-
-    pub fn changed(before: Option<&Self>, after: Option<&Self>) -> bool {
-        match (before, after) {
-            (None, None) => false,
-            (Some(a), Some(b)) => {
-                !a.same_binding(b)
-                    || a.phase != b.phase
-                    || (a.phase == DollPhase::Lying
-                        && (a.hips != b.hips
-                            || a.ground != b.ground
-                            || a.rest != b.rest
-                            || a.root_place != b.root_place
-                            || a.figure_place != b.figure_place))
-                    || a.offsets(b).iter().any(|d| d.abs() > 32.)
-            }
-            _ => true,
+        self.pose.lying.write(&mut out)?;
+        self.pose.hips.write(&mut out)?;
+        self.pose.place.write(&mut out)?;
+        for &turn in &self.pose.turns {
+            pack(turn, RESTING).write(&mut out)?;
         }
+        Ok(Some((out, Sent { limbs: self.limbs, safe: self.moves, latest: self.moves }, sent.is_none())))
     }
 
-    pub fn sample(&self, world: &World, tick: Tick, slot: usize) -> Result<Vec<u8>> {
-        if self.phase == DollPhase::Lying || self.tick == tick {
-            return Ok(Vec::new());
+    /// The pose of this tick for a guest that has an older one.
+    pub fn sample(&self, sent: Sent) -> Result<Option<(Vec<u8>, Sent)>> {
+        if sent.latest == self.moves {
+            return Ok(None);
         }
-        let doll = world.get::<Doll>(self.figure).ok_or_else(malformed)?;
-        let pose = DollPose::of(world, self.figure, doll)?;
-        let mut bytes = Vec::with_capacity(9 + 3 * self.count);
-        bytes.push(u8::try_from(slot).map_err(|_| malformed())?);
-        let now = Self { hips: pose.hips, ground: world.global(self.carrier).origin.y, ..*self };
-        for value in self.offsets(&now) {
-            if !(-32. ..=32.).contains(&value) {
-                return Err(malformed());
+        let mut out = Vec::new();
+        self.pose.hips.write(&mut out)?;
+        let (mut word, mut used) = (0, 0);
+        for &turn in &self.pose.turns {
+            word |= u64::from(pack(turn, MOVING)) << used;
+            used += 2 + 3 * MOVING;
+            while used >= 8 {
+                out.push(word as u8);
+                word >>= 8;
+                used -= 8;
             }
-            ((value * 1000.).round() as i16).write(&mut bytes)?;
         }
-        write_turns(&mut bytes, &pose.turns)?;
-        Ok(bytes)
+        if used > 0 {
+            out.push(word as u8);
+        }
+        Ok(Some((out, Sent { latest: self.moves, ..sent })))
     }
 }
 
+pub(super) fn end() -> Vec<u8> {
+    vec![END]
+}
+
+// Three numbers from -1 to 1, after two bits for something else.
+fn squeeze(first: u32, values: [f32; 3], bits: u32) -> u32 {
+    let half = ((1 << (bits - 1)) - 1) as f32;
+    values.iter().fold(first, |word, v| (word << bits) | ((v * half).round().clamp(-half, half) + half) as u32)
+}
+
+fn loosen(word: u32, bits: u32) -> (u32, [f32; 3]) {
+    let half = ((1 << (bits - 1)) - 1) as f32;
+    let value = |i: u32| ((word >> (i * bits) & ((1 << bits) - 1)) as f32 / half - 1.).min(1.);
+    (word >> (3 * bits), [value(2), value(1), value(0)])
+}
+
+// The largest of the four is left out and the others are divided by it, which also removes its sign.
+fn pack(turn: [f32; 4], bits: u32) -> u32 {
+    let most = (1..4).fold(0, |most, i| if turn[i].abs() > turn[most].abs() { i } else { most });
+    let mut rest = turn.map(|v| v / turn[most]);
+    rest.swap(most, 3);
+    squeeze(most as u32, [rest[0], rest[1], rest[2]], bits)
+}
+
+fn unpack(word: u32, bits: u32) -> [f32; 4] {
+    let (most, [x, y, z]) = loosen(word, bits);
+    let mut turn = [x, y, z, 1.];
+    turn.swap(most as usize & 3, 3);
+    Quat::from(turn).normalized().to_array()
+}
+
+// Up to 0.5, 2, 8 or 32 metres in each direction.
+fn pack_anchor(at: Vec3) -> u32 {
+    let far = at.x.abs().max(at.y.abs()).max(at.z.abs());
+    let size = (0..3).find(|&i| far <= reach(i)).unwrap_or(3);
+    squeeze(size, at.to_array().map(|v| v / reach(size)), RESTING)
+}
+
+fn unpack_anchor(word: u32) -> Vec3 {
+    let (size, [x, y, z]) = loosen(word, RESTING);
+    Vec3::new(x, y, z) * f64::from(reach(size))
+}
+
+fn reach(size: u32) -> f32 {
+    0.5 * (1 << (2 * size)) as f32
+}
+
+/// From this tick on the figure lies like this, or stands again.
 #[derive(Clone)]
 struct Frame {
     tick: Tick,
-    phase: DollPhase,
-    hips: Vec3,
-    place: Vec3,
-    turns: Vec<[f32; 4]>,
+    down: Option<Arc<(Arc<Fall>, Pose)>>,
 }
 
-impl Frame {
-    fn reliable(anchor: Anchor, world: &World) -> Result<Self> {
-        let turns = world.get::<Doll>(anchor.figure).ok_or_else(malformed)?.kept.clone();
-        let place = world.global(anchor.carrier).origin;
-        Ok(Self { tick: anchor.tick, phase: anchor.phase, hips: anchor.hips, place, turns })
-    }
-
-    fn write_rest(&self, out: &mut Vec<u8>) -> Result {
-        self.hips.write(out)?;
-        self.place.write(out)?;
-        for &q in &self.turns {
-            pack(q.into())?.write(out)?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
+/// What a guest knows about the figure of one root.
+#[derive(Clone, Default)]
 pub(super) struct Track {
-    anchor: Anchor,
-    // Staging an unrelated reliable change need not copy every joint of
-    // every buffered frame. The live history has one writer between cuts.
-    history: Arc<VecDeque<Frame>>,
+    frames: VecDeque<Frame>,
+    /// The fall that is shown and who shows it, or nobody if this guest has no such figure.
+    shown: Option<(Arc<Fall>, Option<Entity>)>,
 }
 
 impl Track {
-    pub fn new(anchor: Anchor, world: &World) -> Result<Self> {
-        let first = Frame::reliable(anchor, world)?;
-        Ok(Self { anchor, history: Arc::new(VecDeque::from([first])) })
-    }
-
-    pub fn figure(&self) -> Entity {
-        self.anchor.figure
-    }
-
-    fn push(&mut self, frame: Frame) {
-        let history = Arc::make_mut(&mut self.history);
-        if history.len() == 32 {
-            history.pop_front();
-        }
-        history.push_back(frame);
-    }
-
-    /// Stage the terminal pose on the existing track. The world still
-    /// shows the earlier frame until presentation reaches this tick.
-    pub fn rest(&mut self, binding: &Anchor, bytes: &mut &[u8], verify: bool) -> Result {
-        let tick = binding.tick;
-        if !self.anchor.same_binding(binding)
-            || self.anchor.resting()
-            || self.history.back().is_none_or(|last| last.tick >= tick)
-        {
-            return Err(malformed());
-        }
-        let original = agentengine_net::take(bytes, 24 + 4 * self.anchor.count)?;
-        let mut input = original;
-        let hips = Vec3::read(&mut input)?;
-        let place = Vec3::read(&mut input)?;
-        let mut turns = Vec::with_capacity(self.anchor.count);
-        while !input.is_empty() {
-            turns.push(unpack(u32::read(&mut input)?)?.to_array());
-        }
-        let phase = DollPhase::Lying;
-        let next = Anchor { tick, phase, hips, ground: place.y, ..self.anchor };
-        if !self.anchor.continuous(&next) {
-            return Err(malformed());
-        }
-        let frame = Frame { tick, phase, hips, place, turns };
-        if verify {
-            let mut encoded = Vec::new();
-            frame.write_rest(&mut encoded)?;
-            if encoded != original {
-                return Err(malformed());
+    /// Returns whether a fall has begun or ended. Samples from before belong to another one then.
+    pub fn reliable(&mut self, tick: Tick, mut bytes: &[u8], cut: bool) -> Result<bool> {
+        let bytes = &mut bytes;
+        let last = self.last().map(|down| down.0.clone());
+        let what = u8::read(bytes)?;
+        let fall = match (what, last) {
+            (END, Some(_)) => None,
+            (REST, Some(fall)) => Some(fall),
+            (START, _) => {
+                let part = String::from_utf8(get(bytes)?.to_vec()).map_err(|_| malformed())?;
+                let plan = u64::read(bytes)?;
+                let count = usize::from(u8::read(bytes)?);
+                if !(1..=LIMBS).contains(&count) || plan == 0 {
+                    return Err(malformed());
+                }
+                let anchors = (1..count).map(|_| Ok(unpack_anchor(u32::read(bytes)?))).collect::<Result<_>>()?;
+                Some(Arc::new(Fall { part, plan, anchors }))
             }
-        }
-        self.push(frame);
-        self.anchor = next;
-        Ok(())
-    }
-
-    /// Change the origin for future samples now, but leave the last
-    /// displayed pose alone until presentation reaches this handover.
-    pub fn handover(&mut self, anchor: Anchor, world: &mut World, before: &World) -> Result {
-        if !self.anchor.continuous(&anchor) || self.history.back().is_none_or(|last| last.tick >= anchor.tick) {
-            return Err(malformed());
-        }
-        let frame = Frame::reliable(anchor, world)?;
-        let previous = before.get::<Doll>(anchor.figure).ok_or_else(malformed)?;
-        if world.get::<Doll>(anchor.figure).is_none_or(|next| previous.guest != next.guest) {
-            return Err(malformed());
-        }
-        world.insert(anchor.figure, previous.clone());
-        if let Some(&place) = before.get::<Transform>(anchor.carrier) {
-            world.insert(anchor.carrier, place);
-        }
-        self.push(frame);
-        self.anchor = anchor;
-        Ok(())
-    }
-
-    fn read(&self, tick: Tick, bytes: &mut &[u8]) -> Result<Frame> {
-        if self.anchor.phase == DollPhase::Lying {
-            return Err(malformed());
-        }
-        let offsets = <[i16; 4]>::read(bytes)?;
-        if offsets.iter().any(|v| v.unsigned_abs() > 32_000) {
-            return Err(malformed());
-        }
-        let [x, y, z, height] = offsets.map(|v| f32::from(v) * 0.001);
-        let hips = self.anchor.hips + Vec3::new(x, y, z);
-        let ground = self.anchor.ground + height;
-        let turns = read_turns(bytes, self.anchor.count)?;
-        Ok(Frame { tick, phase: self.anchor.phase, hips, place: Vec3::new(hips.x, ground, hips.z), turns })
-    }
-
-    /// The same presentation tick as the other roots. Hold at the newest
-    /// complete pose through a long gap instead of extrapolating a joint.
-    pub fn show(&self, world: &mut World, shown: Tick) {
-        if self.history.len() == 1 {
-            return;
-        }
-        let end = self.history.partition_point(|f| f.tick < shown).clamp(1, self.history.len() - 1);
-        let (a, b) = (&self.history[end - 1], &self.history[end]);
-        let weight = (shown.0.clamp(a.tick.0, b.tick.0) - a.tick.0) as f64 / (b.tick.0 - a.tick.0) as f64;
-        let Some(doll) = world.get_mut::<Doll>(self.anchor.figure) else { return };
-        let place = if shown >= b.tick {
-            doll.phase = b.phase;
-            doll.hips = b.hips;
-            doll.kept.clone_from(&b.turns);
-            b.place
-        } else {
-            doll.phase = a.phase;
-            doll.hips = a.hips.lerp(b.hips, weight);
-            for ((out, &from), &to) in doll.kept.iter_mut().zip(&a.turns).zip(&b.turns) {
-                *out = Quat::from(from).slerp(to.into(), weight).normalized().to_array();
-            }
-            a.place.lerp(b.place, weight)
+            _ => return Err(malformed()),
         };
-        let carrier = self.anchor.carrier;
-        let local = world.parent(carrier).map_or(place, |up| world.global(up).affine_inverse() * place);
-        if let Some(t) = world.get_mut::<Transform>(carrier) {
-            t.position = local;
+        let down = match fall {
+            Some(fall) => {
+                let (lying, hips, place) = (bool::read(bytes)?, Wire::read(bytes)?, Wire::read(bytes)?);
+                let turns =
+                    (0..=fall.anchors.len()).map(|_| Ok(unpack(u32::read(bytes)?, RESTING))).collect::<Result<_>>()?;
+                Some(Arc::new((fall, Pose { lying, hips, turns, place })))
+            }
+            None => None,
+        };
+        if !bytes.is_empty() {
+            return Err(malformed());
         }
+        if cut {
+            self.frames.clear();
+        } else if self.frames.is_empty() {
+            // It stands until the picture of this guest, which is behind, comes to the fall.
+            self.frames.push_back(Frame { tick: Tick(0), down: None });
+        }
+        self.push(Frame { tick, down });
+        Ok(what != REST)
+    }
+
+    fn last(&self) -> Option<&(Arc<Fall>, Pose)> {
+        self.frames.back()?.down.as_deref()
+    }
+
+    /// Check a sample without taking it over.
+    pub fn read(&self, tick: Tick, mut bytes: &[u8]) -> Result<Sample> {
+        let (fall, before) = self.last().ok_or_else(malformed)?;
+        let hips = Vec3::read(&mut bytes)?;
+        let wide = 2 + 3 * MOVING;
+        let packed = take(&mut bytes, (before.turns.len() * wide as usize).div_ceil(8))?;
+        if !bytes.is_empty() {
+            return Err(malformed());
+        }
+        let mut packed = packed.iter();
+        let (mut word, mut used) = (0, 0);
+        let mut turns = Vec::with_capacity(before.turns.len());
+        while turns.len() < before.turns.len() {
+            while used < wide {
+                word |= u64::from(*packed.next().ok_or_else(malformed)?) << used;
+                used += 8;
+            }
+            turns.push(unpack(word as u32 & ((1 << wide) - 1), MOVING));
+            word >>= wide;
+            used -= wide;
+        }
+        let pose = Pose { lying: false, hips, turns, place: before.place };
+        Ok(Sample(Frame { tick, down: Some(Arc::new((fall.clone(), pose))) }))
+    }
+
+    pub fn sample(&mut self, sample: Sample) {
+        self.push(sample.0);
+    }
+
+    // The last pose is reliable and can arrive after a sample that is newer.
+    fn push(&mut self, frame: Frame) {
+        match self.frames.back() {
+            Some(last) if last.tick > frame.tick => return,
+            Some(last) if last.tick == frame.tick => drop(self.frames.pop_back()),
+            _ => {}
+        }
+        self.frames.push_back(frame);
+    }
+
+    /// Whether the figure stands again and the guest has seen it.
+    fn is_over(&self) -> bool {
+        self.shown.is_none() && self.frames.len() == 1 && self.frames[0].down.is_none()
+    }
+
+    // Returns why this guest cannot show a fall. `posed` gets each figure whose pose has changed.
+    fn show(
+        &mut self,
+        world: &mut World,
+        library: &Library,
+        root: Entity,
+        now: Tick,
+        posed: &mut Vec<Entity>,
+    ) -> Option<Fault> {
+        let past = self.frames.partition_point(|frame| frame.tick <= now).saturating_sub(1);
+        self.frames.drain(..past);
+        let Frame { tick, down } = self.frames.front()?.clone();
+        let same = |fall: &Arc<Fall>| down.as_ref().is_some_and(|down| Arc::ptr_eq(&down.0, fall));
+        if self.shown.as_ref().is_some_and(|(fall, _)| !same(fall)) {
+            if let Some((_, Some(figure))) = self.shown.take() {
+                world.remove::<Doll>(figure);
+                posed.push(figure);
+            }
+        }
+        let (fall, pose) = &*down?;
+        let mut fault = None;
+        if self.shown.is_none() {
+            let figure = find(world, library, root, fall).map_err(|f| fault = Some(f)).ok();
+            self.shown = Some((fall.clone(), figure));
+        }
+        let Some((_, Some(figure))) = self.shown else { return fault };
+        let mut doll = Doll {
+            phase: if pose.lying { DollPhase::Lying } else { DollPhase::Falling },
+            plan: fall.plan,
+            hips: pose.hips,
+            kept: pose.turns.clone(),
+            anchors: fall.anchors.clone(),
+            ..Doll::default()
+        };
+        let mut place = stand(world, figure, pose);
+        let next = self.frames.get(1).and_then(|next| Some((next.tick, next.down.as_deref()?)));
+        if let Some((end, (_, to))) = next.filter(|(_, down)| Arc::ptr_eq(&down.0, fall)) {
+            // A body that lay still for long has not moved since then, but just before this sample.
+            let begin = if pose.lying { Tick(end.0.saturating_sub(INTERVAL)).max(tick) } else { tick };
+            let weight = now.0.saturating_sub(begin.0) as f64 / (end.0 - begin.0) as f64;
+            doll.hips = doll.hips.lerp(to.hips, weight);
+            for (turn, &to) in doll.kept.iter_mut().zip(&to.turns) {
+                *turn = Quat::from(*turn).slerp(to.into(), weight).normalized().to_array();
+            }
+            place = place.zip(stand(world, figure, to)).map(|(from, to)| from.lerp(to, weight));
+        }
+        if let Some((t, place)) = world.get_mut::<Transform>(figure).zip(place) {
+            t.position = place;
+        }
+        if world.get::<Doll>(figure) != Some(&doll) {
+            world.insert(figure, doll);
+        }
+        posed.push(figure);
+        None
     }
 }
 
-/// The slot is the rank in the sorted visible doll IDs at this exact
-/// revision. Creation, removal and every change of anchor advance it.
-/// Validate the whole packet before committing even its first pose.
-pub(super) fn receive(tracks: &mut BTreeMap<super::NetId, Track>, tick: Tick, mut bytes: &[u8]) -> Result<bool> {
-    if bytes.is_empty() || !tick.0.is_multiple_of(agentengine_net::predict::INTERVAL) {
-        return Err(malformed());
+pub(super) struct Sample(Frame);
+
+// While it moves, a part stays below the hips on the level where it was last known to stand.
+fn stand(world: &World, figure: Entity, pose: &Pose) -> Option<Vec3> {
+    let place = pose.place?;
+    if pose.lying {
+        return Some(place);
     }
-    let mut seen = [false; super::replicate::ROOTS];
-    let mut updates = Vec::new();
-    while !bytes.is_empty() {
-        let slot = usize::from(u8::read(&mut bytes)?);
-        if std::mem::replace(&mut seen[slot], true) {
-            return Err(malformed());
-        }
-        let (&id, track) = tracks.iter().nth(slot).ok_or_else(malformed)?;
-        let frame = track.read(tick, &mut bytes)?;
-        if track.history.back().is_none_or(|old| tick > old.tick) {
-            updates.push((id, frame));
-        }
+    let above = world.global(world.parent(figure)?);
+    let level = (above * place).y;
+    Some(above.affine_inverse() * Vec3::new(pose.hips.x, level, pose.hips.z))
+}
+
+// The name in the prefab, which a copy without a name of its own has too.
+fn part(world: &World, root: Entity, entity: Entity) -> &str {
+    let within = || {
+        let (above, own) = (world.get::<Origin>(root)?, world.get::<Origin>(entity)?);
+        let name = if above.name.is_empty() {
+            Some(own.name.as_str())
+        } else {
+            own.name.strip_prefix(&above.name)?.strip_prefix('.')
+        };
+        name.filter(|_| above.group == own.group)
+    };
+    if entity == root { "" } else { within().or_else(|| world.name(entity)).unwrap_or_default() }
+}
+
+fn find(world: &World, library: &Library, root: Entity, fall: &Fall) -> Result<Entity> {
+    let mut parts = vec![root];
+    let mut next = 0;
+    while let Some(&one) = parts.get(next) {
+        parts.extend(world.children(one));
+        next += 1;
     }
-    if updates.is_empty() {
-        return Ok(false);
+    let of = world.label(root);
+    let figure = parts.iter().copied().find(|&e| part(world, root, e) == fall.part);
+    let figure = figure.ok_or_else(|| {
+        let near = closest(&fall.part, parts[1..].iter().map(|&e| part(world, root, e)));
+        Fault::new(format!("the host lets `{}` of {of} fall, and this guest has no such part", fall.part))
+            .fix(format!("use the same prefab on the host and the guest. {near}"))
+    })?;
+    let label = world.label(figure);
+    let animator = world.get::<Animator>(figure).ok_or_else(|| {
+        Fault::new(format!("{label} falls on the host and has no animator on this guest"))
+            .fix("give it the same model and graph in the prefab of the guest")
+    })?;
+    let (model, graph) = (&animator.model, &animator.graph);
+    let known = library.figures_of(world).doll_plan(model, graph).map(|plan| (plan.id, plan.limbs.len()));
+    if known != Some((fall.plan, fall.anchors.len() + 1)) {
+        return Err(Fault::new(format!("{label} has other limbs than on the host, with `{model}` and `{graph}`"))
+            .fix("use the same model, clips and [doll] graph on the host and the guest"));
     }
-    for (id, frame) in updates {
-        tracks.get_mut(&id).ok_or_else(malformed)?.push(frame);
+    Ok(figure)
+}
+
+/// Pose the figures as they were at this tick of the host, and put what they carry at their bones.
+/// A guest without the figure tells why and goes on.
+pub(super) fn show(
+    tracks: &mut BTreeMap<NetId, Track>,
+    local: &Local,
+    world: &mut World,
+    library: &Library,
+    now: Tick,
+) -> Vec<Fault> {
+    let mut faults = Vec::new();
+    let mut posed = Vec::new();
+    for (id, track) in tracks.iter_mut() {
+        let Some(&root) = local.get(id) else { continue };
+        faults.extend(track.show(world, library, root, now, &mut posed));
     }
-    Ok(true)
+    tracks.retain(|_, track| !track.is_over());
+    if !posed.is_empty() {
+        library.figures_of(world).follow_sampled(world, &posed);
+    }
+    faults
 }
 
 #[cfg(all(test, not(feature = "packaged")))]

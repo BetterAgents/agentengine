@@ -55,11 +55,6 @@ impl Poses {
         Self::default()
     }
 
-    /// Cut the interpolation of one figure, for example after a teleport.
-    pub fn forget(&mut self, entity: Entity) {
-        self.0.remove(&entity);
-    }
-
     /// What to draw at this step, without keeping a second copy for interpolation.
     pub fn current(world: &World, library: &Library) -> Vec<(Entity, Shown)> {
         Self::current_at(world, library, 0)

@@ -143,8 +143,6 @@ impl Display {
 #[derive(Default)]
 pub(super) struct Presentation {
     tracks: BTreeMap<Entity, Track>,
-    /// Full handles prevent a final attachment refresh reaching a reused index.
-    previous_figures: Vec<Entity>,
     offset: Option<(Entity, Vec3, u8)>,
     pub underruns: u64,
     pub largest: f64,
@@ -187,39 +185,18 @@ impl Presentation {
         &mut self,
         session: &mut Session<G>,
         plan: &Plan<G>,
-        replica: &Replica,
+        replica: &mut Replica,
         owner: Option<Entity>,
         now: Tick,
         delay: u64,
     ) {
-        self.shown = self.shown.max(now.0.saturating_sub(delay + 2 * INTERVAL + self.extra));
-        if (!self.previous_figures.is_empty() || !replica.dolls.is_empty())
-            && let Some(world) = session.state.game.world_mut()
-        {
-            for track in replica.dolls.values() {
-                track.show(world, Tick(self.shown));
-            }
-            // Follow the union once. Retain just this frame's figures for
-            // the next presentation, even when no new packet arrived.
-            let previous = self.previous_figures.len();
-            if world.first::<agentengine_animation::Attached>().is_some()
-                || world.first::<agentengine_animation::Spans>().is_some()
-            {
-                self.previous_figures.extend(replica.dolls.values().map(|track| track.figure()));
-                session.state.base.library.figures_of(world).follow_sampled(world, &self.previous_figures);
-            }
-            self.previous_figures.drain(..previous);
-        }
         let Some(world) = session.state.game.world() else { return };
+        self.shown = self.shown.max(now.0.saturating_sub(delay + 2 * INTERVAL + self.extra));
         let mut display = Display::default();
         let mut missed = false;
+        let mut limp = Vec::new();
         for (&id, &e) in &replica.local {
             let kind = &plan.kinds[replica.kinds[&id] as usize];
-            // The doll track places its root and limbs together. A resting
-            // figure has no periodic samples, so it cannot underrun.
-            if kind.doll.is_some() && replica.dolls.contains_key(&id) {
-                continue;
-            }
             let sample = |name| kind.fields.iter().any(|f| f.when == When::Sample && f.name == name);
             let pose = if sample(Transform::NAME) {
                 world.get::<Transform>(e).copied().map(Pose::Space)
@@ -244,6 +221,11 @@ impl Presentation {
                 shown
             };
             let previous = track.shown.replace(current).unwrap_or(current);
+            if let Pose::Space(place) = current
+                && replica.down.contains_key(&id)
+            {
+                limp.push((e, place));
+            }
             match (previous, current) {
                 (Pose::Space(a), Pose::Space(b)) => {
                     display.space.insert(e, [a, b]);
@@ -254,6 +236,17 @@ impl Presentation {
                 }
                 _ => {}
             }
+        }
+        if !replica.down.is_empty()
+            && let Some(world) = session.state.game.world_mut()
+        {
+            // The limbs have places in the world. The pose has to begin at the root that the picture shows.
+            for (e, place) in limp {
+                world.insert(e, place);
+            }
+            let library = &session.state.base.library;
+            let faults = super::doll::show(&mut replica.down, &replica.local, world, library, Tick(self.shown));
+            faults.iter().for_each(|fault| session.once(fault));
         }
         display.follow(session, &replica.cuts);
         session.places.display = Some(Box::new(display));
