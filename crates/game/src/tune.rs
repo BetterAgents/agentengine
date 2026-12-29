@@ -368,8 +368,12 @@ impl Tune {
         if self.drafts.get(file).is_some_and(|draft| draft.disk == disk) {
             return Ok(());
         }
-        let (seen, text) = (changed(&place), disk.clone());
-        let mut draft = Draft { table, disk, text, seen, notes: BTreeMap::new(), value: Value::Null, waits: false };
+        // A new accepted input may include another editor's changes.
+        // Apply outstanding edits to that input before it becomes a draft.
+        let seen = changed(&place);
+        let text = if layered { with_edits(file, &disk, &self.changes) } else { disk.clone() };
+        let waits = text != disk;
+        let mut draft = Draft { table, disk, text, seen, notes: BTreeMap::new(), value: Value::Null, waits };
         draft.read().map_err(|fault| Fault { file: file.into(), ..fault })?;
         self.drafts.insert(file.into(), draft);
         Ok(())
@@ -843,6 +847,14 @@ impl Tune {
         for (file, draft) in &mut self.drafts {
             if let Some(text) = texts.get(file) {
                 draft.disk.clone_from(text);
+                #[cfg(feature = "mods")]
+                if session.base().layers.is_some() && draft.text != *text {
+                    // The merged file passed reload. Publish exactly the
+                    // saved values, keeping any edits still outstanding.
+                    draft.text = with_edits(file, text, &self.changes);
+                    draft.notes.clear();
+                    draft.read().map_err(|fault| Fault { file: file.clone(), ..fault })?;
+                }
                 draft.seen = changed(&folder.join(file));
                 draft.waits = true;
             }
@@ -922,6 +934,7 @@ impl Tune {
             for file in self.drafts.keys().cloned().collect::<Vec<_>>() {
                 let _ = self.open(session, &file);
             }
+            self.take_over(session, true);
             return;
         }
         let folder = session.base().folder.clone();
@@ -936,16 +949,8 @@ impl Tune {
             if disk == draft.disk {
                 continue;
             }
-            let mut text = disk.clone();
-            for change in &self.changes {
-                if let Spot::File(own, inside) = &change.spot
-                    && own == file
-                    && let Ok((new, _)) = put_text(&text, &inside.split('/').collect::<Vec<_>>(), &change.now)
-                {
-                    text = new;
-                }
-            }
-            (draft.disk, draft.text) = (disk, text);
+            draft.text = with_edits(file, &disk, &self.changes);
+            draft.disk = disk;
             // A half written file is read again when it is whole.
             draft.waits = draft.read().is_ok();
         }
@@ -1052,6 +1057,19 @@ impl Tune {
 }
 
 pub const CHANGES: &str = ".x/tune/changes.json";
+
+fn with_edits(file: &str, disk: &str, changes: &[Change]) -> String {
+    let mut text = disk.to_owned();
+    for change in changes {
+        if let Spot::File(own, inside) = &change.spot
+            && own == file
+            && let Ok((new, _)) = put_text(&text, &inside.split('/').collect::<Vec<_>>(), &change.now)
+        {
+            text = new;
+        }
+    }
+    text
+}
 
 impl Draft {
     fn read(&mut self) -> Result<()> {
