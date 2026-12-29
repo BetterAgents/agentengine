@@ -368,6 +368,12 @@ pub struct Waters {
 }
 
 impl Waters {
+    pub(crate) fn motion_nodes(&self) -> impl Iterator<Item = (usize, NodeId)> {
+        self.sheets.iter().flat_map(|sheet| {
+            std::iter::once((sheet.owner, sheet.node)).chain(sheet.below.as_ref().map(|b| (sheet.owner, b.node)))
+        })
+    }
+
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn nodes_of(&self, entity: Entity) -> impl Iterator<Item = NodeId> {
         self.sheets

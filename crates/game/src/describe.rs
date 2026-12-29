@@ -154,9 +154,15 @@ What stands still throws light and stops it: meshes, terrain, lamps, the sun and
   where none was takes about a tenth of a second there, once.
 - A lamp that moves, on a figure or with `movable`, shines on what it reaches, and nothing throws that on. One that the
   code moves without `movable` is worked out in every picture, and a warning names it.
-- A wall that comes, goes or gets another color: all is worked out again, in half a second for 500 points. The same
-  for a door that the code turns, in every tick, and then a warning names it. Give it `movable = {}`: the light goes
-  through it as if it were open. Or change it in one step, `open` or `closed`: both are kept.
+- Give a moving door `blocks_light = {}` to take up to eight boxes from its solid, or
+  `blocks_light = { size = [0.2, 2, 1] }` for a box of your own. The color comes from its material unless you give
+  `color`. Keep its path in the grids. `shot --overlay blockers` shows the boxes. See `recipes light-through-doors`.
+  The panel and its children stay out of the still bake. With `movable` alone the light goes straight through.
+  Each change to a box or lamp updates the light in that picture. Up to 64 boxes fit, the nearest 32 per grid.
+  Through 256 points each uses 1536 rays. From 257 to 1000 each uses 1536 for visibility and direct light
+  and 768 on each of three later bounces. Above 1000 each uses 384 throughout. Count all grids together.
+  See `call drawn` for the counts.
+- Changing a still wall works the whole bake out again. The next time it comes back the stored one is ready.
 - Outdoor bounce takes account of trunks and leaf cover. Glass, water, grass, figures and moving bodies let light
   through.
 - What is rough also takes its sheen from there, and not from the sky above the roof. What is polished mirrors the sky.
@@ -170,8 +176,8 @@ Too bright: a lamp nearer to a wall or a roof than a 64th of its `range` shines 
 Before an open door the ground outside has some of the light within, up to half a `spacing` far.
 
 What was worked out lies in `.x/probes` for the next start: up to 48 files, one for each scene and for each way in which
-its doors are open or shut. `--export` draws every scene with `probes` as it begins and gives the players that light, and
-all that was used since the last change in `assets`. So for doors take a `shot` of each state before. A scene that cannot
+its still walls stand. `--export` draws every scene with `probes` as it begins and gives the players that light, and
+all that was used since the last change in `assets`. Moving boxes share one bake in all positions. A scene that cannot
 be drawn is named.
 The first picture with `probes` that a player ever sees comes up to a second late, as the first with `sky.air` does. If that
 hurts, give the scene of the title a small box too.
@@ -295,9 +301,11 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
             crate::Rumble::describe(&mut shapes);
             return Ok(format!("{PROFILE}\n{}", plain(&shapes.text())));
         }
+        "motion" => return Ok(include_str!("describe/motion.md").to_owned()),
         "probes" => {
             let mut shapes = Shapes::default();
             crate::Probes::describe(&mut shapes);
+            crate::BlocksLight::describe(&mut shapes);
             return Ok(format!("{PROBES}\n{}", plain(&shapes.text())));
         }
         "decals" => return Ok(file::<agentengine_land::Decal>(DECALS)),
