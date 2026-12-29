@@ -1,5 +1,8 @@
 //! Device resources are shared. Each view recorded before submission needs
 //! independent frame buffers, even when two cameras use the same target size.
+pub(super) mod timing;
+use timing::Phase;
+
 use super::world::{
     Part, Stream,
     cells::{Cells, StreamBudget, StreamReport},
@@ -97,11 +100,13 @@ impl Slot {
         if let (Some(old), Some(next)) = (&b.cells, &stream.cells)
             && old.coverage != next.coverage
         {
+            let _upload = Phase::Upload.start();
             self.pass.world.cover(gpu, next);
         }
         for (index, (m, saved)) in b.materials.iter().zip(&mut self.material_revisions).enumerate() {
             let revision = m.revision();
             if *saved != revision {
+                let _materials = Phase::Materials.start();
                 if !self.pass.materials.patch(gpu, index, m, quality.variants).unwrap_or(false) {
                     return false;
                 }
@@ -117,6 +122,7 @@ impl Slot {
             if !self.pass.batch.moves(scene, view.layers, stream) {
                 return false;
             }
+            let _upload = Phase::Upload.start();
             let Some(patched) = self.pass.batch.assemblies.patch(gpu, scene, uploads) else { return false };
             self.pass.world.patched(&patched, &self.pass.batch, &self.pass.materials);
             self.pass.world.move_nodes(gpu, &self.pass.batch);
@@ -368,6 +374,7 @@ impl Renderer {
     /// for completion. A live one keeps the last complete draw until the new
     /// resources can replace it, or reports false if it is still loading.
     pub fn stream_cells(&mut self, gpu: &Gpu, scene: &Scene, views: &[&View], exact: bool) -> Result<bool> {
+        let _stream = Phase::Stream.start();
         let Some(cells) = &mut self.cells else {
             return Err(Fault::new("The scene has no upload queue").fix("Call load_cells during loading"));
         };
@@ -546,6 +553,7 @@ impl Renderer {
             Stream { sealed: true, cells: Some(cells.frame.clone()), ..Default::default() }
         } else if self.resources.programs.sealed {
             // A mesh that is not ready keeps the last one that was drawn, in either view.
+            let _stream = Phase::Stream.start();
             let mut last: Vec<_> = self.slots.iter().filter(|s| s.shows(scene, view)).collect();
             last.sort_by_key(|s| std::cmp::Reverse(s.drawn));
             let last: Vec<_> = last.iter().map(|s| &s.pass.batch).collect();
@@ -571,14 +579,21 @@ impl Renderer {
             })
             .or_else(|| live.map(|i| self.slots[i].pass.batch.assemblies.clone()))
             .unwrap_or_default();
+        let upload = Phase::Upload.start();
         if let Some(cells) = cells {
             assemblies.sync_filtered(gpu, scene, view.layers, &mut self.uploads, |id| scene.cell(id).is_some())?;
             cells.adopt(scene, &mut assemblies)?;
         } else {
             assemblies.sync(gpu, scene, view.layers, &mut self.uploads)?;
         }
+        drop(upload);
         let previous = slot.map(|i| &self.slots[i].pass.batch);
+        let lists = Phase::Lists.start();
         let batch = Batch::new(scene, view, &stream, assemblies, previous);
+        drop(lists);
+        if batch.lists.as_ref().is_none_or(|lists| !lists.changed.is_empty()) {
+            timing::changed();
+        }
         if let Some(lists) = &batch.lists
             && let Some(cells) = &mut self.cells
         {
@@ -847,10 +862,12 @@ impl Renderer {
         pass.prepare_shutter(gpu, view, shutter)?;
         let mut camera = view.clone();
         camera.camera = camera.camera.relative(pass.batch.origin);
+        let record = Phase::Record.start();
         let stats = pass.encode(gpu, graph, &camera, guest, merge.as_deref(), bloom.as_ref(), focus, reflection)?;
         if let Some(t) = dest {
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), t.as_image_copy(), t.size());
         }
+        drop(record);
         self.last = Some(index);
         self.width = pass.width;
         self.height = pass.height;
@@ -859,7 +876,7 @@ impl Renderer {
     }
     pub fn draw(&mut self, gpu: &Gpu, graph: &mut Graph, scene: &Scene, view: &View) -> Result<(Submitted, Stats)> {
         let stats = self.record(gpu, graph, scene, view).inspect_err(|_| graph.begin(gpu))?;
-        Ok((graph.submit(gpu)?, stats))
+        Ok((Self::submit(gpu, graph)?, stats))
     }
     pub(super) fn last(&self) -> Result<&ScenePass> {
         self.last.and_then(|i| self.slots.get(i)).map(|s| &s.pass).ok_or_else(|| Fault::new("No recorded view"))
