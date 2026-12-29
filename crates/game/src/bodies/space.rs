@@ -473,8 +473,8 @@ fn only_a_corner_within_a_second_makes_a_path() {
     assert_eq!(ahead(route.into_iter(), from, 0.9), None);
     assert_eq!(ahead([].into_iter(), from, 2.), None);
     // A metre ahead, then to the right.
-    let path = ahead(route.into_iter(), from, 1.5).unwrap();
-    for ((way, angle), (x, z, wanted)) in path.into_iter().zip([(0., -0.5, 0.), (0., -1., 0.), (0.5, -1., -90f64)]) {
+    let path = ahead(route.into_iter(), from, 1.8).unwrap();
+    for ((way, angle), (x, z, wanted)) in path.into_iter().zip([(0., -0.6, 0.), (0.2, -1., -90.), (0.8, -1., -90f64)]) {
         assert!(way.distance_to(Vec3::new(x, 0., z)) < 1e-5, "{way:?}");
         assert!((angle.to_degrees() - wanted).abs() < 1e-3, "{angle}");
     }
