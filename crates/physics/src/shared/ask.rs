@@ -138,11 +138,21 @@ impl Physics {
         self.ray_with_groups(from, direction, length, filter, None)
     }
 
+    fn collider_for(&self, entity: Entity) -> Option<&Solid> {
+        let handle = self.link(entity)?.collider.as_ref()?.handle?;
+        self.state.colliders.get(handle)
+    }
+
+    /// Whether the last step or sync installed a collider for this entity,
+    /// including sensors. An entity reusing its slot has a different generation.
+    pub fn has_collider(&self, entity: Entity) -> bool {
+        self.collider_for(entity).is_some()
+    }
+
     /// Like [Self::ray], additionally requiring both colliders' layers to admit the other.
     /// Uses the collider at the last step or sync. Use [Filter::without] to exclude the source.
     pub fn ray_for(&self, entity: Entity, from: Point, direction: Point, length: f32, filter: &Filter) -> Option<Hit> {
-        let handle = self.link(entity)?.collider.as_ref()?.handle?;
-        let groups = self.state.colliders.get(handle)?.collision_groups();
+        let groups = self.collider_for(entity)?.collision_groups();
         self.ray_with_groups(from, direction, length, filter, Some(groups))
     }
 
@@ -331,6 +341,32 @@ fn near_ground(solid: &Solid, point: Vector, reach: f32) -> Option<PointProjecti
         }
         look = reach.min(look * 4.);
     }
+}
+
+#[test]
+fn a_collider_belongs_to_the_last_synced_generation() {
+    use super::Collider;
+    use agentengine_world::World;
+
+    let mut world = World::new();
+    let mut physics = Physics::new();
+    let first = world.spawn("sensor");
+    world.with(first, Place::default()).with(first, Collider::ball(1.).sensor());
+    assert!(!physics.has_collider(first));
+    physics.sync(&mut world);
+    assert!(physics.has_collider(first));
+    world.despawn(first);
+    let next = world.spawn("replacement");
+    assert_eq!(first.index(), next.index());
+    world.with(next, Place::default()).with(next, Collider::ball(2.));
+    assert!(physics.has_collider(first));
+    assert!(!physics.has_collider(next));
+    physics.sync(&mut world);
+    assert!(!physics.has_collider(first));
+    assert!(physics.has_collider(next));
+    world.remove::<Collider>(next);
+    physics.sync(&mut world);
+    assert!(!physics.has_collider(next));
 }
 
 #[test]
