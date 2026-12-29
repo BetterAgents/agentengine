@@ -85,14 +85,20 @@ fn texel_of(number: u32, i: u32) -> vec2u {
     return vec2u(((number % columns) * PROBE_FACES + face) * SIDE + i % SIDE,
                  (number / columns) * SIDE + (i / SIDE) % SIDE);
 }
-fn ray(number: u32, i: u32) -> Ray {
+// The direction and its share of the sphere, common to stored and clipped rays.
+fn ray_direction(i: u32) -> vec4f {
     let place = vec2u(i % SIDE, (i / SIDE) % SIDE);
     let to = towards(i / (SIDE * SIDE), vec2f(place) / (PROBE_SIDE - 1.0) * 2.0 - 1.0);
     // The outer texels lie on the edge, with one half beyond it.
     let edge = select(vec2f(1.0), vec2f(0.5), (place == vec2u(0u)) | (place == vec2u(SIDE - 1u)));
     let length = dot(to, to);
+    return vec4f(to, edge.x * edge.y / (length * sqrt(length)));
+}
+
+fn ray(number: u32, i: u32) -> Ray {
+    let way = ray_direction(i);
     let word = textureLoad(seen, texel_of(number, i), 0);
-    return Ray(to, edge.x * edge.y / (length * sqrt(length)), abs(word.w), word);
+    return Ray(way.xyz, way.w, abs(word.w), word);
 }
 
 // The color of a surface. The back of something solid has none, as a probe that sees it lies within that.
@@ -118,49 +124,66 @@ fn sky_from(to: vec3f) -> f32 {
     let light = max(dot(job.sky, vec4f(to, 1.0)), 0.0);
     return select(light, light * light, job.kind == 4u);
 }
+// Four adjacent texels at the same level as the still bake. low is clamped
+// to this face's last interior block, so the gather cannot see a neighbour.
+fn lamp_four(corner: vec2f) -> vec4f {
+    let uv = (corner + 1.0) / vec2f(textureDimensions(lamp_depths));
+    return textureGather(lamp_depths, nearest_clamp, uv).wzxy;
+}
+
 // How much of the light of this lamp or sun arrives at a point, as a white surface throws it back.
-fn lit_by(point: vec3f, normal: vec3f) -> f32 {
-    if job.kind == 2u {
-        let slope = dot(normal, job.direction);
+fn lit_by(point: vec3f, normal: vec3f, source: Job, gathered: bool) -> f32 {
+    if source.kind == 2u {
+        let slope = dot(normal, source.direction);
         if slope <= 0.0 {
             return 0.0;
         }
         // `texels` is how long one is here.
-        let at = job.to_map * vec4f(point + normal * job.texels * 2.0, 1.0);
+        let at = source.to_map * vec4f(point + normal * source.texels * 2.0, 1.0);
         return slope * textureSampleCompareLevel(sun_depths, nearer, at.xy, at.z + 0.00005);
     }
-    let away = job.position - point;
+    let away = source.position - point;
     let distance = length(away);
     let to_light = away / max(distance, 1e-6);
     let slope = dot(normal, to_light);
-    var near = distance * job.inv_radius;
+    var near = distance * source.inv_radius;
     near *= near;
     near = max(1.0 - near * near, 0.0);
     if slope <= 0.0 || near <= 0.0 {
         return 0.0;
     }
-    var strength = near * near * pow(max(distance, 0.0001), -job.attenuation);
-    if job.cone > -1.5 {
-        let inside = max(dot(-to_light, job.direction), job.cone);
-        let rim = max(0.0001, (1.0 - inside) / (1.0 - job.cone));
-        strength *= 1.0 - pow(rim, job.cone_attenuation);
+    var strength = near * near * pow(max(distance, 0.0001), -source.attenuation);
+    if source.cone > -1.5 {
+        let inside = max(dot(-to_light, source.direction), source.cone);
+        let rim = max(0.0001, (1.0 - inside) / (1.0 - source.cone));
+        strength *= 1.0 - pow(rim, source.cone_attenuation);
     }
     if strength <= 0.0 {
         return 0.0;
     }
     // Lift it by a little more than a texel, but not through the next wall.
-    let lifted = point + normal * min(3.0 / job.texels * distance, 0.5) - job.position;
+    let lifted = point + normal * min(3.0 / source.texels * distance, 0.5) - source.position;
     let through = probe_way(lifted);
-    let low = floor(clamp((through.at * 0.5 + 0.5) * job.texels, vec2f(0.5), vec2f(job.texels - 1.0)) - 0.5);
-    let corner = vec2f(f32(through.face) * job.texels, f32(job.row)) + low;
+    let low = floor(clamp((through.at * 0.5 + 0.5) * source.texels, vec2f(0.5), vec2f(source.texels - 1.0)) - 0.5);
+    let corner = vec2f(f32(through.face) * source.texels, f32(source.row)) + low;
     // The surface goes on as a plane, so each of the four texels is compared with the depth that it has there. All have to
     // be open: far away a texel is wider than a wall is thick, and lies partly beside the house.
+    var depths: vec4f;
+    if gathered {
+        depths = lamp_four(corner);
+    }
     for (var j = 0u; j < 4u; j++) {
         let beside = vec2f(vec2u(j & 1u, j >> 1u));
-        let to = towards(through.face, (low + beside + 0.5) / job.texels * 2.0 - 1.0);
+        let to = towards(through.face, (low + beside + 0.5) / source.texels * 2.0 - 1.0);
         // The depth has 16 bits.
-        let own = job.depth.x + job.depth.y * dot(normal, to) / dot(normal, lifted) + 1.0 / 65535.0;
-        if !(own > textureLoad(lamp_depths, vec2u(corner + beside), 0)) {
+        let own = source.depth.x + source.depth.y * dot(normal, to) / dot(normal, lifted) + 1.0 / 65535.0;
+        var depth: f32;
+        if gathered {
+            depth = depths[j];
+        } else {
+            depth = textureLoad(lamp_depths, vec2u(corner + beside), 0);
+        }
+        if !(own > depth) {
             return 0.0;
         }
     }
@@ -241,7 +264,7 @@ fn first(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) o
                 if job.kind == 0u {
                     light = glow_of(r.word);
                 } else if job.kind == 2u || job.kind == 3u {
-                    light = color_of(r.word) * lit_by(homes[number].at + r.to * r.far, normal_of(r.word));
+                    light = color_of(r.word) * lit_by(homes[number].at + r.to * r.far, normal_of(r.word), job, false);
                 }
             }
             add_ray(&sum, light, to, r.share);

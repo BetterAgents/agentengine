@@ -96,7 +96,10 @@ impl Delay {
     }
 
     fn save(&self) -> std::io::Result<()> {
-        let mut file = open(&self.folder, true)?;
+        self.save_to(open(&self.folder, true)?)
+    }
+
+    fn save_to(&self, mut file: File) -> std::io::Result<()> {
         file.try_lock()?;
         let saved = self.add_to(&mut file);
         // Closing is not enough, see `Drop` of `Places`: a child that is just starting can have a copy.
@@ -121,6 +124,23 @@ impl Delay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saving_releases_the_daily_total_even_if_another_handle_remains_open() {
+        let folder = std::env::temp_dir().join(format!("agentengine-quiet-handle-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let start = Instant::now();
+        let mut delay = Delay::new(&folder, start, start + BUDGET);
+        let wall = UNIX_EPOCH + Duration::from_secs(20);
+        delay.add(start + Duration::from_secs(1), wall, [UNIX_EPOCH].into_iter());
+        let file = open(&folder, true).unwrap();
+        let other = file.try_clone().unwrap();
+        delay.save_to(file).unwrap();
+        delay.save().unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join(TOTAL)).unwrap(), "0 2000000000\n");
+        drop(other);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn disjoint_intervals_and_new_arrivals_use_only_their_share_of_the_day() {

@@ -187,6 +187,7 @@ const OWN: &[(&str, &str)] = &[
     ("order.wgsl", include_str!("../shaders/order.wgsl")),
     ("measure.wgsl", include_str!("../shaders/measure.wgsl")),
     ("draw.wgsl", include_str!("../shaders/draw.wgsl")),
+    ("motion.wgsl", include_str!("../shaders/motion.wgsl")),
     ("eye.wgsl", include_str!("../shaders/eye.wgsl")),
     ("cast.wgsl", include_str!("../shaders/cast.wgsl")),
     ("hard.wgsl", include_str!("../shaders/hard.wgsl")),

@@ -116,7 +116,9 @@ pub struct Scenery {
 pub fn is_mover(world: &World, entity: Entity) -> bool {
     let mut next = Some(entity);
     while let Some(one) = next {
-        let says = world.has::<agentengine_animation::Animator>(one) || world.has::<crate::Movable>(one);
+        let says = world.has::<agentengine_animation::Animator>(one)
+            || world.has::<crate::Movable>(one)
+            || world.has::<crate::BlocksLight>(one);
         if says || crate::ground::moves(world, one) {
             return true;
         }

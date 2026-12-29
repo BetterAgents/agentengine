@@ -59,12 +59,15 @@ impl From<Reflections> for render::Mirrors {
     }
 }
 
-/// Where to use rays if the card can trace them.
+/// The scene for experimental ray queries. An empty table enables inspection alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Rays {
+    /// Ray reflections are not built yet. Leave this off.
     pub mirrors: bool,
+    /// Ray probes are not built yet. Leave this off.
     pub probes: bool,
+    /// Ray sun shadows are not built yet. Leave this off.
     pub sun: bool,
 }
 
@@ -98,22 +101,56 @@ impl Upscale {
     }
 }
 
-/// Reflect the room as seen from the place of this entity.
+/// Reflect the room in metal, water and other shiny surfaces. Place the entity in free space
+/// near the middle of the room. Its box should meet the walls. Adjacent boxes blend at a doorway.
+/// `shot --overlay mirrors` shows the eye and the box.
+///
+/// Only what stands still appears in the reflection. Mark things that move with `movable`.
+/// Lamps can move, change colour or go out. Neither a sky nor probes are required.
+/// Use up to 32 rooms with at most 16 in view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
-#[reflect(default, check = read)]
+#[reflect(default, check = Self::read)]
 pub struct MirrorRoom {
-    /// Size of the box in metres, centred on the entity.
+    /// Full width, height and depth in metres, centred on the entity. The enclosing box
+    /// along the world axes is used if the entity turns.
     pub size: Vec3,
 }
 
-/// A moving box that blocks and reflects the light of probes.
+impl MirrorRoom {
+    fn problem(&self) -> Option<agentengine_core::Fault> {
+        (!self.size.is_finite() || self.size.to_array().iter().any(|&v| v <= 0.)).then(|| {
+            agentengine_core::Fault::new(format!("invalid mirror_room size {:?}", self.size.to_array()))
+                .fix("Give three positive lengths in metres, for example size = [8, 3, 6]")
+        })
+    }
+
+    fn read(&self, _: &agentengine_reflect::Value, reader: &mut agentengine_reflect::Reader) {
+        if let Some(fault) = self.problem() {
+            reader.within("size", |reader| reader.problem(fault.cause, fault.fix));
+        }
+    }
+}
+
+/// A door, lift or wall that blocks and reflects the light of probes in its current position.
+/// This entity and its children stay out of the still bake, as with `movable`. Give it a `size`
+/// or up to eight solid boxes. See `shot --overlay blockers` and `describe probes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
-#[reflect(default, check = read)]
+#[reflect(default, check = Self::check)]
 pub struct BlocksLight {
     /// Full lengths along the axes of the entity. Without them the boxes come from its solid.
     pub size: Option<Vec3>,
     /// Light thrown back by the box. By default it takes the colour of its material.
     pub color: Option<Color>,
+}
+
+impl BlocksLight {
+    fn check(&self, _: &agentengine_reflect::Value, reader: &mut agentengine_reflect::Reader) {
+        if self.size.is_some_and(|size| !size.is_finite() || size.to_array().iter().any(|&n| n <= 0.)) {
+            reader.within("size", |reader| {
+                reader.problem("invalid `blocks_light.size`", "give three positive lengths in metres")
+            });
+        }
+    }
 }
 
 #[cfg(test)]

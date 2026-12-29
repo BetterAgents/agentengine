@@ -32,6 +32,28 @@ surface = "wood"                                   # Whoever has `sounds` walks 
 **Several files for one name.** `bark` is `bark.ogg`, or `bark-1.ogg`, `bark-2.ogg` and so on. They take turns by
 chance, none comes twice in a row, and the order is the same in each run.
 
+## Hear a sound through a door
+
+Set `hearing = { doors = true }` on the sky in the example above. Leave `walls` on. With a clear line
+to the source you hear it directly. Behind a wall you can hear it from a doorway or a nearby gap.
+
+For a doorway from the hall to the outside, leave a gap in the solid wall and mark it like this.
+
+```toml
+[entities.door]
+at = [20, 0, 13]
+opening = { size = [2, 2.5], rooms = ["hall"] }
+```
+
+Put the marker at the bottom centre of the gap. Local X spans the width and Y the height. Between two
+rooms, name both in `rooms`. Leave out `rooms` to use the smallest room box 30 cm to each side.
+Keep the marker still and slide a solid panel across it. Physics measures the part that stays clear.
+Without physics, set `open = false` in `opening` when the door shuts.
+
+In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
+listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
+`detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+
 ## Start partway through a sound
 
 `from` is the number of seconds to skip in the recording. Past its end there is silence. To move a short sound
@@ -98,5 +120,5 @@ it together. Whatever stays below that comes out as it is.
 ## What it does not do
 
 - Two rooms are heard at once, the one of the ear and one more. A third one fades in when one of them has faded out.
-- A sound does not come through the door: it stays in its direction and only gets louder beside the opening.
+- A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
 - No Doppler effect, and no filters of your own from a scene file.

@@ -5,7 +5,7 @@ pub(in crate::renderer) mod copies;
 #[cfg(test)]
 mod tests;
 
-use super::super::materials::Textures;
+use super::super::{Batch, materials::Textures};
 use super::{Pages, assembly, residency as r};
 use crate::{Content, DrawCell, Material, Mesh, Node, NodeId, Pose, Scene, Texture, Uniform, View};
 use agentengine_core::{Fault, Result};
@@ -377,8 +377,9 @@ impl Gather<'_> {
                     }
                 }
                 let bytes = a.slots().len() * (size_of::<super::Instance>() + 32);
+                let features = self.gpu.features;
                 self.add(Source::Assembly(a.identity.0, a.revision()), r::Kind::Assembly, bytes, |_| {
-                    Ok(Data::Assembly(Box::new(assembly::Upload::start(a))))
+                    Ok(Data::Assembly(Box::new(assembly::Upload::start(a, features))))
                 })?;
             }
             _ => (),
@@ -729,6 +730,31 @@ impl Cells {
 
     pub fn retained(&self, frame: &Frame) -> bool {
         frame.keys.iter().all(|key| self.table.entries.contains_key(key))
+    }
+
+    /// An untagged copy can share a mesh or an image with a cell. Check the
+    /// allocations it would use, even if the two materials have different handles.
+    pub fn waiting_for(&self, gpu: &Gpu, batch: &Batch) -> Result<bool> {
+        let pending = |source| self.table.aliases.get(&source).is_some_and(|key| self.queue.pending(key));
+        for mesh in &batch.meshes {
+            if (0..mesh.surfaces().len()).any(|i| pending(Source::Mesh(mesh.key(), i))) {
+                return Ok(true);
+            }
+        }
+        for material in &batch.materials {
+            let mut waiting = false;
+            images(gpu, material, |source, _, _| {
+                waiting |= pending(source);
+                Ok(())
+            })?;
+            if waiting {
+                return Ok(true);
+            }
+        }
+        Ok(batch.instances.iter().any(|object| {
+            object.multimesh.is_some()
+                && self.nodes.get(&object.id).is_some_and(|node| node.keys.iter().any(|key| self.queue.pending(key)))
+        }))
     }
 
     pub fn adopt(&self, scene: &Scene, banks: &mut assembly::Assemblies) -> Result<()> {
