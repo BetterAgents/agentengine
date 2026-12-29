@@ -45,12 +45,14 @@ agentengine run "step 2; expect world/lava/material/numbers/heat == 1.5; shot --
 ```
 
 `Point` has `place` (metres in the world), `own` (metres along the thing, for what moves), `uv`, `normal`, `eye`,
-`color`, `metallic`, `roughness`, `light`, `pixel` (metres that a pixel covers), `my` (your numbers) and `time`. The first
-line names up to four numbers with their usual values. Change one in play as often as you like.
+`color`, `metallic`, `roughness`, `light`, `pixel` (metres that a pixel covers), `my` (your numbers) and `time`. The
+first line names up to four numbers with their usual values. Change one in play as often as you like.
 
-- `agentengine check` tells every mistake with its line. After an edit `reload` shows it, and a mistake keeps the last
-  good picture.
-- Loops, bindings and derivatives are not there. A pixel may take 512 operations, and `hills3` alone takes most of 160.
+- `agentengine check` tells every mistake with its line. After an edit `reload` shows it, and a mistake keeps the
+  last good picture.
+- Loops, bindings and derivatives are not there. A function may take 512 operations: `hills3` is 190 of them, `hills2`
+  100. So many cost little, but `sin`, `exp`, `pow`, `tan` and `atan2` cost some thirty times as much as the others.
+  Hundreds of them on a large thing are felt.
 - A game has room for 16 functions with its mods. Each one is compiled while the game loads, so use numbers instead of a
   second file.
 - It is for solid things. Glass, `cut`, `wet`, `weather`, `sway` and the like beside `shader` are a mistake.
