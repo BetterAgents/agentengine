@@ -279,7 +279,7 @@ pub(super) struct Projection {
     pub names: Names,
     late: BTreeMap<NetId, Late>,
     crowd: Option<Crowd>,
-    /// Where the player looked from when an order was last needed.
+    /// Where the player looks from, or did last.
     eyes: Vec<Vec3>,
     /// The turn in which what had waited last went before the own roots.
     ahead: u64,
@@ -332,7 +332,7 @@ impl Projection {
         if all > ROOTS {
             let common = kinds(names.keys().map(|&e| (objects.kind(e).unwrap_or_default(), 1)));
             let known = |id| self.sent.contains_key(&id);
-            let order = crowd::order(objects, game, plan, peer, &names, known, &mut self.eyes);
+            let order = crowd::order(objects, game, plan, peer, &names, known, &self.eyes);
             let own = objects.owner(order[ROOTS].0) == Some(peer);
             names = order.into_iter().take(ROOTS).collect();
             // Guests who have joined together choose in different ticks.
@@ -428,7 +428,7 @@ impl Projection {
 
     fn all_fit(&self, ops: &[Op], space: Space) -> bool {
         ops.iter().map(|op| op.bytes.len()).sum::<usize>() <= space.all
-            && !ops.iter().any(|op| self.late.contains_key(&op.id))
+            && !ops.iter().any(|op| op.large || self.late.contains_key(&op.id))
     }
 
     /// Which of these go in this tick when not all fit.
@@ -442,10 +442,15 @@ impl Projection {
     /// it goes before the own root, in one of [`CHOICE`] ticks at most. And if the link has no space for it at all,
     /// nothing new goes until it has, or small ones would fill the queue again and again. For an own root without
     /// space nothing goes.
+    ///
+    /// Because one waits, another that names or carries it can get different fields and become too large. It does not
+    /// go, and in the next tick it stands behind all others, so that the one for which it waits can go first.
     fn pick(&mut self, ops: &[Op], peer: PeerId, space: Space, order: &BTreeMap<NetId, usize>) -> BTreeSet<NetId> {
         let since = |op: &Op| self.late.get(&op.id).map(|late| late.since);
         let place = |op: &Op| order.get(&op.id).copied();
-        let (mut own, others): (Vec<_>, Vec<_>) = ops.iter().partition(|op| op.owner == peer);
+        let was_large = |op: &&Op| self.late.get(&op.id).is_some_and(|late| late.large);
+        let (last, ops): (Vec<_>, Vec<_>) = ops.iter().filter(|op| !op.large).partition(was_large);
+        let (mut own, others): (Vec<_>, Vec<_>) = ops.into_iter().partition(|op| op.owner == peer);
         let (mut waits, mut new): (Vec<_>, Vec<_>) = others.into_iter().partition(|op| since(op).is_some());
         own.sort_by_key(|op| (since(op).unwrap_or(u64::MAX), place(op)));
         waits.sort_by_key(|op| (since(op).unwrap_or(0) + if op.owner == 0 { MINUTE } else { 0 }, place(op)));
@@ -489,6 +494,9 @@ impl Projection {
                 put(&mut go, &mut used, op);
             }
         }
+        for op in last {
+            put(&mut go, &mut used, op);
+        }
         if ahead {
             self.ahead = self.turn;
         }
@@ -508,6 +516,7 @@ impl Projection {
         space: Space,
     ) -> Result<Option<Vec<u8>>> {
         self.turn += 1;
+        crowd::look(objects, game, peer, &mut self.eyes);
         let mut names = self.choose(objects, game, plan, peer, cuts);
         self.load = match &self.crowd {
             Some(crowd) => {
@@ -570,6 +579,8 @@ impl Projection {
             staged = if names.len() < shown { stage(self, entities, &names)? } else { others };
             later.extend(large);
         }
+        // One that becomes too large only because another waits comes later, and is no fault.
+        self.load.large = later.first().map(|op| usize::from(op.kind));
         // Whatever needs nothing now does not wait any more, for example a figure that has moved on.
         if !self.late.is_empty() {
             let needed: BTreeSet<_> = staged.iter().chain(&later).map(|op| op.id).collect();
@@ -584,7 +595,7 @@ impl Projection {
         while !self.all_fit(&staged, space) {
             let order = order.get_or_insert_with(|| {
                 let known = |id| self.sent.contains_key(&id);
-                let order = crowd::order(objects, game, plan, peer, &names, known, &mut self.eyes);
+                let order = crowd::order(objects, game, plan, peer, &names, known, &self.eyes);
                 order.into_iter().enumerate().map(|(i, (_, id))| (id, i)).collect()
             });
             let go = self.pick(&staged, peer, space, order);
@@ -641,7 +652,6 @@ impl Projection {
         }
         if !later.is_empty() {
             self.load.heavy = kinds(later.iter().map(|op| (usize::from(op.kind), op.bytes.len())));
-            self.load.large = later.iter().find(|op| op.large).map(|op| usize::from(op.kind));
             self.load.late = later.len();
             let first =
                 later.iter().filter(|op| !op.large).filter_map(|op| self.late.get(&op.id)).map(|late| late.since);
@@ -660,9 +670,11 @@ impl Projection {
     /// Pack complete objects. Reserve the first bytes for the owner's roots and rotate the rest
     /// by the last tick on which they fit. No delta depends on a lost packet.
     /// A link that still has `waiting` bytes to send gets fewer packets, or its full queue would push
-    /// out the oldest, which are always the view, the motor and the owner's roots. The packets with
-    /// the owner's roots, or else the first one, always go. What waits counts twice, so that on a
-    /// thin link a new sample soon gets its turn and speech finds space as well.
+    /// out the oldest, which are always the view, the motor and the owner's roots. The owner's roots always
+    /// go in up to half of what is left, or in one packet, and what they own beyond that takes turns
+    /// with all others, for which there is one packet at least. Without so many the first packet
+    /// always goes. What waits counts twice, so that on a thin link a new sample soon gets its turn
+    /// and speech finds space as well.
     pub fn samples<G: Multiplayer>(
         &mut self,
         objects: &Objects,
@@ -702,7 +714,7 @@ impl Projection {
             poses.insert(id, pose);
         }
         let packets = PACKETS + usize::from(!poses.is_empty());
-        let most = packets.saturating_sub(behind);
+        let mut most = packets.saturating_sub(behind);
         let mut places = Vec::new();
         for (&id, sent) in self.sent.iter().filter(|(_, sent)| !sent.leaves) {
             let entity = sent.entity;
@@ -746,14 +758,15 @@ impl Projection {
         let mut opens = (packets > PACKETS).then_some(own);
         let (mut result, mut count) = pack(&places, packets, most, opens)?;
         if count < places.len() {
-            // Who owns more than half of the packets can take leaves the rest to turns with all others.
-            let mut bytes = 0;
+            // Who owns more than half of what the link takes leaves the rest to turns with all others.
+            let (whole, mut bytes) = (most.max(2), 0);
             let half = places[..own].iter().take_while(|place| {
                 bytes += place.size();
-                bytes <= PACKETS / 2 * BYTES
+                bytes <= whole / 2 * BYTES
             });
             let half = half.count();
             if half < own {
+                most = whole;
                 for place in &mut places[half..own] {
                     (place.other, place.player) = (true, false);
                 }

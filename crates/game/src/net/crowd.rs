@@ -1,5 +1,5 @@
 //! Who comes in, and who comes first, when a guest could see more than fits. In a room below the limits nothing here
-//! runs but [`Watch`].
+//! runs but [`look`] and [`Watch`].
 use super::plan::{Names, NetId, Plan};
 use super::replicate::{Objects, ROOTS};
 use super::{Multiplayer, PeerId};
@@ -168,10 +168,24 @@ fn linked<G: Multiplayer>(world: &World, plan: &Plan<G>, objects: &Objects, own:
     all
 }
 
+/// Where the player looks from: each own root with a place. Somebody without one looks from the anchor of the map, and
+/// without that still from where the last one was. It is asked in every tick, because a figure can be lost in any.
+pub(super) fn look<G: Multiplayer>(objects: &Objects, game: &G, peer: PeerId, eyes: &mut Vec<Vec3>) {
+    let Some(world) = game.world() else { return };
+    let origin = |entity| Some(place(world, entity)?.origin);
+    let mut now = objects.owned(peer).iter().filter_map(|&e| origin(e)).peekable();
+    if now.peek().is_some() {
+        eyes.clear();
+        eyes.extend(now);
+    } else if let Some(anchor) = game.map_anchor(peer).and_then(origin) {
+        *eyes = vec![anchor];
+    }
+}
+
 /// The one place that decides who comes in and who comes first: the roots of this player, what they hold, stand on or
 /// name, the roots of other players, those that are always shown, those without a place, and then all others. The last
 /// and the roots of players and of what is always shown go by distance. `known` for those that the guest sees already.
-/// `eyes` are where the player has been last, for somebody who has lost the figure still looks from there.
+/// `eyes` are from [`look`]. The figure that the player moves comes before the other own roots.
 pub(super) fn order<G: Multiplayer>(
     objects: &Objects,
     game: &G,
@@ -179,19 +193,11 @@ pub(super) fn order<G: Multiplayer>(
     peer: PeerId,
     names: &Names,
     known: impl Fn(NetId) -> bool,
-    eyes: &mut Vec<Vec3>,
+    eyes: &[Vec3],
 ) -> Vec<(Entity, NetId)> {
     let Some(world) = game.world() else { return Vec::new() };
     let own = objects.owned(peer);
     let linked = linked(world, plan, objects, own);
-    let mut now: Vec<_> = own.iter().filter_map(|&e| Some(place(world, e)?.origin)).collect();
-    if now.is_empty() {
-        // Somebody who has yet to join has no figure.
-        now.extend(game.map_anchor(peer).and_then(|e| Some(place(world, e)?.origin)));
-    }
-    if !now.is_empty() {
-        *eyes = now;
-    }
     let mut all: Vec<_> = names
         .iter()
         .map(|(&entity, &id)| {
@@ -208,7 +214,9 @@ pub(super) fn order<G: Multiplayer>(
                 4
             };
             let Some(place) = (if class < 2 { None } else { place(world, entity) }) else {
-                return (class, 0., id, entity);
+                let kind = objects.kind(entity).map(|kind| plan.kinds[kind].marker);
+                let moves = class == 0 && plan.rules.iter().any(|rule| Some(rule.marker) == kind);
+                return (class, if moves { -1. } else { 0. }, id, entity);
             };
             let size = objects.size(entity);
             let far = eyes.iter().map(|&eye| distance(place, size, eye)).min_by(f64::total_cmp).unwrap_or(0.);

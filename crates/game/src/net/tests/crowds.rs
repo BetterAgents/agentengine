@@ -479,8 +479,8 @@ impl Pair {
         Ok(self.ops.len())
     }
     /// The samples of this tick, each with its roots.
-    fn samples(&mut self) -> Result<Vec<(Vec<NetId>, Vec<u8>)>> {
-        let packets = self.view.samples(&self.objects, &self.yard, &self.plan, 2, Tick(self.tick), 0)?;
+    fn samples(&mut self, waiting: usize) -> Result<Vec<(Vec<NetId>, Vec<u8>)>> {
+        let packets = self.view.samples(&self.objects, &self.yard, &self.plan, 2, Tick(self.tick), waiting)?;
         packets
             .into_iter()
             .map(|packet| {
@@ -595,7 +595,7 @@ fn a_removal_and_a_cut_that_wait_are_not_lost() -> Result {
     pair.put(other, Vec3::RIGHT);
     pair.step(0, 0, &[cut])?;
     // A place would show how it slides there.
-    let sampled: Vec<_> = pair.samples()?.into_iter().flat_map(|(ids, _)| ids).collect();
+    let sampled: Vec<_> = pair.samples(0)?.into_iter().flat_map(|(ids, _)| ids).collect();
     assert!(!sampled.contains(&pair.id(cut)) && sampled.contains(&pair.id(other)));
     pair.put(cut, Vec3::RIGHT * 101.);
     pair.step(0, 0, &[])?;
@@ -811,6 +811,89 @@ fn who_has_lost_the_figure_still_sees_what_was_around_it() -> Result {
 }
 
 #[test]
+fn who_dies_far_from_where_nothing_had_to_wait_sees_what_is_there() -> Result {
+    let mut pair = Pair::settled(1000)?;
+    pair.put(pair.walker, Vec3::BACK * 1000.);
+    pair.step(WHOLE, PART, &[])?;
+    pair.yard.world.despawn(pair.walker);
+    let near: Vec<_> = (0..100).map(|_| pair.parcel(1000.)).collect();
+    pair.settle()?;
+    assert!(near.iter().all(|&parcel| pair.local(parcel).is_some()));
+    Ok(())
+}
+
+/// A new figure has the highest number of all its own roots.
+#[test]
+fn the_figure_comes_in_before_all_other_own_roots() -> Result {
+    let mut pair = Pair::new(1100)?;
+    pair.plan.predict::<Stroller, Label>(|_, _, _| {}, |_| Transform::default());
+    for i in 0..1100 {
+        pair.yard.world.insert(pair.parcels[i], Owner(2));
+    }
+    pair.settle()?;
+    pair.yard.world.despawn(pair.walker);
+    let walker = pair.yard.world.spawn_unnamed();
+    pair.yard.world.with(walker, Stroller).with(walker, Owner(2)).with(walker, Transform::default());
+    pair.settle()?;
+    assert!(pair.local(walker).is_some());
+    Ok(())
+}
+
+/// Not even half of what a busy link takes is for the own roots alone.
+#[test]
+fn many_own_roots_leave_a_part_of_the_samples_of_a_busy_link() -> Result {
+    for waiting in [0, 2500, 4500, 9000] {
+        let mut pair = Pair::new(300)?;
+        for i in 0..300 {
+            pair.yard.world.insert(pair.parcels[i], Owner(2));
+        }
+        let other = pair.yard.world.spawn_unnamed();
+        pair.yard.world.with(other, Stroller).with(other, Owner(3)).with(other, Transform::default());
+        pair.settle()?;
+        let (mut seen, id) = (0, pair.id(other));
+        for tick in 1..=60 {
+            for root in pair.parcels.clone().into_iter().chain([other]) {
+                pair.put(root, Vec3::RIGHT * f64::from(tick));
+            }
+            pair.step(WHOLE, PART, &[])?;
+            if tick % 3 == 0 {
+                let packets = pair.samples(waiting)?;
+                assert!(packets.len() <= (8 - (2 * waiting / agentengine_net::DATAGRAM).min(6)), "{waiting}");
+                seen += usize::from(packets.iter().any(|(ids, _)| ids.contains(&id)));
+            }
+        }
+        assert_eq!(seen, 20, "with {waiting} bytes that wait");
+    }
+    Ok(())
+}
+
+/// Its child has to wait, and so the line of the child goes with the root, for which it is too much.
+#[test]
+fn a_root_that_grows_too_large_because_another_waits_goes_whole_later() -> Result {
+    use crate::speak::{Spoken, SpokenLine};
+    for owner in [0, 2] {
+        let mut pair = Pair::settled(1)?;
+        pair.plan.kinds[2].speech();
+        let (root, child) = (pair.yard.world.spawn_unnamed(), pair.parcel(5.));
+        pair.yard.world.with(root, Monument).with(root, Transform::default()).with(root, Owner(owner));
+        pair.yard.world.insert(root, Bulk { words: [1; 16300] });
+        let last = Spoken { line: "x".repeat(300), began: 0, until: 1000 };
+        pair.yard.world.with(child, Animator::new("none")).with(child, SpokenLine { last, before: None });
+        pair.yard.world.attach(child, Some(root))?;
+        pair.write(child, 7);
+        for _ in 0..4 {
+            pair.step(WHOLE, PART, &[])?;
+            assert_eq!(pair.view.load.large, None);
+        }
+        let copy = pair.local(root).unwrap();
+        assert_eq!(pair.guest.game().world.get::<Bulk>(copy).unwrap().words[0], 1);
+        assert_eq!(pair.word(child), Some(7));
+        pair.settle()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn a_player_with_many_roots_keeps_neither_them_nor_others_waiting() -> Result {
     const OWN: usize = 160;
     let mut pair = Pair::new(OWN + 5)?;
@@ -840,7 +923,7 @@ fn a_player_with_many_roots_keeps_neither_them_nor_others_waiting() -> Result {
             assert!(tick - *last <= 3, "one of its own has waited since tick {last} at {tick}");
         }
         if pair.tick.is_multiple_of(3) {
-            for id in pair.samples()?.into_iter().flat_map(|(ids, _)| ids) {
+            for id in pair.samples(0)?.into_iter().flat_map(|(ids, _)| ids) {
                 sampled.insert(id, pair.tick);
             }
         }
@@ -893,18 +976,22 @@ fn what_the_player_needs_comes_before_what_is_near() -> Result {
     world.with(follower, Transform::at(Vec3::BACK * 4500.)).with(follower, Inside(Some(pair.walker)));
     pair.step(WHOLE, PART, &[])?;
     let names = pair.view.names.clone();
-    let order = crowd::order(&pair.objects, &pair.yard, &pair.plan, 2, &names, |_| false, &mut Vec::new());
-    let order: Vec<_> = order.into_iter().map(|(entity, _)| entity).collect();
+    let order = |pair: &Pair, peer| {
+        let mut eyes = Vec::new();
+        crowd::look(&pair.objects, &pair.yard, peer, &mut eyes);
+        crowd::order(&pair.objects, &pair.yard, &pair.plan, peer, &names, |_| false, &eyes)
+    };
+    let all: Vec<_> = order(&pair, 2).into_iter().map(|(entity, _)| entity).collect();
     let near = &pair.parcels;
     let linked = [stood, stood_flat, held, held_flat, far[4], carried];
     let wanted =
         [&[pair.walker][..], &linked, &[other, monument, nowhere, near[0], near[1], wide, follower, small]].concat();
-    assert_eq!(order, wanted);
+    assert_eq!(all, wanted);
     // For somebody whose figure is not there yet the place of the map counts.
     let gate = pair.yard.world.spawn("gate");
     pair.yard.world.with(gate, Transform::at(Vec3::BACK * 4000.));
-    let order = crowd::order(&pair.objects, &pair.yard, &pair.plan, 9, &names, |_| false, &mut Vec::new());
-    assert_eq!((order.len(), order.last().map(|last| last.0)), (names.len(), Some(near[0])));
+    let all = order(&pair, 9);
+    assert_eq!((all.len(), all.last().map(|last| last.0)), (names.len(), Some(near[0])));
     Ok(())
 }
 
@@ -931,7 +1018,7 @@ fn behind_400_that_move_every_other_root_is_confirmed_within_two_seconds() -> Re
         if !pair.tick.is_multiple_of(3) {
             continue;
         }
-        let packets = pair.samples()?;
+        let packets = pair.samples(0)?;
         assert!(packets.len() <= 8);
         for id in packets.into_iter().flat_map(|(ids, _)| ids) {
             last.insert(id, pair.tick);
@@ -961,7 +1048,7 @@ fn what_stops_stands_in_the_right_place_soon_even_with_loss() -> Result {
         }
         pair.step(WHOLE, PART, &[])?;
         if tick.is_multiple_of(3) {
-            for (_, packet) in pair.samples()? {
+            for (_, packet) in pair.samples(0)? {
                 packets += 1;
                 // Five in a hundred, without a pattern.
                 if (packets.wrapping_mul(0x9e37_79b9) >> 16) % 100 >= 5 {
@@ -1148,7 +1235,7 @@ fn own_roots_that_always_change_leave_a_tick_to_what_has_waited_long() -> Result
             // Whoever waits for a tick keeps its place in the samples and its motor.
             assert!(tick - last <= 3, "the own root waits since tick {last}");
             assert!(!pair.view.is_behind_a_cut(pair.id(own)) && !pair.view.is_behind_a_cut(pair.id(large)));
-            let sampled = pair.samples()?;
+            let sampled = pair.samples(0)?;
             assert!(sampled[0].0.contains(&pair.id(own)));
         }
         let arrived = pair.parcels.iter().filter(|&&parcel| pair.word(parcel) == Some(7)).count();
@@ -1218,11 +1305,11 @@ fn what_has_waited_takes_only_its_part_of_a_tick() -> Result {
 #[test]
 fn where_all_fit_nothing_goes_ahead_in_a_sample() -> Result {
     let mut pair = Pair::settled(5)?;
-    pair.samples()?;
+    pair.samples(0)?;
     pair.put(pair.parcels[3], Vec3::UP);
     pair.step(WHOLE, PART, &[])?;
     let wanted: Vec<_> = [pair.walker].iter().chain(&pair.parcels).map(|&root| pair.id(root)).collect();
-    let [(ids, _)] = &pair.samples()?[..] else { panic!("one packet") };
+    let [(ids, _)] = &pair.samples(0)?[..] else { panic!("one packet") };
     assert_eq!(ids, &wanted);
     Ok(())
 }

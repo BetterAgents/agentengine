@@ -244,9 +244,9 @@ None of this is measured with a game on a thin link. Below about 600 kbit/s a gu
 
 - A guest sees up to 1,024 roots. Of more it sees its own, those they name with a `reference`, are joined or attached to
   or stand on, the roots of other players, kinds with `always()`, those without a place, and then the nearest. Of too
-  many players the nearest count as well. A root that only names one of the player goes by its distance. The host
-  chooses again four times a second. A root that the guest sees counts as a fifth nearer, so nothing flickers at the
-  edge.
+  many players the nearest count as well. If its own roots alone are too many, the one with the motor comes first. A
+  root that only names one of the player goes by its distance. The host chooses again four times a second. A root that
+  the guest sees counts as a fifth nearer, so nothing flickers at the edge.
 - The distance goes to the edge of the box around the colliders and models of a root and of the parts that hang on it.
   The box is made once and does not follow later changes of the parts. A root with neither, or with a collider from a
   named model alone, counts as a point at its origin. So does every root in a room with at most 1,024 of them, where
@@ -256,16 +256,18 @@ None of this is measured with a game on a thin link. Below about 600 kbit/s a gu
 - `visible` still decides what a guest may see. Use it for secrets and for what nobody needs from afar.
 - One tick sends up to 64 KiB of changes. The rest waits, and the nearest go first. What has waited gets 8 KiB a tick.
   While the link is busy, with a datagram or more that waits, a tick sends up to 8 KiB, and what has waited gets 2 KiB
-  of it four times a second. The own roots go first, then what has waited longest, that of other players before the
-  rest. A larger root goes alone. A guest gets the newest state, not each step to it.
+  of it four times a second. The own roots go first, then what has waited longest. There a root of another player counts
+  as a minute older, so it goes before nearly everything and yet keeps nobody waiting for ever. A larger root goes
+  alone. A guest gets the newest state, not each step to it.
 - Each root arrives whole. But two that change in the same tick can arrive in different ticks when that tick is too
   large. If a thing goes from one chest into another, a guest can see it in both or in neither for a while, and then in
   exactly one. Keep what must agree in one root.
 - A reference is `None` until its target has come. When a target goes and the change of the reference has to wait, the
   handle names an entity that the world no longer contains.
-- When not all roots fit into the samples, the own root and those of other players go first, then what has moved. The
-  last place of what stops goes twice more, and a part of each sample is for the roots that have waited longest. In a
-  test with 1,024 roots of which 400 move, each that stands is confirmed again within 1.2 seconds.
+- When not all roots fit into the samples, the own roots go first, but in at most half of the space. What a player owns
+  beyond that takes turns with all others. Then come the roots of other players and then what has moved. The last place
+  of what stops goes twice more, and a part of each sample is for the roots that have waited longest. In a test with
+  1,024 roots of which 400 move, each that stands is confirmed again within 1.2 seconds.
 - The host logs a warning at four fifths of a limit, when roots are left out, and when something has waited for more
   than five seconds. It names the kind that takes the most, and says it again only after a calm time.
   `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.
