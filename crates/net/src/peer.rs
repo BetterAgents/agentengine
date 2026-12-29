@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 const PROTOCOL: &[u8] = b"agentengine/play/1";
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const VOICE_CHAT: &[u8] = &[crate::VOICE, 1];
+const GAME_SEND: usize = 16 * crate::DATAGRAM;
 
 // A plain room keeps the original hello and reply, including in a build with voice.
 #[derive(Clone)]
@@ -37,6 +38,10 @@ enum Chat {
 impl Chat {
     fn capability(&self) -> &'static [u8] {
         if matches!(self, Self::Off) { &[] } else { VOICE_CHAT }
+    }
+
+    fn send_capacity(&self) -> usize {
+        if matches!(self, Self::Off) { GAME_SEND } else { GAME_SEND + 8 * crate::DATAGRAM }
     }
 }
 
@@ -211,7 +216,7 @@ impl Node {
             .receive_window((2 * budget).into())
             .send_window(2 * u64::from(budget))
             .datagram_receive_buffer_size(Some(64 * crate::DATAGRAM))
-            .datagram_send_buffer_size(16 * crate::DATAGRAM)
+            .datagram_send_buffer_size(chat.send_capacity())
             .build();
         let builder = configure(route.builder()?.transport_config(transport));
         let (role, book) = if let Some((address, proof)) = target {
