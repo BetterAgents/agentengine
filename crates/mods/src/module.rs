@@ -44,7 +44,7 @@ pub(crate) fn check(wasm: &[u8], limits: Limits) -> Result<String> {
                 for ty in types.into_iter_err_on_gc_types() {
                     let ty = ty.map_err(invalid)?;
                     bound("function parameters", ty.params().len() as u64, 64)?;
-                    bound("function results", ty.results().len() as u64, 16)?;
+                    bound("function results", ty.results().len() as u64, 1)?;
                 }
             }
             Payload::ImportSection(imports) => {
@@ -129,7 +129,9 @@ pub(crate) fn check(wasm: &[u8], limits: Limits) -> Result<String> {
             _ => {}
         }
     }
-    let features = (WasmFeatures::WASM2 - WasmFeatures::SIMD - WasmFeatures::GC_TYPES) | WasmFeatures::EXTENDED_CONST;
+    // A jump takes one unit of fuel. Without `MULTI_VALUE` it carries one value at most, and not 64.
+    let left_out = WasmFeatures::SIMD | WasmFeatures::GC_TYPES | WasmFeatures::MULTI_VALUE;
+    let features = (WasmFeatures::WASM2 - left_out) | WasmFeatures::EXTENDED_CONST;
     Validator::new_with_features(features).validate_all(wasm).map_err(invalid)?;
 
     let mut labels = Vec::new();

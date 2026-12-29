@@ -198,24 +198,60 @@ fn a_mod_that_is_called_seldom_starts_anew_too() {
     play.check().unwrap();
 }
 
+/// A mod that takes long is told once. Only while somebody plays it goes off, and all times here are given by hand.
 #[test]
-fn mods_that_take_long_are_told_once_and_go_on() {
+fn mods_that_take_long_are_told_and_the_slowest_goes_off_while_somebody_plays() {
     let root = folder();
     ["a", "b"].iter().for_each(|name| install(root.path(), name, "", &fixed(json!([]), json!(1))));
     let play = play(&root, &["a", "b"]);
     let base = play.host.session.base().clone();
     let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &play.host.session.state.game, &base).0;
     runner.restore(&Keeps::default());
-    let mut told = |each: [u64; 2]| -> Vec<Fault> {
-        let slow = (0..OFTEN).filter_map(|_| {
+    /// The ticks in which something was said, and whether one went off.
+    fn slow(runner: &mut Runner, ticks: usize, each: [u64; 2]) -> Vec<(usize, bool)> {
+        let said = (1..=ticks).filter_map(|tick| {
             (0..).zip(each).for_each(|(who, time)| runner.took(who, Duration::from_millis(time)));
-            runner.slow()
+            Some((tick, runner.slow()?.1))
         });
-        slow.collect()
-    };
-    assert_eq!(told([3, 4]), []);
-    let slow = told([3, 6]);
-    assert!(slow.len() == 1 && slow[0].cause.contains("mods take 9 ms of each tick, and `b`"), "{slow:?}");
-    assert_eq!(told([30, 6]), []);
+        said.collect()
+    }
+    assert_eq!(slow(&mut runner, 5000, [5, 7]), []);
+    // The computer did something else.
+    assert_eq!([slow(&mut runner, 1, [9000, 0]), slow(&mut runner, 9, [0, 0])], [[], []]);
+    assert_eq!(slow(&mut runner, 200, [8, 12]), [(126, false)]);
+    assert_eq!(slow(&mut runner, 200, [8, 12]), [], "it is told once");
     assert!(runner.broken().unwrap()["b"].why.contains("switch it off") && runner.mods.iter().all(|one| !one.is_off()));
+    // The time since all was well counts, and not the last tick.
+    runner.watch();
+    slow(&mut runner, 99, [0, 0]);
+    slow(&mut runner, 6, [0, 90]);
+    assert_eq!(slow(&mut runner, 7, [100, 0]), [(7, true)]);
+    let off = |runner: &Runner| runner.mods.iter().map(One::is_off).collect::<Vec<_>>();
+    assert_eq!(off(&runner), [true, false]);
+    let why =
+        "`a` took the game more than 12 ms in a tick for too long, so its code is off until you load or start again";
+    assert_eq!(runner.broken().unwrap()["a"].why, why);
+    runner.restore(&Keeps::default());
+    assert_eq!((off(&runner), runner.broken().unwrap().len()), (vec![false, false], 0));
+}
+
+#[test]
+fn a_mod_that_went_off_for_its_time_is_the_same_in_a_recording() {
+    let (_root, mut play) = with(WANTS, &counting());
+    go(&mut play, 20);
+    let mut at = Vec::new();
+    for tick in 21..=60 {
+        let live = play.host.session.state.mods_live();
+        live.watch();
+        live.took(0, Duration::from_millis(100));
+        go(&mut play, tick);
+        at.push(play.game().score);
+    }
+    // The last of 12 such ticks was still whole.
+    assert!(at[10] != at[11] && at[11..].iter().all(|score| *score == at[11]), "{at:?}");
+    let log = told(&play);
+    assert_eq!(log.matches("`lamps` took the game more than 12 ms in a tick for too long").count(), 1, "{log}");
+    let hash = play.hash();
+    play.check().unwrap();
+    assert_eq!(play.hash(), hash);
 }

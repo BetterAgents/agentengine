@@ -417,6 +417,11 @@ impl Running {
         self.guest.log()
     }
 
+    /// Switch it off, as too many failed ticks do.
+    pub fn stop(&mut self) {
+        self.failed = (1 << LAST) - 1;
+    }
+
     /// Whether too many failed ticks have stopped this mod: 60 of the last 120.
     pub fn disabled(&self) -> bool {
         self.failed.count_ones() >= STOP

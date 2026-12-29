@@ -84,6 +84,12 @@ pub trait Reflect: Send + Sync {
     /// Visit every part, always in the same order.
     fn each_part(&self, _visit: &mut dyn FnMut(Part<'_>)) {}
 
+    /// How many bytes a value without parts holds besides itself, such as the letters of a text. Whoever counts parts for
+    /// a limit, as [`weigh`] does, counts them too.
+    fn text_bytes(&self) -> usize {
+        0
+    }
+
     /// Visit what shows itself as a whole, such as the worlds of a game, to connect them to other files.
     /// Derives and containers go through their fields in order, also the transient ones. An implementation
     /// by hand visits itself or its parts.

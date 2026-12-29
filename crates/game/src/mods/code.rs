@@ -3,6 +3,7 @@
 //! At the start of a tick each act happens in its order. During the tick the game asks, and the answers come from the
 //! mods. Both are written down as [`Done`]. A copy, a recording and a rewind take them from there, so no mod runs twice.
 use super::log::Log;
+use super::reads;
 use super::record::{self, Question};
 use super::rights::{Site, world_at};
 use super::runner::{Runner, refused_much};
@@ -15,7 +16,7 @@ use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
 use agentengine_mods::{Act, Answer, Did};
 use agentengine_reflect::{Kind, Reader, Reflect, StateHash, Value, closest, json, weigh, write_with};
 use agentengine_sim::Replay;
-use agentengine_world::{Transform, Transform2, World};
+use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::take;
 use std::sync::{Arc, OnceLock};
@@ -67,10 +68,18 @@ pub(crate) trait Live: Send {
     fn reload(&mut self, _next: Runner) {}
     /// The game has worked so long on what this one wants.
     fn took(&mut self, _who: u8, _time: Duration) {}
-    /// Whether they take too long, once a tick. It is only told and decides nothing, as each computer has its own time.
-    fn slow(&mut self) -> Option<Fault> {
+    /// A player waits for the next tick, so one that takes too long may be switched off.
+    fn watch(&mut self) {}
+    /// Whether they take too long, once a tick, and whether one is off for that.
+    fn slow(&mut self) -> Option<(Fault, bool)> {
         None
     }
+    /// Whether the state may still grow by what this one wants.
+    fn has_room(&self, _who: u8) -> bool {
+        true
+    }
+    /// What this one has written or made had so many parts, and now it has so many. `at` is the entity that has them.
+    fn grew(&mut self, _who: u8, _at: Option<Entity>, _before: usize, _now: usize) {}
     /// What each of them may cost.
     fn share(&self) -> Share {
         Share::of(1)
@@ -321,23 +330,40 @@ impl Code {
             let name = work.done.names.get(usize::from(who)).map_or("", String::as_str);
             // What is in a recording was checked before it came there.
             let mut spent = spent.get_mut(usize::from(who)).filter(|_| !played);
+            let grows = matches!(act, Act::Write { .. } | Act::Spawn { .. });
+            let is_full = grows && self.live.as_ref().is_some_and(|(_, live)| !live.has_room(who));
             let right = match &mut spent {
                 Some(spent) if spent.refused == REFUSED => continue,
+                // It has done nothing wrong now, so this does not count as a mistake.
+                Some(_) if is_full => {
+                    self.heard.tell(tick.0, name, full(), told);
+                    continue;
+                }
                 Some(spent) => {
                     let advise = FOR_AUTHORS && self.heard.is_quiet(tick.0, name);
                     spent.check(&act, game, base, &mut site, advise)
                 }
-                None => Ok(()),
+                None => Ok(Adds::Nothing),
             };
-            let done = right.and_then(|()| {
+            let done = right.and_then(|adds| {
                 work.done.did.acts.push((who, act.clone()));
-                match act {
-                    Act::Tell(text) => self.heard.say(tick.0, name, &text, told),
+                let made = match act {
+                    Act::Tell(text) => {
+                        self.heard.say(tick.0, name, &text, told);
+                        None
+                    }
                     act => apply(act, name, game, base, told, &mut work.sent)?,
-                }
-                Ok(())
+                };
+                Ok(match adds {
+                    Adds::Nothing => None,
+                    Adds::Entity(parts) => Some((made, 0, parts)),
+                    Adds::To { at, path, before } => Some((at, before, parts_of(game, &path))),
+                })
             });
             if let Some((_, live)) = self.live.as_mut().filter(|_| !played) {
+                if let Ok(Some((at, before, now))) = done {
+                    live.grew(who, at, before, now);
+                }
                 live.took(who, began.elapsed());
             }
             let Err(fault) = done else { continue };
@@ -417,7 +443,8 @@ impl Code {
                 Some((names, live)) if !played => {
                     let keeps = live.keeps();
                     // In a build for development everything takes longer.
-                    told.warnings.extend(live.slow().filter(|_| !cfg!(debug_assertions)));
+                    let slow = live.slow().filter(|(_, is_off)| *is_off || !cfg!(debug_assertions));
+                    told.warnings.extend(slow.map(|(fault, _)| fault));
                     self.heard.wrong(tick.0, names, live.wrong(), told);
                     for (who, line) in live.said() {
                         let name = names.get(usize::from(who)).map_or("", String::as_str);
@@ -456,6 +483,32 @@ struct Spent {
     refused: usize,
 }
 
+/// What the state gets for good from an act.
+enum Adds {
+    Nothing,
+    /// So many parts, with a new entity.
+    Entity(usize),
+    /// What is at `path` changes, and had so many parts.
+    To {
+        at: Option<Entity>,
+        path: String,
+        before: usize,
+    },
+}
+/// An entity takes a place, a name and an origin besides its components, which counts as so many parts.
+const ENTITY: usize = 16;
+
+fn full() -> Fault {
+    Fault::new("it has added so much to the state that it may add nothing more for now")
+        .fix("remove what it has added and nobody needs, and make its texts and lists shorter")
+}
+
+fn parts_of(game: &dyn AnyGame, path: &str) -> usize {
+    let mut left = usize::MAX;
+    weigh(game, path, &mut left);
+    usize::MAX - left
+}
+
 impl Spent {
     fn new(share: &Share) -> Self {
         Self { parts: share.changed, entities: share.entities, refused: 0 }
@@ -469,14 +522,14 @@ impl Spent {
         base: &Base,
         site: &mut Option<Site>,
         advise: bool,
-    ) -> Result<()> {
+    ) -> Result<Adds> {
         match act {
-            Act::Send(command) => game.check_command(command, reader(base)),
+            Act::Send(command) => game.check_command(command, reader(base))?,
             Act::Write { path, .. } => {
-                self.write(path.trim_matches('/'), game, site.get_or_insert_with(|| world_at(game)), advise)
+                return self.write(path.trim_matches('/'), game, site.get_or_insert_with(|| world_at(game)), advise);
             }
             Act::Spawn { prefab, .. } => {
-                let world = world(game)?;
+                let (world, before) = (world(game)?, self.parts);
                 // Whoever makes it says what is wrong with it.
                 let count = base.scenes.entities_of(world.types(), prefab, &mut self.parts).unwrap_or(0);
                 if world.len() + count > ENTITIES {
@@ -484,11 +537,12 @@ impl Spent {
                     return Err(fault.fix("remove those that nobody needs"));
                 }
                 self.moves(count)?;
-                self.has_parts()
+                self.has_parts()?;
+                return Ok(Adds::Entity(before - self.parts + count * ENTITY));
             }
             Act::Remove { entity } => {
                 let world = world(game)?;
-                let found = world.find(entity).ok_or_else(|| missing(world, entity, advise))?;
+                let found = called(world, entity).ok_or_else(|| missing(world, entity, advise))?;
                 let mut count = 0;
                 let mut all = vec![found];
                 while let Some(one) = all.pop().filter(|_| count <= self.entities) {
@@ -498,14 +552,15 @@ impl Spent {
                 let beside = world.parent(found).map_or(0, |parent| world.children(parent).len());
                 self.parts = self.parts.saturating_sub(beside / BESIDE);
                 self.moves(count)?;
-                self.has_parts()
+                self.has_parts()?;
             }
             Act::Play { sound, .. } if !base.library.plays(sound) => {
-                Err(Fault::new(format!("there is no sound `{sound}`"))
-                    .fix("name a file with a sound, or put one there"))
+                let fault = Fault::new(format!("there is no sound `{sound}`"));
+                return Err(fault.fix("name a file with a sound, or put one there"));
             }
-            Act::Play { .. } | Act::Tell(_) => Ok(()),
+            Act::Play { .. } | Act::Tell(_) => {}
         }
+        Ok(Adds::Nothing)
     }
 
     fn moves(&mut self, count: usize) -> Result<()> {
@@ -516,32 +571,32 @@ impl Spent {
         Ok(())
     }
 
-    fn write(&mut self, path: &str, game: &dyn AnyGame, site: &Site, advise: bool) -> Result<()> {
+    fn write(&mut self, path: &str, game: &dyn AnyGame, site: &Site, advise: bool) -> Result<Adds> {
         // Nothing at all is the whole state.
         let keys: Vec<&str> = path.split('/').filter(|_| !path.is_empty()).collect();
         site.check()?;
         let place = site.keys().filter(|own| keys.len() > own.len() + 1 && own.iter().eq(&keys[..own.len()]));
         // A component is copied before one of its parts is changed.
-        let whole = match place.map(|own| own.len() + 1) {
+        let mut left = self.parts;
+        let (at, whole) = match place {
             // The rights know only the world of the game. Nobody has checked a path into another one.
-            None if has_world(game, &keys, &mut self.parts) => {
+            None if has_world(game, &keys, &mut left) => {
                 let fault = Fault::new(format!("`{path}` is, has or lies in a world"));
                 return Err(fault.fix("write into a component of the world of the game"));
             }
-            None => 0,
-            Some(entity) => {
-                if !weigh(game, &keys[..entity].join("/"), &mut 1) {
-                    let name = keys[entity - 1];
-                    let fault = Fault::new(format!("there is no entity `{name}`"));
-                    return Err(game.world().map_or(fault, |world| missing(world, name, advise)));
-                }
-                keys[..=entity].iter().map(|key| key.len() + 1).sum::<usize>() - 1
+            None => (None, path.len()),
+            Some(own) => {
+                let (name, mut found) = (keys[own.len()], Err(Fault::new("the world of the game is gone")));
+                reads::at(game, own, &mut |world| {
+                    found = called(world, name).ok_or_else(|| missing(world, name, advise));
+                });
+                (Some(found?), keys[..own.len() + 2].iter().map(|key| key.len() + 1).sum::<usize>() - 1)
             }
         };
-        if whole > 0 {
-            weigh(game, &path[..whole], &mut self.parts);
-        }
-        self.has_parts()
+        let left = self.parts;
+        weigh(game, &path[..whole], &mut self.parts);
+        self.has_parts()?;
+        Ok(Adds::To { at, path: path[..whole].to_owned(), before: left - self.parts })
     }
 
     fn has_parts(&self) -> Result<()> {
@@ -568,6 +623,11 @@ fn has_world(item: &dyn Reflect, keys: &[&str], left: &mut usize) -> bool {
         item.each_part(&mut |part| found = found || *left > 0 && has_world(part.item, &[], left));
     }
     found
+}
+
+/// The entity that a mod means. Its rights were compared with this name, so one with a name has no other one for it.
+fn called(world: &World, name: &str) -> Option<Entity> {
+    world.find(name).filter(|found| world.label(*found) == name)
 }
 
 /// `advise` looks for the one that was meant.
@@ -612,7 +672,7 @@ fn own_name(who: &str, name: &str) -> String {
     if short.is_empty() { String::new() } else { format!("{who}:{short}") }
 }
 
-/// `who` is the name of the mod.
+/// `who` is the name of the mod. The entity that it has made comes back.
 fn apply(
     act: Act,
     who: &str,
@@ -620,18 +680,19 @@ fn apply(
     base: &Base,
     told: &mut Told,
     sent: &mut Vec<Value>,
-) -> Result<()> {
+) -> Result<Option<Entity>> {
     match act {
         Act::Send(command) => sent.push(command),
         Act::Write { path, value } => write_with(game, &path, &value, reader(base))?,
         Act::Spawn { prefab, name, at } => {
             let world = world(game)?;
             let (at, name): (Vec3, _) = (read(&at, base)?, own_name(who, &name));
-            if base.scenes.is_flat(world.types(), &prefab).unwrap_or_else(|| is_flat(world)) {
-                base.scenes.spawn(world, &prefab, &name, Vec2::new(at.x, at.y))?;
+            let made = if base.scenes.is_flat(world.types(), &prefab).unwrap_or_else(|| is_flat(world)) {
+                base.scenes.spawn(world, &prefab, &name, Vec2::new(at.x, at.y))
             } else {
-                base.scenes.spawn(world, &prefab, &name, at)?;
-            }
+                base.scenes.spawn(world, &prefab, &name, at)
+            };
+            return made.map(Some);
         }
         Act::Remove { entity } => {
             let world = world(game)?;
@@ -652,7 +713,7 @@ fn apply(
         // The log is no part of the state.
         Act::Tell(_) => {}
     }
-    Ok(())
+    Ok(None)
 }
 
 fn world(game: &mut dyn AnyGame) -> Result<&mut World> {
@@ -720,6 +781,19 @@ impl<G: ?Sized> State<G> {
         if let Some(code) = &mut self.mods {
             code.memory.table.get_or_insert_with(|| Arc::new(Table { until: until.0, ..Table::default() }));
         }
+    }
+
+    /// A clock drives the game now, and somebody plays it. In a build for its authors nothing is switched off for its
+    /// time, so that a tick can be computed again.
+    pub(crate) fn mods_watch(&mut self) {
+        if let Some((_, live)) = self.mods.as_mut().and_then(|code| code.live.as_mut()).filter(|_| !FOR_AUTHORS) {
+            live.watch();
+        }
+    }
+
+    #[cfg(all(test, not(feature = "packaged")))]
+    pub(super) fn mods_live(&mut self) -> &mut dyn Live {
+        &mut *self.mods.as_mut().unwrap().live.as_mut().unwrap().1
     }
 
     /// Where the work of the next tick will be.

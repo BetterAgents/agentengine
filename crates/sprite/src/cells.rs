@@ -378,6 +378,48 @@ impl fmt::Debug for Cells {
 
 const PARTS: [&str; 3] = ["at", "rows", "legend"];
 
+/// What a stranger can make of a map. `1000000*12` is a short text, and a single tile far away makes a map between the two
+/// that nobody can write down.
+const SPREAD: usize = 256;
+const TERRAINS: usize = 1024;
+const FAR: i32 = 1 << 30;
+
+impl Cells {
+    /// How many chunks the rectangle around all tiles has, and around this cell.
+    fn spread(&self, more: Option<[i32; 2]>) -> usize {
+        let places = || self.chunks.keys().copied().chain(more.map(|[x, y]| place_of(x, y).0));
+        let long = |all: &mut dyn Iterator<Item = i32>| {
+            let (low, high) = all.fold((i32::MAX, i32::MIN), |(low, high), at| (low.min(at), high.max(at)));
+            (i64::from(high) - i64::from(low) + 1).max(0) as usize
+        };
+        long(&mut places().map(|(y, _)| y)).saturating_mul(long(&mut places().map(|(_, x)| x)))
+    }
+    fn has_room(&self, cell: [i32; 2], tile: &Tile) -> bool {
+        let is_new = matches!(&tile.kind, TileKind::Terrain(name) if self.terrain_names().all(|known| known != name));
+        let is_far = cell.iter().any(|at| !(-FAR..=FAR).contains(at));
+        !is_far
+            && !(is_new && self.terrains.len() >= TERRAINS)
+            && self.spread(Some(cell)) <= SPREAD.max(self.spread(None))
+    }
+}
+/// The same for rows, before anybody makes cells of them.
+fn have_room([x, y]: [i32; 2], rows: &[&str], letters: bool) -> bool {
+    let count = |token: &str| token.split_once('*').and_then(|(count, _)| count.parse::<u32>().ok()).unwrap_or(1);
+    let long = |row: &&str| {
+        if letters { row.len() } else { row.split_whitespace().map(|token| count(token).min(1 << 20) as usize).sum() }
+    };
+    let bytes: usize = rows.iter().map(|row| row.len()).sum();
+    let widest = rows.iter().map(long).max().unwrap_or(0);
+    [x, y].iter().all(|at| (-FAR..=FAR).contains(at))
+        && rows.iter().map(long).sum::<usize>() <= bytes + 1024
+        && (widest / SIDE as usize + 2) * (rows.len() / SIDE as usize + 2) <= SPREAD
+}
+fn no_room(reader: &mut Reader) {
+    let side = SPREAD.isqrt() * SIDE as usize;
+    let fix = "set fewer cells at a time, and none far away from the others";
+    reader.problem(format!("a map can only grow to {side} by {side} cells and {TERRAINS} terrains here"), fix);
+}
+
 impl Reflect for Cells {
     fn part_kind(&self) -> Kind {
         Kind::Leaf
@@ -385,6 +427,10 @@ impl Reflect for Cells {
     fn to_value(&self) -> Value {
         let (at, rows) = self.rows();
         json!({ "at": at, "rows": rows })
+    }
+    /// A quarter of a byte for each cell, as a copy shares the chunks.
+    fn text_bytes(&self) -> usize {
+        self.spread(None).saturating_mul((SIDE * SIDE / 4) as usize)
     }
     fn to_save(&self) -> Value {
         self.to_value()
@@ -426,6 +472,7 @@ impl Reflect for Cells {
             [key] if cell(key).is_some() => {
                 let place = cell(key).expect("it was just one");
                 match tile_from(value) {
+                    Some(Some(tile)) if reader.is_finite() && !self.has_room(place, &tile) => no_room(reader),
                     Some(Some(tile)) => self.set(place, tile),
                     Some(None) => self.clear(place),
                     None => reader.expected("a tile such as 12, \"1:12x\" or \"grass\", or \".\"", value),
@@ -463,6 +510,10 @@ impl Reflect for Cells {
         let legend = map.get("legend").map(|legend| reader.within("legend", |r| read_legend(legend, r)));
         let mut cells = Self::default();
         let rows: Vec<&str> = rows.iter().map(String::as_str).collect();
+        if reader.is_finite() && !have_room(at, &rows, legend.is_some()) {
+            no_room(reader);
+            return None;
+        }
         cells.read_rows(at, &rows, legend.as_ref(), &mut |row, cause, fix| {
             reader.within("rows", |r| r.within(&row.to_string(), |r| r.problem(cause, fix)));
         });

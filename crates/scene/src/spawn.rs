@@ -112,7 +112,7 @@ impl Scenes {
     }
 
     /// How many entities [`spawn`](Self::spawn) makes of a prefab. `None` if there is none of this name, or if it has a
-    /// mistake. Each part of their components takes one from `left`, down to 0.
+    /// mistake. Their components take from `left` what they [`weigh`].
     pub fn entities_of(&self, types: &Types, prefab: &str, left: &mut usize) -> Option<usize> {
         let template = self.template(types, &Kind::Prefab.path(prefab)).ok()?;
         for component in template.pieces.iter().flat_map(|piece| &piece.components) {

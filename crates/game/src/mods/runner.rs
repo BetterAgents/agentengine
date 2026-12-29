@@ -1,7 +1,7 @@
 //! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
 use super::code::{Broken, FOR_AUTHORS, Keeps, Live, REFUSED, Wrong};
-use super::reads::{Place, gather};
+use super::reads::{Place, at, gather};
 use super::rights::{Rights, Site, digest, world_at};
 use super::share::{Share, WINDOW};
 use super::{Choice, Layer, Layers};
@@ -10,7 +10,9 @@ use crate::base::Base;
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_mods::{Act, Module, Running, Sandbox, pack};
 use agentengine_reflect::{Map, Value, serde_json};
+use agentengine_world::{Entity, World};
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,15 +41,47 @@ pub(crate) struct Runner {
     said: Vec<(u8, String)>,
     /// Why the code of a mod does not run, by its name.
     broken: BTreeMap<String, Broken>,
-    /// How long the work for each of them took in so many ticks.
-    took: (u32, Vec<Duration>),
+    net: Net,
     /// Of which one it was told that it takes the most time.
     slow: Option<String>,
 }
 
-/// So long mods may take in a tick as a mean of [`OFTEN`] ticks before somebody hears of it.
-const SLOW: Duration = Duration::from_millis(8);
-const OFTEN: u32 = 256;
+/// So many entities with something from a mod are looked at in a tick, whether they are still there. More than a mod can
+/// add.
+const SWEPT: usize = 512;
+
+/// The net below the limits that are counted: no list of prices can be proven to be complete. It is all that depends on
+/// the computer, so it only tells, unless somebody plays: see [`Live::watch`]. A recording has what the mods did, also
+/// that one has stopped.
+#[derive(Default)]
+struct Net {
+    /// How long the work for each of them took in this tick, and since there was no `excess`.
+    took: Vec<[Duration; 2]>,
+    /// By how much all of them were above [`Net::MOST`] in each tick.
+    excess: Duration,
+    is_watched: bool,
+}
+
+impl Net {
+    const MOST: Duration = Duration::from_millis(12);
+    /// More than this in one tick was the computer and not a mod.
+    const HICCUP: Duration = Duration::from_millis(100);
+    const LONG: Duration = Duration::from_secs(1);
+
+    /// At the end of each tick. The slowest one, if all have taken too much for too long.
+    fn turn(&mut self) -> Option<usize> {
+        let all: Duration = self.took.iter().map(|[now, _]| *now).sum();
+        self.took.iter_mut().for_each(|[now, sum]| *sum += std::mem::take(now));
+        self.excess = (self.excess + all.min(Self::HICCUP)).saturating_sub(Self::MOST);
+        let is_long = self.excess > Self::LONG;
+        let most = (0..self.took.len()).max_by_key(|who| self.took[*who][1]).filter(|_| is_long);
+        if is_long || self.excess.is_zero() {
+            self.excess = Duration::ZERO;
+            self.took.fill_with(Default::default);
+        }
+        most
+    }
+}
 
 /// What makes one run as it does. As long as it is the same, the mod goes on.
 #[derive(PartialEq)]
@@ -88,6 +122,11 @@ struct One {
     begun: String,
     /// The window and the text in it.
     used: (u64, usize),
+    /// By how much the state may still grow, see [`Share::store`]. An act can take it below 0.
+    store: i64,
+    /// What each entity has from this mod, and the state outside of them, and where the search for those that are gone goes on.
+    made: BTreeMap<Option<Entity>, usize>,
+    swept: Option<Option<Entity>>,
     /// The window after the last one in which somebody has looked for a name that it could have meant.
     advised: u64,
 }
@@ -180,7 +219,7 @@ impl Runner {
         for (turn, one) in mods.iter_mut().filter(|one| one.program.is_some()).enumerate() {
             one.turn = turn;
         }
-        let took = (0, vec![Duration::ZERO; mods.len()]);
+        let net = Net { took: vec![Default::default(); mods.len()], ..Net::default() };
         (
             Self {
                 mods,
@@ -191,7 +230,7 @@ impl Runner {
                 wrong: Vec::new(),
                 said: Vec::new(),
                 broken,
-                took,
+                net,
                 slow: None,
             },
             faults,
@@ -234,6 +273,10 @@ impl Live for Runner {
         let mut acts = Vec::new();
         for (who, one) in (0..).zip(&mut self.mods) {
             let began = Instant::now();
+            if let Some(keys) = self.place.keys() {
+                at(game, keys, &mut |world| one.sweep(world));
+            }
+            one.store = (one.store + one.share.filled).min(one.share.store);
             let wanted = one.tick(tick, &self.place, game).unwrap_or_else(|fault| {
                 self.wrong.push(one.wrong(who, fault));
                 Vec::new()
@@ -264,7 +307,7 @@ impl Live for Runner {
                     }
                 }
             }
-            self.took.1[usize::from(who)] += began.elapsed();
+            self.net.took[usize::from(who)][0] += began.elapsed();
         }
         acts
     }
@@ -280,27 +323,41 @@ impl Live for Runner {
     }
 
     fn took(&mut self, who: u8, time: Duration) {
-        self.took.1[usize::from(who)] += time;
+        self.net.took[usize::from(who)][0] += time;
     }
 
-    fn slow(&mut self) -> Option<Fault> {
-        self.took.0 += 1;
-        if self.took.0 < OFTEN {
+    fn watch(&mut self) {
+        self.net.is_watched = true;
+    }
+
+    fn slow(&mut self) -> Option<(Fault, bool)> {
+        let one = &mut self.mods[self.net.turn()?];
+        let is_off = self.net.is_watched;
+        if !is_off && self.slow.is_some() {
             return None;
         }
-        let all = self.took.1.iter().sum::<Duration>() / OFTEN;
-        let most = self.took.1.iter().zip(&self.mods).max_by_key(|(time, _)| **time).map(|(_, one)| one);
-        let most = most.filter(|_| all > SLOW && self.slow.is_none());
-        let fault = most.map(|one| {
-            let cause = format!("mods take {} ms of each tick, and `{}` takes the most", all.as_millis(), one.name);
-            let fault = Fault::new(cause).fix("switch it off if the game does not run well");
-            let why = Broken { why: agentengine_assets::shown(&fault.to_string()), digest: one.digest.clone() };
-            self.broken.entry(one.name.clone()).or_insert(why);
+        let cause =
+            format!("`{}` took the game more than {} ms in a tick for too long", one.name, Net::MOST.as_millis());
+        let fault = if is_off {
+            one.running.iter_mut().for_each(Running::stop);
+            Fault::new(cause + ", so its code is off until you load or start again")
+        } else {
             self.slow = Some(one.name.clone());
-            fault
-        });
-        self.took = (0, vec![Duration::ZERO; self.mods.len()]);
-        fault
+            Fault::new(cause).fix("switch it off if the game does not run well")
+        };
+        let why = Broken { why: agentengine_assets::shown(&fault.to_string()), digest: one.digest.clone() };
+        self.broken.insert(one.name.clone(), why);
+        Some((fault, is_off))
+    }
+
+    fn has_room(&self, who: u8) -> bool {
+        self.mods.get(usize::from(who)).is_none_or(|one| one.store > 0)
+    }
+
+    fn grew(&mut self, who: u8, at: Option<Entity>, before: usize, now: usize) {
+        if let Some(one) = self.mods.get_mut(usize::from(who)) {
+            one.grew(at, before, now);
+        }
     }
 
     fn answers(&mut self, name: &str) -> bool {
@@ -341,7 +398,7 @@ impl Live for Runner {
                     }
                 }
             }
-            self.took.1[usize::from(who)] += began.elapsed();
+            self.net.took[usize::from(who)][0] += began.elapsed();
         }
         value
     }
@@ -363,7 +420,7 @@ impl Live for Runner {
             if ran && one.keep() {
                 all.push((who, one.kept.clone()));
             }
-            self.took.1[usize::from(who)] += began.elapsed();
+            self.net.took[usize::from(who)][0] += began.elapsed();
         }
         all
     }
@@ -413,6 +470,7 @@ impl Live for Runner {
                 *one = old;
             }
         }
+        next.net.is_watched = self.net.is_watched;
         next.wrong.splice(0..0, self.wrong.drain(..));
         next.said.splice(0..0, self.said.drain(..));
         *self = next;
@@ -497,6 +555,9 @@ impl One {
             full: false,
             begun: String::new(),
             used: (0, 0),
+            store: 0,
+            made: BTreeMap::new(),
+            swept: None,
             advised: 0,
         }
     }
@@ -584,6 +645,24 @@ impl One {
         fits
     }
 
+    /// Whoever writes a text shorter gets back what it took before, but nothing for what the game has made.
+    fn grew(&mut self, at: Option<Entity>, before: usize, now: usize) {
+        let made = self.made.entry(at).or_default();
+        let after = (*made + now).saturating_sub(before);
+        self.store += *made as i64 - after as i64;
+        *made = after;
+    }
+
+    /// Give back what was in entities that are gone, whoever has removed them.
+    fn sweep(&mut self, world: &World) {
+        let from = self.swept.map_or(Bound::Unbounded, Bound::Excluded);
+        let some: Vec<_> = self.made.range((from, Bound::Unbounded)).take(SWEPT).map(|(at, _)| *at).collect();
+        self.swept = some.last().copied().filter(|_| some.len() == SWEPT);
+        for at in some.into_iter().filter(|at| at.is_some_and(|at| !world.contains(at))) {
+            self.store += self.made.remove(&at).unwrap_or(0) as i64;
+        }
+    }
+
     /// What it has written into its log in this tick, and while it began.
     fn notes(&mut self, ran: bool) -> Vec<String> {
         let mut all = std::mem::take(&mut self.begun);
@@ -653,6 +732,7 @@ impl One {
         };
         let running = Running::start(&*module, &self.name, limits, own, settings, &reads)?;
         self.begun = running.log().to_owned();
+        (self.store, self.made, self.swept) = (self.share.store, BTreeMap::new(), None);
         self.running = Some(running);
         self.pending = pending;
         Ok(())

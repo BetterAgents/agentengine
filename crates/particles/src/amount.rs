@@ -130,6 +130,9 @@ impl Reflect for Curve {
     fn to_value(&self) -> Value {
         self.0.iter().map(|(t, v)| json!([t.to_value(), v.to_value()])).collect()
     }
+    fn text_bytes(&self) -> usize {
+        size_of_val(&*self.0)
+    }
     fn hash_state(&self, hash: &mut StateHash) {
         self.0.hash_state(hash);
     }
@@ -195,6 +198,9 @@ impl Reflect for Amount {
             return value;
         }
         json!({ "value": value, "over_life": self.over_life.to_value() })
+    }
+    fn text_bytes(&self) -> usize {
+        self.over_life.text_bytes()
     }
     fn hash_state(&self, hash: &mut StateHash) {
         hash.float32(self.low);
@@ -325,6 +331,9 @@ fn list_of_colors(value: &Value, reader: &mut Reader) -> Option<Vec<Color>> {
 
 impl Reflect for Tint {
     whole!();
+    fn text_bytes(&self) -> usize {
+        size_of_val(&*self.over_life)
+    }
     fn to_value(&self) -> Value {
         let start = match &self.start {
             Start::One(color) => color.to_value(),

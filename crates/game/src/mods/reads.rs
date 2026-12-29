@@ -32,7 +32,7 @@ impl Place {
 }
 
 /// Whether the world is there.
-fn at(item: &dyn Reflect, keys: &[String], visit: &mut dyn FnMut(&World)) -> bool {
+pub(super) fn at(item: &dyn Reflect, keys: &[String], visit: &mut dyn FnMut(&World)) -> bool {
     let Some((key, rest)) = keys.split_first() else {
         let world = item.as_any().and_then(|any| any.downcast_ref());
         return world.map(visit).is_some();

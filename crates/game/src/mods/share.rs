@@ -14,6 +14,9 @@ const PARTS: usize = 1 << 13;
 const BYTES: usize = 1 << 20;
 /// Parts of the state to copy, because something in them changes or is made.
 const CHANGED: usize = 1 << 12;
+/// Parts by which the state may grow for good, see [`Share::store`], and what comes back in each tick.
+const STORE: i64 = 4_000_000;
+const FILLED: i64 = 16;
 /// Entities to add and remove.
 const MOVED: usize = 256;
 /// Requests.
@@ -41,6 +44,10 @@ pub(crate) struct Share {
     pub entities: usize,
     pub acts: usize,
     pub text: usize,
+    /// A mod begins with so many parts, and what it adds to the state takes from them until it is gone. Without this one
+    /// that stays below all other limits could fill the memory of a computer in minutes.
+    pub store: i64,
+    pub filled: i64,
     pub limits: Limits,
 }
 
@@ -65,6 +72,8 @@ impl Share {
             entities: MOVED / mods,
             acts: ACTS / mods,
             text: TEXT / mods,
+            store: STORE / mods as i64,
+            filled: (FILLED / mods as i64).max(1),
             limits,
         }
     }

@@ -1004,6 +1004,8 @@ impl<G: Game> Screen<G> {
         } else {
             let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session);
             lines = speed as f32;
+            #[cfg(feature = "mods")]
+            host.session.state.mods_watch();
             for _ in 0..self.clock.advance(elapsed.mul_f64(speed)).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;

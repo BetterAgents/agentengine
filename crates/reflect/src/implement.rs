@@ -174,6 +174,9 @@ impl Reflect for bool {
 }
 
 impl Reflect for String {
+    fn text_bytes(&self) -> usize {
+        self.len()
+    }
     fn to_value(&self) -> Value {
         Value::String(self.clone())
     }
@@ -254,6 +257,15 @@ impl Reflect for () {
 
 /// Any JSON, for data that only the game understands.
 impl Reflect for Value {
+    fn text_bytes(&self) -> usize {
+        const ONE: usize = size_of::<Value>();
+        match self {
+            Value::String(text) => text.len(),
+            Value::Array(list) => list.iter().map(|one| ONE + one.text_bytes()).sum(),
+            Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + one.text_bytes()).sum(),
+            _ => 0,
+        }
+    }
     fn to_value(&self) -> Value {
         self.clone()
     }
@@ -295,6 +307,9 @@ impl<T: Reflect> Reflect for Option<T> {
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.as_ref().and_then(Reflect::as_any)
+    }
+    fn text_bytes(&self) -> usize {
+        self.as_ref().map_or(0, Reflect::text_bytes)
     }
     fn is_transient(&self, key: &str) -> bool {
         self.as_ref().is_some_and(|item| item.is_transient(key))
@@ -351,6 +366,9 @@ impl<T: Reflect> Reflect for Box<T> {
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         (**self).as_any()
+    }
+    fn text_bytes(&self) -> usize {
+        (**self).text_bytes()
     }
     fn is_transient(&self, key: &str) -> bool {
         (**self).is_transient(key)
@@ -581,6 +599,9 @@ impl<K: Key, T: Reflect> Reflect for BTreeMap<K, T> {
 
 /// Shown as a list of its keys.
 impl<K: Key> Reflect for BTreeSet<K> {
+    fn text_bytes(&self) -> usize {
+        self.iter().map(|key| size_of::<K>() + key.text().len()).sum()
+    }
     fn to_value(&self) -> Value {
         self.iter().map(Key::text).collect()
     }

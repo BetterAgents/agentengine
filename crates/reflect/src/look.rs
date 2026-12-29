@@ -18,7 +18,8 @@ pub fn find_within(root: &dyn Reflect, path: &str, left: &mut usize) -> Option<V
     if *left == 0 { None } else { Some(done.map_or_else(|_| Vec::new(), |()| found)) }
 }
 
-/// Whether there is something at `path`. Each of its parts takes one from `left`, down to 0. So whoever has a limit knows
+/// Whether there is something at `path`. Each of its parts takes one from `left`, and one more for each 64 bytes of its
+/// text, down to 0. So whoever has a limit knows
 /// before it reads or changes a large part.
 pub fn weigh(root: &dyn Reflect, path: &str, left: &mut usize) -> bool {
     fn down(item: &dyn Reflect, keys: &[&str], visit: &mut dyn FnMut(&dyn Reflect)) {
@@ -62,10 +63,11 @@ fn lasting(item: &dyn Reflect) -> Value {
 }
 
 fn count(item: &dyn Reflect, left: &mut usize) {
-    *left = left.saturating_sub(1);
+    *left = left.saturating_sub(1 + item.text_bytes() / 64);
     if *left > 0 && item.part_kind() != Kind::Leaf {
         item.each_part(&mut |part| {
             if *left > 0 {
+                *left = left.saturating_sub(part.key.len() / 64);
                 count(part.item, left);
             }
         });

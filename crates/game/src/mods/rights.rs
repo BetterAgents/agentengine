@@ -20,6 +20,8 @@ mod tests;
 const TOLD: usize = 8;
 /// Of a path or a name in what a mod wants. The closest names are looked up for a wrong one, and that takes its time.
 const LONGEST: usize = 512;
+/// So many keys of a right at most. In a type that contains itself each two of them can take several times as long.
+const KEYS: usize = 16;
 /// Nobody looks for the closest one to a longer name while the game runs.
 const SHORT: usize = 64;
 const VERBS: [&str; 5] = ["write", "spawn", "remove", "play", "tell"];
@@ -158,6 +160,10 @@ impl Rights {
                     Value::Object(one) if one.len() == 1 => one.keys().next().map_or("", String::as_str),
                     _ => "",
                 };
+                if name.len() > LONGEST {
+                    let fault = Fault::new(format!("the name of a command has at most {LONGEST} bytes"));
+                    return Err(fault.fix("send one of the commands of the game"));
+                }
                 let name = exact(&self.commands, name).unwrap_or(if self.commands.is_empty() { "" } else { name });
                 if self.sends.iter().any(|own| fits(own, name)) {
                     return Ok(());
@@ -246,6 +252,9 @@ fn fit(outer: &str, keys: &[&str], all: bool) -> bool {
 /// Whether it is written as a right.
 fn check(right: &str) -> Result<()> {
     let (keys, _) = split(right);
+    if keys.len() > KEYS {
+        return Err(Fault::new(format!("`{right}` has more than {KEYS} keys")).fix("end it with `**` before that"));
+    }
     if keys.iter().any(|key| key.is_empty()) {
         return Err(Fault::new(format!("`{right}` has an empty key")).fix("write one `/` between two keys"));
     }
