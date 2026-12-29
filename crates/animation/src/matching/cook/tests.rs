@@ -969,6 +969,66 @@ fn bad_recipes_and_missing_clips_offer_repairs() {
 }
 
 #[test]
+fn a_cut_keeps_only_those_seconds_of_a_recording() {
+    // Two seconds with the arms spread, three of walking, and a second of standing.
+    let text = recording(181, |i| (0., -160. * (i.clamp(60, 150) - 60) as f32 / HZ, 0.));
+    let cut = |range: &str| bvh(&text, &format!("[cut]\n'walk.bvh' = {range}"));
+    let set = Motions::read("steps", &cut("[2.5, 4.5]").unwrap().0).unwrap();
+    assert_eq!((set.clips[0].length, set.frames.len()), (2., 61));
+    for i in 0..60 {
+        let step = (set.frames[i + 1].root - set.frames[i].root).length() * HZ;
+        // The path is an average over a third of a second, which is shorter at both ends.
+        assert!((step - 1.6).abs() < 0.01 || !(5..55).contains(&i), "{step} m/s at row {i}");
+        assert!(step > 0.7, "stands at row {i}");
+    }
+
+    // A wildcard stands for all that it finds, and a clip of a model is cut in the same way.
+    let two = make("motions/steps.toml", "from = ['*.bvh']\n[cut]\n'*.bvh' = [2, 4]", |_| {
+        Ok(["a.bvh", "b.bvh"].map(|name| Input::Bvh { name: name.into(), text: text.clone() }).into())
+    });
+    let set = Motions::read("steps", &two.unwrap().0).unwrap();
+    assert_eq!(set.clips.iter().map(|clip| clip.length).collect::<Vec<_>>(), [2., 2.]);
+}
+
+#[test]
+fn a_cut_outside_of_the_recording_names_its_length() {
+    let wrong = |line: &str| {
+        let fault = bvh(&walk(), &format!("[cut]\n{line}")).unwrap_err();
+        assert_eq!(fault.file, "motions/steps.toml");
+        (fault.cause, fault.fix)
+    };
+    let (cause, fix) = wrong("'walk.bvh' = [1, 3]");
+    assert!(cause.contains("`walk.bvh` lasts 2.66 s") && cause.contains("1 to 3") && fix.contains("2.66"), "{cause}");
+    assert!(bvh(&walk(), "[cut]\n'walk.bvh' = [1, 2.66]").is_ok());
+    for range in ["[nan, 1]", "[0, inf]", "[1]"] {
+        assert!(!wrong(&format!("'walk.bvh' = {range}")).1.is_empty(), "{range}");
+    }
+    for range in ["[2, 1]", "[1, 1]", "[-1, 1]"] {
+        let (cause, fix) = wrong(&format!("'walk.bvh' = {range}"));
+        assert!(cause.contains("walk.bvh") && fix.contains("[1.5, 9.0]"), "{range} {cause}");
+    }
+    let (cause, fix) = wrong("'wlak.bvh' = [0, 2]");
+    assert!(cause.contains("`wlak.bvh`") && fix.contains("`walk.bvh`"), "{cause} {fix}");
+    let fault = figure("from = ['mannequin#walk']\n[cut]\n'mannequin#walk' = [0, 0.5]").unwrap_err();
+    assert!(fault.cause.contains("loop in place") && fault.fix.contains("tidy"), "{fault:?}");
+}
+
+#[test]
+fn a_cut_moves_the_events_with_the_recording() {
+    let mut cook = Cook::new().unwrap();
+    let mut clip = cook.body.rig.clip("walk").unwrap().clone();
+    clip.length = 4.;
+    clip.events = [(0.5, "early"), (1., "first"), (2.5, "hit"), (3.5, "late")]
+        .map(|(time, name)| crate::Event { time, name: name.into() })
+        .into();
+    let mut take = Body::recorded(clip, 1.);
+    take.keep("walk", [1., 3.]).unwrap();
+    cook.add("walk", "walk", &take, false).unwrap();
+    let events = &take.clip.events;
+    assert_eq!(events.iter().map(|e| (e.time, &*e.name)).collect::<Vec<_>>(), [(0., "first"), (1.5, "hit")]);
+}
+
+#[test]
 fn groups_keep_one_scale_and_both_sizes_of_box_cover_their_rows() {
     let mut set = Motions::default();
     let mut rows = vec![[0.0; 27]; 130];

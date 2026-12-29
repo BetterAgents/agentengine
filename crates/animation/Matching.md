@@ -10,6 +10,7 @@ the figure and its wished path best, plays on from there and looks again. Nobody
 from = ["walks/*.bvh", "person.glb#walk"]     # Recordings, or clips of a model.
 mirror = true                                 # Each one also with left and right exchanged.
 feel = 0.5                                    # 0 to 1, see below.
+cut = { "walks/turn.bvh" = [1.5, 9.0] }       # Only these seconds, as where one begins with its arms spread.
 
 # in the graph of the figure
 [parameters]
