@@ -122,7 +122,22 @@ impl Body {
 
     pub fn in_place(&self, source: &Rig, key: &str) -> Result<Clip> {
         let (clip, _) = self.fit(source, key)?;
-        if !clip.travel(&self.rig.skeleton).is_still() || self.excursion(&clip) {
+        // A rotation-only clip has no translation track for Clip::travel to follow.
+        // Compare the hip headings in the ground plane with the same tolerance for a
+        // closed loop, including when they lie on opposite sides of ±π.
+        let skeleton = &self.rig.skeleton;
+        let facing = |time| {
+            let pose = self.rig.sample(&clip, time);
+            space::turn(pose.heading(skeleton, Some(self.hips)), Vec3::FORWARD)
+        };
+        let (a, b) = (facing(0.0), facing(clip.length));
+        let yaw = real::atan2f(a.z * b.x - a.x * b.z, a.x * b.x + a.z * b.z);
+        if !yaw.is_finite() || yaw.abs() >= 0.09 {
+            return Err(Fault::new(format!("transition clip `{key}` ends facing another direction")).fix(
+                "make the hip heading match at both ends of the loop or list the turn outside [loops.transitions]",
+            ));
+        }
+        if !clip.travel(skeleton).is_still() || self.excursion(&clip) {
             return Err(Fault::new(format!("transition clip `{key}` travels"))
                 .fix("use an in-place loop for this role or list the travelling clip outside [loops.transitions]"));
         }
@@ -146,6 +161,14 @@ impl Body {
             if space::dot(way, part.direction()) < 0.5 * space::length(way) {
                 return Err(Fault::new(format!("transition clip `{key}` moves in another direction"))
                     .fix("list each gait in forward, left, back, right order in [loops.transitions]"));
+            }
+            // The phase, support and ramps all use one clip as a single stride.
+            let [left, right] = self.rig.steps(&clip).map(|steps| steps.len());
+            if [left, right] != [1, 1] {
+                return Err(Fault::new(format!(
+                    "transition clip `{key}` has {left} left and {right} right foot landings"
+                ))
+                .fix("export one stride with one landing per foot or list the clip outside [loops.transitions]"));
             }
             let original = source.clip(key).and_then(|c| source.measure(c)).unwrap_or(pace);
             Self::looped(clip, Some(options), Some(idle.clone()), pace, way, original / pace)?

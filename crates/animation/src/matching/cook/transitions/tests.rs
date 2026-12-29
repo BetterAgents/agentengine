@@ -5,6 +5,7 @@ use crate::matching::{
 };
 use crate::{Rig, mannequin};
 use agentengine_assets::{Event, Model, read_gltf};
+use agentengine_core::Quat;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -20,6 +21,10 @@ run = ["rig#e", "rig#f", "rig#g", "rig#h"]
 // Make nine tiny clips on the engine skeleton. Each foot pushes back on the
 // floor for half a cycle and passes through the air for the other half.
 fn loops() -> Model {
+    loops_with(1, None)
+}
+
+fn loops_with(forward_strides: usize, idle_yaw: Option<[f64; 5]>) -> Model {
     let rig = Rig::of(mannequin());
     let sk = &rig.skeleton;
     let nodes: Vec<_> = sk
@@ -34,11 +39,30 @@ fn loops() -> Model {
             "scale":rest.scale.to_array(),"children":children})
         })
         .collect();
-    let mut bytes: Vec<_> = [0f32, 0.25, 0.5, 0.75, 1.0].into_iter().flat_map(f32::to_le_bytes).collect();
-    let mut accessors =
-        vec![json!({"bufferView":0,"componentType":5126,"type":"SCALAR","count":5,"min":[0],"max":[1]})];
+    let mut bytes = Vec::new();
+    let mut accessors = Vec::new();
     let mut animations = Vec::new();
     for (index, name) in ["rest", "a", "b", "c", "d", "e", "f", "g", "h"].iter().enumerate() {
+        let strides = if index == 1 { forward_strides } else { 1 };
+        let count = 4 * strides + 1;
+        let input = accessors.len();
+        accessors.push(json!({"bufferView":0,"byteOffset":bytes.len(),"componentType":5126,
+            "type":"SCALAR","count":count,"min":[0],"max":[strides]}));
+        bytes.extend((0..count).flat_map(|i| (0.25 * i as f32).to_le_bytes()));
+        if let Some(yaw) = idle_yaw.filter(|_| index == 0) {
+            let hips = sk.find("hips").unwrap();
+            animations.push(json!({"name":name,
+                "channels":[{"sampler":0,"target":{"node":hips,"path":"rotation"}}],
+                "samplers":[{"input":input,"output":accessors.len(),"interpolation":"LINEAR"}]}));
+            accessors.push(
+                json!({"bufferView":0,"byteOffset":bytes.len(),"componentType":5126,"type":"VEC4","count":count}),
+            );
+            for angle in yaw {
+                let rotation = Quat::from_axis_angle(Vec3::UP, angle.to_radians());
+                bytes.extend(rotation.to_array().into_iter().flat_map(f32::to_le_bytes));
+            }
+            continue;
+        }
         let way = [Vec3::FORWARD, Vec3::LEFT, Vec3::BACK, Vec3::RIGHT][(index + 3) % 4];
         let reach = if index > 4 { 0.37 } else { 0.23 };
         let mut channels = Vec::new();
@@ -46,10 +70,11 @@ fn loops() -> Model {
         for (side, foot) in rig.feet.unwrap().into_iter().enumerate() {
             let pos = sk.rest.bones[foot.ankle].position;
             channels.push(json!({"sampler":side,"target":{"node":foot.ankle,"path":"translation"}}));
-            samplers.push(json!({"input":0,"output":accessors.len(),"interpolation":"LINEAR"}));
-            accessors
-                .push(json!({"bufferView":0,"byteOffset":bytes.len(),"componentType":5126,"type":"VEC3","count":5}));
-            for i in 0..5 {
+            samplers.push(json!({"input":input,"output":accessors.len(),"interpolation":"LINEAR"}));
+            accessors.push(
+                json!({"bufferView":0,"byteOffset":bytes.len(),"componentType":5126,"type":"VEC3","count":count}),
+            );
+            for i in 0..count {
                 // Run begins on the opposite leg. A blend needs the measured phase.
                 let step = (i + side * 2 + if index > 4 { 2 } else { 0 }) % 4;
                 let travel = way.by([reach, 0., -reach, 0.][step]);
@@ -272,4 +297,43 @@ fn a_single_entry_can_name_a_role_and_unrelated_clips_keep_their_turns() {
     assert_eq!(set.clips[17].name, "rig#pause");
     assert_eq!(set.clips[18].name, "rig#pause turn +30");
     assert_eq!(set.clips.len(), 1 + 8 * 2 + 2 + 74);
+}
+
+#[test]
+fn a_transition_gait_needs_one_stride_per_loop() {
+    let model = Arc::new(loops_with(2, None));
+    let rig = Rig::of(&model);
+    let clip = rig.clip("a").unwrap();
+    assert_eq!(clip.length, 2.0);
+    assert_eq!(rig.steps(clip).map(|s| s.len()), [2, 2]);
+    let fault = cook(RECIPE, &model).map(|_| ()).unwrap_err();
+    assert_eq!(fault.file, "rig");
+    assert!(fault.cause.contains("`a`") && fault.cause.contains("2 left and 2 right"), "{fault:?}");
+    assert!(fault.fix.contains("one stride"), "{fault:?}");
+}
+
+#[test]
+fn a_transition_checks_hip_heading_even_without_translation_keys() {
+    let model = Arc::new(loops_with(1, Some([0., 15., 30., 45., 60.])));
+    let rig = Rig::of(&model);
+    assert!(rig.clip("rest").unwrap().carrier(&rig.skeleton).is_none());
+    let fault = cook(RECIPE, &model).map(|_| ()).unwrap_err();
+    assert_eq!(fault.file, "rig");
+    assert!(fault.cause.contains("`rest`") && fault.fix.contains("heading"), "{fault:?}");
+}
+
+#[test]
+fn a_transition_accepts_a_closed_hip_swing_across_the_yaw_seam() {
+    let model = Arc::new(loops_with(1, Some([179., 188., 205., 188., -179.])));
+    cook(RECIPE, &model).unwrap();
+}
+
+#[test]
+fn ordinary_sources_can_still_turn_or_span_several_strides() {
+    let model = Arc::new(loops_with(2, Some([0., 15., 30., 45., 60.])));
+    let bytes = cook("from = [\"all\"]\n[loops]", &model).unwrap();
+    let set = Motions::read("test", &bytes).unwrap();
+    assert_eq!(set.clips.len(), 9);
+    assert_eq!(set.clips[7].name, "rig#a");
+    assert_eq!(set.clips[8].name, "rig#rest");
 }
