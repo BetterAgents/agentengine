@@ -48,5 +48,6 @@ for other states. `pace` can name other parameters: `["side", "ahead"]`, or one 
   then closer than the slowest recorded step. Record or make slower steps, or do not ask for less than the report shows.
 - Record at least one walk straight ahead, one stop and some seconds of standing. Clips need more than 32 frames at 30
   Hz, and the last 32 are never chosen. More than two seconds a clip is better.
-- A change of side to side at more than 0.1 m/s every few ticks is a new wish each time. Smooth such an input.
+- With clips of hardly more than 32 frames, a wish that jumps from side to side by more than 0.1 m/s every few ticks
+  can still hold a turn back. Longer clips do not have this.
 - At most 60 minutes a set. A missing set stops no figure: `player/animator/problem` says what is wrong.

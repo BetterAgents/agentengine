@@ -310,7 +310,7 @@ fn a_steering_jitter_does_not_keep_restarting_a_turn() {
         let set = Motions::read("steps", &bytes).unwrap();
         let turned = |jitter: f32| {
             let wish = |tick: u64| crate::Wish {
-                speed: Vec3::new(if tick / 2 % 2 == 0 { jitter } else { -jitter }, 0., -0.08),
+                speed: Vec3::new(if (tick / 2).is_multiple_of(2) { jitter } else { -jitter }, 0., -0.08),
                 heading: 1.43,
                 path: None,
             };
