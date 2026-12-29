@@ -218,7 +218,7 @@ fn pairs(from: &Skeleton, to: &Skeleton) -> Vec<Option<usize>> {
 }
 
 /// The part of a body that a bone is, and its side.
-fn role(name: &str) -> Option<(&'static str, Option<usize>)> {
+pub(crate) fn role(name: &str) -> Option<(&'static str, Option<usize>)> {
     let side = side(name);
     let mut name = plain(name);
     for word in ["left", "right"] {

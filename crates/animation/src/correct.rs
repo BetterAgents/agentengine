@@ -44,7 +44,7 @@ impl Bend {
         let own = rest[bone];
         let way = |child: usize| space::times(own.scale, rest[child].position);
         // An arm ends at its hand, however long the thing is that hangs on it.
-        let next = twist::limbs(skeleton).into_iter().find(|(limb, _)| *limb == bone).map(|(_, next)| way(next));
+        let next = twist::limbs(skeleton).into_iter().find(|chain| chain[0] == bone).map(|chain| way(chain[1]));
         let longest =
             || skeleton.children(bone).map(way).max_by(|a, b| space::length(*a).total_cmp(&space::length(*b)));
         // The last bone of a chain goes on in the direction of the one before.

@@ -182,6 +182,19 @@ fn a_shape_leaves_the_normals_across_the_bent_skin() {
 }
 
 #[test]
+fn a_model_without_clips_gets_no_empty_list_of_them() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut file = tube();
+    file.0.as_object_mut().unwrap().remove("animations");
+    std::fs::write(folder.path().join("arm.glb"), glb(&file)).unwrap();
+    let options = options(folder.path(), "--bone forearm.l --bend 140").unwrap();
+    run(&options).unwrap();
+    // glTF has no empty lists.
+    let made = File::read(&std::fs::read(&options.out).unwrap()).unwrap();
+    assert!(made.root.get("animations").is_none() && made.root["nodes"].is_array());
+}
+
+#[test]
 fn a_file_that_cannot_take_a_shape_says_what_to_do() {
     let folder = tempfile::tempdir().unwrap();
     let mut file = tube();

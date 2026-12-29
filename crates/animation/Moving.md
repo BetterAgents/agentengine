@@ -125,13 +125,16 @@ With `--graph` it also looks at the clips of `clips_from`.
 | `joints = 8` | A model with more than four joints for a vertex, if `check --model` says that the others move it far |
 
 `twist` puts three joints along each upper arm, forearm, thigh and shin when it draws. They take a quarter, half and
-three quarters of the twist of the next bone. At 170 degrees an arm whose hand is painted near the wrist keeps 93 % of
-its width, and 9 % without. If the weight of the hand fades along the whole forearm it is less: 78 % at 150 degrees, and
-26 % without. The forearms of the characters in `kits` keep 79 to 95 % at 150 degrees, and 26 to 46 % without. The bones
-need their usual names, such as `forearm.l` and `hand.l`. It has a price:
+three quarters of the twist of the next bone. If a wrist has a hand below it, or a roll bone stands between, they take
+their parts of the twist of the last one, and the bone between turns with it. At 170 degrees an arm whose hand is painted
+near the wrist keeps 93 % of its width, and 9 % without. If the weight of the hand fades along the whole forearm it is
+less: 78 % at 150 degrees, and 26 % without. In the clips of `kits` the left forearm of the knight keeps 93 % in
+`rifle_shoot`, and 43 % without. The bones need their usual names, such as `forearm.l` and `hand.l`. It has a price:
 
 - A pose does not say how often a hand went around. So past 180 degrees the extra joints jump to the other side in one
-  picture. Keep a clip below 170 degrees, for which `check --model` has a warning.
+  picture. `check --model` names each clip that goes there or almost, such as `wave` of the mannequin and
+  `skeleton_wake` in `kits`, whose left foot turns that far.
+- A foot whose weight goes far up the shin keeps less: 50 % of the shin of the knight in `skeleton_wake`, and 8 % without.
 - A stiff plate that belongs to the skin, such as a bracer on a forearm, twists with it. As a mesh of its own that hangs
   on the bone it stays stiff.
 - It goes only with a linear skin and four joints. A graph with both is a fault that says what to remove.
@@ -166,6 +169,8 @@ bend = [69, 120]                              # Degrees at which it begins and i
 - `--bend` is the largest bend in the clips. `--axis X,Y,Z` in the space of the model is for a bone that bends another
   way than an elbow or a knee. Give the new file to the next call for another joint.
 - A shape from an artist works the same: any morph target of the model, and the bend at which it is right.
+- It is for a joint that bends one way, such as an elbow or a knee. Only the angle counts, so at a hip or a shoulder a
+  shape for a bend to the front would also come with one to the side.
 - A turn around the bone does not count as a bend. The shape adds to what a clip or a face does with it.
 - The shapes are made for a linear skin and go together with `twist`. With `mixed` or `dual` they are a fault.
 - The overlay `correctives` shows the angle and the strength at each joint.

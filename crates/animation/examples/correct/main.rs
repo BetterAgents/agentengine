@@ -19,6 +19,7 @@ use std::process::ExitCode;
 const HELP: &str = "correct FILE.glb --bone NAME --bend DEGREES [--axis X,Y,Z] [--shape NAME] [--out NEW.glb]
 
 The bone is the one behind the joint: forearm.l for an elbow, shin.l for a knee.
+Only for a joint that bends one way. At a hip or a shoulder the shape would also come with a bend to another side.
 The bend is the largest that the clips have, up to 170 degrees.
 The axis is in the space of the model. Without it the limb bends the way it does at rest.
 Writes FILE-corrected.glb. Give that file to the next call for another joint.";
@@ -134,7 +135,7 @@ fn append(bytes: &[u8], targets: &shape::Targets, model: &Model, name: &str) -> 
         if !nodes[users[0]]["weights"].is_null() {
             list(&mut nodes[users[0]], "weights")?.push(0.0.into());
         }
-        for clip in list(&mut file.root, "animations")? {
+        for clip in file.root["animations"].as_array().into_iter().flatten() {
             let channels = clip["channels"].as_array().into_iter().flatten();
             let mut moved = channels.map(|channel| &channel["target"]).filter(|target| target["path"] == "weights");
             if moved.any(|target| target["node"] == users[0]) {

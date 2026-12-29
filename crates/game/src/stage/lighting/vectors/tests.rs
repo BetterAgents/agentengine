@@ -427,6 +427,38 @@ fn a_load_a_rewind_and_a_new_level_keep_no_pose() -> Result<()> {
 }
 
 #[test]
+fn a_changed_graph_draws_its_figure_at_once_and_starts_it_still() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let put = |figure: &str| {
+        let folder = root.path().join("assets/animations");
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = format!("start = 'run'\n[states.run]\nclip = 'run'\n[figure]\n{figure}");
+        std::fs::write(folder.join("person.toml"), text).unwrap();
+    };
+    put("");
+    let mut host = runner(root.path())?;
+    let world = &mut host.session.state.game.world;
+    let body = world.find("body").unwrap();
+    world.with(body, Animator::with_graph("mannequin", "person"));
+    (0..3).for_each(|_| host.session.step());
+    present(&mut host, 0.5)?;
+    assert!(follows(&mut host, "body")?);
+    let joints = kept(&host, "body").unwrap().matrices.len();
+    // Nobody steps in between, as while the game is paused. The poses of the last ticks lack the new joints.
+    for (figure, more) in [("twist = true", 24), ("", 0)] {
+        put(figure);
+        assert!(host.reload().is_empty());
+        let picture = host.compose(&at(0.5))?;
+        assert!(picture.faults.is_empty(), "{:?}", picture.faults);
+        assert!(!follows(&mut host, "body")?);
+        present(&mut host, 0.5)?;
+        assert_eq!(kept(&host, "body").unwrap().matrices.len(), joints + more);
+        assert!(follows(&mut host, "body")?);
+    }
+    Ok(())
+}
+
+#[test]
 fn an_open_shutter_alone_keeps_no_pose() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut host = runner(root.path())?;
