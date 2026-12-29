@@ -126,10 +126,26 @@ impl<T: Mod> Try<T> {
 
     /// Give the mod a setting before play.
     pub fn setting(mut self, name: &str, value: impl Into<Value>) -> Self {
-        if !self.failed() {
-            self.game.settings[name] = value.into();
+        if let Some(value) = self.edit(value.into()) {
+            self.game.settings[name] = value;
         }
         self
+    }
+
+    // Refuse values that cannot even fit alone. The full packet is checked
+    // at call time, after all the staged edits have been made.
+    fn edit(&mut self, value: Value) -> Option<Value> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let value = match native::checked(value) {
+            Ok(value) => value,
+            Err(error) => {
+                if !self.failed() {
+                    self.reject(error);
+                }
+                return None;
+            }
+        };
+        (!self.failed()).then_some(value)
     }
 
     fn staged(&mut self) -> &mut Map<String, Value> {
@@ -138,8 +154,8 @@ impl<T: Mod> Try<T> {
 
     /// Change one path for the next scheduled tick.
     pub fn put(&mut self, path: &str, value: impl Into<Value>) {
-        if !self.failed() {
-            self.staged().insert(path.to_owned(), value.into());
+        if let Some(value) = self.edit(value.into()) {
+            self.staged().insert(path.to_owned(), value);
         }
     }
 
@@ -171,26 +187,34 @@ impl<T: Mod> Try<T> {
     fn run_tick(&mut self) -> Result<(Acts, Value), String> {
         let mut acts = Acts::default();
         self.program.tick(&self.game, &mut acts);
+        #[cfg(not(target_arch = "wasm32"))]
+        native::check_actions(&mut acts.items)?;
         let kept = acts.kept.take().unwrap_or_else(|| self.program.keep())?;
         Ok((acts, kept))
     }
 
     fn run_answer(&mut self, question: &str, asked: Value) -> Result<(Value, Value), String> {
         let answer = self.program.answer(&self.game, question, asked);
+        #[cfg(not(target_arch = "wasm32"))]
+        let answer = native::checked(answer)?;
         Ok((answer, self.program.keep()?))
     }
 
-    fn check_save(&self, kept: &Value) -> Result<(), String> {
-        pack::BeginBudget::new(&self.game.settings)
+    fn checked_save(&self, kept: Value) -> Result<Value, String> {
+        if let Err(error) = pack::BeginBudget::new(&self.game.settings)
             .and_then(|budget| budget.with_reads(&self.game.reads))
-            .and_then(|budget| budget.save(kept, &self.game.settings, &self.game.reads))
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .and_then(|budget| budget.save(&kept, &self.game.settings, &self.game.reads))
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            native::discard(kept);
+            return Err(error.to_string());
+        }
+        Ok(kept)
     }
 
     fn commit<R>(&mut self, result: Result<(R, Value), String>, first: impl FnOnce(&R) -> Value) -> Option<R> {
         let result = result.and_then(|(reply, kept)| {
-            self.check_save(&kept)?;
+            let kept = self.checked_save(kept)?;
             // A reply uses the live dictionary. Its other field can also
             // consume the space needed for an otherwise valid save.
             let packet = Value::Array(vec![first(&reply), kept.clone()]);
@@ -231,7 +255,11 @@ impl<T: Mod> Try<T> {
             std::mem::replace(&mut self.game.reads, reads)
         });
         let result = self.run_tick().and_then(|(mut acts, kept)| {
-            acts.validate().map_err(|e| e.to_string())?;
+            if let Err(error) = acts.validate() {
+                #[cfg(not(target_arch = "wasm32"))]
+                native::discard(kept);
+                return Err(error.to_string());
+            }
             Ok((acts, kept))
         });
         if let Some(acts) =
@@ -266,9 +294,7 @@ impl<T: Mod> Try<T> {
         if let Some(result) = &self.saved {
             return result.clone();
         }
-        let kept = self.program.keep()?;
-        self.check_save(&kept)?;
-        Ok(kept)
+        self.checked_save(self.program.keep()?)
     }
 
     /// Start a fresh instance with the same settings and last scheduled reads.
@@ -278,7 +304,7 @@ impl<T: Mod> Try<T> {
     where
         T: Default,
     {
-        self.check_save(&kept)?;
+        let kept = self.checked_save(kept)?;
         #[cfg(not(target_arch = "wasm32"))]
         let packets = native::Packets::begin(&self.game, &kept)?;
         let mut fresh = T::default();

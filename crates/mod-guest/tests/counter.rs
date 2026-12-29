@@ -8,6 +8,53 @@ use counter::Counter;
 use manual::Count;
 
 #[test]
+fn a_native_reply_can_exceed_the_call_stack_without_losing_the_fallback() {
+    fn deep() -> Value {
+        (0..100_000).fold(Value::Null, |v, _| Value::Array(vec![v]))
+    }
+    #[derive(Default)]
+    struct Nested;
+    impl Keep for Nested {
+        fn keep(&self) -> Result<Value, String> {
+            Ok(deep())
+        }
+    }
+    impl Mod for Nested {
+        fn answer(&mut self, _: &Game, _: &str, _: Value) -> Value {
+            Value::Object(Map::from_iter([("reply".into(), deep())]))
+        }
+        fn tick(&mut self, game: &Game, acts: &mut Acts) {
+            if game.get("bad_position").is_some() {
+                acts.spawn("light", "lamp", Value::Null);
+            } else {
+                acts.send(deep());
+                acts.write("score", deep());
+            }
+        }
+    }
+
+    let mut test = Try::new(Nested);
+    assert!(test.kept().unwrap_err().contains("64 levels"));
+    assert!(test.load(deep()).unwrap_err().contains("64 levels"));
+    assert_eq!(test.answer("ask", 7.into()), 7);
+    assert!(test.kept().unwrap_err().contains("64 levels"));
+    test.load(Value::Null).unwrap();
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("64 levels"));
+    test.load(Value::Null).unwrap();
+    test.put("bad_position", true);
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("three finite"));
+    test.put("ignored", deep());
+    assert!(test.kept().unwrap_err().contains("three finite"));
+    for mut invalid in [Try::new(Nested).setting("a", deep()), Try::new(Nested).set("b", deep())] {
+        assert!(invalid.tick().all().is_empty());
+        assert!(invalid.kept().unwrap_err().contains("64 levels"));
+        invalid.load(Value::Null).unwrap();
+    }
+}
+
+#[test]
 fn a_custom_keeper_can_save_just_one_value() {
     let mut test = Try::new(Count::default());
     test.tick();

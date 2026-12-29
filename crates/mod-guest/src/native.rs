@@ -1,7 +1,45 @@
 //! A native test bypasses the host. Check the same request packets before a
 //! callback, using a dictionary independent of replies and of saved values.
 
-use crate::{Game, Map, Mod, Try, Value, pack};
+use crate::{Act, Game, Map, Mod, Try, Value, pack};
+
+// A native callback can build a tree deeper than the wire decoder permits.
+// Both cloning it and dropping it normally would recurse through the tree.
+pub(super) fn discard(value: Value) {
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(fields) => pending.extend(fields.into_iter().map(|(_, v)| v)),
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn checked(value: Value) -> Result<Value, String> {
+    if let Err(error) = pack::check(&value) {
+        discard(value);
+        return Err(error.to_string());
+    }
+    Ok(value)
+}
+
+pub(super) fn check_actions(actions: &mut Vec<Act>) -> Result<(), String> {
+    let result = actions.iter().try_for_each(|act| match act {
+        Act::Send(value)
+        | Act::Write { value, .. }
+        | Act::Spawn { at: value, .. }
+        | Act::Play { at: Some(value), .. } => pack::check(value),
+        _ => Ok(()),
+    });
+    if let Err(error) = result {
+        for act in actions.drain(..) {
+            discard(act.into_value());
+        }
+        return Err(error.to_string());
+    }
+    Ok(())
+}
 
 #[derive(Default)]
 pub(super) struct Packets {
@@ -48,7 +86,7 @@ impl Packets {
 impl<T: Mod> Try<T> {
     fn prepare(&mut self) -> Result<(), String> {
         if !self.begun {
-            self.check_save(&Value::Null)?;
+            self.checked_save(Value::Null)?;
             self.packets = Packets::begin(&self.game, &Value::Null)?;
         }
         Ok(())

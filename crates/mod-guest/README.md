@@ -41,7 +41,8 @@ assert_eq!(test.answer("lights", Value::Null), 2);
   A clean load preserves pending edits. A failed tick or answer discards all pending
   edits and actions. `Try::kept()` keeps the error, edits stop and answers fall back
   to their input until a successful `Try::load`. A rejected load changes nothing.
-  `Try` checks requests before callbacks, then actions, whole replies and saves.
+  An edit too large or deep for a packet on its own fails immediately. `Try` checks whole
+  requests before callbacks, then actions, replies and saves.
   Before the first `tick` after creation or load, questions share a separate tick budget.
   Saves must fit in Begin with settings and scheduled reads.
 - The [host](../mods) checks the reply. The game decides which commands, writes, spawns, removals,
