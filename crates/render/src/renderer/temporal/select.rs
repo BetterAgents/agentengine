@@ -76,12 +76,16 @@ impl Selection {
     }
 
     fn retire(&mut self, gpu: &Gpu, failure: Failure, index: u32) -> Result<()> {
-        let fault = match failure {
+        let mut fault = match failure {
             Failure::Fatal(e) => return Err(e),
             Failure::Retire(e) if e.cause == agentengine_gpu::DEVICE_LOST => return Err(e),
             Failure::Retire(e) => e,
         };
         gpu.poll()?;
+        // The session classifies a recoverable fallback by this prefix.
+        if !fault.cause.starts_with("warning: ") {
+            fault.cause.insert_str(0, "warning: ");
+        }
         self.backend = Backend::Fsr;
         self.start = index;
         self.warning = Some(fault);
@@ -130,18 +134,21 @@ mod tests {
         };
         let mut selection = Selection::new(&gpu, size, Method::Fsr)?;
         let fault = Fault::new("Failed before insertion").fix("Choose FSR");
-        selection.backend = Backend::Broken(Failure::Retire(fault.clone()));
+        selection.backend = Backend::Broken(Failure::Retire(fault));
         assert!(selection.record(&gpu, &mut graph, &mut picture)?.is_none());
         assert_eq!(picture.index, 0);
         assert_eq!(picture.jitter, [0.125, -0.375]);
         assert_eq!(selection.used(), Method::Fsr);
-        assert_eq!(selection.warning.take(), Some(fault));
+        let warning = Fault::new("warning: Failed before insertion").fix("Choose FSR");
+        assert_eq!(selection.warning.take(), Some(warning.clone()));
         for (index, expected) in [(12, 1), (13, 2), (0, 0), (1, 1)] {
             picture.index = index;
             assert!(selection.record(&gpu, &mut graph, &mut picture)?.is_none());
             assert_eq!(picture.index, expected);
             assert!(selection.warning.take().is_none());
         }
+        selection.retire(&gpu, Failure::Retire(warning.clone()), 3)?;
+        assert_eq!(selection.warning.take(), Some(warning));
         for error in [Failure::Retire(Fault::new(agentengine_gpu::DEVICE_LOST)), Fault::new("Submission failed").into()]
         {
             selection.backend = Backend::Broken(error);
