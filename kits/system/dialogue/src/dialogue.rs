@@ -402,7 +402,7 @@ impl Dialogue {
                 self.act_out(world, step, &mut now);
                 self.now = Some(now);
             } else {
-                self.end(world, now, &mut told);
+                self.end(world, step, now, &mut told);
             }
         }
         told
@@ -468,7 +468,7 @@ impl Dialogue {
         told: &mut Vec<Told>,
     ) {
         if let Some(before) = self.now.take() {
-            self.end(world, before, told);
+            self.end(world, step, before, told);
         }
         let you = self.player(world);
         self.story.tell("you", you.map_or("You".into(), |you| title(world, you).0));
@@ -482,14 +482,12 @@ impl Dialogue {
             Err(fault) => step.fault(fault),
         }
     }
-    fn end(&mut self, world: &mut World, now: Talking, told: &mut Vec<Told>) {
+    fn end<C>(&mut self, world: &mut World, step: &mut Step<C>, now: Talking, told: &mut Vec<Told>) {
+        leave(world, step, &now);
         for stood in now.stood {
             if let Some(at) = &stood.at {
                 write_part(world, stood.part, "turns", "at", at);
             }
-        }
-        if let Some(by) = now.by {
-            calm(world, by);
         }
         // The camera of the game takes over again, and its rig goes there softly.
         if let Some(camera) = self.camera.and_then(|camera| world.get_mut::<Camera>(camera)) {
@@ -574,10 +572,8 @@ impl Dialogue {
         true
     }
 
-    fn say<C>(&mut self, world: &mut World, step: &Step<C>, now: &mut Talking, line: Line) {
-        if let Some(before) = now.by {
-            calm(world, before);
-        }
+    fn say<C>(&mut self, world: &mut World, step: &mut Step<C>, now: &mut Talking, line: Line) {
+        leave(world, step, now);
         let named = Self::whom(world, now, &line.who).filter(|_| !line.who.is_empty());
         (now.name, now.color) = match named {
             Some(who) => title(world, who),
@@ -957,6 +953,14 @@ pub(super) fn portrait(world: &World, who: Entity, mood: &str) -> Option<String>
         return Some(mood.unwrap_or(picture).clone()).filter(|picture| !picture.is_empty());
     }
     world.has::<Transform>(who).then(|| format!("face:{}#{}", world.label(who), title(world, who).1.to_html(false)))
+}
+/// The line is over or skipped: its hands rest, and its recording ends.
+fn leave<C>(world: &mut World, step: &mut Step<C>, now: &Talking) {
+    let Some(by) = now.by else { return };
+    calm(world, by);
+    if now.quiet < 0. {
+        step.hush(world, by);
+    }
 }
 /// No more talking hands. A mood goes on to its end.
 fn calm(world: &mut World, who: Entity) {

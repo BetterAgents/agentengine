@@ -101,6 +101,10 @@ step.speech("greeting.ogg", at);   // Music with `duck` gives way.
 # }
 ```
 
+`step.speech` is a sound alone. `step.say(&mut self.world, who, "greeting")` also moves the mouth of the speaker with it,
+goes on in the middle of a word after a load, and ends with `step.hush` or the next line, see the recipe
+[speak](recipes/speak.md).
+
 A `music` in the scene wins over `step.music`. Players have a volume for music, sounds and speech, see
 [Player.md](Player.md).
 

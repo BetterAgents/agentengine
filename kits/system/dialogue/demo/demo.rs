@@ -132,7 +132,6 @@ mod tests {
         let actor = world.children(reader)[0];
         let saying = world.get::<Face>(actor).and_then(|face| face.says.as_ref());
         assert_eq!(saying.map(|s| s.line.as_str()), Some("hurt"), "{:?}", play.log());
-        assert!(world.get::<Face>(actor).unwrap().voice_from_parent);
         assert_eq!(play.heard()[0].1.by, Some(reader));
         let sounds: Vec<_> = play.heard().iter().map(|(_, voice)| (voice.name.as_str(), voice.speech)).collect();
         assert_eq!(sounds, [("hurt", true), ("coin", false)]);
@@ -171,6 +170,38 @@ mod tests {
             assert_eq!(ticks.len(), 2);
             assert!(ticks[1].0 >= ticks[0].0 + 180, "{who}: {ticks:?}");
         }
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_line_that_is_left_takes_its_voice_and_mouth_with_it() -> Result<()> {
+        let folder = speaker_scene("left")?;
+        let assets = folder.join("assets");
+        // `wind` is long: the voice is still at its beginning when the reader goes on.
+        std::fs::write(assets.join("wind.mouth.toml"), "keys = '0 aa, 1 oh'")?;
+        std::fs::write(assets.join("dialogues/line.txt"), "reader: [sound wind] A\nyou: B\nreader: [sound wind] C\n")?;
+        let speaks = |play: &Play<Demo>| {
+            let world = &play.game().world;
+            let reader = world.find("reader").unwrap();
+            let says = world.get::<Face>(world.children(reader)[0]).is_some_and(|face| face.says.is_some());
+            let own = world.component(reader, "spoken_line").map(|own| own.to_value());
+            let voice = own.is_some_and(|own| own["last"]["until"].as_u64().unwrap() > play.tick().0);
+            assert_eq!(says, voice);
+            voice
+        };
+        let mut play = Play::<Demo>::in_folder(&folder, 1, None)?;
+        play.send(Command::Talk(Wish::Begin("line".into()))).step(30);
+        assert!(speaks(&play), "{:?}", play.log());
+        play.press("talk_next").step(4);
+        assert_eq!(play.game().dialogue.said.len(), 2);
+        assert!(!speaks(&play), "another one has the word");
+        play.step(30).press("talk_next").step(30);
+        assert!(speaks(&play), "{:?}", play.log());
+        play.press("talk_next").step(4);
+        assert!(play.game().dialogue.now.is_none());
+        assert!(!speaks(&play), "the talk is over");
+        drop(play);
         std::fs::remove_dir_all(folder)?;
         Ok(())
     }

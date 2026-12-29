@@ -64,10 +64,25 @@ impl Game for Talk {
                 let body = figure(&self.world, actor);
                 step.say(&mut self.world, body, "hurt");
             } else {
-                step.say(&mut self.world, actor, line);
+                for line in line.split(" then ") {
+                    match line {
+                        "hush" => step.hush(&mut self.world, actor),
+                        line => step.say(&mut self.world, actor, line),
+                    }
+                }
             }
         }
     }
+}
+
+/// A recording as long as `hurt`.
+fn word(line: &str, began: u64) -> Spoken {
+    Spoken { line: line.into(), began, until: began + 18 }
+}
+
+/// A record with nothing else in it, for a tick that may still come.
+fn put(play: &mut Play<Talk>, who: Entity, last: Spoken) {
+    play.game_mut().world.insert(who, SpokenLine { last, before: None });
 }
 
 fn folder() -> Result<tempfile::TempDir> {
@@ -172,7 +187,7 @@ fn a_save_and_a_replay_before_the_first_word_wait_for_the_same_tick() -> Result 
     let mut play = start()?;
     play.step(3);
     let actor = play.game().actor();
-    assign(&mut play.game_mut().world, actor, Some(Saying { line: "hurt".into(), began: 5 }), false);
+    put(&mut play, actor, word("hurt", 5));
     let saved = play.save_bytes();
     play.load_bytes(&saved)?;
     play.host.session.record()?;
@@ -208,7 +223,7 @@ fn rewinding_a_copy_keeps_the_scheduled_word_and_resumes_a_live_word_once() -> R
     let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
     play.step(3);
     let actor = play.game().actor();
-    assign(&mut play.game_mut().world, actor, Some(Saying { line: "hurt".into(), began: 5 }), false);
+    put(&mut play, actor, word("hurt", 5));
     play.load_bytes(&play.save_bytes())?;
     let before = play.copy();
     for run in 0..3 {
@@ -287,12 +302,11 @@ fn an_exact_end_never_replays_the_last_millisecond() -> Result {
     fs::write(assets.join("word.mouth.toml"), "keys = '0 aa, .8 sil'")?;
     let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
     play.send("word".into()).step(23);
-    let actor = play.game().actor();
-    let saying = play.game().saying().cloned().unwrap();
+    assert!(play.game().saying().is_some());
     play.step(1);
     assert!(play.game().saying().is_none());
-    // An old save or late network packet can still carry the line at the exact end.
-    assign(&mut play.game_mut().world, actor, Some(saying), false);
+    // The record is still there, and has come to its exact end.
+    assert!(play.game().world.has::<SpokenLine>(play.game().actor()));
     let save = play.save_bytes();
     play.load_bytes(&save)?;
     assert!(play.host.session.sounds.is_empty());
@@ -302,7 +316,7 @@ fn an_exact_end_never_replays_the_last_millisecond() -> Result {
 }
 
 #[test]
-fn an_added_companion_and_a_changed_recording_refresh_the_same_graph() -> Result {
+fn an_added_companion_and_a_changed_recording_count_from_the_next_word() -> Result {
     let folder = folder()?;
     let assets = folder.path().join("assets");
     fs::write(assets.join("word.wav"), sound::wav(16000, &[1; 8000]))?;
@@ -322,7 +336,12 @@ fn an_added_companion_and_a_changed_recording_refresh_the_same_graph() -> Result
     library.cook_now();
     library.poll();
     assert_eq!(library.prepare_mouth("word.wav"), Some(6));
+    // The length of a line is part of the state from its first tick on.
     play.step(6);
+    assert!(play.game().saying().is_some());
+    play.send("word".into()).step(6);
+    assert!(play.game().saying().is_some());
+    play.step(1);
     assert!(play.game().saying().is_none());
     Ok(())
 }
@@ -338,7 +357,7 @@ fn loading_replaces_only_say_even_after_filtering_an_invalid_sound() -> Result {
     assert_eq!(old[0].sound, old[1].sound);
     let save = play.save_bytes();
     play.load_bytes(&save)?;
-    assert!(old[0].current() && !old[1].current());
+    assert!(!old[0].current() && old[1].current());
     let resumed = play.host.session.sounds[1].clone();
     play.load_bytes(&save)?;
     assert!(!resumed.current());
@@ -438,12 +457,14 @@ fn a_recording_without_keys_or_an_animator_leaves_no_state_when_it_ends() -> Res
     play.load_bytes(&save)?;
     assert_eq!(play.host.session.sounds.len(), 1);
     assert_eq!(play.host.session.sounds[0].sound.from, 0.1);
-    play.step(23);
+    play.step(24);
+    play.load_bytes(&play.save_bytes())?;
+    assert!(play.host.session.sounds.is_empty());
+    // Guests can still need the end of the line for a moment.
+    play.step(KEPT - 1);
     assert_ne!(state_hash(play.game()), silent);
     play.step(1);
     assert_eq!(state_hash(play.game()), silent);
-    play.load_bytes(&play.save_bytes())?;
-    assert!(play.host.session.sounds.is_empty());
     Ok(())
 }
 
@@ -518,7 +539,7 @@ fn a_speaker_that_gains_an_animated_child_keeps_only_the_new_word_on_load() -> R
     assert_eq!(loaded.host.session.sounds[0].file, "hurt");
     assert!(!first.current());
     assert_eq!(play.host.session.sounds.len(), 1);
-    assert!(!play.game().world.has::<SpokenLine>(root));
+    assert_eq!(speakers(&play.game().world, play.tick()).count(), 1);
     let second = play.host.session.sounds[0].clone();
     // Move the animation back to the root while the child is still attached.
     play.game_mut().world.insert(root, Animator::with_graph("mannequin", "talk"));
@@ -555,7 +576,7 @@ fn a_new_body_speaking_for_itself_replaces_the_old_recording_on_the_root() -> Re
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].file, "hurt");
         assert_eq!(cues[0].sound.by, Some(body));
-        assert!(!listener.game().world.has::<SpokenLine>(root));
+        assert_eq!(speakers(&listener.game().world, listener.tick()).count(), 1);
     }
     assert!(!first.current());
     // Two animated figures can speak independently, even when attached to each other.
@@ -573,29 +594,113 @@ fn a_new_body_speaking_for_itself_replaces_the_old_recording_on_the_root() -> Re
 }
 
 #[test]
-fn an_old_save_with_two_words_on_one_figure_resumes_the_visible_word() -> Result {
+fn two_speakers_that_come_to_share_a_figure_have_one_voice() -> Result {
     let folder = folder()?;
     let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
     let body = play.game().actor();
     let root = play.game_mut().world.spawn("reader");
+    play.send("win".into());
+    play.host.step();
+    put(&mut play, root, word("hurt", 2));
+    play.host.step();
+    let cues = &play.host.session.sounds;
+    assert_eq!(cues.iter().map(|cue| cue.sound.by).collect::<Vec<_>>(), [Some(body), Some(root)]);
+    play.game_mut().world.attach(body, Some(root))?;
+    let mut loaded = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    loaded.load_bytes(&play.save_bytes())?;
+    for play in [&mut play, &mut loaded] {
+        play.host.step();
+        assert_eq!(play.game().saying().unwrap().line, "hurt");
+        let cues = &play.host.session.sounds;
+        assert_eq!(cues.len(), 1);
+        assert_eq!((cues[0].file.as_str(), cues[0].sound.by), ("hurt", Some(root)));
+        // The mouth is free again after the later word, and the earlier one does not come back.
+        play.step(20);
+        assert!(play.game().saying().is_none());
+        assert_eq!(speakers(&play.game().world, play.tick()).count(), 0);
+    }
+    assert_eq!(state_hash(loaded.game()), state_hash(play.game()));
+    Ok(())
+}
+
+#[test]
+fn a_figure_gained_in_the_middle_of_a_word_moves_its_mouth_without_another_one() -> Result {
+    let folder = folder()?;
+    fs::write(folder.path().join("assets/prefabs/speaker.toml"), "transform = {}")?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let root = play.game().actor();
+    play.host.step();
+    let voice = play.host.session.sounds[0].clone();
     let world = &mut play.game_mut().world;
+    let body = world.spawn("body");
     world.attach(body, Some(root))?;
-    play.step(1).send("hurt".into()).step(2);
-    // Older saves could keep the previous speaker's line after the child began its own.
-    play.game_mut().world.insert(
-        root,
-        SpokenLine { current: Some((Saying { line: "win".into(), began: 1 }, false)), ..Default::default() },
-    );
-    let before = state_hash(play.game());
-    let mut restored = Play::<Talk>::in_folder(folder.path(), 1, None)?;
-    restored.load_bytes(&play.save_bytes())?;
-    assert_eq!(state_hash(restored.game()), before);
-    assert_eq!(restored.game().saying().unwrap().line, "hurt");
-    let cues = &restored.host.session.sounds;
-    assert_eq!(cues.len(), 1);
-    assert_eq!(cues[0].file, "hurt");
-    assert_eq!(cues[0].sound.by, Some(body));
-    assert_eq!(cues[0].sound.from, 1. / 60.);
+    world.insert(body, Animator::with_graph("mannequin", "talk"));
+    let closed = head(&play);
+    for _ in 0..6 {
+        play.host.step();
+    }
+    assert_eq!(play.game().saying(), Some(&Saying { line: "hurt".into(), began: 1 }));
+    assert_ne!(head(&play), closed);
+    let mut loaded = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    loaded.load_bytes(&play.save_bytes())?;
+    assert_eq!(head(&loaded), head(&play));
+    let world = &mut play.game_mut().world;
+    world.attach(body, None)?;
+    play.host.step();
+    assert!(play.game().world.get::<Face>(body).unwrap().says.is_none());
+    assert!(voice.current(), "the speaker goes on without the figure");
+    assert_eq!(play.host.session.sounds.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_save_just_before_another_speaker_takes_the_mouth_leaves_one_voice() -> Result {
+    let folder = folder()?;
+    fs::write(
+        folder.path().join("assets/prefabs/speaker.toml"),
+        "transform = {}\n[parts.body]\ntransform = {}\nanimator = { model = 'mannequin', graph = 'talk' }",
+    )?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let root = play.game().actor();
+    let body = figure(&play.game().world, root);
+    play.step(7);
+    let mut loaded = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    loaded.load_bytes(&play.save_bytes())?;
+    let old = loaded.host.session.sounds[0].clone();
+    assert_eq!((old.sound.by, old.sound.from), (Some(root), 0.1));
+    for play in [&mut play, &mut loaded] {
+        play.send("child".into());
+        play.host.step();
+        assert_eq!(play.game().saying().unwrap().began, 8);
+        let cues = &play.host.session.sounds;
+        assert_eq!(cues.len(), 1);
+        assert_eq!((cues[0].sound.by, cues[0].sound.from), (Some(body), 0.));
+    }
+    assert!(!old.current());
+    assert_eq!(state_hash(loaded.game()), state_hash(play.game()));
+    Ok(())
+}
+
+#[test]
+fn hush_ends_the_voice_and_closes_the_mouth() -> Result {
+    let folder = folder()?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    play.host.step();
+    let first = play.host.session.sounds[0].clone();
+    play.send("hush".into());
+    play.host.step();
+    assert!(!first.current() && play.host.session.sounds.is_empty());
+    assert!(play.game().saying().is_none());
+    play.load_bytes(&play.save_bytes())?;
+    assert!(play.host.session.sounds.is_empty());
+    // A line that was replaced or ended in its own tick is never heard.
+    play.send("hurt then win".into());
+    play.host.step();
+    assert_eq!(play.host.session.sounds.len(), 1);
+    assert_eq!(play.host.session.sounds[0].file, "win");
+    play.send("hurt then hush".into());
+    play.host.step();
+    assert!(play.host.session.sounds.is_empty() && play.game().saying().is_none());
     Ok(())
 }
 
@@ -633,200 +738,15 @@ fn a_game_that_draws_its_own_world_still_hears_the_line_at_the_supplied_place() 
     let cue = play.host.session.sounds[0].clone();
     assert_eq!(cue.file, "win");
     assert_eq!(cue.sound.place, crate::Place::At(Vec3::new(3., 0., 0.)));
-    assert_eq!(cue.sound.by, Some(play.game().who));
+    assert!(cue.sound.speech && cue.sound.by.is_none(), "nobody else can find the speaker");
     play.host.step();
-    assert!(cue.current());
+    assert_eq!(play.host.session.sounds.len(), 2, "it plays once");
+    // The engine cannot find this world again. Neither the next line nor a load reaches the voice.
     play.host.step();
-    assert!(!cue.current());
-    let sounds = &play.host.session.sounds;
-    assert_eq!(sounds.len(), 2);
-    assert_eq!((&*sounds[0].file, &*sounds[1].file), ("coin", "hurt"));
-    Ok(())
-}
-
-mod private_world {
-    use super::*;
-    use agentengine_core::Vec3;
-    use agentengine_world::Transform;
-
-    #[derive(Clone, Reflect)]
-    struct Stage {
-        scene: World,
-        speaker: Entity,
-        body: Entity,
-    }
-
-    impl Game for Stage {
-        const NAME: &str = "stage";
-        type Command = String;
-
-        fn new(start: &mut Start) -> Result<Self> {
-            let mut scene = start.world();
-            let speaker = scene.spawn("reader");
-            scene.insert(speaker, Transform::at(Vec3::new(3., 0., 0.)));
-            let body = scene.spawn("body");
-            scene.attach(body, Some(speaker))?;
-            scene.insert(body, Transform::at(Vec3::new(1., 0., 0.)));
-            scene.insert(body, Animator::with_graph("mannequin", "talk"));
-            Ok(Self { scene, speaker, body })
-        }
-
-        fn step(&mut self, step: &mut Step<String>) {
-            for command in step.commands {
-                match command.as_str() {
-                    "reader" => step.say(&mut self.scene, self.speaker, "win"),
-                    "body" => step.say(&mut self.scene, self.body, "hurt"),
-                    _ => {
-                        // Filtering a bad cue must keep the right figure with each later line.
-                        step.sound("coin", ()).from = -1.;
-                        let ordinary = step.speech("coin", ());
-                        ordinary.by = Some(self.body);
-                        ordinary.follows = true;
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_parent_and_child_share_one_mouth_and_keep_their_own_places() -> Result {
-        let folder = folder()?;
-        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
-        play.send("other".into()).send("reader".into()).send("body".into());
-        play.host.step();
-        let cues = &play.host.session.sounds;
-        assert_eq!(cues.len(), 2);
-        assert_eq!(cues[0].file, "coin");
-        let word = cues[1].clone();
-        assert_eq!(word.file, "hurt");
-        assert_eq!(word.sound.by, Some(play.game().body));
-        assert_eq!(word.sound.place, crate::Place::At(Vec3::new(4., 0., 0.)));
-        play.send("reader".into());
-        play.host.step();
-        assert!(!word.current());
-        let cues = &play.host.session.sounds;
-        assert_eq!(cues.len(), 2);
-        assert_eq!(cues[0].file, "coin");
-        assert_eq!(cues[1].file, "win");
-        assert_eq!(cues[1].sound.by, Some(play.game().speaker));
-        assert_eq!(cues[1].sound.place, crate::Place::At(Vec3::new(3., 0., 0.)));
-        Ok(())
-    }
-
-    #[test]
-    fn a_new_body_replaces_the_unanimated_speaker_even_without_an_exposed_world() -> Result {
-        let folder = folder()?;
-        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
-        let body = play.game().body;
-        let animator = play.game_mut().scene.remove::<Animator>(body).unwrap();
-        play.send("reader".into());
-        play.host.step();
-        let first = play.host.session.sounds[0].clone();
-        play.game_mut().scene.insert(body, animator);
-        play.send("body".into());
-        play.host.step();
-        assert!(!first.current());
-        assert_eq!(play.host.session.sounds.len(), 1);
-        assert_eq!(play.host.session.sounds[0].sound.by, Some(body));
-        Ok(())
-    }
-
-    #[test]
-    fn rewinding_a_hidden_scene_resumes_only_its_active_recording() -> Result {
-        let folder = folder()?;
-        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
-        let body = play.game().body;
-        play.game_mut().scene.remove::<Animator>(body);
-        play.send("other".into()).send("reader".into()).step(3);
-        let at = play.copy();
-        play.send("body".into()).step(2);
-        play.back(&at).back(&at);
-        let cues = &play.host.session.sounds;
-        assert_eq!(cues.len(), 1);
-        assert_eq!(cues[0].file, "win");
-        assert_eq!(cues[0].sound.by, Some(play.game().speaker));
-        assert_eq!(cues[0].sound.from, 2. / 60.);
-        play.step(2);
-        assert_eq!(play.sounds(), ["win"]);
-        Ok(())
-    }
-
-    #[test]
-    fn a_hidden_scene_resumes_after_a_cold_load_and_replay_and_keeps_playing_on_failure() -> Result {
-        let folder = folder()?;
-        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
-        play.send("body".into()).step(7);
-        let saved = play.save_bytes();
-        let hash = state_hash(play.game());
-        play.host.session.record()?;
-        play.step(2);
-        let replay = play.host.session.finish()?;
-        let mut loaded = Play::<Stage>::in_folder(folder.path(), 1, None)?;
-        loaded.load_bytes(&saved)?;
-        assert_eq!(state_hash(loaded.game()), hash);
-        assert_eq!(loaded.host.session.sounds.len(), 1);
-        let voice = loaded.host.session.sounds[0].clone();
-        assert_eq!(voice.file, "hurt");
-        assert_eq!(voice.sound.by, Some(loaded.game().body));
-        assert_eq!(voice.sound.place, crate::Place::At(Vec3::new(4., 0., 0.)));
-        assert_eq!(voice.sound.from, 0.1);
-        assert!(loaded.load_bytes(&saved[..saved.len() / 2]).is_err());
-        assert!(voice.current());
-        assert_eq!(state_hash(loaded.game()), hash);
-        loaded.host.session.play(replay)?;
-        assert!(!voice.current());
-        loaded.step(2);
-        assert_eq!(loaded.sounds(), ["hurt"]);
-        assert_eq!(loaded.heard()[0].1, voice.sound);
-        Ok(())
-    }
-
-    #[test]
-    fn a_future_word_in_a_hidden_scene_starts_once_and_only_if_still_current() -> Result {
-        let folder = folder()?;
-        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
-        play.step(3);
-        let body = play.game().body;
-        assign(&mut play.game_mut().scene, body, Some(Saying { line: "hurt".into(), began: 5 }), false);
-        play.load_bytes(&play.save_bytes())?;
-        let before = play.copy();
-        play.step(1);
-        assert!(play.heard().is_empty());
-        play.step(1);
-        assert_eq!(play.sounds(), ["hurt"]);
-        assert_eq!(play.heard()[0].0, Tick(5));
-        play.back(&before).step(1).send("reader".into()).step(2);
-        assert_eq!(play.sounds(), ["win"]);
-        play.back(&before).step(25);
-        play.load_bytes(&play.save_bytes())?;
-        assert!(play.host.session.sounds.is_empty());
-        Ok(())
-    }
-}
-
-#[test]
-fn resuming_never_guesses_between_two_private_scenes() -> Result {
-    #[derive(Clone, Reflect)]
-    struct Scenes {
-        first: World,
-        second: World,
-    }
-    impl Game for Scenes {
-        const NAME: &str = "scenes";
-        type Command = ();
-        fn new(start: &mut Start) -> Result<Self> {
-            Ok(Self { first: start.world(), second: start.world() })
-        }
-        fn step(&mut self, step: &mut Step<()>) {
-            let who = self.second.spawn("speaker");
-            step.say(&mut self.second, who, "win");
-        }
-    }
-    let mut play = Play::<Scenes>::new(1)?;
-    play.step(1);
-    assert_eq!(play.sounds(), ["win"]);
+    let files = |play: &Play<Drawn>| play.host.session.sounds.iter().map(|cue| cue.file.clone()).collect::<Vec<_>>();
+    assert_eq!(files(&play), ["win", "coin", "hurt"]);
     play.load_bytes(&play.save_bytes())?;
-    assert!(play.host.session.sounds.is_empty());
+    assert_eq!(files(&play), ["win", "coin", "hurt"]);
     Ok(())
 }
 
@@ -849,10 +769,10 @@ fn speaking_checks_the_emitter_and_the_exact_interval_of_its_recording() -> Resu
     assert!(!step.speaking(&world, parent));
     step.say(&mut world, actor, "hurt");
     assert!(step.speaking(&world, actor) && !step.speaking(&world, parent));
-    stop_at(&mut world, actor, 21);
     step.tick = Tick(20);
     assert!(step.speaking(&world, actor));
     step.tick = Tick(21);
+    step.hush(&mut world, actor);
     assert!(!step.speaking(&world, actor));
     step.animate_speech(&mut world);
     let animator = world.remove::<Animator>(actor).unwrap();
@@ -862,44 +782,13 @@ fn speaking_checks_the_emitter_and_the_exact_interval_of_its_recording() -> Resu
     world.insert(actor, animator);
     assert!(step.speaking(&world, parent) && !step.speaking(&world, actor));
     step.say(&mut world, parent, "hurt");
-    #[cfg(feature = "multiplayer")]
-    {
-        install(&mut world, actor, Some(Saying { line: "win".into(), began: 27 }), false, Tick(27));
-        step.tick = Tick(26);
-        assert!(step.speaking(&world, parent) && !step.speaking(&world, actor));
-        step.tick = Tick(27);
-        assert!(!step.speaking(&world, parent) && step.speaking(&world, actor));
-    }
     step.tick = Tick(1000);
     assert!(!step.speaking(&world, parent));
     Ok(())
 }
 
 #[test]
-fn the_speaker_takes_precedence_and_a_detached_body_keeps_its_own_voice() -> Result {
-    let mut world = World::new();
-    let root = world.spawn("speaker");
-    let body = world.spawn("body");
-    world.attach(body, Some(root))?;
-    world.insert(body, Animator::with_graph("mannequin", "talk"));
-    let saying = Some(Saying { line: "hurt".into(), began: 1 });
-    assert_eq!(figure(&world, root), body);
-    assign(&mut world, body, saying.clone(), true);
-    let emitter = |world: &World| source(world, body, world.get::<Face>(body).unwrap().voice_from_parent);
-    assert_eq!(emitter(&world), root);
-    world.attach(body, None)?;
-    assert_eq!(emitter(&world), body);
-    world.attach(body, Some(root))?;
-    world.insert(root, Animator::with_graph("mannequin", "talk"));
-    assert_eq!(figure(&world, root), root);
-    assert_eq!(emitter(&world), body);
-    assign(&mut world, body, saying, false);
-    assert!(!world.get::<Face>(body).unwrap().voice_from_parent);
-    Ok(())
-}
-
-#[test]
-fn a_game_can_keep_its_own_face_component() {
+fn a_game_can_keep_its_own_face_component() -> Result {
     #[derive(Clone, Reflect, Component)]
     #[component(name = "face")]
     struct Mask(String);
@@ -910,9 +799,37 @@ fn a_game_can_keep_its_own_face_component() {
     let mut world = World::with_types(types);
     let actor = world.spawn("speaker");
     world.insert(actor, Mask("glad".into()));
-    assert!(!assign(&mut world, actor, Some(Saying { line: "hurt".into(), began: 1 }), false));
+    world.insert(actor, Animator::with_graph("mannequin", "talk"));
+    world.insert(actor, SpokenLine { last: word("hurt", 1), before: None });
+    let folder = folder()?;
+    let library = Library::new(folder.path().into());
+    advance(&mut world, &library, Tick(2));
     assert_eq!(world.get::<Mask>(actor).unwrap().0, "glad");
     assert!(world.get::<Face>(actor).is_none());
+    assert!(stays_still(&world, &library, actor, "hurt").unwrap().contains("own `face`"));
+    Ok(())
+}
+
+#[test]
+fn a_silent_mouth_tells_how_to_make_its_file() -> Result {
+    let folder = folder()?;
+    let assets = folder.path().join("assets");
+    let bytes = sound::wav(16000, &[1; 8000]);
+    let hash = agentengine_assets::source_hash(bytes.as_slice())?;
+    fs::write(assets.join("word.wav"), &bytes)?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    play.send("word".into()).step(1);
+    assert_eq!(play.sounds(), ["word.wav"]);
+    let log = play.log();
+    let hint = "agentengine mouths assets/word.wav --text";
+    assert!(log.iter().any(|s| s.starts_with("info:") && s.contains(hint)), "{log:?}");
+    // Made without the words of the line, the file has poor shapes.
+    fs::write(assets.join("word.mouth.toml"), format!("sound = \"{hash}\"\nkeys = \"0 aa, .5 sil\"\n"))?;
+    let play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let faults: Vec<_> = play.mistakes().into_iter().filter(|f| f.file.ends_with(".mouth.toml")).collect();
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].line == 1 && faults[0].fix.contains(hint), "{faults:?}");
+    Ok(())
 }
 
 #[test]
@@ -1012,7 +929,8 @@ fn drafts_replace_the_keys_and_cooked_games_need_no_original_audio() -> Result {
     let mut world = World::new();
     let actor = world.spawn("actor");
     world.insert(actor, Animator::with_graph("mannequin", "talk"));
-    assign(&mut world, actor, Some(Saying { line: "hurt".into(), began: 1 }), false);
+    let face = |line: &str| Face { says: Some(Saying { line: line.into(), began: 1 }), ..Face::default() };
+    world.insert(actor, face("hurt"));
     let first = || library.figures_of(&world).mouth("hurt").unwrap().keys[0].1;
     assert_eq!(first(), 1);
     assert!(library.figures().mouth("word.wav").is_none(), "unused lines stay cold");
@@ -1031,7 +949,7 @@ fn drafts_replace_the_keys_and_cooked_games_need_no_original_audio() -> Result {
     let cooked = agentengine_assets::Assets::open(folder.path().join(".x/assets"))?;
     let packed = Library::from_origin(folder.path().join("absent"), crate::library::Origin::Cooked(Some(cooked)));
     assert_eq!(mistakes(&packed), []);
-    assign(&mut world, actor, Some(Saying { line: "word.wav".into(), began: 1 }), false);
+    world.insert(actor, face("word.wav"));
     assert!(packed.figures_of(&world).mouth("word.wav").is_some());
     Ok(())
 }
@@ -1048,6 +966,7 @@ mod guests {
         fn network(plan: &mut Plan<Self>) {
             // In the failed-install test a field after speech deliberately drops its reference.
             plan.prefab::<Speaker>("speaker").speech().reference::<Target>(|target| target.0, |_| Target(None));
+            plan.request::<u8>(|_, _, n| Ok(["hurt", "child", "hush"][usize::from(n)].into()));
         }
         fn input(&self, _: PeerId, _: &Controls) {}
         fn command(_: PeerId, _: ()) -> String {
@@ -1076,7 +995,6 @@ mod guests {
         let guest = room.peer(2)?;
         assert!(guest.game().saying().is_none());
         assert!(guest.host.session.sounds.is_empty());
-        assert!(guest.host.session.guest_speech.as_ref().is_none_or(|guest| guest.pending.is_empty()));
         Ok(())
     }
 
@@ -1102,7 +1020,6 @@ mod guests {
             let root = guest.game().actor();
             let actor = figure(&guest.game().world, root);
             assert_ne!(actor, root);
-            assert!(guest.game().world.get::<Face>(actor).unwrap().voice_from_parent);
             let sounds = &guest.host.session.sounds;
             assert_eq!(sounds.len(), 1, "no unrelated short source or repeated line");
             let voice = &sounds[0].sound;
@@ -1115,10 +1032,7 @@ mod guests {
         room.step(13)?;
         for id in [1, 2, late] {
             let guest = room.peer(id)?;
-            let world = &guest.game().world;
-            let actor = figure(world, guest.game().actor());
             assert_eq!(guest.game().saying(), None);
-            assert!(!world.get::<Face>(actor).unwrap().voice_from_parent);
         }
         room.check()?;
         Ok(())
@@ -1145,30 +1059,101 @@ mod guests {
         for id in [2, late] {
             let guest = room.peer(id)?;
             assert!(guest.host.session.sounds.is_empty());
-            assert_eq!(encode(&guest.game().world, guest.game().actor())?, [0]);
+            assert_eq!(speakers(&guest.game().world, guest.tick()).count(), 0);
         }
         room.check()?;
         Ok(())
     }
 
     #[test]
+    fn a_guest_without_the_animated_child_hears_it_and_keeps_the_session() -> Result {
+        let folder = folder()?;
+        fs::write(folder.path().join("assets/prefabs/speaker.toml"), "transform = {}")?;
+        let mut host = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        let root = host.game().actor();
+        let world = &mut host.game_mut().world;
+        let body = world.spawn("body");
+        world.attach(body, Some(root))?;
+        world.insert(body, Animator::with_graph("mannequin", "talk"));
+        let mut room = NetPlay::from_play(host, 2, Network::default())?;
+        let heard = |room: &NetPlay<Talk>, id, began: u64, first: u64| -> Result {
+            let guest = room.peer(id)?;
+            assert!(guest.game().world.first::<Face>().is_none());
+            let cues = &guest.host.session.sounds;
+            assert_eq!(cues.len(), 1, "player {id}");
+            assert_eq!((cues[0].file.as_str(), cues[0].sound.by), ("hurt", Some(guest.game().actor())));
+            assert_eq!(cues[0].sound.from, (first - began) as f64 / 60.);
+            Ok(())
+        };
+        room.step(5)?;
+        assert!(room.peer(1)?.game().saying().is_some());
+        let late = room.join(Network::default())?;
+        heard(&room, 2, 1, 1)?;
+        heard(&room, late, 1, 5)?;
+        // Now the child speaks for itself. The guest still has only the root to hear it from.
+        room.request(1, 1u8)?;
+        room.step(1)?;
+        assert_eq!(room.peer(1)?.game().world.get::<SpokenLine>(body).unwrap().last.began, 6);
+        let later = room.join(Network::default())?;
+        room.step(3)?;
+        for id in [2, late, later] {
+            heard(&room, id, 6, 6)?;
+        }
+        room.request(1, 1u8)?;
+        room.step(1)?;
+        room.step(18 + KEPT + 5)?;
+        for id in [2, late, later] {
+            let guest = room.peer(id)?;
+            assert!(guest.host.session.sounds.is_empty());
+            assert!(guest.game().world.first::<SpokenLine>().is_none());
+        }
+        room.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn hush_reaches_a_guest_and_a_late_joiner() -> Result {
+        let folder = folder()?;
+        let host = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        let mut room = NetPlay::from_play(host, 2, Network::default())?;
+        room.step(4)?;
+        let voice = room.peer(2)?.host.session.sounds[0].clone();
+        assert!(voice.current());
+        room.request(1, 2u8)?;
+        room.step(1)?;
+        for id in [1, 2] {
+            assert!(room.peer(id)?.game().saying().is_none());
+        }
+        assert!(!voice.current());
+        assert!(room.peer(2)?.host.session.sounds.is_empty());
+        let late = room.join(Network::default())?;
+        assert!(room.peer(late)?.host.session.sounds.is_empty());
+        room.check()?;
+        Ok(())
+    }
+
+    /// What a guest has installed after the host has said this.
+    fn receive(play: &mut Play<Talk>, tick: u64, line: Option<&str>) {
+        let root = play.game().actor();
+        let world = &mut play.game_mut().world;
+        let Some(line) = line else { return world.get_mut::<SpokenLine>(root).unwrap().end(Tick(tick)) };
+        let before = world.remove::<SpokenLine>(root).and_then(|mut own| {
+            own.end(Tick(tick));
+            if own.last.began < tick { Some(own.last) } else { own.before }
+        });
+        world.insert(root, SpokenLine { last: word(line, tick), before });
+    }
+
+    #[test]
     fn an_early_replacement_keeps_the_first_mouth_until_the_next_word() -> Result {
         let folder = folder()?;
         let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
-        let root = play.game().actor();
-        let install = |play: &mut Play<Talk>, began| -> Result {
-            let line = Some(Saying { line: "hurt".into(), began });
-            super::install(&mut play.game_mut().world, root, line.clone(), false, Tick(began));
-            assert_eq!(decode(&encode(&play.game().world, root)?)?, (line, false));
-            play.host.session.guest_speech.get_or_insert_with(Default::default).installed(vec![root], &[]);
-            Ok(())
-        };
-        install(&mut play, 1)?;
+        receive(&mut play, 1, Some("hurt"));
         play.host.session.presented(Tick(9));
         let open = head(&play);
         let previous = play.host.session.sounds.pop().unwrap();
-        install(&mut play, 12)?;
-        install(&mut play, 12)?;
+        receive(&mut play, 12, Some("hurt"));
+        receive(&mut play, 12, Some("hurt"));
         play.host.session.presented(Tick(9));
         assert_eq!(head(&play), open);
         assert!(previous.current() && play.host.session.sounds.is_empty());
@@ -1199,10 +1184,10 @@ mod guests {
         assert!(!first.current());
         assert_eq!(loaded.host.session.sounds.len(), 1);
         assert_eq!(loaded.host.session.sounds[0].sound.from, 0.);
-        install(&mut play, 12)?;
+        receive(&mut play, 12, Some("hurt"));
         play.host.session.presented(Tick(13));
         assert!(next.current() && play.host.session.sounds.is_empty());
-        install(&mut play, 35)?;
+        receive(&mut play, 35, Some("hurt"));
         play.host.session.presented(Tick(31));
         assert!(play.game().saying().is_none() && !next.current());
         play.host.session.presented(Tick(35));
@@ -1211,18 +1196,10 @@ mod guests {
         Ok(())
     }
 
-    fn receive(play: &mut Play<Talk>, tick: u64, word: Option<&str>) {
-        let root = play.game().actor();
-        let line = word.map(|name| Saying { line: name.into(), began: tick });
-        super::install(&mut play.game_mut().world, root, line, false, Tick(tick));
-        play.host.session.guest_speech.get_or_insert_with(Default::default).installed(vec![root], &[]);
-    }
-
     fn end_of_word(end: u64, early: bool) -> Result {
         let folder = folder()?;
         fs::write(folder.path().join("assets/hurt.mouth.toml"), "keys = '0 aa'")?;
         let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
-        let root = play.game().actor();
         let neutral = head(&play);
         receive(&mut play, 1, Some("hurt"));
         play.host.session.presented(Tick(end - 2));
@@ -1231,7 +1208,6 @@ mod guests {
         assert_ne!(speaking, neutral);
         if early {
             receive(&mut play, end, None);
-            assert_eq!(encode(&play.game().world, root)?, [0]);
         }
         play.host.session.presented(Tick(end - 1));
         assert_eq!(head(&play), speaking);
@@ -1249,7 +1225,6 @@ mod guests {
         play.host.session.presented(Tick(end));
         assert_eq!(head(&play), neutral);
         assert!(play.game().saying().is_none());
-        assert!(!play.game().world.has::<SpokenLine>(root));
         assert!(!voice.current());
         receive(&mut play, end, None);
         play.host.session.presented(Tick(end));
@@ -1275,16 +1250,13 @@ mod guests {
         let folder = folder()?;
         fs::write(folder.path().join("assets/hurt.mouth.toml"), "keys = '0 aa'")?;
         let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
-        let root = play.game().actor();
         let neutral = head(&play);
         receive(&mut play, 1, Some("hurt"));
         play.host.session.presented(Tick(10));
         let first = play.host.session.sounds[0].clone();
         receive(&mut play, 12, None);
         receive(&mut play, 15, Some("hurt"));
-        assert_ne!(encode(&play.game().world, root)?, [0]);
         receive(&mut play, 17, None);
-        assert_eq!(encode(&play.game().world, root)?, [0]);
         play.host.session.presented(Tick(11));
         assert!(first.current());
         let mut loaded = Play::<Talk>::in_folder(folder.path(), 1, None)?;
@@ -1312,9 +1284,7 @@ mod guests {
         let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
         let root = play.game().actor();
         let installed = |play: &mut Play<Talk>, began| {
-            let saying = Saying { line: "hurt".into(), began };
-            assign(&mut play.game_mut().world, root, Some(saying), false);
-            play.host.session.guest_speech.get_or_insert_with(Default::default).installed(vec![root], &[]);
+            super::put(play, root, word("hurt", began));
         };
         installed(&mut play, 1);
         installed(&mut play, 4);
@@ -1350,7 +1320,6 @@ mod guests {
         play.game_mut().world.despawn(root);
         let replacement = play.game_mut().world.spawn("replacement");
         assert_ne!(root, replacement);
-        play.host.session.guest_speech.as_mut().unwrap().installed(Vec::new(), &[root]);
         play.host.session.presented(Tick(31));
         assert!(!removed.current() && play.host.session.sounds.is_empty());
         // A replacement can arrive while the saved line is still waiting for its start.
@@ -1368,28 +1337,29 @@ mod guests {
     }
 
     #[test]
-    fn speech_keeps_local_expressions_and_rejects_partial_or_extra_bytes() -> Result {
-        let mut world = World::new();
-        let actor = world.spawn("speaker");
-        let saying = Some(Saying { line: "voice.wav".into(), began: 9 });
-        world.insert(actor, Face { mood: "glad".into(), ..Face::default() });
-        assign(&mut world, actor, saying.clone(), false);
-        let mut bytes = encode(&world, actor)?;
-        assert_eq!(decode(&bytes)?, (saying, false));
-        for n in 0..bytes.len() {
-            assert!(decode(&bytes[..n]).is_err());
+    fn a_record_crosses_whole_or_not_at_all_and_keeps_a_local_expression() -> Result {
+        for before in [None, Some(word("wait.wav", 2))] {
+            let own = SpokenLine { last: word("voice.wav", 9), before };
+            let mut bytes = Vec::new();
+            own.write(&mut bytes)?;
+            assert_eq!(SpokenLine::read(&mut bytes.as_slice())?, own);
+            for n in 0..bytes.len() {
+                assert!(SpokenLine::read(&mut &bytes[..n]).is_err());
+            }
+            // The name begins after two ticks and its own length.
+            bytes[18] = 0xff;
+            assert!(SpokenLine::read(&mut bytes.as_slice()).is_err());
         }
-        let mut invalid = bytes.clone();
-        invalid[9] = 2;
-        assert!(decode(&invalid).is_err());
-        *invalid.last_mut().unwrap() = 0xff;
-        invalid[9] = 0;
-        assert!(decode(&invalid).is_err());
-        bytes.push(0);
-        assert!(decode(&bytes).is_err());
-        assign(&mut world, actor, None, false);
-        assert_eq!(decode(&encode(&world, actor)?)?, (None, false));
-        assert_eq!(world.get::<Face>(actor).unwrap().mood, "glad");
+        let folder = folder()?;
+        let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        let root = play.game().actor();
+        play.game_mut().world.insert(root, Face { mood: "glad".into(), ..Face::default() });
+        receive(&mut play, 1, Some("hurt"));
+        for tick in [3, 19] {
+            play.host.session.presented(Tick(tick));
+            assert_eq!(play.game().world.get::<Face>(root).unwrap().mood, "glad");
+            assert_eq!(play.game().saying().is_some(), tick == 3);
+        }
         Ok(())
     }
 }

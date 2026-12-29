@@ -9,7 +9,7 @@ use super::{Ear, Hearing, Music, SoundSource};
 use crate::game::{Place, Sound};
 use crate::inspect::round;
 use crate::library::Library;
-use crate::speak::Speech;
+use crate::speak::speakers;
 use agentengine_core::{Fault, Tick, Vec2};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
@@ -61,14 +61,14 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
 /// Shared by inspection, queued sounds and the loudspeaker. The mixer only gets the value.
 pub(super) type Following = Rc<Cell<Place>>;
 
-/// A queued line can wait several ticks for its first picture. After playback starts only
-/// revocation matters, so following a moving speaker never seeks a running voice.
+/// The voice of a spoken line. It can wait several ticks for its first picture. After playback starts
+/// only its end matters, so following a moving speaker never seeks a running voice.
 #[derive(Debug)]
 pub(super) struct Line {
-    actor: Entity,
-    by: Entity,
+    file: String,
     began: u64,
-    duration: u64,
+    place: Following,
+    /// In ticks. None once nobody says it any more.
     age: Cell<Option<u64>>,
 }
 
@@ -92,7 +92,7 @@ pub struct Cue {
     /// Which of its files it is this time, or its name.
     pub file: String,
     pub(super) following: Option<Following>,
-    /// Shared with the loudspeaker, never sent to the mixer. Only Step::say can replace a line.
+    /// Shared with the loudspeaker, never sent to the mixer.
     pub(super) line: Option<Rc<Line>>,
 }
 impl Cue {
@@ -113,7 +113,6 @@ pub struct Asked<'a> {
     pub music: Option<&'a Option<String>>,
     pub heat: Option<f32>,
     pub stingers: &'a [String],
-    pub said: &'a [(usize, Speech)],
 }
 
 /// Not a part of the state: it only looks at that.
@@ -131,10 +130,8 @@ pub struct Now {
     recent: VecDeque<(Tick, String, Cue)>,
     /// One place per moving entity, only while somebody can still hear it.
     followers: BTreeMap<Entity, Weak<Cell<Place>>>,
-    /// Index a line by its mouth and, when different, by the entity that started it.
-    lines: BTreeMap<Entity, Weak<Line>>,
-    /// A restored figure whose line begins after the saved tick, with its emitter.
-    pub(crate) waiting: BTreeMap<Entity, (Entity, crate::animation::Saying)>,
+    /// The spoken line of each entity whose voice has begun, also when nobody listens.
+    lines: BTreeMap<Entity, Rc<Line>>,
     turns: Turns,
     /// What the scene wants to be played, or else the code.
     pub tune: Option<Tune>,
@@ -157,27 +154,51 @@ impl Now {
     pub fn leave_world(&mut self) {
         self.followers.clear();
         self.forget_paths();
-        self.waiting.clear();
-        for line in std::mem::take(&mut self.lines).into_values().filter_map(|weak| weak.upgrade()) {
+    }
+
+    /// After a jump to another moment the same line begins again at another place in its recording.
+    pub(crate) fn end_lines(&mut self) {
+        for line in std::mem::take(&mut self.lines).into_values() {
             line.age.set(None);
         }
     }
 
-    pub(crate) fn speaking(&self) -> bool {
-        !self.lines.is_empty()
-    }
-
-    /// Revoke this figure's line, even after its cue has left the session.
-    pub(crate) fn end_line(&mut self, actor: Entity) {
-        self.waiting.remove(&actor);
-        if let Some(line) = self.lines.remove(&actor).and_then(|weak| weak.upgrade()) {
-            if line.actor != line.by {
-                self.lines.remove(&line.actor);
-                self.lines.remove(&line.by);
-                self.waiting.remove(&line.actor);
+    /// Let the voices follow what the world says is spoken, after a tick, a load, a rewind or a picture of a guest. One
+    /// that nobody says any more ends, and one that does not play yet begins as far in as it is.
+    pub(crate) fn speak(&mut self, world: Option<&World>, tick: Tick, told: &mut Vec<Value>) -> Vec<Cue> {
+        self.pass(world, tick);
+        let Some(world) = world else {
+            self.end_lines();
+            return Vec::new();
+        };
+        let mut new: BTreeMap<_, _> = speakers(world, tick).collect();
+        self.lines.retain(|who, line| {
+            let goes_on = new.get(who).is_some_and(|now| now.began == line.began && now.line == line.file);
+            line.age.set(goes_on.then(|| tick.0 - line.began));
+            if goes_on {
+                new.remove(who);
+                // A cut has forgotten who moves, but here the speaker is still the same.
+                self.followers.entry(*who).or_insert_with(|| Rc::downgrade(&line.place));
             }
-            line.age.set(None);
+            goes_on
+        });
+        let mut cues = Vec::with_capacity(new.len());
+        for (who, now) in new {
+            let age = tick.0 - now.began;
+            let sound = Sound {
+                by: Some(who),
+                speech: true,
+                follows: true,
+                // Multiplication by a rounded tick length can seek one sample early, even at exactly the end.
+                from: age as f64 / f64::from(Tick::RATE),
+                ..Sound::new(&now.line, Place::Everywhere)
+            };
+            let (file, began, place) = (now.line.clone(), now.began, self.following(world, who));
+            let line = Rc::new(Line { file, began, place, age: Cell::new(Some(age)) });
+            self.lines.insert(who, line.clone());
+            cues.push(self.cue(Some(world), tick, (sound, now.line.clone()), Some(line), told));
         }
+        cues
     }
 
     pub(crate) fn forget_paths(&mut self) {
@@ -251,7 +272,8 @@ impl Now {
         self.playing = world.map(playing).unwrap_or_default();
     }
 
-    /// After each tick. Returns what begins, with the sounds of entities that are new, and what the log should tell.
+    /// After each tick. Returns what begins, spoken lines first, with the sounds of entities that are new, and what the log
+    /// should tell.
     pub fn hear(
         &mut self,
         world: Option<&World>,
@@ -300,96 +322,59 @@ impl Now {
             }
             self.playing = now;
         }
-        self.advance_cues(world, tick);
-        let sounds = sounds.into_iter().enumerate().map(|(i, sound)| {
-            let line = asked.said.binary_search_by_key(&i, |&(index, _)| index).ok().map(|j| asked.said[j].1);
-            (sound, line)
-        });
-        let cues = self.collect_cues(world, tick, sounds, library, &mut told);
+        let mut cues = self.speak(world, tick, &mut told);
+        for sound in sounds {
+            let file = self.turns.next(&sound.name, library);
+            if sound.from > 0. && duration(&file, library).is_some_and(|end| sound.from >= end) {
+                continue;
+            }
+            cues.push(self.cue(world, tick, (sound, file), None, &mut told));
+        }
         (cues, told)
     }
 
-    /// Guests present the same tick several times, and do not run the host's sound sources or music.
-    pub(crate) fn advance_cues(&mut self, world: Option<&World>, tick: Tick) {
-        while self.recent.front().is_some_and(|(at, ..)| tick.0.saturating_sub(at.0) >= RECENT) {
+    /// Forget what has long begun, and move what follows somebody.
+    fn pass(&mut self, world: Option<&World>, tick: Tick) {
+        while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
             self.recent.pop_front();
         }
         // Several ticks can pass before the next picture, and a voice can outlast `recent`.
         if !self.followers.is_empty() {
             self.followers.retain(|entity, place| follow(world, *entity, place));
         }
-        self.lines.retain(|_, weak| {
-            let Some(line) = weak.upgrade() else { return false };
-            let age = tick.0.checked_sub(line.began).filter(|&age| {
-                age < line.duration && world.is_none_or(|world| world.contains(line.actor) && world.contains(line.by))
-            });
-            line.age.set(age);
-            age.is_some()
-        });
     }
 
-    pub(crate) fn collect_cues(
+    /// The place that all sounds of an entity share while they follow it.
+    fn following(&mut self, world: &World, entity: Entity) -> Following {
+        self.followers.get(&entity).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let place = Rc::new(Cell::new(place_of(world, entity)));
+            self.followers.insert(entity, Rc::downgrade(&place));
+            place
+        })
+    }
+
+    fn cue(
         &mut self,
         world: Option<&World>,
         tick: Tick,
-        sounds: impl ExactSizeIterator<Item = (Sound, Option<Speech>)>,
-        library: &Library,
+        (mut sound, file): (Sound, String),
+        line: Option<Rc<Line>>,
         told: &mut Vec<Value>,
-    ) -> Vec<Cue> {
-        let mut cues = Vec::with_capacity(sounds.len());
-        for (mut sound, speech) in sounds {
-            let file = self.turns.next(&sound.name, library);
-            if sound.from > 0. && duration(&file, library).is_some_and(|end| sound.from >= end) {
-                continue;
-            }
-            let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
-            let line = if let Some(Speech { actor, root, began }) = speech {
-                let Some(speaker) = sound.by else { continue };
-                if world.is_some_and(|world| by.is_none() || !world.contains(actor)) {
-                    continue;
-                }
-                self.end_line(actor);
-                if root != actor {
-                    self.end_line(root);
-                }
-                let Some(duration) = library.prepare_mouth(&file) else { continue };
-                let duration = world
-                    .and_then(|w| crate::speak::stop_tick(w, actor, began))
-                    .map_or(duration, |until| duration.min(until.saturating_sub(began)));
-                let Some(age) = tick.0.checked_sub(began).filter(|&age| age < duration) else { continue };
-                let line = Rc::new(Line { actor, by: speaker, began, duration, age: Cell::new(Some(age)) });
-                self.lines.insert(actor, Rc::downgrade(&line));
-                if speaker != actor {
-                    self.lines.insert(speaker, Rc::downgrade(&line));
-                }
-                Some(line)
-            } else {
-                None
-            };
-            let following = if sound.follows
-                && let Some((entity, world)) = by
-            {
-                let place = self.followers.get(&entity).and_then(Weak::upgrade).unwrap_or_else(|| {
-                    let place = Rc::new(Cell::new(place_of(world, entity)));
-                    self.followers.insert(entity, Rc::downgrade(&place));
-                    place
-                });
-                sound.place = place.get();
-                Some(place)
-            } else {
-                None
-            };
-            let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
-            let cue = Cue { file, sound, following, line };
-            let mut event = event(&cue.sound, &by);
-            if cue.file != cue.sound.name {
-                event["file"] = cue.file.as_str().into();
-            }
-            told.push(event);
-            self.recent.push_back((tick, by, cue.clone()));
-            cues.push(cue);
+    ) -> Cue {
+        let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
+        let following = by.filter(|_| sound.follows).map(|(entity, world)| self.following(world, entity));
+        if let Some(place) = &following {
+            sound.place = place.get();
         }
-        cues
+        let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
+        let cue = Cue { file, sound, following, line };
+        let mut event = event(&cue.sound, &by);
+        if cue.file != cue.sound.name {
+            event["file"] = cue.file.as_str().into();
+        }
+        told.push(event);
+        self.recent.push_back((tick, by, cue.clone()));
+        cue
     }
 
     /// Whether nothing has begun or ended, as in most ticks.

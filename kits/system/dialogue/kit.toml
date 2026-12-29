@@ -56,6 +56,8 @@ send.extend(self.dialogue.ui(&self.world, ui).into_iter().map(Command::Talk));
 self.dialogue.draw(&self.world, frame);
 // In `mouse`, if the game has one of its own: `Mouse::Visible` while `self.dialogue.wants_mouse()`.
 
+// `fenn: [sound hello] Hello, you.` speaks `hello.wav` in place of the letters if `agentengine mouths` has made its
+// `hello.mouth.toml`. The mouth moves with it, and it ends when somebody reads on.
 // `self.dialogue.begin("intro")` starts a talk with nobody, `self.dialogue.shout(guard, "Halt!")` is a bubble, and
 // `self.dialogue.settings(ui)` are the lines for a page with settings: speed, size, and going on alone.
 // A flat game: `Dialogue { show: dialogue::Show::Bubble, ..Dialogue::new(start) }`, and `head` of a speaker is how high

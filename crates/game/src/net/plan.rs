@@ -1,7 +1,8 @@
 //! Only the components and directions declared here can cross a connection.
 use super::messages::{Event, Request, Sender};
 use super::{Multiplayer, PeerId, Wire};
-use agentengine_core::{Fault, Result, Tick, closest};
+use crate::speak::{SpokenLine, speaker};
+use agentengine_core::{Fault, Result, closest};
 use agentengine_net::stream::malformed;
 use agentengine_reflect::{Component, Reflect};
 use agentengine_world::{Entity, World};
@@ -17,7 +18,7 @@ pub struct Owner(pub PeerId);
 
 pub(super) type Names = BTreeMap<Entity, NetId>;
 pub(super) type Local = BTreeMap<NetId, Entity>;
-pub(super) type Change = Box<dyn FnOnce(&mut World, Entity, &Local, Tick) -> Result>;
+pub(super) type Change = Box<dyn FnOnce(&mut World, Entity, &Local) -> Result>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum When {
@@ -36,14 +37,6 @@ pub(super) struct Field {
     pub private: bool,
     pub encode: Encode,
     pub decode: Decode,
-}
-
-const SPEECH: &str = "optional(tick:u64,voice_from_parent:bool,length:u16,line:utf8)";
-
-impl Field {
-    pub(super) fn is_speech(&self) -> bool {
-        self.name == "speech" && self.format == SPEECH
-    }
 }
 
 fn component<T: Component + Wire>(when: When, private: bool) -> Field {
@@ -66,7 +59,7 @@ fn component<T: Component + Wire>(when: When, private: bool) -> Field {
             if !bytes.is_empty() {
                 return Err(malformed());
             }
-            Ok(Box::new(move |world, entity, _, _| {
+            Ok(Box::new(move |world, entity, _| {
                 if let Some(value) = value {
                     world.insert(entity, value);
                 } else {
@@ -103,26 +96,17 @@ impl Prefab {
         self.fields.push(component::<T>(When::Change, false));
         self
     }
-    /// Send the line and its starting tick reliably. Guests pose the face and start the recording
-    /// at the elapsed time, also when joining during a word.
+    /// Send what the root says with [`Step::say`](crate::Step::say). A guest hears the voice and sees the mouth move, also
+    /// when it joins in the middle of a word. The root of a guest needs no figure for the voice.
     pub fn speech(&mut self) -> &mut Self {
+        let own = component::<SpokenLine>(When::Change, false);
         self.fields.push(Field {
-            name: "speech",
-            format: SPEECH.into(),
-            when: When::Change,
-            private: false,
-            encode: Box::new(|world, entity, _| crate::speak::encode(world, entity)),
-            decode: Box::new(|bytes| {
-                let (saying, from_parent) = crate::speak::decode(bytes)?;
-                Ok(Box::new(move |world, entity, _, tick| {
-                    let actor = crate::speak::figure(world, entity);
-                    if from_parent && actor == entity {
-                        return Err(malformed());
-                    }
-                    crate::speak::install(world, actor, saying, from_parent, tick);
-                    Ok(())
-                }))
+            encode: Box::new(move |world, root, names| {
+                // An animated child that is a root as well sends its own line.
+                let who = Some(speaker(world, root)).filter(|who| !names.contains_key(who));
+                (own.encode)(world, who.unwrap_or(root), names)
             }),
+            ..own
         });
         self
     }
@@ -159,7 +143,7 @@ impl Prefab {
                 if !bytes.is_empty() {
                     return Err(malformed());
                 }
-                Ok(Box::new(move |world, entity, local, _| {
+                Ok(Box::new(move |world, entity, local| {
                     if let Some(id) = value {
                         let target = id.map(|id| local.get(&id).copied().ok_or_else(malformed)).transpose()?;
                         world.insert(entity, make(target));

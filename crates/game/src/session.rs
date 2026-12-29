@@ -317,8 +317,6 @@ pub(crate) struct Session<G: ?Sized> {
     pub view: Option<View>,
     pub sounds: Vec<Cue>,
     #[cfg(feature = "multiplayer")]
-    pub(crate) guest_speech: Option<Box<crate::speak::Guest>>,
-    #[cfg(feature = "multiplayer")]
     pub emitted: Vec<crate::net::Emitted>,
     #[cfg(feature = "multiplayer")]
     pub effects: Vec<crate::net::Effect>,
@@ -492,8 +490,6 @@ impl<G: Game> Session<G> {
             view: None,
             sounds: Vec::new(),
             #[cfg(feature = "multiplayer")]
-            guest_speech: None,
-            #[cfg(feature = "multiplayer")]
             emitted: Vec::new(),
             #[cfg(feature = "multiplayer")]
             effects: Vec::new(),
@@ -666,12 +662,10 @@ impl Session<dyn AnyGame> {
     #[cfg(feature = "multiplayer")]
     pub(crate) fn presented(&mut self, tick: Tick) {
         self.tick = tick;
-        if let Some(guest) = &mut self.guest_speech
-            && let Some(world) = self.state.game.world_mut()
-        {
-            guest.present(world, &self.state.base.library, tick, &mut self.now, &mut self.sounds);
+        if let Some(world) = self.state.game.world_mut() {
+            crate::speak::advance(world, &self.state.base.library, tick);
         }
-        self.start_due_speech();
+        self.speak();
         self.trail.keep(self.state.game.world(), tick);
         self.pose();
         self.aim();
@@ -983,25 +977,16 @@ impl Session<dyn AnyGame> {
         if told.cut_all {
             self.now.leave_world();
         }
-        let mut kept = 0;
         told.sounds.retain(|sound| {
             if let Some(fault) = sound.problem() {
                 told.faults.push(fault);
-                // Preserve the association even if an earlier, unrelated sound was invalid.
-                told.said.retain_mut(|(at, _)| {
-                    if *at == kept {
-                        return false;
-                    }
-                    if *at > kept {
-                        *at -= 1;
-                    }
-                    true
-                });
                 return false;
             }
-            kept += 1;
             true
         });
+        // Whoever watches the tick finds the spoken lines among its sounds.
+        let said = told.said.len();
+        told.sounds.splice(0..0, std::mem::take(&mut told.said));
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
         let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
         let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late);
@@ -1041,9 +1026,12 @@ impl Session<dyn AnyGame> {
         }
         let world = self.state.game.world();
         let library = &self.state.base.library;
-        let asked = Asked { music: told.music.as_ref(), heat: told.heat, stingers: &told.stingers, said: &told.said };
-        let sounds = std::mem::take(&mut told.sounds);
-        let speaking = self.now.speaking();
+        let asked = Asked { music: told.music.as_ref(), heat: told.heat, stingers: &told.stingers };
+        let mut sounds = std::mem::take(&mut told.sounds);
+        // The state itself begins the voice of a line that it has.
+        let others: Vec<_> =
+            sounds.drain(..said).filter_map(|sound| crate::speak::unseen(world, sound, self.tick)).collect();
+        sounds.splice(0..0, others);
         let (cues, heard) = self.now.hear(world, self.tick, sounds, asked, library);
         let missing = self.now.problems(world, &cues, &told.stingers, library);
         heard.into_iter().for_each(|event| self.remember(event));
@@ -1061,14 +1049,11 @@ impl Session<dyn AnyGame> {
             }
         }
         // Nobody may listen for hours.
-        if speaking || !told.said.is_empty() || told.cut_all {
-            self.sounds.retain(Cue::current);
-        }
+        self.sounds.retain(Cue::current);
         if self.sounds.len() < 256 {
-            self.sounds.extend(cues.into_iter().filter(Cue::current));
+            self.sounds.extend(cues);
             self.stingers.append(&mut told.stingers);
         }
-        self.start_due_speech();
         for rumble in told.rumbles {
             self.remember(json!({"level": "debug", "rumble": rumble.to_value()}));
             if self.rumbles.len() < 64 {
@@ -1276,28 +1261,16 @@ impl Session<dyn AnyGame> {
         self.resume_speech();
     }
 
-    /// Both a save and a recording can begin in a word. Use the library of the accepted state.
-    fn resume_speech(&mut self) {
-        crate::speak::with_world(&self.state.game, |world| {
-            crate::speak::resume(world, &self.state.base.library, self.tick, &mut self.now, &mut self.sounds);
-        });
-        #[cfg(feature = "multiplayer")]
-        if let Some(guest) = &mut self.guest_speech {
-            guest.restored(self.state.game.world());
-        }
+    /// Let the voices follow the state where no step has asked for sounds.
+    fn speak(&mut self) {
+        let cues = self.now.speak(self.state.game.world(), self.tick, &mut Vec::new());
+        self.sounds.retain(Cue::current);
+        self.sounds.extend(cues);
     }
-
-    /// Give a new line for the same speaker the first chance to replace a waiting one.
-    fn start_due_speech(&mut self) {
-        if self.now.waiting.values().any(|(_, saying)| saying.began <= self.tick.0) {
-            crate::speak::with_world(&self.state.game, |world| {
-                if let Some(world) = world {
-                    crate::speak::due(world, &self.state.base.library, self.tick, &mut self.now, &mut self.sounds);
-                } else {
-                    self.now.waiting.clear();
-                }
-            });
-        }
+    /// The state is another one, and it can be in the middle of a word.
+    fn resume_speech(&mut self) {
+        self.now.end_lines();
+        self.speak();
     }
 }
 
@@ -1435,15 +1408,10 @@ impl Session<dyn AnyGame> {
         self.trail.begin(self.state.game.world(), self.tick);
         // Whoever plays by names begins with free hands.
         self.controls.let_go();
-        // A loudspeaker can still hold the old line when the new world reuses its speaker's handle.
-        self.now.leave_world();
-        self.sounds.retain(Cue::current);
-        #[cfg(feature = "multiplayer")]
-        {
-            self.guest_speech = None;
-        }
+        self.now.end_lines();
         // Everything begins anew, the music too.
         self.now = Now::default();
+        self.speak();
         Ok(())
     }
     fn loaded(&self) -> Vec<String> {
@@ -1800,8 +1768,6 @@ impl<G: Game> Session<G> {
             previous: None,
             view: None,
             sounds: Vec::new(),
-            #[cfg(feature = "multiplayer")]
-            guest_speech: None,
             #[cfg(feature = "multiplayer")]
             emitted: Vec::new(),
             #[cfg(feature = "multiplayer")]

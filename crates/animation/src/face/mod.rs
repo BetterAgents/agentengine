@@ -41,15 +41,13 @@ pub struct Face {
     pub look: Option<Vec3>,
     #[reflect(min = 0)]
     pub blinks: f32,
+    /// Each tick writes this from what `Step::say` has begun. Read it, and use `say` and `hush` to change it.
     pub says: Option<Saying>,
-    /// The speaker owns this animated part. Its voice comes from the parent.
-    #[reflect(added)]
-    pub voice_from_parent: bool,
 }
 
 impl Default for Face {
     fn default() -> Self {
-        Self { mood: String::new(), strength: 1., look: None, blinks: 1., says: None, voice_from_parent: false }
+        Self { mood: String::new(), strength: 1., look: None, blinks: 1., says: None }
     }
 }
 
@@ -189,35 +187,6 @@ mod tests {
     use agentengine_core::Transform3D;
     use agentengine_reflect::{load, save, state_hash};
     use agentengine_world::{Entity, Transform};
-
-    #[test]
-    fn a_voice_on_the_figure_keeps_the_old_save() {
-        #[derive(Clone, Reflect)]
-        struct Earlier {
-            mood: String,
-            strength: f32,
-            look: Option<Vec3>,
-            blinks: f32,
-            says: Option<Saying>,
-        }
-        let old = Earlier {
-            mood: "glad".into(),
-            strength: 0.75,
-            look: None,
-            blinks: 1.,
-            says: Some(Saying { line: "word".into(), began: 5 }),
-        };
-        let before = save(&old);
-        let hash = state_hash(&old);
-        let (mut face, notes) = load::<Face>(&before).unwrap();
-        assert!(notes.is_empty());
-        assert!(!face.voice_from_parent);
-        assert_eq!(state_hash(&face), hash);
-        assert_eq!(save(&face), before);
-        face.voice_from_parent = true;
-        assert_ne!(state_hash(&face), hash);
-        assert_eq!(load::<Face>(&save(&face)).unwrap().0, face);
-    }
 
     #[test]
     fn the_last_key_on_a_tick_wins_even_with_rounded_tenths() {
