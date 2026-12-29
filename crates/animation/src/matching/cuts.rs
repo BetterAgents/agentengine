@@ -21,7 +21,7 @@ pub(super) struct Sequence {
     start: usize,
     count: usize,
     anchor: Option<usize>,
-    short: bool,
+    resting: bool,
     stances: Vec<(f64, usize)>,
     support: [f64; 2],
 }
@@ -78,18 +78,15 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
             }
             stances.push((0.5 * (2 * c + width) as f64 / HZ, to));
         }
-        // A take with less than a second of searchable rows cannot play
-        // even its first prediction without entering the tail.
-        let last = rows.iter().rposition(|f| !f.last);
-        let short = last.is_some_and(|i| i < HZ as usize);
-        let anchor = last.map(|i| start + i).filter(|&i| short || set.still(i));
+        let anchor = rows.iter().rposition(|f| !f.last).map(|i| start + i);
+        let resting = anchor.is_some_and(|i| set.still(i));
         let mut support = support.map(|i| i as f64 / HZ);
         // Only extrapolate the cadence into the outer half stances when a
         // whole stride was observed. A lone transfer accounts for half a stride.
         if let [(a, _), (b, _)] = *stances {
             support = [a, b];
         }
-        sequences.push(Sequence { clip, start, count, anchor, short, stances, support });
+        sequences.push(Sequence { clip, start, count, anchor, resting, stances, support });
         start += count;
     }
     if start != set.frames.len() {
@@ -297,29 +294,31 @@ pub(crate) fn step(
     let once = playing.once || matched.once;
     // Never select a tail row. While its anchor is still playing, use the
     // actual pose for the query and discount the anchor for continuity.
+    let prediction = playing.cuts.last().filter(|cut| {
+        let sequence = &matched.clips[usize::from(cut.clip)];
+        cut.since + 1e-9 < 1.
+            && cut.time + cut.since < f64::from(sequence.clip.length)
+            && sequence.anchor.is_some_and(|last| sequence.row(cut.time) <= last && last < sequence.row(cut.time + 1.))
+    });
     let anchor = playing.cuts.last().and_then(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
-        sequence
-            .anchor
-            .filter(|&at| current.is_some_and(|i| i >= at) && cut.time + cut.since < f64::from(sequence.clip.length))
+        sequence.anchor.filter(|&at| {
+            current.is_some_and(|i| i >= at)
+                && (prediction.is_some() || sequence.resting && cut.time + cut.since < f64::from(sequence.clip.length))
+        })
     });
     let mut switched = false;
     if current.is_none_or(|i| !once && (due || (set.frames[i].last && anchor.is_none()))) {
         let query = set.query(current.map(|i| i as u32), &wish);
         let seed = anchor.or(current).map(|i| i as u32);
         let next = set.choose(&query, seed, wish.stops());
-        // A short take can begin with a wait. Rewinding on each search
-        // would erase the step it predicted. Other takes and new wishes
-        // can still replace it immediately.
+        // The predicted step can begin in the tail, even on a long take.
+        // Let it play for its one second without rewinding the same clip.
+        // Other takes and changed wishes can still replace it immediately.
         let replay = |next: u32| {
             !new_wish
-                && playing.cuts.last().is_some_and(|cut| {
-                    let take = &matched.clips[usize::from(cut.clip)];
-                    take.short
-                        && cut.since < 1.
-                        && cut.time + cut.since < f64::from(take.clip.length)
-                        && (take.start..=take.row(cut.time + cut.since)).contains(&(next as usize))
-                })
+                && prediction.is_some_and(|cut| set.frames[next as usize].clip == cut.clip)
+                && current.is_some_and(|i| next as usize <= i)
         };
         if let Some(next) = next.filter(|&next| Some(next) != seed && !replay(next)) {
             push(&mut playing.cuts, &set.frames[next as usize], |cut| {

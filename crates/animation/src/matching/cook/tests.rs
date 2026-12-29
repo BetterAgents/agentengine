@@ -50,12 +50,12 @@ fn a_short_take_can_start_moving_after_its_last_searchable_frame() {
     use agentengine_world::{Transform, World};
     use std::collections::BTreeMap;
 
-    for frames in 33..=62 {
-        let text = recording(frames, |i| (0., -4. * i.saturating_sub(7) as f32, 0.));
+    for (frames, lead) in (33..=62).map(|n| (n, 0)).chain([(63, 30), (93, 60), (333, 300)]) {
+        let text = recording(frames, |i| (0., -4. * i.saturating_sub(lead + 7) as f32, 0.));
         let (bytes, _) = bvh(&text, "").unwrap();
         let set = Motions::read("steps", &bytes).unwrap();
         assert_eq!(set.frames.iter().filter(|row| !row.last).count(), frames - 32);
-        let path = [10, 20, 30].map(|i| (set.frames[i].root, 0.));
+        let path = [10, 20, 30].map(|i| (set.frames[i + lead].root - set.frames[lead].root, 0.));
         let wish = Wish { path: Some(path), ..Wish::default() };
         let first = set.search(&set.query(None, &wish), None).unwrap() as usize;
         let expected = set.frames[first + 30].root - set.frames[first].root;

@@ -931,10 +931,12 @@ fn the_first_forced_cut_leaves_a_search_interval_to_play() {
     set.features[121..].iter_mut().for_each(|r| r[0] = 20000);
     index(&mut set);
     lib.add_motions("walks", set);
-    let first = 6 + who.index() as u64 % 6;
-    go(&mut world, &lib, who, first - 2, DT, 1.);
-    go(&mut world, &lib, who, first - 1, DT, 1.);
-    assert!((current(&world, who).time - 89. / 30.).abs() < 1e-9);
+    let first = 60 + who.index() as u64 % 6;
+    for tick in first - 60..first {
+        go(&mut world, &lib, who, tick, DT, 1.);
+        assert!((current(&world, who).cuts.last().unwrap().time - 88. / 30.).abs() < 1e-9);
+    }
+    assert!((current(&world, who).time - 118. / 30.).abs() < 1e-9);
     for tick in first..first + 6 {
         go(&mut world, &lib, who, tick, DT, 1.);
         let latest = current(&world, who).cuts.last().unwrap();
