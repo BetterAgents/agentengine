@@ -559,7 +559,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         return Ok(quote! {
             #common
             fn part_kind(&self) -> #root::Kind { #of_self #root::Reflect::part_kind(#held) }
-            fn more_bytes(&self, shared: bool) -> usize { #of_self #root::Reflect::more_bytes(#held, shared) }
+            fn more_bytes(&self, cost: #root::Cost) -> usize { #of_self #root::Reflect::more_bytes(#held, cost) }
             fn to_value(&self) -> #root::Value { #of_self #root::Reflect::to_value(#held) }
             fn to_save(&self) -> #root::Value { #of_self #root::Reflect::to_save(#held) }
             fn hash_state(&self, hash: &mut #root::StateHash) { #of_self #root::Reflect::hash_state(#held, hash) }
@@ -607,7 +607,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
     Ok(quote! {
         #common
         #hash
-        fn more_bytes(&self, _: bool) -> usize { 0 }
+        fn more_bytes(&self, _: #root::Cost) -> usize { 0 }
         fn part_kind(&self) -> #root::Kind { if #list { #root::Kind::List } else { #root::Kind::Object } }
         fn each_part(&self, visit: &mut dyn FnMut(#root::Part<'_>)) { #of_self #each }
         fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn #root::Reflect)) -> bool {
@@ -692,7 +692,7 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
     };
     let roles = say_roles(roles);
     Ok(quote! {
-        fn more_bytes(&self, _: bool) -> usize { 0 }
+        fn more_bytes(&self, _: #root::Cost) -> usize { 0 }
         fn part_kind(&self) -> #root::Kind {
             let unit = match self { #(#kinds)* };
             if unit { #root::Kind::Leaf } else { #root::Kind::Object }

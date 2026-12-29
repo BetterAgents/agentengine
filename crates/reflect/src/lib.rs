@@ -21,7 +21,7 @@ pub use fields::{Group, same_name, whole};
 #[doc(hidden)]
 pub use fields::{hash_added, says_something};
 pub use look::{
-    find, find_within, fits, held, meant, outline, state_hash, variant, weigh, write, write_value, write_with,
+    find, find_within, fits, held, meant, outline, state_hash, variant, weigh, write, write_by, write_value, write_with,
 };
 pub use reader::{Problem, Reader, exact};
 pub use roles::{LeftOut, Marked};
@@ -48,6 +48,17 @@ pub struct Part<'a> {
     pub item: &'a dyn Reflect,
     /// Belongs to the state: it is hashed and saved. `transient` fields do not.
     pub saved: bool,
+}
+
+/// What [`Reflect::more_bytes`] is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cost {
+    /// To copy the value.
+    Copy,
+    /// To make JSON or text of it.
+    Show,
+    /// To keep it in memory and in a save.
+    Hold,
 }
 
 /// State that can be read, changed, hashed, saved and described by the names of its parts.
@@ -86,11 +97,11 @@ pub trait Reflect: Send + Sync {
     /// Visit every part, always in the same order.
     fn each_part(&self, _visit: &mut dyn FnMut(Part<'_>)) {}
 
-    /// How many bytes a value without parts holds besides itself, such as the letters of a text. Whoever counts parts for
+    /// How many bytes a value without parts takes besides itself, such as the letters of a text. Whoever counts parts for
     /// a limit, as [`weigh`] does, counts them too. Without an implementation of its own it is what it shows as JSON. A
-    /// type that holds more than it shows has to say so, with `shared` also what its copies have in common.
-    fn more_bytes(&self, shared: bool) -> usize {
-        if self.part_kind() == Kind::Leaf { self.to_value().more_bytes(shared) } else { 0 }
+    /// type whose copies share something, or that holds more or less than it shows, has to tell the three apart.
+    fn more_bytes(&self, cost: Cost) -> usize {
+        if self.part_kind() == Kind::Leaf { self.to_value().more_bytes(cost) } else { 0 }
     }
 
     /// Visit what shows itself as a whole, such as the worlds of a game, to connect them to other files.

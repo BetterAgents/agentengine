@@ -59,7 +59,8 @@ the same scalar Wasm subset, canonicalize arithmetic NaNs and expose only `engin
 No WASI, filesystem, network, clock, randomness, shared memory, threads or SIMD is available.
 
 - The module is at most 8 MiB, including at most 4 MiB of code. [Module checks](src/module.rs)
-  bound the number and size of functions, locals, tables, initializers and other sections.
+  bound the number and size of functions, locals, tables, initializers and other sections. A block and a function
+  give back one value at most, so build with `-C target-feature=-multivalue` if a compiler makes more.
 - Default `Limits` allow one 16 MiB memory, 8,000,000 fuel per tick and 256 KiB per reply. An operator costs one, and a
   load 50, a call 5 to 10, a copy 12 and rounding 3, the same in both engines. `the_time_of_fuel` measures why.
   Startup, including any start function, ABI check and begin, runs on fuel. Recovery shares

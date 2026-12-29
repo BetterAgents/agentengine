@@ -37,6 +37,13 @@ struct Fog {
 struct Notes {
     all: Vec<f32>,
 }
+/// Its map can be large too, and is short to write.
+#[derive(Clone, Default, Reflect, Component)]
+#[reflect(default)]
+struct Field {
+    size: f32,
+    cells: agentengine_sprite::Cells,
+}
 #[derive(Clone, Reflect)]
 struct Town {
     world: World,
@@ -66,6 +73,7 @@ impl Game for Town {
                 "write:world/*/lamp/**",
                 "write:world/*/fog/**",
                 "write:world/*/notes/**",
+                "write:world/*/field/**",
                 "write:score",
                 "spawn:*",
                 "remove:*",
@@ -80,6 +88,7 @@ impl Game for Town {
         types.add::<Lamp>();
         types.add::<Fog>();
         types.add::<Notes>();
+        types.add::<Field>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();

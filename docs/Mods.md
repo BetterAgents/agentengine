@@ -336,7 +336,8 @@ No mod may write to a part outside the world of the game that can have a whole w
 world. If the game has so much beside its world that the engine does not find the world, no code runs, and the log says so.
 Its files work all the same. If the world is not there at the start, the paths into it are checked when it first is.
 
-A mod sees nothing that a save leaves out: a `transient` field is no right, and a whole value comes without it. `get` goes
+A mod sees and writes nothing that a save leaves out: a `transient` field is no right, and a whole value comes without it.
+An entity has one name here: `#2` finds only one that has no other name. `get` goes
 down into a value, so `world/*/lamp` is enough for `world/hall/lamp/power`. It gives `None` for what is not there. If no
 right stands for the path, the log says so once. `log(..)` writes there too, for whoever develops the mod.
 
@@ -407,6 +408,7 @@ is counted and nothing is timed, so every computer decides the same.
 | Bytes that it reads, and as many that it says | 1 MB | 256 KB | 64 KB |
 | Things that it asks for | 256 | 64 | 16 |
 | Parts of the state that change or are made | 4,096 | 1,024 | 256 |
+| Parts that it adds to the state and that stay, see below | 4 million | 1 million | 250,000 |
 | Entities that it adds and removes | 256 | 64 | 16 |
 | Questions that it answers | 1,024 | 256 | 64 |
 | Values and keys in what it says and keeps | 16,384 | 4,096 | 1,024 |
@@ -419,8 +421,14 @@ What it means for a mod in Rust:
   hundred times as long as a sum.
 - Each name that a path goes past is a part. `world/*/lamp/power` looks at each entity, so it costs more in a larger
   world, also if another mod has made it larger. Name what you read: `world/*/*` looks at everything.
+- A part is one value, or 64 bytes of a text or a tile map. What a short text stands for counts as if it were written out:
+  `1000*7` in the rows of a map, or `"0-100"` for frames. One without room makes nothing.
+- What a mod adds to the state takes from its store until it is gone, whoever removes it: an entity 64 parts and its
+  components, a longer text or list the difference. 16 parts come back in each tick for all mods together. With an empty
+  store a mod adds nothing more. That is no mistake, and what makes nothing larger goes on.
 - A list of rights with more than 512 bytes makes each thing that the mod asks for count for one more with each 512
-  bytes. Two `/` have at most four `*` between them. A mod keeps at most 64 KiB.
+  bytes. A right has at most 16 keys, and two `/` have at most four `*` between them. The name of
+  a command has at most 512 bytes. A mod keeps at most 64 KiB.
 
 What happens when the share is over:
 
@@ -438,8 +446,14 @@ What happens when the share is over:
   as they like. On one with half the speed that is about twice as long, as an estimate. Other
   programs that keep the memory busy can make it three times as long. An ordinary mod that reads a hundred values takes
   less than 0.1 ms.
-- If the mods take more than 8 ms in a tick for four seconds, the log says once which one takes the most, and the page
-  has it in `fault`. Nothing else follows from the time. A build for development does not say it.
+- Fuel and the other counts stay the rule and are the same everywhere. Below them is a net, the only thing that depends on the
+  computer: if all mods together are above 12 ms in a tick, by one second in all, the slowest one goes off until the player
+  loads or starts again. The page has it in `fault`. That happens only in a build for players, in the window. Elsewhere
+  the log only tells it, and a recording plays the same. A mod that stays below 12 ms divided by the number of mods never
+  goes off for that. One above it on a slow computer can, although it keeps all limits. One that stalls the game now and
+  then stays on, because that could be the computer.
+- Some rights let a mod give the engine much work with one number, and nobody counts that: to write or spawn `terrain`,
+  `scatter` or particles, or to write a navigation grid or the links of a mesh. Give them only if the game needs it.
 - With the feature `mods-fast` the fuel ends at another place. Whoever compares two runs that both run mods needs the same
   build for both. A recording is the same everywhere.
 - A load forgets the memory of a mod but for what it keeps, how many of its ticks have failed, and how much it has written
@@ -485,7 +499,7 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 Each mod has at most 512 MiB. Pictures count as they are cooked, and sounds as they are played: a song of four minutes
 takes 92 MB, stereo or mono. All mods that are on have at most 2 GiB together, counted in the same way, and the texts
 that they change together at most 512 MiB. A short text such as `1000*7` in a tilemap counts as the map that it makes,
-4 bytes for each cell between the first and the last. A picture can be at most
+5 bytes for each cell between the first and the last. A picture can be at most
 8,192 pixels on either side, a sound ten minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene
 100,000 entities and a model two million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show
 at most 65,536 surfaces together, and if it moves it has at most 1,024 nodes. Its animations last 20 minutes together,

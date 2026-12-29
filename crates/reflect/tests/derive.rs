@@ -681,7 +681,7 @@ fn a_long_text_weighs_more_than_one_part() {
     }
     let weight = |item: &dyn Reflect| {
         let mut left = 100_000;
-        assert!(weigh(item, "", &mut left));
+        assert!(weigh(item, "", Cost::Copy, &mut left));
         100_000 - left
     };
     let text = "x".repeat(6400);

@@ -1,5 +1,5 @@
 //! `Reflect` for numbers, text, collections and the types of `agentengine-core`.
-use crate::{Key, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
+use crate::{Cost, Key, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
 use agentengine_core::{
     Aabb, Basis, Color, Plane, Quat, Rect2, Rect2i, Tick, Transform2D, Transform3D, Vec2, Vec2i, Vec3, Vec3i, Vec4,
     Vec4i,
@@ -23,7 +23,7 @@ macro_rules! leaf {
 /// It holds nothing besides itself, so nobody has to make a value of it to know that.
 macro_rules! small {
     () => {
-        fn more_bytes(&self, _: bool) -> usize {
+        fn more_bytes(&self, _: Cost) -> usize {
             0
         }
     };
@@ -187,7 +187,7 @@ impl Reflect for bool {
 }
 
 impl Reflect for String {
-    fn more_bytes(&self, _: bool) -> usize {
+    fn more_bytes(&self, _: Cost) -> usize {
         self.len()
     }
     fn to_value(&self) -> Value {
@@ -272,12 +272,12 @@ impl Reflect for () {
 
 /// Any JSON, for data that only the game understands.
 impl Reflect for Value {
-    fn more_bytes(&self, _: bool) -> usize {
+    fn more_bytes(&self, cost: Cost) -> usize {
         const ONE: usize = size_of::<Value>();
         match self {
             Value::String(text) => text.len(),
-            Value::Array(list) => list.iter().map(|one| ONE + one.more_bytes(false)).sum(),
-            Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + one.more_bytes(false)).sum(),
+            Value::Array(list) => list.iter().map(|one| ONE + one.more_bytes(cost)).sum(),
+            Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + one.more_bytes(cost)).sum(),
             _ => 0,
         }
     }
@@ -323,8 +323,8 @@ impl<T: Reflect> Reflect for Option<T> {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.as_ref().and_then(Reflect::as_any)
     }
-    fn more_bytes(&self, shared: bool) -> usize {
-        self.as_ref().map_or(0, |item| item.more_bytes(shared))
+    fn more_bytes(&self, cost: Cost) -> usize {
+        self.as_ref().map_or(0, |item| item.more_bytes(cost))
     }
     fn is_transient(&self, key: &str) -> bool {
         self.as_ref().is_some_and(|item| item.is_transient(key))
@@ -382,8 +382,8 @@ impl<T: Reflect> Reflect for Box<T> {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         (**self).as_any()
     }
-    fn more_bytes(&self, shared: bool) -> usize {
-        (**self).more_bytes(shared)
+    fn more_bytes(&self, cost: Cost) -> usize {
+        (**self).more_bytes(cost)
     }
     fn is_transient(&self, key: &str) -> bool {
         (**self).is_transient(key)
@@ -614,7 +614,7 @@ impl<K: Key, T: Reflect> Reflect for BTreeMap<K, T> {
 
 /// Shown as a list of its keys.
 impl<K: Key> Reflect for BTreeSet<K> {
-    fn more_bytes(&self, _: bool) -> usize {
+    fn more_bytes(&self, _: Cost) -> usize {
         self.iter().map(|key| size_of::<K>() + key.text().len()).sum()
     }
     fn to_value(&self) -> Value {

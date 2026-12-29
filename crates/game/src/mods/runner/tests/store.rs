@@ -1,5 +1,7 @@
 //! What mods add for good, and names that stand for more than they say.
 use super::*;
+use agentengine_reflect::held;
+use agentengine_sprite::{Cells, Frames};
 
 #[derive(Clone, Reflect, Component)]
 struct Glow {
@@ -13,6 +15,8 @@ struct Sign {
     size: f32,
     text: String,
     pages: Vec<u32>,
+    cells: Cells,
+    frames: Frames,
 }
 #[derive(Clone, Default, Reflect)]
 #[reflect(default)]
@@ -29,6 +33,7 @@ struct Yard {
 #[derive(Clone, Reflect)]
 enum Order {
     Say(String),
+    Show(Frames),
     Clear,
 }
 impl Game for Yard {
@@ -40,7 +45,7 @@ impl Game for Yard {
             code: true,
             reads: &["**"],
             sends: &["*"],
-            does: &["write:world/**", "write:lists/**", "spawn:*", "remove:*", "tell"],
+            does: &["write:world/**", "write:world/*/parent", "write:lists/**", "spawn:*", "remove:*", "tell"],
             ..crate::Mods::off()
         };
     }
@@ -92,7 +97,8 @@ fn yard(wants: &str, acts: Value, store: i64) -> (TempDir, Play<Yard>) {
         runner.mods.iter_mut().for_each(|one| one.share.store = store);
         session.run_mods(&["lamps".to_owned()], Box::new(runner));
     }
-    (root, play.unwrap())
+    // A look at the files would bring the usual share back.
+    (root, play.unwrap().still())
 }
 fn log(play: &Play<Yard>) -> String {
     play.log().iter().map(|line| &line[..line.floor_char_boundary(300)]).collect::<Vec<_>>().join("\n")
@@ -120,7 +126,7 @@ fn what_a_mod_adds_has_an_end_until_it_is_gone() {
     // The game removes them, and the mod has its place again.
     play.send(Order::Clear);
     play.step(20);
-    assert_eq!(play.game().world.len(), 22);
+    assert_eq!(play.game().world.len(), 21);
     play.check().unwrap();
 }
 
@@ -132,7 +138,13 @@ fn a_child_that_was_moved_away_still_counts() {
         ["remove", "lamps:nest"],
     ]);
     let (_root, mut play) = yard("does = ['spawn:nest', 'write:world/*/parent', 'remove:*']", acts, 2000);
-    play.step(200);
+    for tick in 0..200 {
+        play.step(1);
+        let world = &mut play.game_mut().world;
+        if let Some(egg) = world.find("lamps:nest.egg") {
+            world.rename(egg, &format!("egg {tick}"));
+        }
+    }
     let left = play.game().world.len();
     assert!((20..120).contains(&left) && log(&play).contains(FULL), "{left}, {}", log(&play));
 }
@@ -226,6 +238,88 @@ fn names_of_commands_and_rights_have_an_end() {
     assert!(told.contains("the name of a command has at most 512 bytes") && told.lines().count() == 1, "{told}");
     for (keys, fits) in [(15, true), (16, false), (200, false)] {
         let (_root, play) = yard(&format!("reads = ['tree{}']", "/*".repeat(keys)), json!([]), MUCH);
-        assert_eq!(!log(&play).contains("has more than 16 keys"), fits, "{}", log(&play));
+        assert_eq!(play.log().iter().all(|line| !line.contains("has more than 16 keys")), fits, "{}", log(&play));
     }
+}
+
+/// A short text can stand for much: it takes from the tick and from the store before anything is made of it.
+#[test]
+fn what_a_short_text_stands_for_has_to_have_room() {
+    let wants = "does = ['write:world/*/sign/**']\nsends = ['*']";
+    let long = "a".repeat(65);
+    for (act, cause) in [
+        (json!(["write", "world/hall/sign/cells", ["1000000*1"]]), "this takes"),
+        (json!(["write", "world/hall/sign/cells", vec!["1 31*. ".repeat(40); 300]]), "this takes"),
+        (json!(["write", "world/hall/sign/cells/2147483647,0", 1]), "too far away"),
+        (json!(["write", "world/hall/sign/cells/3,3", long]), "at most 64 bytes"),
+        (json!(["write", "world/hall/sign/frames", "0-100000"]), "this takes"),
+        (json!(["write", "world/hall/sign", { "size": 1, "frames": "0-100000" }]), "this takes"),
+        (json!(["send", { "Show": "0-100000" }]), "this takes"),
+    ] {
+        let (_root, mut play) = yard(wants, json!([act]), MUCH);
+        play.step(1);
+        let hall = play.game().world.find("hall").unwrap();
+        let sign = play.game().world.get::<Sign>(hall).unwrap();
+        assert!(sign.cells.is_empty() && sign.frames.0.is_empty() && sign.size == 0., "{act}");
+        assert!(log(&play).contains(cause), "{act}: {}", log(&play));
+        // Whoever computes it again does not know how much room there was.
+        play.check().unwrap();
+    }
+    // One far cell makes the map as large as the way to it.
+    let far = json!([["write", "world/hall/sign/cells/0,0", 1], ["write", "world/hall/sign/cells/900000,900000", 1]]);
+    let (_root, mut play) = yard(wants, far, MUCH);
+    play.step(1);
+    let hall = play.game().world.find("hall").unwrap();
+    assert_eq!(play.game().world.get::<Sign>(hall).unwrap().cells.count(), 1);
+    assert!(log(&play).contains("this takes"), "{}", log(&play));
+    // 4,096 parts are 256 KB. What is made of the first write leaves too little for the second.
+    let cells = |x: i32| json!(["write", format!("world/{}/sign/cells", ["hall", "gate"][x as usize]), ["900*1"]]);
+    let (_root, mut play) = yard(wants, json!([cells(0), cells(1)]), MUCH);
+    play.step(1);
+    let count = |name: &str| {
+        let one = play.game().world.find(name).unwrap();
+        play.game().world.get::<Sign>(one).unwrap().cells.count()
+    };
+    assert_eq!((count("hall"), count("gate")), (900, 0), "{}", log(&play));
+}
+
+#[test]
+fn a_map_takes_its_memory_from_the_store() {
+    let wants = "does = ['write:world/*/sign/**']";
+    let acts = json!([["write", "world/hall/sign/cells", ["90*1"]], ["write", "world/hall/sign/size", 3]]);
+    let (_root, mut play) = yard(wants, acts, 1000);
+    play.step(1);
+    let world = &play.game().world;
+    let held = held(world, "hall/sign");
+    assert!((3 * 80..3 * 80 + 20).contains(&held), "{held}");
+    let left = |play: &mut Play<Yard>| play.host.session.state.mods_live().store(0);
+    let before = left(&mut play);
+    // The empty sign was there before.
+    assert!((1000 - held as i64..1000 - 3 * 80 + 10).contains(&before), "{before}");
+    // The same again takes nothing, and 16 come back in a tick.
+    play.step(2);
+    assert_eq!(left(&mut play), before + 32);
+    assert!(play.log().is_empty(), "{}", log(&play));
+    // With an empty store it makes no other map, and no mistake either.
+    let acts = json!([["write", "world/hall/sign/cells/0,0", 1], ["write", "world/hall/sign/size", 3]]);
+    let (_root, mut play) = yard(wants, acts, 0);
+    play.step(1);
+    let hall = play.game().world.find("hall").unwrap();
+    let sign = play.game().world.get::<Sign>(hall).unwrap();
+    assert!(sign.cells.is_empty() && sign.size == 3. && log(&play).contains(FULL), "{}", log(&play));
+    play.check().unwrap();
+}
+
+/// A list of `{}` is short, and each stands for all its defaults. So the store ends up below nothing, but not without an
+/// end.
+#[test]
+fn a_mod_that_owes_much_may_only_remove() {
+    let many = |count: usize| json!(["write", "lists", { "a": vec![1; count] }]);
+    let acts = json!([many(3000), ["write", "lists/a", [1]], ["remove", "gate"]]);
+    let (_root, mut play) = yard("does = ['write:lists/**', 'remove:*']\nevery = 5", acts, 100);
+    play.step(1);
+    assert_eq!(play.game().world.len(), 2);
+    play.host.session.state.mods_live().grew(0, Grown { now: 9000, path: "x".into(), ..Grown::default() });
+    play.step(5);
+    assert!(play.game().lists.is_empty() && play.game().world.len() == 1 && log(&play).contains(FULL));
 }

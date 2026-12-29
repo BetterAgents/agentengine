@@ -4,7 +4,7 @@ use crate::file::{At, File, beside};
 use crate::sheet::{Clip, Frame, Grid, Sheet};
 use crate::{Art, Form, Tile, TileLayer, Tilemap};
 use agentengine_core::{Color, Fault, Result, Vec2};
-use agentengine_reflect::{Map, Value};
+use agentengine_reflect::{Map, Reader, Value};
 
 /// What is in a map of Tiled. Places count in units of the world from the lower left corner of the map,
 /// or, for one without end, from the corner between its cells 0 and -1.
@@ -221,11 +221,17 @@ impl Reading {
             let data = block.need("data")?;
             for (i, id) in numbers(at, &data)?.into_iter().enumerate() {
                 if let Some(tile) = self.tile(id, &data)? {
-                    let (x, row) = (left + i as i32 % width, top + i as i32 / width);
-                    made.cells.set([x, self.rows - 1 - row], tile);
+                    let (x, row) = (left.checked_add(i as i32 % width), top.checked_add(i as i32 / width));
+                    let y = row.and_then(|row| (self.rows - 1).checked_sub(row)).filter(|y| *y < i32::MAX);
+                    let far = || block.fault("this lies too far away", "move the map nearer to its middle");
+                    made.cells.set([x.filter(|x| *x < i32::MAX).ok_or_else(far)?, y.ok_or_else(far)?], tile);
                 }
             }
         }
+        // Two blocks can lie far from each other, and whoever saves the map goes through all between them.
+        let mut reader = Reader::strict();
+        reader.make(made.cells.rectangle());
+        reader.finish().map_err(|fault| at.fault(fault.cause, fault.fix))?;
         self.map.tilemap.layers.push(made);
         Ok(())
     }
@@ -428,6 +434,13 @@ mod tests {
         let chunk = json!({ "chunks": [{ "x": -16, "y": 0, "width": 2, "height": 1, "data": [1, 2] }] });
         let map = load_tiled(&art(layer(chunk)), "maps/a.tmj").unwrap();
         assert_eq!(map.tilemap.get(0, [-15, -1]), Some(Tile::new(1)));
+
+        for (x, y) in [(i32::MAX, 0), (0, -i32::MAX), (1_000_000, 1_000_000)] {
+            let near = json!({ "x": 0, "y": 0, "width": 1, "height": 1, "data": [1] });
+            let far = json!({ "x": x, "y": y, "width": 2, "height": 1, "data": [1, 2] });
+            let fault = load_tiled(&art(layer(json!({ "chunks": [near, far] }))), "maps/a.tmj").unwrap_err();
+            assert!(fault.line > 1 && !fault.fix.is_empty(), "{fault}");
+        }
 
         let packed = json!({ "encoding": "base64", "compression": "zlib", "data": "eJw=" });
         let fault = load_tiled(&art(layer(packed)), "maps/a.tmj").unwrap_err();

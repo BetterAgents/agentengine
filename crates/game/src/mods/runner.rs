@@ -127,7 +127,7 @@ struct One {
     used: (u64, usize),
     /// By how much the state may still grow, see [`Share::store`]. An act can take it below 0.
     store: i64,
-    /// What each entity has from this mod, and the state outside of them, and where the search for those that are gone goes on.
+    /// What each place has from this mod, and where the search for entities that are gone goes on.
     made: BTreeMap<Made, usize>,
     swept: Option<Made>,
     /// The window after the last one in which somebody has looked for a name that it could have meant.
@@ -353,8 +353,8 @@ impl Live for Runner {
         Some((fault, is_off))
     }
 
-    fn has_room(&self, who: u8) -> bool {
-        self.mods.get(usize::from(who)).is_none_or(|one| one.store > 0)
+    fn store(&self, who: u8) -> i64 {
+        self.mods.get(usize::from(who)).map_or(0, |one| one.store)
     }
 
     fn grew(&mut self, who: u8, what: Grown) {
@@ -367,7 +367,7 @@ impl Live for Runner {
         self.answering(name).iter().any(|who| self.mods[usize::from(*who)].open)
     }
 
-    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: &dyn Fn(&Value) -> Result<()>) -> Value {
+    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: &dyn Fn(&Value) -> Result<usize>) -> Value {
         let mut value = asked.clone();
         for &who in &*self.answering(name) {
             let one = &mut self.mods[usize::from(who)];
@@ -388,7 +388,9 @@ impl Live for Runner {
                 Ok(answer) if !one.spend(tick, HASH + text(&answer)) => self.wrong.push(one.wrong(who, too_much())),
                 Ok(answer) if pack::same(&answer, &value) => {}
                 Ok(answer) => match fits(&answer) {
-                    Ok(()) => value = answer,
+                    // What a short text stands for counts as if it were written out.
+                    Ok(made) if made > 0 && !one.spend(tick, made) => self.wrong.push(one.wrong(who, too_much())),
+                    Ok(_) => value = answer,
                     Err(fault) => {
                         let cause = format!("its answer to `{name}`: {}", fault.cause);
                         self.wrong.push(one.wrong(who, Fault { cause, ..fault }));

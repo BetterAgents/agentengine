@@ -52,7 +52,7 @@ fn a_tick_with_a_hundred_reads() {
         let asked = json!(2.);
         let answer = median(|at| {
             runner.tick(Tick(at), &*game, &base);
-            black_box(runner.answer(Tick(at), "damage", &asked, &|_| Ok(())));
+            black_box(runner.answer(Tick(at), "damage", &asked, &|_| Ok(0)));
         });
         runner.mods[0].program.as_mut().unwrap().every = 1_000_000;
         let idle = median(|at| drop(black_box(runner.tick(Tick(at + 1), &*game, &base))));
@@ -139,7 +139,17 @@ fn the_worst_ticks_of_a_hostile_mod() {
 fn the_lasting_cost_of_mods_below_their_limits() {
     let only = std::env::var("ONLY").unwrap_or_default();
     let kinds = ["way", "calls", "loads", "fills", "roots", "reads", "writes", "large", "moves", "sends", "tells"];
-    let kinds = kinds.into_iter().chain(["values", "asks", "starts", "mistakes", "all", "all with calls"]);
+    let kinds = kinds.into_iter().chain([
+        "values",
+        "asks",
+        "starts",
+        "mistakes",
+        "maps",
+        "beside",
+        "shows",
+        "all",
+        "all with calls",
+    ]);
     for what in kinds.filter(|kind| kind.contains(&only)) {
         for mods in [1, 4, 16] {
             let with = lasting(what, mods);
@@ -168,6 +178,17 @@ fn lasting(what: &str, mods: usize) -> String {
         for at in 0..if has("moves") { below(share.entities).min(share.acts / 2) / 2 } else { 0 } {
             acts.push(json!(["spawn", "firefly", format!("f{at}"), [0, 0, 0]]));
             acts.push(json!(["remove", format!("{name}:f{at}")]));
+        }
+        // A map made anew of one chunk, and a number beside one of 40, which is noted before the change.
+        for at in 0..if has("maps") { below(share.changed) / 95 } else { 0 } {
+            acts.push(json!([
+                "write",
+                format!("world/lamp-{}/field/cells", at % LETTERS),
+                vec![format!("32*{at}"); 32]
+            ]));
+        }
+        for at in 0..if has("beside") { below(share.changed) / 170 } else { 0 } {
+            acts.push(json!(["write", format!("world/lamp-{at}/field"), { "size": at }]));
         }
         let left = share.acts - acts.len();
         let kind = ["writes", "sends", "tells", "large"].into_iter().find(|kind| has(kind));
@@ -203,8 +224,10 @@ fn lasting(what: &str, mods: usize) -> String {
                 i32.const {rounds} i32.lt_u br_if 0 end"
             )
         };
+        let sees = if has("shows") { "field/cells" } else { "lamp/power" };
         let wants = "reads = ['world/*/lamp/power']\nanswers = ['price']\nsends = ['Hit']\ndoes = ['spawn:firefly',
-            'remove:lamps*', 'write:world/*/lamp/power', 'write:world/*/notes/**', 'tell']";
+            'remove:lamps*', 'write:world/*/lamp/power', 'write:world/*/notes/**', 'write:world/*/field/**', 'tell']";
+        let wants = &wants.replacen("lamp/power", sees, 1);
         let replies = [packed(json!([acts, kept])), packed(json!(7)), packed(json!(kept))];
         let begin = format!("i32.const {first} global.set $n");
         let wasm = |rounds| {
@@ -234,6 +257,17 @@ fn lasting(what: &str, mods: usize) -> String {
             world.insert(one, Lamp { power: 1. });
             if at < LETTERS {
                 world.insert(one, Notes { all: vec![1.; each] });
+                if ["maps", "beside", "shows"].contains(&what) {
+                    // For its share of what may be looked at.
+                    let wide = match what {
+                        "maps" => 1,
+                        "beside" => 40,
+                        _ => below(share.parts) / LETTERS / 5,
+                    };
+                    let mut field = Field::default();
+                    field.cells.fill([0, 0, 32 * wide as i32, 32], 1);
+                    world.insert(one, field);
+                }
             }
             all.push(one);
         }

@@ -208,6 +208,11 @@ impl Reflect for NavMesh {
         }
     }
     fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
+        // A few numbers can stand for a ground of any size.
+        if reader.is_finite() {
+            reader.problem("only the game builds a mesh", "write its `links/...` or `settings/areas/...`");
+            return None;
+        }
         let file = file::NavMesh::from_value(value, reader)?;
         Self::from_file(file, reader)
     }

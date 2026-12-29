@@ -5,7 +5,7 @@ use crate::layers::is_copy_of;
 use crate::links::{Link, Target, replace_entities};
 use crate::{Scenes, one};
 use agentengine_core::{Fault, Result, Vec2, Vec3};
-use agentengine_reflect::{Component, Reader, Reflect, Value, weigh};
+use agentengine_reflect::{Component, Cost, Reader, Reflect, Value, weigh};
 use agentengine_world::{Entity, Transform, Transform2, Types, World};
 use std::borrow::Cow;
 
@@ -117,7 +117,7 @@ impl Scenes {
         let template = self.template(types, &Kind::Prefab.path(prefab)).ok()?;
         for component in template.pieces.iter().flat_map(|piece| &piece.components) {
             if *left > 0 {
-                weigh(component.item(), "", left);
+                weigh(component.item(), "", Cost::Copy, left);
             }
         }
         Some(template.pieces.len())

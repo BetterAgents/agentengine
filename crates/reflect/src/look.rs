@@ -1,5 +1,5 @@
 //! Reading and changing state by path.
-use crate::{Kind, Map, Reader, Reflect, StateHash, Value, exact};
+use crate::{Cost, Kind, Map, Reader, Reflect, StateHash, Value, exact};
 use agentengine_core::{Fault, Result, closest};
 
 /// Everything at `path`, each with its own path. Keys are joined by `/`. `*` stands for any
@@ -19,17 +19,16 @@ pub fn find_within(root: &dyn Reflect, path: &str, left: &mut usize) -> Option<V
 }
 
 /// Whether there is something at `path`. Each of its parts takes one from `left`, and one more for each 64 bytes of its
-/// text, down to 0. So whoever has a limit knows
-/// before it reads or changes a large part.
-pub fn weigh(root: &dyn Reflect, path: &str, left: &mut usize) -> bool {
-    down(root, &split(path), &mut |item| count(item, false, left))
+/// text, down to 0. So whoever has a limit knows before it reads or changes a large part.
+pub fn weigh(root: &dyn Reflect, path: &str, cost: Cost, left: &mut usize) -> bool {
+    down(root, &split(path), &mut |item| count(item, cost, left))
 }
 
-/// The same without a limit, and with what copies share: how much a program holds of what is at `path`. A long name of
-/// its place counts too. 0 if there is nothing.
+/// The same without a limit: how much a program holds of what is at `path`. A long name of its place counts too. 0 if
+/// there is nothing.
 pub fn held(root: &dyn Reflect, path: &str) -> usize {
     let mut left = usize::MAX;
-    if down(root, &split(path), &mut |item| count(item, true, &mut left)) {
+    if down(root, &split(path), &mut |item| count(item, Cost::Hold, &mut left)) {
         left -= path.rsplit('/').next().map_or(0, str::len) / 64;
     }
     usize::MAX - left
@@ -72,13 +71,13 @@ fn lasting(item: &dyn Reflect) -> Value {
     }
 }
 
-fn count(item: &dyn Reflect, shared: bool, left: &mut usize) {
-    *left = left.saturating_sub(1 + item.more_bytes(shared) / 64);
+fn count(item: &dyn Reflect, cost: Cost, left: &mut usize) {
+    *left = left.saturating_sub(1 + item.more_bytes(cost) / 64);
     if *left > 0 && item.part_kind() != Kind::Leaf {
         item.each_part(&mut |part| {
             if *left > 0 {
                 *left = left.saturating_sub(part.key.len() / 64);
-                count(part.item, shared, left);
+                count(part.item, cost, left);
             }
         });
     }
@@ -183,7 +182,7 @@ impl Walk<'_> {
     fn go(&mut self, item: &dyn Reflect, keys: &[&str], at: &str, starred: bool) -> Result<()> {
         let Some((key, rest)) = keys.split_first() else {
             if let Some(left) = &mut self.left {
-                count(item, false, left);
+                count(item, Cost::Show, left);
                 if **left == 0 {
                     return Ok(());
                 }
@@ -274,12 +273,17 @@ pub fn write_value(root: &mut dyn Reflect, path: &str, value: &Value) -> Result<
 
 /// Like [`write_value`], with a reader that knows more about the value or takes less.
 pub fn write_with(root: &mut dyn Reflect, path: &str, value: &Value, mut reader: Reader) -> Result<()> {
+    write_by(root, path, value, &mut reader)
+}
+
+/// The same for whoever wants to ask the reader afterwards what was made.
+pub fn write_by(root: &mut dyn Reflect, path: &str, value: &Value, reader: &mut Reader) -> Result<()> {
     let keys = split(path);
     if path.contains('*') {
         return Err(Fault::new("only one part can be changed at a time").fix("use a path without `*`"));
     }
     let before = Seen::at(root, path, &keys);
-    root.set_at(&keys, value, &mut reader);
+    root.set_at(&keys, value, reader);
     // Many types have changed nothing then, and a type can count its changes.
     if !reader.problems().is_empty() && before != Seen::at(root, path, &keys) {
         if let Some(Seen { saved, transient }) = before {
@@ -290,7 +294,7 @@ pub fn write_with(root: &mut dyn Reflect, path: &str, value: &Value, mut reader:
             }
         }
     }
-    reader.finish()
+    reader.check()
 }
 
 /// A part of the state, to put it back after a mistake.
