@@ -490,8 +490,19 @@ impl Speaker {
         let answers = proposed.map(|slot| slot.map(|own| own.answer));
         let places = self.space.responses.places(answers, around.world, library, load, around.now);
         for (slot, (place, model, keep)) in places.into_iter().enumerate() {
+            // Another room does not answer to what this one has heard, so empty the slot first.
+            let another = self.space.responses.another(slot, keep.as_ref());
+            let ready = !another || self.controller.room(slot, None).is_ok();
+            if another && ready {
+                self.space.slots[slot] = None;
+                self.space.responses.accepted(slot, None);
+                self.responses[slot] = None;
+                if let Some(now) = around.now {
+                    now.accepted(slot, None);
+                }
+            }
             // The same again costs nothing, and a full queue takes it with the next picture.
-            if self.controller.room(slot, place).is_ok() {
+            if ready && self.controller.room(slot, place).is_ok() {
                 self.space.slots[slot] =
                     proposed[slot].map(|next| Slot { response: model.is_some(), admitted: true, ..next });
                 self.space.responses.accepted(slot, keep);
