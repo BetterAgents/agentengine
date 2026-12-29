@@ -159,18 +159,31 @@ impl Tree {
     }
 
     fn plan(&self, changed: &[String]) -> Result<Plan> {
-        let listed = Command::new("cargo")
-            .args(["metadata", "--no-deps", "--format-version=1"])
-            .current_dir(&self.folder)
-            .env_remove("CARGO_TARGET_DIR")
-            .stderr(Stdio::inherit())
-            .output()?;
-        if !listed.status.success() {
-            return Err(Fault::new("cargo cannot read the packages of this commit"));
-        }
-        let read = |file: &str| fs::read_to_string(self.folder.join(file)).unwrap_or_default();
-        Ok(Workspace::read(&self.folder.canonicalize()?, &listed.stdout)?.plan(changed, read))
+        plan(&self.folder, changed)
     }
+}
+
+/// What GitHub has to run for the last commit of this folder.
+pub fn jobs(before: &str, main: bool) -> Result<i32> {
+    let here = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
+    let changed = git(&here, &["diff", "--name-only", "--no-renames", before, "HEAD"])?;
+    let changed: Vec<String> = changed.lines().map(str::to_owned).collect();
+    print!("{}", plan(&here, &changed)?.jobs(main));
+    Ok(0)
+}
+
+fn plan(folder: &Path, changed: &[String]) -> Result<Plan> {
+    let listed = Command::new("cargo")
+        .args(["metadata", "--no-deps", "--format-version=1"])
+        .current_dir(folder)
+        .env_remove("CARGO_TARGET_DIR")
+        .stderr(Stdio::inherit())
+        .output()?;
+    if !listed.status.success() {
+        return Err(Fault::new("cargo cannot read the packages of this commit"));
+    }
+    let read = |file: &str| fs::read_to_string(folder.join(file)).unwrap_or_default();
+    Ok(Workspace::read(&folder.canonicalize()?, &listed.stdout)?.plan(changed, read))
 }
 
 /// The branch and `main` in one commit, without touching a file.

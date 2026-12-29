@@ -44,33 +44,26 @@ env:
     --skip sixty_four_voices_in_two_rooms
 
 jobs:
-  # A report needs no build. The tests of `cli`, `kits` and the recipes take long and run when they are changed, and
-  # always on `main`. The first parent of what GitHub checks out is the commit before it.
+  # The gate knows which tests a file reaches, and every other job follows what it says. `main` also runs what takes
+  # minutes after each change of code. The first parent of what GitHub checks out is the commit before it.
   changes:
-    runs-on: ubuntu-slim
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
-      build: ${{ steps.files.outputs.build }}
-      parts: ${{ steps.files.outputs.parts }}
-      windows: ${{ steps.files.outputs.windows }}
+      code: ${{ steps.jobs.outputs.code }}
+      threads: ${{ steps.jobs.outputs.threads }}
+      linux: ${{ steps.jobs.outputs.linux }}
+      windows: ${{ steps.jobs.outputs.windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 2 }
-      - id: files
-        run: |
-          files=$(git diff --name-only --no-renames HEAD^1 HEAD)
-          echo "$files"
-          touched() { [ "$GITHUB_EVENT_NAME" = push ] || grep -qE "$1" <<<"$files"; }
-          parts='"crates"'
-          if touched '^(crates/cli|\.github)/'; then parts+=',"cli"'; fi
-          if touched '^(kits|docs/recipes|\.github)/'; then parts+=',"kits"'; fi
-          windows=false
-          if [ "$GITHUB_EVENT_NAME" != pull_request ] || touched '^\.github/'; then windows=true; fi
-          build=true
-          if ! grep -qvE '^(docs/benchmarks/.*|[^/]*\.md)$' <<<"$files"; then build=false; fi
-          echo "build=$build" >>"$GITHUB_OUTPUT"
-          echo "parts=[$parts]" >>"$GITHUB_OUTPUT"
-          echo "windows=$windows" >>"$GITHUB_OUTPUT"
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo build -p agentengine-gate
+      - id: jobs
+        run: target/debug/agentengine-gate jobs HEAD^1 ${{ github.event_name == 'push' && '--main' || '' }} | tee -a "$GITHUB_OUTPUT"
 
   format:
     runs-on: ubuntu-24.04
@@ -84,7 +77,7 @@ jobs:
 
   lint:
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.code == 'true'
     name: lint ${{ matrix.system }}
     strategy:
       fail-fast: false
@@ -106,7 +99,7 @@ jobs:
   # Another set of features, so nothing of it is of use to the other jobs.
   threads:
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.threads == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -118,20 +111,21 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p agentengine-physics --features threads
 
-  # Everything, with pictures from Mesa's lavapipe.
+  # With pictures from Mesa's lavapipe.
   linux:
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.linux != '[]'
     name: linux ${{ matrix.part }}
     strategy:
       fail-fast: false
       matrix:
-        part: ${{ fromJSON(needs.changes.outputs.parts) }}
+        include: ${{ fromJSON(needs.changes.outputs.linux) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
       AGENTENGINE_GPU: software
-      PACKAGES: ${{ matrix.part == 'crates' && '--workspace --exclude agentengine-cli --exclude kits --exclude recipes' || matrix.part == 'cli' && '-p agentengine-cli' || '-p kits -p recipes' }}
+      PACKAGES: ${{ matrix.packages }}
+      ONLY: ${{ matrix.only }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -146,18 +140,18 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The tests build new games without the network.
       - run: cargo fetch --locked
-      - run: cargo test $PACKAGES --no-run
-      - run: cargo test $PACKAGES --no-fail-fast -- $SLOW
+      - run: cargo test $PACKAGES --no-fail-fast -- $ONLY $SLOW
 
   # What needs no card, and `gpu`. The tests of `render` fail on WARP. It is the slowest, so the merge queue runs it.
   windows:
     needs: changes
-    if: needs.changes.outputs.build == 'true' && needs.changes.outputs.windows == 'true'
+    if: needs.changes.outputs.windows != '' && github.event_name != 'pull_request'
     runs-on: windows-2025
     timeout-minutes: 60
     env:
       AGENTENGINE_GPU: software
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+      PACKAGES: ${{ needs.changes.outputs.windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -165,11 +159,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: >
-          cargo test --workspace --no-fail-fast
-          --exclude agentengine --exclude agentengine-cli --exclude agentengine-game --exclude agentengine-particles
-          --exclude agentengine-render --exclude agentengine-sprite --exclude kits --exclude recipes
-          --exclude ember --exclude lantern --exclude skirmish --exclude valley -- $SLOW
+      - run: cargo test $PACKAGES --no-fail-fast -- $SLOW
 
   # The one check that a rule for `main` has to name. No Mac is in it: GitHub is often short of them.
   passed:
