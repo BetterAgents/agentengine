@@ -155,6 +155,7 @@ fn a_map_requests_eight_joints_only_for_a_model_and_graph_that_use_them() -> Res
 #[derive(Clone, Reflect)]
 struct Field {
     map: Map,
+    change_graph: bool,
 }
 impl Game for Field {
     const NAME: &str = "field";
@@ -163,11 +164,16 @@ impl Game for Field {
         settings.map_prefabs = vec!["late".into(), "late".into()];
     }
     fn new(start: &mut Start) -> Result<Self> {
-        Ok(Self { map: start.map("field")? })
+        Ok(Self { map: start.map("field")?, change_graph: false })
     }
     fn step(&mut self, step: &mut Step<()>) {
         if step.tick.0 == 1 {
-            step.spawn(&mut self.map.world, "late", "spawned", agentengine_core::Vec3::new(8., 0., 4.));
+            if self.change_graph {
+                let changes = serde_json::json!({"at":[8,0,4], "animator":{"graph":"turn"}});
+                step.spawn(&mut self.map.world, "late", "spawned", changes);
+            } else {
+                step.spawn(&mut self.map.world, "late", "spawned", agentengine_core::Vec3::new(8., 0., 4.));
+            }
         }
     }
     fn map(&self) -> Option<&Map> {
@@ -291,6 +297,47 @@ fn a_declared_prefab_can_spawn_after_sealing_in_development_and_in_the_index() -
 }
 
 #[test]
+fn a_spawn_override_has_its_own_checked_layout_before_sealing() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let mut host = field(root.path(), true, "[states.run]\nclip = 'run'")?;
+    host.session.state.game.change_graph = true;
+    host.session.state.base.kind.settings = |s| {
+        Field::settings(s);
+        s.map_figures = vec![("mannequin".into(), "turn".into()); 2];
+    };
+    let base = host.session.base();
+    let map = &host.session.state.game.map;
+    let (found, _) = collect(base, map)?;
+    assert_eq!(found.layouts().collect::<Vec<_>>(), [(Blend::Dual, false)]);
+    write(base, root.path())?;
+    let mut changed = base.clone();
+    changed.kind.settings = |s| {
+        Field::settings(s);
+        s.map_figures.push(("mannequin".into(), "turn".into()));
+    };
+    assert_eq!(read(&changed, map)?, found);
+    changed.kind.settings = Field::settings;
+    assert!(read(&changed, map).is_err());
+    assert_eq!(names(&changed, map)?.layouts().count(), 0);
+    changed.kind.settings = |s| s.map_figures.push(("absent".into(), "turn".into()));
+    assert!(collect(&changed, map).unwrap_err().to_string().contains("absent"));
+    changed.kind.settings = |s| s.map_figures.push(("mannequin".into(), String::new()));
+    assert!(collect(&changed, map).unwrap_err().fix.contains("map_figures"));
+
+    let shot = Shot::new([128, 96]);
+    host.take(&shot)?;
+    let ready = host.painter()?.gpu.pipelines_made();
+    host.session.step();
+    let world = host.session.world().unwrap();
+    let spawned = world.find("spawned").unwrap();
+    assert_eq!(world.get::<Animator>(spawned).unwrap().graph, "turn");
+    host.take(&shot)?;
+    assert!(host.composer.stage.items.iter().any(|item| item.entity == spawned));
+    assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
+    Ok(())
+}
+
+#[test]
 fn editing_only_a_runtime_prefab_refreshes_its_layout_before_spawning() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut host = field(root.path(), true, "[states.run]\nclip = 'run'")?;
@@ -333,7 +380,8 @@ fn a_bad_graph_edit_leaves_the_map_running_until_its_repair_but_stops_export() -
     assert!(picture.faults.iter().any(|fault| fault.file.contains("bend.toml")), "{:?}", picture.faults);
     assert!(write(host.session.base(), root.path()).is_err());
     let mut fresh = crate::picture::Composer::new(library.clone());
-    assert!(fresh.compose(&host.session, &shot, &[]).is_err());
+    let first = fresh.compose(&host.session, &shot, &[])?;
+    assert!(first.faults.iter().any(|fault| fault.file.contains("bend.toml")));
     host.take(&shot)?;
     assert_eq!(host.painter()?.gpu.pipelines_made(), ready);
     assert!(host.session.broken.is_none());
@@ -351,6 +399,43 @@ fn a_bad_graph_edit_leaves_the_map_running_until_its_repair_but_stops_export() -
     assert!(host.session.world().unwrap().find("next").is_some());
     assert!(host.session.broken.is_none());
     assert_eq!(host.painter()?.gpu.pipelines_made(), repaired);
+    Ok(())
+}
+
+#[test]
+fn a_broken_remote_graph_does_not_hide_a_new_layout_nearby() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let linear = "[states.run]\nclip = 'run'";
+    let mut host = field(root.path(), false, linear)?;
+    let folder = root.path().join("assets");
+    let path = folder.join("scenes/base.toml");
+    let source = std::fs::read_to_string(&path)?;
+    std::fs::write(path, source.replace("state = 'run'", "graph = 'turn'"))?;
+    std::fs::write(folder.join("animations/turn.toml"), linear)?;
+    host.session.reload_scenes().unwrap();
+    let shot = Shot::new([128, 96]);
+    host.take(&shot)?;
+    let ready = host.painter()?.gpu.pipelines_made();
+    let library = host.session.base().library.clone();
+    library.draft("animations/bend.toml", Some("[states.".into()));
+    library.draft("animations/turn.toml", Some(MIXED.into()));
+    library.refresh();
+    let picture = host.compose(&shot)?;
+    assert!(picture.faults.iter().any(|fault| fault.file.contains("bend.toml")));
+    assert!(write(host.session.base(), root.path()).is_err());
+    host.take(&shot)?;
+    let updated = host.painter()?.gpu.pipelines_made();
+    assert!(updated > ready);
+    let first = host.session.world().unwrap().find("first").unwrap();
+    assert!(host.composer.stage.items.iter().any(|item| item.entity == first));
+    library.draft("animations/bend.toml", Some(linear.into()));
+    library.refresh();
+    for _ in 0..3 {
+        host.session.step();
+    }
+    host.take(&shot)?;
+    assert!(host.session.broken.is_none());
+    assert_eq!(host.painter()?.gpu.pipelines_made(), updated);
     Ok(())
 }
 

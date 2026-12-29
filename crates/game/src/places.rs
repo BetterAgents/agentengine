@@ -452,7 +452,8 @@ fn skin_motion_detects_a_camera_jump_even_after_another_stationary_tick() -> age
     assert!(host.session.places.player_sample(nearby).is_some());
 
     host.session.step();
-    host.session.state.game.world.get_mut::<Transform>(eye).unwrap().position = Vec3::RIGHT * 5.;
+    // Jump back while keeping the figure in view.
+    host.session.state.game.world.get_mut::<Transform>(eye).unwrap().position = Vec3::new(0., 0., 5.);
     host.session.step();
     let world = host.session.world().unwrap();
     let places = host.session.places.shutter_sample(world, eye, &host.session.cuts).unwrap();
@@ -463,6 +464,16 @@ fn skin_motion_detects_a_camera_jump_even_after_another_stationary_tick() -> age
     let (_, presented) = host.show(&shot)?;
     host.session.places.displayed = presented;
     assert!(host.session.places.player_sample(current).unwrap().previous_pose(body).is_some());
+
+    // A sideways jump can leave it outside all the camera's draw calls.
+    host.session.state.game.world.get_mut::<Transform>(eye).unwrap().position = Vec3::RIGHT * 20.;
+    host.session.step();
+    host.session.step();
+    let away = host.session.world().unwrap().global(eye);
+    assert!(host.session.places.player_sample(away).is_none());
+    let (_, presented) = host.show(&shot)?;
+    host.session.places.displayed = presented;
+    assert!(host.session.places.player_sample(away).unwrap().previous_pose(body).is_none());
     Ok(())
 }
 

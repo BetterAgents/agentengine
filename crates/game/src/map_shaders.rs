@@ -15,7 +15,7 @@ use std::path::Path;
 
 const FILE: &str = "map-shaders.json";
 // Change this when the choice of shaders changes, even if the file format stays the same.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 // A material can come from another file, a model can have several finishes, and a
 // neighbouring cell can wet a surface. Cover the family without opening any art.
@@ -83,7 +83,11 @@ struct Skins {
     inputs: Vec<String>,
 }
 
-fn skins(base: &Base, graphs: BTreeMap<String, BTreeSet<String>>) -> Result<Skins> {
+fn skins(
+    base: &Base,
+    graphs: BTreeMap<String, BTreeSet<String>>,
+    mut report: impl FnMut(Fault) -> Result<()>,
+) -> Result<Skins> {
     let mut needed = Skins::default();
     if graphs.is_empty() {
         return Ok(needed);
@@ -93,18 +97,23 @@ fn skins(base: &Base, graphs: BTreeMap<String, BTreeSet<String>>) -> Result<Skin
     for (name, models) in graphs {
         let path = format!("{}/{name}.toml", crate::figures::FOLDER);
         let text = texts.iter().find(|(graph, ..)| graph == &name).map(|(_, _, text)| text.as_str());
-        let text = text.or_else(|| crate::figures::source(&name)).ok_or_else(|| {
-            Fault::new(format!("there is no graph `{name}`"))
-                .at(format!("assets/{path}"), 0)
-                .fix("write the graph or leave it out of the animator")
-        })?;
-        let graph = Graph::parse(&format!("assets/{path}"), text).map_err(|faults| {
-            faults.into_iter().next().unwrap_or_else(|| {
-                Fault::new(format!("invalid animation graph `{name}`"))
+        let Some(text) = text.or_else(|| crate::figures::source(&name)) else {
+            report(
+                Fault::new(format!("there is no graph `{name}`"))
                     .at(format!("assets/{path}"), 0)
-                    .fix("check the graph's states and figure")
-            })
-        })?;
+                    .fix("write the graph or leave it out of the animator"),
+            )?;
+            continue;
+        };
+        let graph = match Graph::parse(&format!("assets/{path}"), text) {
+            Ok(graph) => graph,
+            Err(faults) => {
+                for fault in faults {
+                    report(fault)?;
+                }
+                continue;
+            }
+        };
         let figure = graph.figure;
         needed.inputs.push(path);
         for model in models {
@@ -114,7 +123,13 @@ fn skins(base: &Base, graphs: BTreeMap<String, BTreeSet<String>>) -> Result<Skin
             } else if let Some(&wide) = widths.get(&model) {
                 wide
             } else {
-                let (path, file) = base.library.find::<agentengine_assets::Model>(&model)?;
+                let (path, file) = match base.library.find::<agentengine_assets::Model>(&model) {
+                    Ok(found) => found,
+                    Err(fault) => {
+                        report(fault)?;
+                        continue;
+                    }
+                };
                 needed.inputs.push(path);
                 widths.insert(model, file.eight_joints);
                 file.eight_joints
@@ -136,19 +151,38 @@ pub(crate) fn names(base: &Base, map: &Map) -> Result<Names> {
     if cfg!(feature = "packaged") {
         return read(base, map);
     }
-    let (shaders, _) = collect(base, map)?;
+    // Keep finding the layouts of valid edits even while a different graph is broken.
+    let (shaders, _) = collect_with(base, map, |fault| {
+        base.library.fault(fault);
+        Ok(())
+    })?;
     Ok(shaders)
 }
 
-fn declared(base: &Base) -> BTreeSet<String> {
-    crate::Settings::by(base.kind).map_prefabs.into_iter().collect()
+fn declared(base: &Base) -> (BTreeSet<String>, BTreeSet<(String, String)>) {
+    let settings = crate::Settings::by(base.kind);
+    (settings.map_prefabs.into_iter().collect(), settings.map_figures.into_iter().collect())
 }
 
+#[cfg(not(feature = "packaged"))]
 fn collect(base: &Base, map: &Map) -> Result<(Names, Vec<String>)> {
+    collect_with(base, map, Err)
+}
+
+fn collect_with(base: &Base, map: &Map, mut report: impl FnMut(Fault) -> Result<()>) -> Result<(Names, Vec<String>)> {
     let mut kinds = BTreeSet::new();
     let mut shaders = BTreeSet::new();
     let mut graphs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut prefabs = declared(base);
+    let (mut prefabs, figures) = declared(base);
+    for fault in base.library.check_figures(&figures) {
+        report(fault)?;
+    }
+    for (model, graph) in figures {
+        kinds.insert(Animator::NAME);
+        if !model.is_empty() && !graph.is_empty() {
+            graphs.entry(graph).or_default().insert(model);
+        }
+    }
     let mut visited = BTreeSet::new();
     let mut visit = |path: &str, prefabs: &mut BTreeSet<String>| {
         base.scenes
@@ -197,7 +231,8 @@ fn collect(base: &Base, map: &Map) -> Result<(Names, Vec<String>)> {
     if !shaders.is_empty() {
         shaders.extend(VIEW.iter().copied());
     }
-    let names = Names { shaders: shaders.into_iter().map(str::to_owned).collect(), skins: skins(base, graphs)? };
+    let names =
+        Names { shaders: shaders.into_iter().map(str::to_owned).collect(), skins: skins(base, graphs, report)? };
     Ok((names, visited.into_iter().collect()))
 }
 
@@ -234,10 +269,18 @@ fn check(base: &Base, map: &Map, names: &Names, planted: &[String]) -> Result<u6
         }
     }
     // A change to the game's declarations can require a new layout with the same pack.
-    let declared = declared(base);
-    hash.word(declared.len() as u64);
-    for name in declared {
+    let (prefabs, figures) = declared(base);
+    hash.word(prefabs.len() as u64);
+    for name in prefabs {
+        hash.word(name.len() as u64);
         hash.bytes(name.as_bytes());
+    }
+    hash.word(figures.len() as u64);
+    for (model, graph) in figures {
+        for name in [model, graph] {
+            hash.word(name.len() as u64);
+            hash.bytes(name.as_bytes());
+        }
     }
     // The map's files hash covers ordinary instances. Check the others separately,
     // including the parts they inherit.

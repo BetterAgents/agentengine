@@ -228,6 +228,9 @@ pub struct Settings {
     /// Prefab names used by [`Step::spawn`] on maps. Prepare their materials and skin layouts
     /// at load time, even if no cell has an instance yet.
     pub map_prefabs: Vec<String>,
+    /// Extra (model, graph) pairs created in code on maps, including replacements
+    /// for a spawned prefab's animator. Check them and prepare their skins on load.
+    pub map_figures: Vec<(String, String)>,
     /// The projected error budget for stationary models cooked in pieces.
     pub piece_detail: crate::PieceDetail,
     /// Clip enclosed room contents to the openings marked with [`crate::Opening`].
@@ -276,6 +279,7 @@ impl Settings {
             quick_effects: false,
             streaming: Default::default(),
             map_prefabs: Vec::new(),
+            map_figures: Vec::new(),
             piece_detail: Default::default(),
             cull_rooms: true,
             map_occlusion: true,

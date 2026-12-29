@@ -162,7 +162,6 @@ impl Kept {
 #[test]
 fn changing_a_model_between_ticks_keeps_its_neighbour_interpolating() {
     let mut library = Library::with_mannequin();
-    library.add("other", crate::mannequin());
     let mut world = World::new();
     let [one, two] = ["one", "two"].map(|name| world.spawn(name));
     for entity in [one, two] {
@@ -174,6 +173,11 @@ fn changing_a_model_between_ticks_keeps_its_neighbour_interpolating() {
         poses.update(&world, &library);
     }
     crate::animate(&mut world, &library, 0.1);
+    // Models, graphs and shared clips can all arrive with a new cell.
+    library.add("other", crate::mannequin());
+    library.add_graph("other", "other.toml", "clips_from = 'acts'").unwrap();
+    library.share_clips("acts", crate::mannequin());
+    library.add_motions("steps", crate::Motions::default());
     world.get_mut::<Animator>(one).unwrap().model = "other".into();
     let now = library.show_at(&world, one, 3).unwrap();
     let between = poses.figure(two, 0.5).unwrap();

@@ -66,7 +66,7 @@ impl Figures {
         found
     }
 
-    fn load(&mut self, model: &str, graph: &str, library: &Library) {
+    pub(crate) fn load(&mut self, model: &str, graph: &str, library: &Library) {
         if !model.is_empty() && self.models.insert(model.into()) {
             match library.find::<Model>(model) {
                 Ok((path, file)) => {

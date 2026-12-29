@@ -513,6 +513,26 @@ impl Library {
         self.figures()
     }
 
+    /// Use the same files and drafts without changing the set of figures used by the simulation.
+    pub(crate) fn check_figures(&self, pairs: &BTreeSet<(String, String)>) -> Vec<Fault> {
+        if pairs.is_empty() {
+            return Vec::new();
+        }
+        let files = Self::with(self.common());
+        let mut figures = Figures::default();
+        for (model, graph) in pairs {
+            if model.trim().is_empty() || graph.trim().is_empty() {
+                files.fault(
+                    Fault::new(format!("incomplete map figure (`{model}`, `{graph}`)"))
+                        .fix("give both a model and a graph in Settings::map_figures"),
+                );
+            } else {
+                figures.load(model, graph, &files);
+            }
+        }
+        files.0.faults.take()
+    }
+
     /// Load the models, graphs and fonts that the world names.
     pub fn prepare(&self, world: &World) {
         if world.first::<animation::Animator>().is_some() {
