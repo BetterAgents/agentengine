@@ -159,7 +159,7 @@ pub(crate) fn load(library: &Library, figures: &mut Figures, line: &str) -> Opti
     end
 }
 
-/// The figure of a speaker, in the same order as the gestures of the dialogue kit.
+/// Who moves for this entity: itself, or its first child with an animation.
 pub(crate) fn figure(world: &World, speaker: Entity) -> Entity {
     std::iter::once(speaker)
         .chain(world.children(speaker).iter().copied())
