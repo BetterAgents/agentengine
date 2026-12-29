@@ -24,8 +24,8 @@ agentengine run "set world/sky/sky/render_height 900; shot --size 2560x1440; cal
 ```
 
 `call drawn` reports the actual `scene_size`. Here it should be 1600 by 900 on a game with a sky
-named `sky` and no player override. `enlarge` interpolates the finished scene before sprites,
-text and menus. Its cost belongs in the comparison. It has no history or motion vectors. Check
+named `sky` and no player override. `enlarge` follows edges in the scene before drawing
+sprites, text and menus at full resolution. Its cost belongs in the comparison. It has no history or motion vectors. Check
 small moving leaves, highlights and the thinnest railings. A part or `shot --fine 16` uses the
 requested resolution directly. Use a normal full shot to see the player's picture.
 

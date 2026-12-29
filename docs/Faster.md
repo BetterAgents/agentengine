@@ -174,7 +174,49 @@ A logged replay leaves the system pointer free while the recording supplies the 
 - Times are in nanoseconds. `since_first_ns` starts at zero. Skip the first `gap_ns` when counting gaps
   between calls to present. Inspect the long ones by tick. `acquire_ns` times the last request for a drawable
   surface. It can include waiting for the screen. `refresh_ns` is the reported refresh period or zero if unknown.
+- `missed` estimates the number of refreshes skipped between submissions. It rounds each gap to
+  the nearest number of periods and subtracts one, down to zero. An empty field means the period was
+  unknown, changed, or had no preceding submission.
+- `fixed_ns` measures a fixed loop just before the picture. `full_ns` is its fast tenth on the warmed
+  drawing thread. Divide the latter by the former to see how close that thread ran to full speed.
+  The loop itself is outside `cpu_ns`.
+- `cpu_ns` is the sum of `stream_ns`, `lists_ns`, `materials_ns`, `upload_ns`, `record_ns`,
+  `submit_ns` and `rest_ns`. Each span counts once, even when the work is nested. Filter on
+  `lists_changed = 1` to find pictures with rebuilt draw lists. A cell can arrive on an earlier tick.
 
 This measures when the application hands over a picture. The compositor, the GPU and the panel can keep
 working after that. The log has no measurement of when a pixel lights up. Writing one line per picture also
 costs time. Use a local file, keep a run without logging for comparison and use `passes` to investigate GPU work.
+
+## What takes time when a part of a map arrives?
+
+The simulation can install ground before the renderer has uploaded a mesh. Look at both the step
+with a change of cells and the picture with a change of lists. To see what happens between them,
+run the same commands through the display and through an exact capture.
+
+```sh
+agentengine turn -- cargo build --release -p agentengine-game --example world_walk
+walk=target/release/examples/world_walk
+agentengine turn --quiet --strict --for 2m -- "$walk" plain --map --rooms --hz 60 --every 1 --ticks 2450 --write exact.json
+agentengine turn --quiet --strict --for 2m -- "$walk" plain --map --rooms --window --frame-log walk.csv --ticks 2450 --write live.json
+```
+
+Each example makes its own map. For the town use `town` in place of `plain` and add
+`--hall pieces --scan pieces`. Choose new file names for each run.
+
+- **Step times** in the exact walk include a row for arrivals and departures, `step_cells`.
+  To look for a hitch on the busiest lane, repeat without `--hz` or `--ticks` and with
+  `--every 60`. That drives the whole route as fast as it will go. It changes the processor
+  speed and how much time the disk workers get. Compare like with like.
+- **Picture work** is the larger of CPU and GPU times. The two can overlap. The exact walk
+  waits for the card on each picture so it can report them separately. The live walk counts
+  what went to the screen. It can draw the same tick twice or skip a tick, and a screen
+  may limit the window size.
+- **List changes** have their own row, `cpu_lists_changed`. When a change cuts their number,
+  compare the original ticks as well. An easier case may have left the group.
+
+Use `--against exact.json` to compare two exact runs of the same route and settings. Compare
+window runs with the corresponding window file. Check that the final state agrees across both
+modes. The comparison refuses a change of display size or refresh rate, a change of route or
+final state, or a processor rate that differs by more than 15%. A large difference in work
+between two runs of the same program calls for a quieter measurement.

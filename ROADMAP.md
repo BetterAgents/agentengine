@@ -15,15 +15,16 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   [dark speckles](docs/Linux.md#dark-speckles-in-sunlight).
 - **Builds.** A release build of `kits` uses too much memory. It puts every piece and start in one program.
 - [Map and startup timings](docs/benchmarks/2026-12-28-streamed-walks.md) on the M5 Pro
-  - **Plain pictures.** Inspect command recording first. Picture work at p95 took 19.85 ms against 16.6 ms.
-  - **Town steps.** Profile the step applying one arrival. Cell changes added 5.93 ms at p99 against 4 ms.
+  - **Plain pictures.** Rebuild the draw lists of only the cells that changed. The
+    [continuous walk](docs/benchmarks/2026-12-28-walk-frame-times.md) separates those pictures from the rest.
+  - **Town steps.** Check the cost of applying an arrival on larger maps with many moving obstacles.
   - **First response without a map.** Separate process startup from connection time. The 2.4% rise exceeded 1.4% noise.
-- **Pictures.** Mist and clouds of air that cast a shadow. Smoke and other particles can.
+- **Pictures.** Shadows from cloud cover over the land. Local patches of
+  [mist](docs/recipes/mist-shadows.md) and smoke already cast shadows.
 - **Ears and hands.** The sounds, the music and the feel of the pieces have been measured and played by bots, but
   nobody has listened to them or played with their own hands yet.
 - **Sound.** Doppler in the mixer, and sound that comes through a door from its side.
-- **Models.** Coarser versions of leaves, and of faces without smooth normals. Pictures in blocks for
-  phones (ASTC), beside BC5 and BC7.
+- **Models.** Coarser versions of leaves, and of faces without smooth normals.
 - **Localisation and accessibility:** string tables, screen readers, right-to-left text.
 - **Input:** touch, and rumble on macOS. Texts of the ready page with keys in other languages.
 
@@ -42,7 +43,8 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 - [Multiplayer](docs/Multiplayer.md) across separate networks and operating systems. Verify real router changes,
   blocked UDP and relay outages. [Prediction](docs/Prediction.md) on moving supports needs support history.
 - Light that goes from wall to wall while the walls move. `probes` works it out for what stands still, and the air and
-  particles still take the light from everywhere. Ray tracing, upscaling.
+  particles still take the light from everywhere. Use [ray queries](docs/recipes/ray-scene.md)
+  for reflections and shadows. Enlarge pictures with motion vectors.
 - **Depth pyramid.** Reconsider only when hidden objects still cost more than 15% of GPU time.
   [On the town walk](docs/benchmarks/2026-12-28-map-visibility.md), room clipping and a small
   depth grid together removed 91% of the camera triangles in direct draws and 79%

@@ -60,9 +60,9 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 - `NavMap::new(settings, width, cells)` takes metres and known `[X, Z]` coordinates. `map.tile_count(cell)` gives
   the work to schedule. On workers call `map.prepare(cell, pieces, links)` with all geometry in `map.bounds(cell)`,
   including the margin from neighbours. Give each link to one cell. Clones share prepared work by input hash.
-- On `map.mesh()` call `install` or `install_prefix` at planned ticks. `uninstall` removes a cell and its links.
-  For a changing world use `prepare_scenery` and `mesh.stream(key, &map, prefixes)` with all current counts together.
-  `edit_stream` changes ground across cell edges, links and costs while keeping the prepared inputs intact.
+- `map.mesh()` accepts `install`, `install_prefix` and `uninstall`. Use `prepare_scenery` for a changing world.
+  Give `mesh.stream` the current prefixes and `edit_stream` any live edits to ground, links or costs.
+  To join once, use `mesh.plan_stream`, then `mesh.change(plan.edit(...))`. A stale plan leaves the mesh intact.
 - `coarse_path` follows sides of known cells. Until the ground arrives walkers go to the edge and wait in
   `Approaching(NoPath::Unloaded)` even without `approach`. The next install makes them look again.
 - Saves keep cell hashes, counts and edits. With `load_with` give the reader an `Arc<NavMap>` holding weak references

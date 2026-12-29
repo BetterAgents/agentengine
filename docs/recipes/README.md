@@ -53,6 +53,9 @@ Then the lines, in blocks:
 - `sh` with `agentengine run "..."` is the proof. It needs an `expect` or an `until`, and has one `shot` where there is
   something to see. More than one such line is allowed, each with a new game. With `let` and `$x` the script stands in
   single quotes, because a shell takes `$x` for its own between double ones.
+- Aim the picture at the detail the recipe explains. For instance, [light in rooms](light-in-rooms.md) sets
+  `--eye` and `--target`. The proof checks the camera even without a graphics card. With `PICTURES` it uses
+  that camera and any `--overlay` on the shot.
 
 Rules:
 
