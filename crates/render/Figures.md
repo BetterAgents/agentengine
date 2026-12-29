@@ -77,7 +77,9 @@ differ in their materials. A shader of the game works on a figure like on any me
 - A figure takes 40 bytes on the card for each vertex.
 - `models::skin` blends up to four joints linearly. `models::skin_with(&model, &materials, Skinning::Mixed, 8)?` takes
   up to eight, and dual quaternions along a bone, so that a twisted arm keeps its width. `Skinning::Dual` uses them
-  everywhere. Choose this when loading: a skin cannot change it.
+  everywhere. Choose this when loading: a skin cannot change it. Linear stays the best for models painted for it, see
+  [when to take which](../animation/Moving.md#arms-that-twist-and-models-with-many-joints). `agentengine-game` reads
+  `skin` and `joints` from the graph.
 - A vertex without any weight follows joint 0.
 
 Apple M5 Pro, `cargo run --release -p agentengine-render --example figures -- measure`:

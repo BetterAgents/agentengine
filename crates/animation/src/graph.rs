@@ -202,6 +202,7 @@ pub struct Figure {
     pub scale: f64,
     /// Degrees to the left. 180 for a model that faces +Z.
     pub turn: f64,
+    /// How the joints of a vertex are blended. `mixed` keeps the width of an arm that twists.
     #[reflect(added)]
     pub skin: twist::Skin,
     /// How many joints can move one vertex, 4 or 8.
