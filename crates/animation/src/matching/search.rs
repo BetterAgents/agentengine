@@ -176,16 +176,28 @@ impl Motions {
     /// for the lanes 15, 16, 21 and 22 plus twice the `third` from 0. It then comes further along its recording in the
     /// same time, on the same bends. Longer steps instead would make a brake look like a walk.
     fn way(&self, i: usize, third: usize, haste: f64) -> [i64; 4] {
-        let lanes = [15, 16, 21, 22].map(|lane| lane + 2 * third);
+        let turned = real::sincosf(-self.frames[i].yaw);
+        let ([x, z], yaw) = self.place(i, third, haste, turned);
+        let [s, c] = self.facing(i, third, yaw);
+        [x, z, s, c]
+    }
+
+    /// The first half of [`Self::way`], which takes less time, and the yaw for the second unless that is recorded.
+    fn place(&self, i: usize, third: usize, haste: f64, turned: (f32, f32)) -> ([i64; 2], Option<f32>) {
+        let lanes = [15, 16].map(|lane| lane + 2 * third);
         if haste == 1. {
-            return lanes.map(|lane| self.features[i][lane].into());
+            return (lanes.map(|lane| self.features[i][lane].into()), None);
         }
-        let start = &self.frames[i];
         let (root, yaw) = self.later(i, 10. * (third + 1) as f64 * haste);
-        let [x, z] = self.offset(i, root, real::sincosf(-start.yaw));
-        let (s, c) = real::sincosf(yaw - start.yaw);
-        let place = [x, z, -s, -c];
-        std::array::from_fn(|k| self.lane(lanes[k], place[k]).into())
+        let [x, z] = self.offset(i, root, turned);
+        ([self.lane(lanes[0], x).into(), self.lane(lanes[1], z).into()], Some(yaw))
+    }
+
+    fn facing(&self, i: usize, third: usize, yaw: Option<f32>) -> [i64; 2] {
+        let lanes = [21, 22].map(|lane| lane + 2 * third);
+        let Some(yaw) = yaw else { return lanes.map(|lane| self.features[i][lane].into()) };
+        let (s, c) = real::sincosf(yaw - self.frames[i].yaw);
+        [self.lane(lanes[0], -s).into(), self.lane(lanes[1], -c).into()]
     }
 
     /// How far a place is to the side and back from that of a row, with the sine and cosine of its yaw turned back.
@@ -387,21 +399,33 @@ impl Motions {
     pub(super) fn cost(&self, query: &[i16; 32], i: usize, (speed, speeds): (f64, &Speeds), limit: i64) -> i64 {
         let miss = |k: usize, x: i64| (i64::from(query[k]) - x).pow(2);
         let row = &self.features[i];
-        // Where the feet are is the same at any speed. With the price of the speed it tells most rows apart.
-        let mut sum = (0..6).map(|k| miss(k, row[k].into())).sum::<i64>() + speeds.price(i, speed);
+        // Where the feet are is the same at any speed, and tells most rows apart.
+        let mut sum = apart(query, row, row);
+        if sum > limit {
+            return sum;
+        }
+        sum += speeds.price(i, speed);
         if sum > limit {
             return sum;
         }
         let haste = speeds.haste(i, speed);
-        sum += (6..15).map(|k| miss(k, self.quicker(k, row[k], haste))).sum::<i64>();
-        // The end of the second tells the most.
+        for k in 6..15 {
+            sum += miss(k, self.quicker(k, row[k], haste));
+        }
+        if sum > limit {
+            return sum;
+        }
+        let turned = real::sincosf(-self.frames[i].yaw);
+        // The end of the second tells the most, and the place more than the heading.
         for third in [2, 1, 0] {
+            let lane = 2 * third;
+            let ([x, z], yaw) = self.place(i, third, haste, turned);
+            sum += miss(15 + lane, x) + miss(16 + lane, z);
             if sum > limit {
                 break;
             }
-            let [x, z, sin, cos] = self.way(i, third, haste);
-            let lane = 2 * third;
-            sum += miss(15 + lane, x) + miss(16 + lane, z) + miss(21 + lane, sin) + miss(22 + lane, cos);
+            let [s, c] = self.facing(i, third, yaw);
+            sum += miss(21 + lane, s) + miss(22 + lane, c);
         }
         sum
     }
@@ -413,8 +437,11 @@ impl Motions {
             let x = i64::from(query[k]);
             (x - x.max(from).min(to)).pow(2)
         };
-        let feet: i64 = (0..6).map(|k| miss(k, low[k].into(), high[k].into())).sum();
-        let mut sum = feet + span.price(speed);
+        let mut sum = apart(query, low, high);
+        if sum > limit {
+            return sum;
+        }
+        sum += span.price(speed);
         if sum > limit {
             return sum;
         }
@@ -471,9 +498,6 @@ impl Motions {
         // Every row in a box is at least as far as its nearest point. Include the first index in the
         // comparison: the current frame can be later than a tying row in a box we have yet to visit.
         let look = |start: usize, mut best: (i64, usize)| {
-            if (large(start, best.0), start) >= best {
-                return best;
-            }
             for first in (start..(start + LARGE).min(n)).step_by(SMALL) {
                 if (small(first, best.0), first) >= best {
                     continue;
@@ -490,10 +514,14 @@ impl Motions {
         };
         // Look first where the best row can be nearest. Then most other boxes cannot hold a better one, and few rows
         // have to be worked out at their speed.
+        let mut bounds = Vec::new();
         if speed.is_some() {
-            let nearest = (0..n)
-                .step_by(LARGE)
-                .fold((best.0, usize::MAX), |least, start| least.min((large(start, least.0), start)));
+            let mut nearest = (best.0, usize::MAX);
+            bounds.extend((0..n).step_by(LARGE).map(|start| {
+                let least = large(start, nearest.0);
+                nearest = nearest.min((least, start));
+                least
+            }));
             if nearest.1 != usize::MAX {
                 best = look(nearest.1, best);
             }
@@ -502,7 +530,11 @@ impl Motions {
             if (0, start) >= best {
                 break;
             }
-            best = look(start, best);
+            // The first bound may have ended early, so it only tells which boxes are out.
+            let out = bounds.get(start / LARGE).is_some_and(|&least| (least, start) >= best);
+            if !out && (large(start, best.0), start) < best {
+                best = look(start, best);
+            }
         }
         (best.1 != usize::MAX).then_some(best.1 as u32)
     }
@@ -514,6 +546,18 @@ fn distance(query: &[i16; 32], row: &[i16; 32]) -> i64 {
     let mut sum = 0;
     for i in 0..32 {
         let d = i64::from(query[i]) - i64::from(row[i]);
+        sum += d * d;
+    }
+    sum
+}
+
+/// The same from where the feet are to the nearest point between two rows.
+#[inline]
+fn apart(query: &[i16; 32], low: &[i16; 32], high: &[i16; 32]) -> i64 {
+    let mut sum = 0;
+    for i in 0..6 {
+        let near = query[i].max(low[i]).min(high[i]);
+        let d = i64::from(query[i]) - i64::from(near);
         sum += d * d;
     }
     sum
