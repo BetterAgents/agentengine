@@ -32,6 +32,9 @@ toml = { version = "1", default-features = false, features = ["std", "parse", "s
 # The pictures of the kits.
 zune-jpeg = "0.5"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation"] }
 

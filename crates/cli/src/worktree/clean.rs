@@ -145,13 +145,13 @@ fn no_mounts(_: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A case-folding file system can spell a directory differently in mountinfo.
-/// Check the mount of each open directory against the checkout before descending.
+/// A case-folding file system can spell a path differently in mountinfo.
+/// Linux can bind a single file as well as a directory.
 #[cfg(target_os = "linux")]
-fn mount_id(path: &Path) -> Result<u64> {
+fn mount_id(path: &Path, data: &Metadata) -> Result<u64> {
     use std::os::fd::AsRawFd;
-    let folder = File::open(path).map_err(|e| Problem::file(path, &e))?;
-    let info = format!("/proc/self/fdinfo/{}", folder.as_raw_fd());
+    let entry = open_entry(path, data, true)?;
+    let info = format!("/proc/self/fdinfo/{}", entry.as_raw_fd());
     fs::read_to_string(info).ok().and_then(|text| mount_number(&text)).ok_or_else(|| {
         Problem::no(format!("cannot check the mount of {}", path.display())).fix("check access to /proc/self/fdinfo")
     })
@@ -185,6 +185,27 @@ fn checked(path: &Path) -> Result<Metadata> {
     Ok(data)
 }
 
+/// Refuse a replacement between symlink_metadata and open. With O_PATH,
+/// O_NOFOLLOW opens the link itself, so compare the descriptor before using it.
+fn open_entry(path: &Path, before: &Metadata, _path_only: bool) -> Result<File> {
+    let mut options = File::options();
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mode = if _path_only { libc::O_PATH } else { libc::O_NONBLOCK };
+        options.custom_flags(libc::O_NOFOLLOW | mode);
+    }
+    let fail = |e| Problem::file(path, &e);
+    let file = options.read(true).open(path).map_err(fail)?;
+    let after = file.metadata().map_err(fail)?;
+    if linked(&after) || !same_entry(before, &after) {
+        return Err(
+            Problem::no(format!("{} changed while opening it", path.display())).fix("try again when the build is idle")
+        );
+    }
+    Ok(file)
+}
+
 /// A build or checkout marker can be replaced while its locks are still open.
 fn same_entry(before: &Metadata, after: &Metadata) -> bool {
     #[cfg(unix)]
@@ -211,7 +232,7 @@ impl Build {
         let data = checked(path)?;
         old(path, &data, now)?;
         #[cfg(target_os = "linux")]
-        if data.is_dir() && mount_id(path)? != self.mount {
+        if mount_id(path, &data)? != self.mount {
             return Err(Problem::no("a file system is mounted in the build folder").fix("choose another build"));
         }
         Ok(data)
@@ -225,7 +246,10 @@ fn old_build(target: &Path, mut remember: impl FnMut(PathBuf, Metadata)) -> Resu
         bytes: 0,
         locks: Vec::new(),
         #[cfg(target_os = "linux")]
-        mount: mount_id(target.parent().unwrap_or(target))?,
+        mount: {
+            let checkout = target.parent().unwrap_or(target);
+            mount_id(checkout, &checked(checkout)?)?
+        },
     };
     let mut open = vec![target.to_owned()];
     let mut tagged = false;
@@ -245,13 +269,14 @@ fn old_build(target: &Path, mut remember: impl FnMut(PathBuf, Metadata)) -> Resu
         } else {
             build.bytes = build.bytes.saturating_add(data.len());
             if path.ends_with(".cargo-lock") || path.ends_with(".cargo-build-lock") {
-                let lock = File::open(&path).map_err(fail)?;
+                let lock = open_entry(&path, &data, false)?;
                 lock.try_lock().map_err(|_| {
                     Problem::no(format!("a build holds {}", path.display())).fix("let Cargo finish first")
                 })?;
                 build.locks.push(lock);
             } else if path == target.join("CACHEDIR.TAG") && data.len() < 4096 {
-                tagged = fs::read_to_string(&path).map_err(fail)?.lines().next() == kept::TAG.lines().next();
+                let file = open_entry(&path, &data, false)?;
+                tagged = std::io::read_to_string(file).map_err(fail)?.lines().next() == kept::TAG.lines().next();
             }
         }
         remember(path, data);
@@ -349,7 +374,8 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
                     Problem::no("the worktree or build changed during the check").fix("try again when it is idle")
                 );
             }
-            Ok(())
+            // A ticket can arrive while Git checks the checkout.
+            idle(&one.place, &line(&context.folder)?)
         };
         unchanged()?;
         let lock = exclusive(&one.place)?;
@@ -358,17 +384,19 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         build.locks.push(lock);
         // Git can still switch or lock this checkout while we walk a large build.
         unchanged()?;
-        idle(&one.place, &line(&context.folder)?)?;
-        // Git ignores build output. A write deep in the tree need not change
-        // the target folder. Check children before their parents, still locked.
+        // Git ignores build output. Recheck in walk order so a directory
+        // replaced by a link is rejected before any path beneath it.
         let now = SystemTime::now();
-        for (path, before) in entries.into_iter().rev() {
+        for (path, before) in entries {
             let after = build.entry(&path, now)?;
             if !same_entry(&before, &after) || before.len() != after.len() {
                 return Err(Problem::no(format!("{} changed during the check", path.display()))
                     .fix("try again when the build is idle"));
             }
         }
+        // The second walk can take time too. Check Git and the line again
+        // with the checkout and Cargo locks held through deletion.
+        unchanged()?;
         no_mounts(&target)?;
         Ok(build)
     };
@@ -448,7 +476,7 @@ fn bind_mounts_inside_a_build_are_boundaries_even_on_the_same_device() {
 
 #[cfg(test)]
 #[test]
-fn a_directory_needs_one_unambiguous_mount_number() {
+fn an_entry_needs_one_unambiguous_mount_number() {
     assert_eq!(mount_number("pos:\t0\nflags:\t0100000\nmnt_id:\t74\nino:\t19\n"), Some(74));
     for bad in ["", "ino:\t19\n", "mnt_id:\tbad\n", "mnt_id: 1\nmnt_id: 2\n"] {
         assert_eq!(mount_number(bad), None);
@@ -461,11 +489,34 @@ fn a_different_mount_is_refused_even_if_the_path_check_misses_it() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("Target/debug/linked");
     fs::create_dir_all(&dir).unwrap();
-    let mut build = Build { bytes: 0, locks: Vec::new(), mount: mount_id(root.path()).unwrap() };
-    let later = dir.metadata().unwrap().modified().unwrap() + DAY;
-    assert!(same_disk(root.path(), &dir));
-    build.entry(&dir, later).unwrap();
-    // Model a bind on the same device, where only the mount number differs.
-    build.mount ^= 1;
-    assert!(build.entry(&dir, later).unwrap_err().cause.contains("mounted in the build folder"));
+    let file = dir.with_file_name("bound.o");
+    fs::write(&file, "original").unwrap();
+    let mount = mount_id(root.path(), &checked(root.path()).unwrap()).unwrap();
+    for path in [&dir, &file] {
+        let later = path.metadata().unwrap().modified().unwrap() + DAY;
+        assert!(same_disk(root.path(), path));
+        let mut build = Build { bytes: 0, locks: Vec::new(), mount };
+        build.entry(path, later).unwrap();
+        // Model a bind on the same device, where only the mount number differs.
+        build.mount ^= 1;
+        assert!(build.entry(path, later).unwrap_err().cause.contains("mounted in the build folder"));
+    }
+    assert_eq!(fs::read_to_string(file).unwrap(), "original");
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn a_link_replacing_a_checked_file_cannot_redirect_an_open_to_the_same_inode() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("artifact");
+    let moved = root.path().join("moved");
+    fs::write(&path, "keep").unwrap();
+    let before = checked(&path).unwrap();
+    fs::rename(&path, &moved).unwrap();
+    symlink(&moved, &path).unwrap();
+    // Following the link would give precisely the metadata we expected.
+    assert!(mount_id(&path, &before).is_err());
+    assert!(open_entry(&path, &before, false).is_err());
+    assert_eq!(fs::read_to_string(moved).unwrap(), "keep");
 }
