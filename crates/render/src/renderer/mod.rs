@@ -509,7 +509,7 @@ impl ScenePass {
                 &self.quality,
                 &mut cache.programs,
                 &mut cache.textures,
-                Some((self, revisions)),
+                Some(materials::Previous::Shared(self, revisions)),
             )?;
         }
         let previous = Some(&self.world);
@@ -539,7 +539,7 @@ impl ScenePass {
         batch: Batch,
         cache: &mut device::Resources,
         quality: Quality,
-        shared: Option<(&Self, &[u64])>,
+        shared: Option<materials::Previous<'_>>,
     ) -> Result<Self> {
         let shaders = cache.shaders.as_path();
         gpu.poll()?;

@@ -116,7 +116,7 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 17] = [
+pub const OVERLAYS: [&str; 18] = [
     "names",
     "bounds",
     "axes",
@@ -134,6 +134,7 @@ pub const OVERLAYS: [&str; 17] = [
     "motion",
     "rays",
     "sound",
+    "textures",
 ];
 /// What a person sees with F3, one after the other.
 pub const STAGES: [&[&str]; 2] = [&["names", "bounds"], &["physics", "nav", "bones", "lights"]];
@@ -1034,6 +1035,7 @@ pub struct Painter {
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
+    warned_astc: bool,
     library: u32,
     /// Of pictures beside the window, by their size.
     targets: Vec<([u32; 2], Texture)>,
@@ -1074,6 +1076,11 @@ fn scene_size([w, h]: [u32; 2], height: u32) -> [u32; 2] {
     [width.max(1) as u32, height]
 }
 
+fn astc_fallback() -> Fault {
+    Fault::new("warning: This card cannot read ASTC. Textures use decoded RGBA8")
+        .fix("Export on this system or remove the small compression rule from assets.toml")
+}
+
 impl Painter {
     pub fn new(gpu: Arc<Gpu>, root: &std::path::Path, fine: bool) -> Result<Self> {
         Ok(Self {
@@ -1083,6 +1090,7 @@ impl Painter {
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
+            warned_astc: false,
             library: 0,
             targets: Vec::new(),
             seconds: HashMap::new(),
@@ -1271,6 +1279,12 @@ impl Painter {
                 (Painted::Flat, view, wgpu::LoadOp::Clear(clear))
             }
         };
+        if !self.warned_astc
+            && !self.gpu.supports_astc()
+            && self.renderer.as_ref().and_then(Renderer::astc_bytes).is_some()
+        {
+            self.warn_astc(&composer.library);
+        }
         let art = composer.library.art();
         let shot = picture.plane(live, &art);
         let mut spray = match picture.flat_eye() {
@@ -1405,6 +1419,11 @@ impl Painter {
         Ok(all)
     }
 
+    fn warn_astc(&mut self, library: &Library) {
+        self.warned_astc = true;
+        library.fault(astc_fallback());
+    }
+
     /// Give the canvas its pictures, and the pictures their size.
     fn register(&mut self, picture: &mut Composed, library: &Library) -> Result<()> {
         // Pictures of saved games come and go with their page.
@@ -1428,6 +1447,13 @@ impl Painter {
                     let [width, height] = texture.size();
                     let image = Image::new(file.as_str(), width, height);
                     self.pass.image(&self.gpu, image.clone(), &upload(&self.gpu, &texture)?)?;
+                    if !self.warned_astc
+                        && !self.gpu.supports_astc()
+                        && let Texture::Image(p) | Texture::Mipmapped(p, _) = &texture
+                        && matches!(p.format, agentengine_render::Format::Astc4 | agentengine_render::Format::Astc6)
+                    {
+                        self.warn_astc(library);
+                    }
                     Some(image)
                 }
             };
@@ -1556,6 +1582,12 @@ impl Painter {
             if let Some(renderer) = &self.renderer {
                 value["scene_size"] = json!([renderer.width, renderer.height]);
                 value["mesh_bytes"] = renderer.mesh_bytes().into();
+                if let Some((stored, resident)) = renderer.astc_bytes() {
+                    value["astc"] = json!({"stored_bytes": stored, "resident_bytes": resident});
+                    if !self.gpu.supports_astc() {
+                        value["astc"]["fault"] = json!(astc_fallback());
+                    }
+                }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
                 if let Some(report) = renderer.streamed() {
@@ -1709,6 +1741,125 @@ fn cut(canvas: &mut Canvas, at: usize) -> Canvas {
     above
 }
 
+fn canvas_rgba(pixels: &agentengine_render::Pixels, levels: u32, limit: u32) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let [width, height, _] = pixels.size;
+    if pixels.kind != agentengine_render::TextureKind::D2 || width.max(height) > limit {
+        return Err(Fault::new("The canvas needs a single picture that fits the graphics card")
+            .fix(format!("Use one layer no wider or taller than {limit} pixels")));
+    }
+    pixels.rgba8(levels)
+}
+
+#[cfg(test)]
+fn read_level(gpu: &Gpu, blit: &wgpu::util::TextureBlitter, texture: &wgpu::Texture, level: u32) -> Result<Vec<u8>> {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let size = texture.size().mip_level_size(level, wgpu::TextureDimension::D2);
+    let target = agentengine_gpu::texture(
+        &gpu.device,
+        "canvas",
+        size,
+        OUTPUT,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    blit.copy(&gpu.device, &mut encoder, &view, &target.create_view(&Default::default()));
+    gpu.submit(encoder)?;
+    gpu.arrived(gpu.bring(&target)?)
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn cooked_cutouts_keep_every_level_on_the_card_and_when_unpacked() -> Result<()> {
+    use agentengine_assets::{Assets, Format, Root, TextureTarget, cook_for};
+    let root = tempfile::tempdir()?;
+    let input = root.path().join("source");
+    let cooked = root.path().join("cooked");
+    std::fs::create_dir(&input)?;
+    std::fs::write(input.join("assets.toml"), "texture = [{ files = ['bars.svg'], compress = 'small' }]")?;
+    std::fs::write(
+        input.join("bars.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+        <path d="M0 0h4v24H0zM8 0h4v24H8zM16 0h4v24h-4z" fill="green"/></svg>"#,
+    )?;
+    let target = TextureTarget { astc: true, bc: false };
+    let report = cook_for(&[Root::new("", input)], &cooked, target)?;
+    assert!(report.faults.is_empty(), "{:?}", report.faults);
+    let bars = Assets::open(cooked)?.get::<agentengine_assets::Texture>("bars.svg")?;
+    assert_eq!((bars.format, bars.levels), (Format::Astc6, 5));
+    let mut gpu = Gpu::headless()?;
+    let blit = gpu.blitter(OUTPUT);
+    let mut renderer =
+        Renderer::new(&gpu, "built in", Quality { size: [32, 32], shadow_size: 64, ..Default::default() })?;
+    for native in [true, false] {
+        if native && !gpu.supports_astc() {
+            continue;
+        }
+        if !native {
+            gpu.features.remove(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        }
+        let image = agentengine_render::models::texture(&bars)?;
+        let texture = renderer.texture(&gpu, &image)?;
+        assert_eq!(matches!(texture.format(), wgpu::TextureFormat::Astc { .. }), native);
+        for level in 0..bars.levels {
+            let sampled = read_level(&gpu, &blit, &texture, level)?;
+            let decoded = bars.rgba(0, level);
+            assert_eq!(sampled.len(), decoded.len());
+            for (i, (pixel, expected)) in sampled.chunks_exact(4).zip(decoded.chunks_exact(4)).enumerate() {
+                let x = i % (24 >> level);
+                let alpha = if level >= 3 {
+                    128
+                } else if x & (4 >> level) == 0 {
+                    255
+                } else {
+                    0
+                };
+                assert_eq!((pixel[3], expected[3]), (alpha, alpha), "{native} {level} {i}");
+                assert!(pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= u8::from(native)));
+            }
+        }
+    }
+    gpu.check()
+}
+
+#[test]
+fn canvas_checks_and_decodes_every_level_of_bc_and_astc_pictures() -> Result<()> {
+    use agentengine_render::{Format, Pixels, TextureKind};
+    let mut gpu = Gpu::headless()?;
+    gpu.features.remove(wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let blit = gpu.blitter(OUTPUT);
+    // Solid red. The BC7 mode 6 endpoints share the low bit of all four channels.
+    let bc3 = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0xf8, 0, 0, 0, 0, 0, 0];
+    let bc7 = [0xc0, 255, 31, 0, 0, 0, 0xfe, 255, 1, 0, 0, 0, 0, 0, 0, 0];
+    let astc = [0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255];
+    for (format, block) in [(Format::Bc3, bc3), (Format::Bc7, bc7), (Format::Astc4, astc), (Format::Astc6, astc)] {
+        let n = format.block();
+        let p = Pixels { size: [n, n, 1], kind: TextureKind::D2, format, bytes: block.repeat(3) };
+        let red = if format == Format::Bc7 { [255, 1, 1, 255] } else { [255, 0, 0, 255] };
+        let expected = red.repeat((n * n + n * n / 4 + 1) as usize);
+        assert_eq!(&*canvas_rgba(&p, 3, n)?, expected);
+        assert!(canvas_rgba(&p, 3, n - 1).is_err());
+        let texture = upload(&gpu, &Texture::mipmapped(p, 3)?)?;
+        for level in 0..3 {
+            let size = texture.size().mip_level_size(level, wgpu::TextureDimension::D2);
+            assert_eq!(read_level(&gpu, &blit, &texture, level)?, red.repeat((size.width * size.height) as usize));
+        }
+        let mut p = Pixels { size: [n, n, 1], kind: TextureKind::D2, format, bytes: block.repeat(3) };
+        p.bytes.pop();
+        assert!(canvas_rgba(&p, 3, n).is_err());
+        p.format = Format::Rgba8;
+        p.bytes = expected;
+        assert!(matches!(canvas_rgba(&p, 3, n)?, std::borrow::Cow::Borrowed(_)));
+        p.bytes.push(0);
+        assert!(upload(&gpu, &Texture::Mipmapped(Arc::new(p), 3)).is_err());
+    }
+    gpu.check()
+}
+
 fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
     let (pixels, levels) = match texture {
         Texture::Image(pixels) => (pixels, 1),
@@ -1716,6 +1867,7 @@ fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
         _ => return Err(Fault::new("this is no picture")),
     };
     let [width, height, _] = pixels.size;
+    let rgba = canvas_rgba(pixels, levels, gpu.device.limits().max_texture_dimension_2d)?;
     let made = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("canvas picture"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1730,10 +1882,10 @@ fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
     let mut start = 0;
     for level in 0..levels {
         let (w, h) = ((width >> level).max(1), (height >> level).max(1));
-        let bytes = (w * h * 4) as usize;
+        let bytes = w as usize * h as usize * 4;
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo { mip_level: level, ..made.as_image_copy() },
-            &pixels.bytes[start..start + bytes],
+            &rgba[start..start + bytes],
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );

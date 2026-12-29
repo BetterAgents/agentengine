@@ -7,7 +7,7 @@
 use crate::assets::Asset;
 use crate::manifest::Kind;
 use crate::recipe::{Compress, TextureSettings};
-use crate::{blob, blocks, dds, svg};
+use crate::{TextureTarget, astc, blob, blocks, dds, svg};
 use agentengine_core::{Fault, Rect2i, Result, Vec2i};
 use indexmap::IndexMap;
 use pnblock::Effort;
@@ -25,15 +25,30 @@ pub enum Format {
     Bc5,
     /// Colors in blocks of 16 bytes.
     Bc7,
+    /// LDR colour, 16 bytes per 4 x 4 or 6 x 6 texels.
+    Astc4,
+    Astc6,
 }
 
 impl Format {
+    /// Texels along each side of a block, or one for uncompressed pixels.
+    pub fn block(self) -> u32 {
+        match self {
+            Self::Rgba8 => 1,
+            Self::Bc3 | Self::Bc5 | Self::Bc7 | Self::Astc4 => 4,
+            Self::Astc6 => 6,
+        }
+    }
+
+    pub(crate) fn is_astc(self) -> bool {
+        matches!(self, Self::Astc4 | Self::Astc6)
+    }
+
     /// Bytes of one row of texels or blocks, and the number of such rows.
     pub fn rows(self, width: u32, height: u32) -> (usize, usize) {
-        match self {
-            Self::Rgba8 => (width as usize * 4, height as usize),
-            Self::Bc3 | Self::Bc5 | Self::Bc7 => (width.div_ceil(4) as usize * 16, height.div_ceil(4) as usize),
-        }
+        let side = self.block();
+        let unit = if side == 1 { 4 } else { 16 };
+        (width.div_ceil(side) as usize * unit, height.div_ceil(side) as usize)
     }
 
     pub(crate) fn size(self, width: u32, height: u32) -> usize {
@@ -126,6 +141,14 @@ impl Texture {
                 && inside(from.x(), size.x(), self.width)
                 && inside(from.y(), size.y(), self.height)
         };
+        let block = self.format.block();
+        if self.format.is_astc() && (!self.width.is_multiple_of(block) || !self.height.is_multiple_of(block)) {
+            return Err(Fault::new(format!(
+                "{} x {} does not fit {block} x {block} ASTC blocks",
+                self.width, self.height
+            ))
+            .fix("cook this texture again with both sides divisible by the block size"));
+        }
         if let Some((name, _)) = self.regions.iter().find(|(_, region)| !fits(region)) {
             return Err(Fault::new(format!("{name} lies outside the texture")).fix("cook the assets again"));
         }
@@ -138,16 +161,31 @@ impl Texture {
     }
 
     /// Model images use blocks only when large enough and accurate enough.
-    fn compressed(self, compress: Compress, automatic: bool, effort: Effort) -> Result<Self> {
+    pub(crate) fn compressed(
+        self,
+        compress: Compress,
+        automatic: bool,
+        effort: Effort,
+        target: TextureTarget,
+    ) -> Result<Self> {
+        let texels = self.width as usize * self.height as usize;
         let format = match compress {
             Compress::None => return Ok(self),
+            Compress::Small => {
+                if automatic && texels < LARGE {
+                    return Ok(self);
+                }
+                return match astc::small(&self, target, effort)? {
+                    Some((format, data)) => Self { format, data, ..self }.checked(),
+                    None => Ok(self),
+                };
+            }
             Compress::Sky if self.width != self.height * 2 || self.width < 1024 || !self.height.is_multiple_of(4) => {
                 return Ok(self);
             }
             Compress::Color | Compress::Sky => Format::Bc7,
             Compress::Normal => Format::Bc5,
         };
-        let texels = self.width as usize * self.height as usize;
         let fits = self.width.is_multiple_of(4) && self.height.is_multiple_of(4);
         if automatic && (texels < LARGE || !fits) {
             return Ok(self);
@@ -191,7 +229,11 @@ impl Asset for Texture {
     fn decode(_path: &str, bytes: &[u8]) -> Result<Self> {
         let (mut texture, data): (Self, _) = blob::unpack(bytes)?;
         texture.data = data;
-        texture.checked()
+        let texture = texture.checked()?;
+        if texture.format.is_astc() {
+            astc::check(texture.format, &texture.data)?;
+        }
+        Ok(texture)
     }
 }
 
@@ -201,16 +243,16 @@ pub(crate) fn cook(name: &str, bytes: &[u8], settings: &TextureSettings) -> Resu
         return dds::read(bytes);
     }
     let (width, height, data) = pixels(name, bytes, settings)?;
-    prepare(width, height, data, settings)?.compressed(settings.compress, false, settings.effort)
+    prepare(width, height, data, settings)?.compressed(settings.compress, false, settings.effort, settings.target)
 }
 
 /// A picture inside a model may have more than eight bits per channel. Round it while
 /// converting the decoded image to RGBA, and keep the same size limits as for a file.
-pub(crate) fn embedded(bytes: &[u8], compress: Compress, effort: Effort) -> Result<Texture> {
+pub(crate) fn embedded(bytes: &[u8], compress: Compress, effort: Effort, target: TextureTarget) -> Result<Texture> {
     let image = decode(bytes)?;
     let (width, height) = (image.width(), image.height());
     let settings = TextureSettings { alpha_border: image.color().has_alpha(), ..TextureSettings::default() };
-    prepare(width, height, rgba(image, true), &settings)?.compressed(compress, true, effort)
+    prepare(width, height, rgba(image, true), &settings)?.compressed(compress, true, effort, target)
 }
 
 fn prepare(width: u32, height: u32, mut data: Vec<u8>, settings: &TextureSettings) -> Result<Texture> {
@@ -463,7 +505,7 @@ mod tests {
         rgb.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let file = bytes.get_ref();
         let (_, _, expected) = picture("sheet.png", file).unwrap();
-        let model = embedded(file, Compress::None, Effort::Default).unwrap();
+        let model = embedded(file, Compress::None, Effort::Default, TextureTarget::DESKTOP).unwrap();
         let image = cook("sheet.png", file, &TextureSettings::default()).unwrap();
         assert_eq!(model.level(0, 0), expected);
         assert_eq!(image.data, model.data);
@@ -488,7 +530,7 @@ mod tests {
         deep.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let bytes = png.into_inner();
         assert!(picture("deep.png", &bytes).unwrap_err().cause.contains("8 bits"));
-        let embedded = embedded(&bytes, Compress::None, Effort::Default).unwrap();
+        let embedded = embedded(&bytes, Compress::None, Effort::Default, TextureTarget::DESKTOP).unwrap();
         assert_eq!(embedded.level(0, 0), [0, 128, 255, 255, 0, 128, 255, 0]);
         assert_eq!(embedded.level(0, 1), [0, 128, 255, 128]);
     }
@@ -499,7 +541,10 @@ mod tests {
         image::GrayImage::new(WIDEST + 1, 1).write_to(&mut png, image::ImageFormat::Png).unwrap();
         let bytes = png.into_inner();
         let plain = picture("wide.png", &bytes).unwrap_err();
-        assert_eq!(embedded(&bytes, Compress::None, Effort::Default).unwrap_err().cause, plain.cause);
+        assert_eq!(
+            embedded(&bytes, Compress::None, Effort::Default, TextureTarget::DESKTOP).unwrap_err().cause,
+            plain.cause
+        );
     }
 
     #[test]
@@ -508,7 +553,8 @@ mod tests {
         assert_eq!(strip.levels, 5);
         assert_eq!(strip.data().len(), 4 * (17 + 8 + 4 + 2 + 1));
         assert_eq!(strip.level(0, 4), [50, 8, 8, 255]);
-        let tile = flat(12, 4, 50).compressed(Compress::Normal, false, Effort::Default).unwrap();
+        let tile =
+            flat(12, 4, 50).compressed(Compress::Normal, false, Effort::Default, TextureTarget::DESKTOP).unwrap();
         assert_eq!(tile.data().len(), 16 * (3 + 2 + 1 + 1));
         assert_eq!(tile.level(0, 3).len(), 16);
     }

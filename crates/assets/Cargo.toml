@@ -11,16 +11,22 @@ description = "Asset cooker, packed files and hot reload"
 [lints]
 workspace = true
 
+[features]
+# Only the cooker needs an encoder. Players can always read the resulting blocks.
+astc-encoder = ["dep:ktx-rs"]
+
 [dependencies]
 agentengine-core.workspace = true
 blake3.workspace = true
 bytemuck.workspace = true
 image.workspace = true
 indexmap = { workspace = true, features = ["serde"] }
+ktx-rs = { version = "=4.4.4", default-features = false, optional = true }
 lewton.workspace = true
 notify.workspace = true
 pnblock = "=0.1.0"
 resvg.workspace = true
+rusty_dds = { version = "=0.11.6", default-features = false, features = ["astc", "decode"] }
 serde.workspace = true
 serde_json.workspace = true
 zstd.workspace = true

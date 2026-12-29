@@ -7,11 +7,15 @@
 //!
 //! Cargo does not see that something was built in another place. What holds the old one is left out and built again,
 //! and the lists in which cargo names files by their whole path are written anew.
+mod clean;
+mod copy;
+
 use crate::calls;
 use crate::compile::many;
 use crate::kept::{self, names, real};
 use crate::out::Context;
 use crate::problem::{Kind, Problem, Result, closest};
+pub use clean::{clean, room};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -43,6 +47,8 @@ struct Unit {
 #[derive(Default)]
 struct Warm {
     bytes: u64,
+    shared: bool,
+    copy_seconds: f64,
     /// Such as `debug` or `windows/x86_64-pc-windows-msvc/debug`: the one that was built last.
     profile: String,
     /// The packages, those that take longest first.
@@ -53,10 +59,12 @@ struct Warm {
 }
 
 /// A git worktree. The first one of a repository has it.
+#[derive(PartialEq, Eq)]
 struct Worktree {
     place: PathBuf,
     commit: String,
     branch: Option<String>,
+    locked: bool,
 }
 
 impl Warm {
@@ -68,6 +76,7 @@ impl Warm {
 
 pub fn make(context: &mut Context, name: &str, branch: Option<String>) -> Result<()> {
     let here = top(&context.folder)?;
+    let _active = crate::turn::active(&here)?;
     let place = meant(context, &here, name);
     if place.exists() {
         let is_one = all(&here)?.iter().skip(1).any(|one| is_at(&one.place, &place));
@@ -114,7 +123,14 @@ pub fn make(context: &mut Context, name: &str, branch: Option<String>) -> Result
     if let Some(warm) = warm {
         let bytes = warm.bytes as f64;
         let size = if bytes < 1e9 { format!("{:.0} MB", bytes / 1e6) } else { format!("{:.1} GB", bytes / 1e9) };
-        text += &format!(", with {size} of builds, which take no space of their own until they change. ");
+        if warm.shared {
+            text += &format!(", with {size} of builds, which take no space of their own until they change. ");
+        } else {
+            text += &format!(
+                ". Copied {size} of builds in {:.2} s. This disk cannot share these files, so they take this space. ",
+                warm.copy_seconds
+            );
+        }
         let few = |all: &[String]| match all.split_at_checked(6) {
             Some((first, rest)) if !rest.is_empty() => format!("{} and {} more", first.join(", "), rest.len()),
             _ => all.join(", "),
@@ -127,7 +143,7 @@ pub fn make(context: &mut Context, name: &str, branch: Option<String>) -> Result
             let checked = few(&warm.checked);
             text += &format!(". Only checked here, so the first build compiles them with all they need: {checked}");
         }
-        value["built"] = json!({"bytes": warm.bytes, "profile": warm.profile, "seconds": warm.seconds,
+        value["built"] = json!({"bytes": warm.bytes, "shared":warm.shared, "copy_seconds":warm.copy_seconds, "profile": warm.profile, "seconds": warm.seconds,
             "again": warm.again, "checked": warm.checked});
     }
     let lines = [text].into_iter().chain(notes).collect();
@@ -139,25 +155,8 @@ pub fn remove(context: &mut Context, name: &str) -> Result<()> {
     let here = top(&context.folder)?;
     let mut all = all(&here)?;
     let main = all.remove(0).place;
-    let meant = meant(context, &here, name);
-    // The one that `make` has made with this name comes before others that are called the same.
-    let named: Vec<_> = all.iter().filter(|one| last(&one.place) == name).collect();
-    let one = match (all.iter().find(|one| is_at(&one.place, &meant)), &named[..]) {
-        (Some(one), _) => one,
-        (None, [one]) if !meant.exists() => one,
-        (None, []) => {
-            let known: Vec<String> = all.iter().map(|one| last(&one.place)).collect();
-            let known: Vec<&str> = known.iter().map(String::as_str).collect();
-            let fix = if known.is_empty() { "there is none to remove".to_owned() } else { closest(name, &known) };
-            return Err(Problem::usage(format!("there is no worktree `{name}` beside {}", main.display())).fix(fix));
-        }
-        (None, named) => {
-            let places: Vec<_> = named.iter().map(|one| one.place.display().to_string()).collect();
-            let fix = format!("say which one with its path: {}", places.join(" or "));
-            return Err(Problem::usage(format!("{} is no worktree", meant.display())).fix(fix));
-        }
-    };
-    let Worktree { place, commit, branch } = one;
+    let one = resolve(context, &here, &main, &all, name, false)?;
+    let Worktree { place, commit, branch, .. } = one;
     if real(place).is_some_and(|place| here.starts_with(place)) {
         let fix = format!("call it in {}", main.display());
         return Err(Problem::usage(format!("this is {} itself", place.display())).fix(fix));
@@ -206,6 +205,42 @@ pub fn remove(context: &mut Context, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Resolve a linked checkout, never the main one. Cleaning needs an unambiguous name even
+/// when one of two equally named worktrees happens to be beside this one.
+fn resolve<'a>(
+    context: &Context,
+    here: &Path,
+    main: &Path,
+    all: &'a [Worktree],
+    name: &str,
+    cleaning: bool,
+) -> Result<&'a Worktree> {
+    let meant = meant(context, here, name);
+    // The one that `make` has made with this name comes before others that are called the same.
+    let named: Vec<_> = all.iter().filter(|one| last(&one.place) == name).collect();
+    let beside = all.iter().find(|one| is_at(&one.place, &meant));
+    match (beside, &named[..]) {
+        (Some(one), _) if !cleaning || named.len() <= 1 => Ok(one),
+        (None, [one]) if fs::symlink_metadata(&meant).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => Ok(one),
+        (None, []) => {
+            let known: Vec<String> = all.iter().map(|one| last(&one.place)).collect();
+            let known: Vec<&str> = known.iter().map(String::as_str).collect();
+            let fix = if known.is_empty() { "there is none to remove".to_owned() } else { closest(name, &known) };
+            Err(Problem::usage(format!("there is no worktree `{name}` beside {}", main.display())).fix(fix))
+        }
+        (_, named) => {
+            let places: Vec<_> = named.iter().map(|one| one.place.display().to_string()).collect();
+            let fix = format!("say which one with its path: {}", places.join(" or "));
+            let message = if cleaning {
+                format!("the name `{name}` is ambiguous")
+            } else {
+                format!("{} is no worktree", meant.display())
+            };
+            Err(Problem::usage(message).fix(fix))
+        }
+    }
+}
+
 /// Where a worktree of this name is made: beside this one, or at a path.
 fn meant(context: &Context, here: &Path, name: &str) -> PathBuf {
     if name.contains(['/', '\\']) { context.folder.join(name) } else { here.with_file_name(name) }
@@ -219,15 +254,32 @@ fn is_at(place: &Path, meant: &Path) -> bool {
     place == meant || whole(place).is_some_and(|place| whole(meant) == Some(place))
 }
 fn all(here: &Path) -> Result<Vec<Worktree>> {
-    let list = git(here, &["worktree", "list", "--porcelain"])?;
-    let one = |part: &str| {
-        let of = |key: &str| part.lines().find_map(|line| line.strip_prefix(key)).map(str::to_owned);
-        // A repository without files of its own has no commit.
-        let (place, commit) = (of("worktree ").unwrap_or_default().into(), of("HEAD ").unwrap_or_default());
-        Worktree { place, commit, branch: of("branch refs/heads/") }
-    };
-    Ok(list.split("\n\n").map(one).collect())
+    // Without -z git quotes some paths. Never guess at the directory behind a quoted or lossy name.
+    let list = git_bytes(here, &["worktree", "list", "--porcelain", "-z"])?;
+    let list = std::str::from_utf8(&list).map_err(|_| {
+        Problem::no("a worktree has a non-UTF-8 name").fix("choose a worktree name git can print as UTF-8")
+    })?;
+    let mut trees = Vec::new();
+    for part in list.split("\0\0").filter(|part| !part.is_empty()) {
+        let of = |key: &str| part.split('\0').find_map(|line| line.strip_prefix(key)).map(str::to_owned);
+        let place = of("worktree ").ok_or_else(|| Problem::no("git did not name a worktree"))?;
+        trees.push(Worktree {
+            place: place.into(),
+            commit: of("HEAD ").unwrap_or_default(),
+            branch: of("branch refs/heads/"),
+            locked: of("locked").is_some() || of("prunable").is_some(),
+        });
+    }
+    if trees.is_empty() {
+        return Err(Problem::no("git listed no worktree").fix("check `git worktree list`"));
+    }
+    Ok(trees)
 }
+
+pub(super) fn common(folder: &Path) -> Option<PathBuf> {
+    GIT.common(folder)
+}
+
 /// How many commits of a submodule go away with it: those of no remote, and not in the same submodule elsewhere.
 fn only_in(module: &Path, others: impl Iterator<Item = PathBuf>) -> Result<usize> {
     let own = git(module, &["rev-list", "HEAD", "--branches", "--tags", "--not", "--remotes"])?;
@@ -249,22 +301,67 @@ fn are(count: &str) -> String {
 }
 /// The output of a command of git.
 fn git(folder: &Path, words: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(folder).args(words);
-    // A hook of git that calls this program is in another repository than the one that is meant.
-    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"].iter().for_each(|name| _ = command.env_remove(name));
-    let out = command.output().map_err(|e| Problem::no(format!("git does not start: {e}")).fix("install git"))?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
-        let said = said.trim().trim_start_matches("fatal: ");
-        return Err(Problem::no(if said.is_empty() { format!("git {} has failed", words[0]) } else { said.into() }));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+    GIT.text(folder, words)
+}
+fn git_bytes(folder: &Path, words: &[&str]) -> Result<Vec<u8>> {
+    GIT.bytes(folder, words)
 }
 fn top(folder: &Path) -> Result<PathBuf> {
-    let top = git(folder, &["rev-parse", "--show-toplevel"])
-        .map_err(|problem| problem.fix("a worktree belongs to a git repository with a commit: git init"))?;
-    real(Path::new(&top)).ok_or_else(|| Problem::no(format!("{top} is gone")))
+    GIT.top(folder)
+}
+
+/// Only the last Git checks under index.lock need an interruptible wait.
+#[derive(Clone, Copy)]
+struct Git<'a>(&'a dyn Fn(&mut Command) -> io::Result<std::process::Output>);
+const GIT: Git<'static> = Git(&Command::output);
+
+impl Git<'_> {
+    fn common(self, folder: &Path) -> Option<PathBuf> {
+        let path = self.text(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+        real(Path::new(&path))
+    }
+
+    fn text(self, folder: &Path, words: &[&str]) -> Result<String> {
+        let mut text = String::from_utf8(self.bytes(folder, words)?)
+            .map_err(|_| Problem::no("git returned non-UTF-8 text").fix("check the repository and its path names"))?;
+        // Git terminates a path with one newline. Every preceding byte belongs to the name.
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        Ok(text)
+    }
+
+    fn bytes(self, folder: &Path, words: &[&str]) -> Result<Vec<u8>> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(folder).args(words);
+        // A hook of git that calls this program is in another repository than the one that is meant.
+        ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]
+            .iter()
+            .for_each(|name| _ = command.env_remove(name));
+        let out = (self.0)(&mut command).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                Problem::no("Git timed out during cleanup").fix("check Git and try again when the checkout is idle")
+            } else {
+                Problem::no(format!("git does not start: {e}")).fix("install git")
+            }
+        })?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said = said.trim().trim_start_matches("fatal: ");
+            return Err(Problem::no(if said.is_empty() {
+                format!("git {} has failed", words[0])
+            } else {
+                said.into()
+            }));
+        }
+        Ok(out.stdout)
+    }
+    fn top(self, folder: &Path) -> Result<PathBuf> {
+        let top = self
+            .text(folder, &["rev-parse", "--show-toplevel"])
+            .map_err(|problem| problem.fix("a worktree belongs to a git repository with a commit: git init"))?;
+        real(Path::new(&top)).ok_or_else(|| Problem::no(format!("{top} is gone")))
+    }
 }
 
 /// The submodules of a worktree that are filled, and those in them, from its top.
@@ -416,54 +513,27 @@ fn warm(
     mirror(here, place, &files, &folders, now).map_err(failed)?;
     let found: Vec<PathBuf> = profiles.iter().flat_map(|profile| units(here, profile)).collect();
     let all: Vec<Unit> = each(&found, |folder| Unit::read(here, folder)).into_iter().flatten().collect();
-    let root = here.to_string_lossy();
     let own: HashSet<&str> = all.iter().filter(|u| u.is_own(here)).map(|u| u.package.as_str()).collect();
     // Of another worktree this is a folder elsewhere, with its commit in it.
     let repository = git(here, &["rev-parse", "--absolute-git-dir"])?;
     let lays = lays(here, place, &files, &all, &own);
-    let copied = each(&all, |unit| {
+    let ready = each(&all, |unit| {
         let package = unit.package.as_str();
         let is_script = here.join(&unit.folder).join("run").is_dir();
-        if unit.is_tied(here, &repository, own.contains(package)) || is_script && lays.contains(package) {
-            return Ok(None);
-        }
-        let to = place.join(&unit.folder);
-        fs::create_dir_all(to.parent().unwrap_or(&to))?;
-        clone(&here.join(&unit.folder), &to)?;
-        unit.lists(here).iter().try_for_each(|file| {
-            let time = here.join(file).metadata()?.modified()?;
-            let list = moved(&fs::read(here.join(file))?, &root, &place.to_string_lossy());
-            fs::write(place.join(file), list.ok_or(io::ErrorKind::InvalidData)?)?;
-            File::open(place.join(file))?.set_modified(time)
-        })?;
-        Ok(Some(kept::weight(&to)))
+        !(unit.is_tied(here, &repository, own.contains(package)) || is_script && lays.contains(package))
     });
-    let copied: io::Result<Vec<Option<u64>>> = copied.into_iter().collect();
-    let copied = match copied {
+    let steps: Vec<_> = all.iter().zip(ready).collect();
+    let reusable: Vec<_> = steps.iter().filter_map(|(unit, ready)| ready.then_some(*unit)).collect();
+    let copied = match copy::builds(here, place, &targets, &reusable, notes) {
         Ok(copied) => copied,
         Err(e) => {
-            // Half of it would be right too, but nobody could say how long the first build takes.
-            for target in targets.iter().map(|target| place.join(target)).filter(|target| target.exists()) {
-                fs::remove_dir_all(target).map_err(failed)?;
-            }
-            notes.push(match e.kind() {
-                io::ErrorKind::Unsupported | io::ErrorKind::CrossesDevices => {
-                    "this disk cannot share files between folders, so nothing was copied and the first build is long"
-                        .into()
-                }
-                _ => format!("nothing was copied, and the first build is long: {e}"),
-            });
+            notes.push(format!("nothing was copied into target, and the first build is long: {e}"));
             return Ok(None);
         }
     };
-    for target in targets.iter().map(|target| place.join(target)).filter(|target| target.exists()) {
-        // Backups and searches leave out a folder that has it.
-        fs::write(target.join("CACHEDIR.TAG"), kept::TAG).map_err(failed)?;
-    }
     // A new `target` has changed the folder where it lies.
     times(here, place, &folders, now).map_err(failed)?;
-    let mut warm = Warm { bytes: copied.iter().flatten().sum(), ..Warm::default() };
-    let steps: Vec<(&Unit, bool)> = all.iter().zip(copied.iter().map(Option::is_some)).collect();
+    let mut warm = Warm { bytes: copied.bytes, shared: copied.shared, copy_seconds: copied.seconds, ..Warm::default() };
     let steps = each(&steps, |(unit, is_copied)| Step::read(here, place, unit, *is_copied));
     let steps: Vec<Step> = steps.into_iter().flatten().collect();
     let code: HashSet<&str> = steps.iter().filter(|step| step.is_code()).map(|step| step.what.1.as_str()).collect();
@@ -518,21 +588,28 @@ fn lays<'a>(here: &Path, place: &Path, files: &[PathBuf], all: &'a [Unit], own: 
 fn profiles(here: &Path, target: &Path) -> Vec<PathBuf> {
     let (mut found, mut open) = (Vec::new(), vec![target.to_owned()]);
     while let Some(folder) = open.pop() {
-        if here.join(&folder).join(".cargo-build-lock").is_file() {
+        let path = here.join(&folder);
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if fs::symlink_metadata(path.join(".cargo-build-lock")).is_ok_and(|m| m.is_file()) {
             found.push(folder);
             continue;
         }
         // Tests build in `tmp` what belongs to nobody else.
-        let inner = names(&here.join(&folder)).filter(|name| name != "tmp").map(|name| folder.join(name));
-        open.extend(inner.filter(|inner| here.join(inner).is_dir()));
+        open.extend(names(&path).filter(|name| name != "tmp").map(|name| folder.join(name)));
     }
     found
 }
 fn units(here: &Path, profile: &Path) -> Vec<PathBuf> {
     let build = profile.join("build");
-    let all = names(&here.join(&build)).map(|name| build.join(name));
+    let directory = |path: &PathBuf| fs::symlink_metadata(here.join(path)).is_ok_and(|m| m.is_dir());
+    if !directory(&build) {
+        return Vec::new();
+    }
+    let all = names(&here.join(&build)).map(|name| build.join(name)).filter(directory);
     let of = |package: PathBuf| names(&here.join(&package)).map(|unit| package.join(unit)).collect::<Vec<_>>();
-    all.flat_map(of).filter(|unit| here.join(unit).join("fingerprint").is_dir()).collect()
+    all.flat_map(of).filter(directory).filter(|unit| directory(&unit.join("fingerprint"))).collect()
 }
 
 /// Wait for a build that runs here, and keep the next one out while these live.
@@ -541,9 +618,20 @@ fn hold<'a>(context: &Context, here: &Path, profiles: impl Iterator<Item = &'a P
     for profile in profiles {
         for name in [".cargo-build-lock", ".cargo-lock"] {
             let path = here.join(profile).join(name);
-            let Ok(file) = File::open(&path) else { continue };
+            let file = match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(Problem::file(&path, &e)),
+                Ok(data) if data.is_file() => File::open(&path).map_err(|e| Problem::file(&path, &e))?,
+                _ => {
+                    return Err(Problem::no(format!("{} is not a Cargo lock file", path.display()))
+                        .fix("check the build folder before copying it"));
+                }
+            };
             let mut told = false;
-            while file.try_lock_shared().is_err() {
+            while let Err(error) = file.try_lock_shared() {
+                if let fs::TryLockError::Error(e) = error {
+                    return Err(Problem::file(&path, &e).fix("check the build lock before copying it"));
+                }
                 let what = format!("waits for the build that runs in {}", here.display());
                 if !std::mem::replace(&mut told, true) {
                     eprintln!("{what}");
@@ -826,11 +914,6 @@ fn clone(from: &Path, to: &Path) -> io::Result<()> {
     #[allow(unsafe_code)]
     let done = unsafe { clonefile(from.as_ptr(), to.as_ptr(), 0) };
     if done == 0 { Ok(()) } else { Err(io::Error::last_os_error()) }
-}
-#[cfg(target_os = "linux")]
-fn clone(from: &Path, to: &Path) -> io::Result<()> {
-    let out = Command::new("cp").args(["-a", "--reflink=always", "--"]).args([from, to]).output()?;
-    if out.status.success() { Ok(()) } else { Err(io::ErrorKind::Unsupported.into()) }
 }
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn clone(_: &Path, _: &Path) -> io::Result<()> {
