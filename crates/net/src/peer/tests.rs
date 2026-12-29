@@ -85,6 +85,8 @@ async fn plain_rooms_keep_speech_out_of_the_game_even_in_a_voice_build() -> Resu
         assert!(!client.voice().send(&speech));
         assert!(client.voice().take_queued(1).is_empty());
         assert!(server.confirm_voice(1, 255, 0).is_err());
+        assert!(server.voice_grant().is_err());
+        assert!(client.apply_voice_grant(&VoiceGrant::default()).is_err());
         assert!(Switch::default().bind(&server, 2).is_err());
     }
     client.raw_datagram(speech)?;
@@ -279,7 +281,7 @@ async fn relay_traffic(peers: &mut [(Node, Pipe, Pipe)]) -> Result {
 mod chat {
     use super::super::voice::Rate;
     use super::*;
-    use crate::{HOST, History, PeerId, SNAPSHOT, VOICE, encode};
+    use crate::{HOST, History, PLAYERS, PeerId, SNAPSHOT, VOICE, encode};
     use agentengine_core::Tick;
 
     fn packet(slot: u8, number: u16) -> Vec<u8> {
@@ -328,6 +330,18 @@ mod chat {
             assert!(bytes.is_empty());
             assert!(self.server.confirm_voice(revision, listen, block)?);
             Ok(())
+        }
+        async fn grant(&mut self, grant: VoiceGrant, transaction: u64, pending: u64) -> Result<bool> {
+            let mut data = Vec::new();
+            transaction.write(&mut data)?;
+            grant.write(&mut data)?;
+            self.server.control(data)?;
+            let data = until(|| Ok(self.client.read_control())).await?;
+            let mut bytes = data.as_slice();
+            let reply = u64::read(&mut bytes)?;
+            let received = VoiceGrant::read(&mut bytes)?;
+            assert!(bytes.is_empty() && received == grant);
+            Ok(reply == pending && self.client.apply_voice_grant(&received)?)
         }
         fn leave(self) {
             drop((self.server, self.client));
@@ -514,6 +528,164 @@ mod chat {
         Ok((host, switch, a, b))
     }
 
+    // Keep the endpoints and both pipe workers on one runtime so the test can
+    // leave a real forwarded packet in QUIC while it applies a control change.
+    async fn pipe_pair(
+        host: &Endpoint,
+        guest: &Endpoint,
+        switch: &Switch,
+        id: PeerId,
+    ) -> std::result::Result<(Pipe, Pipe), Box<dyn std::error::Error + Send + Sync>> {
+        let (outgoing, incoming) = timeout(HANDSHAKE, async {
+            tokio::join!(guest.connect(host.addr(), PROTOCOL), async { host.accept().await.unwrap().await })
+        })
+        .await?;
+        let (outgoing, incoming) = (outgoing?, incoming?);
+        let (mut tx, rx) = outgoing.open_bi().await?;
+        pipe::write(&mut tx, &[30]).await?;
+        let (send, mut recv) = timeout(HANDSHAKE, incoming.accept_bi()).await??;
+        assert_eq!(pipe::read(&mut recv, 1).await?, [30]);
+        let client = Pipe::open(outgoing, tx, rx, false, Chat::Guest(*guest.id().as_bytes()));
+        let server = Pipe::open(incoming, send, recv, true, Chat::Host(switch.clone()));
+        switch.bind(&server, id)?;
+        Ok((server, client))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_delayed_relay_cannot_cross_a_confirmed_mute()
+    -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let host = Route::local().builder()?.bind().await?;
+        let a = Route::local().builder()?.bind().await?;
+        let b = Route::local().builder()?.bind().await?;
+        let switch = Switch::default();
+        let (source, talk) = pipe_pair(&host, &a, &switch, 2).await?;
+        let (mut server, mut client) = pipe_pair(&host, &b, &switch, 3).await?;
+        let roster = switch.roster();
+        source.confirm_voice(roster.revision, 0, 0)?;
+        client.set_voice(&roster, 3, 2)?;
+        server.confirm_voice(roster.revision, 2, 0)?;
+        switch.allow(2, 2);
+        assert!(client.apply_voice_grant(&server.voice_grant()?)?);
+        let ear = client.voice();
+        let channel = source.voice.as_ref().unwrap();
+        let mut rate = Rate::default();
+        channel.receive(&packet(1, 10), &mut rate);
+        enqueued(&client, 1).await?;
+        assert_eq!(ear.set_muted(1, 2, true), [packet(1, 10)]);
+
+        // No await until regrant. 11 is accepted for relay before the host
+        // learns of the mute, but the guest cannot have observed it yet.
+        channel.receive(&packet(1, 11), &mut rate);
+        assert_eq!(server.poll()?.voice_sent, 2);
+        client.set_voice(&roster, 3, 0)?;
+        server.confirm_voice(roster.revision, 0, 0)?;
+        assert!(client.apply_voice_grant(&server.voice_grant()?)?);
+        channel.receive(&packet(1, 12), &mut rate);
+        assert_eq!(server.poll()?.voice_filtered, 1);
+        assert_eq!(server.voice_grant()?.through, [None; 8]);
+        client.set_voice(&roster, 3, 2)?;
+        server.confirm_voice(roster.revision, 2, 0)?;
+        let grant = server.voice_grant()?;
+        assert_eq!(grant.through[1], Some(12));
+        let mut wire = Vec::new();
+        grant.write(&mut wire)?;
+        let mut bytes = wire.as_slice();
+        assert!(client.apply_voice_grant(&VoiceGrant::read(&mut bytes)?)?);
+        assert!(bytes.is_empty());
+        assert!(ear.set_muted(1, 2, false).is_empty());
+        assert_eq!(client.poll()?.voice_received, 1);
+        server.raw_datagram(packet(1, 11))?;
+        counts(&mut client, |stats| stats.voice_dropped == 2).await?;
+        assert!(ear.next().is_none());
+        channel.receive(&packet(1, 13), &mut rate);
+        assert_eq!(delivered(&client, 2, &ear).await?, packet(1, 13));
+        drop((source, talk, server, client));
+        a.close().await;
+        b.close().await;
+        host.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_pending_regrant_keeps_one_route_closed_and_preserves_other_speakers_gaps() -> Result {
+        let (mut host, switch, a, mut b) = two_guests().await?;
+        let roster = switch.roster();
+        let (local, ear) = (switch.voice(), b.client.voice());
+        switch.allow(0, 2);
+        switch.allow(2, 3);
+        let first = b.server.voice_grant()?;
+        assert_eq!((first.listener, first.allowed), (3, 3));
+        assert!(b.grant(first, 1, 1).await?);
+        assert!(a.client.apply_voice_grant(&first).is_err());
+        assert!(b.server.apply_voice_grant(&first).is_err());
+        assert!(b.client.voice_grant().is_err());
+        for (n, count) in [(40, 1), (42, 2)] {
+            assert!(local.send(&packet(0, n)));
+            assert_eq!(delivered(&b.client, count, &ear).await?, packet(0, n));
+        }
+
+        let ingress = a.server.voice.as_ref().unwrap();
+        let mut rate = Rate::default();
+        ingress.receive(&packet(1, 10), &mut rate);
+        enqueued(&b.client, 3).await?;
+        assert_eq!(ear.set_muted(1, 2, true), [packet(1, 10)]);
+        assert_eq!(local.next(), Some(packet(1, 10)));
+        b.acknowledge(&roster, 3, 1, 0).await?;
+        let closed = b.server.voice_grant()?;
+        assert_eq!(closed.allowed, 1);
+        assert!(b.grant(closed, 2, 2).await?);
+        ingress.during_edit(|| ingress.receive(&packet(1, 13), &mut rate));
+        assert_eq!(b.server.voice_grant()?.through, [None; PLAYERS]);
+        b.acknowledge(&roster, 3, 3, 0).await?;
+        let reopened = b.server.voice_grant()?;
+        assert_eq!(reopened.through[1], Some(13));
+        assert_eq!(reopened.through[0], None);
+        assert_eq!(a.server.voice_grant()?.through, [None; PLAYERS]);
+
+        // A response to the previous preference change is on the same roster.
+        // Neither that reply nor a failed install can open the waiting route.
+        assert!(!b.grant(first, 1, 3).await?);
+        let mut invalid = reopened;
+        invalid.through[2] = Some(400);
+        assert!(b.client.apply_voice_grant(&invalid).is_err());
+        assert!(ear.set_muted(1, 2, false).is_empty());
+        b.server.raw_datagram(packet(1, 11))?;
+        counts(&mut b.client, |s| s.voice_dropped == 1).await?;
+        assert!(ear.set_muted(1, 2, true).is_empty());
+        assert!(b.grant(reopened, 3, 3).await?);
+        assert!(ear.set_muted(1, 2, false).is_empty());
+
+        // 12 was never seen at either end. The host kept listening to this
+        // speaker and the guest kept listening to the host throughout.
+        ingress.receive(&packet(1, 12), &mut rate);
+        assert_eq!(local.next(), Some(packet(1, 12)));
+        assert_eq!(b.server.poll()?.voice_filtered, 1);
+        b.server.raw_datagram(packet(1, 12))?;
+        counts(&mut b.client, |s| s.voice_dropped == 2).await?;
+        assert!(local.send(&packet(0, 41)));
+        assert_eq!(delivered(&b.client, 4, &ear).await?, packet(0, 41));
+        ingress.receive(&packet(1, 14), &mut rate);
+        assert_eq!(delivered(&b.client, 5, &ear).await?, packet(1, 14));
+
+        a.leave();
+        let mut c = Guest::connect(&mut host, None).await?;
+        assert_eq!(c.ready(&switch, 258).await?, 1);
+        let next = switch.roster();
+        b.acknowledge(&next, 3, 3, 0).await?;
+        c.acknowledge(&next, 258, 0, 0).await?;
+        switch.allow(2, 3);
+        assert!(!b.client.apply_voice_grant(&reopened)?);
+        let replacement = b.server.voice_grant()?;
+        assert_eq!(replacement.through[1], None);
+        assert!(b.grant(replacement, 4, 4).await?);
+        assert!(c.client.voice().send(&packet(1, 1)));
+        assert_eq!(delivered(&b.client, 6, &ear).await?, packet(1, 1));
+        b.leave();
+        c.leave();
+        host.shutdown();
+        Ok(())
+    }
+
     #[tokio::test]
     async fn regrant_skips_withheld_speech_only_for_the_revoked_listener() -> Result {
         let (host, switch, mut a, mut b) = two_guests().await?;
@@ -552,7 +724,7 @@ mod chat {
     }
 
     #[tokio::test]
-    async fn held_game_locks_cannot_erase_a_muted_receipt() -> Result {
+    async fn held_game_locks_cannot_reopen_a_gap_inside_a_muted_interval() -> Result {
         let (host, switch, a, b) = two_guests().await?;
         switch.allow(0, 2);
         switch.allow(2, 1);
@@ -564,7 +736,7 @@ mod chat {
             channel.receive(&packet(1, 10), &mut rate);
             assert_eq!(end.set_muted(1, 2, true), [packet(1, 10)]);
             channel.during_edit(|| {
-                channel.receive(&packet(1, 11), &mut rate);
+                channel.receive(&packet(1, 13), &mut rate);
                 let mut bad = packet(1, 400);
                 bad[3] |= 0x10;
                 channel.receive(&bad, &mut rate);
@@ -576,10 +748,15 @@ mod chat {
                 }
             });
             assert!(end.set_muted(1, 2, false).is_empty());
-            channel.receive(&packet(1, 11), &mut rate);
-            assert_eq!(end.queued(1), 0);
             channel.receive(&packet(1, 12), &mut rate);
-            assert_eq!(end.next(), Some(packet(1, 12)));
+            channel.receive(&packet(1, 13), &mut rate);
+            assert_eq!(end.queued(1), 0);
+            channel.receive(&packet(1, 14), &mut rate);
+            assert_eq!(end.next(), Some(packet(1, 14)));
+            // The same contention with the gate open must not suppress a reorder.
+            channel.during_edit(|| channel.receive(&packet(1, 16), &mut rate));
+            channel.receive(&packet(1, 15), &mut rate);
+            assert_eq!(end.next(), Some(packet(1, 15)));
         }
 
         // A playing host originates speech without an incoming network task.
@@ -594,7 +771,7 @@ mod chat {
         assert!(ear.set_muted(0, HOST, false).is_empty());
         assert!(!local.send(&packet(0, 0)));
         assert!(local.send(&packet(0, 1)));
-        assert_eq!(delivered(&b.client, 3, &ear).await?, packet(0, 1));
+        assert_eq!(delivered(&b.client, 4, &ear).await?, packet(0, 1));
         a.leave();
         b.leave();
         host.shutdown();

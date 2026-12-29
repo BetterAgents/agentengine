@@ -8,7 +8,7 @@ mod worker;
 pub use invite::Invitation;
 pub use pipe::{Path, Pipe, RouteStats};
 #[cfg(feature = "voice")]
-pub use voice::{Switch, VoiceEnd, VoiceRoster};
+pub use voice::{Switch, VoiceEnd, VoiceGrant, VoiceRoster};
 
 use crate::{Wire, stream::malformed};
 use agentengine_core::{Fault, Result};

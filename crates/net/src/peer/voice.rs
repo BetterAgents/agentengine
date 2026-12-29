@@ -77,6 +77,22 @@ crate::message! {
     }
 }
 
+crate::message! {
+    /// The host's reliable response for one listener on the current roster.
+    /// Only authorized routes disclose a cutoff. A grant carries no speech.
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub struct VoiceGrant {
+        /// Identifies the occupants of the speaker slots.
+        revision: u64,
+        /// The admitted player on the receiving pipe.
+        listener: PeerId,
+        /// Confirmed routes before the instantaneous loudest-four selection.
+        allowed: u8,
+        /// Last number excluded on each open route, including packets in flight.
+        through: [Option<u16>; PLAYERS],
+    }
+}
+
 impl VoiceRoster {
     /// Find a player's slot without narrowing its membership number.
     pub fn slot(&self, id: PeerId) -> Option<u8> {
@@ -193,6 +209,22 @@ impl Cutoff {
     fn revoke(&mut self) {
         // A later reorder can evict the highest number from the audio queue.
         self.through = self.latest;
+    }
+
+    // A reliable grant can arrive behind newer speech. Advance only to the
+    // supplied boundary, preserving valid gaps after it on unaffected routes.
+    fn include(&mut self, n: u16, at: Instant) {
+        // A local receipt predating a long mute must not supersede a fresh
+        // host cutoff simply because the 16-bit counter has turned.
+        let advances = |(last, time)| {
+            at.duration_since(time) >= Self::HALF_TURN || (time.duration_since(at) < Self::HALF_TURN && newer(n, last))
+        };
+        if self.through.is_none_or(advances) {
+            self.through = Some((n, at));
+        }
+        if self.latest.is_none_or(advances) {
+            self.latest = Some((n, at));
+        }
     }
 
     fn admit(&mut self, number: u16, now: Instant, muted: bool) -> bool {
@@ -344,6 +376,7 @@ struct Port {
     conn: Connection,
     // On the host a fresh pipe has no speaker until the game binds it.
     member: AtomicU32,
+    receipt: HighWater,
     empty_space: usize,
     // Submitted game and voice datagrams, including those still waiting for QUIC.
     sending: Mutex<u64>,
@@ -413,38 +446,48 @@ impl Port {
 struct Board {
     game: [AtomicU8; PLAYERS],
     table: Mutex<Table>,
-    local: LocalDrops,
+    local: HighWater,
 }
 
-// Local speech has no receive task. If the game holds the table, leave only
-// the newest missed number and its age for the next local send.
-struct LocalDrops {
+// Publish the wrapping maximum before trying a game lock. The game samples it
+// only when opening an affected route. The sole receive task can change the
+// generation on a reused slot. Local sends always use the same host generation.
+struct HighWater {
     start: Instant,
-    pending: AtomicU64,
+    generation: AtomicU32,
+    value: AtomicU64,
 }
-impl Default for LocalDrops {
+impl Default for HighWater {
     fn default() -> Self {
-        Self { start: Instant::now(), pending: AtomicU64::default() }
+        Self { start: Instant::now(), generation: AtomicU32::new(HOST), value: AtomicU64::default() }
     }
 }
-impl LocalDrops {
+impl HighWater {
     fn decode(&self, value: u64) -> Option<(u16, Instant)> {
         let millis = (value >> 16).checked_sub(1)?;
         Some((value as u16, self.start + Duration::from_millis(millis)))
     }
 
-    fn record(&self, n: u16, now: Instant) {
+    fn record(&self, generation: PeerId, n: u16, now: Instant) {
         let millis = now.duration_since(self.start).as_millis() as u64;
         let value = ((millis + 1) << 16) | u64::from(n);
-        let _ = self.pending.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+        if self.generation.load(Ordering::Relaxed) != generation {
+            self.value.store(value, Ordering::Relaxed);
+            self.generation.store(generation, Ordering::Release);
+            return;
+        }
+        let _ = self.value.try_update(Ordering::Release, Ordering::Relaxed, |old| {
             self.decode(old)
                 .is_none_or(|(last, at)| now.duration_since(at) >= Cutoff::HALF_TURN || newer(n, last))
                 .then_some(value)
         });
     }
 
-    fn take(&self) -> Option<(u16, Instant)> {
-        self.decode(self.pending.swap(0, Ordering::Relaxed))
+    fn latest(&self, generation: PeerId) -> Option<(u16, Instant)> {
+        if generation != self.generation.load(Ordering::Acquire) {
+            return None;
+        }
+        self.decode(self.value.load(Ordering::Acquire))
     }
 }
 
@@ -455,6 +498,7 @@ struct Table {
     ready: u8,
     listen: [u8; PLAYERS],
     block: [u8; PLAYERS],
+    open: [u8; PLAYERS],
     // The host can withhold speech the guest never sees. Keep a cutoff per
     // listener and speaker, independent of the other listeners' preferences.
     relay: [[Cutoff; PLAYERS]; PLAYERS],
@@ -474,6 +518,7 @@ impl Table {
         self.listen = [0; PLAYERS];
         self.listen[0] = u8::MAX;
         self.block = [0; PLAYERS];
+        self.open = [0; PLAYERS];
         self.levels.fill([None; 16]);
         for listener in 0..PLAYERS {
             self.revoke(listener, u8::MAX);
@@ -602,6 +647,34 @@ impl Switch {
         self.0.table.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    // Called under the routing lock after each policy or confirmation change.
+    // A receipt lost to contention closes the gap only for listeners rejoining
+    // this speaker. Anyone who kept listening can still fill the same gap.
+    fn refresh(&self, table: &mut Table) {
+        for listener in 0..PLAYERS {
+            let allowed = table.allowed(listener, self.0.game[listener].load(Ordering::Acquire));
+            let opened = allowed & !table.open[listener];
+            table.open[listener] = allowed;
+            for speaker in 0..PLAYERS {
+                if opened & (1 << speaker) == 0 {
+                    continue;
+                }
+                let latest = if speaker == 0 {
+                    self.0.local.latest(HOST)
+                } else {
+                    table.ports[speaker].as_ref().and_then(|p| p.receipt.latest(table.roster.peers[speaker]))
+                };
+                if let Some((n, at)) = latest {
+                    if listener == 0 {
+                        table.inbox.cutoffs[speaker].include(n, at);
+                    } else {
+                        table.relay[listener][speaker].include(n, at);
+                    }
+                }
+            }
+        }
+    }
+
     /// Bind after READY, using the full membership number assigned by the game.
     /// Dropping the pipe releases the slot and both directions of its permissions.
     pub fn bind(&self, pipe: &Pipe, id: PeerId) -> Result<u8> {
@@ -637,11 +710,16 @@ impl Switch {
     /// can narrow it with a mute or a reciprocal block. Slot zero is the host.
     pub fn allow(&self, listener: u8, speakers: u8) {
         let Some(row) = self.0.game.get(usize::from(listener)) else { return };
+        if row.load(Ordering::Acquire) == speakers {
+            return;
+        }
+        // Serialize grants as well as revocations with the receipt snapshot.
+        let mut table = self.state();
         let revoked = row.swap(speakers, Ordering::AcqRel) & !speakers;
         if revoked != 0 {
-            // Finish any in-progress route before returning from a revocation.
-            self.state().revoke(usize::from(listener), revoked);
+            table.revoke(usize::from(listener), revoked);
         }
+        self.refresh(&mut table);
     }
 
     /// The playing host's own endpoint. A dedicated host never speaks or receives.
@@ -653,31 +731,23 @@ impl Switch {
     // source is reserved for the local host. No voice passes through a game tick.
     fn forward(&self, source: Option<&Arc<Port>>, packet: &[u8], now: Instant) -> Option<bool> {
         let n = number(packet);
-        let Ok(mut table) = self.0.table.try_lock() else {
-            if source.is_none() {
-                self.0.local.record(n, now);
-            }
-            return None;
-        };
+        if source.is_none() {
+            self.0.local.record(HOST, n, now);
+        }
+        let mut table = self.0.table.try_lock().ok()?;
         let speaker = match source {
             // QUIC can deliver buffered datagrams after closure, before Pipe drops.
             Some(port) if port.conn.close_reason().is_some() => return None,
             Some(port) => table.slot(port)?,
-            None => {
-                if let Some((missed, at)) = self.0.local.take() {
-                    table.withhold(0, missed, at);
-                }
-                0
-            }
+            None => 0,
         };
         if table.ready & (1 << speaker) == 0 {
             table.withhold(speaker, n, now);
             return None;
         }
         let louder = table.louder(speaker, packet[3] & 15, now);
-        let policy = |i: usize| self.0.game[i].load(Ordering::Acquire);
         let mut sent = false;
-        let local_route = table.allowed(0, policy(0));
+        let local_route = table.open[0];
         if let Some(port) = source
             && table.inbox.admit(speaker, packet, now, local_route & (1 << speaker) != 0)
             && (local_route & louder).count_ones() < 4
@@ -692,7 +762,7 @@ impl Switch {
             if i == speaker || table.ports[i].is_none() {
                 continue;
             }
-            let allowed = table.allowed(i, policy(i));
+            let allowed = table.open[i];
             let current = table.relay[i][speaker].admit(n, now, allowed & (1 << speaker) == 0);
             let Some(listener) = &table.ports[i] else { continue };
             if current && (allowed & louder).count_ones() < 4 {
@@ -713,6 +783,7 @@ struct Client {
     // Publish only the generation required to validate a receipt without waiting
     // for the game. Recheck the binding under the lock before accepting audio.
     generations: [AtomicU32; PLAYERS],
+    receipts: [HighWater; PLAYERS],
 }
 
 // Zero denotes an ineligible slot. One denotes its first, unextended occupant.
@@ -736,6 +807,9 @@ struct Listening {
     roster: VoiceRoster,
     local: u8,
     listen: u8,
+    // Once the control layer supplies grants, a local preference alone can
+    // never reopen a revoked route, even while a new response is outstanding.
+    granted: Option<u8>,
     inbox: Inbox,
 }
 impl Listening {
@@ -758,16 +832,22 @@ impl Listening {
                 self.inbox.cutoffs[i].revoke();
             }
         }
+        if let Some(granted) = &mut self.granted {
+            *granted &= if self.roster.revision == next.revision { listen } else { 0 };
+        }
         self.local = slot;
         self.roster = *next;
         self.listen = listen;
         Ok(slot)
     }
 
+    fn allowed(&self) -> u8 {
+        self.listen & self.granted.unwrap_or(u8::MAX) & !self.inbox.muted
+    }
+
     fn speaker(&self, speaker: u8) -> Option<PeerId> {
         let peer = *self.roster.peers.get(usize::from(speaker))?;
-        let allowed = self.listen & !self.inbox.muted;
-        (peer != 0 && speaker != self.local && allowed & (1 << speaker) != 0).then_some(peer)
+        (peer != 0 && speaker != self.local && self.allowed() & (1 << speaker) != 0).then_some(peer)
     }
 
     fn generation(&self, slot: usize) -> PeerId {
@@ -785,7 +865,7 @@ impl Listening {
         if self.generation(slot) != generation {
             return None;
         }
-        if !self.inbox.admit(slot, bytes, now, self.listen & (1 << slot) != 0) {
+        if !self.inbox.admit(slot, bytes, now, self.allowed() & (1 << slot) != 0) {
             return None;
         }
         let header = HEADER + 4 * usize::from(generation > 1);
@@ -798,6 +878,21 @@ impl Listening {
 }
 
 impl Client {
+    fn refresh(&self, state: &mut Listening, before: u8) {
+        let allowed = state.allowed();
+        for slot in 0..PLAYERS {
+            let bit = 1 << slot;
+            if before & !allowed & bit != 0 {
+                state.inbox.clear(slot as u8);
+                state.inbox.cutoffs[slot].revoke();
+            } else if allowed & !before & bit != 0
+                && let Some((n, at)) = self.receipts[slot].latest(state.generation(slot))
+            {
+                state.inbox.cutoffs[slot].include(n, at);
+            }
+        }
+    }
+
     fn receive(&self, bytes: &[u8], rate: &mut Rate, now: Instant) -> Option<()> {
         let (slot, generation) = relay_source(bytes)?;
         if generation != self.generations[slot].load(Ordering::Acquire)
@@ -805,6 +900,7 @@ impl Client {
         {
             return None;
         }
+        self.receipts[slot].record(generation, number(bytes), now);
         let mut state = self.state.try_lock().ok()?;
         if self.port.conn.close_reason().is_some() {
             return None;
@@ -834,6 +930,7 @@ impl Channel {
         let port = Arc::new(Port {
             conn: conn.clone(),
             member: AtomicU32::default(),
+            receipt: HighWater::default(),
             empty_space: conn.datagram_send_buffer_space(),
             sending: Mutex::default(),
             sent: AtomicU64::default(),
@@ -852,6 +949,7 @@ impl Channel {
                 port: port.clone(),
                 state: Mutex::default(),
                 generations: Default::default(),
+                receipts: Default::default(),
             })),
         };
         Some(Arc::new(Self { side, port }))
@@ -911,11 +1009,12 @@ impl Channel {
                 // The speaker byte is untrusted. Only this pipe's live binding identifies the sender.
                 let allowed = rate.admit(now);
                 let member = self.port.member.load(Ordering::Acquire);
-                member != 0
-                    && valid(bytes, HEADER)
-                    && rate.received[0].fresh(member, number(bytes), now)
-                    && allowed
-                    && switch.forward(Some(&self.port), bytes, now).is_some()
+                if member != 0 && valid(bytes, HEADER) && rate.received[0].fresh(member, number(bytes), now) {
+                    self.port.receipt.record(member, number(bytes), now);
+                    allowed && switch.forward(Some(&self.port), bytes, now).is_some()
+                } else {
+                    false
+                }
             }
             Side::Guest(client) => client.receive(bytes, rate, now).is_some(),
         };
@@ -941,10 +1040,12 @@ impl Pipe {
         let channel = self.voice.as_ref().ok_or_else(membership)?;
         let Side::Guest(client) = &channel.side else { return Err(membership()) };
         let mut state = client.state.lock().map_err(|_| membership())?;
+        let before = state.allowed();
         let local = state.install(roster, local, client.key, self.remote_key(), listen)?;
         for (slot, generation) in client.generations.iter().enumerate() {
             generation.store(state.generation(slot), Ordering::Release);
         }
+        client.refresh(&mut state, before);
         Ok(local)
     }
 
@@ -955,7 +1056,72 @@ impl Pipe {
         let Side::Host(switch) = &channel.side else { return Err(membership()) };
         let mut table = switch.state();
         let slot = table.slot(&channel.port).ok_or_else(membership)?;
-        table.confirm(slot, revision, listen, block)
+        let confirmed = table.confirm(slot, revision, listen, block)?;
+        if confirmed {
+            switch.refresh(&mut table);
+        }
+        Ok(confirmed)
+    }
+
+    /// Snapshot this listener's effective routes after confirmation and game
+    /// policy changes. Return it on the reliable control stream to this pipe only.
+    pub fn voice_grant(&self) -> Result<VoiceGrant> {
+        let channel = self.voice.as_ref().ok_or_else(membership)?;
+        let Side::Host(switch) = &channel.side else { return Err(membership()) };
+        let table = switch.state();
+        let slot = table.slot(&channel.port).ok_or_else(membership)?;
+        let allowed = table.open[slot];
+        let now = Instant::now();
+        let mut grant = VoiceGrant {
+            revision: table.roster.revision,
+            listener: table.roster.peers[slot],
+            allowed,
+            ..VoiceGrant::default()
+        };
+        for (i, cutoff) in table.relay[slot].iter().enumerate() {
+            if allowed & (1 << i) != 0
+                && let Some((n, at)) = cutoff.through
+                && now.duration_since(at) < Cutoff::HALF_TURN
+            {
+                grant.through[i] = Some(n);
+            }
+        }
+        Ok(grant)
+    }
+
+    /// Install the host's reliable grant before reopening local reception.
+    /// Match the control transaction first, even at the same roster revision.
+    /// An older roster returns false. This never undoes a local mute.
+    pub fn apply_voice_grant(&self, grant: &VoiceGrant) -> Result<bool> {
+        let channel = self.voice.as_ref().ok_or_else(membership)?;
+        let Side::Guest(client) = &channel.side else { return Err(membership()) };
+        let mut state = client.state.lock().map_err(|_| membership())?;
+        if grant.revision < state.roster.revision {
+            return Ok(false);
+        }
+        if state.local == 0
+            || grant.revision != state.roster.revision
+            || grant.listener != state.roster.peers[usize::from(state.local)]
+        {
+            return Err(membership());
+        }
+        for (i, cutoff) in grant.through.iter().enumerate() {
+            let allowed = grant.allowed & (1 << i) != 0;
+            if (allowed && state.generation(i) == 0) || (!allowed && cutoff.is_some()) {
+                return Err(membership());
+            }
+        }
+        let before = state.allowed();
+        state.granted = Some(grant.allowed & state.listen);
+        let now = Instant::now();
+        for (i, cutoff) in grant.through.iter().enumerate() {
+            if let Some(n) = *cutoff {
+                state.inbox.cutoffs[i].include(n, now);
+                state.inbox.speakers[i].retain(|packet| newer(number(packet), n));
+            }
+        }
+        client.refresh(&mut state, before);
+        Ok(true)
     }
 
     /// The guest's voice endpoint. Inactive for a plain pipe or the host side.
@@ -1037,14 +1203,23 @@ impl VoiceEnd {
                     && table.ports[i].as_ref().is_some_and(|port| port.conn.close_reason().is_none());
                 let live = connected && table.hears(0, switch.0.game[0].load(Ordering::Acquire), i, 0);
                 let occupant = if connected { table.roster.peers[i] } else { 0 };
-                (table.inbox.detach(i, occupant, change), live)
+                let packets = table.inbox.detach(i, occupant, change);
+                if change.is_some() {
+                    switch.refresh(&mut table);
+                }
+                (packets, live)
             }
             Some(Side::Guest(client)) => {
                 let mut state = client.state.lock().unwrap_or_else(|e| e.into_inner());
                 let connected = slot != state.local && client.port.conn.close_reason().is_none();
                 let live = connected && state.speaker(slot).is_some();
                 let occupant = if connected { state.roster.peers[i] } else { 0 };
-                (state.inbox.detach(i, occupant, change), live)
+                let before = state.allowed();
+                let packets = state.inbox.detach(i, occupant, change);
+                if change.is_some() {
+                    client.refresh(&mut state, before);
+                }
+                (packets, live)
             }
             None => return VecDeque::new(),
         };
@@ -1171,6 +1346,22 @@ mod tests {
         assert!(window.fresh(258, 0, now));
         assert!(!window.fresh(258, 0, now + Cutoff::HALF_TURN - SECOND));
         assert!(window.fresh(258, 0, now + Cutoff::HALF_TURN));
+    }
+
+    #[test]
+    fn a_reliable_boundary_preserves_later_gaps_and_outlives_old_local_receipts() {
+        let now = Instant::now();
+        let mut cutoff = Cutoff::default();
+        cutoff.include(10, now);
+        assert!(cutoff.admit(14, now, false));
+        cutoff.include(12, now);
+        assert!(!cutoff.admit(11, now, false));
+        assert!(cutoff.admit(13, now, false));
+        let later = now + Cutoff::HALF_TURN;
+        cutoff.include(40_000, later);
+        cutoff.include(14, now);
+        assert!(!cutoff.admit(39_999, later, false));
+        assert!(cutoff.admit(40_001, later, false));
     }
 
     #[test]

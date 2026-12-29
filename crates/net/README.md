@@ -47,21 +47,31 @@ Keep speech out of logs, state, recordings and reports.
    permits one slot. The host intersects this with confirmed membership, listener preferences
    and reciprocal blocks before selecting the four loudest in the last 200 ms. Clear both
    directions of a host block. The game starts with all routes closed.
-5. Use `pipe.voice()` on a guest and `switch.voice()` on a playing host. The worker forwards
+5. After confirmations and policy changes send each affected guest its own `pipe.voice_grant()?`
+   over reliable control, including a reply to each preference change. `VoiceGrant` names the
+   listener, roster revision, allowed speakers and last excluded numbers on open routes.
+   Match each reply to the outstanding control transaction, even at the same roster revision.
+   A roster revision alone cannot distinguish two quick preference changes.
+   Close revoked local routes and clear playout first. Apply the matching reply with
+   `pipe.apply_voice_grant(&grant)?` before enabling its allowed routes. Keep reception closed
+   on a missing, stale (`false`) or failed reply. A grant cannot undo a local mute.
+   Once grants are in use, a new roster or a removed listen bit requires a fresh grant.
+6. Use `pipe.voice()` on a guest and `switch.voice()` on a playing host. The worker forwards
    directly. Each speaker has a queue of 32 frames. A voice connection adds 8,000 bytes of
    send space and keeps the original 16,000 bytes available to the game. Voice leaves room
    for a snapshot, a checkpoint and eight sample datagrams, including queue overhead.
    The host accepts 60 packets per guest per second. Ten seconds of continuous
    excess mute that guest for a minute. `RouteStats` counts voice sends, receives, local drops,
    queue evictions and routing restrictions separately from game traffic.
-6. For a temporary mute or block, first call `end.set_muted(slot, peer, true)` with the current
+7. For a temporary mute or block, first call `end.set_muted(slot, peer, true)` with the current
    `PeerId`. This stops local reception and detaches the queue under one lock. In `Line::clear`,
    validate the returned packets and pass them to the discard callback to advance the playout
    cutoff. Then update routing and send any control masks. While muted the transport keeps
    only sequence and arrival information from valid packets for this occupant. Each receiver
    tracks the latest 64 numbers even under contention. The host also remembers the newest
-   number withheld from each listener. A delayed copy cannot reopen a muted interval.
-   Restore permissions and confirm the current roster before reopening local reception with
+   number withheld from each listener. The regrant excludes delayed packets up to that number.
+   After half a turn of silence the 16-bit number becomes ambiguous and its cutoff expires.
+   Restore permissions, confirm the current roster and apply the guest's regrant before calling
    `end.set_muted(slot, peer, false)`. Unrelated joins preserve the mute and cutoff. A replacement
    starts fresh and ignores commands for the previous occupant.
    `take_queued(slot)` drains without muting. `clear(slot)` discards without inspection.
