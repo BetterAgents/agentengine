@@ -39,6 +39,9 @@ pub struct Report {
     pub removed: Vec<String>,
     /// What went wrong. An asset at fault keeps its last good version.
     pub faults: Vec<Fault>,
+    /// First fault for each failed asset, by its library path. A fault can name
+    /// another file, such as an external buffer of a glTF model.
+    pub failed: BTreeMap<String, Fault>,
     /// Size of all blobs of the manifest.
     pub bytes: u64,
 }
@@ -80,6 +83,7 @@ enum Recipe {
     /// A table of colors as numbers.
     Cube,
     Text,
+    Motion,
 }
 
 struct Job<'a> {
@@ -169,6 +173,9 @@ fn cook_with(roots: &[Root], out: &Path, effort: Effort) -> Result<Report> {
                 manifest.assets.insert(job.path.clone(), entry);
             }
             Err(faults) => {
+                if let Some(first) = faults.first() {
+                    report.failed.insert(job.path.clone(), first.clone());
+                }
                 report.faults.extend(faults);
                 if let Some(entry) = old.assets.get(&job.path) {
                     manifest.assets.insert(job.path.clone(), entry.clone());
@@ -267,6 +274,10 @@ fn gather(roots: &[Root], faults: &mut Vec<Fault>) -> Result<(Vec<Source>, Vec<R
                         return Err(first);
                     }
                 }
+                continue;
+            }
+            // BVH is input to the motion cooker alone. Do not read it even for a stamp.
+            if file.name.ends_with(".bvh") {
                 continue;
             }
             file.name = format!("{}{}", root.prefix, file.name);
@@ -381,6 +392,7 @@ fn plan<'a>(files: &'a [Source], recipes: &[RecipeFile], effort: Effort, faults:
             }
             "glb" => Recipe::Model(model_settings(recipes, &file.name, effort)),
             "bin" if data.contains(&*file.name) => continue,
+            "motion" => Recipe::Motion,
             "ttf" | "otf" => Recipe::Font,
             "npy" => Recipe::Numbers,
             "cube" => Recipe::Cube,
@@ -429,6 +441,7 @@ impl Job<'_> {
             Recipe::Font => Kind::Font,
             Recipe::Numbers | Recipe::Heights | Recipe::Cube => Kind::Numbers,
             Recipe::Text => Kind::Text,
+            Recipe::Motion => Kind::Motion,
         }
     }
 
@@ -543,6 +556,7 @@ impl Job<'_> {
             Recipe::Heights => numbers::heights(&first)?.encode(),
             Recipe::Cube => cube::cook(&first)?.encode(),
             Recipe::Text => text::cook(first),
+            Recipe::Motion => crate::motion::cook(name, first),
             Recipe::Sheet { .. } => Err(Fault::new("a sheet is made from several images")),
         }
     }
@@ -582,6 +596,8 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("gltf/surfaces.rs"),
         include_str!("levels.rs"),
         include_str!("model.rs"),
+        include_str!("motion.rs"),
+        include_str!("motion/tables.rs"),
         include_str!("numbers.rs"),
         include_str!("ogg.rs"),
         include_str!("pieces.rs"),

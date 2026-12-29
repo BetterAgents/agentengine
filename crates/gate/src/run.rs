@@ -259,9 +259,13 @@ mod tests {
         });
         assert!(receive.try_recv().is_err());
         assert_eq!((budget.running, budget.assigned), (0, 0));
-        // A process that another test starts just now has a copy of our locks for a moment.
+        wait_for(&line, 6);
+    }
+
+    /// A process that another test starts just now has a copy of our locks for a moment.
+    fn wait_for(line: &Line, free: usize) {
         let began = Instant::now();
-        while line.places().free() < 6 {
+        while line.places().free() < free {
             assert!(began.elapsed() < Duration::from_secs(10), "a place is lost");
             thread::sleep(Duration::from_millis(5));
         }
@@ -305,14 +309,17 @@ mod tests {
         let (_, first) = budget.next(&mut queue, &tests, &times, false).unwrap();
         assert_eq!(first.threads, 1);
         others.give(2);
+        wait_for(&line, 4);
         assert!(budget.next(&mut queue, &tests, &times, false).is_none());
         assert_eq!(others.take(12, false, 0), 2);
         others.give(6);
+        wait_for(&line, 8);
         let (_, second) = budget.next(&mut queue, &tests, &times, false).unwrap();
         assert_eq!(second.threads, 6);
         assert_eq!(others.take(12, false, 0), 0);
         budget.give(&tests[1], second.threads);
         drop(second);
+        wait_for(&line, 8);
         assert_eq!(others.take(12, false, 0), 6);
     }
 }

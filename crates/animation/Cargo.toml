@@ -16,6 +16,7 @@ agentengine-core.workspace = true
 agentengine-reflect.workspace = true
 agentengine-world.workspace = true
 agentengine-assets.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 image.workspace = true
@@ -25,4 +26,8 @@ agentengine-testkit.workspace = true
 
 [[example]]
 name = "tidy"
+test = true
+
+[[example]]
+name = "face"
 test = true

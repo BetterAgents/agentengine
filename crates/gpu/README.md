@@ -62,6 +62,17 @@ None while pending or if there are no measurements. `Frame::wait` blocks.
 Metal needs a separate resolve after work completes to avoid stale fragment
 counters. Passes may overlap. The span covers the earliest to latest sample.
 
+If a pass needs its own command buffer, first clear its outputs and record the
+transitions on `graph.encoder`. Call `graph.insert(&gpu, buffer)` and continue
+on the fresh encoder. One `submit` sends the sequence to the queue. Keep the
+resources of raw commands alive until the work finishes and leave them in the
+states wgpu tracks. A new `begin` discards an unfinished sequence.
+
+To track history, keep `graph.recording()` and `graph.submission()` together.
+Once the recording expires, discard its history unless `submitted()` is true.
+Wait for completion before recycling any resources the GPU might still use.
+Advance the history of what the player saw only after presentation.
+
 `Storage::new` and `Uploads::new` take a GPU and return Results.
 `Storage::write` takes a byte offset and aligned POD data. Growth preserves
 old contents and returns true to signal a binding change. Call

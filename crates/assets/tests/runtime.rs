@@ -1,7 +1,7 @@
 //! Cooking, loading and reloading with a few small sources.
 use agentengine_assets::{
-    Assets, Change, Format, Kind, Model, Report, Root, Rules, Sound, Text, Texture, Watcher, cook, cook_for_edit,
-    write_pack,
+    Assets, Change, Format, Kind, Model, Motion, Report, Root, Rules, Sound, Text, Texture, Watcher, cook,
+    cook_for_edit, write_pack,
 };
 use agentengine_core::{Reload, Table};
 use serde::Deserialize;
@@ -64,6 +64,83 @@ fn colour(texture: &Texture) -> [u8; 4] {
 
 fn texts(report: &Report) -> Vec<String> {
     report.faults.iter().map(ToString::to_string).collect()
+}
+
+#[test]
+fn motion_sources_are_bounded_before_stamping_and_recordings_are_not_read() {
+    let studio = Studio::new();
+    let oversized = studio.sources().join("take.motion");
+    studio.write("take.bvh", "not a game asset");
+    File::create(&oversized).unwrap().set_len(300 << 20).unwrap();
+    let report = studio.cook();
+    assert_eq!(report.faults.len(), 1);
+    assert!(report.faults[0].cause.contains("size limit"));
+    let stamps = std::fs::read_to_string(studio.out().join("state.json")).unwrap();
+    assert!(!stamps.contains("take.bvh") && !stamps.contains("take.motion"));
+}
+
+#[test]
+fn motion_sets_travel_in_packs_without_the_source_recordings() {
+    let studio = Studio::new();
+    let path = "motions/walks.motion";
+    let mut data = b"AEMO".to_vec();
+    data.extend(Motion::VERSION.to_le_bytes());
+    data.extend([7; 32]);
+    // The shortest searchable clip has one eligible frame and a 32-frame tail.
+    data.extend([1, 0, 1, 0, b'x']);
+    data.extend(33u32.to_le_bytes());
+    data.extend([0; 4]); // no events or tracks
+    for i in 0..33u32 {
+        data.extend([0; 2]); // clip zero
+        data.extend(i.to_le_bytes());
+        data.push(if i == 0 { 0 } else { 4 });
+        data.extend([0; 16]); // position and heading
+    }
+    data.extend([0; 33 * 64 + 4 * 128]); // features, three small boxes and a large one
+    for _ in 0..27 {
+        data.extend([0; 4]);
+        data.extend(1f32.to_le_bytes());
+    }
+    data.extend(0.5f32.to_le_bytes());
+    data.extend(Motion::checksum(&data));
+    studio.write(path, &data);
+    studio.write("motions/walks/step.bvh", "HIERARCHY");
+    let assets = studio.assets();
+    assert_eq!(assets.named(Kind::Motion, "walks"), [path]);
+    assert_eq!(assets.get::<Motion>(path).unwrap().0, data);
+    assert!(!assets.contains("motions/walks/step.bvh"));
+    let mut encoder = zstd::bulk::Compressor::new(5).unwrap();
+    encoder.include_checksum(true).unwrap();
+    let compressed = encoder.compress(&data).unwrap();
+    studio.write(path, &compressed);
+    let cooked = studio.assets();
+    assert_eq!(cooked.blob(path), assets.blob(path));
+    assert_eq!(cooked.get::<Motion>(path).unwrap().0, data);
+    let pack = studio.folder.path().join("assets.pack");
+    write_pack(&studio.out(), &pack).unwrap();
+    let packed = Assets::open(&pack).unwrap();
+    assert_eq!(packed.get::<Motion>(path).unwrap().0, data);
+    studio.write(path, &compressed[..compressed.len() - 1]);
+    let report = studio.cook();
+    assert_eq!(report.faults.len(), 1);
+    assert!(report.faults[0].cause.contains("damaged compressed motion set"));
+    assert!(report.faults[0].fix.contains("zstd"));
+    assert_eq!(Assets::open(studio.out()).unwrap().get::<Motion>(path).unwrap().0, data);
+    let mut changed = data.clone();
+    changed[43] ^= 1;
+    let mut malformed = data[..44].to_vec();
+    malformed[42..].copy_from_slice(&61474u16.to_le_bytes());
+    malformed.extend(Motion::checksum(&malformed));
+    let path_fix = Motion::tables(r"motions\folder\walks.motion", &malformed).unwrap_err().fix;
+    assert_eq!(path_fix, "cook again with `agentengine motions folder/walks`");
+    for bad in [&data[..3], b"AEMO\0\0\0\0", &data[..40], &data[..44], &changed, &malformed] {
+        studio.write(path, bad);
+        let report = studio.cook();
+        assert_eq!(report.faults.len(), 1);
+        assert!(report.faults[0].fix.contains("agentengine motions walks"));
+        assert_eq!(report.failed[path].file, report.faults[0].file);
+        assert_eq!(Assets::open(studio.out()).unwrap().get::<Motion>(path).unwrap().0, data);
+    }
 }
 
 #[test]
@@ -358,6 +435,34 @@ fn wearing(images: &[(&str, image::RgbaImage)], material: &str) -> Vec<u8> {
     let number = |n: usize| (n as u32).to_le_bytes();
     let head = [number(2), number(28 + text.len() + data.len()), number(text.len())];
     [b"glTF", head.as_flattened(), b"JSON", text.as_bytes(), &number(data.len()), b"BIN\0", &data].concat()
+}
+
+#[test]
+fn bc7_bytes_match_across_processors_at_both_efforts() {
+    let studio = Studio::new();
+    // Opaque on the left, low contrast below. With its smaller levels this uses all eight modes at each effort.
+    let mut image = image::RgbaImage::new(40, 40);
+    blake3::Hasher::new().finalize_xof().fill(&mut image);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        if x < 20 {
+            pixel[3] = 255;
+        }
+        if y >= 20 {
+            for channel in &mut pixel.0[..3] {
+                *channel >>= 5;
+            }
+        }
+    }
+    image.save(studio.sources().join("noise.png")).unwrap();
+    studio.write("assets.toml", r#"texture = [{ files = ["noise.png"], compress = "color" }]"#);
+    let hash = |assets: Assets| {
+        let texture = assets.get::<Texture>("noise.png").unwrap();
+        assert_eq!((texture.format, texture.levels), (Format::Bc7, 6));
+        blake3::hash(texture.data()).to_hex()
+    };
+    assert!(cook_for_edit(&studio.roots(), &studio.out()).unwrap().faults.is_empty());
+    assert_eq!(&hash(Assets::open(studio.out()).unwrap())[..16], "7baed8cc269de827");
+    assert_eq!(&hash(studio.assets())[..16], "0f98b4f3998b79be");
 }
 
 #[test]

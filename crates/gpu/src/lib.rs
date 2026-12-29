@@ -279,12 +279,18 @@ impl Gpu {
         self.poll().err().unwrap_or(fallback)
     }
     pub fn submit(&self, encoder: CommandEncoder) -> Result<SubmissionIndex> {
+        self.submit_commands(|| [encoder.finish()])
+    }
+    fn submit_commands<I: IntoIterator<Item = CommandBuffer>>(
+        &self,
+        finish: impl FnOnce() -> I,
+    ) -> Result<SubmissionIndex> {
         // Queue submission already polls the device. Only known device loss
         // should discard recorded copies. Report other errors after submission.
         if self.errors.lock().expect("error lock").lost {
             return Err(Fault::new(DEVICE_LOST));
         }
-        let index = self.queue.submit([encoder.finish()]);
+        let index = self.queue.submit(finish());
         self.check()?;
         index.ok_or_else(|| fault("GPU submission failed"))
     }
