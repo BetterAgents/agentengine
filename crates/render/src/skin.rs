@@ -68,6 +68,25 @@ pub(crate) struct Influences {
 pub(crate) type Alternates = BTreeMap<(usize, usize), Influences>;
 
 impl Influences {
+    #[cfg(feature = "models")]
+    pub(crate) fn slots(self) -> ([u16; 8], [f32; 8]) {
+        let (j, w) = self.more.unwrap_or_default();
+        (bytemuck::cast([self.joints, j]), bytemuck::cast([self.weights, w]))
+    }
+
+    #[cfg(feature = "models")]
+    pub(crate) fn edit(&mut self, apply: impl FnOnce(&mut [u16], &mut [f32])) {
+        if let Some((more, weights)) = &mut self.more {
+            let mut j: [u16; 8] = bytemuck::cast([self.joints, *more]);
+            let mut w: [f32; 8] = bytemuck::cast([self.weights, *weights]);
+            apply(&mut j, &mut w);
+            [self.joints, *more] = bytemuck::cast(j);
+            [self.weights, *weights] = bytemuck::cast(w);
+        } else {
+            apply(&mut self.joints, &mut self.weights);
+        }
+    }
+
     pub(crate) fn swap(&mut self, own: &mut Bends, i: usize) {
         std::mem::swap(&mut self.joints, &mut own.joints[i]);
         std::mem::swap(&mut self.weights, &mut own.weights[i]);
@@ -76,7 +95,16 @@ impl Influences {
         }
     }
 
-    fn normalize(&mut self, sum: f32) {
+    fn normalize(&mut self, surface: usize, vertex: usize, joints: usize) -> Result<()> {
+        let more = self.more.iter().flat_map(|(j, w)| j.iter().zip(w));
+        let mut parts = self.joints.iter().zip(&self.weights).chain(more);
+        let sum: f32 = parts.clone().map(|(_, w)| w).sum();
+        if !sum.is_finite() || parts.any(|(&j, &w)| w < 0. || (w > 0. && usize::from(j) >= joints)) {
+            return Err(Fault::new(format!(
+                "Surface {surface} of the skin has invalid joints or weights at vertex {vertex} for {joints} joints"
+            ))
+            .fix("Give one row per vertex, with finite non-negative weights on joints of this skin"));
+        }
         if sum > 0. {
             self.weights = self.weights.map(|w| w / sum);
             if let Some((_, weights)) = &mut self.more {
@@ -85,6 +113,7 @@ impl Influences {
         } else {
             (self.weights, self.joints) = ([1., 0., 0., 0.], [0; 4]);
         }
+        Ok(())
     }
 }
 
@@ -161,7 +190,7 @@ pub(crate) struct Rest {
     pub joints: usize,
     pub targets: usize,
     pub blend: Blend,
-    /// Imported rows are sorted before rounding. Only a palette can change their weights.
+    /// Only palette edits that can change the source winner need another comparison.
     /// No mask is needed without a palette. Procedural skins have no source order.
     redistributed: Option<Vec<Vec<bool>>>,
     alternate: Alternates,
@@ -239,14 +268,8 @@ impl Skin {
                 return wrong("a second set of joints or blend shares with another number of vertices");
             }
             for (k, point) in shape.positions.iter().enumerate() {
-                let more = own.more.get(k).into_iter().flat_map(|(j, w)| j.iter().zip(w));
-                let parts = own.joints[k].iter().zip(&own.weights[k]).chain(more);
-                let sum: f32 = parts.clone().map(|(_, w)| w).sum();
-                if !sum.is_finite() || parts.clone().any(|(&j, &w)| w < 0. || (w > 0. && usize::from(j) >= joints)) {
-                    return wrong(&format!("invalid joints or weights at vertex {k} for {joints} joints"));
-                }
                 let mut row = own.row(k);
-                row.normalize(sum);
+                row.normalize(i, k, joints)?;
                 row.swap(own, k);
                 include(&mut boxes, own, k, *point);
             }
@@ -272,15 +295,14 @@ impl Skin {
     }
 
     #[cfg(feature = "models")]
-    pub(crate) fn with_alternate(mut self, mut rows: Alternates, pending: Option<Vec<u16>>) -> Self {
+    pub(crate) fn with_alternate(mut self, mut rows: Alternates, pending: Option<Vec<u16>>) -> Result<Self> {
         let rest = Arc::make_mut(&mut self.0);
-        for row in rows.values_mut() {
-            let extra = row.more.iter().flat_map(|(_, w)| w);
-            row.normalize(row.weights.iter().chain(extra).sum());
+        for (&(s, i), row) in &mut rows {
+            row.normalize(s, i, rest.joints)?;
         }
         rest.alternate = rows;
         rest.pending = pending;
-        self
+        Ok(self)
     }
 
     /// Choose the blend when preparing the skin, before making its figures.
