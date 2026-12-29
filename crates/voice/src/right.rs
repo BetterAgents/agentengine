@@ -106,7 +106,7 @@ fn only_an_open_question_is_asked_and_a_refusal_says_where_to_change_it() {
     let never = || panic!("asked without need");
     assert_eq!(Right::Allowed.allows(never), Ok(true));
     assert_eq!(Right::Untold.allows(never), Ok(true));
-    assert!(Right::Denied.allows(never).unwrap_err().fix.contains("Microphone"));
+    assert_eq!(Right::Denied.allows(never).unwrap_err().fix, CHANGE);
     assert!(Right::Restricted.allows(never).unwrap_err().fix.contains("manages"));
     let mut asked = 0;
     assert_eq!(Right::Unknown.allows(|| asked += 1), Ok(false));
