@@ -20,6 +20,8 @@ pub struct Rig {
     /// The other two of somebody who goes on four, such as `forefoot.l` and `forefoot.r` beside `foot.l` and `foot.r`.
     pub(crate) others: Option<[Foot; 2]>,
     pub(crate) joints: Arc<[Joint]>,
+    /// The outermost points of the skin in the space of the bone that moves them.
+    pub(crate) hull: Arc<[(usize, Vec3)]>,
 }
 
 /// What the keys of a clip tell.
@@ -60,6 +62,7 @@ impl Rig {
             feet: None,
             others: None,
             joints: model.joints().into(),
+            hull: hull(model).into(),
         };
         [rig.feet, rig.others] = feet(&rig.skeleton);
         Clip::of(model).into_iter().for_each(|clip| rig.add_clip(clip));
@@ -115,6 +118,8 @@ impl Rig {
     }
 
     pub(crate) fn learn(&self, clip: &Clip) -> Facts {
+        // The way along the ground is that of the keys.
+        let clip = &clip.clone().lifted(None);
         let travel = clip.travel(&self.skeleton);
         let gait = is_gait(&clip.name);
         let speed = space::length(travel.distance) / clip.length.max(1e-3);
@@ -237,6 +242,47 @@ fn near_ground(path: &[Vec3]) -> f32 {
     let low = path.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
     let high = path.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
     low + (high - low) * 0.12
+}
+
+/// For each bone the points that lie furthest out in 26 directions.
+fn hull(model: &Model) -> Vec<(usize, Vec3)> {
+    let joints = model.joints();
+    let side = |i: i32| [0.0, 1.0, -1.0][i as usize % 3];
+    let ways: Vec<Vec3> = (1..27).map(|i| Vec3::new(side(i), side(i / 3), side(i / 9))).collect();
+    let mut found = vec![None::<Vec<(f32, Vec3)>>; model.nodes.len()];
+    for (i, node) in model.nodes.iter().enumerate().filter(|(_, node)| node.visible) {
+        let Some(mesh) = node.mesh.and_then(|mesh| model.meshes.get(mesh as usize)) else { continue };
+        let (skin, whole) = model.joints_of(i as u32);
+        for surface in &mesh.surfaces {
+            let weights = skin.map(|_| model.influences(surface)).unwrap_or_default();
+            for (k, point) in model.points(surface).into_iter().enumerate() {
+                let strongest = weights.get(k).and_then(|(joints, weights)| {
+                    let most = (0..4).max_by(|a, b| weights[*a].total_cmp(&weights[*b]))?;
+                    (weights[most] > 0.0).then_some(skin? + u32::from(joints[most]))
+                });
+                let Some(joint) = joints.get(strongest.unwrap_or(whole) as usize) else { continue };
+                let point = join(&joint.inverse_bind, &Transform3D { origin: point, ..Transform3D::IDENTITY }).origin;
+                let Some(best) = found.get_mut(joint.node as usize) else { continue };
+                let best = best.get_or_insert_with(|| vec![(f32::NEG_INFINITY, Vec3::ZERO); ways.len()]);
+                for (best, way) in best.iter_mut().zip(&ways) {
+                    let far = space::dot(point, *way);
+                    if far > best.0 {
+                        *best = (far, point);
+                    }
+                }
+            }
+        }
+    }
+    let mut hull = Vec::new();
+    for (bone, best) in found.into_iter().enumerate() {
+        let first = hull.len();
+        for (_, point) in best.into_iter().flatten() {
+            if !hull[first..].contains(&(bone, point)) {
+                hull.push((bone, point));
+            }
+        }
+    }
+    hull
 }
 
 /// Whether the name of a clip says that it goes on foot, so that its steps can run along with others.

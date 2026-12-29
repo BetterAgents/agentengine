@@ -17,6 +17,16 @@ pub struct Clip {
     keys: Arc<Keys>,
     /// How another skeleton than that of the keys uses them.
     seat: Option<Arc<Seat>>,
+    /// Brings the body to the floor of this skeleton.
+    lift: Option<Lift>,
+}
+
+/// How much further a bone is moved than the keys say, in the space of its parent, in even steps from the start of the
+/// clip to its end.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Lift {
+    pub bone: usize,
+    pub ways: Arc<[Vec3]>,
 }
 
 /// The numbers of a clip.
@@ -146,7 +156,18 @@ impl Clip {
 
     /// The same keys for another skeleton and its meshes.
     pub(crate) fn seated(&self, seat: &Arc<Seat>) -> Self {
-        Self { seat: Some(seat.clone()), ..self.clone() }
+        Self { seat: Some(seat.clone()), lift: None, ..self.clone() }
+    }
+
+    /// The bone of the lift needs a track for its position.
+    pub(crate) fn lifted(self, lift: Option<Lift>) -> Self {
+        Self { lift: lift.filter(|lift| self.shifts(lift.bone)), ..self }
+    }
+
+    /// Whether the clip moves this bone and does not only turn it.
+    pub(crate) fn shifts(&self, bone: usize) -> bool {
+        let mut tracks = self.keys.tracks.iter().filter(|track| track.path == Path::Translation);
+        tracks.any(|track| self.bone(track) == Some(bone))
     }
 
     /// A seated clip's key indices still belong to its original model.
@@ -155,7 +176,7 @@ impl Clip {
     }
 
     pub(crate) fn empty(name: &str, length: f32) -> Self {
-        Self { name: name.into(), length, events: Vec::new(), keys: Arc::default(), seat: None }
+        Self { name: name.into(), length, events: Vec::new(), keys: Arc::default(), seat: None, lift: None }
     }
 
     /// The bone that a track moves here.
@@ -211,6 +232,14 @@ impl Clip {
             }
             let (_, i, part, step) = found;
             self.apply(track, i, part, step, pose);
+        }
+        if let Some(Lift { bone, ways }) = &self.lift
+            && let Some(bone) = pose.bones.get_mut(*bone)
+            && let Some(last) = ways.len().checked_sub(1)
+        {
+            let at = (time / self.length.max(1e-6)).clamp(0.0, 1.0) * last as f32;
+            let i = at as usize;
+            bone.position += mix(ways[i], ways[(i + 1).min(last)], at - i as f32);
         }
     }
 

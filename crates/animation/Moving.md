@@ -12,6 +12,9 @@ clips_from = "animations/person.glb"          # Or several. Each is read once, w
 
 - The bones belong together by their names (`upperarm.l` is `UpperArm_L`), and proportions may differ. Figures with the
   same bones share one copy of the keys. A clip of the model itself wins over one of a file with the same name.
+- Who lies, sits or kneels in a clip does so on the floor, whatever the length of the legs. For that each figure keeps
+  its own height of the hips, worked out from its skin when it is loaded. Jumps, climbs and chairs keep the height of
+  the clip. A fast roll can still sink in or hover.
 - If fewer than the most important bones fit, a fault names the file, the line and the bones that are missing.
 - [tidy](Tidy.md) makes such files. A changed file counts while the game runs.
 
