@@ -152,7 +152,7 @@ impl Member {
         if let Some(fault) = self.voice.as_mut().and_then(|r| r.fault.take()) {
             return Err(fault);
         }
-        let view = room.outgoing(session, id, false)?;
+        let view = room.outgoing_behind(session, id, false, self.pipe.waiting())?;
         if let Some(wait) = &mut self.waiting {
             for frame in view.reliable {
                 wait.bytes += frame.len();

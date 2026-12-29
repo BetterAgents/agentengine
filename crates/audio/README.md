@@ -26,7 +26,7 @@ listener transforms. The simulation has no audio dependency.
 - `Spatial` uses a 0.5 global panning strength. Supply an orthonormal listener basis. `Bus` zero is master. Each other
   bus sends to an earlier bus. There are 16 buses, 256 voices and 1024 command slots. Full queues return a Fault.
   Overlapping plays of one ID fade the oldest voices first.
-  A 257th voice replaces one that fades out, else the oldest that ends by itself, else the oldest loop.
+  A 257th voice replaces one that fades out, else the one with the least left to play, else the oldest loop.
 - `Controller::room(slot, Some(Place::Network(Reverb::CAVE)))` puts a place into one
   of two slots. Each has early reflections and a tail of sixteen delays with a decay
   time for low, middle and high tones. `sized` and `lasting` fit one of the eight

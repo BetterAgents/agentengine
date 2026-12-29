@@ -214,7 +214,8 @@ net::message! { struct Used { times: u16 } }
   before it is encoded. `owner_only` sends a field only to that owner and clears it on transfer.
 - `on_spawn` initializes a field once per visible lifetime. `on_change` sends reliable changes, including
   removals. `sample` sends absolute values every third tick, within a budget of eight 1,000-byte packets per
-  guest. The owner comes first, then roots waiting longest. `step.cut(entity)` sends a discontinuity reliably.
+  guest, and fewer while the link still has earlier ones to send. The owner comes first, then roots waiting
+  longest. `step.cut(entity)` sends a discontinuity reliably.
 - Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. Hidden targets
   become `None`. Cycles work because all visible roots are created before any references are resolved.
   Use `room.id(host_entity)` for the network number and `room.entity(peer, number)` for a local handle.
