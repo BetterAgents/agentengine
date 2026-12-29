@@ -1,5 +1,5 @@
 //! A cut starts at a frame of a clip. Its predecessor tells where the bones were at that instant.
-use super::search::{EVERY, HZ, ROWS, SWAY_SQUARED};
+use super::search::{Aim, EVERY, HZ, ROWS, SWAY_SQUARED};
 use super::{Cut, Frame, Lead, Matched, Motions, Wish};
 use crate::animator::{Passed, Told};
 use crate::clip::Travel;
@@ -102,6 +102,14 @@ impl Sequence {
     pub(super) fn row(&self, second: f64) -> usize {
         // A sum of sixtieths can fall just short of an exact frame.
         self.start + (((second * HZ + 1e-9) as usize).min(self.count - 1))
+    }
+
+    /// The row whose speed a step has at this second: the one where it began, and a new one after each second of the
+    /// recording. A start would else stay as quick as it was from the stand. The last rows of a clip know no speed.
+    pub(super) fn pace(&self, set: &Motions, began: f64, second: f64) -> usize {
+        let whole = (second - began + 1e-9).max(0.) as usize;
+        let row = |after: usize| self.row(began + after as f64);
+        (1..=whole).rev().map(row).find(|&i| !set.frames[i].last).unwrap_or(row(0))
     }
 
     // Include the far side of the last interpolation, even when only half
@@ -327,14 +335,7 @@ pub(crate) fn step(
         }
         return;
     }
-    let mut wish = time.wish.copied().unwrap_or_else(|| matched.wish(machine, given));
-    if time.size != 1. {
-        let scale = (1. / time.size) as f32;
-        wish.speed = wish.speed.by(scale);
-        if let Some(path) = &mut wish.path {
-            path.iter_mut().for_each(|(offset, _)| *offset = offset.by(scale));
-        }
-    }
+    let mut wish = time.wish.copied().unwrap_or_else(|| matched.wish(machine, given)).of_size(time.size);
     wish.settle();
     // animate() has no clock argument. Its fixed steps still share the work between figures.
     let tick = if time.tick == 0 && time.seconds > 0. {
@@ -346,11 +347,16 @@ pub(crate) fn step(
     let turn = tick % EVERY == time.entity.index() as u64 % EVERY;
     let due = new_wish || turn;
     let once = playing.once || matched.once;
+    // Where the game moves the figure its steps are played quicker or slower, as those of a gait are.
+    let aim = Aim { wish: &wish, lead: matched.lead };
+    let haste =
+        |cut: &Cut, second: f64| set.haste(matched.clips[usize::from(cut.clip)].pace(set, cut.time, second), aim);
+    let running = playing.cuts.last().map_or(1., |cut| haste(cut, playing.time));
     // Never select a tail row. While its anchor is still playing, use the
     // actual pose for the query and discount the anchor for continuity.
     let prediction = playing.cuts.last().filter(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
-        playing.time - cut.time + 1e-9 < 1. && playing.time < f64::from(sequence.clip.length)
+        playing.time - cut.time + 1e-9 < running && playing.time < f64::from(sequence.clip.length)
     });
     let anchor = playing.cuts.last().and_then(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
@@ -364,7 +370,7 @@ pub(crate) fn step(
     // wakes the search, so there is no need to retry it on every tick.
     let stop = wish.stops();
     if current.is_none_or(|i| !once && (due || (!stop && set.frames[i].last && anchor.is_none()))) {
-        let query = set.query(current.map(|i| i as u32), &wish);
+        let query = set.query_at(current.map(|i| i as u32), aim, running);
         // Nothing is running after a stop, in an idle, or once a step has come to rest.
         let resting = !stop
             && new_wish
@@ -377,7 +383,7 @@ pub(crate) fn step(
                         .is_some_and(|cut| set.quiet(matched.clips[usize::from(cut.clip)].row(cut.time), i, 32))
             });
         let seed = if !stop && new_wish { current } else { anchor.or(current) }.map(|i| i as u32);
-        let next = set.answer(&query, seed, &wish, turn || was_stopped);
+        let next = set.answer(&query, seed, aim, turn || was_stopped);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
         // a brake at full speed or play only the first beat of a stationary gesture.
         let replay = |next: u32| {
@@ -425,7 +431,7 @@ pub(crate) fn step(
         let other = next.filter(|&next| Some(next as usize) != current);
         let kept = other.is_some_and(replay);
         if let Some(why) = told.as_mut().and_then(|told| told.why.as_mut()) {
-            **why = next.map(|next| set.explain(&query, current, &wish, next as usize, kept));
+            **why = next.map(|next| set.explain(&query, current, aim, next as usize, kept));
         }
         if let Some(next) = other.filter(|_| !kept) {
             push(&mut playing.cuts, playing.time, &set.frames[next as usize], |cut| {
@@ -439,11 +445,9 @@ pub(crate) fn step(
     let Some(cut) = playing.cuts.last() else { return };
     let sequence = &matched.clips[usize::from(cut.clip)];
     let length = f64::from(sequence.clip.length);
-    // Where the game moves the figure its steps are played quicker or slower, as those of a gait are.
-    let haste = if matched.lead == Lead::Game { set.haste(sequence.row(cut.time), &wish) } else { 1. };
-    let elapsed = elapsed * haste;
     // The playhead is independent of how much of this pose was already visible.
     let from = if switched { cut.time } else { playing.time }.min(length);
+    let elapsed = elapsed * haste(cut, from);
     let mut to = (from + elapsed).min(length);
     // Measure the whole pause from one point. Comparing consecutive frames
     // can admit one side of a sway and discard the return journey.

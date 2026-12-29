@@ -44,9 +44,12 @@ second. The parameters then do not count.
 
 - Every six ticks, at another tick for each figure, and at once when the wish changes. It compares where the feet are,
   how feet and hips move, and where the path leads in a second. It is exact: the same choice on every computer.
+- With `lead = "game"` it compares each frame as fast as it would be played, with the path that it then takes. Twice
+  or half its speed costs as much as one feature that is two spreads away, and `--why` counts that for the path. To slow
+  down a walk of up to 1.2 m/s costs nothing.
 - A step plays for at least a second. Before that only a frame replaces it that ends its second closer to the wish: by
-  more than a tenth of the longer of the two steps, and by at least 1 cm. A radian of turning counts as a metre. So a
-  hand that trembles on the stick cannot restart a step again and again.
+  more than a tenth of the longer of the two steps, and by at least 1 cm, both as recorded. A radian of turning counts
+  as a metre. So a hand that trembles on the stick cannot restart a step again and again.
 - A new wish need not wait while the figure stands. If the best frame would leave it standing, it takes the nearest one
   that misses the wished second by less than half. Where there is none it looks again every six ticks.
 - Below 0.05 m/s and 0.1 rad a wish is a stop. So **a standing figure leaves up to 6 degrees unturned**. A stop may end
@@ -67,8 +70,9 @@ frame and what it costs in the feet, hips, path and heading, the frame that was 
   `--` marks what is missing. A wish for 3 m/s with recordings up to 1.6 m/s gives 1.6 m/s at most.
 - **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. If a figure must
   follow a line exactly, use `lead = "game"`.
-- **A wish much slower than every recording leaves a figure standing.** The report says from which speed one that stands
-  sets off in each direction, and `--` where it never does. Record slower steps, or ask for no less than that.
+- **A wish much slower than every recording leaves a figure standing**: with `lead = "clip"` below about four fifths of
+  the slowest walk, with `lead = "game"` below about two fifths. The report says for both from which speed one that
+  stands sets off in each direction, and `--` where it never does. Record slower steps, or ask for no less than that.
 - Record at least one walk straight ahead, one stop and some seconds of standing. **With no pause and no step that slows
   down a figure walks on after a stop.** Clips need more than 32 frames at 30 Hz, and the last 32 are never chosen.
 - If the best clips point more than 45 degrees to either side of the wish and have hardly more than 32 frames, a wish

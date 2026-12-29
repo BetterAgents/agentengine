@@ -1,5 +1,6 @@
 //! A set's useful speeds and directions, before the game asks it to go faster than its recordings.
 use super::{Frame, HZ, Motions, features::Row};
+use crate::matching::Lead;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -55,14 +56,20 @@ impl Report {
                 let _ = write!(text, "{cell:>8}");
             }
         }
-        text.push_str("\na figure that stands answers wishes from");
-        for (dir, slowest) in ["forward", "back", "left", "right"].into_iter().zip(set.slowest()) {
-            let _ = match slowest {
-                Some(speed) => write!(text, " {speed:.1} {dir}"),
-                None => write!(text, " -- {dir}"),
-            };
+        for (how, lead) in [
+            ("a figure that stands answers wishes from", Lead::Clip),
+            ("or, where the game leads and steps can play at half their speed, from", Lead::Game),
+        ] {
+            let _ = write!(text, "\n{how}");
+            for (dir, slowest) in ["forward", "back", "left", "right"].into_iter().zip(set.slowest(lead)) {
+                let _ = match slowest {
+                    Some(speed) => write!(text, " {speed:.1} {dir}"),
+                    None => write!(text, " -- {dir}"),
+                };
+            }
+            text.push_str(" (m/s)");
         }
-        text.push_str(" (m/s). A slower one can leave it standing");
+        text.push_str("\na slower wish can leave it standing");
         for (name, &n) in &self.sources {
             let _ = write!(text, "\n{:5.1}%  {name}  ({n} frames)", n as f32 * 100.0 / frames as f32);
         }

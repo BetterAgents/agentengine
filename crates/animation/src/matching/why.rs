@@ -1,12 +1,12 @@
 //! What a figure wants, what it plays, and why. Nothing here changes the figure.
-use super::search::HZ;
+use super::search::{Aim, HZ};
 use super::{Lead, Matched, Motions, Wish};
 use crate::library::Library;
 use crate::machine::Machine;
 use crate::overlay::{BONE, GOAL, Overlay};
-use crate::space::{self, By};
+use crate::space::By;
 use crate::{Animator, Build, animator};
-use agentengine_core::{Quat, Tick, Vec3};
+use agentengine_core::{Tick, Vec3};
 use agentengine_world::{Entity, World};
 use std::collections::BTreeMap;
 use std::fmt::{self, Display};
@@ -16,7 +16,8 @@ use std::fmt::{self, Display};
 pub struct Choice {
     pub clip: String,
     pub second: f64,
-    /// For the feet, the hips, the path and the heading, in that order.
+    /// For the feet, the hips, the path and the heading, in that order. Playing a step quicker or slower than it was
+    /// recorded counts for the path.
     pub parts: [f64; 4],
 }
 
@@ -96,16 +97,18 @@ impl Display for Why {
 }
 
 impl Motions {
-    fn choice(&self, query: &[i16; 32], row: usize) -> Choice {
+    // Each frame costs what it does as fast as it would be played.
+    fn choice(&self, query: &[i16; 32], row: usize, aim: Aim<'_>) -> Choice {
         let frame = &self.frames[row];
+        let (seen, price) = (self.seen(row, self.haste(row, aim)), self.price(row, aim) as f64);
         let part = |lanes: std::ops::Range<usize>| {
-            let squares = lanes.map(|k| (f64::from(query[k]) - f64::from(self.features[row][k])).powi(2));
+            let squares = lanes.map(|k| (f64::from(query[k]) - seen[k] as f64).powi(2));
             squares.sum::<f64>() / (4096. * 4096.)
         };
         Choice {
             clip: self.clips.get(usize::from(frame.clip)).map_or(String::new(), |clip| clip.name.clone()),
             second: f64::from(frame.index) / HZ,
-            parts: [part(0..12), part(12..15), part(15..21), part(21..27)],
+            parts: [part(0..12), part(12..15), part(15..21) + price / (4096. * 4096.), part(21..27)],
         }
     }
 
@@ -114,15 +117,15 @@ impl Motions {
         &self,
         query: &[i16; 32],
         current: Option<usize>,
-        wish: &Wish,
+        aim: Aim<'_>,
         next: usize,
         kept: bool,
     ) -> Why {
-        let stop = wish.stops();
+        let stop = aim.wish.stops();
         let (mut best, mut verdict) = (next, Verdict::Taken);
         if Some(next) == current {
             verdict = Verdict::Playing;
-            if let Some(free) = self.choose(query, None, stop).map(|i| i as usize).filter(|&free| free != next) {
+            if let Some(free) = self.best(query, None, aim).map(|i| i as usize).filter(|&free| free != next) {
                 (best, verdict) = (free, Verdict::Feel);
             }
         } else if kept {
@@ -130,8 +133,8 @@ impl Motions {
         }
         let mut rows: Vec<_> = (0..self.frames.len()).filter(|&i| !self.frames[i].last).collect();
         let cost = |i: &usize| {
-            let miss = |k: usize| i64::from(query[k]) - i64::from(self.features[*i][k]);
-            (0..27).map(|k| miss(k).pow(2)).sum::<i64>()
+            let miss = |(x, &wanted): (i64, &i16)| (i64::from(wanted) - x).pow(2);
+            self.price(*i, aim) + self.seen(*i, self.haste(*i, aim)).into_iter().zip(query).map(miss).sum::<i64>()
         };
         rows.sort_by_cached_key(cost);
         let mut shown: Vec<_> = current.into_iter().chain([best]).collect();
@@ -140,33 +143,27 @@ impl Motions {
             let near = |&j: &usize| self.frames[i].clip == self.frames[j].clip && i.abs_diff(j) < 15;
             if others.len() < 3 && !shown.iter().any(near) {
                 shown.push(i);
-                others.push(self.choice(query, i));
+                others.push(self.choice(query, i, aim));
             }
         }
-        let played = current.map(|i| self.choice(query, i));
-        Why { wish: *wish, playing: played, best: self.choice(query, best), others, verdict }
-    }
-
-    // Where the ground goes from this row in a second, in its own space.
-    fn way(&self, row: usize) -> impl Iterator<Item = Vec3> {
-        let start = &self.frames[row];
-        let back = Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw));
-        let rows = self.frames[row..].iter().take(31).take_while(|frame| frame.clip == start.clip);
-        rows.map(move |frame| space::turn(back, frame.root - start.root))
+        let played = current.map(|i| self.choice(query, i, aim));
+        Why { wish: *aim.wish, playing: played, best: self.choice(query, best, aim), others, verdict }
     }
 }
 
-/// The matching state of the whole body, if it is in one.
-fn playing<'a>(machine: &'a Machine, animator: &Animator) -> Option<(&'a Matched, &'a Motions, usize)> {
+/// The matching state of the whole body, if it is in one, with the frame that says how quickly it plays and that of now.
+fn playing<'a>(machine: &'a Machine, animator: &Animator) -> Option<(&'a Matched, &'a Motions, [usize; 2])> {
     let playing = animator.current()?;
     let matched = machine.states[machine.find(&playing.state)?].matching.as_ref()?;
-    let sequence = matched.clips.get(usize::from(playing.cuts.last()?.clip))?;
-    Some((matched, matched.motions.as_deref()?, sequence.row(playing.time)))
+    let cut = playing.cuts.last()?;
+    let sequence = matched.clips.get(usize::from(cut.clip))?;
+    let set = matched.motions.as_deref()?;
+    Some((matched, set, [sequence.pace(set, cut.time, playing.time), sequence.row(playing.time)]))
 }
 
 /// Which feet stand at this moment of the recording, if a recording is played.
 pub(crate) fn planted(machine: &Machine, animator: &Animator) -> Option<[bool; 2]> {
-    playing(machine, animator).map(|(_, set, row)| set.frames[row].planted)
+    playing(machine, animator).map(|(_, set, [_, row])| set.frames[row].planted)
 }
 
 /// Whether a recording moves the figure over the ground.
@@ -201,19 +198,22 @@ impl Library {
 pub(crate) fn overlay(world: &World, library: &Library, wishes: &BTreeMap<Entity, Wish>, out: &mut Overlay) {
     for (entity, animator) in world.all::<Animator>() {
         let Ok(machine) = library.machine(&animator.model, &animator.graph) else { continue };
-        let Some((matched, set, row)) = playing(&machine, animator) else { continue };
+        let Some((matched, set, [played, row])) = playing(&machine, animator) else { continue };
         let place = world.global(entity);
         let size = world.get(entity).map_or(1., Build::stride) as f32;
         // Above the floor, or it hides them.
         let at = |offset: Vec3| place * Vec3::new(offset.x, 0.03, offset.z);
         let wish = wishes.get(&entity).copied().unwrap_or_else(|| matched.wish(&machine, &animator.parameters));
         let mut from = at(Vec3::ZERO);
-        for (offset, _) in wish.trajectory(set.velocity(row as u32).by(size)) {
+        let recorded = wish.of_size(size.into());
+        let aim = Aim { wish: &recorded, lead: matched.lead };
+        let haste = set.haste(played, aim);
+        for (offset, _) in wish.trajectory(set.start(row as u32, aim, haste).by(size)) {
             let to = at(offset);
             out.lines.push((from, to, GOAL));
             from = to;
         }
-        let way: Vec<_> = set.way(row).step_by(5).map(|offset| at(offset.by(size))).collect();
+        let way: Vec<_> = (0..7).map(|k| at(set.leads(row, f64::from(5 * k) * haste).0.by(size))).collect();
         out.lines.extend(way.windows(2).map(|pair| (pair[0], pair[1], BONE)));
         let frame = &set.frames[row];
         let name = &set.clips[usize::from(frame.clip)].name;
