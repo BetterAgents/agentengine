@@ -239,19 +239,25 @@ net::message! { struct Used { times: u16 } }
 ### When there is much to see
 
 No size of the world sends a guest away. What does not fit comes later or is left out, and the log of the host says so.
+A guest whose game stands still for a moment holds the host back. A guest that takes nothing for five seconds is gone.
+None of this is measured with a game on a thin link. Below about 600 kbit/s a guest can still lose the connection.
 
-- A guest sees up to 1,024 roots. Of more it sees its own, those they hold with a joint or a `reference`, are attached
-  to or stand on, the roots of other players, kinds with `always()`, those without a place, and then the nearest. The
-  host chooses again four times a second. A root that the guest sees counts as a fifth nearer, so nothing flickers at
-  the edge.
+- A guest sees up to 1,024 roots. Of more it sees its own, those they name with a `reference`, are joined or attached to
+  or stand on, the roots of other players, kinds with `always()`, those without a place, and then the nearest. Of too
+  many players the nearest count as well. A root that only names one of the player goes by its distance. The host
+  chooses again four times a second. A root that the guest sees counts as a fifth nearer, so nothing flickers at the
+  edge.
 - The distance goes to the edge of the box around the colliders and models of a root and of the parts that hang on it.
   The box is made once and does not follow later changes of the parts. A root with neither, or with a collider from a
   named model alone, counts as a point at its origin. So does every root in a room with at most 1,024 of them, where
   the distance only orders what waits.
 - Somebody who joins has no figure yet. Until then the distance goes to `map_anchor`, or the oldest roots come first.
+  Who loses the figure still sees what was around it.
 - `visible` still decides what a guest may see. Use it for secrets and for what nobody needs from afar.
-- One tick sends up to 64 KiB of changes. The rest waits, and the nearest go first. What has waited gets 8 KiB a tick
-  while no datagram waits, and otherwise 8 KiB a second. A guest gets the newest state, not each step to it.
+- One tick sends up to 64 KiB of changes. The rest waits, and the nearest go first. What has waited gets 8 KiB a tick.
+  While the link is busy, with a datagram or more that waits, a tick sends up to 8 KiB, and what has waited gets 2 KiB
+  of it four times a second. The own roots go first, then what has waited longest, that of other players before the
+  rest. A larger root goes alone. A guest gets the newest state, not each step to it.
 - Each root arrives whole. But two that change in the same tick can arrive in different ticks when that tick is too
   large. If a thing goes from one chest into another, a guest can see it in both or in neither for a while, and then in
   exactly one. Keep what must agree in one root.
