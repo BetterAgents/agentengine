@@ -122,8 +122,8 @@ enum Size {
     Known(u32),
 }
 
-/// Two of two of two, and a short text is more than any memory. An array of zeros is too: the compiler writes it out,
-/// for example for the sign in `-array<f32, 9>()`.
+/// Two of two of two, and a short text is more than any memory. An array of zeros is too: the compiler writes it out for
+/// `array<f32, 9>() + 1.0`, and only then says that there is no such sum.
 pub(super) fn written_out(words: &[Word]) -> Result<()> {
     let (mut all, mut count, whole) = (BTreeMap::<&str, Named>::new(), 0, constants(words));
     for (i, pair) in words.windows(2).enumerate() {

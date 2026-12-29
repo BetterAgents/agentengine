@@ -318,10 +318,10 @@ fn a_short_text_that_makes_a_large_module_is_refused() {
             .collect()
     };
     let constants = twice(16, "const D0 = array(1.0, 1.0);\n", &|i| format!("const NEW = array(D{i}, D{i});\n"));
-    refused(&format!("{constants}{PLAIN}"), 14, "written out", "in one helper");
+    refused(&format!("{constants}{PLAIN}"), 13, "written out", "in one helper");
     refused(&body(&constants.replace('\n', " ")), 4, "written out", "in one helper");
     let structs = twice(14, "struct D0 { a: f32 }\n", &|i| format!("struct NEW {{ a: D{i}, b: D{i} }}\n"));
-    refused(&format!("{structs}{PLAIN}"), 14, "a type with more than 4096 numbers", "shorter");
+    refused(&format!("{structs}{PLAIN}"), 14, "written out", "in one helper");
     refused(&format!("const A = array(B);\nconst B = array(A);\n{PLAIN}"), 1, "`A` is made of itself", "another name");
     let many: String = (0..300).map(|i| format!("const C{i} = 1.0;\n")).collect();
     refused(&format!("{many}{PLAIN}"), 257, "more than 256 functions", "leave out");
@@ -354,26 +354,26 @@ fn cheap_statements_count_as_often_as_they_are_called() {
     refused(&cheap(1000, 20), 1, "too long", "call `move_it` less often");
 }
 
-/// The compiler writes an array of zeros out before it sees that it can have no sign. All of these are only a little too
+/// The compiler writes an array of zeros out before it sees that there is no such sum. All of these are only a little too
 /// long.
 #[test]
 fn an_array_that_would_fill_the_memory_never_reaches_the_compiler() {
     let short = "shorter";
     for length in ["4097", "4097u", "4097i", "0x1001", "0X1001u", "LONG", "SAME", "4097 /* , 1 */", "4097,"] {
         let consts = "const LONG = 4097; const SAME: i32 = 4097i;";
-        for with in [format!("-array<f32, {length}>()"), format!("abs(array<vec2<f32>,\t{length}>())")] {
+        for with in [format!("array<f32, {length}>() + 1.0"), format!("all(array<vec2<f32>,\t{length}>())")] {
             refused(&body(&format!("{consts} let z = {with};")), 4, "more than 4096 numbers", short);
         }
     }
     let number = "as a constant that is just a number";
     for length in ["(4096)", "1 << 13", "8 * 1024", "SUM", "NEXT", "NONE", "4e3", "-1", "8, 8"] {
         let consts = "const LONG = 4097; const SUM = 4000 + 4000; const NEXT = LONG;";
-        refused(&body(&format!("{consts} let z = -array<f32, {length}>();")), 4, "has to be calculated", number);
+        refused(&body(&format!("{consts} let z = array<f32, {length}>() + 1.0;")), 4, "has to be calculated", number);
     }
     refused(&format!("{PLAIN}\nalias Any = array;"), 2, "has to be calculated", number);
     // What counts is the product, however it is put together.
     let more = "more than 4096 numbers";
-    refused(&body("let z = -array<array<f32, 65>, 65>();"), 4, more, short);
+    refused(&body("let z = array<array<f32, 65>, 65>() + 1.0;"), 4, more, short);
     refused(&format!("alias Row = array<vec4f, 40>;\nalias Rows = array<Row, 40>;\n{PLAIN}"), 2, more, short);
     refused(
         &format!("struct Two {{\n a: array<mat4x4f, 200>,\n b: array<vec3<f32>, 400>\n}}\n{PLAIN}"),
