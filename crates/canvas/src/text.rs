@@ -64,7 +64,7 @@ struct Native {
 /// FreeType and HarfBuzz are written in C, so they read only fonts that the game came with.
 enum Face {
     Trusted(Native),
-    Untrusted(safe::Face),
+    Untrusted(Box<safe::Face>),
 }
 fn ft_error(e: freetype::Error) -> Fault {
     Fault::new(format!("FreeType: {e}")).fix("Check the font file, face index and size")
@@ -202,7 +202,7 @@ impl FontBook {
         for source in &self.faces {
             match source {
                 Source::Trusted(data, index) => f.add(data.clone(), *index)?,
-                Source::Untrusted(font) => f.push(Face::Untrusted(safe::Face::new(font.clone())))?,
+                Source::Untrusted(font) => f.push(Face::Untrusted(Box::new(safe::Face::new(font.clone()))))?,
             };
         }
         f.system = self.system.clone();
@@ -289,7 +289,7 @@ impl Fonts {
     /// Add a font that did not come with the game, such as one of a mod. Only safe Rust reads its bytes, within limits
     /// for size, points and work. Everything else works as with [`add`](Self::add).
     pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
-        self.push(Face::Untrusted(safe::Face::new(safe::open(bytes, index)?)))
+        self.push(Face::Untrusted(Box::new(safe::Face::new(safe::open(bytes, index)?))))
     }
     fn push(&mut self, face: Face) -> Result<Font> {
         let font = Font(u16::try_from(self.faces.len()).map_err(|_| Fault::new("too many fonts"))?);
