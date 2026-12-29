@@ -144,7 +144,9 @@ fn boxes_agree_with_plain_search_where_steps_play_as_fast_as_the_wish() {
 
 /// Stands, walks and runs that turn all the while. In every other clip they change several times in a second.
 fn winding(n: usize) -> Motions {
-    let mut set = Motions { scale: [[0., 1.]; 27], ..Motions::default() };
+    let mut set = Motions { scale: std::array::from_fn(|k| [[0.3, -0.3][k % 2], 1.5]), ..Motions::default() };
+    // Some rows end their second beyond the largest number.
+    set.scale[20][1] = 0.3;
     let (mut root, mut yaw) = (Vec3::ZERO, 0f32);
     for i in 0..n {
         let part = i / if i / 211 % 2 == 0 { 7 } else { 45 };
@@ -163,12 +165,12 @@ fn winding(n: usize) -> Motions {
     }
     for i in 0..n {
         let mut row = [0; 32];
-        row[14] = (set.leads(i, 1.).0.z * 30. * 4096.).round() as i16;
+        row[14] = set.lane(14, set.leads(i, 1.).0.z * 30.);
         for third in 0..3 {
             let (place, turned) = set.leads(i, 10. * (third + 1) as f64);
             let (s, c) = real::sincosf(turned);
             for (lane, x) in [(15, place.x), (16, place.z), (21, -s), (22, -c)] {
-                row[lane + 2 * third] = (x * 4096.).round() as i16;
+                row[lane + 2 * third] = set.lane(lane + 2 * third, x);
             }
         }
         set.features.push(row);
@@ -200,6 +202,59 @@ fn no_row_costs_less_than_its_box_where_steps_stop_and_turn_within_a_second() {
             }
         }
     }
+}
+
+#[test]
+fn a_box_with_a_row_that_ends_near_enough_is_not_left_out() {
+    let set = winding(211 * 16);
+    let speeds = Speeds::of(&set);
+    let mut out = 0;
+    for i in 0..60 {
+        let (s, c) = real::sincosf(i as f32 * 0.7);
+        let place = Vec3::new(s, 0., -c) * (0.05 * f64::from(i));
+        // As recorded, and as fast as a wish.
+        for speed in [None, Some(0.1 + 0.07 * f64::from(i))] {
+            for (rows, boxes, spans) in [(16, &set.small, &speeds.small), (64, &set.large, &speeds.large)] {
+                for n in 0..boxes.len() {
+                    let far = |row: usize| {
+                        let haste = speed.map_or(1., |speed| speeds.haste(row, speed));
+                        let end = set.leads(row, 30. * haste).0 - place;
+                        real::hypot(end.x.into(), end.z.into())
+                    };
+                    let nearest = (n * rows..((n + 1) * rows).min(set.frames.len())).map(far).fold(f64::MAX, f64::min);
+                    let left_out = |reach| set.misses(&boxes[n], speed.map(|speed| (speed, &spans[n])), (place, reach));
+                    assert!(!left_out(nearest), "box {n} of {rows} rows, place {i}, speed {speed:?}");
+                    out += usize::from(left_out(0.5 * nearest));
+                }
+            }
+        }
+    }
+    assert!(out > 10_000, "only {out} boxes are left out with half the reach");
+}
+
+#[test]
+fn a_second_look_finds_the_same_row_without_the_boxes() {
+    let mut set = winding(211 * 16);
+    // The feet of a stand are far from those of every step, so only a second look finds a step.
+    for i in 0..set.frames.len() {
+        set.features[i][0] = if set.pauses(i) { 0 } else { 30_000 };
+    }
+    index(&mut set);
+    let speeds = Speeds::of(&set);
+    let bare = Motions { small: vec![], large: vec![], ..set.clone() };
+    let insists = &super::search::INSISTS;
+    insists.set(0);
+    for i in 0..240 {
+        let (s, c) = real::sincosf(i as f32 * 0.7);
+        let pace = if i % 4 == 0 { 0. } else { 0.1 + 0.03 * i as f32 };
+        let wish = Wish { speed: Vec3::new(pace * s, 0., -pace * c), ..Wish::default() };
+        for speeds in [None, Some(&speeds)] {
+            let aim = Aim { wish: &wish, speeds };
+            let query = set.query_at(None, aim, 1.);
+            assert_eq!(set.answer(&query, None, aim, true), bare.answer(&query, None, aim, true), "wish {i}");
+        }
+    }
+    assert!(insists.get() > 100, "{}", insists.get());
 }
 
 #[test]

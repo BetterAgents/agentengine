@@ -469,7 +469,16 @@ impl Motions {
 
     // Whether all rows of a box end their second farther than `reach` from a place on the ground. The height tells the
     // turn and does not count here.
-    fn misses(&self, ends: [[i64; 2]; 2], (place, reach): (Vec3, f64)) -> bool {
+    pub(super) fn misses(
+        &self,
+        [low, high]: &[[i16; 32]; 2],
+        aim: Option<(f64, &Span)>,
+        (place, reach): (Vec3, f64),
+    ) -> bool {
+        let ends = match aim {
+            None => [19, 20].map(|lane| [low[lane].into(), high[lane].into()]),
+            Some((speed, span)) => span.ends(span.haste(speed)),
+        };
         let off = |lane: usize, x: f32, [from, to]: [i64; 2]| {
             let [mean, scale] = self.scale[lane].map(f64::from);
             // A millimetre more on both sides makes up for rounding. What lies beyond the largest number has no limit.
@@ -503,11 +512,8 @@ impl Motions {
                 (Some((speed, _)), Some(span)) => Some((speed, span)),
                 _ => return 0,
             };
-            if let Some(within) = within {
-                let recorded = || [19, 20].map(|lane| [0, 1].map(|end| i64::from(lanes[end][lane])));
-                if self.misses(aim.map_or_else(recorded, |(speed, span)| span.ends(span.haste(speed))), within) {
-                    return i64::MAX;
-                }
+            if within.is_some_and(|within| self.misses(lanes, aim, within)) {
+                return i64::MAX;
             }
             aim.map_or_else(|| bound(query, lanes), |(speed, span)| self.least(query, lanes, span, speed, limit))
         };
