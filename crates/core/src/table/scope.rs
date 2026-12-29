@@ -326,7 +326,7 @@ mod tests {
     #[test]
     fn unobserved_rejections_are_released_and_static_references_have_a_bound() {
         static RATE: Table<usize> = Table::new("rate.json", "0").checked(|n, problems| {
-            if *n >= VERSIONS + 1 {
+            if *n > VERSIONS {
                 problems.at("rate", "too large", "decrease it");
             }
         });
