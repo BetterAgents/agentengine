@@ -1,4 +1,6 @@
 //! The loudspeaker without a device: what comes out is measured.
+mod motion;
+
 use super::super::parts::{Echo, Hearing, Music, Room};
 use super::super::{Asked, Now, wav};
 use super::*;
@@ -215,6 +217,15 @@ fn a_move_and_a_despawn_between_pictures_reach_queued_and_playing_sounds() {
 
 #[test]
 fn a_camera_cut_keeps_followers_and_replacing_the_world_detaches_them() -> Result<()> {
+    replace_world(false)
+}
+
+#[test]
+fn replacing_the_world_cancels_delayed_cues_but_keeps_an_ordinary_detached_play() -> Result<()> {
+    replace_world(true)
+}
+
+fn replace_world(late: bool) -> Result<()> {
     use crate::prelude::{Game, Play, Start, Step};
 
     #[derive(Clone, Reflect)]
@@ -282,24 +293,41 @@ fn a_camera_cut_keeps_followers_and_replacing_the_world_detaches_them() -> Resul
     play.host.step();
     assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.)]);
     // The sound from the second tick is still queued when the world changes.
-    play.host.session.settings.hearing = Some(Hearing { late: true, ..Hearing::default() });
+    play.host.session.settings.hearing = Some(Hearing { late, ..Hearing::default() });
     play.host.step();
     assert_eq!(play.game().who, who);
     let queued = std::mem::take(&mut play.host.session.sounds);
     assert_eq!(queued.len(), 3);
+    assert!(queued[0].following.is_some() && queued[0].flight.is_none());
     assert_eq!(queued[1].sound.place, at(-9.));
     assert!(queued[1].following.is_none());
     assert!(play.log().iter().any(|line| line.contains("click") && line.contains("`by`")));
     assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(-9.), at(6.)]);
+    let old = &stage.speaker.short;
+    assert!(old[0].way.flight.is_none());
+    assert!(old[1..].iter().all(|one| one.way.flight.is_some() == late));
+    let plays: Vec<_> = old.iter().map(|one| one.play.clone()).collect();
 
     play.load_bytes(&start)?;
     play.host.step();
-    assert_eq!(picture(&mut stage, &play, vec![]), [at(-3.), at(-3.), at(-9.), at(6.)]);
+    let after_load = picture(&mut stage, &play, vec![]);
+    if late {
+        assert_eq!(after_load, [at(-3.)]);
+        assert!(plays[0].playing() && plays[1..].iter().all(|play| !play.playing()));
+    } else {
+        assert_eq!(after_load, [at(-3.), at(-3.), at(-9.), at(6.)]);
+    }
     let queued = std::mem::take(&mut play.host.session.sounds);
     play.step(1);
     play.restart()?;
     play.host.step();
-    assert_eq!(picture(&mut stage, &play, queued), [at(-3.), at(-3.), at(-9.), at(6.), at(-3.)]);
+    assert_eq!(queued[0].flight.as_ref().is_some_and(Flight::cancelled), late);
+    let after_restart = picture(&mut stage, &play, queued);
+    if late {
+        assert_eq!(after_restart, [at(-3.)]);
+    } else {
+        assert_eq!(after_restart, [at(-3.), at(-3.), at(-9.), at(6.), at(-3.)]);
+    }
     Ok(())
 }
 
@@ -1245,8 +1273,8 @@ fn turning_off_doors_keeps_the_sealed_wall_on_loops_and_short_sounds() {
         for _ in 0..4 {
             stage.listen(1);
             assert!(stage.speaker.paths.borrow().is_none());
-            for way in [stage.speaker.going[0].way, stage.speaker.short[0].way] {
-                assert_eq!(Air::behind(way.wall), sealed, "after {pictures} pictures, {way:?}");
+            for way in [&stage.speaker.going[0].way, &stage.speaker.short[0].way] {
+                assert_eq!(Air::behind(way.wall), sealed, "after {pictures} pictures, wall {}", way.wall);
             }
         }
     }

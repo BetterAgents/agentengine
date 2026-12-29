@@ -6,7 +6,7 @@ use super::ear::Ear;
 use super::motion::Motion;
 use super::parts::{Echo, Hearing, Room, Surface};
 use super::rays::Rays;
-use crate::game::Place;
+use crate::game::{Place, Sound};
 use agentengine_audio::Reverb;
 use agentengine_core::{Transform3D, Vec3};
 use agentengine_reflect::{Hit, Reflect, Wall};
@@ -160,6 +160,10 @@ impl<'a> Around<'a> {
     /// What the scene says about hearing, or the game. `None` for one where nobody has asked for it.
     pub fn hearing(&self) -> Option<Hearing> {
         Hearing::of(self.world, self.usual)
+    }
+    /// Whether a sound takes time to get here.
+    pub(super) fn delays(&self, sound: &Sound) -> bool {
+        self.motion.is_some_and(|motion| motion.delayed(sound))
     }
     /// Whether the place matters at all.
     pub fn matters(&self) -> bool {

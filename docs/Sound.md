@@ -54,6 +54,26 @@ In `inspect`, look for `via` on the sound. It gives the first four opening names
 listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
 `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
 
+## Hear motion and distance
+
+Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Each works on its own.
+
+- With `doppler = 1` the note rises on approach and falls on departure. Turning the camera leaves it
+  alone. Through a door, the directions at the two ends of the path determine the shift. Set
+  `doppler = 0` on an individual `sound` to keep its original pitch. Music and sounds without a
+  position keep their pitch.
+- With `late = true`, sound travels at 343 metres a second, with a delay of at most ten seconds.
+  Thunder a kilometre away arrives about 2.92 seconds after the flash. The end of a loop travels
+  too. Beyond 50 metres, a moving sound comes from an earlier position, with up to three seconds
+  of history.
+
+Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
+speed of that one. A sound already on its way still arrives, also after a cut to another camera. Only
+`step.cut_all()`, a load or another world ends it. In a flat scene, give the
+physics a scale so the game knows how long a metre is. In `inspect`, `pitch` is the multiplier,
+`speed` is the closing speed in metres per second and `late` is the delay in seconds. Try the
+[passing car](recipes/passing-car.md) to compare the note on either side of the listener.
+
 ## Start partway through a sound
 
 `from` is the number of seconds to skip in the recording. Past its end there is silence. To move a short sound
@@ -121,4 +141,4 @@ it together. Whatever stays below that comes out as it is.
 
 - Two rooms are heard at once, the one of the ear and one more. A third one fades in when one of them has faded out.
 - A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
-- No Doppler effect, and no filters of your own from a scene file.
+- A scene file cannot supply a custom audio filter.

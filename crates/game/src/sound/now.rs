@@ -1,5 +1,5 @@
 //! What can be heard at the moment, for the loudspeaker and for somebody who has none.
-use super::motion::Motion;
+use super::motion::{Flight, Motion};
 use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::score::{Score, Tune, VOLUME};
@@ -12,7 +12,7 @@ use crate::library::Library;
 use agentengine_core::{Fault, Tick, Vec2};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
-use std::cell::{Cell, Ref};
+use std::cell::{Cell, OnceCell, Ref};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 
@@ -74,12 +74,13 @@ pub struct Cue {
     /// Which of its files it is this time, or its name.
     pub file: String,
     pub(super) following: Option<Following>,
+    pub(super) flight: Option<Flight>,
 }
 impl Cue {
     /// One of the interface.
     pub fn plain(sound: Sound, library: &Library) -> Self {
         let file = lasting(&sound.name, None, library);
-        Self { sound, file, following: None }
+        Self { sound, file, following: None, flight: None }
     }
 }
 
@@ -101,6 +102,12 @@ pub struct Now {
     preview: Shared,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
+    /// A first picture, or a load, can start a loop before any tick runs.
+    before_tick: OnceCell<Box<Motion>>,
+    /// Every sound on its way holds this weakly. Another world drops it.
+    scene: Rc<()>,
+    /// Whether any individual source asks for Doppler, by component version.
+    source_motion: (u64, bool),
     /// The entities whose [`SoundSource`] plays, with its file.
     playing: BTreeMap<Entity, String>,
     recent: VecDeque<(Tick, String, Cue)>,
@@ -117,6 +124,49 @@ pub struct Now {
 }
 
 impl Now {
+    /// One initial observation, shared by the first picture and the next
+    /// tick. That tick must not cancel a start already on its way.
+    pub(crate) fn at_picture(&self, around: &Around) -> Option<&Motion> {
+        if let Some(motion) = self.motion.as_deref() {
+            return Some(motion);
+        }
+        if !around.hearing().is_some_and(|hearing| hearing.late) {
+            return None;
+        }
+        Some(self.before_tick.get_or_init(|| {
+            let mut motion = Box::<Motion>::default();
+            motion.tick(around, &crate::game::Told::default());
+            motion
+        }))
+    }
+
+    pub(crate) fn take_motion(&mut self) -> Option<Box<Motion>> {
+        self.motion.take().or(self.before_tick.take())
+    }
+
+    /// Only `cut_all`, a load or another world ends it early.
+    pub(super) fn flight(&self) -> Flight {
+        Flight::new(&self.scene)
+    }
+
+    pub(crate) fn source_motion(&mut self, world: Option<&World>) -> bool {
+        let Some(world) = world else { return false };
+        let version = world.version::<SoundSource>();
+        if self.source_motion.0 != version {
+            let active = world.all::<SoundSource>().any(|(_, own)| {
+                own.plays() && own.range != Some(0.) && own.doppler.is_some_and(|strength| strength > 0.)
+            });
+            self.source_motion = (version, active);
+        }
+        self.source_motion.1
+    }
+
+    /// A following sound can outlast both the tick which asked for it and
+    /// the short list in inspect. Its last listener owns the last reference.
+    pub(super) fn followed(&self) -> impl Iterator<Item = Entity> + '_ {
+        self.followers.iter().filter_map(|(&who, place)| (place.strong_count() > 0).then_some(who))
+    }
+
     /// Edits can move entities even while the game is paused.
     pub fn refresh_followers(&self, world: Option<&World>) {
         for (entity, place) in &self.followers {
@@ -126,6 +176,8 @@ impl Now {
 
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
+        drop(self.take_motion());
+        self.scene = Rc::default();
         self.followers.clear();
         self.forget_paths();
     }
@@ -191,7 +243,6 @@ impl Now {
 
     /// After a jump to another moment: what plays there is not new.
     pub fn jump(&mut self, world: Option<&World>) {
-        self.motion = None;
         self.recent.clear();
         self.leave_world();
         self.turns = Turns::default();
@@ -275,7 +326,8 @@ impl Now {
                 None
             };
             let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
-            let cue = Cue { file, sound, following };
+            let flight = self.motion.as_deref().filter(|m| m.delayed(&sound)).map(|_| self.flight());
+            let cue = Cue { file, sound, following, flight };
             let mut event = event(&cue.sound, &by);
             if cue.file != cue.sound.name {
                 event["file"] = cue.file.as_str().into();
@@ -397,6 +449,9 @@ impl Now {
                 }
             }
             for (at, by, cue) in &self.recent {
+                if cue.flight.as_ref().is_some_and(Flight::cancelled) {
+                    continue;
+                }
                 let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
                 if let Some(place) = &cue.following {
                     add(&Sound { place: place.get(), ..cue.sound.clone() }, by, when);
@@ -432,9 +487,14 @@ impl Now {
         }
         let (around, held) = if routed.is_some() { self.picture(around) } else { (*around, None) };
         let paths = held.as_deref();
+        let head = around.motion.and_then(|_| paths.and_then(|paths| paths.head).or_else(|| around.head()));
         let mut add = |sound: &Sound, by: &str, when: (&str, Value)| {
             let track = paths.and_then(|paths| paths.get(sound));
-            let heard = if let Some(at) = track.and_then(|path| path.air.from) {
+            let route = track.and_then(|track| track.route.as_ref());
+            let moving = around.motion.and_then(|motion| motion.for_sound(sound, head, route, world));
+            let earlier = moving.as_ref().filter(|m| m.late > 0.).map(|m| m.place);
+            let from = track.and_then(|path| path.air.from).or(earlier);
+            let heard = if let Some(at) = from {
                 let place = match sound.place {
                     Place::Flat(_) => Place::Flat(Vec2::new(at.x, at.y)),
                     _ => Place::At(at),
@@ -448,13 +508,22 @@ impl Now {
             let wall = if pending {
                 1.
             } else if routed.is_none() && hearing.is_some() && loud > 0. {
-                around.wall(sound.place, &Cell::new(0))
+                let place = earlier.map_or(sound.place, |at| super::motion::located(sound.place, at));
+                around.wall(place, &Cell::new(0))
             } else {
                 track.map_or(0., |track| track.wall)
             };
             loud *=
                 f64::from(track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain));
             let mut entry = json!({"sound": sound.name, "loud": round(loud, 3)});
+            if let Some(moving) = moving {
+                entry["pitch"] = json!(round(moving.pitch.into(), 3));
+                entry["speed"] = json!(round(moving.speed.into(), 2));
+                entry["late"] = json!(round(moving.late.into(), 3));
+                if let Some(at) = from {
+                    entry["from"] = json!(at.to_array().map(|x| round(x.into(), 2)));
+                }
+            }
             if let Some(hearing) = routed {
                 entry["rays"] = json!(paths.map_or(0, |p| p.rays));
                 if pending {
@@ -464,7 +533,7 @@ impl Now {
                     entry["echo_rays"] = json!(paths.map_or(0, |p| p.echo_rays));
                 }
             }
-            if let Some(route) = track.and_then(|track| track.route.as_ref()) {
+            if let Some(route) = route {
                 let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
                 entry["via"] = match via.as_slice() {
                     [] => "gap".into(),

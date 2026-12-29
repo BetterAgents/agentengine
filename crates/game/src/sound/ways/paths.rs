@@ -6,6 +6,7 @@ use super::{Doors, Finder, Route};
 use crate::game::{Place, Sound};
 use crate::sound::far::Mesh;
 use crate::sound::gaps::Gaps;
+use crate::sound::motion::Motion;
 use crate::sound::rays::Rays;
 use crate::sound::space::{ABOVE, ASIDE, Box3, Measured, solid};
 use crate::sound::{Around, Ear, EchoMode, Hearing, SoundSource};
@@ -13,6 +14,7 @@ use agentengine_audio::Air;
 use agentengine_core::{Aabb, Vec3};
 use agentengine_reflect::Wall;
 use agentengine_world::{Entity, Transform, Transform2, World};
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 /// Lazily allocated in a session, also usable by the offline speaker.
@@ -52,6 +54,8 @@ pub struct Paths {
 /// this picture, `air` follows it over the same 90 ms as the old wall.
 #[derive(Default)]
 pub struct Track {
+    /// The number of a delayed play, whose sound can leave its source.
+    play: Option<u32>,
     by: Option<Entity>,
     place: Place,
     follows: bool,
@@ -90,6 +94,10 @@ impl Paths {
     /// The answer for this source in the last picture, if it was in range.
     pub fn get(&self, sound: &Sound) -> Option<&Track> {
         self.tracks.iter().find(|track| track.matches(sound))
+    }
+
+    pub(in crate::sound) fn get_play(&self, sound: &Sound, play: Option<u32>) -> Option<&Track> {
+        self.tracks.iter().find(|track| track.play == play && track.matches(sound))
     }
 
     /// Reparenting doesn't write a transform. Include even the sources that
@@ -168,6 +176,17 @@ impl Paths {
     /// Ask about all starts and updates together. A glide of one gives the
     /// instantaneous answer for inspection without a speaker.
     pub fn work<'a>(&mut self, ask: &Rays, rooms: &[Box3], sounds: impl Iterator<Item = &'a Sound>, glide: f32) {
+        self.work_plays(ask, rooms, sounds.map(|sound| (sound, None, false)), glide);
+    }
+
+    /// The same for plays. The last value says whether one only begins now.
+    pub(in crate::sound) fn work_plays<'a>(
+        &mut self,
+        ask: &Rays,
+        rooms: &[Box3],
+        sounds: impl Iterator<Item = (&'a Sound, Option<u32>, bool)>,
+        glide: f32,
+    ) {
         let around = ask.around;
         let pending = self.tracks.iter().any(|track| track.direct.is_some() && track.wall > 0.);
         self.prepare(ask, rooms);
@@ -189,8 +208,10 @@ impl Paths {
         // A reused entity slot has a different generation.
         let mut count = 0;
         let mut range = 0f32;
-        for sound in sounds {
-            let Some(source) = around.ear.spatial(sound) else { continue };
+        for (sound, play, begins) in sounds {
+            // Its first sample leaves from here, wherever the source was before.
+            let heard = if begins { Cow::Borrowed(sound) } else { Motion::sounding(around, sound, self.head) };
+            let Some(source) = around.ear.spatial(&heard) else { continue };
             let at = source.position;
             let far = match around.ear {
                 Ear::Flat { height, .. } => sound.range.unwrap_or(height * 1.5),
@@ -199,14 +220,16 @@ impl Paths {
             let reach = far / ask.metre;
             // The camera controls the mixer's distance falloff. A separate
             // hearing.ear changes the walls and rooms, not that falloff.
-            if !reach.is_finite() || reach <= 0. || !at.is_finite() || around.ear.hears(sound).loud <= 0. {
+            if !reach.is_finite() || reach <= 0. || !at.is_finite() || around.ear.hears(&heard).loud <= 0. {
                 continue;
             }
             let rest = &self.tracks[count..];
-            let exact = rest.iter().position(|old| old.matches(sound));
+            let exact = rest.iter().position(|old| old.play == play && (play.is_some() || old.matches(sound)));
             let previous = exact.or_else(|| {
-                if sound.follows && sound.by.is_some() {
-                    rest.iter().position(|old| old.follows && sound.by == old.by && old.range == sound.range)
+                if play.is_none() && sound.follows && sound.by.is_some() {
+                    rest.iter().position(|old| {
+                        old.play.is_none() && old.follows && sound.by == old.by && old.range == sound.range
+                    })
                 } else {
                     None
                 }
@@ -219,6 +242,7 @@ impl Paths {
                 self.tracks.swap(count, last);
             }
             let track = &mut self.tracks[count];
+            track.play = play;
             (track.by, track.place, track.range) = (sound.by, sound.place, sound.range);
             track.follows = sound.follows;
             (track.at, track.reach) = (at, reach);
