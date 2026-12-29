@@ -325,30 +325,42 @@ impl Library {
         crate::attach::span_for(world, self, |_, owner| owner == Some(figure));
     }
 
-    /// Once the clip is over, or nothing of it can be seen any more because the game plays something else,
-    /// tell that the figure `rose` and forget the fall.
+    /// Once the clip is over, or nothing of it can be seen any more because the game plays something else, forget the
+    /// fall and tell that the figure `rose`. Who dies meanwhile never did.
     #[doc(hidden)]
     pub fn finish_rise(&self, world: &mut World, figure: Entity) {
         let Some((doll, animator)) = world.get::<Doll>(figure).zip(world.get::<Animator>(figure)) else { return };
         let Ok(m) = self.machine(&animator.model, &animator.graph) else { return };
-        let mut back = None;
-        if let Some(rise) = animator.playing.first().filter(|p| p.state == doll.clip) {
-            let over = !rise.once || duration(&m, &doll.clip).is_none_or(|length| rise.time + 1e-7 >= length);
-            if animator.state != doll.clip || !over || rise.seconds + 1e-9 < rise.fade {
-                return;
-            }
-            // A graph can say where to go. Otherwise the last pose would stay.
-            back = [m.start.as_str(), "idle"].into_iter().find(|&name| {
-                let state = m.find(name).map(|i| &m.states[i]);
-                rise.once && name != doll.clip && state.is_some_and(|s| !s.stays && s.layer.is_empty())
-            });
+        let rise = animator.playing.first().filter(|playing| playing.state == doll.clip);
+        let alone = animator.state == doll.clip;
+        let over = rise.is_none_or(|rise| {
+            let ended = !rise.once || duration(&m, &doll.clip).is_none_or(|length| rise.time + 1e-7 >= length);
+            alone && ended && rise.seconds + 1e-9 >= rise.fade
+        });
+        if alone && !over {
+            return;
         }
-        let back = back.map(str::to_owned);
-        if let Some(animator) = world.get_mut::<Animator>(figure) {
+        let dies = animator.down || animator.state == "die";
+        let returns = alone && rise.is_some_and(|rise| rise.once);
+        // A graph can say where to go. Otherwise the last pose would stay.
+        let back = [m.start.as_str(), "idle"].into_iter().find(|&name| {
+            let state = m.find(name).map(|i| &m.states[i]);
+            name != doll.clip && state.is_some_and(|s| !s.stays && s.layer.is_empty())
+        });
+        let (back, clip) = (back.map(str::to_owned), doll.clip.clone());
+        let Some(animator) = world.get_mut::<Animator>(figure) else { return };
+        // What is played once goes back to what was there before, but nobody gets up twice.
+        for playing in animator.playing.iter_mut().filter(|playing| playing.then.as_ref() == Some(&clip)) {
+            playing.then.clone_from(&back);
+        }
+        if !over {
+            return;
+        }
+        if !dies {
             animator.fired.push("rose".to_owned());
-            if let Some(state) = back {
-                animator.stand_up(&state, 0.15);
-            }
+        }
+        if let Some(state) = back.filter(|_| returns) {
+            animator.stand_up(&state, 0.15);
         }
         world.remove::<Doll>(figure);
     }

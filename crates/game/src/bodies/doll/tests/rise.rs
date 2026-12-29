@@ -567,6 +567,90 @@ fn what_the_game_plays_over_a_rise_covers_the_difference_without_a_jump() {
     assert!(!scene.world.has::<Doll>(figure));
 }
 
+/// A figure that has just begun to rise, with a way to die.
+fn riser(die: &str) -> (animation::Library, Scene, Entity) {
+    let mut figures = stander();
+    let plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    let graph =
+        format!("start = 'wait'\n[states.wait]\nclip = 'idle'\n[states.die]\nclip = 'fall'\n{die}\n[doll]\nlimit = 1");
+    figures.add_graph("move", "move.toml", &graph).unwrap();
+    figures.add_doll_plan("mannequin", "move", plan);
+    let mut scene = Scene::new();
+    let (figure, _) = sleeping(&mut scene, &figures);
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    for _ in 0..4 {
+        scene.tick(&figures);
+    }
+    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+    (figures, scene, figure)
+}
+
+#[test]
+fn who_dies_over_a_rise_never_rose_and_keeps_nothing_of_it() {
+    // Played, played for good, played once, and because another one is falling already.
+    for (case, die) in ["", "stays = true", "stays = true", ""].into_iter().enumerate() {
+        let (figures, mut scene, figure) = riser(die);
+        let animator = scene.world.get_mut::<Animator>(figure).unwrap();
+        match case {
+            0 | 1 => _ = animator.play("die", 0.3),
+            2 => _ = animator.play_once("die", 0.3),
+            _ => {
+                let other = scene.figure("move");
+                scene.world.get_mut::<Transform>(other).unwrap().position = Vec3::new(5., 3., 0.);
+                begin(&mut scene.world, &figures, other, Blow::default()).unwrap();
+                begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+            }
+        }
+        assert_eq!(scene.world.get::<Animator>(figure).unwrap().state, "die", "{case}");
+        let mut cold = scene.reload();
+        for tick in 0..300 {
+            scene.tick(&figures);
+            cold.tick(&figures);
+            assert_eq!(state_hash(&scene), state_hash(&cold), "{case} {tick}");
+            let animator = scene.world.get::<Animator>(figure).unwrap();
+            assert!(!animator.has_fired("rose"), "{case} {tick}");
+            assert_eq!(animator.state, "die", "{case} {tick}");
+            if tick == 3 {
+                // While the death covers it, the picture still needs the difference.
+                cold = scene.reload();
+            }
+            if tick >= 20 {
+                assert!(!scene.world.has::<Doll>(figure), "{case} {tick}");
+                assert!(animator.playing.iter().all(|playing| playing.state == "die"), "{case} {tick}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_death_that_goes_limp_does_so_over_a_rise_too() {
+    let (figures, mut scene, figure) = riser("limp = 0.1");
+    scene.world.get_mut::<Animator>(figure).unwrap().play("die", 0.5);
+    let mut events = Vec::new();
+    for _ in 0..400 {
+        scene.tick(&figures);
+        let animator = scene.world.get::<Animator>(figure).unwrap();
+        events.extend(animator.fired.iter().filter(|name| matches!(name.as_str(), "limp" | "lies" | "rose")).cloned());
+    }
+    assert_eq!(events, ["limp", "lies"]);
+    let doll = scene.world.get::<Doll>(figure).unwrap();
+    assert!(doll.phase == DollPhase::Lying && doll.clip.is_empty() && doll.kept.is_empty());
+}
+
+#[test]
+fn what_is_played_once_over_a_rise_does_not_go_back_to_it() {
+    let (figures, mut scene, figure) = riser("");
+    scene.world.get_mut::<Animator>(figure).unwrap().play_once("wave", 0.2);
+    let mut rose = 0;
+    for tick in 0..600 {
+        scene.tick(&figures);
+        let animator = scene.world.get::<Animator>(figure).unwrap();
+        rose += usize::from(animator.has_fired("rose"));
+        assert_ne!(animator.state, "rise", "{tick}");
+    }
+    assert_eq!((rose, scene.world.get::<Animator>(figure).unwrap().state.as_str()), (1, "wait"));
+}
+
 #[test]
 fn the_clip_begins_when_the_difference_is_gone_at_any_speed() {
     let figures = stander();

@@ -157,7 +157,8 @@ fn after_animation(world: &mut World, figures: &animation::Library, ready: Vec<E
         }
     }
     for figure in ready {
-        if !world.has::<Doll>(figure)
+        // A death can reach its marker while it still covers a rise.
+        if world.get::<Doll>(figure).is_none_or(|doll| doll.phase == DollPhase::Rising)
             && let Err(fault) = begin(world, figures, figure, Blow::default())
             && let Some(animator) = world.get_mut::<Animator>(figure)
         {
