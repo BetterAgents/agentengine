@@ -122,27 +122,30 @@ pub fn eye(
     let way = Vec3::new(-real::sin(turn) as f32, 0.06, -real::cos(turn) as f32);
     let distance = f64::from(size.y) * 0.72 / (f64::from(FOV).to_radians() * 0.5).tan();
     let deep = f64::from(size.y);
-    let lens = Camera { near: (distance - deep * 0.8) as f32, far: (distance + deep) as f32, ..Camera::fov(FOV) };
-    let from = place * (center + way.normalized() * distance);
-    Ok(Eye::looking(from, place * center, lens))
+    Ok(studio(place, center, way, distance, distance - deep * 0.8, distance + deep))
 }
 
 /// Somebody from head to foot, a little from above.
 fn whole(place: Transform3D, body: Aabb, turned: f64, size: [u32; 2]) -> Eye {
     let turn = (TURN * 0.7 - turned).to_radians();
-    let way = Vec3::new(-real::sin(turn) as f32, 0.12, -real::cos(turn) as f32).normalized();
+    let way = Vec3::new(-real::sin(turn) as f32, 0.12, -real::cos(turn) as f32);
     let aspect = f64::from(size[0]) / f64::from(size[1].max(1));
     let (wide, high) = (f64::from(body.size.x.max(body.size.z)) * 1.1, f64::from(body.size.y) * 1.12);
     let distance = high.max(wide / aspect) * 0.5 / (f64::from(FOV).to_radians() * 0.5).tan();
     // What stands far behind needs no place in the depth.
     let around = body.size.length();
-    let lens = Camera {
-        near: (distance - around).max(distance * 0.1) as f32,
-        far: (distance + around) as f32,
-        ..Camera::fov(FOV)
-    };
-    let center = body.get_center();
-    Eye::looking(place * (center + way * distance), place * center, lens)
+    studio(place, body.get_center(), way, distance, (distance - around).max(distance * 0.1), distance + around)
+}
+
+// Both the viewing distance and the depth range are measured in world space.
+// A wide figure may need the camera farther back even when its depth is unchanged.
+fn studio(place: Transform3D, center: Vec3, way: Vec3, distance: f64, near: f64, far: f64) -> Eye {
+    let size = place.basis.get_scale().abs();
+    let scale = size.x().max(size.y()).max(size.z());
+    let lens = Camera { near: (near * scale) as f32, far: (far * scale) as f32, ..Camera::fov(FOV) };
+    let center = place * center;
+    let from = center + (place.basis * way).normalized() * (distance * scale);
+    Eye::looking(from, center, lens)
 }
 
 /// How large somebody is with a hat, in the space of its entity. It does not change with each step.
@@ -281,6 +284,32 @@ mod tests {
         assert!(seen(0.).length() < 0.03);
         let way = seen(20.);
         assert!(way.y() < -0.1, "it goes down with the head: {way:?}");
+    }
+
+    #[test]
+    fn small_and_large_speakers_stay_between_the_clip_planes() {
+        let library = Library::new(std::env::temp_dir().join("no such folder"));
+        let mut world = World::new();
+        let reader = world.spawn("reader");
+        let child = world.spawn("body");
+        let at = Vec3::new(0.1, 0.2, 0.);
+        world.with(reader, Transform::at(Vec3::RIGHT * 3.));
+        world.with(child, Animator::playing("mannequin", "idle"));
+        world.attach(child, Some(reader)).unwrap();
+        library.prepare(&world);
+        let places = Places::default();
+        for factor in [0.5, 2.] {
+            world.with(child, Transform::at(at).look_at(at + Vec3::BACK).scaled(Vec3::splat(factor)));
+            let place = world.global(child);
+            let head = face(&world, child, place, &[], &library)[0];
+            let middle = body(&world, child, &[], &library).get_center();
+            for (name, center) in [("face:reader@30", head), ("figure:body", middle)] {
+                let seen = eye((name, [256; 2]), &world, &places, 1., &[], &library).unwrap();
+                let point = seen.place.affine_inverse() * (place * center);
+                assert!(point.x.abs() < 1e-5 && point.y.abs() < 1e-5, "{point:?}");
+                assert!((seen.lens.near..seen.lens.far).contains(&-point.z), "{name} at {factor}: {seen:?} {point:?}");
+            }
+        }
     }
 
     #[test]

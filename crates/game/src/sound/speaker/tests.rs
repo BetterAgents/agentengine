@@ -11,6 +11,10 @@ use std::path::Path;
 
 const PICTURE: usize = RATE as usize / 60;
 
+fn spoken(actor: Entity, began: u64) -> crate::speak::Speech {
+    crate::speak::Speech { actor, root: actor, began }
+}
+
 struct Stage {
     folder: tempfile::TempDir,
     library: Library,
@@ -311,6 +315,39 @@ fn the_other_room_follows_a_sound_in_the_first_picture() {
     stage.tick(Vec::new());
     stage.listen(1);
     assert_eq!(rooms(&stage), [Some(Whose::Room(here)), Some(Whose::Room(there))]);
+}
+
+#[test]
+fn a_pending_line_uses_the_room_of_its_first_picture_even_after_a_move() {
+    let hear = |kind| {
+        let mut stage = Stage::new();
+        stage.file("word.wav", wav(RATE, &tone(0.5, 6000., 0.5)));
+        let here = stage.at(0., 0., 0.);
+        let there = stage.at(6., 0., 0.);
+        let other = stage.at(-6., 0., 0.);
+        for (entity, kind) in [(here, Echo::SmallRoom), (there, kind), (other, Echo::Hall)] {
+            stage.world.with(entity, Room { kind, size: Some(Vec3::new(4., 4., 4.)), edge: 0., ..Room::default() });
+        }
+        let gone = stage.at(-6., 0., 0.);
+        let who = stage.at(0., 0., 0.);
+        stage.listen(1);
+        let voice = |by| Sound { by: Some(by), follows: true, speech: true, ..Sound::new("word.wav", ()) };
+        let asked = Asked { said: &[(0, spoken(gone, 1)), (1, spoken(who, 1))], ..Default::default() };
+        let (cues, _) =
+            stage.now.hear(Some(&stage.world), Tick(1), vec![voice(gone), voice(who)], asked, &stage.library);
+        stage.begin(cues);
+        stage.now.end_line(gone);
+        stage.world.get_mut::<Transform>(who).unwrap().position.x = 6.;
+        stage.now.advance_cues(Some(&stage.world), Tick(1));
+        let first = stage.listen(1);
+        assert_eq!(stage.speaker.short.len(), 1);
+        let rooms = stage.speaker.space.slots.map(|slot| slot.map(|own| own.answer.whose));
+        assert_eq!(rooms, [Some(Whose::Room(here)), Some(Whose::Room(there))]);
+        loud(&first)
+    };
+    let dry = hear(Echo::SmallRoom);
+    let wet = hear(Echo::Underwater);
+    assert!(dry > 0.01 && wet < dry * 0.75, "dry {dry}, underwater {wet}");
 }
 
 #[test]
@@ -622,7 +659,7 @@ fn a_said_line_waits_for_the_listener_and_begins_muted_when_requested() {
     stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
     let who = stage.at(-4., 0., 0.);
     let sound = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
-    let asked = Asked { said: &[0], ..Default::default() };
+    let asked = Asked { said: &[(0, spoken(who, 1))], ..Default::default() };
     let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![sound], asked, &stage.library);
     stage.begin(cues);
     assert!(stage.speaker.short.is_empty());
@@ -661,7 +698,7 @@ fn a_said_line_uses_the_current_mute_even_with_a_previous_listener() {
             stage.wanted.speech = 0.;
         }
         let voice = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
-        let asked = Asked { said: &[0], ..Default::default() };
+        let asked = Asked { said: &[(0, spoken(who, 1))], ..Default::default() };
         let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![voice], asked, &stage.library);
         stage.begin(cues);
         // The device can pull before this picture has applied the player's new preferences.
@@ -679,7 +716,7 @@ fn a_said_line_without_a_world_keeps_its_place_through_mute_and_unmute() {
     stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
     let who = stage.at(4., 0., 0.);
     let voice = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", Vec3::new(-4., 0., 0.)) };
-    let asked = Asked { said: &[0], ..Default::default() };
+    let asked = Asked { said: &[(0, spoken(who, 1))], ..Default::default() };
     let (cues, _) = stage.now.hear(None, Tick(1), vec![voice], asked, &stage.library);
     stage.begin(cues);
     stage.now.advance_cues(None, Tick(2));
@@ -695,13 +732,13 @@ fn a_said_line_replaces_a_pending_word_even_in_a_full_picture() {
     let speakers: Vec<_> = (0..AT_ONCE).map(|_| stage.at(1., 0., 0.)).collect();
     let voice = |who, name| Sound { by: Some(who), follows: true, speech: true, ..Sound::new(name, ()) };
     let voices = speakers.iter().map(|&who| voice(who, "win")).collect();
-    let indices: Vec<_> = (0..AT_ONCE).collect();
+    let indices: Vec<_> = speakers.iter().map(|&who| spoken(who, 1)).enumerate().collect();
     let asked = Asked { said: &indices, ..Default::default() };
     stage.listen(1);
     let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), voices, asked, &stage.library);
     stage.begin(cues);
     let new = vec![voice(speakers[0], "hurt")];
-    let asked = Asked { said: &[0], ..Default::default() };
+    let asked = Asked { said: &[(0, spoken(speakers[0], 2))], ..Default::default() };
     let (cues, _) = stage.now.hear(Some(&stage.world), Tick(2), new, asked, &stage.library);
     stage.begin(cues);
     assert!(stage.speaker.short.is_empty());
@@ -718,7 +755,7 @@ fn a_said_line_stays_muted_across_updates_before_the_first_pull() {
         stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
         let who = stage.at(-4., 0., 0.);
         let voice = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
-        let asked = Asked { said: &[0], ..Default::default() };
+        let asked = Asked { said: &[(0, spoken(who, 1))], ..Default::default() };
         let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![voice], asked, &stage.library);
         stage.begin(cues);
         first_muted_picture(&mut stage, master, updates);
@@ -783,7 +820,7 @@ fn loading_a_said_line_twice_stops_only_the_replaced_voice_even_when_the_queue_f
     let says = Some(Saying { line: "word.wav".into(), began: 1 });
     stage.world.insert(who, Face { says, ..Face::default() });
     let sound = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
-    let asked = Asked { said: &[0], ..Default::default() };
+    let asked = Asked { said: &[(0, spoken(who, 1))], ..Default::default() };
     let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![sound; 2], asked, &stage.library);
     stage.listen(1);
     stage.begin(cues);

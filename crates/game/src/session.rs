@@ -982,7 +982,7 @@ impl Session<dyn AnyGame> {
             if let Some(fault) = sound.problem() {
                 told.faults.push(fault);
                 // Preserve the association even if an earlier, unrelated sound was invalid.
-                told.said.retain_mut(|at| {
+                told.said.retain_mut(|(at, _)| {
                     if *at == kept {
                         return false;
                     }
@@ -1259,13 +1259,9 @@ impl Session<dyn AnyGame> {
 
     /// Both a save and a recording can begin in a word. Use the library of the accepted state.
     fn resume_speech(&mut self) {
-        crate::speak::resume(
-            self.state.game.world(),
-            &self.state.base.library,
-            self.tick,
-            &mut self.now,
-            &mut self.sounds,
-        );
+        crate::speak::with_world(&self.state.game, |world| {
+            crate::speak::resume(world, &self.state.base.library, self.tick, &mut self.now, &mut self.sounds);
+        });
         #[cfg(feature = "multiplayer")]
         if let Some(guest) = &mut self.guest_speech {
             guest.restored(self.state.game.world());
@@ -1274,10 +1270,14 @@ impl Session<dyn AnyGame> {
 
     /// Give a new line for the same speaker the first chance to replace a waiting one.
     fn start_due_speech(&mut self) {
-        if !self.now.waiting.is_empty()
-            && let Some(world) = self.state.game.world()
-        {
-            crate::speak::due(world, &self.state.base.library, self.tick, &mut self.now, &mut self.sounds);
+        if self.now.waiting.values().any(|(_, saying)| saying.began <= self.tick.0) {
+            crate::speak::with_world(&self.state.game, |world| {
+                if let Some(world) = world {
+                    crate::speak::due(world, &self.state.base.library, self.tick, &mut self.now, &mut self.sounds);
+                } else {
+                    self.now.waiting.clear();
+                }
+            });
         }
     }
 }

@@ -533,6 +533,73 @@ fn a_speaker_that_gains_an_animated_child_keeps_only_the_new_word_on_load() -> R
 }
 
 #[test]
+fn a_new_body_speaking_for_itself_replaces_the_old_recording_on_the_root() -> Result {
+    let folder = folder()?;
+    fs::write(folder.path().join("assets/prefabs/speaker.toml"), "transform = {}")?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let root = play.game().actor();
+    play.send("win".into());
+    play.host.step();
+    let first = play.host.session.sounds[0].clone();
+    let world = &mut play.game_mut().world;
+    let body = world.spawn("body");
+    world.attach(body, Some(root))?;
+    world.insert(body, Animator::with_graph("mannequin", "talk"));
+    play.send("child".into());
+    play.host.step();
+    let mut loaded = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    loaded.load_bytes(&play.save_bytes())?;
+    for listener in [&loaded, &play] {
+        assert_eq!(listener.game().saying().unwrap().line, "hurt");
+        let cues = &listener.host.session.sounds;
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].file, "hurt");
+        assert_eq!(cues[0].sound.by, Some(body));
+        assert!(!listener.game().world.has::<SpokenLine>(root));
+    }
+    assert!(!first.current());
+    // Two animated figures can speak independently, even when attached to each other.
+    play.game_mut().world.insert(root, Animator::with_graph("mannequin", "talk"));
+    play.send("win".into());
+    play.host.step();
+    loaded.load_bytes(&play.save_bytes())?;
+    for listener in [&loaded, &play] {
+        let cues = &listener.host.session.sounds;
+        assert_eq!(cues.len(), 2);
+        assert!(cues.iter().any(|cue| cue.file == "win" && cue.sound.by == Some(root)));
+        assert!(cues.iter().any(|cue| cue.file == "hurt" && cue.sound.by == Some(body)));
+    }
+    Ok(())
+}
+
+#[test]
+fn an_old_save_with_two_words_on_one_figure_resumes_the_visible_word() -> Result {
+    let folder = folder()?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let body = play.game().actor();
+    let root = play.game_mut().world.spawn("reader");
+    let world = &mut play.game_mut().world;
+    world.attach(body, Some(root))?;
+    play.step(1).send("hurt".into()).step(2);
+    // Older saves could keep the previous speaker's line after the child began its own.
+    play.game_mut().world.insert(
+        root,
+        SpokenLine { current: Some((Saying { line: "win".into(), began: 1 }, false)), ..Default::default() },
+    );
+    let before = state_hash(play.game());
+    let mut restored = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    restored.load_bytes(&play.save_bytes())?;
+    assert_eq!(state_hash(restored.game()), before);
+    assert_eq!(restored.game().saying().unwrap().line, "hurt");
+    let cues = &restored.host.session.sounds;
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].file, "hurt");
+    assert_eq!(cues[0].sound.by, Some(body));
+    assert_eq!(cues[0].sound.from, 1. / 60.);
+    Ok(())
+}
+
+#[test]
 fn a_game_that_draws_its_own_world_still_hears_the_line_at_the_supplied_place() -> Result {
     use agentengine_core::Vec3;
     use agentengine_world::Transform;
@@ -574,6 +641,237 @@ fn a_game_that_draws_its_own_world_still_hears_the_line_at_the_supplied_place() 
     let sounds = &play.host.session.sounds;
     assert_eq!(sounds.len(), 2);
     assert_eq!((&*sounds[0].file, &*sounds[1].file), ("coin", "hurt"));
+    Ok(())
+}
+
+mod private_world {
+    use super::*;
+    use agentengine_core::Vec3;
+    use agentengine_world::Transform;
+
+    #[derive(Clone, Reflect)]
+    struct Stage {
+        scene: World,
+        speaker: Entity,
+        body: Entity,
+    }
+
+    impl Game for Stage {
+        const NAME: &str = "stage";
+        type Command = String;
+
+        fn new(start: &mut Start) -> Result<Self> {
+            let mut scene = start.world();
+            let speaker = scene.spawn("reader");
+            scene.insert(speaker, Transform::at(Vec3::new(3., 0., 0.)));
+            let body = scene.spawn("body");
+            scene.attach(body, Some(speaker))?;
+            scene.insert(body, Transform::at(Vec3::new(1., 0., 0.)));
+            scene.insert(body, Animator::with_graph("mannequin", "talk"));
+            Ok(Self { scene, speaker, body })
+        }
+
+        fn step(&mut self, step: &mut Step<String>) {
+            for command in step.commands {
+                match command.as_str() {
+                    "reader" => step.say(&mut self.scene, self.speaker, "win"),
+                    "body" => step.say(&mut self.scene, self.body, "hurt"),
+                    _ => {
+                        // Filtering a bad cue must keep the right figure with each later line.
+                        step.sound("coin", ()).from = -1.;
+                        let ordinary = step.speech("coin", ());
+                        ordinary.by = Some(self.body);
+                        ordinary.follows = true;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_parent_and_child_share_one_mouth_and_keep_their_own_places() -> Result {
+        let folder = folder()?;
+        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
+        play.send("other".into()).send("reader".into()).send("body".into());
+        play.host.step();
+        let cues = &play.host.session.sounds;
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].file, "coin");
+        let word = cues[1].clone();
+        assert_eq!(word.file, "hurt");
+        assert_eq!(word.sound.by, Some(play.game().body));
+        assert_eq!(word.sound.place, crate::Place::At(Vec3::new(4., 0., 0.)));
+        play.send("reader".into());
+        play.host.step();
+        assert!(!word.current());
+        let cues = &play.host.session.sounds;
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].file, "coin");
+        assert_eq!(cues[1].file, "win");
+        assert_eq!(cues[1].sound.by, Some(play.game().speaker));
+        assert_eq!(cues[1].sound.place, crate::Place::At(Vec3::new(3., 0., 0.)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_new_body_replaces_the_unanimated_speaker_even_without_an_exposed_world() -> Result {
+        let folder = folder()?;
+        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
+        let body = play.game().body;
+        let animator = play.game_mut().scene.remove::<Animator>(body).unwrap();
+        play.send("reader".into());
+        play.host.step();
+        let first = play.host.session.sounds[0].clone();
+        play.game_mut().scene.insert(body, animator);
+        play.send("body".into());
+        play.host.step();
+        assert!(!first.current());
+        assert_eq!(play.host.session.sounds.len(), 1);
+        assert_eq!(play.host.session.sounds[0].sound.by, Some(body));
+        Ok(())
+    }
+
+    #[test]
+    fn rewinding_a_hidden_scene_resumes_only_its_active_recording() -> Result {
+        let folder = folder()?;
+        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
+        let body = play.game().body;
+        play.game_mut().scene.remove::<Animator>(body);
+        play.send("other".into()).send("reader".into()).step(3);
+        let at = play.copy();
+        play.send("body".into()).step(2);
+        play.back(&at).back(&at);
+        let cues = &play.host.session.sounds;
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].file, "win");
+        assert_eq!(cues[0].sound.by, Some(play.game().speaker));
+        assert_eq!(cues[0].sound.from, 2. / 60.);
+        play.step(2);
+        assert_eq!(play.sounds(), ["win"]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hidden_scene_resumes_after_a_cold_load_and_replay_and_keeps_playing_on_failure() -> Result {
+        let folder = folder()?;
+        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
+        play.send("body".into()).step(7);
+        let saved = play.save_bytes();
+        let hash = state_hash(play.game());
+        play.host.session.record()?;
+        play.step(2);
+        let replay = play.host.session.finish()?;
+        let mut loaded = Play::<Stage>::in_folder(folder.path(), 1, None)?;
+        loaded.load_bytes(&saved)?;
+        assert_eq!(state_hash(loaded.game()), hash);
+        assert_eq!(loaded.host.session.sounds.len(), 1);
+        let voice = loaded.host.session.sounds[0].clone();
+        assert_eq!(voice.file, "hurt");
+        assert_eq!(voice.sound.by, Some(loaded.game().body));
+        assert_eq!(voice.sound.place, crate::Place::At(Vec3::new(4., 0., 0.)));
+        assert_eq!(voice.sound.from, 0.1);
+        assert!(loaded.load_bytes(&saved[..saved.len() / 2]).is_err());
+        assert!(voice.current());
+        assert_eq!(state_hash(loaded.game()), hash);
+        loaded.host.session.play(replay)?;
+        assert!(!voice.current());
+        loaded.step(2);
+        assert_eq!(loaded.sounds(), ["hurt"]);
+        assert_eq!(loaded.heard()[0].1, voice.sound);
+        Ok(())
+    }
+
+    #[test]
+    fn a_future_word_in_a_hidden_scene_starts_once_and_only_if_still_current() -> Result {
+        let folder = folder()?;
+        let mut play = Play::<Stage>::in_folder(folder.path(), 1, None)?;
+        play.step(3);
+        let body = play.game().body;
+        assign(&mut play.game_mut().scene, body, Some(Saying { line: "hurt".into(), began: 5 }), false);
+        play.load_bytes(&play.save_bytes())?;
+        let before = play.copy();
+        play.step(1);
+        assert!(play.heard().is_empty());
+        play.step(1);
+        assert_eq!(play.sounds(), ["hurt"]);
+        assert_eq!(play.heard()[0].0, Tick(5));
+        play.back(&before).step(1).send("reader".into()).step(2);
+        assert_eq!(play.sounds(), ["win"]);
+        play.back(&before).step(25);
+        play.load_bytes(&play.save_bytes())?;
+        assert!(play.host.session.sounds.is_empty());
+        Ok(())
+    }
+}
+
+#[test]
+fn resuming_never_guesses_between_two_private_scenes() -> Result {
+    #[derive(Clone, Reflect)]
+    struct Scenes {
+        first: World,
+        second: World,
+    }
+    impl Game for Scenes {
+        const NAME: &str = "scenes";
+        type Command = ();
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { first: start.world(), second: start.world() })
+        }
+        fn step(&mut self, step: &mut Step<()>) {
+            let who = self.second.spawn("speaker");
+            step.say(&mut self.second, who, "win");
+        }
+    }
+    let mut play = Play::<Scenes>::new(1)?;
+    play.step(1);
+    assert_eq!(play.sounds(), ["win"]);
+    play.load_bytes(&play.save_bytes())?;
+    assert!(play.host.session.sounds.is_empty());
+    Ok(())
+}
+
+#[test]
+fn speaking_checks_the_emitter_and_the_exact_interval_of_its_recording() -> Result {
+    let folder = folder()?;
+    let play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let mut world = play.game().world.clone();
+    let parent = world.spawn("reader");
+    let actor = play.game().actor();
+    world.attach(actor, Some(parent))?;
+    let (mut told, mut kept, mut order) = Default::default();
+    let mut step = Step::empty(Tick(1), &[], &mut told, play.host.session.base(), &mut kept, &mut order);
+    assert!(!step.speaking(&world, parent));
+    step.say(&mut world, parent, "hurt");
+    assert!(step.speaking(&world, parent) && !step.speaking(&world, actor));
+    step.tick = Tick(18);
+    assert!(step.speaking(&world, parent));
+    step.tick = Tick(19);
+    assert!(!step.speaking(&world, parent));
+    step.say(&mut world, actor, "hurt");
+    assert!(step.speaking(&world, actor) && !step.speaking(&world, parent));
+    stop_at(&mut world, actor, 21);
+    step.tick = Tick(20);
+    assert!(step.speaking(&world, actor));
+    step.tick = Tick(21);
+    assert!(!step.speaking(&world, actor));
+    step.animate_speech(&mut world);
+    let animator = world.remove::<Animator>(actor).unwrap();
+    step.say(&mut world, parent, "win");
+    assert!(step.speaking(&world, parent));
+    // Gaining a body alone does not finish the parent's recording.
+    world.insert(actor, animator);
+    assert!(step.speaking(&world, parent) && !step.speaking(&world, actor));
+    step.say(&mut world, parent, "hurt");
+    #[cfg(feature = "multiplayer")]
+    {
+        install(&mut world, actor, Some(Saying { line: "win".into(), began: 27 }), false, Tick(27));
+        step.tick = Tick(26);
+        assert!(step.speaking(&world, parent) && !step.speaking(&world, actor));
+        step.tick = Tick(27);
+        assert!(!step.speaking(&world, parent) && step.speaking(&world, actor));
+    }
+    step.tick = Tick(1000);
+    assert!(!step.speaking(&world, parent));
     Ok(())
 }
 

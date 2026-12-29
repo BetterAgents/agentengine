@@ -169,6 +169,22 @@ fn source(world: &World, actor: Entity, from_parent: bool) -> Entity {
     actor
 }
 
+/// Keep the selected part even when the game draws its own world. The root and the part
+/// share one mouth, but the sound still comes from the entity that called `say`.
+#[derive(Clone, Copy)]
+pub(crate) struct Speech {
+    pub actor: Entity,
+    pub root: Entity,
+    pub began: u64,
+}
+
+impl Speech {
+    fn new(world: &World, who: Entity, began: u64) -> Self {
+        let actor = figure(world, who);
+        Self { actor, root: source(world, actor, true), began }
+    }
+}
+
 /// A recording without a moving mouth, or the next recording while a guest still shows this one.
 /// The bool in each pair says whether it comes from the parent, as on Face.
 #[derive(Clone, Default, Component, Reflect)]
@@ -256,8 +272,7 @@ fn replace(world: &mut World, actor: Entity, who: Entity) {
 
 /// Return the reason for speaking without a mouth, if any. Keep just one voice per figure.
 fn begin(world: &mut World, library: &Library, actor: Entity, saying: Saying, parent: bool) -> Option<String> {
-    let who = source(world, actor, parent);
-    replace(world, actor, who);
+    replace(world, actor, source(world, actor, true));
     world.remove::<SpokenLine>(actor);
     let end = library.prepare_mouth(&saying.line);
     let moves = world.get::<Animator>(actor).is_some_and(|a| library.figures_of(world).can_speak(&a.model, &a.graph));
@@ -396,11 +411,12 @@ impl<C> Step<'_, C> {
             Ok(file) => file,
             Err(fault) => return self.fault(fault),
         };
-        self.told.said.push(self.told.sounds.len());
+        let speech = Speech::new(world, who, self.tick.0);
+        self.told.said.push((self.told.sounds.len(), speech));
         let voice = self.speech(&file, sound::place_of(world, who));
         voice.by = Some(who);
         voice.follows = true;
-        let figure = figure(world, who);
+        let figure = speech.actor;
         let saying = Saying { line: file, began: self.tick.0 };
         let Some(why) = begin(world, &self.base.library, figure, saying, figure != who) else { return };
         let who = world.label(who);
@@ -408,12 +424,30 @@ impl<C> Step<'_, C> {
         self.log(json!({"level": "info", "text": text}));
     }
 
+    /// Whether the recording started by this speaker is still playing at this tick.
+    /// A figure without a moving mouth speaks for the duration of its recording too.
+    pub fn speaking(&self, world: &World, who: Entity) -> bool {
+        let at = |actor| {
+            let latest = latest(world, actor)?;
+            let (by, word) = if latest.1.began <= self.tick.0 { latest } else { current(world, actor)? };
+            Some((actor, by, word))
+        };
+        let part = figure(world, who);
+        // A speaker can gain a body in the middle of a word that began without one.
+        let heard = at(part).or_else(|| if who != part { at(who) } else { None });
+        let Some((actor, by, saying)) = heard else { return false };
+        by == who
+            && saying.began <= self.tick.0
+            && stop_tick(world, actor, saying.began).is_none_or(|end| self.tick.0 < end)
+            && active(&self.base.library, saying, self.tick)
+    }
+
     pub(crate) fn animate_speech(&mut self, world: &mut World) {
         advance(world, &self.base.library, self.tick);
     }
 }
 
-fn voice(world: &World, library: &Library, who: Entity, saying: &Saying, tick: Tick) -> Option<(Sound, u64)> {
+fn voice(world: &World, library: &Library, who: Entity, saying: &Saying, tick: Tick) -> Option<(Sound, Speech)> {
     let age = tick.0.checked_sub(saying.began)?;
     if !active(library, saying, tick) {
         return None;
@@ -426,7 +460,7 @@ fn voice(world: &World, library: &Library, who: Entity, saying: &Saying, tick: T
         from: age as f64 / f64::from(Tick::RATE),
         ..Sound::new(&saying.line, sound::place_of(world, who))
     };
-    Some((sound, saying.began))
+    Some((sound, Speech::new(world, who, saying.began)))
 }
 
 /// Only these voices start. Running the rest of Now::hear here would start unrelated sound sources.
@@ -436,14 +470,43 @@ fn enqueue(
     tick: Tick,
     now: &mut sound::Now,
     sounds: &mut Vec<sound::Cue>,
-    voices: Vec<(Sound, u64)>,
+    voices: Vec<(Sound, Speech)>,
 ) {
-    let wanted = voices.into_iter().map(|(sound, began)| (sound, Some(began)));
+    let wanted = voices.into_iter().map(|(sound, speech)| (sound, Some(speech)));
     let cues = now.collect_cues(Some(world), tick, wanted, library, &mut Vec::new());
     // A previous word on this figure may have been queued for the very same picture.
     sounds.retain(sound::Cue::current);
     let available = 256usize.saturating_sub(sounds.len());
     sounds.extend(cues.into_iter().filter(sound::Cue::current).take(available));
+}
+
+/// A game can draw its own scene. Only look for speech in a saved world after accepting the
+/// state, and only when there is exactly one. The same entity number can occur in two scenes.
+pub(crate) fn with_world(game: &dyn crate::any::AnyGame, mut use_world: impl FnMut(Option<&World>)) {
+    if let Some(world) = game.world() {
+        return use_world(Some(world));
+    }
+    fn worlds(item: &dyn Reflect, visit: &mut dyn FnMut(&World)) {
+        if let Some(any) = item.as_any() {
+            if let Some(world) = any.downcast_ref::<World>() {
+                visit(world);
+            }
+        } else if item.part_kind() != agentengine_reflect::Kind::Leaf {
+            item.each_part(&mut |part| {
+                if part.saved {
+                    worlds(part.item, visit);
+                }
+            });
+        }
+    }
+    // A reflected borrow lasts only for the visit. Count first without reading any components.
+    let mut count = 0;
+    worlds(game, &mut |_| count += 1);
+    if count == 1 {
+        worlds(game, &mut |world| use_world(Some(world)));
+    } else {
+        use_world(None);
+    }
 }
 
 /// A restored voice must enter the ordinary follower list, just like one begun by Step::say.
@@ -459,6 +522,14 @@ pub(crate) fn resume(
     let mut waiting = BTreeMap::new();
     for actor in speakers(world) {
         let Some((who, saying)) = latest(world, actor) else { continue };
+        // Older saves can still have the previous word on a root that gained an animated child.
+        // Prefer the word on the mouth without rewriting the accepted state.
+        let selected = figure(world, who);
+        if selected != actor
+            && current(world, selected).is_some_and(|(_, word)| saying.began <= word.began && word.began <= tick.0)
+        {
+            continue;
+        }
         let playing = if tick.0 < saying.began {
             waiting.insert(actor, (who, saying.clone()));
             current(world, actor)

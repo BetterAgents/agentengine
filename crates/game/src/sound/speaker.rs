@@ -408,9 +408,14 @@ impl Speaker {
             Some(place) => one.play.playing().then(|| (place.get(), 0.5)),
             None => Some((one.sound.place, 0.5)),
         });
+        // Speech starts after room selection so the very first block uses this picture's mute.
+        let pending = self.pending_lines.iter().filter(|cue| cue.current()).map(|cue| {
+            let place = cue.following.as_ref().map_or(cue.sound.place, |place| place.get());
+            (place, 0.5)
+        });
         let going = self.going.iter().map(|one| (one.sound.place, self.ear.hears(&one.sound).loud));
         let mut best: Option<(f64, Answer)> = None;
-        for (place, loud) in short.chain(going).filter(|(_, loud)| *loud > QUIET) {
+        for (place, loud) in short.chain(pending).chain(going).filter(|(_, loud)| *loud > QUIET) {
             let (Place::At(_) | Place::Flat(_)) = place else { continue };
             let Some((index, part)) = around.parts(rooms, at(place)).into_iter().next() else { continue };
             let answer = rooms[index].answer(0.);
