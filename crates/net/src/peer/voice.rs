@@ -220,8 +220,8 @@ impl Received {
         true
     }
 
-    fn exclude(&mut self, n: u16, end: Instant) {
-        if self.latest.is_none_or(|last| Cutoff::advances(last, n, end)) {
+    fn exclude(&mut self, n: u16, end: Instant, now: Instant) {
+        if self.latest.is_none_or(|last| Cutoff::advances(last, n, end, now)) {
             self.latest = Some((n, end));
             self.seen = u64::MAX;
         }
@@ -246,18 +246,24 @@ impl Cutoff {
     // A reliable grant can arrive behind newer speech. Advance only to the
     // supplied boundary, preserving valid gaps after it on unaffected routes.
     fn include(&mut self, n: u16, at: Instant) {
-        self.include_until(n, at + Self::HALF_TURN);
+        self.include_until(n, at + Self::HALF_TURN, at);
     }
 
     // A previous turn of the counter cannot supersede a new boundary. For
     // the same number use the earlier deadline, even if a copy arrived late.
-    fn advances((last, time): (u16, Instant), n: u16, end: Instant) -> bool {
-        end.duration_since(time) >= Self::HALF_TURN
-            || (time.duration_since(end) < Self::HALF_TURN && (newer(n, last) || (n == last && end <= time)))
+    fn advances((last, time): (u16, Instant), n: u16, end: Instant, now: Instant) -> bool {
+        // The lifetime carried by a grant may be a fraction of a turn.
+        // Compare any old deadline with the time of installation itself.
+        time <= now
+            || (time.duration_since(end) < Self::HALF_TURN
+                && (newer(n, last) || (n == last && end <= time) || (n.wrapping_sub(last) == 1 << 15 && end > time)))
     }
 
-    fn include_until(&mut self, n: u16, end: Instant) {
-        let advances = |last| Self::advances(last, n, end);
+    fn include_until(&mut self, n: u16, end: Instant, now: Instant) {
+        if end <= now {
+            return;
+        }
+        let advances = |last| Self::advances(last, n, end, now);
         if self.through.is_none_or(advances) {
             self.through = Some((n, end));
         }
@@ -930,7 +936,7 @@ impl Client {
             } else if allowed & !before & bit != 0
                 && let Some((n, end)) = self.receipt(slot).latest
             {
-                state.inbox.cutoffs[slot].include_until(n, end);
+                state.inbox.cutoffs[slot].include_until(n, end, Instant::now());
             }
         }
     }
@@ -1158,8 +1164,8 @@ impl Pipe {
         state.granted = Some(grant.allowed & state.listen);
         for (i, cutoff) in boundaries.into_iter().enumerate() {
             if let Some((n, end)) = cutoff {
-                client.receipt(i).exclude(n, end);
-                state.inbox.cutoffs[i].include_until(n, end);
+                client.receipt(i).exclude(n, end, now);
+                state.inbox.cutoffs[i].include_until(n, end, now);
                 state.inbox.speakers[i].retain(|packet| newer(number(packet), n));
             }
         }
@@ -1433,14 +1439,14 @@ mod tests {
             if let Some(early) = first {
                 assert!(window.fresh(2, early, received - SECOND));
             }
-            window.exclude(number, end);
+            window.exclude(number, end, received);
             // Even a previously unseen relay just before expiry must not
             // restart the duplicate window ahead of the playout cutoff.
             assert!(!window.fresh(2, 99, received + 55 * SECOND));
             assert!(!window.fresh(2, 100, received + 55 * SECOND));
             assert!(window.fresh(2, 33_100, received + 60 * SECOND));
         }
-        guest.include_until(number, end);
+        guest.include_until(number, end, received);
         assert!(!guest.admit(100, received + 55 * SECOND, false));
         let mut last = VoiceGrant { allowed: 2, ..VoiceGrant::default() };
         last.record(1, &host, now + Cutoff::HALF_TURN);
@@ -1451,12 +1457,41 @@ mod tests {
     }
 
     #[test]
+    fn a_shortened_grant_supersedes_expired_receipts_even_half_a_turn_away() -> Result<()> {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut host = Cutoff::default();
+        assert!(!host.admit(100, at(655_360), true));
+        let mut grant = VoiceGrant { allowed: 2, ..VoiceGrant::default() };
+        grant.record(1, &host, at(655_500));
+        assert_eq!(grant.remaining_ms[1], 655_220);
+        // Try old receipts that expire before, at and just after the grant.
+        // The boundary must bar frame 99 and admit the next talk spurt.
+        let arrived = at(655_520);
+        for old in [at(100), at(160), at(170)] {
+            let mut window = Received::default();
+            let mut guest = Cutoff::default();
+            assert!(window.fresh(2, 32_868, old));
+            assert!(guest.admit(32_868, old, false));
+            guest.revoke();
+            let (n, end) = grant.boundary(1, arrived)?.unwrap();
+            window.exclude(n, end, arrived);
+            guest.include_until(n, end, arrived);
+            assert!(!window.fresh(2, 99, at(655_590)));
+            assert!(!guest.admit(99, at(655_590), false));
+            assert!(window.fresh(2, 101, at(655_610)));
+            assert!(guest.admit(101, at(655_610), false));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_late_grant_keeps_newer_receipts_and_their_gaps() {
         let now = Instant::now();
         let mut window = Received::default();
         assert!(window.fresh(2, 0, now));
         assert!(window.fresh(2, 2, now));
-        window.exclude(u16::MAX, now + SECOND);
+        window.exclude(u16::MAX, now + SECOND, now);
         assert!(window.fresh(2, 1, now + SECOND));
         assert!(!window.fresh(2, 0, now + SECOND));
         assert!(!window.fresh(2, 2, now + SECOND));
