@@ -26,7 +26,7 @@ impl Cover {
     /// The noise that a share of n / 32 of the sky exceeds, as the mean of 128 seeds and all positions of the layers.
     /// Above a half it is the same from the other side. Beyond both ends lies no value of the noise.
     const LIMITS: [f32; 17] = [
-        0.98, 0.6598, 0.6331, 0.6151, 0.6009, 0.5889, 0.5783, 0.5687, 0.5598, 0.5514, 0.5434, 0.5358, 0.5284, 0.5211,
+        0.98, 0.6595, 0.6328, 0.6149, 0.6006, 0.5887, 0.5781, 0.5686, 0.5597, 0.5512, 0.5433, 0.5357, 0.5283, 0.5211,
         0.514, 0.507, 0.5,
     ];
     /// The height of a sun two degrees above the horizon. Below that the shadows of the clouds fade.
@@ -62,32 +62,32 @@ impl Cover {
             h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
             h ^ (h >> 16)
         };
+        let cell = |p: u32, shift: u32| (p >> shift, fade(((p << 8) >> shift) & 255));
         let mut sum = 0;
-        for (shift, weight) in [(7, 32), (6, 20), (5, 13), (4, 8), (3, 5), (2, 3), (1, 2)] {
+        // The two strongest octaves have only 16 and 64 values. Random ones would give every seed its own mean, and so
+        // its own amount of cloud. Shuffle even steps instead, each used once, for both layers in one word.
+        for (shift, weight) in [(7, 32), (6, 20)] {
             let side = Self::SIDE.ilog2() - shift;
             let edge = (1 << side) - 1;
-            let cell = |p: u32| (p >> shift, fade(((p << 8) >> shift) & 255));
-            let ((i, u), (j, v)) = (cell(x), cell(z));
-            // The two strongest octaves have only 16 and 64 values. Random ones would give every seed its own mean, and
-            // so its own amount of cloud. Shuffle even steps instead, each used once.
-            let even = side < 4;
-            let shuffles = [1, 2].map(|layer| if even { hash((layer << 24) | (shift << 16)) } else { 0 });
+            let lanes = ((1 << (2 * side)) - 1) * 0x0001_0001;
+            let key = hash((1 << 24) | (shift << 16));
             let corner = |a: u32, b: u32| {
-                let (a, b) = (a & edge, b & edge);
-                if !even {
-                    return hash(a | (b << 8) | (shift << 16)) & MASK;
+                let mut v = ((a & edge) | ((b & edge) << side)) * 0x0001_0001;
+                for key in [key, key.rotate_left(13)] {
+                    v = (v * ((key & 62) | 1) + ((key >> 6) & 0x003f_003f)) & lanes;
+                    v ^= (v >> side) & lanes;
                 }
-                let last = (1 << (2 * side)) - 1;
-                let [first, second] = shuffles.map(|shuffle| {
-                    let mut value = a | (b << side);
-                    for key in [shuffle, shuffle >> 12] {
-                        value = (value * ((key & 63) | 1) + ((key >> 6) & 63)) & last;
-                        value ^= value >> side;
-                    }
-                    (value * 255 + last / 2) / last
-                });
-                first | (second << 16)
+                // The top bits again below them reach from 0 to 255.
+                (v << (8 - 2 * side)) | ((v >> (4 * side - 8)) & lanes)
             };
+            let ((i, u), (j, v)) = (cell(x, shift), cell(z, shift));
+            let row = |b| blend(corner(i, b), corner(i + 1, b), u);
+            sum += weight * blend(row(j), row(j + 1), v);
+        }
+        for (shift, weight) in [(5, 13), (4, 8), (3, 5), (2, 3), (1, 2)] {
+            let edge = (Self::SIDE >> shift) - 1;
+            let corner = |a: u32, b: u32| hash((a & edge) | ((b & edge) << 8) | (shift << 16)) & MASK;
+            let ((i, u), (j, v)) = (cell(x, shift), cell(z, shift));
             let row = |b| blend(corner(i, b), corner(i + 1, b), u);
             sum += weight * blend(row(j), row(j + 1), v);
         }

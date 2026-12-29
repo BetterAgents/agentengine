@@ -106,28 +106,33 @@ fn changing_cover(live: bool, soft: bool) -> Result<()> {
             points.sum::<f32>() / 4096.
         })
     };
-    let [still, first, both] = [wind(0., 40.), wind(72., 40.), wind(72., 80.)];
-    assert!(means(still)[1] < 0.3 && means(first)[1] > means(first)[0] + 0.3 && means(both)[1] > 0.85);
+    let [still, first, both] = [wind(0., 80.), wind(96., 80.), wind(96., 0.)];
+    assert!(means(still)[1] < 0.3 && means(first)[1] > means(first)[0] + 0.15 && means(both)[1] > 0.95);
     let start = draw(Some(still), true, means(still))?;
     let windy = draw(Some(first), true, means(first))?;
     draw(Some(both), true, means(both))?;
     assert_eq!(draw(Some(still), true, means(still))?, start);
     assert_eq!(draw(None, true, [1.; 2])?, clear);
     assert_eq!(draw(None, false, [1.; 2])?, clear);
-    // One second at 6 m/s. Most ticks change the light by less than can be seen.
+    // One second at 6 m/s as the soft side of a cloud goes over. Most ticks change the light by less than can be seen.
+    let edge = |far: f64| Cover { size: 600., height: 300., ..wind(far, far * 0.5) };
+    let light = |far| edge(far).sunlight([0.; 3], to_sun);
+    let start =
+        (0..1200).map(f64::from).find(|far| (0.08..0.12).contains(&(light(*far) - light(far + 6.)).abs())).unwrap();
     let mut last = None::<Vec<[u8; 3]>>;
     for tick in 0..=60 {
-        let far = 24. + f64::from(tick) / 10.;
-        v.environment.cover = Some(wind(far, far * 0.5));
+        v.environment.cover = Some(edge(start + f64::from(tick) / 10.));
         let image = stage.draw(&scene, &v)?;
         if let Some(last) = last.replace(image.clone()) {
-            assert!(last.as_flattened().iter().zip(image.as_flattened()).all(|(a, b)| a.abs_diff(*b) <= 2));
+            let pairs = last.as_flattened().iter().zip(image.as_flattened());
+            let step = pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(step <= 2, "a step of {step} at tick {tick}");
         } else {
             updates = stage.report().updates;
         }
     }
     let relit = stage.report().updates - updates;
-    assert!(if live { (5..=45).contains(&relit) } else { relit == 0 }, "{relit} of 60 pictures lit the probes again");
+    assert!(if live { (10..=45).contains(&relit) } else { relit == 0 }, "{relit} of 60 pictures lit the probes again");
     assert!(*files.0.lock().unwrap() == saved);
     // A file saved under a clear sky must work under a moving cloud on the very first picture.
     let mut again = Stage::new()?;

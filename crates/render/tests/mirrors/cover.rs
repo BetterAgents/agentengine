@@ -69,18 +69,28 @@ fn a_moving_cloud_relights_the_wall_without_capturing_or_masking_it_again() -> R
             peaks.insert(*pixels.iter().step_by(4).max().unwrap());
         }
         assert!(peaks.len() >= 4, "{peaks:?}");
-        // One second at 6 m/s. Most ticks change the light by less than can be seen.
+        // One second at 6 m/s as the soft side of a cloud goes over. Most ticks change the light by less than can be seen.
+        let edge = |far: f64| Cover { size: 600., height: 300., offset: [[far, 0.], [far * 0.5, 0.]], ..weather(0) };
+        let to = hall.view.environment.sun.unwrap().pose.axes[2];
+        // The low sun spreads the room over thirty metres of cloud, so look at the mean of the room.
+        let light = |far| {
+            let at = |i: usize, size: f64| ((i % 4) as f64 / 4. - 0.375) * size;
+            let points = (0..64).map(|i| edge(far).sunlight([at(i, 8.), at(i / 4, 6.), at(i / 16, 8.)], to));
+            points.sum::<f32>() / 64.
+        };
+        let start =
+            (0..1200).map(f64::from).find(|far| (0.08..0.12).contains(&(light(*far) - light(far + 6.)).abs())).unwrap();
         let (mut relit, mut last) = (0, None::<Vec<u8>>);
         for tick in 0..=60 {
-            let far = 24. + f64::from(tick) / 10.;
-            hall.view.environment.cover = Some(Cover { offset: [[far, 0.], [far * 0.5, 0.]], ..weather(0) });
+            hall.view.environment.cover = Some(edge(start + f64::from(tick) / 10.));
             let (pixels, lit) = draw(&hall)?;
             if let Some(last) = last.replace(pixels.clone()) {
                 relit += lit;
-                assert!(last.iter().zip(&pixels).all(|(a, b)| a.abs_diff(*b) <= 2));
+                let step = last.iter().zip(&pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+                assert!(step <= 2, "a step of {step} at tick {tick}");
             }
         }
-        assert!((5..=40).contains(&relit), "{relit} of 60 pictures lit the room again");
+        assert!((10..=45).contains(&relit), "{relit} of 60 pictures lit the room again");
         hall.view.environment.cover = Some(Cover::default());
         assert!(draw(&hall)?.0 == clear);
         assert!(draw(&hall)?.0 == clear);
