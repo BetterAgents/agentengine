@@ -1,0 +1,205 @@
+//! Build into a separate command buffer. Only a complete, validated scene
+//! enters the graph. No queue wait or submission in the middle of a picture.
+use super::*;
+use agentengine_gpu::initialized;
+use mesh::{Face, Input};
+
+fn too_large() -> Fault {
+    Fault::new("The ray scene exceeds the device limit for a storage table")
+        .fix("Use fewer triangles or materials in nearby cells, or leave out rays")
+}
+
+fn attributes(gpu: &Gpu, shapes: &[Arc<Shape>], count: usize) -> Result<Buffer> {
+    let buffer = gpu.device.create_buffer(&BufferDescriptor {
+        label: Some("ray faces"),
+        size: (count.max(1) * size_of::<Face>()) as u64,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: true,
+    });
+    gpu.check()?;
+    {
+        let mut bytes = buffer.get_mapped_range_mut(..).map_err(|e| {
+            Fault::new(format!("Cannot fill the ray triangle table: {e}"))
+                .fix("Reduce nearby geometry or leave out rays")
+        })?;
+        let mut offset = 0;
+        for shape in shapes {
+            let source = bytemuck::cast_slice(&shape.faces);
+            bytes.slice(offset..offset + source.len()).copy_from_slice(source);
+            offset += source.len();
+        }
+    }
+    buffer.unmap();
+    Ok(buffer)
+}
+
+impl Cache {
+    pub(super) fn build(
+        &mut self,
+        gpu: &Gpu,
+        graph: &mut Graph,
+        source: Source<'_>,
+        mut old: Option<Traced>,
+        report: &mut RayReport,
+    ) -> Result<Traced> {
+        gpu.can_trace()?;
+        let tools = self
+            .tools
+            .as_ref()
+            .ok_or_else(|| {
+                Fault::new("Ray queries were not prepared before drawing")
+                    .fix("Load a view with rays or call Renderer::prepare_rays before finish_loading")
+            })?
+            .clone()?;
+        let Source { batch, materials, eye, overlay } = source;
+        let limits = gpu.device.limits();
+        let limit = select::MAX.min(limits.max_tlas_instance_count as usize);
+        let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
+        let chosen = select::near(batch, materials, eye, limit, report);
+        let count = chosen.len();
+        report.instances = count;
+        let palette = Palette::prepare(gpu, batch, materials, &chosen, old.as_ref().map(|o| &o.palette))?;
+        report.reduced = palette.reduced;
+        let mut inputs = Vec::new();
+        let mut starts = vec![None; batch.meshes.len()];
+        let mut shapes = Vec::new();
+        let mut placements = Vec::with_capacity(count);
+        let mut rows = Vec::with_capacity(count);
+        let mut instances = Vec::with_capacity(count);
+        for entry in chosen {
+            let source = &batch.instances[entry.object];
+            let mesh = &batch.meshes[source.mesh];
+            let id = mesh.key();
+            if starts[source.mesh].is_none() {
+                if self.meshes.get(&id).is_none_or(|g| !g.usable(graph)) {
+                    self.meshes.insert(id, Geometry::new(gpu, graph, &mut inputs, mesh)?);
+                    report.built += 1;
+                }
+                let geometry = self.meshes.get_mut(&id).unwrap();
+                report.compacted += usize::from(geometry.compact(gpu)?);
+                let shape = &geometry.shape;
+                starts[source.mesh] = Some(report.triangles as u32);
+                report.triangles += shape.faces.len();
+                if report.triangles > (storage / size_of::<Face>()).min(paint::FACE_LIMIT) {
+                    return Err(too_large());
+                }
+                shapes.push(shape.clone());
+            }
+            let first = starts[source.mesh].unwrap();
+            let geometry = &self.meshes[&id];
+            let base = rows.len();
+            if base >= 1 << 24 || base + geometry.shape.colors.len() > storage / size_of::<Row>() {
+                return Err(too_large());
+            }
+            for (i, &color) in geometry.shape.colors.iter().enumerate() {
+                let material = source.materials.get(i).copied().flatten();
+                rows.push(palette.row(material, &entry.copy, color, first));
+            }
+            let flags = if rows[base..].iter().all(Row::solid) {
+                AccelerationStructureInstanceFlags::FORCE_OPAQUE
+            } else {
+                AccelerationStructureInstanceFlags::empty()
+            };
+            instances.push(TlasInstance::new(&geometry.blas, entry.transform, base as u32, entry.mask, 0, flags));
+            placements.push(Placement { mesh: id, transform: entry.transform, mask: entry.mask });
+        }
+        report.meshes = shapes.len();
+        let origin = batch.origin;
+        let same_rows = old.as_ref().filter(|o| o.rows == rows);
+        let revision = if let Some(o) =
+            same_rows.filter(|o| o.origin == origin && o.placements == placements && o.palette.masks == palette.masks)
+        {
+            o.revision
+        } else {
+            self.revision += 1;
+            self.revision
+        };
+        let table = if let Some(o) = same_rows {
+            o.table.clone()
+        } else {
+            let bytes = if rows.is_empty() { &[0; size_of::<Row>()][..] } else { bytemuck::cast_slice(&rows) };
+            initialized(gpu, "ray materials", bytes, BufferUsages::STORAGE)?
+        };
+        let faces = if let Some(o) = &old
+            && shapes.iter().map(|s| s.mesh.key()).eq(o.shapes.iter().map(|s| s.mesh.key()))
+        {
+            o.faces.clone()
+        } else {
+            attributes(gpu, &shapes, report.triangles)?
+        };
+        report.bytes = faces.size() + table.size() + palette.bytes as u64;
+
+        let overlay = if let Some((camera, [width, height])) = overlay {
+            let overlay = match old.as_mut().and_then(|o| o.overlay.take()) {
+                Some(overlay) => overlay,
+                None => Overlay::new(gpu, &tools, [width, height])?,
+            };
+            overlay.update(gpu, camera);
+            report.queries = u64::from(width) * u64::from(height);
+            Some(overlay)
+        } else {
+            None
+        };
+        let reusable = old
+            .as_ref()
+            .filter(|o| {
+                o.tlas.get().len() >= count && o.table == table && o.faces == faces && o.palette.masks == palette.masks
+            })
+            .map(|o| o.group.clone());
+        let mut tlas = if let Some(o) = old.filter(|o| o.tlas.get().len() >= count) {
+            let mut tlas = o.tlas;
+            if count < o.placements.len() {
+                tlas.get_mut_slice(count..o.placements.len()).unwrap().fill(None);
+            }
+            tlas
+        } else {
+            let tlas = gpu.device.create_tlas(&CreateTlasDescriptor {
+                label: Some("ray scene"),
+                flags: AccelerationStructureFlags::PREFER_FAST_BUILD,
+                update_mode: AccelerationStructureUpdateMode::Build,
+                max_instances: count.next_power_of_two().min(limit) as u32,
+            });
+            gpu.check()?;
+            tlas
+        };
+        for (slot, instance) in tlas.get_mut_slice(0..count).unwrap().iter_mut().zip(instances) {
+            *slot = Some(instance);
+        }
+        let mut encoder = gpu.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("ray build") });
+        // One call lets wgpu order the dependent builds. On Metal a separate
+        // call for the TLAS can miss a new mesh for its very first picture.
+        let new_meshes: Vec<_> = inputs.iter().map(Input::entry).collect();
+        encoder.build_acceleration_structures(&new_meshes, [&tlas]);
+        let group = reusable.unwrap_or_else(|| {
+            gpu.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("ray scene"),
+                layout: &tools.layout,
+                entries: &[
+                    BindGroupEntry { binding: 0, resource: tlas.as_binding() },
+                    BindGroupEntry { binding: 1, resource: table.as_entire_binding() },
+                    BindGroupEntry { binding: 2, resource: faces.as_entire_binding() },
+                    super::super::at(3, &palette.masks),
+                ],
+            })
+        });
+        let buffer = encoder.finish();
+        gpu.check()?;
+        graph.insert(gpu, buffer);
+        report.revision = revision;
+        Ok(Traced {
+            group,
+            revision,
+            recording: graph.recording(),
+            tools,
+            overlay,
+            tlas,
+            shapes,
+            faces,
+            palette,
+            table,
+            rows,
+            origin,
+            placements,
+        })
+    }
+}

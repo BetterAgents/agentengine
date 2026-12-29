@@ -59,12 +59,15 @@ impl From<Reflections> for render::Mirrors {
     }
 }
 
-/// Where to use rays if the card can trace them.
+/// The scene for experimental ray queries. An empty table enables inspection alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Rays {
+    /// Ray reflections are not built yet. Leave this off.
     pub mirrors: bool,
+    /// Ray probes are not built yet. Leave this off.
     pub probes: bool,
+    /// Ray sun shadows are not built yet. Leave this off.
     pub sun: bool,
 }
 
@@ -128,14 +131,26 @@ impl MirrorRoom {
     }
 }
 
-/// A moving box that blocks and reflects the light of probes.
+/// A door, lift or wall that blocks and reflects the light of probes in its current position.
+/// This entity and its children stay out of the still bake, as with `movable`. Give it a `size`
+/// or up to eight solid boxes. See `shot --overlay blockers` and `describe probes`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
-#[reflect(default, check = read)]
+#[reflect(default, check = Self::check)]
 pub struct BlocksLight {
     /// Full lengths along the axes of the entity. Without them the boxes come from its solid.
     pub size: Option<Vec3>,
     /// Light thrown back by the box. By default it takes the colour of its material.
     pub color: Option<Color>,
+}
+
+impl BlocksLight {
+    fn check(&self, _: &agentengine_reflect::Value, reader: &mut agentengine_reflect::Reader) {
+        if self.size.is_some_and(|size| !size.is_finite() || size.to_array().iter().any(|&n| n <= 0.)) {
+            reader.within("size", |reader| {
+                reader.problem("invalid `blocks_light.size`", "give three positive lengths in metres")
+            });
+        }
+    }
 }
 
 #[cfg(test)]

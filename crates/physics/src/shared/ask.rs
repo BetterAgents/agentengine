@@ -183,6 +183,45 @@ impl Physics {
         all
     }
 
+    /// A non-sensor that can take sound, even when it belongs to another entity's body.
+    fn obstructs(&self, solid: &Solid) -> bool {
+        let carrier = solid.parent().and_then(|body| self.state.bodies.get(body));
+        let carrier = carrier.and_then(|body| self.link(Entity::from_bits(body.user_data as u64)));
+        !carrier.is_some_and(|link| link.walks)
+            && solid.shape().compute_local_bounding_sphere().radius >= 0.5 * self.unit
+    }
+
+    /// Visit the obstacles to [`wall`](Self::wall) in a box, with their entity, a key for the
+    /// shape and pose, and the two corners of their bounds. The key is for comparing successive
+    /// pictures of the same world. The order of the visits can change.
+    pub fn sound_walls(&self, min: Point, max: Point, mut visit: impl FnMut(Entity, u64, Point, Point)) {
+        use agentengine_reflect::{Reflect, StateHash};
+        if !min.is_finite() || !max.is_finite() || min.min(max) != min {
+            return;
+        }
+        let state = &self.state;
+        let query = QueryFilter::new().exclude_sensors();
+        let ask =
+            state.broad.as_query_pipeline(state.narrow.query_dispatcher(), &state.bodies, &state.colliders, query);
+        let area = Aabb::new(inward(min), inward(max));
+        for (_, solid) in ask.intersect_aabb_conservative(area) {
+            if !self.obstructs(solid) {
+                continue;
+            }
+            let bounds = solid.compute_aabb();
+            if !bounds.intersects(&area) {
+                continue;
+            }
+            let entity = Entity::from_bits(solid.user_data as u64);
+            let Some(outfit) = self.link(entity).and_then(|link| link.collider.as_ref()) else { continue };
+            let mut key = StateHash::new();
+            key.word(outfit.shape);
+            outward(outfit.scale).hash_state(&mut key);
+            matrix(solid.position(), Vector::ONE).hash_state(&mut key);
+            visit(entity, key.finish(), outward(bounds.mins), outward(bounds.maxs));
+        }
+    }
+
     /// What stands between two places and takes sound: scenery, doors and large bodies. Characters, sensors and what is
     /// smaller than a metre do not. What one of the places is in counts only if there is nothing else, see [`Wall`].
     pub fn wall(&self, from: Point, to: Point) -> Option<Wall> {
@@ -190,17 +229,11 @@ impl Physics {
         let length = way.length();
         let there = Ray::new(inward(from), way.try_normalize()?);
         let back = Ray::new(inward(to), -there.dir);
-        let small = 0.5 * self.unit;
         let mut around = [None; 8];
         let mut inside: Option<Wall> = None;
         for turn in 0..around.len() {
-            let stands = |handle: ColliderHandle, solid: &Solid| {
-                let carrier = solid.parent().and_then(|body| self.state.bodies.get(body));
-                let carrier = carrier.map(|body| Entity::from_bits(body.user_data as u64));
-                !around.contains(&Some(handle))
-                    && !carrier.and_then(|carrier| self.link(carrier)).is_some_and(|link| link.walks)
-                    && solid.shape().compute_local_bounding_sphere().radius >= small
-            };
+            let stands =
+                |handle: ColliderHandle, solid: &Solid| !around.contains(&Some(handle)) && self.obstructs(solid);
             let query = QueryFilter::new().exclude_sensors().predicate(&stands);
             let state = &self.state;
             let ask =
@@ -383,5 +416,64 @@ fn near_ground(solid: &Solid, point: Vector, reach: f32) -> Option<PointProjecti
             return Some(near.transform_by(solid.position()));
         }
         look = reach.min(look * 4.);
+    }
+}
+
+#[test]
+fn sound_walls_follow_the_same_shapes_as_a_ray_in_the_box() {
+    use super::{Character, Collider};
+    use agentengine_world::World;
+
+    for unit in [1., 100.] {
+        let mut world = World::new();
+        let mut physics = Physics::with_unit(unit);
+        let at = |x: f32| Point::RIGHT * f64::from(x * unit);
+        let mut put = |name: &str, x, collider| {
+            let entity = world.spawn(name);
+            world.with(entity, Place::at(at(x))).with(entity, collider);
+            entity
+        };
+        put("dust", -3., Collider::ball(0.1 * unit));
+        put("sensor", -2., Collider::ball(unit).sensor());
+        let panel = put("panel", 0., Collider::ball(0.5 * unit));
+        let walker = put("walker", 2., Collider::ball(unit));
+        let carried = put("carried", 1., Collider::ball(unit));
+        put("distant", 30., Collider::ball(unit));
+        world.with(walker, Character::default());
+        world.attach(carried, Some(walker)).unwrap();
+        physics.sync(&mut world);
+        let inside = |physics: &Physics| {
+            let mut all = Vec::new();
+            let half = Point::splat(5. * unit);
+            physics.sound_walls(-half, half, |id, key, min, max| all.push((id, key, min, max)));
+            all
+        };
+        let first = inside(&physics);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].0, panel);
+        assert_eq!(physics.wall(at(-5.), at(5.)).unwrap().entity, panel.to_bits());
+        assert_eq!((first[0].2, first[0].3), (-Point::splat(0.5 * unit), Point::splat(0.5 * unit)));
+        assert_eq!(first, inside(&physics));
+
+        // Same bounds, different shape. A change of material alone makes no difference.
+        world.get_mut::<Collider>(panel).unwrap().shape = Shape::Box { size: Point::splat(unit) };
+        physics.sync(&mut world);
+        let second = inside(&physics);
+        assert_ne!(first[0].1, second[0].1);
+        assert_eq!((first[0].2, first[0].3), (second[0].2, second[0].3));
+        world.get_mut::<Collider>(panel).unwrap().friction = 0.1;
+        physics.sync(&mut world);
+        assert_eq!(second, inside(&physics));
+        world.get_mut::<Place>(panel).unwrap().position = at(1.);
+        physics.sync(&mut world);
+        assert_ne!(second[0].1, inside(&physics)[0].1);
+        world.get_mut::<Place>(panel).unwrap().position = at(10.);
+        physics.sync(&mut world);
+        assert!(inside(&physics).is_empty());
+        world.get_mut::<Place>(panel).unwrap().position = Point::ZERO;
+        world.get_mut::<Place>(panel).unwrap().scale = Point::splat(0.1);
+        physics.sync(&mut world);
+        assert!(inside(&physics).is_empty());
+        assert!(physics.wall(at(-5.), at(5.)).is_none());
     }
 }

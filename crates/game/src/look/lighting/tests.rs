@@ -67,21 +67,22 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    for (line, field) in [
+    let pending = [
         (3, "sky.cover"),
         (4, "sky.reflections"),
-        (5, "sky.rays"),
+        (5, "sky.rays.mirrors"),
+        (5, "sky.rays.probes"),
         (6, "sky.upscale"),
-        (13, "blocks_light"),
         (15, "material.polish"),
-    ] {
+    ];
+    for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
             faults.iter().any(|f| f.line == line && f.cause.contains(&cause) && !f.fix.is_empty()),
             "{field}: {faults:?}"
         );
     }
-    assert_eq!(faults.len(), 6, "{faults:?}");
+    assert_eq!(faults.len(), pending.len(), "{faults:?}");
     for name in ["auto", "fsr", "metalfx", "dlss"] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
@@ -109,6 +110,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mut faults = Vec::new();
     check(&world, &sky, true, &mut faults);
     assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
+    assert!(faults.iter().any(|f| f.cause.contains("sky.rays.probes")));
     assert!(faults.iter().any(|f| f.cause.contains("panel") && f.cause.contains("material.polish")));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
@@ -117,6 +119,11 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mut env = Weather::default().light(&sky, &eye, None, true, None, &library).environment;
     let places = Places::default();
     crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
+    let grid = world.spawn("grid");
+    world.with(grid, crate::Probes::default());
+    env.probes = crate::probes::wanted(&world, &places, 1., &mut faults);
+    let stage = crate::stage::Stage::default();
+    crate::probes::blockers::add(&mut env, &world, &places, 1., &library, &stage, &mut faults);
     crate::sky::add_air(&mut env, &world, &places, 1., true);
     assert!(env.cloud_shadows);
     let air = env.air.as_ref().unwrap();
@@ -136,7 +143,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
 
     world.with(panel, Hidden);
     let mut empty = render::Environment::default();
-    crate::stage::lighting::boxes(&mut empty, &world, &places, 1.);
+    crate::probes::blockers::add(&mut empty, &world, &places, 1., &library, &stage, &mut faults);
     assert!(empty.blockers.unwrap().is_empty());
 }
 
@@ -149,6 +156,25 @@ fn the_new_overlays_leave_a_picture_alone() {
         crate::overlays::draw(name, &world, &places, 1., &stage, &mut marks);
     }
     assert_eq!(marks, crate::Marks::default());
+}
+
+#[test]
+fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Result<()> {
+    let mut world = World::new();
+    let id = world.spawn("outside");
+    world.with(id, Sky::default());
+    assert!(!crate::overlays::rays::requested(Some(&world)));
+    let sky = parse::<Sky>(&json!({"rays":{}}))?;
+    assert_eq!(sky.rays, Some(Rays::default()));
+    assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false,"sun":false}}))?);
+    world.with(id, sky);
+    assert!(crate::overlays::rays::requested(Some(&world)));
+    for key in ["mirrors", "probes", "sun"] {
+        let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
+        assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
+        assert!(!fault.fix.is_empty());
+    }
+    Ok(())
 }
 
 #[test]

@@ -1,5 +1,5 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
-use super::{Air, BlocksLight, Material, MirrorRoom, Sky, Upscale};
+use super::{Air, Material, MirrorRoom, Sky, Upscale};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
 use agentengine_world::World;
@@ -16,8 +16,16 @@ impl Pending for Sky {
         if self.reflections.is_some_and(|r| r.screen || r.fine) {
             tell("sky.reflections");
         }
-        if self.rays.is_some() {
-            tell("sky.rays");
+        if let Some(rays) = self.rays {
+            if rays.mirrors {
+                tell("sky.rays.mirrors");
+            }
+            if rays.probes {
+                tell("sky.rays.probes");
+            }
+            if rays.sun {
+                tell("sky.rays.sun");
+            }
         }
         if self.upscale != Upscale::Off {
             tell("sky.upscale");
@@ -33,12 +41,6 @@ impl Pending for Material {
     }
 }
 
-impl Pending for BlocksLight {
-    fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        tell("blocks_light");
-    }
-}
-
 fn fault(field: &str) -> Fault {
     Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
@@ -48,6 +50,7 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
         let problem = fault(field);
         let tell = |reader: &mut Reader| reader.problem(problem.cause, problem.fix);
         match field.rsplit_once('.') {
+            Some(("sky.rays", key)) => reader.within("rays", |r| r.within(key, tell)),
             Some((_, key)) => reader.within(key, tell),
             None => tell(reader),
         }
@@ -69,9 +72,6 @@ pub(crate) fn check(world: &World, sky: &Sky, materials_changed: bool, faults: &
         problem.cause = format!("`{}` has a setting that cannot be used. {}", world.label(entity), problem.cause);
         faults.push(problem);
     };
-    for (entity, item) in world.all::<BlocksLight>() {
-        item.pending(|field| at(entity, field));
-    }
     if materials_changed {
         for (entity, material) in world.all::<Material>() {
             material.pending(|field| at(entity, field));
