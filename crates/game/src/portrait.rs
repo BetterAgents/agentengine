@@ -110,6 +110,9 @@ pub fn eye(
     }
     let (name, turned) = alone(name).map_or((name, 0.), |own| (own.name, own.turned));
     let entity = find(name)?;
+    // A speaker may carry a turned, animated child. Keep the whole figure on
+    // its own layer but frame the same face that speaks.
+    let entity = if is_whole { entity } else { crate::speak::figure(world, entity) };
     let place = places.global(world, entity, weight);
     if is_whole {
         return Ok(whole(place, body(world, entity, items, library), turned, size));
@@ -119,27 +122,30 @@ pub fn eye(
     let way = Vec3::new(-real::sin(turn) as f32, 0.06, -real::cos(turn) as f32);
     let distance = f64::from(size.y) * 0.72 / (f64::from(FOV).to_radians() * 0.5).tan();
     let deep = f64::from(size.y);
-    let lens = Camera { near: (distance - deep * 0.8) as f32, far: (distance + deep) as f32, ..Camera::fov(FOV) };
-    let from = place * (center + way.normalized() * distance);
-    Ok(Eye::looking(from, place * center, lens))
+    Ok(studio(place, center, way, distance, distance - deep * 0.8, distance + deep))
 }
 
 /// Somebody from head to foot, a little from above.
 fn whole(place: Transform3D, body: Aabb, turned: f64, size: [u32; 2]) -> Eye {
     let turn = (TURN * 0.7 - turned).to_radians();
-    let way = Vec3::new(-real::sin(turn) as f32, 0.12, -real::cos(turn) as f32).normalized();
+    let way = Vec3::new(-real::sin(turn) as f32, 0.12, -real::cos(turn) as f32);
     let aspect = f64::from(size[0]) / f64::from(size[1].max(1));
     let (wide, high) = (f64::from(body.size.x.max(body.size.z)) * 1.1, f64::from(body.size.y) * 1.12);
     let distance = high.max(wide / aspect) * 0.5 / (f64::from(FOV).to_radians() * 0.5).tan();
     // What stands far behind needs no place in the depth.
     let around = body.size.length();
-    let lens = Camera {
-        near: (distance - around).max(distance * 0.1) as f32,
-        far: (distance + around) as f32,
-        ..Camera::fov(FOV)
-    };
-    let center = body.get_center();
-    Eye::looking(place * (center + way * distance), place * center, lens)
+    studio(place, body.get_center(), way, distance, (distance - around).max(distance * 0.1), distance + around)
+}
+
+// Both the viewing distance and the depth range are measured in world space.
+// A wide figure may need the camera farther back even when its depth is unchanged.
+fn studio(place: Transform3D, center: Vec3, way: Vec3, distance: f64, near: f64, far: f64) -> Eye {
+    let size = place.basis.get_scale().abs();
+    let scale = size.x().max(size.y()).max(size.z());
+    let lens = Camera { near: (near * scale) as f32, far: (far * scale) as f32, ..Camera::fov(FOV) };
+    let center = place * center;
+    let from = center + (place.basis * way).normalized() * (distance * scale);
+    Eye::looking(from, center, lens)
 }
 
 /// How large somebody is with a hat, in the space of its entity. It does not change with each step.
@@ -220,6 +226,7 @@ pub fn bone(
 pub fn follow(mut eye: Eye, name: &str, world: &World, poses: &Poses, weight: f64, library: &Library) -> Eye {
     let Some(Alone { name, .. }) = alone(name).filter(|_| name.starts_with("face:")) else { return eye };
     let Some(entity) = world.find(name) else { return eye };
+    let entity = crate::speak::figure(world, entity);
     let Some([is, rests]) = bone("head", entity, world, poses, weight, library) else { return eye };
     // A little above the bone, where the face is.
     let place = world.global(entity);
@@ -277,6 +284,62 @@ mod tests {
         assert!(seen(0.).length() < 0.03);
         let way = seen(20.);
         assert!(way.y() < -0.1, "it goes down with the head: {way:?}");
+    }
+
+    #[test]
+    fn small_and_large_speakers_stay_between_the_clip_planes() {
+        let library = Library::new(std::env::temp_dir().join("no such folder"));
+        let mut world = World::new();
+        let reader = world.spawn("reader");
+        let child = world.spawn("body");
+        let at = Vec3::new(0.1, 0.2, 0.);
+        world.with(reader, Transform::at(Vec3::RIGHT * 3.));
+        world.with(child, Animator::playing("mannequin", "idle"));
+        world.attach(child, Some(reader)).unwrap();
+        library.prepare(&world);
+        let places = Places::default();
+        for factor in [0.5, 2.] {
+            world.with(child, Transform::at(at).look_at(at + Vec3::BACK).scaled(Vec3::splat(factor)));
+            let place = world.global(child);
+            let head = face(&world, child, place, &[], &library)[0];
+            let middle = body(&world, child, &[], &library).get_center();
+            for (name, center) in [("face:reader@30", head), ("figure:body", middle)] {
+                let seen = eye((name, [256; 2]), &world, &places, 1., &[], &library).unwrap();
+                let point = seen.place.affine_inverse() * (place * center);
+                assert!(point.x.abs() < 1e-5 && point.y.abs() < 1e-5, "{point:?}");
+                assert!((seen.lens.near..seen.lens.far).contains(&-point.z), "{name} at {factor}: {seen:?} {point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_portrait_of_a_speaker_follows_its_turned_child() {
+        let library = Library::new(std::env::temp_dir().join("no such folder"));
+        let mut world = World::new();
+        let speaker = world.spawn("reader");
+        let figure = world.spawn("body");
+        world.insert(speaker, Transform::at(Vec3::RIGHT * 3.));
+        let position = Vec3::new(0.1, 0.2, 0.);
+        world
+            .with(figure, Transform::at(position).look_at(position + Vec3::new(0., 0., 1.)))
+            .with(figure, Animator::playing("mannequin", "idle"));
+        world.attach(figure, Some(speaker)).unwrap();
+        library.prepare(&world);
+        let bow = world.get_mut::<Animator>(figure).unwrap().look_at("spine", Vec3::new(3., -19., 1.));
+        bow.fade = 0.;
+        crate::figures::animate(&mut world, &library, agentengine_core::Tick(0));
+        let places = Places::default();
+        let portrait = |name: &str| eye((name, [256; 2]), &world, &places, 1., &[], &library).unwrap();
+        let followed = |name: &str| follow(portrait(name), name, &world, &Poses::new(), 1., &library).place;
+        let face = "face:reader@30#102030";
+        let body = "face:body@30#102030";
+        assert_eq!(portrait(face).place, portrait(body).place);
+        assert_eq!(followed(face), followed(body));
+        assert_ne!(followed(body), portrait(body).place);
+        assert_ne!(portrait("figure:reader").place, portrait("figure:body").place);
+        let named = figures(&[(face.into(), [256; 2]), ("figure:reader".into(), [256; 2])], &world);
+        assert_eq!(named, [speaker]);
+        assert_eq!(layers(face, &world, &named), 2);
     }
 
     /// A post of two metres that looks to +X, as no other direction is right by chance.
