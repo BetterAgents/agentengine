@@ -200,6 +200,53 @@ mod tests {
     }
 
     #[test]
+    fn spatial_sends_keep_both_filters_and_ramps_in_step_when_rooms_fade() {
+        use crate::{Attenuation, Spatial, allocation::no_heap};
+
+        let data = (0..4096).map(|i| [(i % 37) as f32 / 130., (i % 17) as f32 / -80.]).collect::<Vec<_>>();
+        let clip = Clip::generated(RATE, data).unwrap();
+        let render = |spatial: bool, rooms: bool| {
+            let (mut c, mut mixer) = Mixer::new(RATE);
+            // At either extreme of the pan the two gains have exactly the
+            // original magnitude, so a non-spatial play sends the same amount.
+            let spatial =
+                spatial.then_some(Spatial { model: Attenuation::Disabled, panning_strength: 2., ..Spatial::default() });
+            let player = Player { spatial, volume_db: -6., ..Player::default() };
+            let play = c.play(player, clip.clone()).unwrap();
+            let (mut direct, mut sends) = (Vec::new(), Vec::new());
+            let mut out = [[0.; 2]; BLOCK];
+            for (n, wall, part) in [
+                (83, 0.4, 0.),
+                (337, 0.8, 1.),
+                (173, 0., 0.5),
+                (512, 0.2, 0.),
+                (288, 0., 0.),
+                (91, 0.4, 0.),
+                (441, 0.7, 0.75),
+                (288, 0., 0.33),
+            ] {
+                let from = Some(if n % 2 == 0 { Vec3::LEFT } else { Vec3::RIGHT });
+                let rooms = if rooms { [part, part * 0.37] } else { [0.; 2] };
+                play.set_air(Air { from, rooms, ..Air::behind(wall) });
+                no_heap(|| mixer.mix(&mut out[..n]));
+                direct.extend(out[..n].iter().map(|frame| frame.map(f32::to_bits)));
+                for room in mixer.rooms.iter() {
+                    sends.extend(room.input[..n].iter().map(|x| x.to_bits()));
+                }
+            }
+            (direct, sends)
+        };
+        let (direct, sends) = render(true, true);
+        assert!(sends.iter().any(|&bits| f32::from_bits(bits) != 0.));
+        for (i, (actual, expected)) in direct.into_iter().zip(render(true, false).0).enumerate() {
+            assert_eq!(actual, expected, "dry frame {i}");
+        }
+        for (i, (actual, expected)) in sends.into_iter().zip(render(false, true).1).enumerate() {
+            assert_eq!(actual, expected, "room input {i}");
+        }
+    }
+
+    #[test]
     fn a_room_turns_with_the_listener_without_moving_the_dry_sound() {
         let (mut c, mut m) = steady();
         c.room(0, Some(response([1., 1.]))).unwrap();

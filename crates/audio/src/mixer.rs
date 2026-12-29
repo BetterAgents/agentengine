@@ -438,7 +438,7 @@ impl Controller {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Ramp {
     value: Frame,
     target: Frame,
@@ -468,6 +468,19 @@ impl Ramp {
     }
     fn silent(&self) -> bool {
         self.left == 0 && self.value == [0.; 2]
+    }
+    #[inline]
+    fn scale(&mut self, frame: &mut Frame) {
+        let gain = self.next();
+        frame[0] *= gain[0];
+        frame[1] *= gain[1];
+    }
+    #[inline]
+    fn send(&mut self, frame: Frame, one: &mut f32, other: &mut f32) {
+        let middle = 0.5 * (frame[0] + frame[1]);
+        let sent = self.next();
+        *one += middle * sent[0];
+        *other += middle * sent[1];
     }
     #[inline]
     fn next(&mut self) -> Frame {
@@ -636,25 +649,25 @@ impl Voice {
         let n = if self.stopping || self.paused { self.gain.left.min(output.len()) } else { output.len() };
         let frames = self.read(&mut scratch[..n], rate);
         let samples = &mut scratch[..frames];
-        if self.filtered {
-            self.muffle.apply(samples);
-        }
-        if !self.sent.silent() || self.sent.target != [0.; 2] {
-            let [one, other] = sent;
-            for ((frame, one), other) in samples.iter().zip(one).zip(other) {
-                let middle = 0.5 * (frame[0] + frame[1]);
-                let sent = self.sent.next();
-                *one += middle * sent[0];
-                *other += middle * sent[1];
+        let sending = !self.sent.silent() || self.sent.target != [0.; 2];
+        if self.filtered && p.spatial.is_some() && sending {
+            self.mix_spatial_sends(samples, sent);
+        } else {
+            if self.filtered {
+                self.muffle.apply(samples);
             }
-        }
-        for frame in samples.iter_mut() {
-            let gain = self.gain.next();
-            frame[0] *= gain[0];
-            frame[1] *= gain[1];
-        }
-        if p.spatial.is_some() {
-            self.shelf.apply(samples);
+            if sending {
+                let [one, other] = sent;
+                for ((&frame, one), other) in samples.iter().zip(one).zip(other) {
+                    self.sent.send(frame, one, other);
+                }
+            }
+            for frame in samples.iter_mut() {
+                self.gain.scale(frame);
+            }
+            if p.spatial.is_some() {
+                self.shelf.apply(samples);
+            }
         }
         for (out, frame) in output.iter_mut().zip(samples) {
             out[0] += frame[0];
@@ -671,6 +684,25 @@ impl Voice {
         }
         self.handle.position.store(self.cursor.position(self.source.rate).to_bits(), Ordering::Relaxed);
         !(self.stopping && self.gain.left == 0)
+    }
+
+    /// The rooms hear the sound after the wall and before panning. In one
+    /// loop the two filters can work on successive frames at the same time.
+    /// Keeping the loop separate lets the compiler hold the previous outputs
+    /// and both gain ramps in registers.
+    #[inline(never)]
+    fn mix_spatial_sends(&mut self, samples: &mut [Frame], sent: [&mut [f32]; ROOMS]) {
+        let [one, other] = sent;
+        let (mut sends, mut gain) = (self.sent, self.gain);
+        for ((frame, one), other) in samples.iter_mut().zip(one).zip(other) {
+            let mut value = self.muffle.process(*frame);
+            sends.send(value, one, other);
+            gain.scale(&mut value);
+            let [left, right] = self.shelf.process(value);
+            frame[0] = left;
+            frame[1] = right;
+        }
+        (self.sent, self.gain) = (sends, gain);
     }
 
     fn read(&mut self, output: &mut [Frame], rate: u32) -> usize {
