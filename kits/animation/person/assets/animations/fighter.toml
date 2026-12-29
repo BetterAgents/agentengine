@@ -14,6 +14,9 @@ turning = "told"
 crouched = "told"
 aim = "told"                                    # Degrees up to what `turns.at` names.
 
+[figure]
+twist = true                                    # Arms and legs keep their width when a hand or a foot turns far.
+
 # Arms, chest and head alone, while the legs walk: `play_once_on("arms", "wave", 0.15)`.
 [layers.arms]
 mask = ["spine"]
