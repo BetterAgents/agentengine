@@ -32,6 +32,14 @@ fn cube_direction(at: vec2f, face: u32) -> vec3f {
     }
 }
 
+// The underside of a cloud seen this way. It still varies in thickness even where the whole sky is covered.
+fn cloud_color(way: vec3f, noise: f32, amount: f32) -> vec3f {
+    let source = frame.sun_color + select(vec3f(0.0), frame.fill_color, fill_is_sun());
+    let toward = max(dot(way, mat3_from4(frame.inv_view) * frame.sun), 0.0);
+    let glow = 0.85 - 0.12 * amount - 0.52 * smoothstep(0.36, 0.75, noise) + 0.55 * pow(toward, 12.0);
+    return linear_to_srgb(frame.ambient * 0.9 + source * (glow / PI));
+}
+
 // The visible sky alone follows the eye and wind. A parallel projection has a different origin at
 // each pixel. Filter the tile by the footprint at the intersection, which grows towards the horizon.
 fn cloudy_sky(at: vec2f) -> vec3f {
@@ -45,7 +53,7 @@ fn cloudy_sky(at: vec2f) -> vec3f {
         way = -frame.inv_view[2].xyz;
     }
     let rise = frame.cover_height - eye.y;
-    if frame.cover.z <= 0.0 || way.y <= 0.0 || rise <= 0.0 {
+    if frame.cover.z <= 0.0 || way.y <= -0.05 || rise <= 0.0 {
         return COLOR;
     }
     let up = max(way.y, 1e-5);
@@ -54,17 +62,13 @@ fn cloudy_sky(at: vec2f) -> vec3f {
     let tiles = footprint * abs(frame.cover.x);
     let level = log2(max(1.0, tiles * 512.0));
     let noise = cloud_noise(eye.xz + way.xz * distance, level);
-    let amount = cloud_amount(noise);
-    let source = frame.sun_color + select(vec3f(0.0), frame.fill_color, fill_is_sun());
-    let toward = max(dot(way, mat3_from4(frame.inv_view) * frame.sun), 0.0);
-    // The underside still varies in thickness even where the whole sky is covered.
-    let thick = smoothstep(0.36, 0.75, noise);
-    let glow = 0.85 - 0.12 * amount - 0.52 * thick + 0.55 * pow(toward, 12.0);
-    let cloud = linear_to_srgb(frame.ambient * 0.9 + source * (glow / PI));
-    // At a grazing angle the long path through the atmosphere hides the cloud in the horizon
-    // colour. Start losing contrast sooner where one pixel already spans most of a cloud.
-    let haze = mix(0.10, 0.16, smoothstep(0.0, 0.125, tiles));
-    return mix(COLOR, cloud, amount * smoothstep(0.0, haze, way.y));
+    let amount = cloud_amount(noise, cloud_edge(level));
+    let near = mix(COLOR, cloud_color(way, noise, amount), amount);
+    // At a grazing angle the long path through the air leaves only the mean of all clouds there. Without this the
+    // colour of a clear horizon would show below an overcast sky, and from a hill also behind the end of the land.
+    let share = cloud_amount(0.5, BLURRED);
+    let haze = mix(COLOR, cloud_color(way, 0.5, share), share * smoothstep(-0.05, 0.0, way.y));
+    return mix(haze, near, smoothstep(0.0, 0.1, way.y));
 }
 
 @fragment

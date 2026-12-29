@@ -34,6 +34,7 @@ fn changing_cover(live: bool, soft: bool) -> Result<()> {
     // Both lights split their energy equally between the prepared directions. Separate the channels
     // so that a change to the sky or the other fill is visible even after several bounces.
     let pose = Transform3D::IDENTITY.looking_at(Vec3::new(0., -1., 1.), Vec3::UP).into();
+    let to_sun = [0., 0.5f64.sqrt(), -0.5f64.sqrt()];
     let sun = Directional { pose, color: Color::RED, ..Default::default() };
     env.sun = Some(if soft { Directional { energy: 0., ..sun } } else { sun });
     env.fill = Some(if soft {
@@ -92,19 +93,46 @@ fn changing_cover(live: bool, soft: bool) -> Result<()> {
     let full = draw(Some(layer(4., 1.)), true, [0.; 2])?;
     // A different cloud height with the same mean in each grid needs no live update.
     assert_eq!(draw(Some(layer(5., 1.)), false, [0.; 2])?, full);
-    // Move one layer at a time. Expected means use a regular 16 by 16 by 16 sampling of each box.
-    let wind = |a, b| Some(Cover { amount: 0.5, size: 128., seed: 13, offset: [[a, 0.], [b, 0.]], ..layer(4., 0.75) });
-    let start = draw(wind(0., 0.), true, [0.25; 2])?;
-    let windy = draw(wind(44., 0.), true, [0.579, 0.621])?;
-    draw(wind(44., 40.), true, [0.254, 0.257])?;
-    assert_eq!(draw(wind(0., 0.), true, [0.25; 2])?, start);
+    // Move one layer at a time. Expect the mean of a regular 16 by 16 by 16 sampling of each box.
+    let wind = |a, b| Cover { amount: 0.5, size: 128., seed: 13, offset: [[a, 0.], [b, 0.]], ..layer(4., 0.75) };
+    let means = |cover: Cover| {
+        [broad, fine].map(|grid| {
+            let cell = |i: usize| (i % 16) as f64 / 16. + 1. / 32. - 0.5;
+            let points = (0..4096).map(|i| {
+                let [x, y, z] = [cell(i), cell(i / 16), cell(i / 256)];
+                let [middle, size] = [grid.center, grid.size].map(|v| v.to_array().map(f64::from));
+                cover.sunlight([middle[0] + x * size[0], middle[1] + y * size[1], middle[2] + z * size[2]], to_sun)
+            });
+            points.sum::<f32>() / 4096.
+        })
+    };
+    let [still, first, both] = [wind(0., 40.), wind(72., 40.), wind(72., 80.)];
+    assert!(means(still)[1] < 0.3 && means(first)[1] > means(first)[0] + 0.3 && means(both)[1] > 0.85);
+    let start = draw(Some(still), true, means(still))?;
+    let windy = draw(Some(first), true, means(first))?;
+    draw(Some(both), true, means(both))?;
+    assert_eq!(draw(Some(still), true, means(still))?, start);
     assert_eq!(draw(None, true, [1.; 2])?, clear);
     assert_eq!(draw(None, false, [1.; 2])?, clear);
+    // One second at 6 m/s. Most ticks change the light by less than can be seen.
+    let mut last = None::<Vec<[u8; 3]>>;
+    for tick in 0..=60 {
+        let far = 24. + f64::from(tick) / 10.;
+        v.environment.cover = Some(wind(far, far * 0.5));
+        let image = stage.draw(&scene, &v)?;
+        if let Some(last) = last.replace(image.clone()) {
+            assert!(last.as_flattened().iter().zip(image.as_flattened()).all(|(a, b)| a.abs_diff(*b) <= 2));
+        } else {
+            updates = stage.report().updates;
+        }
+    }
+    let relit = stage.report().updates - updates;
+    assert!(if live { (5..=45).contains(&relit) } else { relit == 0 }, "{relit} of 60 pictures lit the probes again");
     assert!(*files.0.lock().unwrap() == saved);
     // A file saved under a clear sky must work under a moving cloud on the very first picture.
     let mut again = Stage::new()?;
     again.renderer.keep_probes(Some(Box::new(files)));
-    v.environment.cover = wind(44., 0.);
+    v.environment.cover = Some(first);
     assert_eq!(again.draw(&scene, &v)?, windy);
     let after = again.report();
     assert_eq!((after.bakes, after.lit), (0, 0));

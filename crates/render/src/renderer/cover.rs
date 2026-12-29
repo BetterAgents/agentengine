@@ -104,7 +104,7 @@ impl Frame {
         let [[u, v], [s, t]] = cover.phase([x, z]);
         self.cover_offset = [u, v, s, t].map(|n| n as f32);
         self.cover_height = (f64::from(cover.height) - y) as f32;
-        let shade = if env.sun.is_some() { cover.shade } else { 0. };
+        let shade = env.sun.map_or(0., |sun| cover.shade_from(sun.pose.orthonormal().axes[2][1]));
         let edge = if cover.draw { Cover::SOFT } else { -Cover::SOFT };
         let frequency = if env.fill_is_sun() { -1. } else { 1. } / cover.size;
         self.cover = [frequency, cover.threshold(), edge, shade];

@@ -1,11 +1,11 @@
 //! The same periodic noise for a question about one place and for the whole picture.
 use super::{Environment, Fault, ProbeGrid, Result};
-use agentengine_core::real;
 
 /// Two layers of cloud on one horizontal plane. A zero amount leaves the sky clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Cover {
-    /// Approximate fraction of the sky covered, from 0 to 1.
+    /// Fraction of the sky covered, from 0 for a clear one to 1 for overcast. Every `seed` covers it to within 0.05
+    /// on average while the layers move, and to within about 0.1 at any moment. Both ends are exact.
     pub amount: f32,
     /// Width of the repeating tile in metres.
     pub size: f32,
@@ -23,6 +23,14 @@ pub struct Cover {
 impl Cover {
     pub(crate) const SIDE: u32 = 512;
     pub(crate) const SOFT: f32 = 0.065;
+    /// The noise that a share of n / 32 of the sky exceeds, as the mean of 128 seeds and all positions of the layers.
+    /// Above a half it is the same from the other side. Beyond both ends lies no value of the noise.
+    const LIMITS: [f32; 17] = [
+        0.98, 0.6598, 0.6331, 0.6151, 0.6009, 0.5889, 0.5783, 0.5687, 0.5598, 0.5514, 0.5434, 0.5358, 0.5284, 0.5211,
+        0.514, 0.507, 0.5,
+    ];
+    /// The height of a sun two degrees above the horizon. Below that the shadows of the clouds fade.
+    const DUSK: f64 = 0.034_899_496_702_500_97;
 
     pub fn check(&self) -> Result<()> {
         if !(0. ..=1.).contains(&self.amount) || !(0. ..=1.).contains(&self.shade) {
@@ -48,17 +56,37 @@ impl Cover {
         const MASK: u32 = 0x00ff_00ff;
         let fade = |t: u32| (t * t * (768 - 2 * t) + 32768) >> 16;
         let blend = |a: u32, b: u32, t: u32| ((a * (256 - t) + b * t + 0x0080_0080) >> 8) & MASK;
+        let hash = |key: u32| {
+            let mut h = seed.wrapping_add(key.wrapping_mul(0x9e37_79b9));
+            h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+            h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+            h ^ (h >> 16)
+        };
         let mut sum = 0;
         for (shift, weight) in [(7, 32), (6, 20), (5, 13), (4, 8), (3, 5), (2, 3), (1, 2)] {
-            let edge = (Self::SIDE >> shift) - 1;
+            let side = Self::SIDE.ilog2() - shift;
+            let edge = (1 << side) - 1;
             let cell = |p: u32| (p >> shift, fade(((p << 8) >> shift) & 255));
             let ((i, u), (j, v)) = (cell(x), cell(z));
+            // The two strongest octaves have only 16 and 64 values. Random ones would give every seed its own mean, and
+            // so its own amount of cloud. Shuffle even steps instead, each used once.
+            let even = side < 4;
+            let shuffles = [1, 2].map(|layer| if even { hash((layer << 24) | (shift << 16)) } else { 0 });
             let corner = |a: u32, b: u32| {
-                let key = (a & edge) | ((b & edge) << 8) | (shift << 16);
-                let mut h = seed.wrapping_add(key.wrapping_mul(0x9e37_79b9));
-                h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
-                h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
-                (h ^ (h >> 16)) & MASK
+                let (a, b) = (a & edge, b & edge);
+                if !even {
+                    return hash(a | (b << 8) | (shift << 16)) & MASK;
+                }
+                let last = (1 << (2 * side)) - 1;
+                let [first, second] = shuffles.map(|shuffle| {
+                    let mut value = a | (b << side);
+                    for key in [shuffle, shuffle >> 12] {
+                        value = (value * ((key & 63) | 1) + ((key >> 6) & 63)) & last;
+                        value ^= value >> side;
+                    }
+                    (value * 255 + last / 2) / last
+                });
+                first | (second << 16)
             };
             let row = |b| blend(corner(i, b), corner(i + 1, b), u);
             sum += weight * blend(row(j), row(j + 1), v);
@@ -66,16 +94,25 @@ impl Cover {
         [sum & 65535, sum >> 16].map(|n| ((n + 41) / 83) as u8)
     }
 
-    /// A logistic approximation to the distribution of the two layers. The end points are exact.
+    /// Where a cloud is half as thick as it gets. The end points are exact.
     pub(crate) fn threshold(&self) -> f32 {
-        let amount = f64::from(self.amount);
-        if amount >= 1. {
+        if self.amount >= 1. {
             return -Self::SOFT;
         }
-        if amount <= 0. {
+        if self.amount <= 0. {
             return 1. + Self::SOFT;
         }
-        (0.5 + 0.05 * real::log((1. - amount) / amount)) as f32
+        let at = self.amount.min(1. - self.amount) * 32.;
+        let i = (at as usize).min(15);
+        let limit = Self::LIMITS[i] + (Self::LIMITS[i + 1] - Self::LIMITS[i]) * (at - i as f32);
+        if self.amount > 0.5 { 1. - limit } else { limit }
+    }
+
+    /// How much a full cloud takes from a sun at this height, as the Y of the direction to it. At dusk its shadow would
+    /// come from beyond the horizon. So it fades, and the sun can set without a jump.
+    pub(crate) fn shade_from(&self, rise: f64) -> f32 {
+        let t = (rise / Self::DUSK).clamp(0., 1.);
+        self.shade * (t * t * (3. - 2. * t)) as f32
     }
 
     /// At the origin of a picture, or at a single point, in tiles. Subtract the wind so a positive
@@ -99,13 +136,15 @@ impl Cover {
     }
 
     /// Sunlight reaching this world point through the clouds alone. `sun` is the direction to the light.
+    /// The shadows fade while it is less than two degrees above the horizon.
     pub fn sunlight(&self, [x, y, z]: [f64; 3], sun: [f64; 3]) -> f32 {
         let rise = f64::from(self.height) - y;
-        if rise <= 0. || sun[1] <= 0. || self.shade <= 0. {
+        let shade = self.shade_from(sun[1]);
+        if rise <= 0. || shade <= 0. {
             return 1.;
         }
         let distance = rise / sun[1].max(0.001);
-        1. - self.shade * self.at([x + sun[0] * distance, z + sun[2] * distance])
+        1. - shade * self.at([x + sun[0] * distance, z + sun[2] * distance])
     }
 
     pub(crate) fn sample(&self, xz: [f64; 2], texel: impl Fn(u32, u32) -> [u8; 2]) -> f32 {
@@ -119,7 +158,11 @@ impl Cover {
             let row = |b| get(left, b) * (1. - u) + get(left.wrapping_add(1), b) * u;
             row(top) * (1. - v) + row(top.wrapping_add(1)) * v
         };
-        let noise = layer(0) * 0.65 + layer(1) * 0.35;
+        self.share(layer(0) * 0.65 + layer(1) * 0.35)
+    }
+
+    /// How much cloud there is where both layers together have this value.
+    fn share(&self, noise: f32) -> f32 {
         let t = ((noise - self.threshold() + Self::SOFT) / (2. * Self::SOFT)).clamp(0., 1.);
         t * t * (3. - 2. * t)
     }
@@ -146,6 +189,7 @@ impl Environment {
 
     /// Relight a box with the mean direct sun across it. Sample each of 8 by 8 columns at a different
     /// height. Stagger the points so a whole number of tiles per column does not repeat one sample.
+    /// In steps of 1/256, which nobody sees, so that a slow cloud does not light the box again at every tick.
     pub(crate) fn sun_for_box(&self, center: [f64; 3], size: [f64; 3]) -> f32 {
         let (Some(cover), Some(sun)) = (self.cover, self.sun) else { return 1. };
         if cover.amount <= 0. || cover.shade <= 0. || center[1] - size[1] * 0.5 >= f64::from(cover.height) {
@@ -162,7 +206,7 @@ impl Environment {
             let at = std::array::from_fn(|j| center[j] + ((f64::from(cell[j]) + 0.5) / 64. - 0.5) * size[j]);
             sum += cover.sunlight(at, way);
         }
-        sum / 64.
+        (sum * 4.).round() / 256.
     }
 }
 

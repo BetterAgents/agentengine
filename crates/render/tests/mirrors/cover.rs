@@ -44,34 +44,46 @@ fn a_moving_cloud_relights_the_wall_without_capturing_or_masking_it_again() -> R
         marked(&clear);
         let report = r.mirrors().unwrap();
         assert_eq!((report.captured, report.masked, report.lit), (1, 1, 1));
-        let mut draw = |hall: &Hall| -> Result<Vec<u8>> {
+        let mut draw = |hall: &Hall| -> Result<(Vec<u8>, usize)> {
             let image = hall.draw(&gpu, &mut graph, &mut r)?;
             let now = r.mirrors().unwrap();
             assert_eq!((now.captured, now.loaded, now.masked), (0, 0, 0));
             assert_eq!(now.sources, report.sources);
             assert_eq!(gpu.pipelines_made(), made);
-            Ok(image)
+            Ok((image, now.lit))
         };
         hall.view.environment.cover = Some(thick);
-        assert!(dark(&draw(&hall)?));
+        assert!(dark(&draw(&hall)?.0));
         hall.view.environment.cover = Some(Cover { shade: 0.5, ..thick });
-        let half = draw(&hall)?;
+        let half = draw(&hall)?.0;
         hall.view.environment.sun.as_mut().unwrap().energy = 0.5;
         hall.view.environment.cover = None;
-        assert!(draw(&hall)? == half && half != clear);
+        assert!(draw(&hall)?.0 == half && half != clear);
         hall.view.environment.sun.as_mut().unwrap().energy = 1.;
         let mut peaks = std::collections::BTreeSet::new();
         for step in 0..12 {
             hall.view.environment.cover = Some(weather(step));
-            let pixels = draw(&hall)?;
+            let pixels = draw(&hall)?.0;
             // Only the mark on the right can see the opening.
             assert!(pixels.chunks_exact(4).enumerate().all(|(i, p)| i % SIDE >= SIDE / 2 || p[0] < 3));
             peaks.insert(*pixels.iter().step_by(4).max().unwrap());
         }
         assert!(peaks.len() >= 4, "{peaks:?}");
+        // One second at 6 m/s. Most ticks change the light by less than can be seen.
+        let (mut relit, mut last) = (0, None::<Vec<u8>>);
+        for tick in 0..=60 {
+            let far = 24. + f64::from(tick) / 10.;
+            hall.view.environment.cover = Some(Cover { offset: [[far, 0.], [far * 0.5, 0.]], ..weather(0) });
+            let (pixels, lit) = draw(&hall)?;
+            if let Some(last) = last.replace(pixels.clone()) {
+                relit += lit;
+                assert!(last.iter().zip(&pixels).all(|(a, b)| a.abs_diff(*b) <= 2));
+            }
+        }
+        assert!((5..=40).contains(&relit), "{relit} of 60 pictures lit the room again");
         hall.view.environment.cover = Some(Cover::default());
-        assert!(draw(&hall)? == clear);
-        assert!(draw(&hall)? == clear);
+        assert!(draw(&hall)?.0 == clear);
+        assert!(draw(&hall)?.0 == clear);
         assert_eq!(r.mirrors().unwrap().lit, 0);
     }
     Ok(())

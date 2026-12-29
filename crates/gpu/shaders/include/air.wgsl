@@ -129,7 +129,9 @@ fn air_cover(start: vec3f, way: vec3f, more: f32, rate: f32) -> f32 {
         let height = -log(max(vec2f(1e-7), vec2f(1.0) - column * frame.air.thinner)) / frame.air.thinner;
         t = saturate((select(column, height, column > vec2f(0.0)) - vec2f(a)) / (b - a));
     }
-    let through = 0.5 * (cover_through(start + way * t.x) + cover_through(start + way * t.y));
+    // Each stands for all the air around it. Far away that is many clouds, whose edges no eye could tell apart.
+    let around = length(way) * abs(t.y - t.x);
+    let through = 0.5 * (cover_around(start + way * t.x, around) + cover_around(start + way * t.y, around));
     return mix(1.0, through, weight);
 }
 

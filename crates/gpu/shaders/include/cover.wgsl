@@ -15,13 +15,22 @@ fn cloud_noise(xz: vec2f, level: f32) -> f32 {
     let second = textureSampleLevel(cover_tile, linear_mipmap_repeat, uv + frame.cover_offset.zw, level).g;
     return 0.65 * first + 0.35 * second;
 }
-fn cloud_amount(noise: f32) -> f32 {
-    let edge = abs(frame.cover.z);
+fn cloud_amount(noise: f32, edge: f32) -> f32 {
     return smoothstep(frame.cover.y - edge, frame.cover.y + edge, noise);
+}
+
+// A coarse level has lost contrast. Widen the edge by as much, and what is seen as one still has its amount of cloud.
+const BLURRED: f32 = 0.18;
+fn cloud_edge(level: f32) -> f32 {
+    return mix(abs(frame.cover.z), BLURRED, smoothstep(3.0, 9.0, level));
 }
 
 // Sunlight reaching a point in view space. The maps of nearby shadows can end long before this.
 fn cover_through(point: vec3f) -> f32 {
+    return cover_around(point, 0.0);
+}
+// The mean over so many metres.
+fn cover_around(point: vec3f, metres: f32) -> f32 {
     let here = (frame.inv_view * vec4f(point, 1.0)).xyz;
     let way = mat3_from4(frame.inv_view) * frame.sun;
     let rise = frame.cover_height - here.y;
@@ -29,7 +38,8 @@ fn cover_through(point: vec3f) -> f32 {
         return 1.0;
     }
     let at = here.xz + way.xz * (rise / max(way.y, 0.001));
-    return 1.0 - frame.cover.w * cloud_amount(cloud_noise(at, 0.0));
+    let level = log2(max(1.0, metres * abs(frame.cover.x) * 512.0));
+    return 1.0 - frame.cover.w * cloud_amount(cloud_noise(at, level), cloud_edge(level));
 }
 
 // Sunlight scattered by distance fog. A fill in another direction belongs to a different light.

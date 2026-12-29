@@ -109,6 +109,10 @@ fn a_low_sun_shifts_the_shadow_with_height_even_past_the_last_map() -> Result<()
         (false, 1., 25., Some(5.), 1.),
         (true, 0.8, 140., Some(40.), 0.),
         (true, 1., 40., Some(5.), 1.),
+        // At one degree half of the shadow is left. Any lower it is nearly gone.
+        (false, 0.0175, 150., None, 1.),
+        (true, 0.0175, 150., None, 1.),
+        (false, 0.006, 180., None, 1.),
     ] {
         let way = Vec3::new(0., rise, (1_f32 - rise * rise).sqrt());
         let dz = (layer().height - y) * way.z / way.y;
@@ -131,7 +135,13 @@ fn a_low_sun_shifts_the_shadow_with_height_even_past_the_last_map() -> Result<()
             min = min.min(expected);
         }
         let mean = total / dim.len().div_ceil(11) as f32;
-        assert!(min < 0.5 && mean < 0.018, "soft {soft}, {way:?} at {y} m, {distance:?}, mean {mean}, min {min}");
+        // What a full cloud takes at this height of the sun.
+        let most = 1. - Cover { amount: 1., ..layer() }.sunlight([0.; 3], way.to_array().map(f64::from));
+        assert!(if rise > 0.035 { most > 0.79 } else { most < 0.41 }, "{most} at {way:?}");
+        assert!(
+            1. - min > most * 0.6 && mean < 0.018,
+            "soft {soft}, {way:?} at {y} m, {distance:?}, mean {mean}, min {min}"
+        );
     }
     Ok(())
 }
@@ -183,19 +193,20 @@ fn an_empty_layer_is_byte_exact_and_moving_a_cloud_costs_no_new_pipeline() -> Re
 fn the_floating_origin_keeps_a_small_step_far_from_zero() -> Result<()> {
     let [x, y, z] = edge();
     let mut stage = Stage::large([SIDE as u32; 2], 1)?;
-    let mut at = |center| -> Result<Vec<Vec<u8>>> {
+    // Not a whole number of tiles. There the wind has carried the same clouds as far.
+    let mut at = |center, [far, deep]: [f64; 2]| -> Result<Vec<Vec<u8>>> {
         let (scene, mut picture) = field(center, false)?;
         [0., 1., 2.]
             .map(|tick| {
-                let offset = [[tick / 10., -tick / 30.], [tick / 20., -tick / 60.]];
+                let offset = [[tick / 10., -tick / 30.], [tick / 20., -tick / 60.]].map(|[x, z]| [x + far, z + deep]);
                 picture.environment.cover = Some(Cover { offset, ..layer() });
                 stage.draw(&scene, &picture)
             })
             .into_iter()
             .collect()
     };
-    let here = at([x, y, z])?;
-    let far = at([x + 100_000., y, z - 100_000.])?;
+    let here = at([x, y, z], [0.; 2])?;
+    let far = at([x + 100_137., y, z - 100_219.], [100_137., -100_219.])?;
     for (a, b) in here.iter().zip(&far) {
         let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(worst <= 2, "{worst} steps at 100 km");
@@ -232,16 +243,82 @@ fn above_the_layer_or_without_a_sun_only_the_visible_sky_can_change() -> Result<
     for amount in [0.2, 0.8, 1.] {
         picture.environment.cover = Some(Cover { amount, ..full });
         let sky = stage.draw(&empty, &picture)?;
-        assert!(sky[seam..].iter().all(|v| *v == 0));
-        assert!(sky[seam - SIDE..seam].iter().all(|v| *v <= 2), "amount {amount}");
+        // Three degrees below the horizon the haze has ended.
+        assert!(sky[SIDE * 70..].iter().all(|v| *v == 0));
+        let edge: Vec<_> = sky[seam - SIDE * 8..SIDE * 72].chunks_exact(SIDE).map(|row| row[SIDE / 2]).collect();
+        assert!(edge[8] > 40 && edge.windows(2).all(|p| p[0].abs_diff(p[1]) < 90), "amount {amount}: {edge:?}");
         if amount == 1. {
             assert!(sky[..SIDE * (SIDE * 3 / 8)].iter().all(|v| *v > 180));
-            let column: Vec<_> = sky.chunks_exact(SIDE).map(|row| row[SIDE / 2]).collect();
+            let column: Vec<_> = sky[..seam].chunks_exact(SIDE).map(|row| row[SIDE / 2]).collect();
             assert!(column.windows(2).all(|p| p[0].abs_diff(p[1]) < 36), "{column:?}");
         }
     }
     picture.camera.origin[1] = f64::from(full.height);
     assert!(stage.draw(&empty, &picture)?.iter().all(|v| *v == 0));
+    Ok(())
+}
+
+#[test]
+fn clouds_reach_the_horizon_and_turn_into_even_haze_there() -> Result<()> {
+    // Five degrees above a level eye, at the size and height of a real sky. White clouds before black space.
+    let mut stage = Stage::large([SIDE as u32; 2], 1)?;
+    let mut picture = View { projection: Projection::Perspective { fov_y: 10. }, ..Default::default() };
+    picture.environment.ambient_energy = 1.;
+    let empty = Scene::new();
+    let mut last = 0;
+    for amount in [0.1, 0.3, 0.5, 0.7, 0.9, 1.] {
+        for size in [600., 6000.] {
+            let mut take = |wind| {
+                let offset = [[wind, 0.], [wind * 0.5, 0.]];
+                let layer = Cover { amount, size, height: 1500., draw: true, offset, ..layer() };
+                picture.environment.cover = Some(layer);
+                stage.draw(&empty, &picture)
+            };
+            let sky = take(0.)?;
+            let moved = take(f64::from(size) * 0.31)?;
+            // The last degree, but for the row that touches the ground.
+            let rows = |sky: &[u8]| sky[SIDE * (SIDE / 2 - 12)..SIDE * (SIDE / 2 - 1)].to_vec();
+            let (haze, later) = (rows(&sky), rows(&moved));
+            let [low, high] = [haze.iter().min().unwrap(), haze.iter().max().unwrap()].map(|v| i32::from(*v));
+            assert!(high - low <= 24, "size {size}, amount {amount} has {low} to {high} at the horizon");
+            let worst = haze.iter().zip(&later).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            assert!(worst <= 10, "size {size}, amount {amount} moves by {worst} at the horizon");
+            // Light, not sRGB, so half a sky of clouds has half of their light.
+            let mean = haze.iter().map(|v| f64::from(*v)).sum::<f64>() / haze.len() as f64;
+            if size == 600. {
+                assert!(mean as i32 > last + 8, "amount {amount} is {mean} after {last}");
+                last = mean as i32;
+            }
+            assert!((mean - f64::from(last)).abs() < 8., "size {size} gives {mean} and not {last}");
+        }
+    }
+    assert!(last > 180, "an overcast horizon is only {last}");
+    Ok(())
+}
+
+#[test]
+fn distant_air_blends_the_shadows_of_many_clouds() -> Result<()> {
+    // A level look through kilometres of thin mist, whose light comes from the same distance in every column.
+    let mut stage = Stage::large([SIDE as u32; 2], 1)?;
+    let mut picture = view(Some(Air { density: 0.0006, height: 150., ..air() }));
+    picture.projection = Projection::Perspective { fov_y: 10. };
+    picture.environment.sun = sun_from(Vec3::new(0.5, 0.7, -0.5));
+    let shade = Cover { amount: 0.5, size: 3000., height: 1500., shade: 1., ..layer() };
+    let mut horizon = |cover| -> Result<Vec<u8>> {
+        picture.environment.cover = Some(cover);
+        let sky = stage.draw(&Scene::new(), &picture)?;
+        Ok(sky[SIDE * (SIDE / 2 - 4)..SIDE * (SIDE / 2)].to_vec())
+    };
+    let clear = horizon(Cover { amount: 0., ..shade })?;
+    let overcast = horizon(Cover { amount: 1., ..shade })?;
+    for wind in [0., 700., 1900.] {
+        let half = horizon(Cover { offset: [[wind, 0.], [wind * 0.5, 0.]], ..shade })?;
+        for (i, light) in half.iter().enumerate() {
+            assert!(*light > overcast[i] + 15 && *light + 15 < clear[i], "{light} at {i} with {wind} m of wind");
+        }
+        let spread = half.iter().max().unwrap() - half.iter().min().unwrap();
+        assert!(spread < 30, "{spread} steps between two places at the horizon, clear is {}", clear[0]);
+    }
     Ok(())
 }
 
@@ -292,10 +369,13 @@ fn a_cloud_splits_the_sunlight_scattered_by_mist_at_the_horizon_and_overhead() -
         picture.environment.sun = sun_from(way(sun));
         picture.environment.air = Some(Air { density: rise * 0.001, height: 1000., sun: strength, ..air() });
         let sky = stage.draw(&Scene::new(), &picture)?;
-        // Along the lit half of the ray, integrate exp(-t - k * (1 - t)) from 0.5 to 1.
-        // Equal slopes cancel. A low sun can leave nearly all of the light at the far end.
+        // Along each half of the ray, integrate exp(-t - k * (1 - t)). A low sun can leave nearly all of the light at
+        // the far end. Equal slopes cancel. The half below the cloud keeps what the dusk leaves of its light.
         let k = strength * rise / sun.max(0.034_899_496);
-        let light = if k == 1. { 0.5 * (-1f32).exp() } else { ((-1f32).exp() - (-0.5 * (1. + k)).exp()) / (k - 1.) };
+        let sum = |t: f32| if k == 1. { t * (-1f32).exp() } else { ((k - 1.) * t - k).exp() / (k - 1.) };
+        let below = picture.environment.cover.unwrap().sunlight([0.; 3], way(sun).to_array().map(f64::from));
+        assert_eq!(below == 0., sun > 0.034);
+        let light = sum(1.) - sum(0.5) + (sum(0.5) - sum(0.)) * below;
         let light = f64::from(light);
         let expected = (Color::rgb(light, light, light).linear_to_srgb().to_array()[1] * 255.).round() as u8;
         let center = sky[sky.len() / 2];
