@@ -1,0 +1,27 @@
+[package]
+name = "agentengine-dlss"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Optional DLSS Super Resolution on the renderer's Vulkan device"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+dlss = ["dep:dlss_wgpu", "dep:uuid"]
+
+[dependencies]
+agentengine-core.workspace = true
+wgpu.workspace = true
+
+[target.'cfg(all(any(target_os = "windows", target_os = "linux"), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+dlss_wgpu = { version = "=7.0.0", default-features = false, optional = true }
+uuid = { version = "1", default-features = false, optional = true }
+
+[dev-dependencies]
+uuid = { version = "1", default-features = false }
