@@ -8,7 +8,7 @@ use agentengine_audio::Air;
 use agentengine_core::{Aabb, Vec3};
 use agentengine_world::Entity;
 pub use doors::Doors;
-pub(super) use paths::Paths;
+pub(super) use paths::{Listener, Paths};
 pub use paths::{Shared, Track};
 
 /// At most this many turns on a path.

@@ -11,7 +11,7 @@ use super::response::{Model, Responses};
 use super::score::{Piece, Score, Tune, VOLUME};
 use super::space::{Answer, Around, Box3, Measured, Whose};
 use super::trace::Tracer;
-use super::ways::{Shared, Track};
+use super::ways::{Listener, Shared, Track};
 use crate::game::{Place, Sound};
 use crate::library::Library;
 use crate::player::Preferences;
@@ -27,6 +27,9 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
+
+#[cfg(feature = "voice")]
+mod chat;
 
 /// A file below `assets`, or a sound of the engine.
 fn load(name: &str, library: &Library, looping: bool) -> Result<Clip> {
@@ -105,6 +108,8 @@ pub struct Speaker {
     buses: [Level; 4],
     /// Whether anybody has said a word yet.
     speaks: bool,
+    #[cfg(feature = "voice")]
+    chat: Option<Box<chat::Players>>,
 }
 
 /// How loud a bus is, and how far it gives way to sounds and to speech, in decibels.
@@ -299,6 +304,34 @@ struct Space {
     responses: Responses,
 }
 
+#[derive(Default)]
+struct Budget {
+    spent: Cell<u32>,
+    /// With two listeners, alternate who goes first. The second can
+    /// spend the entire remainder, even on a one-ray picture.
+    #[cfg(feature = "voice")]
+    shared: bool,
+    #[cfg(feature = "voice")]
+    after_game: bool,
+}
+
+impl Budget {
+    fn is_shared(&self) -> bool {
+        #[cfg(feature = "voice")]
+        return self.shared;
+        #[cfg(not(feature = "voice"))]
+        false
+    }
+
+    fn wall(&self, around: &Around, place: Place) -> f32 {
+        #[cfg(feature = "voice")]
+        if self.shared {
+            return around.bounded_wall(around.head(), place, &self.spent, around.hearing().map_or(0, |h| h.rays));
+        }
+        around.wall(place, &self.spent)
+    }
+}
+
 /// One of the two rooms of the mixer.
 #[derive(Clone, Copy)]
 struct Slot {
@@ -344,6 +377,8 @@ impl Speaker {
             last: Instant::now(),
             buses: [Level { volume: 1., under: [0.; 2] }; 4],
             speaks: false,
+            #[cfg(feature = "voice")]
+            chat: None,
         }
     }
 
@@ -357,8 +392,19 @@ impl Speaker {
         }
         let now = Instant::now();
         let seconds = now.duration_since(std::mem::replace(&mut self.last, now)).as_secs_f32();
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if self.chat.is_some() {
+            let rate = match &self.output {
+                Device::Open(device) if device.connected() => Some(device.rate()),
+                _ => None,
+            };
+            self.voice_device(rate);
+        }
         self.listen(around, wanted, library, seconds);
         if let Device::Open(device) = &mut self.output {
+            #[cfg(all(feature = "voice", feature = "p2p"))]
+            device.advance_with(0, || self.chat = None);
+            #[cfg(not(all(feature = "voice", feature = "p2p")))]
             device.advance(0);
         }
         self.controller.collect();
@@ -370,23 +416,7 @@ impl Speaker {
             self.ear = around.ear;
             let _ = self.controller.listener(self.ear.listener());
         }
-        let duck = self.band.duck(self.speaks);
-        for (bus, volume) in wanted.loudness().into_iter().enumerate() {
-            let level = Level { volume, under: if bus == MUSIC_BUS { duck } else { [0.; 2] } };
-            let own = Bus {
-                volume_db: linear_to_db(volume),
-                mute: volume == 0.,
-                duck: [(SOUND_BUS, -16., 0.7), (SPEECH_BUS, -32., 1.1)].map(|(by, threshold_db, release)| {
-                    let depth_db = level.under[by - SOUND_BUS];
-                    (depth_db < 0.).then_some(Duck { by, threshold_db, depth_db, release, ..Duck::default() })
-                }),
-                ..Bus::default()
-            };
-            // A full queue takes it with the next picture.
-            if self.buses[bus] != level && self.controller.bus(bus, own).is_ok() {
-                self.buses[bus] = level;
-            }
-        }
+        self.volumes(wanted, seconds);
         if !self.starting.is_empty() {
             let head = around.motion.and_then(|_| around.head());
             self.starting.retain_mut(|start| start.passes(around, head, seconds));
@@ -402,6 +432,36 @@ impl Speaker {
         }
         if let Some(now) = around.now {
             now.begun.borrow_mut().clear();
+        }
+    }
+
+    fn volumes(&mut self, wanted: &Preferences, seconds: f32) {
+        #[cfg(not(feature = "voice"))]
+        let _ = seconds;
+        let duck = self.band.duck(self.speaks);
+        for (bus, volume) in wanted.loudness().into_iter().enumerate() {
+            #[cfg(feature = "voice")]
+            let volume = if bus == MUSIC_BUS
+                && let Some(chat) = &mut self.chat
+            {
+                volume * chat.music(seconds)
+            } else {
+                volume
+            };
+            let level = Level { volume, under: if bus == MUSIC_BUS { duck } else { [0.; 2] } };
+            let own = Bus {
+                volume_db: linear_to_db(volume),
+                mute: volume == 0.,
+                duck: [(SOUND_BUS, -16., 0.7), (SPEECH_BUS, -32., 1.1)].map(|(by, threshold_db, release)| {
+                    let depth_db = level.under[by - SOUND_BUS];
+                    (depth_db < 0.).then_some(Duck { by, threshold_db, depth_db, release, ..Duck::default() })
+                }),
+                ..Bus::default()
+            };
+            // A full queue takes it with the next picture.
+            if self.buses[bus] != level && self.controller.bus(bus, own).is_ok() {
+                self.buses[bus] = level;
+            }
         }
     }
 
@@ -428,17 +488,31 @@ impl Speaker {
         id
     }
 
+    fn share_walls(&self, hearing: Option<Hearing>) -> bool {
+        #[cfg(feature = "voice")]
+        {
+            hearing.is_some_and(|h| h.walls) && self.chat.as_ref().is_some_and(|chat| chat.positioned())
+        }
+        #[cfg(not(feature = "voice"))]
+        {
+            let _ = hearing;
+            false
+        }
+    }
+
     pub fn play(&mut self, sounds: Vec<Cue>, around: &Around, library: &Library) {
         self.refresh(library);
         // A tick can ask for a fixed sound before the first picture has a
         // camera. Resolve its position with all the other starts in listen().
-        let routed = around.hearing().is_some_and(Hearing::routes);
+        let hearing = around.hearing();
+        let routed = hearing.is_some_and(Hearing::routes);
         if routed && let Some(now) = around.now {
             // From now on inspection reads the last picture. Even before the
             // first picture, only the speaker may spend the live ray budget.
             now.paths.borrow_mut().get_or_insert_with(Box::default);
         }
-        let matters = !routed && !sounds.is_empty() && around.matters();
+        let queued = routed || self.share_walls(hearing);
+        let matters = !queued && !sounds.is_empty() && around.matters();
         let rooms = if matters { around.rooms() } else { Vec::new() };
         let mut attempts = 0;
         for Cue { mut sound, file, following, flight } in sounds {
@@ -479,7 +553,7 @@ impl Speaker {
                 let exact = sample.fract() != 0. && sample.ceil() / rate == sound.from;
                 own.start_seconds = Some(if exact { sound.from.next_up() } else { sound.from });
             }
-            if routed
+            if queued
                 || flight.is_some()
                 || around.motion.is_some() && sound.place != Place::Everywhere && !is_everywhere(sound.range)
             {
@@ -515,7 +589,11 @@ impl Speaker {
         }
         self.space.used = true;
         self.space.picture += 1;
-        if !around.hearing().is_some_and(|hearing| hearing.routes() && hearing.measure) {
+        #[cfg(feature = "voice")]
+        let shared = self.chat.as_ref().is_some_and(|chat| chat.positioned());
+        #[cfg(not(feature = "voice"))]
+        let shared = false;
+        if !around.hearing().is_some_and(|hearing| (hearing.routes() || shared) && hearing.measure) {
             self.space.measure(&Rays::new(around, &Cell::new(0)), seconds);
         }
         let rooms = around.rooms();
@@ -547,8 +625,19 @@ impl Speaker {
         let answers = proposed.map(|slot| slot.map(|own| own.answer));
         let places = self.space.responses.places(answers, around.world, library, load, around.now);
         for (slot, (place, model, keep)) in places.into_iter().enumerate() {
+            // Another room does not answer to what this one has heard, so empty the slot first.
+            let another = self.space.responses.another(slot, keep.as_ref());
+            let ready = !another || self.controller.room(slot, None).is_ok();
+            if another && ready {
+                self.space.slots[slot] = None;
+                self.space.responses.accepted(slot, None);
+                self.responses[slot] = None;
+                if let Some(now) = around.now {
+                    now.accepted(slot, None);
+                }
+            }
             // The same again costs nothing, and a full queue takes it with the next picture.
-            if self.controller.room(slot, place).is_ok() {
+            if ready && self.controller.room(slot, place).is_ok() {
                 self.space.slots[slot] =
                     proposed[slot].map(|next| Slot { response: model.is_some(), admitted: true, ..next });
                 self.space.responses.accepted(slot, keep);
@@ -622,21 +711,68 @@ impl Speaker {
             true
         });
         if !self.space.used && self.starting.is_empty() {
+            #[cfg(feature = "voice")]
+            if let Some(chat) = &mut self.chat {
+                let spent = Cell::new(0);
+                chat.listen(&mut self.controller, &self.space, around, &spent, self.buses[0].volume, seconds);
+            }
             return;
         }
         let hearing = around.hearing();
+        #[cfg(feature = "voice")]
+        let budget = {
+            let shared = self.share_walls(hearing)
+                && (!self.short.is_empty() || !self.going.is_empty() || !self.starting.is_empty());
+            let after_game = shared && self.chat.as_mut().is_some_and(|chat| chat.alternate());
+            let budget = Budget { shared, after_game, ..Default::default() };
+            if !after_game && let Some(chat) = &mut self.chat {
+                chat.listen(&mut self.controller, &self.space, around, &budget.spent, self.buses[0].volume, seconds);
+            }
+            budget
+        };
+        #[cfg(not(feature = "voice"))]
+        let budget = Budget::default();
         if let Some(hearing) = hearing.filter(|h| h.routes()) {
-            self.through(around, rooms, seconds, hearing);
+            self.through(around, rooms, seconds, hearing, &budget);
         } else {
             self.space.rays = 0;
             *self.paths.get_mut() = None;
             if !self.starting.is_empty() {
-                self.start(around, rooms, false, seconds);
+                // The first walls of new sounds are only counted next to a voice.
+                let own = Budget::default();
+                self.start(around, rooms, false, seconds, if budget.is_shared() { &budget } else { &own });
+            }
+            if self.space.used {
+                self.old_walls(around, rooms, seconds, hearing, &budget);
+            }
+            #[cfg(feature = "voice")]
+            if let Some(chat) = &mut self.chat {
+                if budget.after_game {
+                    chat.listen(
+                        &mut self.controller,
+                        &self.space,
+                        around,
+                        &budget.spent,
+                        self.buses[0].volume,
+                        seconds,
+                    );
+                }
+                if chat.positioned()
+                    && self.space.used
+                    && let Some(h) = hearing.filter(|h| h.measure)
+                {
+                    let rays = Rays::limited(around, &budget.spent, h.rays);
+                    if rays.remaining() >= if rays.flat { 8 } else { 13 } {
+                        self.space.measure(&rays, seconds);
+                    }
+                }
+                if chat.positioned() {
+                    self.space.rays = budget.spent.get();
+                }
             }
             if !self.space.used {
                 return;
             }
-            self.old_walls(around, rooms, seconds, hearing);
         }
         if hearing.is_some_and(|hearing| hearing.echo == EchoMode::Scene)
             && let Some((ear, _)) = around.head()
@@ -651,7 +787,7 @@ impl Speaker {
         }
     }
 
-    fn old_walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Option<Hearing>) {
+    fn old_walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Option<Hearing>, budget: &Budget) {
         let walls = hearing.filter(|hearing| hearing.walls);
         let head = around.motion.and_then(|_| around.head());
         let (picture, ear) = (self.space.picture, self.ear);
@@ -666,7 +802,6 @@ impl Speaker {
         });
         let mut all: Vec<_> = short.chain(going).collect();
         let count = all.len();
-        let spent = Cell::new(0);
         let most = hearing.map_or(0, |hearing| hearing.rays);
         for step in 0..count {
             let index = (self.space.turn + step) % count;
@@ -674,12 +809,12 @@ impl Speaker {
             if walls.is_none() {
                 way.goal = 0.;
             } else if *near && way.asked + 3 <= picture {
-                if spent.get() >= most {
+                if budget.spent.get() >= most {
                     self.space.turn = index;
                     break;
                 }
                 way.asked = picture;
-                way.goal = around.wall(Motion::sounding(around, sound, head).place, &spent);
+                way.goal = budget.wall(around, Motion::sounding(around, sound, head).place);
             }
         }
         let near = 1. - (-seconds / OPENS).exp();
@@ -694,16 +829,27 @@ impl Speaker {
         }
     }
 
-    fn through(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Hearing) {
-        let spent = Cell::new(0);
-        let rays = Rays::limited(around, &spent, hearing.rays);
+    fn through(&mut self, around: &Around, rooms: &[Box3], seconds: f32, hearing: Hearing, budget: &Budget) {
+        let spent = &budget.spent;
+        let rays = Rays::limited(around, spent, hearing.rays);
         let cache = around.now.map_or(&self.paths, |now| &now.paths);
         let mut held = cache.borrow_mut();
         let paths = held.get_or_insert_with(Box::default);
         let short = self.short.iter().map(|one| (&one.sound, own_play(one.id, &one.way.flight), None));
         let going = self.going.iter().map(|one| (&one.sound, own_play(one.id, &one.way.flight), None));
         let starting = self.starting.iter().filter(|start| start.is_near()).map(Start::asks);
-        paths.work_plays(&rays, rooms, short.chain(going).chain(starting), 1. - (-seconds / OPENS).exp());
+        let glide = 1. - (-seconds / OPENS).exp();
+        #[cfg(feature = "voice")]
+        let listener = if budget.shared { Listener::SharedScene } else { Listener::Scene };
+        #[cfg(not(feature = "voice"))]
+        let listener = Listener::Scene;
+        paths.work_plays(&rays, rooms, short.chain(going).chain(starting), glide, listener);
+        #[cfg(feature = "voice")]
+        if budget.after_game
+            && let Some(chat) = &mut self.chat
+        {
+            chat.listen(&mut self.controller, &self.space, around, spent, self.buses[0].volume, seconds);
+        }
         // A room measurement asks eight rays in a flat world and thirteen in space.
         // Never start a partial measurement or let it displace a voice.
         if !hearing.measure || rays.remaining() >= if rays.flat { 8 } else { 13 } {
@@ -723,10 +869,10 @@ impl Speaker {
             way.publish(play, sound, around.ear, air);
         }
         drop(held);
-        self.start(around, rooms, true, seconds);
+        self.start(around, rooms, true, seconds, budget);
     }
 
-    fn start(&mut self, around: &Around, rooms: &[Box3], routed: bool, seconds: f32) {
+    fn start(&mut self, around: &Around, rooms: &[Box3], routed: bool, seconds: f32, budget: &Budget) {
         let head = around.motion.and_then(|_| around.head());
         // Two pictures early, as one of them can take longer. Many more, and shots in quick succession would use up
         // the voices of their file before the first of them is heard.
@@ -776,7 +922,7 @@ impl Speaker {
                 own.air = way.arrival(around, track, arrival);
             } else {
                 if around.hearing().is_some_and(|hearing| hearing.walls) && self.ear.hears(&sound).loud > QUIET {
-                    let wall = around.wall(sound.place, &Cell::new(0));
+                    let wall = budget.wall(around, sound.place);
                     way = Way { wall, goal: wall, asked: self.space.picture, ..way };
                 }
                 (own.air, way.after) = self.space.arrival(around, rooms, &sound, way.wall, None);
@@ -913,7 +1059,7 @@ impl Speaker {
             let mut way = Way::default();
             if self.space.used {
                 let hearing = around.hearing();
-                if hearing.is_some_and(Hearing::routes) || delayed {
+                if hearing.is_some_and(Hearing::routes) || self.share_walls(hearing) || delayed {
                     let flight = around.now.filter(|_| delayed).map(super::Now::flight);
                     self.starting.push(Start {
                         sound,
@@ -1066,6 +1212,13 @@ impl Space {
         if place == Place::Everywhere {
             return Air::default();
         }
+        let (rooms, dull) = self.sends(around, rooms, place);
+        let wall = 1. - (1. - wall) * (1. - dull);
+        Air { rooms, ..Air::behind(wall) }
+    }
+
+    /// How much of it each of the two rooms gets, and how dull they make it.
+    fn sends(&self, around: &Around, rooms: &[Box3], place: Place) -> ([f32; ROOMS], f32) {
         let mut sends = [0.; ROOMS];
         for (index, part) in around.room_parts(rooms, at(place)) {
             let whose = Whose::Room(rooms[index].entity);
@@ -1087,8 +1240,7 @@ impl Space {
             *send = slot.part.max(inside * 0.7).clamp(0., 1.);
             dull = dull.max(slot.answer.dull * slot.part.max(inside));
         }
-        let wall = 1. - (1. - wall) * (1. - dull);
-        Air { rooms: sends, ..Air::behind(wall) }
+        (sends, dull)
     }
 }
 

@@ -228,7 +228,8 @@ fn contact(colliders: &ColliderSet, pair: &ContactPair) -> Option<Touch> {
     let (one, other) = (colliders.get(pair.collider1)?, colliders.get(pair.collider2)?);
     let mut touch = Touch::of(owner(one), owner(other), false);
     let mut deepest = f32::INFINITY;
-    for manifold in pair.manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
+    // Rapier merges the parts of a mesh, of heights or of a compound. Then only the merged ones have contacts.
+    for manifold in pair.solver_manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
         for point in &manifold.points {
             if point.dist < deepest {
                 deepest = point.dist;

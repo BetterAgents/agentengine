@@ -110,9 +110,13 @@ impl Machine {
                     }
                     let weight = weight as f32;
                     if additive {
-                        let start = Playing { at: playing.at, once: true, ..Playing::default() };
                         let mut first = skeleton.rest.clone();
-                        self.sample(&start, state, &mix(self, state, playing.at, None), &mut first);
+                        if let Some(matched) = &state.matching {
+                            matching::first(matched, playing, &mut first);
+                        } else {
+                            let start = Playing { at: playing.at, once: true, ..Playing::default() };
+                            self.sample(&start, state, &mix(self, state, playing.at, None), &mut first);
+                        }
                         target.add(&first, &own, weight, mask.as_ref());
                     } else if let Some(mask) = &mask {
                         target.blend_masked(&own, weight, mask);

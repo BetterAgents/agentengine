@@ -20,6 +20,17 @@ use std::cell::RefCell;
 /// Lazily allocated in a session, also usable by the offline speaker.
 pub type Shared = RefCell<Option<Box<Paths>>>;
 
+/// A player has an explicit head and a private set of paths. The two sets
+/// can share one allowance without sharing their results or their clocks.
+#[derive(Clone, Copy)]
+pub(in crate::sound) enum Listener {
+    Scene,
+    #[cfg(feature = "voice")]
+    SharedScene,
+    #[cfg(feature = "voice")]
+    Player(Vec3, bool),
+}
+
 /// Results are kept for inspect and the overlay. A game without a loudspeaker
 /// computes the same paths once when asked.
 #[derive(Default)]
@@ -112,6 +123,11 @@ impl Paths {
         self.tracks.get(*next - 1)
     }
 
+    #[cfg(feature = "voice")]
+    pub(in crate::sound) fn forget(&mut self, by: Option<Entity>) {
+        self.tracks.retain(|track| track.by != by);
+    }
+
     /// Reparenting doesn't write a transform. Include even the sources that
     /// were out of range, since they have no track to compare against.
     pub fn remember_places(&mut self, places: impl Iterator<Item = (Entity, Place)>) {
@@ -201,7 +217,7 @@ impl Paths {
     /// Ask about all starts and updates together. A glide of one gives the
     /// instantaneous answer for inspection without a speaker.
     pub fn work<'a>(&mut self, ask: &Rays, rooms: &[Box3], sounds: impl Iterator<Item = &'a Sound>, glide: f32) {
-        self.work_plays(ask, rooms, sounds.map(|sound| (sound, None, None)), glide);
+        self.work_plays(ask, rooms, sounds.map(|sound| (sound, None, None)), glide, Listener::Scene);
     }
 
     /// The same for plays. The last value is for one that is still on its way:
@@ -212,12 +228,22 @@ impl Paths {
         rooms: &[Box3],
         sounds: impl Iterator<Item = (&'a Sound, Option<u32>, Option<Place>)>,
         glide: f32,
+        listener: Listener,
     ) {
         let around = ask.around;
         let pending = self.tracks.iter().any(|track| track.direct.is_some() && track.wall > 0.);
         self.prepare(ask, rooms);
-        self.picture = self.picture.wrapping_add(1);
-        self.head = around.head();
+        // With one ray and two listeners, a refresh due on an even
+        // picture must still run for the listener served on odd pictures.
+        if matches!(listener, Listener::Scene) || ask.remaining() != 0 {
+            self.picture = self.picture.wrapping_add(1);
+        }
+        let (head, scene) = match listener {
+            #[cfg(feature = "voice")]
+            Listener::Player(ear, flat) => (Some((ear, flat)), false),
+            _ => (around.head(), true),
+        };
+        self.head = head;
         let Some((ear, flat)) = self.head.filter(|(ear, _)| ear.is_finite()) else {
             self.tracks.clear();
             self.current = false;
@@ -281,7 +307,7 @@ impl Paths {
             count += 1;
         }
         self.tracks.truncate(count);
-        let echo = self.hearing.is_some_and(|h| h.echo == EchoMode::Scene);
+        let echo = scene && self.hearing.is_some_and(|h| h.echo == EchoMode::Scene);
         self.walls(ask, ear, range, echo);
 
         // 1. Renew every due straight line first when there is room. If a
@@ -327,10 +353,12 @@ impl Paths {
                 track.direct = Some(Direct { ear, at: track.at, picture: self.picture, wall });
                 next = index + 1;
             } else if old.is_some_and(|p| {
-                // A blocked line is conservative for a small move, and each
-                // marked leg still has to pass. A clear line is only evidence
-                // for its exact endpoints, even just across a thin frame.
-                p.wall.is_none() && (p.at != track.at || p.ear != ear)
+                // Scene paths need exact endpoints for a clear line.
+                // A moving player can retain the last level between turns,
+                // but direct_at still requires a ray at the new endpoints.
+                (scene || self.hearing.is_none_or(|h| h.rays == 0))
+                    && p.wall.is_none()
+                    && (p.at != track.at || p.ear != ear)
                     || p.at.distance_to(track.at) >= far
                     || p.ear.distance_to(ear) >= far
             }) {
@@ -513,6 +541,13 @@ impl Paths {
 }
 
 impl Track {
+    #[cfg(all(feature = "voice", not(feature = "packaged")))]
+    pub(in crate::sound) fn direct_at(&self, ear: Vec3, at: Vec3) -> bool {
+        self.wall == 0.
+            && self.route.is_none()
+            && self.direct.is_some_and(|d| d.wall.is_none() && d.ear == ear && d.at == at)
+    }
+
     fn matches(&self, sound: &Sound) -> bool {
         self.by == sound.by && self.place == sound.place && self.range == sound.range && self.follows == sound.follows
     }

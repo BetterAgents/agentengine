@@ -113,9 +113,7 @@ fn soft_shadow(normal: vec3f) -> f32 {
             shadow = mix(near, shadow, smoothstep(frame.shadow_split.x * 0.8, frame.shadow_split.x, depth));
         }
         if SMOKE {
-            shadow *= sun_through(VERTEX);
-        } else if COVER {
-            shadow *= sun_through(VERTEX);
+            shadow *= smoke_through(VERTEX);
         }
         shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
         shadow = mix(1.0, shadow, frame.shadow_opacity);
@@ -213,6 +211,11 @@ fn soft_surface(glow: vec3f) -> SurfaceLight {
     let receiver = dot(front, frame.fill) > 0.0 || -VERTEX.z >= frame.shadow_split.y;
     let facing = select(0.0, 1.0, frame.shadow_tests == 0u || receiver);
     var shadow = quad_mean(soft_shadow(front) * facing) / max(0.25, quad_mean(facing));
+    if COVER {
+        if fill_is_sun() {
+            shadow *= cover_through(VERTEX);
+        }
+    }
     if AIR != 0u {
         shadow *= mist_through(VERTEX);
     }
