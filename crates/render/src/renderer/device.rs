@@ -229,6 +229,8 @@ pub struct Renderer {
     pub general: Option<String>,
     /// What blends pictures of half the size in, for each number of samples, and whether the scene holds light.
     halves: Mutex<BTreeMap<(u32, bool), Arc<super::halves::Merge>>>,
+    /// See `load_cell_lights`.
+    lights: Vec<materials::Needs>,
 }
 impl Renderer {
     pub fn new(gpu: &Gpu, shaders: impl AsRef<Path>, quality: Quality) -> Result<Self> {
@@ -270,6 +272,7 @@ impl Renderer {
             skip: None,
             general: None,
             halves: Default::default(),
+            lights: Vec::new(),
         })
     }
     /// Let guests draw soft things at half size, in scenes with this number of samples for each pixel. Call it while
@@ -483,10 +486,44 @@ impl Renderer {
     /// After loading a map view, include one and four samples, smoothing and,
     /// when requested, the single-sample target of a planar reflection.
     pub fn load_cell_targets(&mut self, gpu: &Gpu, view: &View, mirrors: bool) -> Result<()> {
-        let key = materials::target(&self.quality, &view.environment);
+        self.load_cell_lights(gpu, view, std::slice::from_ref(&view.environment), mirrors)
+    }
+    /// The same for all the light that cells can bring to this loaded view or take from it, its own included: the first
+    /// room with mirrors, mist, clouds or probes, or another sky. It takes the materials of the view, and draws nothing.
+    /// Only what an environment has counts, so a room needs no size and a grid of probes no place.
+    pub fn load_cell_lights(
+        &mut self,
+        gpu: &Gpu,
+        view: &View,
+        lights: &[crate::Environment],
+        mirrors: bool,
+    ) -> Result<()> {
         let samples = self.supported(4);
-        let r = &mut self.resources;
-        r.programs.cell_targets(gpu, &r.shaders, &r.layouts, (key, &view.environment), samples, mirrors)
+        let mut done = Vec::new();
+        for light in lights {
+            let needs = materials::Needs::of(light);
+            if done.contains(&needs) {
+                continue;
+            }
+            done.push(needs);
+            let r = &mut self.resources;
+            let views = (&self.quality, &view.environment, light);
+            r.programs.cell_targets(gpu, &r.shaders, &r.layouts, views, samples, mirrors)?;
+            if light.probes.is_some() {
+                self.baker.prepare_live(gpu, r, light.blockers.is_some())?;
+                if light.rays.is_some_and(|rays| rays.probes) {
+                    r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
+                    self.baker.trace_programs(gpu, r);
+                }
+            }
+        }
+        self.baker.load(gpu, &self.resources).map_err(|e| gpu.failure(e))?;
+        self.lights.extend(done);
+        Ok(())
+    }
+    /// Whether [`Self::load_cell_lights`] had all of these. If not, see [`Self::load_more`].
+    pub fn has_cell_lights(&self, lights: &[crate::Environment]) -> bool {
+        lights.iter().map(materials::Needs::of).all(|needs| self.lights.iter().any(|known| known.covers(&needs)))
     }
     /// Cumulative part slots uploaded, including edits.
     pub fn assembly_uploads(&self) -> u64 {
@@ -853,6 +890,11 @@ impl Renderer {
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;
         self.resources.pages.skins.seal();
+    }
+    /// Load more after all, between two pictures and until the next [`Self::finish_loading`]: for an edited file, or a
+    /// tool with a view of its own. Nobody should do so in play. What is there stays as it is.
+    pub fn load_more(&mut self) {
+        self.resources.programs.sealed = false;
     }
     pub fn reload(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<()> {
         let r = &mut self.resources;

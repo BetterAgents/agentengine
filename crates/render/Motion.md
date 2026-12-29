@@ -43,5 +43,12 @@ The renderer projects stationary points from depth. It repeats the vertex shader
 of each moving surface with the earlier frame and instances, including wind,
 waves and custom vertex helpers. The nearest covered sample supplies depth and
 motion. Glass and particles reject history according to opacity. Refracting water
-and figures with bones reject at least half. Figures currently follow their rigid
-transform. Motion within a changing skin needs the previous deformed vertices.
+and figures with bones reject at least half.
+
+A figure is drawn from the vertices of its earlier pose, so its limbs have their
+own motion. Set that pose with `Figure::previous_pose`. Without one it bends as it
+does now and only its place moves.
+
+What only colours the picture below it leaves the motion there alone and adds to
+the rejection. This is a surface with `depth=none`, or one that reads the scene as
+`decal.wgsl` does: blended, `cull=front` and `depth=read`.

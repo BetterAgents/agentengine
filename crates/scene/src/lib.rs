@@ -237,6 +237,11 @@ impl Scenes {
     pub fn prefabs(&self) -> impl Iterator<Item = &str> {
         self.names_of(Kind::Prefab)
     }
+    /// The prefabs that say `spawned = true`, themselves or by what they extend: the program brings them.
+    pub fn spawned(&self) -> impl Iterator<Item = &str> {
+        let all = self.files.values().filter(|file| file.kind == Kind::Prefab && self.is_spawned(file));
+        all.map(|file| short(&file.path))
+    }
     /// The names below `maps/`, without `.toml`.
     pub fn maps(&self) -> impl Iterator<Item = &str> {
         self.names_of(Kind::Map)

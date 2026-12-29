@@ -51,6 +51,11 @@ impl Clip {
     pub fn frames(&self) -> &[Frame] {
         &self.frames
     }
+    /// Whether another handle, such as a voice that plays it, still holds the samples. A cache
+    /// can ask before it lets go of a clip.
+    pub fn shared(&self) -> bool {
+        Arc::strong_count(&self.frames) > 1
+    }
     pub fn duration(&self) -> f64 {
         self.frames.len() as f64 / self.rate as f64
     }

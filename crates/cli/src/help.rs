@@ -16,13 +16,13 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   sweep KEY=VALUES SCRIPT      try each value in a copy. --measure PATH,.. for a table, --find for a threshold
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   cook --far                   build the game's cache of distant map geometry without opening a window
+  echo --at X,Y,Z, voice --from A.wav   how a place sounds and why; what a bad line does to speech. mod: not built
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
   critic [SCRIPT | FILE]       before you call it finished: play it and tell what players would criticise, with
                                places and fixes. Then `motion` for what moves, playtest, and `tune` with a person
   net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
-  echo, voice, mod             not built yet
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
@@ -191,6 +191,33 @@ check [--types | --model FILE [--graph NAME]]
 cook --far [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
   Builds the game and runs it once without a window to cache distant geometry in the project.
   Reports maps, cells, groups and bytes. Use --json for the counts as one object."),
+    ("voice", "\
+voice --from A.wav [--game B.wav] [--loss PERCENT] [--jitter MS] [--seed N] [--out HEARD.wav]
+voice --test
+      [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
+  Sends the speech in A.wav, at most a minute, the way of a live room: cleaned, encoded, in packets, through the
+  buffer and the mixer. It takes simulated time and needs no microphone, no loudspeaker and no second player.
+  --loss 10     so many of 100 packets never arrive. --jitter 40: each comes 0 to 40 ms later than it could
+  --game B.wav  plays in the room of the speaker, and its echo gets into the microphone. How much of it is left
+                is measured while the speaker is silent
+  --out FILE    writes what the listener hears. Another --seed loses other packets
+  Prints the delay from mouth to ear (add the way of a packet and the devices), the packets, how far the sound is
+  from the original in dB (less is better, and the same line without faults for comparison), echo and clipping.
+  A lost packet is repaired from the next one, or filled with what the decoder makes up, also after the last word.
+  --test opens the microphone, and nothing else here does. After a tone it records three seconds, plays them and
+  forgets them. It prints the device, level and noise. macOS asks first, in the name of the terminal it runs in.
+  It runs only while you wait for it, and ends with code 1 if it heard only zeros or could not play.
+  The game needs the feature \"voice\" of agentengine-game: --features agentengine-game/voice builds it with it."),
+    ("echo", "\
+echo --at X,Y,Z [--bake NAME] [--scene NAME] [--seed N] [--ticks N] [-p PACKAGE] [--bin NAME | --example NAME]
+  Builds the game, starts it without a window, and sends rays from that point of the world. Tells its size, the
+  seconds in which each band falls by 60 dB, how open it is, where the tail and the first echoes come from, and
+  what a player there hears now and why: the scene, a room, the response that a room names, or nothing.
+  --bake NAME   25 times as many rays, and the echo as assets/echo/NAME.echo. It replaces an old bake of that name,
+                never a recording NAME.wav. After --bake hall a room plays it: room = { response = \"hall\" }
+  --ticks N     at least N steps, not one. A map also gets those that its cells need to arrive, up to 600. A cell
+                that is still not there is told under `missing`, and nothing is baked
+  A decay of 0 s means that nothing comes back in that band after the first echoes. describe hearing, room"),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]
   Judges the game as somebody would who plays it for the first time. Without a script the game plays itself for
@@ -515,6 +542,7 @@ describe net
   peer N hold KEY | release KEY | press KEY | axis NAME VALUE
   peer N state [PATH] | shot FILE.png | expect PATH == VALUE | until PATH >= VALUE [--max N]
   peer N predict on|off | link --rtt-ms 50 --loss 0.01 | leave
+  peer N speak [off] | hears M [--not] [--max N]    a generated voice, and who heard it in the last 200 ms
   join [link options]                    add a fresh guest with the original settings or the ones given
   net stats | peer N stats               input, traffic, queues, corrections and presentation
   net check | record FILE.replay         verify the host recording, or save it
@@ -628,8 +656,8 @@ wait                      as a command: blocks until the call that was not done 
                           takes, and prints its whole answer, with its exit code. Let it run in the background, and
                           do something else. Nobody needs a loop. --timeout S says how far it is after that time
 wait 0.5s                 as a step: lets real time pass, for a game that runs in a window
-  run, restart, sweep, check, cook, test, critic, playtest, replay, worktree and `record --again` can return code 6
-  during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
+  run, restart, sweep, check, cook, echo, test, critic, playtest, replay, worktree and `record --again` can return
+  code 6 during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("turn", "\
 turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
 turn --quiet [--for 3m] [--strict] -- COMMAND ..    measure alone, then report other work and the clock

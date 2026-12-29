@@ -599,7 +599,13 @@ impl<G: Game> Host<G> {
     /// Look at a moment as if it were now.
     fn at<T>(&mut self, moment: &mut Moment<G>, look: impl FnOnce(&mut Self) -> T) -> T {
         std::mem::swap(&mut moment.session, &mut self.session);
+        #[cfg(feature = "mods")]
+        let original = self.composer.select(&self.session.base().library);
         let seen = self.look_only(look);
+        #[cfg(feature = "mods")]
+        if let Some(original) = original {
+            self.composer = original;
+        }
         std::mem::swap(&mut moment.session, &mut self.session);
         seen
     }

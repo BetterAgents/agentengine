@@ -24,8 +24,8 @@ use walk::Round;
 /// So many directions has a pass, and so many passes in a row have directions of their own.
 const FIRST: u32 = 64;
 const PARTS: usize = 4;
-const SPEED: f32 = 343.;
-const FAR: f32 = 120.;
+pub(super) const SPEED: f32 = 343.;
+pub(super) const FAR: f32 = 120.;
 const TAPS: usize = 24;
 // Approximate indoor air attenuation in dB per metre, in order of BANDS.
 const AIR: [f32; 4] = [0.0004, 0.001, 0.004, 0.025];
@@ -39,9 +39,18 @@ pub(crate) struct Survey {
     pub(crate) decay: [f32; 4],
     pub(crate) open: f32,
     pub(crate) seconds: f32,
+    pub(crate) rays: u32,
 }
 
-/// One whole pass at once, for whoever asks without a loudspeaker. A bake has a hundred times the directions.
+/// What is wrong with the surfaces of a mod.
+#[cfg(feature = "mods")]
+pub(crate) fn check_layers(library: &Library) -> Option<Fault> {
+    let file = library.mods()?.file_of("acoustics/absorption.toml")?;
+    Materials::read(library).err().map(|fault| Fault { file, ..fault })
+}
+
+/// One whole pass at once, for whoever asks without a loudspeaker. A bake has 25 times as many directions, a hundred
+/// times those of one pass of the live echo.
 pub(crate) fn survey(around: &Around, library: &Library, at: Vec3, bake: bool) -> Result<Survey> {
     if !at.is_finite() {
         return Err(Fault::new("the listening point is not finite").fix("give three finite coordinates in the scene"));
@@ -75,7 +84,7 @@ impl Survey {
         early.truncate(TAPS);
         let (energy, decay, seconds) = encode(&fields);
         let landed: u32 = passes.clone().map(|pass| pass.landed).sum();
-        let count: u32 = passes.map(|pass| pass.count).sum();
+        let count: u32 = passes.clone().map(|pass| pass.count).sum();
         Self {
             energy,
             early,
@@ -83,6 +92,7 @@ impl Survey {
             decay,
             open: 1. - landed as f32 / count as f32,
             seconds,
+            rays: passes.map(|pass| pass.rays).sum(),
         }
     }
 }

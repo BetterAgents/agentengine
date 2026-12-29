@@ -9,7 +9,7 @@ use crate::session::Session;
 use crate::stage::Stage;
 use crate::view::{Eye, Sight};
 use crate::{Rig, Water};
-use agentengine_animation::Shown;
+use agentengine_animation::{Animator, Poses, Shown};
 use agentengine_core::{Result, Tick, Transform3D, Vec2};
 use agentengine_render::{MotionSample, MotionVectors, NodeId};
 use agentengine_world::{Entity, World};
@@ -92,16 +92,33 @@ fn starts(world: &World, cuts: &[Entity], (camera, subject): Identity) -> bool {
 
 /// Give each figure its pose in the picture before: for the window in the last presented one, for a shot in the
 /// tick before. It starts still without one, after a cut, and in a view that is not the player's own.
-pub(crate) fn bend(session: &Session<dyn AnyGame>, stage: &Stage, window: Option<bool>) -> Result<()> {
+pub(crate) fn bend(
+    session: &Session<dyn AnyGame>,
+    stage: &Stage,
+    library: &Library,
+    window: Option<bool>,
+    past: Option<&dyn AnyGame>,
+) -> Result<()> {
     let Some(world) = session.world() else { return Ok(()) };
     let history = &session.motion_history;
     let cuts = if window == Some(true) { &history.cuts } else { &session.cuts };
     let window = window.filter(|_| identity(world).is_some_and(|id| !starts(world, cuts, id)));
+    // Without interpolation nobody has kept the poses of the tick before.
+    let past = past.and_then(|game| game.world()).filter(|_| window == Some(false) && !session.smooth);
+    let mut stood: HashMap<Entity, Shown> = past.map_or_else(HashMap::new, |past| {
+        Poses::current_at(past, &library.figures(), session.tick.0 - 1).into_iter().collect()
+    });
+    let moves = |world: &World, entity| world.get::<Animator>(entity).map(|a| (a.model.clone(), a.graph.clone()));
     let mut result = Ok(());
     for (entity, node, figure) in stage.dressed() {
         let earlier = match window {
             Some(true) => history.figure(world, node, entity).map(Cow::Borrowed),
-            Some(false) if !cut(world, cuts, entity) => session.poses.figure(entity, 0.).map(Cow::Owned),
+            Some(false) if !cut(world, cuts, entity) => match past {
+                // Other bones are no earlier pose.
+                Some(past) => stood.remove(&entity).filter(|_| moves(past, entity) == moves(world, entity)),
+                None => session.poses.figure(entity, 0.),
+            }
+            .map(Cow::Owned),
             _ => None,
         };
         // One refused pose does not keep the others from theirs.
@@ -125,11 +142,17 @@ fn place(world: &World, places: &Places, entity: Entity, mount: Option<(Entity, 
     part
 }
 
-fn earlier(session: &Session<dyn AnyGame>) -> Option<Box<dyn AnyGame>> {
+/// The game in the tick before, for what a shot needs of it and the session has not kept.
+pub(crate) fn earlier(session: &Session<dyn AnyGame>, stage: &Stage) -> Option<Box<dyn AnyGame>> {
+    if session.smooth || session.places.shutter.is_some() && stage.dressed().next().is_none() {
+        return None;
+    }
     let replay = session.recorded()?;
     if replay.from >= session.tick {
         return None;
     }
+    #[cfg(feature = "mods")]
+    let _known = session.base().for_replay();
     let (at, _, saved) = session.state.game.play_until(&replay, session.tick, &mut || true)?;
     if at.next() != session.tick {
         return None;
@@ -170,13 +193,13 @@ fn shot_sample(
     library: &Library,
     mouse: Vec2,
     id: Identity,
+    past: Option<&dyn AnyGame>,
     vectors: &mut MotionVectors,
 ) -> Option<MotionSample> {
     if session.tick == Tick(0) {
         return None;
     }
     let current = session.world()?;
-    let recorded;
     let plain;
     let (world, places) = if session.smooth || session.places.shutter.is_some() {
         if session.motion_history.before != Some(id) {
@@ -184,8 +207,7 @@ fn shot_sample(
         }
         (current, &session.places)
     } else {
-        recorded = earlier(session)?;
-        let world = recorded.world()?;
+        let world = past?.world()?;
         if identity(world) != Some(id) {
             return None;
         }
@@ -238,6 +260,7 @@ pub(crate) fn request(
     library: &Library,
     mouse: Vec2,
     window: bool,
+    past: Option<&dyn AnyGame>,
     original: Option<Eye>,
     eye: &Eye,
 ) -> Arc<MotionVectors> {
@@ -269,7 +292,7 @@ pub(crate) fn request(
             }
         });
     } else {
-        vectors.previous = shot_sample(session, stage, library, mouse, id, &mut vectors);
+        vectors.previous = shot_sample(session, stage, library, mouse, id, past, &mut vectors);
         vectors.cut = vectors.previous.is_none();
     }
     Arc::new(vectors)

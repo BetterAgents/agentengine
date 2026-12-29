@@ -46,6 +46,27 @@ impl Default for Figures {
     }
 }
 
+/// The host and a guest without physics must map rotations to the same
+/// bones. Build their common plan after loading the model and shared clips.
+#[cfg(any(feature = "physics", feature = "multiplayer"))]
+pub(crate) fn load_doll(library: &Library, figures: &mut animation::Library, model: &str, graph: &str) {
+    let Some(asked) = figures.graph(graph) else {
+        return;
+    };
+    if asked.doll.is_none() && !asked.states.values().any(|state| state.limp.is_some()) {
+        return;
+    }
+    let Some(mesh) = library.model(model) else {
+        return;
+    };
+    match figures.make_doll_plan(model, graph, &mesh) {
+        Ok(plan) => {
+            figures.add_doll_plan(model, graph, plan);
+        }
+        Err(fault) => library.fault(fault),
+    }
+}
+
 impl Figures {
     pub fn prepare(&mut self, world: &World, library: &Library) {
         let mut last = None;
@@ -102,18 +123,7 @@ impl Figures {
                 Err(fault) => return library.fault(fault),
             };
             match found {
-                Some((path, text)) => {
-                    if let Err(faults) = self.library.add_graph(graph, &path, &text) {
-                        faults.into_iter().for_each(|fault| library.fault(fault));
-                    }
-                    for fault in self.shared(graph, &path, &text, library) {
-                        library.fault(fault);
-                    }
-                    self.told(graph, &path, &text, library);
-                    if self.library.graph(graph).is_some() {
-                        crate::matching::load(library, &mut self.library, graph);
-                    }
-                }
+                Some((path, text)) => self.read_graph(graph, &path, &text, library),
                 None => library.fault(
                     Fault::new("there is no such graph")
                         .at(format!("assets/{FOLDER}/{graph}.toml"), 0)
@@ -122,13 +132,55 @@ impl Figures {
             }
         }
         if self.library.rig(model).is_some() && (graph.is_empty() || self.library.graph(graph).is_some()) {
-            #[cfg(feature = "physics")]
-            crate::bodies::doll::load(library, &mut self.library, model, graph);
+            #[cfg(any(feature = "physics", feature = "multiplayer"))]
+            load_doll(library, &mut self.library, model, graph);
             if !graph.is_empty()
                 && let Err(faults) = self.library.check(model, graph)
             {
                 faults.into_iter().for_each(|fault| library.fault(fault));
             }
+        }
+    }
+
+    fn read_graph(&mut self, graph: &str, path: &str, text: &str, library: &Library) {
+        if let Err(faults) = self.library.add_graph(graph, path, text) {
+            faults.into_iter().for_each(|fault| library.fault(fault));
+        }
+        for fault in self.shared(graph, path, text, library) {
+            library.fault(fault);
+        }
+        self.told(graph, path, text, library);
+        if self.library.graph(graph).is_some() {
+            crate::matching::load(library, &mut self.library, graph);
+        }
+    }
+
+    /// Validate even graphs first requested by code, then check the model pairs in the candidate scenes.
+    #[cfg(feature = "mods")]
+    pub(crate) fn check_layers(base: &crate::base::Base) {
+        let library = &base.library;
+        let mut figures = Self::default();
+        match library.texts(FOLDER) {
+            Ok(graphs) => {
+                for (name, path, text) in graphs {
+                    figures.graphs.insert(name.clone());
+                    figures.read_graph(&name, &format!("assets/{path}"), &text, library);
+                }
+            }
+            Err(fault) => return library.fault(fault),
+        }
+        let scenes = base.scenes.scenes().map(|name| format!("scenes/{name}.toml"));
+        let prefabs = base.scenes.prefabs().map(|name| format!("prefabs/{name}.toml"));
+        for path in scenes.chain(prefabs) {
+            // Base::check already reports malformed templates.
+            let _ = base.scenes.visit_components(&base.types, &path, |component| {
+                if let Some(a) = component.get::<Animator>()
+                    && !a.graph.is_empty()
+                    && figures.pairs.insert((a.model.clone(), a.graph.clone()))
+                {
+                    figures.load(&a.model, &a.graph, library);
+                }
+            });
         }
     }
 

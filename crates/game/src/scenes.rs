@@ -22,7 +22,7 @@ impl<G: Game> Host<G> {
             "check" => known(args, verb, &["model", "graph"]).and_then(|()| self.check(args)),
             "scene_text" => self.scene_text(args),
             "spawn" => self.spawn(args),
-            "reload_scenes" => known(args, verb, &[]).map(|()| match self.session.reload_scenes() {
+            "reload_scenes" => known(args, verb, &[]).map(|()| match self.session.reload_all_scenes() {
                 Ok(changes) => json!({"errors": [], "changes": changes}),
                 Err(faults) => json!({"errors": faults, "changes": ""}),
             }),
@@ -104,6 +104,10 @@ impl Host<dyn AnyGame> {
     /// What lives now, as the file of a scene. `save` writes it, and `adopt` makes other entities a part of it before.
     fn scene_text(&mut self, args: &Value) -> Result<Value> {
         known(args, "scene_text", &["name", "adopt", "save"])?;
+        #[cfg(feature = "mods")]
+        if args["save"] == true {
+            self.session.base().library.allow_stock_edit("")?;
+        }
         let all = self.session.world().map(loaded).unwrap_or_default();
         let name = match (args["name"].as_str(), &all[..]) {
             (Some(name), _) => name.to_owned(),

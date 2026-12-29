@@ -293,7 +293,15 @@ impl ScenePass {
         cells: Option<&Cells>,
     ) -> Result<()> {
         let env = &view.environment;
-        let Some(mirrors) = env.mirrors.as_ref().filter(|m| !m.rooms.is_empty()) else { return Ok(()) };
+        let Some(mirrors) = env.mirrors.as_ref().filter(|m| !m.rooms.is_empty()) else {
+            // With `Coming::rooms` the view stays when its last room leaves.
+            if self.mirrors.take().is_some() {
+                let empty = super::steps::LightMaps::empty(gpu, &mut cache.textures, &self.white)?;
+                (self.light_maps.room_mirrors, self.light_maps.rooms) = (empty.room_mirrors, empty.rooms);
+                self.relight();
+            }
+            return Ok(());
+        };
         let mut selected = visible(view, self.quality.size, mirrors)?;
         let ready = if let Some(room) = selected.first() {
             let saved = rooms.get_or_insert_with(Default::default);

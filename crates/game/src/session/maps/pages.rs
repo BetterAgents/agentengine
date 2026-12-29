@@ -1,10 +1,7 @@
 //! A model which reaches the game only after the first picture.
 use super::*;
-use crate::{host::Host, picture::Shot};
+use crate::{glb, host::Host, picture::Shot};
 use agentengine_core::Vec3;
-
-#[path = "../../../../scene/examples/worlds/fixture/glb.rs"]
-mod glb;
 
 fn wall(root: &Path) -> Result {
     let plane = glb::Grid::new(96, 64, [255, 96, 60], |u, v| Vec3::new(8. * u - 4., 5. * v, 0.));

@@ -5,7 +5,11 @@ use crate::{Place, sound::place_of};
 use agentengine_voice::Packet;
 use agentengine_world::Entity;
 
+#[cfg(not(feature = "packaged"))]
+mod check;
 mod output;
+#[cfg(not(feature = "packaged"))]
+pub(crate) mod trial;
 pub(crate) use output::Output;
 
 /// One picture's local routing decisions. Speech itself goes directly from
@@ -32,6 +36,8 @@ pub enum Consent {
     Pending,
     /// The player opted in. Capture still needs the talk key to arm it.
     Allowed,
+    /// The operating system said yes after the talk key was released. The next press opens the microphone.
+    Ready,
     /// Declined or unavailable. Listening remains enabled.
     Denied,
 }

@@ -167,7 +167,7 @@ impl DollStart {
 }
 
 impl DollPlan {
-    fn places(&self, pose: &Pose, skeleton: &Skeleton, frame: Transform3D) -> Option<Vec<Transform>> {
+    pub(super) fn places(&self, pose: &Pose, skeleton: &Skeleton, frame: Transform3D) -> Option<Vec<Transform>> {
         let places = pose.places(skeleton);
         self.limbs
             .iter()

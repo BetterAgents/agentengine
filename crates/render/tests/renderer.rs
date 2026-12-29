@@ -1750,6 +1750,43 @@ fn cell_uploads_share_a_budget_between_resources_and_cameras() -> Result<()> {
 }
 
 #[test]
+fn light_to_come_takes_the_materials_of_the_loaded_view_and_no_second_view() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let quality = Quality { size: [64, 64], samples: 1, shadow_size: 64, ..Default::default() };
+    let mut renderer = Renderer::new(&gpu, "embedded shaders", quality)?;
+    let mut scene = Scene::new();
+    scene.add(Mesh::single(Surface {
+        positions: vec![Vec3::new(-1., -1., -2.), Vec3::new(0., 1., -2.), Vec3::new(1., -1., -2.)],
+        material: Some(Material::new(library::Standard::default())),
+        ..Default::default()
+    })?);
+    let clear = View::default();
+    let mist = Environment { air: Some(agentengine_render::Air::default()), ..Default::default() };
+    let mist = View { environment: mist, ..clear.clone() };
+    let lights = [clear.environment.clone(), mist.environment.clone()];
+    assert!(renderer.load_cell_lights(&gpu, &clear, &lights, false).is_err(), "the view comes first");
+    renderer.anticipate(&gpu, "empty_sky")?;
+    renderer.load(&gpu, &scene, &clear)?;
+    let views = renderer.view_allocations();
+    assert!(!renderer.has_cell_lights(&lights));
+    renderer.load_cell_lights(&gpu, &clear, &lights, false)?;
+    assert!(renderer.has_cell_lights(&lights));
+    let ready = gpu.pipelines_made();
+    renderer.load_cell_lights(&gpu, &clear, &lights, false)?;
+    renderer.finish_loading();
+    assert_eq!((renderer.view_allocations(), gpu.pipelines_made()), (views, ready));
+    for (samples, smoothing) in [(1, Smoothing::Samples), (4, Smoothing::Best)] {
+        renderer.set_smoothing(samples, smoothing);
+        for view in [&mist, &clear] {
+            renderer.draw(&gpu, &mut graph, &scene, view)?.0.wait(&gpu)?;
+            assert_eq!(gpu.pipelines_made(), ready);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_pending_replacement_keeps_the_mesh_but_follows_the_view() -> Result<()> {
     let gpu = Gpu::headless()?;
     let mut r = renderer(&gpu)?;

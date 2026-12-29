@@ -14,6 +14,7 @@ pub(super) mod rooms;
 #[cfg(feature = "models")]
 pub(super) mod segments;
 mod stream;
+pub(super) mod sun;
 use super::{
     batch::{Batch, NEVER, Use},
     materials::{Attributes, Materials},
@@ -1274,6 +1275,12 @@ impl World {
         pass.set_vertex_buffer(1, part.geometry.slice(part.attributes..part.indices));
         pass.set_index_buffer(part.geometry.slice(part.indices..), IndexFormat::Uint32);
     }
+    /// The third buffer, only for motion: where the vertices of a figure were in the previous picture, or where they are.
+    pub fn bind_earlier(&self, pass: &mut RenderPass, page: usize) {
+        let part = &self.parts[page];
+        let bent = part.figure.as_ref().and_then(|figure| figure.previous());
+        pass.set_vertex_buffer(2, bent.map_or(part.geometry.slice(..part.attributes), |b| b.slice(..)));
+    }
     pub(super) fn take_written_rows(&mut self) -> usize {
         self.blocks.as_mut().map_or(0, |b| std::mem::take(&mut b.written))
     }
@@ -1477,8 +1484,8 @@ impl World {
         self.plan_for(materials, view, casters, width, None, [0.; 2])
     }
 
-    /// The batch supplies the room graph and optionally the individual copy transforms. `errors`
-    /// are the optional simplification tolerances in metres on the two sun maps.
+    /// The batch supplies the room graph and the individual copy transforms. `errors` says how far a mesh may be off in
+    /// the two maps of the sun, in metres. With 0 they show the detail that the camera chose.
     pub fn plan_for(
         &self,
         materials: &Materials,
@@ -1598,18 +1605,16 @@ impl World {
                     }
                     if !call.own {
                         call.indices = triangles.shape.clone();
-                        if split < 2 && errors[split] > 0. && call.commands.is_empty() {
-                            for lod in &part.lods {
-                                if lod.edge_length * node.scale > errors[split] {
-                                    break;
-                                }
-                                if lod.triangles.shape.len() < call.indices.len() {
-                                    call.indices = lod.triangles.shape.clone();
-                                }
-                            }
-                        }
                     }
-                    visible(list, call, instances.as_deref(), &casters[split]);
+                    // Holes, moving vertices and what the card selects keep their own detail.
+                    let coarser = split < 2 && errors[split] > 0. && !call.own && call.commands.is_empty();
+                    if let Some(scene) = batch.filter(|_| coarser && !part.lods.is_empty()) {
+                        let limit = errors[split] / (sun::stretch(&node.pose) * node.lod_bias);
+                        let source = &scene.instances[item.node];
+                        sun::levels(list, call, part, source, limit, instances.as_deref(), &casters[split]);
+                    } else {
+                        visible(list, call, instances.as_deref(), &casters[split]);
+                    }
                 } else if *seen && split < 2 {
                     plan.clear += self::triangles(std::slice::from_ref(&call));
                 }
