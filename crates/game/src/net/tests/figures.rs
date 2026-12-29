@@ -464,6 +464,11 @@ fn a_game_that_moves_the_clips_does_so_alone_until_it_stops() -> Result {
     Ok(())
 }
 
+/// How many figures show that they run.
+fn running(world: &World) -> usize {
+    world.all::<Animator>().filter(|(_, shows)| shows.parameters["speed"].number() > 3.).count()
+}
+
 /// Every byte to a guest with ten figures that do something all the time, without an animator and with one.
 #[test]
 fn figures_that_jump_and_turn_all_the_time_cost_little() -> Result {
@@ -475,6 +480,9 @@ fn figures_that_jump_and_turn_all_the_time_cost_little() -> Result {
         room.net.step(600)?;
         let after = room.net.stats(2)?;
         assert_eq!(after.waiting_roots, 0);
+        if busy && !animator.is_empty() {
+            assert_eq!(running(&room.net.peer(2)?.game().world), usize::from(BUSY));
+        }
         Ok((after.to_guest.bytes - before.to_guest.bytes, after.reliable_to_guest - before.reliable_to_guest))
     };
     let still = [bytes("", false)?, bytes(PERSON, false)?];
@@ -711,6 +719,8 @@ mod hill {
                 }
             }
             assert!(high > 3., "nobody went up: {high}");
+            let runs = running(&room.peer(2)?.game().world);
+            assert_eq!(runs, if animator.is_empty() { 0 } else { RUN });
             let after = room.stats(2)?;
             let bytes =
                 (after.to_guest.bytes - before.to_guest.bytes, after.reliable_to_guest - before.reliable_to_guest);
