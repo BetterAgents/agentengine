@@ -186,17 +186,44 @@ fn every_return_slot_can_be_full_while_the_controller_is_away() {
 
 #[test]
 fn retiring_a_stream_and_disconnecting_live_input_defer_all_destruction() {
+    use std::{
+        sync::{Arc, mpsc},
+        time::Duration,
+    };
+
+    struct Recording {
+        bytes: Vec<u8>,
+        released: mpsc::SyncSender<()>,
+    }
+    impl AsRef<[u8]> for Recording {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes
+        }
+    }
+    impl Drop for Recording {
+        fn drop(&mut self) {
+            let _ = self.released.try_send(());
+        }
+    }
+
     let (mut c, mut mixer) = Mixer::new(48000);
-    let source = Source::ogg(crate::tests::stem("low")[0].clone(), true, 0.).unwrap();
+    let (released, notice) = mpsc::sync_channel(1);
+    let recording = Arc::new(Recording { bytes: std::fs::read("fixtures/low.ogg").unwrap(), released });
+    let mut source = Source::ogg(recording, true, 0.).unwrap();
+    source.prefetch(4096);
     let song = c.play(Player::default(), source).unwrap();
     let (mut input, source) = live(48000, 0.05);
     input.push(&[0.05; 1000]);
     let speech = c.play(Player { id: 1, ..Default::default() }, source).unwrap();
     let mut out = [[0.; 2]; 1300];
     no_heap(|| mixer.mix(&mut out));
+    assert_eq!(notice.try_recv(), Err(mpsc::TryRecvError::Empty));
     c.stop(0).unwrap();
     drop(input);
     no_heap(|| mixer.mix(&mut out));
     assert!(!song.playing() && !speech.playing());
+    // The spent voice still owns the ring's reader. Only the stop signal
+    // can release the looping decoder and its recording before collection.
+    notice.recv_timeout(Duration::from_secs(10)).expect("the decoder should release the recording before collection");
     c.collect();
 }

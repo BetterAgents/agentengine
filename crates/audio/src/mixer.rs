@@ -454,8 +454,12 @@ impl Ramp {
             return;
         }
         self.target = target;
-        self.left = frames.max(BLOCK);
-        self.step = std::array::from_fn(|i| (target[i] - self.value[i]) / self.left as f32);
+        self.retime(frames.max(BLOCK));
+    }
+    /// Continue from the audible value without restarting the minimum ramp.
+    fn retime(&mut self, frames: usize) {
+        self.left = frames.max(1);
+        self.step = std::array::from_fn(|i| (self.target[i] - self.value[i]) / self.left as f32);
     }
     /// At its end at once.
     fn jump(&mut self) {
@@ -523,8 +527,7 @@ impl Voice {
         self.end = None;
         for ramp in [&mut self.gain, &mut self.sent] {
             if self.arrival_fade && ramp.left > frames.max(BLOCK) {
-                ramp.left = frames.max(BLOCK);
-                ramp.step = ramp.value.map(|x| -x / ramp.left as f32);
+                ramp.retime(frames.max(BLOCK));
             } else {
                 ramp.within([0.; 2], frames);
             }
@@ -889,8 +892,25 @@ impl Mixer {
             }
         }
     }
-    pub(crate) fn offline(&mut self, output: &mut [Frame]) {
+    /// Only stop_after fades follow the device clock. Convert the remaining
+    /// time before applying commands already expressed at the new rate.
+    fn sync_rate(&mut self) {
+        let old = self.monitor.rate();
+        if old == self.rate {
+            return;
+        }
         self.monitor.set_rate(self.rate);
+        for voice in self.voices.iter_mut().filter(|v| v.arrival_fade) {
+            for ramp in [&mut voice.gain, &mut voice.sent] {
+                if ramp.left != 0 {
+                    let remaining = ramp.left as f64 * f64::from(self.rate) / f64::from(old);
+                    ramp.retime(remaining.round() as usize);
+                }
+            }
+        }
+    }
+    pub(crate) fn offline(&mut self, output: &mut [Frame]) {
+        self.sync_rate();
         // 128 frames at the highest supported ratio fit the decode ring.
         for block in output.chunks_mut(OFFLINE_BLOCK) {
             self.schedule(block.len());
@@ -903,7 +923,7 @@ impl Mixer {
     /// Bounded callback work. All queues, voices, filters and bus storage
     /// are provisioned off this thread, including places to return dead voices.
     pub fn mix(&mut self, output: &mut [Frame]) {
-        self.monitor.set_rate(self.rate);
+        self.sync_rate();
         for block in output.chunks_mut(BLOCK) {
             self.schedule(block.len());
             self.render(block);

@@ -143,7 +143,63 @@ impl Voice {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Air, Mixer, Player, live};
+    use crate::{Air, Clip, Mixer, Player, allocation::no_heap, live};
+
+    #[test]
+    fn only_arrival_fades_keep_their_seconds_across_two_device_changes() {
+        for delay in [None, Some(0), Some(173)] {
+            let (mut c, mut mixer) = Mixer::new(48000);
+            let clip = Clip::generated(48000, vec![[0.5; 2]; 64000]).unwrap();
+            let air = Air { rooms: [1.; 2], ..Air::default() };
+            let play = c.play(Player { air, ..Player::default() }, clip).unwrap();
+            mixer.mix(&mut [[0.; 2]; 700]);
+            if let Some(frames) = delay {
+                c.stop_after(0, frames as f32 / 48000., 1.).unwrap();
+            } else {
+                c.stop_at(&[0], None, 1.).unwrap();
+            }
+            let mut out = vec![[0.; 2]; 24173];
+            let mut render = |rate, n| {
+                mixer.rate = rate;
+                for part in out[..n].chunks_mut(431) {
+                    no_heap(|| mixer.mix(part));
+                    // Both sends follow the same fade as the direct signal.
+                    for room in mixer.rooms.iter() {
+                        assert!(part.iter().zip(&room.input).all(|(frame, &send)| frame[0] == send));
+                    }
+                }
+                out[n - 1][0]
+            };
+            // Half a second, then two quarters. A legacy stop_at keeps
+            // counting frames at the original rate throughout.
+            let (second, last) = if delay.is_some() { (24000, 6000) } else { (12000, 12000) };
+            assert!((render(48000, 24000 + delay.unwrap_or(0)) - 0.25).abs() < 0.001);
+            assert!((render(96000, second) - 0.125).abs() < 0.001);
+            assert!(render(24000, last - 1).abs() < 0.001);
+            assert!(play.playing());
+            render(24000, 1);
+            assert!(!play.playing());
+            assert_eq!(render(24000, 1), 0.);
+        }
+    }
+
+    #[test]
+    fn an_offline_rate_change_does_not_restart_the_minimum_fade() {
+        let (mut c, mut mixer) = Mixer::new(48000);
+        let clip = Clip::generated(48000, vec![[0.5; 2]; 4096]).unwrap();
+        let play = c.play(Player::default(), clip).unwrap();
+        mixer.offline(&mut [[0.; 2]; 200]);
+        c.stop_after(0, 0., 1. / 32.).unwrap();
+        mixer.offline(&mut [[0.; 2]; 1500 - 128]);
+        mixer.rate = 24000;
+        mixer.offline(&mut [[0.; 2]; 63]);
+        // One frame at 24 kHz is four at 96 kHz, even so close to silence.
+        mixer.rate = 96000;
+        mixer.offline(&mut [[0.; 2]; 3]);
+        assert!(play.playing());
+        mixer.offline(&mut [[0.; 2]; 1]);
+        assert!(!play.playing());
+    }
 
     #[test]
     fn a_speaker_replaced_after_scheduling_waits_for_a_fresh_block() {
