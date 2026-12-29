@@ -63,6 +63,35 @@ fn a_tick_sends_only_changed_paths_and_numbers_earlier_names() {
 }
 
 #[test]
+fn changed_paths_have_the_same_wire_order_before_and_during_recovery() {
+    // Log the exact Tick bytes (all below 128 here). An Answer traps to
+    // recreate the guest with the same dictionary it had at first startup.
+    let wasm = guest(
+        "local.get 0 i32.const 2 i32.eq if unreachable end
+         local.get 1 local.get 2 call $log i64.const 0x4000000005",
+        r"\08\02\08\00\00",
+    );
+    let Value::Object(old) = json!({"b":0, "a":0}) else { unreachable!() };
+    let Value::Object(next) = json!({"b":2, "a":1}) else { unreachable!() };
+    let Value::Object(mixed) = json!({"d":{"z":1, "y":2}, "c":"other"}) else { unreachable!() };
+    let mut sender = pack::Encoder::default();
+    sender.encode(&json!([null, {}, {"a":0, "b":0}])).unwrap();
+    let numbers = sender.encode(&json!([{"a":1, "b":2}, []])).unwrap();
+    let general = sender.encode(&json!([{"c":"other", "d":{"z":1, "y":2}}, ["a", "b"]])).unwrap();
+    for engine in engines() {
+        let mut run = Running::restore(engine, "order", &wasm, Limits::default(), &[], json!({}), &old).unwrap();
+        run.tick(&next).unwrap();
+        assert_eq!(run.log().as_bytes(), numbers);
+        run.tick(&old).unwrap();
+        assert!(run.answer("trap", Value::Null).is_err());
+        run.tick(&next).unwrap();
+        assert_eq!(run.log().as_bytes(), numbers);
+        run.tick(&mixed).unwrap();
+        assert_eq!(run.log().as_bytes(), general);
+    }
+}
+
+#[test]
 fn exact_shapes_and_a_whole_valid_reply_before_any_change_is_committed() {
     let old = pack::encode(&json!({"old":true})).unwrap();
     let bad = [

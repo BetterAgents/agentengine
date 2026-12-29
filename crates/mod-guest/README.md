@@ -38,8 +38,11 @@ assert_eq!(test.answer("lights", Value::Null), 2);
   `f32` falls back to zero. `setting` reads a count, defaulting to one. Use `settings()` for other types.
 - `Try::set`, `put` and `remove` stage reads for the next tick. A new mod sees no paths in
   `begin`. Questions and `Try::load` see the last scheduled snapshot until the next tick.
-  A failed save discards the actions and staged reads. `Try::kept()` keeps the error,
-  edits stop and answers fall back to their input until a successful `Try::load`.
+  A clean load preserves pending edits. A failed tick or answer discards all pending
+  edits and actions. `Try::kept()` keeps the error, edits stop and answers fall back
+  to their input until a successful `Try::load`. A rejected load changes nothing.
+  `Try` checks the whole reply against the default 256 KiB limit and checks that a
+  save fits in Begin with the current settings and scheduled reads, including on load.
 - The [host](../mods) checks the reply. The game decides which commands, writes, spawns, removals,
   sounds and messages it permits. A question can return a value but cannot issue actions.
 - Memory lasts between ticks. `Keep` saves named fields with Serde after each successful tick or
@@ -87,7 +90,8 @@ Each direction numbers its first 16,384 literals of at most 128 bytes, including
 order. Dictionaries start empty for a new instance and for each independent save. Each packet
 allows 1 MiB on the wire, 1 MiB of expanded text, 65,536 values including keys and depth 64.
 
-For numeric changes to known paths, the host can send tag 7 keys in lexical path order
+Tick sends changed and removed paths in lexical order, including after a restart.
+For numeric changes to known paths, the host can send tag 7 keys
 with tag 3, 4 or 5 values and an empty removal list. The guest checks the entire packet
 before updating its existing slots. The ordinary decoder accepts the very same bytes.
 No new call, tag or export is needed.

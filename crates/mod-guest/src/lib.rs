@@ -95,13 +95,14 @@ pub struct Try<T> {
     begun: bool,
     staged: Option<Map<String, Value>>,
     saved: Option<Result<Value, String>>,
+    output: pack::Encoder,
 }
 
 impl<T: Mod> Try<T> {
     /// Begin on the first tick or question, after setting up the test.
     pub fn new(program: T) -> Self {
         let game = Game { reads: Map::new(), settings: Value::Object(Map::new()) };
-        Self { program, game, begun: false, staged: None, saved: None }
+        Self { program, game, begun: false, staged: None, saved: None, output: pack::Encoder::default() }
     }
 
     /// Stage a path for the first scheduled tick. Begin sees no initial reads.
@@ -161,10 +162,22 @@ impl<T: Mod> Try<T> {
         Ok((answer, self.program.keep()?))
     }
 
-    fn commit<R>(&mut self, result: Result<(R, Value), String>) -> Option<R> {
+    fn check_save(&self, kept: &Value) -> Result<(), String> {
+        pack::BeginBudget::new(&self.game.settings)
+            .and_then(|budget| budget.with_reads(&self.game.reads))
+            .and_then(|budget| budget.save(kept, &self.game.settings, &self.game.reads))
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn commit<R>(&mut self, result: Result<(R, Value), String>, first: impl FnOnce(&R) -> Value) -> Option<R> {
         let result = result.and_then(|(reply, kept)| {
-            if !kept.is_null() && pack::encode(&kept).map_err(|e| e.to_string())?.len() > pack::MAX_KEEP {
-                return Err("mod keep exceeds 64 KiB".into());
+            self.check_save(&kept)?;
+            // A reply uses the live dictionary. Its other field can also
+            // consume the space needed for an otherwise valid save.
+            let packet = Value::Array(vec![first(&reply), kept.clone()]);
+            if self.output.encode(&packet).map_err(|e| e.to_string())?.len() > pack::DEFAULT_REPLY {
+                return Err("mod reply exceeds 256 KiB".into());
             }
             Ok((reply, kept))
         });
@@ -174,6 +187,7 @@ impl<T: Mod> Try<T> {
                 Some(reply)
             }
             Err(error) => {
+                self.staged = None;
                 self.saved = Some(Err(error));
                 None
             }
@@ -192,7 +206,9 @@ impl<T: Mod> Try<T> {
             std::mem::replace(&mut self.game.reads, reads)
         });
         let result = self.run_tick();
-        if let Some(acts) = self.commit(result) {
+        if let Some(acts) =
+            self.commit(result, |acts| Value::Array(acts.items.iter().cloned().map(Act::into_value).collect()))
+        {
             return acts;
         }
         if let Some(reads) = previous {
@@ -208,29 +224,35 @@ impl<T: Mod> Try<T> {
         }
         self.begin();
         let result = self.run_answer(question, asked.clone());
-        self.commit(result).unwrap_or(asked)
+        self.commit(result, Value::clone).unwrap_or(asked)
     }
 
-    /// What this mod would save now.
+    /// The last save or save error. Before the first tick or answer, check
+    /// what this mod would save with its current settings and scheduled reads.
     pub fn kept(&self) -> Result<Value, String> {
         if let Some(result) = &self.saved {
             return result.clone();
         }
-        self.program.keep()
+        let kept = self.program.keep()?;
+        self.check_save(&kept)?;
+        Ok(kept)
     }
 
     /// Start a fresh instance with the same settings and last scheduled reads.
-    /// Staged changes stay pending until [`Self::tick`].
+    /// Pending edits survive a clean load. A failed tick or answer has
+    /// already discarded them. A rejected load leaves this instance intact.
     pub fn load(&mut self, kept: Value) -> Result<(), String>
     where
         T: Default,
     {
+        self.check_save(&kept)?;
         let mut fresh = T::default();
         if !kept.is_null() {
             fresh.restore(kept)?;
         }
         self.program = fresh;
         self.saved = None;
+        self.output = pack::Encoder::default();
         self.begun = false;
         self.begin();
         Ok(())

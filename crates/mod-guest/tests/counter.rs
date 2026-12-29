@@ -117,6 +117,132 @@ fn native_explicit_saves_observe_the_same_independent_byte_limit() {
     assert!(test.kept().unwrap_err().contains("64 KiB"));
 }
 
+// Deliberately accept any save. The host and Try still have to check the
+// enclosing packets before restore or before publishing actions and answers.
+#[derive(Default)]
+struct Stored(Value);
+
+impl Keep for Stored {
+    fn keep(&self) -> Result<Value, String> {
+        Ok(self.0.clone())
+    }
+
+    fn restore(&mut self, kept: Value) -> Result<(), String> {
+        self.0 = kept;
+        Ok(())
+    }
+}
+
+impl Mod for Stored {
+    fn tick(&mut self, _: &Game, act: &mut Acts) {
+        act.tell("done");
+    }
+
+    fn answer(&mut self, game: &Game, question: &str, asked: Value) -> Value {
+        match question {
+            "fail" => {
+                self.0 = "x".repeat(65_533).into();
+                true.into()
+            }
+            "reads" => Value::Object(game.reads().clone()),
+            "settings" => game.settings().clone(),
+            _ => asked,
+        }
+    }
+}
+
+#[test]
+fn native_load_and_keep_count_the_enclosing_depth_and_independent_bytes() {
+    let allowed = (0..63).fold(Value::Null, |v, _| Value::Array(vec![v]));
+    let deep = Value::Array(vec![allowed.clone()]);
+    assert!(pack::encode(&deep).is_ok());
+    let mut test = Try::new(Stored::default());
+    test.load(allowed.clone()).unwrap();
+    assert_eq!(test.tick().all(), [Act::Tell("done".into())]);
+    assert!(test.load(deep.clone()).unwrap_err().contains("64 levels"));
+    assert_eq!(test.kept().unwrap(), allowed);
+    let exact = Value::from("x".repeat(65_532));
+    test.load(exact.clone()).unwrap();
+    assert!(test.load("x".repeat(65_533).into()).unwrap_err().contains("64 KiB"));
+    assert_eq!(test.kept().unwrap(), exact);
+
+    let mut test = Try::new(Stored(deep));
+    assert!(test.kept().unwrap_err().contains("64 levels"));
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("64 levels"));
+}
+
+#[test]
+fn native_begin_and_reply_each_count_their_own_fields_around_the_save() {
+    let many = Value::Array(vec![Value::Null; 65_532]);
+    assert_eq!(pack::encode(&many).unwrap().len(), pack::MAX_KEEP);
+    let mut test = Try::new(Stored::default()).setting("on", true);
+    assert!(test.load(many.clone()).unwrap_err().contains("65536"));
+    let mut test = Try::new(Stored(many.clone())).set("n", 1);
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("65536"));
+    // Without settings or reads, Begin has exactly 65,536 nodes. The extra
+    // action in Tick's reply still puts that packet over the limit.
+    let mut test = Try::new(Stored::default());
+    test.load(many).unwrap();
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("65536"));
+}
+
+#[test]
+fn native_load_and_tick_leave_exactly_enough_space_for_a_recovery_tick() {
+    let kept = Value::from("v".repeat(1024));
+    let sample = json!([kept, {"s":"x".repeat(300_000)}, {}]);
+    let overhead = pack::encode(&sample).unwrap().len() - 300_000;
+    let mut test = Try::new(Stored::default()).setting("s", "x".repeat(pack::MAX_BYTES - overhead - 6));
+    test.load(kept.clone()).unwrap();
+    assert!(test.load("v".repeat(1025).into()).unwrap_err().contains("empty tick"));
+    assert_eq!(test.kept().unwrap(), kept);
+    test.put("a", true);
+    assert!(test.tick().all().is_empty());
+    assert!(test.kept().unwrap_err().contains("empty tick"));
+    test.load(kept).unwrap();
+    assert_eq!(test.answer("reads", Value::Null), json!({}));
+}
+
+#[test]
+fn native_reply_size_uses_the_live_dictionary_until_reload() {
+    let word = Value::from("x".repeat(128));
+    let mut test = Try::new(Stored::default());
+    test.answer("echo", word.clone());
+    // Two array headers, a text reference, a long string header and null.
+    let answer = json!([word, "y".repeat(pack::DEFAULT_REPLY - 11)]);
+    let mut encoder = pack::Encoder::default();
+    encoder.encode(&json!([word, null])).unwrap();
+    assert_eq!(encoder.encode(&json!([answer, null])).unwrap().len(), pack::DEFAULT_REPLY);
+    test.answer("echo", answer.clone());
+    assert!(test.kept().is_ok());
+    test.load(Value::Null).unwrap();
+    test.answer("echo", answer);
+    assert!(test.kept().unwrap_err().contains("256 KiB"));
+}
+
+#[test]
+fn a_failed_answer_drops_staged_edits_and_rejects_more_until_a_successful_load() {
+    let mut test = Try::new(Stored::default()).set("a", 1).set("b", 2);
+    test.tick();
+    let good = test.kept().unwrap();
+    test.put("a", 3);
+    test.remove("b");
+    test.put("new", 4);
+    assert_eq!(test.answer("fail", false.into()), false);
+    assert!(test.kept().unwrap_err().contains("64 KiB"));
+    test.put("later", 5);
+    test.remove("a");
+    test = test.setting("later", 6).set("other", 7);
+    assert!(test.load("x".repeat(65_533).into()).is_err());
+    assert!(test.tick().all().is_empty());
+    test.load(good).unwrap();
+    assert_eq!(test.tick().all(), [Act::Tell("done".into())]);
+    assert_eq!(test.answer("reads", Value::Null), json!({"a":1, "b":2}));
+    assert_eq!(test.answer("settings", Value::Null), json!({}));
+}
+
 #[test]
 fn only_after_ten_points() {
     let mut test = Try::new(Counter::default()).set("score", 11);

@@ -23,7 +23,6 @@ fn fail(reason: &str) -> ! {
 pub struct Guest<T> {
     buffer: Vec<u8>,
     input: pack::Decoder,
-    output: pack::Encoder,
     numbers: pack::NumericChanges,
     running: Option<Try<T>>,
 }
@@ -62,7 +61,8 @@ impl<T: Mod + Default> Guest<T> {
             self.run(what, value)
         };
         let reply = result.unwrap_or_else(|error| fail(&error));
-        self.buffer = self.output.encode(&reply).unwrap_or_else(|error| fail(&error.to_string()));
+        let running = self.running.as_mut().unwrap_or_else(|| fail("expected begin before a reply"));
+        self.buffer = running.output.encode(&reply).unwrap_or_else(|error| fail(&error.to_string()));
         ((self.buffer.as_ptr() as i64) << 32) | self.buffer.len() as i64
     }
 

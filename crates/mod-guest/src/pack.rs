@@ -11,6 +11,8 @@ pub use numbers::{NumericChanges, same};
 
 /// Limit both the wire size and the expanded UTF-8 in a single value.
 pub const MAX_BYTES: usize = 1024 * 1024;
+/// Default limit on the complete Tick or Answer reply, including its save.
+pub const DEFAULT_REPLY: usize = 256 * 1024;
 /// Maximum independent save, in bytes.
 pub const MAX_KEEP: usize = 64 * 1024;
 /// Maximum paths in one permitted snapshot.
@@ -19,6 +21,8 @@ const MAX_NODES: usize = 65_536;
 const MAX_DEPTH: usize = 64;
 const DICTIONARY: usize = 16_384;
 const SHORT: usize = 128;
+// Recovery shares the request budget with at least one [ {}, [] ] tick.
+const MAX_BEGIN: usize = MAX_BYTES - 6;
 
 const NULL: u8 = 0;
 const FALSE: u8 = 1;
@@ -120,6 +124,14 @@ pub fn check_object(object: &Map<String, Value>) -> Result<(), Error> {
     budget.object(object, 0)
 }
 
+/// Check that a packed Begin leaves room for an unchanged recovery tick.
+pub fn check_begin_size(bytes: usize) -> Result<(), Error> {
+    if bytes > MAX_BEGIN {
+        return Err(Error("begin and an empty tick exceed 1 MiB"));
+    }
+    Ok(())
+}
+
 /// Space left in a future Begin packet. The host can check settings once,
 /// the read snapshot once per scheduled tick and the save after each answer.
 #[derive(Clone, Copy)]
@@ -136,6 +148,9 @@ impl BeginBudget {
 
     /// Count the full snapshot at the depth where Begin will send it.
     pub fn with_reads(mut self, reads: &Map<String, Value>) -> Result<Self, Error> {
+        if reads.len() > MAX_READS {
+            return Err(Error("more than 10000 paths for one mod"));
+        }
         self.0.node(1)?;
         self.0.object(reads, 1)?;
         Ok(self)
@@ -149,6 +164,25 @@ impl BeginBudget {
         // At most one tag and ten LEB128 bytes (u64::MAX) per value or key,
         // plus all literal text. This covers even references to empty strings.
         Ok((MAX_NODES - self.0.nodes) * 11 + (MAX_BYTES - self.0.text))
+    }
+
+    /// Pack an independent save and check it will fit in a new instance.
+    /// Supply the same settings and reads used to construct this budget.
+    pub fn save(self, kept: &Value, settings: &Value, reads: &Map<String, Value>) -> Result<Vec<u8>, Error> {
+        let upper_bound = self.with_keep(kept)?;
+        let bytes = if kept.is_null() { Vec::new() } else { encode(kept)? };
+        if bytes.len() > MAX_KEEP {
+            return Err(Error("mod keep exceeds 64 KiB"));
+        }
+        if upper_bound > MAX_BEGIN {
+            // Near the limit use the exact key order and fresh dictionary
+            // a replacement instance will see.
+            let mut reads = reads.clone();
+            reads.sort_keys();
+            let begin = Value::Array(vec![kept.clone(), settings.clone(), Value::Object(reads)]);
+            check_begin_size(encode(&begin)?.len())?;
+        }
+        Ok(bytes)
     }
 }
 

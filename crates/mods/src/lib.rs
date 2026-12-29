@@ -69,7 +69,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { memory: 16 * 1024 * 1024, fuel: 2_000_000, answer: 256 * 1024 }
+        Self { memory: 16 * 1024 * 1024, fuel: 2_000_000, answer: pack::DEFAULT_REPLY }
     }
 }
 

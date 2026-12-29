@@ -6,8 +6,6 @@ use agentengine_core::closest;
 
 const ACTS: usize = 256;
 const STOP: u8 = 60;
-// A recovery shares its input budget with the tick. Leave room for [ {}, [] ].
-const BEGIN_BYTES: usize = pack::MAX_BYTES - 6;
 
 // A skipped tick with no questions does not break a run of failures.
 #[derive(PartialEq)]
@@ -63,23 +61,9 @@ fn saved(bytes: &[u8]) -> Result<Value> {
     pack::decode(bytes).map_err(protocol)
 }
 
-fn snapshot(budget: pack::BeginBudget, reads: &Map<String, Value>) -> Result<pack::BeginBudget> {
-    if reads.len() > pack::MAX_READS {
-        return Err(Fault::new("more than 10000 paths for one mod").fix("narrow the reads in mod.toml"));
-    }
-    budget.with_reads(reads).map_err(restore_error)
-}
-
 fn restore_error(reason: impl std::fmt::Display) -> Fault {
     Fault::new(format!("cannot restore the mod in one begin packet: {reason}"))
-        .fix("reduce the saved fields, settings or permitted reads")
-}
-
-fn check_begin(bytes: usize) -> Result<()> {
-    if bytes > BEGIN_BYTES {
-        return Err(restore_error("begin and an empty tick exceed 1 MiB"));
-    }
-    Ok(())
+        .fix("mark caches #[keep(skip)], reduce settings or narrow the reads in mod.toml")
 }
 
 impl Running {
@@ -113,7 +97,7 @@ impl Running {
             return Err(named(name, protocol("expected an object of settings")));
         }
         let settings_budget = pack::BeginBudget::new(&settings).map_err(|e| named(name, restore_error(e)))?;
-        let snapshot_budget = snapshot(settings_budget, reads).map_err(|e| named(name, e))?;
+        let snapshot_budget = settings_budget.with_reads(reads).map_err(|e| named(name, restore_error(e)))?;
         snapshot_budget.with_keep(&previous).map_err(|e| named(name, restore_error(e)))?;
         let mut reads = reads.clone();
         reads.sort_keys();
@@ -141,7 +125,7 @@ impl Running {
     fn begin(&mut self, kept: Value) -> Result<usize> {
         let begin = Value::Array(vec![kept, self.settings.clone(), Value::Object(self.reads.clone())]);
         let bytes = self.send.encode(&begin).map_err(restore_error)?;
-        check_begin(bytes.len())?;
+        pack::check_begin_size(bytes.len()).map_err(restore_error)?;
         if !self.invoke(Call::Begin, &bytes)?.is_null() {
             return Err(protocol("begin must return null"));
         }
@@ -181,7 +165,7 @@ impl Running {
     fn run_tick(&mut self, reads: &Map<String, Value>) -> Result<Vec<Act>> {
         self.next()?;
         self.guest.prepare_tick()?;
-        let budget = snapshot(self.settings_budget, reads)?;
+        let budget = self.settings_budget.with_reads(reads).map_err(restore_error)?;
         // Recovery has an additional aggregate allowance check. Use the
         // general codec there, including its dictionary rollback.
         if self.recovery.is_none()
@@ -192,11 +176,14 @@ impl Running {
             self.numbers.apply(&mut self.reads);
             return Ok(actions);
         }
-        let changes = reads
+        let mut changes: Map<_, _> = reads
             .iter()
             .filter(|(key, value)| self.reads.get(*key).is_none_or(|old| !pack::same(old, value)))
             .map(|(key, value)| (key.to_owned(), value.clone()))
             .collect();
+        // Match the order of numeric updates even on the recovery tick.
+        // Fields inside a changed value retain the order the caller supplied.
+        changes.sort_keys();
         let removed: Vec<Value> = self
             .reads
             .keys()
@@ -292,26 +279,7 @@ impl Running {
 
     fn commit(&mut self, kept: Value, next: Option<(&Map<String, Value>, pack::BeginBudget)>) -> Result<()> {
         let (reads, budget) = next.unwrap_or((&self.reads, self.snapshot_budget));
-        let upper_bound = budget.with_keep(&kept).map_err(restore_error)?;
-        let bytes = if kept.is_null() {
-            Vec::new()
-        } else {
-            // A save cannot refer to any earlier message's dictionary.
-            let bytes = pack::encode(&kept).map_err(protocol)?;
-            if bytes.len() > pack::MAX_KEEP {
-                return Err(Fault::new("mod keep exceeds 64 KiB").fix("save fewer fields or mark caches #[keep(skip)]"));
-            }
-            bytes
-        };
-        // Near the limit, count the actual bytes in the same key order and
-        // with the same empty dictionary a replacement instance will see.
-        if upper_bound > BEGIN_BYTES {
-            let mut reads = reads.clone();
-            reads.sort_keys();
-            let begin = Value::Array(vec![kept, self.settings.clone(), Value::Object(reads)]);
-            check_begin(pack::encode(&begin).map_err(restore_error)?.len())?;
-        }
-        self.kept = bytes;
+        self.kept = budget.save(&kept, &self.settings, reads).map_err(restore_error)?;
         self.snapshot_budget = budget;
         self.outcome = Outcome::Ran;
         Ok(())

@@ -19,7 +19,8 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
 ## Running a mod
 
 - Keep one `Running` per enabled mod. Pass a complete snapshot of permitted reads to `tick`.
-  The guest receives only changes and the paths that disappeared. When a mod runs every few
+  The guest receives only changes and the paths that disappeared, each in lexical order.
+  Fields inside each value keep their original order. When a mod runs every few
   ticks, use `skip_tick` on intervening ticks to start its budget for questions.
 - Call `answer` for each permitted question, passing the previous answer along. On error,
   use the game's original value or the last successful answer. `spent` reports current linear
