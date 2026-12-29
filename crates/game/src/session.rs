@@ -1327,7 +1327,7 @@ impl Session<dyn AnyGame> {
                 _ => Ear::Nowhere,
             };
             if routes {
-                told.faults.extend(self.heard_from(ear, |around| self.now.openings(around)));
+                told.faults.extend(self.heard_from(ear, |around| self.now.openings(around, self.state.game.map())));
             }
             if moving {
                 let mut motion = self.now.motion.take().unwrap_or_default();

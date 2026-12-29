@@ -2,7 +2,7 @@
 
 A game sounds without files: `describe assets` lists the sounds of the engine, and a file of the same name in `assets`
 takes the place of one. All that is below is off until a scene or a game asks for it. Nothing of it is in the state, and
-no recording depends on it. `inspect` tells what is heard: from where, how loud, how muffled, in which room.
+no recording depends on it. `inspect` [tells what is heard](#why-is-it-quiet-dull-late-or-missing).
 
 ## In a scene file
 
@@ -34,8 +34,13 @@ chance, none comes twice in a row, and the order is the same in each run.
 
 ## Hear a sound through a door
 
-Set `hearing = { doors = true }` on the sky in the example above. Leave `walls` on. With a clear line
-to the source you hear it directly. Behind a wall you can hear it from a doorway or a nearby gap.
+The first scene of a new game has `hearing = { doors = true }`. In an older game write it on the sky. Leave `walls` on.
+With a clear line to the source you hear it directly. Behind a wall you can hear it from a doorway or a nearby gap. The
+recipe [hear through a door](recipes/hear-through-a-door.md) has a whole scene with a door that shuts.
+
+It sends at most 160 rays a picture (`rays`). With 64 loops and 30 doors that takes 0.05 ms, and 0.03 ms with `walls`
+alone. `hearing` also gives a place without a `room` an echo that fits its size, unless `measure = false`. Take the line
+out, and every sound is heard straight through the walls, without a ray.
 
 For a doorway from the hall to the outside, leave a gap in the solid wall and mark it like this.
 
@@ -47,13 +52,11 @@ opening = { size = [2, 2.5], rooms = ["hall"] }
 
 Put the marker at the bottom centre of the gap. Local X spans the width and Y the height. Between two
 rooms, name both in `rooms`. Leave out `rooms` to use the smallest room box 30 cm to each side.
+In a streamed map a mark may come before the room of its place. It counts once the room is there.
 Keep the marker still and slide a solid panel across it. Physics measures the part that stays clear.
 Without physics, set `open = false` in `opening` when the door shuts.
 
-In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
-listener, a single name for one opening, `"gap"` for an unmarked path around the nearest wall or `"mesh"`
-for a longer one, as below. `way` is the distance travelled,
-`detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+In `inspect`, `via` names the door that the sound comes through.
 
 A game with a `Navigation` needs no marks for its doorways. Where no gap is near, the sound takes the walking
 path from the ear, if the physics leaves it free at the height of a head. A way with more than eight turns counts
@@ -96,9 +99,59 @@ Use `step.cut(entity)` when you teleport a sound source, the listener or the cam
 speed of that one. A cut of the listener or its camera also ends the echo of what was heard before. A sound
 already on its way still arrives, also after a cut to another camera. Only `step.cut_all()`, a load or
 another world ends it. In a flat scene, give the
-physics a scale so the game knows how long a metre is. In `inspect`, `pitch` is the multiplier,
-`speed` is the closing speed in metres per second and `late` is the delay in seconds. Try the
-[passing car](recipes/passing-car.md) to compare the note on either side of the listener.
+physics a scale so the game knows how long a metre is. Try the [passing car](recipes/passing-car.md) to compare the note
+on either side of the listener.
+
+## Why is it quiet, dull, late or missing?
+
+Ask `agentengine inspect`, which changes nothing. It lists each sound under `sounds`, the loudest first and those that
+nobody hears last. Of each kind it tells 40, and `more` says how many it leaves out:
+
+```json
+{"sound": "rain", "loud": 0.226, "db": {"distance": -7.1, "way": -5.8},
+ "via": "door", "from": [0.03, 1.5, -2.91], "way": 6.23, "detour": 0.23, "open": 1, "loss": [5.85, 13.04],
+ "by": "rain", "distance": 6.23, "side": "left", "range": 20, "goes_on": true}
+```
+
+| Question | Look at |
+| --- | --- |
+| Is it quiet? | `loud` is 1 as it was recorded. The parts of `db` add up to it, from -10 dB down in whole ones: its own `volume`, the `distance`, the `way` with all walls and doors on it, and the `settings` for how loud all, sounds and speech are. A part that is missing is 0. Music has `layers`, and `lowered` while players talk, instead of `db` |
+| Is it dull? | `muffled` is the part of a wall that is between, from 0 to 1. On a way around it, `loss` has the dB at 500 Hz and at 4 kHz, and `open` how much of the narrowest door is clear |
+| Is it missing? | `silent` has the reason: no such file, out of `range`, `volume` 0, `on` false, turned off in the settings, no layer of the music at this `heat`, or no voice is free. `pending` waits for a ray. Without a window it goes away after a step, when you ask again |
+| Is it late? | `late` is the delay in seconds. `pitch` is the multiplier of `doppler`, and `speed` how many metres a second it comes closer |
+| From where? | `from` is the place it seems to come from, `side` is `left`, `middle` or `right`, and `distance` is along the way. `way` is the length in metres, and `detour` how much longer than straight |
+| Through what? | `via` has the first four openings from the listener on, `"gap"` for a way around the nearest wall without a mark, or `"mesh"` for one along the walking mesh |
+
+What the list does not tell:
+
+- That no voice is free is only known in a window with sound. Without one, more than 96 loops near the ear are the sign.
+- A short sound and a spoken line leave the list after a second, also while they go on. So does an entity that is gone.
+- A tick begins 24 short sounds at most, and those beyond are listed as if they played.
+- With `late = true`, a far loop that is switched off is `silent` at once, though it is heard for some seconds more.
+
+With `walls` and `doors` there is also `hearing`: the `rays` of the last picture, `of` how many it may send, and
+`echo_rays` those of `echo = "scene"`. If `rays` is always at its limit, answers come some pictures later: give
+`hearing.rays` more. `echo` has the rooms, as below.
+
+In a window `inspect` reads with `doors` what the game has found, and sends no rays for it. Without a window it sends
+those of one picture itself, and for `echo = "scene"` a whole pass at once, which `echo_rays` does not count. With
+`doors` off it sends one ray for each sound in the open, and up to 70 for one behind something.
+
+`agentengine shot --view top --overlay sound` draws the same: the way of each sound to the ear is green if it is
+straight, yellow through a door or a gap, and red through a wall. At the sound stand its name, how loud it is in dB, and
+its delay, or why it is silent. A roof hides nothing of it, as it lies over the picture. `--view plan` takes the
+ceilings away. In the player's own view each way ends in the eye, so only the labels help there. With `range = 0` a
+sound has a label and no way. What has no place, such as music and wind, is not drawn. What lies outside the picture is
+not hinted at: `inspect` has all of them.
+
+## Which echo to take
+
+| Wish | Line | Cost | Follows doors and walls |
+| --- | --- | --- | --- |
+| A mood, or a weak computer | `room = { kind = "cave" }` | The least, and no rays | no |
+| Right without work, also where walls break | `hearing = { echo = "scene" }` | Rays in each picture, and a filter for each room | yes |
+| The same, but still and exact | `agentengine echo --bake hall`, then `room = { response = "hall" }` | Only the filter | no |
+| One real place, a spring, a radio or a pipe | `room = { response = "church" }` with a recording | Only the filter | no |
 
 ## The echo of the scene itself
 
@@ -130,9 +183,10 @@ ever. Rooms side by side share the one echo at the ear, so a tail goes on from o
 and an `opening` the next room is heard through its door, from there. `measure` counts for nothing here.
 
 `inspect` tells under `echo` what is heard. `plays` is `"scene"`, `"fitted"` for a cheaper echo at the beginning or
-while the computer is too busy, `"measuring"`, or `"nothing"` where no shape is within 120 m. Under the open sky the
-ground still gives one reflection. `seconds` is the time in which it falls by 60 dB, `decay` the same in the four bands,
-`length` how long the filter is, and `open` how much of the surroundings is sky. The next room has its door in `via`.
+while the computer is too busy, with the reason in `because`, `"measuring"`, or `"nothing"` where no shape is within
+120 m. Under the open sky the ground still gives one reflection. `seconds` is the time in which it falls by 60 dB,
+`decay` the same in the four bands, `length` how long the filter is, and `open` how much of the surroundings is sky.
+The next room has its door in `via`.
 
 ## Ask how a place sounds, and bake it
 
@@ -181,12 +235,16 @@ room = { response = "stone-room" }
 ```
 
 Ask with `--scene listen` in that example, and `hears` says `baked`. The same scene gives the same bytes. Bake again
-after you have changed the place: that replaces the file, but never another echo of that name, such as `NAME.wav`. The
-bands of the mixer overlap, so high tones fall slower than `decay` says, in a hall at 8000 Hz about 1 instead of 0.8 s.
-The echo of the scene does the same.
+after you have changed the place: that replaces the file, but never another echo of that name, such as `NAME.wav`.
+
+The echo of a file and that of the scene fall as `decay` says around 125, 500, 2000 and 8000 Hz. Halfway between two of
+them both are heard, and the slower one lasts. So if 8000 Hz falls in 0.8 s and 2000 Hz in 1.9 s, all from about 4000 Hz
+up, taken together, takes a third longer than 0.8 s. Where low tones fall first, in 0.6 s beside 1 s at 500 Hz, they take
+up to a quarter longer.
 
 ## The echo of a real place
 
+The recipe [echo of a real place](recipes/echo-of-a-real-place.md) goes from a scene to a file and to a recording.
 Put a recording of the place into `assets/echo`, here `assets/echo/church.wav`, and name it in the room:
 
 ```toml
@@ -275,7 +333,7 @@ kind of room, how much a wall takes from low, middle and high tones, that layers
 begins on the bar, the largest step between two samples while something changes, and that the callback never asks for
 memory. The tests of `agentengine-game` do the same with a level of real colliders.
 
-On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.6 ms.
+On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.3 ms.
 `hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one. `echo = "scene"` costs
 up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With 288 rays
 it takes 0.04 ms in a room or a hall, 0.05 ms from inside a car and 0.07 ms among 2,000 large colliders. With 768 it
@@ -288,7 +346,7 @@ it together. Whatever stays below that comes out as it is.
 ## What it does not do
 
 - Two rooms are heard at once, the one of the ear and one more. A third one fades in when one of them has faded out.
-- A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
+- A marked path crosses at most eight openings.
 - `echo = "scene"` is the echo at the ear. A sound in another room brings the echo of that room only through a
   marked door.
 - A scene file cannot supply a custom audio filter.

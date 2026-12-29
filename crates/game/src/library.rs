@@ -1,5 +1,6 @@
 //! The files below `assets`, and what the engine makes by itself. The state and the pictures share it.
 use crate::figures::Figures;
+use crate::functions::Functions;
 use crate::materials::Materials;
 use crate::textures::{convert, own};
 use agentengine_animation as animation;
@@ -66,6 +67,8 @@ struct Shelf {
     luts: RefCell<BTreeMap<String, Lut>>,
     /// The materials with a name, and the version of the files that they were read from.
     materials: RefCell<(Option<u32>, Rc<Materials>)>,
+    /// The renderer has compiled these, so only [`Library::reload`] reads them again.
+    functions: RefCell<Option<Arc<Functions>>>,
     /// Of the triangles that the physics got from the files, as long as mods are active.
     #[cfg(all(feature = "mods", feature = "physics"))]
     handed: RefCell<BTreeMap<String, u64>>,
@@ -475,6 +478,7 @@ impl Library {
             heights: RefCell::default(),
             luts: RefCell::default(),
             materials: RefCell::default(),
+            functions: RefCell::default(),
             #[cfg(all(feature = "mods", feature = "physics"))]
             handed: RefCell::default(),
             own_models: RefCell::default(),
@@ -644,6 +648,11 @@ impl Library {
         let old = std::mem::replace(&mut *lock(&self.0.stock.open), (State::Closed, None));
         drop(old);
         self.forget();
+        let before = self.0.functions.borrow_mut().take();
+        if let Some(before) = before {
+            let read = Functions::read(&self.0.stock.root, Some(&before));
+            *self.0.functions.borrow_mut() = Some(read.into());
+        }
         #[cfg(feature = "mods")]
         if self.mods().is_some() {
             let _ = self.assets();
@@ -858,6 +867,12 @@ impl Library {
         let materials = Rc::new(Materials::read(texts, &previous));
         *self.0.materials.borrow_mut() = (Some(version), materials.clone());
         materials
+    }
+
+    /// Those of `shaders`.
+    pub(crate) fn functions(&self) -> Arc<Functions> {
+        let read = || Functions::read(&self.0.stock.root, None).into();
+        self.0.functions.borrow_mut().get_or_insert_with(read).clone()
     }
 
     /// What remembers the land of all worlds that use these files.

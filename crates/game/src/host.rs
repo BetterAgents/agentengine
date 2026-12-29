@@ -574,9 +574,22 @@ impl Host<dyn AnyGame> {
         if shot.sight == Sight::Game {
             let loudness = session.preferences().loudness();
             let library = &self.composer.library;
-            let (heard, echo) = session.heard_from(picture.ear(), |around| {
-                (session.now.list(around, session.tick, library, loudness, most), Now::echo(around, library))
+            let (sounds, echo, cost) = session.heard_from(picture.ear(), |around| {
+                let heard = session.now.list(around, session.tick, library, loudness, usize::MAX);
+                (heard, Now::echo(around, library), session.now.cost(around))
             });
+            if let Some(cost) = cost {
+                seen["hearing"] = cost;
+            }
+            // Those that nobody hears are the last ones. Many loud ones must not push them out.
+            let (mut heard, mut silent): (Vec<_>, Vec<_>) =
+                sounds.into_iter().partition(|one| one.get("silent").is_none());
+            let left_out = heard.len().saturating_sub(most) + silent.len().saturating_sub(most);
+            if left_out > 0 {
+                seen["more"]["sounds"] = left_out.into();
+            }
+            heard.truncate(most);
+            heard.extend(silent.drain(..silent.len().min(most)));
             for (key, list) in [("sounds", heard), ("echo", echo)] {
                 if !list.is_empty() {
                     seen[key] = list.into();
@@ -606,7 +619,7 @@ impl Host<dyn AnyGame> {
         self.session.read_bindings();
         self.composer.library.reload();
         if let Graphics::Open(painter) = &mut self.graphics
-            && let Err(fault) = painter.reload(&self.composer.stage.scene)
+            && let Err(fault) = painter.reload(&self.composer.stage.scene, &self.composer.library)
         {
             faults.push(fault);
         }

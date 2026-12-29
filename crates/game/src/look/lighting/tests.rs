@@ -205,6 +205,7 @@ fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Resul
         let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
         assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
         assert!(!fault.fix.is_empty());
+        assert_eq!(fault.cause.contains("not built yet"), key == "mirrors", "{fault}");
     }
     Ok(())
 }

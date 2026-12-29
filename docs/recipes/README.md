@@ -34,7 +34,7 @@ Then the lines, in blocks:
 - `toml` belongs to `assets/scenes/main.toml` of the new game, and is added to what is there. A line
   `# In assets/prefabs/coin.toml:`, with the path in backticks, names another file, and
   `# In place of the old one:` before an entity takes the old one out first.
-- `text` with such a first line is a file that is no TOML, such as a talk.
+- `text` with such a first line is a file that is no TOML, such as a talk, or a shader below `shaders`.
 - `rust` belongs to `src/state.rs`. A comment before the lines names the place, and the build ends with the known ones
   when it is another:
 

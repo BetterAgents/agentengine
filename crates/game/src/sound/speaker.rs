@@ -1377,13 +1377,20 @@ impl Speaker {
             }
             true
         });
+        if let Some(now) = around.now {
+            now.unvoiced.borrow_mut().clear();
+        }
         if wanted.is_empty() {
             return;
         }
         let playing = self.going.iter().filter(|one| !one.ends || one.way.flight.is_none()).count();
         let mut queued = 0;
-        for (entity, sound) in wanted {
+        let mut wanted = wanted.into_iter();
+        while let Some((entity, sound)) = wanted.next() {
             if playing + queued >= GOING || self.going.len() + queued >= 2 * GOING {
+                if let Some(now) = around.now {
+                    now.unvoiced.borrow_mut().extend(std::iter::once(entity).chain(wanted.map(|(entity, _)| entity)));
+                }
                 break;
             }
             // Nobody hears one that is too far away. It begins when somebody comes near.
