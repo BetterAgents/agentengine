@@ -2,7 +2,7 @@
 #![cfg(feature = "space")]
 mod common;
 use agentengine_core::{Quat, Vec3};
-use agentengine_physics::{Axis, Body, BodyKind, Collider, Event, Filter, Piece, Shape};
+use agentengine_physics::{Axis, Body, BodyKind, Collider, Event, Filter, Joint, JointKind, Piece, Shape};
 use agentengine_world::{Entity, Transform, World};
 use common::{Scene, at, near};
 
@@ -633,10 +633,19 @@ fn a_floor_of_many_parts_is_touched_like_one_of_a_box() {
 }
 
 #[test]
-fn a_sleeper_and_its_collider_stay_together_beside_an_active_body() {
+fn a_sleeping_limb_and_its_collider_stay_together_beside_an_active_one() {
     let mut scene = Scene::new();
     let resting = scene.add("ball", at(0., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
     let other = scene.add("other", at(1., 1., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    let kind = JointKind::Limb {
+        middle: Quat::IDENTITY,
+        axis: Vec3::UP,
+        swing: 75.,
+        twist: [-10., 10.],
+        aim: Quat::IDENTITY,
+        tone: [0., 0.],
+    };
+    scene.world.insert(resting, Joint::new(kind, other).at(Vec3::RIGHT * 0.5));
     scene.body(other).can_sleep = false;
     scene.run(1);
     scene.physics.sleep(&mut scene.world, resting);
