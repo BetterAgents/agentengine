@@ -47,9 +47,16 @@ agentengine run "step 5; expect world/hall/mirror_room/size/x == 8; shot --eye -
 ```
 
 Increase `roughness` for a softer reflection. Change a lamp's colour or energy and the reflection
-changes in the same picture. Moving a lamp costs a new shadow map. Moving a wall costs a new
-capture, so put `movable = {}` on things that move. Objects in the middle may look as far away
-as the wall behind them.
+changes in the same picture. Moving a lamp costs a new shadow map. Moving a wall costs a new capture.
+
+Every surface in the room looks into the same six pictures taken from the eye. Use `movable = {}`
+on things that move and on the ball itself to leave them out of those pictures. Two balls marked
+this way will both reflect the walls, but neither will reflect the other. A chair left in the
+capture can look as far away as the wall behind it.
+
+Where available, use screen reflections for nearby objects the camera can see, such as a chair
+and its feet on a polished floor. Use ray tracing for moving objects outside the picture, such
+as a ball rolling past behind the camera. Keep the room for the walls and ceiling.
 
 Use `agentengine shot --overlay mirrors` to see the eye, the edges of the box and where the blend
 with the next room begins. Up to 16 of the 32 rooms can be in view. No sky or probes are needed.
