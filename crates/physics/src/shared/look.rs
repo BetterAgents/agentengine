@@ -197,6 +197,9 @@ fn checksum(bytes: &[u8]) -> String {
 /// To agents it shows its settings, `counts`, `layers`, `contacts`, `events` and `problems`. The path
 /// `physics/bodies/<entity>` tells how the physics sees one entity.
 impl Reflect for Physics {
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        visit(self);
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }

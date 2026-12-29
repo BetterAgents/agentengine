@@ -95,11 +95,15 @@ impl Jobs {
     /// Before any calls to hold, and again when files have changed or a save
     /// has supplied a schedule. Previously promised batches keep their ticks.
     pub fn attach(&self, base: &Base, map: &mut Map) -> Result<bool> {
-        let Some(cache) = &self.0 else { return Ok(false) };
         if map.has_worker() {
             return Ok(false);
         }
-        let layout = Layout::new(cache, map, base.library.common(), base.library.version())?;
+        self.prepare(base, map)
+    }
+
+    pub(crate) fn prepare(&self, base: &Base, map: &mut Map) -> Result<bool> {
+        let Some(cache) = &self.0 else { return Ok(false) };
+        let layout = Layout::new(cache, map, base.cell_library(), base.library.version())?;
         let pending: BTreeSet<_> = map.pending().map(|batch| batch.cell.clone()).collect();
         for cell in layout.files.cells().filter(|cell| !pending.contains(cell)) {
             if map.is_live(cell) {
@@ -120,6 +124,32 @@ impl Jobs {
         map.world.set_margin(margin);
         Ok(true)
     }
+}
+
+/// An edit must not strand an unloaded cell. Inspect only the file
+/// components that can need geometry, without running the cell jobs,
+/// changing pending ticks or loading the cell into the live world.
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+pub(crate) fn sleeping_geometry(map: &Map) -> Result<Option<Arc<World>>> {
+    let Some(layout) = map.preparation::<Layout>() else { return Ok(None) };
+    layout.files.margin(|cell, parts| {
+        if map.is_live(cell) {
+            return false;
+        }
+        #[cfg(feature = "physics")]
+        {
+            use crate::physics::{Collider, Shape};
+            let solid = parts.iter().any(|part| part.get::<crate::Solid>().is_some());
+            if parts.iter().any(|part| {
+                (solid && matches!(part.get::<crate::Mesh>(), Some(crate::Mesh::Model { .. })))
+                    || matches!(part.get::<Collider>().map(|c| &c.shape), Some(Shape::Model { .. }))
+                    || part.get::<agentengine_land::Scatter>().is_some_and(|s| s.is_solid() && !s.models.is_empty())
+            }) {
+                return true;
+            }
+        }
+        parts.iter().any(|part| part.get::<Terrain>().is_some_and(|terrain| terrain.picture.is_some()))
+    })
 }
 
 /// Use the same land at cell edges in the cooker and in a live game.
@@ -152,6 +182,10 @@ impl Layout {
                 agentengine_nav::NavMap::new(settings.clone(), files.cell_size() as f32, files.cells().filter_map(grid))
             })
             .transpose()?;
+        #[cfg(feature = "physics")]
+        // The map identifies the recipe. Physics and navigation separately
+        // verify the actual model and tile hashes read from that recipe.
+        let key = format!("map/{:016x}/{}", map.files_hash(), map.name());
         Ok(Self {
             files,
             margin,
@@ -162,7 +196,7 @@ impl Layout {
             #[cfg(feature = "physics")]
             navigation,
             #[cfg(feature = "physics")]
-            key: format!("map/{:016x}/{}", map.files_hash(), map.name()),
+            key,
         })
     }
 
@@ -216,6 +250,14 @@ impl Layout {
         let land = library.land().prepare_for(&world, &library, files.entities(cell))?;
         #[cfg(feature = "physics")]
         let solids = solids::Solids::new(&mut world, &library, &land)?;
+        // A missing height image otherwise turns into a procedural field.
+        // The worker's private shelf is dropped as soon as this job returns.
+        #[cfg(feature = "mods")]
+        if library.mods().is_some()
+            && let Some(fault) = library.take_faults().into_iter().next()
+        {
+            return Err(fault);
+        }
         let ready = Arc::new(Geometry {
             land,
             #[cfg(feature = "physics")]

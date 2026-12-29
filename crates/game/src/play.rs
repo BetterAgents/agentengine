@@ -85,6 +85,19 @@ impl<G: Game> Play<G> {
         let own = copies.join(G::NAME);
         Ok(Self::at(if own.join("assets").is_dir() { own } else { here }, seed, scene)?.still())
     }
+    /// The same game once more from its beginning, with the same folder and file mods. A search tries its ways there, and
+    /// each of the two can go [`back`](Self::back) to a copy of the other.
+    pub fn another(&self, seed: u64) -> Result<Self> {
+        let base = self.host.session.base();
+        #[cfg(feature = "mods")]
+        let new = match &base.layers {
+            Some(layers) => Self::with_mods(&base.folder, seed, None, layers.selection())?,
+            None => Self::at(base.folder.clone(), seed, None)?,
+        };
+        #[cfg(not(feature = "mods"))]
+        let new = Self::at(base.folder.clone(), seed, None)?;
+        Ok(if self.host.session.files.is_watching() { new } else { new.still() })
+    }
     pub(crate) fn at(root: std::path::PathBuf, seed: u64, scene: Option<&str>) -> Result<Self> {
         crate::tuning::keep_apart();
         let session = Session::new(seed, scene, root)?;
@@ -121,10 +134,23 @@ impl<G: Game> Play<G> {
     /// and its files must match. Forget sounds and rumbles of the old run.
     pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.host.session.load(bytes)?;
+        self.after_load();
+        Ok(())
+    }
+
+    /// Explicitly continue without missing file mods, returning every omission. A damaged
+    /// state still fails without changing this run.
+    #[cfg(feature = "mods")]
+    pub fn load_without_missing_mods(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
+        let omissions = self.host.session.load_files(bytes, true)?;
+        self.after_load();
+        Ok(omissions)
+    }
+
+    fn after_load(&mut self) {
         self.host.menu = crate::menu::Menu::default();
         self.sounds.clear();
         self.rumbles.clear();
-        Ok(())
     }
 
     /// The game as it is now, to go [`back`](Self::back) to it. A search for a way through a level makes thousands.
@@ -133,9 +159,15 @@ impl<G: Game> Play<G> {
         self.host.session.moment()
     }
     /// Go on from there, with its tick and its keys. What was heard until now is forgotten.
+    ///
+    /// Panics if the copy is from a game with another set of file mods. An edited file of a mod does not count as one: a
+    /// room goes on with the files as they are now, and a map with those of the copy.
     #[cfg(not(feature = "packaged"))]
+    #[track_caller]
     pub fn back(&mut self, copy: &Moment<G>) -> &mut Self {
-        self.host.session.back_to(copy);
+        if let Err(fault) = self.host.session.back_to(copy) {
+            panic!("{fault}");
+        }
         self.host.menu = crate::menu::Menu::default();
         self.sounds.clear();
         self.rumbles.clear();
@@ -257,6 +289,16 @@ impl<G: Game> Play<G> {
 
     pub fn game(&self) -> &G {
         &self.host.session.state.game
+    }
+    /// Look at the game with the tables of its file mods. Outside of it a test sees those of the plain game.
+    ///
+    /// ```ignore
+    /// let speed = play.with_tables(|_| TUNE.speed);
+    /// ```
+    pub fn with_tables<R>(&self, look: impl FnOnce(&G) -> R) -> R {
+        #[cfg(feature = "mods")]
+        let _tables = self.host.session.base().tables();
+        look(self.game())
     }
     /// To prepare something. A recording starts again after it.
     pub fn game_mut(&mut self) -> &mut G {
@@ -501,6 +543,8 @@ impl<G: Game> Play<G> {
     /// The same for a game that is won now, and a fault for any other. [`Game::playtest`] has to say what won is. From then
     /// on `agentengine test` fails when this is not won any more.
     pub fn record_win(&self, file: impl AsRef<Path>) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let _tables = self.host.session.base().tables();
         let now = self.tick().0;
         match Standing::of(self.game()) {
             Some(Standing::Won) => self.record(file),
@@ -519,6 +563,8 @@ impl<G: Game> Play<G> {
     /// `HashMap`, or a field with `#[reflect(skip)]`. The fault names the first tick, the values that differ, and the
     /// [`system`](crate::Step::system) that had begun before.
     pub fn check(&mut self) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let (_known, _tables) = (self.host.session.base().for_replay(), self.host.session.base().tables());
         let Some(replay) = self.host.session.recorded() else { return Ok(()) };
         let result = check::<State<G>>(&replay)?;
         if let Some(difference) = result.difference {
@@ -527,6 +573,9 @@ impl<G: Game> Play<G> {
                 difference.agreed.unwrap_or(replay.from).0,
                 difference.tick.0
             );
+            if let Some(own) = crate::recording::recorded_reason(&replay, self.host.session.base()) {
+                return Err(Fault::new(format!("{cause}: {}", own.cause)).fix(own.fix));
+            }
             #[cfg(not(feature = "packaged"))]
             if let Ok(Some(blame)) = blame::twice::<G>(&replay, difference.tick) {
                 let cause = format!("{cause}. Two more runs part {blame}");

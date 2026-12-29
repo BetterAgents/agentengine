@@ -35,6 +35,10 @@ pub(super) enum Command {
 impl Game for Line {
     const NAME: &str = "line";
     type Command = Command;
+    #[cfg(feature = "mods")]
+    fn settings(settings: &mut crate::Settings) {
+        settings.mods.files = true;
+    }
     fn new(_: &mut Start) -> Result<Self> {
         Ok(Self { local: HOST, ..Self::default() })
     }

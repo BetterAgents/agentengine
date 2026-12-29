@@ -811,8 +811,10 @@ pub struct Sky {
     /// Grow detailed crowns on generated trees and bushes. A scatter can override this with `natural`.
     #[reflect(added)]
     pub foliage: Option<bool>,
-    /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. Try 0.5 on
-    /// detailed models. Zero uses the same mesh as the camera. Does not simplify cutout shadows.
+    /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. The default
+    /// 0.25 saves most triangles there of detailed models, each copy by its own size. Shadows of
+    /// wires, railings and twigs can get a little paler where the map is coarse. Zero draws every
+    /// triangle that the camera sees, and 0.5 saves more. Cutouts and moving vertices keep theirs.
     #[reflect(added, min = 0, max = 2)]
     pub shadow_error: f32,
     /// Soft sun shadows. Pick high, medium or low to keep back-facing ridges from leaking
@@ -931,6 +933,7 @@ pub struct Sky {
     #[reflect(added)]
     pub rays: Option<Rays>,
     /// Reconstruct the player's picture at display size with `render_height`.
+    /// `sky.upscale` is not built yet: leave it out.
     #[reflect(added)]
     pub upscale: Upscale,
 }
@@ -1101,7 +1104,7 @@ impl Default for Sky {
             cull_instances: false,
             fast_cutouts: false,
             foliage: None,
-            shadow_error: 0.,
+            shadow_error: 0.25,
             shadow_quality: ShadowQuality::Original,
             anisotropy: 4,
             weathering: None,

@@ -11,6 +11,8 @@ use agentengine_physics::{Collider, Physics};
 use agentengine_reflect::Reflect;
 use agentengine_world::{Transform, World};
 use std::path::Path;
+#[cfg(feature = "mods")]
+use std::sync::Arc;
 
 mod responses;
 mod scene;
@@ -210,8 +212,8 @@ fn missing_files_and_a_full_queue_still_bound_work_in_one_picture() {
         let mut cues = vec![Cue::plain(Sound::new(file, ()), &stage.library); AT_ONCE];
         cues.push(Cue::plain(Sound::new("win", ()), &stage.library));
         stage.begin(cues);
-        assert!(stage.speaker.clips.contains_key(file));
-        assert!(!stage.speaker.clips.contains_key("win"));
+        assert!(stage.speaker.clips.names.contains_key(file));
+        assert!(!stage.speaker.clips.names.contains_key("win"));
     }
 }
 
@@ -531,7 +533,7 @@ fn zooming_a_flat_camera_changes_the_mixed_range_without_restarting_the_loop() {
 #[test]
 fn a_file_takes_the_place_of_a_sound_of_the_engine() {
     let mut stage = Stage::new();
-    let length = |name: &str, library: &Library| load(name, library, false).unwrap().frames().len();
+    let length = |name: &str, library: &Library| load(name, library).unwrap().frames().len();
     for name in ["coin", "step-wood", "fire"] {
         assert!(is_own(name, &stage.library), "{name}");
         stage.file(&format!("sounds/{name}.wav"), wav(48000, &tone(0.5, 440., 0.5)));
@@ -1188,14 +1190,16 @@ fn time_house() {
         );
     }
     let mut stage = house();
-    let clip = load("house.wav", &stage.library, true).unwrap();
+    let clip = load("house.wav", &stage.library).unwrap();
+    let content: Rc<str> = stage.library.sound_blob("house.wav").unwrap().into();
     let mut cold = Vec::new();
     for _ in 0..40 {
         let (controller, mixer) = Mixer::new(RATE);
         stage.room = Offline::new(mixer);
         stage.speaker = Speaker::with(controller, Device::Opening(None));
         stage.speaker.refresh(&stage.library);
-        stage.speaker.clips.insert("house.wav goes on".into(), Some(clip.clone()));
+        let ready = Rc::new(Recording { content: content.clone(), streams: false, clip: clip.clone().into() });
+        stage.speaker.clips.sounds.insert(content.clone(), ready);
         cold.push(sample(&mut stage));
         assert_eq!(stage.speaker.going.len(), 64);
     }
@@ -1327,6 +1331,77 @@ fn turning_off_doors_keeps_the_sealed_wall_on_loops_and_short_sounds() {
     }
 }
 
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn a_loop_through_a_door_restarts_only_when_its_recording_changes() -> Result<()> {
+    use crate::mods::{Choice, Selection};
+    use std::fs;
+
+    let (mut stage, _, _) = passage(true);
+    let root = stage.folder.path().to_owned();
+    let folder = root.join("mods/hall");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("mod.toml"), "name = 'hall'\ngame = 'sample'\nversion = '1.0.0'")?;
+    let mount = |library: &Library| -> Result<()> {
+        let choices = Selection { active: vec![Choice::files("hall")] };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        library.mount(Arc::new(choices.resolve(&root, None, "sample", settings)?));
+        Ok(())
+    };
+    let notes = folder.join("notes.wav");
+    fs::write(&notes, wav(RATE, &tone(1., 660., 0.6)))?;
+    mount(&stage.library)?;
+    assert!(loud(&stage.listen(24)) > 0.001);
+    assert!(stage.speaker.paths.borrow().is_some());
+    let voice = &stage.speaker.going[0];
+    let id = voice.id;
+    let recording = voice.content.clone();
+
+    fs::write(folder.join("notes.txt"), "unrelated")?;
+    mount(&stage.library)?;
+    stage.listen(1);
+    assert_eq!(stage.speaker.going.len(), 1);
+    assert_eq!(stage.speaker.going[0].id, id);
+
+    fs::remove_file(notes)?;
+    mount(&stage.library)?;
+    stage.listen(1);
+    let voices = &stage.speaker.going;
+    assert_eq!(voices.len(), 2);
+    assert!(voices[0].ends && !voices[1].ends);
+    assert_ne!(voices[1].id, id);
+    assert_ne!(voices[1].content, recording);
+    assert_eq!(Some(&*voices[1].content), stage.library.sound_blob("notes.wav").as_deref());
+    let stock = voices[1].id;
+    assert!(loud(&stage.listen(24)) > 0.001);
+    assert_eq!(stage.speaker.going.len(), 1);
+    assert_eq!(stage.speaker.going[0].id, stock);
+    Ok(())
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn restoring_a_loop_before_the_next_picture_preserves_its_voice() -> Result<()> {
+    let (mut stage, _, _) = passage(true);
+    stage.listen(12);
+    let id = stage.speaker.going[0].id;
+    let position = stage.speaker.going[0].play.position().unwrap();
+    let layer = stage.folder.path().join("mods/score");
+    std::fs::create_dir_all(&layer)?;
+    std::fs::write(layer.join("notes.wav"), wav(RATE, &tone(0.5, 330., 0.2)))?;
+    mount_music(&stage, "replacement")?;
+    stage.speaker.refresh(&stage.library);
+    assert!(!stage.speaker.going[0].ends);
+    std::fs::remove_file(layer.join("notes.wav"))?;
+    mount_music(&stage, "restored")?;
+    stage.speaker.refresh(&stage.library);
+    stage.listen(1);
+    assert_eq!(stage.speaker.going.len(), 1);
+    assert_eq!(stage.speaker.going[0].id, id);
+    assert!(stage.speaker.going[0].play.position().unwrap() > position);
+    Ok(())
+}
+
 #[test]
 fn walls_off_ignore_doors_bit_for_bit() {
     let play = |doors| {
@@ -1456,6 +1531,301 @@ fn layers_run_on_the_same_sample_and_follow_the_heat() {
     stage.tune(Some(&tune), &[]);
     stage.listen(120);
     assert!((loud(&stage.listen(60)) / (0.2 * VOLUME) - 1.).abs() < 0.02);
+}
+
+#[test]
+fn an_edited_loop_and_tune_begin_again_and_a_deleted_one_ends() {
+    let mut stage = Stage::new();
+    let recipe = "sound=[{files=['motor.wav','music/a.wav'],compress=false}]";
+    stage.file("assets.toml", recipe);
+    stage.file("motor.wav", wav(RATE, &tone(1., 440., 0.3)));
+    stage.file("music/a.wav", wav(RATE, &tone(1., 330., 0.3)));
+    let motor = stage.at(1., 0., 0.);
+    stage.world.with(motor, SoundSource::new("motor"));
+    let tune = Tune::new("music/a".into());
+    let play = |stage: &mut Stage| {
+        stage.library.cook_now();
+        stage.library.refresh();
+        stage.arrive(&tune);
+        stage.listen(30);
+        let music = stage.speaker.band.playing.as_ref().map(|own| own.ids[0]);
+        (stage.speaker.going.first().map(|one| one.id), music)
+    };
+    stage.arrive(&tune);
+    let first = play(&mut stage);
+    assert!(first.0.is_some() && first.1.is_some());
+    // Something else has changed.
+    assert_eq!(play(&mut stage), first);
+
+    stage.file("motor.wav", wav(RATE, &tone(1., 550., 0.3)));
+    let second = play(&mut stage);
+    assert!(second.0.is_some() && second.0 != first.0 && second.1 == first.1);
+    stage.file("music/a.wav", wav(RATE, &tone(1., 660., 0.3)));
+    let third = play(&mut stage);
+    assert!(third.0 == second.0 && third.1.is_some() && third.1 != first.1);
+
+    for file in ["motor.wav", "music/a.wav"] {
+        std::fs::remove_file(stage.folder.path().join("assets").join(file)).unwrap();
+    }
+    assert_eq!(play(&mut stage), (None, None));
+    assert_eq!(loud(&stage.listen(2)), 0.);
+}
+
+#[test]
+fn all_names_and_uses_of_a_recording_share_its_samples() {
+    let mut stage = Stage::new();
+    stage.file("assets.toml", "sound=[{files=['s/lead.wav'],compress=false}]");
+    stage.file("s/lead.wav", wav(RATE, &[9000; 2048]));
+    let Stage { speaker, library, .. } = &mut stage;
+    let first = speaker.clips.clip("lead", library).unwrap();
+    for name in ["lead", "lead.wav", "s/lead", "s/lead.wav"] {
+        assert!(std::ptr::eq(first.frames(), speaker.clips.clip(name, library).unwrap().frames()));
+        assert!(speaker.clips.going(name, library).is_some());
+    }
+    assert_eq!(speaker.clips.sounds.len(), 1);
+    // Whoever plays it keeps it for the next one, and then it is gone.
+    speaker.clips.forget();
+    assert_eq!(speaker.clips.sounds.len(), 1);
+    drop(first);
+    speaker.clips.forget();
+    assert!(speaker.clips.sounds.is_empty());
+}
+
+/// Two copies of a recording that cancel each other show whether they run together, and a compressed layer needs its time
+/// before it can begin.
+#[test]
+fn a_compressed_layer_and_samples_begin_together() -> Result<()> {
+    let mut stage = Stage::new();
+    stage.file("assets.toml", "sound=[{files=['music/low.wav'],compress=false}]");
+    stage.file("music/high.ogg", include_bytes!("../../../../audio/fixtures/high.ogg"));
+    // The layers of a piece have the same length.
+    let long = Source::ogg(stage.folder.path().join("assets/music/high.ogg"), false, 0.)?.duration() as f32;
+    stage.file("music/low.wav", wav(RATE / 2, &tone(long / 2., 440., 0.3)));
+    stage.file(
+        "music/trio.toml",
+        "fade=0.02\n[layers.a]\nfile='low'\nvolume=0.2\n[layers.b]\nfile='high'\n[layers.c]\nfile='low'\nvolume=0.7",
+    );
+    assert_eq!(Score::read("trio", &stage.library).err(), None);
+    stage.arrive(&Tune::new("trio".into()));
+    let own = stage.speaker.band.playing.as_ref().unwrap();
+    assert_eq!(own.plays.len(), 3);
+    stage.room.advance(2048);
+
+    let (mut control, mut reference) = Mixer::new(RATE);
+    let compressed = stage.library.sound("high")?;
+    let mut ready = Source::ogg_group(vec![compressed.into()], true, 0.)?.recv().unwrap()?;
+    let low = stage.speaker.clips.going("low", &stage.library).unwrap().0;
+    let again = stage.speaker.clips.going("low", &stage.library).unwrap().0;
+    let players = [0.2, 1., 0.7].into_iter().enumerate().map(|(index, volume)| Player {
+        id: index as u32,
+        volume_db: level(volume),
+        bus: MUSIC_BUS,
+        ..Player::default()
+    });
+    control.play_together(players.zip([low, ready.remove(0), again]))?;
+    let mut wanted = [[0.; 2]; 2048];
+    reference.mix(&mut wanted);
+    assert!(wanted.iter().any(|frame| *frame != [0.; 2]));
+    assert!(stage.room.frames[..] == wanted[..]);
+    Ok(())
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn a_stock_room_reusing_the_lobby_entity_replaces_only_a_changed_motor() -> Result<()> {
+    use crate::mods::{Choice, Selection};
+    use std::fs;
+    for (same, equal_version) in [(false, false), (false, true), (true, true)] {
+        let mut stage = Stage::new();
+        let layer = stage.folder.path().join("mods/motors");
+        fs::create_dir_all(&layer)?;
+        fs::write(layer.join("mod.toml"), "name='motors'\nversion='1.0.0'\ngame='sample'")?;
+        // Packs store PCM. Keep the stock and layer encodings identical
+        // in the case where the original loop should continue.
+        let recipe = "sound = [{ files = ['motor.wav'], compress = false }]";
+        fs::write(layer.join("assets.toml"), recipe)?;
+        stage.file("assets.toml", recipe);
+        fs::write(layer.join("motor.wav"), wav(RATE, &[12000; 4096]))?;
+        stage.file("motor.wav", wav(RATE, &[if same { 12000 } else { 0 }; 4096]));
+        let choices = Selection { active: vec![Choice::files("motors")] };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        stage.library.mount(Arc::new(choices.resolve(stage.folder.path(), None, "sample", settings)?));
+        let motor = stage.at(1., 0., 0.);
+        stage.world.with(motor, SoundSource::new("motor"));
+        stage.listen(20);
+        let old = stage.speaker.going[0].play.clone();
+        let id = stage.speaker.going[0].id;
+        let room = Library::new(stage.folder.path().to_owned());
+        if equal_version {
+            room.refresh();
+            assert_eq!(stage.library.version(), room.version());
+        }
+        assert_eq!(stage.library.sound_blob("motor") == room.sound_blob("motor"), same);
+        let original = stage.speaker.clips.clip("motor", &stage.library).unwrap();
+        let mut previous = std::mem::replace(&mut stage.library, room);
+        stage.world = World::new();
+        let other = stage.at(1., 0., 0.);
+        assert_eq!(motor, other);
+        stage.world.with(other, SoundSource::new("motor"));
+        stage.listen(1);
+        assert_eq!(stage.speaker.going.len(), if same { 1 } else { 2 });
+        stage.listen(24);
+        assert_eq!(stage.speaker.going.len(), 1);
+        assert_eq!(stage.speaker.going[0].id == id, same);
+        assert_eq!(old.playing(), same);
+        if !same {
+            assert!(loud(&stage.listen(4)) < 0.001);
+            continue;
+        }
+        for round in 0..5 {
+            if round != 0 {
+                std::mem::swap(&mut stage.library, &mut previous);
+            }
+            let next = stage.at(1., 0., 0.);
+            stage.world.with(next, SoundSource::new("motor"));
+            stage.listen(2);
+            let shared = stage.speaker.clips.clip("motor", &stage.library).unwrap();
+            assert!(std::ptr::eq(original.frames(), shared.frames()));
+        }
+        // The hit above still registered the stock name with the watcher.
+        stage.file("motor.wav", wav(RATE, &[-12000; 4096]));
+        stage.library.cook_now();
+        stage.library.poll();
+        stage.listen(1);
+        let changed = stage.speaker.clips.clip("motor", &stage.library).unwrap();
+        assert!(changed.frames()[500][0] < 0.);
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn the_same_score_on_equal_version_hosts_keeps_only_identical_playback() -> Result<()> {
+    use crate::mods::{Choice, Selection};
+    use std::fs;
+    for same in [false, true] {
+        let mut stage = Stage::new();
+        let layer = stage.folder.path().join("mods/score");
+        fs::create_dir_all(layer.join("music"))?;
+        fs::write(layer.join("mod.toml"), "name='score'\nversion='1.0.0'\ngame='sample'")?;
+        let recipe = "sound = [{ files = ['music/lead.wav'], compress = false }]";
+        fs::write(layer.join("assets.toml"), recipe)?;
+        stage.file("assets.toml", recipe);
+        stage.file("music/song.toml", "fade=0.02\nlayers.main.file='lead.wav'");
+        let samples = tone(1., 440., 0.6);
+        fs::write(layer.join("music/lead.wav"), wav(RATE, &samples))?;
+        stage.file("music/lead.wav", if same { wav(RATE, &samples) } else { wav(RATE, &vec![0; samples.len()]) });
+        let choices = Selection { active: vec![Choice::files("score")] };
+        let settings = crate::Mods { files: true, ..crate::Mods::off() };
+        stage.library.mount(Arc::new(choices.resolve(stage.folder.path(), None, "sample", settings)?));
+        let mut other = Library::new(stage.folder.path().to_owned());
+        other.refresh();
+        assert_eq!(stage.library.version(), other.version());
+        let tune = Tune::new("song".into());
+        stage.arrive(&tune);
+        assert!(loud(&stage.listen(12)) > 0.05);
+        for layered in [false, true] {
+            let own = stage.speaker.band.playing.as_ref().unwrap();
+            let (id, position) = (own.ids[0], own.plays[0].position());
+            std::mem::swap(&mut stage.library, &mut other);
+            stage.arrive(&tune);
+            let own = stage.speaker.band.playing.as_ref().unwrap();
+            assert_eq!(own.ids[0] == id, same);
+            if same {
+                assert_eq!(own.plays[0].position(), position);
+            }
+            stage.listen(6);
+            let heard = loud(&stage.listen(6));
+            assert_eq!(heard > 0.05, same || layered, "level {heard}, layered {layered}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+fn mount_music(stage: &Stage, note: &str) -> Result<()> {
+    use crate::mods::{Choice, Selection};
+    use std::fs;
+    let root = stage.folder.path();
+    let folder = root.join("mods/score");
+    fs::create_dir_all(&folder)?;
+    fs::write(folder.join("mod.toml"), "name='score'\nversion='1.0.0'\ngame='sample'")?;
+    fs::write(folder.join("notes.txt"), note)?;
+    let choices = Selection { active: vec![Choice::files("score")] };
+    let settings = crate::Mods { files: true, ..crate::Mods::off() };
+    let mut layers = choices.resolve(root, None, "sample", settings)?;
+    layers.resolve_texts(root, &stage.library, &[])?;
+    stage.library.mount(Arc::new(layers));
+    Ok(())
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn a_text_edit_cannot_skip_the_tune_waiting_for_its_bar() -> Result<()> {
+    let play = |edit: bool| -> Result<Vec<Frame>> {
+        let mut stage = Stage::new();
+        stage.file("assets.toml", "sound=[{files=['music/a.wav','music/b.wav','music/c.wav'],compress=false}]");
+        for (name, sample) in [("a", 0), ("b", 12000), ("c", -12000)] {
+            stage.file(&format!("music/{name}.wav"), wav(RATE, &vec![sample; RATE as usize * 2]));
+            let clock = if name == "a" { "tempo=120\nbeats=2\n" } else { "" };
+            stage.file(&format!("music/{name}.toml"), format!("{clock}fade=0.02\nlayers.main.file='{name}.wav'"));
+        }
+        mount_music(&stage, "before")?;
+        stage.arrive(&Tune::new("a".into()));
+        stage.listen(36);
+        stage.arrive(&Tune::new("b".into()));
+        let waiting = stage.speaker.band.playing.as_ref().unwrap().plays[0].clone();
+        stage.listen(6);
+        let c = Tune::new("c".into());
+        stage.arrive(&c);
+        stage.listen(3);
+        assert_eq!(waiting.position(), Some(0.));
+        if edit {
+            mount_music(&stage, "after")?;
+        }
+        stage.arrive(&c);
+        let heard = stage.listen(24);
+        let attack = heard.iter().position(|frame| frame[0].abs() > 0.05).unwrap();
+        assert!(attack.abs_diff(15 * PICTURE) <= 2, "{attack}");
+        assert!(heard[attack][0] > 0. && waiting.playing() && waiting.position() != Some(0.));
+        // The next ordinary request can now take over from the untimed B.
+        stage.arrive(&c);
+        assert!(stage.listen(5).last().unwrap()[0] < -0.05);
+        Ok(heard)
+    };
+    let before = play(false)?;
+    assert!(before == play(true)?);
+    Ok(())
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
+fn generated_loops_share_their_frames_across_repeated_text_edits() -> Result<()> {
+    let mut stage = Stage::new();
+    let add = |stage: &mut Stage| {
+        let entity = stage.at(1., 0., 0.);
+        stage.world.with(entity, SoundSource::new("hum"));
+        stage.listen(2);
+        stage.speaker.clips.clip("hum", &stage.library).unwrap()
+    };
+    let generated = add(&mut stage);
+    let first = stage.speaker.going[0].id;
+    for i in 1..=4 {
+        mount_music(&stage, &format!("note {i}"))?;
+        let clip = add(&mut stage);
+        assert_eq!(stage.speaker.going.len(), i + 1);
+        assert_eq!(stage.speaker.going[0].id, first);
+        assert!(std::ptr::eq(generated.frames(), clip.frames()));
+    }
+    // An actual recording of the same name must still replace the generator.
+    std::fs::write(stage.folder.path().join("mods/score/hum.wav"), wav(RATE, &[0; 4096]))?;
+    mount_music(&stage, "recording")?;
+    let file = add(&mut stage);
+    assert!(!std::ptr::eq(generated.frames(), file.frames()));
+    stage.listen(20);
+    assert!(stage.speaker.going.iter().all(|one| one.id != first));
+    assert!(loud(&stage.listen(2)) < 0.001);
+    Ok(())
 }
 
 /// The new piece begins with a bang on the first beat of the next bar.

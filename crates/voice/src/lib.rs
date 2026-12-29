@@ -3,6 +3,7 @@
 mod clean;
 mod listen;
 mod mic;
+mod right;
 mod stretch;
 mod talk;
 mod wait;
@@ -11,6 +12,7 @@ use agentengine_audio::Tap;
 use agentengine_core::{Fault, Result};
 pub use listen::{Listener, Speaker};
 pub use mic::{Cpal, File, Tone};
+pub use right::{Right, allowed};
 use std::{
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},

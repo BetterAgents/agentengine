@@ -79,6 +79,7 @@ impl From<Rays> for render::Rays {
 }
 
 /// How to reconstruct the player's picture when the scene is drawn smaller than the window.
+/// `sky.upscale` is not built yet: any value but `off` is an error.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 pub enum Upscale {
     #[default]

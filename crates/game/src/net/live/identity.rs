@@ -27,10 +27,21 @@ pub(super) struct Setup {
     pub base: Base,
     pub settings: Settings,
     pub content: [u8; 32],
+    /// Why the mods of whoever plays are off here.
+    pub without_mods: Option<Fault>,
 }
 
 /// Prepare the content before starting the game. A later file edit can only enter a new room.
 pub(super) fn open<G: Multiplayer>(folder: &Path) -> Result<Setup> {
+    #[cfg(feature = "mods")]
+    let without_mods = Base::plays_with_mods::<G>().then(|| {
+        Fault::new("warning: a room has the plain game for everybody, and the mods that are on stay outside")
+            .fix("leave the room to play with them")
+    });
+    #[cfg(not(feature = "mods"))]
+    let without_mods = None;
+    // The tables of the game that opens the room can be those of its mods.
+    let _plain = agentengine_core::table::Scope::enter(None);
     let assets = assets(folder)?;
     let (settings, content) = configure(folder, assets.as_ref(), Settings::of::<G>)?;
     let library = Library::from_origin(folder.to_owned(), Origin::Cooked(assets));
@@ -38,7 +49,18 @@ pub(super) fn open<G: Multiplayer>(folder: &Path) -> Result<Setup> {
     if let Some(fault) = base.check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
         return Err(fault);
     }
-    Ok(Setup { base, settings, content })
+    Ok(Setup { base, settings, content, without_mods })
+}
+
+/// Tell it once, in the log and to whoever plays.
+pub(super) fn tell<G: Multiplayer>(session: &mut crate::session::Session<G>, without_mods: Option<Fault>) {
+    if let Some(fault) = &without_mods {
+        session.fault(fault);
+    }
+    #[cfg(feature = "mods")]
+    {
+        session.without_mods = without_mods;
+    }
 }
 
 fn assets(folder: &Path) -> Result<Option<Assets>> {

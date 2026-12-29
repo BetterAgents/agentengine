@@ -19,6 +19,7 @@ Open two copies with `cargo run`. On **This computer**, choose **Host a room** i
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
+A room has the plain game for everybody: [file mods](Mods.md) stay outside, and a player who has any on is told so.
 
 For LAN play each player chooses their private interface. Cycling from **This computer** checks the
 current interfaces, so you can connect to a LAN with the menu already open. For internet play set
@@ -486,8 +487,25 @@ forwarding and clear queued packets on revocation, replacement or departure.
 
 Speech takes 40 ms on top of the network, plus a waiting buffer that follows the jitter and
 the buffer of the device. In simulated rooms with 80 ms of delay and 80 ms of jitter for each
-leg, a word usually starts after 210 ms between host and guest, and after 270 ms between two
-guests. There, with 5 % loss, up to 9 of 40 words took longer than 310 ms, at most 360 ms.
+leg, a word usually starts after 200 ms between host and guest, and after 270 to 280 ms between
+two guests. There, with 5 % loss, 20 of 240 words took longer than 310 ms, at most 380 ms. The first word on such
+a line is nearly whole: 94 to 97 % of it is heard.
+
+To hear what a line makes of speech, send a WAV over a simulated one. It needs no device
+and no second player, and goes the way of a live room from the cleaning to the mixer:
+
+```sh
+agentengine voice --from a.wav --loss 10 --jitter 40 --out heard.wav
+agentengine voice --from a.wav --game b.wav    # b.wav plays in the room of the speaker: how much echo is left while nobody speaks?
+```
+
+It prints the delay from mouth to ear, what became of the packets and how far the sound is from the
+original, beside the same line without faults. `agentengine help voice` has the options.
+
+To check your own devices, `agentengine voice --test` records three seconds after a tone, plays them and prints the
+device, the level and the noise. It is the only command that opens a microphone, and it keeps nothing. It ends when
+nobody waits for it any more, and with code 1 if it heard only zeros or could not play. macOS asks
+first whether it may, in the name of the terminal or editor in which the command runs.
 
 The identity and the blocked players are in the saves folder. During development two copies
 of a game that run from one folder can meet: the second one says so and gets a new identity

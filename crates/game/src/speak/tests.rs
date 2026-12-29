@@ -42,6 +42,10 @@ impl Talk {
 impl Game for Talk {
     const NAME: &str = "talk";
     type Command = String;
+    #[cfg(feature = "mods")]
+    fn settings(settings: &mut crate::Settings) {
+        settings.mods.files = true;
+    }
     fn types(types: &mut Types) {
         types.add::<Speaker>().add::<Reader>();
         #[cfg(feature = "multiplayer")]
@@ -1101,6 +1105,157 @@ fn drafts_replace_the_keys_and_cooked_games_need_no_original_audio() -> Result {
     world.insert(actor, face("word.wav"));
     assert!(packed.figures_of(&world).mouth("word.wav").is_some());
     Ok(())
+}
+
+#[cfg(feature = "mods")]
+mod mods {
+    use super::*;
+    use crate::mods::{Choice, Selection};
+    use std::path::{Path, PathBuf};
+
+    fn install(root: &Path, name: &str) -> Result<PathBuf> {
+        let folder = root.join("mods").join(name);
+        fs::create_dir_all(&folder)?;
+        fs::write(folder.join("mod.toml"), format!("name = '{name}'\nversion = '1.0.0'\ngame = 'talk'"))?;
+        Ok(folder)
+    }
+
+    fn open(root: &Path, names: &[&str]) -> Result<Play<Talk>> {
+        Play::with_mods(root, 1, None, &Selection { active: names.iter().map(|name| Choice::files(*name)).collect() })
+    }
+
+    /// The first tick without the line.
+    fn end(play: &mut Play<Talk>) -> u64 {
+        while play.game().saying().is_some() {
+            play.step(1);
+        }
+        play.tick().0
+    }
+
+    #[test]
+    fn a_line_that_a_mod_replaces_ends_with_the_recording_of_the_mod() -> Result {
+        let folder = folder()?;
+        let root = folder.path();
+        fs::write(root.join("assets/word.wav"), sound::wav(16000, &[1; 8000]))?;
+        fs::write(root.join("assets/word.mouth.toml"), "keys = '0 aa, .4 sil'")?;
+        let long = install(root, "long")?;
+        fs::write(long.join("word.wav"), sound::wav(16000, &[2; 16000]))?;
+        for (names, last) in [(&[][..], 31), (&["long"], 61)] {
+            let mut play = open(root, names)?;
+            play.host.session.record()?;
+            play.send("word".into()).step(20);
+            let save = play.save_bytes();
+            assert_eq!(end(&mut play), last);
+            let replay = play.host.session.finish()?;
+
+            let mut loaded = open(root, names)?;
+            loaded.load_bytes(&save)?;
+            assert_eq!(end(&mut loaded), last);
+            assert_eq!(state_hash(loaded.game()), state_hash(play.game()));
+
+            let mut again = open(root, names)?;
+            again.host.session.play(replay)?;
+            again.step(1);
+            assert_eq!(end(&mut again), last);
+            assert_eq!(state_hash(again.game()), state_hash(play.game()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn an_edited_recording_of_a_mod_counts_from_the_next_word_for_every_library() -> Result {
+        let folder = folder()?;
+        let long = install(folder.path(), "long")?;
+        fs::write(long.join("word.wav"), sound::wav(16000, &[2; 16000]))?;
+        fs::write(long.join("word.mouth.toml"), "keys = '0 aa'")?;
+        let mut play = open(folder.path(), &["long"])?;
+        let own = play.host.session.base().library.clone();
+        let worker = Library::with(own.common());
+        let first = |library: &Library| {
+            let end = library.prepare_mouth("word.wav");
+            (end, library.figures().mouth("word.wav").unwrap().keys[0].1)
+        };
+        assert_eq!((first(&own), first(&worker)), ((Some(60), 10), (Some(60), 10)));
+        fs::write(long.join("word.wav"), sound::wav(16000, &[2; 1600]))?;
+        fs::write(long.join("word.mouth.toml"), "keys = '0 PP, .05 sil'")?;
+        assert_eq!(play.host.reload(), []);
+        // Nobody has asked the other one for its version.
+        assert_eq!((first(&worker), first(&own)), ((Some(6), 1), (Some(6), 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn a_mouth_is_compared_with_the_recording_that_is_played() -> Result {
+        let folder = folder()?;
+        let root = folder.path();
+        let mouth = |bytes: &[u8]| -> Result<String> {
+            let hash = agentengine_assets::source_hash(bytes)?;
+            Ok(format!("sound = '{hash}'\ntext = 'A word'\nkeys = '0 aa, .2 sil'"))
+        };
+        let (stock, other) = (sound::wav(16000, &[1; 8000]), sound::wav(16000, &[2; 8000]));
+        fs::write(root.join("assets/word.wav"), &stock)?;
+        fs::write(root.join("assets/word.mouth.toml"), mouth(&stock)?)?;
+        let voice = install(root, "voice")?;
+        fs::write(voice.join("word.wav"), &other)?;
+        fs::write(install(root, "quiet")?.join("more.wav"), &other)?;
+        // Another ending does not make it another line.
+        let song = include_bytes!("../../../audio/fixtures/high.ogg");
+        fs::write(install(root, "song")?.join("word.ogg"), song)?;
+        let told = |names: &[&str]| -> Result<Vec<Fault>> {
+            let play = open(root, names)?;
+            let (mut all, warnings) = crate::absent::mistakes(play.host.session.base());
+            all.retain(|fault| fault.file.ends_with(ENDING));
+            assert_eq!(all, [], "a mod does not make the files of the game wrong");
+            Ok(warnings.into_iter().filter(|fault| fault.file.ends_with(ENDING)).collect())
+        };
+        assert_eq!(told(&[])?, []);
+        assert_eq!(told(&["quiet"])?, []);
+        for name in ["voice", "song"] {
+            let faults = told(&["quiet", name])?;
+            assert_eq!(faults.len(), 1, "{faults:?}");
+            assert!(faults[0].cause.contains(&format!("the mod `{name}` replaces `word.")), "{faults:?}");
+        }
+        fs::write(voice.join("word.mouth.toml"), mouth(&other)?)?;
+        assert_eq!(told(&["voice"])?, []);
+
+        // The author of the mod has to hear of a mouth that is older than the recording beside it.
+        fs::write(voice.join("word.mouth.toml"), mouth(&stock)?)?;
+        let faults = mistakes(&open(root, &["voice"])?.host.session.base().library);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert_eq!((&*faults[0].file, faults[0].line), ("mods/voice/word.mouth.toml", 1));
+        assert!(faults[0].fix.contains("agentengine mouths mods/voice/word.wav"), "{faults:?}");
+        // Nobody has the source of a pack.
+        fs::create_dir(root.join("out"))?;
+        crate::mods::pack(&voice, &root.join("out/voice.mod"))?;
+        fs::remove_dir_all(&voice)?;
+        fs::rename(root.join("out/voice.mod"), root.join("mods/voice.mod"))?;
+        assert_eq!(mistakes(&open(root, &["voice"])?.host.session.base().library), []);
+        Ok(())
+    }
+
+    #[test]
+    fn a_mod_with_a_broken_mouth_or_table_of_surfaces_is_refused() -> Result {
+        let folder = folder()?;
+        let bad = install(folder.path(), "bad")?;
+        fs::create_dir(bad.join("acoustics"))?;
+        let many = format!("keys = '{}'", vec!["0 aa"; 65_537].join(","));
+        for (file, text) in [
+            ("word.mouth.toml", "keys = '0 aa, nan sil'"),
+            ("word.mouth.toml", "keys = '0 aa, inf sil'"),
+            ("word.mouth.toml", "keys = '1 aa, .5 sil'"),
+            ("word.mouth.toml", "keys = ''"),
+            ("word.mouth.toml", &many),
+            ("word.mouth.toml", &format!("# {}\nkeys = '0 aa'", "x".repeat(1 << 20))),
+            ("acoustics/absorption.toml", "stone = [0, 0, 0, 2]"),
+        ] {
+            fs::write(bad.join(file), text)?;
+            let fault = open(folder.path(), &["bad"]).err().expect(file);
+            assert_eq!(fault.file, format!("mods/bad/{file}"), "{fault}");
+            assert!(!fault.fix.is_empty(), "{fault}");
+            fs::remove_file(bad.join(file))?;
+        }
+        open(folder.path(), &["bad"]).map(drop)
+    }
 }
 
 #[cfg(feature = "multiplayer")]

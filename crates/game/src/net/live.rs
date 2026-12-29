@@ -314,9 +314,10 @@ impl<G: Multiplayer> Room<G> {
         play: bool,
         #[cfg(feature = "voice")] player: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let identity::Setup { base, settings, content } = identity::open::<G>(folder)?;
-        let session =
+        let identity::Setup { base, settings, content, without_mods } = identity::open::<G>(folder)?;
+        let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
+        identity::tell(&mut session, without_mods);
         let mut room = Authority::new(&session)?;
         if !play {
             room.dedicated();
@@ -463,6 +464,38 @@ mod tests {
             assert_eq!(library.texts("tuning")?[0].2, "points = 1");
             library.reload();
             assert_eq!(*library.takes("hit"), ["hit-1.wav"]);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mods")]
+    #[test]
+    fn a_room_is_the_plain_game_and_tells_a_player_whose_mods_are_on() -> Result {
+        use crate::mods::{Choice, Selection};
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("mods/loud/tuning"))?;
+        std::fs::write(dir.path().join("mods/loud/mod.toml"), "name = 'loud'\nversion = '1.0.0'\ngame = 'line'")?;
+        std::fs::write(dir.path().join("mods/loud/tuning/points.toml"), "points = 9")?;
+        for names in [&["loud"][..], &[]] {
+            let choices = Selection { active: names.iter().map(|name| Choice::files(*name)).collect() };
+            let menu = crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)?;
+            assert_eq!(menu.file_mods().len(), names.len());
+            assert_eq!(identity::open::<Line>(dir.path())?.without_mods.is_some(), !names.is_empty());
+            let menu = crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)?;
+            let room = Room::<Line>::host_in(dir.path(), 7, None, Route::local(), true)?;
+            let session = &room.host.session;
+            assert!(session.base().library.texts("tuning")?.is_empty());
+            let log = session.log(Tick(0));
+            assert_eq!(log.iter().filter(|(_, line)| line.to_string().contains("plain game")).count(), names.len());
+            assert_eq!(session.without_mods.is_some(), !names.is_empty());
+            drop(menu);
+            // A guest comes from a page of the game with its mods too.
+            let mut room = room;
+            let menu = crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)?;
+            let guest = crate::net::tests::live::pair(&mut room, dir.path())?;
+            let notice = guest.host.session.notice();
+            assert_eq!(notice.is_some_and(|text| text.contains("plain game")), !names.is_empty());
+            drop(menu);
         }
         Ok(())
     }
