@@ -10,6 +10,10 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
+mod cores;
+mod team;
+pub use team::{Team, alone, together};
+
 /// Run `work` for each item on the pool. Results come back in item order.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(feature = "table-scopes")]
@@ -32,9 +36,10 @@ pub fn attempt<T>(work: impl FnOnce() -> T) -> Option<T> {
     ATTEMPTS.set(ATTEMPTS.get() - 1);
     result.ok()
 }
-/// Whether a panic on this thread ends in [`attempt`]. A panic hook can ask.
+/// Whether a panic on this thread ends in [`attempt`], also when the thread belongs to a [`Team`] that works for
+/// another one. A panic hook can ask.
 pub fn attempting() -> bool {
-    ATTEMPTS.get() > 0
+    ATTEMPTS.get() > 0 || team::caught()
 }
 
 /// A job started on one tick and collected on a fixed later tick, so the
