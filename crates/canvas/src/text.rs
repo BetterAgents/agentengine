@@ -142,6 +142,10 @@ impl Atlas {
             row: 0,
         }
     }
+    /// Whether it belongs to an untrusted font.
+    pub fn is_untrusted(&self) -> bool {
+        self.owner.is_some()
+    }
     /// Copy rows of `pitch` bytes, from the last to the first if it is negative.
     fn put(&mut self, pixels: &[u8], w: usize, h: usize, pitch: i32) -> Option<Rect2> {
         if w + 2 > self.side {
@@ -244,6 +248,9 @@ pub struct Fonts {
     slots: HashMap<Key, Option<Slot>>,
     /// Glyphs of untrusted fonts that cannot be drawn.
     refused: HashMap<Key, Fault>,
+    /// Whether somebody tells the start of each picture, and whether a glyph has to wait for a later one.
+    counted: bool,
+    late: bool,
     pub atlases: Vec<Atlas>,
 }
 // SAFETY: FreeType's handles are raw pointers, but a library may be used by any thread as long as
@@ -280,6 +287,8 @@ impl Fonts {
             rtl_runs: Vec::new(),
             slots: HashMap::new(),
             refused: HashMap::new(),
+            counted: false,
+            late: false,
             atlases: Vec::new(),
         };
         fonts.add(Arc::from(include_bytes!("../assets/symbols.ttf").as_slice()), 0)?;
@@ -348,7 +357,14 @@ impl Fonts {
                 }
                 true
             });
-            self.untrusted().for_each(safe::Face::refill);
+            let counted = self.counted;
+            for face in self.untrusted() {
+                face.empty();
+                // Who tells each picture may throw pages away at any of them.
+                if !counted {
+                    face.refill();
+                }
+            }
             self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         } else if self.scale != level {
             self.slots.retain(|key, _| active(key.level));
@@ -362,10 +378,23 @@ impl Fonts {
         })
     }
     pub(super) fn prepare(&mut self, scale: f32, canvases: &[&Canvas]) {
-        self.untrusted().for_each(safe::Face::next_picture);
+        if !self.counted {
+            self.untrusted().for_each(safe::Face::next_picture);
+        }
         if self.scale != quantize(scale) {
             self.begin_frame(scale, canvases)
         }
+    }
+    /// Start a picture that is made of several canvases. Untrusted fonts may draw a little more for each picture, and
+    /// without this every tessellation counts as one.
+    pub fn next_picture(&mut self) {
+        self.counted = true;
+        self.untrusted().for_each(safe::Face::next_picture);
+    }
+    /// Whether a glyph became a box since the last question only because its font had too much to draw at once. Draw
+    /// the text again in a later picture.
+    pub fn take_late(&mut self) -> bool {
+        std::mem::take(&mut self.late)
     }
     pub fn shape_cache_stats(&self) -> (usize, u64) {
         (self.cache.len(), self.cache.hits)
@@ -813,11 +842,12 @@ impl Fonts {
             return Ok(*slot);
         }
         let Face::Untrusted(face) = self.face(key.font)? else { return self.lookup(key) };
-        if face.can_draw()
-            && !self.refused.contains_key(&key)
-            && let Ok(slot) = self.lookup(key)
-        {
-            return Ok(slot);
+        let (can_draw, is_late) = (face.can_draw(), face.is_late());
+        if !self.refused.contains_key(&key) {
+            self.late |= is_late;
+            if can_draw && let Ok(slot) = self.lookup(key) {
+                return Ok(slot);
+            }
         }
         let (font, id) = self.scalar(SYMBOLS, '□')?;
         self.lookup(Key { font, id, ..key })

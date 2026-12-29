@@ -80,6 +80,8 @@ fn scan(folder: &Path) -> Result<Sources> {
                         | "bin"
                         | "npy"
                         | "cube"
+                        | "ttf"
+                        | "otf"
                 ) {
                     continue;
                 }

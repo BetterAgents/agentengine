@@ -329,7 +329,7 @@ fn fit(layers: &[Arc<Layer>]) -> Result<()> {
 /// `more/models/fox.glb` also hides `models/fox.glb`.
 fn overrides(layers: &[Arc<Layer>]) -> Vec<Fault> {
     let mut hints = Vec::new();
-    for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Echo, Kind::Texture] {
+    for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Echo, Kind::Texture, Kind::Font] {
         let files: Vec<_> =
             layers.iter().map(|layer| (&*layer.active.manifest.name, layer.assets.list(kind, ""))).collect();
         let mut owners = BTreeMap::<&str, (&str, &str)>::new();

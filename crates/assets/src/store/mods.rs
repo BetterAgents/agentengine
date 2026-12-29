@@ -32,6 +32,8 @@ const SECONDS: f64 = 1200.;
 const RATE: f64 = 30.;
 /// Steps for all those keys: one for each channel, and those from each node up to the top.
 const STEPS: f64 = 134_217_728.;
+/// What a font takes beside its file: its tables again, and pages for its letters.
+const LETTERS: usize = 4 << 20;
 /// Bytes in a name inside a model.
 const NAME: usize = 256;
 /// Objects in the description of one asset. The largest of them takes fewer bytes than `OBJECT`.
@@ -141,10 +143,14 @@ impl Assets {
             file.as_str(),
             "mod.toml" | "cargo.toml" | "rust-toolchain.toml" | "mod-api.json" | "manifest.json" | "package.json"
         ) || matches!(
-            file.rsplit('.').next(),
-            Some("svg" | "wgsl" | "glsl" | "spv" | "ttf" | "otf" | "ttc" | "woff" | "woff2" | "wasm" | "pem" | "key")
+            file.rsplit_once('.').map(|(_, ending)| ending),
+            Some(
+                "svg" | "motion" | "echo" | "wgsl" | "glsl" | "spv" | "ttc" | "woff" | "woff2" | "wasm" | "pem" | "key"
+            )
         ) {
-            return Err(bad("manifests, keys, code, shaders, fonts and SVG are not mod assets").at(path, 0));
+            let cause = "manifests, keys, code, shaders, SVG, .motion, .echo and fonts other than TTF and OTF are not \
+                mod assets";
+            return Err(bad(cause).at(path, 0));
         }
         Ok(())
     }
@@ -307,6 +313,7 @@ fn validate_path(path: &str, kind: Kind) -> Result<()> {
         Kind::Numbers => matches!(ext, "npy" | "cube") || path.starts_with("heights/") && ext == "png",
         Kind::Echo => ext == "wav" && path.starts_with("echo/"),
         Kind::Sound => matches!(ext, "qoa" | "ogg") || ext == "wav" && !path.starts_with("echo/"),
+        Kind::Font => matches!(ext, "ttf" | "otf"),
         Kind::Texture => inside.is_some() || matches!(ext, "png" | "jpeg" | "jpg" | "webp" | "dds" | "atlas" | "array"),
         _ => false,
     };
@@ -380,6 +387,14 @@ fn check_asset(
             if header != b"null" || std::str::from_utf8(data).is_err() {
                 return Err(bad("invalid UTF-8 text asset"));
             }
+        }
+        // Whoever shows the font reads its outlines and rules, with limits of its own.
+        Kind::Font => {
+            if header != b"null" {
+                return Err(bad("unexpected description of a font"));
+            }
+            crate::font::check(data)?;
+            charge(data.len() + LETTERS)?;
         }
         Kind::Sound => {
             let sound: Sound = metadata(header, charge)?;
@@ -1153,6 +1168,39 @@ mod tests {
         for kind in [Kind::Font, Kind::Pieces, Kind::PiecePage] {
             problem(one("a.txt", kind, &text));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_font_is_whole_and_its_tables_do_not_overlap() -> Result<()> {
+        let tags = [b"cmap", b"head", b"hhea", b"hmtx", b"maxp", b"glyf", b"loca"];
+        // The checksum of zeros is zero.
+        let font = |count: usize, start: usize, length: usize| {
+            let mut file = [b"\0\x01\0\0".as_slice(), &(count as u16).to_be_bytes(), &[0; 6]].concat();
+            for i in 0..count {
+                file.extend(tags[i % tags.len()]);
+                file.extend([0, start, length].map(|n| (n as u32).to_be_bytes()).concat());
+            }
+            file.resize(file.len() + 1024, 0);
+            file
+        };
+        let cooked = |file: Vec<u8>| blob::pack(&(), file);
+        read(one("a.ttf", Kind::Font, &cooked(font(7, 124, 1024 / 7))?))?;
+        assert!(problem(one("a.ttf", Kind::Font, &cooked(font(60_000, 960_012, 1024))?)).cause.contains("overlap"));
+        assert!(problem(one("a.otf", Kind::Font, &cooked(font(6, 108, 100))?)).cause.contains("`loca`"));
+        assert!(problem(one("a.ttf", Kind::Font, &cooked(vec![0; 100])?)).cause.contains("not a TrueType"));
+        problem(one("a.ttf", Kind::Font, &blob::pack(&json!({}), font(7, 124, 1024 / 7))?));
+        for path in ["a.ttc", "a.woff2", "a.txt"] {
+            problem(one(path, Kind::Font, &cooked(font(7, 124, 1024 / 7))?));
+        }
+        // Each takes some memory for its letters, so there cannot be thousands.
+        let data = cooked(font(7, 124, 1024 / 7))?;
+        let many = |count: usize| {
+            let assets = (0..count).map(|i| (format!("{i}.ttf"), entry(Kind::Font, &data))).collect();
+            pack(&manifest_text(&Manifest { assets }).unwrap(), &data)
+        };
+        read(many(100))?;
+        assert!(problem(many(130)).cause.contains("512"));
         Ok(())
     }
 
