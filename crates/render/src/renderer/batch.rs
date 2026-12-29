@@ -58,6 +58,8 @@ pub struct Object {
     pub multimesh: Option<Arc<Vec<Instance>>>,
     /// The copies as the card takes them, for as long as they stay as they are.
     pub(super) rows: OnceLock<Arc<super::world::Rows>>,
+    /// How much the copies stretch their mesh, for as long.
+    pub(super) stretches: OnceLock<Arc<super::world::sun::Stretches>>,
     /// Copies that changed and are not on the card yet.
     pub changed: Vec<std::ops::Range<usize>>,
     /// Draws an older mesh until the node's own is ready.
@@ -272,6 +274,9 @@ impl Batch {
                 if let Some(old) = known.filter(|o| o.pose == pose).and_then(|o| o.rows.get()) {
                     rows.get_or_init(|| old.clone());
                 }
+                let same =
+                    known.filter(|o| o.multimesh.as_ref().zip(multi.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)));
+                let stretches = same.map(|o| o.stretches.clone()).unwrap_or_default();
                 let mut passes: Vec<_> = (0..mesh.surfaces().len()).map(|i| node.surface_material(mesh, i)).collect();
                 loop {
                     let indices = passes.iter().map(|m| m.map(&mut material)).collect();
@@ -286,6 +291,7 @@ impl Batch {
                         mesh: key,
                         multimesh: multi.clone(),
                         rows: rows.clone(),
+                        stretches: stretches.clone(),
                         changed: vec![],
                         waiting: stream.deferred.contains_key(&id),
                         materials: indices,
@@ -492,6 +498,7 @@ impl Batch {
                             }
                             if !src.changed.is_empty() {
                                 src.rows = OnceLock::new();
+                                src.stretches = OnceLock::new();
                                 if node.bounds.is_none() {
                                     src.aabb = multimesh_bounds(mesh, active);
                                 }
