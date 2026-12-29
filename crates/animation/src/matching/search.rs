@@ -159,12 +159,15 @@ impl Motions {
 
     /// As [`Self::choose`]. From a stand each step costs more in the feet and hips than a slow path
     /// can win back. If the best row all but ignores a wish that moves, take one that answers it.
-    pub(super) fn answer(&self, query: &[i16; 32], current: Option<u32>, wish: &Wish) -> Option<u32> {
+    /// To find that there is none takes a look at every row, so `insist` says when it is worth it.
+    pub(super) fn answer(&self, query: &[i16; 32], current: Option<u32>, wish: &Wish, insist: bool) -> Option<u32> {
         let stop = wish.stops();
         let best = self.choose(query, current, stop)?;
         let (wanted, path) = (wish.second(), wish.path.is_some());
         let (asked, end) = (wanted.length(), self.second(best as usize));
-        if !stop && end.length() < 0.25 * asked && miss(end, wanted, path) > 0.75 * asked {
+        if insist && !stop && end.length() < 0.25 * asked && miss(end, wanted, path) > 0.75 * asked {
+            #[cfg(test)]
+            INSISTS.set(INSISTS.get() + 1);
             return self.nearest(query, current, |i| miss(self.second(i), wanted, path) < 0.5 * asked).or(Some(best));
         }
         Some(best)
@@ -182,7 +185,11 @@ impl Motions {
     // Where a row leads in a second, in its own space: to the side, the turn at a metre's reach, back.
     fn second(&self, i: usize) -> Vec3 {
         let start = &self.frames[i];
-        let end = self.frames[i..].iter().take(31).take_while(|row| row.clip == start.clip).last().unwrap_or(start);
+        // The clips lie one after the other, so only near the end of one the rows have to be counted.
+        let whole = self.frames.get(i + 30).filter(|row| row.clip == start.clip);
+        let end = whole.unwrap_or_else(|| {
+            self.frames[i..].iter().take(31).take_while(|row| row.clip == start.clip).last().unwrap_or(start)
+        });
         let step = space::turn(Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw)), end.root - start.root);
         Vec3::new(step.x, end.yaw - start.yaw, step.z)
     }
@@ -334,4 +341,5 @@ fn the_spring_halves_the_error_at_a_fifth_of_a_second() {
 #[cfg(test)]
 thread_local! {
     pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static INSISTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

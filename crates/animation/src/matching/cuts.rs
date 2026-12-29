@@ -345,7 +345,8 @@ pub(crate) fn step(
         time.tick
     };
     let (new_wish, was_stopped) = changed(playing, &wish);
-    let due = new_wish || tick % EVERY == time.entity.index() as u64 % EVERY;
+    let turn = tick % EVERY == time.entity.index() as u64 % EVERY;
+    let due = new_wish || turn;
     let once = playing.once || matched.once;
     // Never select a tail row. While its anchor is still playing, use the
     // actual pose for the query and discount the anchor for continuity.
@@ -378,7 +379,7 @@ pub(crate) fn step(
                         .is_some_and(|cut| set.quiet(matched.clips[usize::from(cut.clip)].row(cut.time), i, 32))
             });
         let seed = if !stop && new_wish { current } else { anchor.or(current) }.map(|i| i as u32);
-        let next = set.answer(&query, seed, &wish);
+        let next = set.answer(&query, seed, &wish, turn || was_stopped);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
         // a brake at full speed or play only the first beat of a stationary gesture.
         let replay = |next: u32| {

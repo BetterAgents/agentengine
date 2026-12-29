@@ -1199,3 +1199,22 @@ fn a_stationary_tail_keeps_its_gesture_and_beats_and_can_leave_on_a_wish() {
     assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
     assert!(world.global(who).origin.z < 0.);
 }
+
+#[test]
+fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = walks();
+    set.clips.truncate(1);
+    set.frames.truncate(121);
+    set.features.truncate(121);
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let insists = &super::search::INSISTS;
+    insists.set(0);
+    for tick in 0..60 {
+        // Nobody's aim is quite the same twice.
+        go(&mut world, &lib, who, tick, DT, 1. + 0.01 * (tick % 2) as f32);
+    }
+    // The first one belongs to the new wish.
+    assert!((10..=11).contains(&insists.get()), "{}", insists.get());
+}
