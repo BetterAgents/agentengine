@@ -537,6 +537,41 @@ impl Cursor {
         left.saturating_mul(ONE).saturating_sub(read)
     }
 
+    /// A fixed step tells us exactly which source frames this block needs.
+    /// Borrow one forward run where possible. The ordinary reader handles
+    /// turns, loop boundaries, the tail and streaming sources.
+    pub(crate) fn clip_block(&mut self, source: &Source, output: &mut [Frame], step: u64) -> bool {
+        let Data::Samples(clip) = &source.data else { return false };
+        if self.reverse || clip.mode == LoopMode::Backward || self.tail != 0 || output.is_empty() {
+            return false;
+        }
+        let count = self.needed(output.len(), step);
+        let Some(input) = clip.frames[..clip.end].get(self.index as usize..).and_then(|run| run.get(..count)) else {
+            return false;
+        };
+        // Once four new samples are available the cubic window is simply
+        // a slice. At the start it also contains samples from the last call.
+        let [a, b, c, d] = self.history;
+        let window = |n| match &input[..n] {
+            [] => [a, b, c, d],
+            &[x] => [b, c, d, x],
+            &[x, y] => [c, d, x, y],
+            &[x, y, z] => [d, x, y, z],
+            &[.., w, x, y, z] => [w, x, y, z],
+        };
+        let mut phase = if self.started { self.fraction } else { ONE };
+        for frame in output {
+            Self::cubic(frame, window((phase / ONE) as usize), phase % ONE);
+            phase += step;
+        }
+        self.index += count as i64;
+        self.block = ((self.block as usize + count) % 128) as u8;
+        self.started = true;
+        self.history = window(count);
+        self.fraction = phase - count as u64 * ONE;
+        true
+    }
+
     /// 16.16 phase and four-point cubic interpolation with two frames of latency.
     pub fn sample(&mut self, source: &mut Source, step: u64) -> Option<Frame> {
         while !self.started || self.fraction >= ONE {
@@ -555,20 +590,73 @@ impl Cursor {
             self.history.rotate_left(1);
             self.history[3] = next;
         }
-        let t = self.fraction as f32 / ONE as f32;
+        let mut frame = [0.; 2];
+        Self::cubic(&mut frame, self.history, self.fraction);
         self.fraction += step;
+        Some(frame)
+    }
+
+    #[inline]
+    fn cubic(out: &mut Frame, [a, b, c, d]: [Frame; 4], phase: u64) {
+        let t = phase as f32 / ONE as f32;
         let h11 = t * t * (t - 1.);
         let z = t * t - h11;
-        let [a, b, c, d] = self.history;
-        Some(std::array::from_fn(|i| {
-            b[i] + (c[i] - b[i]) * (z - h11) + ((c[i] - a[i]) * (t - z) + (d[i] - b[i]) * h11) * 0.5
-        }))
+        for (i, sample) in out.iter_mut().enumerate() {
+            *sample = b[i] + (c[i] - b[i]) * (z - h11) + ((c[i] - a[i]) * (t - z) + (d[i] - b[i]) * h11) * 0.5;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_blocks_match_single_samples_through_turns_seeks_and_step_changes() {
+        let data = (0..1024).map(|i| [(i % 13) as f32 / 23., (i % 71) as f32 / -79.]).collect::<Vec<_>>();
+        let clip = Clip::generated(48000, data).unwrap();
+        for mode in [LoopMode::Disabled, LoopMode::Forward, LoopMode::PingPong, LoopMode::Backward] {
+            let clip = clip.clone().looping(mode, 19, 641).unwrap();
+            let (mut source, mut reference) = (Source::from(clip.clone()), Source::from(clip));
+            let (mut block, mut single) = (Cursor::default(), Cursor::default());
+            let mut out = [[0.; 2]; 512];
+            for (i, (n, step)) in [
+                (1, 1),
+                (3, ONE / 2),
+                (127, ONE),
+                (512, ONE),
+                (4, ONE + 1),
+                (11, ONE * 3 / 2),
+                (288, ONE * 2),
+                (19, ONE / 3),
+                (2, ONE * 256),
+                (1, 1),
+                (512, ONE),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i == 5 {
+                    block.seek(&mut source, 20. / 48000.);
+                    single.seek(&mut reference, 20. / 48000.);
+                }
+                let fast = block.clip_block(&source, &mut out[..n], step);
+                if i == 3 && mode != LoopMode::Backward {
+                    assert!(fast);
+                }
+                for &frame in &out[..n] {
+                    let got = if fast { Some(frame) } else { block.sample(&mut source, step) };
+                    let expected = single.sample(&mut reference, step);
+                    assert_eq!(got.map(|f| f.map(f32::to_bits)), expected.map(|f| f.map(f32::to_bits)), "{mode:?} {i}");
+                    if got.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!((block.index, block.block, block.reverse), (single.index, single.block, single.reverse));
+                assert_eq!((block.fraction, block.history, block.tail), (single.fraction, single.history, single.tail));
+            }
+        }
+    }
 
     #[test]
     fn a_refill_must_cover_missed_frames_before_a_prefetch_is_ready() {

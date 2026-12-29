@@ -212,6 +212,21 @@ fn stall(score: Vec<Music>) {
 }
 
 #[test]
+fn a_filter_flushes_only_subnormal_samples() {
+    use crate::dsp::{Coeff, Filter};
+    let mut filter = Filter::default();
+    filter.configure(Coeff::SAME, 0);
+    filter.reset_history([-0.; 2]);
+    let normal = f32::MIN_POSITIVE;
+    let tiny = f32::from_bits(1);
+    let last = f32::from_bits(normal.to_bits() - 1);
+    let mut frames = [[-0., 0.], [tiny, -tiny], [-last, last], [normal, -normal]];
+    filter.apply(&mut frames);
+    let expected = [[-0., 0.], [0.; 2], [0.; 2], [normal, -normal]];
+    assert_eq!(frames.map(|f| f.map(f32::to_bits)), expected.map(|f| f.map(f32::to_bits)));
+}
+
+#[test]
 fn filter_tail_decays_to_zero() {
     use crate::dsp::{Coeff, Filter};
     for coeff in [Coeff::low(48000, LowPass { cutoff_hz: 960., ..Default::default() }), Coeff::shelf(48000, 5000., 0.1)]

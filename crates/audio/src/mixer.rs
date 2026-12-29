@@ -539,7 +539,7 @@ impl Voice {
         self.handle.position.store(u64::MAX, Ordering::Relaxed);
     }
     /// The whole block, with a beginning or an end somewhere in it.
-    fn run(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around) -> bool {
+    fn run(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around, scratch: &mut [Frame]) -> bool {
         let n = output.len();
         let end = self.end.map_or(n, |(.., end)| end.min(n));
         if self.stopping && self.gain.left == 0 {
@@ -568,7 +568,7 @@ impl Voice {
         let [one, other] = sent;
         if end > from {
             let rooms = [&mut one[from..end], &mut other[from..end]];
-            if !self.mix(&mut output[from..end], rooms, around) {
+            if !self.mix(&mut output[from..end], rooms, around, scratch) {
                 return false;
             }
         }
@@ -579,11 +579,11 @@ impl Voice {
                 return false;
             }
             self.stop(Some(when), (fade * around.rate as f32) as usize);
-            return self.mix(&mut output[end..], [&mut one[end..], &mut other[end..]], around);
+            return self.mix(&mut output[end..], [&mut one[end..], &mut other[end..]], around, scratch);
         }
         true
     }
-    fn mix(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around) -> bool {
+    fn mix(&mut self, output: &mut [Frame], sent: [&mut [f32]; ROOMS], around: Around, scratch: &mut [Frame]) -> bool {
         let Around { rate, listener, bus } = around;
         if self.paused && self.gain.left == 0 {
             return !self.stopping;
@@ -631,55 +631,37 @@ impl Voice {
         if self.filtered {
             self.muffle.configure(air.filter(rate), BLOCK as u32);
         }
-        let source = self.source.rate;
-        let mut pitch = self.pitch;
-        if pitch.left == 0 && !self.source.is_live() {
-            // The original constant-step loop, including the common case of
-            // unity pitch. No interpolation or rate arithmetic per sample.
-            let step = Cursor::step(source, p.pitch * pitch.current(), rate);
-            return self.samples(output, sent, |_| step);
+        // A pause or stop can shorten a block. Advance the source only
+        // as far as the gain will run, including the last frame of a fade.
+        let n = if self.stopping || self.paused { self.gain.left.min(output.len()) } else { output.len() };
+        let frames = self.read(&mut scratch[..n], rate);
+        let samples = &mut scratch[..frames];
+        if self.filtered {
+            self.muffle.apply(samples);
         }
-        let playing = if self.source.is_live() {
-            self.samples(output, sent, |cursor| cursor.live_step(source, p.pitch * pitch.next(), rate))
-        } else {
-            self.samples(output, sent, |_| Cursor::step(source, p.pitch * pitch.next(), rate))
-        };
-        self.pitch = pitch;
-        playing
-    }
-
-    fn samples(
-        &mut self,
-        output: &mut [Frame],
-        sent: [&mut [f32]; ROOMS],
-        mut step: impl FnMut(&mut Cursor) -> u64,
-    ) -> bool {
-        let heard = !self.sent.silent() || self.sent.target != [0.; 2];
-        let [one, other] = sent;
-        // Only a pause or stop can shorten this block. Each sample below
-        // advances the gain exactly once, so choose the extent up front.
-        let n = if self.stopping || self.paused { self.gain.left } else { output.len() };
-        for ((out, one), other) in output.iter_mut().zip(one).zip(other).take(n) {
-            let step = step(&mut self.cursor);
-            let Some(mut frame) = self.cursor.sample(&mut self.source, step) else {
-                return false;
-            };
-            if self.filtered {
-                frame = self.muffle.process(frame);
-            }
-            if heard {
+        if !self.sent.silent() || self.sent.target != [0.; 2] {
+            let [one, other] = sent;
+            for ((frame, one), other) in samples.iter().zip(one).zip(other) {
                 let middle = 0.5 * (frame[0] + frame[1]);
                 let sent = self.sent.next();
                 *one += middle * sent[0];
                 *other += middle * sent[1];
             }
+        }
+        for frame in samples.iter_mut() {
             let gain = self.gain.next();
-            let mut value = [frame[0] * gain[0], frame[1] * gain[1]];
-            if self.player.spatial.is_some() {
-                value = self.shelf.process(value);
-            }
-            out[0] += value[0];
-            out[1] += value[1];
+            frame[0] *= gain[0];
+            frame[1] *= gain[1];
+        }
+        if p.spatial.is_some() {
+            self.shelf.apply(samples);
+        }
+        for (out, frame) in output.iter_mut().zip(samples) {
+            out[0] += frame[0];
+            out[1] += frame[1];
+        }
+        if frames < n {
+            return false;
         }
         if self.paused && self.gain.left == 0 {
             self.begin_live(true);
@@ -689,6 +671,33 @@ impl Voice {
         }
         self.handle.position.store(self.cursor.position(self.source.rate).to_bits(), Ordering::Relaxed);
         !(self.stopping && self.gain.left == 0)
+    }
+
+    fn read(&mut self, output: &mut [Frame], rate: u32) -> usize {
+        let source = self.source.rate;
+        let pitch = self.player.pitch;
+        let live = self.source.is_live();
+        if !live && self.pitch.left == 0 {
+            let step = Cursor::step(source, pitch * self.pitch.current(), rate);
+            if self.cursor.clip_block(&self.source, output, step) {
+                return output.len();
+            }
+            return Self::fill(output, || self.cursor.sample(&mut self.source, step));
+        }
+        Self::fill(output, || {
+            let ratio = pitch * self.pitch.next();
+            let step =
+                if live { self.cursor.live_step(source, ratio, rate) } else { Cursor::step(source, ratio, rate) };
+            self.cursor.sample(&mut self.source, step)
+        })
+    }
+
+    fn fill(output: &mut [Frame], mut sample: impl FnMut() -> Option<Frame>) -> usize {
+        for (i, frame) in output.iter_mut().enumerate() {
+            let Some(value) = sample() else { return i };
+            *frame = value;
+        }
+        output.len()
     }
 }
 
@@ -980,7 +989,9 @@ impl Mixer {
             let dest = &mut self.buses[voice.player.bus].frames[..n];
             let [one, other] = &mut *self.rooms;
             let around = Around { rate: self.rate, listener: self.listener, bus: through[voice.player.bus] };
-            if voice.run(dest, [&mut one.input[..n], &mut other.input[..n]], around) {
+            // The master replaces the whole output below. Until then each
+            // voice can use it for the samples it feeds to the buses and rooms.
+            if voice.run(dest, [&mut one.input[..n], &mut other.input[..n]], around, block) {
                 index += 1;
             } else {
                 self.retire(index);
