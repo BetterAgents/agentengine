@@ -691,7 +691,13 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 /// are not ours. Failing to clean up is no reason to fail.
 fn sweep(out: &Path, blobs: &Path, manifest: &Manifest) {
     let used: BTreeSet<&str> = manifest.assets.values().map(|e| e.blob.as_str()).collect();
-    let spare = |name: &str| store::is_blob(name) && !used.contains(name);
+    // Only an old, otherwise unused blob needs the local readers' manifests.
+    let readers = std::cell::OnceCell::new();
+    let spare = |name: &str| {
+        store::is_blob(name)
+            && !used.contains(name)
+            && readers.get_or_init(|| crate::assets::retained(out)).as_ref().is_some_and(|live| !live.contains(name))
+    };
     remove_old(blobs, |name| spare(name) || store::left_over(name).is_some_and(store::is_blob));
     remove_old(out, |name| store::left_over(name).is_some_and(|name| ["manifest.json", "state.json"].contains(&name)));
 }
@@ -700,7 +706,7 @@ fn remove_old(folder: &Path, unwanted: impl Fn(&str) -> bool) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let modified = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
         let age = modified.and_then(|time| SystemTime::now().duration_since(time).ok());
-        if unwanted(&entry.file_name().to_string_lossy()) && age.is_some_and(|age| age > Duration::from_secs(3600)) {
+        if age.is_some_and(|age| age > Duration::from_secs(3600)) && unwanted(&entry.file_name().to_string_lossy()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
