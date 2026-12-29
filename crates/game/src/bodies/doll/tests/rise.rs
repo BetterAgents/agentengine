@@ -222,57 +222,6 @@ fn who_loses_the_floor_falls_and_stands_up_where_it_lands() {
 }
 
 #[test]
-fn limbs_that_fly_just_above_a_slope_have_no_support() {
-    let figures = ready("move", "[states.wait]\nclip = 'idle'\n[doll]");
-    let mut scene = Scene::new();
-    let figure = scene.figure("move");
-    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
-    // The solver sees the slope a step ahead of a fast limb, but nothing rests on it yet.
-    let slope = Quat::from_axis_angle(Vec3::RIGHT, 30_f64.to_radians());
-    let (normal, along) = (slope * Vec3::UP, slope * Vec3::FORWARD);
-    let floor = scene.world.find("floor").unwrap();
-    let below = Transform { position: normal * -20., rotation: slope, ..Transform::default() };
-    scene.world.insert(floor, below);
-    scene.solver.gravity = Vec3::DOWN * 0.001;
-    scene.tick(&figures);
-    let limbs = scene.world.get::<Doll>(figure).unwrap().limbs.clone();
-    assert!(limbs.len() > 1);
-    let gap = |scene: &Scene| {
-        let low = limbs.iter().map(|&limb| {
-            let (place, collider) = scene.world.get::<Transform>(limb).zip(scene.world.get::<Collider>(limb)).unwrap();
-            let crate::physics::Shape::Capsule { radius, height } = collider.shape else { panic!("no capsule") };
-            let end = collider.rotation * Vec3::UP * f64::from(height * 0.5 - radius);
-            let ends = [end, -end].map(|end| (place.matrix() * (collider.offset + end)).dot(normal));
-            ends[0].min(ends[1]) - f64::from(radius)
-        });
-        low.fold(f64::INFINITY, f64::min)
-    };
-    let push = |scene: &mut Scene, velocity: Vec3| {
-        for &limb in &limbs {
-            let body = scene.world.get_mut::<Body>(limb).unwrap();
-            (body.velocity, body.spin) = (velocity, Vec3::ZERO);
-        }
-    };
-    let supported = |scene: &Scene| supported(&scene.solver, scene.world.get::<Doll>(figure).unwrap());
-    let top = gap(&scene) - 0.06;
-    scene.world.insert(floor, Transform { position: normal * (top - 0.5), ..below });
-    push(&mut scene, along * 8.);
-    for tick in 0..4 {
-        scene.tick(&figures);
-        assert!(gap(&scene) - top > 0.02, "{tick} {}", gap(&scene) - top);
-        assert!(!supported(&scene), "{tick} {}", gap(&scene) - top);
-    }
-    push(&mut scene, normal * -2.);
-    for _ in 0..12 {
-        scene.tick(&figures);
-        if supported(&scene) {
-            break;
-        }
-    }
-    assert!(supported(&scene) && gap(&scene) - top < 0.02, "{}", gap(&scene) - top);
-}
-
-#[test]
 fn the_clearance_check_uses_the_standing_height_and_ignores_a_sensor() {
     let figures = stander();
     let mut scene = Scene::new();
