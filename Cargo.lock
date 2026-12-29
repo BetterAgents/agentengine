@@ -233,12 +233,14 @@ dependencies = [
  "blake3",
  "getrandom 0.4.4",
  "png",
+ "semver",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
  "wgpu",
  "winit",
+ "zstd",
 ]
 
 [[package]]

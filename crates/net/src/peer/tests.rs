@@ -1182,12 +1182,12 @@ mod chat {
             let sent = conn.stats().frame_tx.datagram;
             pipe.datagram(first.clone())?;
             let accepted = (0..512).filter(|_| speech.send(&voice)).count();
-            let reserved = if capacity == 16_000 { 10 * (DATAGRAM + descriptor) } else { 16_000 };
+            let reserved = if capacity == 16_000 { 11 * (DATAGRAM + descriptor) } else { 16_000 };
             let expected = (capacity - first.len() - descriptor - reserved) / (voice.len() + descriptor);
             assert_eq!(accepted, expected);
             assert!(accepted > 0 && accepted < 512);
             let count = reserved / (DATAGRAM + descriptor);
-            assert!(count >= 10);
+            assert!(count >= 11);
             for _ in 0..count {
                 pipe.datagram(snapshot.clone())?;
             }

@@ -1,6 +1,8 @@
 use crate::{LampShadow, Light, Material, Mesh, Pose};
 use agentengine_core::{Aabb, Color, Fault, Result, Transform3D};
 use std::{
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     ops::{Index, IndexMut},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -221,6 +223,27 @@ pub struct NodeId {
     index: usize,
     serial: u64,
 }
+/// Both numbers of a [`NodeId`] are counters of the scene, so one multiplication spreads them. A large map looks up every
+/// node a few times for a new list.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ById(u64);
+impl Hasher for ById {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b.into()));
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+pub(crate) type NodeMap<T> = HashMap<NodeId, T, BuildHasherDefault<ById>>;
+pub(crate) type NodeSet = HashSet<NodeId, BuildHasherDefault<ById>>;
+
 /// Nodes that enter and leave together. A place behind a door takes priority over open ground.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DrawCell {
@@ -277,8 +300,8 @@ pub struct Scene {
     free: Vec<usize>,
     roots: Vec<NodeId>,
     pub(crate) standby: Option<NodeId>,
-    cells: Option<std::collections::HashMap<NodeId, DrawCell>>,
-    probe_owners: Option<std::collections::HashMap<NodeId, NodeId>>,
+    cells: Option<NodeMap<DrawCell>>,
+    probe_owners: Option<NodeMap<NodeId>>,
     pub(crate) distant: Option<std::sync::Arc<[crate::DistantBlock]>>,
     pub(crate) rooms: Option<std::sync::Arc<Rooms>>,
     pub(crate) blockers: Option<std::sync::Arc<Blockers>>,

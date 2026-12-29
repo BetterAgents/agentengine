@@ -26,7 +26,7 @@ mesh.box.size = [0.2, 3, 4]
 material.color = "#dedbd2"
 
 [entities.slabs]
-at = [[-20, -0.1, 0], [-20, 3.1, 0]]
+at = [[-20, -0.08, 0], [-20, 3.1, 0]]       # The floor lies just above the ground of the new game.
 mesh.box.size = [8.4, 0.2, 4.4]
 material.color = "#dedbd2"
 

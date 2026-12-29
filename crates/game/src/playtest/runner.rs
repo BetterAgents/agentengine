@@ -132,7 +132,8 @@ impl<G: Game> Runner<G> {
         }
     }
     pub fn back_to(&mut self, moment: &Moment<G>) {
-        self.host.session.back_to(&moment.inner);
+        // All runners of a search have the same files.
+        self.host.session.back_to(&moment.inner).unwrap_or_else(|fault| panic!("{fault}"));
         self.host.menu = Menu::default();
         self.hands.clone_from(&moment.hands);
         self.pointer = moment.pointer;

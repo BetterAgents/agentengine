@@ -59,7 +59,7 @@ Keep speech out of logs, state, recordings and reports.
 6. Use `pipe.voice()` on a guest and `switch.voice()` on a playing host. The worker forwards
    directly. Each speaker has a queue of 32 frames. A voice connection adds 8,000 bytes of
    send space and keeps the original 16,000 bytes available to the game. Voice leaves room
-   for a snapshot, a checkpoint and eight sample datagrams, including queue overhead.
+   for a snapshot, a checkpoint and nine sample datagrams, including queue overhead.
    The host accepts 60 packets per guest per second. Ten seconds of continuous
    excess mute that guest for a minute. `RouteStats` counts voice sends, receives, local drops,
    queue evictions and routing restrictions separately from game traffic.

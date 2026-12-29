@@ -19,6 +19,7 @@ Open two copies with `cargo run`. On **This computer**, choose **Host a room** i
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
+A room has the plain game for everybody: [file mods](Mods.md) stay outside, and a player who has any on is told so.
 
 For LAN play each player chooses their private interface. Cycling from **This computer** checks the
 current interfaces, so you can connect to a LAN with the menu already open. For internet play set
@@ -216,8 +217,10 @@ net::message! { struct Used { times: u16 } }
   before it is encoded. `owner_only` sends a field only to that owner and clears it on transfer.
 - `on_spawn` initializes a field once per visible lifetime. `on_change` sends reliable changes, including
   removals. `sample` sends absolute values every third tick, within a budget of eight 1,000-byte packets per
-  guest, and fewer while the link still has earlier ones to send. The owner comes first, then roots waiting
-  longest. `step.cut(entity)` sends a discontinuity reliably.
+  guest, nine while a figure falls, and fewer while the link still has earlier ones to send. The owner comes
+  first, then roots waiting longest. `step.cut(entity)` sends a discontinuity reliably.
+- `speech()` sends what the root says with `step.say`. Its guests hear the voice and see the mouth move, also when they
+  join in the middle of a word. The root of a guest needs no figure for the voice.
 - Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. Hidden targets
   become `None`. Cycles work because all visible roots are created before any references are resolved.
   Use `room.id(host_entity)` for the network number and `room.entity(peer, number)` for a local handle.
@@ -231,6 +234,33 @@ net::message! { struct Used { times: u16 } }
 - `room.join(net::Network::default())?` returns a fresh player number and applies a baseline immediately.
   The host steps the join next. `room.leave(peer)?` clears that connection. A leave before the first step
   produces no membership commands. Run `room.check()?` after exercising either case.
+
+### Figures that go limp
+
+Call `step.limp(...)` on the host and do nothing else. Every guest sees the same body fall, and somebody who
+joins later sees it lie in the same place. This works for the animator on a replicated root and on any part of
+its prefab, one figure for each root.
+
+- Give the guest the same prefab, with the same model, clips and `[doll]` graph. Without them it logs what is
+  missing, shows no fall and stays in the room.
+- A guest creates no limbs and needs no physics for this. The host sends 20 poses a second with the samples of the
+  root while the body moves, then the last one reliably. For a figure of 24 limbs that adds less than 2 kB a second
+  to what its root costs anyway. A body that sleeps adds nothing.
+- The poses of other players' figures share one packet a sample. When more than about ten move at once, each gets
+  its pose less often. On a thin link their poses and the places of other roots become rarer in turn. The own figure
+  and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
+- The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
+  does. Prediction stays paused until the game removes the `Doll` from the figure. Until then the body lies there.
+- After that a guest goes over to what its own animator shows, within 0.15 seconds. The engine advances no clips on
+  a guest.
+- Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
+- Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
+  sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection
+  stalls through the whole fall.
+- Somebody who joins gets every lying body in the first frame of 64 KiB. About 200 of them with 24 limbs fill it, and
+  then nobody can join.
+- A root with more than 888 bytes of sampled fields has no room for a pose. Its figure goes from the start of the fall
+  to the pose at rest at once.
 
 ## Open a live room
 

@@ -16,6 +16,7 @@ mod critic;
 mod digest;
 mod doctor;
 mod eager;
+mod echo;
 mod effect;
 mod engine;
 mod film;
@@ -291,15 +292,18 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         "check" => {
             let types_only = args.flag("--types");
             let model = args.text("--model")?;
+            let graph = args.text("--graph")?;
             let start = Start::read(&mut args)?;
             args.end()?;
             match model {
                 Some(_) if types_only => Err(Problem::usage("`--types` and `--model` do not go together")),
-                Some(name) => check::model(context, &start, &name),
+                Some(name) => check::model(context, &start, &name, graph.as_deref()),
+                None if graph.is_some() => Err(Problem::usage("give `--graph` with `--model`")),
                 None => check::run(context, &start, types_only),
             }
         }
         "cook" => cook::run(context, &mut args),
+        "echo" => echo::run(context, &mut args),
         "motions" | "mouths" => {
             let words: Vec<_> = args.left().into_iter().map(|word| word.text).collect();
             if command == "motions" { motions::run(context, &words) } else { mouths::run(context, &words) }
@@ -345,7 +349,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "net" => net::run(context, &mut args),
         "voice" => voice::run(context, &mut args),
-        "echo" | "mod" => Err(Problem::no(format!("`{command}` is not built yet"))
+        "mod" => Err(Problem::no(format!("`{command}` is not built yet"))
             .fix("see `agentengine help` for the commands available in this build")),
         "describe" if describes_net => net::run(context, &mut Args::new("net", vec!["describe".into()])),
         "playtest" => playtest::run(context, &mut args),
@@ -559,12 +563,18 @@ fn the_sound_of_a_game_reaches_voice_and_its_name_the_others() {
 }
 
 #[test]
-fn reserved_commands_explain_that_they_are_unavailable() {
+fn a_graph_check_needs_the_model_it_will_fit() {
     let mut context = Context::new(PathBuf::new(), None, out::PATIENCE);
-    for command in ["echo", "mod"] {
-        let problem = execute(&mut context, command, Vec::new()).unwrap_err();
-        assert_eq!(problem.kind, Kind::No);
-        assert!(problem.cause.contains(command) && problem.cause.contains("not built yet"));
-        assert!(!problem.fix.is_empty());
-    }
+    let problem = execute(&mut context, "check", vec!["--graph".into(), "walk".into()]).unwrap_err();
+    assert_eq!(problem.kind, Kind::Usage);
+    assert!(problem.cause.contains("--graph") && problem.cause.contains("--model"));
+}
+
+#[test]
+fn a_reserved_command_explains_that_it_is_unavailable() {
+    let mut context = Context::new(PathBuf::new(), None, out::PATIENCE);
+    let problem = execute(&mut context, "mod", Vec::new()).unwrap_err();
+    assert_eq!(problem.kind, Kind::No);
+    assert!(problem.cause.contains("mod") && problem.cause.contains("not built yet"));
+    assert!(!problem.fix.is_empty());
 }

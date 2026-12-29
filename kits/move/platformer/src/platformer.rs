@@ -1921,7 +1921,7 @@ pub mod pilot {
         /// `won` says when it has come to the end: then every call is done at once.
         pub fn new(play: Play<G>, won: fn(&G) -> bool) -> Result<Self> {
             let keys = ["a", "d", "w", "s", "space", "shift"];
-            let tries = Play::new(1)?;
+            let tries = play.another(1)?;
             let (hand, trace) = (Hand::default(), Vec::new());
             Ok(Self { play, keys, tries, won, hand, trace, best: None })
         }

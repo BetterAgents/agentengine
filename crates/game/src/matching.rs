@@ -10,6 +10,8 @@ use std::collections::BTreeSet;
 mod cook;
 #[cfg(not(feature = "packaged"))]
 pub use cook::cook_motions;
+#[cfg(not(feature = "packaged"))]
+pub(crate) use cook::publish;
 
 /// Once per graph, before checking it against any model. All its figures share the clips and the search index.
 pub(crate) fn load(files: &Library, library: &mut animation::Library, graph: &str) {

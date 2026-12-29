@@ -8,7 +8,8 @@ use std::ops::Range;
 pub(super) trait Rows {
     /// Instance in include/frame.wgsl, in the floating coordinates of this view.
     fn rows(&self) -> &Buffer;
-    /// All rows reserved for this node, including its surfaces and further passes.
+    /// All rows reserved for this node, including its surfaces, further passes
+    /// and shadow views. Nodes need not be in order or fill the entire buffer.
     fn row_of(&self, node: NodeId) -> Option<Range<u32>>;
     /// Nodes whose position, bend or sway can differ from the previous picture.
     fn moved(&self) -> &[NodeId];
@@ -109,6 +110,83 @@ mod tests {
             assert_eq!(world.row_of(last), Some(1 + 4 * views..1 + 6 * views));
             assert_eq!(world.moved(), &[first, last]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn leaving_a_cell_preserves_its_neighbours_rows_and_refills_the_hole() -> Result<()> {
+        use crate::{DrawCell, StreamBudget};
+        let gpu = Gpu::headless()?;
+        if !gpu.features.contains(wgpu::Features::INDIRECT_FIRST_INSTANCE) {
+            return Ok(());
+        }
+        let mut graph = Graph::new(&gpu, 0)?;
+        let mut renderer = renderer(&gpu)?;
+        let mut scene = Scene::new();
+        let view = View::default();
+        let material = Material::new(Unshaded::default());
+        let single = Mesh::single(face(material.clone()))?;
+        let mut two = material.clone();
+        two.next_pass = Some(Arc::new(material.clone()));
+        let mesh = Mesh::new(vec![face(two), face(material)])?;
+        let cell = |name: &str| Some(DrawCell { name: name.into(), door: false });
+        let first = scene.add(single.clone());
+        scene.set_cell(first, cell("a"));
+        let keep = scene.add(MultiMesh::new(mesh.clone(), vec![Instance::default(); 8]));
+        scene.set_cell(keep, cell("b"));
+        let part = Part { mesh, instance: Instance::default() };
+        let assembly = scene.add(Assembly::new(vec![part; 2])?);
+        scene.set_cell(assembly, cell("c"));
+        let outside = scene.add(single.clone());
+        renderer.load_cells(&gpu, StreamBudget::default())?;
+        renderer.stream_cells(&gpu, &scene, &[&view], true)?;
+        renderer.load(&gpu, &scene, &view)?;
+        renderer.finish_loading();
+        let pipelines = gpu.pipelines_made();
+        let draw = |r: &mut Renderer, graph: &mut Graph, scene: &Scene| -> Result<_> {
+            r.draw(&gpu, graph, scene, &view)?.0.wait(&gpu)?;
+            let report = r.streamed().unwrap();
+            Ok((report.lists, report.list_total, report.rows))
+        };
+        assert_eq!(draw(&mut renderer, &mut graph, &scene)?, (4, 4, 26));
+        let world = &renderer.last()?.world;
+        let revision = world.revision();
+        let rows = world.rows().clone();
+        assert_eq!(world.row_of(outside), Some(0..1));
+        assert_eq!(world.row_of(first), Some(1..2));
+        assert_eq!(world.row_of(keep), Some(2..26));
+        assert_eq!(world.row_of(assembly), Some(32..50));
+        assert!(rows.usage().contains(BufferUsages::COPY_SRC));
+        assert!(scene.remove(first));
+        renderer.stream_cells(&gpu, &scene, &[&view], true)?;
+        assert_eq!(draw(&mut renderer, &mut graph, &scene)?, (0, 3, 0));
+        let world = &renderer.last()?.world;
+        assert_ne!(world.revision(), revision);
+        assert_eq!(world.row_of(first), None);
+        assert_eq!(world.row_of(keep), Some(2..26));
+        assert_eq!(world.row_of(assembly), Some(32..50));
+        assert_eq!(world.rows(), &rows);
+        // Alphabetically last, physically between the first two nodes.
+        let added = scene.add(single);
+        scene.set_cell(added, cell("z"));
+        renderer.stream_cells(&gpu, &scene, &[&view], true)?;
+        assert_eq!(draw(&mut renderer, &mut graph, &scene)?, (1, 4, 1));
+        let world = &renderer.last()?.world;
+        assert_eq!(world.row_of(added), Some(1..2));
+        assert_eq!(world.row_of(assembly), Some(32..50));
+        assert_eq!(world.row_of(keep), Some(2..26));
+        assert_eq!(world.rows(), &rows);
+        renderer.stream_cells(&gpu, &scene, &[&view], true)?;
+        assert_eq!(draw(&mut renderer, &mut graph, &scene)?, (0, 4, 0));
+        // A lamp adds a fourth reservation per assembly surface without
+        // touching a direct row or an object's list.
+        scene.add(Light { spot: Some(Spot { shadow: true, angle: 42., attenuation: 1. }), ..Light::default() });
+        renderer.stream_cells(&gpu, &scene, &[&view], true)?;
+        assert_eq!(draw(&mut renderer, &mut graph, &scene)?, (0, 4, 0));
+        let world = &renderer.last()?.world;
+        assert_eq!(world.row_of(assembly), Some(32..56));
+        assert_eq!(world.row_of(added), Some(1..2));
+        assert_eq!(gpu.pipelines_made(), pipelines);
         Ok(())
     }
 }

@@ -2,7 +2,7 @@ use super::super::SkyAir;
 use super::*;
 use crate::{Camera, Eye, Hidden, Material, library::Library, places::Places, sky::Weather};
 use agentengine_core::{Result, Tick};
-use agentengine_reflect::{json, parse};
+use agentengine_reflect::{json, parse, state_hash};
 use agentengine_world::{Transform, Types, World};
 
 #[test]
@@ -21,6 +21,19 @@ fn old_settings_leave_no_new_fields_in_a_save() -> Result<()> {
     assert!(parse::<Air>(&json!({"density": 0.4}))?.to_save().get("shadow").is_none());
     assert!(parse::<Material>(&json!({"roughness": 0.2}))?.to_save().get("polish").is_none());
     assert_eq!(parse::<Sky>(&json!({"upscale":"off"}))?, Sky::default());
+    Ok(())
+}
+
+#[test]
+fn a_sky_saved_without_a_shadow_error_takes_the_default() -> Result<()> {
+    let old: Sky = parse(&json!({"sun_energy": 2.}))?;
+    assert_eq!(old.shadow_error, 0.25);
+    assert!(old.to_save().get("shadow_error").is_none());
+    // Every triangle is a choice, and stays one.
+    let all = Sky { shadow_error: 0., ..old.clone() };
+    assert_eq!(all.to_save()["shadow_error"], 0.);
+    assert_eq!(parse::<Sky>(&all.to_save())?, all);
+    assert_ne!(state_hash(&all), state_hash(&old));
     Ok(())
 }
 
@@ -80,6 +93,14 @@ material = { roughness = 0.12, polish = true }
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
     }
+}
+
+#[test]
+fn the_description_of_the_sky_says_what_is_not_built_yet() {
+    let mut shapes = agentengine_reflect::Shapes::default();
+    <Sky as agentengine_reflect::Reflect>::describe(&mut shapes);
+    let text = shapes.text();
+    assert!(text.contains("`sky.upscale` is not built yet"), "{text}");
 }
 
 #[test]

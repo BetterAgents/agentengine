@@ -325,6 +325,16 @@ impl Composer {
         Self { library, stage: Stage::default(), map: None, fonts: None, weather: Weather::default() }
     }
 
+    /// A run recorded before a file edit has its own models, textures and
+    /// map shader set. Keep the live stage intact for when the run ends.
+    #[cfg(feature = "mods")]
+    pub(crate) fn select(&mut self, library: &Library) -> Option<Self> {
+        if self.library.same_picture_files(library) {
+            return None;
+        }
+        Some(std::mem::replace(self, Self::new(library.clone())))
+    }
+
     /// Reading the fonts takes a few milliseconds, which a game without a picture does not spend.
     pub fn fonts(&mut self) -> Result<&mut Fonts> {
         if self.fonts.is_none() {
@@ -358,6 +368,8 @@ impl Composer {
         menus: &[(&Menu, [u32; 2])],
         window: bool,
     ) -> Result<Composed> {
+        #[cfg(feature = "mods")]
+        let _tables = session.base().tables();
         let size = shot.part.map_or(shot.size, |part| part.whole(shot.size));
         let enlarge = |look: View2| shot.part.map_or(look, |part| look.enlarge(part.zoom, size));
         let (game, wanted) = (&session.state.game, session.preferences());
@@ -996,7 +1008,13 @@ impl Composer {
             }
         }
         for name in agentengine_animation::OVERLAYS.into_iter().filter(|name| has(name)) {
-            if let Some(overlay) = agentengine_animation::overlay_named(world, &self.library.figures(), name) {
+            let library = self.library.figures();
+            let overlay = match name {
+                #[cfg(feature = "physics")]
+                "dolls" => Some(crate::motion::doll_overlay(world, &library)),
+                _ => agentengine_animation::overlay_named(world, &library, name),
+            };
+            if let Some(overlay) = overlay {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
                 overlay.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
             }
@@ -1069,6 +1087,8 @@ pub struct Painter {
     images: HashMap<String, Option<Image>>,
     warned_astc: bool,
     library: u32,
+    #[cfg(feature = "mods")]
+    selection: crate::library::PictureSource,
     /// Of pictures beside the window, by their size.
     targets: Vec<([u32; 2], Texture)>,
     /// Of pictures inside the picture, by their names.
@@ -1124,6 +1144,8 @@ impl Painter {
             images: HashMap::new(),
             warned_astc: false,
             library: 0,
+            #[cfg(feature = "mods")]
+            selection: Default::default(),
             targets: Vec::new(),
             seconds: HashMap::new(),
             flat: None,
@@ -1493,8 +1515,12 @@ impl Painter {
         for (_, image) in self.images.extract_if(|file, _| gone(file)) {
             image.iter().for_each(|image| self.pass.remove_image(image));
         }
-        if self.library != library.version() {
-            self.library = library.version();
+        let version = library.version();
+        let changed = self.library != version;
+        #[cfg(feature = "mods")]
+        let changed = library.picture_changed(&mut self.selection) || changed;
+        if changed {
+            self.library = version;
             for image in self.images.drain().filter_map(|(_, image)| image) {
                 self.pass.remove_image(&image);
             }
@@ -1800,7 +1826,8 @@ fn streamed(report: &agentengine_render::StreamReport) -> Value {
     };
     let mut value = json!({
         "total":bytes(&report.all), "cached":bytes(&report.cached), "pending":report.pending,
-        "lists":report.lists, "reused":report.reused, "cells": {}, "kinds": {},
+        "lists":report.lists, "list_total":report.list_total, "reused":report.reused,
+        "rows":report.rows, "list_ms":report.list_time.as_secs_f64() * 1000., "cells": {}, "kinds": {},
     });
     for (kind, count) in &report.by_kind {
         let name = match kind {
