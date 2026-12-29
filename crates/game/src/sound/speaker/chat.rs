@@ -1,11 +1,15 @@
 //! No clip, cue, file name, saved sound or motion history. Each admitted
 //! speaker owns one live input until the route closes or the player changes.
-use super::{Around, Box3, Cell, Controller, Ear, Finder, Place, Playback, Player, Rays, Sound, Space, Speaker, at};
+use super::{Around, Cell, Controller, Ear, Place, Playback, Player, Rays, Sound, Speaker, at};
 #[cfg(not(feature = "packaged"))]
 use super::{Device, Mixer};
 use crate::net::{PLAYERS, PeerId, voice::Voices};
+use crate::sound::{
+    space::Measured,
+    ways::{Listener, Paths},
+};
 use agentengine_audio::{Air, Bus, Reverb, db_to_linear, linear_to_db};
-use agentengine_core::Transform3D;
+use agentengine_core::{Transform3D, Vec3};
 
 const BUS: usize = 4;
 const FIRST: u32 = 1 << 31;
@@ -20,12 +24,21 @@ struct Stream {
     checked: Option<(Place, Place)>,
 }
 
+struct Reflection {
+    head: Vec3,
+    age: f32,
+    room: Option<Measured>,
+}
+
 pub(super) struct Players {
     mix: Voices,
     streams: [Option<Stream>; PLAYERS],
     volume: Option<f32>,
     music_db: f32,
     turn: usize,
+    paths: Option<Box<Paths>>,
+    measured: Option<Reflection>,
+    after_game: bool,
 }
 
 impl Speaker {
@@ -57,10 +70,33 @@ impl Speaker {
         if let Some(chat) = &mut self.chat
             && chat.mix.output.same(&mix.output)
         {
+            let old = &chat.mix.hearing;
+            if old.listener != mix.hearing.listener
+                || old.metre != mix.hearing.metre
+                || old.ear.as_ref().map(std::mem::discriminant) != mix.hearing.ear.as_ref().map(std::mem::discriminant)
+            {
+                chat.paths = None;
+                chat.measured = None;
+            } else if let Some(paths) = &mut chat.paths {
+                for slot in 0..PLAYERS {
+                    if chat.mix.peers[slot] != mix.peers[slot] {
+                        paths.forget(old.by[slot]);
+                    }
+                }
+            }
             chat.mix = mix;
             return;
         }
-        self.chat = Some(Box::new(Players { mix, streams: Default::default(), volume: None, music_db: 0., turn: 0 }));
+        self.chat = Some(Box::new(Players {
+            mix,
+            streams: Default::default(),
+            volume: None,
+            music_db: 0.,
+            turn: 0,
+            paths: None,
+            measured: None,
+            after_game: false,
+        }));
     }
 
     /// In-memory games drive the same mixer with an integer sample clock.
@@ -73,13 +109,16 @@ impl Speaker {
     #[cfg(not(feature = "packaged"))]
     pub(crate) fn hear_players(&mut self, around: &Around, wanted: &super::Preferences) {
         let Some(chat) = &self.chat else { return };
-        let here = Around { ear: chat.ear(around.ear), motion: None, ..*around };
+        let here = Around { ear: chat.ear(around.ear), motion: None, now: None, ..*around };
         self.ear = here.ear;
         let _ = self.controller.listener(self.ear.listener());
         let seconds = 1. / agentengine_core::Tick::RATE as f32;
         self.volumes(wanted, seconds);
-        let rooms = self.enter(&here, seconds);
-        self.walls(&here, &rooms, seconds);
+        if let Some(chat) = &mut self.chat {
+            let spent = Cell::new(0);
+            chat.listen(&mut self.controller, &here, &spent, self.buses[0].volume, seconds);
+            chat.measure(&here, &spent, seconds);
+        }
         self.controller.collect();
     }
 }
@@ -105,15 +144,58 @@ impl Players {
         }
     }
 
+    pub(super) fn positioned(&self) -> bool {
+        self.mix.hearing.ear.is_some()
+            && self.mix.hearing.sources.iter().enumerate().any(|(i, place)| {
+                self.mix.peers[i] != 0
+                    && self.mix.active & (1 << i) != 0
+                    && matches!(place, Some(Place::At(_) | Place::Flat(_)))
+            })
+    }
+
+    pub(super) fn alternate(&mut self) -> bool {
+        self.after_game = !self.after_game;
+        self.after_game
+    }
+
+    /// As with a scene measurement, use only whole sets of rays left
+    /// after routing. The answer first reaches the next picture's mixer.
+    pub(super) fn measure(&mut self, around: &Around, spent: &Cell<u32>, seconds: f32) {
+        let Some(scene) = around.hearing().filter(|scene| scene.measure && self.positioned()) else {
+            self.measured = None;
+            return;
+        };
+        let Some(anchor) = self.mix.hearing.ear else { return };
+        let head = at(anchor);
+        let metre = self.mix.hearing.metre;
+        if let Some(last) = &mut self.measured {
+            last.age += seconds;
+            if last.age < 0.15 || last.age < 1. && last.head.distance_to(head) < 0.4 * f64::from(metre) {
+                return;
+            }
+        }
+        let here = Around { ear: self.ear(around.ear), motion: None, now: None, ..*around };
+        let mut ask = Rays::limited(&here, spent, scene.rays);
+        ask.metre = metre;
+        if ask.remaining() < if ask.flat { 8 } else { 13 } {
+            return;
+        }
+        let mut room = here.measure_at(&ask, head, ask.flat);
+        if let (Some(old), Some(new)) = (self.measured.as_ref().and_then(|last| last.room), room)
+            && old.is_like(&new)
+        {
+            room = Some(old);
+        }
+        self.measured = Some(Reflection { head, age: 0., room });
+    }
+
     pub(super) fn listen(
         &mut self,
         controller: &mut Controller,
-        space: &mut Space,
         around: &Around,
-        rooms: &[Box3],
         spent: &Cell<u32>,
         master: f32,
-        shared: bool,
+        seconds: f32,
     ) {
         let mix = &self.mix;
         if self.volume != Some(mix.gain) {
@@ -123,12 +205,35 @@ impl Players {
             }
         }
         let ear = self.ear(around.ear);
-        let here = Around { ear, motion: None, ..*around };
-        let local_rooms = match (ear, around.ear) {
-            (Ear::Space(_), Ear::Space(_)) | (Ear::Flat { .. }, Ear::Flat { .. }) => None,
-            _ => Some(here.rooms()),
-        };
-        let rooms = local_rooms.as_deref().unwrap_or(rooms);
+        let here = Around { ear, motion: None, now: None, ..*around };
+        let sounds: [Option<Sound>; PLAYERS] = std::array::from_fn(|i| {
+            let place = mix.hearing.sources[i].filter(|_| mix.peers[i] != 0 && mix.active & (1 << i) != 0)?;
+            let by = mix.hearing.by[i];
+            Some(Sound { by, follows: by.is_some(), range: Some(mix.hearing.range), ..Sound::new("", place) })
+        });
+        let head = mix.hearing.ear.filter(|_| self.positioned());
+        let flat = matches!(head, Some(Place::Flat(_)));
+        let rooms =
+            head.and(here.world).map_or_else(Vec::new, |world| Around::rooms_for(world, flat, mix.hearing.metre));
+        let hearing = here.hearing();
+        let measured = self.measured.as_ref().filter(|_| hearing.is_some_and(|h| h.measure)).and_then(|last| last.room);
+        let listener_rooms =
+            head.map_or_else(Vec::new, |anchor| here.answers_at(at(anchor), &rooms, measured.map(|room| (0, room))));
+        let glide = 1. - (-seconds / super::OPENS).exp();
+        if let (Some(anchor), Some(scene)) = (head, hearing.filter(|h| h.routes())) {
+            let mut asks = Rays::limited(&here, spent, scene.rays);
+            asks.metre = mix.hearing.metre;
+            let spatial = sounds.iter().flatten().filter(|s| s.place != Place::Everywhere);
+            self.paths.get_or_insert_with(Box::default).work_at(
+                &asks,
+                &rooms,
+                spatial,
+                glide,
+                Listener::Player(at(anchor), flat),
+            );
+        } else {
+            self.paths = None;
+        }
         // Keep the world's metre for wall and door queries. Only the
         // virtual height used for flat stereo varies with speech range.
         let ear = match ear {
@@ -136,19 +241,7 @@ impl Players {
             other => other,
         };
         let shift = around.ear.listener().position - ear.listener().position;
-        let hearing = here.hearing();
-        // Share an odd remaining ray on alternate pictures. A connected
-        // but silent player must not permanently starve a game sound.
-        let walls = hearing.filter(|h| h.walls).map(|h| {
-            if !shared {
-                h.rays
-            } else if space.picture.is_multiple_of(2) {
-                h.rays / 2
-            } else {
-                h.rays.div_ceil(2)
-            }
-        });
-        let rays = Rays::new(&here, spent);
+        let walls = hearing.filter(|h| h.walls && !h.routes()).map(|h| h.rays);
         // Rotate the first request so distant players still get a turn
         // when a single solid wall uses the remaining rays.
         let start = self.turn;
@@ -156,17 +249,17 @@ impl Players {
             let i = (start + step) % PLAYERS;
             let channel = &mut self.streams[i];
             let peer = mix.peers[i];
-            let place = mix.hearing.sources[i].filter(|_| peer != 0 && mix.active & (1 << i) != 0);
-            if channel.as_ref().is_some_and(|s| s.peer != peer || !s.play.playing() || place.is_none()) {
+            let sound = &sounds[i];
+            if channel.as_ref().is_some_and(|s| s.peer != peer || !s.play.playing() || sound.is_none()) {
                 mix.output.remove(i);
                 *channel = None;
             }
-            let Some(place) = place else { continue };
-            let sound = Sound { range: Some(mix.hearing.range), ..Sound::new("", place) };
-            let mut own = Player { bus: BUS, ..super::player(FIRST + i as u32, &sound, 1., &ear) };
+            let Some(sound) = sound else { continue };
+            let place = sound.place;
+            let mut own = Player { bus: BUS, ..super::player(FIRST + i as u32, sound, 1., &ear) };
             let mut wall = 0.;
             let mut checked = None;
-            let mut route = None;
+            let path = self.paths.as_ref().and_then(|paths| paths.get(sound));
             let mut room = None;
             let mut send = 0.;
             if let Some(anchor) = mix.hearing.ear
@@ -178,8 +271,15 @@ impl Players {
                         wall = here.voice_wall(anchor, place, spent, limit);
                         checked = Some(ends);
                         self.turn = (i + 1) % PLAYERS;
-                    } else if let Some(old) = channel.as_ref().filter(|old| old.checked == Some(ends)) {
-                        wall = old.wall;
+                    } else if let Some(old) = channel.as_ref().filter(|_| limit > 0)
+                        && let Some((from, to)) = old.checked
+                    {
+                        // A step between turns must not alternate silence
+                        // and full gain. Keep the old proof at its actual
+                        // endpoints until another ray replaces it.
+                        let near = 0.25 * f64::from(mix.hearing.metre);
+                        let moved = at(from).distance_to(at(anchor)).max(at(to).distance_to(at(place)));
+                        wall = if moved < near { old.wall } else { old.wall + glide * (1. - old.wall) };
                         checked = old.checked;
                     } else {
                         // No ray has verified these two points yet. Avoid
@@ -187,33 +287,28 @@ impl Players {
                         wall = 1.;
                     }
                 }
-                if wall > 0. && hearing.is_some_and(|h| h.doors) && walls.is_some_and(|limit| spent.get() < limit) {
-                    let (from, to, range) = (at(anchor), at(place), mix.hearing.range / mix.hearing.metre);
-                    route = space
-                        .doors
-                        .routes(&rays, from, to, range)
-                        .or_else(|| space.gaps.routes(&rays, from, to, range))
-                        .or_else(|| space.mesh.routes(&rays, from, to, range));
-                }
-                // Never feed a shared effect with revocable speech. A
-                // player's anchor, not the camera, selects the local space.
+                // Never feed a shared effect with revocable speech.
                 let mut dull = 0f32;
-                for (point, gain) in [(anchor, 1.), (place, 0.7)] {
-                    for (index, part) in here.parts(rooms, at(point)) {
-                        let answer = rooms[index].answer(part);
-                        dull = dull.max(answer.dull * part);
-                        if part * gain > send {
-                            send = part * gain;
-                            room = Some(Reverb {
-                                early: (answer.reverb.early * answer.level).min(4.),
-                                late: (answer.reverb.late * answer.level).min(4.),
-                                ..answer.reverb
-                            });
-                        }
+                let listener = listener_rooms.iter().map(|&room| (room, 1.));
+                let source = here.room_parts(&rooms, at(place)).map(|(index, part)| (rooms[index].answer(part), 0.7));
+                for (answer, gain) in listener.chain(source) {
+                    dull = dull.max(answer.dull * answer.part);
+                    if answer.part * gain > send {
+                        send = answer.part * gain;
+                        room = Some(Reverb {
+                            early: (answer.reverb.early * answer.level).min(4.),
+                            late: (answer.reverb.late * answer.level).min(4.),
+                            ..answer.reverb
+                        });
                     }
                 }
                 own.air = Air::behind(1. - (1. - wall) * (1. - dull));
-                own.air.from = route.map(|path| path.from);
+                if self.paths.is_some() {
+                    let air = path.map_or_else(|| Air::behind(1.), |track| track.air);
+                    own.air.gain *= air.gain;
+                    own.air.cutoff_hz = own.air.cutoff_hz.min(air.cutoff_hz);
+                    own.air.from = air.from;
+                }
             }
             // The mixer has one global listener. Translate both the source
             // and its apparent origin, preserving the player-relative vector.
@@ -242,7 +337,13 @@ impl Players {
             mix.output.room(i, room, send);
             mix.output.level(i, gain);
             #[cfg(not(feature = "packaged"))]
-            mix.output.path(i, checked.is_some() && wall == 0., route.map_or([None; 4], |path| path.via));
+            {
+                let direct = head.is_some_and(|anchor| {
+                    checked == Some((anchor, place)) && wall == 0.
+                        || path.is_some_and(|track| track.direct_at(at(anchor), at(place)))
+                });
+                mix.output.path(i, direct, path.and_then(|track| track.route).map_or([None; 4], |path| path.via));
+            }
         }
     }
 }
@@ -270,6 +371,8 @@ fn one_ray_rotates_between_sparse_slots_and_a_reopened_voice_waits_for_its_turn(
     };
     let here = Around {
         world: None,
+        game: None,
+        now: None,
         ear: Ear::Space(Transform3D::IDENTITY),
         walls: &walls,
         hits: &|_, _, _, _| None,
@@ -289,7 +392,7 @@ fn one_ray_rotates_between_sparse_slots_and_a_reopened_voice_waits_for_its_turn(
             gain: 1.,
             duck_db: 0.,
             peak: 0.,
-            hearing: Hearing { ear: Some(Place::At(Vec3::ZERO)), sources, metre: 1., range: 20. },
+            hearing: Hearing { ear: Some(Place::At(Vec3::ZERO)), sources, metre: 1., range: 20., ..Default::default() },
         }));
         calls.set(0);
         speaker.hear_players(&here, &Default::default());
@@ -332,6 +435,8 @@ fn the_player_and_camera_are_on_opposite_sides_of_the_wall() {
     };
     let around = Around {
         world: Some(&world),
+        game: None,
+        now: None,
         ear: Ear::Space(Transform3D { origin: x(8.), ..Transform3D::IDENTITY }),
         walls: &walls,
         hits: &|_, _, _, _| None,
@@ -359,7 +464,7 @@ fn the_player_and_camera_are_on_opposite_sides_of_the_wall() {
         gain: 1.,
         duck_db: 0.,
         peak: 0.,
-        hearing: Hearing { ear: Some(Place::At(x(ear))), sources, metre: 1., range: 20. },
+        hearing: Hearing { ear: Some(Place::At(x(ear))), sources, metre: 1., range: 20., ..Default::default() },
     };
     let (behind, clear) = (voices(-2.), voices(6.));
     let folder = tempfile::tempdir().unwrap();

@@ -11,6 +11,8 @@ use agentengine_world::{Transform, World};
 fn environment(world: Option<&World>) -> Around<'_> {
     Around {
         world,
+        game: None,
+        now: None,
         ear: Ear::Space(Transform3D::IDENTITY),
         walls: &|_, _, _| None,
         hits: &|_, _, _, _| None,
@@ -29,7 +31,7 @@ fn voices(output: &Output, anchor: Place, source: Place, range: f32) -> Voices {
         gain: 1.,
         duck_db: -12.,
         peak: 0.,
-        hearing: Hearing { ear: Some(anchor), sources, metre: 1., range },
+        hearing: Hearing { ear: Some(anchor), sources, metre: 1., range, ..Default::default() },
     }
 }
 
@@ -63,11 +65,19 @@ fn a_silent_peer_shares_a_single_ray_with_an_audible_loop() {
     game.set(0);
     chat.set(0);
     let mut frames = [[0.; 2]; 480];
-    for _ in 0..16 {
+    let mut last = None::<f32>;
+    for step in 0..16 {
+        let x = 1. + 0.02 * step as f32;
+        speaker.voices(Some(voices(&out, Place::At(Vec3::ZERO), Place::At(Vec3::new(x, 0., 0.)), 20.)));
         let before = game.get() + chat.get();
         speaker.listen(&around, &Default::default(), &library, 0.02);
         mixer.mix(&mut frames);
         assert!(game.get() + chat.get() <= before + 1);
+        let gain = out.gain(1);
+        if let Some(previous) = last {
+            assert!((gain - previous).abs() < 0.02, "{step}: {previous} -> {gain}");
+        }
+        last = Some(gain);
     }
     assert!(frames.iter().flatten().any(|v| v.abs() > 1e-4));
     assert!(game.get() >= 3 && chat.get() >= 3);
@@ -140,4 +150,173 @@ fn a_dry_player_does_not_take_the_cameras_underwater_treatment() {
     speaker.voices(Some(voices(&output, at(0.), at(1.), 20.)));
     speaker.listen(&around, &Default::default(), &library, 0.1);
     assert!(output.gain(1) < 0.5);
+}
+
+#[test]
+fn room_measurement_uses_only_whole_sets_of_spare_rays_from_the_player() {
+    use agentengine_reflect::Wall;
+    let (mut speaker, mut mixer) = Speaker::offline();
+    let mut out = Output::new(480);
+    let listener = Vec3::new(10., 0., 0.);
+    let talker = listener + Vec3::RIGHT;
+    let rays = Cell::new(0);
+    let walls = |from: Vec3, to: Vec3, flat: bool| {
+        assert!(!flat);
+        assert_eq!(from, listener);
+        rays.set(rays.get() + 1);
+        (to != talker).then_some(Wall { near: 2., far: 57., unit: 1., entity: 0 })
+    };
+    let mut around = Around { walls: &walls, ..environment(None) };
+    speaker.voices(Some(voices(&out, Place::At(listener), Place::At(talker), 20.)));
+    for (limit, expected) in [(13, 1), (14, 14), (14, 1)] {
+        around.usual = Some(crate::Hearing { rays: limit, ..Default::default() });
+        speaker.hear_players(&around, &Default::default());
+        mixer.mix(&mut [[0.; 2]; 480]);
+        assert_eq!(rays.replace(0), expected);
+    }
+    let measured = speaker.chat.as_ref().unwrap().measured.as_ref().unwrap().room.unwrap();
+    assert_eq!(measured.open, 0.);
+    out.push(1, &[0.5; 960]);
+    mixer.mix(&mut [[0.; 2]; 1440]);
+    let mut tail = [[0.; 2]; 4096];
+    mixer.mix(&mut tail);
+    assert!(tail.iter().flatten().any(|s| s.abs() > 1e-5));
+    out.clear(1);
+    mixer.mix(&mut tail);
+    assert!(tail.iter().all(|frame| *frame == [0.; 2]));
+}
+
+#[test]
+fn zooming_over_a_flat_room_leaves_its_private_reflections_unchanged() {
+    use agentengine_world::Transform2;
+    let mut world = World::new();
+    let room = world.spawn("room");
+    world
+        .with(room, Transform2::default())
+        .with(room, Room { kind: Echo::Hall, edge: 0., size: Some(Vec3::new(800., 500., 0.)), ..Default::default() });
+    let render = |height| {
+        let folder = tempfile::tempdir().unwrap();
+        let library = Library::new(folder.path().to_owned());
+        let (mut speaker, mut mixer) = Speaker::offline();
+        let mut out = Output::new(480);
+        let center = Place::Flat(Vec2::ZERO);
+        let mut chat = voices(&out, center, center, 100.);
+        chat.hearing.metre = 100.;
+        speaker.voices(Some(chat));
+        let around = Around { ear: Ear::Flat { center: Vec2::ZERO, height }, ..environment(Some(&world)) };
+        speaker.listen(&around, &Default::default(), &library, 0.02);
+        out.push(1, &[0.5; 960]);
+        let mut frames = vec![[0.; 2]; 7200];
+        mixer.mix(&mut frames);
+        assert!(frames[1440..].iter().flatten().any(|x| x.abs() > 1e-5));
+        frames
+    };
+    assert_eq!(render(600.), render(1200.));
+}
+
+#[cfg(feature = "physics")]
+#[test]
+fn opposite_listeners_share_one_door_budget_without_publishing_a_conversation() {
+    use crate::sound::{Cue, Now};
+    use agentengine_core::Tick;
+    use agentengine_physics::{Collider, Physics};
+    use agentengine_reflect::Reflect;
+
+    let folder = tempfile::tempdir().unwrap();
+    let assets = folder.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("loop.wav"), crate::sound::wav(48_000, &[3200; 1440])).unwrap();
+    let library = Library::new(folder.path().to_owned());
+    let mut world = World::new();
+    let hall = Vec3::new(0., 1.5, -4.);
+    let court = Vec3::new(3., 1.5, 4.);
+    for (name, at) in [("hall", hall), ("court", Vec3::new(0., 1.5, 4.))] {
+        let entity = world.spawn(name);
+        world
+            .with(entity, Transform::at(at))
+            .with(entity, Room { size: Some(Vec3::new(40., 3., 8.)), ..Default::default() });
+    }
+    let door = world.spawn("door");
+    world
+        .with(door, Transform::at(Vec3::ZERO))
+        .with(door, crate::Opening { size: Vec2::new(1.2, 3.), rooms: Vec::new(), open: true });
+    for (x, y, width, height) in [(-10.3, 1.5, 19.4, 3.), (10.3, 1.5, 19.4, 3.), (0., 6., 40., 6.)] {
+        let id = world.spawn("wall");
+        world.with(id, Transform::at(Vec3::new(x, y, 0.))).with(id, Collider::cuboid(Vec3::new(width, height, 0.6)));
+    }
+    let camera = world.spawn("listener");
+    let player = world.spawn("player");
+    let guest = world.spawn("guest");
+    let bell = world.spawn("bell");
+    world.with(camera, Transform::at(hall));
+    world.with(player, Transform::at(court));
+    world.with(guest, Transform::at(hall));
+    world.with(bell, Transform::at(court)).with(bell, SoundSource::new("loop.wav"));
+    let mut physics = Physics::new();
+    physics.sync(&mut world);
+    for limit in [0, 1, 2, 5, 8, 9] {
+        let (mut speaker, mut mixer) = Speaker::offline();
+        let now = Now::default();
+        let calls = Cell::new(0);
+        let walls = |from, to, flat| {
+            calls.set(calls.get() + 1);
+            physics.wall_between(from, to, flat)
+        };
+        let scene = crate::Hearing {
+            ear: Some(camera),
+            walls: true,
+            doors: true,
+            measure: false,
+            rays: limit,
+            ..Default::default()
+        };
+        let mut around = Around {
+            ear: Ear::Space(Transform3D { origin: hall, ..Transform3D::IDENTITY }),
+            game: Some(&physics),
+            walls: &walls,
+            now: Some(&now),
+            usual: Some(scene),
+            ..environment(Some(&world))
+        };
+        let out = Output::new(480);
+        let chat = |ear| {
+            let mut mix = voices(&out, Place::At(ear), Place::At(hall), 20.);
+            mix.hearing.listener = Some(player);
+            mix.hearing.by[1] = Some(guest);
+            mix
+        };
+        speaker.voices(Some(chat(court)));
+        speaker.play(vec![Cue::plain(Sound::new("loop.wav", court), &library)], &around, &library);
+        let mut game_door = false;
+        let mut chat_door = false;
+        for i in 0..56 {
+            speaker.listen(&around, &Default::default(), &library, 1. / 60.);
+            mixer.mix(&mut [[0.; 2]; 480]);
+            let public = now.list(&around, Tick(i), &library, [1.; 4], 10);
+            assert_eq!(public.len(), 1);
+            assert!(!format!("{public:?}").contains("guest"));
+            assert_eq!(calls.get(), speaker.space.rays);
+            assert!(calls.replace(0) <= limit);
+            assert!(!out.route(1).0);
+            game_door |= public[0]["via"] == "door";
+            chat_door |= out.route(1).1[0] == Some(door);
+        }
+        assert_eq!((game_door, chat_door), (limit > 0, limit > 0), "{limit}");
+        if limit == 0 {
+            continue;
+        }
+        around.ear = Ear::Nowhere;
+        around.usual.as_mut().unwrap().rays = 160;
+        speaker.hear_players(&around, &Default::default());
+        assert_eq!(out.route(1).1[0], Some(door));
+        speaker.voices(Some(chat(hall + Vec3::RIGHT)));
+        speaker.hear_players(&around, &Default::default());
+        assert_eq!(out.route(1), (true, [None; 4]));
+        let mut replaced = chat(hall + Vec3::RIGHT);
+        replaced.peers[1] = 301;
+        speaker.voices(Some(replaced));
+        around.usual.as_mut().unwrap().rays = 0;
+        speaker.hear_players(&around, &Default::default());
+        assert_eq!(out.route(1), (false, [None; 4]));
+    }
 }

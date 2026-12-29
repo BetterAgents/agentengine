@@ -3,6 +3,7 @@
 use super::{Hears, Multiplayer, Owner, PLAYERS, PeerId};
 use crate::{Place, sound::place_of};
 use agentengine_voice::Packet;
+use agentengine_world::Entity;
 
 mod output;
 pub(crate) use output::Output;
@@ -99,9 +100,13 @@ impl Mix {
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Hearing {
     pub ear: Option<Place>,
+    pub listener: Option<Entity>,
     pub range: f32,
     pub metre: f32,
     pub sources: [Option<Place>; PLAYERS],
+    // Local entities keep a moving source's path across pictures. They
+    // have no meaning in another replica and never cross the network.
+    pub by: [Option<Entity>; PLAYERS],
 }
 
 impl Hearing {
@@ -120,7 +125,9 @@ impl Hearing {
             return Self::default();
         }
         let ear = std::cell::OnceCell::new();
-        let sources = peers.map(|speaker| {
+        let mut by = [None; PLAYERS];
+        let sources = std::array::from_fn(|slot| {
+            let speaker = peers[slot];
             if speaker == 0 || speaker == listener {
                 return None;
             }
@@ -130,9 +137,9 @@ impl Hearing {
                 Hears::At(entity) => {
                     let world = game.world().filter(|world| world.contains(entity))?;
                     let at = place_of(world, entity);
-                    let (ear, metre) = (*ear.get_or_init(|| {
-                        let ear = position(game, listener)?;
-                        Some((ear, units(game, matches!(ear, Place::Flat(_)))))
+                    let (_, ear, metre) = (*ear.get_or_init(|| {
+                        let (id, ear) = position(game, listener)?;
+                        Some((id, ear, units(game, matches!(ear, Place::Flat(_)))))
                     }))?;
                     let distance = match (at, ear) {
                         (Place::At(a), Place::At(b)) => (a - b).length(),
@@ -140,19 +147,29 @@ impl Hearing {
                         _ => return None,
                     };
                     let reach = range * metre;
-                    (metre > 0. && reach.is_finite() && distance < f64::from(reach)).then_some(at)
+                    (metre > 0. && reach.is_finite() && distance < f64::from(reach)).then(|| {
+                        by[slot] = Some(entity);
+                        at
+                    })
                 }
             }
         });
         let anchor = ear.into_inner().flatten();
-        let metre = anchor.map_or(1., |(_, unit)| unit);
-        Self { ear: anchor.map(|(place, _)| place), range: range * metre, metre, sources }
+        let metre = anchor.map_or(1., |(_, _, unit)| unit);
+        Self {
+            ear: anchor.map(|(_, place, _)| place),
+            listener: anchor.map(|(id, _, _)| id),
+            range: range * metre,
+            metre,
+            sources,
+            by,
+        }
     }
 }
 
 // A game may have several owned entities or a camera far above the player.
 // Never guess between roots or use a different player's anchor.
-fn position<G: Multiplayer>(game: &G, listener: PeerId) -> Option<Place> {
+fn position<G: Multiplayer>(game: &G, listener: PeerId) -> Option<(Entity, Place)> {
     let world = game.world()?;
     let entity = if let Hears::At(explicit) = game.hears(listener, listener) {
         explicit
@@ -170,7 +187,7 @@ fn position<G: Multiplayer>(game: &G, listener: PeerId) -> Option<Place> {
         return None;
     }
     let at = place_of(world, entity);
-    (at != Place::Everywhere).then_some(at)
+    (at != Place::Everywhere).then_some((entity, at))
 }
 
 // The authority may have no camera. Distances come from the matching

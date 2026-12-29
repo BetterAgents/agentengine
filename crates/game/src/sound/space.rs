@@ -190,6 +190,11 @@ impl<'a> Around<'a> {
         } else {
             self.metre()
         };
+        Self::rooms_for(world, flat, metre)
+    }
+
+    /// The listener domain and world scale can be known without a camera.
+    pub(super) fn rooms_for(world: &World, flat: bool, metre: f32) -> Vec<Box3> {
         let mut all: Vec<Box3> = Vec::new();
         for (entity, room) in world.all::<Room>() {
             // One with a place belongs to that kind of world, and one without to both.
@@ -282,9 +287,17 @@ impl<'a> Around<'a> {
     /// cannot turn a wall into an opening.
     #[cfg(feature = "voice")]
     pub(super) fn voice_wall(&self, ear: Place, place: Place, spent: &Cell<u32>, limit: u32) -> f32 {
-        let (Some((head, flat)), Some((at, is_flat))) = (point(ear), point(place)) else { return 0. };
-        if flat != is_flat || spent.get() >= limit {
+        self.bounded_wall(point(ear), place, spent, limit)
+    }
+
+    #[cfg(feature = "voice")]
+    pub(super) fn bounded_wall(&self, head: Option<(Vec3, bool)>, place: Place, spent: &Cell<u32>, limit: u32) -> f32 {
+        let (Some((head, flat)), Some((at, is_flat))) = (head, point(place)) else { return 0. };
+        if flat != is_flat {
             return 0.;
+        }
+        if spent.get() >= limit {
+            return 1.;
         }
         let rays = Rays::new(self, spent);
         let first = Cell::new(None);
@@ -312,6 +325,10 @@ impl<'a> Around<'a> {
 
     pub(super) fn measure_with(&self, rays: &Rays) -> Option<Measured> {
         let (head, flat) = self.head()?;
+        self.measure_at(rays, head, flat)
+    }
+
+    pub(super) fn measure_at(&self, rays: &Rays, head: Vec3, flat: bool) -> Option<Measured> {
         let ask = |way: Vec3, reach: f32| rays.wall_between(head, head + way * f64::from(reach * rays.metre));
         // Across, around and up. In a flat world around is up and down too.
         let around = |i: usize| {
