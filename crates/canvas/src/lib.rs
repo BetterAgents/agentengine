@@ -5,6 +5,7 @@ mod cache;
 pub mod defaults;
 mod geometry;
 mod raster;
+mod safe;
 mod style;
 mod text;
 
