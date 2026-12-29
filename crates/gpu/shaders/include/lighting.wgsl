@@ -339,7 +339,10 @@ fn lit_surface() -> SurfaceLight {
     // Soft light uses a sun with zero energy to make the maps, then samples
     // those maps with its own filter. Skip this second lookup for a dark sun.
     if any(frame.sun_color != vec3f(0.0)) && (mode & 2u) == 0u {
-        let shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
+        var shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
+        if AIR != 0u {
+            shadow *= mist_through(VERTEX);
+        }
         add_light(&sun, s, frame.sun, frame.sun_color * shadow, frame.sun_specular);
     }
     // Without shadows the sun is light like any other.

@@ -41,6 +41,9 @@ counters are unavailable, the load is unknown. With `--strict`, more than half a
 gives exit code 75. Compare the times of the same fixed loop before and after to spot a change in clock speed.
 The tool skips a clock sample when there is too little quiet left.
 
+On Metal the shader compiler can still be working after loading. For steady frame times, draw with every
+pipeline before the quiet turn, check that the count stays fixed during it and time loading separately.
+
 ## The loop
 
 1. **Profile.** `--hot` looks at the main thread every fifth of a millisecond for two seconds. It tells which crates and
