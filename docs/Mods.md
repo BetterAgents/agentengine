@@ -169,6 +169,11 @@ the network, the clock or other programs.
 
 The game says what mods may do at most. All of it is off until then.
 
+To follow this page to a mod that runs, make a game with `agentengine new`. Add `"mods"` to the features of
+`agentengine-game` in its Cargo.toml. Remove `assets/prefabs/*.toml` and `assets/scenes/main.toml`, because they name
+what only the code of the template knows. Then replace all of `src/main.rs` with `House` as it stands here, up to the
+end of `impl Game for House`, and with `fn main() { agentengine_game::run::<House>(); }`.
+
 ```rust
 use agentengine_game::prelude::*;
 
@@ -393,17 +398,21 @@ switching a mod off or taking a yes back.
 - That is the time of the mods themselves. The game limits what it does for them: one mod looks at no more than 32,768
   parts of the state in a tick and changes as many, and adds and removes at most 512 entities. All mods together have
   four times as much. None adds more to a world of 100,000 entities. Name what you read: `world/*/*` looks at everything.
+  The aim is 8 ms in a tick. 16 mods that all do as much as they may miss it with 10.4 ms among 5,000 entities, until
+  they are switched off within a second.
 - After 8 requests in a tick that cannot be done the rest is left out, and the tick counts as failed.
 - One mod has 16 MB of memory, reads at most 10,000 values or 1 MB in a tick, asks for at most 256 things, keeps at most
   64 KiB. Read what the game has counted already.
-- One mod answers at most 1,024 questions in a tick, or fewer if its fuel ends before. Then the value of the game stands
-  until the next tick, and the log says so once. What it keeps counts once in a tick, however many it answers.
+- One mod answers at most 1,024 questions in a tick, or fewer if its fuel ends before: a small one in Rust, such as
+  `dim`, answers about 120. Then the value of the game stands until the next tick, and the log says so once. What it
+  keeps counts once in a tick, however many it answers.
 - What it does and answers takes at most 2 MB in a recording for 64 ticks. After that it rests until the next 64. Write
   only what has changed.
 - With the feature `mods-fast` the fuel ends at another place. Whoever compares two runs that both run mods needs the same
   build for both. A recording is the same everywhere.
 - A load forgets the memory of a mod but for what it keeps, how many of its ticks have failed, and how much it has written
-  into the recording. So a mod that was off begins anew.
+  into the recording. So a mod that was off begins anew. With new memory the same work can take a little more or less
+  fuel, so a load can move the point where the fuel ends. Let a mod stay well below it, and it does the same after a load.
 - A tick that fails counts for nothing, and the next one begins with what was kept before. After 60 failed ticks among
   the last 120 the code is off until a load or a new start. The page has the reason in `fault`.
 - A recording holds what mods did and not their code, so nobody needs the code or a yes to play it. A mod with files is
