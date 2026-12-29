@@ -96,6 +96,7 @@ impl Scenes {
         let scene = world.spawn(&format!("scene.{scene}"));
         world.insert(scene, Origin { file: path.clone(), name: String::new(), prefab: None, group: scene });
         let entities = instantiate(world, &template, &path, Names::Scene, Some(scene))?;
+        self.mark_instances(world, std::iter::once(scene).chain(entities.iter().copied()));
         let renamed = template.pieces.iter().zip(&entities).filter_map(|(piece, entity)| {
             let name = world.name(*entity).unwrap_or_default();
             (name != piece.name).then(|| (piece.name.clone(), name.to_owned()))
@@ -107,16 +108,18 @@ impl Scenes {
     /// Add one prefab to a world. With an empty name it has none, which is best for bullets and
     /// the like. `changes` is a place, or the table that a scene file would have:
     /// see [`Changes`]. After a fault the world is as before.
+    /// Changing fields of a layer's part leaves it under that layer's control.
+    /// Removing it and adding a part of the same name makes a separate part that survives the layer.
     pub fn spawn(&self, world: &mut World, prefab: &str, name: &str, changes: impl Into<Changes>) -> Result<Entity> {
         let path = Kind::Prefab.path(prefab);
         let template = self.template(world.types(), &path)?;
+        let mut inherited = template.pieces.len();
         let (changes, mut template, mut parent) = (changes.into(), Cow::Borrowed(&*template), None);
         if let Changes::Table(table) = &changes {
             let mut builder = Builder::new(self, world.types(), "", &[], false);
             builder.out.pieces = template.pieces.clone();
             builder.out.by_name = template.by_name.clone();
-            builder.changes(&Node::from_value(table));
-            builder.finish_changes();
+            inherited = builder.changes(&Node::from_value(table));
             if let Some(name) = table.get("parent") {
                 parent = name.as_str().and_then(|name| world.find(name));
                 if parent.is_none() {
@@ -130,7 +133,9 @@ impl Scenes {
             }
             template = Cow::Owned(builder.out);
         }
-        let root = instantiate(world, &template, &path, Names::Root(name), None)?[0];
+        let instances = instantiate(world, &template, &path, Names::Root(name), None)?;
+        self.mark_instances(world, instances.iter().take(inherited).copied());
+        let root = instances[0];
         match changes {
             Changes::At(position) => match world.get_mut::<Transform>(root) {
                 Some(transform) => transform.position = position,
@@ -329,6 +334,7 @@ pub fn adopt(world: &mut World, entity: Entity, scene: &str) -> Result<()> {
             world.rename(root, &unique);
         }
         if root == entity && prefab.is_none() {
+            world.set_source_stamp(entity, None);
             world.insert(entity, Origin { file: file.clone(), name: unique, prefab, group });
             continue;
         }
@@ -338,6 +344,7 @@ pub fn adopt(world: &mut World, entity: Entity, scene: &str) -> Result<()> {
             if !is_root {
                 world.rename(entity, &name);
             }
+            world.set_source_stamp(entity, None);
             world.insert(entity, Origin { file: file.clone(), name, prefab: old.prefab, group });
         }
     }
