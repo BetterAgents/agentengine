@@ -141,6 +141,7 @@ library![
     "model_double.wgsl",
     "occlusion.wgsl",
     "picture_sky.wgsl",
+    "live_probes.wgsl",
     "probes.wgsl",
     "reflection.wgsl",
     "rich.wgsl",

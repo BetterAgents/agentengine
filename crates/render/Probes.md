@@ -121,7 +121,39 @@ at zero, with white in the red channel of `orm`, then with any shadow painted in
 one at a time. A probe already knows about the walls. Screen and material occlusion both reduce ambient light,
 while dark vertex colors also reduce how much light the surface throws back. Keep the detail that each adds.
 
-## What is worked out, and when
+## A moving wall or door
+
+Leave the opening clear in the still mesh. In a game put `blocks_light = {}` on the panel and give it a box
+with `solid = {}` or a box collider. A compound collider can have up to eight box parts, each with its own
+offset and rotation. Or give the panel `blocks_light = { size = [0.2, 2, 1], color = "#bd4934" }`.
+These are whole lengths in local metres. The default color is that of the material. The entity and its
+children stay out of the still bake. See [Light through doors](../../docs/recipes/light-through-doors.md).
+
+In a renderer keep the moving meshes off `Probes::layers`. Give `view.environment.blockers` an `Arc<Vec<Blocker>>`
+inside `Some`. Each box has a stable key, a world pose with unit axes, half lengths in metres and linear color.
+Pass an empty list to `load` or `preload_with` if the first picture has the boxes hidden. This prepares the
+three compute pipelines. A view with no boxes uses the ordinary baked light.
+
+Up to 64 boxes fit. Each must reach a grid. Each grid uses the 32 boxes nearest its center, measured to the
+closest point on the box, with ties broken by key. On a change of boxes, lamp, sky or color the card works
+out the light in that picture. Up to 1000 probes it uses 1536 rays per probe. Beyond that it uses one ray
+of each square of four. A probe covered by a moving box takes no part until the box clears it.
+
+The still scene is drawn once, also when restoring the surfaces from a file. A nearer moving box replaces
+the hit on a ray, including its color, normal and distance. It emits no light. The box also stops light on
+the way to a lamp or the sun. Cells crossed by the box ask the neighbours using the new depths. At full
+resolution a part can use just one side of the cell when it supplies at least 95% of the visible weight.
+Cells the box left get their original masks back. The card adds all the sources in their current colors
+and throws that light three more times. The file keeps only the still scene.
+
+Use `shot --overlay blockers` to check the fit. `call drawn` gives the box count, number of updates and rays
+in the last picture. When the latest finished picture has timings for these passes, `blockers.latest_gpu_ms`
+adds up `measure blockers`, `sort blockers`, `light blockers` and `bounce blockers` across its views.
+`Renderer::probe_stats` gives the counts without waiting. `Renderer::probes` reads the individual live
+values after submission. Only an overlay that needs those values before submission should turn on
+`Renderer::inspect_probes`.
+
+## What is worked out without moving boxes
 
 1. **What each probe sees.** The solid scene is drawn from every probe into six pictures of 16 x 16: color, normal, own
    light and distance. That is done once, and again when something solid changes. *A bake.*

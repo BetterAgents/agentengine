@@ -740,6 +740,14 @@ impl Composer {
             }
             self.stage.set_apart(world, &figures);
             probes::outdoors(&mut self.stage, world, &sky, &self.library, &mut lit.environment, &mut faults);
+            probes::blockers::add(
+                &mut lit.environment,
+                world,
+                &session.places,
+                shot.weight,
+                &self.library,
+                &mut faults,
+            );
             if let Some(eye) = &eye {
                 probes::lamps(&mut self.stage, world, &sky, &self.library, eye.place.origin, &lit.environment);
             }
@@ -1167,6 +1175,7 @@ impl Painter {
                 let redraws = if window { LampQuality::default().redraws } else { u32::MAX };
                 renderer.set_lamp_quality(LampQuality { lamps: picture.lamps, redraws, ..LampQuality::default() });
                 renderer.wait_for_probes(!window);
+                renderer.inspect_probes(picture.shows_probes);
                 if window {
                     renderer.resize(scene_size[0], scene_size[1]);
                 }
@@ -1222,7 +1231,9 @@ impl Painter {
                         renderer.record(&self.gpu, &mut self.graph, scene, &view)?
                     },
                 );
-                if let Some(report) = renderer.probes().filter(|_| picture.shows_probes) {
+                if picture.shows_probes
+                    && let Some(report) = renderer.probes()
+                {
                     let whole = picture.whole.map_or(size, |(whole, _)| whole);
                     probes::show(&report, eye, whole, &mut picture.canvas);
                 }
@@ -1561,12 +1572,22 @@ impl Painter {
             if let Some((reflected, size)) = &self.mirror {
                 value["mirror"] = json!({"size": size, "triangles": reflected.visible, "draws": reflected.draws});
             }
-            if let Some(report) = self.probes() {
+            if let Some(report) = self.renderer.as_ref().and_then(Renderer::probe_stats) {
                 value["probes"] = probes::told(&report).into();
                 value["probe_stats"] = json!({
-                    "ready":report.is_ready, "points":report.probes.len(), "nodes":report.nodes,
+                    "ready":report.is_ready, "points":report.points, "nodes":report.nodes,
                     "bakes":report.bakes, "lit":report.lit, "seconds":report.seconds,
                 });
+                if report.blockers != 0 {
+                    value["blockers"] = json!({
+                        "boxes":report.blockers, "per_grid":report.blockers.min(32), "updates":report.updates,
+                        "changed":report.changed, "rays_per_probe":report.rays,
+                        "rays":if report.changed { report.points * report.rays as usize } else { 0 },
+                    });
+                    if let Some(ms) = probes::blockers::cost(self.latest()) {
+                        value["blockers"]["latest_gpu_ms"] = ms.into();
+                    }
+                }
             }
         }
         value

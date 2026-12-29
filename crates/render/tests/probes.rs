@@ -10,6 +10,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+#[path = "probes/blockers.rs"]
+mod blockers;
+
 const SIZE: [u32; 2] = [192, 128];
 
 fn at(x: f32, y: f32, z: f32) -> Transform3D {

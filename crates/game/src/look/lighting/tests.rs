@@ -73,7 +73,6 @@ material = { roughness = 0.12, polish = true }
         (5, "sky.rays"),
         (6, "sky.upscale"),
         (10, "mirror_room"),
-        (13, "blocks_light"),
         (15, "material.polish"),
     ] {
         let cause = format!("`{field}` is not built yet");
@@ -82,7 +81,7 @@ material = { roughness = 0.12, polish = true }
             "{field}: {faults:?}"
         );
     }
-    assert_eq!(faults.len(), 7, "{faults:?}");
+    assert_eq!(faults.len(), 6, "{faults:?}");
     for name in ["auto", "fsr", "metalfx", "dlss"] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
@@ -118,6 +117,10 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let mut env = Weather::default().light(&sky, &eye, None, true, None, &library).environment;
     let places = Places::default();
     crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
+    let grid = world.spawn("grid");
+    world.with(grid, crate::Probes::default());
+    env.probes = crate::probes::wanted(&world, &places, 1., &mut faults);
+    crate::probes::blockers::add(&mut env, &world, &places, 1., &library, &mut faults);
     crate::sky::add_air(&mut env, &world, &places, 1., true);
     assert!(env.cloud_shadows);
     let air = env.air.as_ref().unwrap();
@@ -136,7 +139,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
 
     world.with(panel, Hidden);
     let mut empty = render::Environment::default();
-    crate::stage::lighting::boxes(&mut empty, &world, &places, 1.);
+    crate::probes::blockers::add(&mut empty, &world, &places, 1., &library, &mut faults);
     assert!(empty.blockers.unwrap().is_empty());
 }
 
