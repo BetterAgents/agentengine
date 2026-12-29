@@ -29,6 +29,7 @@ pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
 mod range;
 mod rays;
+pub use rays::RayReport;
 mod rows;
 mod shadows;
 mod skin;
@@ -293,6 +294,7 @@ fn samples_require_both_color_resolves_and_depth() {
 }
 
 struct ScenePass {
+    ray: Option<Box<rays::State>>,
     materials: Materials,
     world: World,
     pub width: u32,
@@ -747,6 +749,7 @@ impl ScenePass {
             .transpose()?;
         gpu.check()?;
         Ok(Self {
+            ray: None,
             materials,
             world,
             width,
@@ -1229,7 +1232,6 @@ impl ScenePass {
         visit: &guest::Visit,
         merge: Option<&halves::Merge>,
     ) {
-        self.step_rays(graph);
         if let Some(map) = &self.spot {
             let mut pass = graph.render("suit lamp", &[], Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)));
             pass.set_bind_group(0, &self.frame_groups[3], &[]);
@@ -1351,6 +1353,7 @@ impl ScenePass {
         if let Some(smooth) = self.smooth.as_ref().filter(|_| !self.skips("smoothing")) {
             smooth.draw(graph, &finished);
         }
+        self.show_rays(graph);
     }
 
     /// The last step of the picture itself.
@@ -1456,6 +1459,7 @@ impl ScenePass {
             ("occlusion", self.shade.is_some()),
             ("air", self.air.is_some()),
             ("smoothing", self.smooth.is_some()),
+            ("rays", self.rays().is_some()),
             ("halo", self.halo.is_some()),
             ("bloom", self.bloom.is_some()),
             ("smoke", self.smoke.sun.is_some() || self.smoke.lamps.is_some()),

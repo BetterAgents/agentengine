@@ -122,7 +122,16 @@ fn profile_selection() {
         if mode == "test" {
             command.env("EXAMPLE_TESTING", "1");
         }
-        let result = command.output().unwrap();
+        // Linux starts no program that is open for writing, and a child that the other test has just started can still
+        // have a copy of that open file.
+        let result = loop {
+            match command.output() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                result => break result.unwrap(),
+            }
+        };
         assert!(result.status.success(), "{mode}: {}", String::from_utf8_lossy(&result.stdout));
     }
 }
