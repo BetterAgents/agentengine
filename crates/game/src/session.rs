@@ -738,9 +738,10 @@ impl Session<dyn AnyGame> {
             return;
         }
         self.tick = tick;
-        // The new level may have an emitter with exactly the same identity as the old one.
+        // The new level may have an emitter or a figure with exactly the same identity as the old one.
         if self.state.told.cut_all {
             self.motion_history = Default::default();
+            self.poses = Poses::new();
             self.trail.begin(self.state.game.world(), tick);
         } else {
             self.trail.keep(self.state.game.world(), tick);
@@ -1842,4 +1843,52 @@ pub(crate) fn first(
         }
     }
     Ok((game, start.faults))
+}
+
+/// A door into another level, whose people get the numbers of those before.
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn nobody_moves_out_of_a_pose_from_the_level_before() -> Result {
+    #[derive(Clone, Reflect)]
+    struct Door {
+        world: World,
+    }
+    fn level(state: &str) -> World {
+        let mut world = World::new();
+        let guard = world.spawn("guard");
+        world.with(guard, Animator::playing("mannequin", state));
+        world
+    }
+    impl Game for Door {
+        const NAME: &str = "door";
+        type Command = bool;
+        fn new(_: &mut crate::Start) -> Result<Self> {
+            Ok(Self { world: level("run") })
+        }
+        fn step(&mut self, step: &mut crate::Step<bool>) {
+            step.animate(&mut self.world);
+            if let Some(&cut) = step.commands.first() {
+                self.world = level("idle");
+                if cut {
+                    step.cut_all();
+                }
+            }
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+    }
+    for cut in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut session = Session::<Door>::new(1, None, root.path().into())?;
+        session.smooth = true;
+        (0..9).for_each(|_| session.step());
+        let guard = session.state.game.world.find("guard").unwrap();
+        session.send(cut);
+        session.step();
+        assert_eq!(session.state.game.world.find("guard"), Some(guard));
+        let pose = |weight| session.poses.pose(guard, weight).unwrap();
+        assert_eq!(pose(0.) == pose(1.), cut);
+    }
+    Ok(())
 }

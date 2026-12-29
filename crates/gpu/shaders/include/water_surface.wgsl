@@ -151,7 +151,7 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let deep = max(dot(VERTEX - straight, side), 0.0);
     let ratio = select(0.75, 1.0 / 0.75, below);
     let reflected = water_fresnel(saturate(dot(NORMAL, VIEW)), ratio);
-    var hit = WaterHit(SCREEN_UV, straight, 0.0, false);
+    var hit = ScreenHit(SCREEN_UV, straight, 0.0, false);
     if reflected < 1.0 && m.bend > 0.0 {
         let bent = refract(-VIEW, NORMAL, ratio);
         let ray = normalize(mix(-VIEW, bent, min(m.bend, 1.5)));
@@ -241,7 +241,7 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     if below {
         fallback = out.diffuse * srgb_to_linear(m.color.rgb);
     }
-    var mirror = WaterHit(SCREEN_UV, VERTEX, 0.0, false);
+    var mirror = ScreenHit(SCREEN_UV, VERTEX, 0.0, false);
     if m.mirror != 0u || (below && reflected == 1.0) {
         mirror = water_trace(bounce, side, clamp(-VERTEX.z * 2.0, 28.0, 80.0), true, 0.0);
     }

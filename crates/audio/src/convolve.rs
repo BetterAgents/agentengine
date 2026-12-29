@@ -553,20 +553,37 @@ fn interpolate(window: Window, scale: f32, at: f32, source: impl Fn(i32) -> Fram
 pub(super) fn downsample(samples: &[Frame], rate: u32, peak: f32) -> Vec<Frame> {
     let window = window();
     let scale = 48000. / rate as f32;
-    let count = (samples.len() as u64 * 48000).div_ceil(u64::from(rate)) as usize;
-    (0..count)
+    let length = |n: usize| (n as u64 * 48000).div_ceil(u64::from(rate)) as usize;
+    let end = samples.iter().rposition(|[l, r]| l.abs().max(r.abs()) > peak * 1e-5).map_or(0, |i| i + 1);
+    // Keep both lobes, even for a pulse at sample zero. At six seconds
+    // shorten the padding first, preserving the final return in either ear.
+    let limit = 6 * 48000;
+    let delay = (RADIUS as usize).min(limit - length(end));
+    let count = (length(samples.len()) + delay + RADIUS as usize).min(limit);
+    let mut out: Vec<_> = (0..count)
         .map(|i| {
-            let pos = i as u64 * u64::from(rate);
-            let start = (pos / 48000) as i32;
-            interpolate(window, scale, (pos % 48000) as f32 / 48000., |j| {
+            let pos = (i as i64 - delay as i64) * i64::from(rate);
+            let start = pos.div_euclid(48000) as i32;
+            interpolate(window, scale, pos.rem_euclid(48000) as f32 / 48000., |j| {
                 samples.get((start + j) as usize).copied().unwrap_or_default().map(|x| x / peak)
             })
         })
-        .collect()
+        .collect();
+    // On an exact sample boundary some or all of the leading lobe can be zero.
+    // Trim that silence once for both ears, just as for an unconverted recording.
+    let peak = out.iter().flatten().map(|s| s.abs()).fold(0., f32::max);
+    let silent = out.iter().take(delay).take_while(|frame| frame[0].abs().max(frame[1].abs()) <= peak * 1e-5).count();
+    out.drain(..silent);
+    // Trimming padding alone must not shorten a six-second recording.
+    out.resize(out.len().max(length(samples.len())), [0.; 2]);
+    out
 }
 
 pub(crate) struct Convolver {
     engine: Engine,
+    level: f32,
+    step: f32,
+    left: usize,
     device: u32,
     phase: u32,
     delay: f32,
@@ -582,6 +599,9 @@ impl Convolver {
     pub fn new(response: &Response, rate: u32) -> Self {
         let mut this = Self {
             engine: Engine::new(response),
+            level: response.level,
+            step: 0.,
+            left: 0,
             device: response.rate,
             phase: 0,
             delay: 0.,
@@ -626,7 +646,30 @@ impl Convolver {
         }
     }
 
+    pub fn set_level(&mut self, level: f32) {
+        self.engine.response.level = level;
+        self.step = (level - self.level) / BLOCK as f32;
+        self.left = BLOCK;
+    }
+
     pub fn process(&mut self, input: &[f32], out: &mut [Frame]) {
+        self.convolve(input, out);
+        if self.left > 0 || self.level != 1. {
+            for frame in out.iter_mut().take(input.len()) {
+                frame[0] *= self.level;
+                frame[1] *= self.level;
+                if self.left > 0 {
+                    self.left -= 1;
+                    self.level += self.step;
+                    if self.left == 0 {
+                        self.level = self.engine.response.level;
+                    }
+                }
+            }
+        }
+    }
+
+    fn convolve(&mut self, input: &[f32], out: &mut [Frame]) {
         if input.is_empty() || out.is_empty() {
             return;
         }
@@ -778,6 +821,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_silence_floor_is_shared_by_the_two_ears_at_the_limit() {
+        let mut ir = vec![[0.; 2]; 576000];
+        ir[..2].fill([1., 0.]);
+        ir[480..482].fill([0., 1.]);
+        let silence = 1e-5_f32;
+        for tail in [1e-8, silence.next_down(), silence, silence.next_up()] {
+            ir[575999][0] = tail;
+            let out = downsample(&ir, 96000, 1.);
+            assert_eq!(out.len(), 288000);
+            if tail <= silence {
+                let peak = out.iter().position(|pair| pair[0] > 0.8).unwrap();
+                assert!(peak > 0 && out[peak - 1][0] < -0.09, "tail {tail}, peak {peak}");
+                assert!(out[..240].iter().all(|pair| pair[1].abs() < 1e-6));
+                for i in 0..24 {
+                    assert!((out[i][0] - out[240 + i][1]).abs() < 1e-6, "{tail} at {i}");
+                }
+            } else {
+                assert!(out[287999][0] > 0.);
+            }
+        }
+    }
+
+    #[test]
+    fn downsampling_keeps_both_ends_of_six_seconds() {
+        let mut ir = vec![[0.; 2]; 576000];
+        ir[0][0] = 1.;
+        ir[575998][1] = 1.;
+        let out = downsample(&ir, 96000, 1.);
+        assert_eq!(out.len(), 288000);
+        assert_eq!(out[0][0], 0.5);
+        assert_eq!(out[287999][1], 0.5);
     }
 
     #[test]
