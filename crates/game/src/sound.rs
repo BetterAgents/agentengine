@@ -38,8 +38,8 @@ pub use speaker::Speaker;
 #[cfg(feature = "mods")]
 pub(crate) use trace::check_layers;
 
-/// A file for a test, with one channel.
-#[cfg(test)]
+/// A WAV with one channel, for tests and for what `agentengine voice` writes.
+#[cfg(any(test, all(feature = "voice", not(feature = "packaged"))))]
 pub fn wav(rate: u32, samples: &[i16]) -> Vec<u8> {
     let bytes: Vec<u8> = samples.iter().flat_map(|sample| sample.to_le_bytes()).collect();
     let mut out = b"RIFF".to_vec();

@@ -9,6 +9,9 @@ const MAX_JUMP: i64 = 5 * SECOND;
 const HISTORY: usize = 640;
 // At half a turn of the 16-bit clock a signed distance becomes ambiguous.
 const HALF_CYCLE: i64 = (1 << 15) * FRAME as i64;
+// A second of speech shows the jitter of a line. Until then a late packet says more than the window.
+const LEARNED: usize = 50;
+const PATIENCE: i64 = SECOND / 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Arrival {
@@ -27,6 +30,10 @@ pub(super) struct Wait {
     seen: u64,
     arrivals: VecDeque<(i64, i64)>,
     bins: BTreeMap<i64, usize>,
+    /// The target before the last long silence.
+    known: i64,
+    /// Packets since then. They can be older than the window.
+    since: usize,
 }
 
 impl Wait {
@@ -65,6 +72,11 @@ impl Wait {
         }
         if let Some((head, at)) = self.newest {
             if delta.abs() * FRAME as i64 > MAX_JUMP || now - at > MAX_JUMP {
+                // Numbers advance through silence. If they agree with our clock it is the same line.
+                let passed = ((now - at) / FRAME as i64) as u16;
+                let same = number.wrapping_sub(head as u16).wrapping_sub(passed) as i16;
+                self.known = if same.unsigned_abs() < LEARNED as u16 { self.target() } else { 0 };
+                self.since = 0;
                 self.arrivals.clear();
                 self.bins.clear();
                 self.seen = 0;
@@ -101,6 +113,7 @@ impl Wait {
         let transit = now - seq * FRAME as i64;
         self.arrivals.push_back((now, transit));
         *self.bins.entry(transit).or_default() += 1;
+        self.since = LEARNED.min(self.since + 1);
         if restart { Arrival::Restart(seq) } else { Arrival::New(seq) }
     }
 
@@ -113,16 +126,36 @@ impl Wait {
         self.bins.first_key_value().map_or(0, |(&transit, _)| transit)
     }
 
-    /// Nearest-rank 97th percentile plus a whole packet for in-band repair.
+    /// Whether a packet missing at its deadline may still come. Once later
+    /// packets are there it is lost, unless the line has shown jitter and it
+    /// can still be no later than those before.
+    pub fn may_come(&self, seq: i64, now: i64) -> bool {
+        let overtaken = self.newest.is_some_and(|(head, _)| head > seq);
+        let patience = match self.spread() {
+            _ if !overtaken => PATIENCE,
+            steady if steady < FRAME as i64 => return false,
+            spread => PATIENCE.min(spread + FRAME as i64),
+        };
+        self.since < LEARNED && now + FRAME as i64 <= self.earliest(seq) + patience
+    }
+
+    /// How long after its earliest arrival a packet plays, up to 200 ms. What was known before a long silence
+    /// counts less with each packet, so that one late packet does not stay forever.
     pub fn target(&self) -> i64 {
+        let new = (self.spread() + FRAME as i64).min(SECOND / 5);
+        new + (self.known - new).max(0) * (LEARNED - self.since) as i64 / LEARNED as i64
+    }
+
+    /// Nearest-rank 97th percentile. The target adds a whole packet for in-band repair.
+    fn spread(&self) -> i64 {
         let mut skip = self.arrivals.len() * 3 / 100;
         for (&transit, &count) in self.bins.iter().rev() {
             if skip < count {
-                return (transit - self.fastest() + FRAME as i64).min(SECOND / 5);
+                return transit - self.fastest();
             }
             skip -= count;
         }
-        FRAME as i64
+        0
     }
 }
 
