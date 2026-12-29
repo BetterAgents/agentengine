@@ -70,7 +70,7 @@ fn mist_through(point: vec3f) -> f32 {
 
 // The light that thick air has at the end if nothing casts a shadow. `way` leads from the eye into the picture.
 fn air_open(way: vec3f) -> vec3f {
-    return frame.air.color * (frame.ambient + frame.air.sun * air_phase(dot(way, frame.air.sun_way)));
+    return frame.air.color * (frame.air.ambient + frame.air.sun * air_phase(dot(way, frame.air.sun_way)));
 }
 
 // In the air, two parallel lights share a direction. Keep an independent fill at full strength.
@@ -178,10 +178,10 @@ fn air_before(place: vec3f) -> vec4f {
             if COVER {
                 from_sun = covered_air_sun(air_cover(start, way, more, rate)) * air_phase(dot(way / long, frame.air.sun_way));
             }
-            light += left * frame.air.color * (frame.ambient * (1.0 - more) + from_sun * clamp(sun, 0.0, 1.0 - more));
+            light += left * frame.air.color * (frame.air.ambient * (1.0 - more) + from_sun * clamp(sun, 0.0, 1.0 - more));
         } else if COVER {
             let sun = covered_air_sun(air_cover(start, way, more, 1.0));
-            let open = frame.air.color * (frame.ambient + sun * air_phase(dot(way / long, frame.air.sun_way)));
+            let open = frame.air.color * (frame.air.ambient + sun * air_phase(dot(way / long, frame.air.sun_way)));
             light += open * (left * (1.0 - more));
         } else {
             light += air_open(way / long) * (left * (1.0 - more));

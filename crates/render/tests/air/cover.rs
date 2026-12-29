@@ -297,6 +297,35 @@ fn clouds_reach_the_horizon_and_turn_into_even_haze_there() -> Result<()> {
 }
 
 #[test]
+fn mist_below_an_overcast_sky_has_its_colour() -> Result<()> {
+    // Level over a dark sea. The air at the horizon is all mist, and three degrees higher there is hardly any.
+    let mut stage = Stage::large([32, 160], 1)?;
+    let mut picture = view(Some(Air { density: 0.0025, height: 40., ..Default::default() }));
+    picture.camera.origin = [0., 34., 0.];
+    picture.projection = Projection::Perspective { fov_y: 16. };
+    let env = &mut picture.environment;
+    (env.ambient, env.ambient_energy) = (Color::rgb(0.66, 0.78, 0.98), 0.5);
+    env.sun = sun_from(Vec3::new(0.6, 0.7, 0.5));
+    env.sun.as_mut().unwrap().energy = 1.6;
+    let mut colors = |draw| -> Result<[[f64; 3]; 2]> {
+        picture.environment.cover = Some(Cover { amount: 1., size: 600., height: 300., shade: 0.75, draw, ..layer() });
+        stage.draw(&Scene::new(), &picture)?;
+        let rgba = stage.renderer.read_back(&stage.gpu)?;
+        let mean = |row: usize| {
+            std::array::from_fn(|c| (0..32).map(|x| f64::from(rgba[(row * 32 + x) * 4 + c])).sum::<f64>() / 32.)
+        };
+        Ok([mean(50), mean(84)])
+    };
+    let [[_, before], [sky, mist]] = [colors(false)?, colors(true)?];
+    let blue = |c: [f64; 3]| c[2] - c[0];
+    assert!((blue(sky) - blue(mist)).abs() < 8., "the sky is {sky:?} and the mist below it {mist:?}");
+    assert!(blue(before) > 20., "without drawn clouds it stays blue: {before:?}");
+    let bright = |c: [f64; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
+    assert!((bright(before) - bright(mist)).abs() < 6., "{mist:?} is not as bright as {before:?}");
+    Ok(())
+}
+
+#[test]
 fn distant_air_blends_the_shadows_of_many_clouds() -> Result<()> {
     // A level look through kilometres of thin mist, whose light comes from the same distance in every column.
     let mut stage = Stage::large([SIDE as u32; 2], 1)?;

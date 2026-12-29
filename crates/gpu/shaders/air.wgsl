@@ -182,7 +182,7 @@ fn light(
         if thick.a <= 0.0 {
             continue;
         }
-        var light = frame.ambient;
+        var light = frame.air.ambient;
         if has_sun {
             if COVER {
                 let sun = covered_air_sun(cover_through(point));

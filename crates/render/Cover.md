@@ -19,8 +19,10 @@ A game can ask `sky.cover_at(tick, place)` even without drawing a picture.
   degrees, and a point on or above the plane gets none. Local shadow maps and their fade do not limit how
   far this reaches. Lamps and ambient light stay as they were.
 - Set `draw` for the visible sky to follow the same plane. Towards the horizon the clouds become an even
-  haze of their mean color, which ends three degrees below it. Further down is the original sky. Reflections
-  of the distant sky keep their prepared cube. A planar reflection keeps the light on the land. Each probe
+  haze of their mean color, which ends three degrees below it. Further down is the original sky. The ambient
+  light in the air of `Environment::air` turns from the blue of the sky to the grey of the clouds by their
+  amount, equally bright. Surfaces keep theirs. Lakes, metal and all else that reflects the distant sky still
+  show it clear, because its prepared cube has no clouds. A planar reflection keeps the light on the land. Each probe
   box and room uses the mean sunlight at 64 places in it, in steps of 1/256, without another bake. The
   recipe [cloud-shadows](../../docs/recipes/cloud-shadows.md) has an example.
 

@@ -20,6 +20,8 @@ struct AirNumbers {
     behind: vec3f,
     // Of the camera above the ground of the air.
     height: f32,
+    // `frame.ambient`, but grey below drawn clouds.
+    ambient: vec3f,
 }
 
 struct Frame {
