@@ -150,7 +150,12 @@ impl Assets {
         ) {
             let cause = "manifests, keys, code, shaders, SVG, .motion, .echo and fonts other than TTF and OTF are not \
                 mod assets";
-            return Err(bad(cause).at(path, 0));
+            let fault = match file.rsplit_once('.') {
+                Some((_, "echo")) => bad(cause).fix("bring the recording as echo/NAME.wav"),
+                Some((_, "motion")) => bad(cause).fix("remove it, a mod cannot bring one"),
+                _ => bad(cause),
+            };
+            return Err(fault.at(path, 0));
         }
         Ok(())
     }

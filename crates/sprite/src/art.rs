@@ -314,6 +314,10 @@ impl Art {
     pub fn add_untrusted_font(&self, name: &str, bytes: &[u8]) -> Result<()> {
         self.letters().add(name, |fonts| fonts.add_untrusted(bytes, 0))
     }
+    /// How many fonts C code reads, with the two that are always there, and how many only safe Rust reads.
+    pub fn font_readers(&self) -> [usize; 2] {
+        self.letters().readers()
+    }
     pub(crate) fn letters(&self) -> MutexGuard<'_, Lettering> {
         self.letters.lock().unwrap_or_else(PoisonError::into_inner)
     }

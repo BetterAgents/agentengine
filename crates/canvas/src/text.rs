@@ -142,9 +142,9 @@ impl Atlas {
             row: 0,
         }
     }
-    /// Whether it belongs to an untrusted font.
-    pub fn is_untrusted(&self) -> bool {
-        self.owner.is_some()
+    /// The untrusted font that it belongs to.
+    pub fn owner(&self) -> Option<Font> {
+        self.owner
     }
     /// Copy rows of `pitch` bytes, from the last to the first if it is negative.
     fn put(&mut self, pixels: &[u8], w: usize, h: usize, pitch: i32) -> Option<Rect2> {
@@ -313,6 +313,11 @@ impl Fonts {
     /// Everything else works as with [`add`](Self::add).
     pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
         self.push(Face::Untrusted(Box::new(safe::Face::new(Arc::new(safe::open(bytes, index)?)))))
+    }
+    /// How many fonts C code reads, and how many only safe Rust reads.
+    pub fn readers(&self) -> [usize; 2] {
+        let safe = self.faces.iter().filter(|face| matches!(face, Face::Untrusted(_))).count();
+        [self.faces.len() - safe, safe]
     }
     fn push(&mut self, face: Face) -> Result<Font> {
         let font = Font(u16::try_from(self.faces.len()).map_err(|_| Fault::new("too many fonts"))?);
@@ -814,21 +819,20 @@ impl Fonts {
                 )?
             }
             Face::Untrusted(face) => {
-                let drawn = face.draw(key.id, key.size64, key.shift, key.outline).and_then(|bitmap| {
-                    let Some(b) = bitmap else { return Ok(None) };
-                    let corner = Vec2::new(b.left as f32, b.top as f32);
-                    let pixels = (&b.pixels[..], b.width, b.height, b.width as i32);
-                    // Without a page for this one, no other gets drawn in vain.
-                    place(&mut self.atlases, key.level, Some(key.font), pixels, corner, 1.).inspect_err(|_| face.stop())
-                });
-                match drawn {
-                    Ok(slot) => slot,
-                    Err(fault) => {
-                        // A font that has stopped refuses all glyphs, so there is no need to remember them.
-                        if face.can_draw() {
-                            self.refused.insert(key, fault.clone());
-                        }
-                        return Err(fault);
+                let can_draw = face.can_draw();
+                let drawn = face.draw(key.id, key.size64, key.shift, key.outline);
+                if can_draw && let Err(fault) = &drawn {
+                    // The glyph itself is at fault. Trying it once more would take what the others need.
+                    self.refused.insert(key, fault.clone());
+                }
+                match drawn? {
+                    None => None,
+                    Some(b) => {
+                        let corner = Vec2::new(b.left as f32, b.top as f32);
+                        let pixels = (&b.pixels[..], b.width, b.height, b.width as i32);
+                        // Without a page for this one, no other gets drawn in vain.
+                        place(&mut self.atlases, key.level, Some(key.font), pixels, corner, 1.)
+                            .inspect_err(|_| face.stop())?
                     }
                 }
             }

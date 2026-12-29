@@ -39,8 +39,13 @@ fn game(height: u32) -> Result<tempfile::TempDir> {
 fn open(root: &Path, names: &[&str]) -> Result<Play<Sign>> {
     Play::with_mods(root, 1, None, &selected(names))
 }
-fn look(play: &mut Play<Sign>) -> Result<Pixels> {
-    play.step(1).host.take(&Shot::new([640, 360]))
+/// How many fonts C code reads, with the two that are always there, and how many only safe Rust reads.
+const STOCK: [usize; 2] = [3, 0];
+const OF_A_MOD: [usize; 2] = [2, 1];
+fn look(play: &mut Play<Sign>, readers: [usize; 2]) -> Result<Pixels> {
+    let picture = play.step(1).host.take(&Shot::new([640, 360]))?;
+    assert_eq!(play.host.composer.library.art().font_readers(), readers);
+    Ok(picture)
 }
 
 #[test]
@@ -50,21 +55,29 @@ fn the_last_mod_gives_the_font_and_without_mods_the_game_has_its_own() -> Result
     let wide = install(root, "wide", "");
     write(&wide, "fonts/title.ttf", GROTESK);
     write(&install(root, "own", ""), "fonts/title.ttf", INTER);
-    let stock = look(&mut open(root, &[])?)?;
-    let shown = look(&mut open(root, &["wide"])?)?;
+    let stock = look(&mut open(root, &[])?, STOCK)?;
+    let shown = look(&mut open(root, &["wide"])?, OF_A_MOD)?;
     assert!(shown.mismatches(&stock)? > 0);
     let mut both = open(root, &["own", "wide"])?;
-    assert_eq!(look(&mut both)?.mismatches(&shown)?, 0);
+    assert_eq!(look(&mut both, OF_A_MOD)?.mismatches(&shown)?, 0);
     let hints = selected(&["own", "wide"]).resolve(root, None, "sample", allow())?.hints;
     assert_eq!(hints[0].cause, "warning: `wide` overrides `own`");
-    assert!(look(&mut open(root, &["wide", "own"])?)?.mismatches(&shown)? > 0);
+    assert!(look(&mut open(root, &["wide", "own"])?, OF_A_MOD)?.mismatches(&shown)? > 0);
+
+    // An edit brings the font to a game that goes on.
+    let late = install(root, "late", "");
+    let mut play = open(root, &["late"])?;
+    assert_eq!(look(&mut play, STOCK)?.mismatches(&stock)?, 0);
+    write(&late, "fonts/title.ttf", GROTESK);
+    play.host.session.reload_scenes().unwrap();
+    assert_eq!(look(&mut play, OF_A_MOD)?.mismatches(&shown)?, 0);
 
     // A pack is the same as its folder.
     pack(&wide, &root.join("wide.mod"))?;
     fs::remove_dir_all(&wide)?;
     fs::rename(root.join("wide.mod"), root.join("mods/wide.mod"))?;
-    assert_eq!(look(&mut open(root, &["wide"])?)?.mismatches(&shown)?, 0);
-    assert_eq!(look(&mut open(root, &[])?)?.mismatches(&stock)?, 0);
+    assert_eq!(look(&mut open(root, &["wide"])?, OF_A_MOD)?.mismatches(&shown)?, 0);
+    assert_eq!(look(&mut open(root, &[])?, STOCK)?.mismatches(&stock)?, 0);
     Ok(())
 }
 
@@ -75,7 +88,7 @@ fn a_broken_font_is_a_fault_and_the_one_before_goes_on() -> Result<()> {
     let wide = install(root, "wide", "");
     write(&wide, "fonts/title.ttf", GROTESK);
     let mut play = open(root, &["wide"])?;
-    let before = look(&mut play)?;
+    let before = look(&mut play, OF_A_MOD)?;
     // The first one is cut off. The second one is whole, and has no letters that anybody could ask for.
     let mut mute = GROTESK.to_vec();
     change(&mut mute, b"cmap", 2, 0);
@@ -84,13 +97,13 @@ fn a_broken_font_is_a_fault_and_the_one_before_goes_on() -> Result<()> {
         let faults = play.host.session.reload_scenes().unwrap_err();
         assert!(faults[0].to_string().contains("fonts/title.ttf"), "{faults:?}");
         assert!(!faults[0].fix.is_empty(), "{faults:?}");
-        assert_eq!(look(&mut play)?.mismatches(&before)?, 0);
+        assert_eq!(look(&mut play, OF_A_MOD)?.mismatches(&before)?, 0);
         assert!(text_failure(open(root, &["wide"])).contains("fonts/title.ttf"));
         assert!(text_failure(pack(&wide, &root.join("wide.mod"))).contains("fonts/title.ttf"));
     }
     write(&wide, "fonts/title.ttf", INTER);
     play.host.session.reload_scenes().unwrap();
-    assert!(look(&mut play)?.mismatches(&before)? > 0);
+    assert!(look(&mut play, OF_A_MOD)?.mismatches(&before)? > 0);
     Ok(())
 }
 
@@ -109,11 +122,11 @@ fn no_c_code_reads_the_font_of_a_mod() -> Result<()> {
     write(&install(root, "new", ""), "fonts/new.ttf", &giant);
     write(&root.join("mods/new"), "scenes/main.add.toml", "entities.sign.text2.font = 'fonts/new.ttf'");
     let lit = |picture: Pixels| picture.rgba.chunks_exact(4).filter(|pixel| pixel[0] > 32).count();
-    let boxes = lit(look(&mut open(root, &["giant"])?)?);
-    assert_eq!(lit(look(&mut open(root, &["new"])?)?), boxes);
+    let boxes = lit(look(&mut open(root, &["giant"])?, OF_A_MOD)?);
+    assert_eq!(lit(look(&mut open(root, &["new"])?, OF_A_MOD)?), boxes);
     // The same bytes as a font of the game.
     write(root, "assets/fonts/title.ttf", &giant);
-    let letters = lit(look(&mut open(root, &[])?)?);
+    let letters = lit(look(&mut open(root, &[])?, STOCK)?);
     assert!(boxes > 0 && letters > boxes * 4, "{boxes} {letters}");
     Ok(())
 }

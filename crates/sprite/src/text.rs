@@ -4,7 +4,7 @@ use crate::{Blend, Lighting};
 use agentengine_canvas::{Align, Canvas, Font, Fonts, Tessellator, TextOptions};
 use agentengine_core::{Color, Fault, Result, Transform2D, Vec2};
 use agentengine_reflect::{Component, Reflect, closest};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -113,7 +113,7 @@ impl Text2 {
 const MEASURE: u16 = 64;
 /// More pages than this are not kept for sizes that nobody may see again.
 const PAGES: usize = 8;
-/// Pages of untrusted fonts go only after so many pictures. Otherwise one of them could have all letters drawn again for
+/// Pages of untrusted fonts, beyond one for each of them, go only after so many pictures. Otherwise one of them could have all letters drawn again for
 /// every picture.
 const KEPT: u32 = 600;
 
@@ -190,6 +190,9 @@ impl Lettering {
         self.known.clear();
         Ok(())
     }
+    pub fn readers(&self) -> [usize; 2] {
+        self.fonts.as_ref().map_or([0; 2], Fonts::readers)
+    }
     /// What is wrong with a font name.
     pub fn problem(&mut self, name: &str) -> Option<String> {
         if name.is_empty() || self.names.contains_key(name) {
@@ -204,8 +207,9 @@ impl Lettering {
         self.pictures = self.pictures.saturating_add(1);
         let Some(fonts) = &mut self.fonts else { return };
         fonts.next_picture();
-        let untrusted = fonts.atlases.iter().filter(|page| page.is_untrusted()).count();
-        if fonts.atlases.len() - untrusted > PAGES || untrusted > PAGES && self.pictures > KEPT {
+        let owned = fonts.atlases.iter().filter_map(|page| page.owner());
+        let (untrusted, owners) = (owned.clone().count(), owned.collect::<HashSet<_>>().len());
+        if fonts.atlases.len() - untrusted > PAGES || untrusted - owners > PAGES && self.pictures > KEPT {
             // Another scale throws the pages of the first away.
             fonts.begin_frame(2., &[]);
             fonts.begin_frame(1., &[]);
@@ -312,22 +316,28 @@ impl Lettering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Range;
 
-    /// The bundled font with the same comb of 2,000 points for every letter.
-    fn decorative() -> Vec<u8> {
+    /// The bundled font with the same comb for these glyphs, and a square for all others.
+    fn decorative(points: u16, combs: Range<usize>) -> Vec<u8> {
         let mut font = include_bytes!("../../canvas/fonts/space-grotesk.ttf").to_vec();
         let find = |font: &[u8], tag: &[u8; 4]| {
             let record = (12..).step_by(16).find(|&at| &font[at..at + 4] == tag).unwrap();
             (record, u32::from_be_bytes(font[record + 8..record + 12].try_into().unwrap()) as usize)
         };
         let words = |all: &[i16]| all.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<_>>();
-        let mut glyphs = [words(&[1, 0, 0, 1000, 1000, 1999, 0]), vec![1; 2000]].concat();
-        glyphs.extend((0..2000).flat_map(|i| [20i16, 0, -20, 0][i / 100 % 2 * 2 + i % 2].to_be_bytes()));
-        glyphs.extend((0..2000).flat_map(|i| [0i16, 700, 0, -700][i % 4].to_be_bytes()));
-        let mut starts = vec![0, glyphs.len() as u32];
+        let count = usize::from(points);
+        let mut comb = [words(&[1, 0, 0, 1000, 1000, points as i16 - 1, 0]), vec![1; count]].concat();
+        comb.extend((0..count).flat_map(|i| [20i16, 0, -20, 0][i / 100 % 2 * 2 + i % 2].to_be_bytes()));
+        comb.extend((0..count).flat_map(|i| [0i16, 700, 0, -700][i % 4].to_be_bytes()));
+        let square = [words(&[1, 0, 0, 700, 700, 3, 0]), vec![1; 4], words(&[0, 0, 700, 0, 0, 700, 0, -700])].concat();
+        // Glyph 0 is the comb, and the others only point there.
+        let same = words(&[-1, 0, 0, 1000, 1000, 2, 0, 0]);
+        let mut starts = vec![0, comb.len() as u32];
+        let mut glyphs = comb;
         let count = find(&font, b"maxp").1 + 4;
-        for _ in 1..u16::from_be_bytes([font[count], font[count + 1]]) {
-            glyphs.extend(words(&[-1, 0, 0, 1000, 1000, 2, 0, 0]));
+        for glyph in 1..u16::from_be_bytes([font[count], font[count + 1]]) {
+            glyphs.extend(if combs.contains(&glyph.into()) { &same } else { &square });
             starts.push(glyphs.len() as u32);
         }
         let format = find(&font, b"head").1 + 50;
@@ -340,16 +350,45 @@ mod tests {
         font
     }
 
+    fn boxes(letters: &Lettering, written: &Written) -> usize {
+        let pages = &letters.fonts.as_ref().unwrap().atlases;
+        written.letters.iter().filter(|letter| pages[letter.page as usize].owner().is_none()).count()
+    }
+
+    #[test]
+    fn letters_that_are_never_drawn_do_not_hold_up_the_others() {
+        let mut letters = Lettering::default();
+        // The glyphs of A to F take too long, each for itself.
+        letters.add("combs", |fonts| fonts.add_untrusted(&decorative(18_000, 4..10), 0)).unwrap();
+        let text = Text2 { font: "combs".into(), ..Text2::new("ABCDEFGHI", 1.) };
+        for _ in 0..60 {
+            letters.begin();
+            letters.write(&text, 256.).unwrap();
+        }
+        let written = letters.write(&text, 256.).unwrap();
+        assert_eq!((written.letters.len(), boxes(&letters, &written)), (9, 6));
+        assert!(Arc::ptr_eq(&written, &letters.write(&text, 256.).unwrap()));
+    }
+
+    #[test]
+    fn many_fonts_of_mods_do_not_have_all_letters_drawn_again() {
+        let mut letters = Lettering::default();
+        for i in 0..=PAGES {
+            let font = include_bytes!("../../canvas/fonts/space-grotesk.ttf");
+            letters.add(&i.to_string(), |fonts| fonts.add_untrusted(font, 0)).unwrap();
+            letters.write(&Text2 { font: i.to_string(), ..Text2::new("a", 1.) }, 32.).unwrap();
+        }
+        let round = letters.written().0;
+        (0..=KEPT).for_each(|_| letters.begin());
+        assert_eq!((letters.pages().len(), letters.written().0), (PAGES + 1, round));
+    }
+
     #[test]
     fn letters_that_take_long_come_later_and_do_not_push_the_others_out() {
         let mut letters = Lettering::default();
-        letters.add("combs", |fonts| fonts.add_untrusted(&decorative(), 0)).unwrap();
+        letters.add("combs", |fonts| fonts.add_untrusted(&decorative(2000, 0..usize::MAX), 0)).unwrap();
         let text = |words: String, size| Text2 { font: "combs".into(), ..Text2::new(words, size) };
         let all: String = ('A'..='Z').chain('a'..='z').collect();
-        let boxes = |letters: &Lettering, written: &Written| {
-            let pages = &letters.fonts.as_ref().unwrap().atlases;
-            written.letters.iter().filter(|letter| !pages[letter.page as usize].is_untrusted()).count()
-        };
         letters.begin();
         let first = letters.write(&text(all.clone(), 1.), 256.).unwrap();
         let few = boxes(&letters, &first);

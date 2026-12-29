@@ -2212,12 +2212,19 @@ fn discovery_does_not_cook_unselected_sources_and_ambiguous_installs_fail() -> R
 fn every_kind_of_asset_in_a_folder_is_read_or_refused_by_name() -> Result<()> {
     let root = tempdir()?;
     let folder = install(root.path(), "one", "");
-    let endings = "png jpg jpeg webp dds svg wav ogg qoa glb gltf bin motion ttf otf npy cube wgsl";
+    let endings = "png jpg jpeg webp dds svg wav ogg qoa glb gltf bin motion ttf otf npy cube wgsl TTF PNG";
     let files = endings.split(' ').map(|ending| format!("thing.{ending}"));
     for file in files.chain(["echo/hall.wav", "echo/hall.echo", "heights/hill.png"].map(String::from)) {
         write(&folder, &file, "damaged");
         let told = text_failure(selected(&["one"]).resolve(root.path(), None, "sample", allow()));
         assert!(told.contains(&file), "{file}: {told}");
+        let fix = match file.rsplit_once('.').unwrap().1 {
+            "echo" => "as echo/NAME.wav",
+            "motion" => "a mod cannot bring one",
+            "TTF" | "PNG" => "in small letters",
+            _ => "",
+        };
+        assert!(told.contains(fix), "{file}: {told}");
         fs::remove_file(folder.join(&file))?;
     }
     for ending in ["toml", "json", "tmj", "tsj", "csv", "txt"] {
@@ -2225,6 +2232,14 @@ fn every_kind_of_asset_in_a_folder_is_read_or_refused_by_name() -> Result<()> {
     }
     let layers = selected(&["one"]).resolve(root.path(), None, "sample", allow())?;
     assert_eq!(layers.layers[0].assets.list(Kind::Text, "").len(), 6);
+    // Formats that people try are named with what to use, but not if that is there already.
+    for file in ["sounds/step.MP3", "notes.md", "doll.blend"] {
+        write(&folder, file, "unread");
+    }
+    write(&folder, "doll.glb", agentengine_animation::MANNEQUIN);
+    let hints = selected(&["one"]).resolve(root.path(), None, "sample", allow())?.hints;
+    let [step] = &hints[..] else { panic!("{hints:?}") };
+    assert_eq!((step.file.as_str(), step.fix.as_str()), ("sounds/step.MP3", "convert it to .ogg or .wav"));
     Ok(())
 }
 

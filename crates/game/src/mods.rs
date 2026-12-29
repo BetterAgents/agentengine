@@ -393,7 +393,12 @@ impl Layers {
                 documents.entry(target(&path)).or_default().push((layer.active.manifest.name.clone(), path, text));
             }
         }
-        let hints = overrides(&layers);
+        #[cfg_attr(feature = "packaged", allow(unused_mut))]
+        let mut hints = overrides(&layers);
+        #[cfg(not(feature = "packaged"))]
+        for layer in &layers {
+            hints.extend(layer.stamps.iter().flatten().filter_map(|(path, _)| author::unread(&layer.path, path)));
+        }
         Ok(Self {
             layers,
             remaining: package::LIMIT,

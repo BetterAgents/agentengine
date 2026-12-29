@@ -47,7 +47,8 @@ compare too much gets plain letters without kerning and ligatures from then on.
 One with too much to draw at once gets boxes until later pictures have refilled
 its budget. Then `take_late` is true, and whoever keeps geometry draws the text
 again later. With several canvases for each picture call `next_picture` before
-them. It fills at most 16 pages of the atlas, and all such fonts 64.
+them. It fills at most 16 pages of the atlas, and all such fonts 64, a MiB each.
+The card has a power of two of pages, so with those of the game up to 128 MiB.
 State machines in a `kern` table are ignored.
 
 Inter lacks │. Space Grotesk Light lacks │ ∶ ⇧ □ ◇. Missing scalars use a
