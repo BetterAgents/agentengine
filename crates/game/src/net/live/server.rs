@@ -211,13 +211,17 @@ impl<G: Multiplayer> Server<G> {
     pub fn disconnect(&mut self, id: PeerId, log: &mut Events, reason: Option<Fault>) -> Result {
         let active = self.room.players.get(&id).is_some_and(|player| player.active);
         self.room.remove(id)?;
+        // READY activates a game player before its voice bind can fail.
+        // Only dropping a bound pipe will invalidate the current grants.
         #[cfg(feature = "voice")]
-        if active && let Some(chat) = &mut self.voice {
+        let mut changed = self.voice.as_deref_mut().filter(|chat| chat.roster.slot(id).is_some());
+        #[cfg(feature = "voice")]
+        if let Some(chat) = &mut changed {
             chat.suspend();
         }
         self.members.remove(&id);
         #[cfg(feature = "voice")]
-        if active && let Some(chat) = &mut self.voice {
+        if let Some(chat) = changed {
             chat.membership();
         }
         log.push(if active { Change::Left { id, reason } } else { Change::Cancelled { id, reason } });

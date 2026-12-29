@@ -46,8 +46,8 @@ impl Hosting {
     }
 
     pub(super) fn bind(&mut self, pipe: &Pipe, id: PeerId) -> Result {
-        self.suspend();
         self.switch.bind(pipe, id)?;
+        self.suspend();
         self.membership();
         Ok(())
     }
