@@ -645,14 +645,16 @@ fn a_sleeping_limb_and_its_collider_stay_together_beside_an_active_one() {
         aim: Quat::IDENTITY,
         tone: [0., 0.],
     };
-    scene.world.insert(resting, Joint::new(kind, other).at(Vec3::RIGHT * 0.5));
+    let upper = scene.add("upper", at(0., 2.2, 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    scene.world.insert(resting, Joint::new(kind, upper).at(Vec3::UP * 0.6));
     scene.body(other).can_sleep = false;
     scene.run(1);
     scene.physics.sleep(&mut scene.world, resting);
+    scene.physics.sleep(&mut scene.world, upper);
     for _ in 0..8 {
         scene.run(1);
         let centre = scene.place(resting);
-        let hit = scene.physics.ray(centre + Vec3::UP, Vec3::DOWN, 2., &Filter::all().without(other)).unwrap();
+        let hit = scene.physics.ray(centre + Vec3::UP, Vec3::DOWN, 2., &Filter::all().without(upper)).unwrap();
         assert_eq!(hit.entity, resting);
         near(hit.distance, 0.5, 1e-6);
         if scene.physics.is_asleep(resting) {
