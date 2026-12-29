@@ -62,12 +62,15 @@ pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
     }
     let named = crate::names::mistakes(base);
     let all = base.check().into_iter().chain(named).chain(look(base));
-    let (warnings, mut errors): (Vec<Fault>, Vec<Fault>) = all.partition(is_warning);
+    let (mut warnings, mut errors): (Vec<Fault>, Vec<Fault>) = all.partition(is_warning);
     #[cfg(not(feature = "packaged"))]
     errors.extend(crate::critic::lookdev::mistakes(base));
     // What a scene shows is told there already.
     let told: BTreeSet<(String, u32)> = errors.iter().map(|fault| (fault.file.clone(), fault.line)).collect();
-    errors.extend(files(base).into_iter().filter(|fault| !told.contains(&(fault.file.clone(), fault.line))));
+    let others = files(base).into_iter().filter(|fault| !told.contains(&(fault.file.clone(), fault.line)));
+    let (more, others): (Vec<Fault>, Vec<Fault>) = others.partition(is_warning);
+    warnings.extend(more);
+    errors.extend(others);
     (errors, warnings)
 }
 
@@ -84,6 +87,7 @@ fn files(base: &Base) -> Vec<Fault> {
     let library = isolated(base);
     let mut all = crate::effects::mistakes(&library);
     all.extend(crate::sound::mistakes(&library));
+    all.extend(crate::speak::mistakes(&library));
     all.extend(crate::ground::mistakes(&library));
     all.extend(crate::materials::mistakes(&library));
     for (_, path, text) in library.texts("animations").unwrap_or_default() {

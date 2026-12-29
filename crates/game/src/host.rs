@@ -607,6 +607,7 @@ impl Host<dyn AnyGame> {
         faults.extend(self.session.problems(true));
         faults.extend(crate::effects::mistakes(&self.composer.library));
         faults.extend(crate::sound::mistakes(&self.composer.library));
+        faults.extend(crate::speak::mistakes(&self.composer.library));
         faults.extend(crate::ground::mistakes(&self.composer.library));
         faults.extend(crate::materials::mistakes(&self.composer.library));
         faults.extend(self.session.base().read_files());

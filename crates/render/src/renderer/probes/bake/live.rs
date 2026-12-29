@@ -2,7 +2,7 @@
 //! The light, depths and masks of a live view are separate, so a box leaves no trace when it moves.
 use super::super::{Baker, GRIDS, Grid, Shade, ask, roots_of, shift_of, sources};
 use super::*;
-use crate::Blocker;
+use crate::{Blocker, renderer::rays::probes::Visibility};
 use agentengine_core::Fault;
 use agentengine_gpu::Submission;
 use std::sync::{OnceLock, Weak};
@@ -200,11 +200,19 @@ fn shadows(gpu: &Gpu, graph: &mut Graph, set: &Set, [lamps, sun]: &[TextureView;
     let bytes = set.frame_bytes(gpu, &group.faces);
     let frames = buffer(gpu, &bytes, BufferUsages::COPY_SRC);
     graph.encoder.copy_buffer_to_buffer(&frames, 0, &set.frames, 0, bytes.len() as u64);
+    let mut shade = |map: &TextureView, faces: &[Face], first| {
+        if set.atlas.is_some() {
+            let pass = graph.render("probe shadows", &[], Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)));
+            set.shade_in(pass, faces, first);
+        } else {
+            set.shade(&mut graph.encoder, map, faces, first);
+        }
+    };
     if start > 0 {
-        set.shade(&mut graph.encoder, lamps, &group.faces[..start], 0);
+        shade(lamps, &group.faces[..start], 0);
     }
     if start < group.faces.len() {
-        set.shade(&mut graph.encoder, sun, &group.faces[start..], start);
+        shade(sun, &group.faces[start..], start);
     }
 }
 
@@ -218,7 +226,7 @@ struct Mask {
 
 /// The sort revisits the marked cells. At reduced resolution ask all their neighbours directly.
 /// Where there is only one probe along an axis, asking for the next one could read another grid.
-fn markers(plan: &Plan) -> Vec<u32> {
+fn markers(plan: &Plan, traced: bool) -> Vec<u32> {
     let mut parts = Vec::new();
     for grid in &plan.grids {
         let mut mask = 255;
@@ -229,7 +237,7 @@ fn markers(plan: &Plan) -> Vec<u32> {
         }
         let mark = if mask != 255 {
             ask(mask)
-        } else if plan.count <= FULL {
+        } else if !traced && plan.count <= FULL {
             DIRTY
         } else {
             continue;
@@ -267,6 +275,9 @@ fn masks(plan: &Plan, jobs: &mut Vec<Job>) -> (Vec<Mask>, usize) {
     (masks, 2 * first as usize)
 }
 
+/// What an inspection reads back: the light, the homes and how many rays each point traced last.
+type Inspected = (Vec<Light>, Vec<u32>, Vec<u32>);
+
 /// Resources of a live run. The last light texture belongs to the picture as well.
 pub struct State {
     pub homes: Buffer,
@@ -275,6 +286,7 @@ pub struct State {
     pub lights: TextureView,
     pub boxes: Vec<Blocker>,
     pub places: Vec<u32>,
+    pub bounce_rays: u32,
     reach: Vec<V3>,
     marker: TextureView,
     masks: Vec<Mask>,
@@ -290,7 +302,8 @@ pub struct State {
     // Only the explicit request for individual probes ever reads the light back.
     device: Device,
     queue: Queue,
-    report: OnceLock<Vec<Light>>,
+    visibility: Option<Visibility>,
+    report: OnceLock<Inspected>,
 }
 
 impl State {
@@ -298,20 +311,22 @@ impl State {
         gpu: &Gpu,
         tools: &Tools,
         programs: &Programs,
-        bake: &Bake,
+        (bake, set): (&Bake, &Set),
         colors: &[(Source, [f32; 3])],
         graph: &mut Graph,
-    ) -> Self {
+    ) -> Result<Self> {
         let plan = &bake.plan;
-        let set = bake.set.as_ref().expect("drawn before lighting");
         let [width, height] = plan.size();
-        let mut jobs = [0, 1, 2]
-            .map(|kind| {
-                let first = if kind == 0 { rays(plan.count) } else { bounce_rays(plan.count) };
-                Job { kind, first, ..Default::default() }
-            })
-            .to_vec();
-        let (masks, words) = masks(plan, &mut jobs);
+        let traced = set.atlas.is_some();
+        let bounce_rays = bounce_rays(plan.count);
+        let mut jobs = [rays(plan.count), bounce_rays, bounce_rays]
+            .into_iter()
+            .enumerate()
+            .map(|(kind, first)| Job { kind: kind as u32, first, ..Default::default() })
+            .collect::<Vec<_>>();
+        // A new hole can connect cells outside any of the moving boxes.
+        // In that case use every neighbour's current depth directly.
+        let (masks, words) = if traced { (Vec::new(), 0) } else { masks(plan, &mut jobs) };
         let room = Room { sums: 3 * plan.count, found: ((width * height) as usize).max(words), ..Default::default() };
         let mut run = Run::new(gpu, tools, set, &bake.places, room);
         run.write(&jobs);
@@ -355,7 +370,9 @@ impl State {
             groups.push(Sources { first, jobs: group.jobs, emitters, moving, forward, maps });
         }
         let back = run.groups(1, 0, &homes, [&depths, &parts]);
-        Self {
+        let visibility = set.atlas.as_ref().map(|a| a.visibility(gpu, &run.homes, &homes)).transpose()?;
+        Ok(Self {
+            visibility,
             homes,
             depths,
             parts,
@@ -364,7 +381,8 @@ impl State {
             points: run.homes,
             sums: run.sums,
             found: run.found,
-            marker: plan.parts_on_card(gpu, &markers(plan)),
+            marker: plan.parts_on_card(gpu, &markers(plan, traced)),
+            bounce_rays,
             masks,
             reach: plan.grids.iter().map(|g| reach(bake, g)).collect(),
             groups,
@@ -377,7 +395,7 @@ impl State {
             device: device.clone(),
             queue: gpu.queue.clone(),
             report: OnceLock::new(),
-        }
+        })
     }
     /// A moving lamp needs its shadow again. Keep the clipped rays, the depths and the masks.
     fn move_lamps(&mut self, gpu: &Gpu, graph: &mut Graph, set: &Set, changes: &[(Source, [f32; 3])]) -> bool {
@@ -408,22 +426,38 @@ impl State {
     }
 
     /// Replace only the interpolation cells crossed by a box. Restore the others from the original bake.
-    fn measure(&mut self, gpu: &Gpu, graph: &mut Graph, bake: &Bake, boxes: &[Blocker], programs: &Programs) {
+    fn measure(
+        &mut self,
+        gpu: &Gpu,
+        graph: &mut Graph,
+        (bake, set): (&Bake, &Set),
+        boxes: &[Blocker],
+        programs: &Programs,
+    ) {
         let plan = &bake.plan;
-        let set = bake.set.as_ref().expect("drawn before lighting");
         let mut walls = Vec::new();
         let mut points = vec![[0u32; 4]; 2 * plan.count];
         let mut visible = vec![[0_f32; 4]; plan.count];
         let mut row = 0;
         let parts = self.parts.texture().as_image_copy();
-        graph.encoder.copy_texture_to_texture(bake.known.texture().as_image_copy(), parts, plan.around());
+        let masks = if self.visibility.is_some() { &self.marker } else { &bake.known };
+        graph.encoder.copy_texture_to_texture(masks.texture().as_image_copy(), parts, plan.around());
         self.places.clone_from(&bake.places);
+        if self.visibility.is_some() {
+            for place in &mut self.places {
+                if *place == NOWHERE {
+                    *place = 0;
+                }
+            }
+        }
         for (grid, &reach) in plan.grids.iter().zip(&self.reach) {
             let selected = nearest(grid, boxes);
             let flags = ((grid.index as u32) << 28) | ((walls.len() as u32) << 16) | ((selected.len() as u32) << 8);
             walls.extend(selected.iter().map(packed));
             for b in &selected {
-                if let Some((origin, size)) = cells(grid, row, reach, b) {
+                if self.visibility.is_none()
+                    && let Some((origin, size)) = cells(grid, row, reach, b)
+                {
                     let mut from = self.marker.texture().as_image_copy();
                     from.origin = origin;
                     let to = TexelCopyTextureInfo { origin, ..parts };
@@ -448,7 +482,12 @@ impl State {
         }
         gpu.queue.write_buffer(&self.points, 0, bytemuck::cast_slice(&points));
         gpu.queue.write_buffer(&self.homes, 0, bytemuck::cast_slice(&visible));
-        gpu.queue.write_buffer(&self.walls, 0, bytemuck::cast_slice(&walls));
+        if !walls.is_empty() {
+            gpu.queue.write_buffer(&self.walls, 0, bytemuck::cast_slice(&walls));
+        }
+        if let Some(visibility) = &self.visibility {
+            visibility.exclude(graph);
+        }
         let group = &self.groups[0];
         {
             let mut pass = graph.compute("measure blockers");
@@ -513,15 +552,41 @@ impl State {
         }
     }
 
+    pub fn submitted(&self) -> bool {
+        self.receipt.submitted()
+    }
+
+    pub fn known_places(&self) -> &[u32] {
+        self.report.get().map_or(self.places.as_slice(), |(_, places, _)| places.as_slice())
+    }
+
     fn copy_light(&self, encoder: &mut CommandEncoder) -> Buffer {
+        let size = self.places.len() as u64 * size_of::<Light>() as u64;
         let buffer = self.device.create_buffer(&BufferDescriptor {
             label: Some("inspect live probes"),
-            size: self.places.len() as u64 * size_of::<Light>() as u64,
+            size: size + self.visibility.as_ref().map_or(0, |v| v.origins.size()),
             usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        encoder.copy_buffer_to_buffer(&self.sums, 0, &buffer, 0, buffer.size());
+        encoder.copy_buffer_to_buffer(&self.sums, 0, &buffer, 0, size);
+        if let Some(v) = &self.visibility {
+            encoder.copy_buffer_to_buffer(&v.origins, 0, &buffer, size, v.origins.size());
+        }
         buffer
+    }
+
+    fn unpack(&self, bytes: &[u8]) -> Inspected {
+        let (light, origins) = bytes.split_at(self.places.len() * size_of::<Light>());
+        let mut places = self.places.clone();
+        let mut traced = Vec::new();
+        for (place, origin) in places.iter_mut().zip(origins.chunks_exact(16)) {
+            let [_, _, _, inside]: [u32; 4] = bytemuck::pod_read_unaligned(origin);
+            if inside & 0x80 != 0 {
+                *place = NOWHERE;
+            }
+            traced.push(inside >> 8);
+        }
+        (bytemuck::pod_collect_to_vec(light), places, traced)
     }
 
     /// The overlay needs the numbers before its view. Copy them in the same submission as the lighting.
@@ -529,17 +594,17 @@ impl State {
         let buffer = self.copy_light(&mut graph.encoder);
         let index = graph.submit(gpu)?.index;
         let bytes = gpu.map_read(&buffer, index)?;
-        self.report = OnceLock::from(bytemuck::pod_collect_to_vec(&bytes));
+        self.report = OnceLock::from(self.unpack(&bytes));
         Ok(())
     }
 
     /// A request after an ordinary view copies the values just once. A frame report only uses the counts.
-    pub fn values(&self) -> Option<&[Light]> {
+    pub fn values(&self) -> Option<(&[Light], &[u32], &[u32])> {
         if !self.receipt.submitted() {
             return None;
         }
-        if let Some(values) = self.report.get() {
-            return Some(values);
+        if let Some((light, places, traced)) = self.report.get() {
+            return Some((light, places, traced));
         }
         let mut encoder = self.device.create_command_encoder(&Default::default());
         let buffer = self.copy_light(&mut encoder);
@@ -551,7 +616,8 @@ impl State {
         self.device.poll(PollType::Wait { submission_index: Some(index), timeout: None }).ok()?;
         rx.recv_timeout(std::time::Duration::from_secs(5)).ok()?.ok()?;
         let bytes = buffer.get_mapped_range(..).ok()?;
-        Some(self.report.get_or_init(|| bytemuck::pod_collect_to_vec(&bytes)))
+        let (light, places, traced) = self.report.get_or_init(|| self.unpack(&bytes));
+        Some((light, places, traced))
     }
 }
 
@@ -585,6 +651,7 @@ impl Baker {
         from: &From,
         lamps: &[(Pose, crate::Light, f64)],
         cache: &mut Resources,
+        trace: Option<current::Key>,
     ) -> Result<()> {
         let Some(bake) = &mut self.bake else {
             self.show(sources(from.env, &[], &Plan::default(), from.wanted), None);
@@ -596,22 +663,24 @@ impl Baker {
             }
             return Ok(());
         }
-        let boxes = from.env.blockers.as_deref().expect("boxes requested");
+        let boxes = from.env.blockers.as_deref().map(Vec::as_slice).unwrap_or_default();
         let mut ordered;
         let boxes = if boxes.is_sorted_by_key(|b| b.key) {
             boxes
         } else {
-            ordered = boxes.clone();
+            ordered = boxes.to_vec();
             ordered.sort_by_key(|b| b.key);
             &ordered
         };
         let colors = sources(from.env, lamps, &bake.plan, from.wanted);
         let shade = Shade::of(from.env, from.wanted, &colors);
-        if let Some(live) = self.live.as_mut()
-            && live.boxes == *boxes
+        let fresh = trace.filter(|&key| !self.tracer.matches(key, graph, (self.inspect, !self.is_patient)));
+        if fresh.is_none()
+            && let Some(live) = self.live.as_mut()
+            && live.boxes == boxes
             && self.colors == colors
             && self.shade == shade
-            && (live.receipt.submitted() || live.written.ptr_eq(&graph.recording()))
+            && (live.receipt.submitted() || (!self.inspect && live.written.ptr_eq(&graph.recording())))
         {
             live.use_in(graph);
             return Ok(());
@@ -619,7 +688,7 @@ impl Baker {
 
         let programs = self.live_programs.as_ref().expect("loaded above");
         let tools = self.tools.as_mut().expect("made before");
-        if bake.set.is_none() {
+        if trace.is_none() && bake.set.is_none() {
             // The file has distances and light but no surface colors. Draw the still scene once at the saved homes.
             let mut set = Set::new(gpu, tools, from, &self.names, bake.plan.clone(), cache)?;
             set.look_again(gpu, tools, &bake.places)?;
@@ -634,14 +703,21 @@ impl Baker {
         // Only a diagnostic that draws the individual values needs them before the picture has been submitted.
         let mut diagnostic = self.inspect.then(|| Graph::new(gpu, 0)).transpose()?;
         let draw = diagnostic.as_mut().unwrap_or(graph);
+        if let Some(key) = fresh {
+            // A diagnostic owns its build as well as its lighting. Never query
+            // an acceleration structure recorded only in the pending view.
+            self.tracer.record(gpu, draw, (key, bake, self.is_patient), (from, &self.names), cache)?;
+            self.live = None;
+        }
+        let set = self.tracer.set().or(bake.set.as_ref()).expect("drawn or traced above");
         let same_sources = self.colors.iter().map(|c| &c.0).eq(colors.iter().map(|c| &c.0));
         let available = self.live.as_mut().is_some_and(|live| {
             live.receipt.submitted()
                 && live.readers.iter().all(|r| r.strong_count() == 0)
-                && (same_sources || live.move_lamps(gpu, draw, bake.set.as_ref().expect("drawn above"), &colors))
+                && (same_sources || live.move_lamps(gpu, draw, set, &colors))
         });
         if !available {
-            self.live = Some(Box::new(State::new(gpu, tools, programs, bake, &colors, draw)));
+            self.live = Some(Box::new(State::new(gpu, tools, programs, (bake, set), &colors, draw)?));
         }
         let live = self.live.as_mut().expect("prepared");
         self.outside = super::super::outside(&colors);
@@ -651,10 +727,13 @@ impl Baker {
                 group.write(gpu, rays(bake.plan.count), &colors, outside, shade.as_ref());
             }
         }
-        if live.boxes != *boxes {
-            live.measure(gpu, draw, bake, boxes, programs);
+        if !available || live.boxes != boxes {
+            live.measure(gpu, draw, (bake, set), boxes, programs);
         }
         live.light(draw, &programs.light);
+        if trace.is_some() {
+            self.tracer.pending(draw);
+        }
         if let Some(mut diagnostic) = diagnostic {
             live.inspect(gpu, &mut diagnostic)?;
         }
@@ -662,7 +741,9 @@ impl Baker {
         self.colors = colors;
         self.shade = shade;
         self.edition += 1;
-        self.live_updates += 1;
+        if trace.is_none() {
+            self.live_updates += 1;
+        }
         self.live_changed = true;
         Ok(())
     }

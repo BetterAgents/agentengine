@@ -1726,6 +1726,17 @@ impl Painter {
                     "ready":report.is_ready, "points":report.points, "nodes":report.nodes,
                     "bakes":report.bakes, "lit":report.lit, "seconds":report.seconds,
                 });
+                if let Some(revision) = report.ray_revision {
+                    value["probe_stats"]["rays"] = json!({
+                        "revision": revision, "queries": report.ray_queries, "updated": report.changed,
+                        "updates": report.updates, "rays_per_probe": report.rays, "bounce_rays": report.bounce_rays,
+                    });
+                    if let Some(ms) = probes::ray_cost(self.latest()) {
+                        value["probe_stats"]["rays"]["latest_gpu_ms"] = ms.into();
+                    }
+                } else if let Some(fault) = &report.ray_fault {
+                    value["probe_stats"]["rays"] = json!({"fault":{"cause":fault.cause, "fix":fault.fix}});
+                }
                 if report.blockers != 0 {
                     value["blockers"] = json!({
                         "boxes":report.blockers, "per_grid":report.blockers.min(32), "updates":report.updates,

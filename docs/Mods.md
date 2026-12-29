@@ -173,6 +173,9 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 - A component that the game gives as a `$value` is replaced whole: write all of its fields.
 - A game can ask for a file by the end of its path, so `more/models/fox.glb` also replaces `models/fox.glb`.
   A hint names both if they come from two mods.
+- A spoken line lasts as long as the recording of the mod. Put its `.mouth.toml` beside it, made with
+  `agentengine mouths mods/NAME/hello.wav --text "..."`. Without it the mouth follows the recording of the game, and
+  `Play::mistakes` leaves it out, because that is only a warning.
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 
@@ -182,7 +185,7 @@ that they change together at most 512 MiB. A picture can be at most
 8,192 pixels on either side, a sound ten minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene
 100,000 entities and a model two million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show
 at most 65,536 surfaces together, and if it moves it has at most 1,024 nodes. Its animations last 20 minutes together,
-and a clip has one channel for each node and path. Leave shaders, fonts and SVG files out of file mods. The folders
+and a clip has one channel for each node and path. A `.mouth.toml` has at most 1 MiB and 65,536 keys. Leave shaders, fonts and SVG files out of file mods. The folders
 `src`, `target`, `build` and `keys` stay out of the pack beside `mod.toml`, and deeper down they are folders like any
 other. File names have no control characters and none that a reader cannot see.
 

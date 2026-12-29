@@ -213,6 +213,26 @@ impl Layers {
         Some(&layer.active.manifest.name)
     }
 
+    /// The file from which an asset of a mod was cooked, and `None` inside if that mod is a pack. Nothing for an asset of
+    /// the game.
+    pub(crate) fn source(&self, kind: Kind, path: &str) -> Option<Option<PathBuf>> {
+        let layer = self.layers.iter().rev().find(|layer| !layer.assets.named(kind, path).is_empty())?;
+        Some([layer.path.join(path), layer.path.join("assets").join(path)].into_iter().find(|file| file.is_file()))
+    }
+
+    /// The mod whose asset hides all others of this name, if neither it nor a later one changes the text at `path`.
+    pub(crate) fn without_text(&self, kind: Kind, name: &str, path: &str) -> Option<&str> {
+        let at = self.layers.iter().rposition(|layer| !layer.assets.named(kind, name).is_empty())?;
+        let names: Vec<_> = self.layers[at..].iter().map(|layer| layer.active.manifest.name.as_str()).collect();
+        (!self.setters(path).iter().any(|own| names.contains(own))).then(|| names[0])
+    }
+
+    /// The file of a mod that has the last word on this text, as a fault names it.
+    pub(crate) fn file_of(&self, path: &str) -> Option<String> {
+        let (name, source, _) = self.documents.get(tables::relative(path))?.last()?;
+        Some(format!("mods/{name}/{source}"))
+    }
+
     pub(crate) fn text(&self, path: &str) -> Option<&String> {
         self.texts.get(path).or_else(|| self.gameplay.get()?.stock.get(path))
     }

@@ -4,6 +4,7 @@ mod motion;
 use super::super::parts::{Echo, Hearing, Music, Room};
 use super::super::{Asked, Now, wav};
 use super::*;
+use crate::speak::{Spoken, SpokenLine};
 use agentengine_audio::{Frame, Offline};
 use agentengine_core::{Tick, Transform3D};
 use agentengine_physics::{Collider, Physics};
@@ -14,6 +15,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 mod responses;
+mod scene;
 
 const PICTURE: usize = RATE as usize / 60;
 
@@ -55,6 +57,26 @@ impl Stage {
         let entity = self.world.spawn("thing");
         self.world.with(entity, Transform::at(Vec3::new(x, y, z)));
         entity
+    }
+    /// What `Step::say` leaves on a speaker, for a recording of a second.
+    fn tell(&mut self, who: Entity, line: &str, began: u64) {
+        let last = Spoken { line: line.into(), began, until: began + 60 };
+        self.world.insert(who, SpokenLine { last, before: None });
+    }
+    /// The voices of this tick that have not begun yet.
+    fn speak(&mut self, tick: u64) -> Vec<Cue> {
+        self.now.speak(Some(&self.world), Tick(tick), &mut Vec::new())
+    }
+    /// Ticks and pictures in step, from the tick of `self` on.
+    fn pass(&mut self, count: usize) -> Vec<Frame> {
+        let mut heard = Vec::new();
+        for _ in 0..count {
+            self.tick = self.tick.next();
+            let cues = self.speak(self.tick.0);
+            self.begin(cues);
+            heard.extend(self.listen(1));
+        }
+        heard
     }
     fn wall(&mut self, place: [f32; 3], size: [f32; 3]) {
         let entity = self.at(place[0], place[1], place[2]);
@@ -327,6 +349,39 @@ fn the_other_room_follows_a_sound_in_the_first_picture() {
     stage.tick(Vec::new());
     stage.listen(1);
     assert_eq!(rooms(&stage), [Some(Whose::Room(here)), Some(Whose::Room(there))]);
+}
+
+#[test]
+fn a_pending_line_uses_the_room_of_its_first_picture_even_after_a_move() {
+    let hear = |kind| {
+        let mut stage = Stage::new();
+        stage.file("word.wav", wav(RATE, &tone(0.5, 6000., 0.5)));
+        let here = stage.at(0., 0., 0.);
+        let there = stage.at(6., 0., 0.);
+        let other = stage.at(-6., 0., 0.);
+        for (entity, kind) in [(here, Echo::SmallRoom), (there, kind), (other, Echo::Hall)] {
+            stage.world.with(entity, Room { kind, size: Some(Vec3::new(4., 4., 4.)), edge: 0., ..Room::default() });
+        }
+        let gone = stage.at(-6., 0., 0.);
+        let who = stage.at(0., 0., 0.);
+        stage.listen(1);
+        stage.tell(gone, "word.wav", 1);
+        stage.tell(who, "word.wav", 1);
+        let cues = stage.speak(1);
+        assert_eq!(cues.len(), 2);
+        stage.begin(cues);
+        stage.world.remove::<SpokenLine>(gone);
+        stage.world.get_mut::<Transform>(who).unwrap().position.x = 6.;
+        assert!(stage.speak(1).is_empty());
+        let first = stage.listen(1);
+        assert_eq!(stage.speaker.short.len(), 1);
+        let rooms = stage.speaker.space.slots.map(|slot| slot.map(|own| own.answer.whose));
+        assert_eq!(rooms, [Some(Whose::Room(here)), Some(Whose::Room(there))]);
+        loud(&first)
+    };
+    let dry = hear(Echo::SmallRoom);
+    let wet = hear(Echo::Underwater);
+    assert!(dry > 0.01 && wet < dry * 0.75, "dry {dry}, underwater {wet}");
 }
 
 #[test]
@@ -1075,7 +1130,8 @@ fn house() -> Stage {
 fn house_picture(stage: &mut Stage, cues: Vec<Cue>) -> (u32, u32) {
     let Stage { speaker, physics, world, ear, library, wanted, .. } = stage;
     let (count, straight) = (Cell::new(0), Cell::new(0));
-    let cold = speaker.going.is_empty();
+    // The first picture hears its sounds before it asks the doors.
+    let cold = speaker.going.is_empty() && world.all::<Hearing>().any(|(_, hearing)| hearing.doors);
     let walls = |from: Vec3, to: Vec3, flat| {
         count.set(count.get() + 1);
         if from == *ear && to.z == -4. {
@@ -1815,6 +1871,389 @@ fn another_piece_begins_with_the_next_bar() {
     stage.tune(None, &[]);
     stage.listen(200);
     assert!(stage.speaker.band.playing.is_none() && loud(&stage.listen(1)) == 0.);
+}
+
+#[test]
+fn only_the_current_line_uses_the_door_and_can_be_heard() {
+    let (mut stage, _, _) = passage(true);
+    let who = stage.world.first::<SoundSource>().unwrap().0;
+    stage.world.remove::<SoundSource>(who);
+    let say = |stage: &mut Stage| {
+        stage.tick = stage.tick.next();
+        stage.tell(who, "notes.wav", stage.tick.0);
+        let cues = stage.speak(stage.tick.0);
+        stage.begin(cues);
+    };
+    say(&mut stage);
+    say(&mut stage);
+    stage.wanted.speech = 0.;
+    // A pair of pictures may arrive before the first audio callback.
+    stage.around(|speaker, around, wanted, library, _| speaker.listen(around, wanted, library, 1. / 60.));
+    assert_eq!(loud(&stage.listen(1)), 0.);
+    assert_eq!(stage.speaker.short.len(), 1);
+    assert_eq!(stage.inspect().len(), 1);
+    let first = &stage.speaker.short[0];
+    let paths = stage.speaker.paths.borrow();
+    let route = paths.as_ref().unwrap().get(&first.sound).unwrap().route.unwrap();
+    assert_eq!(route.via[0], stage.world.find("hall-door"));
+    drop(paths);
+    let old = first.play.clone();
+
+    // Replace a queued line between pictures, then revoke it after it reaches the mixer.
+    stage.wanted.speech = 1.;
+    say(&mut stage);
+    say(&mut stage);
+    let heard = stage.listen(4).split_off(2 * PICTURE);
+    assert!(!old.playing());
+    assert!(side(&heard, 0) > side(&heard, 1));
+    assert_eq!(stage.speaker.short.len(), 1);
+    assert_eq!(stage.inspect().len(), 1);
+    let current = stage.speaker.short[0].play.clone();
+    stage.world.remove::<SpokenLine>(who);
+    stage.speak(stage.tick.0);
+    stage.listen(2);
+    assert!(!current.playing());
+    assert!(stage.inspect().is_empty());
+}
+
+#[test]
+fn a_said_line_waits_for_the_listener_and_begins_muted_when_requested() {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+    let who = stage.at(-4., 0., 0.);
+    stage.tell(who, "word.wav", 1);
+    let cues = stage.speak(1);
+    stage.begin(cues);
+    assert!(stage.speaker.short.is_empty());
+    stage.room.advance(PICTURE);
+    stage.wanted.speech = 0.;
+    assert_eq!(loud(&stage.listen(2)), 0.);
+    stage.wanted.speech = 1.;
+    let heard = stage.listen(4).split_off(2 * PICTURE);
+    assert!(side(&heard, 0) > 0.01 && side(&heard, 0) > 1.5 * side(&heard, 1));
+}
+
+fn first_muted_picture(stage: &mut Stage, master: bool, updates: usize) {
+    if master {
+        stage.wanted.volume = 0.;
+    } else {
+        stage.wanted.speech = 0.;
+    }
+    for _ in 0..updates {
+        stage.around(|speaker, around, wanted, library, _| speaker.listen(around, wanted, library, 1. / 60.));
+    }
+    stage.room.advance(PICTURE);
+    assert!(stage.room.frames.iter().all(|frame| *frame == [0.; 2]));
+    stage.wanted = Preferences::default();
+}
+
+#[test]
+fn a_said_line_uses_the_current_mute_even_with_a_previous_listener() {
+    for master in [false, true] {
+        let mut stage = Stage::new();
+        stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+        let who = stage.at(-4., 0., 0.);
+        stage.listen(1);
+        if master {
+            stage.wanted.volume = 0.;
+        } else {
+            stage.wanted.speech = 0.;
+        }
+        stage.tell(who, "word.wav", 1);
+        let cues = stage.speak(1);
+        stage.begin(cues);
+        // The device can pull before this picture has applied the player's new preferences.
+        stage.room.advance(PICTURE);
+        assert!(stage.room.frames.iter().all(|frame| *frame == [0.; 2]));
+        assert!(stage.listen(2).iter().all(|frame| *frame == [0.; 2]));
+        stage.wanted = Preferences::default();
+        assert!(loud(&stage.listen(3)[2 * PICTURE..]) > 0.01);
+    }
+}
+
+#[test]
+fn a_said_line_replaces_a_pending_word_even_in_a_full_picture() {
+    let mut stage = Stage::new();
+    let speakers: Vec<_> = (0..AT_ONCE).map(|_| stage.at(1., 0., 0.)).collect();
+    speakers.iter().for_each(|&who| stage.tell(who, "win", 1));
+    stage.listen(1);
+    let cues = stage.speak(1);
+    assert_eq!(cues.len(), AT_ONCE);
+    stage.begin(cues);
+    stage.tell(speakers[0], "hurt", 2);
+    let cues = stage.speak(2);
+    stage.begin(cues);
+    assert!(stage.speaker.short.is_empty());
+    stage.listen(1);
+    assert_eq!(stage.speaker.short.len(), AT_ONCE);
+    let words = stage.speaker.short.iter().filter(|s| s.sound.by == Some(speakers[0]));
+    assert_eq!(words.map(|s| s.sound.name.as_str()).collect::<Vec<_>>(), ["hurt"]);
+}
+
+#[test]
+fn a_line_that_a_full_queue_refuses_starts_with_the_next_picture_as_far_in_as_it_is() {
+    for doors in [false, true] {
+        let (mut stage, _, _) = passage(doors);
+        let who = stage.world.first::<SoundSource>().unwrap().0;
+        stage.world.remove::<SoundSource>(who);
+        stage.listen(1);
+        stage.tell(who, "notes.wav", 1);
+        let cues = stage.speak(1);
+        stage.begin(cues);
+        assert!((0..10_000).any(|_| stage.speaker.controller.stop(0).is_err()));
+        stage.listen(1);
+        assert!(stage.speaker.short.is_empty(), "the queue was full, doors {doors}");
+        // The state still says that somebody speaks, and gives no second cue.
+        assert!(stage.speak(4).is_empty());
+        let heard = stage.listen(2);
+        assert_eq!(stage.speaker.short.len(), 1, "doors {doors}");
+        assert_eq!(stage.speaker.short[0].sound.from, 3. / 60.);
+        assert!((stage.speaker.short[0].play.position().unwrap() - 5. / 60.).abs() < 0.002);
+        assert!(loud(&heard) > 0.001, "doors {doors}");
+        stage.listen(1);
+        assert_eq!(stage.speaker.short.len(), 1, "it begins once");
+    }
+}
+
+#[test]
+fn a_crowd_that_speaks_at_once_loses_nobody() {
+    let mut stage = Stage::new();
+    let many = AT_ONCE + 6;
+    let speakers: Vec<_> = (0..many).map(|_| stage.at(1., 0., 0.)).collect();
+    speakers.iter().for_each(|&who| stage.tell(who, "win", 1));
+    stage.listen(1);
+    let mut cues = vec![Cue::plain(Sound::new("click", ()), &stage.library); AT_ONCE];
+    cues.extend(stage.speak(1));
+    stage.begin(cues);
+    stage.listen(1);
+    let lines = |stage: &Stage| stage.speaker.short.iter().filter(|one| one.line.is_some()).count();
+    assert_eq!(lines(&stage), AT_ONCE, "the work in one picture has a limit");
+    stage.speak(2);
+    stage.listen(1);
+    assert_eq!(lines(&stage), many);
+}
+
+#[test]
+fn a_line_resumed_in_a_word_is_not_silent_for_as_long_as_its_way() {
+    let arrives = |from: f64, after| {
+        let mut own = Player { start_seconds: (from > 0.).then_some(from), after, ..Player::default() };
+        travel(&mut own, 1.);
+        (own.start_seconds, own.after)
+    };
+    // It takes half a second. After two, the ear is at what was said half a second ago.
+    assert_eq!(arrives(2., 0.5), (Some(1.5), 0.));
+    assert_eq!(arrives(0.25, 0.5), (None, 0.25));
+    assert_eq!(arrives(0., 0.5), (None, 0.5));
+    assert_eq!(arrives(2., 0.), (Some(2.), 0.));
+}
+
+/// Somebody says a recording of a second and has said it for ten ticks.
+fn speaking() -> (Stage, Playback) {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(1., 480., 0.2)));
+    let who = stage.at(-4., 0., 0.);
+    stage.tell(who, "word.wav", 1);
+    assert!(loud(&stage.pass(10)) > 0.01);
+    let play = stage.speaker.short[0].play.clone();
+    (stage, play)
+}
+
+/// How many seconds the voice is ahead of the mouth.
+fn ahead(stage: &Stage, play: &Playback) -> f64 {
+    play.position().unwrap() - stage.tick.0 as f64 / 60.
+}
+
+#[test]
+fn a_held_game_holds_the_voices_of_lines_and_nothing_else() {
+    let (mut stage, play) = speaking();
+    stage.file("other.wav", wav(RATE, &tone(1., 480., 0.2)));
+    stage.play(Sound::new("other.wav", ()));
+    stage.listen(1);
+    let other = stage.speaker.short.len();
+    stage.speaker.pace(0.);
+    stage.listen(2);
+    let at = play.position().unwrap();
+    stage.listen(70);
+    assert_eq!(play.position(), Some(at));
+    assert_eq!((other, stage.speaker.short.len()), (1, 1), "the fixed sound has no place to follow");
+    // Two single ticks while it is held, and then on.
+    stage.pass(2);
+    assert_eq!(play.position(), Some(at));
+    stage.speaker.pace(1.);
+    let heard = stage.pass(4);
+    assert!(ahead(&stage, &play).abs() < 0.02, "{}", ahead(&stage, &play));
+    assert!(loud(&heard) > 0.01 && stage.speaker.short.len() == 1);
+}
+
+#[test]
+fn a_line_loaded_while_the_game_is_held_begins_with_the_ticks() {
+    let (mut stage, play) = speaking();
+    stage.speaker.pace(0.);
+    stage.listen(2);
+    stage.now.end_lines();
+    let cues = stage.speak(stage.tick.0);
+    stage.begin(cues);
+    assert!(loud(&stage.listen(30)[4 * PICTURE..]) == 0.);
+    assert!(!play.playing() && stage.speaker.short.is_empty());
+    stage.speaker.pace(1.);
+    assert!(loud(&stage.pass(4)) > 0.01);
+    let play = stage.speaker.short[0].play.clone();
+    assert!(ahead(&stage, &play).abs() < 0.02);
+}
+
+#[test]
+fn a_paused_voice_whose_line_ends_does_not_come_back() {
+    let (mut stage, play) = speaking();
+    stage.speaker.pace(0.);
+    stage.pass(60);
+    assert!(!play.playing() && stage.speaker.short.is_empty());
+    stage.speaker.pace(1.);
+    assert_eq!(loud(&stage.pass(4)), 0.);
+}
+
+#[test]
+fn a_long_picture_brings_the_voice_back_to_the_mouth_once() {
+    let (mut stage, play) = speaking();
+    // Below the limit nothing happens.
+    stage.room.advance(6 * PICTURE);
+    stage.pass(2);
+    assert!(ahead(&stage, &play) > 0.09);
+    stage.room.advance(12 * PICTURE);
+    stage.pass(2);
+    assert!(ahead(&stage, &play).abs() < 0.02, "{}", ahead(&stage, &play));
+}
+
+#[test]
+fn a_computer_that_is_always_too_slow_does_not_make_the_voice_stutter() {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(2., 480., 0.2)));
+    let who = stage.at(-4., 0., 0.);
+    let last = Spoken { line: "word.wav".into(), began: 1, until: 121 };
+    stage.world.insert(who, SpokenLine { last, before: None });
+    stage.pass(1);
+    let play = stage.speaker.short[0].play.clone();
+    let (mut back, mut before) = (0, 0.);
+    for _ in 0..50 {
+        stage.pass(1);
+        stage.listen(1);
+        let Some(now) = play.position() else { break };
+        back += usize::from(now < before);
+        before = now;
+    }
+    assert_eq!(back, 2, "after 0.15 and after another 0.3 seconds");
+}
+
+#[test]
+fn slow_motion_slows_the_voice_down_without_a_seek() {
+    let (mut stage, play) = speaking();
+    stage.speaker.pace(0.5);
+    let mut before = play.position().unwrap();
+    for _ in 0..40 {
+        stage.pass(1);
+        stage.listen(1);
+        let now = play.position().unwrap();
+        assert!((0. ..0.04).contains(&(now - before)), "{before} to {now}");
+        before = now;
+        assert!(ahead(&stage, &play).abs() < 0.03);
+    }
+}
+
+#[test]
+fn a_line_that_ends_by_itself_keeps_its_last_samples() {
+    let (mut stage, play) = speaking();
+    // The voice is three pictures behind, as with a way to the ear.
+    stage.tick = Tick(stage.tick.0 + 3);
+    stage.pass(48);
+    assert!(stage.speaker.short[0].line.as_ref().unwrap().line.ended());
+    assert!(play.playing());
+    let heard = stage.pass(2);
+    assert!(play.playing() && loud(&heard[PICTURE..]) > 0.01);
+    stage.pass(3);
+    assert!(!play.playing() && stage.speaker.short.is_empty());
+}
+
+#[test]
+fn a_said_line_stays_muted_across_updates_before_the_first_pull() {
+    let hear = |master: bool, updates: usize| {
+        let mut stage = Stage::new();
+        stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+        let who = stage.at(-4., 0., 0.);
+        stage.tell(who, "word.wav", 1);
+        let cues = stage.speak(1);
+        stage.begin(cues);
+        first_muted_picture(&mut stage, master, updates);
+        let frames = stage.listen(3);
+        assert!(loud(&frames[2 * PICTURE..]) > 0.01);
+        frames
+    };
+    for master in [false, true] {
+        let reference = hear(master, 1);
+        assert!(reference == hear(master, 2));
+        assert!(reference == hear(master, 4));
+    }
+}
+
+#[test]
+fn a_said_line_that_waits_for_its_picture_starts_at_the_sample_of_the_last_tick() {
+    let samples: Vec<i16> = (0..RATE).map(|i| ((i * 73) % 32000) as i16 - 16000).collect();
+    let hear = |first, last, pcm: &[i16], mute: Option<bool>| {
+        let mut stage = Stage::new();
+        stage.file("assets.toml", r#"sound = [{ files = ["word.wav"], compress = false }]"#);
+        stage.file("word.wav", wav(RATE, pcm));
+        let who = stage.at(4., 0., 0.);
+        stage.tell(who, "word.wav", 1);
+        let cues = [first, last].map(|tick| stage.speak(tick)).into_iter().flatten().collect();
+        stage.begin(cues);
+        if let Some(master) = mute {
+            first_muted_picture(&mut stage, master, 2);
+        }
+        stage.listen(2)
+    };
+    // Tick 32 needs exactly 24,800 samples. Multiplication of 31 / 60 by 48 kHz can round down.
+    for mute in [None, Some(false), Some(true)] {
+        let expected = hear(1, 1, &samples[31 * PICTURE..], mute);
+        assert!(loud(&expected) > 0.01);
+        for first in [1, 17, 32] {
+            let heard = hear(first, 32, &samples, mute);
+            assert!(heard == expected, "begun at tick {first}, mute {mute:?}");
+        }
+    }
+    assert!(hear(60, 62, &samples, None).iter().all(|frame| *frame == [0.; 2]));
+}
+
+#[test]
+fn loading_a_said_line_twice_stops_only_the_replaced_voice_even_when_the_queue_fills() {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(1., 480., 0.2)));
+    let who = stage.at(-4., 0., 0.);
+    stage.tell(who, "word.wav", 1);
+    let sound = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
+    let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![sound], Asked::default(), &stage.library);
+    assert_eq!(cues.len(), 2);
+    stage.listen(1);
+    stage.begin(cues);
+    stage.pass(30);
+    let ordinary = stage.speaker.short.iter().find(|one| one.line.is_none()).unwrap().play.clone();
+    let mut previous = stage.speaker.short.iter().find(|one| one.line.is_some()).unwrap().play.clone();
+    assert!((previous.position().unwrap() - 0.5).abs() < 0.002);
+    for _ in 0..2 {
+        stage.now.jump(Some(&stage.world));
+        stage.now.end_lines();
+        let cues = stage.speak(16);
+        assert_eq!(cues[0].sound.from, 0.25);
+        stage.begin(cues);
+        stage.listen(2);
+        assert!(!previous.playing() && ordinary.playing());
+        assert_eq!(stage.speaker.short.len(), 2);
+        previous = stage.speaker.short.iter().find(|one| one.line.is_some()).unwrap().play.clone();
+        assert!((previous.position().unwrap() - (0.25 + 2. / 60.)).abs() < 0.002);
+    }
+    stage.now.end_lines();
+    assert!((0..10_000).any(|_| stage.speaker.controller.stop(0).is_err()));
+    stage.listen(1);
+    assert!(previous.playing());
+    stage.listen(2);
+    assert!(!previous.playing() && ordinary.playing());
 }
 
 #[test]

@@ -877,6 +877,13 @@ impl Library {
         self.figures()
     }
 
+    /// A recording and its keys share the visible edition of the models and graphs.
+    pub(crate) fn prepare_mouth(&self, line: &str) -> Option<u64> {
+        self.sync_layers();
+        let mut figures = self.0.figures.borrow_mut();
+        crate::speak::load(self, figures.get_or_insert_with(Figures::default), line)
+    }
+
     /// Load the models, graphs and fonts that the world names.
     pub fn prepare(&self, world: &World) {
         self.sync_layers();
@@ -942,6 +949,29 @@ impl Library {
             return paths.into_iter().collect();
         }
         stock
+    }
+    /// Read a text from the same edition and drafts that supply the pictures.
+    pub(crate) fn text(&self, path: &str) -> Result<Option<String>> {
+        Sheets(self.0.stock.clone()).text(path)
+    }
+    /// The file that an asset was cooked from, as a fault names it, and what tells its content. Only the author has the
+    /// original bytes. Never compare a recording with its cooked or packed form.
+    pub(crate) fn source_hash(&self, kind: Kind, path: &str) -> Result<Option<(String, String)>> {
+        if !matches!(self.origin()?, Origin::Folder)
+            || self.path(kind, path).as_deref() != Some(path)
+            || Path::new(path).components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        let (root, mut name) = (&self.0.stock.root, format!("assets/{path}"));
+        #[cfg(feature = "mods")]
+        if let Some(own) = self.mods().and_then(|layers| layers.source(kind, path)) {
+            let Some(file) = own else { return Ok(None) };
+            name = file.strip_prefix(root).unwrap_or(&file).display().to_string().replace('\\', "/");
+        }
+        let hash = std::fs::File::open(root.join(&name)).and_then(agentengine_assets::source_hash);
+        let hash = hash.map_err(|e| Fault::from(e).at(&*name, 0).fix("restore the file or check its permissions"))?;
+        Ok(Some((name, hash)))
     }
     pub(crate) fn origin(&self) -> Result<Origin> {
         self.0.stock.origin()

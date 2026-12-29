@@ -2223,6 +2223,9 @@ fn open_bytes(bytes: Vec<u8>) -> Result<()> {
         let text = layer.assets.get::<Text>(&path)?;
         let mut document = Overlay::new(&path, None);
         document.put_bounded("test", &path, &text.0, &mut limit)?;
+        if path.ends_with(crate::speak::ENDING) {
+            crate::speak::read(&path, &text.0)?;
+        }
     }
     for path in layer.assets.list(Kind::Sound, "") {
         layer.assets.get::<agentengine_assets::Sound>(&path)?.samples()?;
@@ -2402,6 +2405,10 @@ fn singles() -> Result<Vec<Single>> {
     let picture = Single::new("dot.png", fs::read(file)?)?;
     let mut all = vec![
         Single::new("scenes/main.toml", "[entities.thing]\nink.amount = 14")?,
+        Single::new(
+            "word.mouth.toml",
+            "text = 'The old bridge is closed, so take the road by the mill.'\nkeys = '0 aa, .2 PP .5, .9 sil'",
+        )?,
         Single::new("sounds/test.wav", crate::sound::wav(8000, &[5; 80]))?,
         Single::new("echo/hall.wav", crate::sound::wav(48_000, &[0, 16384, -8192, 4096]))?,
         Single::new("curve.npy", npy(&[2, 3], &[1., 2., 3., 4., 5., 6.]))?,
@@ -2495,9 +2502,10 @@ fn malformed_pack_smoke_test() -> Result<()> {
 #[ignore = "ten minutes of synthetic malformed mod packs in a long turn"]
 fn malformed_packs_for_ten_minutes() -> Result<()> {
     let start = std::time::Instant::now();
-    let (count, decoders) = change_packs(|_| start.elapsed().as_secs() < 600)?;
+    let seconds = std::env::var("AE_SECONDS").ok().and_then(|n| n.parse().ok()).unwrap_or(600);
+    let (count, decoders) = change_packs(|_| start.elapsed().as_secs() < seconds)?;
     println!(
-        "Checked {count} changed packs and {count} changed assets in ten minutes, taken and refused: {decoders:?}"
+        "Checked {count} changed packs and {count} changed assets in {seconds} seconds, taken and refused: {decoders:?}"
     );
     Ok(())
 }

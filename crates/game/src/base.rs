@@ -486,6 +486,8 @@ impl Base {
         faults.extend(self.check());
         faults.extend(crate::effects::mistakes(&self.library));
         faults.extend(crate::sound::mistakes(&self.library));
+        faults.extend(crate::sound::check_layers(&self.library));
+        faults.extend(crate::speak::check_layers(&self.library));
         faults.extend(crate::ground::mistakes(&self.library));
         faults.extend(crate::materials::mistakes(&self.library));
         crate::figures::Figures::check_layers(self);

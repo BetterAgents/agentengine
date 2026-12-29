@@ -52,9 +52,8 @@ impl Layers {
         let inputs: Vec<_> = parsed.iter().map(|(table, text)| (*table, text.as_str())).collect();
         self.tables = Scope::build(&inputs).map_err(|mut faults| {
             for fault in &mut faults {
-                if let Some((name, source, _)) = self.documents.get(relative(&fault.file)).and_then(|list| list.last())
-                {
-                    fault.file = format!("mods/{name}/{source}");
+                if let Some(file) = self.file_of(&fault.file) {
+                    fault.file = file;
                 }
             }
             faults

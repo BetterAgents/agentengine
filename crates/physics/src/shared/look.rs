@@ -263,22 +263,24 @@ impl Reflect for Physics {
             return None;
         }
         let ray = Ray::new(inward(from_space(from)), inward(from_space(way)).try_normalize()?);
-        // The same surfaces as wall(), but only the outgoing ray, with its normal for a reflection.
+        // The same surfaces as wall(), and none that the ray begins in. With the normal for a reflection.
         let state = &self.state;
-        let stands = |_: ColliderHandle, solid: &rapier::geometry::Collider| {
-            let body = solid.parent().and_then(|handle| state.bodies.get(handle));
-            let carrier = body.and_then(|body| self.link(Entity::from_bits(body.user_data as u64)));
-            !carrier.is_some_and(|link| link.walks)
-                && solid.shape().compute_local_bounding_sphere().radius >= 0.5 * self.unit
-        };
-        let filter = QueryFilter::new().exclude_sensors().predicate(&stands);
-        let ask =
-            state.broad.as_query_pipeline(state.narrow.query_dispatcher(), &state.bodies, &state.colliders, filter);
-        let (handle, hit) = ask.cast_ray_and_get_normal(&ray, most, true)?;
-        let entity = state.colliders.get(handle)?.user_data as u64;
-        let distance = hit.time_of_impact;
-        let normal = if distance == 0. { Vec3::ZERO } else { in_space(outward(hit.normal)) };
-        Some(Hit { entity, distance, normal })
+        let mut around = [None; 8];
+        for turn in 0..around.len() {
+            let stands = |handle: ColliderHandle, solid: &rapier::geometry::Collider| {
+                !around.contains(&Some(handle)) && self.obstructs(solid)
+            };
+            let filter = QueryFilter::new().exclude_sensors().predicate(&stands);
+            let ask =
+                state.broad.as_query_pipeline(state.narrow.query_dispatcher(), &state.bodies, &state.colliders, filter);
+            let (handle, hit) = ask.cast_ray_and_get_normal(&ray, most, true)?;
+            if hit.time_of_impact > 0. {
+                let entity = state.colliders.get(handle)?.user_data as u64;
+                return Some(Hit { entity, distance: hit.time_of_impact, normal: in_space(outward(hit.normal)) });
+            }
+            around[turn] = Some(handle);
+        }
+        None
     }
     fn set_at(&mut self, path: &[&str], value: &Value, reader: &mut Reader) {
         reader.fields(NAME, &FIELDS, false, path, value, &mut |key, rest, value, reader| {
@@ -375,8 +377,13 @@ fn first_hit_finds_the_same_wall_and_its_normal() {
         let top = physics.first_hit(above, Vec3::DOWN, 10. * unit, FLAT).unwrap();
         assert_eq!(top.normal, Vec3::UP);
         assert_eq!(top.distance, physics.wall_between(above, -above, FLAT).unwrap().near);
-        let inside = physics.first_hit(Vec3::ZERO, at, unit, FLAT).unwrap();
-        assert_eq!((inside.distance, inside.normal), (0., Vec3::ZERO));
+        // A ray from inside of the wall goes out of it, to the next one.
+        assert!(physics.first_hit(Vec3::ZERO, at, 10. * unit, FLAT).is_none());
+        let beyond = world.spawn("beyond");
+        world.with(beyond, Place::at(from_space(Vec3::new(8. * unit, 0., 0.)))).with(beyond, Collider::ball(unit));
+        physics.sync(&mut world);
+        let out = physics.first_hit(Vec3::ZERO, at, 10. * unit, FLAT).unwrap();
+        assert_eq!((out.entity, out.distance), (beyond.to_bits(), 7. * unit));
         assert!(physics.first_hit(at, Vec3::ZERO, unit, FLAT).is_none());
         assert!(physics.first_hit(at, -at, f32::NAN, FLAT).is_none());
     }
