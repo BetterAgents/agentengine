@@ -47,6 +47,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod maps;
+#[cfg(test)]
+mod playback;
 
 /// How many ticks lie between two hashes of a recording.
 pub(crate) const EVERY: u32 = 60;
@@ -1345,6 +1347,8 @@ impl Session<dyn AnyGame> {
                     self.quit = true;
                     Ok(())
                 }
+                // The saved games belong to whoever looks at the recording.
+                Ask::Save { .. } | Ask::Delete(_) if self.script.is_some() => Ok(()),
                 Ask::Save { name, about, picture } => {
                     let saved = Saved { name: name.clone(), about, when: saves::now(), ..Saved::default() };
                     let make = self.to_save(&saved);
@@ -1362,6 +1366,11 @@ impl Session<dyn AnyGame> {
                 Ask::Mods(names) => self.mods.borrow_mut().choose(&names),
                 Ask::Load { .. } if !can_load => Err(Fault::new("a network game cannot load another state")
                     .fix("leave the room before loading a saved game")),
+                // It was refused while this was recorded, and the game went on.
+                Ask::Load { .. } if self.script.is_some() => {
+                    Err(Fault::new("a playback cannot load another state")
+                        .fix("load it after the end of the recording"))
+                }
                 Ask::Load { name, allow_missing } => match self.read_save(&name) {
                     Some(bytes) => {
                         let done = self.load_files(&bytes, allow_missing);
@@ -1720,6 +1729,8 @@ impl Session<dyn AnyGame> {
             }
             (state, recovery.omissions, recovery.changed)
         };
+        // The commands of a recording belong to its own state.
+        self.script = None;
         self.jump(state, kept, Tick(tick), seed);
         notes.iter().chain(&omissions).for_each(|note| self.note(note));
         #[cfg(feature = "mods")]
@@ -1842,6 +1853,7 @@ impl Session<dyn AnyGame> {
         faults.iter().for_each(|fault| self.once(fault));
         self.files.scenes_changed = false;
         base.keep();
+        self.script = None;
         self.state.begin(game, base, kept);
         self.borrowed = false;
         self.tick = Tick(0);
