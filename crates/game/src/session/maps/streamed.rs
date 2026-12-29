@@ -32,9 +32,19 @@ impl Game for Crossing {
 
     fn step(&mut self, step: &mut Step<i32>) {
         let world = &mut self.map.world;
-        if let Some(&x) = step.commands.last() {
-            let runner = world.find("runner").unwrap();
-            world.get_mut::<Transform>(runner).unwrap().position.x = x as f32;
+        match step.commands.last() {
+            // Open the wall, and spoil or mend the cost of its link.
+            Some(&cost) if cost < 0 => {
+                let wall = world.find("wall").unwrap();
+                world.get_mut::<Transform>(wall).unwrap().position.z = 40.;
+                let link = crate::WalkLink { to: Vec3::new(0., 0., 4.), ..Default::default() };
+                world.insert(wall, crate::WalkLink { cost: Some(if cost == -1 { -1. } else { 0.5 }), ..link });
+            }
+            Some(&x) => {
+                let runner = world.find("runner").unwrap();
+                world.get_mut::<Transform>(runner).unwrap().position.x = x as f32;
+            }
+            None => {}
         }
         step.navigate(world, &mut self.navigation, &mut self.physics);
         step.physics(world, &mut self.physics);
@@ -181,5 +191,55 @@ fn a_reload_replaces_the_derived_terrain_and_the_save_source() -> Result {
     checked(&mut session);
     checked(&mut second);
     assert_eq!(session.hash(), second.hash());
+    Ok(())
+}
+
+/// A failed edit that waits for the next tick, long after the last tile has arrived.
+fn failing(root: &tempfile::TempDir) -> Result<Session<Crossing>> {
+    let mut session = Session::<Crossing>::new(9, None, root.path().to_owned())?;
+    let whole = |session: &Session<Crossing>| session.state.game.map.is_live(&Cell::Grid(1, 0));
+    while !session.state.game.map.is_live(&GRID) {
+        checked(&mut session);
+    }
+    session.send(63);
+    while session.state.game.navigation.mesh.installed([1, 0]) == 0 {
+        checked(&mut session);
+    }
+    assert!(!whole(&session), "tiles have to arrive after the fault");
+    session.send(-1);
+    while !whole(&session) || session.tick.0 % 15 != 3 {
+        checked(&mut session);
+        assert!(session.tick.0 < 200);
+    }
+    // The session takes the faults of a step into its log.
+    let log = session.log(Tick(0));
+    assert!(log.iter().any(|(_, event)| event.to_string().contains("link `wall` has a bad end or cost")), "{log:?}");
+    Ok(session)
+}
+
+#[test]
+fn a_failed_edit_goes_on_the_same_after_every_way_back() -> Result {
+    let root = coast();
+    let mut first = failing(&root)?;
+    let moment = first.moment();
+    let mut others = vec![first.copy()?, first.saved()?, first.copy()?];
+    others[2].send(240);
+    others[2].step();
+    others[2].back_to(&moment)?;
+    first.record()?;
+    for session in others.iter_mut().chain([&mut first]) {
+        session.send(-2);
+    }
+    let version = first.state.game.navigation.mesh.version();
+    for _ in 0..70 {
+        checked(&mut first);
+        assert_ne!(first.state.game.navigation.mesh.version(), version);
+        for (way, session) in ["copy", "save", "back"].iter().zip(&mut others) {
+            checked(session);
+            assert_eq!(session.hash(), first.hash(), "{way}, tick {}", first.tick.0);
+        }
+    }
+    let check = agentengine_sim::check::<State<Crossing>>(&first.finish()?)?;
+    assert!(check.compared > 2 && check.difference.is_none(), "{check:?}");
     Ok(())
 }

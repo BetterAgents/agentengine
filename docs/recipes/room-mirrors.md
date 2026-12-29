@@ -59,8 +59,8 @@ on things that move and on the ball itself to leave them out of those pictures. 
 this way will both reflect the walls, but neither will reflect the other. A chair left in the
 capture can look as far away as the wall behind it.
 
-Where available, use screen reflections for nearby objects the camera can see, such as a chair
-and its feet on a polished floor. Use ray tracing for moving objects outside the picture, such
+Use screen reflections for nearby objects the camera can see, such as a chair and its feet on a
+polished floor. The recipe [wet-floor](wet-floor.md) shows how. Use ray tracing for moving objects outside the picture, such
 as a ball rolling past behind the camera. Keep the room for the walls and ceiling.
 
 Use `agentengine shot --overlay mirrors` to see the eye, the edges of the box and where the blend

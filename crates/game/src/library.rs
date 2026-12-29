@@ -698,6 +698,33 @@ impl Library {
         content(&found.assets, &found.paths)
     }
 
+    /// The same asset names at the same revision can mean different files after a change of library.
+    pub(crate) fn same_shelf(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// A recorded or baked response, with the same name resolution and edit tracking as a sound.
+    pub(crate) fn echo(&self, name: &str) -> Result<Arc<agentengine_assets::Echo>> {
+        self.find::<agentengine_assets::Echo>(name).map(|(_, echo)| echo).map_err(|mut fault| {
+            if fault.file == format!("assets/{name}") {
+                let known = self.list(Kind::Echo, "echo/");
+                let names = known.iter().filter_map(|path| path.strip_prefix("echo/")?.rsplit_once('.').map(|p| p.0));
+                let near = closest(name, names);
+                let other = self.path(Kind::Sound, name).filter(|path| path.starts_with("echo/"));
+                fault.fix = if let Some(path) = other {
+                    fault.cause = format!("assets/{path} is no WAV");
+                    let stem = path.rsplit_once('.').map_or(&*path, |parts| parts.0);
+                    format!("the echo of a room has to be one: save the recording as assets/{stem}.wav")
+                } else if near.is_empty() {
+                    "put the recording of a place into assets/echo, such as assets/echo/church.wav for `church`".into()
+                } else {
+                    near
+                };
+            }
+            Fault { cause: format!("room response `{name}`: {}", fault.cause), ..fault }
+        })
+    }
+
     /// Whether a name stands for a file with a sound, or for several.
     pub fn is_sound(&self, name: &str) -> bool {
         self.0.stock.lookup(Kind::Sound, name, true).is_some_and(|found| !found.paths.is_empty())

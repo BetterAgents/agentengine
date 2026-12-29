@@ -508,6 +508,26 @@ fn rooms_cross_over_and_change_without_a_click() {
 }
 
 #[test]
+fn music_outlives_a_crowd_of_short_sounds() {
+    let (mut c, mut m) = Mixer::new(48000);
+    let short = Clip::generated(48000, vec![[0.; 2]; 48000]).unwrap();
+    let music = c.play(Player { id: 1, ..Player::default() }, constant()).unwrap();
+    let first = c.play(Player { id: 2, ..Player::default() }, short.clone()).unwrap();
+    for id in 3..=300 {
+        c.play(Player { id, ..Player::default() }, short.clone()).unwrap();
+    }
+    assert_eq!(mixed(&mut m, 512)[511], [0.5, -0.5]);
+    c.collect();
+    assert!(music.playing() && !first.playing());
+    // With loops alone, the oldest one still gives way.
+    for id in 301..=556 {
+        c.play(Player { id, ..Player::default() }, constant()).unwrap();
+    }
+    mixed(&mut m, 512);
+    assert!(!music.playing());
+}
+
+#[test]
 fn a_moment_is_met_to_the_sample() {
     // The leader goes round every 1000 frames. Whoever waits for its frame 300 begins with a needle.
     let quiet = Clip::generated(48000, vec![[0.; 2]; 1000]).unwrap().looping(LoopMode::Forward, 0, 1000).unwrap();

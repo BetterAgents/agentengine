@@ -12,6 +12,7 @@ mod blocks;
 mod cook;
 mod cube;
 mod dds;
+pub mod echo;
 mod far;
 mod figure;
 mod font;
@@ -40,6 +41,7 @@ pub use astc::TextureTarget;
 pub use blockers::blocker_boxes;
 pub use blocks::{block_alpha, decode, decode_checked};
 pub use cook::{Report, Root, Rules, cook, cook_for, cook_for_edit};
+pub use echo::Echo;
 pub use far::{FarModel, Stationary, far_model};
 pub use figure::{
     Alpha, Animation, Channel, Event, Finish, Interpolation, Joint, Light, LightKind, Morph, Path, Skin, UvTransform,

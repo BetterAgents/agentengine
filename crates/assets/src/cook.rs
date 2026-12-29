@@ -84,6 +84,7 @@ enum Recipe {
     Cube,
     Text,
     Motion,
+    Echo,
 }
 
 struct Job<'a> {
@@ -399,6 +400,7 @@ fn plan<'a>(
             // Eight bits of a picture would be steps on a hill.
             "png" if file.name.starts_with("heights/") => Recipe::Heights,
             "png" | "webp" | "jpg" | "jpeg" | "svg" | "dds" => Recipe::Texture(texture_settings(&file.name)),
+            "wav" | "echo" if file.name.starts_with("echo/") => Recipe::Echo,
             "wav" | "ogg" | "qoa" => {
                 let mut settings = SoundSettings::default();
                 recipes.iter().for_each(|r| r.adjust_sound(&file.name, &mut settings));
@@ -425,7 +427,20 @@ fn plan<'a>(
                 continue;
             }
         };
-        jobs.push(Job { path: file.name.clone(), recipe, files: inputs, faults: Vec::new() });
+        let mut job = Job { path: file.name.clone(), recipe, files: inputs, faults: Vec::new() };
+        if matches!(job.recipe, Recipe::Echo)
+            && let Some((stem, extension)) = job.path.rsplit_once('.')
+        {
+            let other = if extension == "wav" { "echo" } else { "wav" };
+            if by_name.contains_key(format!("{stem}.{other}").as_str()) {
+                job.faults.push(
+                    Fault::new(format!("both {stem}.wav and {stem}.echo name the same room response"))
+                        .at(job.shown(), 0)
+                        .fix("rename one of the responses and use its new name in room.response"),
+                );
+            }
+        }
+        jobs.push(job);
     }
     jobs.sort_by(|a, b| a.path.cmp(&b.path));
     jobs.dedup_by(|again, first| {
@@ -460,6 +475,7 @@ impl Job<'_> {
             Recipe::Numbers | Recipe::Heights | Recipe::Cube => Kind::Numbers,
             Recipe::Text => Kind::Text,
             Recipe::Motion => Kind::Motion,
+            Recipe::Echo => Kind::Echo,
         }
     }
 
@@ -607,6 +623,7 @@ impl Job<'_> {
             Recipe::Cube => cube::cook(&first)?.encode(),
             Recipe::Text => text::cook(first),
             Recipe::Motion => crate::motion::cook(name, first),
+            Recipe::Echo => crate::echo::cook(name, &first),
             Recipe::Sheet { .. } => Err(Fault::new("a sheet is made from several images")),
         }
     }
@@ -637,6 +654,10 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         include_str!("cook.rs"),
         include_str!("cube.rs"),
         include_str!("dds.rs"),
+        include_str!("echo.rs"),
+        include_str!("echo/fit.rs"),
+        include_str!("echo/table.rs"),
+        include_str!("echo/wav.rs"),
         include_str!("far.rs"),
         include_str!("figure.rs"),
         include_str!("font.rs"),

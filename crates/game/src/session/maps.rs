@@ -168,6 +168,8 @@ mod blockers;
 #[cfg(not(feature = "packaged"))]
 mod pages;
 #[cfg(not(feature = "packaged"))]
+mod polish;
+#[cfg(not(feature = "packaged"))]
 mod rooms;
 
 #[cfg(not(feature = "packaged"))]
