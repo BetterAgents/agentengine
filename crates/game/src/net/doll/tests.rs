@@ -332,22 +332,22 @@ fn the_largest_figure_stays_below_two_kilobytes_in_every_second_of_a_fall() -> R
     Ok(())
 }
 
-/// A hundred roots and the falls of some, the first of them that of the guest. More falls than fit come later. On a link
+/// Roots that nearly fill eight packets, and the falls of some, the first of them that of the guest. More falls than fit come later. On a link
 /// that is behind there is one packet a sample: the own root and its fall are always in it, and the others take turns.
 #[test]
 fn many_falls_get_coarser_and_neither_a_root_nor_the_own_fall_waits_for_them() -> Result {
-    const ROOTS: usize = 100;
+    const ROOTS: usize = 140;
     let dir = folder(GRAPH)?;
     // Falls, bytes that wait, and the most ticks between two poses of another figure and between two places of a root.
     for (falls, waiting, coarse, late) in [
         (0, 0, 0, 3),
-        (0, 4000, 0, 18),
+        (0, 4000, 0, 27),
         (1, 0, 0, 3),
         (5, 0, 3, 3),
         (10, 0, 3, 3),
         (30, 0, 9, 3),
         (10, 2000, 9, 6),
-        (10, 4000, 27, 24),
+        (10, 4000, 27, 33),
     ] {
         let mut host = Play::<Stage>::in_folder(dir.path(), 7, None)?.still();
         let stage = host.game_mut();
