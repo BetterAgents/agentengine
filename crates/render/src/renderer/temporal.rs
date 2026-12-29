@@ -156,7 +156,7 @@ pub struct UpscaleReport {
 /// Only pipelines live across views. Each target has its own history and bindings.
 #[derive(Default)]
 pub(super) struct Pool {
-    /// Or why this card cannot run them. That is no fault of the other methods.
+    /// Or why this card cannot run them. Nothing until a view asks for FSR.
     fsr: Option<Result<Arc<fsr::Kernels>>>,
     resolve: Vec<(TextureFormat, RenderPipeline)>,
 }
@@ -166,19 +166,19 @@ impl Pool {
         self.resolve.len() + self.fsr.iter().flatten().map(|k| k.count()).sum::<usize>()
     }
 
-    pub(super) fn prepare(&mut self, gpu: &Gpu, format: TextureFormat, sealed: bool) -> Result<()> {
+    pub(super) fn prepare(&mut self, gpu: &Gpu, method: Method, format: TextureFormat, sealed: bool) -> Result<()> {
+        if method == Method::Fsr && self.fsr.is_none() && !sealed {
+            self.fsr = Some(match fsr::Kernels::refusal(&gpu.device.limits()) {
+                Some(fault) => Err(fault),
+                None => Ok(Arc::new(fsr::Kernels::load(gpu)?)),
+            });
+        }
         if self.resolve.iter().any(|(f, _)| *f == format) {
             return Ok(());
         }
         if sealed {
             return Err(Fault::new(format!("Temporal upscaling was not prepared for {format:?}"))
                 .fix("Call Renderer::prepare_temporal before finish_loading, or set sky.upscale to off"));
-        }
-        if self.fsr.is_none() {
-            self.fsr = Some(match fsr::Kernels::refusal(&gpu.device.limits()) {
-                Some(fault) => Err(fault),
-                None => Ok(Arc::new(fsr::Kernels::load(gpu)?)),
-            });
         }
         self.resolve.push((format, display::pipeline(gpu, format)?));
         Ok(())
@@ -205,6 +205,7 @@ impl Reconstruction {
         render: [u32; 2],
         screen: Vec<TextureView>,
         half: TextureView,
+        sealed: bool,
     ) -> Result<Box<Self>> {
         use TextureUsages as U;
         let t = screen[0].texture();
@@ -212,7 +213,7 @@ impl Reconstruction {
         let display = [t.width(), t.height()];
         let size = Size { render, display };
         let (_, pipeline) = pool.resolve.iter().find(|(f, _)| *f == format).expect("prepared this format");
-        let selection = select::Selection::new(gpu, pool, size, method)?;
+        let selection = select::Selection::new(gpu, pool, size, method, sealed)?;
         let resolve = display::Resolve::new(gpu, pipeline.clone());
         let depth = texture(gpu, "display depth", display, materials::DEPTH, U::RENDER_ATTACHMENT);
         let behind = texture(gpu, "shutter", display, format, U::RENDER_ATTACHMENT | U::COPY_SRC);

@@ -1,6 +1,8 @@
 //! A method that cannot run stays retired for the life of its view, and the view
 //! is only enlarged from then on. The caller hears why once.
 use super::{Fault, Gpu, Graph, Method, Picture, Pool, Result, Size, TextureView, fsr::Fsr};
+#[cfg(target_os = "macos")]
+use agentengine_gpu::metalfx;
 
 pub(super) enum Failure {
     /// Nothing of this picture was recorded by the method.
@@ -18,33 +20,63 @@ enum Backend {
     /// The scene as it was drawn. The resolver enlarges it.
     Spatial,
     Fsr(Box<Fsr>),
+    #[cfg(target_os = "macos")]
+    MetalFx(Box<metalfx::Scaler>),
     #[cfg(test)]
     Broken(Failure),
 }
 
 impl Backend {
-    fn new(gpu: &Gpu, pool: &Pool, size: Size, method: Method) -> Result<Self, Failure> {
-        let name = match method {
-            Method::Fsr => {
-                let kernels =
-                    pool.fsr.clone().expect("prepared before allocating the view").map_err(Failure::Retire)?;
-                // Too large for the card, or for what is left of its memory.
-                return Ok(Self::Fsr(Box::new(Fsr::new(gpu, size, kernels).map_err(Failure::Retire)?)));
-            }
-            Method::MetalFx => "MetalFX",
-            Method::Dlss => "DLSS",
+    /// A fault says why this card, system or size cannot do it.
+    fn new(gpu: &Gpu, pool: &Pool, size: Size, method: Method, sealed: bool) -> Result<Self> {
+        let late = |what: &str| {
+            Fault::new(format!("{what} was not prepared while loading"))
+                .fix("Load a view with this method and size before Renderer::finish_loading")
         };
-        let info = gpu.adapter.get_info();
-        Err(Failure::Retire(
-            Fault::new(format!("{name} is unavailable on {} ({:?}) in this build", info.name, info.backend))
-                .fix("Set sky.upscale to fsr or auto, or choose off for spatial enlargement"),
-        ))
+        match method {
+            Method::Fsr => {
+                let kernels = pool.fsr.clone().unwrap_or_else(|| Err(late("FSR")))?;
+                // Too large for the card, or for what is left of its memory.
+                Ok(Self::Fsr(Box::new(Fsr::new(gpu, size, kernels)?)))
+            }
+            #[cfg(target_os = "macos")]
+            Method::MetalFx => {
+                if sealed {
+                    // Every size compiles its own shaders.
+                    let [[w, h], [x, y]] = [size.render, size.display];
+                    return Err(late(&format!("MetalFX from {w} by {h} to {x} by {y}")));
+                }
+                Ok(Self::MetalFx(Box::new(metalfx::Scaler::new(gpu, size.render, size.display)?)))
+            }
+            #[cfg(not(target_os = "macos"))]
+            Method::MetalFx => {
+                let info = gpu.adapter.get_info();
+                Err(Fault::new(format!("MetalFX needs a Mac, and {} runs on {:?}", info.name, info.backend))
+                    .fix("Set sky.upscale to fsr or auto, or choose off for spatial enlargement"))
+            }
+            Method::Dlss => Err(Fault::new("DLSS is not in this build")
+                .fix("Set sky.upscale to fsr or auto, or choose off for spatial enlargement")),
+        }
     }
 
     fn record(&mut self, gpu: &Gpu, graph: &mut Graph, picture: &Picture<'_>) -> Result<TextureView, Failure> {
         match self {
             Self::Spatial => Ok(picture.sources.color.clone()),
             Self::Fsr(fsr) => Ok(fsr.record(gpu, graph, picture)?),
+            #[cfg(target_os = "macos")]
+            Self::MetalFx(scaler) => {
+                let Picture { sources, jitter, exposure, index, .. } = *picture;
+                let picture = metalfx::Picture {
+                    color: &sources.color,
+                    depth: &sources.depth,
+                    vectors: &sources.vectors,
+                    reactive: &sources.reactive,
+                    jitter,
+                    exposure,
+                    reset: index == 0,
+                };
+                scaler.record(gpu, graph, &picture).map_err(Failure::Retire)
+            }
             #[cfg(test)]
             Self::Broken(e) => Err(std::mem::replace(e, Failure::Fatal(Fault::new("Retried a retired method")))),
         }
@@ -57,11 +89,11 @@ pub(super) struct Selection {
 }
 
 impl Selection {
-    pub(super) fn new(gpu: &Gpu, pool: &Pool, size: Size, method: Method) -> Result<Self> {
+    pub(super) fn new(gpu: &Gpu, pool: &Pool, size: Size, method: Method, sealed: bool) -> Result<Self> {
         let mut selection = Self { backend: Backend::Spatial, warning: None };
-        match Backend::new(gpu, pool, size, method) {
+        match Backend::new(gpu, pool, size, method, sealed) {
             Ok(backend) => selection.backend = backend,
-            Err(e) => selection.retire(gpu, e)?,
+            Err(e) => selection.retire(gpu, Failure::Retire(e))?,
         }
         Ok(selection)
     }
@@ -71,6 +103,8 @@ impl Selection {
         match &self.backend {
             Backend::Spatial => None,
             Backend::Fsr(_) => Some(Method::Fsr),
+            #[cfg(target_os = "macos")]
+            Backend::MetalFx(_) => Some(Method::MetalFx),
             #[cfg(test)]
             Backend::Broken(_) => Some(Method::MetalFx),
         }
@@ -132,9 +166,11 @@ mod tests {
         for (pool, method, why) in [
             (refused(Kernels::refusal(&small).unwrap()), Method::Fsr, "storage textures"),
             (refused(Fault::new("Out of Memory").fix("Close another program")), Method::Fsr, "Out of Memory"),
+            (Pool::default(), Method::Fsr, "FSR was not prepared"),
             (Pool::default(), Method::MetalFx, "MetalFX"),
+            (Pool::default(), Method::Dlss, "DLSS"),
         ] {
-            let mut selection = Selection::new(&gpu, &pool, size, method)?;
+            let mut selection = Selection::new(&gpu, &pool, size, method, true)?;
             assert_eq!(selection.used(), None);
             let warning = selection.warning.take().unwrap();
             assert!(warning.cause.starts_with("warning: ") && warning.cause.contains(why), "{warning}");

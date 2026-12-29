@@ -330,3 +330,94 @@ fn every_pixel_tells_where_its_point_is_and_where_it_was() -> Result<()> {
     assert!(farthest[1] < 0.02, "{farthest:?} pixels");
     Ok(())
 }
+
+#[cfg(target_os = "macos")]
+fn scaled(gpu: &Gpu, size: [u32; 2]) -> Result<Option<View>> {
+    if let Err(fault) = agentengine_gpu::metalfx::Scaler::new(gpu, RENDER, size) {
+        eprintln!("not tested: {fault}");
+        return Ok(None);
+    }
+    let mut v = view(size, Color::rgb(0.65, 0.05, 0.02))?;
+    v.environment.temporal.as_mut().unwrap().method = Method::MetalFx;
+    Ok(Some(v))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metalfx_keeps_two_views_apart_and_needs_no_shader_of_fsr() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let (Some(mut a), Some(b)) = (scaled(&gpu, DISPLAY)?, scaled(&gpu, [194, 110])?) else { return Ok(()) };
+    let mut graph = Graph::new(&gpu, 64)?;
+    let scene = objects()?;
+    let mut r = renderer(&gpu)?;
+    r.load(&gpu, &scene, &a)?;
+    r.load(&gpu, &scene, &b)?;
+    r.finish_loading();
+    let count = gpu.pipelines_made();
+    let mut pictures: Vec<[Vec<u8>; 2]> = Vec::new();
+    // The third picture of the second view follows one that nobody saw.
+    for (i, samples) in [[1, 1], [2, 2], [3, 1], [1, 2]].into_iter().enumerate() {
+        a.environment.temporal.as_mut().unwrap().cut = i == 3;
+        let mut both = [None, None];
+        for (k, v) in [&a, &b].into_iter().enumerate() {
+            r.record(&gpu, &mut graph, &scene, v)?;
+            let report = r.upscale().unwrap();
+            assert_eq!((report.used, report.samples), (Some(Method::MetalFx), samples[k]), "{i} {k}");
+            assert!(r.take_upscale_warning().is_none());
+            both[k] = Some((r.output()?, r.recorded_motion().unwrap()));
+        }
+        assert!(r.costs().iter().all(|name| !name.starts_with("FSR")));
+        graph.submit(&gpu)?.wait(&gpu)?;
+        let mut k = 0;
+        let both = both.map(|one| {
+            let (image, frame) = one.unwrap();
+            if [i, k] != [1, 1] {
+                frame.presented();
+            }
+            k += 1;
+            gpu.arrived(gpu.bring(image.texture())?)
+        });
+        let [left, right] = both;
+        pictures.push([left?, right?]);
+    }
+    assert!(pictures[3][0] == pictures[0][0], "nothing is left after a cut");
+    assert!(pictures[2][1] == pictures[0][1], "nor of a picture that nobody saw");
+    assert!(pictures[1][0] != pictures[0][0] && pictures[3][1] == pictures[1][1]);
+    assert_eq!(gpu.pipelines_made(), count);
+    gpu.check()
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metalfx_falls_back_after_a_lost_recording_and_for_a_size_that_was_not_loaded() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let (Some(a), Some(b)) = (scaled(&gpu, DISPLAY)?, scaled(&gpu, [194, 110])?) else { return Ok(()) };
+    let mut graph = Graph::new(&gpu, 0)?;
+    let scene = objects()?;
+    let mut r = renderer(&gpu)?;
+    r.load(&gpu, &scene, &a)?;
+    r.load(&gpu, &scene, &b)?;
+    r.finish_loading();
+    let draw = |r: &mut Renderer, graph: &mut Graph, v: &View| -> Result<(Option<Method>, Option<String>)> {
+        r.record(&gpu, graph, &scene, v)?;
+        let frame = r.recorded_motion().unwrap();
+        graph.submit(&gpu)?.wait(&gpu)?;
+        frame.presented();
+        assert!(r.read_back(&gpu)?.chunks(4).any(|c| c[0] > 200));
+        Ok((r.upscale().unwrap().used, r.take_upscale_warning().map(|w| w.cause)))
+    };
+    assert_eq!(draw(&mut r, &mut graph, &a)?, (Some(Method::MetalFx), None));
+    assert_eq!(draw(&mut r, &mut graph, &b)?, (Some(Method::MetalFx), None));
+    r.record(&gpu, &mut graph, &scene, &a)?;
+    graph.begin(&gpu);
+    let (used, warning) = draw(&mut r, &mut graph, &a)?;
+    assert!(used.is_none() && warning.unwrap().contains("recorded and not drawn"));
+    // It stays that way, and the other view goes on.
+    assert_eq!(draw(&mut r, &mut graph, &a)?, (None, None));
+    assert_eq!(draw(&mut r, &mut graph, &b)?, (Some(Method::MetalFx), None));
+    r.resize(90, 51);
+    let (used, warning) = draw(&mut r, &mut graph, &a)?;
+    let warning = warning.unwrap();
+    assert!(used.is_none() && warning.contains("90 by 51 to 173 by 98 was not prepared"), "{warning}");
+    gpu.check()
+}

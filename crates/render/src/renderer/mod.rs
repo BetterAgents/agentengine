@@ -722,8 +722,15 @@ impl ScenePass {
             .collect();
 
         let (temporal, screen) = if let Some((request, post_half)) = temporal.zip(post_half) {
-            let post =
-                temporal::Reconstruction::new(gpu, &cache.temporal, request.method, quality.size, screen, post_half)?;
+            let post = temporal::Reconstruction::new(
+                gpu,
+                &cache.temporal,
+                request.method,
+                quality.size,
+                screen,
+                post_half,
+                cache.programs.sealed,
+            )?;
             let scene = whole(&make("scene", width, height, format, 1, 1, 1, drawn | read | TextureUsages::COPY_DST));
             (Some(post), vec![scene])
         } else {

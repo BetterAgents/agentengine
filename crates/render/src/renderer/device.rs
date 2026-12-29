@@ -784,8 +784,9 @@ impl Renderer {
         let r = &mut self.resources;
         for (_, set) in &sets {
             for (_, view) in &set.scenes {
-                if view.environment.temporal.is_some() {
-                    r.temporal.prepare(gpu, materials::screen(&view.environment), r.programs.sealed)?;
+                if let Some(request) = view.environment.temporal {
+                    let format = materials::screen(&view.environment);
+                    r.temporal.prepare(gpu, request.method, format, r.programs.sealed)?;
                 }
             }
         }
@@ -1042,11 +1043,13 @@ impl Renderer {
     pub fn output(&self) -> Result<wgpu::TextureView> {
         Ok(self.last()?.output())
     }
-    /// Prepare the temporal resolver for this colour format, and FSR 2 if the card can run it.
-    /// Loading a temporal view also does this. Call before `finish_loading`.
+    /// Prepare the temporal resolver for this colour format, and FSR 2 if the view asks for it or for
+    /// no method. Loading a temporal view also does this. Call before `finish_loading`. MetalFX is
+    /// made for one size of the scene and the display, so load each view that uses it.
     pub fn prepare_temporal(&mut self, gpu: &Gpu, environment: &crate::Environment) -> Result<()> {
         let r = &mut self.resources;
-        r.temporal.prepare(gpu, materials::screen(environment), r.programs.sealed)
+        let method = environment.temporal.map_or(crate::Method::Fsr, |t| t.method);
+        r.temporal.prepare(gpu, method, materials::screen(environment), r.programs.sealed)
     }
 
     /// The reconstruction actually recorded, including any fallback.

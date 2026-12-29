@@ -136,6 +136,14 @@ These choices came from two scenes at 360 to 540 lines, with the mean error of 2
 Four samples enlarged in space have 1.37 in the hall and 1.28 in the yard. In a moving view of the
 hall they stay ahead, with 1.37 against 1.97, and FSR takes longer on the card.
 
+`Method::MetalFx` runs MetalFX on a Mac with macOS 14. Every size of the scene and display compiles for
+almost a second, so load each view that uses it. A size that comes later is only enlarged, as is a view
+whose recording never reached the card. With the same scenes it had 1.53 and 1.34 at rest and 1.89 and 1.65
+in a pan, where four samples have 1.37 and 1.29. It crawls less: with 0.3 pixels for each picture, the 99th
+percentile of the change that 16 samples do not have was 36 on a lattice mast, against 87. Its thin dark
+lines before a bright sky come out too dark, and tinted in motion. A test checks depth, vectors and jitter
+against a known camera, and neither another exposure nor a bounded range of colour cured the loss in a pan.
+
 ## Earlier smoothing experiments
 
 - **Wider highlights where the normal turns within a pixel** made metal white and doubled the error (24 instead of 11 on
