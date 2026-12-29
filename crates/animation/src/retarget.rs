@@ -14,6 +14,13 @@ const RATE: f32 = 30.0;
 
 /// All clips of `from` for the skeleton of `to`.
 pub(crate) fn clips(from: &Rig, to: &Rig) -> Result<Vec<Clip>> {
+    clips_with_scale(from, to, false).map(|(clips, _)| clips)
+}
+
+/// Also return the multiplier applied to the recorded ground displacement.
+/// A motion search compares the whole body, including unkeyed legs and feet.
+/// Check their rest poses too before deciding to reuse the keys.
+pub(crate) fn clips_with_scale(from: &Rig, to: &Rig, whole: bool) -> Result<(Vec<Clip>, f32)> {
     let pairs = pairs(&from.skeleton, &to.skeleton);
     let moved = |bone: usize| from.clips.iter().any(|clip| clip.moves(bone));
     let any_bone = (0..from.skeleton.len()).any(|bone| moved(bone) && carries(&from.skeleton, &pairs, bone));
@@ -28,24 +35,27 @@ pub(crate) fn clips(from: &Rig, to: &Rig) -> Result<Vec<Clip>> {
         return Err(Fault::new(format!("none of its moving bones is in the other model: {}, ...", names.join(", ")))
             .fix("rename the bones so that both models use the same names"));
     }
-    if !any_bone || same(&from.skeleton, &to.skeleton, &pairs, moved) {
+    if !any_bone || same(&from.skeleton, &to.skeleton, &pairs, |bone| whole || moved(bone)) {
         let seat = Arc::new(Seat {
             bones: turned(&pairs, from.skeleton.len()),
             rests: Arc::default(),
             morphs: Box::default(),
             size: 1.0,
         });
-        return Ok(from.clips.iter().map(|clip| seated(clip, &seat, from, to)).collect());
+        return Ok((from.clips.iter().map(|clip| seated(clip, &seat, from, to)).collect(), 1.0));
     }
     let fit = Fit::new(&from.skeleton, &to.skeleton, pairs);
-    from.clips
+    let scale = fit.hips.map_or(1.0, |(_, size)| size);
+    let clips = from
+        .clips
         .iter()
         .map(|clip| {
             let mut made = fit.remake(clip)?;
             made.copy_morphs(clip, &morphs(clip, from, to));
             Ok(made)
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((clips, scale))
 }
 
 /// All clips share the bone mapping. Each one may move a different mesh with the same target names.

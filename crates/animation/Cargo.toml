@@ -16,6 +16,7 @@ agentengine-core.workspace = true
 agentengine-reflect.workspace = true
 agentengine-world.workspace = true
 agentengine-assets.workspace = true
+blake3.workspace = true
 
 [dev-dependencies]
 image.workspace = true

@@ -159,7 +159,7 @@ impl Tree {
     }
 
     fn plan(&self, changed: &[String]) -> Result<Plan> {
-        plan(&self.folder, changed)
+        plan(&self.folder, changed, true)
     }
 }
 
@@ -168,11 +168,12 @@ pub fn jobs(before: &str, main: bool) -> Result<i32> {
     let here = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
     let changed = git(&here, &["diff", "--name-only", "--no-renames", before, "HEAD"])?;
     let changed: Vec<String> = changed.lines().map(str::to_owned).collect();
-    print!("{}", plan(&here, &changed)?.jobs(main));
+    print!("{}", plan(&here, &changed, false)?.jobs(main));
     Ok(0)
 }
 
-fn plan(folder: &Path, changed: &[String]) -> Result<Plan> {
+/// With `fixed` for a folder that keeps what it has built, see [`Workspace::plan`].
+fn plan(folder: &Path, changed: &[String], fixed: bool) -> Result<Plan> {
     let listed = Command::new("cargo")
         .args(["metadata", "--no-deps", "--format-version=1"])
         .current_dir(folder)
@@ -183,7 +184,7 @@ fn plan(folder: &Path, changed: &[String]) -> Result<Plan> {
         return Err(Fault::new("cargo cannot read the packages of this commit"));
     }
     let read = |file: &str| fs::read_to_string(folder.join(file)).unwrap_or_default();
-    Ok(Workspace::read(&folder.canonicalize()?, &listed.stdout)?.plan(changed, read))
+    Ok(Workspace::read(&folder.canonicalize()?, &listed.stdout)?.plan(changed, fixed, read))
 }
 
 /// The branch and `main` in one commit, without touching a file.
