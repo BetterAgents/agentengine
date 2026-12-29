@@ -71,3 +71,94 @@ mod packaged {
         Ok(())
     }
 }
+
+/// Code of a mod that was written in Rust, in a game that knows nothing of it.
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+mod code {
+    use agentengine_core::Result;
+    use agentengine_game::mods::{Choice, Selection};
+    use agentengine_game::{Game, Play, Settings, Start, Step};
+    use agentengine_reflect::Reflect;
+    use agentengine_world::World;
+    use std::path::Path;
+    use std::{fs, process::Command};
+
+    #[derive(Clone, Reflect)]
+    struct House {
+        world: World,
+        score: u32,
+        shown: u32,
+    }
+
+    impl Game for House {
+        const NAME: &str = "house";
+        type Command = String;
+        fn settings(settings: &mut Settings) {
+            settings.mods.files = true;
+            settings.mods.code = true;
+            settings.mods.reads = &["score"];
+            settings.mods.does = &["spawn:light"];
+            settings.mods.answers = &["score"];
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { world: start.world(), score: 0, shown: 0 })
+        }
+        fn step(&mut self, step: &mut Step<String>) {
+            self.score += 1;
+            self.shown = step.ask("score", 0);
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.world)
+        }
+    }
+
+    /// Never left out if the toolchain has no target for it.
+    fn counter() -> Vec<u8> {
+        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("mod-guests");
+        let mut build = Command::new(env!("CARGO"));
+        build.args(["build", "--quiet", "--locked", "--offline", "--release", "--target", "wasm32-unknown-unknown"]);
+        build.args(["-p", "agentengine-mod", "--example", "counter"]).env("CARGO_TARGET_DIR", &target);
+        assert!(build.env("CARGO_BUILD_BUILD_DIR", &target).status().unwrap().success(), "build the mod for Wasm");
+        fs::read(target.join("wasm32-unknown-unknown/release/examples/counter.wasm")).unwrap()
+    }
+
+    #[test]
+    fn a_mod_in_rust_acts_and_answers_and_goes_on_from_a_save() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("mods/lights");
+        fs::create_dir_all(&folder)?;
+        fs::create_dir_all(root.path().join("assets/prefabs"))?;
+        fs::write(root.path().join("assets/prefabs/light.toml"), "spawned = true\ntransform = {}")?;
+        fs::write(folder.join("lights.wasm"), counter())?;
+        fs::write(
+            folder.join("mod.toml"),
+            "name = 'lights'\nversion = '1.0.0'\ngame = 'house'\n[settings]\ncount = 3\n[code]\nfile = 'lights.wasm'\n\
+             reads = ['score']\ndoes = ['spawn:light']\nanswers = ['score']",
+        )?;
+        let choices = |choice| Selection { active: vec![choice] };
+        let mut play = Play::<House>::with_mods(root.path(), 3, None, &choices(Choice::with_code("lights")))?;
+        play.step(12);
+        // It sees the state as it was before the tick.
+        assert_eq!((play.game().world.len(), play.game().shown), (1, 11), "{:?}", play.log());
+        let save = play.save_bytes();
+        play.step(588);
+        assert_eq!((play.game().world.len(), play.game().shown), (3, 599));
+        assert!(play.log().is_empty(), "{:?}", play.log());
+        // Without its code, as somebody else plays a recording.
+        play.check()?;
+        let end = play.hash();
+        play.load_bytes(&save)?;
+        play.step(588);
+        assert_eq!(play.hash(), end);
+
+        let mut two = choices(Choice::with_code("lights"));
+        two.active[0].settings.insert("count".into(), 2.into());
+        let mut play = Play::<House>::with_mods(root.path(), 3, None, &two)?;
+        play.step(30);
+        assert_eq!(play.game().world.len(), 2);
+        Ok(())
+    }
+}

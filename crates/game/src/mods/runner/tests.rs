@@ -1,0 +1,389 @@
+//! Guests written by hand, so that each does exactly one thing. `crates/game/tests/mods.rs` has a real one.
+use super::*;
+use crate::Play;
+use crate::mods::{Choice, Consent, Manifest, Selection};
+use crate::prelude::*;
+use crate::session::Session;
+use agentengine_mods::pack::{MAX_READS, encode};
+use agentengine_reflect::json;
+use std::fmt::Write;
+use std::fs;
+use std::path::Path;
+use tempfile::TempDir;
+
+mod consent;
+mod hostile;
+mod pace;
+
+#[derive(Clone, Reflect, Component)]
+struct Lamp {
+    #[reflect(min = 0., max = 5.)]
+    power: f32,
+}
+#[derive(Clone, Reflect)]
+struct Town {
+    world: World,
+    life: f32,
+    score: u32,
+    price: u32,
+}
+#[derive(Clone, Reflect)]
+enum Command {
+    Hit(f32),
+    Leave,
+    Crowd(u32),
+}
+impl Game for Town {
+    const NAME: &str = "town";
+    type Command = Command;
+    fn settings(settings: &mut Settings) {
+        settings.mods = crate::Mods {
+            files: true,
+            code: true,
+            reads: &["world/**", "life", "score"],
+            sends: &["Hit"],
+            does: &["write:world/*/lamp/**", "write:score", "spawn:*", "remove:*", "play", "tell"],
+            answers: &["damage", "price"],
+            ..crate::Mods::off()
+        };
+    }
+    fn types(types: &mut Types) {
+        types.add::<Lamp>();
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        for name in ["hall", "gate"] {
+            let one = world.spawn(name);
+            world.insert(one, Lamp { power: 1. });
+        }
+        Ok(Self { world, life: 1000., score: 0, price: 0 })
+    }
+    fn step(&mut self, step: &mut Step<Command>) {
+        for command in step.commands {
+            match command {
+                Command::Hit(by) => self.life -= step.ask("damage", *by),
+                Command::Leave => panic!("nobody can leave"),
+                Command::Crowd(count) => (0..*count).for_each(|_| _ = self.world.spawn("")),
+            }
+        }
+        if step.tick.0 % 5 == 2 {
+            self.price += step.ask("price", 10_u32);
+        }
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+}
+
+const WANTS: &str = "reads = ['life', 'world/*/lamp/power']\nsends = ['Hit']\nanswers = ['damage', 'price']\n\
+    does = ['write:world/*/lamp/power', 'write:score', 'spawn:firefly', 'remove:fly*', 'play', 'tell']";
+
+/// `REPLY0` in the code is the first of these replies. `$n` counts what somebody wants to count.
+fn guest(on_begin: &str, on_tick: &str, on_answer: &str, replies: &[Vec<u8>]) -> Vec<u8> {
+    let (mut data, mut text, mut at) = (String::new(), [on_begin, on_tick, on_answer].map(str::to_owned), 1024);
+    for (number, reply) in replies.iter().enumerate() {
+        write!(data, "(data (i32.const {at}) \"").unwrap();
+        reply.iter().for_each(|byte| write!(data, "\\{byte:02x}").unwrap());
+        data.push_str("\")\n");
+        for text in &mut text {
+            *text = text.replace(&format!("REPLY{number}"), &format!("i64.const {}", (at << 32) | reply.len()));
+            *text = text.replace(&format!("PLACE{number}"), &format!("i32.const {}", at));
+        }
+        at += reply.len();
+    }
+    let [on_begin, on_tick, on_answer] = text;
+    let text = format!(
+        r#"(module
+        (import "engine" "log" (func $log (param i32 i32)))
+        (memory (export "memory") 40)
+        (global $n (mut i32) (i32.const 0))
+        {data}
+        (func (export "mod_abi") (result i32) i32.const 1)
+        (func (export "mod_space") (param i32) (result i32) i32.const 1310720)
+        (func (export "mod_call") (param $what i32) (param $at i32) (param $size i32) (result i64)
+            local.get $what i32.eqz if {on_begin} i64.const 1 return end
+            local.get $what i32.const 1 i32.eq if {on_tick} return end
+            {on_answer}))"#
+    );
+    wat::parse_str(&text).unwrap_or_else(|fault| panic!("{fault}: {text}"))
+}
+fn packed(value: Value) -> Vec<u8> {
+    encode(&value).unwrap()
+}
+/// Always the same acts and the same answer.
+fn fixed(acts: Value, answer: Value) -> Vec<u8> {
+    guest("", "REPLY0", "REPLY1", &[packed(json!([acts, null])), packed(json!([answer, null]))])
+}
+/// It counts its ticks and answers, keeps the number, writes it into `score` and answers with it.
+fn counting() -> Vec<u8> {
+    let ticks = packed(json!([[["write", "score", 0]], 0]));
+    let next = "global.get $n i32.const 1 i32.add i32.const 100 i32.rem_u global.set $n";
+    let store = |place: &str, back: usize| format!("{place} i32.const {back} i32.add global.get $n i32.store8");
+    let on_tick = [next, &store("PLACE0", ticks.len() - 3), &store("PLACE0", ticks.len() - 1), "REPLY0"].join("\n");
+    let on_answer = [next, &store("PLACE1", 3), &store("PLACE1", 5), "REPLY1"].join("\n");
+    let on_begin = "local.get $at i32.load8_u offset=2 i32.const 3 i32.eq
+        if local.get $at i32.load8_u offset=3 global.set $n end";
+    guest(on_begin, &on_tick, &on_answer, &[ticks, packed(json!([0, 0]))])
+}
+
+fn install(root: &Path, name: &str, wants: &str, wasm: &[u8]) {
+    let folder = root.join("mods").join(name);
+    fs::create_dir_all(&folder).unwrap();
+    let text = format!("name = '{name}'\nversion = '1.0.0'\ngame = 'town'\n[code]\nfile = 'mod.wasm'\n{wants}");
+    fs::write(folder.join("mod.toml"), text).unwrap();
+    fs::write(folder.join("mod.wasm"), wasm).unwrap();
+}
+fn folder() -> TempDir {
+    let root = tempfile::tempdir().unwrap();
+    fs::create_dir_all(root.path().join("assets/prefabs")).unwrap();
+    fs::write(root.path().join("assets/prefabs/firefly.toml"), "spawned = true\nlamp.power = 2").unwrap();
+    fs::write(root.path().join("assets/prefabs/leaf.toml"), "spawned = true\ntransform2 = {}").unwrap();
+    root
+}
+fn play(root: &TempDir, names: &[&str]) -> Play<Town> {
+    let choices = Selection { active: names.iter().map(|name| Choice::with_code(*name)).collect() };
+    Play::with_mods(root.path(), 1, None, &choices).unwrap()
+}
+/// A game with one mod.
+fn with(wants: &str, wasm: &[u8]) -> (TempDir, Play<Town>) {
+    let root = folder();
+    install(root.path(), "lamps", wants, wasm);
+    let play = play(&root, &["lamps"]);
+    (root, play)
+}
+/// Play up to a tick as somebody does who strikes now and then.
+fn go(play: &mut Play<Town>, until: u64) {
+    while play.tick().0 < until {
+        if play.tick().0 % 7 == 3 {
+            play.send(Command::Hit(2.));
+        }
+        play.step(1);
+    }
+}
+fn told(play: &Play<Town>) -> String {
+    play.log().join("\n")
+}
+
+#[test]
+fn a_mod_acts_and_answers_and_is_played_without_its_code() {
+    let acts = json!([
+        ["write", "world/hall/lamp/power", 2.5],
+        ["send", {"hit": 1.0}],
+        ["play", "bell", null],
+        ["tell", "ready"],
+    ]);
+    let (root, mut play) = with(WANTS, &fixed(acts, json!(0.5)));
+    go(&mut play, 60);
+    assert_eq!(play.get("world/hall/lamp/power").unwrap(), 2.5);
+    assert_eq!(play.get("world/gate/lamp/power").unwrap(), 1.);
+    // Its command comes in each tick, and each strike takes what the mod says.
+    let strikes = 60 + (0..60).filter(|tick| tick % 7 == 3).count();
+    assert_eq!(play.game().life, 1000. - 0.5 * strikes as f32);
+    // 0.5 is no price.
+    assert_eq!(play.game().price, 120);
+    let log = told(&play);
+    assert!(log.contains("info: ready") && log.contains("mod `lamps`: its answer to `price`"), "{log}");
+    play.check().unwrap();
+
+    let file = root.path().join("a.replay");
+    play.record(&file).unwrap();
+    let replay = agentengine_sim::Replay::from_bytes(&fs::read(&file).unwrap()).unwrap();
+    let mut plain = Session::<Town>::new(1, None, root.path().into()).unwrap();
+    assert!(plain.base().layers.is_none());
+    plain.play(replay).unwrap();
+    while plain.is_played() {
+        plain.step();
+    }
+    assert_eq!(plain.hash(), play.hash());
+    assert!(plain.state.mods_keeps().is_none(), "a mod that keeps nothing leaves nothing");
+}
+
+#[test]
+fn a_mod_goes_on_from_a_save_a_copy_and_a_new_beginning() {
+    for every in [1, 7] {
+        let (_root, mut play) = with(&format!("{WANTS}\nevery = {every}"), &counting());
+        go(&mut play, 95);
+        let (save, moment) = (play.save_bytes(), play.copy());
+        go(&mut play, 240);
+        let end = (play.hash(), play.host.session.state.mods_keeps());
+        assert!(play.game().score > 0 && end.1.is_some());
+        play.check().unwrap();
+
+        play.load_bytes(&save).unwrap();
+        go(&mut play, 240);
+        assert_eq!((play.hash(), play.host.session.state.mods_keeps()), end, "loaded, every {every}");
+        play.back(&moment);
+        go(&mut play, 240);
+        assert_eq!((play.hash(), play.host.session.state.mods_keeps()), end, "back, every {every}");
+        play.restart().unwrap();
+        go(&mut play, 240);
+        assert_eq!((play.hash(), play.host.session.state.mods_keeps()), end, "anew, every {every}");
+        play.check().unwrap();
+        // Somebody else with the same mod goes on from the save too.
+        let mut other = play.another(9).unwrap();
+        other.load_bytes(&save).unwrap();
+        go(&mut other, 240);
+        assert_eq!((other.hash(), other.host.session.state.mods_keeps()), end);
+    }
+}
+
+#[test]
+fn a_crash_leaves_a_state_from_which_the_mod_goes_on() {
+    for every in [1, 7] {
+        let (root, mut play) = with(&format!("{WANTS}\nevery = {every}"), &counting());
+        go(&mut play, 95);
+        let mut other = play.another(1).unwrap();
+        play.host.session.loud = false;
+        play.send(Command::Leave).step(1);
+        let fault = play.host.session.broken.clone().unwrap();
+        assert!(fault.cause.contains("nobody can leave"), "{fault}");
+        let files = fs::read_dir(root.path().join(".x/crash")).unwrap().map(|file| file.unwrap().path());
+        let state = files.into_iter().find(|file| file.to_string_lossy().ends_with(".state.json")).unwrap();
+        other.load_bytes(&fs::read(state).unwrap()).unwrap();
+        go(&mut other, 240);
+        let mut whole = other.another(1).unwrap();
+        go(&mut whole, 240);
+        assert_eq!(other.hash(), whole.hash(), "every {every}");
+        assert_eq!(other.host.session.state.mods_keeps(), whole.host.session.state.mods_keeps());
+    }
+}
+
+#[test]
+fn a_crash_in_a_large_world_does_not_wait_for_its_state() {
+    let (_root, mut play) = with(WANTS, &counting());
+    play.host.session.loud = false;
+    play.send(Command::Crowd(50_000)).step(1).send(Command::Leave).step(1);
+    let fault = play.host.session.broken.clone().unwrap();
+    assert!(fault.fix.contains("the world is too large") && !fault.fix.contains("--state"), "{fault}");
+}
+
+#[test]
+fn only_the_game_itself_asks_a_mod_and_not_a_copy_that_looks_ahead() {
+    let (_root, mut play) = with(WANTS, &counting());
+    go(&mut play, 30);
+    let session = &play.host.session;
+    let mut ahead = session.copy_with(session.controls.clone()).unwrap();
+    ahead.set_free();
+    let (score, life) = (ahead.state.game.score, ahead.state.game.life);
+    ahead.send(Command::Hit(2.));
+    (0..20).for_each(|_| ahead.step());
+    assert_eq!((ahead.state.game.score, ahead.state.game.life), (score, life - 2.));
+    go(&mut play, 60);
+    play.check().unwrap();
+}
+
+#[test]
+fn what_a_mod_adds_stands_as_its_prefab_does() {
+    let wants = "does = ['spawn:*']\nevery = 100";
+    // The first has no place of its own, and nothing in this world is flat yet.
+    let acts = json!([["spawn", "firefly", "fly", [1, 2, 3]], ["spawn", "leaf", "leaf", [1, 2, 3]]]);
+    let (_root, mut play) = with(wants, &fixed(acts, json!(1)));
+    play.step(100);
+    let world = &play.game().world;
+    assert_eq!(world.len(), 4, "{}", told(&play));
+    let fly = world.get::<Transform>(world.find("fly").unwrap()).unwrap();
+    assert_eq!(fly.position, Vec3::new(1., 2., 3.));
+    let leaf = world.get::<agentengine_world::Transform2>(world.find("leaf").unwrap()).unwrap();
+    assert_eq!(leaf.position, Vec2::new(1., 2.));
+}
+
+#[test]
+fn only_a_yes_of_the_player_and_of_the_game_lets_code_run() {
+    let root = folder();
+    install(root.path(), "lamps", WANTS, &counting());
+    let files = Selection { active: vec![Choice::files("lamps")] };
+    let mut plain = Play::<Town>::with_mods(root.path(), 1, None, &files).unwrap();
+    go(&mut plain, 30);
+    assert_eq!(plain.game().score, 0);
+    assert!(plain.host.session.state.mods.is_none());
+
+    // A yes to other code or to other rights is none.
+    let manifest = Manifest::parse(&fs::read_to_string(root.path().join("mods/lamps/mod.toml")).unwrap()).unwrap();
+    let code = manifest.code.unwrap();
+    let digest = crate::mods::rights::digest("lamps", &code, &counting());
+    let mut choice = Choice { code: Some(Consent::Exact { digest, rights: code }), ..Choice::files("lamps") };
+    let run = |choice: &Choice| {
+        let choices = Selection { active: vec![choice.clone()] };
+        let mut play = Play::<Town>::with_mods(root.path(), 1, None, &choices).unwrap();
+        go(&mut play, 30);
+        (play.game().score > 0, told(&play))
+    };
+    assert_eq!(run(&choice), (true, String::new()));
+    let toml = root.path().join("mods/lamps/mod.toml");
+    let text = fs::read_to_string(&toml).unwrap();
+    fs::write(&toml, text.replace("'life', ", "")).unwrap();
+    let (runs, log) = run(&choice);
+    assert!(!runs && log.contains("the code of `lamps` does not run: its code or what it asks for is new"), "{log}");
+    fs::write(&toml, &text).unwrap();
+    assert!(run(&choice).0);
+    fs::write(root.path().join("mods/lamps/mod.wasm"), fixed(json!([]), json!(1))).unwrap();
+    assert!(!run(&choice).0);
+    fs::write(root.path().join("mods/lamps/mod.wasm"), counting()).unwrap();
+
+    let own = fs::canonicalize(root.path().join("mods/lamps")).unwrap();
+    choice.code = Some(Consent::Folder(own.clone()));
+    assert!(run(&choice).0);
+    choice.code = Some(Consent::Folder(own.join("..")));
+    assert!(!run(&choice).0);
+}
+
+#[test]
+fn a_mistake_in_the_rights_leaves_the_files_and_the_other_mods() {
+    let root = folder();
+    install(root.path(), "lamps", "reads = ['world/*/lmap']", &counting());
+    install(root.path(), "count", WANTS, &counting());
+    fs::create_dir_all(root.path().join("mods/lamps/prefabs")).unwrap();
+    fs::write(root.path().join("mods/lamps/prefabs/owl.toml"), "lamp.power = 3").unwrap();
+    let mut play = play(&root, &["lamps", "count"]);
+    go(&mut play, 20);
+    let log = told(&play);
+    assert!(log.contains("the code of `lamps` does not run") && log.contains("did you mean `lamp`?"), "{log}");
+    assert!(log.contains("mods/lamps/mod.toml"), "{log}");
+    assert!(play.game().score > 0 && play.host.session.base().scenes.prefabs().any(|name| name == "owl"));
+}
+
+#[test]
+fn answers_go_from_mod_to_mod_and_a_wrong_one_costs_only_its_mod() {
+    let root = folder();
+    install(root.path(), "wrong", WANTS, &fixed(json!([]), json!("a lot")));
+    install(root.path(), "half", WANTS, &fixed(json!([]), json!(0.25)));
+    let mut both = play(&root, &["half", "wrong"]);
+    go(&mut both, 60);
+    let strikes = (0..60).filter(|tick| tick % 7 == 3).count() as f32;
+    assert_eq!(both.game().life, 1000. - 0.25 * strikes, "the value before the wrong one stands");
+    let log = told(&both);
+    assert!(log.contains("mod `wrong`: its answer to `damage`") && !log.contains("mod `half`: its answer to `damage`"));
+    both.check().unwrap();
+}
+
+#[test]
+fn new_code_takes_over_what_the_old_one_has_kept() {
+    let (root, mut play) = with(WANTS, &counting());
+    go(&mut play, 20);
+    let wasm = root.path().join("mods/lamps/mod.wasm");
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(130));
+    fs::write(&wasm, "broken").unwrap();
+    pause();
+    go(&mut play, 25);
+    let log = told(&play);
+    assert!(log.contains("expected a WebAssembly module"), "{log}");
+    assert_eq!(play.game().score, 25 + (2..25).step_by(5).count() as u32 + 3, "the old one goes on");
+
+    // The same with another act beside it.
+    let before = play.game().score;
+    let next = fixed(json!([["write", "world/hall/lamp/power", 4]]), json!(1));
+    fs::write(&wasm, next).unwrap();
+    pause();
+    play.step(1);
+    assert_eq!(play.get("world/hall/lamp/power").unwrap(), 4., "in the same tick");
+    assert_eq!(play.game().score, before);
+    fs::write(&wasm, counting()).unwrap();
+    pause();
+    play.step(1);
+    assert!(play.game().score < before, "it has kept nothing in between");
+    // The recording of all that needs no reload.
+    play.check().unwrap();
+}

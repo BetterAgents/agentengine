@@ -491,7 +491,7 @@ impl<G: Game> Session<G> {
         let _stock = agentengine_core::table::Scope::enter(None);
         let settings = Settings::of::<G>();
         #[cfg(feature = "mods")]
-        if settings.mods.files
+        if settings.mods.any()
             && let Some(root) = player.file().and_then(|file| file.parent())
         {
             use crate::mods::{Selection, Trial};
@@ -545,7 +545,9 @@ impl<G: Game> Session<G> {
         // A table may configure gameplay. It cannot grant extra permissions to its own mod.
         current.mods = settings.mods;
         current.tables = settings.tables;
-        Self::from_base(seed, scene, player, current, base, files, faults)
+        let mut session = Self::from_base(seed, scene, player, current, base, files, faults)?;
+        (&mut session as &mut Session<dyn AnyGame>).start_code();
+        Ok(session)
     }
 
     /// Fast replay needs the very same validation, without starting an extra game.
@@ -938,6 +940,10 @@ impl Session<dyn AnyGame> {
         if self.files.scenes_changed {
             self.take_scenes();
         }
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if std::mem::take(&mut self.files.code_changed) {
+            self.reload_code();
+        }
     }
 
     pub(crate) fn advance_prepared(&mut self, supplied: Option<Commands>, prepared: bool) {
@@ -1189,6 +1195,8 @@ impl Session<dyn AnyGame> {
                 || before != base.scenes.hash()
                 || next.gameplay.get() != current.gameplay.get();
             self.files.mods = self.files.retry.take();
+            // Its rights and settings stand in the file that names it.
+            self.files.code_changed = true;
             for hint in &next.hints {
                 base.library.fault(hint.clone());
             }
@@ -1393,6 +1401,10 @@ impl Session<dyn AnyGame> {
         if !asks.rebind.is_empty() {
             self.rebind(asks.rebind);
         }
+        #[cfg(feature = "mods")]
+        if let Some(broken) = self.state.mods_broken() {
+            self.mods.borrow_mut().tell(broken);
+        }
         for ask in told.asks {
             let done = match ask {
                 Ask::Quit => {
@@ -1413,9 +1425,11 @@ impl Session<dyn AnyGame> {
                 Ask::Delete(name) => self.saves.borrow_mut().delete(&name),
                 // A recording chooses nothing for whoever looks at it.
                 #[cfg(feature = "mods")]
-                Ask::Mods(_) if self.script.is_some() || self.played => Ok(()),
+                Ask::Mods(_) | Ask::ModCode { .. } if self.script.is_some() || self.played => Ok(()),
                 #[cfg(feature = "mods")]
                 Ask::Mods(names) => self.mods.borrow_mut().choose(&names),
+                #[cfg(feature = "mods")]
+                Ask::ModCode { name, digest } => self.mods.borrow_mut().allow_code(&name, &digest),
                 Ask::Load { .. } if !can_load => Err(Fault::new("a network game cannot load another state")
                     .fix("leave the room before loading a saved game")),
                 // It was refused while this was recorded, and the game went on.
@@ -1450,7 +1464,7 @@ impl Session<dyn AnyGame> {
     /// The names of the mods that a save of now has, in a game that accepts any.
     fn mods_on(&self) -> Option<Vec<String>> {
         #[cfg(feature = "mods")]
-        if self.settings.mods.files {
+        if self.settings.mods.any() {
             return Some(self.base().mod_names());
         }
         None
@@ -2100,7 +2114,10 @@ impl Session<dyn AnyGame> {
                 "`--state {state}` starts right before it, and `--replay {replay}` leads there from the start and \
                  checks the repair"
             ),
-            Some(Ok((replay, None))) => format!("`--replay {replay}` leads there and checks the repair"),
+            Some(Ok((replay, None))) => {
+                let many = if self.is_large() { ". The state is left out, because the world is too large" } else { "" };
+                format!("`--replay {replay}` leads there and checks the repair{many}")
+            }
             Some(Err(e)) => format!("the recording could not be written: {e}"),
             None => String::new(),
         };
@@ -2167,7 +2184,7 @@ impl Session<dyn AnyGame> {
     /// Whoever starts without a player has chosen no mod, and may wonder why the installed ones do nothing.
     #[cfg(feature = "mods")]
     pub(crate) fn tell_unused_mods(&mut self) {
-        if self.settings.mods.files && self.player.file().is_none() && crate::mods::any_installed(&self.base().folder) {
+        if self.settings.mods.any() && self.player.file().is_none() && crate::mods::any_installed(&self.base().folder) {
             let cause = "warning: the installed mods are off, because nobody has chosen them without a player";
             self.fault(&Fault::new(cause).fix("give the player who has: `--player .x/saves/player.profile.json`"));
         }
@@ -2182,6 +2199,11 @@ impl Session<dyn AnyGame> {
         }
     }
 
+    /// Whether the state has so many entities that nobody wants to wait for its file when the game stops.
+    fn is_large(&self) -> bool {
+        self.state.game.world().is_some_and(|world| world.len() > 50_000)
+    }
+
     /// Write the recording and the state before its last tick.
     fn leave(&self, replay: &Replay, tick: Tick, fault: &Fault) -> Result<(String, Option<String>)> {
         let folder = self.root.join(".x/crash");
@@ -2190,6 +2212,9 @@ impl Session<dyn AnyGame> {
         let file = folder.join(format!("{name}.replay"));
         std::fs::write(&file, replay.to_bytes())?;
         std::fs::write(folder.join(format!("{name}.txt")), format!("{fault}\n"))?;
+        if self.is_large() {
+            return Ok((file.display().to_string(), None));
+        }
         // The state in memory is half changed. Play up to the last good one, unless that takes too long.
         let began = Instant::now();
         #[cfg(feature = "mods")]

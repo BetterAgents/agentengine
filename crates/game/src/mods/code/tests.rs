@@ -77,7 +77,7 @@ impl Live for Helper {
     fn answers(&self, name: &str) -> bool {
         name == "damage"
     }
-    fn answer(&mut self, _: &str, asked: &Value) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
         self.count += 1;
         json!(asked.as_f64().unwrap() * 0.7 + f64::from(self.count) * 0.01)
     }
@@ -97,7 +97,7 @@ fn plain() -> (TempDir, Session<Duel>) {
 fn modded() -> (TempDir, Session<Duel>, Arc<AtomicU32>) {
     let (root, mut session) = plain();
     let calls = Arc::new(AtomicU32::new(0));
-    session.run_mods(&["helper"], Box::new(Helper { count: 0, calls: calls.clone() }));
+    session.run_mods(&["helper".to_owned()], Box::new(Helper { count: 0, calls: calls.clone() }));
     (root, session, calls)
 }
 fn hits(ticks: std::ops::Range<u64>) -> usize {
@@ -403,7 +403,7 @@ struct Large {
 impl Large {
     fn run(session: &mut Session<Duel>, size: usize, last: u64) -> Arc<Mutex<Vec<u8>>> {
         let given = Arc::new(Mutex::new(Vec::new()));
-        session.run_mods(&["large"], Box::new(Self { size, last, tick: 0, given: given.clone() }));
+        session.run_mods(&["large".to_owned()], Box::new(Self { size, last, tick: 0, given: given.clone() }));
         given
     }
     fn bytes(size: usize, tick: u64) -> Vec<u8> {
@@ -418,7 +418,7 @@ impl Live for Large {
     fn answers(&self, _: &str) -> bool {
         false
     }
-    fn answer(&mut self, _: &str, asked: &Value) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
         asked.clone()
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -558,7 +558,7 @@ impl Live for Wrong {
     fn answers(&self, _: &str) -> bool {
         true
     }
-    fn answer(&mut self, _: &str, _: &Value) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, _: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
         json!({"no": "number"})
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -570,7 +570,7 @@ impl Live for Wrong {
 #[test]
 fn what_does_not_fit_is_told_and_left_out() {
     let ((_root, mut session), (_other, mut other)) = (plain(), plain());
-    session.run_mods(&["wrong"], Box::new(Wrong));
+    session.run_mods(&["wrong".to_owned()], Box::new(Wrong));
     go(&mut session, 20);
     go(&mut other, 20);
     assert_eq!(session.hash(), other.hash());
@@ -592,7 +592,7 @@ impl Live for Loud {
     fn answers(&self, _: &str) -> bool {
         false
     }
-    fn answer(&mut self, _: &str, asked: &Value) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
         asked.clone()
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -604,7 +604,7 @@ impl Live for Loud {
 #[test]
 fn a_loud_mod_leaves_place_in_the_log() {
     let (_root, mut session) = plain();
-    session.run_mods(&["loud", "red"], Box::new(Loud));
+    session.run_mods(&["loud".to_owned(), "red".to_owned()], Box::new(Loud));
     go(&mut session, 200);
     let log = session.log(Tick(0));
     for (_, event) in &log {
@@ -615,9 +615,13 @@ fn a_loud_mod_leaves_place_in_the_log() {
     // Eight in each 64 ticks, and once a line that there are more.
     let begins = [(1, 8), (64, 8), (128, 8), (192, 8)];
     let expected: Vec<u64> = begins.iter().flat_map(|(from, count)| *from..from + count).collect();
-    assert_eq!(faults.len(), expected.len() + 1, "{faults:?}");
+    // And one line each about what is too much.
+    assert_eq!(faults.len(), expected.len() + 2, "{faults:?}");
     assert!(expected.iter().all(|tick| faults.contains(tick)));
     assert_eq!(texts(&session).matches("mod `loud` has done more that is wrong").count(), 1);
+    assert_eq!(texts(&session).matches("mod `red`: it writes more than 32 texts in 64 ticks").count(), 1);
+    // The last window has only begun.
+    assert_eq!(log.iter().filter(|(_, event)| event["level"] == "info").count(), 3 * 32 + 9);
 }
 
 #[test]
@@ -688,7 +692,7 @@ impl Live for Shift {
     fn answers(&self, name: &str) -> bool {
         self.now && name == "damage"
     }
-    fn answer(&mut self, _: &str, _: &Value) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, _: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
         json!(0.5)
     }
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
@@ -713,7 +717,7 @@ fn only_what_a_mod_would_have_answered_counts_as_unanswered() {
     };
     // Nobody runs at first, then one that answers from tick 61 to 120.
     go(&mut host, 40);
-    host.session.run_mods(&["shift"], Box::new(Shift { on: 61..121, now: false }));
+    host.session.run_mods(&["shift".to_owned()], Box::new(Shift { on: 61..121, now: false }));
     go(&mut host, 200);
     let tape = host.tape.take::<Tape<Duel>>().unwrap();
     let last = tape.record_last(&host.session, 150, || Ok(())).unwrap()().unwrap();
@@ -850,7 +854,7 @@ impl Live for Pair {
     fn answers(&self, name: &str) -> bool {
         name == "more"
     }
-    fn answer(&mut self, _: &str, asked: &Value) -> Value {
+    fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
         self.count += 1;
         json!(asked.as_f64().unwrap() + f64::from(self.count))
     }
@@ -863,7 +867,7 @@ impl Live for Pair {
 #[test]
 fn the_order_of_acts_answers_and_commands_is_recorded() {
     let (_root, mut session) = room();
-    session.run_mods(&["a", "b"], Box::new(Pair { count: 0, sends: vec![json!("Double")] }));
+    session.run_mods(&["a".to_owned(), "b".to_owned()], Box::new(Pair { count: 0, sends: vec![json!("Double")] }));
     let two = |session: &mut Session<Room>| {
         // The same question twice, with another answer each time.
         session.send(Turn::Add(1.));
@@ -896,7 +900,8 @@ fn a_mod_sends_only_what_the_game_knows() {
         [json!({"Go": {"fsat": true}}), json!({"Go": {"fast": true, "far": 1}}), json!("Duoble"), json!({"Add": "x"})];
     let right = [json!({"Go": {"fast": true}}), json!({"Add": 2}), json!("Double")];
     let (_root, mut session) = room();
-    session.run_mods(&["a", "b"], Box::new(Pair { count: 0, sends: [&wrong[..], &right].concat() }));
+    session
+        .run_mods(&["a".to_owned(), "b".to_owned()], Box::new(Pair { count: 0, sends: [&wrong[..], &right].concat() }));
     session.step();
     let told: String = session.log(Tick(0)).iter().map(|(_, event)| event.to_string()).collect();
     assert_eq!(told.matches("mod `b`").count(), wrong.len(), "{told}");

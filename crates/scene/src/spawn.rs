@@ -6,7 +6,7 @@ use crate::links::{Link, Target, replace_entities};
 use crate::{Scenes, one};
 use agentengine_core::{Fault, Result, Vec2, Vec3};
 use agentengine_reflect::{Component, Reader, Reflect, Value};
-use agentengine_world::{Entity, Transform, Transform2, World};
+use agentengine_world::{Entity, Transform, Transform2, Types, World};
 use std::borrow::Cow;
 
 /// Where an entity comes from. `load` and `spawn` give it to everything they make. With it a
@@ -103,6 +103,12 @@ impl Scenes {
         });
         let renamed = renamed.collect();
         Ok(Loaded { scene, entities, renamed })
+    }
+
+    /// Whether a prefab stands in a flat world, by its own transform. `None` if it has no place, or if there is none of
+    /// this name.
+    pub fn is_flat(&self, types: &Types, prefab: &str) -> Option<bool> {
+        self.template(types, &Kind::Prefab.path(prefab)).ok()?.pieces.first()?.is_flat()
     }
 
     /// Add one prefab to a world. With an empty name it has none, which is best for bullets and

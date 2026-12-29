@@ -86,7 +86,7 @@ impl Piece {
         self.get(Transform2::NAME)?.get()
     }
     /// `None` when it has no place yet.
-    fn is_flat(&self) -> Option<bool> {
+    pub fn is_flat(&self) -> Option<bool> {
         match (self.transform().is_some(), self.transform2().is_some()) {
             (true, _) => Some(false),
             (false, true) => Some(true),

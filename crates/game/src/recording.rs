@@ -178,8 +178,8 @@ pub(crate) fn complete(mut replay: Replay, begun: &Begun, end: &dyn AnyGame, bas
         more["won"] = true.into();
     }
     #[cfg(feature = "mods")]
-    if base.layers.is_some() {
-        more["mods"] = json!(base.file_mods());
+    if let Some(layers) = &base.layers {
+        more["mods"] = json!(layers.of_files().collect::<Vec<_>>());
     }
     let mut more = more.to_string();
     more.pop();

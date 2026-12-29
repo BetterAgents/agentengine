@@ -116,19 +116,27 @@ pub(crate) struct Watch {
     folders: Vec<PathBuf>,
     bases: Vec<PathBuf>,
     last: Result<Stamps>,
+    /// The code of mods in folders, apart from the files: a new one changes nothing that the game has read.
+    code: Vec<PathBuf>,
+    /// `None` until the first look, which comes after they were read.
+    built: Option<Stamps>,
 }
 
 impl Watch {
     /// The folders were already cooked. Use the stamps taken before each read, including
     /// when an edit lands while a large layer is cooking or the candidate is being checked.
-    pub(super) fn new<'a>(sources: impl Iterator<Item = (&'a PathBuf, &'a Stamps)>, bases: Vec<PathBuf>) -> Self {
+    pub(super) fn new<'a>(
+        sources: impl Iterator<Item = (&'a PathBuf, &'a Stamps)>,
+        bases: Vec<PathBuf>,
+        code: Vec<PathBuf>,
+    ) -> Self {
         let mut folders = Vec::new();
         let mut last = Self::bases(&bases);
         for (folder, stamps) in sources {
             folders.push(folder.clone());
             last.extend_from_slice(stamps);
         }
-        Self { folders, bases, last: Ok(last) }
+        Self { folders, bases, last: Ok(last), code, built: None }
     }
 
     fn bases(paths: &[PathBuf]) -> Stamps {
@@ -147,6 +155,17 @@ impl Watch {
             all.append(&mut stamps(folder)?);
         }
         Ok(all)
+    }
+
+    /// Whether a tool has built the code of a mod anew.
+    pub(crate) fn code_changed(&mut self) -> bool {
+        if self.code.is_empty() {
+            return false;
+        }
+        let now = Some(Self::bases(&self.code));
+        let changed = now != self.built;
+        self.built = now;
+        changed
     }
 
     pub(crate) fn changed(&mut self) -> bool {

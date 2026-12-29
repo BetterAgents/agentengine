@@ -76,12 +76,66 @@ pub struct Choice {
     /// Allow its file layer.
     #[serde(default)]
     pub files: bool,
+    /// Allow its code. Without it nothing of that runs, also if the mod has files too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<Consent>,
+    /// Other values for its settings.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub settings: Map<String, Value>,
+}
+
+/// The player's yes to the code of a mod.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Consent {
+    /// To this code with these rights, and to nothing else that comes under the same name.
+    Exact {
+        /// Of the name, the code and the rights.
+        digest: String,
+        /// What was allowed, to show later what is new.
+        rights: Code,
+    },
+    /// To whatever lies in this folder, for whoever writes the mod. Only a development build reads folders.
+    Folder(PathBuf),
+    /// For a test, which cannot be saved.
+    #[serde(skip)]
+    Test,
+}
+
+impl Consent {
+    /// To what the player has seen. Whoever writes a mod builds it again and again, so a folder counts as a whole.
+    pub(super) fn to(digest: &str, rights: Code, path: &Path) -> Result<Self> {
+        #[cfg(not(feature = "packaged"))]
+        if path.is_dir() {
+            return Ok(Self::Folder(std::fs::canonicalize(path)?));
+        }
+        let _ = path;
+        Ok(Self::Exact { digest: digest.into(), rights })
+    }
+    /// Whether the player has allowed this code, which lies there.
+    pub(super) fn is_for(&self, digest: &str, path: &Path) -> bool {
+        match self {
+            Self::Exact { digest: own, .. } => own == digest,
+            // Only a development build reads folders.
+            Self::Folder(folder) => {
+                !cfg!(feature = "packaged")
+                    && path.is_dir()
+                    && std::fs::canonicalize(path).is_ok_and(|own| own == *folder)
+            }
+            Self::Test => !cfg!(feature = "packaged"),
+        }
+    }
 }
 
 impl Choice {
     /// Enable its files.
     pub fn files(name: impl Into<String>) -> Self {
-        Self { name: name.into(), files: true }
+        Self { name: name.into(), files: true, ..Self::default() }
+    }
+    /// Enable its files and its code, in a test. No player can be asked there.
+    #[cfg(not(feature = "packaged"))]
+    pub fn with_code(name: impl Into<String>) -> Self {
+        Self { code: Some(Consent::Test), ..Self::files(name) }
     }
 }
 
@@ -202,6 +256,21 @@ impl Manifest {
         self.code.as_ref().map_or(Ok(()), Code::check)
     }
 
+    pub(super) fn settings_for(&self, choice: &Choice) -> Result<Map<String, Value>> {
+        let mut values = self.settings.clone();
+        for (name, value) in &choice.settings {
+            let Some(default) = values.get(name) else {
+                let help = agentengine_core::closest(name, values.keys().map(String::as_str));
+                return Err(Fault::new(format!("there is no setting `{name}`")).fix(help));
+            };
+            if std::mem::discriminant(value) != std::mem::discriminant(default) {
+                return Err(bad(format!("the setting `{name}` has another type")));
+            }
+            values.insert(name.clone(), value.clone());
+        }
+        Ok(values)
+    }
+
     /// Check compatibility against the version supplied by the game itself.
     pub fn accepts(&self, game: &str, game_version: &str) -> Result<()> {
         if self.game != game {
@@ -280,7 +349,8 @@ impl Selection {
             if !names.insert(choice.name.to_ascii_lowercase()) {
                 return Err(bad(format!("mod `{}` is enabled twice", choice.name)));
             }
-            if !choice.files {
+            check_settings(&choice.settings)?;
+            if !choice.files && choice.code.is_none() {
                 return Err(bad(format!("remove disabled mod `{}` from the active list", choice.name)));
             }
         }

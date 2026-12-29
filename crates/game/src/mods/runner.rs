@@ -1,0 +1,456 @@
+//! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
+//! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
+use super::code::{Keeps, Live, Wrong};
+use super::reads::{Place, gather, size};
+use super::rights::Rights;
+use super::{Choice, Layer, Layers};
+use crate::any::AnyGame;
+use crate::base::Base;
+use agentengine_core::{Fault, Result, Tick};
+use agentengine_mods::{Act, Limits, Running, Sandbox, pack};
+use agentengine_reflect::{Map, Value};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[cfg(all(test, not(feature = "packaged")))]
+mod tests;
+
+/// So many mods with code at most.
+const MOST: usize = 16;
+/// What all mods together may compute in a tick.
+const FUEL: u64 = 8_000_000;
+/// The text of what one mod does in so many ticks, as a recording has it.
+const TEXT: usize = 1 << 20;
+const WINDOW: u64 = 64;
+
+#[cfg(not(feature = "mods-fast"))]
+const SANDBOX: &dyn Sandbox = &agentengine_mods::Wasmi;
+#[cfg(feature = "mods-fast")]
+const SANDBOX: &dyn Sandbox = &agentengine_mods::Wasmtime;
+
+pub(crate) struct Runner {
+    mods: Vec<One>,
+    place: Place,
+    wrong: Vec<Wrong>,
+    /// Why the code of a mod does not run, by its name.
+    broken: BTreeMap<String, String>,
+}
+
+/// What makes one run as it does. As long as it is the same, the mod goes on.
+#[derive(PartialEq)]
+struct Program {
+    rights: Rights,
+    every: u32,
+    settings: Map<String, Value>,
+    wasm: Arc<[u8]>,
+}
+
+struct One {
+    name: String,
+    /// `None` if it cannot run at all.
+    program: Option<Program>,
+    /// Because something is wrong with it, and not because it has no code.
+    is_broken: bool,
+    fuel: u64,
+    running: Option<Running>,
+    /// What it has to see once more, because nothing but its start had place in the last tick.
+    pending: Option<Map<String, Value>>,
+    /// As a save has it.
+    kept: Vec<u8>,
+    /// It ran since then.
+    ran: bool,
+    /// Whether it is asked until the next tick.
+    open: bool,
+    /// Something went wrong in this tick, so it says nothing more.
+    failed: bool,
+    /// The window and the text in it.
+    used: (u64, usize),
+}
+
+enum Found {
+    /// The mod has none any more.
+    Nothing,
+    /// The player has not said yes to it. The page with the mods knows that without us.
+    Waits(Fault),
+    Right(Program),
+}
+
+fn program(
+    (layer, choice): (&Layer, &Choice),
+    allowed: &crate::Mods,
+    again: bool,
+    game: &dyn AnyGame,
+    base: &Base,
+) -> Result<Found, Vec<Fault>> {
+    let one = |fault: Fault| vec![fault];
+    let manifest = &layer.active.manifest;
+    let (Some(consent), Some(code)) = (&choice.code, &manifest.code) else { return Ok(Found::Nothing) };
+    if !allowed.code {
+        return Err(one(Fault::new("this game lets mods run no code").fix("use only the files of the mod")));
+    }
+    let wasm = layer.wasm(again).map_err(one)?;
+    if let Err(fault) = layer.check(consent, code, &wasm) {
+        return Ok(Found::Waits(fault));
+    }
+    let rights = Rights::new(code, allowed, game, base)?;
+    let settings = manifest.settings_for(choice).map_err(one)?;
+    Ok(Found::Right(Program { rights, every: code.every, settings, wasm }))
+}
+
+impl Runner {
+    /// The mods of a set whose code may run, and what is wrong with the others. `again` reads the code of a folder anew.
+    /// Nothing of a mod runs before [`restore`](Live::restore).
+    pub fn new(layers: &Layers, again: bool, game: &dyn AnyGame, base: &Base) -> (Self, Vec<Fault>) {
+        let (mut mods, mut faults, mut broken) = (Vec::new(), Vec::new(), BTreeMap::new());
+        for (layer, choice) in layers.with_code() {
+            let name = &layer.active.manifest.name;
+            let mut tell = |fault: Fault| {
+                let file = if fault.file.is_empty() { format!("mods/{name}/mod.toml") } else { fault.file };
+                faults.push(Fault {
+                    cause: format!("the code of `{name}` does not run: {}", fault.cause),
+                    file,
+                    ..fault
+                });
+            };
+            let found = if mods.len() == MOST {
+                Err(vec![Fault::new(format!("a game runs the code of {MOST} mods")).fix("switch another one off")])
+            } else {
+                program((layer, choice), &layers.permissions, again, game, base)
+            };
+            let (program, is_broken) = match found {
+                Ok(Found::Nothing) => (None, false),
+                Ok(Found::Right(program)) => (Some(program), false),
+                Ok(Found::Waits(fault)) => {
+                    tell(fault);
+                    (None, true)
+                }
+                Err(faults) => {
+                    broken.insert(name.clone(), faults.first().map_or_else(String::new, ToString::to_string));
+                    faults.into_iter().for_each(tell);
+                    (None, true)
+                }
+            };
+            if mods.len() == MOST {
+                continue;
+            }
+            mods.push(One::new(name, program, is_broken));
+        }
+        // By the set alone, so that no mod can tell what the others do.
+        let on = mods.iter().filter(|one| one.program.is_some()).count() as u64;
+        for one in &mut mods {
+            one.fuel = Limits::default().fuel.min(FUEL / on.max(1));
+        }
+        (Self { mods, place: Place::default(), wrong: Vec::new(), broken }, faults)
+    }
+
+    pub fn names(&self) -> Vec<&str> {
+        self.mods.iter().map(|one| one.name.as_str()).collect()
+    }
+}
+
+impl Live for Runner {
+    fn tick(&mut self, tick: Tick, game: &dyn AnyGame) -> Vec<(u8, Act)> {
+        self.place.follow(game);
+        let mut acts = Vec::new();
+        for (who, one) in (0..).zip(&mut self.mods) {
+            let wanted = one.tick(tick, &self.place, game).unwrap_or_else(|fault| {
+                self.wrong.push(one.wrong(who, fault));
+                Vec::new()
+            });
+            for act in wanted {
+                let Some(program) = &one.program else { break };
+                match program.rights.allow(&act, self.place.keys()) {
+                    Ok(()) if one.spend(tick, act_size(&act)) => acts.push((who, act)),
+                    Ok(()) => {
+                        self.wrong.push(one.wrong(who, too_much()));
+                        break;
+                    }
+                    Err(fault) => self.wrong.push(one.wrong(who, fault)),
+                }
+            }
+        }
+        acts
+    }
+
+    fn answers(&self, name: &str) -> bool {
+        self.mods.iter().any(|one| one.open && one.may_answer(name))
+    }
+
+    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: &dyn Fn(&Value) -> Result<()>) -> Value {
+        let mut value = asked.clone();
+        for (who, one) in (0..).zip(&mut self.mods) {
+            if !one.open || one.failed || !one.may_answer(name) {
+                continue;
+            }
+            let Some(running) = &mut one.running else { continue };
+            one.ran = true;
+            let answer = running.answer(name, value.clone());
+            let skipped = running.recovery_only();
+            match answer {
+                Ok(answer) if pack::same(&answer, &value) => {}
+                Ok(answer) => match fits(&answer) {
+                    Ok(()) if one.spend(tick, name.len() + size(&answer)) => value = answer,
+                    Ok(()) => self.wrong.push(one.wrong(who, too_much())),
+                    Err(fault) => {
+                        let cause = format!("its answer to `{name}`: {}", fault.cause);
+                        self.wrong.push(one.wrong(who, Fault { cause, ..fault }));
+                    }
+                },
+                Err(fault) => {
+                    one.failed = true;
+                    if !skipped {
+                        self.wrong.push(one.wrong(who, fault));
+                    }
+                }
+            }
+        }
+        value
+    }
+
+    fn keeps(&mut self) -> Vec<(u8, Vec<u8>)> {
+        let mut all = Vec::new();
+        for (who, one) in (0..).zip(&mut self.mods) {
+            if std::mem::take(&mut one.ran) && one.keep() {
+                all.push((who, one.kept.clone()));
+            }
+        }
+        all
+    }
+
+    fn restore(&mut self, keeps: &Keeps) {
+        for (who, one) in (0..).zip(&mut self.mods) {
+            if one.program.is_some() {
+                self.broken.remove(&one.name);
+            }
+            one.kept = keeps.get(&one.name).map_or_else(Vec::new, |bytes| bytes.to_vec());
+            if let Err(fault) = one.start() {
+                self.wrong.push(one.wrong(who, fault));
+            }
+        }
+    }
+
+    fn reload(&mut self, mut next: Self) {
+        for (who, one) in (0..).zip(&mut next.mods) {
+            let Some(at) = self.mods.iter().position(|old| old.name == one.name) else { continue };
+            let mut old = self.mods.swap_remove(at);
+            let goes_on = one.is_broken || (one.program == old.program && one.fuel == old.fuel);
+            if goes_on && old.running.is_some() {
+                if let Some(text) = self.broken.remove(&old.name) {
+                    next.broken.entry(old.name.clone()).or_insert(text);
+                }
+                *one = old;
+                continue;
+            }
+            old.keep();
+            one.kept.clone_from(&old.kept);
+            one.ran = true;
+            if one.program.is_none() {
+                continue;
+            }
+            if let Err(fault) = one.open() {
+                // What ran before goes on until somebody has repaired it.
+                next.wrong.push(one.wrong(who, fault));
+                *one = old;
+            }
+        }
+        next.wrong.splice(0..0, self.wrong.drain(..));
+        *self = next;
+    }
+
+    fn wrong(&mut self) -> Vec<Wrong> {
+        for Wrong { who, fault, .. } in self.wrong.iter().filter(|wrong| wrong.last) {
+            self.broken
+                .insert(self.mods[usize::from(*who)].name.clone(), agentengine_assets::shown(&fault.to_string()));
+        }
+        std::mem::take(&mut self.wrong)
+    }
+
+    fn broken(&self) -> Option<&BTreeMap<String, String>> {
+        Some(&self.broken)
+    }
+}
+
+fn too_much() -> Fault {
+    Fault::new("it did more than a recording can hold").fix("write only what has changed, or every few ticks")
+}
+
+fn act_size(act: &Act) -> usize {
+    16 + match act {
+        Act::Send(value) => size(value),
+        Act::Write { path, value } => path.len() + size(value),
+        Act::Spawn { prefab, name, at } => prefab.len() + name.len() + size(at),
+        Act::Remove { entity } => entity.len(),
+        Act::Play { sound, at } => sound.len() + at.as_ref().map_or(0, size),
+        Act::Tell(text) => text.len(),
+    }
+}
+
+impl One {
+    fn new(name: &str, program: Option<Program>, is_broken: bool) -> Self {
+        Self {
+            name: name.to_owned(),
+            program,
+            is_broken,
+            fuel: 0,
+            running: None,
+            pending: None,
+            kept: Vec::new(),
+            ran: false,
+            open: false,
+            failed: false,
+            used: (0, 0),
+        }
+    }
+
+    fn may_answer(&self, name: &str) -> bool {
+        self.program.as_ref().is_some_and(|program| program.rights.may_answer(name))
+    }
+
+    fn is_off(&self) -> bool {
+        self.running.as_ref().is_none_or(Running::disabled)
+    }
+
+    /// Whoever tells it names the mod.
+    fn wrong(&self, who: u8, mut fault: Fault) -> Wrong {
+        if let Some(cause) = fault.cause.strip_prefix(&format!("mod `{}`: ", self.name)) {
+            fault.cause = cause.to_owned();
+        }
+        Wrong { who, fault, last: self.is_off() }
+    }
+
+    fn tick(&mut self, tick: Tick, place: &Place, game: &dyn AnyGame) -> Result<Vec<Act>> {
+        self.open = !self.is_off();
+        self.failed = false;
+        let (Some(program), Some(running), true) = (&self.program, &mut self.running, self.open) else {
+            return Ok(Vec::new());
+        };
+        let reads = match self.pending.take() {
+            Some(pending) => Ok(Some(pending)),
+            None if tick.0.is_multiple_of(program.every.into()) => gather(&program.rights.reads, place, game).map(Some),
+            None => Ok(None),
+        };
+        let Ok(Some(reads)) = reads else {
+            // It may be asked, and that has a budget for each tick.
+            let ready = if program.rights.answers_any() { running.skip_tick() } else { Ok(()) };
+            self.failed = ready.is_err();
+            self.open = !running.disabled();
+            return reads.and(ready).map(|()| Vec::new());
+        };
+        self.ran = true;
+        let acts = running.tick(&reads);
+        self.open = !running.disabled();
+        self.failed = acts.is_err();
+        if running.recovery_only() {
+            self.pending = Some(reads);
+            return Ok(Vec::new());
+        }
+        acts
+    }
+
+    /// Whether a recording can still hold this. After the first thing that it cannot, nothing else has place in the
+    /// window.
+    fn spend(&mut self, tick: Tick, size: usize) -> bool {
+        let window = tick.0 / WINDOW;
+        if self.used.0 != window {
+            self.used = (window, 0);
+        }
+        self.used.1 = self.used.1.saturating_add(size);
+        let fits = self.used.1 <= TEXT;
+        if !fits {
+            self.used.1 = TEXT + 1;
+        }
+        fits
+    }
+
+    /// Bring what a save has up to date. `false` if it was.
+    fn keep(&mut self) -> bool {
+        let (Some(program), Some(running)) = (&self.program, &self.running) else { return false };
+        // Only a question between two calls can see what was read before.
+        let reads = (program.every > 1 && program.rights.answers_any()).then(|| running.reads());
+        let kept = write_kept(running.kept(), reads, self.pending.as_ref());
+        let changed = kept != self.kept;
+        self.kept = kept;
+        changed
+    }
+
+    /// Go on from what it has kept, or else from nothing.
+    fn start(&mut self) -> Result<()> {
+        (self.used, self.failed, self.open) = ((0, 0), false, false);
+        (self.running, self.pending) = (None, None);
+        if self.program.is_none() {
+            return Ok(());
+        }
+        let Err(fault) = self.open() else { return Ok(()) };
+        if self.kept.is_empty() {
+            return Err(fault);
+        }
+        let kept = std::mem::take(&mut self.kept);
+        if let Err(fault) = self.open() {
+            self.kept = kept;
+            return Err(fault);
+        }
+        self.ran = true;
+        Err(Fault {
+            cause: format!("it begins with nothing, because what it has kept does not fit: {}", fault.cause),
+            ..fault
+        })
+    }
+
+    fn open(&mut self) -> Result<()> {
+        let Some(program) = &self.program else { return Err(Fault::new("it has no code that can run")) };
+        let Kept { own, mut reads, mut pending } = read_kept(&self.kept)?;
+        for all in [Some(&mut reads), pending.as_mut()].into_iter().flatten() {
+            all.retain(|path, _| program.rights.may_read(path));
+        }
+        let limits = Limits { fuel: self.fuel, ..Limits::default() };
+        let settings = Value::Object(program.settings.clone());
+        self.running = Some(Running::restore(SANDBOX, &self.name, &program.wasm, limits, own, settings, &reads)?);
+        self.pending = pending;
+        Ok(())
+    }
+}
+
+/// What a mod has kept. After a zero only that. After a one its length comes first, and then what it has read and what
+/// it has to read once more, or null.
+struct Kept<'a> {
+    own: &'a [u8],
+    reads: Map<String, Value>,
+    pending: Option<Map<String, Value>>,
+}
+
+fn write_kept(own: &[u8], reads: Option<&Map<String, Value>>, pending: Option<&Map<String, Value>>) -> Vec<u8> {
+    if reads.is_none_or(Map::is_empty) && pending.is_none() {
+        return if own.is_empty() { Vec::new() } else { [&[0], own].concat() };
+    }
+    let value = |map: Option<&Map<String, Value>>| map.map_or(Value::Null, |map| Value::Object(map.clone()));
+    let mut more = pack::encode(&Value::Array(vec![value(reads), value(pending)]));
+    if more.is_err() {
+        // Two snapshots can be too much. Then what it has to read once more is left out, and it reads that anew.
+        more = pack::encode(&Value::Array(vec![value(reads), Value::Null]));
+    }
+    [&[1], &(own.len() as u32).to_le_bytes()[..], own, &more.unwrap_or_default()].concat()
+}
+
+fn read_kept(bytes: &[u8]) -> Result<Kept<'_>> {
+    let broken = || Fault::new("what it has kept is damaged").fix("load another save");
+    match bytes.split_first() {
+        None => Ok(Kept { own: &[], reads: Map::new(), pending: None }),
+        Some((0, own)) => Ok(Kept { own, reads: Map::new(), pending: None }),
+        Some((1, rest)) => {
+            let (length, rest) = rest.split_first_chunk::<4>().ok_or_else(broken)?;
+            let (own, more) = rest.split_at_checked(u32::from_le_bytes(*length) as usize).ok_or_else(broken)?;
+            let mut maps = match pack::decode(more) {
+                Ok(Value::Array(two)) if two.len() == 2 => two.into_iter(),
+                _ if more.is_empty() => return Ok(Kept { own, reads: Map::new(), pending: None }),
+                _ => return Err(broken()),
+            };
+            let mut next = || match maps.next() {
+                Some(Value::Object(map)) => Ok(Some(map)),
+                Some(Value::Null) => Ok(None),
+                _ => Err(broken()),
+            };
+            Ok(Kept { own, reads: next()?.unwrap_or_default(), pending: next()? })
+        }
+        _ => Err(broken()),
+    }
+}

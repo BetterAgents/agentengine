@@ -4,6 +4,7 @@
 //! mods. Both are written down as [`Done`]. A copy, a recording and a rewind take them from there, so no mod runs twice.
 use super::log::Log;
 use super::record::{self, Question};
+use super::runner::Runner;
 use crate::any::AnyGame;
 use crate::base::{Base, shown};
 use crate::game::{Game, Place, Sound, Told};
@@ -12,8 +13,7 @@ use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
 use agentengine_mods::{Act, Answer, Did};
 use agentengine_reflect::{Reader, Reflect, StateHash, Value, closest, json, write_value};
 use agentengine_sim::Replay;
-use agentengine_sprite::Camera2;
-use agentengine_world::World;
+use agentengine_world::{Transform, Transform2, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::mem::take;
 use std::sync::{Arc, OnceLock};
@@ -25,6 +25,10 @@ mod tests;
 /// would leave no place in the log for anything else.
 const FAULTS: usize = 8;
 const FAULT_TICKS: u64 = 64;
+/// So many texts of a mod at most go into the log in that time.
+const TEXTS: usize = 32;
+/// A mod can fill a world, but not without an end.
+const ENTITIES: usize = 100_000;
 /// So many bytes of what a mod says are shown at once.
 const WORDS: usize = 1024;
 
@@ -32,14 +36,33 @@ const WORDS: usize = 1024;
 pub(crate) trait Live: Send {
     /// What they do at the start of a tick, each act with the number of its mod. The rights are checked already.
     fn tick(&mut self, tick: Tick, game: &dyn AnyGame) -> Vec<(u8, Act)>;
+    /// What went wrong since somebody asked for it.
+    fn wrong(&mut self) -> Vec<Wrong> {
+        Vec::new()
+    }
+    /// Whose code does not run, and why. None of them is there if the player has only not allowed it.
+    fn broken(&self) -> Option<&BTreeMap<String, String>> {
+        None
+    }
+    /// Their files are new, and the state is the same.
+    fn reload(&mut self, _next: Runner) {}
     /// Whether one of them has the right to answer this question. It stays so from the end of a `tick` to the next one.
     fn answers(&self, name: &str) -> bool;
-    /// What they make of the value, one after the other.
-    fn answer(&mut self, name: &str, asked: &Value) -> Value;
+    /// What they make of the value, one after the other. `fits` says whether the game can read what one has made of it.
+    fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: &dyn Fn(&Value) -> Result<()>) -> Value;
     /// What they want to keep after a tick. One that has kept the same before can be left out.
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)>;
     /// The game goes on from another state. This is what each had kept there, by its name.
     fn restore(&mut self, keeps: &Keeps);
+}
+
+/// Something is wrong with a mod.
+pub(crate) struct Wrong {
+    /// Its number.
+    pub who: u8,
+    pub fault: Fault,
+    /// It does not run any more, which somebody has to know.
+    pub last: bool,
 }
 
 pub(crate) type Names = Arc<[String]>;
@@ -142,13 +165,39 @@ pub(crate) struct Code {
 struct Heard {
     window: u64,
     of: BTreeMap<String, BTreeSet<String>>,
+    /// How many texts of each.
+    said: BTreeMap<String, usize>,
 }
 
 impl Heard {
-    fn tell(&mut self, tick: u64, who: &str, fault: Fault, told: &mut Told) {
+    fn turn(&mut self, tick: u64) {
         if self.window != tick / FAULT_TICKS {
-            (self.window, self.of) = (tick / FAULT_TICKS, BTreeMap::new());
+            *self = Self { window: tick / FAULT_TICKS, ..Self::default() };
         }
+    }
+    /// What a mod writes into the log. One that writes in every tick would leave no place there either.
+    fn say(&mut self, tick: u64, who: &str, text: &str, told: &mut Told) {
+        self.turn(tick);
+        let said = self.said.entry(who.to_owned()).or_default();
+        *said += 1;
+        if *said <= TEXTS {
+            told.log.push(json!({"level": "info", "text": words(text), "mod": words(who)}));
+        } else {
+            let fault = Fault::new(format!("it writes more than {TEXTS} texts in {FAULT_TICKS} ticks into the log"));
+            self.tell(tick, who, fault.fix("write what has changed, and not how it is"), told);
+        }
+    }
+    fn wrong(&mut self, tick: u64, names: &[String], all: Vec<Wrong>, told: &mut Told) {
+        for Wrong { who, fault, last } in all {
+            let name = names.get(usize::from(who)).map_or("", String::as_str);
+            if last {
+                self.of.remove(name);
+            }
+            self.tell(tick, name, fault, told);
+        }
+    }
+    fn tell(&mut self, tick: u64, who: &str, fault: Fault, told: &mut Told) {
+        self.turn(tick);
         let known = self.of.entry(who.to_owned()).or_default();
         let who = if who.is_empty() { "a mod".to_owned() } else { format!("mod `{who}`") };
         let mut fault = Fault { cause: words(&format!("{who}: {}", fault.cause)), fix: words(&fault.fix), ..fault };
@@ -205,6 +254,7 @@ impl Code {
                 live.restore(&self.memory.keeps);
             }
             acts = live.tick(tick, game);
+            self.heard.wrong(tick.0, &work.done.names, live.wrong(), told);
         }
         let live = self.live.as_ref().filter(|_| !played);
         self.since = live.map(|_| self.since.unwrap_or(tick.0));
@@ -225,7 +275,11 @@ impl Code {
             };
             let done = right.and_then(|()| {
                 work.done.did.acts.push((who, act.clone()));
-                apply(act, name, game, base, told, &mut work.sent)
+                match act {
+                    Act::Tell(text) => self.heard.say(tick.0, name, &text, told),
+                    act => apply(act, game, base, told, &mut work.sent)?,
+                }
+                Ok(())
             });
             if let Err(fault) = done {
                 self.heard.tell(tick.0, name, fault, told);
@@ -254,7 +308,12 @@ impl Code {
         let hash = question(name, &asked);
         let own = asked.to_save();
         let value = match live {
-            Some((_, live)) => live.answer(name, &own),
+            Some((names, live)) => {
+                let fits = |value: &Value| read::<T>(value, base).map(drop);
+                let answer = live.answer(Tick(work.tick), name, &own, &fits);
+                self.heard.wrong(work.tick, names, live.wrong(), told);
+                answer
+            }
             None => match work.left.iter().position(|answer| answer.asked == hash) {
                 Some(at) => work.left.remove(at).map_or(Value::Null, |answer| answer.value),
                 None if known => {
@@ -336,21 +395,18 @@ fn read<T: Reflect>(value: &Value, base: &Base) -> Result<T> {
     read.ok_or_else(|| Fault::new(format!("{value} does not fit here")))
 }
 
-fn apply(
-    act: Act,
-    who: &str,
-    game: &mut dyn AnyGame,
-    base: &Base,
-    told: &mut Told,
-    sent: &mut Vec<Value>,
-) -> Result<()> {
+fn apply(act: Act, game: &mut dyn AnyGame, base: &Base, told: &mut Told, sent: &mut Vec<Value>) -> Result<()> {
     match act {
         Act::Send(command) => sent.push(command),
         Act::Write { path, value } => write_value(game, &path, &value)?,
         Act::Spawn { prefab, name, at } => {
             let world = world(game)?;
+            if world.len() >= ENTITIES {
+                let fault = Fault::new(format!("there are {ENTITIES} entities, and mods may not add more"));
+                return Err(fault.fix("remove those that nobody needs"));
+            }
             let at: Vec3 = read(&at, base)?;
-            if is_flat(world) {
+            if base.scenes.is_flat(world.types(), &prefab).unwrap_or_else(|| is_flat(world)) {
                 base.scenes.spawn(world, &prefab, &name, Vec2::new(at.x, at.y))?;
             } else {
                 base.scenes.spawn(world, &prefab, &name, at)?;
@@ -376,7 +432,8 @@ fn apply(
             };
             told.sounds.push(Sound::new(sound, place));
         }
-        Act::Tell(text) => told.log.push(json!({"level": "info", "text": words(&text), "mod": words(who)})),
+        // The log is no part of the state.
+        Act::Tell(_) => {}
     }
     Ok(())
 }
@@ -386,8 +443,9 @@ fn world(game: &mut dyn AnyGame) -> Result<&mut World> {
         Fault::new("this game has no world that can be changed").fix("add `fn world_mut` to `impl Game`")
     })
 }
+/// By what is in it. A world with both kinds counts as one with three directions.
 fn is_flat(world: &World) -> bool {
-    world.first::<Camera2>().is_some()
+    world.first::<Transform2>().is_some() && world.first::<Transform>().is_none()
 }
 
 /// The commands of the player and then those of the mods. `None` if there are none of these.
@@ -491,16 +549,48 @@ impl<G: ?Sized> State<G> {
     pub(crate) fn mods_check_end(&self, until: Tick) -> Result<()> {
         self.mods.as_ref().map_or(Ok(()), |code| code.memory.check_end(until))
     }
+    /// See [`Live::broken`].
+    pub(crate) fn mods_broken(&self) -> Option<&BTreeMap<String, String>> {
+        self.mods.as_ref()?.live.as_ref()?.1.broken()
+    }
     pub(crate) fn mods_unanswered(&self) -> u64 {
         self.mods.as_ref().map_or(0, |code| code.unanswered)
     }
 }
 
+impl Session<dyn AnyGame> {
+    /// Let the code of the mods run that the player has allowed.
+    pub(crate) fn start_code(&mut self) {
+        let base = self.base().clone();
+        let Some(layers) = &base.layers else { return };
+        let (runner, faults) = Runner::new(layers, false, &self.state.game, &base);
+        faults.iter().for_each(|fault| self.once(&shown(fault.clone())));
+        if !runner.names().is_empty() {
+            self.run_mods(&runner.names().iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), Box::new(runner));
+        }
+    }
+    /// Take over code that somebody has built anew, or other rights. What is broken does not take the place of what runs.
+    /// The state stays as it is, so a recording goes on.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn reload_code(&mut self) {
+        let base = self.base().clone();
+        let Some(layers) = &base.layers else { return };
+        let (runner, faults) = Runner::new(layers, true, &self.state.game, &base);
+        faults.iter().for_each(|fault| self.once(&shown(fault.clone())));
+        let State { mods, told, .. } = &mut self.state;
+        let Some(Code { live: Some((names, live)), heard, since, .. }) = mods.as_deref_mut() else { return };
+        // With other rights a question can be answered that was not before.
+        *since = None;
+        *names = runner.names().into_iter().map(str::to_owned).collect();
+        live.reload(runner);
+        heard.wrong(self.tick.0, names, live.wrong(), told);
+    }
+}
+
 impl<G: ?Sized> Session<G> {
     /// Let mods run beside this session from the next tick on. A recording is played after this and not before.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the runner of the sandbox comes in here"))]
-    pub(crate) fn run_mods(&mut self, names: &[&str], live: Box<dyn Live>) {
-        let names = names.iter().map(|name| (*name).to_owned()).collect();
+    pub(crate) fn run_mods(&mut self, names: &[String], live: Box<dyn Live>) {
+        let names = names.into();
         let code = self.state.mods.get_or_insert_default();
         (code.live, code.stale, code.since) = (Some((names, live)), true, None);
     }

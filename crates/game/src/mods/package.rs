@@ -1,12 +1,12 @@
 //! AMOD1, then two little-endian u32 lengths, then mod.toml and an ACP1 file layer. A mod with code is AMOD2 and has
 //! three lengths, with that of the Wasm and the Wasm itself in the middle.
 //! Discovery reads the declaration alone. Only selection opens the complete file layer.
-use super::{Identity, Manifest, bad, manifest::check_name, named};
+use super::{Code, Identity, Manifest, bad, manifest::check_name, named};
 use agentengine_assets::Assets;
 use agentengine_core::{Fault, Result};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,6 +134,22 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Manifest> {
     Ok(manifest)
 }
 
+/// The code of a mod alone, for a page that lists it.
+pub(super) fn code(path: &Path, code: &Code) -> Result<Wasm> {
+    #[cfg(not(feature = "packaged"))]
+    if plain(path)?.is_dir() {
+        return super::author::code(path, code);
+    }
+    let _ = code;
+    let size = plain(path)?.len();
+    let mut file = File::open(path)?;
+    let sizes = Sizes::read(&head(&mut file)?, size)?;
+    file.seek(SeekFrom::Current(sizes.text as i64))?;
+    let mut bytes = vec![0; sizes.code];
+    file.read_exact(&mut bytes).map_err(|_| bad("short code in pack"))?;
+    Wasm::new(&bytes)
+}
+
 /// Whether anything lies beside the assets that may be a mod. Opens none.
 pub(crate) fn any_installed(root: &Path) -> bool {
     let (found, faults) = candidates(root, None, None);
@@ -230,8 +246,9 @@ pub(super) struct Opened {
     pub manifest: Manifest,
     pub assets: Assets,
     pub identity: Identity,
+    /// Whether it has any files, and they are wanted.
+    pub files: bool,
     /// What `[code]` names, read once. Without a usable file the rest of a mod still works.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the runner of the code comes in here"))]
     pub code: Option<Result<Wasm>>,
     /// What it takes of [`LIMIT`].
     pub bytes: usize,
@@ -251,7 +268,8 @@ impl Wasm {
 }
 
 /// `root` is the folder of the game, where a development build keeps what it has cooked.
-pub(super) fn open(path: &Path, root: &Path) -> Result<Opened> {
+/// Without `files` those of the mod are left out.
+pub(super) fn open(path: &Path, root: &Path, wanted: bool) -> Result<Opened> {
     #[cfg(feature = "packaged")]
     let _ = root;
     #[cfg(not(feature = "packaged"))]
@@ -259,7 +277,7 @@ pub(super) fn open(path: &Path, root: &Path) -> Result<Opened> {
         let (text, files, stamps) = super::author::cook(path, Some(&root.join(".x/mods")))?;
         let manifest = declaration(&text)?;
         let code = manifest.code.as_ref().map(|code| super::author::code(path, code));
-        let mut opened = validated(manifest, files, text.len())?;
+        let mut opened = validated(manifest, if wanted { files } else { no_files() }, text.len())?;
         (opened.stamps, opened.code) = (Some(stamps), code);
         return Ok(opened);
     }
@@ -271,17 +289,24 @@ pub(super) fn open(path: &Path, root: &Path) -> Result<Opened> {
     let mut file = File::open(path)?;
     let head = head(&mut file)?;
     Sizes::read(&head, meta.len())?;
-    from_bytes(read_rest(path, file, &head, meta.len() as usize)?)
+    from_bytes(read_rest(path, file, &head, meta.len() as usize)?, wanted)
 }
 
-pub(super) fn from_bytes(mut bytes: Vec<u8>) -> Result<Opened> {
+/// A layer of files with nothing in it.
+fn no_files() -> Vec<u8> {
+    let index = br#"{"assets":{}}"#;
+    [b"ACP1", &(index.len() as u64).to_le_bytes()[..], index].concat()
+}
+
+pub(super) fn from_bytes(mut bytes: Vec<u8>, wanted: bool) -> Result<Opened> {
     let sizes = Sizes::read(&bytes, bytes.len() as u64)?;
     let (text, rest) = bytes[sizes.head..].split_at(sizes.text);
     let manifest = sizes.declaration(text)?;
     let code = manifest.code.is_some().then(|| Wasm::new(&rest[..sizes.code]));
     let first = sizes.head + sizes.text + sizes.code;
     bytes.drain(..first);
-    Ok(Opened { code, ..validated(manifest, bytes, first)? })
+    let files = if wanted { bytes } else { no_files() };
+    Ok(Opened { code, ..validated(manifest, files, first)? })
 }
 
 fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened> {
@@ -309,6 +334,7 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened>
         #[cfg(not(feature = "packaged"))]
         stamps: None,
         manifest,
+        files: !assets.is_empty(),
         assets,
         identity,
         code: None,

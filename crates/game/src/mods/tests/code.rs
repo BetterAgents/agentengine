@@ -18,7 +18,7 @@ fn a_pack_with_code_has_it_apart_from_the_files() -> Result<()> {
     let identity = pack(&folder, &place)?;
     let bytes = fs::read(&place)?;
     assert_eq!(&bytes[..5], b"AMOD2");
-    let opened = package::from_bytes(bytes.clone())?;
+    let opened = package::from_bytes(bytes.clone(), true)?;
     assert_eq!(opened.identity, identity);
     assert_eq!(*opened.code.unwrap()?.0, *EMPTY);
     let code = opened.manifest.code.unwrap();
@@ -29,19 +29,19 @@ fn a_pack_with_code_has_it_apart_from_the_files() -> Result<()> {
     assert_eq!(pack(&folder, &place)?, identity);
 
     for end in 0..bytes.len() {
-        assert!(package::from_bytes(bytes[..end].to_vec()).is_err(), "cut at {end}");
+        assert!(package::from_bytes(bytes[..end].to_vec(), true).is_err(), "cut at {end}");
     }
     for at in (5..17).step_by(4) {
         for size in [0, 1, u32::MAX] {
             let mut wrong = bytes.clone();
             wrong[at..at + 4].copy_from_slice(&size.to_le_bytes());
-            assert!(package::from_bytes(wrong).is_err(), "length {size} at {at}");
+            assert!(package::from_bytes(wrong, true).is_err(), "length {size} at {at}");
         }
     }
     // Neither kind of pack can say that it is the other one.
     let mut wrong = bytes;
     wrong[4] = b'1';
-    assert!(package::from_bytes(wrong).is_err());
+    assert!(package::from_bytes(wrong, true).is_err());
     Ok(())
 }
 
@@ -50,12 +50,12 @@ fn the_files_of_a_mod_work_without_its_code() -> Result<()> {
     let root = tempdir()?;
     let folder = with_code(root.path(), "");
     fs::remove_file(folder.join("mod.wasm"))?;
-    let opened = package::open(&folder, root.path())?;
+    let opened = package::open(&folder, root.path(), true)?;
     let fault = opened.code.unwrap().err().unwrap().to_string();
     assert!(fault.contains("mod.wasm") && fault.contains("wasm32-unknown-unknown"), "{fault}");
     assert!(pack(&folder, &root.path().join("lamps.mod")).is_err(), "a pack is whole");
     write(&folder, "mod.wasm", "(module)");
-    let opened = package::open(&folder, root.path())?;
+    let opened = package::open(&folder, root.path(), true)?;
     assert!(opened.code.unwrap().err().unwrap().to_string().contains("expected a WebAssembly module"));
     Ok(())
 }

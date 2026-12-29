@@ -18,9 +18,10 @@ pub(crate) mod code;
 mod log;
 mod manifest;
 mod package;
+mod reads;
 pub(crate) mod record;
-#[cfg_attr(not(test), expect(dead_code, reason = "the runner of the code comes in here"))]
 mod rights;
+mod runner;
 mod saves;
 mod tables;
 
@@ -31,7 +32,7 @@ mod tests;
 pub(crate) use author::Watch;
 pub use choose::Listed;
 pub(crate) use choose::{Choosing, Trial};
-pub use manifest::{Choice, Code, Identity, Manifest, Selection};
+pub use manifest::{Choice, Code, Consent, Identity, Manifest, Selection};
 pub(crate) use package::any_installed;
 #[cfg(not(feature = "packaged"))]
 pub use package::pack;
@@ -81,6 +82,9 @@ pub struct Active {
 struct Layer {
     active: Active,
     assets: Assets,
+    /// Whether it has files. One with code alone changes nothing that a playback needs.
+    files: bool,
+    code: Option<Result<package::Wasm>>,
     /// What it takes of its [`package::LIMIT`].
     bytes: usize,
     path: PathBuf,
@@ -291,7 +295,7 @@ impl Selection {
 
 impl Layer {
     fn open(choice: &Choice, path: &Path, root: &Path, game: &str, permissions: Mods) -> Result<Arc<Self>> {
-        let opened = package::open(path, root).map_err(|fault| named(fault, path))?;
+        let opened = package::open(path, root, choice.files).map_err(|fault| named(fault, path))?;
         let manifest = opened.manifest;
         if manifest.name != choice.name {
             return Err(named(bad(format!("expected mod `{}`, found `{}`", choice.name, manifest.name)), path));
@@ -301,11 +305,32 @@ impl Layer {
         Ok(Arc::new(Self {
             active,
             assets: opened.assets,
+            files: opened.files,
+            code: opened.code,
             bytes: opened.bytes,
             path: path.into(),
             #[cfg(not(feature = "packaged"))]
             stamps: opened.stamps,
         }))
+    }
+
+    /// The code as it was read with the files, or of a folder as it is now.
+    fn wasm(&self, again: bool) -> Result<Arc<[u8]>> {
+        #[cfg(not(feature = "packaged"))]
+        if let Some(code) = self.active.manifest.code.as_ref().filter(|_| again && self.stamps.is_some()) {
+            return author::code(&self.path, code).map(|wasm| wasm.0);
+        }
+        let _ = again;
+        self.code.clone().unwrap_or_else(|| Err(bad("the mod has no code"))).map(|wasm| wasm.0)
+    }
+
+    /// Whether the player has allowed this code. Whoever runs it has got these very bytes.
+    fn check(&self, consent: &Consent, code: &Code, wasm: &[u8]) -> Result<()> {
+        let digest = rights::digest(&self.active.manifest.name, code, wasm);
+        if consent.is_for(&digest, &self.path) {
+            return Ok(());
+        }
+        Err(Fault::new("its code or what it asks for is new").fix("allow it again where the game lists its mods"))
     }
 
     /// A pack stays as it was, and a folder until one of its files is another one.
@@ -422,6 +447,18 @@ impl Layers {
         self.layers.iter().map(|layer| &layer.active)
     }
 
+    /// The mods with files alone, as a recording names them. A playback needs no code.
+    pub(crate) fn of_files(&self) -> impl Iterator<Item = &Identity> {
+        self.layers.iter().filter(|layer| layer.files).map(|layer| &layer.active.identity)
+    }
+
+    /// Those that have a yes to their code.
+    fn with_code(&self) -> impl Iterator<Item = (&Layer, &Choice)> {
+        let choice =
+            |name: &str| self.selection.active.iter().find(|choice| choice.name == name && choice.code.is_some());
+        self.layers.iter().filter_map(move |layer| Some((&**layer, choice(&layer.active.manifest.name)?)))
+    }
+
     pub(crate) fn selection(&self) -> &Selection {
         &self.selection
     }
@@ -448,14 +485,12 @@ impl Layers {
 
     /// The digest of the ordered file requirements. No active layers have no digest.
     pub(crate) fn digest(&self) -> Option<[u8; 32]> {
-        if self.layers.is_empty() {
-            return None;
-        }
+        self.of_files().next()?;
         let mut hash = blake3::Hasher::new();
         hash.update(b"AMOD1-order");
-        for layer in self.active() {
+        for identity in self.of_files() {
             // Fixed length, and already covers name and version.
-            hash.update(layer.identity.digest.as_bytes());
+            hash.update(identity.digest.as_bytes());
         }
         Some(*hash.finalize().as_bytes())
     }
@@ -531,7 +566,10 @@ impl Layers {
                 (key != first && !Scenes::owns(key)).then(|| root.join("assets").join(key))
             })
             .collect();
-        Watch::new(folders, bases)
+        let code = self.with_code().filter(|(layer, _)| layer.stamps.is_some());
+        let code = code.filter_map(|(layer, _)| Some(layer.path.join(&layer.active.manifest.code.as_ref()?.file)));
+        let code = code.collect();
+        Watch::new(folders, bases, code)
     }
 
     /// The same mods with their files of now. Those that nobody has edited are not read again: their files have the times
