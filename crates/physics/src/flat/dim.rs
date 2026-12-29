@@ -225,11 +225,12 @@ pub fn add_inertia(_: &mut MassProperties, _: f32) {}
 pub fn configure_limb(
     _: &JointKind2,
     _: &mut GenericJoint,
-    _: &mut ImpulseJointSet,
+    _: (&mut RigidBodySet, &mut ColliderSet, &mut ImpulseJointSet),
     _: RigidBodyHandle,
     _: RigidBodyHandle,
-) -> Result<(), Refusal> {
-    Ok(())
+    _: f32,
+) -> Result<bool, Refusal> {
+    Ok(false)
 }
 pub fn remove_joint(joints: &mut ImpulseJointSet, handle: ImpulseJointHandle) {
     joints.remove(handle, true);
