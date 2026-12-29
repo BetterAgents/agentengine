@@ -401,13 +401,7 @@ impl Speaker {
         rooms
     }
 
-    fn install(
-        &mut self,
-        around: &Around,
-        library: &Library,
-        load: f32,
-        mut proposed: [Option<Slot>; ROOMS],
-    ) {
+    fn install(&mut self, around: &Around, library: &Library, load: f32, mut proposed: [Option<Slot>; ROOMS]) {
         for candidate in &mut proposed {
             let Some(slot) = candidate else { continue };
             let Whose::Room(who) = slot.answer.whose else { continue };
