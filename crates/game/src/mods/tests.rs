@@ -1524,8 +1524,8 @@ mod geometry {
         let mut stock = Play::<Room>::in_folder(root.path(), 1, None)?;
         assert!((distance(stock.step(1)) - 9.).abs() < 0.001);
         // Whoever asks for the model of the game does not get a review of another one.
-        assert!(text_failure(crate::review::one(donor.host.session.base(), "platform")).contains("`bridge`"));
-        assert!(crate::review::one(stock.host.session.base(), "platform")?.starts_with("assets/platform.glb\n"));
+        assert!(text_failure(crate::review::one(donor.host.session.base(), "platform", None)).contains("`bridge`"));
+        assert!(crate::review::one(stock.host.session.base(), "platform", None)?.starts_with("assets/platform.glb\n"));
         assert!(!stock.load_without_missing_mods(&donor.save_bytes())?.is_empty());
         assert!((distance(stock.step(1)) - 9.).abs() < 0.001);
         Ok(())

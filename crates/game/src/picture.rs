@@ -1008,7 +1008,13 @@ impl Composer {
             }
         }
         for name in agentengine_animation::OVERLAYS.into_iter().filter(|name| has(name)) {
-            if let Some(overlay) = agentengine_animation::overlay_named(world, &self.library.figures(), name) {
+            let library = self.library.figures();
+            let overlay = match name {
+                #[cfg(feature = "physics")]
+                "dolls" => Some(crate::motion::doll_overlay(world, &library)),
+                _ => agentengine_animation::overlay_named(world, &library, name),
+            };
+            if let Some(overlay) = overlay {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
                 overlay.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
             }
@@ -1820,7 +1826,8 @@ fn streamed(report: &agentengine_render::StreamReport) -> Value {
     };
     let mut value = json!({
         "total":bytes(&report.all), "cached":bytes(&report.cached), "pending":report.pending,
-        "lists":report.lists, "reused":report.reused, "cells": {}, "kinds": {},
+        "lists":report.lists, "list_total":report.list_total, "reused":report.reused,
+        "rows":report.rows, "list_ms":report.list_time.as_secs_f64() * 1000., "cells": {}, "kinds": {},
     });
     for (kind, count) in &report.by_kind {
         let name = match kind {

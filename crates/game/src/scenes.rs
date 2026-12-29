@@ -19,7 +19,7 @@ impl<G: Game> Host<G> {
                 base.scenes.outline(&base.types, name).map(Value::from).map_err(shown)
             }),
             "where_from" => self.where_from(args),
-            "check" => known(args, verb, &["model"]).and_then(|()| self.check(args["model"].as_str())),
+            "check" => known(args, verb, &["model", "graph"]).and_then(|()| self.check(args)),
             "scene_text" => self.scene_text(args),
             "spawn" => self.spawn(args),
             "reload_scenes" => known(args, verb, &[]).map(|()| match self.session.reload_all_scenes() {
@@ -68,10 +68,24 @@ impl Host<dyn AnyGame> {
 
 impl<G: Game> Host<G> {
     /// The files, and whether there is what they name.
-    fn check(&self, model: Option<&str>) -> Result<Value> {
+    fn check(&self, args: &Value) -> Result<Value> {
         let base = self.session.base();
-        if let Some(name) = model {
-            return Ok(json!({"model": crate::review::one(base, name)?}));
+        if let Some(model) = args.get("model") {
+            let name = model.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                Fault::new("a model needs a name").fix("give the name of a model or the path of a glTF file")
+            })?;
+            let graph = args
+                .get("graph")
+                .map(|value| {
+                    value.as_str().filter(|s| !s.is_empty()).ok_or_else(|| {
+                        Fault::new("a graph needs a name").fix("give a name from assets/animations, or `person`")
+                    })
+                })
+                .transpose()?;
+            return Ok(json!({"model": crate::review::one(base, name, graph)?}));
+        }
+        if args.get("graph").is_some() {
+            return Err(Fault::new("a graph needs a model to inspect").fix("give `model` together with `graph`"));
         }
         let (errors, mut warnings) = crate::absent::mistakes(base);
         warnings.extend(crate::review::warnings(base));
@@ -212,6 +226,54 @@ at = { ring = 3, radius = 2 }
     fn log(host: &Host<Level>, level: &str) -> Vec<String> {
         let events = host.session.log(Tick(0)).into_iter().filter(|(_, event)| event["level"] == level);
         events.map(|(_, event)| event["text"].as_str().unwrap().to_owned()).collect()
+    }
+
+    #[test]
+    fn a_model_report_fits_the_shared_clips_of_the_requested_graph() {
+        let folder = tempfile::tempdir().unwrap();
+        // Give the shared file one new clip. The other five are shadowed by the model's own clips.
+        let mut shared = agentengine_animation::MANNEQUIN.to_vec();
+        let name = b"\"idle\"";
+        let at = shared.windows(name.len()).position(|w| w == name).unwrap();
+        shared[at..at + name.len()].copy_from_slice(b"\"rest\"");
+        write(
+            folder.path(),
+            "animations/guard.toml",
+            "clips_from = 'animations/set.glb'\n[states.ready]\nclip = 'rest'\n[doll]\nmass = 35\n[doll.limits]\nhead = { twist = [-8, 17] }",
+        );
+        std::fs::write(folder.path().join("assets/animations/set.glb"), shared).unwrap();
+        let mut host = host(folder.path());
+        let mut check = |args| host.scene_verb("check", &args).unwrap().unwrap();
+        let specific = check(json!({"model":"mannequin", "graph":"guard"}));
+        let table = specific["model"].as_str().unwrap().split_once("doll, ").unwrap().1;
+        assert!(table.contains("limits from 7 clips"), "{table}");
+        let count = table.split_whitespace().next().unwrap().parse::<usize>().unwrap();
+        let rows: Vec<_> =
+            table.lines().skip(2).take(count).map(|line| line.split_whitespace().collect::<Vec<_>>()).collect();
+        let mass: f32 = rows.iter().map(|row| row[3].parse::<f32>().unwrap()).sum();
+        assert!((mass - 35.).abs() < 0.1, "{table}");
+        assert!(rows.iter().any(|row| row[0] == "head" && row[5] == "-8.0..17.0"), "{table}");
+        let plain = check(json!({"model":"mannequin"}));
+        assert!(plain["model"].as_str().unwrap().contains("limits from 6 clips"));
+    }
+
+    #[test]
+    fn a_model_is_checked_with_the_named_graph() {
+        let folder = tempfile::tempdir().unwrap();
+        write(folder.path(), "animations/guard.toml", "[doll.limits]\nhead = { swing = 33, twist = [-8, 17] }");
+        let mut host = host(folder.path());
+        let mut check = |args| host.scene_verb("check", &args).unwrap();
+        let specific = check(json!({"model":"mannequin", "graph":"guard"})).unwrap();
+        let head =
+            specific["model"].as_str().unwrap().lines().find(|line| line.trim_start().starts_with("head ")).unwrap();
+        assert!(head.ends_with("-8.0..17.0"), "{head}");
+        let plain = check(json!({"model":"mannequin"})).unwrap();
+        assert!(!plain["model"].as_str().unwrap().contains("-8.0..17.0"));
+        let missing = check(json!({"model":"mannequin", "graph":"gurad"})).unwrap_err();
+        assert!(missing.fix.contains("guard"), "{missing}");
+        assert!(check(json!({"model":"mannequin", "graph":"person"})).is_ok());
+        assert!(check(json!({"model":"mannequin", "graph":2})).is_err());
+        assert!(check(json!({"graph":"guard"})).is_err());
     }
 
     #[test]

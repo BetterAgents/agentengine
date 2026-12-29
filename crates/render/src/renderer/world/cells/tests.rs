@@ -274,6 +274,26 @@ fn a_failed_exact_picture_cannot_reuse_stale_claims_when_the_old_scene_returns()
     Ok(())
 }
 
+/// The failed picture forgets its nodes, so nothing says any more that the copies of the last one have left.
+#[test]
+fn copies_do_not_outlive_a_failed_picture() -> Result<()> {
+    let mut p = Pictures::new(224)?;
+    let mut scene = Scene::new();
+    let a = scene.add(MultiMesh::new(triangle()?, vec![Instance::default()]));
+    scene.set_cell(a, cell("a"));
+    let mut other = Scene::new();
+    let b = other.add(triangle()?);
+    other.set_cell(b, cell("b"));
+    let views = [&View::default()];
+    p.draw(&scene, &views, true, &[])?;
+    let held = p.cells.frame.clone();
+    assert!(held.rows.contains_key(&a));
+    assert!(p.draw(&other, &views, true, &held.keys).is_err());
+    p.draw(&other, &views, true, &[])?;
+    assert!(p.cells.frame.rows.is_empty());
+    Ok(())
+}
+
 #[test]
 fn resident_pictures_renew_both_active_and_pinned_allocations_before_pressure() -> Result<()> {
     let mut p = Pictures::new(288)?;

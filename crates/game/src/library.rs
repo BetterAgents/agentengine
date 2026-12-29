@@ -963,12 +963,13 @@ impl Library {
         {
             return Ok(None);
         }
-        let (root, mut name) = (&self.0.stock.root, format!("assets/{path}"));
+        let (root, name) = (&self.0.stock.root, format!("assets/{path}"));
         #[cfg(feature = "mods")]
-        if let Some(own) = self.mods().and_then(|layers| layers.source(kind, path)) {
-            let Some(file) = own else { return Ok(None) };
-            name = file.strip_prefix(root).unwrap_or(&file).display().to_string().replace('\\', "/");
-        }
+        let name = match self.mods().and_then(|layers| layers.source(kind, path)) {
+            Some(Some(file)) => file.strip_prefix(root).unwrap_or(&file).display().to_string().replace('\\', "/"),
+            Some(None) => return Ok(None),
+            None => name,
+        };
         let hash = std::fs::File::open(root.join(&name)).and_then(agentengine_assets::source_hash);
         let hash = hash.map_err(|e| Fault::from(e).at(&*name, 0).fix("restore the file or check its permissions"))?;
         Ok(Some((name, hash)))

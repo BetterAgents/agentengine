@@ -179,13 +179,14 @@ sweep KEY=LOW..HIGH SCRIPT --find \"PATH OP VALUE\" --within X [--measure PATH,.
   Copies use their own assets and TOML files. Custom game code that writes to fixed paths can still write there.
   Over MCP use `play` with `script`, `sweep` (a list of KEY=VALUES), `measure` (paths), `find` and `within`."),
     ("check", "\
-check [--types | --model FILE]
+check [--types | --model FILE [--graph NAME]]
   Compiles everything including tests and shows errors and warnings, parses every .toml file, then starts
   the game for a moment and lets it read its scenes and tables: all mistakes at once. It does not touch the
   running game. --types leaves out the start of the game. What it compiles, `run` and `test` need not compile.
   A model that a scene shows a hundred times too large or on its back, or whose picture has no UVs, is told too.
   --model FILE  only one model, also a .glb that is not in the game yet. Ask before you use it: size, where it
-                looks, its origin, triangles near and far, draws, pictures and memory, mistakes with fixes."),
+                looks, its origin, triangles near and far, draws, pictures and memory, mistakes with fixes.
+                --graph NAME adds the limbs with which it falls: mass, length and limits."),
     ("cook", "\
 cook --far [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
   Builds the game and runs it once without a window to cache distant geometry in the project.
