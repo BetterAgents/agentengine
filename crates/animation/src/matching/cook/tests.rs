@@ -124,8 +124,7 @@ fn a_stop_does_not_replay_a_step_that_has_already_finished() {
     let (bytes, _) = bvh(&text, "").unwrap();
     for explicit in [false, true] {
         let set = Motions::read("steps", &bytes).unwrap();
-        let wish = |tick| {
-            let moving = tick < 34;
+        let wish = |moving: bool| {
             let offsets = if moving { [-0.18, -0.28, -0.28] } else { [0.; 3] };
             crate::Wish {
                 speed: Vec3::new(0., 0., if moving { -1.2 } else { 0. }),
@@ -133,11 +132,15 @@ fn a_stop_does_not_replay_a_step_that_has_already_finished() {
                 ..Default::default()
             }
         };
-        let stop = travel(set.clone(), wish, 34);
+        let stop = travel(set.clone(), |_| wish(true), 34);
         assert!((stop.z + 0.28).abs() < 0.001, "{stop:?}");
-        let held = travel(set.clone(), wish, 180);
-        assert!((held - stop).length() < 0.001, "{explicit}: {stop:?} to {held:?}");
-        let again = travel(set, |tick| wish(if tick < 180 { tick } else { tick - 180 }), 214);
+        for end in 30..=36 {
+            let held = travel(set.clone(), |tick| wish(tick < end), 180);
+            assert!((held - stop).length() < 0.001, "{explicit} at {end}: {stop:?} to {held:?}");
+            let quick = travel(set.clone(), |tick| wish(tick < end || tick >= end + 2), end + 22);
+            assert!(quick.z < stop.z - 0.04, "{explicit} at {end}: {quick:?}");
+        }
+        let again = travel(set, |tick| wish(!(34..180).contains(&tick)), 214);
         assert!((again - stop * 2.).length() < 0.001, "{explicit}: {again:?}");
     }
 }

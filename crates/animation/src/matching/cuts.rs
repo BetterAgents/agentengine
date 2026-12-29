@@ -140,21 +140,27 @@ impl Matched {
     }
 }
 
+// An explicit path replaces the velocity. Keep the two halves of its identity exactly in
+// the blend coordinates, so even a change to an intermediate waypoint wakes the search.
+fn path_key(path: &[(Vec3, f64); 3]) -> [f64; 2] {
+    let key = agentengine_reflect::state_hash(path);
+    [f64::from((key >> 32) as u32), f64::from(key as u32)]
+}
+
 /// Only the input is compared, never the prediction, which changes as the clip advances.
-fn changed(playing: &mut Playing, wish: &Wish) -> bool {
+/// Distinguish a new start after a stop from a small change to a moving wish.
+fn changed(playing: &mut Playing, wish: &Wish) -> (bool, bool) {
+    static STOP: std::sync::LazyLock<[f64; 2]> = std::sync::LazyLock::new(|| path_key(&[(Vec3::ZERO, 0.); 3]));
     let at = match &wish.path {
         None => [wish.speed.x(), wish.speed.z()],
-        Some(path) => {
-            // An explicit path replaces the velocity. Keep the two halves of its identity exactly in
-            // the blend coordinates, so even a change to an intermediate waypoint wakes the search.
-            let key = agentengine_reflect::state_hash(path);
-            [f64::from((key >> 32) as u32), f64::from(key as u32)]
-        }
+        Some(_) if wish.stops() => *STOP,
+        Some(path) => path_key(path),
     };
     let changed = playing.at != at || playing.warp != wish.heading;
+    let starting = changed && !wish.stops() && (playing.at == [0.; 2] && playing.warp == 0. || playing.at == *STOP);
     playing.at = at;
     playing.warp = wish.heading;
-    changed
+    (changed, starting)
 }
 
 fn decay(since: f64) -> f32 {
@@ -329,7 +335,7 @@ pub(crate) fn step(
     } else {
         time.tick
     };
-    let new_wish = changed(playing, &wish);
+    let (new_wish, starting) = changed(playing, &wish);
     let due = new_wish || tick % EVERY == time.entity.index() as u64 % EVERY;
     let once = playing.once || matched.once;
     // Never select a tail row. While its anchor is still playing, use the
@@ -350,20 +356,25 @@ pub(crate) fn step(
     let mut switched = false;
     if current.is_none_or(|i| !once && (due || (set.frames[i].last && anchor.is_none()))) {
         let query = set.query(current.map(|i| i as u32), &wish);
-        let seed = anchor.or(current).map(|i| i as u32);
         let stop = wish.stops();
+        // Compare a replacement with how far the current step still has to go. When
+        // the feet have stopped, the same starting row can be a genuinely new step.
+        let left = current.filter(|&i| set.frames[i].last && (stop || new_wish)).map(|i| set.excursion(i));
+        // A shorter smoothing window over identical samples can change the last bit.
+        let restart = !stop && new_wish && left.is_some_and(|d| starting || d <= 1e-12);
+        let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
-        // The last part of a recorded step can already be at rest even when none of
-        // its searchable rows are. Keep that pose until the wish changes or an idle wins.
-        let settled = stop && current.is_some_and(|i| set.frames[i].last && set.holds_ground(i));
         // The predicted step can begin in the tail, even on a long take.
         // Let it play for its one second without rewinding the same clip.
         // A stop can cancel a step before it begins. While moving, do not rewind into an
         // overlapping prediction of the same step. Even adjacent starting rows can alternate
         // forever with small changes of speed, before the recorded foot has begun to move.
         let replay = |next: u32| {
-            if settled && !set.holds_ground(next as usize) {
+            if stop && left.is_some_and(|d| set.excursion(next as usize) > d.max(1e-12)) {
                 return true;
+            }
+            if restart && set.excursion(next as usize) > 1e-12 {
+                return false;
             }
             prediction.is_some_and(|cut| {
                 let row = &set.frames[next as usize];

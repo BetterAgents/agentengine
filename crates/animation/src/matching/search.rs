@@ -125,15 +125,20 @@ impl Motions {
         self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last) || self.still(i)
     }
 
-    // Check between the three forecast samples too. A step can end where it began.
-    pub(super) fn holds_ground(&self, i: usize) -> bool {
+    // Farthest excursion from this pose, in metres squared with a turn at a metre's
+    // reach. Check between the forecast samples too. A step can end where it began.
+    pub(super) fn excursion(&self, i: usize) -> f32 {
         let start = &self.frames[i];
         self.frames[i + 1..]
             .iter()
             .take(32)
             .take_while(|row| row.clip == start.clip)
-            // Averaging fewer identical samples at the end can change the last bit.
-            .all(|row| start.root.distance_to(row.root) < 1e-6 && (start.yaw - row.yaw).abs() < 1e-6)
+            .map(|row| {
+                let d = row.root - start.root;
+                let turn = row.yaw - start.yaw;
+                d.x * d.x + d.z * d.z + turn * turn
+            })
+            .fold(0., f32::max)
     }
 
     /// A recorded stop can use the remainder of the clip. A turn in place or
