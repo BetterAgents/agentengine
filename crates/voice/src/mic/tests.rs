@@ -333,6 +333,25 @@ fn talk_recurring_1024_frame_callbacks_at_8_khz_keep_every_sample() {
 }
 
 #[test]
+fn talk_a_large_regular_callback_fits_alongside_clock_correction() {
+    let (mut record, mut read) = buffer(1, Resample::new(RATE).unwrap());
+    let mut mono = [0.; 480];
+    let mut next = 0;
+    for tick in 0..=2000 {
+        if tick * 480 >= next {
+            record(&[0.25f32; 4096]);
+            next += 4096;
+        }
+        let (n, interrupted) = read(&mut mono, false);
+        assert!(!interrupted, "capture overrun at tick {tick}");
+        if tick >= 200 {
+            assert_eq!(n, 480, "capture starvation at tick {tick}");
+            assert_eq!(mono, [0.25; 480]);
+        }
+    }
+}
+
+#[test]
 fn talk_capture_tracks_fast_and_slow_clocks_without_growing_delay() {
     // Start at 2.5 ms. At 8 kHz and +100 ppm, callback 355 arrives just
     // before worker tick 4531. A bigger ring alone only postpones the loss.
@@ -342,6 +361,8 @@ fn talk_capture_tracks_fast_and_slow_clocks_without_growing_delay() {
         (44100, 256, 500),
         (48000, 1024, 100),
         (48000, 480, 500),
+        (48000, 4096, 500),
+        (48000, 4800, 500),
         (96000, 1024, 500),
     ] {
         for ppm in [drift, -drift] {
@@ -393,7 +414,7 @@ fn talk_capture_forgets_the_clock_correction_after_a_gap() {
             assert_eq!(read(&mut mono, false), (480, false));
         }
         if !missed {
-            record(&[1.; 4800]);
+            record(&[1.; 16 * 480]);
         }
         // The clock has built up a reserve despite the exact 480-frame
         // callbacks. Neither it nor its old rate may survive the flush.
@@ -612,6 +633,7 @@ mod allocation {
         let data = [1f32; 4096];
         for _ in 0..50 {
             OPS.set(Some(0));
+            record(&data);
             record(&data);
             record(&data);
             record(&data);

@@ -588,11 +588,11 @@ where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    // A partial block can delay a read by a full worker step. Allow for
-    // both, the clock reserve and a callback just before a read.
+    // Keep the clock reserve and up to one step of callback phase error
+    // in addition to a full callback, including large high-rate buffers.
     let mut clock = InputClock::new(rate.rate);
     let hz = rate.rate as usize;
-    let capacity = hz.div_ceil(10).max(1024 + 3 * hz.div_ceil(100)) * channels;
+    let capacity = (hz.div_ceil(10).max(1024) + 3 * hz.div_ceil(100)) * channels;
     let (mut send, mut ring) = RingBuffer::new(capacity);
     let overrun = Arc::new(AtomicBool::new(false));
     let lost = overrun.clone();

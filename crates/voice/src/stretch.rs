@@ -9,6 +9,7 @@ pub(super) struct Timing {
     pub delay: i64,
     pub target: i64,
     pub reserve: i64,
+    pub uncertainty: i64,
 }
 
 pub(super) struct Stretch {
@@ -50,11 +51,11 @@ impl Stretch {
         self.audio.copy_within(FRAME.., 0);
         self.audio[FRAME..].copy_from_slice(input);
         let mut longest = LONGEST;
-        if let Some(Timing { delay, target, reserve }) = timing {
+        if let Some(Timing { delay, target, reserve, uncertainty }) = timing {
             let error = target - delay;
             // Repeating a wave commits its full length, even though only
             // part of it reaches the sink in this step. Count the tail too.
-            let room = error + FRAME as i64 - self.pending as i64;
+            let room = error + FRAME as i64 - self.pending as i64 - uncertainty;
             longest = room.clamp(OVERLAP as i64, LONGEST as i64) as usize;
             // A fast device can exhaust the minimum reserve before the
             // difference reaches a packet. Leave a step each for arrival
@@ -64,6 +65,11 @@ impl Stretch {
             } else if error.abs() > FRAME as i64 {
                 self.adjusting = error.signum();
             } else if error * self.adjusting <= OVERLAP as i64 {
+                self.adjusting = 0;
+            }
+            // We can still release a saved tail, but starting another
+            // pitch period needs at least one whole overlap of headroom.
+            if self.adjusting > 0 && self.pending < LIMIT as usize && room < OVERLAP as i64 {
                 self.adjusting = 0;
             }
         } else {
@@ -133,7 +139,7 @@ mod tests {
             let input = std::array::from_fn(|i| (std::f32::consts::TAU * i as f32 / 560.).sin());
             let delay = 1503;
             for _ in 0..2 {
-                let timing = Timing { delay, target: FRAME as i64, reserve: 1504 };
+                let timing = Timing { delay, target: FRAME as i64, reserve: 1504, uncertainty: 0 };
                 let n = stretch.process(&input, Some(timing), false, &mut out);
                 audio.extend_from_slice(&out[..n]);
             }
@@ -153,17 +159,30 @@ mod tests {
     }
 
     #[test]
+    fn growth_waits_for_room_for_a_whole_overlap_at_the_latest_callback_phase() {
+        let mut stretch = Stretch::default();
+        let mut out = [0.; 2 * FRAME];
+        let mut render = |uncertainty| {
+            let timing = Timing { delay: 1250, target: FRAME as i64, reserve: 1504, uncertainty };
+            stretch.process(&[0.25; FRAME], Some(timing), false, &mut out)
+        };
+        assert_eq!(render(479), FRAME);
+        assert_eq!(render(479), FRAME);
+        assert_eq!(render(0), FRAME + LIMIT as usize);
+    }
+
+    #[test]
     fn no_correction_inside_one_packet_and_silence_is_finite() {
         let mut stretch = Stretch::default();
         let mut out = [0.; 2 * FRAME];
         for error in [0, FRAME as i64, -(FRAME as i64)] {
             let input = std::array::from_fn(|i| i as f32 / FRAME as f32);
-            let timing = Timing { delay: 2000, target: 2000 + error, reserve: 0 };
+            let timing = Timing { delay: 2000, target: 2000 + error, reserve: 0, uncertainty: 0 };
             assert_eq!(stretch.process(&input, Some(timing), false, &mut out), FRAME);
             assert_eq!(out[..FRAME], input);
         }
         for _ in 0..12 {
-            let timing = Timing { delay: 2000, target: 5000, reserve: 0 };
+            let timing = Timing { delay: 2000, target: 5000, reserve: 0, uncertainty: 0 };
             stretch.process(&[0.; FRAME], Some(timing), false, &mut out);
         }
         assert!(out.iter().all(|&v| v == 0.));
@@ -181,7 +200,7 @@ mod tests {
                         let t = (n * FRAME + i) as f32 / RATE as f32;
                         0.5 * (std::f32::consts::TAU * frequency * t).sin()
                     });
-                    let timing = Timing { delay: 4000, target: 4000 + direction * 3000, reserve: 0 };
+                    let timing = Timing { delay: 4000, target: 4000 + direction * 3000, reserve: 0, uncertainty: 0 };
                     let size = stretch.process(&input, Some(timing), false, &mut out);
                     let expected = if n == 0 { FRAME } else { (FRAME as i64 + direction * LIMIT) as usize };
                     assert_eq!(size, expected);

@@ -462,7 +462,7 @@ impl crate::Ear for Sink {
 #[test]
 fn talk_worker_drops_pre_gap_speech_and_only_reopens_on_a_new_press() {
     use crate::{CaptureWorker, mic::tests::simulated};
-    for (missed, pending) in [(2, 3), (0, 11)] {
+    for (missed, pending) in [(2, 3), (0, 16)] {
         let (mut control, _mixer) = agentengine_audio::Mixer::new(RATE);
         let voice = crate::tests::manual(Box::new(Sink));
         let (mic, starts) = simulated();
@@ -530,7 +530,7 @@ fn talk_worker_drops_pre_gap_speech_and_only_reopens_on_a_new_press() {
 #[test]
 fn talk_worker_realigns_the_mixer_after_stalls_overruns_and_mute() {
     use agentengine_audio::{Clip, Mixer, Player};
-    for (missed, pending, mute) in [(2, 3, false), (0, 11, false), (24, 3, true)] {
+    for (missed, pending, mute) in [(2, 3, false), (0, 16, false), (24, 3, true)] {
         let (mut control, mut mixer) = Mixer::new(RATE);
         let mut frames = vec![[0.25; 2]; 4 * BLOCK];
         frames.extend([[-0.5; 2]; 4 * BLOCK]);

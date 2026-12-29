@@ -562,6 +562,51 @@ fn callbacks(blocks: &[usize], batches: Vec<Vec<Packet>>, warmup: i64) -> (Speak
 }
 
 #[test]
+fn a_pause_in_output_reads_does_not_suspend_the_playout_deadline() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock::default();
+    let input = packets(4, false);
+    for tick in 0..=8 {
+        if matches!(tick, 0 | 2 | 6) {
+            wire.offer(input[tick / 2].clone());
+        }
+        if tick <= 6 {
+            ear.queued = ear.queued.saturating_sub(480);
+        }
+        if tick == 6 {
+            assert_eq!(ear.queued, 0);
+        }
+        ear.bound = Some(match tick {
+            6 | 7 => 0,
+            8 => 1024,
+            _ => 480,
+        });
+        listener.step(&wire, &mut ear);
+        if tick == 6 {
+            assert_eq!(listener.state()[0].filled, 1);
+        }
+    }
+    assert!(ear.queued >= 1024, "only {} queued", ear.queued);
+    assert_eq!((listener.state()[0].filled, listener.state()[0].decoded), (1, 3));
+}
+
+#[test]
+fn a_large_read_after_steady_callbacks_stays_inside_the_delay_budget() {
+    let input = packets(32, false);
+    for steady in [1, 2, 4, 7, 12, 20, 33] {
+        for size in [512, 640, 768, 896, 1024] {
+            let mut blocks = vec![480; steady];
+            blocks.push(size);
+            let (report, peak, shortfall) = callbacks(&blocks, arrivals(&input, false, 0, false), 1);
+            assert_eq!(shortfall, 0, "{steady} steady then {size}");
+            assert_eq!((report.filled, report.decoded, report.target_ms), (0, 32, 20), "{steady} steady then {size}");
+            assert!(peak <= 40, "{peak} ms with {steady} steady then {size}");
+        }
+    }
+}
+
+#[test]
 fn the_read_bound_can_grow_past_a_whole_queued_packet() {
     let wire = Wire::default();
     let mut listener = Listener::new();

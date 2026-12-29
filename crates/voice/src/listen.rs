@@ -253,8 +253,9 @@ struct Slot {
     buffered: bool,
     // Expected queue depth after the previous step, before the next read.
     queued: usize,
-    // Samples already due but still waiting for a device callback.
-    callback_lag: Option<usize>,
+    // Smallest and largest possible number of samples already due but
+    // still waiting for a device callback.
+    callback_lag: Option<(usize, usize)>,
 }
 
 impl Slot {
@@ -298,7 +299,7 @@ impl Slot {
     }
 
     // Exclude samples already due from the estimated playout delay.
-    fn available(&mut self, queued: usize, bound: usize) -> usize {
+    fn available(&mut self, queued: usize, bound: usize) -> (usize, usize) {
         let step = STEP as usize;
         let consumed = self.queued.saturating_sub(queued);
         self.queued = queued;
@@ -311,12 +312,14 @@ impl Slot {
             // After a read, less than one step can remain due. With no
             // read, everything due still fits inside one callback.
             let limit = if consumed == 0 { CALLBACK } else { step } - 1;
-            let remaining = self.callback_lag.map_or(limit, |lag| (lag + step).saturating_sub(consumed));
-            self.callback_lag = Some(remaining.min(limit));
+            let advance = |lag: usize| (lag + step).saturating_sub(consumed).min(limit);
+            self.callback_lag = Some(self.callback_lag.map_or((0, limit), |(low, high)| (advance(low), advance(high))));
         }
         // A tighter bound limits the current lag estimate. It says
         // nothing about the callback phase if the bound changes later.
-        queued.saturating_sub(self.callback_lag.unwrap_or(0).min(bound.saturating_sub(step)))
+        let (low, high) = self.callback_lag.unwrap_or_default();
+        let remaining = |lag: usize| queued.saturating_sub(lag.min(bound.saturating_sub(step)));
+        (remaining(high), remaining(low))
     }
 
     fn play(&mut self, now: i64, speaker: u8, volume: f32, report: &mut Speaker, ear: &mut dyn Ear) -> Result {
@@ -334,8 +337,10 @@ impl Slot {
         report.target_ms = (target / MS) as u32;
         let earliest = self.wait.earliest(seq);
         let queued = ear.waiting(speaker);
-        let bound = ear.read_bound(speaker);
-        let available = self.available(queued, bound);
+        // A pause in device reads does not stop the packet clock. Keep
+        // at least one step ready for the transition back to playback.
+        let bound = ear.read_bound(speaker).max(STEP as usize);
+        let (available, latest) = self.available(queued, bound);
         if queued >= RESERVE.max(bound) {
             return Ok(());
         }
@@ -388,7 +393,9 @@ impl Slot {
         let delay = (start - earliest).max(0);
         report.delay_ms = ((delay + stream.stretch.pending() as i64 + MS / 2) / MS) as u32;
         let mut out = [0.; 2 * FRAME];
-        let timing = Timing { delay, target, reserve };
+        // A later callback can reveal that less of the queue was already
+        // due. Avoid stretching into that uncertain part of the budget.
+        let timing = Timing { delay, target, reserve, uncertainty: (latest - available) as i64 };
         let (len, last) = stream.render(speaker, packet.as_ref(), following, timing, volume, report, &mut out)?;
         self.due = start + len as i64;
         ear.push(speaker, &out[..len]);
