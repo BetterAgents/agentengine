@@ -8,7 +8,7 @@ use crate::any::AnyGame;
 use crate::base::Base;
 use agentengine_core::{Fault, Result, closest};
 use agentengine_mods::Act;
-use agentengine_reflect::{Kind, Reflect, Shape, Shapes, TypeKind, Value, exact, fits};
+use agentengine_reflect::{Kind, Reflect, Shape, Shapes, TypeKind, Value, exact, fits, json};
 use agentengine_world::World;
 
 #[cfg(test)]
@@ -16,6 +16,8 @@ mod tests;
 
 /// More of them say nothing new about a mod.
 const TOLD: usize = 8;
+/// Of a path or a name in what a mod wants. The closest names are looked up for a wrong one, and that takes its time.
+const LONGEST: usize = 512;
 const VERBS: [&str; 5] = ["write", "spawn", "remove", "play", "tell"];
 
 /// What a mod asks for and the game allows, checked against the game as it is.
@@ -27,8 +29,6 @@ pub(super) struct Rights {
     answers: Vec<String>,
     /// The names of the commands of the game. None if they have no names.
     commands: Vec<&'static str>,
-    /// Where the world is in the state.
-    pub world: Option<Vec<String>>,
 }
 
 impl Rights {
@@ -45,10 +45,9 @@ impl Rights {
             does: asks.does.clone(),
             answers: asks.answers.clone(),
             commands: commands.clone(),
-            world,
         };
         let mut faults = Vec::new();
-        let mut look = Look { base, state, shapes, world: rights.world.as_deref() };
+        let mut look = Look { base, state, shapes, world: world.as_deref() };
         for path in &rights.reads {
             let whole = || Fault::new("nobody can read the whole state").fix("name the parts, such as `world/*/NAME`");
             let known = if path == "**" { Err(whole()) } else { look.path(path, false) };
@@ -87,9 +86,23 @@ impl Rights {
         self.answers.iter().any(|own| holds(own, name))
     }
 
-    /// Whether it may do this. The game still says whether it can be done.
-    pub fn allow(&self, act: &Act) -> Result<()> {
+    pub fn answers_any(&self) -> bool {
+        !self.answers.is_empty()
+    }
+
+    /// Whether what a save says that it has read is still for it.
+    pub fn may_read(&self, path: &str) -> bool {
+        self.reads.iter().any(|own| holds(own, path))
+    }
+
+    /// Whether it may do this. The game still says whether it can be done. `world` is where the world of the game is.
+    pub fn allow(&self, act: &Act, world: Option<&[String]>) -> Result<()> {
         let one = |verb: &str, name: &str| {
+            if name.len() > LONGEST {
+                return Err(
+                    Fault::new(format!("a name to {verb} has more than {LONGEST} bytes")).fix("use a short one")
+                );
+            }
             let own = self.does.iter().filter_map(|right| right.strip_prefix(verb)?.strip_prefix(':'));
             if own.clone().any(|own| holds(own, name)) {
                 return Ok(());
@@ -121,7 +134,7 @@ impl Rights {
             Act::Write { path, .. } => {
                 let path = path.trim_matches('/');
                 one("write", path)?;
-                is_part(path, self.world.as_deref())
+                is_part(path, world)
             }
             Act::Spawn { prefab, .. } => one("spawn", prefab),
             Act::Remove { entity } => one("remove", entity),
@@ -137,6 +150,23 @@ fn or(text: String, other: &str) -> String {
 
 fn about(list: &str, fault: Fault) -> Fault {
     Fault { cause: format!("`{list}` in its mod.toml: {}", fault.cause), ..fault }
+}
+
+/// What the player says yes to: these bytes with these rights, under this name.
+pub(super) fn digest(name: &str, code: &Code, wasm: &[u8]) -> String {
+    let mut code = code.clone();
+    for list in [&mut code.reads, &mut code.sends, &mut code.does, &mut code.answers] {
+        list.sort();
+    }
+    let Code { file: _, reads, sends, does, answers, every } = code;
+    let text = json!([reads, sends, does, answers, every]).to_string();
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"AMOD2-code");
+    for part in [name.as_bytes(), text.as_bytes(), wasm] {
+        hash.update(&(part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    hash.finalize().to_hex().to_string()
 }
 
 /// Whether the game lets mods do this.

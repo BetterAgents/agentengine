@@ -157,6 +157,9 @@ impl Assets {
         (Handle(slot), true)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.store().manifest.assets.is_empty()
+    }
     pub fn contains(&self, path: &str) -> bool {
         self.store().manifest.assets.contains_key(path)
     }

@@ -112,7 +112,7 @@ fn what_exists_and_is_allowed_is_a_right() {
     let more: &[&str] = &["bag/*/weight", "world/*/la*/tint"];
     let does: &[&str] = &["write:world/*/lamp/tint", "spawn:firefly", "remove:lamp-7", "play", "tell"];
     let rights = rights(&session, [&[reads, more].concat(), &["Say"], does, &["damage", "price-of-bread"]]).unwrap();
-    assert_eq!(rights.world, Some(vec!["world".to_owned()]));
+    assert_eq!(world_at(&session.state.game), Some(vec!["world".to_owned()]));
     assert_eq!(rights.reads[2], "world/hall/lamp", "`**` is the whole value");
     assert!(rights.may_answer("damage") && rights.may_answer("price-of-bread") && !rights.may_answer("price-of-tea"));
 }
@@ -160,6 +160,8 @@ fn each_request_is_checked_against_the_rights() {
     let (_root, session) = house();
     let does: &[&str] = &["write:world/lamp-*/lamp/**", "spawn:firefly", "remove:lamp-*", "tell"];
     let own = rights(&session, [&[], &["Say"], does, &[]]).unwrap();
+    let world = world_at(&session.state.game);
+    let world = world.as_deref();
     let write = |path: &str| Act::Write { path: path.into(), value: json!(1) };
     let spawn = |prefab: &str| Act::Spawn { prefab: prefab.into(), name: "a".into(), at: json!([0, 0, 0]) };
     let remove = |entity: &str| Act::Remove { entity: entity.into() };
@@ -173,7 +175,7 @@ fn each_request_is_checked_against_the_rights() {
         Act::Send(json!({"say": "a"})),
     ];
     for act in fine {
-        assert_eq!(own.allow(&act), Ok(()), "{act:?}");
+        assert_eq!(own.allow(&act, world), Ok(()), "{act:?}");
     }
     let refused = [
         write("score"),
@@ -196,12 +198,12 @@ fn each_request_is_checked_against_the_rights() {
         Act::Send(json!(null)),
     ];
     for act in refused {
-        assert!(own.allow(&act).is_err(), "{act:?}");
+        assert!(own.allow(&act, world).is_err(), "{act:?}");
     }
     let nothing = rights(&session, [&[], &[], &[], &[]]).unwrap();
-    assert!(nothing.allow(&Act::Tell("a".into())).is_err() && !nothing.may_answer(""));
+    assert!(nothing.allow(&Act::Tell("a".into()), None).is_err() && !nothing.may_answer(""));
     // A right for everything below still names a component.
     let own = Rights { does: vec!["write:**".into()], ..own };
-    assert!(own.allow(&write("world/hall")).is_err() && own.allow(&write("world")).is_err());
-    assert_eq!(own.allow(&write("world/hall/lamp")), Ok(()));
+    assert!(own.allow(&write("world/hall"), world).is_err() && own.allow(&write("world"), world).is_err());
+    assert_eq!(own.allow(&write("world/hall/lamp"), world), Ok(()));
 }

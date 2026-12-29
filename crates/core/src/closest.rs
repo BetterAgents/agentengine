@@ -4,18 +4,23 @@
 pub fn closest<'a>(name: &str, known: impl Iterator<Item = &'a str>) -> String {
     let known: Vec<&str> = known.collect();
     let lower = name.to_lowercase();
-    let best = known.iter().map(|k| (distance(&lower, &k.to_lowercase()), *k)).min();
+    let near = 1 + name.len() / 5;
+    let best = known.iter().map(|k| (distance(&lower, &k.to_lowercase(), near), *k)).min();
     match best {
-        Some((far, best)) if far <= 1 + name.len() / 5 => format!("did you mean `{best}`?"),
+        Some((far, best)) if far <= near => format!("did you mean `{best}`?"),
         None => String::new(),
         _ if known.len() <= 24 => format!("use one of: {}", known.join(", ")),
         _ => format!("use one of {}: {}, ...", known.len(), known[..16].join(", ")),
     }
 }
 
-/// How many letters have to change. Two that have changed places count once.
-fn distance(a: &str, b: &str) -> usize {
+/// How many letters have to change. Two that have changed places count once. Nobody counts them if they are more than
+/// `most`, as the lengths say: a name from a file or a mod can have a megabyte.
+fn distance(a: &str, b: &str, most: usize) -> usize {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.len().abs_diff(b.len()) > most {
+        return usize::MAX;
+    }
     let first: Vec<usize> = (0..=b.len()).collect();
     let (mut before, mut row) = (first.clone(), first);
     for i in 0..a.len() {
@@ -40,4 +45,5 @@ fn only_a_name_that_is_near_was_meant() {
     assert_eq!(near("thurst", &["trust", "thrust"]), "did you mean `thrust`?");
     assert_eq!(near("aperture", &["picture"]), "use one of: picture");
     assert_eq!(near("lods", &["body"]), "use one of: body");
+    assert_eq!(near(&"a".repeat(1 << 20), &["body"; 24]), format!("use one of: {}", ["body"; 24].join(", ")));
 }
