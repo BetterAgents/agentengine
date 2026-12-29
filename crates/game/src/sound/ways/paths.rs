@@ -411,6 +411,9 @@ impl Paths {
                 }
                 let before = ask.remaining();
                 path = track.gaps.routes(&ask.share(96), ear, track.at, track.reach);
+                if track.marked && path.as_ref().is_some_and(|way| self.doors.crosses_closed(track.at, way)) {
+                    path = None;
+                }
                 if path.is_none() && track.gaps.failed() && ask.remaining() > 0 && far < 2 {
                     far += 1;
                     next = index + 1;
@@ -422,7 +425,7 @@ impl Paths {
             }
             #[cfg(test)]
             if let (Some(route), Some(factor)) = (&mut path, self.factor) {
-                route.loss = super::loss(route.detour, route.open, factor);
+                (route.loss, route.treble) = super::loss(route.detour, route.open, factor);
             }
             track.route = path.map(|way| way.and_wall(track.wall, ask.metre));
             track.follow(glide);

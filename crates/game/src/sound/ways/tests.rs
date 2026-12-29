@@ -230,6 +230,167 @@ fn closing_the_last_slit_cannot_give_it_the_power_of_a_wide_gap() {
 }
 
 #[test]
+fn a_nearly_open_panel_keeps_its_edge_with_three_approach_rays() {
+    for budget in [9, 160] {
+        crowded_panel(1.10, budget);
+    }
+}
+
+#[test]
+fn a_slit_still_reaches_a_moving_ear_with_two_approach_rays() {
+    for budget in [8, 160] {
+        crowded_panel(0.11, budget);
+    }
+}
+
+fn crowded_panel(width: f32, budget: u32) {
+    let (mut world, mut physics) = door(true);
+    let mark = world.find("door").unwrap();
+    let narrow = width < 0.2;
+    box_at(&mut world, Vec3::new(width, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
+    let mut sounds = vec![Sound::new("bell", SOURCE)];
+    if budget == 160 {
+        let court = world.find("court").unwrap();
+        world.get_mut::<Room>(court).unwrap().size = Some(Vec3::new(200., 3., 8.));
+        for i in 0..23 {
+            let x = 18. + 3. * i as f32;
+            let at = Vec3::new(x, 1.5, -4.);
+            room(&mut world, "side", at, Vec3::new(2.5, 3., 8.));
+            opening(&mut world, "sealed", Vec3::new(x, 0., 0.), &[]);
+            sounds.push(Sound { range: Some(120.), ..Sound::new("bell", at) });
+        }
+        box_at(&mut world, Vec3::new(47., 1.5, 0.), Vec3::new(78., 3., 0.4));
+        for i in 0..13 + usize::from(narrow) {
+            sounds.push(Sound::new("bell", Vec3::new(i as f32, 1.5, 5.)));
+        }
+    }
+    physics.sync(&mut world);
+    let calls = Cell::new(0);
+    let walls = |a: Vec3, b: Vec3, flat| {
+        calls.set(calls.get() + 1);
+        physics.wall_between(a, b, flat)
+    };
+    let glide = 1. - (-1f32 / (60. * 0.09)).exp();
+    let mut paths = Paths::default();
+    let mut previous: Option<(f32, Vec3)> = None;
+    let mut worst = [0f64; 4];
+    for frame in 0..80 {
+        let moving = frame >= 32;
+        let at = if narrow {
+            ear(0.) + Vec3::UP * (0.005 * f64::from((frame - 31).max(0)))
+        } else {
+            ear(if moving { 1.05 } else { 1. })
+        };
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(at)) };
+        around.usual.as_mut().unwrap().rays = budget;
+        let spent = Cell::new(0);
+        calls.set(0);
+        paths.work(&Rays::limited(&around, &spent, budget), &around.rooms(), sounds.iter(), glide);
+        assert_eq!(spent.get(), calls.get());
+        assert!(spent.get() <= budget);
+        if frame == 32 {
+            let probes = if budget == 160 { 120 } else { 5 };
+            assert!(spent.get() >= sounds.len() as u32 + probes);
+        }
+        let track = paths.get(&sounds[0]).unwrap();
+        let direction = at.direction_to(track.air.from.unwrap_or(SOURCE));
+        if moving {
+            let route = track.route.unwrap_or_else(|| panic!("width {width}, {budget} rays, frame {frame}"));
+            assert_eq!(route.via[0], Some(mark));
+            let gap = at.direction_to(Vec3::new(width - 0.6, (at.y + 1.5) * 0.5, 0.));
+            let (gain, last) = previous.unwrap();
+            worst[0] = worst[0].max(f64::from((20. * (track.air.gain / gain).log10()).abs()));
+            worst[1] = worst[1].max(last.angle_to(direction).to_degrees());
+            worst[2] = worst[2].max(route.first.angle_to(gap).to_degrees());
+            worst[3] = worst[3].max(direction.angle_to(gap).to_degrees());
+        }
+        previous = Some((track.air.gain, direction));
+    }
+    eprintln!("width {width}, {budget} rays: {worst:.3?} dB, turn, measured and glided degrees");
+    assert!(worst[0] < 1. && worst[1] < 1. && worst[2] < 3. && worst[3] < 3.);
+}
+
+#[test]
+fn a_mark_that_includes_both_jambs_still_reports_a_closing_slit() {
+    let (mut world, mut physics) = door(true);
+    let mark = world.find("door").unwrap();
+    world.get_mut::<Opening>(mark).unwrap().size.x = 1.30;
+    let panel = box_at(&mut world, Vec3::ZERO, Vec3::new(1.2, 3., 0.6));
+    let mut paths = Paths::default();
+    for side in [1., -1.] {
+        let mut previous = 1.;
+        for width in [0.09, 0.07, 0.04, 0.02, 0.005, 0.] {
+            world.get_mut::<Transform>(panel).unwrap().position = Vec3::new(side * width, 1.5, 0.);
+            physics.sync(&mut world);
+            let (route, air, rays) = here(&mut paths, &world, &physics, 0., 1.);
+            eprintln!("framed panel at {}, gain {:.4}, {rays} rays", side * width, air.gain);
+            assert!(rays <= 160 && air.gain <= previous + 1e-5, "width {width}, {previous} to {}, {route:?}", air.gain);
+            if width > 0. {
+                let x = side * (width * 0.5 - 0.6);
+                assert!(physics.wall_between(ear(x), Vec3::new(x, 1.5, -4.), false).is_none());
+                let way = route.expect("the slit is still open");
+                assert_eq!(way.via[0], Some(mark));
+                assert!((way.open - width / 1.3).abs() < 0.03, "{width}: {way:?}");
+                assert!(air.gain > Air::behind(1.).gain);
+            } else {
+                assert!(route.is_none());
+                assert_eq!(air, Air::behind(1.));
+            }
+            previous = air.gain;
+        }
+    }
+}
+
+#[test]
+fn a_closed_mark_leaves_a_separate_unmarked_gap_alone() {
+    let (mut world, physics) = door(true);
+    let mark = world.find("door").unwrap();
+    world.get_mut::<Transform>(mark).unwrap().position.x = 3.;
+    let mut paths = Paths::default();
+    let inside = Route::through(ear(3.), &[Vec3::new(3., 1.5, 0.)], SOURCE, 1., 1.).unwrap();
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(3.))) };
+    around.usual.as_mut().unwrap().rays = 4;
+    hear(&mut paths, &around, &Sound::new("bell", SOURCE), 1.);
+    assert!(!paths.doors.crosses_closed(SOURCE, &inside), "an unfinished set says nothing about the crossing");
+    let (way, _, rays) = here(&mut paths, &world, &physics, 3., 1.);
+    assert!(rays <= 160 && paths.doors.crosses_closed(SOURCE, &inside));
+    let way = way.expect("the unmarked doorway at the origin remains open");
+    assert_eq!(way.via[0], None);
+    assert!(!paths.doors.crosses_closed(SOURCE, &way));
+}
+
+#[test]
+fn a_thin_partial_wall_still_points_at_the_gap() {
+    let mut worst = [0f64; 3];
+    for width in [0.35, 0.11, 0.59, 1.10] {
+        for side in [1., -1.] {
+            let (mut world, mut physics) = doorway(true, 0.04);
+            box_at(&mut world, Vec3::new(side * width, 1.5, 0.), Vec3::new(1.2, 3., 0.04));
+            physics.sync(&mut world);
+            let glide = 1. - (-1f32 / (60. * 0.09)).exp();
+            let mut paths = Paths::default();
+            let mut last = None::<Vec3>;
+            for frame in 0..=24 {
+                let x = side * (4.8 + 0.05 * frame as f32);
+                let (route, air, rays) = here(&mut paths, &world, &physics, x, glide);
+                assert!(rays <= 160);
+                let target = ear(x).direction_to(Vec3::new(side * (width - 0.6), 1.5, 0.));
+                let direction = ear(x).direction_to(air.from.unwrap_or(SOURCE));
+                worst[0] = worst[0].max(route.unwrap().first.angle_to(target).to_degrees());
+                worst[1] = worst[1].max(direction.angle_to(target).to_degrees());
+                if let Some(old) = last {
+                    worst[2] = worst[2].max(old.angle_to(direction).to_degrees());
+                }
+                last = Some(direction);
+            }
+        }
+    }
+    eprintln!("thin panel measured, glided and step in degrees {worst:.3?}");
+    assert!(worst[0] < 3. && worst[1] < 3. && worst[2] < 1.);
+}
+
+#[test]
 fn the_edge_of_a_thin_unmarked_wall_is_still_the_bearing() {
     let mut largest = 0f64;
     for thickness in [0.04, 0.1, 0.3, 0.6] {

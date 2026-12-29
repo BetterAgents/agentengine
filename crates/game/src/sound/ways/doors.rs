@@ -101,6 +101,9 @@ struct Door {
     clear: u8,
     /// A solid may cover an edge even when all five probes passed.
     panel: bool,
+    /// Aiming hints only. A crossing still needs a clear ray.
+    span: Option<[f64; 2]>,
+    fifth: Vec3,
     /// A moving mark or solid discarded a complete or partial measurement.
     interrupted: bool,
     /// Ear for which the approach to a clear point on this mark was proved.
@@ -403,6 +406,8 @@ impl Doors {
             open: (!self.physics).then_some(if opening.open { 1. } else { 0. }),
             clear: 0,
             panel: false,
+            span: None,
+            fifth: Vec3::ZERO,
             interrupted: false,
             audible: None,
             partial: 0,
@@ -575,6 +580,18 @@ impl Doors {
 
     pub(super) fn measured(&self, sound: Vec3) -> bool {
         self.ways[self.room(sound)].measured == Some(true)
+    }
+
+    /// A gap search can find a seam at a closed panel. Do not give it
+    /// full power through that same opening. A separate gap beside the
+    /// mark is still a way through, as is a slit proved by refinement.
+    pub(super) fn crosses_closed(&self, sound: Vec3, path: &Route) -> bool {
+        let ways = &self.ways[self.room(sound)];
+        ways.measured == Some(true)
+            && ways.probes.iter().any(|&index| {
+                let door = &self.doors[index];
+                door.open == Some(0.) && path.points().windows(2).any(|leg| door.shape.crosses(leg[0], leg[1]))
+            })
     }
 
     /// Give one way a complete turn. Between sweeps, and whenever the
@@ -778,7 +795,16 @@ impl Doors {
     fn probe(&mut self, index: usize, ask: &Rays, picture: u64) -> bool {
         let door = &mut self.doors[index];
         while door.partial < 5 {
-            let p = door.shape.sample(door.partial);
+            if door.partial == 4 && ask.remaining() > 0 {
+                (door.panel, door.span) = door.shape.cover(ask);
+                // Four misses can still leave a narrow slit between the
+                // frame and a shutter. Aim the last probe through it.
+                door.fifth = match door.span {
+                    Some([left, right]) if door.free == 0 => door.shape.center + door.shape.x * ((left + right) * 0.5),
+                    _ => door.shape.sample(4),
+                };
+            }
+            let p = door.sample(door.partial);
             let across = door.shape.normal * (0.3 * f64::from(ask.metre));
             let Ok(wall) = ask.try_wall_between(p - across, p + across) else { return false };
             door.free |= u8::from(wall.is_none()) << door.partial;
@@ -790,13 +816,7 @@ impl Doors {
             door.audible = None;
         }
         door.clear = door.free;
-        door.panel = door.clear != 0b11111;
-        if !door.panel {
-            // Check once per set, just inside the frame as in the leg proof.
-            let shape = &door.shape;
-            let half = (shape.x.abs() + shape.y.abs()) * 0.999 + shape.normal.abs() * (0.3 * f64::from(ask.metre));
-            ask.walls_in(Aabb::new(shape.center - half, half * 2.), |_, _, _| door.panel = true);
-        }
+        door.panel |= door.clear != 0b11111;
         door.open = Some(open);
         door.interrupted = false;
         door.asked = picture;
@@ -924,6 +944,13 @@ impl Doors {
             if door.clear != 0b11111 {
                 let Some(point) = door.next_point(ideal.line[i + 1], &mut tried[i]) else { return Ok(None) };
                 line[i + 1] = point;
+            } else if let Some([left, right]) = door.span
+                && left <= -0.8
+                && right >= 0.8
+            {
+                // Aim the crossing just inside a possible panel edge.
+                let x = door.shape.width_at(line[i + 1]);
+                line[i + 1] += door.shape.x * (x.clamp(left, right) - x);
             }
         }
         loop {
@@ -994,7 +1021,8 @@ impl Doors {
         if !door.panel && path.as_ref().is_some_and(|way| way.line[1] == ideal) {
             return;
         }
-        if let Ok(Some((point, open))) = shape.slit(ask, &mut self.legs, ear, ideal)
+        let sampled = path.as_ref().map(|way| way.line[1]);
+        if let Ok(Some((point, open))) = shape.slit(ask, &mut self.legs, ear, ideal, sampled)
             && let Some(mut way) = Route::through(ear, &[point], sound, self.metre, open)
             && way.length <= range
         {
@@ -1293,12 +1321,16 @@ fn keep(best: &mut [Option<(Chain, Route)>; 2], mut chain: Chain, mut route: Rou
 }
 
 impl Door {
+    fn sample(&self, index: u8) -> Vec3 {
+        if index == 4 { self.fifth } else { self.shape.sample(index) }
+    }
+
     fn next_point(&self, ideal: Vec3, tried: &mut u8) -> Option<Vec3> {
         let mut nearest = None;
         let mut distance = f64::INFINITY;
         for i in 0..5 {
             if self.clear & !*tried & (1 << i) != 0 {
-                let point = self.shape.sample(i);
+                let point = self.sample(i);
                 let cost = point.distance_to(ideal);
                 if cost < distance {
                     nearest = Some((i, point));
@@ -1317,12 +1349,58 @@ impl Door {
 }
 
 impl Rectangle {
-    /// A clear and a blocked end bracket the edge. The fractional width
-    /// gives the exposure, including when the edge falls between probes.
-    fn slit(&self, ask: &Rays, legs: &mut Legs, ear: Vec3, ideal: Vec3) -> Result<Option<(Vec3, f32)>, Exhausted> {
-        // The axis dual to X also works when the parent skews the mark.
+    fn crosses(&self, a: Vec3, b: Vec3) -> bool {
+        let da = (a - self.center).dot(self.normal);
+        let db = (b - self.center).dot(self.normal);
+        if da == db || da * db > 0. {
+            return false;
+        }
+        let point = a.lerp(b, da / (da - db));
+        self.width_at(point).abs() <= 1.
+            && (self.y == Vec3::ZERO || (point - self.center).cross(self.x).length() <= self.y.cross(self.x).length())
+    }
+
+    /// Coordinate along the width, even when a parent skews the mark.
+    fn width_at(&self, point: Vec3) -> f64 {
         let axis = if self.y == Vec3::ZERO { self.x } else { self.y.cross(self.normal) };
-        let x = (ideal - self.center).dot(axis) / self.x.dot(axis);
+        (point - self.center).dot(axis) / self.x.dot(axis)
+    }
+
+    /// Estimate where to aim between a frame and a sliding panel. Bounds
+    /// can overlap even when a shape has a gap. Only rays decide what is
+    /// open, including when the two bounds leave no candidate at all.
+    fn cover(&self, ask: &Rays) -> (bool, Option<[f64; 2]>) {
+        let half = (self.x.abs() + self.y.abs()) * 0.999 + self.normal.abs() * (0.3 * f64::from(ask.metre));
+        let axis = if self.y == Vec3::ZERO { self.x } else { self.y.cross(self.normal) };
+        let (mut left, mut right) = (-1f64, 1f64);
+        let mut panel = false;
+        ask.walls_in(Aabb::new(self.center - half, half * 2.), |_, _, bounds| {
+            panel = true;
+            let center = self.width_at(bounds.get_center());
+            let radius = 0.5 * bounds.size.dot(axis.abs()) / self.x.dot(axis).abs();
+            if center < 0. {
+                left = left.max(center + radius);
+            } else {
+                right = right.min(center - radius);
+            }
+        });
+        // Abutting box faces can differ by a few ulps. Do not aim a
+        // probe into their rounding gap, inside the frame margin.
+        let width = (right - left) * self.x.length();
+        (panel, (panel && width > 0.001 * f64::from(ask.metre)).then_some([left, right]))
+    }
+
+    /// Bracket each blocked edge from a clear point. The mark can include
+    /// both jambs, so the only clear crossing may be an interior sample.
+    fn slit(
+        &self,
+        ask: &Rays,
+        legs: &mut Legs,
+        ear: Vec3,
+        ideal: Vec3,
+        sampled: Option<Vec3>,
+    ) -> Result<Option<(Vec3, f32)>, Exhausted> {
+        let x = self.width_at(ideal);
         let middle = ideal - self.x * x;
         let point = |u: f64| middle + self.x * u;
         let mut clear = |u| {
@@ -1331,22 +1409,37 @@ impl Rectangle {
         };
         let left = clear(-0.999)?;
         let right = clear(0.999)?;
-        if left == right {
+        if left && right {
             return Ok(None);
         }
-        let side = if left { -1. } else { 1. };
-        let mut free = 0.999;
-        let mut blocked = -0.999;
-        for _ in 0..8 {
-            let mid = (free + blocked) * 0.5;
-            if clear(side * mid)? {
-                free = mid;
-            } else {
-                blocked = mid;
+        let seed = if left {
+            -0.999
+        } else if right {
+            0.999
+        } else {
+            let Some(sample) = sampled else { return Ok(None) };
+            let at = self.width_at(sample).clamp(-0.999, 0.999);
+            if !clear(at)? {
+                return Ok(None);
             }
-        }
-        let bend = side * (side * x).clamp(free, 0.999);
-        let open = (0.5 - 0.25 * (free + blocked)) as f32;
+            at
+        };
+        let mut edge = |mut blocked: f64| -> Result<(f64, f64), Exhausted> {
+            let mut free = seed;
+            for _ in 0..8 {
+                let mid = (free + blocked) * 0.5;
+                if clear(mid)? {
+                    free = mid;
+                } else {
+                    blocked = mid;
+                }
+            }
+            Ok((free, (free + blocked) * 0.5))
+        };
+        let (start, low) = if left { (-0.999, -1.) } else { edge(-0.999)? };
+        let (end, high) = if right { (0.999, 1.) } else { edge(0.999)? };
+        let bend = x.clamp(start, end);
+        let open = ((high - low) * 0.5) as f32;
         Ok(clear(bend)?.then(|| (point(bend), open)))
     }
 

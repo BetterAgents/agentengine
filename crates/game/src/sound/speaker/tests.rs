@@ -694,8 +694,10 @@ fn changing_house(extra: usize) {
             // below the crossing and all five clear samples.
             let x = stage.world.global(door).origin.x;
             let solid = stage.at(x, 0., 0.);
-            stage.world.with(solid, Collider::cuboid(Vec3::new(0.2, 0.1, 0.04)));
+            stage.world.with(solid, Collider::cuboid(Vec3::new(1.1, 0.1, 0.04)));
             stage.physics.sync(&mut stage.world);
+            let wall = stage.physics.wall_between(Vec3::new(x, 0., 1.), Vec3::new(x, 0., -1.), false);
+            assert_eq!(wall.map(|hit| hit.entity), Some(solid.to_bits()));
             solid
         } else {
             door

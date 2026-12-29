@@ -30,6 +30,8 @@ pub struct Route {
     pub last: Vec3,
     /// Loss in dB at 500 Hz and 4 kHz, after adding the powers.
     pub loss: [f32; 2],
+    /// Power at 8 kHz for the apparent direction.
+    treble: f32,
     line: [Vec3; BENDS + 2],
     count: u8,
 }
@@ -55,6 +57,7 @@ impl Route {
         let last = nonzero.next_back().map_or(first, Vec3::normalized);
         let detour = (length - ear.distance_to(sound) as f32 / metre).max(0.);
         let from = ear + first * f64::from(length * metre);
+        let (loss, treble) = loss(detour, open, LOSS);
         from.is_finite().then(|| Self {
             from,
             length,
@@ -63,7 +66,8 @@ impl Route {
             via: [None; 4],
             first,
             last,
-            loss: loss(detour, open, LOSS),
+            loss,
+            treble,
             line,
             count: count as u8,
         })
@@ -81,7 +85,9 @@ impl Route {
         let (left, right) = (a + high_a, b + high_b);
         let mut main = if left >= right { self } else { other };
         main.open = (left * self.open + right * other.open) / (left + right);
-        main.mix(self, other, [right / (left + right); 2], [a + b, high_a + high_b], metre);
+        main.treble = self.treble + other.treble;
+        let bearing = other.treble / main.treble;
+        main.mix(self, other, [bearing, right / (left + right)], [a + b, high_a + high_b], metre);
         main
     }
 
@@ -100,11 +106,10 @@ impl Route {
         // At the ear the wall has already filtered the 500 Hz cue too.
         // Keep its broadband gain for the mixer, which applies that filter.
         let low = through / (1. + (500. / air.cutoff_hz).powi(4));
-        // Use the high band for the bearing. A thin wall can pass most
-        // of the bass even while the treble comes through the opening.
-        // Once a closing slit contributes less than one unit of precision
-        // to the wall power, only the transmitted direction remains.
-        let bearing = if a <= through * f32::EPSILON { 1. } else { high / (high_a + high) };
+        // A thin wall passes bass even when the treble comes through a
+        // slit. Compare both ways at 8 kHz for direction alone.
+        let treble = through / (1. + (8000. / air.cutoff_hz).powi(4));
+        let bearing = if a <= through * f32::EPSILON { 1. } else { treble / (self.treble + treble) };
         let distance = (low + high) / (a + high_a + low + high);
         self.mix(self, direct, [bearing, distance], [a + through, high_a + high], metre);
         self.loss = self.loss.map(|db| db.max(0.));
@@ -140,12 +145,13 @@ impl Route {
     }
 }
 
-fn loss(detour: f32, open: f32, factor: f32) -> [f32; 2] {
+fn loss(detour: f32, open: f32, factor: f32) -> ([f32; 2], f32) {
     let opening = -10. * open.log10();
-    [500., 4000.].map(|hz| {
+    let [low, high, treble] = [500., 4000., 8000.].map(|hz| {
         let n = 2. * detour * hz / 343.;
         (10. * (1. + 20. * n).log10()).min(25.) * factor + opening
-    })
+    });
+    ([low, high], 10f32.powf(-treble / 10.))
 }
 
 /// Find the way around a known obstruction, within the remaining ray allowance.
