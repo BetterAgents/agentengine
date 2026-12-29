@@ -293,6 +293,9 @@ impl<T: Reflect> Reflect for Option<T> {
     fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
         self.iter_mut().for_each(|item| item.visit_mut(visit));
     }
+    fn is_transient(&self, key: &str) -> bool {
+        self.as_ref().is_some_and(|item| item.is_transient(key))
+    }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.iter().for_each(|item| item.each_part(visit));
     }
@@ -342,6 +345,9 @@ impl<T: Reflect> Reflect for Box<T> {
     }
     fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
         (**self).visit_mut(visit);
+    }
+    fn is_transient(&self, key: &str) -> bool {
+        (**self).is_transient(key)
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         (**self).each_part(visit)

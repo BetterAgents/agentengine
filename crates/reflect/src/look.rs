@@ -9,9 +9,10 @@ pub fn find(root: &dyn Reflect, path: &str) -> Result<Vec<(String, Value)>> {
 }
 
 /// Like [`find`], for a path that a stranger has written. Each part that is looked at or read takes one from `left`.
-/// `None` if that was not enough. What is not there is no fault, and nobody looks for the name that was meant.
+/// `None` if that was not enough. What is not there is no fault, and nobody looks for the name that was meant. `transient`
+/// fields are not there: a save has none, so whoever sees them goes on differently after a load.
 pub fn find_within(root: &dyn Reflect, path: &str, left: &mut usize) -> Option<Vec<(String, Value)>> {
-    let mut walk = Walk { look: &mut |item| item.to_value(), found: Vec::new(), left: Some(left), is_told: false };
+    let mut walk = Walk { look: &mut lasting, found: Vec::new(), left: Some(left), is_told: false };
     let done = walk.go(root, &split(path), "", false);
     let found = walk.found;
     if *left == 0 { None } else { Some(done.map_or_else(|_| Vec::new(), |()| found)) }
@@ -32,6 +33,32 @@ pub fn weigh(root: &dyn Reflect, path: &str, left: &mut usize) -> bool {
         count(item, left);
     });
     is_there
+}
+
+/// A value without its `transient` fields.
+fn lasting(item: &dyn Reflect) -> Value {
+    fn is_whole(item: &dyn Reflect) -> bool {
+        let mut whole = true;
+        if item.part_kind() != Kind::Leaf {
+            item.each_part(&mut |part| {
+                whole = whole && (part.saved || !item.is_transient(part.key)) && is_whole(part.item);
+            });
+        }
+        whole
+    }
+    if is_whole(item) {
+        return item.to_value();
+    }
+    let mut parts = Vec::new();
+    item.each_part(&mut |part| {
+        if part.saved || !item.is_transient(part.key) {
+            parts.push((part.key.to_owned(), lasting(part.item)));
+        }
+    });
+    match item.part_kind() {
+        Kind::List => parts.into_iter().map(|(_, value)| value).collect(),
+        _ => Value::Object(parts.into_iter().collect::<Map<_, _>>()),
+    }
 }
 
 fn count(item: &dyn Reflect, left: &mut usize) {
@@ -157,14 +184,16 @@ impl Walk<'_> {
         let mut result = Ok(());
         if key.contains('*') {
             item.each_part(&mut |part| {
-                if result.is_ok() && self.spend() && fits(key, part.key) {
+                let is_seen = part.saved || self.left.is_none() || !item.is_transient(part.key);
+                if result.is_ok() && self.spend() && is_seen && fits(key, part.key) {
                     result = self.go(part.item, rest, &join(part.key), true);
                 }
             });
             return result;
         }
+        let is_seen = self.left.is_none() || !item.is_transient(key);
         let here = item.with_part(key, &mut |part| {
-            if self.spend() {
+            if self.spend() && is_seen {
                 result = self.go(part, rest, &join(key), starred);
             }
         });

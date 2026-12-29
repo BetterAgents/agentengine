@@ -329,6 +329,42 @@ fn a_refused_value_changes_nothing() {
     }
 }
 
+#[derive(Clone, Reflect)]
+enum Haul {
+    Heavy {
+        weight: f32,
+        #[reflect(transient)]
+        shine: f32,
+    },
+}
+#[derive(Clone, Default, Reflect)]
+#[reflect(default)]
+struct Ship {
+    crew: Crew,
+    haul: Option<Box<Haul>>,
+    #[reflect(added)]
+    flag: u8,
+    #[reflect(transient)]
+    wake: Vec<f32>,
+}
+
+#[test]
+fn what_a_stranger_reads_has_no_transient_fields() {
+    let haul = Some(Box::new(Haul::Heavy { weight: 2., shine: 3. }));
+    let ship = Ship { crew: Crew { shout: 7., size: 1, ..Default::default() }, haul, flag: 0, wake: vec![1.] };
+    let found = |path: &str| find_within(&ship, path, &mut 1000).unwrap();
+    let whole = found("").remove(0).1;
+    // A field that came later has its default, which a save leaves out.
+    assert_eq!((&whole["flag"], &whole["haul"]), (&json!(0), &json!({"heavy": {"weight": 2.}})));
+    assert!(whole.get("wake").is_none() && whole["crew"].get("shout").is_none());
+    assert_eq!(whole["crew"]["size"], 1);
+    assert_eq!(found("flag"), [("flag".to_owned(), json!(0))]);
+    for path in ["wake", "wake/0", "w*", "crew/shout", "*/shout", "*/sh*", "haul/heavy/shine", "haul/*/s*"] {
+        assert!(found(path).is_empty(), "{path}: {:?}", found(path));
+    }
+    assert_eq!(find(&ship, "crew/shout").unwrap()[0].1, 7., "the game itself sees them");
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Reflect, Key)]
 enum Version {

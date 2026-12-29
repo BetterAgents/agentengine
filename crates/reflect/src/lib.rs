@@ -114,6 +114,11 @@ pub trait Reflect: Send + Sync {
         found
     }
 
+    /// Whether the field with this key is `transient`. An `added` one is not, also while a save leaves it out.
+    fn is_transient(&self, _key: &str) -> bool {
+        false
+    }
+
     /// The other name of a field that can be written in two ways, see [`Also`]: `lens` for `fov`, and `fov` for `lens`.
     fn other_name(&self, _key: &str) -> Option<&'static str> {
         None

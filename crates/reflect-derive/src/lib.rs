@@ -558,6 +558,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
             fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn #root::Reflect)) -> bool {
                 #of_self #root::Reflect::with_part(#held, key, visit)
             }
+            fn is_transient(&self, key: &str) -> bool { #of_self #root::Reflect::is_transient(#held, key) }
             fn when_absent(strict: bool) -> Option<Self> {
                 <#kind as #root::Reflect>::when_absent(strict).map(|v| Self { 0: v })
             }
@@ -582,6 +583,12 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         .also()
         .next()
         .map(|_| quote!(fn other_name(&self, key: &str) -> Option<&'static str> { #(#pairs)* None }));
+    let transient = shape.seen().filter(|f| f.options.transient).map(|f| {
+        let (key, also) = (&f.key, f.options.also.iter());
+        quote!(key == #key #(|| key == (#also).key)*)
+    });
+    let transient = transient.reduce(|all, one| quote!(#all || #one));
+    let transient = transient.map(|any| quote!(fn is_transient(&self, key: &str) -> bool { #any }));
     let ways = shape.also().map(|(f, also)| {
         let key = &f.key;
         quote!(shapes.also(::core::any::type_name::<Self>(), #key, #also);)
@@ -596,6 +603,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
             match key { #(#arms)* #(#others)* _ => false }
         }
         #other_name
+        #transient
         fn when_absent(strict: bool) -> Option<Self> { #absent }
         fn describe(shapes: &mut #root::Shapes) -> #root::Shape {
             shapes.named(::core::any::type_name::<Self>(), #title, #about, |shapes| {
