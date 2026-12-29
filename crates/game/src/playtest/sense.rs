@@ -2,8 +2,10 @@
 use super::{HashMap, HashSet};
 use crate::any::AnyGame;
 use crate::base::Base;
+use agentengine_nav::NavMesh;
 use agentengine_reflect::{Kind, Reflect, Value, variant};
 use agentengine_world::{Transform, Transform2, World};
+use std::any::Any;
 use std::sync::{Arc, RwLock};
 
 /// The value of a fact. Large numbers are only told apart by their size.
@@ -24,6 +26,12 @@ const FEW: usize = 8;
 /// A game with more facts than this shows only the first.
 const MOST: usize = 4096;
 const DEEP: usize = 7;
+
+/// Something that is not looked at part by part, such as a world or the physics. A walking mesh shows its parts, although
+/// one can ask for it: it has numbers of its own that can grow or be wrong.
+pub fn whole(item: &dyn Reflect) -> Option<&dyn Any> {
+    item.as_any().filter(|any| !any.is::<NavMesh>())
+}
 
 /// All paths that were ever seen, shared by the bots.
 #[derive(Clone, Default)]
@@ -187,7 +195,7 @@ impl Eyes {
     }
 
     fn walk(&mut self, item: &dyn Reflect, depth: usize, facts: &mut Facts) {
-        if let Some(any) = item.as_any() {
+        if let Some(any) = whole(item) {
             // The physics and its like follow from the rest.
             if let Some(world) = any.downcast_ref::<World>() {
                 self.world(world, facts);

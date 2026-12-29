@@ -133,6 +133,8 @@ pub struct Pipe {
     #[cfg(feature = "voice")]
     pub(super) voice: Option<Arc<voice::Channel>>,
     conn: Connection,
+    /// What the send buffer reports as free with nothing in it.
+    empty_space: usize,
     send: mpsc::Sender<Frame>,
     recv: mpsc::Receiver<Frame>,
     bulk_send: mpsc::Sender<Vec<u8>>,
@@ -251,6 +253,7 @@ impl Pipe {
             bulk_send,
             baselines: 0,
             bulk_recv,
+            empty_space: conn.datagram_send_buffer_space(),
             conn,
             send: tx,
             recv: rx,
@@ -299,6 +302,12 @@ impl Pipe {
         self.send_packet(data)?;
         self.stats.sent += size as u64;
         Ok(())
+    }
+    /// Bytes of datagrams, speech too, that QUIC has yet to send. When its buffer is full, a new
+    /// datagram pushes out the oldest, so send less while many wait. It differs between runs:
+    /// let it decide what to send, and nothing in the state of the game.
+    pub fn waiting(&self) -> usize {
+        self.empty_space.saturating_sub(self.conn.datagram_send_buffer_space())
     }
     fn send_packet(&self, data: Vec<u8>) -> Result {
         #[cfg(feature = "voice")]

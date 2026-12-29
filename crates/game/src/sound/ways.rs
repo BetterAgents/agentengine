@@ -8,13 +8,11 @@ use agentengine_audio::Air;
 use agentengine_core::{Aabb, Vec3};
 use agentengine_world::Entity;
 pub use doors::Doors;
-#[cfg(feature = "voice")]
-pub(super) use paths::Listener;
-pub(super) use paths::Paths;
+pub(super) use paths::{Listener, Paths};
 pub use paths::{Shared, Track};
 
-/// At most this many turns on a marked path.
-const BENDS: usize = 8;
+/// At most this many turns on a path.
+pub(super) const BENDS: usize = 8;
 const LOSS: f32 = 0.6;
 
 /// Visit the gaps along a line at the desired height. Bounds guide rays,
