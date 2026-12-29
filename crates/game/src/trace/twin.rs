@@ -85,8 +85,8 @@ fn collect<G: Game>(hands: &[&Hands<G>], wanted: Range<usize>, before: &Controls
     for i in wanted.start..hands.len() {
         // Then only the end of something is still of interest: a button sends its command when the mouse comes up.
         let late = i >= wanted.end;
-        let (controls, waiting) = hands[i];
-        let old = if i == 0 { before } else { &hands[i - 1].0 };
+        let Hands { controls, commands, .. } = hands[i];
+        let old = if i == 0 { before } else { &hands[i - 1].controls };
         let found = |name: String, act: Option<Act>| Found {
             act,
             sent: BTreeMap::new(),
@@ -157,11 +157,12 @@ fn collect<G: Game>(hands: &[&Hands<G>], wanted: Range<usize>, before: &Controls
             }
             let mut one = found(controls.name_of(&act), Some(act.clone()));
             one.input.bound = controls.bound(&act);
-            one.last += hands[i + 1..].iter().take_while(|(later, _)| later.goes_on(&act, controls)).count();
+            one.last += hands[i + 1..].iter().take_while(|later| later.controls.goes_on(&act, controls)).count();
             // A stick needs some ticks for its way.
             let farther =
                 |most: [f64; 2], one: Option<[f64; 2]>| one.map(|one| if one[0] > most[0] { one } else { most });
-            one.dead = hands[i..=one.last].iter().map(|(later, _)| later.too_little(&act)).try_fold([0.; 2], farther);
+            one.dead =
+                hands[i..=one.last].iter().map(|later| later.controls.too_little(&act)).try_fold([0.; 2], farther);
             let shadow = notes.keys.iter().find(|(name, _)| act == Act::Name(name.clone()));
             one.input.hints.extend(shadow.map(|(_, taken)| {
                 format!(
@@ -179,7 +180,7 @@ fn collect<G: Game>(hands: &[&Hands<G>], wanted: Range<usize>, before: &Controls
             one.page = notes.page.clone().filter(|_| has_key(&act));
             all.push(one);
         }
-        for (k, command) in waiting.iter().enumerate().filter(|(k, _)| !own.contains(k)) {
+        for (k, command) in commands.iter().enumerate().filter(|(k, _)| !own.contains(k)) {
             let name = format!("send {}", variant(command).unwrap_or_else(|| line(&command.to_value())));
             // Many scripts send one in every tick.
             let known = all.iter_mut().rev().find(|one| one.input.name == name && one.last + 1 == i);
@@ -201,8 +202,8 @@ fn collect<G: Game>(hands: &[&Hands<G>], wanted: Range<usize>, before: &Controls
 
 impl Found {
     /// The hands of a tick without this.
-    fn without<G: Game>(&self, i: usize, (controls, waiting): &Hands<G>, before: &Controls) -> Hands<G> {
-        let mut controls = controls.clone();
+    fn without<G: Game>(&self, i: usize, hands: &Hands<G>, before: &Controls) -> Hands<G> {
+        let mut controls = hands.controls.clone();
         match &self.act {
             Some(act) if i <= self.last => controls.undo(act, before),
             Some(act) if i == self.last + 1 => controls.undo_end(act),
@@ -212,8 +213,13 @@ impl Found {
             controls.undo(&Act::Text, before);
         }
         let own = self.sent.get(&i).cloned().unwrap_or_default();
-        let rest = waiting.iter().enumerate().filter(|(k, _)| !own.contains(k));
-        (controls, rest.map(|(_, command)| command.clone()).collect())
+        let rest = hands.commands.iter().enumerate().filter(|(k, _)| !own.contains(k));
+        Hands {
+            controls,
+            commands: rest.map(|(_, command)| command.clone()).collect(),
+            #[cfg(feature = "mods")]
+            mods: hands.mods.clone(),
+        }
     }
 }
 
@@ -527,8 +533,7 @@ impl<G: Game> Twin<G> {
     }
     fn go(&mut self, i: usize, hands: Option<&Hands<G>>) {
         if let Some(hands) = hands {
-            let (controls, waiting) = self.found.without::<G>(i, hands, &self.before);
-            self.without.take_over(controls, waiting);
+            self.found.without(i, hands, &self.before).give(&mut self.without);
         }
         self.without.step();
     }
@@ -551,7 +556,7 @@ impl<G: Game> Twin<G> {
         let Some(own) = &self.without.heeded else { return Ok(()) };
         let input = &mut self.found.input;
         if let Some(act) = &self.found.act {
-            let controls = &self.first[0].0;
+            let controls = &self.first[0].controls;
             let asked = controls.asked(act, &heeded.heard);
             if *i <= self.found.last {
                 if heeded.heard.text && self.found.typed.contains(i) && !input.asked.iter().any(|name| name == "text") {
@@ -628,8 +633,8 @@ impl<G: Game> Twin<G> {
         }
         let [mut with, mut without] = [self.without.copy()?, self.without.copy()?];
         let [first, plain] = self.first.clone();
-        with.take_over(first.0, first.1);
-        without.take_over(plain.0, plain.1);
+        first.give(&mut with);
+        plain.give(&mut without);
         for _ in 0..TRIED {
             with.step();
             without.step();
@@ -646,7 +651,7 @@ impl<G: Game> Twin<G> {
     /// Where the way of the input ends.
     fn end(mut self, first: u64) -> Input {
         self.found.input.tick = first + self.found.at as u64;
-        let (controls, act) = (&self.first[0].0, self.found.act.as_ref());
+        let (controls, act) = (&self.first[0].controls, self.found.act.as_ref());
         let little = self.is_little();
         let mut input = self.found.input;
         let is_sent = !input.commands.is_empty() || !self.found.sent.is_empty();
@@ -747,7 +752,7 @@ pub(super) fn look<G: Game>(
 ) -> Result<Trace> {
     let count = stretch.hands.len();
     // What the hands have done since, such as to let a key go. The next tick would see it.
-    let next = live.map(|live| (live.controls.clone(), live.waiting().to_vec()));
+    let next = live.map(Hands::before);
     let hands: Vec<&Hands<G>> = stretch.hands.iter().copied().chain(&next).collect();
     // The tick of the first hands.
     let first = stretch.start.tick.0 + 1;
@@ -758,7 +763,7 @@ pub(super) fn look<G: Game>(
     let known: Vec<(usize, &Session<G>)> =
         stretch.copies.iter().copied().chain(live.map(|live| (count, live))).collect();
     let sure = known.iter().map(|(at, _)| *at).find(|at| (wanted.end..=wanted.end + SURE).contains(at));
-    let calm = hands.first().map_or_else(|| start.controls.clone(), |(controls, _)| controls.calm());
+    let calm = hands.first().map_or_else(|| start.controls.clone(), |hands| hands.controls.calm());
     let before = before.unwrap_or(&calm);
     let mut found = collect::<G>(&hands, wanted.clone(), before);
     let mut done: Vec<(usize, Input)> = Vec::new();
@@ -803,12 +808,12 @@ pub(super) fn look<G: Game>(
         let now = hands.get(i).copied();
         for (k, one) in coming.get_mut(i).into_iter().flat_map(std::mem::take) {
             let Some(now) = now else { continue };
-            let before = if i == 0 { before } else { &hands[i - 1].0 };
+            let before = if i == 0 { before } else { &hands[i - 1].controls };
             twins.push((k, Twin::new(one, &session, now, before, wanted.end)?));
         }
         // After the last of them the hands stay as they are.
-        if let Some((controls, waiting)) = now {
-            session.take_over(controls.clone(), waiting.clone());
+        if let Some(hands) = now {
+            hands.clone().give(&mut session);
         }
         session.step();
         if wanted.contains(&i) {
@@ -864,7 +869,7 @@ pub(super) fn look<G: Game>(
         idle: None,
     };
     if trace.inputs.is_empty() {
-        let held = hands.get(wanted.start).map(|(controls, _)| controls.fingers()).unwrap_or_default();
+        let held = hands.get(wanted.start).map(|hands| hands.controls.fingers()).unwrap_or_default();
         trace.idle = Some(match held.is_empty() {
             true => "nothing was pressed or sent in these ticks".into(),
             false => {

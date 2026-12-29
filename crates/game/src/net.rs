@@ -35,6 +35,8 @@ mod play;
 pub use play::{NetPlay, Network, Stats};
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod trial;
+#[cfg(feature = "voice")]
+pub(crate) mod voice;
 
 /// A multiplayer game's entry point. In development this also handles `agentengine net test`
 /// in a separate, short-lived process. It never starts a server for a test.
@@ -46,6 +48,17 @@ pub fn run<G: Multiplayer>() {
     crate::run::<G>();
 }
 
+/// How one listener hears another player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hears {
+    /// Send no voice to this listener.
+    No,
+    /// Heard everywhere.
+    Plain,
+    /// At the entity's place.
+    At(agentengine_world::Entity),
+}
+
 /// What crosses the connection. Keep player identity out of `Input`. The host supplies it.
 /// Even the player at the host uses these methods instead of [`Game::controls`].
 pub trait Multiplayer: Game {
@@ -53,6 +66,11 @@ pub trait Multiplayer: Game {
     const PROTOCOL: u32 = 1;
     /// Change this when the movement function or other simulation rules change.
     const RULES: &'static str = "1";
+
+    /// When voice is enabled, who may hear a speaker and where they sound.
+    fn hears(&self, _speaker: PeerId, _listener: PeerId) -> Hears {
+        Hears::Plain
+    }
 
     /// Handle local menu actions and shortcuts before input sampling. Use a registered request
     /// for a gameplay action. A local command is never a command for the host by itself.
