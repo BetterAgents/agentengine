@@ -619,7 +619,7 @@ impl Host<dyn AnyGame> {
         self.session.read_bindings();
         self.composer.library.reload();
         if let Graphics::Open(painter) = &mut self.graphics
-            && let Err(fault) = painter.reload(&self.composer.stage.scene)
+            && let Err(fault) = painter.reload(&self.composer.stage.scene, &self.composer.library)
         {
             faults.push(fault);
         }

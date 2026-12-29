@@ -199,6 +199,21 @@ mod tests {
     }
 
     #[test]
+    fn a_box_with_a_surface_function_has_the_plain_color() {
+        let mut world = World::new();
+        let grid = world.spawn("grid");
+        world.with(grid, crate::Probes::default());
+        let color = Color::rgb(1., 0., 0.5);
+        let own = Material { shader: Some("lava".into()), ..Material::color(color) };
+        let mark = BlocksLight { size: Some(Vec3::ONE), color: None };
+        let one = world.spawn("one");
+        world.with(one, mark).with(one, own);
+        let (all, faults) = collected(&world, &Places::default(), 1.);
+        assert!(faults.is_empty(), "{faults:?}");
+        assert_eq!(all[0].color, color.srgb_to_linear().to_array()[..3]);
+    }
+
+    #[test]
     fn invalid_boxes_name_their_entity_and_explain_the_fix() {
         let mut world = World::new();
         let grid = world.spawn("grid");

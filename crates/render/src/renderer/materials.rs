@@ -3,7 +3,7 @@
 pub(super) mod rows;
 
 use super::batch::Batch;
-use crate::{Blend, Cull, Depth, Format, Pixels, Range, ShaderState, Texture as Image, TextureKind, Uniform};
+use crate::{Blend, Cull, Depth, Format, Function, Pixels, Range, ShaderState, Texture as Image, TextureKind, Uniform};
 use agentengine_core::{Fault, Result, jobs};
 use agentengine_gpu::{Entry, Gpu, Pipeline, Pipelines, Stage, wgpu::*};
 use bytemuck::{Pod, Zeroable};
@@ -12,7 +12,7 @@ use naga::valid::ModuleInfo;
 use std::{
     collections::HashMap,
     num::NonZeroU64,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -234,15 +234,29 @@ pub struct Kind {
     hash: std::sync::OnceLock<u64>,
 }
 
+/// Where the text of a shader is. That of a surface function has the name of the function alone.
+fn file_of(shaders: &Path, name: &str) -> PathBuf {
+    shaders.join(Function::named(name).unwrap_or(name)).with_extension("wgsl")
+}
+
 impl Kind {
-    pub(super) fn new(gpu: &Gpu, folder: &Path, name: &str, registered: Option<&crate::Shader>) -> Result<Self> {
-        let path = folder.join(name).with_extension("wgsl");
+    pub(super) fn new(
+        gpu: &Gpu,
+        folder: &Path,
+        name: &str,
+        registered: Option<&crate::Shader>,
+        functions: &[Function],
+    ) -> Result<Self> {
+        let path = file_of(folder, name);
         let fault = |cause: &str| Fault::new(cause).at(path.display().to_string(), 0);
         let registered = registered.filter(|s| s.path.as_ref() == Some(&path));
         let (text, state, module, info) = if let Some(shader) = registered {
             (shader.source.clone().into(), shader.state.clone(), shader.module.clone(), shader.info.clone())
         } else {
-            let loaded = agentengine_gpu::reflect(&path)?;
+            let loaded = match Function::named(name) {
+                Some(own) => functions.iter().find(|f| f.name() == own).ok_or_else(|| unloaded(name))?.whole(folder)?,
+                None => agentengine_gpu::reflect(&path)?,
+            };
             let state = ShaderState::parse(&loaded.source).map_err(|e| {
                 let line = e.line;
                 e.at(path.display().to_string(), line)
@@ -1469,7 +1483,7 @@ struct Part {
 }
 impl Part {
     fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]], invariant: bool) -> Result<Self> {
-        let path = || shaders.join(&kind.name).with_extension("wgsl").display().to_string();
+        let path = || file_of(shaders, &kind.name).display().to_string();
         let mut module = agentengine_gpu::settled(&kind.module, pipelines);
         if invariant {
             super::motion::repeat::positions(&mut module)?;
@@ -1522,7 +1536,7 @@ impl Draft {
         mut ready: Option<&mut impl Iterator<Item = Entry>>,
     ) -> Result<()> {
         for (name, file, recipe) in &self.recipes {
-            let path = shaders.join(file).with_extension("wgsl");
+            let path = file_of(shaders, file);
             let recipe = recipe.clone();
             if let Some(part) = self.part(file) {
                 let count = 1 + usize::from(recipe.pixels());
@@ -1746,6 +1760,8 @@ pub(super) struct Programs {
     pub sealed: bool,
     pub cell_fade: bool,
     sources: HashMap<String, Kind>,
+    /// The surface functions of the game. Each one is anticipated.
+    functions: Arc<[Function]>,
     /// General pipelines for things that can appear after a view has loaded.
     anticipated: Vec<String>,
     pub(super) loaded: HashMap<TargetKey, Materials>,
@@ -1806,6 +1822,7 @@ impl Programs {
             mirrors: self.mirrors.clone(),
             focus: self.focus.for_samples(samples),
             sources: self.sources.clone(),
+            functions: self.functions.clone(),
             anticipated: self.anticipated.clone(),
             loaded: self
                 .loaded
@@ -1895,6 +1912,20 @@ impl Programs {
         }
         Ok(())
     }
+    pub fn set_functions(&mut self, all: Vec<Function>) -> Result<()> {
+        Function::check_all(&all)?;
+        self.functions = all.into();
+        Ok(())
+    }
+    /// Those that came since the last target was made. Nobody has to know which ones a scene uses.
+    fn anticipate_functions(&mut self, gpu: &Gpu, shaders: &Path) -> Result<()> {
+        if !self.sealed {
+            for function in self.functions.clone().iter() {
+                self.anticipate(gpu, shaders, &Function::shader(function.name()))?;
+            }
+        }
+        Ok(())
+    }
     fn sources(&mut self, gpu: &Gpu, shaders: &Path, names: &[&str], registry: Option<&crate::Shaders>) -> Result<()> {
         let missing: Vec<_> = names.iter().copied().filter(|name| !self.sources.contains_key(*name)).collect();
         if self.sealed && !missing.is_empty() {
@@ -1902,7 +1933,7 @@ impl Programs {
         }
         let missing: std::collections::BTreeSet<_> = missing.into_iter().collect();
         for k in jobs::map(&Vec::from_iter(missing), |name| {
-            Kind::new(gpu, shaders, name, registry.and_then(|r| r.get(name)))
+            Kind::new(gpu, shaders, name, registry.and_then(|r| r.get(name)), &self.functions)
         }) {
             let kind = k?;
             self.sources.insert(kind.name.clone(), kind);
@@ -1917,6 +1948,7 @@ impl Programs {
         skins: &mut super::skin::Skins,
         sets: &[(super::Quality, &crate::Preload)],
     ) -> Result<Recipes> {
+        self.anticipate_functions(gpu, shaders)?;
         let mut targets: Vec<(TargetKey, Vec<ShaderRecipe>)> = vec![];
         let mut first = None;
         for (quality, set) in sets {
@@ -1998,9 +2030,12 @@ impl Programs {
         Ok(first.unwrap_or_default())
     }
     pub fn reload(&self, gpu: &Gpu, shaders: &Path, layouts: &Layouts) -> Result<Self> {
-        let mut out = Self { cell_fade: self.cell_fade, ..Self::default() };
+        let mut out = Self { cell_fade: self.cell_fade, functions: self.functions.clone(), ..Self::default() };
         out.prepare_clouds(gpu, shaders, self.cloud_shadow.is_some())?;
-        for name in &self.anticipated {
+        // A function can be gone since.
+        let is_there =
+            |name: &str| Function::named(name).is_none_or(|own| self.functions.iter().any(|f| f.name() == own));
+        for name in self.anticipated.iter().filter(|name| is_there(name)) {
             out.anticipate(gpu, shaders, name)?;
         }
         if self.smooth.is_some() {
@@ -2016,7 +2051,7 @@ impl Programs {
             let keys = loaded
                 .kinds
                 .iter()
-                .filter(|k| k.base)
+                .filter(|k| k.base && is_there(&k.name))
                 .map(|k| (k.name.as_str(), k.constants.clone()))
                 .collect::<Vec<_>>();
             out.sources(gpu, shaders, &keys.iter().map(|k| k.0).collect::<Vec<_>>(), None)?;
@@ -2051,6 +2086,7 @@ impl Programs {
         let names: Vec<_> =
             loaded.kinds.iter().filter(|k| k.base && k.constants.is_empty()).map(|k| k.name.clone()).collect();
         let requested = names.iter().map(|n| (n.as_str(), vec![])).collect::<Vec<_>>();
+        self.anticipate_functions(gpu, shaders)?;
         self.smoothing(gpu, shaders)?;
         self.prepare_clouds(gpu, shaders, env.cloud_shadows)?;
         if env.spread().is_some() {
@@ -2115,6 +2151,7 @@ impl Programs {
         if !self.open(key)? {
             return Ok(());
         }
+        self.anticipate_functions(gpu, shaders)?;
         let missing = self.missing(key, requested);
         self.compile(gpu, shaders, layouts, vec![(key, missing)])
     }
