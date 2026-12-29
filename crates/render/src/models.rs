@@ -492,8 +492,8 @@ fn apply_palette(
         }
     }
     alternate.retain(|&(s, i), row| *row != bends[s].row(i));
-    if !ties.is_empty() && redistributed.iter().flatten().any(|&changed| changed) {
-        keep_winners(bends, bindings, alternate, ties, &mut redistributed);
+    if redistributed.iter().flatten().any(|&changed| changed) {
+        keep_winners(bends, bindings, alternate, &mut redistributed);
     }
     redistributed
 }
@@ -547,19 +547,16 @@ fn keep_edges(
     }
 }
 
-// A callback can copy a cooked row, rounding residual included. Comparing
-// just the newly written copy again can pick a different hemisphere.
-fn keep_winners(
-    bends: &[Bends],
-    bindings: &[u16],
-    alternate: &Alternates,
-    ties: &[Ties],
-    redistributed: &mut [Vec<bool>],
-) {
+// Even a unique source winner can round below another joint. A callback
+// copying that cooked row must keep its pivot, whether or not the source tied.
+fn keep_winners(bends: &[Bends], bindings: &[u16], alternate: &Alternates, redistributed: &mut [Vec<bool>]) {
     let dual = |(s, i)| alternate.get(&(s, i)).copied().unwrap_or_else(|| bends[s].row(i));
     let mut first = HashSet::new();
-    for &Ties { at: (s, i), .. } in ties {
-        if !redistributed[s][i] {
+    for (s, flags) in redistributed.iter().enumerate() {
+        for (i, &changed) in flags.iter().enumerate() {
+            if changed {
+                continue;
+            }
             let row = dual((s, i));
             let (_, w) = row.slots();
             if w[1..].iter().any(|&v| v > w[0]) {
@@ -567,10 +564,13 @@ fn keep_winners(
             }
         }
     }
-    if !first.is_empty() {
-        for &Ties { at: (s, i), .. } in ties {
-            if redistributed[s][i] && first.contains(&binding_parts(dual((s, i)), bindings)) {
-                redistributed[s][i] = false;
+    if first.is_empty() {
+        return;
+    }
+    for (s, flags) in redistributed.iter_mut().enumerate() {
+        for (i, changed) in flags.iter_mut().enumerate() {
+            if *changed && first.contains(&binding_parts(dual((s, i)), bindings)) {
+                *changed = false;
             }
         }
     }
@@ -1931,6 +1931,38 @@ fn skin_groups_a_common_output_can_copy_a_cooked_residual() -> Result<()> {
     eprintln!("same cooked residual {weights:?}, pivots {pivots:?}, 1 mm edge now {edge} m");
     assert_eq!(pivots, [0, 0]);
     assert!((edge - 0.001).abs() < 1e-7);
+    Ok(())
+}
+
+#[test]
+fn skin_groups_an_untied_row_can_copy_a_cooked_residual() -> Result<()> {
+    let model = pivot_model(false)?;
+    let surface = &model.meshes[0].surfaces[0];
+    assert!(model.tied_quartets(surface, &model.joints()).next().is_none());
+    let weights = model.influences(surface)[0].1;
+    assert_eq!(weights, [16383., 16384., 16384., 16384.].map(|w| w / 65535.));
+    for limit in [4, 8] {
+        let copy = |_: Vec3, _: &mut [u16], w: &mut [f32]| w[..4].copy_from_slice(&weights);
+        let suit = ordered_palette(&model, limit, &copy)?;
+        let (ends, edge) = turned_edge(&model, &suit)?;
+        let own = &suit.surfaces()[0];
+        assert_eq!(own.more.is_empty(), limit == 4);
+        assert_eq!(own.joints[ends[0]], own.joints[ends[1]]);
+        assert_eq!(own.weights[ends[0]], own.weights[ends[1]]);
+        let pivots = ends.map(|i| suit.0.pivot(0, i));
+        eprintln!("{limit} influences, untied rows {weights:?}, pivots {pivots:?}, 1 mm edge now {edge} m");
+        assert_eq!(pivots, [0, 0]);
+        assert!((edge - 0.001).abs() < 1e-7);
+
+        // A different authored weight must still be able to change the winner.
+        let different = ordered_palette(&model, limit, &|p, j, w| {
+            copy(p, j, w);
+            if p.x > 0. {
+                w[1] = f32::from_bits(w[1].to_bits() + 1);
+            }
+        })?;
+        assert_eq!(ends.map(|i| different.0.pivot(0, i)), [0, 1]);
+    }
     Ok(())
 }
 
