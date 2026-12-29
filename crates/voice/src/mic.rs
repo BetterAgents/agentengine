@@ -291,7 +291,7 @@ impl Cpal {
         if mono.is_empty() {
             return Ok((0, false));
         }
-        let missed = missed && matches!(self.state, DeviceState::Live(..));
+        let stalled = missed && matches!(self.state, DeviceState::Live(..));
         match self.state {
             DeviceState::Denied => return Ok((0, false)),
             DeviceState::Retry(next) if Instant::now() < next => return Ok((0, false)),
@@ -327,14 +327,21 @@ impl Cpal {
         // event, never a concurrent disconnection or permission revocation.
         let missed = match input.failed.compare_exchange(XRUN, 0, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => true,
-            Err(0) => missed,
+            Err(0) => stalled,
             Err(DENIED) => return Err(self.failed(ErrorKind::PermissionDenied.into())),
             Err(_) => return Err(self.failed(ErrorKind::DeviceNotAvailable.into())),
         };
         let (count, dropped) = (input.read)(mono, missed);
-        if count != 0 || dropped {
+        // Do not mistake repeated overruns for working capture. A worker
+        // returning from a stall gets a fresh interval after the flush.
+        if count != 0 || (stalled && dropped) {
             *last = Instant::now();
         } else if last.elapsed() >= Duration::from_secs(1) {
+            if dropped {
+                return Err(
+                    self.failed(Error::with_message(ErrorKind::Xrun, "input keeps overrunning the capture buffer"))
+                );
+            }
             return Err(self.failed(ErrorKind::DeviceNotAvailable.into()));
         }
         Ok((count, missed || dropped))
@@ -374,6 +381,7 @@ fn device_fault(name: &str, error: Error) -> Fault {
     let fix = match error.kind() {
         ErrorKind::PermissionDenied => "allow microphone access in the system privacy settings and re-enable voice",
         ErrorKind::DeviceBusy => "close other programs using the microphone or choose another input",
+        ErrorKind::Xrun => "reduce the microphone buffer size or choose another input",
         ErrorKind::UnsupportedConfig => "select a microphone with an uncompressed PCM input format",
         _ => "reconnect the microphone or choose an available input",
     };
@@ -531,7 +539,10 @@ where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    let capacity = (rate.rate as usize).div_ceil(10) * channels;
+    // Leave space for a 1024-frame callback and the partial 10 ms block
+    // preceding it. At 8 kHz the usual 100 ms alone holds only 800 frames.
+    let hz = rate.rate as usize;
+    let capacity = hz.div_ceil(10).max(1024 + hz.div_ceil(100)) * channels;
     let (mut send, mut ring) = RingBuffer::new(capacity);
     let overrun = Arc::new(AtomicBool::new(false));
     let lost = overrun.clone();

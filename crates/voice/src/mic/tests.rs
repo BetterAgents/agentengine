@@ -262,8 +262,55 @@ fn talk_partial_callbacks_form_one_contiguous_capture_block() {
 }
 
 #[test]
+fn talk_recurring_1024_frame_callbacks_at_8_khz_keep_every_sample() {
+    let (mut record, mut next) = buffer(2, Resample::new(8000).unwrap());
+    let mut mono = [0.; 480];
+    let mut samples = 0;
+    for i in 1..=10 {
+        let level = i as f32 / 16.;
+        record(&[level; 2 * 1024]);
+        // 128 ms callbacks leave a different fraction of a 10 ms block
+        // pending each time. Include the longest remainder before wrap.
+        while samples + 480 <= i * 1024 * 6 {
+            assert_eq!(next(&mut mono, false), (480, false));
+            assert_eq!(mono[479], level);
+            samples += 480;
+        }
+        assert_eq!(next(&mut mono, false), (0, false));
+    }
+    assert_eq!(samples, 10 * 1024 * 6);
+}
+
+#[test]
+fn talk_recovers_after_a_full_low_rate_ring_and_reports_persistent_overruns() {
+    let (mut record, read) = buffer(1, Resample::new(8000).unwrap());
+    let input =
+        Input { name: "test".into(), id: "test".into(), play: Box::new(|| Ok(())), failed: Arc::default(), read };
+    let mut mic = Cpal::default();
+    let mut mono = [0.; 480];
+    record(&[0.25f32; 1024]);
+    let first = mic.read_block_with(&mut mono, false, |_| ready(Ok(input))).unwrap();
+    assert_eq!(first, (480, false));
+    assert_eq!(mono, [0.25; 480]);
+    // A second callback without enough intervening reads is a real gap.
+    record(&[0.75; 1024]);
+    assert_eq!(mic.read_block_with(&mut mono, false, unexpected).unwrap(), (0, true));
+    record(&[-0.5; 80]);
+    assert_eq!(mic.read_block_with(&mut mono, false, unexpected).unwrap(), (480, false));
+    assert_eq!(mono, [-0.5; 480]);
+
+    // Dropped samples alone must not refresh the last successful read.
+    let DeviceState::Live(_, last) = &mut mic.state else { panic!() };
+    *last -= Duration::from_secs(2);
+    record(&[0.75; 2048]);
+    let fault = mic.read_block_with(&mut mono, false, unexpected).unwrap_err();
+    assert!(fault.cause.contains("test") && fault.fix.contains("buffer"), "{fault:?}");
+    assert!(matches!(mic.state, DeviceState::Retry(_)));
+}
+
+#[test]
 fn talk_discards_stale_input_and_filter_history_after_missed_steps_and_overruns() {
-    for hz in [11025, 44100, 48000, 96000] {
+    for hz in [8000, 11025, 44100, 48000, 96000] {
         for missed in [false, true] {
             let (mut record, mut next) = buffer(2, Resample::new(hz).unwrap());
             let mut block = [0.; 480];
@@ -272,9 +319,9 @@ fn talk_discards_stale_input_and_filter_history_after_missed_steps_and_overruns(
             assert_eq!(next(&mut block, false), (480, false));
             assert!(block[479] > 0.49);
 
-            // A stall can leave a partial callback or a full 100 ms ring
+            // A stall can leave a partial callback or a full input ring
             // followed by dropped frames, even across the end of the ring.
-            let pending = if missed { 3 * frames + 1 } else { (hz as usize).div_ceil(10) + 1 };
+            let pending = if missed { 3 * frames + 1 } else { 16 * frames };
             record(&vec![0.75; 2 * pending]);
             assert_eq!(next(&mut block, missed), (0, true));
             assert_eq!(next(&mut block, false), (0, false));
