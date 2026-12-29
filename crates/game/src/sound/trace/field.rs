@@ -17,6 +17,8 @@ pub(super) struct Field {
     /// Rays from the ear that came down on this side first.
     pub begun: u32,
     landed: u32,
+    /// Metres of the whole legs that ended on this side.
+    flown: f32,
     /// Metres on this side, and how often a ray left it for the other one, or for the sky.
     pub length: f32,
     pub crossed: u32,
@@ -36,6 +38,7 @@ impl Field {
     pub fn add(&mut self, pass: &Self, n: usize) {
         self.begun += pass.begun;
         self.landed += pass.landed;
+        self.flown += pass.flown;
         self.length += pass.length;
         self.crossed += pass.crossed;
         self.escaped += pass.escaped;
@@ -54,8 +57,9 @@ impl Field {
         }
     }
 
-    pub fn land(&mut self, keep: [f32; 4]) {
+    pub fn land(&mut self, leg: f32, keep: [f32; 4]) {
         self.landed += 1;
+        self.flown += leg;
         for (k, fraction) in self.kept.iter_mut().zip(keep) {
             *k += fraction;
         }
@@ -109,23 +113,32 @@ impl Fit {
     /// while a door that few rays find joins two slopes.
     fn both(fields: &[Field; 2]) -> [Self; 2] {
         let mut fits = <[Self; 2]>::default();
-        let known = fields.each_ref().map(|field| field.landed > 0 && field.length > 0. && field.first.is_some());
-        let cross = [0, 1].map(|i| if known[i] { SPEED * fields[i].crossed as f32 / fields[i].length } else { 0. });
+        let known = fields.each_ref().map(|field| field.landed > 0 && field.first.is_some());
+        // Behind a low step the rays stay for a millimetre, and there only the proportions matter.
+        let lengths = fields.each_ref().map(|field| field.length.max(1e-3));
+        let cross = [0, 1].map(|i| if known[i] { SPEED * fields[i].crossed as f32 / lengths[i] } else { 0. });
         let begun = fields.each_ref().map(|field| field.begun.max(1) as f32);
         for band in 0..4 {
-            let out: [f32; 2] = std::array::from_fn(|i| {
+            let own: [f32; 2] = std::array::from_fn(|i| {
                 let field = &fields[i];
                 // A ray lost to the sky carries no power back.
                 let keep = field.kept[band] / (field.landed + field.escaped).max(1) as f32;
-                let walls = -real::logf(keep.clamp(1e-6, 1.)) * field.landed as f32 / field.length.max(1e-6);
-                SPEED * (walls + DB * AIR[band]) + cross[i]
+                let walls = -real::logf(keep.clamp(1e-6, 1.)) * field.landed as f32 / lengths[i];
+                SPEED * (walls + DB * AIR[band])
             });
-            // The power on each side changes by what goes out and what the other sends.
-            let middle = (out[0] + out[1]) * 0.5;
+            // The power on each side changes by what goes out and what the other sends. One side can lose it a
+            // million times as fast as the other, so no small loss may come from the difference of two large ones.
+            let out = [0, 1].map(|i| own[i] + cross[i]);
             let root = ((out[0] - out[1]).powi(2) * 0.25 + cross[0] * cross[1]).sqrt();
-            let losses = [(middle - root).max(1e-3), middle + root];
+            let fast = (out[0] + out[1]) * 0.5 + root;
+            let losses = [((own[0] * out[1] + cross[0] * own[1]) / fast).max(1e-3), fast];
+            // What the fast loss is more than that of each side.
+            let more = [0, 1].map(|i| {
+                let wide = fast - out[0].min(out[1]);
+                if out[i] <= out[1 - i] { wide } else { cross[0] * cross[1] / wide.max(1e-6) }
+            });
             if band == 1 && known[1] {
-                let back = cross[0] / (out[0] - losses[0]).max(1e-6);
+                let back = cross[0] / more[1].max(1e-6);
                 fits[1].one_way = ((1. - back) / (1. + back)).max(0.);
             }
             for i in 0..2 {
@@ -133,12 +146,12 @@ impl Fit {
                 if !known[i] || field.total[band] <= 0. {
                     continue;
                 }
-                let change = out[i] * begun[i] - cross[1 - i] * begun[1 - i];
-                let slow = if root > 1e-6 { (losses[1] * begun[i] - change) / (2. * root) } else { begun[i] };
+                let slow = more[i] * begun[i] + cross[1 - i] * begun[1 - i];
+                let slow = if root > 1e-6 { slow / (2. * root) } else { begun[i] };
                 let shares = [slow, begun[i] - slow];
                 let sum = |of: &dyn Fn(usize) -> f32| of(0) + of(1);
                 fit.first = field.first.unwrap_or(0.);
-                let interval = field.length / field.landed as f32 / SPEED;
+                let interval = field.flown / field.landed as f32 / SPEED;
                 fit.blend = (interval * 3.).clamp(0.01, 0.08);
                 // The mean of the slopes, weighed by all the power that each will have brought.
                 let mean = sum(&|k| shares[k] / losses[k].powi(2)) / sum(&|k| shares[k] / losses[k]);

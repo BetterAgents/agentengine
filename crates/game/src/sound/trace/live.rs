@@ -23,7 +23,7 @@ const REST: f32 = 0.25;
 /// Metres after which the ear is at another place, and in one picture so many that nobody has walked there.
 const STEP: f64 = 1.;
 const LEAP: f64 = 10.;
-/// Seconds for which the next room stays when nobody could ask its door.
+/// Seconds for which the next room stays when nobody could ask its door, also if a smaller one could be.
 const HELD: f32 = 0.3;
 
 /// The ear or the next room, and from where it is measured.
@@ -79,7 +79,7 @@ struct Lane {
     heard: Option<Survey>,
     building: Option<(Survey, Receiver<Result<Response>>)>,
     ready: Option<(Survey, Response)>,
-    /// Instead of the filter. It stays while it is about right, because each new one begins silent.
+    /// Instead of the filter, with its level. It stays while it is about right, because each new one begins silent.
     network: Option<Reverb>,
     rest: f32,
     /// Seconds since somebody wanted this place.
@@ -120,16 +120,25 @@ impl Scene {
         self.busy = load > 0.75 || self.busy && load > 0.5;
         self.lanes.retain_mut(|lane| {
             lane.missed += seconds;
-            let next = lane.target.via.is_some() && targets.iter().all(|t| t.via.is_none());
-            if next && lane.missed < HELD && wanted.len() < ROOMS {
-                wanted.push(lane.target.answer);
-                targets.push(lane.target);
-            } else if targets.iter().any(|t| t.answer.whose == lane.target.answer.whose) {
+            let whose = lane.target.answer.whose;
+            if targets.iter().any(|t| t.answer.whose == whose) {
                 lane.missed = 0.;
-            } else {
+                return true;
+            }
+            // The ear may have gone into it. Otherwise it stays, and a smaller room whose door is known waits.
+            if lane.target.via.is_none() || lane.missed >= HELD || targets.iter().any(|t| t.room == whose) {
                 return false;
             }
-            true
+            if let Some(other) = targets.iter().position(|t| t.via.is_some()) {
+                let other = targets.remove(other).answer.whose;
+                wanted.retain(|answer| answer.whose != other);
+            }
+            let free = wanted.len() < ROOMS;
+            if free {
+                wanted.push(lane.target.answer);
+                targets.push(lane.target);
+            }
+            free
         });
         for target in &targets {
             if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.target.answer.whose == target.answer.whose) {
@@ -173,7 +182,7 @@ impl Scene {
                 (info.plays, info.length, info.limited) = ("scene", response.seconds(), response.limited());
                 response.with_level(answer.level).ok().map(Place::Response)
             }
-            (_, None) => lane.network.map(|own| network(own, answer.level)),
+            (_, None) => lane.network.map(Place::Network),
         };
         Some((place, info))
     }
@@ -220,7 +229,7 @@ impl Lane {
             }
         }
         let Some(new) = self.heard.as_ref().filter(|new| new.audible()) else { return };
-        let fit = new.fit();
+        let fit = new.fit(self.target.answer.level);
         // While a filter plays, the network can follow without a sound.
         let free = if busy { self.rest <= 0. } else { self.ready.is_some() };
         if self.network.is_none_or(|old| free && !alike(&old, &fit)) {
@@ -286,20 +295,21 @@ impl Survey {
     }
 
     /// A delay network that is about like it, until the filter is ready or while the mixer is too busy for one.
-    fn fit(&self) -> Reverb {
+    fn fit(&self, level: f32) -> Reverb {
         let base = Reverb::HALL.sized(self.size);
         let early = self.early.iter().map(|tap| tap.gain[1].powi(2)).sum::<f32>().sqrt();
         let [low, a, b, high] = self.decay;
         let decay = [low, (a + b) * 0.5, high].map(|t| t.clamp(0.05, 30.));
-        Reverb { decay, early: early.min(4.), late: steady(&self.energy).sqrt().min(4.), ..base }
+        let late = steady(&self.energy).sqrt();
+        Reverb { decay, early: (early * level).min(4.), late: (late * level).min(4.), ..base }
     }
 }
 
-/// Whether nobody would hear the difference well enough to want a new network for it.
+/// Whether nobody would hear the difference well enough to want a new network for it. The size comes from
+/// six rays, which a pillar in the way changes, and counts for little next to the rest.
 fn alike(old: &Reverb, new: &Reverb) -> bool {
     let near = |a: f32, b: f32, most: f32| a.max(0.01) < b.max(0.01) * most && b.max(0.01) < a.max(0.01) * most;
-    let decays = old.decay.iter().zip(&new.decay);
-    decays.chain(old.size.iter().zip(&new.size)).all(|(&a, &b)| near(a, b, 1.4))
+    old.decay.iter().zip(&new.decay).all(|(&a, &b)| near(a, b, 1.4))
         && near(old.early, new.early, 1.6)
         && near(old.late, new.late, 1.4)
 }

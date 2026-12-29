@@ -151,17 +151,22 @@ fn the_ear_has_one_echo_across_rooms_and_the_loudest_gives_the_name() {
         let room = stage.world.get_mut::<Room>(room).unwrap();
         (room.edge, room.level) = (1., level);
     }
+    stage.world.get_mut::<Room>(booth).unwrap().kind = Echo::Underwater;
     let mut lanes = Vec::new();
-    for (x, name) in [(-1., Whose::Room(booth)), (0.1, Whose::Room(hall)), (1., Whose::Room(hall))] {
+    for (x, name, muffled) in [(-1., booth, 0.55..0.65), (0.1, hall, 0.1..0.5), (1., hall, 0.0..0.01)] {
         stage.ear = Vec3::new(x, 1.6, 2.6);
         pictures(&mut stage, 30);
         let own: Vec<_> = exact(&stage).into_iter().filter(|info| info.via.is_none()).collect();
-        assert!(own.len() == 1 && own[0].whose == name, "{x}: {own:?}");
+        assert!(own.len() == 1 && own[0].whose == Whose::Room(name), "{x}: {own:?}");
         lanes.push(own[0].lane);
         let slot = stage.speaker.space.slots.iter().flatten().find(|slot| slot.answer.whose == Whose::Measured(0));
         let answer = slot.unwrap().answer;
         assert!((answer.part - 1.).abs() < 0.01, "{answer:?}");
         assert_eq!((answer.level < 1., answer.level > 0.5), (x > 0., x < 1.), "{x}: {answer:?}");
+        // Under water everything is dull, as with the kinds of room.
+        let place = Place::At(stage.ear);
+        let dull = stage.around(|speaker, around, _, _, _| speaker.space.sends(around, &around.rooms(), place).1);
+        assert!(muffled.contains(&dull), "{x}: {dull}");
     }
     assert!(lanes.iter().all(|lane| *lane == lanes[0]), "{lanes:?}");
 }
@@ -230,9 +235,10 @@ fn half_a_metre_through_a_wall_is_the_other_room() {
 fn overloaded(stage: &mut Stage) -> Option<agentengine_audio::Place> {
     stage.around(|speaker, around, _, library, now| {
         let around = &Around { now: Some(now), ..*around };
-        let (spent, mut wanted) = (Cell::new(0), Vec::new());
+        let (spent, rooms) = (Cell::new(0), around.rooms());
+        let mut wanted = around.answers(&rooms, None);
         let ear = around.head().unwrap().0;
-        let targets = around.scene_targets(&[], &mut wanted, None, ear, 1.);
+        let targets = around.scene_targets(&rooms, &mut wanted, None, ear, 1.);
         let scene = speaker.space.scene.get_or_insert_default();
         let rays = Rays::limited(around, &spent, allowance(1. / 60.));
         scene.work(&rays, ear, (targets, &mut wanted), library, 0.9, 1. / 60.);
@@ -247,6 +253,12 @@ fn a_busy_mixer_keeps_its_network_and_it_is_as_loud_as_the_filter() {
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let (mut stage, _) = chambers(false, EchoMode::Scene);
     stage.ear = Vec3::new(5., 1.6, 5.);
+    // One hall with two marks, and the second is quieter.
+    for (x, level) in [(4., 1.), (14., 0.5)] {
+        let room = stage.at(x, 4., 5.);
+        let size = Some(Vec3::new(10., 8., 20.));
+        stage.world.with(room, Room { size, level, edge: 2., ..Room::default() });
+    }
     let (mut last, mut changes) = (None, 0);
     for i in 0..240 {
         stage.ear.x = 5. + i as f32 * 0.03;
@@ -255,6 +267,7 @@ fn a_busy_mixer_keeps_its_network_and_it_is_as_loud_as_the_filter() {
         last = place;
     }
     assert!(matches!(last, Some(Echo::Network(_))));
+    eprintln!("{changes} networks on a walk");
     assert!(changes <= 3, "{changes} networks in 3.5 s");
 
     let steady = |place: Option<Echo>| {
@@ -324,6 +337,72 @@ fn a_marked_hall_joins_within_half_a_second_and_leaves_with_the_door() {
         assert!(i >= 10 || exact(&stage).len() == 2, "picture {i}");
     }
     assert_eq!(exact(&stage).len(), 1);
+}
+
+/// With a hall behind one door and a closet behind the other, the hall is heard, also if the rays do for only one.
+#[test]
+fn the_larger_of_two_rooms_stays_the_next_one() {
+    let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut lost = Vec::new();
+    for rays in [4, 5, 9] {
+        let (mut stage, panel) = chambers(true, EchoMode::Scene);
+        slide(&mut stage, panel, OPEN);
+        // The far side of the booth is open to a closet, and its door is the first in the scene.
+        let side = Vec3::new(-2., 1.3, 5.05);
+        let side = stage.world.all::<Transform>().find(|(_, at)| at.position.distance_to(side) < 0.01).unwrap().0;
+        slide(&mut stage, side, 50.);
+        let closet = stage.at(-2., 1.3, 6.);
+        stage.world.with(closet, Room { size: Some(Vec3::new(4., 2.6, 2.)), edge: 0., ..Room::default() });
+        stage.world.rename(closet, "closet");
+        let first = stage.world.find("entrance").unwrap();
+        let second = stage.world.spawn("second");
+        let mut opening = stage.world.get::<crate::Opening>(first).unwrap().clone();
+        let at = *stage.world.get::<Transform>(first).unwrap();
+        stage.world.with(second, at).with(second, opening.clone());
+        opening.rooms[1] = "closet".into();
+        stage.world.with(first, Transform::at(Vec3::new(-2., 0., 5.))).with(first, opening);
+        let body = stage.at(0.3, 1., 9.);
+        stage.world.with(body, Collider::cuboid(Vec3::new(0.6, 1.8, 0.6)));
+        let hall = Whose::Room(stage.world.find("hall").unwrap());
+        let lane = |stage: &Stage| {
+            exact(stage).iter().find(|info| info.via.is_some() && info.whose == hall).map(|info| info.lane)
+        };
+        slide(&mut stage, panel, SHUT);
+        pictures(&mut stage, 30);
+        assert!(heard(&stage).iter().any(|info| info.whose == Whose::Room(closet)), "{:?}", heard(&stage));
+        slide(&mut stage, panel, OPEN);
+        pictures(&mut stage, 60);
+        let own = lane(&stage);
+        assert!(own.is_some(), "{:?}", heard(&stage));
+        // What plays in the closet asks for its door, and before the echo does.
+        stage.file("long.wav", wav(RATE, &vec![0; 5 * RATE as usize]));
+        for x in [-3., -2., -1.] {
+            stage.play(Sound::new("long.wav", Vec3::new(x, 1.6, 6.)));
+        }
+        picture(&mut stage);
+        let sky = stage.world.find("sky").unwrap();
+        stage.world.get_mut::<Hearing>(sky).unwrap().rays = rays;
+        let mut stays = |stage: &mut Stage, what, step| {
+            let gone = (0..60).find(|_| {
+                stage.ear.x += step;
+                picture(stage);
+                lane(stage) != own
+            });
+            lost.extend(gone.map(|i| (rays, what, i)));
+        };
+        stays(&mut stage, "on a walk", 0.01);
+        // Somebody steps into the door of the hall, so for a moment only that of the closet is known.
+        slide(&mut stage, body, 3.3);
+        stays(&mut stage, "at a body", 0.);
+        // In the hall it is no next room any more.
+        stage.ear = Vec3::new(3., 1.6, 5.);
+        picture(&mut stage);
+        if lane(&stage).is_some() {
+            lost.push((rays, "inside it", 0));
+        }
+    }
+    eprintln!("lost the hall: {lost:?}");
+    assert!(lost.is_empty(), "{lost:?}");
 }
 
 #[test]
@@ -580,14 +659,22 @@ fn time_scene() {
         slide(&mut stage, panel, OPEN);
         (stage, panel)
     };
-    let cases: [(&str, &dyn Fn() -> (Stage, Entity)); 4] = [
+    let car = || {
+        let (mut stage, mover) = crowded(BOXES[1].1, 0);
+        let hull = stage.at(stage.ear.x, 1.7, stage.ear.z);
+        stage.world.with(hull, Collider::cuboid(Vec3::new(4., 1.6, 2.)));
+        (stage, mover)
+    };
+    let cases: [(&str, &dyn Fn() -> (Stage, Entity)); 5] = [
         ("a small room", &|| crowded(BOXES[0].1, 0)),
         ("a hall", &|| crowded(BOXES[1].1, 0)),
         ("2,000 large colliders", &|| crowded([100., 12., 100.], 2000)),
         ("two marked rooms and a door", &doors),
+        ("a hall from inside a car", &car),
     ];
     for (name, make) in cases {
         for (echo, rate) in [(EchoMode::Kinds, 60.), (EchoMode::Scene, 60.), (EchoMode::Scene, 20.)] {
+            let full = if echo == EchoMode::Scene { allowance(1. / rate) } else { 0 };
             let (mut stage, mover) = make();
             let sky = stage.world.find("sky").unwrap();
             let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
@@ -619,6 +706,13 @@ fn time_scene() {
             let [half, p95, p99, most] = [50, 95, 99, 100].map(|p| samples[(count - 1) * p / 100].0);
             println!(
                 "{name}, {echo:?} at {rate}: mean {mean:.4} ms, p50 {half:.4}, p95 {p95:.4}, p99 {p99:.4}, max {most:.4}, {rays} rays"
+            );
+            // The end of a pass leaves some rays. These pictures sent all they may, 768 at 20 a second.
+            let all: Vec<_> = samples.iter().filter(|one| one.1 == full).map(|one| one.0).collect();
+            println!(
+                "  {} pictures with {full} rays: mean {:.4} ms",
+                all.len(),
+                all.iter().sum::<f64>() / all.len() as f64
             );
         }
     }

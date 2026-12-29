@@ -1283,7 +1283,9 @@ impl Space {
             let inside = *send;
             // Everything that reaches the ear sounds in its room. From another one its own echo comes along.
             *send = slot.part.max(inside * 0.7).clamp(0., 1.);
-            dull = dull.max(slot.answer.dull * slot.part.max(inside));
+            // Of the next room, only what is in it is dull.
+            let next = slot.scene.is_some_and(|info| info.via.is_some());
+            dull = dull.max(slot.answer.dull * if next { inside } else { slot.part.max(inside) });
         }
         (sends, dull)
     }

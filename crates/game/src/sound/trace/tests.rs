@@ -378,17 +378,20 @@ fn four_passes_together_hear_the_hall_as_a_bake_does() {
     assert!(most < 3., "{most} dB");
 }
 
+/// A room of stone with solid boxes in it, each with its middle and its size.
+fn stone(size: [f32; 3], solids: &[([f32; 3], [f32; 3])]) -> Level {
+    let mut level = Level { world: World::new(), physics: Physics::new() };
+    enclosure(&mut level.world, Vec3::ZERO, size.into(), None, "stone", 1.);
+    for (center, size) in solids {
+        wall(&mut level.world, (*center).into(), (*size).into(), "stone");
+    }
+    level.physics.sync(&mut level.world);
+    level
+}
+
 /// Places in one piece, of which the ear sees some side that ends in the middle of the room.
 fn pieces() -> Vec<(&'static str, Level, Vec3, f32, f32)> {
-    let hall = |solids: &[([f32; 3], [f32; 3])], size: [f32; 3]| {
-        let mut level = Level { world: World::new(), physics: Physics::new() };
-        enclosure(&mut level.world, Vec3::ZERO, size.into(), None, "stone", 1.);
-        for (center, size) in solids {
-            wall(&mut level.world, (*center).into(), (*size).into(), "stone");
-        }
-        level.physics.sync(&mut level.world);
-        level
-    };
+    let hall = |solids: &[_], size| stone(size, solids);
     let big = [20., 8., 20.];
     let ear = Vec3::new(10., 1.6, 10.3);
     let step = |i: usize| {
@@ -403,6 +406,7 @@ fn pieces() -> Vec<(&'static str, Level, Vec3, f32, f32)> {
         ("crate", hall(&[([13., 1., 10.], [2.; 3])], big), ear, 3192., 1456.),
         ("pillars", hall(&pillars, big), ear, 3120., 1740.),
         ("table", hall(&[([10., 0.9, 11.5], [3., 0.1, 1.5])], big), ear, 3199.5, 1450.),
+        ("dais", hall(&[([10., 0.0755, 10.], [8., 0.151, 8.])], big), Vec3::new(10., 1.751, 10.3), 3190.3, 1444.8),
         ("L", hall(&[([15., 3., 15.], [10., 6., 10.])], [20., 6., 20.]), Vec3::new(3., 1.6, 16.), 1800., 1080.),
         ("stairs", hall(&steps, [12., 6., 18.]), Vec3::new(6., 1.6, 4.), 1080., 756.),
     ]
@@ -411,22 +415,35 @@ fn pieces() -> Vec<(&'static str, Level, Vec3, f32, f32)> {
 #[test]
 fn what_stands_in_a_room_leaves_its_decay() {
     let (_dir, library) = library("stone = [0.05, 0.05, 0.05, 0.05]");
-    let mut wrong = Vec::new();
+    let (mut wrong, mut empty) = (Vec::new(), None);
     for (name, level, ear, volume, area) in pieces() {
         let expected = 0.161 * volume / (-area * 0.95_f32.ln() + 4. * AIR[1] * 0.2303 * volume);
+        // How much louder than theory it is after 0.3 s, against the empty hall.
+        let theory = -10. * volume.log10() - 60. * 0.287 / expected;
         let [fast, bake] = [false, true].map(|bake| level.at(ear, |a| survey(a, &library, ear, bake).unwrap()));
         let encoded = measured(&fast.energy.late[1]);
+        let louder = f32::from(fast.energy.late[1][8]) * 0.376 - theory;
+        let louder = louder - *empty.get_or_insert(louder);
         eprintln!(
-            "piece {name}: Eyring {expected:.2} s, decay {:.2}, bake {:.2}, encoded {encoded:.2}, from {:?}",
+            "piece {name}: Eyring {expected:.2} s, decay {:.2}, bake {:.2}, encoded {encoded:.2}, {louder:.1} dB, from {:?}",
             fast.decay[1], bake.decay[1], fast.energy.from
         );
         // The late sound comes from all around.
         let points = fast.energy.from.iter().any(|v| v.abs() > 12);
-        if (fast.decay[1] / expected - 1.).abs() > 0.2 || (encoded / expected - 1.).abs() > 0.1 || points {
+        let decays = (fast.decay[1] / expected - 1.).abs() < 0.2 && (encoded / expected - 1.).abs() < 0.1;
+        if !decays || louder.abs() > 3. || points {
             wrong.push(name);
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+    // The floor is just where the space beyond the top of the dais begins, so rounding decides for each ray.
+    let level = stone([20., 8., 20.], &[([10., 0.075, 10.], [8., 0.15, 8.])]);
+    let decays = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|i| {
+        let ear = Vec3::new(7. + 0.5 * i as f32, 1.75, 12.5 - 0.4 * i as f32);
+        level.at(ear, |around| survey(around, &library, ear, false).unwrap().decay[1])
+    });
+    eprintln!("piece dais of 0.15 m: {decays:.2?}");
+    assert!(decays.iter().all(|decay| (decay / 6.69 - 1.).abs() < 0.2), "{decays:?}");
 }
 
 /// Diffuse sound and images have one scale, on which a source is heard with 0.25 / r^2 at r metres.

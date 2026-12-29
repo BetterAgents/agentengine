@@ -38,6 +38,9 @@ struct Panel {
 
 struct Path {
     origin: Vec3,
+    /// Where it left the last surface, without the small step off it. So every crossing counts both ways, also
+    /// where a floor is just behind the plane.
+    left: Vec3,
     way: Vec3,
     // Some while the visibility query for this hit is still due.
     hit: Option<Hit>,
@@ -161,6 +164,7 @@ impl Round {
                 let (way, hit) = self.starts.pop()?;
                 Some(Path {
                     origin: self.ear,
+                    left: self.ear,
                     way,
                     hit: Some(hit),
                     power: [1. / self.count as f32; 4],
@@ -188,14 +192,15 @@ impl Round {
             let point = path.origin + path.way * f64::from(hit.distance);
             let normal = hit.normal.normalized();
             let origin = point + normal * f64::from(OFFSET * ask.metre);
-            // What the ear is in, such as its own car, is not in the way.
-            let visible = ask.wall_between(origin, self.ear).is_none_or(|wall| !wall.parts());
+            // From the ear, because then what it is in, such as its own car, is not in the way.
+            let back = origin - self.ear;
+            let visible = ask.first_hit(self.ear, back, back.length() as f32).is_none();
             let relative = (point - self.ear) / f64::from(ask.metre);
             let from = relative.normalized();
             let distance = relative.length() as f32;
             let leg = hit.distance / ask.metre;
             let keep = surfaces.keep(ask.around.world, hit.entity);
-            let (start, end) = self.near(path.origin, point, ask.metre);
+            let (start, end) = self.near(path.left, point, ask.metre);
             let far = end < 1.;
             // A ray must pass the plane, not just approach it. The first
             // crossing gives the bearing even if the ray then turns many times.
@@ -211,7 +216,7 @@ impl Round {
                 }
                 self.fields[0].crossed += u32::from(within > 0. && far);
                 self.fields[1].crossed += u32::from(within > 0. && start > 0.);
-                self.fields[usize::from(far)].land(keep);
+                self.fields[usize::from(far)].land(leg, keep);
             }
             let field = &mut self.fields[usize::from(far)];
             path.length += leg;
@@ -230,7 +235,7 @@ impl Round {
             }
             path.legs += 1;
             if path.legs < LEGS && path.power.iter().any(|p| *p > 1e-8 / self.count as f32) {
-                path.origin = origin;
+                (path.origin, path.left) = (origin, point);
                 path.far = far;
                 path.way = bounce(&mut self.seed, path.way, normal, ask.flat);
                 self.path = Some(path);
