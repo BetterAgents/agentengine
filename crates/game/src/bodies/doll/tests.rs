@@ -1,4 +1,5 @@
 mod rise;
+mod starts;
 
 use super::*;
 use crate::animation::{Attached, Feet};

@@ -1,9 +1,11 @@
-//! Choosing a standing clip, gathering the limbs and releasing the carrier.
+//! Choosing a standing clip, gathering the limbs and giving the figure back to its clips.
 use super::*;
 use std::collections::BTreeMap;
 
 impl<C> Step<'_, C> {
-    /// Ask a fallen figure to get up when it is at rest and has room.
+    /// Let a fallen figure get up, from its front or its back, as soon as it lies still and has room. It needs a clip
+    /// whose name begins with `rise`. The animator fires `rose` when the figure is under its clips again. While it has
+    /// to stay down, `problem` of its [`Doll`] says why, and it tries again every half second.
     pub fn rise(&mut self, world: &mut World, figure: Entity) {
         let result = {
             let figures = self.base.library.figures_of(world);
@@ -30,122 +32,102 @@ pub(super) fn request_rise(world: &mut World, figures: &animation::Library, figu
             .fix("call limp before rise, or use stand_up for a figure playing a clip")
     };
     let doll = world.get::<Doll>(figure).ok_or_else(missing)?;
-    if matches!(doll.phase, DollPhase::Gathering | DollPhase::Rising) || !doll.clip.is_empty() {
+    if !doll.clip.is_empty() {
         return Ok(());
     }
-    if !matches!(doll.phase, DollPhase::Falling | DollPhase::Lying)
-        || (doll.start.is_none() && doll.limbs.is_empty())
+    if (doll.start.is_none() && !doll.physical())
         || !figures.doll_plan(&animator.model, &animator.graph).is_some_and(|plan| complete(world, figure, doll, plan))
     {
         return Err(missing());
     }
     let name = figures.rise_clip(animator)?;
     if let Some(doll) = world.get_mut::<Doll>(figure) {
-        // A request made with the blow takes effect only after the figure
-        // lies down. Its orientation then decides which clip to use.
+        // Only the side on which it comes to rest decides which clip it is.
         doll.clip = name;
         doll.problem.clear();
     }
     Ok(())
 }
 
-// Place the standing figure with the chosen heading and its hips directly
-// over the physical ones. Include the restored collider when crouching.
+/// Where the carrier stands with its hips over those that lie there, or what is in the way.
 pub(super) fn standing(
     world: &World,
     physics: &Physics,
-    figures: &animation::Library,
     carrier: Entity,
     doll: &Doll,
     frame: &animation::doll::RiseFrame,
-) -> Result<(Transform, Option<Collider>)> {
+) -> Result<Transform> {
     use crate::physics::Shape;
     let current = world.global(carrier);
-    let parent = world.parent(carrier).map_or(agentengine_core::Transform3D::IDENTITY, |p| world.global(p));
+    let parent = world.parent(carrier).map_or(agentengine_core::Transform3D::IDENTITY, |up| world.global(up));
     let above = parent.basis.get_rotation_quaternion().normalized();
     let mut place = world.get::<Transform>(carrier).copied().unwrap_or_default();
     place.rotation = (above.inverse() * frame.turn * above * place.rotation).normalized();
-    let (source, collider, mut query, restore) = if let Some(mut collider) = world.get::<Collider>(carrier).cloned() {
-        let previous = world.get::<Character>(carrier).and_then(|c| c.tall);
-        if let Some([tall, center]) = previous {
+    // Its shape at full height, seen from the feet. Without a collider it stands anywhere, as it goes anywhere.
+    let shape = world.get::<Collider>(carrier).map(|collider| {
+        let mut collider = collider.clone();
+        if let Some([tall, middle]) = world.get::<Character>(carrier).and_then(|c| c.tall) {
             match &mut collider.shape {
                 Shape::Capsule { height, .. } | Shape::Cylinder { height, .. } => *height = tall,
                 Shape::Box { size } => size.y = tall,
                 _ => {}
             }
-            collider.offset.y = center;
+            collider.offset.y = middle;
         }
-        let basis = (parent * place.matrix()).basis;
-        let query = Transform {
-            position: basis * collider.offset,
-            rotation: basis.get_rotation_quaternion() * collider.rotation,
-            scale: basis.get_scale(),
-        };
-        (carrier, collider, query, previous.is_some())
-    } else {
-        // Use the hip masks for both queries. This shape is only for the
-        // room check. Nothing is installed on a bare figure.
-        let missing = || {
-            Fault::new(format!("{} has no standing shape", world.label(carrier)))
-                .fix("give it a collider or a fitted hip")
-        };
-        let source = *doll.limbs.first().ok_or_else(missing)?;
-        let hip = world.get::<Collider>(source).ok_or_else(missing)?;
-        let (center, radius, height) = frame.standing_capsule(figures, world, current.origin.y).ok_or_else(missing)?;
-        let offset = frame.turn * (center - current.origin);
-        let query = Transform::at(Vec3::new(offset.x, height * 0.5, offset.z));
-        let collider =
-            Collider { layers: hip.layers.clone(), hits: hip.hits.clone(), ..Collider::capsule(radius, height) };
-        (source, collider, query, false)
-    };
+        // Turned and scaled in the same way as physics does it.
+        let local = Transform { rotation: collider.rotation, ..Transform::at(collider.offset) };
+        let mut whole = parent * place.matrix();
+        whole.origin = Vec3::ZERO;
+        let at = whole * local.matrix();
+        let (rotation, scale) = (at.basis.get_rotation_quaternion(), at.basis.get_scale());
+        (collider, Transform { position: at.origin, rotation, scale })
+    });
     let mut at = doll.hips - frame.turn * (frame.hip - current.origin);
-    let mut from = at + query.position;
-    from.y = doll.hips.y + 0.01;
-    let support = physics.ray_for(source, from, Vec3::DOWN, 1000., &Filter::all().still().without(carrier));
-    if let Some(hit) = support {
+    at.y = current.origin.y;
+    if physics.gravity != Vec3::ZERO {
+        // The feet can be beside the hips, on a step. Below half a leg it is no step any more.
+        let mut from = at + shape.as_ref().map_or(Vec3::ZERO, |(_, middle)| middle.position);
+        from.y = doll.hips.y + 0.01;
+        let reach = from.y - current.origin.y + frame.height as f32 * 0.5;
+        let hit = physics.ray_for(doll.limbs[0], from, Vec3::DOWN, reach, &Filter::all().still()).ok_or_else(|| {
+            Fault::new(format!("{} has no ground to stand on", world.label(carrier)))
+                .fix("put a floor beside its hips, or move the figure away from the edge")
+        })?;
         at.y = hit.point.y;
-    } else if physics.gravity != Vec3::ZERO {
-        return Err(Fault::new(format!("{} has no ground to stand on", world.label(carrier)))
-            .fix("provide a floor under the hips"));
-    } else {
-        at.y = current.origin.y;
+        // On a slope the lower end of a capsule touches beside the ray.
+        if let Some((Collider { shape: Shape::Capsule { radius, height }, .. }, middle)) = &shape
+            && hit.normal.y > 0.5
+        {
+            let size = middle.scale.abs();
+            let radius = radius * size.x.max(size.z);
+            let half = (height * size.y * 0.5 - radius).max(0.);
+            let along = (middle.rotation * Vec3::UP).dot(hit.normal).abs();
+            let depth =
+                f64::from(radius) + f64::from(half) * along - (at + middle.position - hit.point).dot(hit.normal);
+            at.y += (depth / hit.normal.y()).max(0.) as f32;
+        }
     }
-    query.position += at;
-    // On a slope the lower cap touches the plane away from the ray.
-    // Match the shape scaling used by physics, including short capsules.
-    if let Some(hit) = support
-        && let Shape::Capsule { radius, height } = &collider.shape
-        && hit.normal.y > 0.5
-    {
-        let size = query.scale.abs();
-        let radius = radius * size.x.max(size.z);
-        let half = (height * size.y * 0.5 - radius).max(0.);
-        let along = (query.rotation * Vec3::UP).dot(hit.normal).abs();
-        let depth = f64::from(radius) + f64::from(half) * along - (query.position - hit.point).dot(hit.normal);
-        let lift = (depth / hit.normal.y()).max(0.) as f32;
-        query.position.y += lift;
-        at.y += lift;
+    if let Some((collider, mut middle)) = shape {
+        // A little above the floor on which it stands.
+        middle.position += at + Vec3::UP * 0.03;
+        let mut filter = Filter::on(collider.hits).without(carrier);
+        filter.without.extend_from_slice(&doll.limbs);
+        let layers = physics.layer_bits(collider.layers);
+        let stops = |&other: &Entity| {
+            let other = world.get::<Collider>(other);
+            other.is_some_and(|c| !c.one_way && physics.layer_bits(c.hits.clone()) & layers != 0)
+        };
+        if let Some(other) = physics.overlap(&collider.shape, &middle, &filter).into_iter().find(stops) {
+            let cause = format!("{} has no room to stand because of {}", world.label(carrier), world.label(other));
+            return Err(Fault::new(cause).fix("clear the place, and it stands up within half a second"));
+        }
     }
     place.position = parent.affine_inverse() * at;
-    query.position.y += 0.002;
-    let mut filter = Filter::on(collider.hits.clone()).without(carrier);
-    filter.without.extend_from_slice(&doll.limbs);
-    let membership = physics.layer_bits(collider.layers.clone());
-    if let Some(blocker) = physics.overlap(&collider.shape, &query, &filter).into_iter().find(|&other| {
-        world.get::<Collider>(other).is_some_and(|c| !c.one_way && physics.layer_bits(c.hits.clone()) & membership != 0)
-    }) {
-        return Err(Fault::new(format!(
-            "{} has no room to stand because of {}",
-            world.label(carrier),
-            world.label(blocker)
-        ))
-        .fix("clear the standing space or wait for another try in half a second"));
-    }
-    Ok((place, restore.then_some(collider)))
+    Ok(place)
 }
 
-// The first pose supplies targets to the motors. Even a chain stopped at its deadline must wake for the gather.
-fn aim_to_rise(world: &mut World, doll: &Doll, aims: Option<&[Quat]>) {
+/// Pull the joints towards the first pose of the clip, or let go of them.
+fn pull(world: &mut World, doll: &Doll, aims: Option<&[Quat]>) {
     for (part, &entity) in doll.limbs.iter().enumerate() {
         if let Some(body) = world.get_mut::<Body>(entity) {
             body.can_sleep = aims.is_none();
@@ -153,11 +135,10 @@ fn aim_to_rise(world: &mut World, doll: &Doll, aims: Option<&[Quat]>) {
         if let Some(joint) = world.get_mut::<Joint>(entity)
             && let JointKind::Limb { aim, tone, .. } = &mut joint.kind
         {
-            if let Some(&target) = aims.and_then(|all| all.get(part)) {
-                *aim = target;
+            *tone = [0., 2.4];
+            if let Some(&wanted) = aims.and_then(|aims| aims.get(part)) {
+                *aim = wanted;
                 *tone = [200., 2. * 200_f32.sqrt()];
-            } else {
-                *tone = [0., 2.4];
             }
         }
     }
@@ -170,43 +151,42 @@ fn gather(
     entity: Entity,
     doll: &mut Doll,
     tick: u64,
-) {
-    let Some(animator) = world.get::<Animator>(entity) else { return };
-    // A game can also name a standing state directly with stand_up.
+) -> Result<()> {
+    let Some(animator) = world.get::<Animator>(entity) else { return Ok(()) };
+    // A game can also name a standing state itself, with `stand_up`.
     if !animator.down && doll.clip != animator.state {
         doll.clip.clone_from(&animator.state);
         doll.problem.clear();
     }
     if doll.clip.is_empty() || doll.resumed {
-        return;
+        return Ok(());
     }
     if !doll.problem.is_empty() {
-        doll.since = doll.since.saturating_add(1);
+        doll.since += 1;
         if doll.since < 30 {
-            return;
+            return Ok(());
         }
     }
     doll.since = 0;
-    let Some(frame) = figures.rise_frame(world, entity, doll, tick, false) else {
-        doll.problem = Fault::new(format!("{} cannot play the standing state {}", world.label(entity), doll.clip))
-            .fix("choose a standing clip in the current graph")
-            .to_string();
-        return;
-    };
-    if let Err(fault) = standing(world, physics, figures, root(world, entity), doll, &frame) {
-        doll.problem = fault.to_string();
-        return;
-    }
+    let frame = figures.rise_frame(world, entity, doll, tick, false).ok_or_else(|| {
+        Fault::new(format!("{} cannot stand up with {}", world.label(entity), doll.clip))
+            .fix("choose a state of its graph with a single clip")
+    })?;
+    standing(world, physics, root(world, entity), doll, &frame)?;
     doll.clip = frame.clip;
     doll.phase = DollPhase::Gathering;
     doll.problem.clear();
     doll.quiet = 0;
     drag(world, physics, doll);
-    aim_to_rise(world, doll, Some(&frame.aims));
+    pull(world, doll, Some(&frame.aims));
+    Ok(())
 }
 
+/// The most ticks in which the limbs come to the first pose, and how near is near enough in heights of the hips.
 const GATHER: u32 = 42;
+const NEAR: f64 = 0.15;
 
+/// Returns whether the limbs are gone.
 fn hand_back(
     world: &mut World,
     physics: &Physics,
@@ -214,61 +194,51 @@ fn hand_back(
     entity: Entity,
     doll: &mut Doll,
     before: Option<animation::doll::Fallen>,
-    animated: bool,
+    (animated, tick): (bool, u64),
 ) -> Result<bool> {
-    doll.since = doll.since.saturating_add(1);
-    let invalid = || {
-        Fault::new("the poses of the fallen figure no longer match")
-            .fix("keep its skeleton, graph and standing clip until it has risen")
+    let changed = || {
+        Fault::new(format!("{} changed while getting up", world.label(entity)))
+            .fix("keep its model, graph and standing clip until it `rose`")
     };
-    let before = before.ok_or_else(invalid)?;
-    let tick = before.tick();
-    let ready = doll.since >= GATHER;
-    let frame = figures.rise_frame(world, entity, doll, tick, ready).ok_or_else(invalid)?;
-    if !ready && frame.distance > 0.15 {
+    doll.since += 1;
+    let frame = figures.rise_frame(world, entity, doll, tick, false).ok_or_else(changed)?;
+    if doll.since < GATHER && frame.distance > NEAR {
         return Ok(false);
     }
     let carrier = root(world, entity);
-    // If support disappeared, the ray may now hit a floor a storey lower.
-    // Leave gravity in charge until the limbs actually land there.
     if !supported(physics, doll) {
         return Err(Fault::new(format!("{} lost its footing while getting up", world.label(carrier)))
-            .fix("let the figure land before trying to stand again"));
+            .fix("it tries again when it has landed"));
     }
-    let (next, standing_shape) = standing(world, physics, figures, carrier, doll, &frame)?;
-    let last = figures.fallen(world, entity, doll, tick).ok_or_else(invalid)?;
+    let frame = figures.rise_frame(world, entity, doll, tick, true).ok_or_else(changed)?;
+    let next = standing(world, physics, carrier, doll, &frame)?;
+    let poses = before.zip(figures.fallen(world, entity, doll, tick)).ok_or_else(changed)?;
+    let changed = changed();
     let old = world.get::<Transform>(carrier).copied().unwrap_or_default();
     world.insert(carrier, next);
-    if frame.hand_over(figures, world, doll, (before, last), animated).is_none() {
+    if frame.hand_over(figures, world, doll, poses, animated).is_none() {
         world.insert(carrier, old);
-        return Err(invalid());
+        return Err(changed);
     }
-    if let Some(collider) = standing_shape {
-        world.insert(carrier, collider);
+    if let Some(character) = world.get_mut::<Character>(carrier) {
+        // Physics gives a crouched one its height back. The floor of before the fall is not that of now.
+        character.crouch = None;
+        character.ground = None;
+        character.on_ground = true;
     }
-    if let Some(actor) = world.get_mut::<Character>(carrier) {
-        actor.crouch = None;
-        actor.tall = None;
-        actor.ground = None;
-        actor.on_ground = false;
-    }
-    for part in doll.limbs.drain(..) {
-        world.despawn(part);
+    for limb in doll.limbs.drain(..) {
+        world.despawn(limb);
     }
     Ok(true)
 }
 
-// A return to animation changes both the set of rigid bodies and the
-// carrier. Keep every other fallen character a sensor during the sync.
-fn sync_after_rise(world: &mut World, physics: &mut Physics) {
+/// Who has risen is solid again, and its limbs are gone. All others who still lie stay sensors.
+fn sync(world: &mut World, physics: &mut Physics) {
     let carriers: Vec<_> = world.all::<Doll>().filter(|(_, d)| d.physical()).map(|(e, _)| root(world, e)).collect();
-    let mut changed = Vec::new();
-    let mut held = Vec::new();
+    let (mut changed, mut held) = (Vec::new(), Vec::new());
     for carrier in carriers {
         sense(world, carrier, &mut changed);
-        if let Some(character) = world.remove::<Character>(carrier) {
-            held.push((carrier, character));
-        }
+        held.extend(world.remove::<Character>(carrier).map(|character| (carrier, character)));
     }
     physics.sync(world);
     for (carrier, character) in held {
@@ -281,23 +251,9 @@ fn sync_after_rise(world: &mut World, physics: &mut Physics) {
     }
 }
 
-pub(super) fn check(world: &mut World, figures: &animation::Library, entity: Entity, plan: u64) {
-    let valid =
-        world.get::<Animator>(entity).and_then(|a| figures.doll_plan(&a.model, &a.graph)).is_some_and(|p| p.id == plan);
-    if !valid {
-        world.remove::<Doll>(entity);
-    }
-}
-
-// Take the physical pose before the solver. A figure still waiting for
-// space needs only a room check once the scenery is up to date.
-enum Start {
-    Waiting,
-    Gathering(Option<animation::doll::Fallen>),
-}
-
+/// Those who want to get up in this tick, with the pose of the limbs before the solver.
 #[derive(Default)]
-pub(super) struct Pass(BTreeMap<Entity, Start>);
+pub(super) struct Pass(BTreeMap<Entity, Option<animation::doll::Fallen>>);
 
 impl Pass {
     pub(super) fn prepare(
@@ -308,90 +264,49 @@ impl Pass {
         doll: &Doll,
         tick: u64,
     ) {
-        let start = match doll.phase {
-            DollPhase::Gathering => Start::Gathering(figures.fallen(world, entity, doll, tick)),
-            DollPhase::Lying if !doll.clip.is_empty() || world.get::<Animator>(entity).is_some_and(|a| !a.down) => {
-                Start::Waiting
-            }
-            _ => return,
-        };
-        self.0.insert(entity, start);
+        let stands = || world.get::<Animator>(entity).is_some_and(|a| !a.down);
+        if doll.phase == DollPhase::Gathering {
+            self.0.insert(entity, figures.fallen(world, entity, doll, tick));
+        } else if doll.phase == DollPhase::Lying && (!doll.clip.is_empty() || stands()) {
+            self.0.insert(entity, None);
+        }
     }
 
-    // Every controller is back in the world. Two people may each have room
-    // to stand, but not both at once. Make each released collider visible
-    // to the next room check in entity order.
+    /// Two may each have room to stand, but not both. So each sees those before it already standing.
     pub(super) fn finish(
         self,
         world: &mut World,
         physics: &mut Physics,
         figures: &animation::Library,
-        follow: bool,
         animated: bool,
         tick: u64,
     ) {
-        let mut synced = false;
-        for (entity, start) in self.0 {
+        for (entity, before) in self.0 {
             let Some(doll) = world.get_mut::<Doll>(entity) else { continue };
             let mut doll = std::mem::take(doll);
-            let Start::Gathering(pose) = start else {
-                if doll.phase == DollPhase::Lying {
-                    gather(world, physics, figures, entity, &mut doll, tick);
-                }
-                world.insert(entity, doll);
-                continue;
-            };
-            let changed = match hand_back(world, physics, figures, entity, &mut doll, pose, animated) {
-                Ok(true) => {
-                    physics.apart(entity, &[]);
-                    true
-                }
-                Ok(false) => false,
-                Err(fault) => {
-                    doll.problem = fault.to_string();
-                    doll.since = 0;
-                    aim_to_rise(world, &doll, None);
-                    let rest = supported(physics, &doll);
-                    if rest {
-                        doll.phase = DollPhase::Lying;
-                        doll.quiet = 60;
-                        constrain(world, figures, entity, &doll);
-                    } else {
+            let result = match doll.phase {
+                DollPhase::Lying => gather(world, physics, figures, entity, &mut doll, tick).map(|()| false),
+                DollPhase::Gathering => {
+                    let rises = hand_back(world, physics, figures, entity, &mut doll, before, (animated, tick));
+                    if rises.is_err() {
+                        // Let go. It comes to rest again like after any other fall.
+                        pull(world, &doll, None);
                         doll.phase = DollPhase::Falling;
                         doll.resumed = true;
-                        doll.quiet = 0;
+                        (doll.since, doll.quiet) = (0, 0);
                     }
-                    drag(world, physics, &doll);
-                    rest
+                    rises
                 }
+                _ => Ok(false),
             };
-            world.insert(entity, doll);
-            if changed {
-                if follow {
-                    figures.follow_rise(world, entity);
-                }
-                sync_after_rise(world, physics);
-                synced = true;
+            if let Err(fault) = &result {
+                doll.problem = fault.to_string();
             }
-        }
-        if synced {
-            // Removing a limb can wake a neighbour or take away the only
-            // support it had. Admit a new fall on the next solver step.
-            for entity in world.having::<&Doll>() {
-                let Some(doll) = world.get::<Doll>(entity).filter(|d| d.phase == DollPhase::Lying && d.physical())
-                else {
-                    continue;
-                };
-                let resume = !supported(physics, doll);
-                let awake = doll.limbs.iter().any(|&limb| !physics.is_asleep(limb));
-                if awake {
-                    for limb in doll.limbs.clone() {
-                        physics.sleep(world, limb);
-                    }
-                }
-                if resume && let Some(doll) = world.get_mut::<Doll>(entity) {
-                    doll.resumed = true;
-                }
+            world.insert(entity, doll);
+            if result.is_ok_and(|risen| risen) {
+                physics.apart(entity, &[]);
+                figures.follow_rise(world, entity);
+                sync(world, physics);
             }
         }
     }

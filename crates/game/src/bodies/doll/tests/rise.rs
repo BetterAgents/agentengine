@@ -61,28 +61,11 @@ fn asking_to_rise_with_a_blow_waits_until_the_fall_is_over() {
 
 #[test]
 fn a_ceiling_keeps_the_figure_down_and_tries_again_after_thirty_steps() {
-    ceiling_retry(false);
-}
-
-#[test]
-fn a_figure_without_a_collider_also_waits_for_the_ceiling_to_clear() {
-    ceiling_retry(true);
-}
-
-fn ceiling_retry(bare: bool) {
     let figures = stander();
     let mut scene = Scene::new();
     let (figure, hip) = sleeping(&mut scene, &figures);
-    if bare {
-        scene.world.remove::<Character>(figure);
-        scene.world.remove::<Collider>(figure);
-    }
     let ceiling = scene.world.spawn("beam");
-    let height = if bare { 0.8 } else { 1.5 };
-    scene
-        .world
-        .with(ceiling, Transform::at(Vec3::UP * height))
-        .with(ceiling, Collider::cuboid(Vec3::new(10., 0.25, 10.)));
+    scene.world.with(ceiling, Transform::at(Vec3::UP * 1.5)).with(ceiling, Collider::cuboid(Vec3::new(10., 0.25, 10.)));
     request_rise(&mut scene.world, &figures, figure).unwrap();
     scene.tick(&figures);
     let doll = scene.world.get::<Doll>(figure).unwrap();
@@ -111,110 +94,8 @@ fn ceiling_retry(bare: bool) {
     }
     assert_eq!(stages, [DollPhase::Gathering, DollPhase::Rising]);
     assert!(!scene.world.contains(hip));
-    assert_eq!(scene.world.has::<Collider>(figure), !bare);
     assert!(scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
     assert!(save(&scene) == save(&cold));
-}
-
-#[test]
-fn a_bare_figure_uses_both_hip_masks_and_skips_its_own_limbs() {
-    let figures = stander();
-    let mut scene = Scene::new();
-    let figure = scene.figure("move");
-    let world = &mut scene.world;
-    world.remove::<Character>(figure);
-    world.remove::<Collider>(figure);
-    world.get_mut::<Animator>(figure).unwrap().pause(1);
-    begin(world, &figures, figure, Blow::default()).unwrap();
-    scene.tick(&figures);
-    let world = &mut scene.world;
-    let hip = world.get::<Doll>(figure).unwrap().limbs[0];
-    let body = world.get_mut::<Collider>(hip).unwrap();
-    body.layers = "hip".into();
-    body.hits = ["floor", "hip", "beam"].into();
-    let floor = world.find("floor").unwrap();
-    let ground = world.get_mut::<Collider>(floor).unwrap();
-    ground.layers = "floor".into();
-    ground.hits = "hip".into();
-    for _ in 0..180 {
-        scene.tick(&figures);
-        if scene.world.get::<Doll>(figure).unwrap().phase == DollPhase::Lying {
-            break;
-        }
-    }
-    assert!(scene.solver.is_asleep(hip));
-    let world = &mut scene.world;
-    let trim = world.spawn("trim");
-    let beam = world.spawn("beam");
-    let slab = Collider::cuboid(Vec3::new(4., 0.04, 4.));
-    world.with(trim, Transform::at(Vec3::UP * 0.10)).with(trim, slab.clone().on("trim").hitting("hip"));
-    world.with(beam, Transform::at(Vec3::UP * 0.8)).with(beam, slab.on("beam").hitting("!hip"));
-    request_rise(world, &figures, figure).unwrap();
-    scene.tick(&figures);
-    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Gathering);
-    scene.tick(&figures);
-    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
-    assert!(scene.world.global(figure).origin.y.abs() < 1e-4);
-    assert!(!scene.world.contains(hip) && !scene.world.has::<Collider>(figure));
-}
-
-#[test]
-fn the_lower_cap_touches_the_slope_at_its_scaled_radius() {
-    let figures = stander();
-    for bare in [true, false] {
-        let mut scene = Scene::new();
-        let (figure, _) = sleeping(&mut scene, &figures);
-        let world = &mut scene.world;
-        if bare {
-            world.remove::<Character>(figure);
-            world.remove::<Collider>(figure);
-        } else {
-            world.get_mut::<Transform>(figure).unwrap().scale = Vec3::new(1.5, 0.8, 1.);
-        }
-        let slope = Quat::from_axis_angle(Vec3::RIGHT, 15_f64.to_radians());
-        let normal = slope * Vec3::UP;
-        let floor = world.find("floor").unwrap();
-        world.insert(floor, Transform { position: normal * -0.5, rotation: slope, ..Transform::default() });
-        scene.solver.sync(world);
-        let doll = world.get::<Doll>(figure).unwrap();
-        let frame = figures.rise_frame(world, figure, doll, 0, false).unwrap();
-        let (place, restore) = standing(world, &scene.solver, &figures, figure, doll, &frame).unwrap();
-        let (offset, radius) = if bare {
-            let at = world.global(figure).origin;
-            let (hip, radius, _) = frame.standing_capsule(&figures, world, at.y).unwrap();
-            let d = frame.turn * (hip - at);
-            (Vec3::new(d.x, 0., d.z), f64::from(radius))
-        } else {
-            (Vec3::ZERO, 0.3 * 1.5)
-        };
-        let center = place.position + offset + Vec3::UP * radius;
-        assert!((center.dot(normal) - radius).abs() < 1e-5);
-        assert!(restore.is_none());
-        assert_eq!(world.has::<Collider>(figure), !bare);
-    }
-}
-
-#[test]
-fn distant_limbs_do_not_set_the_standing_height_or_width() {
-    let mut figures = stander();
-    let mut scene = Scene::new();
-    let (figure, _) = sleeping(&mut scene, &figures);
-    let world = &scene.world;
-    let doll = world.get::<Doll>(figure).unwrap();
-    let frame = figures.rise_frame(world, figure, doll, 0, false).unwrap();
-    let floor = world.global(figure).origin.y;
-    let before = frame.standing_capsule(&figures, world, floor).unwrap();
-    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
-    let root = plan.limbs[0].clone();
-    for offset in [Vec3::RIGHT * 20., Vec3::UP * 20.] {
-        plan.limbs.push(LimbPlan { parent: Some(0), a: offset, b: offset + Vec3::UP, radius: 2., ..root.clone() });
-    }
-    figures.add_doll_plan("mannequin", "move", plan.clone());
-    assert_eq!(frame.standing_capsule(&figures, world, floor), Some(before));
-    plan.limbs.push(LimbPlan { parent: Some(0), radius: 0.3, ..root });
-    figures.add_doll_plan("mannequin", "move", plan);
-    let (_, width, height) = frame.standing_capsule(&figures, world, floor).unwrap();
-    assert!(width > before.1 && height > before.2);
 }
 
 #[test]
@@ -252,10 +133,9 @@ fn two_figures_need_room_for_both_standing_colliders() {
     let other = first.max(second);
     assert_eq!(scene.world.get::<Doll>(winner).unwrap().phase, DollPhase::Rising);
     let waiting = scene.world.get::<Doll>(other).unwrap();
-    assert_eq!(waiting.phase, DollPhase::Lying);
+    assert_eq!(waiting.phase, DollPhase::Falling);
     assert!(waiting.problem.contains(&scene.world.label(winner)), "{}", waiting.problem);
     assert_eq!(waiting.limbs.len(), 1);
-    assert!(scene.solver.is_asleep(waiting.limbs[0]));
     assert!(save(&scene) == save(&cold));
 }
 
@@ -297,7 +177,6 @@ fn a_sleeping_neighbour_falls_when_its_only_support_gets_up() {
         assert_eq!(state_hash(&scene), state_hash(&cold));
         if tick == 0 {
             assert!(!scene.world.contains(base));
-            assert!(scene.world.get::<Doll>(upper).unwrap().resumed);
             cold = scene.reload();
         }
     }
@@ -357,14 +236,20 @@ fn standing_room_and_support_are_checked_again_before_the_limbs_leave() {
         assert_eq!(state_hash(&scene), state_hash(&cold));
         let doll = scene.world.get::<Doll>(figure).unwrap();
         assert!(scene.world.contains(hip) && doll.kept.is_empty());
-        if loses_floor {
-            assert_eq!(doll.phase, DollPhase::Falling);
-            assert!(!scene.solver.is_asleep(hip));
-            assert!(scene.world.global(hip).origin.y > -0.5);
-        } else {
-            assert_eq!(doll.phase, DollPhase::Lying);
-            assert!(doll.problem.contains("moving beam"));
-            assert!(scene.solver.is_asleep(hip));
+        assert_eq!(doll.phase, DollPhase::Falling);
+        assert!(scene.world.global(hip).origin.y > -0.5);
+        assert!(doll.problem.contains(if loses_floor { "footing" } else { "moving beam" }), "{}", doll.problem);
+        if !loses_floor {
+            // It comes to rest again and still wants to get up, so it does as soon as there is room.
+            for _ in 0..90 {
+                scene.tick(&figures);
+            }
+            assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Lying);
+            scene.world.despawn(scene.world.find("moving beam").unwrap());
+            for _ in 0..33 {
+                scene.tick(&figures);
+            }
+            assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
         }
         assert!(!scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
     }
@@ -393,26 +278,12 @@ fn the_clearance_check_uses_the_standing_height_and_ignores_a_sensor() {
         scene.tick(&figures);
     }
     assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+    scene.tick(&figures);
     let stand = scene.world.get::<Collider>(figure).unwrap();
     assert_eq!(stand.shape, Collider::capsule(0.3, 1.8).shape);
     assert_eq!(stand.offset.y, 0.9);
     let actor = scene.world.get::<Character>(figure).unwrap();
     assert!(actor.crouch.is_none() && actor.tall.is_none());
-}
-
-#[test]
-fn removing_the_animator_during_the_rise_releases_the_offsets() {
-    let figures = stander();
-    let mut scene = Scene::new();
-    let (figure, hip) = sleeping(&mut scene, &figures);
-    request_rise(&mut scene.world, &figures, figure).unwrap();
-    scene.tick(&figures);
-    scene.tick(&figures);
-    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
-    scene.world.remove::<Animator>(figure);
-    scene.tick(&figures);
-    assert!(!scene.world.has::<Doll>(figure));
-    assert!(!scene.world.contains(hip));
 }
 
 #[test]
@@ -447,7 +318,7 @@ fn only_an_obstacle_that_meets_the_actor_can_prevent_a_rise() {
     scene.world.get_mut::<Collider>(beam).unwrap().hits = "actor".into();
     scene.tick(&figures);
     let doll = scene.world.get::<Doll>(figure).unwrap();
-    assert_eq!(doll.phase, DollPhase::Lying);
+    assert_eq!(doll.phase, DollPhase::Falling);
     assert!(doll.problem.contains("beam") && !doll.problem.contains("trim"));
 }
 
@@ -496,24 +367,6 @@ fn a_sensor_on_a_child_figure_follows_the_change_of_carrier_origin() {
             );
         }
     }
-}
-
-#[test]
-fn interrupting_an_unfinished_rise_drops_the_difference_without_an_event() {
-    let figures = stander();
-    let mut scene = Scene::new();
-    let (figure, _) = sleeping(&mut scene, &figures);
-    request_rise(&mut scene.world, &figures, figure).unwrap();
-    scene.tick(&figures);
-    scene.tick(&figures);
-    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
-    // Leave the old entry in the blend so looking it up by name alone is wrong.
-    scene.world.get_mut::<Animator>(figure).unwrap().play("wait", 0.8);
-    scene.tick(&figures);
-    let animator = scene.world.get::<Animator>(figure).unwrap();
-    assert!(animator.playing.iter().any(|p| p.state == "rise"));
-    assert!(!animator.has_fired("rose"));
-    assert!(!scene.world.has::<Doll>(figure));
 }
 
 #[test]
@@ -656,4 +509,111 @@ fn asking_for_an_unavailable_body_never_partly_changes_it() {
     scene.tick(&figures);
     assert!(scene.world.contains(replacement));
     assert!(!scene.world.has::<Doll>(figure));
+}
+
+#[test]
+fn an_end_of_a_tilted_and_scaled_capsule_touches_the_slope() {
+    let figures = stander();
+    for tilt in [0_f64, 38.] {
+        let mut scene = Scene::new();
+        let (figure, _) = sleeping(&mut scene, &figures);
+        let world = &mut scene.world;
+        let slope = Quat::from_axis_angle(Vec3::RIGHT, 15_f64.to_radians());
+        let normal = slope * Vec3::UP;
+        let floor = world.find("floor").unwrap();
+        world.insert(floor, Transform { position: normal * -0.5, rotation: slope, ..Transform::default() });
+        world.get_mut::<Transform>(figure).unwrap().scale = Vec3::new(1.5, 0.8, 1.);
+        let body = world.get_mut::<Collider>(figure).unwrap();
+        body.rotation = Quat::from_axis_angle(Vec3::FORWARD, tilt.to_radians());
+        scene.solver.sync(world);
+        let doll = world.get::<Doll>(figure).unwrap();
+        let frame = figures.rise_frame(world, figure, doll, 0, false).unwrap();
+        let place = standing(world, &scene.solver, figure, doll, &frame).unwrap();
+        // Ask the solver itself: a hair lower it touches, a hair higher it does not.
+        world.insert(figure, place);
+        let probe = world.spawn("probe");
+        let shape = world.get::<Collider>(figure).unwrap().clone();
+        for (lift, touches) in [(-0.004, true), (0.004, false)] {
+            let place = Transform { position: place.position + Vec3::UP * lift, ..place };
+            world.with(probe, place).with(probe, Body::dynamic()).with(probe, shape.clone().on("probe"));
+            scene.solver = Physics::new();
+            scene.solver.gravity = Vec3::ZERO;
+            scene.solver.step(world);
+            let hit = scene.solver.touching(probe).iter().any(|touch| touch.b == floor);
+            assert_eq!(hit, touches, "{tilt} {lift}");
+        }
+    }
+}
+
+#[test]
+fn nobody_stands_up_over_an_edge() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    let (figure, hip) = sleeping(&mut scene, &figures);
+    let world = &mut scene.world;
+    let deep = world.spawn("deep");
+    world.with(deep, Transform::at(Vec3::DOWN * 8.)).with(deep, Collider::cuboid(Vec3::new(20., 1., 20.)));
+    // The hips lie on a ledge as wide as they are, and the capsule would stand half a metre beside it.
+    let floor = world.find("floor").unwrap();
+    world.get_mut::<Collider>(floor).unwrap().shape = Collider::cuboid(Vec3::new(0.5, 1., 0.5)).shape;
+    let x = world.global(hip).origin.x;
+    world.get_mut::<Transform>(floor).unwrap().position.x = x;
+    world.get_mut::<Collider>(figure).unwrap().offset.x = 0.5;
+    request_rise(world, &figures, figure).unwrap();
+    scene.solver.sync(&mut scene.world);
+    let doll = scene.world.get::<Doll>(figure).unwrap();
+    let frame = figures.rise_frame(&scene.world, figure, doll, 0, false).unwrap();
+    let fault = standing(&scene.world, &scene.solver, figure, doll, &frame).unwrap_err();
+    assert!(fault.cause.contains("no ground"), "{}", fault.cause);
+}
+
+#[test]
+fn what_the_game_plays_over_a_rise_covers_the_difference_without_a_jump() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    let (figure, _) = sleeping(&mut scene, &figures);
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    for _ in 0..4 {
+        scene.tick(&figures);
+    }
+    let bone = figures.doll_plan("mannequin", "move").unwrap().limbs[0].bone;
+    let skeleton = &figures.rig("mannequin").unwrap().skeleton;
+    let hips = |scene: &Scene| {
+        let pose = figures.pose(&scene.world, figure).unwrap();
+        (scene.world.global(figure) * pose.places(skeleton)[bone]).origin
+    };
+    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+    let (first, mut last) = (hips(&scene), hips(&scene));
+    scene.world.get_mut::<Animator>(figure).unwrap().play("wait", 0.4);
+    let mut rose = 0;
+    for _ in 0..40 {
+        scene.tick(&figures);
+        let now = hips(&scene);
+        assert!(now.distance_to(last) < 0.08, "{}", now.distance_to(last));
+        last = now;
+        rose += usize::from(scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
+    }
+    assert!(first.distance_to(last) > 0.3);
+    assert_eq!(rose, 1);
+    assert!(!scene.world.has::<Doll>(figure));
+}
+
+#[test]
+fn a_faster_clip_shortens_the_fade_and_a_slower_one_does_not_stretch_it() {
+    let figures = stander();
+    let fade = |speed: f64| {
+        let mut scene = Scene::new();
+        let (figure, _) = sleeping(&mut scene, &figures);
+        scene.world.get_mut::<Animator>(figure).unwrap().speed = speed;
+        request_rise(&mut scene.world, &figures, figure).unwrap();
+        scene.tick(&figures);
+        scene.tick(&figures);
+        assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+        scene.world.get::<Animator>(figure).unwrap().playing[0].fade
+    };
+    assert_eq!(fade(1.), fade(0.01));
+    let actor = Animator::with_graph("mannequin", "move");
+    let length = figures.movement(&actor, "rise").unwrap().length;
+    let fast = length / 0.1;
+    assert!((0.05..=0.1 + 1e-6).contains(&fade(fast)));
 }

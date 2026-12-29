@@ -86,8 +86,7 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
         return Err(Fault::new(format!("{} has no limbs for graph {}", animator.model, animator.graph))
             .fix("give the figure a graph with a [doll] table or a state with limp"));
     };
-    // A second fall takes its velocity from two consecutive pictures of
-    // the rise. Keep its offsets only until both samples have been taken.
+    // A blow can hit during the rise. The limbs begin on the picture of it, not on that of its clip.
     let plan = plan.id;
     let kept = world
         .get_mut::<Doll>(figure)
@@ -705,11 +704,6 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         let Some(known) = world.get::<Doll>(entity) else { continue };
         let fresh = known.start.is_some();
         if !fresh && !known.physical() {
-            if known.phase == DollPhase::Rising {
-                let plan = known.plan;
-                rise::check(world, figures, entity, plan);
-                continue;
-            }
             if known.kept.is_empty()
                 && matches!(known.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering)
             {
@@ -823,7 +817,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         }
         world.insert(entity, doll);
     }
-    recovery.finish(world, physics, figures, animated || carries_collider, animated, tick);
+    recovery.finish(world, physics, figures, animated, tick);
 }
 
 pub(super) fn controls(world: &World, entity: Entity) -> bool {
