@@ -131,6 +131,12 @@ In a window `inspect` reads with `doors` what the game has found, and sends no r
 those of one picture itself, and for `echo = "scene"` a whole pass at once, which `echo_rays` does not count. With
 `doors` off it sends one ray for each sound in the open, and up to 70 for one behind something.
 
+`agentengine shot --view top --overlay sound` draws the same: the way of each sound to the ear is green if it is
+straight, yellow through a door or a gap, and red through a wall. At the sound stand its name, how loud it is in dB, and
+its delay, or why it is silent. A roof hides nothing of it, as it lies over the picture. `--view plan` takes the
+ceilings away. In the player's own view each way ends in the eye, so only the labels help there. What has no place, such
+as music and wind, is not drawn.
+
 ## The echo of the scene itself
 
 Write `echo = "scene"`, and every place sounds as it is built. No room has to be marked.

@@ -496,6 +496,13 @@ impl Composer {
             mut canvas, eye, mut sky, background, mut marks, images, mut flat, mut split, cursors, cursor, ..
         } = frame;
         let told = frame.faults;
+        // Another view shows the ways to the ear of the game, not to its own eye.
+        let shows_sound = shot.overlays.iter().any(|name| name == "sound");
+        let ear = shows_sound.then(|| match (&eye, look.map(|look| look.drawn())) {
+            (Some(eye), _) => Ear::Space(eye.place),
+            (None, Some(look)) => Ear::Flat { center: look.focus(), height: look.size[1] as f32 / look.scale },
+            (None, None) => Ear::Nowhere,
+        });
         sky = sky.with_style();
         // Game::draw may have supplied another sky. The geometry and lights must use
         // the very same settings as the sky that appears in the picture.
@@ -650,6 +657,9 @@ impl Composer {
         if let Some(world) = world {
             self.overlay(world, session, shot, eye.is_some(), look.is_none() && flat.is_some(), &mut marks);
         }
+        if let Some(ear) = ear {
+            crate::overlays::sound::draw(session, ear, shot.sight == Sight::Game, &self.library, &mut marks);
+        }
         // The fog is made for the player, who is not as far away as somebody who sees all.
         let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
         let own_view = (shot.sight != Sight::Game).then(|| Own { lens: original_eye.map(|eye| eye.lens), far });
@@ -734,6 +744,11 @@ impl Composer {
         }
         if motion_overlay && !shot.bare {
             crate::overlays::motion::legend(corner, seen.x, unit, |text, at, size, ink| {
+                caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
+            });
+        }
+        if shows_sound && !shot.bare {
+            crate::overlays::sound::legend(corner, seen.x, unit, |text, at, size, ink| {
                 caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
             });
         }

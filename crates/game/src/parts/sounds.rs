@@ -1,5 +1,6 @@
 //! What entities say about their sounds, and how somebody without ears gets to know it.
 use super::*;
+use crate::Marks;
 use crate::sound::Ear;
 
 /// The debug events of the log that tell a sound: its name, its volume and by whom.
@@ -479,5 +480,182 @@ fn mistakes_in_music_are_told_with_their_line() {
     let text = faults.iter().map(|fault| fault.to_string()).collect::<Vec<_>>().join("\n");
     for wanted in ["forest.toml:5", "drift apart", "forest.toml:6", "[0.6, 0.3]", "chior.wav", "`volum`"] {
         assert!(text.contains(wanted), "no `{wanted}` in\n{text}");
+    }
+}
+
+/// What the overlay draws: the lines, and the labels with their inks.
+fn ways(host: &Host<Parts>, ear: Ear, own: bool) -> Marks {
+    let mut marks = Marks::default();
+    crate::overlays::sound::draw(&host.session, ear, own, &host.session.base().library, &mut marks);
+    marks
+}
+/// What the label of an entity says.
+fn says<'a>(marks: &'a Marks, who: &str) -> &'a str {
+    let of = |text: &&String| text.split([':', ' ', ',']).next() == Some(who);
+    marks.labels.iter().map(|(_, text, _)| text).find(of).unwrap_or_else(|| panic!("{who}: {:?}", marks.labels))
+}
+/// The ends of all lines that begin in the ear or go on from there, by whether they are green, yellow and red.
+fn inked(marks: &Marks) -> [Vec<(Vec3, Vec3)>; 3] {
+    let is = |color: &Color, ink: usize| match ink {
+        0 => color.g > color.r * 1.5,
+        1 => color.r > color.b * 2.5 && color.g > color.r * 0.7,
+        _ => color.r > color.g * 2.,
+    };
+    [0, 1, 2].map(|ink| marks.lines.iter().filter(|(.., color)| is(color, ink)).map(|(a, b, _)| (*a, *b)).collect())
+}
+
+/// Straight, through a door, through a wall, too far away, and everywhere.
+const WAYS: &str = r#"
+[entities.sky]
+sky = { mood = "day" }
+sound = { file = "wind", volume = 0.2 }
+[entities.eye]
+at = [0, 1.5, 0]
+camera = {}
+hearing = { doors = true, measure = false }
+[entities.hall]
+at = [0, 1.5, -14]
+room = { size = [60, 30, 20] }
+[entities.left]
+at = [-14, 1.5, -4]
+mesh.box.size = [32, 30, 0.4]
+solid = {}
+[entities.right]
+at = [17, 1.5, -4]
+mesh.box.size = [26, 30, 0.4]
+solid = {}
+[entities.lintel]
+at = [3, 9.5, -4]
+mesh.box.size = [2, 14, 0.4]
+solid = {}
+[entities.sill]
+at = [3, -6.75, -4]
+mesh.box.size = [2, 13.5, 0.4]
+solid = {}
+[entities.door]
+at = [3, 0, -4]
+opening = { size = [2, 2.5], rooms = ["hall"] }
+[entities.back]
+at = [0, 1.5, 6]
+mesh.box.size = [60, 30, 0.4]
+solid = {}
+[entities.rain]
+at = [0, 1.5, -8]
+sound.file = "rain"
+[entities.fire]
+at = [-3, 1.5, 1]
+sound.file = "fire"
+[entities.mill]
+at = [0, 1.5, 9]
+sound.file = "engine"
+[entities.bell]
+at = [0, 1.5, -90]
+sound.file = "hum"
+"#;
+
+/// The same in a flat world, seen from the side: the hall is above.
+const FLAT_WAYS: &str = r##"
+[entities.eye]
+at = [0, 0]
+camera2 = { height = 14 }
+hearing = { doors = true, measure = false }
+[entities.hall]
+at = [0, 7]
+room = { size = [60, 10, 0] }
+[entities.left]
+at = [-14, 2]
+shape2 = { form.rect.size = [32, 0.4], fill = "#445566" }
+solid = {}
+[entities.right]
+at = [17, 2]
+shape2 = { form.rect.size = [26, 0.4], fill = "#445566" }
+solid = {}
+[entities.door]
+at = [3, 2]
+opening = { size = [2, 0], rooms = ["hall"] }
+[entities.floor]
+at = [0, -3]
+shape2 = { form.rect.size = [60, 0.4], fill = "#445566" }
+solid = {}
+[entities.rain]
+at = [0, 5]
+sound.file = "rain"
+[entities.fire]
+at = [-5, -1]
+sound.file = "fire"
+[entities.mill]
+at = [0, -5]
+sound.file = "engine"
+[entities.bell]
+at = [90, 0]
+sound.file = "hum"
+"##;
+
+#[test]
+fn the_overlay_draws_what_inspect_tells() {
+    for (scene, view) in [(WAYS, Some("top")), (FLAT_WAYS, None)] {
+        let (_folder, mut host) = game(scene);
+        step(&mut host, 2);
+        let before = host.session.hash();
+        let told = heard(&mut host);
+        let by = |name: &str| told.iter().find(|one| one["by"] == name).unwrap_or_else(|| panic!("{told:?}"));
+        assert!(by("fire").get("via").is_none() && by("fire").get("muffled").is_none(), "{told:?}");
+        assert!(by("rain")["via"] == "door" && by("mill")["muffled"].as_f64() > Some(0.5), "{told:?}");
+
+        let world = host.session.world().unwrap();
+        let place = |name: &str| {
+            let entity = world.find(name).unwrap();
+            let flat = world.get::<Transform2>(entity).map(|at| Vec3::new(at.position.x, at.position.y, 0.));
+            flat.unwrap_or_else(|| world.global(entity).origin)
+        };
+        let ear = match view {
+            Some(_) => Ear::Space(world.global(world.find("eye").unwrap())),
+            None => Ear::Flat { center: Vec2::ZERO, height: 14. },
+        };
+        let marks = ways(&host, ear, false);
+        let [straight, around, wall] = inked(&marks);
+        assert_eq!(straight, [(place("eye"), place("fire"))]);
+        assert_eq!(wall, [(place("eye"), place("mill"))]);
+        assert!(around.len() >= 2, "{around:?}");
+        assert_eq!((around[0].0, around[around.len() - 1].1), (place("eye"), place("rain")));
+        assert!(around.windows(2).all(|two| two[0].1 == two[1].0), "{around:?}");
+        // The cross at the ear is all that is left.
+        assert_eq!(marks.lines.len(), 2 + around.len() + 3);
+
+        for name in ["fire", "rain", "mill"] {
+            let text = says(&marks, name);
+            let db = text.split(" dB").next().and_then(|text| text.rsplit(' ').next()).map(str::parse::<f64>);
+            let db = db.unwrap().unwrap_or_else(|_| panic!("{text}"));
+            let loud = by(name)["loud"].as_f64().unwrap();
+            assert!((db - 20. * loud.log10()).abs() < 0.7, "{text} and {loud}");
+        }
+        assert!(says(&marks, "bell").contains("silent: it is 90 away"), "{:?}", marks.labels);
+        assert_eq!((says(&marks, "door"), says(&marks, "ear")), ("door", "ear"));
+        for (name, of) in [("door", "door"), ("ear", "eye"), ("rain", "rain"), ("fire", "fire")] {
+            let text = says(&marks, name);
+            let at = marks.labels.iter().find(|(_, label, _)| label == text).unwrap().0;
+            assert_eq!(at, place(of), "{text}");
+        }
+        assert!(!marks.labels.iter().any(|(_, text, _)| text.contains("wind")), "{:?}", marks.labels);
+        // Nothing in the way of the player's own eye. In a flat world the ear is in the picture.
+        let own = ways(&host, ear, true).labels.iter().any(|(_, text, _)| text == "ear");
+        assert_eq!(own, view.is_none());
+
+        let sight = view.map_or(Sight::Game, |view| Sight::parse(&json!(view), host.session.world()).unwrap());
+        let size = [960, 540];
+        let plain = host.take(&Shot { sight: sight.clone(), size, ..with(&[]) }).unwrap();
+        let drawn = host.take(&Shot { sight, size, ..with(&["sound"]) }).unwrap();
+        keep(&drawn, if view.is_some() { "sound-space" } else { "sound-flat" });
+        let count = |is: fn([i32; 3]) -> bool| {
+            let both = plain.rgba.chunks(4).zip(drawn.rgba.chunks(4)).filter(|(a, b)| a != b);
+            both.filter(|(_, b)| is([b[0], b[1], b[2]].map(i32::from))).count()
+        };
+        let seen = [
+            count(|[r, g, b]| g > r + 60 && g > b + 60),
+            count(|[r, g, b]| r > b + 100 && g > b + 80),
+            count(|[r, g, b]| r > g + 80 && r > b + 80),
+        ];
+        assert!(seen.iter().all(|count| *count > 60), "{seen:?}");
+        assert_eq!(host.session.hash(), before, "a picture changes nothing");
     }
 }

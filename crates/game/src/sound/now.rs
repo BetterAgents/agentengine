@@ -150,6 +150,8 @@ pub(crate) struct Sounding {
     pub by: String,
     /// Whether it goes on, or how long ago it began.
     when: Option<(&'static str, Value)>,
+    /// Where it is.
+    pub place: Place,
     /// From where it arrives, if that is somewhere else.
     from: Option<Vec3>,
     heard: Heard,
@@ -162,7 +164,7 @@ pub(crate) struct Sounding {
     range: Option<f32>,
     pub moving: Option<Moving>,
     /// No ray was left for it yet.
-    pending: bool,
+    pub pending: bool,
     pub wall: f32,
     pub route: Option<Route>,
     mesh: bool,
@@ -704,7 +706,7 @@ impl Now {
                 music["lowered"] = json!({"db": round(db.into(), 1), "by": by});
             }
         }
-        all.extend(self.sounds(around, tick, library, loudness).iter().map(|one| (one.loud, one.told(world))));
+        all.extend(self.sounds(around, tick, library, loudness).1.iter().map(|one| (one.loud, one.told(world))));
         // Equal ones stay in their order.
         all.sort_by(|a, b| b.0.total_cmp(&a.0));
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
@@ -721,14 +723,14 @@ impl Now {
         Some(cost)
     }
 
-    /// All sounds of the moment, also those that nobody hears, with the reason. In no order.
+    /// Where the ear is, and all sounds of the moment, also those that nobody hears, with the reason. In no order.
     pub(crate) fn sounds(
         &self,
         around: &Around,
         tick: Tick,
         library: &Library,
         [all_of_it, _, sounds, speech]: [f32; 4],
-    ) -> Vec<Sounding> {
+    ) -> (Option<Vec3>, Vec<Sounding>) {
         let world = around.world;
         let mut all = Vec::new();
         // Flow, width and terrain can move a landing or change its range
@@ -786,7 +788,8 @@ impl Now {
         }
         let (around, held) = if routed.is_some() { self.picture(around) } else { (*around, None) };
         let paths = held.as_deref();
-        let head = around.motion.and_then(|_| paths.and_then(|paths| paths.head).or_else(|| around.head()));
+        let ear = paths.and_then(|paths| paths.head).or_else(|| around.head());
+        let head = ear.filter(|_| around.motion.is_some());
         let unvoiced = self.unvoiced.borrow();
         let mut add = |sound: &Sound, by: &str, when: (&'static str, Value)| {
             let track = paths.and_then(|paths| paths.get(sound));
@@ -843,6 +846,7 @@ impl Now {
                 name: sound.name.clone(),
                 by: by.to_owned(),
                 when: Some(when),
+                place: sound.place,
                 from,
                 heard,
                 loud: if silent.is_some() { 0. } else { loud * f64::from(way) },
@@ -866,6 +870,7 @@ impl Now {
                 name: sound.name,
                 by: world.label(entity),
                 when: None,
+                place: sound.place,
                 from: None,
                 loud: 0.,
                 silent: Some("its `on` is false".into()),
@@ -878,7 +883,7 @@ impl Now {
                 mesh: false,
             });
         }
-        all
+        (ear.map(|(at, _)| at), all)
     }
 
     /// Without a speaker: go on as one does in so many pictures. The sounds, the doors and the room share the
