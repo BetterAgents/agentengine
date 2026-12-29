@@ -35,7 +35,9 @@ No public relay is configured for you.
    `on_change` and `sample`. Filter roots with `visible`. Share a team total through `view_for` and `apply`.
    For an action such as opening a door, register a typed `request`. Check ownership or visibility with
    the supplied sender. Send a confirmed effect with `step.event`.
-5. Test with `agentengine net test "step 60; net stats; net check"`. See `agentengine recipes prediction`
+5. Animate the figures on the host alone. A guest sees them walk, jump and wave without more, if the root has its
+   `Transform` in `sample`. "Figures of others" in `docs/Multiplayer.md` of the engine says what stays on the host.
+6. Test with `agentengine net test "step 60; net stats; net check"`. See `agentengine recipes prediction`
    for responsive movement. To add live play, change the dependency feature to `"p2p"`, run
    `agentengine add ui/room` and use the entry point it prints. Keep that feature independent of `agent`
    so `cargo run -- --export dist` builds a game with multiplayer and no development socket.

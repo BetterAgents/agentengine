@@ -276,6 +276,35 @@ None of this is measured with a game on a thin link. Below about 600 kbit/s a gu
 QUIC sends datagrams before the reliable stream, so what waits should not delay voice. That is not measured on a thin
 link.
 
+### Figures of others
+
+Animate a figure on the host as in a game for one, and do nothing else. Every guest sees the others stand, walk,
+turn, jump and wave. This works for the `Animator` on a replicated root, or on the first of its children that has one.
+Give the guest the same prefab, with the same model, clips and graph, and sample the `Transform` of the root.
+
+- In each update a guest works out from the places that it shows how fast the figure goes and turns. It sets `speed`, and
+  `ahead`, `side`, `rising` and `turning` if the graph says `"told"`. Then it lets the clips go on. Root motion moves
+  nobody on a guest, because the place comes from the host.
+- The host sends the rest reliably and only when it changes: `grounded` and `crouched` if the graph has them, the state
+  and the layers. Standing and walking at any speed cost nothing. The changes count and wait like those of the
+  registered fields.
+- A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as on
+  stairs, costs nothing.
+- The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
+  Which foot is in front can differ.
+- The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and
+  jumps at once. Its layers, and states that depend on what only the host knows, come after a round trip. To show a wave
+  at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it.
+- A game can begin a clip in `Multiplayer::present`, and the walk goes on below it. If the game itself writes the times
+  of the clips, the engine leaves that figure alone in this update, and takes it back in the first one without a change.
+  `inspect` lists under `figures` who moves the clips of each, `engine` or `game`.
+- A fall goes before all this while it lasts.
+
+These stay on the host: sounds and events of the clips, `aim` and the parameters of the game, pauses, the sway after a
+blow, and hands that reach or hold. To let guests hear steps, send an event. A figure that stands on a moving platform
+walks on a guest, because its place moves. Further figures below one root get its speed, and their graph does the rest. A
+figure that only the guest has, such as one of the scenery, stands still.
+
 ### Figures that go limp
 
 Call `step.limp(...)` on the host and do nothing else. Every guest sees the same body fall, and somebody who
@@ -292,8 +321,7 @@ its prefab, one figure for each root.
   and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
 - The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
   does. Prediction stays paused until the game removes the `Doll` from the figure. Until then the body lies there.
-- After that a guest goes over to what its own animator shows, within 0.15 seconds. The engine advances no clips on
-  a guest.
+- After that a guest goes over to what its own animator shows, within 0.15 seconds.
 - Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
 - Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
   sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection

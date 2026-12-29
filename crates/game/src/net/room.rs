@@ -444,7 +444,8 @@ impl<G: Multiplayer> Client<G> {
         self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
         session.state.game.present(self.id);
         if !plan.kinds.is_empty() {
-            self.vis.show(session, plan, &mut self.replica, self.motion.entity(), now, delay);
+            let ground = self.motion.ground(session.state.game.world());
+            self.vis.show(session, plan, &mut self.replica, (self.motion.entity(), ground), now, delay);
         }
         self.scenery.present(session, self.id)?;
         self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;

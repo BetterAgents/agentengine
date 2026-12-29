@@ -172,7 +172,7 @@ fn source<'a>(
 
 /// Increase it when the engine sends something else than before. A build with another number is told that it has another
 /// protocol version.
-const ENGINE: u32 = 1;
+const ENGINE: u32 = 2;
 
 /// The number of the game and that of the engine.
 fn protocol(game: u32) -> u32 {

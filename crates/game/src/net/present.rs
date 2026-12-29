@@ -1,9 +1,11 @@
 //! What a guest draws, independently from the corrected state used by movement and aim.
+use super::figure::{self, Follower, Move};
 use super::plan::When;
 use super::replicate::Replica;
 use super::{Multiplayer, Plan};
 use crate::session::Session;
-use agentengine_core::{Tick, Vec2, Vec3};
+use agentengine_animation::Animator;
+use agentengine_core::{Quat, Tick, Vec2, Vec3};
 use agentengine_net::predict::INTERVAL;
 use agentengine_reflect::Component;
 use agentengine_world::{Entity, Transform, Transform2, World};
@@ -20,6 +22,10 @@ impl Pose {
             Self::Space(t) => t.position,
             Self::Flat(t) => Vec3::new(t.position.x, t.position.y, 0.),
         }
+    }
+    fn turned(self) -> (Vec3, Quat) {
+        let turn = if let Self::Space(t) = self { t.rotation } else { Quat::IDENTITY };
+        (self.position(), turn)
     }
     fn shifted(self, offset: Vec3) -> Self {
         match self {
@@ -63,10 +69,10 @@ impl Track {
         }
         self.history.push_back((tick, pose));
     }
-    fn at(&self, tick: u64) -> (Pose, bool) {
-        let (first, pose) = self.history[0];
-        if tick <= first.0 || self.history.len() < 2 {
-            return (pose, false);
+    /// The two samples around this tick. Nothing if there is only one that counts.
+    fn around(&self, tick: u64) -> Option<[(Tick, Pose); 2]> {
+        if tick <= self.history[0].0.0 || self.history.len() < 2 {
+            return None;
         }
         let index = self.history.partition_point(|(t, _)| t.0 < tick).min(self.history.len() - 1);
         let (mut a, from) = self.history[index - 1];
@@ -76,10 +82,23 @@ impl Track {
         if stood && b.0 - a.0 > REPEATED {
             a = Tick(b.0 - INTERVAL);
         }
+        Some([(a, from), (b, to)])
+    }
+    fn at(&self, tick: u64) -> (Pose, bool) {
+        let Some([(a, from), (b, to)]) = self.around(tick) else { return (self.history[0].1, false) };
         let bound = b.0.saturating_add(INTERVAL);
         let weight = tick.min(bound).saturating_sub(a.0) as f64 / (b.0 - a.0) as f64;
         // What stands still is where it should be, however old its place is.
         (from.between(to, weight), tick > bound && from != to)
+    }
+    /// How it moves at this tick, for its figure. What waits for the next sample stands.
+    fn way(&self, tick: u64, way: Move) -> Move {
+        match self.around(tick) {
+            Some([(a, from), (b, to)]) if tick <= b.0.saturating_add(INTERVAL) => {
+                way.between(from.turned(), to.turned(), b.0 - a.0)
+            }
+            _ => way,
+        }
     }
 }
 
@@ -89,6 +108,8 @@ impl Track {
 pub(crate) struct Display {
     space: BTreeMap<Entity, [Transform; 2]>,
     flat: BTreeMap<Entity, [Transform2; 2]>,
+    /// The figures of roots, and whether the game moves their clips.
+    pub figures: Vec<(Entity, bool)>,
 }
 impl Display {
     // Camera controllers sample the same poses that a picture uses. Restore the simulation poses
@@ -152,6 +173,7 @@ impl Display {
 #[derive(Default)]
 pub(super) struct Presentation {
     tracks: BTreeMap<Entity, Track>,
+    figures: BTreeMap<Entity, Follower>,
     offset: Option<(Entity, Vec3, u8)>,
     pub underruns: u64,
     pub largest: f64,
@@ -195,7 +217,7 @@ impl Presentation {
         session: &mut Session<G>,
         plan: &Plan<G>,
         replica: &mut Replica,
-        owner: Option<Entity>,
+        (owner, ground): (Option<Entity>, Option<bool>),
         now: Tick,
         delay: u64,
     ) {
@@ -204,6 +226,8 @@ impl Presentation {
         let mut display = Display::default();
         let mut missed = false;
         let mut limp = Vec::new();
+        let animated = world.first::<Animator>().is_some();
+        let mut moves = BTreeMap::new();
         for (&id, &e) in &replica.local {
             let kind = &plan.kinds[replica.kinds[&id] as usize];
             let sample = |name| kind.fields.iter().any(|f| f.when == When::Sample && f.name == name);
@@ -214,11 +238,15 @@ impl Presentation {
             } else {
                 None
             };
+            let local = owner == Some(e);
             let Some(pose) = pose else {
                 self.forget(e);
+                if animated {
+                    let turn = world.global(e).basis.get_rotation_quaternion();
+                    moves.insert(e, Move { own: local.then_some(ground), ..Move::new(id, turn) });
+                }
                 continue;
             };
-            let local = owner == Some(e);
             let offset = self.displacement(e);
             let track = self.tracks.entry(e).or_default();
             let current = if local {
@@ -235,6 +263,15 @@ impl Presentation {
                 shown
             };
             let previous = track.shown.replace(current).unwrap_or(current);
+            if animated {
+                let way = Move::new(id, current.turned().1);
+                let way = if local {
+                    Move { own: Some(ground), ..way.between(previous.turned(), current.turned(), 1) }
+                } else {
+                    track.way(self.shown, way)
+                };
+                moves.insert(e, way);
+            }
             match (previous, current) {
                 (Pose::Space(a), Pose::Space(b)) => {
                     display.space.insert(e, [a, b]);
@@ -245,6 +282,13 @@ impl Presentation {
                 }
                 _ => {}
             }
+        }
+        if !moves.is_empty()
+            && let Some(world) = session.state.game.world_mut()
+        {
+            let library = &session.state.base.library;
+            figure::show(&mut self.figures, &mut replica.figures, &moves, world, library, self.shown, now.0);
+            display.figures = self.figures.iter().map(|(&figure, follower)| (figure, follower.by_game)).collect();
         }
         if !replica.down.is_empty()
             && let Some(world) = session.state.game.world_mut()

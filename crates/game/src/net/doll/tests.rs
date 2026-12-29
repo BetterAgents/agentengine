@@ -749,7 +749,7 @@ impl Pair {
 
     fn show(&mut self, at: u64) {
         let session = &mut self.guest.host.session;
-        self.display.show(session, &self.plan, &mut self.replica, None, Tick(at + 6), 0);
+        self.display.show(session, &self.plan, &mut self.replica, (None, None), Tick(at + 6), 0);
         session.presented(Tick(at + 6));
     }
 

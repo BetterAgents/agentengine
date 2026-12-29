@@ -290,6 +290,7 @@ impl<G: Multiplayer> Plan<G> {
             "host 1 owns state, net_owner names the player supplying movement".into(),
             "input and view use datagrams, requests to the host and events to guests are reliable".into(),
             "Spawn and Change are ordered, Sample uses absolute datagrams every third tick".into(),
+            "the figure of a root moves by its place, and its state, layers and ground are sent without registration".into(),
             "a figure of a root that goes limp is sent without registration, and its owner predicts nothing while it is down"
                 .into(),
             format!(

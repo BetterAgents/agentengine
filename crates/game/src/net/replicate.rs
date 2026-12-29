@@ -1,6 +1,7 @@
 //! Project one host world into the roots visible to one guest. All references are local to a projection.
 use super::crowd::{self, Load};
 use super::doll::{self, Body, Track};
+use super::figure::{self, Source};
 use super::plan::{Change, Local, Names, NetId, Owner, Plan, When};
 use super::{Multiplayer, PLAYERS, PeerId, Wire};
 use crate::library::Library;
@@ -29,6 +30,7 @@ const REMOVE: u8 = 0;
 const CREATE: u8 = 1;
 const UPDATE: u8 = 2;
 const DOLL: u8 = 3;
+const FIGURE: u8 = 4;
 
 fn exhausted() -> Fault {
     Fault::new("the room has used up its network numbers").fix("open a new room")
@@ -51,6 +53,9 @@ pub(super) struct Objects {
     roots: BTreeMap<Entity, Root>,
     owned: BTreeMap<PeerId, Vec<Entity>>,
     down: BTreeMap<Entity, Body>,
+    figures: BTreeMap<Entity, Source>,
+    /// Calls of `sync`, one a tick.
+    ticks: u64,
 }
 impl Objects {
     pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>, library: &Library) -> Result<BTreeSet<PeerId>> {
@@ -110,9 +115,12 @@ impl Objects {
         }
         changed.remove(&0);
         self.roots = now;
-        let before = std::mem::take(&mut self.down);
+        let (before, figures) = (std::mem::take(&mut self.down), std::mem::take(&mut self.figures));
+        self.ticks += 1;
         if let Some(world) = game.world() {
-            self.down = doll::bodies(world, library, before, |e| self.roots.contains_key(&e));
+            let is_root = |e| self.roots.contains_key(&e);
+            self.down = doll::bodies(world, library, before, is_root);
+            self.figures = figure::sources(world, library, figures, self.ticks, is_root);
         }
         Ok(changed)
     }
@@ -238,6 +246,7 @@ struct Op {
     values: Vec<(u8, Vec<u8>)>,
     sample: Option<Vec<u8>>,
     down: Option<Option<doll::Sent>>,
+    figure: Option<u64>,
 }
 
 /// What all roots have in common while one guest gets its operations.
@@ -275,6 +284,8 @@ pub(super) struct Projection {
     pub revision: u64,
     sent: BTreeMap<NetId, Sent>,
     down: BTreeMap<NetId, doll::Sent>,
+    /// The version of each figure that the guest has.
+    figures: BTreeMap<NetId, u64>,
     /// What the guest knows after this tick.
     pub names: Names,
     late: BTreeMap<NetId, Late>,
@@ -406,6 +417,12 @@ impl Projection {
             u16::try_from(fall.len()).map_err(|_| malformed())?.write(&mut bytes)?;
             bytes.extend(fall);
         }
+        let figure = objects.figures.get(&entity).filter(|f| new || self.figures.get(&id) != Some(&f.version));
+        if let Some(figure) = figure {
+            FIGURE.write(&mut bytes)?;
+            id.write(&mut bytes)?;
+            put(&mut bytes, &figure.write(objects.ticks)?)?;
+        }
         large |= bytes.len() > FRAME - HEAD;
         let sample = (new || cut).then_some(sample);
         let kind = root.kind;
@@ -423,6 +440,7 @@ impl Projection {
             values,
             sample,
             down,
+            figure: figure.map(|figure| figure.version),
         }))
     }
 
@@ -539,6 +557,7 @@ impl Projection {
         }
         let stays = |id: &NetId| live.binary_search(id).is_ok() && self.sent.get(id).is_none_or(|sent| !sent.leaves);
         self.down.retain(|id, _| stays(id));
+        self.figures.retain(|id, _| stays(id));
         self.late.retain(|id, _| stays(id));
         // One that is visible again before the guest has heard that it left comes back as a new one, a tick later.
         if leave {
@@ -636,6 +655,7 @@ impl Projection {
                 self.down.remove(&op.id);
                 self.down.extend(down.map(|now| (op.id, now)));
             }
+            self.figures.extend(op.figure.map(|version| (op.id, version)));
             self.late.remove(&op.id);
         }
         for op in &later {
@@ -870,6 +890,7 @@ pub(super) struct Replica {
     pub cuts: Vec<Entity>,
     pub last: BTreeMap<NetId, Tick>,
     pub down: BTreeMap<NetId, Track>,
+    pub figures: BTreeMap<NetId, figure::Track>,
     changed: Option<Tick>,
 }
 
@@ -956,7 +977,8 @@ impl Replica {
     }
 
     /// Validate and stage one bounded control transaction. No partial spawn, despawn, field change or
-    /// reference escapes on failure. Clone only for reliable changes, never for movement packets.
+    /// reference escapes on failure. Clone only for reliable changes of the world, never for movement packets or for what
+    /// a figure does.
     pub fn changes<G: Multiplayer>(
         &mut self,
         session: &mut Session<G>,
@@ -970,7 +992,7 @@ impl Replica {
             return Err(malformed());
         }
         let mut next = self.clone();
-        let mut world = session.world().ok_or_else(malformed)?.clone();
+        let mut copy = None;
         let mut touched = BTreeSet::new();
         let mut changes = Vec::new();
         let mut cuts = Vec::new();
@@ -984,14 +1006,24 @@ impl Replica {
                 turned |= track.reliable(tick, get(&mut bytes)?, cuts.contains(entity))?;
                 continue;
             }
+            if op == FIGURE {
+                next.local.get(&id).ok_or_else(malformed)?;
+                next.figures.entry(id).or_default().read(tick, get(&mut bytes)?)?;
+                continue;
+            }
             if id == 0 || !touched.insert(id) || touched.len() > 2 * ROOTS {
                 return Err(malformed());
             }
+            if copy.is_none() {
+                copy = session.world().cloned();
+            }
+            let world = copy.as_mut().ok_or_else(malformed)?;
             if op == REMOVE {
                 let entity = next.local.remove(&id).ok_or_else(malformed)?;
                 next.kinds.remove(&id);
                 next.last.remove(&id);
                 next.down.remove(&id);
+                next.figures.remove(&id);
                 world.despawn(entity);
                 cuts.push(entity);
                 continue;
@@ -1011,10 +1043,10 @@ impl Replica {
             let entity = match op {
                 CREATE if !next.local.contains_key(&id) && next.local.len() < ROOTS => {
                     let entity = match &kind.prefab {
-                        Some(prefab) => session.base().scenes.spawn(&mut world, prefab, "", ())?,
+                        Some(prefab) => session.base().scenes.spawn(world, prefab, "", ())?,
                         None => world.spawn_unnamed(),
                     };
-                    (kind.mark)(&mut world, entity);
+                    (kind.mark)(world, entity);
                     next.local.insert(id, entity);
                     next.kinds.insert(id, key);
                     entity
@@ -1041,15 +1073,17 @@ impl Replica {
             return Err(malformed());
         }
         let verify = next.verification();
-        for (entity, values) in changes {
-            next.install(&mut world, entity, tick, values, &verify)?;
+        if let Some(mut world) = copy {
+            for (entity, values) in changes {
+                next.install(&mut world, entity, tick, values, &verify)?;
+            }
+            *session
+                .state
+                .game
+                .world_mut()
+                .ok_or_else(|| Fault::new("a network guest has no mutable world").fix("implement Game::world_mut"))? =
+                world;
         }
-        *session
-            .state
-            .game
-            .world_mut()
-            .ok_or_else(|| Fault::new("a network guest has no mutable world").fix("implement Game::world_mut"))? =
-            world;
         session.places.cut(&cuts);
         session.motion_history.cut(&cuts);
         for &e in &cuts {
