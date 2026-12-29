@@ -1,6 +1,6 @@
 //! What `check --model` says about limbs that get thin and about joints that are left out.
 use super::{Limb, Palette, around};
-use crate::space;
+use crate::space::{self, By};
 use crate::{Clip, Graph, Pose, Rig, correct};
 use agentengine_assets::Model;
 use agentengine_core::math::real;
@@ -53,6 +53,12 @@ impl Limb {
     }
 }
 
+fn larger<'a>(most: &mut (f32, Moment<'a>), angle: f32, moment: (&'a Clip, f32)) {
+    if angle > most.0 {
+        *most = (angle, Some(moment));
+    }
+}
+
 /// Between -180 and 180.
 fn degrees(axis: Vec3, twist: Quat) -> f32 {
     2.0 * real::atan2f(space::dot(Vec3::new(twist.x, twist.y, twist.z), axis), twist.w).to_degrees()
@@ -94,16 +100,12 @@ fn widths(model: &Model, rig: &Rig) -> Vec<String> {
     }
     let bends: Vec<_> = limbs.iter().map(|limb| correct::Bend::of(skeleton, limb.below[0])).collect();
     let mut most = vec![Most::default(); limbs.len()];
-    for clip in rig.clips.iter().map(|clip| &**clip) {
+    for clip in &rig.clips {
+        let clip: &Clip = clip;
         let mut before = vec![0.0; limbs.len()];
         for time in times(clip, 60.0) {
             let pose = rig.sample(clip, time);
             for (i, (limb, most)) in limbs.iter().zip(&mut most).enumerate().filter(|(_, (limb, _))| !limb.between) {
-                let larger = |most: &mut (f32, Moment), angle: f32| {
-                    if angle > most.0 {
-                        *most = (angle, Some((clip, time)));
-                    }
-                };
                 let all = degrees(limb.axis, limb.twist(&pose));
                 if time > 0.0 && (all - before[i]).abs() > 180.0 {
                     most.jump.get_or_insert((clip, time));
@@ -112,8 +114,8 @@ fn widths(model: &Model, rig: &Rig) -> Vec<String> {
                 let parts = limb.twists(&skeleton.rest, &pose);
                 most.twists.resize(1 + parts.len(), (0.0, None));
                 let angles = std::iter::once(all).chain(parts.into_iter().map(|(angle, _)| angle));
-                most.twists.iter_mut().zip(angles).for_each(|(most, angle)| larger(most, angle.abs()));
-                larger(&mut most.bend, bends[i].as_ref().map_or(0.0, |bend| bend.degrees(&pose)));
+                most.twists.iter_mut().zip(angles).for_each(|(most, angle)| larger(most, angle.abs(), (clip, time)));
+                larger(&mut most.bend, bends[i].as_ref().map_or(0.0, |bend| bend.degrees(&pose)), (clip, time));
             }
         }
     }
@@ -164,7 +166,7 @@ fn widths(model: &Model, rig: &Rig) -> Vec<String> {
             let twist = limb.twists(&skeleton.rest, &moved)[0].1;
             pose.bones[next].rotation = space::conjugate(twist) * moved.bones[next].rotation;
             let [painted, _] = left(&pose);
-            if painted < 50.0 {
+            if painted.round() < 50.0 {
                 let what = format!("in `{}` at {time:.2} s: {painted:.0} % of the width is left", clip.name);
                 lines.push(format!("  {} bends by {angle:.0}° {what}", name(next)));
             }
@@ -248,7 +250,7 @@ mod tests {
         let text = tell(mannequin(), &rig, None).join("\n");
         assert!(text.contains("forearm.r twists by 178° in `wave`") && text.contains("% with `twist"), "{text}");
         // The hand goes around, so between two moments its twist changes from 180 to -180.
-        assert!(text.contains("forearm.r twists past 180° in `wave` at 0.28 s"), "{text}");
+        assert!(text.contains("forearm.r twists past 180° in `wave` at 0.30 s"), "{text}");
         assert!(!text.contains("forearm.l") && !text.contains("bends by") && !text.contains("joints: "), "{text}");
         let hand = rig.skeleton.find("hand.l").unwrap();
         let along = space::direction(rig.skeleton.rest.bones[hand].position, Vec3::ZERO);

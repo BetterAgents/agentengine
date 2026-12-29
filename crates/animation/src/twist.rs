@@ -156,8 +156,8 @@ pub(crate) fn apply(rig: &Rig, pose: &Pose, places: &[Transform3D], shown: &mut 
     for limb in rig.twist.iter().flat_map(|palette| &palette.limbs) {
         let full = limb.twist(pose);
         let half = space::unit(Quat::IDENTITY + full);
-        let parts = [space::unit(Quat::IDENTITY + half), half, space::unit(half + full)];
-        for turn in if limb.between { &[full][..] } else { &parts } {
+        let parts = [space::unit(Quat::IDENTITY + half), half, space::unit(half + full), full];
+        for turn in &parts[if limb.between { 3..4 } else { 0..3 }] {
             let turn = Transform3D { basis: Basis::from(*turn), origin: Vec3::ZERO };
             shown.matrices.push(space::join(&places[limb.bone], &space::join(&turn, &limb.bind)));
         }
@@ -179,10 +179,10 @@ pub(crate) fn check(figure: &Figure, rig: &Rig) -> Vec<Fault> {
 mod tests {
     use super::*;
     use crate::mannequin;
-    use agentengine_assets::{Interpolation, Path, read_gltf};
+    use agentengine_assets::{Model, read_gltf};
 
     /// An upper arm from -1 to 0 and a forearm behind it, along X.
-    pub(super) fn arm() -> Model {
+    fn arm() -> Model {
         let source = br#"{"asset":{"version":"2.0"},"nodes":[
             {"name":"upper_arm.l","translation":[-1,0,0],"children":[1]},
             {"name":"forearm.l","translation":[1,0,0]}],"skins":[{"joints":[0,1]}]}"#;
@@ -193,7 +193,7 @@ mod tests {
 
     /// The forearm from -1 to 0, another bone behind it and then the hand, each at its place along X. Both have a rest
     /// that is turned.
-    pub(super) fn hand_below(name: &str, middle: f32, hand: f32) -> Model {
+    fn hand_below(name: &str, middle: f32, hand: f32) -> Model {
         let mut model = arm();
         let rest = Quat::from_axis_angle(Vec3::new(0.6, 0.0, 0.8), 0.7);
         let turned = |x, turn: Quat| Transform3D { basis: turn.into(), origin: turn * Vec3::new(x, 0.0, 0.0) };
@@ -265,7 +265,7 @@ mod tests {
                 let mut pose = rig.skeleton.rest.clone();
                 for (bone, degrees) in [(1, first), (2, second)] {
                     let turn = Quat::from_axis_angle(axis(bone).normalized(), degrees.to_radians());
-                    pose.bones[bone].rotation = pose.bones[bone].rotation * turn;
+                    pose.bones[bone].rotation *= turn;
                 }
                 let shown = rig.show(&pose);
                 assert_eq!(shown.matrices[..3], plain.show(&pose).matrices);
