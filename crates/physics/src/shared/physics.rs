@@ -8,7 +8,7 @@ use agentengine_core::Tick;
 use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, World};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 #[path = "unchanged.rs"]
@@ -252,12 +252,25 @@ impl Physics {
             &Rules { step: parameters, groups: &state.groups, through: Mutex::default() },
             &listener,
         );
-        for (handle, previous) in pending {
-            let active = state.bodies[handle].activation_mut();
-            if active.sleeping {
-                *active = previous;
-            } else {
-                active.time_until_sleep = previous.time_until_sleep;
+        if !pending.is_empty() {
+            // An island that has lost a contact or a joint is split before it can rest, which takes a step or two.
+            // All of it wants to rest unless one is not ready, so ask again then. The others go on.
+            let island = |handle| state.islands.persistent_island_of(&state.bodies, handle);
+            let busy = |handle: &RigidBodyHandle| !state.bodies[*handle].activation().is_eligible_for_sleep();
+            let busy: BTreeSet<_> = state.islands.active_bodies().filter(busy).map(island).collect();
+            for (handle, previous) in pending {
+                let rests = !busy.contains(&state.islands.persistent_island_of(&state.bodies, handle));
+                let body = &mut state.bodies[handle];
+                state.sleep_checked &= body.is_sleeping() || !rests;
+                if rests {
+                    *body.activation_mut() = previous;
+                    body.sleep();
+                    // It may have moved in this step.
+                    let link = state.links.get_mut(Entity::from_bits(body.user_data as u64).index());
+                    link.into_iter().flatten().for_each(|link| link.awake = true);
+                } else {
+                    body.activation_mut().time_until_sleep = previous.time_until_sleep;
+                }
             }
         }
         self.remember_steps(parameters.num_solver_iterations);
@@ -380,9 +393,9 @@ impl Physics {
     pub fn is_asleep(&self, entity: Entity) -> bool {
         self.rigid(entity).is_some_and(RigidBody::is_sleeping)
     }
-    /// Stop a dynamic body after a step, and let it rest if all that it touches and is joined to rests.
-    /// Beside an awake body it is awake again after the next step, and its contacts hold it as before.
-    /// So put all bodies of a pile or a chain to sleep together. A push wakes it too.
+    /// Stop a dynamic body after a step, and let it rest. That needs all that it touches or is joined to: put the bodies
+    /// of a pile or a chain to sleep together. One beside an awake body only stops. It is awake again after the next step
+    /// and its contacts hold it. A push or a moving neighbour wakes a body that rests.
     pub fn sleep(&mut self, world: &mut World, entity: Entity) {
         self.work.unchanged = None;
         let state = &mut *self.state;
@@ -464,4 +477,17 @@ impl Link {
     pub fn problem(&self, cause: impl Into<String>, fix: impl Into<String>) -> Problem {
         Problem { entity: self.name.clone(), cause: cause.into(), fix: fix.into() }
     }
+}
+
+#[test]
+fn a_body_that_rests_alone_stays_as_sleep_left_it() {
+    let (mut world, mut physics) = (World::new(), Physics::new());
+    let ball = world.spawn("ball");
+    world.with(ball, Place::default()).with(ball, Collider::ball(0.5)).with(ball, Body::dynamic());
+    (0..5).for_each(|_| physics.step(&mut world));
+    physics.sleep(&mut world, ball);
+    let left = |physics: &Physics| format!("{:?}", physics.rigid(ball).unwrap().activation());
+    let before = left(&physics);
+    physics.step(&mut world);
+    assert_eq!(left(&physics), before);
 }

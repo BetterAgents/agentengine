@@ -198,6 +198,42 @@ fn a_body_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
 }
 
 #[test]
+fn a_pile_put_to_sleep_while_it_tumbles_rests_from_then_on() {
+    for before in [25, 70, 150] {
+        let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
+        game.add("floor", at(0., -0.5, 0.), None, Collider::cuboid(Vec3::new(40., 1., 40.)));
+        for i in 0..60 {
+            let place = at((i % 4) as f32 * 0.7 + (i % 3) as f32 * 0.1, 0.6 + (i / 8) as f32 * 1.1, (i / 4 % 2) as f32);
+            let shape = [Collider::ball(0.4), Collider::cuboid(Vec3::ONE * 0.8), Collider::capsule(0.25, 0.9)];
+            game.add("heap", place, Some(Body::dynamic()), shape[i % 3].clone());
+        }
+        (0..before).for_each(|_| game.physics.step(&mut game.world));
+        let all = game.world.having::<&Body>();
+        let place = |game: &Game, i: usize| game.world.get::<Transform>(all[i]).unwrap().position;
+        let was: Vec<_> = (0..all.len()).map(|i| place(&game, i)).collect();
+        all.iter().for_each(|&entity| game.physics.sleep(&mut game.world, entity));
+        for step in 0..10 {
+            let mut loaded = game.again();
+            loaded.physics.step(&mut loaded.world);
+            game.physics.step(&mut game.world);
+            assert_eq!(state_hash(&game), state_hash(&loaded), "{before}: step {step}");
+            for (i, &entity) in all.iter().enumerate() {
+                assert!(game.physics.is_asleep(entity), "{before}: {i} is awake in step {step}");
+                assert_eq!(game.world.get::<Body>(entity).unwrap().velocity, Vec3::ZERO);
+                let now = place(&game, i);
+                assert!((now - was[i]).length() < 0.02, "{before}: {i} went from {:?} to {now:?}", was[i]);
+                // The transform is where the collider is.
+                if i % 3 == 0 {
+                    let hits = game.physics.ray_all(now + Vec3::UP * 9., Vec3::DOWN, 20., &Filter::all());
+                    let top = hits.iter().find(|hit| hit.entity == entity).unwrap().point.y;
+                    assert!((top - now.y - 0.4).abs() < 1e-4, "{before}: {i} is {} off", top - now.y - 0.4);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_loaded_game_goes_on_in_the_same_way() {
     let mut game = Game::new();
     for _ in 0..200 {
