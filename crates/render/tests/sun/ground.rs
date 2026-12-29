@@ -77,9 +77,9 @@ fn at(left: &[f32], place: Vec3) -> f32 {
     let pixel = |x: f32| ((x / WIDE + 0.5) * SIZE as f32) as usize;
     left[pixel(place.z) * SIZE as usize + pixel(place.x)]
 }
-/// The mean light on a line along something at the middle of the ground, `behind` metres away from the sun.
-fn beside(left: &[f32], basis: Basis, half: f32, behind: f32) -> f32 {
-    let places = (0..21).map(|i| basis * Vec3::new(half * (i as f32 / 10. - 1.), 0., -behind));
+/// The mean light on a line along something that stands on the ground, `behind` metres away from the sun.
+fn beside(left: &[f32], thing: Transform3D, half: f32, behind: f32) -> f32 {
+    let places = (0..21).map(|i| thing.origin + thing.basis * Vec3::new(half * (i as f32 / 10. - 1.), 0., -behind));
     places.map(|place| at(left, place)).sum::<f32>() / 21.
 }
 
@@ -117,13 +117,14 @@ fn a_shadow_begins_at_the_foot_of_a_post() -> Result<()> {
         {
             let basis = Basis::from_axis_angle(Vec3::UP, turn);
             let mut scene = stage.ground(0.)?;
-            let place = Transform3D { basis, origin: Vec3::UP };
+            // Lavapipe darkens single pixels on the diagonal of a picture, so the post stands beside it.
+            let place = Transform3D { basis, origin: Vec3::new(0.8, 1., 0.) };
             scene.add(Node::from(cuboid(Vec3::new(0.1, 2., 0.1))?).material(stage.grey()).at(place));
             let left = stage.left(&scene, stage.view(high, turn, from), shadows())?;
             let case = format!("soft {soft}, sun {high}, from {from}, turn {turn}");
-            let foot = beside(&left, basis, 0.01, 0.05 + 0.03);
+            let foot = beside(&left, place, 0.01, 0.05 + 0.03);
             assert!(foot < 0.2, "{case}: {foot} of the light reaches the foot");
-            let open = beside(&left, basis, 0.01, -0.05 - 0.2);
+            let open = beside(&left, place, 0.01, -0.05 - 0.2);
             assert!(open > 0.98, "{case}: {open} of the light is left before the post");
         }
     }
@@ -144,7 +145,7 @@ fn no_light_comes_under_a_wall() -> Result<()> {
             scene.add(Node::from(cuboid(Vec3::new(8., 2.5, 0.1))?).material(stage.grey()).at(place));
             let left = stage.left(&scene, stage.view(high, turn, from), shadows())?;
             for behind in [0.03, 0.05, 0.1, 0.2, 0.4, 0.8] {
-                let light = beside(&left, basis, 0.6, 0.05 + behind);
+                let light = beside(&left, place, 0.6, 0.05 + behind);
                 assert!(light < 0.12, "soft {soft}, sun {high}, from {from}, turn {turn}: {light} at {behind} m");
             }
         }
@@ -165,7 +166,7 @@ fn a_thin_wire_keeps_its_shadow() -> Result<()> {
             // All the light that is missing across the shadow, as metres of full darkness.
             let middle = 0.3 / high.to_radians().tan() as f32;
             let dark: f32 =
-                (-20..=20).map(|i| 1. - beside(&left, basis, 0.6, middle + 0.01 * i as f32)).sum::<f32>() * 0.01;
+                (-20..=20).map(|i| 1. - beside(&left, place, 0.6, middle + 0.01 * i as f32)).sum::<f32>() * 0.01;
             // The wire hides its own width from the sun, and the ground lies aslant to it.
             let whole = 0.012 / high.to_radians().sin() as f32;
             assert!(dark > 0.6 * whole, "soft {soft}, sun {high}, turn {turn}: {dark} of {whole} m");
