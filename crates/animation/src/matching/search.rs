@@ -92,50 +92,19 @@ impl Motions {
         self.nearest(query, current, |_| true)
     }
 
-    /// At a forced exit the last eligible row can otherwise win over and over, playing
-    /// just one recorded interval. Prefer enough room to reach the next regular search,
-    /// also when the closest two ends belong to different clips. Short sets still play.
+    /// On a stop, prefer a resting tail or enough room to search again before
+    /// committing to the tail. A moving wish keeps the best full prediction,
+    /// even when its first few frames stand still.
     pub(super) fn choose(&self, query: &[i16; 32], current: Option<u32>, stop: bool) -> Option<u32> {
         let best = self.search(query, current)?;
-        let end = current.and_then(|i| self.frames.get(i as usize)).is_some_and(|f| f.last);
-        if (end || stop) && !self.room(best as usize) && !self.still(best as usize) {
-            return self.nearest(query, current, self.alternative(best as usize, stop)).or(Some(best));
+        if stop && !self.can_stop(best as usize) {
+            return self.nearest(query, current, |i| self.can_stop(i)).or(Some(best));
         }
         Some(best)
     }
 
-    /// A longer run can replace a step only when it makes progress the same way.
-    /// The six offset lanes share a scale. Subtract the origin in those units
-    /// before comparing directions, as a set may contain mostly forward motion.
-    pub(super) fn alternative(&self, best: usize, stop: bool) -> impl Fn(usize) -> bool + '_ {
-        let moving = !stop && self.moves(best);
-        // A turn in place has no offset. Keep the sign of the turn instead.
-        let turn = |i: usize| {
-            let a = &self.frames[i];
-            self.frames.get(i + ROWS).filter(|b| b.clip == a.clip && b.root == a.root).map_or(0., |b| b.yaw - a.yaw)
-        };
-        let yaw = turn(best);
-        let zero: [i32; 6] = std::array::from_fn(|k| {
-            let [mean, scale] = self.scale[15 + k];
-            i32::from((-UNIT * mean / scale).round() as i16)
-        });
-        let path =
-            move |i: usize| -> [i32; 6] { std::array::from_fn(|k| i32::from(self.features[i][15 + k]) - zero[k]) };
-        let step = path(best);
-        move |i| {
-            if !self.room(i) {
-                return stop && self.still(i);
-            }
-            if !moving {
-                return true;
-            }
-            if yaw != 0. {
-                return yaw * turn(i) > 0.;
-            }
-            self.moves(i)
-                && (step == [0; 6]
-                    || step.into_iter().zip(path(i)).map(|(a, b)| i64::from(a) * i64::from(b)).sum::<i64>() > 0)
-        }
+    pub(super) fn can_stop(&self, i: usize) -> bool {
+        self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last) || self.still(i)
     }
 
     /// A recorded stop can use the remainder of the clip. A turn in place or
@@ -148,21 +117,6 @@ impl Motions {
                 .iter()
                 .take_while(|b| b.clip == a.clip)
                 .all(|b| a.root == b.root && a.yaw == b.yaw && a.planted == b.planted)
-    }
-
-    pub(super) fn room(&self, i: usize) -> bool {
-        self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last)
-    }
-
-    /// Look only as far as playback can get before the next scheduled search.
-    /// A weight transfer in place cannot replace a step or a turn.
-    pub(super) fn moves(&self, i: usize) -> bool {
-        let start = &self.frames[i];
-        self.frames[i + 1..]
-            .iter()
-            .take(ROWS)
-            .take_while(|f| f.clip == start.clip)
-            .any(|f| f.root != start.root || f.yaw != start.yaw)
     }
 
     fn nearest(&self, query: &[i16; 32], current: Option<u32>, allow: impl Fn(usize) -> bool) -> Option<u32> {

@@ -44,11 +44,48 @@ fn figure(table: &str) -> Result<(Vec<u8>, String)> {
     })
 }
 
-#[test]
-fn a_short_take_can_start_moving_after_its_last_searchable_frame() {
-    use crate::{Animator, Library, Wish, animate_with};
+fn travel(set: Motions, wish: crate::Wish, ticks: u64) -> Vec3 {
+    use crate::{Animator, Library, animate_with};
     use agentengine_world::{Transform, World};
     use std::collections::BTreeMap;
+
+    let mut lib = Library::with_mannequin();
+    lib.add_motions("steps", set);
+    lib.add_graph("person", "person.toml", "[states.move]\nmatch = 'steps'\nlead = 'clip'").unwrap();
+    let mut world = World::new();
+    let who = world.spawn("walker");
+    world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
+    let wishes = BTreeMap::from([(who, wish)]);
+    for tick in 0..ticks {
+        animate_with(&mut world, &lib, 1. / 60., tick, &wishes);
+    }
+    world.global(who).origin
+}
+
+#[test]
+fn a_delayed_step_does_not_reverse_to_gain_a_longer_take() {
+    let (bytes, _) = make("motions/steps.toml", "from = ['small.bvh', 'back.bvh']", |file| {
+        let text = if file.ends_with("small.bvh") {
+            recording(33, |i| (0., -(i.saturating_sub(10).min(4) as f32), 0.))
+        } else {
+            recording(36, |i| (0., 4. * i as f32, 0.))
+        };
+        Ok(vec![Input::Bvh { name: file.into(), text }])
+    })
+    .unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let q = set.features[0];
+    assert_eq!(set.search(&q, Some(30)), Some(0));
+    assert_eq!(set.choose(&q, Some(30), false), Some(0));
+    let path = [10, 20, 30].map(|i| (set.frames[i].root - set.frames[0].root, 0.));
+    let wish = crate::Wish { path: Some(path), ..crate::Wish::default() };
+    let travelled = travel(set, wish, 66);
+    assert!((travelled.z + 0.04).abs() < 1e-4, "{travelled:?}");
+}
+
+#[test]
+fn a_short_take_can_start_moving_after_its_last_searchable_frame() {
+    use crate::Wish;
 
     for (frames, lead) in (33..=62).map(|n| (n, 0)).chain([(63, 30), (93, 60), (333, 300)]) {
         let text = recording(frames, |i| (0., -4. * i.saturating_sub(lead + 7) as f32, 0.));
@@ -60,17 +97,7 @@ fn a_short_take_can_start_moving_after_its_last_searchable_frame() {
         let first = set.search(&set.query(None, &wish), None).unwrap() as usize;
         let expected = set.frames[first + 30].root - set.frames[first].root;
         assert!(expected.length() > 0.8, "{frames} frames start at {first} with {expected:?}");
-        let mut lib = Library::with_mannequin();
-        lib.add_motions("steps", set);
-        lib.add_graph("person", "person.toml", "[states.move]\nmatch = 'steps'\nlead = 'clip'").unwrap();
-        let mut world = World::new();
-        let who = world.spawn("walker");
-        world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
-        let wishes = BTreeMap::from([(who, wish)]);
-        for tick in 0..60 {
-            animate_with(&mut world, &lib, 1. / 60., tick, &wishes);
-        }
-        let travelled = world.global(who).origin;
+        let travelled = travel(set, wish, 60);
         assert!((travelled - expected).length() < 1e-4, "{frames} frames: {travelled:?} vs {expected:?}");
     }
 }

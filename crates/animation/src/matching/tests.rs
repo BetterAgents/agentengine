@@ -96,7 +96,8 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
             let raw = plain(&set, &q, current);
             assert_eq!(set.search(&q, current), raw, "query {i}, {rows} rows");
             if current.is_some_and(|n| set.frames[n as usize].last) {
-                assert_eq!(set.choose(&q, current, false), plain(&eligible, &q, None).or(raw));
+                assert_eq!(set.choose(&q, current, false), raw);
+                assert_eq!(set.choose(&q, current, true), plain(&eligible, &q, None).or(raw));
             }
         }
     }
@@ -120,7 +121,8 @@ fn a_forced_exit_breaks_ties_by_row_across_large_boxes() {
     index(&mut set);
     let end = Some(141);
     assert_eq!(set.search(&q, end), Some(100 * 173 + 140));
-    assert_eq!(set.choose(&q, end, false), Some(100 * 173 + 137));
+    assert_eq!(set.choose(&q, end, false), Some(100 * 173 + 140));
+    assert_eq!(set.choose(&q, end, true), Some(100 * 173 + 137));
     assert_eq!(set.choose(&q, None, false), plain(&set, &q, None));
     // A later seed cannot win a tie when the discount is zero.
     assert_eq!(set.choose(&q, Some(311 * 173 + 140), false), Some(100 * 173 + 140));
@@ -650,7 +652,7 @@ fn a_long_backward_clip_cannot_replace_a_short_forward_step() {
 }
 
 #[test]
-fn a_forced_turn_can_repeat_or_yield_to_a_longer_turn() {
+fn a_forced_turn_keeps_the_best_heading_even_with_longer_turns() {
     let mut set = short_step();
     for row in &mut set.frames[121..] {
         row.root = Vec3::ZERO;
@@ -659,9 +661,9 @@ fn a_forced_turn_can_repeat_or_yield_to_a_longer_turn() {
     index(&mut set);
     let q = set.features[121];
     assert_eq!(set.choose(&q, Some(122), false), Some(121));
-    // Several longer choices now lead into a turn. Prefer the first tie.
+    // Several longer choices now lead into a turn.
     set.frames[6].yaw += 0.1;
-    assert_eq!(set.choose(&q, Some(122), false), Some(3));
+    assert_eq!(set.choose(&q, Some(122), false), Some(121));
     // The only longer turn now leads the other way.
     let start = set.frames[0].yaw;
     for row in &mut set.frames[6..121] {
@@ -878,7 +880,7 @@ fn cuts_fit_a_different_skeleton_once_when_the_graph_is_prepared() {
 }
 
 #[test]
-fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
+fn a_stop_avoids_prolonging_motion_at_a_forced_exit() {
     let mut set = walks();
     for frame in &mut set.frames[..121] {
         frame.yaw += frame.index as f32 * 0.01;
@@ -897,7 +899,8 @@ fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
     let q = [0; 32];
     for end in [89, 121 + 89] {
         assert_eq!(set.search(&q, Some(end)), Some(88));
-        assert_eq!(set.choose(&q, Some(end), false), Some(85));
+        assert_eq!(set.choose(&q, Some(end), false), Some(88));
+        assert_eq!(set.choose(&q, Some(end), true), Some(85));
     }
     // Now each terminal pose matches the last playable row of the other clip.
     set.features[89][0] = 10;
@@ -907,7 +910,8 @@ fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
     for (end, best) in [(89, 121 + 88), (121 + 89, 88)] {
         let pose = &set.features[end as usize];
         assert_eq!(set.search(pose, Some(end)), Some(best));
-        assert_eq!(set.choose(pose, Some(end), false), Some(85));
+        assert_eq!(set.choose(pose, Some(end), false), Some(best));
+        assert_eq!(set.choose(pose, Some(end), true), Some(85));
     }
     // The first choice and ordinary searches keep the exact optimum, even near the end.
     assert_eq!(set.choose(&q, None, false), Some(88));
@@ -918,7 +922,7 @@ fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
 }
 
 #[test]
-fn the_first_forced_cut_leaves_a_search_interval_to_play() {
+fn each_forced_cut_plays_its_predicted_second() {
     let (mut world, mut lib, who) = stage(GRAPH);
     let mut set = walks();
     for frame in &mut set.frames[..121] {
@@ -937,12 +941,13 @@ fn the_first_forced_cut_leaves_a_search_interval_to_play() {
         assert!((current(&world, who).cuts.last().unwrap().time - 88. / 30.).abs() < 1e-9);
     }
     assert!((current(&world, who).time - 118. / 30.).abs() < 1e-9);
-    for tick in first..first + 6 {
+    for tick in first..first + 60 {
         go(&mut world, &lib, who, tick, DT, 1.);
         let latest = current(&world, who).cuts.last().unwrap();
-        assert!((latest.time - 85. / 30.).abs() < 1e-9);
+        assert!((latest.time - 88. / 30.).abs() < 1e-9);
         assert!((latest.since - (tick + 1 - first) as f64 * DT).abs() < 1e-9);
     }
+    assert!((current(&world, who).time - 118. / 30.).abs() < 1e-9);
 }
 
 #[test]
@@ -980,12 +985,12 @@ fn a_stationary_tail_keeps_its_gesture_and_beats_and_can_leave_on_a_wish() {
         vec![Event { time: at, name: "footstep".into() }, Event { time: at + 0.25, name: "beat".into() }];
     index(&mut set);
     let q = set.features[88];
-    assert_eq!(set.choose(&q, Some(89), false), Some(88));
+    assert_eq!(set.choose(&q, Some(89), true), Some(88));
     set.frames[100].planted.swap(0, 1);
-    assert_ne!(set.choose(&q, Some(89), false), Some(88));
+    assert_ne!(set.choose(&q, Some(89), true), Some(88));
     set.frames[100].planted = stance;
     set.frames[105].yaw += 0.01;
-    assert_ne!(set.choose(&q, Some(89), false), Some(88));
+    assert_ne!(set.choose(&q, Some(89), true), Some(88));
     set.frames[105].yaw = set.frames[88].yaw;
     lib.add_motions("walks", set);
     let place = world.global(who);
