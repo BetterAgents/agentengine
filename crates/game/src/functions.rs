@@ -122,7 +122,9 @@ impl Functions {
         let mut owners = vec![""; of_the_game];
         for (owner, function) in mods.flat_map(|(owner, all)| all.iter().map(move |one| (owner, one))) {
             let name = function.name();
-            if let Err(fault) = self.accepts(root, function) {
+            let at = new.all.iter().position(|known| known.name() == name);
+            let before = at.map(|at| (owners[at], &new.all[at]));
+            if let Err(fault) = self.accepts(root, function, before) {
                 // A clash can be found in the file of the game.
                 let line = if ["", function.file()].contains(&&*fault.file) { fault.line } else { 0 };
                 let cause = agentengine_assets::shown(&fault.cause);
@@ -132,7 +134,7 @@ impl Functions {
                 continue;
             }
             new.faults.remove(name);
-            if let Some(at) = new.all.iter().position(|known| known.name() == name) {
+            if let Some(at) = at {
                 (new.all[at], owners[at]) = (function.clone(), owner);
             } else {
                 new.all.push(function.clone());
@@ -158,20 +160,27 @@ impl Functions {
         }
         new
     }
-    /// Whether one of a mod can stand beside the shaders of the game, or for one of them.
+    /// Whether one of a mod can stand beside the shaders of the game, and for the one `before` it, if there is one. That
+    /// comes with its mod, or with an empty name if it is of the game.
     #[cfg(feature = "mods")]
-    fn accepts(&self, root: &Path, new: &Function) -> Result<(), Fault> {
+    fn accepts(&self, root: &Path, new: &Function, before: Option<(&str, &Function)>) -> Result<(), Fault> {
         let name = new.name();
         if self.faults.get(name).is_some_and(|(_, is_function)| !is_function) {
             return Err(Fault::new(format!("the game has another kind of shader in {FOLDER}/{name}.wgsl"))
                 .fix("give the file another name, and change what names it"));
         }
         let has = |number: &str| new.numbers().iter().any(|(own, _)| own == number);
-        let mut needed = self.get(name).into_iter().flat_map(Function::numbers);
-        if let Some((number, usual)) = needed.find(|(number, _)| !has(number)) {
-            return Err(Fault::new(format!("`{name}` of the game has the number `{number}`, this one has not"))
+        // Whatever names the one before can set them.
+        if let Some((owner, before)) = before
+            && let Some((number, usual)) = before.numbers().iter().find(|(number, _)| !has(number))
+        {
+            let (whose, or) = match owner {
+                "" => ("the game".to_owned(), ""),
+                _ => (format!("`{owner}`"), ", or switch off one of the two mods"),
+            };
+            return Err(Fault::new(format!("`{name}` of {whose} has the number `{number}`, this one has not"))
                 .at("", 1)
-                .fix(format!("add `{number}={usual}` to its first line, `//! numbers ..`")));
+                .fix(format!("add `{number}={usual}` to its first line, `//! numbers ..`{or}")));
         }
         let folder = root.join(FOLDER);
         // Otherwise it goes together with those of the engine, as it did when it was read.

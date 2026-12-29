@@ -138,19 +138,46 @@ fn what_has_no_room_is_off_alone_and_the_page_says_so() -> Result<()> {
 fn the_last_mod_gives_the_function_of_a_name() -> Result<()> {
     let root = game(&[("lava", GREEN), ("moss", PLAIN)])?;
     let root = root.path();
-    let more = GREEN.replace("green=1", "heat=2 green=1");
     write(&install(root, "one", ""), "shaders/lava.wgsl", PLAIN.replace("fn", "//! numbers green=3\nfn"));
-    write(&install(root, "two", ""), "shaders/lava.wgsl", &more);
-    for (order, numbers) in [(["one", "two"], 2), (["two", "one"], 1)] {
+    write(&install(root, "two", ""), "shaders/lava.wgsl", GREEN);
+    for (order, usual) in [(["one", "two"], 1.), (["two", "one"], 3.)] {
         let play = open(root, &order)?;
         assert_eq!(names(&play), ["lava", "moss"]);
-        assert_eq!(functions(&play).get("lava").unwrap().numbers().len(), numbers);
+        assert_eq!(functions(&play).get("lava").unwrap().numbers(), [("green".to_owned(), usual)]);
         let hint = format!("`{}` overrides `{}`", order[1], order[0]);
         let told = play.log();
         assert!(told.iter().any(|line| line.contains(&hint) && line.contains("shaders/lava.wgsl")), "{told:?}");
     }
     // Without the files of the mods there are none of their functions.
     assert_eq!(functions(&open(root, &[])?).get("lava").unwrap().numbers(), [("green".to_owned(), 1.)]);
+    Ok(())
+}
+
+/// The materials and scenes of the first mod set its numbers, so without them the set would fail at a file of that mod.
+#[test]
+fn a_mod_needs_the_numbers_of_the_mod_that_it_replaces() -> Result<()> {
+    let root = game(&[("lava", GREEN)])?;
+    let root = root.path();
+    let (one, two) = (install(root, "one", ""), install(root, "two", ""));
+    write(&one, "shaders/moss.wgsl", format!("//! numbers wet=1\n{PLAIN}"));
+    write(&one, "materials/moss.toml", "shader = 'moss'\nnumbers = { wet = 2 }");
+    write(&two, "shaders/moss.wgsl", PLAIN);
+    for good in [&["one"][..], &["two"], &["two", "one"]] {
+        open(root, good)?;
+    }
+    let refused = |number: &str, file: &str| {
+        let fault = text_failure(open(root, &["one", "two"]));
+        let place = format!("mods/two/shaders/{file}.wgsl:1: `{file}` of `one` has the number `{number}`");
+        let fix = format!("add `{number}=1` to its first line, `//! numbers ..`, or switch off one of the two mods");
+        assert!(fault.contains(&place) && fault.contains(&fix), "{fault}");
+    };
+    refused("wet", "moss");
+    write(&two, "shaders/moss.wgsl", format!("//! numbers dry=1 wet=3\n{PLAIN}"));
+    open(root, &["one", "two"])?;
+    // The same for a number that the first one adds to a function of the game.
+    write(&one, "shaders/lava.wgsl", GREEN.replace("green=1", "heat=1 green=1"));
+    write(&two, "shaders/lava.wgsl", GREEN);
+    refused("heat", "lava");
     Ok(())
 }
 

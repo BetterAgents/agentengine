@@ -174,8 +174,8 @@ material = { shader = "lava", numbers = { heat = 2 }, color = "#3a2420" }
 
 - It lies in `shaders` and not deeper. Its name has 1 to 64 small letters, digits and `_`, and begins with a letter.
 - A mod has at most 8, each with at most 16 KiB. The other limits are those of the recipe. A mod brings no whole shader.
-- One that replaces that of the game needs all numbers of it, because the scenes of the game set them. If two mods bring
-  the same name, the last one wins, and a hint names both.
+- One that replaces another, of the game or of an earlier mod, needs all of its numbers, because scenes and materials
+  set them. If two mods bring the same name, the last one wins, and a hint names both.
 - A mistake refuses the mod with the file and the line, also in `mods::pack`. After an edit, `reload` shows the new one.
 - A game has room for 16 with its mods. Its own come first, then those of the mods in their order. What finds no room
   shows its plain `color`, and the rest of the mod works. The log and `fault` on the page name the mods that take room.
