@@ -1,0 +1,23 @@
+[package]
+name = "agentengine-mouth"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Fit mouth shapes to recorded speech for the Agent Engine command line"
+
+[lints]
+workspace = true
+
+[dependencies]
+agentengine-core.workspace = true
+blake3.workspace = true
+lewton.workspace = true
+# English and Chinese dictionaries are in the crate. Japanese would fetch a dictionary at build time.
+piper-plus-g2p = { version = "=0.5.4", features = ["bundled-dicts"] }
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
