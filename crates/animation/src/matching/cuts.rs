@@ -460,7 +460,7 @@ pub(crate) fn step(
                 return !stop
                     && prediction.is_some_and(|cut| {
                         let start = matched.clips[usize::from(cut.clip)].row(cut.time);
-                        set.waits(start) && set.waits(next) && set.excursion(i) > SWAY_SQUARED
+                        set.repeats_start(start, next, new_wish) && set.excursion(i) > SWAY_SQUARED
                     });
             }
             if next > i {

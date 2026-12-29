@@ -91,6 +91,24 @@ fn a_delayed_step_does_not_reverse_to_gain_a_longer_take() {
 }
 
 #[test]
+fn a_shared_opening_can_accelerate_from_a_walk_to_a_run() {
+    let (bytes, _) = make("motions/steps.toml", "from = ['walk.bvh', 'run.bvh']", |file| {
+        let gain = if file.ends_with("run.bvh") { 6. } else { 2. };
+        let text = recording(33, |i| (0., -2. * i as f32 - gain * i.saturating_sub(6) as f32, 0.));
+        Ok(vec![Input::Bvh { name: file.into(), text }])
+    })
+    .unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let wishes = [0, 33].map(|start| {
+        let path = [10, 20, 30].map(|i| (set.frames[start + i].root - set.frames[start].root, 0.));
+        crate::Wish { path: Some(path), ..Default::default() }
+    });
+    let expected = set.frames[3].root - set.frames[0].root + (set.frames[60].root - set.frames[33].root);
+    let travelled = travel(set, |tick| wishes[usize::from(tick >= 6)], 60);
+    assert!(travelled.distance_to(expected) < 0.001, "{travelled:?} vs {expected:?}");
+}
+
+#[test]
 fn a_mirrored_lead_in_only_plays_once_before_the_step() {
     let source = recording(33, |i| {
         let x = match i {

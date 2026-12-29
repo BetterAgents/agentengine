@@ -133,15 +133,24 @@ impl Motions {
     // A step can begin with a sideways sway. Project its first frame onto
     // the predicted second, including turns at a metre's reach. Less than
     // half the mean pace counts as a lead-in.
-    pub(super) fn waits(&self, i: usize) -> bool {
-        let Some(rows) = self.frames.get(i..=i + 30) else { return false };
+    fn lead_in(&self, i: usize) -> Option<f64> {
+        let rows = self.frames.get(i..=i + 30)?;
         let start = &rows[0];
         let delta = |ahead: usize| {
             let end = &rows[ahead];
             Vec3::new(end.root.x - start.root.x, end.yaw - start.yaw, end.root.z - start.root.z)
         };
         let step = delta(30);
-        delta(1).dot(step) * 60. < step.dot(step)
+        let span = step.dot(step);
+        (delta(1).dot(step) * 60. < span).then_some(span)
+    }
+
+    pub(super) fn repeats_start(&self, from: usize, next: usize, changed: bool) -> bool {
+        let (Some(a), Some(b)) = (self.lead_in(from), self.lead_in(next)) else { return false };
+        // A new wish can ask for a different pace even when the first few
+        // samples match. Allow one search interval of slack in a second.
+        let near = 1. - EVERY as f64 * Tick::DT;
+        !changed || a.min(b) >= a.max(b) * near * near
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
