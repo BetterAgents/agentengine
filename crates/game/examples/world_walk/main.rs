@@ -3,7 +3,10 @@
 #[path = "../../../scene/examples/worlds/fixture/mod.rs"]
 mod fixture;
 mod geometry;
+#[path = "../common/processor.rs"]
+mod processor;
 mod proof;
+mod report;
 
 use agentengine_game::prelude::*;
 use fixture::{Action, HZ, Kind, Leg};
@@ -13,9 +16,10 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 // The settings callback runs before the game is created.
-static PIECE_DETAIL: std::sync::OnceLock<PieceDetail> = std::sync::OnceLock::new();
+static OPTIONS: std::sync::OnceLock<Options> = std::sync::OnceLock::new();
 const SEED: u64 = 7;
 const SIZE: [u32; 2] = [1920, 1080];
+const WINDOW_POINTS: [u32; 2] = [1280, 720];
 const SETTLE: u64 = 46;
 
 #[derive(Clone, Reflect)]
@@ -32,12 +36,18 @@ struct Move {
     cut: bool,
 }
 
+impl Move {
+    fn along(leg: &Leg, i: u32) -> Self {
+        Self { pose: leg.pose(i), cut: leg.action == Action::Teleport }
+    }
+}
+
 impl Game for Visit {
     const NAME: &str = "world-walk";
     type Command = Move;
 
     fn settings(settings: &mut Settings) {
-        settings.size = SIZE;
+        settings.size = OPTIONS.get().map_or(SIZE, Options::size);
     }
     fn new(start: &mut Start) -> Result<Self> {
         let world = start.load("plain-all")?;
@@ -86,10 +96,12 @@ impl Game for Streamed {
 
     fn settings(settings: &mut Settings) {
         Visit::settings(settings);
-        settings.piece_detail = PIECE_DETAIL.get().copied().unwrap_or_default();
         settings.map_navigation = Some(Default::default());
-        settings.cull_rooms = !std::env::args_os().any(|s| s == "--no-rooms");
-        settings.map_occlusion = !std::env::args_os().any(|s| s == "--no-depth");
+        if let Some(options) = OPTIONS.get() {
+            settings.piece_detail = options.geometry.detail;
+            settings.cull_rooms = options.rooms != Some(false);
+            settings.map_occlusion = options.depth;
+        }
     }
     fn new(start: &mut Start) -> Result<Self> {
         let map = start.map("plain")?;
@@ -129,7 +141,7 @@ fn advance(
     step.physics(world, physics);
 }
 
-const USAGE: &str = "world_walk plain|town [--map] [--rooms|--no-rooms] [--no-depth] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original] [--paced] [--crossings COUNT] [--edits COUNT] [--reload COUNT]";
+const USAGE: &str = "world_walk plain|town [--map] [--rooms|--no-rooms] [--no-depth] [--every TICKS] [--detail TICK,TICK,...] [--pictures FOLDER] [--until TICK|--ticks COUNT] [--hashes FILE [--delay]] [--hall MODE] [--scan MODE] [--focus hall|scan|approach] [--piece-detail shaded|pixel|half|original] [--paced|--hz RATE] [--window --frame-log FILE [--window-size WIDTHxHEIGHT]] [--write FILE] [--against FILE] [--crossings COUNT] [--edits COUNT] [--reload COUNT]";
 
 struct Options {
     kind: Kind,
@@ -139,7 +151,11 @@ struct Options {
     depth: bool,
     hashes: Option<PathBuf>,
     delay: bool,
-    paced: bool,
+    hz: Option<u32>,
+    frame_log: Option<PathBuf>,
+    window_points: Option<[u32; 2]>,
+    write: Option<PathBuf>,
+    against: Option<Value>,
     crossings: u32,
     edits: u32,
     reload: u32,
@@ -166,7 +182,11 @@ impl Options {
             depth: true,
             hashes: None,
             delay: false,
-            paced: false,
+            hz: None,
+            frame_log: None,
+            window_points: None,
+            write: None,
+            against: None,
             crossings: 0,
             edits: 0,
             reload: 0,
@@ -175,6 +195,8 @@ impl Options {
             pictures: None,
             until: u32::MAX,
         };
+        let mut window = false;
+        let mut every = None;
         while let Some(flag) = args.next() {
             if flag == "--map" {
                 options.map = true;
@@ -188,8 +210,12 @@ impl Options {
                 options.delay = true;
                 continue;
             }
-            if flag == "--paced" {
-                options.paced = true;
+            if flag == "--window" {
+                window = true;
+                continue;
+            }
+            if flag == "--paced" && options.hz.is_none() {
+                options.hz = Some(HZ);
                 continue;
             }
             if matches!(flag.as_str(), "--rooms" | "--no-rooms") {
@@ -213,14 +239,55 @@ impl Options {
                     }
                 }
                 "--hashes" => options.hashes = Some(PathBuf::from(value)),
-                "--every" => options.every = number(&value)?,
+                "--hz" if options.hz.is_none() => options.hz = Some(number(&value)?),
+                "--every" if every.is_none() => every = Some(number(&value)?),
+                "--frame-log" if options.frame_log.is_none() => options.frame_log = Some(value.into()),
+                "--window-size" if options.window_points.is_none() => {
+                    let (width, height) = value.split_once('x').ok_or_else(bad)?;
+                    let points = [number(width)?, number(height)?];
+                    if points.iter().any(|&n| n > 16_384) {
+                        return Err(Fault::new("the requested window is too large")
+                            .fix("choose a window no larger than 16384 points on either side"));
+                    }
+                    options.window_points = Some(points);
+                }
+                "--write" if options.write.is_none() => options.write = Some(value.into()),
+                "--against" if options.against.is_none() => options.against = Some(report::read(Path::new(&value))?),
                 "--crossings" => options.crossings = number(&value)?,
                 "--edits" => options.edits = number(&value)?,
                 "--reload" => options.reload = number(&value)?,
                 "--detail" => options.detail = value.split(',').map(number).collect::<Result<Vec<_>>>()?,
                 "--pictures" => options.pictures = Some(PathBuf::from(value)),
-                "--until" => options.until = number(&value)?,
+                "--until" | "--ticks" if options.until == u32::MAX => options.until = number(&value)?,
                 _ => return Err(bad()),
+            }
+        }
+        if window != options.frame_log.is_some() {
+            return Err(Fault::new("a window walk needs its submission log")
+                .fix("give both --window and --frame-log FILE, or omit both for exact pictures"));
+        }
+        options.every = every.unwrap_or(if window { 1 } else { HZ });
+        if window {
+            if options.hz.is_some_and(|hz| hz != HZ) || options.every != 1 {
+                return Err(Fault::new("the window draws at the display rate with 60 simulation ticks per second")
+                    .fix("omit --every and --hz or use --hz 60 --every 1"));
+            }
+            options.hz = Some(HZ);
+            // A request larger than the desktop can be resized differently on each run.
+            options.window_points.get_or_insert(WINDOW_POINTS);
+        } else if options.window_points.is_some() {
+            return Err(Fault::new("--window-size needs a window")
+                .fix("add --window --frame-log FILE or omit --window-size for exact pictures"));
+        }
+        if window || options.write.is_some() || options.against.is_some() {
+            if !options.timing() {
+                return Err(Fault::new("a capture, edit or state trace would disturb the timing comparison")
+                    .fix("use --window, --write or --against on a separate walk"));
+            }
+            if let Some(file) = &options.write
+                && Some(file) == options.frame_log.as_ref()
+            {
+                return Err(Fault::new("two outputs share a file").fix("give --write its own file"));
             }
         }
         options.geometry.check(options.kind, options.map)?;
@@ -243,8 +310,36 @@ impl Options {
         Ok(options)
     }
 
+    fn size(&self) -> [u32; 2] {
+        self.window_points.unwrap_or(SIZE)
+    }
+
+    /// Record the request in points for a window. Only the log knows its physical size.
+    fn description(&self) -> Value {
+        let mut row = json!({
+            "world":self.kind.name(), "map":self.map, "seed":SEED, "every":self.every,
+            "models":self.geometry.description(), "rooms":self.rooms, "depth":self.map && self.depth,
+            "window":self.frame_log.is_some(),
+        });
+        if let Some(points) = self.window_points {
+            row["window_points"] = json!(points);
+        } else {
+            row["size"] = json!(SIZE);
+        }
+        row
+    }
+
     fn picture(&self, tick: u32, end: bool) -> bool {
         tick.is_multiple_of(self.every) || end || tick == 1 || tick == self.until
+    }
+
+    fn timing(&self) -> bool {
+        self.hashes.is_none()
+            && self.pictures.is_none()
+            && self.detail.is_empty()
+            && self.edits == 0
+            && self.reload == 0
+            && self.geometry.focus.is_none()
     }
 }
 
@@ -273,6 +368,7 @@ fn check(play: &Play<impl Game>) -> Result {
 
 fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result {
     let mut changes = proof::Changes::default();
+    let mut report = report::Report::default();
     let clock = Instant::now();
     let mut since = play.tick().next();
     let mut tick = 0;
@@ -281,24 +377,28 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
         let first = tick + 1;
         let leg_start = Instant::now();
         for i in 1..=leg.ticks {
-            if options.paced {
-                let due = std::time::Duration::from_secs_f64(f64::from(tick) / f64::from(HZ));
+            if let Some(hz) = options.hz {
+                let due = std::time::Duration::from_secs_f64(f64::from(tick) / f64::from(hz));
                 if let Some(remaining) = due.checked_sub(clock.elapsed()) {
                     std::thread::sleep(remaining);
                 }
             }
             tick += 1;
-            play.send(Move { pose: leg.pose(i), cut: leg.action == Action::Teleport });
+            play.send(Move::along(leg, i));
             let start = Instant::now();
             play.step(1);
             let step_ms = ms(start);
+            if tick == 1 || tick == options.until || (index + 1 == legs.len() && i == leg.ticks) {
+                report.deadline(tick, start - clock);
+            }
             steps.push(step_ms);
             let [arrivals, departures] = play.game().changed();
+            report.step(step_ms, arrivals + departures > 0);
             if options.edits > 0 && (tick == 1 || arrivals > 0) {
                 changes.edit(play, options.edits as usize)?;
             }
             if options.map && (i.is_multiple_of(HZ) || i == leg.ticks || tick == options.until) {
-                proof::waits(play, since);
+                report.waits += proof::waits(play, since);
                 since = play.tick().next();
             }
             if arrivals + departures > 0 {
@@ -313,6 +413,7 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
                 // timing run avoids the extra readback between pictures.
                 let capture = options.pictures.as_ref().filter(|_| options.detail.is_empty());
                 let frame = play.time_picture(focus || capture.is_some(), false)?;
+                report.picture(&frame)?;
                 println!("{}", json!({"tick":tick, "frame":frame}));
                 if let Some(folder) = capture {
                     play.shot(folder.join(format!("{}-{tick:05}.png", options.kind.name())))?;
@@ -352,6 +453,9 @@ fn walk(play: &mut Play<impl Route>, legs: &[Leg], options: &Options) -> Result 
         changes.verify(play, options.edits as usize, &save, hash)?;
     }
     println!("{}", json!({"ticks":tick, "save_bytes":save.len(), "hash":hash}));
+    if options.timing() {
+        report.finish(options, tick, hash)?;
+    }
     Ok(())
 }
 
@@ -384,7 +488,7 @@ fn trace(play: &mut Play<impl Game<Command = Move>>, legs: &[Leg], options: &Opt
     let mut tick = 0;
     'route: for leg in legs {
         for i in 1..=leg.ticks {
-            one(Some(Move { pose: leg.pose(i), cut: leg.action == Action::Teleport }))?;
+            one(Some(Move::along(leg, i)))?;
             tick += 1;
             if tick == options.until {
                 break 'route;
@@ -411,13 +515,25 @@ fn main() -> Result {
              Town models take --hall and --scan with full, default, halves or pieces (pieces needs --map).\n\
              --focus keeps one model and its ground for 100 views, or 60 for the slow approach to the scan.\n\
              --piece-detail sets the error budget for pieces in the camera and shadow maps.\n\
-             --paced advances at the simulation rate. --crossings repeats the longest plain sprint.\n\
+             --hz RATE paces tick starts. --paced is --hz 60. --every 1 draws every tick.\n\
+             --ticks COUNT (or --until TICK) stops after this many route ticks, excluding setup.\n\
+             --window --frame-log FILE plays the same commands in a window and estimates missed refreshes.\n\
+             --window-size WIDTHxHEIGHT requests a window in points (default 1280x720). Exact pictures are 1920x1080 pixels.\n\
+             --write FILE saves a timing summary. --against FILE compares at matching processor rates.\n\
+             --crossings repeats the longest plain sprint.\n\
              --edits recolors distinct cell entities and checks the save. --reload measures a live file edit."
         );
         return Ok(());
     }
     let options = Options::parse(std::env::args().skip(1))?;
-    let _ = PIECE_DETAIL.set(options.geometry.detail);
+    for file in options.write.iter().chain(&options.frame_log) {
+        if file.exists() {
+            return Err(Fault::new("the output already exists")
+                .at(file.display().to_string(), 0)
+                .fix("give --write and --frame-log new file names"));
+        }
+    }
+    let options = OPTIONS.get_or_init(|| options);
     let mut fixture = fixture::generate(options.kind, SEED, !options.map);
     options.geometry.prepare(&mut fixture);
     if options.rooms.is_some() {
@@ -429,17 +545,18 @@ fn main() -> Result {
             .unwrap()
             .push_str("\n[parts.sight]\nat = [0, 1.65, -7]\nroom = { size = [10.2, 3.7, 14.5], level = 0 }\n");
     }
-    proof::prepare(&mut fixture, &options)?;
+    proof::prepare(&mut fixture, options)?;
     let total: u32 = fixture.walk.iter().map(|leg| leg.ticks).sum();
+    report::check_route(options, total.min(options.until))?;
     if options.detail.iter().any(|t| *t > total.min(options.until)) {
         return Err(Fault::new("detail tick lies outside the walk").fix("choose a tick on the measured route"));
     }
     let folder = tempfile::tempdir()?;
     fixture.write(&folder.path().join("assets"))?;
     if options.map {
-        run::<Streamed>(folder.path(), &fixture.walk, &options)
+        run::<Streamed>(folder.path(), &fixture.walk, options)
     } else {
-        run::<Visit>(folder.path(), &fixture.walk, &options)
+        run::<Visit>(folder.path(), &fixture.walk, options)
     }
 }
 
@@ -456,14 +573,21 @@ fn run<G: Route>(folder: &Path, legs: &[Leg], options: &Options) -> Result {
         return trace(&mut play, legs, options, file);
     }
     let load = ms(start);
-    println!(
-        "{}",
-        json!({
-            "world":name, "map":options.map, "seed":SEED, "hz":HZ, "size":SIZE, "every":options.every,
-            "models": options.geometry.description(), "rooms":options.rooms, "depth":options.map && options.depth,
-            "load_ms":load, "entities":play.game().world().map(World::len), "rss":rss()
-        })
-    );
+    let mut header = options.description();
+    header["hz"] = HZ.into();
+    header["pace_hz"] = options.hz.into();
+    header["load_ms"] = load.into();
+    header["entities"] = play.game().world().map(World::len).into();
+    header["rss"] = rss().into();
+    println!("{header}");
+    if let Some(file) = &options.frame_log {
+        let mut commands = vec![Vec::new(); SETTLE as usize];
+        let route = legs.iter().flat_map(|leg| (1..=leg.ticks).map(move |i| vec![Move::along(leg, i)]));
+        commands.extend(route.take(options.until as usize));
+        let ticks = (commands.len() - SETTLE as usize) as u32;
+        let hash = play.time_window(file, commands)?;
+        return report::Report::window(file)?.finish(options, ticks, hash);
+    }
     let start = Instant::now();
     play.step(1);
     let initial = ms(start);
