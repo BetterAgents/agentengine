@@ -266,7 +266,7 @@ fn lit_surface() -> SurfaceLight {
     }
     if ROOMS {
         let a = arrive_room(VERTEX, reflect(-s.view, s.normal), s.roughness);
-        base.specular = mix(base.specular, a.light * frame.reflection, a.sure);
+        base.specular = mix(base.specular, a.light * rooms.strength, a.sure);
         MIRROR_LEFT = 1.0 - a.sure;
     }
     if POLISH {

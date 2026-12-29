@@ -346,6 +346,8 @@ pub struct Environment {
     pub cover: Option<Cover>,
     /// Reflections of rooms and of the visible scene.
     pub mirrors: Option<Mirrors>,
+    /// Static geometry seen by the rooms. Defaults to the probe layers, or the view's layers without probes.
+    pub mirror_layers: Option<u32>,
     /// Moving boxes in the light of the probes. An empty list keeps their pipelines ready.
     pub blockers: Option<Arc<Vec<Blocker>>>,
     /// Uses of ray queries on devices that have them.
@@ -407,6 +409,7 @@ impl Default for Environment {
             cloud_shadows: false,
             cover: None,
             mirrors: None,
+            mirror_layers: None,
             blockers: None,
             rays: None,
             temporal: None,
@@ -619,6 +622,9 @@ impl View {
         {
             return Err(Fault::new(format!("A focus at {distance} m with an opening of {opening} m and part {part}"))
                 .fix("Give a distance above 0, an opening of a few centimetres and a part from 0 to 1"));
+        }
+        if let Some(mirrors) = &self.environment.mirrors {
+            mirrors.check()?;
         }
         if let Some(motion) = &self.environment.motion {
             motion.check()?;
