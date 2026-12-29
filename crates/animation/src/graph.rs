@@ -275,6 +275,21 @@ impl Graph {
         for (name, state) in self.states.iter().filter(|(_, state)| !state.r#match.is_empty()) {
             report(&format!("states.{name}.match"), matching::check(state, rig));
         }
+        for (name, state) in &self.states {
+            let Some(at) = state.limp else { continue };
+            let single = (!state.clip.is_empty()).then_some(&state.clip);
+            for clip in single.into_iter().chain(state.clips.keys()) {
+                let Some(index) = rig.find_clip(clip) else { continue };
+                let length = rig.clips[index].length.max(1e-3);
+                if !(0. ..=length).contains(&(at as f32)) {
+                    problems.at(
+                        format!("states.{name}.limp"),
+                        format!("the handover at {at} s is outside `{clip}`"),
+                        format!("give a time from 0 to {length} seconds"),
+                    );
+                }
+            }
+        }
     }
 
     /// Everything that can be wrong without knowing the model.

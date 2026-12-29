@@ -27,7 +27,7 @@ fn water_environment(ray: vec3f) -> vec3f {
     }
     if ROOMS {
         let a = arrive_room(VERTEX, ray, ROUGHNESS);
-        light = mix(light, a.light, a.sure);
+        return mix(light * frame.reflection, a.light * rooms.strength, a.sure);
     }
     return light * frame.reflection;
 }

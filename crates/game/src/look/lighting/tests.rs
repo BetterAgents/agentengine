@@ -34,9 +34,9 @@ fn a_cloud_that_casts_a_shadow_needs_the_maps_of_the_sky() -> Result<()> {
     let mist = world.spawn("mist");
     world.with(mist, cloud);
     let mut faults = vec![];
-    check(&world, &sky, false, &mut faults);
+    check(&world, &sky, &mut faults);
     assert!(faults.is_empty());
-    check(&world, &Sky::default(), false, &mut faults);
+    check(&world, &Sky::default(), &mut faults);
     assert_eq!(faults.len(), 1);
     assert!(faults[0].cause.contains("mist") && faults[0].cause.contains("air.shadow"));
     assert!(faults[0].fix.contains("shadows = true"));
@@ -67,16 +67,15 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    for (line, field) in
-        [(3, "sky.cover"), (5, "sky.rays"), (6, "sky.upscale"), (10, "mirror_room"), (13, "blocks_light")]
-    {
+    let pending = [(3, "sky.cover"), (5, "sky.rays"), (6, "sky.upscale"), (13, "blocks_light")];
+    for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
             faults.iter().any(|f| f.line == line && f.cause.contains(&cause) && !f.fix.is_empty()),
             "{field}: {faults:?}"
         );
     }
-    assert_eq!(faults.len(), 5, "{faults:?}");
+    assert_eq!(faults.len(), pending.len(), "{faults:?}");
     for name in ["auto", "fsr", "metalfx", "dlss"] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
@@ -120,6 +119,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     assert_eq!(env.cover.unwrap().amount, 0.5);
     let mirrors = env.mirrors.as_ref().unwrap();
     assert!(mirrors.screen);
+    assert_eq!(env.mirror_layers, Some(crate::probes::LAYER));
     assert_eq!(mirrors.rooms[0].eye, [0., 1., 0.]);
     assert_eq!(mirrors.rooms[0].bounds, [[-6., -1., -4.], [6., 3., 4.]]);
     let block = env.blockers.as_ref().unwrap()[0];
@@ -161,3 +161,116 @@ fn screen_reflections_and_polish_can_be_set_independently() -> Result<()> {
 }
 
 mod polish;
+
+#[test]
+fn rooms_work_without_screen_tracing_and_mark_the_capture_eye() -> Result<()> {
+    let room = parse::<MirrorRoom>(&json!({"size":[8,4,6]}))?;
+    let sky = parse::<Sky>(&json!({"reflections":{"screen":false,"fine":false}}))?;
+    let mut world = World::new();
+    let eye = world.spawn("hall");
+    world.with(eye, Transform::at(Vec3::UP)).with(eye, room);
+    let mut faults = Vec::new();
+    check(&world, &sky, &mut faults);
+    assert!(faults.is_empty(), "{faults:?}");
+    assert!(crate::probes::enabled(&world, &sky));
+    let draw = |world: &World| {
+        let mut marks = crate::Marks::default();
+        crate::overlays::draw("mirrors", world, &Places::default(), 1., &crate::stage::Stage::default(), &mut marks);
+        marks
+    };
+    let marks = draw(&world);
+    assert_eq!(marks.labels[0].0, Vec3::UP);
+    assert!(marks.labels[0].1.contains("hall"));
+    assert!(marks.lines.iter().any(|(from, _, _)| *from == Vec3::new(-4., -1., -3.)));
+    world.with(eye, Hidden);
+    assert_eq!(draw(&world), crate::Marks::default());
+    let fine = parse::<Sky>(&json!({"reflections":{"screen":false,"fine":true}}))?;
+    assert!(fine.reflections.is_some_and(|r| !r.screen && r.fine));
+    Ok(())
+}
+
+#[test]
+fn bad_mirror_rooms_name_the_size_and_the_smallest_box() {
+    let problem = parse::<MirrorRoom>(&json!({"size":[1,0,1]})).unwrap_err();
+    assert!(problem.cause.contains("mirror_room") && !problem.fix.is_empty());
+    let mut world = World::new();
+    let invalid = world.spawn("bad");
+    world.with(invalid, MirrorRoom { size: Vec3::new(-1., 1., 1.) });
+    let little = world.spawn("niche");
+    world.with(little, MirrorRoom { size: Vec3::ONE });
+    for id in 0..render::Mirrors::MAX_ROOMS {
+        let entity = world.spawn(&format!("box{id}"));
+        world.with(entity, MirrorRoom { size: Vec3::splat(10.) });
+    }
+    let mut faults = Vec::new();
+    check(&world, &Sky::default(), &mut faults);
+    assert!(faults.iter().any(|f| f.cause.contains("bad") && f.cause.contains("size")));
+    assert!(faults.iter().any(|f| f.cause.contains("32") && f.fix.contains("niche")));
+}
+
+#[test]
+fn a_shot_reports_the_room_and_reuses_its_walls_when_a_lamp_changes() -> Result<()> {
+    use crate::{Game, Light, Mesh, Movable, Start, Step, host::Host, picture::Shot, session::Session};
+    #[derive(Clone, Reflect)]
+    struct Room {
+        world: World,
+    }
+    impl Game for Room {
+        const NAME: &str = "room";
+        type Command = ();
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { world: start.world() })
+        }
+        fn step(&mut self, _: &mut Step<()>) {}
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+    }
+
+    let root = tempfile::tempdir()?;
+    let mut host = Host::new(Session::<Room>::new(1, None, root.path().into())?);
+    let help = crate::describe::describe::<Room>(&host.session.state.base, "mirror_room")?;
+    assert!(help.contains("overlay mirrors") && help.contains("movable"), "{help}");
+    let world = &mut host.session.state.game.world;
+    let [room, camera, plate, wall, lamp, sky] =
+        ["room", "eye", "mirror", "wall", "lamp", "sky"].map(|name| world.spawn(name));
+    let at = |x, y, z| Transform::at(Vec3::new(x, y, z));
+    world.with(sky, Sky { sun_energy: 0., ambient: 0., fog: Some(0.), ..Sky::new(crate::Mood::Studio) });
+    world.with(room, MirrorRoom { size: Vec3::new(8., 6., 8.) }).with(room, at(0., 0., 1.));
+    world.with(camera, Camera::default()).with(camera, at(0., 0., 3.).look_at(Vec3::ZERO));
+    let chrome = Material { metallic: 1., roughness: 0., ..Material::color(Color::WHITE) };
+    world
+        .with(plate, Mesh::cuboid(6., 4., 0.1))
+        .with(plate, at(0., 0., -0.05))
+        .with(plate, chrome)
+        .with(plate, Movable);
+    world.with(wall, Mesh::cuboid(5., 4., 0.1)).with(wall, at(0., 0., 5.05)).with(wall, Material::color(Color::RED));
+    world.with(lamp, Light::lamp(Color::WHITE, 6., 8.)).with(lamp, at(1.5, 0., 3.));
+    let shot = Shot::new([160, 120]);
+    let lit = host.take(&shot)?;
+    let report = host.painter()?.drawn();
+    let mirrors = &report["mirrors"];
+    assert_eq!(mirrors["rooms"], 1);
+    assert_eq!(mirrors["captured"], 1);
+    assert!(mirrors["bytes"].as_u64().unwrap() <= 2_800_000);
+    assert!(report.get("probe_stats").is_none());
+    let center = (60 * 160 + 80) * 4;
+    assert!(lit.rgba[center] > lit.rgba[center + 2].saturating_add(40));
+    host.session.state.game.world.with(lamp, Light::lamp(Color::WHITE, 0., 8.));
+    let off = host.take(&shot)?;
+    let report = host.painter()?.drawn();
+    assert_eq!(report["mirrors"]["captured"], 0);
+    assert_eq!(report["mirrors"]["lit"], 1);
+    assert!(off.rgba[center] < lit.rgba[center]);
+    // A new game can use the saved surfaces even with its lamp already off.
+    #[cfg(not(feature = "packaged"))]
+    {
+        let mut again = Host::new(Session::<Room>::new(1, None, root.path().into())?);
+        again.session.state.game.world = host.session.state.game.world.clone();
+        assert!(again.take(&shot)?.rgba == off.rgba);
+        let report = again.painter()?.drawn();
+        assert_eq!(report["mirrors"]["loaded"], 1);
+        assert_eq!(report["mirrors"]["masked"], 0);
+    }
+    Ok(())
+}

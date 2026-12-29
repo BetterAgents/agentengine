@@ -1633,6 +1633,7 @@ pub(super) struct Programs {
     pub smooth: Option<Arc<super::smooth::Tools>>,
     pub enlarge: Option<Arc<super::enlarge::Tools>>,
     pub bloom: Option<Arc<super::bloom::Tools>>,
+    pub mirrors: Option<Box<super::mirrors::Tools>>,
     pub focus: super::focus::Made,
 }
 type Constants = Vec<(String, f64)>;
@@ -1678,6 +1679,7 @@ impl Programs {
             smooth: self.smooth.clone(),
             enlarge: self.enlarge.clone(),
             bloom: self.bloom.clone(),
+            mirrors: self.mirrors.clone(),
             focus: self.focus.for_samples(samples),
             sources: self.sources.clone(),
             anticipated: self.anticipated.clone(),
@@ -1721,6 +1723,7 @@ impl Programs {
         self.smooth = self.smooth.take().or(compiled.smooth);
         self.enlarge = self.enlarge.take().or(compiled.enlarge);
         self.bloom = self.bloom.take().or(compiled.bloom);
+        self.mirrors = self.mirrors.take().or(compiled.mirrors);
         self.focus.install(compiled.focus);
     }
     /// Whether a view in the range of the scene has its pipelines.
@@ -1735,6 +1738,7 @@ impl Programs {
             + 4 * one(self.smooth.is_some())
             + one(self.enlarge.is_some())
             + 3 * one(self.bloom.is_some())
+            + self.mirrors.as_ref().map_or(0, |tools| tools.count())
             + self.focus.count();
         let targets = self.loaded.iter().map(|((.., extra), m)| {
             usize::from(!extra.polish) * (9 + 3 * usize::from(m.plain_depth.is_some()))
@@ -1797,6 +1801,7 @@ impl Programs {
             for (scene, view) in &set.scenes {
                 self.prepare_clouds(gpu, shaders, view.environment.cloud_shadows)?;
                 let camera_layers = view.layers;
+                let view = &super::mirrors::with_walls(view);
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
                 let scene = Batch::new(scene, view, &Default::default(), assemblies, None);
@@ -2027,6 +2032,11 @@ impl Programs {
             let tools = &mut self.air[super::air::variant(extra.smoke, extra.cover)];
             if extra.air && tools.is_none() {
                 *tools = Some(Arc::new(super::air::Tools::new(gpu, shaders, extra.smoke, extra.cover)?));
+            }
+        }
+        for ((.., extra), kinds) in &missing {
+            if extra.rooms {
+                super::mirrors::Tools::load(&mut self.mirrors, gpu, shaders, layouts, kinds)?;
             }
         }
         let mut list = Pipelines::default();

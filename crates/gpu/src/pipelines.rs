@@ -136,6 +136,7 @@ library![
     "gradient_sky.wgsl",
     "grass.wgsl",
     "halo.wgsl",
+    "mirror_light.wgsl",
     "model.wgsl",
     "model_blend.wgsl",
     "model_cut.wgsl",
