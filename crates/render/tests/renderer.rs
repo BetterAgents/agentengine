@@ -2047,7 +2047,11 @@ fn optional_light_maps_and_air_are_ready_at_the_end_of_loading() -> Result<()> {
         view.environment.cloud_shadows = rooms;
         view.environment.cover = cover.then(Cover::default);
         view.environment.mirrors = Some(Mirrors {
-            rooms: if rooms { vec![RoomMirror::default()] } else { Vec::new() },
+            rooms: if rooms {
+                vec![RoomMirror { bounds: [[-2.; 3], [2.; 3]], eye: [0., 0., 1.], ..Default::default() }]
+            } else {
+                Vec::new()
+            },
             screen: true,
             fine: false,
         });

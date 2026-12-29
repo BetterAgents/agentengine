@@ -27,7 +27,7 @@ struct SurfaceLight {
 
 // Not 0 in the pipelines of `passes.rs`, which ask for what is known of a surface and not for its color. They add 2 for
 // one that is seen from both sides, 4 for one that lets something through, and 8 for one that only adds light. With 16
-// they are those of `probes.rs`.
+// they are those of `probes.rs`, with 32 those of room mirrors.
 override SURFACE_PASS: u32 = 0u;
 
 // The value that `frame.shown` names. Its alpha has the bits of `look` in `passes.rs`, or how much is not let through.
@@ -69,6 +69,16 @@ fn surface_packed(s: SurfaceLight) -> vec4f {
     let power = clamp(floor(log2(most)) + 27.0, 0.0, 62.0);
     let light = vec3u(min(glow * exp2(32.0 - power), vec3f(63.0)));
     let is_back = !FRONT_FACING && (SURFACE_PASS & 2u) == 0u;
+    if (SURFACE_PASS & 32u) != 0u {
+        // Each component is an integer that fits in a float. Keep two bytes of normal
+        // and spend the third on roughness. Metal shares the last word with half depth.
+        let oct = vec2u(saturate(select(folded, e, normal.z >= 0.0) * 0.5 + 0.5) * 255.0 + 0.5);
+        let rough = u32(saturate(s.roughness) * 255.0 + 0.5);
+        let metal = u32(saturate(s.metallic) * 255.0 + 0.5);
+        let depth = pack2x16float(vec2f(select(-VERTEX.z, VERTEX.z, is_back), 0.0));
+        return vec4f(f32(color.r | (color.g << 8u) | (color.b << 16u)), f32(oct.x | (oct.y << 8u) | (rough << 16u)),
+                     f32(light.r | (light.g << 6u) | (light.b << 12u) | (u32(power) << 18u)), f32(depth | (metal << 16u)));
+    }
     return vec4f(f32(color.r | (color.g << 8u) | (color.b << 16u)), f32(facing.x | (facing.y << 12u)),
                  f32(light.r | (light.g << 6u) | (light.b << 12u) | (u32(power) << 18u)),
                  select(-VERTEX.z, VERTEX.z, is_back));
