@@ -5,7 +5,11 @@ use crate::{Place, sound::place_of};
 use agentengine_voice::Packet;
 use agentengine_world::Entity;
 
+#[cfg(not(feature = "packaged"))]
+mod check;
 mod output;
+#[cfg(not(feature = "packaged"))]
+pub(crate) mod trial;
 pub(crate) use output::Output;
 
 /// One picture's local routing decisions. Speech itself goes directly from

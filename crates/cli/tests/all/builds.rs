@@ -161,6 +161,97 @@ fn cook_checks_its_options_before_building() {
 }
 
 #[test]
+fn voice_checks_its_options_before_building() {
+    let project = Project::empty();
+    says(&project.good(&["help", "voice"]), &["--from A.wav", "--loss 10", "agentengine-game/voice"]);
+    says(&project.bad(2, &["voice"]), &["`voice` needs speech", "--from a.wav", "voice --test"]);
+    says(&project.bad(2, &["voice", "--test", "--from", "a.wav"]), &["`--test` listens to the microphone"]);
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--loss", "much"]), &["`--loss` needs a number"]);
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--los=3"]), &["no option `--los`", "did you mean `--loss`?"]);
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--loss", "nan"]), &["`--loss` cannot be NaN"]);
+    says(
+        &project.bad(2, &["voice", "--from", "a.wav", "--jitter", "2.5"]),
+        &["`--jitter` cannot be 2.5", "whole milliseconds"],
+    );
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--out", "none/b.wav"]), &["cannot write a file"]);
+    project.write("a.wav", "speech");
+    for option in ["--from", "--game"] {
+        let other = if option == "--from" { "--game" } else { "--from" };
+        let both = ["voice", option, "a.wav", other, "b.wav", "--out", "./a.wav"];
+        says(&project.bad(2, &both), &[&format!("`--out` would write over the file of `{option}`")]);
+    }
+    says(&project.bad(5, &["voice", "--from", "a.wav"]), &["could not find `Cargo.toml`"]);
+}
+
+/// The program here only stands for a game. It opens no device.
+#[test]
+fn voice_opens_no_microphone_once_nobody_waits() {
+    let project = Project::empty();
+    project.write("Cargo.toml", "[package]\nname = \"voice-test\"\nversion = \"0.1.0\"\nedition = \"2024\"\n");
+    // It takes long whenever `slow` is there.
+    project.write(
+        "build.rs",
+        r#"
+fn main() {
+    println!("cargo::rerun-if-changed=slow");
+    if std::path::Path::new("slow").exists() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+"#,
+    );
+    std::fs::create_dir_all(project.root.join("src")).unwrap();
+    project.write(
+        "src/main.rs",
+        r#"
+fn main() {
+    use std::{fs, path::Path, thread::sleep, time::Duration};
+    fs::write("started", "").unwrap();
+    if Path::new("asks").exists() {
+        sleep(Duration::from_secs(5));
+    }
+    fs::write("opened", "").unwrap();
+    println!("{}", fs::read_to_string("answer").unwrap());
+}
+"#,
+    );
+    let answer = |zeros: bool, mute: &str| {
+        let text = r#"{"device":"Desk","seconds":3,"level_db":-21.0,"noise_db":-63.0,"clipped":0,"zeros":Z,"mute":M}"#;
+        project.write("answer", &text.replace('Z', &zeros.to_string()).replace('M', mute));
+    };
+    let there = |name: &str| project.root.join(name).exists();
+    answer(false, "null");
+    let alone = ["whoever called this has gone", "call `agentengine voice --test` again"];
+    // The caller goes while it builds.
+    project.write("slow", "");
+    says(&project.bad(6, &["voice", "--test", "--timeout", "1"]), &["not done yet after "]);
+    says(&project.call(&["wait"], "").1, &alone);
+    assert!(!there("started"));
+    // It is built, and the caller goes while the system asks. Another build here can use up the time before that.
+    project.write("asks", "");
+    let said = loop {
+        let said = project.bad(6, &["voice", "--test", "--timeout", "2"]);
+        if there("started") {
+            break said;
+        }
+        project.call(&["wait"], "");
+    };
+    says(&said, &["Speak for three seconds", "it ends when nobody waits", "call the same again"]);
+    let (code, text) = project.call(&["wait"], "");
+    assert!(code == 6, "{text}");
+    says(&text, &alone);
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(!there("opened"));
+    // Whoever waits hears the end, also when that is no good one.
+    std::fs::remove_file(project.root.join("asks")).unwrap();
+    says(&project.good(&["voice", "--test"]), &["3 s from Desk", "went to the loudspeaker"]);
+    answer(true, "null");
+    says(&project.bad(1, &["voice", "--test"]), &["nothing but zeros"]);
+    answer(false, "\"it stopped\"");
+    says(&project.bad(1, &["voice", "--test"]), &["none: it stopped"]);
+}
+
+#[test]
 fn cook_uses_the_selected_package_and_keeps_its_cache() {
     let project = Project::empty();
     project.write("Cargo.toml", "[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n");
