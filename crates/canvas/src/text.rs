@@ -1,5 +1,5 @@
 //! Horizontal text layout and a paged, incremental coverage atlas.
-use super::{geometry::corners, *};
+use super::{geometry::corners, safe, *};
 use agentengine_core::{Fault, Result};
 use freetype::{Library, RenderMode, StrokerLineCap, StrokerLineJoin, face::LoadFlag};
 use harfbuzz_rs as hb;
@@ -46,18 +46,43 @@ pub struct Line {
     pub glyphs: Range<usize>,
     pub width: f32,
 }
-struct Face {
+/// One glyph as the shaper placed it, in 26.6 pixels.
+pub(super) struct Shaped {
+    pub id: u32,
+    pub cluster: usize,
+    pub advance: i32,
+    /// The part of `advance` that is the glyph's own width.
+    pub nominal: i32,
+    pub x: i32,
+    pub y: i32,
+}
+struct Native {
     ft: freetype::Face<Arc<[u8]>>,
     hb: hb::Owned<hb::Font<'static>>,
     adjustments: HashMap<(u16, u32), i32>,
+}
+/// FreeType and HarfBuzz are written in C, so they read only fonts that the game came with.
+enum Face {
+    Trusted(Native),
+    Untrusted(safe::Face),
 }
 fn ft_error(e: freetype::Error) -> Fault {
     Fault::new(format!("FreeType: {e}")).fix("Check the font file, face index and size")
 }
 impl Face {
+    fn index(&self, ch: char) -> Option<u32> {
+        match self {
+            Self::Trusted(face) => face.ft.get_char_index(ch as usize),
+            Self::Untrusted(face) => face.index(ch),
+        }
+    }
     fn metrics(&self, size: u16) -> Result<Vec2> {
-        self.ft.set_pixel_sizes(0, size as u32).map_err(ft_error)?;
-        let m = self.ft.size_metrics().ok_or_else(|| Fault::new("missing font metrics"))?;
+        let face = match self {
+            Self::Trusted(face) => face,
+            Self::Untrusted(face) => return Ok(face.metrics(size)),
+        };
+        face.ft.set_pixel_sizes(0, size as u32).map_err(ft_error)?;
+        let m = face.ft.size_metrics().ok_or_else(|| Fault::new("missing font metrics"))?;
         Ok(Vec2::new(m.ascender as f32, -(m.descender as f32)) / 64.)
     }
 }
@@ -107,8 +132,8 @@ impl Atlas {
             row: 0,
         }
     }
-    fn put(&mut self, b: &freetype::Bitmap) -> Option<Rect2> {
-        let (w, h) = (b.width() as usize, b.rows() as usize);
+    /// Copy rows of `pitch` bytes, from the last to the first if it is negative.
+    fn put(&mut self, pixels: &[u8], w: usize, h: usize, pitch: i32) -> Option<Rect2> {
         if w + 2 > self.side {
             return None;
         }
@@ -120,11 +145,11 @@ impl Atlas {
         if self.y + h + 1 > self.side {
             return None;
         }
-        let pitch = b.pitch().unsigned_abs() as usize;
+        let stride = pitch.unsigned_abs() as usize;
         for i in 0..h {
-            let y = if b.pitch() < 0 { h - i - 1 } else { i };
+            let y = if pitch < 0 { h - i - 1 } else { i };
             let dst = (self.y + i) * self.side + self.x;
-            self.pixels[dst..dst + w].copy_from_slice(&b.buffer()[pitch * y..pitch * y + w]);
+            self.pixels[dst..dst + w].copy_from_slice(&pixels[stride * y..stride * y + w]);
         }
         let pos = Vec2::new(self.x as f32, self.y as f32);
         let size = Vec2::new(w as f32, h as f32);
@@ -139,10 +164,15 @@ type System = Arc<dyn Fn(char) -> Option<(PathBuf, u32)> + Send + Sync>;
 const SYMBOLS: Font = Font(0);
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone)]
+enum Source {
+    Trusted(Arc<[u8]>, u32),
+    Untrusted(skrifa::Font),
+}
 /// Assign IDs once, then clone the book into each worker.
 #[derive(Clone, Default)]
 pub struct FontBook {
-    faces: Vec<(Arc<[u8]>, u32)>,
+    faces: Vec<Source>,
     system: Option<System>,
 }
 impl FontBook {
@@ -156,14 +186,24 @@ impl FontBook {
         self.add(bytes.into(), index)
     }
     pub fn add(&mut self, bytes: Arc<[u8]>, index: u32) -> Result<Font> {
+        self.push(Source::Trusted(bytes, index))
+    }
+    /// Add a font that did not come with the game, such as one of a mod. See [`Fonts::add_untrusted`].
+    pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
+        self.push(Source::Untrusted(safe::open(bytes, index)?))
+    }
+    fn push(&mut self, source: Source) -> Result<Font> {
         let id = u16::try_from(self.faces.len() + 1).map_err(|_| Fault::new("too many fonts"))?;
-        self.faces.push((bytes, index));
+        self.faces.push(source);
         Ok(Font(id))
     }
     pub fn build(&self) -> Result<Fonts> {
         let mut f = Fonts::new()?;
-        for (data, index) in &self.faces {
-            f.add(data.clone(), *index)?;
+        for source in &self.faces {
+            match source {
+                Source::Trusted(data, index) => f.add(data.clone(), *index)?,
+                Source::Untrusted(font) => f.push(Face::Untrusted(safe::Face::new(font.clone())))?,
+            };
         }
         f.system = self.system.clone();
         Ok(f)
@@ -187,6 +227,7 @@ pub struct Fonts {
     generation: u64,
     scale: u32,
     buffer: Option<hb::UnicodeBuffer>,
+    shaped: Vec<Shaped>,
     glyphs: Vec<Glyph>,
     lines: Vec<Line>,
     rtl_runs: Vec<Range<usize>>,
@@ -205,6 +246,7 @@ const _: () = {
     moves::<HashMap<char, Font>>();
     moves::<HashMap<(PathBuf, u32), Font>>();
     moves::<cache::Shapes>();
+    moves::<(safe::Face, Vec<Shaped>)>();
     moves::<(Vec<Glyph>, Vec<Line>, Vec<Range<usize>>)>();
     moves::<(HashMap<Key, Option<Slot>>, Vec<Atlas>)>();
 };
@@ -220,6 +262,7 @@ impl Fonts {
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             scale: 0,
             buffer: None,
+            shaped: Vec::new(),
             glyphs: Vec::new(),
             lines: Vec::new(),
             rtl_runs: Vec::new(),
@@ -236,12 +279,21 @@ impl Fonts {
             .and_then(|data| self.add(data.into(), index))
             .map_err(|e| e.at(path.display().to_string(), 0))
     }
+    /// The bytes are read by C code. Add a font that did not come with the game with [`add_untrusted`](Self::add_untrusted).
     pub fn add(&mut self, data: Arc<[u8]>, index: u32) -> Result<Font> {
-        let font = Font(u16::try_from(self.faces.len()).map_err(|_| Fault::new("too many fonts"))?);
         let ft = self.library.new_memory_face2(data.clone(), index as isize).map_err(ft_error)?;
         let blob = hb::Blob::with_bytes_owned(data, |b| b.as_ref());
         let hb = hb::Font::new(hb::Face::new(blob, index));
-        self.faces.push(Face { ft, hb, adjustments: HashMap::new() });
+        self.push(Face::Trusted(Native { ft, hb, adjustments: HashMap::new() }))
+    }
+    /// Add a font that did not come with the game, such as one of a mod. Only safe Rust reads its bytes, within limits
+    /// for size, points and work. Everything else works as with [`add`](Self::add).
+    pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
+        self.push(Face::Untrusted(safe::Face::new(safe::open(bytes, index)?)))
+    }
+    fn push(&mut self, face: Face) -> Result<Font> {
+        let font = Font(u16::try_from(self.faces.len()).map_err(|_| Fault::new("too many fonts"))?);
+        self.faces.push(face);
         Ok(font)
     }
     /// A change invalidates every previously uploaded layer and its geometry.
@@ -309,7 +361,7 @@ impl Fonts {
         Ok(m.x + m.y)
     }
     pub fn has_char(&self, f: Font, ch: char) -> Result<bool> {
-        Ok(self.face(f)?.ft.get_char_index(ch as usize).is_some())
+        Ok(self.face(f)?.index(ch).is_some())
     }
     fn system_face(&mut self, ch: char) -> Option<Font> {
         let path = (self.system.as_ref()?)(ch)?;
@@ -323,7 +375,7 @@ impl Fonts {
         self.has_char(font, ch).ok()?.then_some(font)
     }
     fn resolve(&mut self, f: Font, ch: char) -> Font {
-        if ch.is_control() || self.faces[f.0 as usize].ft.get_char_index(ch as usize).is_some() {
+        if ch.is_control() || self.faces[f.0 as usize].index(ch).is_some() {
             return f;
         }
         if let Some(&font) = self.resolved.get(&ch) {
@@ -336,56 +388,82 @@ impl Fonts {
     fn scalar(&mut self, f: Font, ch: char) -> Result<(Font, u32)> {
         self.face(f)?;
         let font = self.resolve(f, ch);
-        let face = &self.face(font)?.ft;
-        let id = face.get_char_index(ch as usize).or_else(|| face.get_char_index('□' as usize)).unwrap_or(0);
+        let face = self.face(font)?;
+        let id = face.index(ch).or_else(|| face.index('□')).unwrap_or(0);
         Ok((font, id))
     }
     pub fn glyph_advance(&mut self, f: Font, ch: char, size: u16) -> Result<f32> {
         let (font, id) = self.scalar(f, ch)?;
-        let face = &self.face(font)?.ft;
-        face.set_pixel_sizes(0, size as u32).map_err(ft_error)?;
-        face.load_glyph(id, LoadFlag::TARGET_LIGHT | LoadFlag::NO_BITMAP).map_err(ft_error)?;
-        let adv = (face.glyph().linear_hori_advance() + 512) >> 10;
-        let pixels = adv as f32 / 64.;
+        let pixels = match self.face(font)? {
+            Face::Trusted(Native { ft, .. }) => {
+                ft.set_pixel_sizes(0, size as u32).map_err(ft_error)?;
+                ft.load_glyph(id, LoadFlag::TARGET_LIGHT | LoadFlag::NO_BITMAP).map_err(ft_error)?;
+                let adv = (ft.glyph().linear_hori_advance() + 512) >> 10;
+                adv as f32 / 64.
+            }
+            Face::Untrusted(face) => face.advance(id, size) as f32 / 64.,
+        };
         Ok(if size > 20 { pixels.round() } else { pixels })
     }
     fn run(&mut self, f: Font, s: &str, start: usize, size: u16, mut remainder: f32) -> Result<f32> {
+        match &mut self.faces[f.0 as usize] {
+            Face::Trusted(face) => {
+                let scale = size as i32 * 64;
+                face.hb.set_scale(scale, scale);
+                let buf = self.buffer.take().unwrap_or_default().add_str(s).guess_segment_properties();
+                let shaped = hb::shape(&face.hb, buf, &[]);
+                self.shaped.clear();
+                let glyphs = shaped.get_glyph_infos().iter().zip(shaped.get_glyph_positions());
+                self.shaped.extend(glyphs.map(|(info, pos)| Shaped {
+                    id: info.codepoint,
+                    cluster: info.cluster as usize,
+                    advance: pos.x_advance,
+                    nominal: face.hb.get_glyph_h_advance(info.codepoint),
+                    x: pos.x_offset,
+                    y: pos.y_offset,
+                }));
+                self.buffer = Some(shaped.clear());
+            }
+            Face::Untrusted(face) => face.shape(s, size, &mut self.shaped),
+        }
         let face = &mut self.faces[f.0 as usize];
-        let scale = size as i32 * 64;
-        face.hb.set_scale(scale, scale);
-        let buf = self.buffer.take().unwrap_or_default().add_str(s).guess_segment_properties();
-        let shaped = hb::shape(&face.hb, buf, &[]);
 
-        for (info, pos) in shaped.get_glyph_infos().iter().zip(shaped.get_glyph_positions()) {
-            let cluster = info.cluster as usize;
+        for pos in &self.shaped {
+            let cluster = pos.cluster;
             let ch = s[cluster..].chars().next().unwrap_or_default();
             if ch.is_whitespace() {
                 remainder = 0.;
             }
             // hb-ft rounds the FreeType 16.16 linear advance to 26.6 before
             // GPOS. Keep HarfBuzz kerning, replacing only its nominal advance.
-            let mut advance = pos.x_advance as f32 / 64.;
-            let id = if info.codepoint == 0 && f == SYMBOLS {
-                let id = face.ft.get_char_index('□' as usize).unwrap_or(0);
-                advance = face.hb.get_glyph_h_advance(id) as f32 / 64.;
-                id
-            } else {
-                info.codepoint
+            let mut advance = pos.advance as f32 / 64.;
+            let mut nominal = pos.nominal;
+            let id = match face {
+                Face::Trusted(face) if pos.id == 0 && f == SYMBOLS => {
+                    let id = face.ft.get_char_index('□' as usize).unwrap_or(0);
+                    nominal = face.hb.get_glyph_h_advance(id);
+                    advance = nominal as f32 / 64.;
+                    id
+                }
+                _ => pos.id,
             };
             if advance != 0. && id != 0 {
-                let correction = match face.adjustments.entry((size, id)) {
-                    std::collections::hash_map::Entry::Occupied(v) => *v.get(),
-                    std::collections::hash_map::Entry::Vacant(v) => {
-                        face.ft.set_pixel_sizes(0, size as u32).map_err(ft_error)?;
-                        face.ft.load_glyph(id, LoadFlag::NO_HINTING).map_err(ft_error)?;
-                        #[allow(clippy::unnecessary_cast, reason = "FT_Fixed is i32 on Windows, i64 on macOS")]
-                        let nominal = ((face.ft.glyph().linear_hori_advance() + 512) >> 10) as i32;
-                        *v.insert(nominal - face.hb.get_glyph_h_advance(id))
-                    }
+                let correction = match face {
+                    Face::Trusted(face) => match face.adjustments.entry((size, id)) {
+                        std::collections::hash_map::Entry::Occupied(v) => *v.get(),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            face.ft.set_pixel_sizes(0, size as u32).map_err(ft_error)?;
+                            face.ft.load_glyph(id, LoadFlag::NO_HINTING).map_err(ft_error)?;
+                            #[allow(clippy::unnecessary_cast, reason = "FT_Fixed is i32 on Windows, i64 on macOS")]
+                            let own = ((face.ft.glyph().linear_hori_advance() + 512) >> 10) as i32;
+                            *v.insert(own - nominal)
+                        }
+                    },
+                    Face::Untrusted(face) => face.advance(id, size) - nominal,
                 };
                 advance += correction as f32 / 64.;
             }
-            let mut x = pos.x_offset as f32 / 64.;
+            let mut x = pos.x as f32 / 64.;
             if ch.is_control() {
                 advance = 0.;
             }
@@ -400,10 +478,9 @@ impl Fonts {
                 id: if ch.is_control() { 0 } else { id },
                 cluster: start + cluster,
                 advance,
-                offset: Vec2::new(x, (-pos.y_offset as f32 / 64.).round()),
+                offset: Vec2::new(x, (-pos.y as f32 / 64.).round()),
             });
         }
-        self.buffer = Some(shaped.clear());
         Ok(remainder)
     }
     pub fn shape(&mut self, f: Font, s: &str, size: u16) -> Result<&[Glyph]> {
@@ -650,51 +727,52 @@ impl Fonts {
         if key.size64 > 4096 * 64 {
             return Err(Fault::new("glyph exceeds 4096 pixels"));
         }
-        let face = &self.face(key.font)?.ft;
-        face.set_char_size(key.size64 as isize, key.size64 as isize, 0, 0).map_err(ft_error)?;
-        face.load_glyph(key.id, LoadFlag::TARGET_LIGHT | LoadFlag::NO_BITMAP).map_err(ft_error)?;
-        let mut glyph = face.glyph().get_glyph().map_err(ft_error)?;
-        if key.shift != 0 {
-            glyph.transform(None, Some(freetype::Vector { x: key.shift.into(), y: 0 })).map_err(ft_error)?
-        }
-        if key.outline > 0 {
-            let pen = self.library.new_stroker().map_err(ft_error)?;
-            pen.set(key.outline as freetype::ffi::FT_Fixed * 16, StrokerLineCap::Butt, StrokerLineJoin::Round, 0);
-            glyph = glyph.stroke(&pen).map_err(ft_error)?;
-        }
-        let ppem = face.size_metrics().map_or(0, |m| m.y_ppem);
-        let bitmap = glyph.to_bitmap(RenderMode::Normal, None).map_err(ft_error)?;
-        let b = bitmap.bitmap();
-        let slot = if b.width() == 0 || b.rows() == 0 {
-            None
-        } else {
-            let (page, uv) = if let Some(slot) = self
-                .atlases
-                .iter_mut()
-                .enumerate()
-                .rev()
-                .find(|(_, a)| a.level == key.level)
-                .and_then(|(i, a)| a.put(&b).map(|uv| (i, uv)))
-            {
-                slot
-            } else {
-                let mut atlas = Atlas::new(key.level);
-                let uv = atlas.put(&b).ok_or_else(|| Fault::new("glyph too large"))?;
-                self.atlases.push(atlas);
-                (self.atlases.len() - 1, uv)
-            };
-            // Include the transparent gutter. Bilinear filtering can see
-            // those texels when the baseline is fractional in device pixels.
-            let texel = Vec2::ONE / self.atlases[page].side as f64;
-
-            let scale = key.size64 as f64 / (64. * ppem.max(1) as f64);
-            Some(Slot {
-                page,
-                uv: Rect2 { position: uv.position - texel, size: uv.size + texel * 2. },
-                offset: (Vec2::new(bitmap.left() as f32, -bitmap.top() as f32) - Vec2::ONE) * scale,
-                size: (Vec2::new(b.width() as f32, b.rows() as f32) + Vec2::splat(2.)) * scale,
-            })
+        let slot = match self.faces.get_mut(key.font.0 as usize).ok_or_else(|| Fault::new("unknown canvas font"))? {
+            Face::Trusted(Native { ft: face, .. }) => {
+                face.set_char_size(key.size64 as isize, key.size64 as isize, 0, 0).map_err(ft_error)?;
+                face.load_glyph(key.id, LoadFlag::TARGET_LIGHT | LoadFlag::NO_BITMAP).map_err(ft_error)?;
+                let mut glyph = face.glyph().get_glyph().map_err(ft_error)?;
+                if key.shift != 0 {
+                    glyph.transform(None, Some(freetype::Vector { x: key.shift.into(), y: 0 })).map_err(ft_error)?
+                }
+                if key.outline > 0 {
+                    let pen = self.library.new_stroker().map_err(ft_error)?;
+                    let radius = key.outline as freetype::ffi::FT_Fixed * 16;
+                    pen.set(radius, StrokerLineCap::Butt, StrokerLineJoin::Round, 0);
+                    glyph = glyph.stroke(&pen).map_err(ft_error)?;
+                }
+                let ppem = face.size_metrics().map_or(0, |m| m.y_ppem);
+                let scale = key.size64 as f64 / (64. * ppem.max(1) as f64);
+                let bitmap = glyph.to_bitmap(RenderMode::Normal, None).map_err(ft_error)?;
+                let b = bitmap.bitmap();
+                let corner = Vec2::new(bitmap.left() as f32, -bitmap.top() as f32);
+                place(
+                    &mut self.atlases,
+                    key.level,
+                    (b.buffer(), b.width() as usize, b.rows() as usize, b.pitch()),
+                    corner,
+                    scale,
+                )?
+            }
+            Face::Untrusted(face) => match face.draw(key.id, key.size64, key.shift, key.outline)? {
+                Some(b) => {
+                    let corner = Vec2::new(b.left as f32, b.top as f32);
+                    place(&mut self.atlases, key.level, (&b.pixels, b.width, b.height, b.width as i32), corner, 1.)?
+                }
+                None => None,
+            },
         };
+        self.slots.insert(key, slot);
+        Ok(slot)
+    }
+    /// A glyph of an untrusted font that cannot be drawn becomes a box, so that it does not take the picture with it.
+    fn lookup_or_box(&mut self, key: Key) -> Result<Option<Slot>> {
+        let slot = self.lookup(key);
+        if slot.is_ok() || !matches!(self.face(key.font), Ok(Face::Untrusted(_))) {
+            return slot;
+        }
+        let (font, id) = self.scalar(SYMBOLS, '□')?;
+        let slot = self.lookup(Key { font, id, ..key })?;
         self.slots.insert(key, slot);
         Ok(slot)
     }
@@ -799,7 +877,7 @@ impl Fonts {
                     pos.x = pos.x.floor();
                     pos.y = pos.y.floor()
                 }
-                if let Some(slot) = self.lookup(Key {
+                if let Some(slot) = self.lookup_or_box(Key {
                     level: quantize(os),
                     font: glyph.font,
                     id: glyph.id,
@@ -818,6 +896,38 @@ impl Fonts {
         }
         Ok(())
     }
+}
+
+/// Put a glyph on a page of its level. `corner` leads from the baseline to its first pixel, and `scale` stretches it.
+fn place(
+    atlases: &mut Vec<Atlas>,
+    level: u32,
+    (pixels, width, height, pitch): (&[u8], usize, usize, i32),
+    corner: Vec2,
+    scale: f64,
+) -> Result<Option<Slot>> {
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    let last = atlases.iter_mut().enumerate().rev().find(|(_, a)| a.level == level);
+    let (page, uv) = match last.and_then(|(i, a)| a.put(pixels, width, height, pitch).map(|uv| (i, uv))) {
+        Some(slot) => slot,
+        None => {
+            let mut atlas = Atlas::new(level);
+            let uv = atlas.put(pixels, width, height, pitch).ok_or_else(|| Fault::new("glyph too large"))?;
+            atlases.push(atlas);
+            (atlases.len() - 1, uv)
+        }
+    };
+    // Include the transparent gutter. Bilinear filtering can see
+    // those texels when the baseline is fractional in device pixels.
+    let texel = Vec2::ONE / atlases[page].side as f64;
+    Ok(Some(Slot {
+        page,
+        uv: Rect2 { position: uv.position - texel, size: uv.size + texel * 2. },
+        offset: (corner - Vec2::ONE) * scale,
+        size: (Vec2::new(width as f32, height as f32) + Vec2::splat(2.)) * scale,
+    }))
 }
 
 fn quantize(scale: f32) -> u32 {

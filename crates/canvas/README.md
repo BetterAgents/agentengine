@@ -29,6 +29,17 @@ building. Canvas and FontBook are Send + Sync. Clone the book and call
 `build()` on each worker to get the same font IDs with local FreeType faces.
 Use the assigned IDs. Zero is reserved for the bundled symbols.
 
+FreeType and HarfBuzz are C code, so `add` and `load` are only for fonts that
+come with the game. Add a font of a mod with `add_untrusted(&bytes, 0)`, on
+`FontBook` or `Fonts`. Everything after it is the same. Then only safe Rust
+reads the bytes: skrifa the outlines, HarfRust the shaping, `src/safe.rs` the
+pixels. Letters stand at the same places and are hinted alike. At 12 px a dot or
+a tilde can touch its letter, because only FreeType keeps them a pixel apart.
+It takes TTF, TTC and OTF with CFF outlines, up to 32 MiB, and draws a variable
+font at its default. It ignores bytecode, colors and tables that only Apple uses.
+A file it cannot use gives a `Fault`. A single bad glyph, or one of more than
+20,000 points, is a box in a picture and a `Fault` from `glyph_bitmap` and `warm`.
+
 Inter lacks │. Space Grotesk Light lacks │ ∶ ⇧ □ ◇. Missing scalars use a
 cached CoreText or DirectWrite lookup, then the bundled DejaVu Sans subset
 and finally □. The subset was made with fonttools pyftsubset from
