@@ -1,5 +1,6 @@
 //! Geometry and objects of a dump on the GPU, and which of them each pass draws.
 pub(super) mod assembly;
+mod blocks;
 pub(super) mod cells;
 #[cfg(feature = "models")]
 pub(super) mod coalesce;
@@ -235,9 +236,12 @@ impl Part {
 }
 
 /// One surface of one object.
+#[derive(Clone)]
 pub struct Item {
     node: usize,
     part: usize,
+    /// Address of the transform record. It need not be the item index.
+    draw: u32,
     first_instance: u32,
     /// A non-identity parent was baked into the initial upload. Undo it on first motion.
     pub(super) baked: bool,
@@ -253,7 +257,7 @@ pub struct Item {
     priority: i32,
     /// The place among blended objects at the same distance. In one mesh Godot draws the
     /// last surface first, and the next pass of a material before the material itself.
-    order: (usize, Reverse<usize>, Reverse<usize>),
+    order: ((usize, usize), Reverse<usize>, Reverse<usize>),
 }
 #[derive(Clone)]
 struct Node {
@@ -306,6 +310,7 @@ pub struct Call {
     /// For the shadow pass: the material moves the vertices.
     pub own: bool,
     pub shadow_cull: usize,
+    /// Indirect command bank, or the cell of a direct run.
     pub bank: usize,
     pub commands: Range<u32>,
     /// Priority and distance of something transparent.
@@ -346,6 +351,7 @@ pub struct World {
     #[cfg(feature = "models")]
     pub combined: Vec<(u32, coalesce::Joined)>,
     motion: Option<compact::Motion>,
+    blocks: Option<blocks::Blocks>,
 
     /// Empties a shadow map of a lamp.
     pub clear: RenderPipeline,
@@ -726,7 +732,7 @@ impl World {
 
         let calls = scene.instances.iter().map(|source| source.materials.len()).sum();
         let mut nodes = Vec::with_capacity(scene.instances.len());
-        let (mut items, mut draws) = (Vec::with_capacity(calls), Vec::with_capacity(calls));
+        let mut items = Vec::with_capacity(calls);
         let visible: std::collections::HashSet<_> = previous
             .into_iter()
             .flat_map(|w| &w.nodes)
@@ -739,41 +745,45 @@ impl World {
         let mut builders: Vec<(crate::NodeId, compact::Builder)> = vec![];
         #[cfg(feature = "models")]
         let mut pieces = segments::Builder::new(&mut depth);
-        // Direct draws occupy a prefix. Compute writes compacted assembly instances
-        // to the remaining space, so the CPU never creates a zeroed ship-sized copy.
-        let mut output = scene
-            .instances
-            .iter()
-            .filter(|s| !s.assembly)
-            .map(|s| {
-                s.multimesh.as_ref().map_or(1, |m| m.len())
-                    * s.materials.iter().filter(|m| s.pass == 0 || m.is_some()).count()
-            })
-            .sum::<usize>();
-        // Streamed copies already have their local data on the card. Keep their
-        // slots after mutable copies so the latter can still patch rows by index.
-        let mut resident = cells::copies::Runs::default();
-        let local_count = if let Some(frame) = &scene.cells {
-            output
-                - scene
-                    .instances
-                    .iter()
-                    .filter(|o| frame.rows.contains_key(&o.id))
-                    .map(|o| {
-                        o.multimesh.as_ref().map_or(0, |m| m.len())
-                            * o.materials.iter().filter(|m| o.pass == 0 || m.is_some()).count()
-                    })
-                    .sum::<usize>()
-        } else {
-            output
-        };
-        let mut local = Vec::with_capacity(local_count);
         let tracks = scene.atlas();
         let views = 3 + usize::from(scene.spot().is_some() || tracks);
+        let limits = gpu.device.limits();
+        let max = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size);
+        let old = previous.filter(|w| w.blocks.is_some());
+        let mut blocks = scene.lists.as_ref().map(|lists| blocks::Blocks::new(lists, old, views, max)).transpose()?;
+        // Direct draws occupy a prefix. The compacted assembly instances
+        // follow them, with no corresponding CPU or GPU source rows here.
+        let mut output = blocks.as_ref().map_or_else(
+            || {
+                scene
+                    .instances
+                    .iter()
+                    .filter(|s| !s.assembly)
+                    .map(|s| {
+                        s.multimesh.as_ref().map_or(1, |m| m.len())
+                            * s.materials.iter().filter(|m| s.pass == 0 || m.is_some()).count()
+                    })
+                    .sum::<usize>()
+            },
+            |b| b.output,
+        );
+        let mut cursor = blocks::Cursor::default();
+        let mut resident = cells::copies::Runs::default();
+        let mut local = Vec::with_capacity(if blocks.is_some() { 0 } else { output });
+        let mut draws = Vec::with_capacity(calls);
+        if let Some(b) = &blocks {
+            resident.extent = Some(b.direct);
+            resident.previous = old.and_then(|w| w.motion.as_ref()).map(|m| &m.source);
+        }
         let mut mesh = 0;
         for source in &scene.instances {
             // The passes of one mesh follow each other.
             mesh += usize::from(source.pass == 0);
+            let link = scene.lists.as_ref().map(|l| l.links[nodes.len()]);
+            if let (Some(lists), Some(blocks)) = (&scene.lists, &blocks) {
+                cursor.enter(nodes.len(), lists, blocks);
+            }
+            let prior = old.zip(link.and_then(|l| l.old)).map(|(w, i)| (w, &w.nodes[i]));
             let pose = source.pose;
             // All surfaces of an assembly are contiguous in the scene walk.
             let bank = if source.assembly {
@@ -785,13 +795,50 @@ impl World {
                 scene.assemblies.retain_geometry(source.id, mesh, &parts[start..start + mesh.surfaces().len()]);
                 builders.len() - 1
             } else {
-                0
+                cursor.bank()
             };
             let single =
                 [Instance { model: Pose::default().rows(), color: WHITE, custom: [0; 2], ..Default::default() }];
             let streamed = scene.cells.as_ref().and_then(|f| f.rows.get(&source.id));
             let moved =
                 !source.assembly && (streamed.is_some() || source.multimesh.is_none() || moving.contains(&source.id));
+            let coverage = scene.cells.as_ref().and_then(|f| f.coverage.get(&source.id)).copied().unwrap_or_default();
+            let first_item = items.len();
+            // Reuse the cell's surface lists as well as the rows on the
+            // card. Only the view-local mesh and material table indices and
+            // scene order may have changed. Pages and assemblies also need
+            // fresh commands, and figures may have a new first vertex.
+            if let Some((world, node)) = prior
+                && !source.assembly
+                && !tracks
+                && !world.tracks
+                && node.pose == pose
+                && node.moved == moved
+                && node.range == source.range
+                && node.margins == source.margins
+                && node.lod_bias == source.lod_bias
+                && !scene.meshes[source.mesh].is_paged()
+                && scene.meshes[source.mesh].bent().is_none()
+                && cursor.retain(&world.items[node.items.clone()])
+            {
+                for item in &world.items[node.items.clone()] {
+                    let Reverse(s) = item.order.1;
+                    let look =
+                        source.materials[s].and_then(|m| materials.bound[m].as_ref()).map(|b| (b.kind, b.group, b.row));
+                    items.push(Item {
+                        node: nodes.len(),
+                        part: surface(source, s),
+                        bank,
+                        look,
+                        order: (link.unwrap().order, item.order.1, item.order.2),
+                        ..item.clone()
+                    });
+                }
+                nodes.push(Node { items: first_item..items.len(), coverage, changed: 0, ..node.clone() });
+                continue;
+            }
+            let count =
+                source.slots.as_ref().map_or_else(|| source.multimesh.as_ref().map_or(1, |m| m.len()), |v| v.len());
             let mut fresh = None;
             let copies: &[Instance] = match &source.multimesh {
                 _ if source.assembly || streamed.is_some() => &[],
@@ -806,27 +853,36 @@ impl World {
                     &rows.data
                 }
             };
-            let first_item = items.len();
             for (s, material) in source.materials.iter().enumerate() {
                 if source.pass > 0 && material.is_none() {
                     continue;
                 }
-                let draw = draws.len() as u32;
-                let bound = material.and_then(|m| materials.bound[m].as_ref());
-                let first_instance = if let Some((_, slot)) = streamed {
-                    let first = local_count + resident.count;
-                    resident.push(draw, &slot.buffer);
-                    first
-                } else if source.assembly {
-                    output
+                let (draw, first_instance) = if let Some(b) = &blocks {
+                    cursor.take(source.assembly, count, views, b.base)
                 } else {
-                    local.len()
-                } as u32;
-                local.extend(copies.iter().enumerate().map(|(i, item)| Instance {
-                    draw,
-                    pad: [first_instance + i as u32, 0, 0],
-                    ..*item
-                }));
+                    (draws.len() as u32, if source.assembly { output } else { local.len() } as u32)
+                };
+                let bound = material.and_then(|m| materials.bound[m].as_ref());
+                // The input row encodes both indices. A reused node keeps
+                // its local data only while *both* addresses still agree.
+                let retained = prior.is_some_and(|(world, node)| {
+                    let item = &world.items[node.items.start + (items.len() - first_item)];
+                    item.draw == draw
+                        && item.first_instance == first_instance
+                        && node.moved == moved
+                        && (moved || node.pose == pose)
+                });
+                if !retained {
+                    if let Some((_, slot)) = streamed {
+                        resident.push(draw, first_instance, &slot.buffer);
+                    } else {
+                        local.extend(copies.iter().enumerate().map(|(i, item)| Instance {
+                            draw,
+                            pad: [first_instance + i as u32, 0, 0],
+                            ..*item
+                        }));
+                    }
+                }
                 let part = &parts[surface(source, s)];
                 #[cfg(feature = "models")]
                 let selection = if !part.sections.is_empty() {
@@ -865,7 +921,9 @@ impl World {
                 let (bank, commands) = if let Some(selected) = selection {
                     selected
                 } else if let Some(slots) = &source.slots {
-                    output += views * slots.len();
+                    if blocks.is_none() {
+                        output += views * slots.len();
+                    }
                     (
                         bank,
                         builders[bank].1.add(
@@ -881,37 +939,40 @@ impl World {
                 } else {
                     (bank, 0..0)
                 };
-                let instances = streamed
-                    .map_or_else(|| source.slots.as_ref().map_or(copies.len(), |s| s.len()), |(rows, _)| rows.len())
-                    as u32;
+                let instances = count as u32;
                 items.push(Item {
                     bank,
                     commands,
                     node: nodes.len(),
                     part: surface(source, s),
+                    draw,
                     first_instance,
                     baked: !moved && source.multimesh.is_some() && pose != Pose::default(),
                     instances,
-                    rows_end: if source.assembly { output as u32 } else { first_instance + instances },
+                    rows_end: first_instance + instances * if source.assembly { views as u32 } else { 1 },
                     look: bound.map(|b| (b.kind, b.group, b.row)),
                     polish: material.is_some_and(|m| scene.materials[m].polish),
                     priority: source.priority.saturating_add(material.map_or(0, |m| scene.materials[m].priority)),
-                    order: (mesh, Reverse(s), Reverse(source.pass)),
+                    order: (link.map_or((mesh, 0), |l| l.order), Reverse(s), Reverse(source.pass)),
                 });
-                draws.push(Draw { model: pose.rows(), first_instance, ..Default::default() });
+                if blocks.is_none() {
+                    draws.push(Draw { model: pose.rows(), first_instance, ..Default::default() });
+                }
             }
 
             // For a retained cell the camera-relative bounds, scale and visibility
             // history are already known. Lighting that tracks individual casters
             // must still consider material edits and changes to the lamp atlas.
-            let coverage = scene.cells.as_ref().and_then(|f| f.coverage.get(&source.id)).copied().unwrap_or_default();
             if !tracks
                 && let Some(old) = previous.filter(|w| !w.tracks)
-                && let Some(index) = scene.lists.as_ref().and_then(|l| l.reused.get(&nodes.len()))
-                && let Some(node) = old.nodes.get(*index)
+                && let Some(index) = link.and_then(|l| l.old)
+                && let Some(node) = old.nodes.get(index)
                 && node.id == source.id
                 && node.pose == pose
                 && node.moved == moved
+                && node.range == source.range
+                && node.margins == source.margins
+                && node.lod_bias == source.lod_bias
             {
                 nodes.push(Node { items: first_item..items.len(), coverage, changed: 0, ..node.clone() });
                 continue;
@@ -961,9 +1022,9 @@ impl World {
         let bends = |(i, o): (usize, &super::batch::Object)| Some((i, scene.meshes[o.mesh].bent()?.now().revision));
         let figures = scene.instances.iter().enumerate().filter_map(bends).collect();
         let bytes = output.max(1) as u64 * size_of::<Instance>() as u64;
-        let max = gpu.device.limits().max_storage_buffer_binding_size;
         if bytes > max {
-            return Err(Fault::new("Scene instances exceed device capacity"));
+            return Err(Fault::new("Scene instances exceed device capacity")
+                .fix("Show fewer copies or material passes in this view"));
         }
         let out = previous
             .map(|w| &w.instances)
@@ -978,7 +1039,27 @@ impl World {
                 })
             });
         let instances = out;
-        let table = buffer("draws", bytemuck::cast_slice(&draws), BufferUsages::STORAGE | BufferUsages::COPY_DST)?;
+        let table = if let Some(b) = &mut blocks {
+            b.written = local.len() + resident.count;
+            let bytes = b.draws.max(1) as u64 * size_of::<Draw>() as u64;
+            let previous = old.filter(|w| w.table.size() >= bytes && w.table.size() / 4 <= bytes);
+            if let Some(w) = previous {
+                draws.extend_from_slice(&w.draws[..w.draws.len().min(b.draws)]);
+            }
+            // The sentinel forces the first upload of new slots, including
+            // transforms and masks whose other fields happen to be all zero.
+            draws.resize(b.draws, Draw { first_instance: u32::MAX, ..Draw::default() });
+            previous.map(|w| w.table.clone()).unwrap_or_else(|| {
+                gpu.device.create_buffer(&BufferDescriptor {
+                    label: Some("draws"),
+                    size: bytes.next_power_of_two().min(max),
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+        } else {
+            buffer("draws", bytemuck::cast_slice(&draws), BufferUsages::STORAGE | BufferUsages::COPY_DST)?
+        };
         let motion = compact::Motion::new(
             gpu,
             &mut pages.compute,
@@ -1025,6 +1106,7 @@ impl World {
             picture: 0,
             moving: OnceLock::new(),
             motion,
+            blocks,
             #[cfg(feature = "models")]
             pieces,
             #[cfg(feature = "models")]
@@ -1102,6 +1184,9 @@ impl World {
         pass.set_vertex_buffer(1, part.geometry.slice(part.attributes..part.indices));
         pass.set_index_buffer(part.geometry.slice(part.indices..), IndexFormat::Uint32);
     }
+    pub(super) fn take_written_rows(&mut self) -> usize {
+        self.blocks.as_mut().map_or(0, |b| std::mem::take(&mut b.written))
+    }
     pub(super) fn finish_rows(&mut self) {
         self.picture += 1;
         self.moving.take();
@@ -1140,7 +1225,7 @@ impl World {
                     rows.clear();
                 }
             };
-            for (draw, item) in self.items.iter_mut().enumerate() {
+            for item in &mut self.items {
                 let src = &batch.instances[item.node];
                 let Some(m) = src.multimesh.as_ref().filter(|_| self.nodes[item.node].moved) else { continue };
                 // First motion replaces baked transforms. Later edits touch
@@ -1148,13 +1233,16 @@ impl World {
                 let all = 0..m.len();
                 let runs = if std::mem::take(&mut item.baked) { std::slice::from_ref(&all) } else { &src.changed[..] };
                 for run in runs.iter().filter(|r| !r.is_empty()) {
+                    if let Some(blocks) = &mut self.blocks {
+                        blocks.written += run.len();
+                    }
                     let at = item.first_instance + run.start as u32;
                     if start + rows.len() as u32 != at {
                         flush(start, &mut rows);
                         start = at;
                     }
                     rows.extend(copies(Pose::default(), &m[run.clone()]).enumerate().map(|(i, row)| Instance {
-                        draw: draw as u32,
+                        draw: item.draw,
                         pad: [at + i as u32, 0, 0],
                         ..row
                     }));
@@ -1234,12 +1322,13 @@ impl World {
             }
         };
         let mut changed = 0..0;
-        for i in 0..self.items.len() {
-            let next = self.draw(i);
+        for (index, item) in self.items.iter().enumerate() {
+            let i = item.draw as usize;
+            let next = self.draw(index);
             if bytemuck::bytes_of(&next) == bytemuck::bytes_of(&self.draws[i]) {
                 continue;
             }
-            if i > changed.end + GAP {
+            if changed.is_empty() || i < changed.end || i > changed.end + GAP {
                 write(changed, &self.draws);
                 changed = i..i;
             }
@@ -1272,7 +1361,7 @@ impl World {
         Draw {
             model: node.pose.rows(),
             lights,
-            first_instance: self.draws[item].first_instance,
+            first_instance: self.items[item].first_instance,
             mode: u32::from(node.moved)
                 | (u32::from(node.layers & self.masks[0] == 0) << 1)
                 | (u32::from(node.layers & self.masks[1] == 0) << 2)
@@ -1366,12 +1455,13 @@ impl World {
             }
             plan.depth = Some(depth);
         }
-        for (item, draw) in self.items.iter().zip(&self.draws) {
+        for item in &self.items {
             let seen = seen[item.node];
             if seen == [false; 4] {
                 continue;
             }
             let node = &self.nodes[item.node];
+            let draw = &self.draws[item.draw as usize];
             let part = &self.parts[item.part];
             let mut triangles = &part.triangles;
             if !part.lods.is_empty() {
@@ -1536,6 +1626,7 @@ fn visible(list: &mut Vec<Call>, call: Call, copies: Option<&[Bounds]>, planes: 
 /// material can share one instanced command.
 fn append(list: &mut Vec<Call>, call: Call) {
     if let Some(last) = list.last_mut()
+        && last.bank == call.bank
         && last.page == call.page
         && last.kind == call.kind
         && last.shadow_cull == call.shadow_cull

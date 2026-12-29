@@ -2,6 +2,7 @@
 //! used to find a live allocation. Ties use the order in which the scene first requested it.
 mod buffers;
 pub(in crate::renderer) mod copies;
+mod layout;
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +41,13 @@ pub struct StreamReport {
     pub pending: usize,
     /// Cell lists made for newly visible or edited nodes in this picture.
     pub lists: usize,
+    /// Lists in the views prepared this picture, including one for objects outside cells.
+    pub list_total: usize,
+    /// Direct instance rows written to the per-view buffers. These do not
+    /// add to the shared transfer budget in `all`.
+    pub rows: usize,
+    /// CPU time spent building lists, across the views of this picture.
+    pub list_time: std::time::Duration,
     /// Objects taken from unchanged lists, including passes and assembly groups.
     pub reused: usize,
 }
@@ -59,6 +67,8 @@ pub(in crate::renderer) struct Group {
 /// Immutable parts available to a view. A node can have several material passes.
 #[derive(Default)]
 pub(in crate::renderer) struct Frame {
+    layout: Arc<layout::Layout>,
+    assemblies: Arc<Vec<(NodeId, r::Key)>>,
     pub rows: Arc<HashMap<NodeId, (Arc<Vec<crate::Instance>>, Arc<Group>)>>,
     pub keys: Arc<Vec<r::Key>>,
     pub pending: usize,
@@ -133,6 +143,7 @@ struct Input {
 }
 
 struct NodeData {
+    cell: u64,
     revision: u64,
     inputs: Vec<Input>,
     keys: Vec<r::Key>,
@@ -219,8 +230,8 @@ pub(in crate::renderer) struct Cells {
     nodes: HashMap<NodeId, NodeData>,
     names: BTreeMap<Arc<str>, u64>,
     next: u64,
-    /// The last picture succeeded and left no outstanding work in the queue.
-    complete: bool,
+    /// After a failure, even the last published scene must renew all claims.
+    pub valid: bool,
     pub frame: Arc<Frame>,
     pub limits: StreamBudget,
     pub report: StreamReport,
@@ -402,10 +413,6 @@ fn center(node: &Node) -> [f64; 3] {
     }
 }
 
-fn active_cell<'a>(scene: &'a Scene, id: NodeId, node: &Node) -> Option<&'a DrawCell> {
-    scene.cell(id).filter(|_| !super::super::batch::asleep(node))
-}
-
 impl Cells {
     pub fn new(limits: StreamBudget) -> Result<Self> {
         if limits.per_picture < 16 || limits.margin > limits.resident || limits.resident < 16 {
@@ -419,7 +426,7 @@ impl Cells {
             nodes: HashMap::new(),
             names: BTreeMap::new(),
             next: 0,
-            complete: false,
+            valid: false,
             frame: Arc::default(),
             report: StreamReport::default(),
         })
@@ -439,8 +446,8 @@ impl Cells {
             self.next
         });
         let revision = scene.revision(id).unwrap_or_default();
-        let known = self.nodes.get(&id).filter(|n| n.current(revision));
-        let center = known.map_or_else(|| center(node), |n| n.center);
+        let known = self.nodes.get_mut(&id).filter(|n| n.current(revision));
+        let center = known.as_ref().map_or_else(|| center(node), |n| n.center);
         let place = pose.apply(center);
         let distance = views
             .iter()
@@ -453,6 +460,7 @@ impl Cells {
             .unwrap_or(u64::MAX);
         let priority = Priority { cell, door: *door, distance };
         if let Some(known) = known {
+            known.cell = cell;
             for &key in &known.keys {
                 let job = self.queue.request(priority.request(key, 0));
                 debug_assert!(job.is_none());
@@ -466,7 +474,7 @@ impl Cells {
             queue: &mut self.queue,
             priority,
             previous: self.nodes.get(&id),
-            node: NodeData { revision, inputs: Vec::new(), keys: Vec::new(), center },
+            node: NodeData { cell, revision, inputs: Vec::new(), keys: Vec::new(), center },
         };
         gather.gather(id, node)?;
         self.nodes.insert(id, gather.node);
@@ -498,29 +506,10 @@ impl Cells {
         Ok(())
     }
 
-    fn same_nodes(&self, scene: &Scene, layers: u32) -> bool {
-        let (owner, topology, revision) = scene.stamp();
-        if (owner, topology, layers) != (self.frame.stamp.0, self.frame.stamp.1, self.frame.layers) {
-            return false;
-        }
-        if revision == self.frame.stamp.2 {
-            return true;
-        }
-        // An edit outside the cells can still hide or reveal a whole subtree.
-        let mut count = 0;
-        let mut same = true;
-        scene.visit(layers, |id, node, _| {
-            if same && active_cell(scene, id, node).is_some() {
-                count += 1;
-                same = self.nodes.get(&id).is_some_and(|old| Some(old.revision) == scene.revision(id));
-            }
-        });
-        same && count == self.nodes.len()
-    }
-
     /// Material edits need not touch the scene. An eye or wind uniform can change
     /// every picture without changing any of the images. Check each edit once.
-    fn same_images(&mut self, gpu: &Gpu) -> bool {
+    fn changed_images(&mut self, gpu: &Gpu) -> HashSet<u64> {
+        let mut changed = HashSet::new();
         let mut edited = HashMap::new();
         for node in self.nodes.values_mut() {
             for input in &mut node.inputs {
@@ -538,14 +527,17 @@ impl Cells {
                     Some(keys)
                 });
                 // Let the ordinary traversal report invalid images in scene order.
-                let Some(keys) = keys else { return false };
-                if keys.iter().copied().ne(node.keys[input.images.clone()].iter().map(Some)) {
-                    return false;
+                if keys
+                    .as_ref()
+                    .is_some_and(|keys| keys.iter().copied().eq(node.keys[input.images.clone()].iter().map(Some)))
+                {
+                    input.revision = revision;
+                } else {
+                    changed.insert(node.cell);
                 }
-                input.revision = revision;
             }
         }
-        true
+        changed
     }
 
     /// Collect all cameras first, so a reflection and its main view cannot each spend
@@ -564,38 +556,59 @@ impl Cells {
             self.queue.pin(key);
         }
         let layers = views.iter().fold(0, |mask, v| mask | v.layers);
-        // No priority can affect a complete queue. Keep the claims and renew
-        // recency once per allocation. The next drain will request every owner
-        // again in scene order, with that picture's cameras.
-        // Even when a cell arrived, advance the saved revisions of unchanged
-        // images once per material before requesting the affected nodes.
-        let reuse = self.complete
-            && self.same_images(gpu)
-            && self.same_nodes(scene, layers)
-            && self.frame.keys.iter().all(|&key| self.queue.pin(key));
-        let mut frame = if reuse {
-            Frame {
-                rows: self.frame.rows.clone(),
-                keys: self.frame.keys.clone(),
-                pending: 0,
-                waiting: HashSet::new(),
-                hidden: HashSet::new(),
-                fading: HashSet::new(),
-                coverage: HashMap::new(),
-                stamp: scene.stamp(),
-                layers,
-            }
+        let stamp = scene.stamp();
+        let old = &self.frame;
+        let (layout, same) = if (old.stamp, old.layers) == (stamp, layers) {
+            (old.layout.clone(), true)
         } else {
-            // On a fault the queue may already differ from the published frame.
-            self.complete = false;
-            self.upload(gpu, pages, textures, scene, views, layers, exact)?
+            let topology = (old.stamp.0, old.stamp.1, old.layers) == (stamp.0, stamp.1, layers);
+            let (layout, same) = layout::Layout::new(scene, layers, topology.then_some(&old.layout));
+            (Arc::new(layout), same)
         };
+        let images = self.changed_images(gpu);
+        let mut frame = Frame { stamp, layers, layout, ..Frame::default() };
+        let mut renew = Vec::new();
+        let mut keep = HashSet::new();
+        let old = &self.frame;
+        let unchanged = self.valid && same && images.is_empty() && old.waiting.is_empty();
+        if !unchanged {
+            for (name, members) in &frame.layout.groups.cells {
+                if self.valid
+                    && !old.waiting.contains(name)
+                    && let Some(&cell) = self.names.get(name)
+                    && !images.contains(&cell)
+                    && (same || frame.layout.same(&old.layout, name, members))
+                {
+                    keep.insert(cell);
+                } else {
+                    renew.extend_from_slice(members);
+                }
+            }
+        }
+        let reuse = unchanged || (self.valid && renew.is_empty() && keep.len() == self.names.len());
+        if reuse {
+            self.queue.keep_resident();
+            frame.rows = old.rows.clone();
+            frame.assemblies = old.assemblies.clone();
+            frame.keys = old.keys.clone();
+        } else {
+            // A failed wait or copy can change claims without publishing a
+            // picture. Never use a partly renewed table for the next attempt.
+            self.valid = false;
+            if let Err(fault) = self.upload(gpu, pages, textures, scene, views, exact, &mut frame, renew, keep) {
+                self.nodes.clear();
+                return Err(fault);
+            }
+        }
         // Pins alone leave the totals unchanged once the last upload has
         // dropped out of the per-picture counts.
         if !reuse || self.report.all.uploaded != 0 {
             self.report = self.totals(frame.pending);
         } else {
             self.report.lists = 0;
+            self.report.list_total = 0;
+            self.report.rows = 0;
+            self.report.list_time = std::time::Duration::ZERO;
             self.report.reused = 0;
             self.report.coverage.clear();
         }
@@ -610,15 +623,15 @@ impl Cells {
                     self.report.coverage.insert(name.clone(), pixels);
                 }
             }
-            if !coverage.is_empty() {
-                for &id in self.nodes.keys() {
-                    if let Some(mask) = scene.cell(id).and_then(|cell| coverage.get(&cell.name)) {
-                        frame.coverage.insert(id, *mask);
+            for (name, mask) in coverage {
+                if let Some(members) = frame.layout.groups.cells.get(&name) {
+                    for &i in members {
+                        frame.coverage.insert(frame.layout.members[i].id, mask);
                     }
                 }
             }
         }
-        self.complete = frame.pending == 0 && frame.waiting.is_empty();
+        self.valid = true;
         self.frame = Arc::new(frame);
         Ok(())
     }
@@ -630,33 +643,25 @@ impl Cells {
         textures: &mut Textures,
         scene: &Scene,
         views: &[&View],
-        layers: u32,
         exact: bool,
-    ) -> Result<Frame> {
-        let mut used = HashSet::new();
-        let mut seen = HashSet::new();
-        let mut valid = Ok(());
-        scene.visit(layers, |id, node, pose| {
-            if valid.is_ok()
-                && let Some(owner) = active_cell(scene, id, node)
-            {
-                used.insert(owner.name.clone());
-                seen.insert(id);
-                valid = self.request(gpu, textures, scene, views, owner, (id, node, pose));
-            }
-        });
-        valid?;
-        self.nodes.retain(|id, _| seen.contains(id));
-        self.names.retain(|name, cell| {
-            if used.contains(name) {
-                return true;
-            }
-            for job in self.queue.release(*cell) {
-                self.table.release(job.key, textures);
-            }
-            false
-        });
-        for job in self.queue.retire() {
+        frame: &mut Frame,
+        mut renew: Vec<usize>,
+        keep: HashSet<u64>,
+    ) -> Result<()> {
+        // Cell names give the draw order, but the queue breaks priority
+        // ties by first request in the scene, across all cameras.
+        renew.sort_unstable();
+        let mut seen = HashSet::with_capacity(renew.len());
+        for &i in &renew {
+            let member = &frame.layout.members[i];
+            let id = member.id;
+            seen.insert(id);
+            let owner = scene.cell(id).expect("member of a draw cell");
+            self.request(gpu, textures, scene, views, owner, (id, &scene[id], member.pose))?;
+        }
+        self.nodes.retain(|id, node| keep.contains(&node.cell) || seen.contains(id));
+        self.names.retain(|name, _| frame.layout.groups.cells.contains_key(name));
+        for job in self.queue.retire_except(|cell| keep.contains(&cell)) {
             self.table.release(job.key, textures);
         }
         self.collect(gpu, textures, exact)?;
@@ -677,22 +682,25 @@ impl Cells {
         {
             return Err(fault.into());
         }
-        let mut waiting = HashSet::new();
-        let mut rows = HashMap::new();
-        let mut keys = Vec::new();
-        let mut held = HashSet::new();
+        frame.pending = progress.pending;
+        if progress.pending > 0 {
+            let pending: HashSet<_> = self.queue.waiting().collect();
+            frame.waiting.extend(self.names.iter().filter(|&(_, id)| pending.contains(id)).map(|(n, _)| n.clone()));
+        }
+        frame.keys = Arc::new(self.queue.claimed().collect());
+        let mut rows = HashMap::with_capacity(self.frame.rows.len());
+        let mut assemblies = Vec::new();
         for (&id, node) in &self.nodes {
+            if keep.contains(&node.cell) {
+                if let Some(entry) = self.frame.rows.get(&id) {
+                    rows.insert(id, entry.clone());
+                }
+                continue;
+            }
             for &key in &node.keys {
-                if self.queue.visible(key, None).is_none() {
-                    if let Some(cell) = scene.cell(id) {
-                        waiting.insert(cell.name.clone());
-                    }
-                    continue;
-                }
-                if held.insert(key) {
-                    keys.push(key);
-                }
-                if key.kind == r::Kind::MultiMesh
+                if key.kind == r::Kind::Assembly {
+                    assemblies.push((id, key));
+                } else if key.kind == r::Kind::MultiMesh
                     && let Data::Copies(_, items, upload) = &self.table.entries[&key].data
                     && let Some(group) = &upload.rows
                 {
@@ -700,17 +708,16 @@ impl Cells {
                 }
             }
         }
-        Ok(Frame {
-            rows: Arc::new(rows),
-            keys: Arc::new(keys),
-            waiting,
-            pending: progress.pending,
-            hidden: HashSet::new(),
-            fading: HashSet::new(),
-            coverage: HashMap::new(),
-            stamp: scene.stamp(),
-            layers,
-        })
+        assemblies.extend(
+            self.frame
+                .assemblies
+                .iter()
+                .copied()
+                .filter(|(id, _)| self.nodes.get(id).is_some_and(|node| keep.contains(&node.cell))),
+        );
+        frame.rows = Arc::new(rows);
+        frame.assemblies = Arc::new(assemblies);
+        Ok(())
     }
 
     fn totals(&self, pending: usize) -> StreamReport {
@@ -730,14 +737,11 @@ impl Cells {
     }
 
     pub fn adopt(&self, scene: &Scene, banks: &mut assembly::Assemblies) -> Result<()> {
-        for (&id, node) in &self.nodes {
-            if self.frame.waiting_for(scene, id) {
-                continue;
-            }
-            for key in &node.keys {
-                if let Data::Assembly(upload) = &self.table.entries[key].data {
-                    banks.adopt(id, upload)?;
-                }
+        for &(id, key) in &*self.frame.assemblies {
+            if !self.frame.waiting_for(scene, id)
+                && let Data::Assembly(upload) = &self.table.entries[&key].data
+            {
+                banks.adopt(id, upload)?;
             }
         }
         Ok(())

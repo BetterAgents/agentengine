@@ -230,6 +230,7 @@ impl Queue {
 
     /// Drop these worker tickets and any partial buffers. Complete buffers stay
     /// cached until pressure evicts them, including ones still visible to a view.
+    #[cfg(test)]
     pub fn release(&mut self, cell: u64) -> Vec<Job> {
         let mut abandoned = Vec::new();
         for item in self.items.values_mut() {
@@ -254,6 +255,7 @@ impl Queue {
     }
 
     /// Call before draining to protect the old draw, then again when choosing the new one.
+    #[cfg(test)]
     pub fn visible(&mut self, key: Key, fallback: Option<Key>) -> Option<Key> {
         if self.pin(key) { Some(key) } else { fallback.filter(|&old| self.pin(old)) }
     }
@@ -376,10 +378,20 @@ impl Queue {
 
     /// Withdraw just the claims no camera renewed. This also catches replacement
     /// of one resource in a cell that stays visible, without cancelling its neighbours.
+    #[cfg(test)]
     pub fn retire(&mut self) -> Vec<Job> {
+        self.retire_except(|_| false)
+    }
+
+    /// A complete, unchanged cell renews all claims together. Only waiting
+    /// cells need individual camera priorities again.
+    pub(super) fn retire_except(&mut self, keep: impl Fn(u64) -> bool) -> Vec<Job> {
         let mut cancelled = Vec::new();
         for item in self.items.values_mut() {
-            item.owners.retain(|_, (at, _)| *at == self.picture);
+            item.owners.retain(|&cell, (at, _)| *at == self.picture || keep(cell));
+            if !item.owners.is_empty() {
+                item.last = self.picture;
+            }
             if item.owners.is_empty() && item.state != State::Resident {
                 cancelled.push(item.job);
             }
@@ -388,6 +400,22 @@ impl Queue {
             self.cancel(job);
         }
         cancelled
+    }
+
+    /// No job or claim changed. Protect the same allocations in one pass.
+    pub(super) fn keep_resident(&mut self) {
+        debug_assert!(self.pending.is_empty());
+        for item in self.items.values_mut().filter(|i| !i.owners.is_empty()) {
+            item.last = self.picture;
+        }
+    }
+
+    pub(super) fn claimed(&self) -> impl Iterator<Item = Key> + '_ {
+        self.items.values().filter(|i| i.state == State::Resident && !i.owners.is_empty()).map(|i| i.job.key)
+    }
+
+    pub(super) fn waiting(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pending.iter().flat_map(|key| self.items[key].owners.keys().copied())
     }
 
     pub fn totals(&self) -> Totals {
