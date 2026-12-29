@@ -130,11 +130,11 @@ impl Cpal {
             self.receiver = None;
         }
     }
-    fn refresh(&mut self, failed: bool) {
+    fn refresh(&mut self, failed: bool, before: impl FnOnce()) {
         self.next = Instant::now() + Duration::from_secs(2);
         let device = cpal::default_host().default_output_device();
         let signature = device.as_ref().and_then(|d| Some((d.id().ok()?, d.default_output_config().ok()?)));
-        if !failed && self.connected() && signature == self.signature {
+        if !replacing(self.signature.as_ref(), signature.as_ref(), failed, before) {
             return;
         }
         self.stream = None;
@@ -168,6 +168,33 @@ impl Cpal {
             self.stream = Some(stream);
         }
     }
+
+    /// Like [Output::advance], with a presentation-thread notification
+    /// before a stream is detached. A replacement can start reading in
+    /// this same call, even if its sample rate is unchanged. Use this hook
+    /// to clear live inputs that belong only to the previous device.
+    pub fn advance_with(&mut self, frames: usize, before: impl FnOnce()) {
+        let failed = self.failed.swap(false, Ordering::AcqRel);
+        if !self.silent && (failed || Instant::now() >= self.next) {
+            self.refresh(failed, before);
+        }
+        if self.stream.is_none() {
+            self.reclaim();
+            if let Some(mixer) = &mut self.local {
+                discard(mixer, frames);
+            }
+        }
+    }
+}
+
+fn replacing<T: PartialEq>(current: Option<&T>, next: Option<&T>, failed: bool, before: impl FnOnce()) -> bool {
+    if current.is_some() {
+        if !failed && current == next {
+            return false;
+        }
+        before();
+    }
+    true
 }
 fn open<T: SizedSample + FromSample<f32>>(
     device: &Device,
@@ -197,17 +224,30 @@ impl Output for Cpal {
         self.rate
     }
     fn advance(&mut self, frames: usize) {
-        let failed = self.failed.swap(false, Ordering::AcqRel);
-        if !self.silent && (failed || Instant::now() >= self.next) {
-            self.refresh(failed);
-        }
-        if self.stream.is_none() {
-            self.reclaim();
-            if let Some(mixer) = &mut self.local {
-                discard(mixer, frames);
-            }
-        }
+        self.advance_with(frames, || {});
     }
+}
+
+#[test]
+fn a_same_rate_fallback_clears_live_audio_before_its_first_read() {
+    let (mut controller, mut mixer) = Mixer::new(48_000);
+    let (mut input, source) = crate::live_room(48_000, 0.1);
+    input.room(Some(crate::Reverb::HALL), 1.).unwrap();
+    let _playing = controller.play(Default::default(), source).unwrap();
+    input.push(&[0.5; 2400]);
+    mixer.mix(&mut [[0.; 2]; 960]);
+    let first = ("headphones", 48_000);
+    let other = ("speaker", 48_000);
+    assert!(!replacing(Some(&first), Some(&first), false, || input.clear()));
+    assert!(input.waiting() > 0);
+    assert!(replacing(Some(&first), Some(&other), false, || input.clear()));
+    assert_eq!(input.waiting(), 0);
+    let mut block = [[0.; 2]; 4096];
+    mixer.mix(&mut block);
+    assert!(block.iter().all(|&frame| frame == [0.; 2]));
+    input.push(&[0.5; 960]);
+    assert!(replacing(Some(&other), Some(&other), true, || input.clear()));
+    assert_eq!(input.waiting(), 0);
 }
 
 #[test]

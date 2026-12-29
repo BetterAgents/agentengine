@@ -274,6 +274,9 @@ impl Speaker {
         }
         self.listen(around, wanted, library, seconds);
         if let Device::Open(device) = &mut self.output {
+            #[cfg(all(feature = "voice", feature = "p2p"))]
+            device.advance_with(0, || self.chat = None);
+            #[cfg(not(all(feature = "voice", feature = "p2p")))]
             device.advance(0);
         }
         self.controller.collect();
