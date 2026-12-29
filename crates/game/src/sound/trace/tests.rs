@@ -214,6 +214,36 @@ fn the_next_room_gets_its_only_direction_from_the_door() {
     });
 }
 
+#[cfg(feature = "physics-flat")]
+#[test]
+fn a_flat_room_has_an_echo_too() {
+    use agentengine_core::Vec2;
+    use agentengine_physics::{Collider2, Physics2};
+    use agentengine_world::Transform2;
+
+    let (_dir, library) = library("");
+    let (mut world, mut physics) = (World::new(), Physics2::new());
+    for (x, y, w, h) in [(-5., 0., 1., 9.), (5., 0., 1., 9.), (0., -4., 11., 1.), (0., 4., 11., 1.)] {
+        let side = world.spawn("side");
+        world.with(side, Transform2::at(Vec2::new(x, y))).with(side, Collider2::rect(Vec2::new(w, h)));
+    }
+    physics.sync(&mut world);
+    let around = Around {
+        world: Some(&world),
+        ear: Ear::Flat { center: Vec2::ZERO, height: 12. },
+        walls: &|from, to, flat| physics.wall_between(from, to, flat),
+        hits: &|from, way, most, flat| physics.first_hit(from, way, most, flat),
+        motion: None,
+        game: Some(&physics),
+        now: None,
+        usual: None,
+    };
+    let heard = survey(&around, &library, Vec3::new(1., 0.5, 0.), false).unwrap();
+    assert!((heard.size[0] - 9.).abs() < 0.01 && (heard.size[1] - 7.).abs() < 0.01, "{:?}", heard.size);
+    assert!(heard.open == 0. && heard.early.len() == 4);
+    assert!(heard.decay.iter().all(|t| (0.2..3.).contains(t)), "{:?}", heard.decay);
+}
+
 #[test]
 fn empty_sky_has_no_reflections_or_imaginary_tail() {
     let (_dir, library) = library("");

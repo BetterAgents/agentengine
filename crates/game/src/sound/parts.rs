@@ -184,7 +184,7 @@ pub enum EchoMode {
     /// The kinds of room and the distances to walls.
     #[default]
     Kinds,
-    /// Reflections in the scene.
+    /// The solid shapes around the ear and their `surface`, with nothing marked. Up to 288 rays more in each picture.
     Scene,
 }
 

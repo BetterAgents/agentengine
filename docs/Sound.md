@@ -54,6 +54,36 @@ In `inspect`, look for `via` on the sound. It gives the first four opening names
 listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
 `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
 
+## The echo of the scene itself
+
+Write `echo = "scene"`, and every place sounds as it is built. No room has to be marked.
+
+```toml
+[entities.sky]
+hearing = { echo = "scene" }
+```
+
+Rays go from the ear to the solid shapes of the physics and bounce. So a stone hall rings longer than a room with
+carpets, a wall far away answers late, and a door that opens to the hall is heard within half a second. The echo goes
+on while bodies move and the ear walks. What is smaller than a metre, characters and sensors do not count.
+
+`surface` says how much a wall swallows, on its entity or on one above it: `stone`, `metal`, `glass`, `wood`, `earth`,
+`carpet`, `cloth`, `grass`, `snow` and `water`. Any other is about plaster. For more, or for other numbers, write
+`assets/acoustics/absorption.toml` with the part that is swallowed at 125, 500, 2000 and 8000 Hz:
+
+```toml
+curtain = [0.1, 0.5, 0.7, 0.7]
+```
+
+A `room` still counts: `level` makes its echo louder or quieter, and a `response` wins over the scene. `kind` and
+`decay` play only for the first few pictures. With `doors = true` and an `opening` the next room is heard through its
+door, from there. `measure` counts for nothing here.
+
+`inspect` tells under `echo` what is heard. `plays` is `"scene"`, `"fitted"` for a cheaper echo at the beginning or
+while the computer is too busy, `"measuring"`, or `"nothing"` under the open sky. `seconds` is the time in which it
+falls by 60 dB, `decay` the same in the four bands, `length` how long the filter is, and `open` how much of the
+surroundings is sky. An ear in something solid keeps the echo that it had.
+
 ## The echo of a real place
 
 Put a recording of the place into `assets/echo`, here `assets/echo/church.wav`, and name it in the room:
@@ -141,7 +171,9 @@ begins on the bar, the largest step between two samples while something changes,
 memory. The tests of `agentengine-game` do the same with a level of real colliders.
 
 On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.6 ms.
-`hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one.
+`hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one. `echo = "scene"`
+costs up to 288 more in every picture, however many bodies move, and up to four new filters a second for each room, on
+another thread. Without it nothing of this runs.
 
 Many loud sounds at once do not crackle: what would be louder than a loudspeaker can be is turned down for a moment, all of
 it together. Whatever stays below that comes out as it is.
@@ -150,4 +182,6 @@ it together. Whatever stays below that comes out as it is.
 
 - Two rooms are heard at once, the one of the ear and one more. A third one fades in when one of them has faded out.
 - A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
+- `echo = "scene"` is the echo at the ear. A sound in another room brings the echo of that room only through a
+  marked door.
 - No Doppler effect, and no filters of your own from a scene file.
