@@ -114,7 +114,8 @@ twist = true                                  # Extra joints for arms and legs t
 
 `agentengine check --model hero.glb --graph fighter` says what a model needs. It names the limbs that get thin in a clip,
 how much of the width is left with and without `twist`, and how far a vertex moves because it keeps only four joints.
-With `--graph` it also looks at the clips of `clips_from`.
+With `--graph` it also looks at the clips of `clips_from`. After a `reload`, or when a file has changed, all figures
+start still: one picture has no motion blur for them.
 
 | In `[figure]` | Take it for |
 |---|---|
@@ -129,13 +130,15 @@ three quarters of the twist of the next bone. If a wrist has a hand below it, or
 their parts of the twist of the last one, and the bone between turns with it. At 170 degrees an arm whose hand is painted
 near the wrist keeps 93 % of its width, and 9 % without. If the weight of the hand fades along the whole forearm it is
 less: 78 % at 150 degrees, and 26 % without. In the clips of `kits` the left forearm of the knight keeps 93 % in
-`rifle_shoot`, and 43 % without. The bones need their usual names, such as `forearm.l` and `hand.l`. It has a price:
+`rifle_shoot`, and 42 % without. The bones need their usual names, such as `forearm.l` and `hand.l`. It has a price:
 
 - A pose does not say how often a hand went around. So past 180 degrees the extra joints jump to the other side in one
   picture. `check --model` names each clip that goes there or almost, such as `wave` of the mannequin and
   `skeleton_wake` in `kits`, whose left foot turns that far.
-- A foot whose weight goes far up the shin keeps less: the shin of the knight has 50 % in `skeleton_wake`, and 8 %
+- A foot whose weight goes far up the shin keeps less: the shin of the knight has 47 % in `skeleton_wake`, and 1 %
   without.
+- Where a wrist and its hand share no vertex, as in `skeleton` and `skeleton-mage`, a turn of the hand alone costs no
+  width without `twist`, and with it 79 % is left at 150 degrees. In their clips the forearms still gain.
 - A stiff plate that belongs to the skin, such as a bracer on a forearm, twists with it. As a mesh of its own that hangs
   on the bone it stays stiff.
 - It goes only with a linear skin and four joints. A graph with both is a fault that says what to remove.

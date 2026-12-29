@@ -27,18 +27,18 @@ twist = true
 
 ```toml
 [entities.left]
-at = [-0.75, 0, 2]
+at = [-0.6, 0, 7]
 transform.rotation = [0, 180, 0]
 animator = { model = "models/knight.glb", graph = "aiming" }
 
 [entities.right]
-at = [0.75, 0, 2]
+at = [0.6, 0, 7]
 transform.rotation = [0, 180, 0]
 animator = { model = "models/knight.glb", graph = "twisting" }
 
 # In place of the old one, all of it:
 [entities.camera]
-at = [0, 1.3, 5]
+at = [0, 0.9, 9.2]
 camera.fov = 36
 ```
 
@@ -51,7 +51,7 @@ agentengine run "step 30; expect world/left/animator/state == aim; expect world/
 ```
 
 ```text
-lowerarm.l twists by 137° in `rifle_shoot` at 0.00 s: 43 % of the width is left, 93 % with `twist = true`
+lowerarm.l twists by 138° in `rifle_shoot` at 0.07 s: 42 % of the width is left, 93 % with `twist = true`
 ```
 
 - An elbow or a knee that gets thin when it bends needs a shape. In the folder of the engine
