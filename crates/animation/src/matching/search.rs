@@ -1,5 +1,5 @@
 //! The feet and hips are taken as they are. The path and heading are those the figure wants.
-use super::{Motions, Wish};
+use super::{Frame, Motions, Wish};
 use crate::space::{self, By};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Vec3};
@@ -10,6 +10,13 @@ const SMALL: usize = 16;
 const LARGE: usize = 64;
 pub(super) const EVERY: u64 = 6;
 const ROWS: usize = (EVERY * 30).div_ceil(Tick::RATE as u64) as usize;
+
+// Squared displacement, including the turn at a metre's reach.
+fn displacement(a: &Frame, b: &Frame) -> f32 {
+    let d = b.root - a.root;
+    let turn = b.yaw - a.yaw;
+    d.x * d.x + d.z * d.z + turn * turn
+}
 
 // Remaining fraction of a critically damped change starting at rest, and its time integral.
 // (1 + x) exp(-x) = 1/2 at x = 1.67835, so both speed and heading halve their error at 0.2 s.
@@ -115,14 +122,22 @@ impl Motions {
     // On a stop, look for a pause until the next search or a recorded brake.
     fn slows(&self, i: usize) -> bool {
         let Some(steps) = self.frames.get(i..=i + 30) else { return false };
-        let distance = |a: usize, b: usize| {
-            let d = steps[b].root - steps[a].root;
-            let turn = steps[b].yaw - steps[a].yaw;
-            d.x * d.x + d.z * d.z + turn * turn
-        };
         // Compare squared distances. A brake covers less than half as much
         // ground in the last third of the prediction as in the first.
-        (1..=ROWS).all(|k| distance(0, k) <= 1e-12) || distance(20, 30) < 0.25 * distance(0, 10)
+        self.pauses(i) || displacement(&steps[20], &steps[30]) < 0.25 * displacement(&steps[0], &steps[10])
+    }
+
+    pub(super) fn pauses(&self, i: usize) -> bool {
+        self.pauses_for(i, ROWS)
+    }
+
+    pub(super) fn pauses_for(&self, i: usize, rows: usize) -> bool {
+        let start = &self.frames[i];
+        self.frames[i + 1..]
+            .iter()
+            .take(rows)
+            .take_while(|row| row.clip == start.clip)
+            .all(|row| displacement(start, row) <= 1e-12)
     }
 
     // The three predicted displacements and the turn at a metre's reach.
@@ -133,9 +148,7 @@ impl Motions {
             let Some(end) = self.frames.get(row + ahead).filter(|f| f.clip == start.clip) else {
                 return f32::INFINITY;
             };
-            let d = end.root - start.root;
-            let turn = end.yaw - start.yaw;
-            sum += d.x * d.x + d.z * d.z + turn * turn;
+            sum += displacement(start, end);
         }
         sum
     }
@@ -152,11 +165,7 @@ impl Motions {
             .iter()
             .take(32)
             .take_while(|row| row.clip == start.clip)
-            .map(|row| {
-                let d = row.root - start.root;
-                let turn = row.yaw - start.yaw;
-                d.x * d.x + d.z * d.z + turn * turn
-            })
+            .map(|row| displacement(start, row))
             .fold(0., f32::max)
     }
 

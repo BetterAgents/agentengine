@@ -157,10 +157,10 @@ fn changed(playing: &mut Playing, wish: &Wish) -> (bool, bool) {
         Some(path) => path_key(path),
     };
     let changed = playing.at != at || playing.warp != wish.heading;
-    let starting = changed && !wish.stops() && (playing.at == [0.; 2] && playing.warp == 0. || playing.at == *STOP);
+    let stopped = playing.at == [0.; 2] && playing.warp == 0. || playing.at == *STOP;
     playing.at = at;
     playing.warp = wish.heading;
-    (changed, starting)
+    (changed, stopped)
 }
 
 fn decay(since: f64) -> f32 {
@@ -335,7 +335,7 @@ pub(crate) fn step(
     } else {
         time.tick
     };
-    let (new_wish, starting) = changed(playing, &wish);
+    let (new_wish, was_stopped) = changed(playing, &wish);
     let due = new_wish || tick % EVERY == time.entity.index() as u64 % EVERY;
     let once = playing.once || matched.once;
     // Never select a tail row. While its anchor is still playing, use the
@@ -358,26 +358,38 @@ pub(crate) fn step(
         // Compare a replacement with how far the current step still has to go. When
         // the feet have stopped, the same starting row can be a genuinely new step.
         let left = current.filter(|&i| set.frames[i].last && (stop || new_wish)).map(|i| set.excursion(i));
-        // A shorter smoothing window over identical samples can change the last bit.
-        let restart = !stop && new_wish && left.is_some_and(|d| starting || d <= 1e-12);
+        // A new step can start anywhere, even halfway through a recording. A shorter
+        // smoothing window over identical samples can also change the last bit.
+        let restart = !stop && new_wish && current.is_some() && (was_stopped || left.is_some_and(|d| d <= 1e-12));
         let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
-        // Respect the predicted second wherever it starts. Even adjacent starting rows can
-        // alternate forever before the recorded foot has begun to move. A stop
-        // can return to the quiet part of a clip at every search to avoid an unwanted step.
+        // Respect the predicted second wherever it starts. Rewinding every search can keep
+        // a brake at full speed or play only the first beat of a stationary gesture.
         let replay = |next: u32| {
-            if stop && left.is_some_and(|d| set.excursion(next as usize) > d.max(1e-12)) {
+            let Some(i) = current else { return false };
+            let next = next as usize;
+            if stop && left.is_some_and(|d| set.excursion(next) > d.max(1e-12)) {
                 return true;
             }
-            if stop || (restart && set.excursion(next as usize) > 1e-12) {
+            // A new stop can cancel a delayed step. A new step can leave a pause.
+            if stop && !was_stopped || restart && set.excursion(next) > 1e-12 {
                 return false;
             }
-            prediction.is_some_and(|cut| {
-                let row = &set.frames[next as usize];
-                row.clip == cut.clip
-                    && current.is_some_and(|i| next as usize <= i)
-                    && (!new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
-            })
+            let row = &set.frames[next];
+            if next > i || row.clip != set.frames[i].clip {
+                return false;
+            }
+            // A held stop can finish a quiet gesture, even past the predicted second.
+            // Return to a pause if the recording would move before the next search.
+            if stop && set.pauses(next) {
+                let clip = &matched.clips[usize::from(row.clip)].clip;
+                // A search can land halfway through a row. Include the far side
+                // of the last interpolation, even when only half of it is played.
+                let end = (playing.time + elapsed * EVERY as f64) * HZ;
+                let rows = (end - f64::from(set.frames[i].index) - 1e-9).ceil() as usize;
+                return playing.time < f64::from(clip.length) && set.pauses_for(i, rows);
+            }
+            prediction.is_some_and(|cut| !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9)
         };
         if let Some(next) = next.filter(|&next| Some(next) != seed && !replay(next)) {
             push(&mut playing.cuts, playing.time, &set.frames[next as usize], |cut| {

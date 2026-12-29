@@ -136,6 +136,49 @@ fn stopping_during_a_stride_finds_the_quiet_part_of_the_recording() {
 }
 
 #[test]
+fn a_stop_lets_a_recorded_brake_reach_its_slow_part() {
+    let text = recording(111, |i| {
+        let stride = i.saturating_sub(40).min(20) - i.saturating_sub(60).min(7);
+        (0., -4. * stride as f32, 0.)
+    });
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    // Vary where the stop falls relative to the six-tick search. Rewinding to
+    // the beginning of the brake at each search repeats its fastest 12 cm.
+    for end in 32..=56 {
+        for explicit in [false, true] {
+            let wish = |tick| {
+                let path = if tick < end {
+                    let r = 33 + tick as usize / 2;
+                    Some([10, 20, 30].map(|k| (set.frames[r + k].root - set.frames[r].root, 0.)))
+                } else {
+                    explicit.then_some([(Vec3::ZERO, 0.); 3])
+                };
+                crate::Wish { path, ..Default::default() }
+            };
+            let [release, after, held] = [end, end + 60, end + 300].map(|ticks| travel(set.clone(), wish, ticks));
+            assert!(release.distance_to(after) < 0.30, "at {end}: {release:?} to {after:?}");
+            assert!(after.distance_to(held) < 0.001, "at {end}: {after:?} to {held:?}");
+        }
+    }
+}
+
+#[test]
+fn a_step_can_start_from_rest_in_the_middle_of_a_recording() {
+    let text = recording(121, |i| (0., -4. * i.saturating_sub(10).min(7) as f32, 0.));
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let path = [10, 20, 30].map(|k| (set.frames[4 + k].root - set.frames[4].root, 0.));
+    let moving = crate::Wish { path: Some(path), ..Default::default() };
+    // The idle starts at row 22. The overlapping prediction from row 4 must
+    // start at once, even when the previous one has not played a full second.
+    for end in [1, 2, 5, 6, 14, 32, 59, 60, 61, 120, 180] {
+        let at = travel(set.clone(), |tick| if tick < end { crate::Wish::default() } else { moving }, end + 20);
+        assert!((at - path[0].0).length() < 0.001, "at {end}: {at:?} vs {:?}", path[0].0);
+    }
+}
+
+#[test]
 fn a_stop_does_not_replay_a_step_that_has_already_finished() {
     let text = recording(38, |i| (0., -4. * i.saturating_sub(10).min(7) as f32, 0.));
     let (bytes, _) = bvh(&text, "").unwrap();

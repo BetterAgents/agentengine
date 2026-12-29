@@ -1026,6 +1026,36 @@ fn a_stop_keeps_its_discount_while_finishing_the_gesture() {
 }
 
 #[test]
+fn a_stationary_gesture_finishes_its_beats_without_a_stay_discount() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = walks();
+    set.feel = 0.;
+    set.clips.truncate(1);
+    let clip = Arc::make_mut(&mut set.clips[0]);
+    clip.length = 35. / 30.;
+    clip.events = vec![
+        Event { time: 0.05, name: "early".into() },
+        Event { time: 0.25, name: "late".into() },
+        Event { time: 1.1, name: "end".into() },
+    ];
+    set.frames.truncate(36);
+    set.features.truncate(36);
+    for row in &mut set.frames {
+        row.last = row.index >= 4;
+        row.planted = [true; 2];
+    }
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let mut beats = Vec::new();
+    for tick in 0..70 {
+        go(&mut world, &lib, who, tick, DT, 0.);
+        beats.extend_from_slice(&world.get::<Animator>(who).unwrap().fired);
+    }
+    assert_eq!(beats, ["early", "late", "end"]);
+    assert!((current(&world, who).time - 35. / 30.).abs() < 1e-6);
+}
+
+#[test]
 fn a_stationary_tail_keeps_its_gesture_and_beats_and_can_leave_on_a_wish() {
     let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n"));
     let mut set = walks();
