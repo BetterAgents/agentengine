@@ -57,6 +57,11 @@ fn lay(recipe: &Recipe, parts: &Parts) -> Result<PathBuf> {
         files.insert(format!("assets/{path}"), fs::read(file).map_err(|e| e.to_string())?);
     }
     let mut copies: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if recipe.name == "echo-of-a-real-place" {
+        // The file that its line with `--bake` makes. The proof plays only the lines with `run`.
+        let echo = "assets/echo/stone-room.echo";
+        copies.insert(echo.into(), Path::new(ENGINE).join("crates/game/examples/echo").join(echo));
+    }
     for add in &recipe.adds {
         if !pieces().iter().any(|piece| piece.name == *add) {
             return Err(format!("there is no piece `{add}`"));

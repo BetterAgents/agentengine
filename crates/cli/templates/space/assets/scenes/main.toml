@@ -18,6 +18,7 @@ sky.occlusion = 1               # Corners are darker.
 sky.halo = 0.4                  # Light around what shines, also if it is small.
 sky.smoothing = "best"
 sound = { file = "wind", volume = 0.15 }    # Without a place it is as loud everywhere. Music is written the same way.
+hearing = { doors = true }                  # Dull behind a wall, or from its door: `agentengine recipes hear door`.
 
 [entities.ground]
 at = [0, -0.5, 0]
