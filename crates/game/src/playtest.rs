@@ -71,6 +71,9 @@ pub struct Options {
     pub values: bool,
     /// Only how hard it is: at most so many games of each skill, which get nearly all of the time.
     pub games: Option<usize>,
+    /// Explore this many times and still check every suspicion before playing the requested games.
+    #[cfg(test)]
+    tries: Option<u32>,
     /// Ticks after which a run is not won any more.
     pub limit: Option<u32>,
     /// Take pictures, which needs a graphics card.
@@ -96,6 +99,8 @@ impl Default for Options {
             compare: None,
             values: false,
             games: None,
+            #[cfg(test)]
+            tries: None,
             limit: None,
             pictures: true,
             keep: None,
@@ -125,6 +130,8 @@ impl Options {
             compare: word("compare").map(|key| (key, list(&value["with"]))),
             values: value["values"] == true,
             games: value["games"].as_u64().map(|n| n.clamp(1, 10_000) as usize),
+            #[cfg(test)]
+            tries: None,
             limit: value["limit"].as_u64().map(|n| n as u32),
             pictures: value["pictures"] != false,
             keep: word("keep").map(PathBuf::from),
@@ -349,6 +356,8 @@ pub fn playtest<G: Game>(folder: &Path, options: &Options) -> Result<Value> {
     // Look around.
     let playing = options.compare.is_some() || options.values;
     let only = options.games.is_some();
+    #[cfg(test)]
+    let only = only && options.tries.is_none();
     // Without an end or a count there is nothing to play for, and more time to look.
     let can = report.can_be_played(&shared);
     let until = share(if playing || can && only {
@@ -361,6 +370,18 @@ pub fn playtest<G: Game>(folder: &Path, options: &Options) -> Result<Value> {
     let done = AtomicUsize::new(0);
     let counts = together(&shared, jobs, options.seed, &hang, |bot, me| {
         bot.runner.host.session.counted = Some(Default::default());
+        #[cfg(test)]
+        if let Some(tries) = options.tries {
+            // One bot builds the archive in a fixed order. All of them check it and play.
+            if me == 0 {
+                shared.keys.lock().unwrap().timeless = true;
+                for start in (0..tries).step_by(60) {
+                    bot.explore_for((tries - start).min(60), until);
+                    shared.sort();
+                }
+            }
+            return bot.runner.host.session.counted.take().unwrap_or_default();
+        }
         if me == 0 {
             // One of them also keeps order. In the beginning often, for the first facts decide what is worth a look.
             let mut pause = Duration::from_millis(60);
