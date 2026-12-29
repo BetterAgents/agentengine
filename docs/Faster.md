@@ -46,9 +46,9 @@ pipeline before the quiet turn, check that the count stays fixed during it and t
 
 ## The loop
 
-1. **Profile.** `--hot` looks at the main thread every fifth of a millisecond for two seconds. It tells which crates and
-   functions work, for whom, and with all that they call. `pace --grow` plays growing numbers of seven kinds of things,
-   and flags what grows faster than its count.
+1. **Profile.** `--hot` looks at the main thread, and at those that share a large step of the physics, every fifth of a
+   millisecond for two seconds. It tells which crates and functions work, for whom, and with all that they call.
+   `pace --grow` plays growing numbers of seven kinds of things, and flags what grows faster than its count.
 2. **One hypothesis.** Write down what should get less, and by how much, before the code changes.
 3. **Variants.** If a number or one of several ways is to be found, do not build each:
 
@@ -94,6 +94,8 @@ clear win, because nobody has to be woken up. What the counts are good for is th
 | Instructions of all threads, a tick; all times | 10 % and much more: only a hint |
 
 - The column `noise` tells how far five starts of one program are apart. What is not clearly more says nothing.
+- While this counts, the main thread does all steps of the physics alone. In a game large ones are shared between
+  threads, and how often those look for work and wait for each other is another number each time.
 - Work that goes from the main thread to others makes its count smaller, and nothing has become cheaper. So look at the
   line of all threads too. `--grow` shows both, and says so where it happens.
 - Threads that wait for work turn around for a while before they sleep, and that is counted for all threads. How long
@@ -110,8 +112,11 @@ clear win, because nobody has to be woken up. What the counts are good for is th
 
 ## What `--hot` can see
 
-- Only the main thread. The report says for how much of the time it ran, waited (for another thread, the graphics card
-  or a lock), and had no processor because of others. The shares are of what it ran.
+- The main thread, and those that share the large steps of the physics while they have a part of one. A line tells how
+  much of all shares is theirs. While they work the main thread waits. They run also when they wait for each other, and
+  that is told as its own function, such as `StageSync::sync`. No other threads.
+- The report says for how much of the time the main thread ran, waited (for another thread, the graphics card or a
+  lock), and had no processor because of others. The shares are of what ran.
 - Names always. A `file:line` stands beside all with `--release`, and with `--profile measure` only beside what is
   built together with the program.
 - The instructions of each tick or picture are all that it ran, about as many as `--count` tells. The looks see most of

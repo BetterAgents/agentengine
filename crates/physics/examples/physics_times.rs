@@ -1,6 +1,7 @@
 //! How long the physics takes. Run it in release:
 //! `cargo run --release -p agentengine-physics --example physics_times`
-//! Repeat with `--features threads` and compare the hashes as well as the times.
+//! Repeat with `--no-default-features --features space`, which leaves out the threads, and compare the hashes as well as
+//! the times.
 use agentengine_core::{Vec2, Vec3};
 use agentengine_physics::{Body, Character, Collider, Filter, Physics, Shape};
 use agentengine_reflect::{Reflect, StateHash};

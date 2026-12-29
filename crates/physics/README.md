@@ -87,13 +87,13 @@ physics.step(&mut world);
 
 ## How fast
 
-Milliseconds on an Apple M5 Pro with one thread, from `cargo run --release -p agentengine-physics --example physics_times`:
+Milliseconds on an Apple M5 Pro, whose six fast cores share a step with much to do, from `cargo run --release -p agentengine-physics --example physics_times`:
 | | |
 |---|---|
-| 1,000 / 5,000 active boxes in a heap | 1.0 / 6.9 (3.0 with the feature `threads`) |
-| 5,000 boxes in a settled pile, asleep / kept awake | 0.24 / 6.8 |
+| 1,000 / 5,000 active boxes in a heap | 0.53 / 2.2, with one thread 1.0 / 6.5 |
+| 5,000 boxes in a settled pile, asleep / kept awake | 0.14 / 1.9, with one thread 0.14 / 6.4 |
 | 100 characters on a floor / on hills | 0.7 / 2.8 |
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 
-The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also with `--features threads`.
+The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`.
