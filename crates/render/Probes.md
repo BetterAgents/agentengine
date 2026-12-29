@@ -174,6 +174,45 @@ adds up `measure blockers`, `sort blockers`, `light blockers` and `bounce blocke
 values after submission. Only an overlay that needs those values before submission should turn on
 `Renderer::inspect_probes`.
 
+## Rays for everything that moves
+
+A box fits a door. For any other shape, and for a hole in a wall that nobody marked, let the probes look with rays.
+
+```rust,ignore
+let gpu = Gpu::with_rays()?;                                   // an ordinary device never has them
+view.environment.rays = Some(Rays { probes: true, ..Default::default() });
+renderer.load(&gpu, &scene, &view)?;                           // before finish_loading
+```
+
+In a game that is `sky.rays = { probes = true }`, set before the game opens. Every mesh and lamp on `Probes::layers`
+then counts where it is now. `Scene::set_probe_mover` keeps one out of the stored bake, which stays the light of cards
+without rays. A marked wall keeps its box, and should not be on these layers as well.
+
+- **It needs** ray queries, see `Gpu::can_trace`. Without them, or after a fault, the drawn bake lights the same
+  picture and `ProbeReport::ray_fault` tells the cause and what to do.
+- **After a fault** the drawn bake stays until a mesh, a material or a place changes, even if the cause is gone before.
+- **An unchanged scene costs no rays.** After a change a picture traces all 1536 directions of each point again, and so
+  never depends on the ones before it.
+- **In a window**, that is after `renderer.wait_for_probes(false)`, it keeps what it can. Each direction is compared with
+  the bounds of what changed, old and new, up to the depth it had, and only one that meets them is traced again. So a
+  mesh behind a wall costs no rays, however it moves. Up to 8 boxes hold the changes, and more changes share them. The
+  light is then within 0.1% of that of a fresh start: where two surfaces lie in the same place, either may be hit.
+- **The rest is done in full after each change**: the list of copies, the shadows of the lamps, and the light with its
+  three bounces for all points. A lamp that moves costs only its shadows and the light.
+- `Renderer::probe_stats` gives `ray_queries`, the most rays the picture could need. `Renderer::probes` reads back
+  how many it traced, `ray_traced`, and for how many points, `ray_points`.
+
+| Limit | What happens |
+| --- | --- |
+| 20,000 copies on `Probes::layers`, fewer if the card holds fewer | the drawn bake, with a fault that names both numbers |
+| Cutout images beyond the space for their masks | the drawn bake, with a fault |
+| A cutout that uses a render target | the drawn bake, with a fault |
+| Any other render target on a surface | counts as white |
+| Bent figures, glass, and versions of a mesh that begin further away | not seen, as in the drawn bake |
+
+One renderer has one light for all its views. Two views share it with the same grids, layers and `rays.probes`. If they
+differ, each switch between them works everything out again.
+
 ## What is worked out without moving boxes
 
 1. **What each probe sees.** The solid scene is drawn from every probe into six pictures of 16 x 16: color, normal, own

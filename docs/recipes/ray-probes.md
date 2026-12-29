@@ -42,8 +42,9 @@ light = { color = "#ffd9a0", energy = 8, range = 9, shadow = true }
 ```
 
 Look for warmer points beside the gap after sliding the door. Set the last coordinate back to zero to close it.
-`drawn` reports primary queries under `probe_stats.rays`. An unchanged room needs none. On a card without
-ray queries, `rays.fault` explains why the drawn bake is in use. Give a moving door `blocks_light = {}` to
+`drawn` reports the most primary queries of the picture under `probe_stats.rays`. An unchanged room needs none. On a
+card without ray queries, or with more than 20,000 copies for the probes, `rays.fault` explains why the drawn bake
+is in use. Give a moving door `blocks_light = {}` to
 use its box on either path. That box counts once.
 
 ```sh
