@@ -141,8 +141,8 @@ struct Shape<'a> {
     /// How the values change over the surface around a vertex, as [`Planes`] of both kinds and a slope for each.
     base: Vec<[Planes; 2]>,
     slopes: Vec<[f64; 4]>,
-    /// Where each place is with all joints bent, or nothing without bones.
-    bent: Vec<P>,
+    /// One position per vertex in each bent pose. Vertices at the same place can follow different bones.
+    bent: Vec<Vec<P>>,
     /// Offsets of morph targets, in sizes of the surface, `targets` for each vertex.
     morphs: Vec<P>,
     targets: usize,
@@ -501,34 +501,42 @@ impl Shape<'_> {
     }
 
     /// The largest distance between this and the `whole` surface, both ways, as it is and with bent joints.
-    fn distance(&mut self, whole: &[[u32; 3]], centres: bool) -> (f64, f64) {
-        let far = self.distance_here(whole, centres);
-        if self.bent.is_empty() {
-            return far;
+    fn distance(&self, whole: &[[u32; 3]], centres: bool) -> (f64, f64) {
+        let mut far = self.distance_here(whole, centres, &[]);
+        for pose in &self.bent {
+            let more = self.distance_here(whole, centres, pose);
+            far = (larger(far.0, more.0), larger(far.1, more.1));
         }
-        std::mem::swap(&mut self.at, &mut self.bent);
-        let more = self.distance_here(whole, centres);
-        std::mem::swap(&mut self.at, &mut self.bent);
-        // So bent it is about as far off as an elbow at 55 degrees, as the corners between two bones shrink together.
-        (larger(far.0, more.0), larger(far.1, more.1))
+        far
     }
 
-    fn distance_here(&self, whole: &[[u32; 3]], centres: bool) -> (f64, f64) {
+    fn distance_here(&self, whole: &[[u32; 3]], centres: bool, pose: &[P]) -> (f64, f64) {
         let own = Rings::new(&self.faces, &self.place, self.at.len());
         let first = Rings::new(whole, &self.place, self.at.len());
-        let places: Vec<u32> = (0..self.at.len() as u32).collect();
+        let point = |v: u32| if pose.is_empty() { self.point(v) } else { pose[v as usize] };
+        // The point at the starting place is a known upper bound only in the rest pose.
+        let walk = |p: P, start: &[u32], faces: &[[u32; 3]], rings: &Rings| {
+            let direct = sub(p, self.at[start[0] as usize]);
+            let best = if pose.is_empty() { dot(direct, direct) } else { f64::INFINITY };
+            self.nearest(start, faces, rings, best, |face, _| to_face(p, face.map(point)))
+        };
+        let samples = if pose.is_empty() { &self.at[..] } else { pose };
+        let places: Vec<u32> = (0..samples.len() as u32).collect();
         let there = |part: &&[u32]| {
-            let used = part.iter().filter(|p| !first.of(**p).is_empty() && self.home[**p as usize] != GONE);
-            let far = used.map(|p| self.walk(self.at[*p as usize], &[self.home[*p as usize]], &self.faces, &own));
+            let far = part.iter().filter_map(|&v| {
+                let p = if pose.is_empty() { v } else { self.place[v as usize] };
+                let home = self.home[p as usize];
+                (!first.of(p).is_empty() && home != GONE).then(|| walk(samples[v as usize], &[home], &self.faces, &own))
+            });
             far.fold(0., larger)
         };
         let back = |part: &&[[u32; 3]]| {
             let far = part.iter().map(|face| {
-                let [a, b, c] = face.map(|v| self.point(v));
+                let [a, b, c] = face.map(point);
                 let mid = |a: P, b: P| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5, (a[2] + b[2]) * 0.5];
                 let points = [mid(a, b), mid(b, c), mid(c, a), mid(mid(a, b), c)];
                 let start = face.map(|v| self.place[v as usize]);
-                points.map(|point| self.walk(point, &start, whole, &first)).into_iter().fold(0., larger)
+                points.map(|p| walk(p, &start, whole, &first)).into_iter().fold(0., larger)
             });
             far.fold(0., larger)
         };
@@ -545,7 +553,7 @@ impl Shape<'_> {
         let sample = |source: &[[u32; 3]], target: &[[u32; 3]], rings: &Rings, coarse| {
             let gather = |(far, sum): (f64, f64), (gap, normal)| (larger(far, gap), sum + normal);
             let part = |part: &&[[u32; 3]]| {
-                part.iter().map(|face| self.centre(*face, target, rings, coarse)).fold((0., 0.), gather)
+                part.iter().map(|face| self.centre(*face, target, rings, coarse, point)).fold((0., 0.), gather)
             };
             // Fold the same chunks in the same order on every worker count.
             jobs::map(&source.chunks(PART).collect::<Vec<_>>(), part).into_iter().fold((0., 0.), gather)
@@ -557,10 +565,17 @@ impl Shape<'_> {
 
     /// Measure at a face centre against the other surface. UV differences are already lengths.
     /// As in `miss`, a shade difference counts over the area on which it can be seen.
-    fn centre(&self, face: [u32; 3], faces: &[[u32; 3]], rings: &Rings, coarse: bool) -> (f64, f64) {
-        let [a, b, c] = face.map(|v| self.point(v));
+    fn centre(
+        &self,
+        face: [u32; 3],
+        faces: &[[u32; 3]],
+        rings: &Rings,
+        coarse: bool,
+        point: impl Fn(u32) -> P + Copy,
+    ) -> (f64, f64) {
+        let [a, b, c] = face.map(point);
         let p = std::array::from_fn(|i| (a[i] + b[i] + c[i]) / 3.);
-        let normal = self.normal(face);
+        let normal = cross(sub(b, a), sub(c, a));
         let area = dot(normal, normal).sqrt() * 0.5;
         let start = face.map(|v| {
             let place = self.place[v as usize];
@@ -570,7 +585,7 @@ impl Shape<'_> {
         let [a, b, c] = face.map(at);
         let mut normal_error = 0.;
         let far = self.nearest(&start, faces, rings, f64::INFINITY, |other, best| {
-            let (gap, weights) = projection(p, other.map(|v| self.point(v)));
+            let (gap, weights) = projection(p, other.map(point));
             if gap >= best {
                 return gap;
             }
@@ -595,12 +610,6 @@ impl Shape<'_> {
             distance
         });
         (far, normal_error)
-    }
-
-    /// The squared distance from a point to a surface, or a bit more: walk from face to face while it gets nearer.
-    fn walk(&self, point: P, start: &[u32], faces: &[[u32; 3]], rings: &Rings) -> f64 {
-        let direct = sub(point, self.at[start[0] as usize]);
-        self.nearest(start, faces, rings, dot(direct, direct), |face, _| to_face(point, face.map(|v| self.point(v))))
     }
 
     fn nearest(
@@ -698,7 +707,8 @@ fn weld(model: &Model, mesh: u32, index: usize, surface: &Surface) -> Welded {
     let points: Vec<[f32; 3]> = model.points(surface).iter().map(|p| [p.x, p.y, p.z]).collect();
     let offsets = offsets(model, mesh, index);
     let mut rows: Vec<u8> = Vec::new();
-    let streams = [model.normals(), model.tangents(), model.attributes(), model.influence_data()];
+    let streams =
+        [model.normals(), model.tangents(), model.attributes(), model.influence_data(), model.extra_influence_data()];
     let each = streams.map(|stream| stream.len() / model.vertices.max(1) as usize);
     for (i, point) in points.iter().enumerate() {
         rows.extend(key(*point).iter().flat_map(|n| n.to_le_bytes()));
@@ -714,7 +724,9 @@ fn weld(model: &Model, mesh: u32, index: usize, surface: &Surface) -> Welded {
     let mut welded = Welded { faces: Vec::new(), source: Vec::new(), place: Vec::new(), points: Vec::new() };
     let mut number = |corner: u32| {
         let i = corner as usize;
-        *vertices.entry(&rows[i * row..][..row]).or_insert_with(|| {
+        // Identical packed bytes can resolve to different bindings at either cutoff.
+        let tie = model.joint_ties.get(&(surface.first_vertex + corner));
+        *vertices.entry((&rows[i * row..][..row], tie)).or_insert_with(|| {
             let place = *places.entry(key(points[i])).or_insert_with(|| {
                 welded.points.push(points[i]);
                 welded.points.len() as u32 - 1
@@ -752,12 +764,9 @@ fn borders(welded: &Welded) -> Vec<bool> {
     open
 }
 
-/// Where the vertices of a surface with bones go when each joint turns by a third around the diagonal of its axes. That
-/// is a hard bend for any of them, and needs no sines: the axes only change places. In the units of the mesh.
-fn bent(model: &Model, mesh: u32, surface: &Surface) -> Option<Vec<P>> {
-    let shows = |node: &u32| model.nodes.get(*node as usize).is_some_and(|node| node.mesh == Some(mesh));
-    let skin = model.skins.iter().find(|skin| skin.nodes.iter().any(shows))?;
-    let influences = model.influences(surface);
+/// A third of a turn around the diagonal of each joint is a hard bend and needs no sines:
+/// the axes only change places. Return the matrices and the scale back to mesh units.
+fn turns(model: &Model, skin: &crate::figure::Skin) -> Option<(Vec<Transform3D>, f64)> {
     let axes = [Vec3::new(0., 0., 1.), Vec3::new(1., 0., 0.), Vec3::new(0., 1., 0.)];
     let turn = Transform3D::new(Basis { rows: axes }, Vec3::ZERO);
     let (mut rest, mut turned) = (Vec::<Transform3D>::new(), Vec::<Transform3D>::new());
@@ -775,17 +784,58 @@ fn bent(model: &Model, mesh: u32, surface: &Surface) -> Option<Vec<P>> {
     let (node, bind) = binds().next()?;
     let rows = (rest[*node as usize] * *bind).basis.rows.map(|row| [row.x, row.y, row.z].map(f64::from));
     let scale = (rows.iter().map(|row| dot(*row, *row)).fold(0., |a, b| a + b) / 3.).sqrt();
-    let place = |(point, (joints, weights)): (&Vec3, &([u16; 4], [f32; 4]))| {
-        let mut sum = [0.; 3];
-        for (joint, weight) in joints.iter().zip(weights) {
-            let at = matrices.get(*joint as usize).map_or(*point, |matrix| *matrix * *point);
-            (0..3).for_each(|i| sum[i] += f64::from([at.x, at.y, at.z][i]) * f64::from(*weight));
+    Some((matrices, 1. / scale))
+}
+
+/// A level is shared by the original linear four, four with ties resolved by binding,
+/// and eight. Keep each distinct bend so the worst one decides when the level can show.
+fn bent_poses(model: &Model, mesh: u32, surface: &Surface) -> Vec<Vec<P>> {
+    let shows = |node: &u32| model.nodes.get(*node as usize).is_some_and(|node| node.mesh == Some(mesh));
+    let mut skins = model.skins.iter().filter(|skin| skin.nodes.iter().any(shows)).peekable();
+    let mut poses = Vec::new();
+    if !model.bends || skins.peek().is_none() {
+        return poses;
+    }
+    let points = model.points(surface);
+    let four = model.influences(surface);
+    let mut keep = |mut pose: Vec<P>| {
+        // Translation of the whole surface cannot affect the error. Numbers near zero keep more digits.
+        let Some(&first) = pose.first() else { return };
+        pose.iter_mut().for_each(|p| *p = sub(*p, first));
+        if pose.iter().flatten().all(|n| n.is_finite()) && !poses.contains(&pose) {
+            poses.push(pose);
         }
-        times(sum, 1. / scale)
     };
-    let points: Vec<P> = model.points(surface).iter().zip(&influences).map(place).collect();
-    let fine = !points.is_empty() && points.iter().flatten().all(|n| n.is_finite());
-    fine.then_some(points)
+    for skin in skins {
+        let Some((matrices, scale)) = turns(model, skin) else { continue };
+        let place = |p: Vec3, joints: &[u16], weights: &[f32]| {
+            let mut sum = [0.; 3];
+            for (&joint, &weight) in joints.iter().zip(weights) {
+                let at = matrices.get(usize::from(joint)).map_or(p, |matrix| *matrix * p);
+                (0..3).for_each(|i| sum[i] += f64::from([at.x, at.y, at.z][i]) * f64::from(weight));
+            }
+            times(sum, scale)
+        };
+        keep(points.iter().zip(&four).map(|(&p, (j, w))| place(p, j, w)).collect());
+        if !model.eight_joints {
+            break;
+        }
+        let palette: Vec<_> = skin
+            .joints
+            .iter()
+            .zip(&skin.inverse_binds)
+            .map(|(&node, &inverse_bind)| crate::figure::Joint { node, inverse_bind })
+            .collect();
+        let eight = model.influences8_for(surface, &palette);
+        if !eight.iter().any(|(_, w)| w[4..].iter().any(|&w| w > 0.)) {
+            break;
+        }
+        if four.iter().zip(&eight).any(|((j, _), (k, _))| j[..] != k[..4]) {
+            keep(points.iter().zip(&four).zip(&eight).map(|((&p, (_, w)), (j, _))| place(p, &j[..4], w)).collect());
+        }
+        keep(points.iter().zip(&eight).map(|(&p, (j, w))| place(p, j, w)).collect());
+    }
+    poses
 }
 
 fn has_pictures(model: &Model, surface: &Surface) -> bool {
@@ -836,16 +886,12 @@ fn shape<'a>(
         let scale = if picture > 1e-9 { (space / picture).sqrt() } else { 1. };
         pair.iter_mut().flatten().for_each(|n| *n *= scale * counts);
     }
-    // Numbers near zero keep more of their digits.
-    let posed = bent(model, mesh, surface).map(|points| {
-        let first = points[0];
-        points.into_iter().map(|p| times(sub(p, first), 1. / size)).collect::<Vec<P>>()
-    });
-    let mut bent = vec![[0.; 3]; if posed.is_some() { at.len() } else { 0 }];
+    let mut bent = Vec::new();
     let mut lists = slides;
-    if let Some(posed) = &posed {
-        lists.extend((0..3).map(|k| vertices().map(|v| posed[v][k] * POSE).collect::<Vec<_>>()));
-        vertices().zip(&welded.place).for_each(|(v, place)| bent[*place as usize] = posed[v]);
+    for points in bent_poses(model, mesh, surface) {
+        let posed: Vec<_> = vertices().map(|v| times(points[v], 1. / size)).collect();
+        lists.extend((0..3).map(|k| posed.iter().map(|p| p[k] * POSE).collect::<Vec<_>>()));
+        bent.push(posed);
     }
     let count = lists.len();
     for part in [|n: Vec3| n.x, |n: Vec3| n.y, |n: Vec3| n.z] {
@@ -910,6 +956,9 @@ fn levels(shape: &mut Shape<'_>, size: f64, max_edge: Option<f32>) -> Vec<(f32, 
         // Not less than the one before, and never nothing: near it is the file that counts.
         let far = larger(far, step * 0.1) * size;
         let edge = larger(far, found.last().map_or(0., |level| f64::from(level.0) * 1.01)) as f32;
+        if !edge.is_finite() {
+            break;
+        }
         if let Some(limit) = max_edge {
             // Measurements increase. A joined surface needs only the last one within its budget.
             if !(edge > 0. && edge <= limit) {
@@ -1417,6 +1466,80 @@ mod tests {
                 assert_eq!(seam(surface, lod.first_index, lod.indices), whole);
             }
         }
+    }
+
+    #[test]
+    fn skin_levels_keep_distinct_eighth_joints_at_coincident_corners() -> Result<()> {
+        // Two halves of a flat sheet. All sixteen packed joint and weight words agree,
+        // but the ninth candidate at each corner of the left half moves by a metre.
+        let mut data = Vec::new();
+        for side in [0u8, 1] {
+            for i in fields(8, 8).flatten() {
+                let x = (i % 9) as f32 / 8. + f32::from(side) - 1.;
+                let y = (i / 9) as f32 / 8.;
+                data.extend([x, y, 0.].into_iter().flat_map(f32::to_le_bytes));
+                data.extend([0, 1, 2, 3, 31, 31, 31, 31, 4, 5, 6, 9, 31, 31, 31, 19, 7 + side, 0, 0, 0, 19, 0, 0, 0]);
+            }
+        }
+        let count = data.len() / 36;
+        let mut accessors = vec![json!({"bufferView":0,"componentType":5126,"type":"VEC3","count":count})];
+        for offset in (12..36).step_by(4) {
+            accessors.push(json!({"bufferView":0,"componentType":5121,"type":"VEC4",
+                "byteOffset":offset,"count":count,"normalized":offset % 8 == 0}));
+        }
+        let source = json!({
+            "nodes":[{"mesh":0,"skin":0},{},{},{},{},{},{},{},{"translation":[1,0,0]},{},{},{"mesh":0,"skin":1}],
+            "skins":[{"joints":[1,2,3,4,5,6,7,8,9,10]},{"joints":[1,2,3,4,5,6,7,9,8,10]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,
+                "JOINTS_1":3,"WEIGHTS_1":4,"JOINTS_2":5,"WEIGHTS_2":6}}]}],
+            "buffers":[{"uri":"sheet.bin","byteLength":data.len()}],
+            "bufferViews":[{"buffer":0,"byteLength":data.len(),"byteStride":36}],
+            "accessors":accessors
+        });
+        let mut model = gltf::read("sheet.gltf", source.to_string().as_bytes(), &|_| Some(data.clone()))?.0;
+        let surface = &surfaces(&model)[0];
+        let rows = [model.influence_data(), model.extra_influence_data()].map(<[u8]>::to_vec);
+        for bytes in &rows {
+            assert!(bytes.chunks_exact(16).all(|row| row == &bytes[..16]));
+        }
+        let welded = weld(&model, 0, 0, surface);
+        assert_eq!(welded.source.len(), 2 * 9 * 9);
+        assert_eq!(welded.points.len(), 17 * 9);
+        let (mut shape, size) = shape(&model, 0, 0, surface, &welded, vec![false; welded.points.len()]);
+        // The two skins put the moving joint on opposite sides. The linear four agree.
+        assert_eq!(shape.bent.len(), 3);
+        for sign in [-1., 1.] {
+            assert!(shape.bent.iter().flatten().any(|p| (p[0] * size * sign - 19. / 236.).abs() < 1. / 65535.));
+        }
+        // Reproduce a bad weld. It has zero error at rest, but the eight-joint pose must see it.
+        let whole = shape.faces.clone();
+        let mut first = HashMap::new();
+        for v in shape.faces.iter_mut().flatten() {
+            *v = *first.entry(shape.place[*v as usize]).or_insert(*v);
+        }
+        assert!(shape.distance_here(&whole, false, &[]).0 < 1e-8);
+        let missed = shape.distance(&whole, false).0 * size;
+        eprintln!("merging the two sides misses {} mm in the bent pose", missed * 1000.);
+        assert!(missed > 0.05 && missed.is_finite());
+        make(&mut model, Some(true));
+        assert_eq!(model.influence_data(), rows[0]);
+        assert_eq!(model.extra_influence_data(), rows[1]);
+        let surface = &surfaces(&model)[0];
+        let points = model.points(surface);
+        let eight = model.influences8(surface);
+        assert!(!surface.lods.is_empty());
+        for lod in &surface.lods {
+            for face in faces(&model, lod.first_index, lod.indices) {
+                let left = face.iter().any(|&v| points[v as usize].x < 0.);
+                for v in face {
+                    let (joints, weights) = eight[v as usize];
+                    assert_eq!(joints[7], if left { 7 } else { 8 });
+                    assert!((weights[7] - 19. / 236.).abs() < 1. / 65535.);
+                }
+            }
+        }
+        model.checked()?;
+        Ok(())
     }
 
     #[test]

@@ -117,10 +117,10 @@ pub struct Model {
     /// There is a stream of joints and weights.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bends: bool,
-    /// At least one vertex has more than four influences. Each vertex has a second quartet.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// At least one vertex has more than four influences. The second quartet has a stream of its own.
+    #[serde(default, rename = "extra_influences", skip_serializing_if = "std::ops::Not::not")]
     pub eight_joints: bool,
-    /// Only where a tie crosses slot eight: the first tied slot and the other candidates.
+    /// Only where an exact tie crosses the fourth or eighth joint.
     /// A mesh can be worn with several palettes, each with a different order of joints.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub(crate) joint_ties: crate::figure::JointTies,
@@ -170,22 +170,28 @@ impl Model {
         &self.data[self.ranges()[4].clone()]
     }
 
-    /// Four joints as `u16` and four weights as `unorm16` per vertex, or empty. With
-    /// [`Self::eight_joints`] each vertex has a second such row. See [`Self::influences8`].
+    /// Four joints as `u16` and four weights as `unorm16` per vertex, or empty.
+    /// Always 16 bytes per vertex when present, even for a model with eight joints.
     pub fn influence_data(&self) -> &[u8] {
         &self.data[self.ranges()[5].clone()]
     }
 
-    /// Six `f32` per offset of a morph target: position, then normal.
-    pub fn offset_data(&self) -> &[u8] {
+    /// Joints five to eight in the same layout as [`Self::influence_data`], or empty.
+    /// These weights are a share of all eight. See [`Self::influences8`].
+    pub fn extra_influence_data(&self) -> &[u8] {
         &self.data[self.ranges()[6].clone()]
     }
 
-    pub(crate) fn key_data(&self) -> &[u8] {
+    /// Six `f32` per offset of a morph target: position, then normal.
+    pub fn offset_data(&self) -> &[u8] {
         &self.data[self.ranges()[7].clone()]
     }
 
-    fn ranges(&self) -> [Range<usize>; 8] {
+    pub(crate) fn key_data(&self) -> &[u8] {
+        &self.data[self.ranges()[8].clone()]
+    }
+
+    fn ranges(&self) -> [Range<usize>; 9] {
         let vertices = self.vertices as usize;
         let mut start = 0;
         let tangent = if self.tangents { 4 } else { 0 };
@@ -196,7 +202,8 @@ impl Model {
             tangent * vertices,
             self.attribute_stride() * vertices,
             index,
-            if self.bends { (if self.eight_joints { 32 } else { 16 }) * vertices } else { 0 },
+            if self.bends { 16 * vertices } else { 0 },
+            if self.eight_joints { 16 * vertices } else { 0 },
             24 * self.offsets as usize,
             4 * self.keys as usize,
         ];
@@ -301,8 +308,9 @@ impl Model {
 
     fn check(&self) -> Result<()> {
         let bad = |what: String| Err(Fault::new(what).fix("export the model again"));
-        if self.ranges()[7].end != self.data.len() {
-            return bad(format!("{} bytes of vertices instead of {}", self.data.len(), self.ranges()[7].end));
+        let expected = self.ranges()[8].end;
+        if expected != self.data.len() {
+            return bad(format!("{} bytes of vertices instead of {expected}", self.data.len()));
         }
         for (&id, &bounds) in &self.blockers {
             if !bounds.is_finite()

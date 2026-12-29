@@ -701,6 +701,53 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_large_translations_preserve_a_small_offset_on_the_processor_and_card() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 0)?;
+        let pipeline = reader(&gpu);
+        let mut skins = Skins::default();
+        let x = 0.00012;
+        let p = Vec3::new(x, 0., 0.);
+        let mesh = Mesh::single(Surface { positions: vec![p, p + Vec3::UP, p + Vec3::BACK], ..Default::default() })?;
+        let kept = load_apart(&mesh.surfaces()[0], true, &[])?.kept;
+        let pose = [8192., -4096.].map(|x| Transform3D { origin: Vec3::RIGHT * x, ..Transform3D::IDENTITY });
+        let mut worst = 0_f64;
+        for eight in [false, true] {
+            let mut own = Bends {
+                joints: vec![[0, 1, 0, 0]; 3],
+                weights: vec![[1., 2., 0., 0.]; 3],
+                dual: vec![255, 128, 0],
+                ..Default::default()
+            };
+            if eight {
+                own.weights.fill([1., 0., 0., 0.]);
+                own.more = vec![([1, 0, 0, 0], [2., 0., 0., 0.]); 3];
+            }
+            let figure = Skin::new(mesh.clone(), vec![own], 2)?.blend(Blend::Dual).figure();
+            figure.pose(&pose, &[])?;
+            figure.previous_pose(None)?;
+            let bent = figure.mesh();
+            skins.prepare(&gpu, std::slice::from_ref(&bent))?;
+            let part = skins.add(&gpu, &bent, 0, true)?;
+            let place = part.figure.as_ref().unwrap();
+            bend(&gpu, &mut graph, vec![place])?;
+            let got = read(&gpu, &mut graph, &pipeline, place)?;
+            assert_eq!(got.len(), 3);
+            let points = bent.points(0);
+            for ([now, before], &i) in got.into_iter().zip(&kept) {
+                let cpu = points[i as usize];
+                assert_eq!(now, before);
+                assert!((cpu.x - x).abs() < 1e-8 && (now.x - x).abs() < 1e-6, "{cpu:?} {now:?}");
+                let gap = (cpu - now).length();
+                assert!(gap < 0.0001, "{cpu:?} {now:?}");
+                worst = worst.max(gap);
+            }
+        }
+        eprintln!("largest position difference after cancelling translations = {} mm", worst * 1000.);
+        Ok(())
+    }
+
+    #[test]
     fn near_opposite_turns_use_the_same_weights_on_the_processor_and_card() -> Result<()> {
         let gpu = Gpu::headless()?;
         let mut graph = Graph::new(&gpu, 0)?;

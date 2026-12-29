@@ -454,19 +454,6 @@ fn shares(model: &Model, joints: &[Joint], surfaces: &[Surface], bends: &mut [Be
     }
 }
 
-/// Joint order in the file can change across a seam. Break a tie spanning the fourth
-/// and fifth joints before dropping the second quartet. Keep the first quartet's weights
-/// exactly as cooked, including the rounding error assigned to the first joint.
-fn four_joints((mut joints, weights): ([u16; 8], [f32; 8]), palette: &[Joint]) -> [u16; 4] {
-    let tied = |w: f32| w > 0. && (w - weights[3]).abs() <= 3. / 65535. + f32::EPSILON;
-    if weights[3] > 0. && tied(weights[4]) {
-        let start = weights[..3].iter().rposition(|&w| !tied(w)).map_or(0, |i| i + 1);
-        let end = 5 + weights[5..].partition_point(|&w| tied(w));
-        joints[start..end].sort_unstable_by_key(|&i| palette[usize::from(i)].binding());
-    }
-    [joints[0], joints[1], joints[2], joints[3]]
-}
-
 fn part(
     model: &Model,
     source: &agentengine_assets::Surface,
@@ -500,7 +487,9 @@ fn part(
         let all = (canonical && model.eight_joints).then(|| model.influences8_for(source, palette));
         for (i, (joints, weights)) in model.influences(source).into_iter().enumerate() {
             if weights.iter().any(|weight| *weight > 0.) {
-                let joints = all.as_ref().map_or(joints, |all| four_joints(all[i], palette));
+                // The cooker knows which weights tied before rounding. Keep the original
+                // four weights, and the original joint order too for linear skinning.
+                let joints = all.as_ref().map_or(joints, |all| std::array::from_fn(|k| all[i].0[k]));
                 for (own, joint) in bends.joints[i].iter_mut().zip(joints) {
                     *own = wide(skin + u32::from(joint))?;
                 }
@@ -752,6 +741,52 @@ fn skin_uses_eight_weights_and_redistributes_them_after_choosing_the_blend() -> 
     let figure = suit.figure();
     figure.pose(&pose, &[])?;
     assert!(figure.mesh().points(0).iter().all(|p| (p.x - 1.).abs() < 1e-5));
+    Ok(())
+}
+
+#[test]
+fn skin_keeps_a_stronger_fourth_joint_even_one_unit_above_the_fifth() -> Result<()> {
+    let text = r#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{},{}],
+        "skins":[{"joints":[1,2,3,4,5]}],
+        "meshes":[{"primitives":[
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":108}],
+        "bufferViews":[{"buffer":0,"byteLength":108,"byteStride":36}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+            {"bufferView":0,"componentType":5123,"type":"VEC4","byteOffset":16,"count":3,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":24,"count":3},
+            {"bufferView":0,"componentType":5123,"type":"VEC4","byteOffset":28,"count":3,"normalized":true}]
+    }"#;
+    let mut bytes = Vec::new();
+    for p in [Vec3::ZERO, Vec3::UP, Vec3::BACK] {
+        bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+        bytes.extend([0, 1, 2, 4]);
+        bytes.extend([20000, 16000, 12000, 8768].into_iter().flat_map(u16::to_le_bytes));
+        bytes.extend([3, 0, 0, 0]);
+        bytes.extend([8767, 0, 0, 0].into_iter().flat_map(u16::to_le_bytes));
+    }
+    let read = |source: &str| agentengine_assets::read_gltf("close.gltf", source.as_bytes(), |_| Some(bytes.clone()));
+    let model = read(text)?.model;
+    let plain = read(&text.replace(",\"JOINTS_1\":3,\"WEIGHTS_1\":4", ""))?.model;
+    assert_eq!(model.influence_data(), plain.influence_data());
+    let mut pose = vec![Transform3D::IDENTITY; model.joints().len()];
+    pose[4].origin = Vec3::RIGHT;
+    for method in [Skinning::Linear, Skinning::Dual, Skinning::Mixed] {
+        let suit = skin_with(&model, &[], method, 4, None)?;
+        assert_eq!(suit.surfaces()[0].joints, [[0, 1, 2, 4]; 3]);
+        let figure = suit.figure();
+        figure.pose(&pose, &[])?;
+        let mesh = figure.mesh();
+        let points = mesh.points(0);
+        eprintln!("{method:?} fourth joint moved the corner by {} mm", points[0].x * 1000.);
+        for point in points.iter() {
+            assert!((point.x - 8768. / 56768.).abs() < 2. / 65535., "{point:?}");
+        }
+    }
     Ok(())
 }
 

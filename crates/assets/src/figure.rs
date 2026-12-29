@@ -173,7 +173,19 @@ impl Joint {
     }
 }
 
-pub(crate) type JointTies = std::collections::BTreeMap<u32, (u8, Vec<u16>)>;
+/// Equal source weights can round differently in the two quartets. Record a range
+/// only if keeping four or eight joints would cut it in two.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct JointTie {
+    /// Half-open range in the eight stored slots. A tie spanning both cuts uses `eight` alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub four: Option<[u8; 2]>,
+    /// First tied slot and the candidates beyond the eighth.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eight: Option<(u8, Vec<u16>)>,
+}
+
+pub(crate) type JointTies = std::collections::BTreeMap<u32, JointTie>;
 pub(crate) const MAX_INFLUENCES: usize = 256;
 
 fn quartet(row: &[u8; 16]) -> ([u16; 4], [f32; 4]) {
@@ -217,14 +229,13 @@ impl Model {
         if !self.bends {
             return Vec::new();
         }
-        let stride = if self.eight_joints { 2 } else { 1 };
-        let start = surface.first_vertex as usize * stride;
+        let start = surface.first_vertex as usize;
         let rows = self.influence_data().as_chunks::<16>().0;
-        rows[start..start + surface.vertices as usize * stride].iter().step_by(stride).map(quartet).collect()
+        rows[start..start + surface.vertices as usize].iter().map(quartet).collect()
     }
 
     /// As [`Self::influences`], with up to eight joints. The first skin of this surface
-    /// breaks a tie for last place. Empty for models without a second quartet.
+    /// breaks ties across fourth and eighth place. Empty for models without a second quartet.
     pub fn influences8(&self, surface: &Surface) -> Vec<([u16; 8], [f32; 8])> {
         if self.joint_ties.is_empty() {
             return self.quartets(surface);
@@ -238,18 +249,26 @@ impl Model {
     }
 
     /// The eight strongest for one skin. Pass the slice of [`Self::joints`] starting at
-    /// its first matrix from [`Self::joints_of`]. Keep the original four-joint stream intact.
+    /// its first matrix from [`Self::joints_of`]. The first four IDs also resolve exact
+    /// fourth-place ties for this palette. [`Self::influences`] keeps the original order.
     pub fn influences8_for(&self, surface: &Surface, palette: &[Joint]) -> Vec<([u16; 8], [f32; 8])> {
         let mut rows = self.quartets(surface);
         let first = surface.first_vertex;
         let mut tied = Vec::new();
-        for (&vertex, &(start, ref extra)) in self.joint_ties.range(first..first + surface.vertices) {
-            let slots = &mut rows[(vertex - first) as usize].0[usize::from(start)..];
-            tied.clear();
-            tied.extend_from_slice(slots);
-            tied.extend_from_slice(extra);
-            tied.sort_unstable_by_key(|&i| (palette.get(usize::from(i)).map(Joint::binding), i));
-            slots.copy_from_slice(&tied[..slots.len()]);
+        let binding = |&i: &u16| (palette.get(usize::from(i)).map(Joint::binding), i);
+        for (&vertex, tie) in self.joint_ties.range(first..first + surface.vertices) {
+            let joints = &mut rows[(vertex - first) as usize].0;
+            if let Some([start, end]) = tie.four {
+                joints[usize::from(start)..usize::from(end)].sort_unstable_by_key(binding);
+            }
+            if let Some((start, extra)) = &tie.eight {
+                let slots = &mut joints[usize::from(*start)..];
+                tied.clear();
+                tied.extend_from_slice(slots);
+                tied.extend_from_slice(extra);
+                tied.sort_unstable_by_key(binding);
+                slots.copy_from_slice(&tied[..slots.len()]);
+            }
         }
         rows
     }
@@ -259,10 +278,12 @@ impl Model {
             return Vec::new();
         }
         let range = surface.first_vertex as usize..(surface.first_vertex + surface.vertices) as usize;
-        let rows = self.influence_data().as_chunks::<16>().0.as_chunks::<2>().0;
-        rows[range]
+        let first = self.influence_data().as_chunks::<16>().0;
+        let second = self.extra_influence_data().as_chunks::<16>().0;
+        first[range.clone()]
             .iter()
-            .map(|[first, second]| {
+            .zip(&second[range])
+            .map(|(first, second)| {
                 let (j, w) = quartet(first);
                 let (k, extra) = quartet(second);
                 // The first quartet stands on its own for the four-joint path. The second is
@@ -326,12 +347,16 @@ impl Model {
         if self.eight_joints && !self.bends {
             return bad("eight joints per vertex but no stream of joints".into());
         }
-        for (&vertex, (start, extra)) in &self.joint_ties {
+        for (&vertex, tie) in &self.joint_ties {
+            let last = tie.eight.as_ref().map_or(8, |(start, _)| *start);
             if !self.eight_joints
                 || vertex >= self.vertices
-                || *start >= 8
-                || extra.is_empty()
-                || extra.len() > MAX_INFLUENCES - 8
+                || (tie.four.is_none() && tie.eight.is_none())
+                || tie.four.is_some_and(|[start, end]| start >= 4 || end <= 4 || end > last)
+                || tie
+                    .eight
+                    .as_ref()
+                    .is_some_and(|(start, extra)| *start >= 8 || extra.is_empty() || extra.len() > MAX_INFLUENCES - 8)
             {
                 return bad(format!("invalid tied joints at vertex {vertex}"));
             }
@@ -357,7 +382,7 @@ impl Model {
                         || self
                             .joint_ties
                             .range(first..first + surface.vertices)
-                            .any(|(_, (_, j))| j.iter().any(missing))
+                            .any(|(_, tie)| tie.eight.as_ref().is_some_and(|(_, j)| j.iter().any(missing)))
                 } else {
                     self.influences(surface).iter().any(|(j, _)| j.iter().any(missing))
                 };

@@ -1,7 +1,7 @@
 //! The vertices of a glTF file as the streams of a [`Model`].
 use super::reader::Reader;
 use super::source::{Mesh as SourceMesh, Primitive};
-use crate::figure::{JointTies, MAX_INFLUENCES, Morph};
+use crate::figure::{JointTie, JointTies, MAX_INFLUENCES, Morph};
 use crate::model::{Lod, Mesh, Model, Surface, octahedral_encode, tangent_encode};
 use agentengine_core::{Aabb, Fault, Result, Vec3};
 
@@ -180,13 +180,17 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
         // The first of equal ones stays first.
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
         if has_more {
-            // The fourth slot is part of the original linear stream, even when nine
-            // weights tie. Keep the alternatives until the skin of this instance is known.
-            if list.len() > 8 && list[7].1 == list[8].1 {
-                let weight = list[7].1;
-                let start = list[..8].partition_point(|&(_, w)| w > weight);
-                let extra = list[8..].iter().take_while(|&&(_, w)| w == weight).map(|&(j, _)| j).collect();
-                ties.insert(more.len() as u32, (start as u8, extra));
+            // Decide equality before the two quartets round separately. The skin that
+            // supplies the actual bindings is known only when instancing the mesh.
+            let crossing = |cut: usize| {
+                let weight = list.get(cut)?.1;
+                (list[cut - 1].1 == weight)
+                    .then(|| (list.partition_point(|&(_, w)| w > weight), list.partition_point(|&(_, w)| w >= weight)))
+            };
+            let four = crossing(4).filter(|&(_, end)| end <= 8).map(|(start, end)| [start as u8, end as u8]);
+            let eight = crossing(8).map(|(start, end)| (start as u8, list[8..end].iter().map(|&(j, _)| j).collect()));
+            if four.is_some() || eight.is_some() {
+                ties.insert(more.len() as u32, JointTie { four, eight });
             }
             list.truncate(8);
             let sum = list.iter().map(|(_, weight)| weight).sum::<f32>();
@@ -375,15 +379,13 @@ impl Streams {
         }
         model.eight_joints = !self.more.is_empty();
         model.joint_ties = self.ties;
+        if self.bends {
+            data.extend(self.influences);
+        }
         if model.eight_joints {
             let mut more = self.more;
-            more.resize(self.influences.len(), 0);
-            for (a, b) in self.influences.chunks_exact(16).zip(more.chunks_exact(16)) {
-                data.extend_from_slice(a);
-                data.extend_from_slice(b);
-            }
-        } else if self.bends {
-            data.extend(self.influences);
+            more.resize(16 * model.vertices as usize, 0);
+            data.extend(more);
         }
         data.extend(self.offsets.as_flattened().iter().flat_map(|n| n.to_le_bytes()));
         data.extend(self.keys.iter().flat_map(|n| n.to_le_bytes()));
@@ -433,6 +435,33 @@ fn merge(a: Aabb, b: Aabb) -> Aabb {
 }
 
 #[test]
+fn skin_reads_the_original_four_joint_blob_with_offsets_and_keys() -> Result<()> {
+    use crate::Asset;
+    // The original header had no fields for extra influences or tie breaking. Each
+    // stream follows the previous one immediately, including the final morph and key.
+    let header = serde_json::json!({
+        "nodes":[], "meshes":[], "materials":[], "vertices":2, "indices":0,
+        "wide":false, "tangents":false, "uv2":false, "bends":true, "offsets":1, "keys":1
+    });
+    let mut data = vec![0; 2 * (12 + 4 + 12)];
+    let joints = [0, 1, 0, 0, 32767, 32768, 0, 0, 1, 0, 0, 0, 65535, 0, 0, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let offset = [1., 2., 3., 0., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    data.extend(&joints);
+    data.extend(&offset);
+    data.extend(0.75f32.to_le_bytes());
+    let model = Model::decode("pair.gltf", &crate::blob::pack(&header, data)?)?;
+    assert_eq!(model.influence_data(), joints);
+    assert!(model.extra_influence_data().is_empty());
+    assert_eq!(model.offset_data(), offset);
+    assert_eq!(model.keys(), [0.75]);
+    assert_eq!(serde_json::to_value(&model).unwrap(), header);
+    Ok(())
+}
+
+#[test]
 fn skin_keeps_eighth_place_ties_across_sets_for_each_palette() -> Result<()> {
     use crate::{Asset, read_gltf};
     let text = r#"{
@@ -466,7 +495,14 @@ fn skin_keeps_eighth_place_ties_across_sets_for_each_palette() -> Result<()> {
     let model = Model::decode("", &model.encode()?)?;
     let surface = &model.meshes[0].surfaces[1];
     let short = read(&text.replace(",\n            \"JOINTS_2\":5,\"WEIGHTS_2\":6", ""))?;
-    assert!(serde_json::to_value(&short).unwrap().get("joint_ties").is_none());
+    assert_eq!(short.joint_ties[&surface.first_vertex].four, Some([0, 7]));
+    let first = &model.joint_ties[&surface.first_vertex];
+    assert_eq!(first.four, Some([0, 7]));
+    assert_eq!(first.eight, Some((7, vec![8])));
+    let all = &model.joint_ties[&(surface.first_vertex + 1)];
+    assert_eq!(all.four, None);
+    assert_eq!(all.eight, Some((0, vec![0])));
+    assert_eq!(model.influence_data(), short.influence_data());
     assert_eq!(model.influences(surface), short.influences(surface));
     assert_eq!(model.influences(surface)[1].0, [8, 7, 6, 5]);
     let joints = model.joints();
@@ -479,14 +515,32 @@ fn skin_keeps_eighth_place_ties_across_sets_for_each_palette() -> Result<()> {
     }
     assert_eq!(a[0], a[2]);
     assert!((a[0].1[7] - 19. / 236.).abs() < 1. / 65535.);
-    let broken = |from, extra| {
+    // A smaller ninth weight must never displace the eighth, even if its binding comes first.
+    let mut distinct = data.clone();
+    for row in distinct.chunks_exact_mut(36) {
+        row[16..20].copy_from_slice(&[40, 37, 34, 32]);
+        row[24..28].copy_from_slice(&[30, 27, 23, 19]);
+        row[32] = 18;
+    }
+    let close = read_gltf("ties.gltf", text.as_bytes(), |_| Some(distinct.clone()))?.model;
+    let rows = close.influences8(surface);
+    assert_eq!([rows[0].0[7], rows[2].0[7]], [7, 8]);
+    let header = serde_json::to_value(&close).unwrap();
+    assert!(header.get("joint_ties").is_none());
+    assert_eq!(header["extra_influences"], true);
+    let broken = |four, eight| {
         let mut bad = model.clone();
-        bad.joint_ties.insert(surface.first_vertex, (from, extra));
+        bad.joint_ties.insert(surface.first_vertex, JointTie { four, eight });
         assert!(!bad.checked().unwrap_err().fix.is_empty());
     };
-    broken(8, vec![0]);
-    broken(7, vec![9]);
-    broken(7, vec![0; MAX_INFLUENCES]);
+    broken(None, None);
+    broken(Some([4, 5]), None);
+    broken(Some([3, 4]), None);
+    broken(Some([3, 9]), None);
+    broken(Some([2, 6]), Some((5, vec![0])));
+    broken(None, Some((8, vec![0])));
+    broken(None, Some((7, vec![9])));
+    broken(None, Some((7, vec![0; MAX_INFLUENCES])));
     let repeated = (3..=MAX_INFLUENCES / 4).map(|i| format!(r#","JOINTS_{i}":1,"WEIGHTS_{i}":2"#)).collect::<String>();
     let many = text.replace(r#""WEIGHTS_2":6"#, &format!(r#""WEIGHTS_2":6{repeated}"#));
     let fault = read(&many).unwrap_err();
@@ -507,6 +561,7 @@ fn skin_keeps_eight_weights_through_flattening_and_cooking() -> Result<()> {
         "meshes":[{"name":"triangle","primitives":[
             {"attributes":{"POSITION":0}},
             {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}},
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}},
             {"attributes":{"POSITION":0}}]}],
         "buffers":[{"uri":"data.bin","byteLength":84}],
         "bufferViews":[{"buffer":0,"byteLength":84,"byteStride":28}],
@@ -524,7 +579,7 @@ fn skin_keeps_eight_weights_through_flattening_and_cooking() -> Result<()> {
     }
     let read = |text: &str, bytes: &[u8]| read_gltf("triangle.gltf", text.as_bytes(), |_| Some(bytes.to_vec()));
     let model = read(source, &data)?.model;
-    let [before, surface, after] = model.meshes[0].surfaces.as_slice() else { panic!("three surfaces") };
+    let [before, surface, ordinary, after] = model.meshes[0].surfaces.as_slice() else { panic!("four surfaces") };
     for other in [before, after] {
         assert_eq!(model.influences8(other), vec![([0; 8], [0.; 8]); 3]);
     }
@@ -532,8 +587,22 @@ fn skin_keeps_eight_weights_through_flattening_and_cooking() -> Result<()> {
     let eight = model.influences8(surface);
     let plain = read(&source.replace(",\"JOINTS_1\":3,\"WEIGHTS_1\":4", ""), &data)?.model;
     assert!(plain.influences8(surface).is_empty());
-    assert_eq!(plain.influence_data().len(), 9 * 16);
-    assert_eq!(model.influence_data().len(), 9 * 32);
+    assert!(serde_json::to_value(&plain).unwrap().get("joint_ties").is_none());
+    assert!(plain.extra_influence_data().is_empty());
+    assert_eq!(plain.influence_data().len(), 12 * 16);
+    assert_eq!(model.influence_data().len(), 12 * 16);
+    assert_eq!(model.extra_influence_data().len(), 12 * 16);
+    assert_eq!(model.influences(ordinary), plain.influences(ordinary));
+    let range = ordinary.first_vertex as usize * 16..after.first_vertex as usize * 16;
+    assert_eq!(model.influence_data()[range.clone()], plain.influence_data()[range.clone()]);
+    assert!(model.extra_influence_data()[range].iter().all(|&b| b == 0));
+    let row = surface.first_vertex as usize + 1;
+    let ids = |stream: &[u8]| -> [u16; 4] {
+        let bytes = stream.chunks_exact(16).nth(row).unwrap();
+        std::array::from_fn(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]]))
+    };
+    assert_eq!(ids(model.influence_data()), [4, 0, 1, 2]);
+    assert_eq!(ids(model.extra_influence_data()), [5, 3, 6, 7]);
     for (j, w) in four {
         assert_eq!(j, [4, 0, 1, 2]);
         for (got, expected) in w.into_iter().zip([100., 50., 40., 20.]) {
@@ -549,8 +618,8 @@ fn skin_keeps_eight_weights_through_flattening_and_cooking() -> Result<()> {
     }
     assert_eq!(Model::decode("", &model.clone().encode()?)?, model);
     let mut broken = model.clone();
-    let start = broken.data.len() - broken.influence_data().len();
-    let extra = start + 32 * surface.first_vertex as usize + 24;
+    let start = broken.data.len() - broken.extra_influence_data().len();
+    let extra = start + 16 * surface.first_vertex as usize + 8;
     broken.data[extra..extra + 8].fill(255);
     assert!(broken.checked().unwrap_err().cause.contains("extra weights"));
     let missing = source.replace(",\"WEIGHTS_1\":4", "");

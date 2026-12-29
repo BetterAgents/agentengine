@@ -344,7 +344,16 @@ impl Pose {
             return own.parts(i).fold(Vec3::ZERO, add);
         }
         let parts = own.packed_parts(i);
-        let linear = parts.clone().fold(Vec3::ZERO, add);
+        // Blend the matrix first, as on the card. Large opposing translations can
+        // cancel, but applying them to each point first would lose its small offset.
+        let mut matrix = [[0.; 4]; 3];
+        for (joint, w) in parts.clone() {
+            let source = &self.joints[usize::from(joint)];
+            for (to, from) in matrix.iter_mut().flatten().zip(source.iter().flatten()) {
+                *to += w * from;
+            }
+        }
+        let linear = place(&matrix, p);
         if self.turns.is_empty() || own.share(i) == 0 {
             return linear;
         }
@@ -359,7 +368,7 @@ impl Pose {
             let side = if q.dot(pivot) < 0. { -weight } else { weight };
             turn += q * side;
             twice += (Quat::new(origin.x, origin.y, origin.z, 0.) * q) * side;
-            scaled += (q.inverse() * (place(row, p) - origin)) * weight;
+            scaled += (q.inverse() * vector(row, p)) * weight;
         }
         let length = turn.length();
         let q = turn / length;
@@ -380,9 +389,9 @@ impl Pose {
                     for (i, &j) in group.iter().enumerate() {
                         let j = usize::from(j);
                         let row = &self.joints[j];
-                        let bent = place(row, p);
-                        let origin = Vec3::new(row[0][3], row[1][3], row[2][3]);
-                        let scaled = self.turns[j].inverse() * (bent - origin);
+                        let direction = vector(row, p);
+                        let bent = direction + Vec3::new(row[0][3], row[1][3], row[2][3]);
+                        let scaled = self.turns[j].inverse() * direction;
                         for &(a, b) in &corners[..i] {
                             widest = widest.max((bent - a).length() + (scaled - b).length());
                         }
@@ -414,9 +423,13 @@ fn rows(m: &Transform3D) -> Row {
     [[b[0].x, b[0].y, b[0].z, o.x], [b[1].x, b[1].y, b[1].z, o.y], [b[2].x, b[2].y, b[2].z, o.z]]
 }
 
-fn place(row: &Row, p: Vec3) -> Vec3 {
-    let one = |r: &[f32; 4]| r[0] * p.x + r[1] * p.y + r[2] * p.z + r[3];
+fn vector(row: &Row, p: Vec3) -> Vec3 {
+    let one = |r: &[f32; 4]| r[0] * p.x + r[1] * p.y + r[2] * p.z;
     Vec3::new(one(&row[0]), one(&row[1]), one(&row[2]))
+}
+
+fn place(row: &Row, p: Vec3) -> Vec3 {
+    vector(row, p) + Vec3::new(row[0][3], row[1][3], row[2][3])
 }
 
 /// The part of a mesh that makes it a figure.
