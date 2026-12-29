@@ -486,6 +486,41 @@ fn preloading_includes_the_materials_only_the_room_can_see() -> Result<()> {
 }
 
 #[test]
+fn a_reload_in_a_clear_view_keeps_the_room_and_the_shadow_of_mist_ready() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut hall = Hall::new()?;
+    hall.scene[hall.lamp].casts = Some(LampShadow::default());
+    let mut clear = hall.view.clone();
+    clear.environment.mirrors = None;
+    hall.view.environment.cloud_shadows = true;
+    let cloud = Cloud { place: at([1.8, 0., 2.]).into(), size: Vec3::splat(1.), shadow: 1., ..Default::default() };
+    hall.view.environment.air = Some(Air { density: 0., clouds: vec![cloud], ..Default::default() });
+    let quality = Quality { size: [SIDE as u32; 2], samples: 1, shadow_size: 64, exact: true, ..Default::default() };
+    let shaders = Shaders::default();
+    let scenes = vec![(&hall.scene, &clear), (&hall.scene, &hall.view)];
+    let mut r = renderer(&gpu, 1)?;
+    r.preload_with(&gpu, &[Preload { shaders: &shaders, quality, scenes }])?;
+    r.finish_loading();
+    let mut draw = |r: &mut Renderer| -> Result<Vec<u8>> {
+        let made = gpu.pipelines_made();
+        r.draw(&gpu, &mut graph, &hall.scene, &clear)?.0.wait(&gpu)?;
+        assert!(r.mirrors().is_none() && r.cloud_shadows().is_none());
+        let image = hall.draw(&gpu, &mut graph, r)?;
+        assert_eq!(r.mirrors().unwrap().rooms, 1);
+        let shadows = r.cloud_shadows().unwrap();
+        assert_eq!(shadows.clouds, 1);
+        assert!(shadows.lamps > 0);
+        assert_eq!(gpu.pipelines_made(), made);
+        Ok(image)
+    };
+    let before = draw(&mut r)?;
+    r.reload(&gpu, &hall.scene, &clear)?;
+    assert!(before == draw(&mut r)?);
+    Ok(())
+}
+
+#[test]
 fn room_waits_for_the_image_shared_with_an_incoming_cell() -> Result<()> {
     use std::sync::{
         Arc,
