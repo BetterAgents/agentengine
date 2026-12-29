@@ -28,9 +28,9 @@ const SHARE: u32 = 20;
 pub struct Hands<G: Game> {
     pub controls: Controls,
     pub commands: Vec<G::Command>,
-    /// Actions and answers to use when playing this tick again.
+    /// What mods did in this tick, once it has been computed. It is shared with every copy of these hands.
     #[cfg(feature = "mods")]
-    pub mods: agentengine_mods::Did,
+    pub mods: Option<crate::mods::code::Slot>,
 }
 
 impl<G: Game> Hands<G> {
@@ -39,13 +39,15 @@ impl<G: Game> Hands<G> {
             controls: session.controls.clone(),
             commands: session.waiting().to_vec(),
             #[cfg(feature = "mods")]
-            mods: agentengine_mods::Did::default(),
+            mods: session.state.mods_next(),
         }
     }
 
     /// Supply the inputs again, including when a trace has left one of them out.
     pub fn give(self, session: &mut Session<G>) {
         session.take_over(self.controls, self.commands);
+        #[cfg(feature = "mods")]
+        session.state.mods_give(self.mods);
     }
 }
 

@@ -824,6 +824,8 @@ pub struct Step<'a, C> {
     pub(crate) base: &'a Base,
     pub(crate) kept: &'a mut Kept,
     pub(crate) order: &'a mut Order,
+    #[cfg(feature = "mods")]
+    pub(crate) mods: Option<&'a mut crate::mods::code::Code>,
 }
 
 impl<'a> Step<'a, ()> {
@@ -835,17 +837,56 @@ impl<'a> Step<'a, ()> {
         kept: &'a mut Kept,
         order: &'a mut Order,
     ) -> Self {
-        Self { commands: &[], tick, seconds: Tick::DT, time: tick.seconds(), sprite_events, told, base, kept, order }
+        Self {
+            commands: &[],
+            tick,
+            seconds: Tick::DT,
+            time: tick.seconds(),
+            sprite_events,
+            told,
+            base,
+            kept,
+            order,
+            #[cfg(feature = "mods")]
+            mods: None,
+        }
     }
-    pub(crate) fn with<C>(self, commands: &'a [C]) -> Step<'a, C> {
-        let Self { commands: _, tick, seconds, time, sprite_events, told, base, kept, order } = self;
-        Step { commands, tick, seconds, time, sprite_events, told, base, kept, order }
+    fn with<C>(self, commands: &'a [C]) -> Step<'a, C> {
+        Step {
+            commands,
+            tick: self.tick,
+            seconds: self.seconds,
+            time: self.time,
+            sprite_events: self.sprite_events,
+            told: self.told,
+            base: self.base,
+            kept: self.kept,
+            order: self.order,
+            #[cfg(feature = "mods")]
+            mods: self.mods,
+        }
+    }
+    /// Let the game compute this tick, with the commands of the player and those that mods have sent.
+    pub(crate) fn run<G: Game>(self, game: &mut G, commands: &[G::Command]) {
+        #[cfg(feature = "mods")]
+        if self.mods.is_some() {
+            let mut step = self;
+            let mods = step.mods.as_deref_mut();
+            let all = mods.and_then(|code| crate::mods::code::with_sent::<G>(code, commands, step.base, step.told));
+            return Game::step(game, &mut step.with(all.as_deref().unwrap_or(commands)));
+        }
+        Game::step(game, &mut self.with(commands));
     }
 }
 
 impl<C> Step<'_, C> {
     /// Ask enabled mods a question. Without an answer the original value comes back unchanged.
-    pub fn ask<T: Reflect>(&mut self, _name: &str, asked: T) -> T {
+    #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
+    pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
+        #[cfg(feature = "mods")]
+        if let Some(code) = &mut self.mods {
+            return code.ask(name, asked, self.base, self.told);
+        }
         asked
     }
 

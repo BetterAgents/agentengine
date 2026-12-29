@@ -145,6 +145,10 @@ impl World {
         Some(world)
     }
 
+    fn named(&self, name: &str) -> Option<Entity> {
+        self.find(name).or_else(|| Entity::parse(name).filter(|e| self.contains(*e)))
+    }
+
     /// Change several components of one entity. `parent` attaches it.
     fn set_entity(&mut self, entity: Entity, value: &Value, reader: &mut Reader) {
         let Some(parts) = value.as_object() else {
@@ -156,7 +160,7 @@ impl World {
     }
 
     fn change(&mut self, name: &str, path: &[&str], value: &Value, reader: &mut Reader) {
-        let known = self.find(name).or_else(|| Entity::parse(name).filter(|e| self.contains(*e)));
+        let known = self.named(name);
         match (known, path.split_first()) {
             (Some(entity), None) if value.is_null() => {
                 self.despawn(entity);
@@ -254,13 +258,27 @@ impl Reflect for World {
     }
 
     fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn Reflect)) -> bool {
-        let entity = self.find(key).or_else(|| Entity::parse(key).filter(|e| self.contains(*e)));
-        entity.map(|entity| visit(&View { world: self, entity, columns: &self.sorted() })).is_some()
+        self.named(key).map(|entity| visit(&View { world: self, entity, columns: &self.sorted() })).is_some()
     }
 
     /// `player/health/now` changes a component, `player/health` can add one, `player` can add an
     /// entity, and `null` removes what is there. After a problem the world is as before.
     fn set_at(&mut self, path: &[&str], value: &Value, reader: &mut Reader) {
+        // Many components can be written in a tick, and a copy of a large world takes long. A refused parent or id has
+        // changed nothing, so only the component has to come back.
+        if let [name, part, ..] = path {
+            let old = self.named(name).map(|entity| (entity, self.copy_component(entity, part)));
+            let before = reader.problems().len();
+            reader.within(name, |reader| self.change(name, &path[1..], value, reader));
+            match old {
+                Some((entity, Some(old))) if reader.problems().len() > before => self.put(entity, &old),
+                Some((entity, None)) if reader.problems().len() > before && self.component(entity, part).is_some() => {
+                    self.set_component(entity, part, &[], &Value::Null, &mut Reader::tolerant());
+                }
+                _ => {}
+            }
+            return;
+        }
         let before = (self.clone(), reader.problems().len());
         match path.split_first() {
             Some((name, rest)) => reader.within(name, |reader| self.change(name, rest, value, reader)),
