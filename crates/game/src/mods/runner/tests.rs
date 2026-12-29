@@ -20,6 +20,7 @@ mod order;
 mod pace;
 mod places;
 mod shares;
+mod store;
 
 #[derive(Clone, Reflect, Component)]
 struct Lamp {

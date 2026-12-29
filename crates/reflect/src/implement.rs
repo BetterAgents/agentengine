@@ -20,6 +20,15 @@ macro_rules! leaf {
     };
 }
 
+/// It holds nothing besides itself, so nobody has to make a value of it to know that.
+macro_rules! small {
+    () => {
+        fn more_bytes(&self, _: bool) -> usize {
+            0
+        }
+    };
+}
+
 /// Everything in it is saved.
 macro_rules! cloned {
     () => {
@@ -61,6 +70,7 @@ macro_rules! integers {
             fn hash_state(&self, hash: &mut StateHash) { hash.word(*self as u64) }
             fn copy_state(&self, _: &mut Reader) -> Option<Self> { Some(*self) }
             leaf!();
+            small!();
             fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
                 let whole = whole_number(value);
                 let read = whole.and_then(|n| $kind::try_from(n).ok());
@@ -83,6 +93,7 @@ macro_rules! integers {
 integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 impl Reflect for f64 {
+    small!();
     fn to_value(&self) -> Value {
         match *self {
             n if n.is_finite() => Value::from(n),
@@ -115,6 +126,7 @@ impl Reflect for f64 {
 }
 
 impl Reflect for f32 {
+    small!();
     /// The shortest number that is this one again, so `0.1` and not `0.10000000149011612`.
     fn to_value(&self) -> Value {
         if !self.is_finite() || (self.fract() == 0. && self.abs() < 1e7) {
@@ -148,6 +160,7 @@ impl Reflect for f32 {
 }
 
 impl Reflect for bool {
+    small!();
     fn to_value(&self) -> Value {
         Value::Bool(*self)
     }
@@ -174,7 +187,7 @@ impl Reflect for bool {
 }
 
 impl Reflect for String {
-    fn text_bytes(&self) -> usize {
+    fn more_bytes(&self, _: bool) -> usize {
         self.len()
     }
     fn to_value(&self) -> Value {
@@ -211,6 +224,7 @@ impl Key for String {
 }
 
 impl Reflect for char {
+    small!();
     fn to_value(&self) -> Value {
         self.to_string().into()
     }
@@ -236,6 +250,7 @@ impl Reflect for char {
 }
 
 impl Reflect for () {
+    small!();
     fn to_value(&self) -> Value {
         Value::Null
     }
@@ -257,12 +272,12 @@ impl Reflect for () {
 
 /// Any JSON, for data that only the game understands.
 impl Reflect for Value {
-    fn text_bytes(&self) -> usize {
+    fn more_bytes(&self, _: bool) -> usize {
         const ONE: usize = size_of::<Value>();
         match self {
             Value::String(text) => text.len(),
-            Value::Array(list) => list.iter().map(|one| ONE + one.text_bytes()).sum(),
-            Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + one.text_bytes()).sum(),
+            Value::Array(list) => list.iter().map(|one| ONE + one.more_bytes(false)).sum(),
+            Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + one.more_bytes(false)).sum(),
             _ => 0,
         }
     }
@@ -308,8 +323,8 @@ impl<T: Reflect> Reflect for Option<T> {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.as_ref().and_then(Reflect::as_any)
     }
-    fn text_bytes(&self) -> usize {
-        self.as_ref().map_or(0, Reflect::text_bytes)
+    fn more_bytes(&self, shared: bool) -> usize {
+        self.as_ref().map_or(0, |item| item.more_bytes(shared))
     }
     fn is_transient(&self, key: &str) -> bool {
         self.as_ref().is_some_and(|item| item.is_transient(key))
@@ -367,8 +382,8 @@ impl<T: Reflect> Reflect for Box<T> {
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         (**self).as_any()
     }
-    fn text_bytes(&self) -> usize {
-        (**self).text_bytes()
+    fn more_bytes(&self, shared: bool) -> usize {
+        (**self).more_bytes(shared)
     }
     fn is_transient(&self, key: &str) -> bool {
         (**self).is_transient(key)
@@ -599,7 +614,7 @@ impl<K: Key, T: Reflect> Reflect for BTreeMap<K, T> {
 
 /// Shown as a list of its keys.
 impl<K: Key> Reflect for BTreeSet<K> {
-    fn text_bytes(&self) -> usize {
+    fn more_bytes(&self, _: bool) -> usize {
         self.iter().map(|key| size_of::<K>() + key.text().len()).sum()
     }
     fn to_value(&self) -> Value {
@@ -673,6 +688,7 @@ tuples!((A 0) (A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3));
 macro_rules! vectors {
     ($($kind:ident $part:ident $n:literal: $($f:ident),+;)*) => {$(
         impl Reflect for $kind {
+            small!();
             fn to_value(&self) -> Value { Value::Array(vec![$(self.$f.to_value()),+]) }
             fn to_save(&self) -> Value { self.to_value() }
             fn hash_state(&self, hash: &mut StateHash) { $(self.$f.hash_state(hash);)+ }
@@ -791,6 +807,7 @@ records! {
 }
 
 impl Reflect for Tick {
+    small!();
     fn to_value(&self) -> Value {
         self.0.into()
     }

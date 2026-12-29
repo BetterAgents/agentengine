@@ -50,6 +50,9 @@ impl Key for Entity {
 
 /// Where a scene is loaded, a name can stand for an entity: see [`Names`].
 impl Reflect for Entity {
+    fn more_bytes(&self, _: bool) -> usize {
+        0
+    }
     fn to_value(&self) -> Value {
         self.to_string().into()
     }

@@ -231,6 +231,11 @@ fn mods_that_take_long_are_told_and_the_slowest_goes_off_while_somebody_plays() 
     let why =
         "`a` took the game more than 12 ms in a tick for too long, so its code is off until you load or start again";
     assert_eq!(runner.broken().unwrap()["a"].why, why);
+    // One long hiccup of the computer is not held against an honest one.
+    runner.restore(&Keeps::default());
+    slow(&mut runner, 1, [9000, 0]);
+    assert_eq!(slow(&mut runner, 20, [0, 100]).len(), 1);
+    assert_eq!(off(&runner), [false, true]);
     runner.restore(&Keeps::default());
     assert_eq!((off(&runner), runner.broken().unwrap().len()), (vec![false, false], 0));
 }

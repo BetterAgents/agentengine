@@ -210,9 +210,6 @@ impl Reflect for Names {
             list => list.to_vec().into(),
         }
     }
-    fn text_bytes(&self) -> usize {
-        self.0.iter().map(|name| size_of::<String>() + name.len()).sum()
-    }
     fn hash_state(&self, hash: &mut StateHash) {
         self.0.hash_state(hash);
     }
@@ -237,9 +234,6 @@ pub struct Times(pub Vec<f64>);
 impl Reflect for Times {
     fn to_value(&self) -> Value {
         self.0.clone().into()
-    }
-    fn text_bytes(&self) -> usize {
-        size_of_val(&*self.0)
     }
     fn hash_state(&self, hash: &mut StateHash) {
         self.0.hash_state(hash);

@@ -104,10 +104,6 @@ impl Reflect for Layers {
             Self::Names(names) => names.clone().into(),
         }
     }
-    fn text_bytes(&self) -> usize {
-        let Self::Names(names) = self else { return 0 };
-        names.iter().map(|name| size_of::<String>() + name.len()).sum()
-    }
     fn to_save(&self) -> Value {
         self.to_value()
     }

@@ -151,6 +151,10 @@ impl Physics {
     }
 
     fn restore(&mut self, value: &Value, reader: &mut Reader) -> Option<()> {
+        if reader.is_finite() {
+            reader.problem("the state of the physics is only for a save", "write its gravity, unit or iterations");
+            return None;
+        }
         let again =
             "the bodies start again from their components: joints from where they are now, and nothing touches yet";
         let format = value.get("format").and_then(Value::as_str);

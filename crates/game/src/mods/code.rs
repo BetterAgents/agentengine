@@ -14,7 +14,7 @@ use crate::game::{Game, Place, Sound, Told};
 use crate::session::{Session, State};
 use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
 use agentengine_mods::{Act, Answer, Did};
-use agentengine_reflect::{Kind, Reader, Reflect, StateHash, Value, closest, json, weigh, write_with};
+use agentengine_reflect::{Kind, Reader, Reflect, StateHash, Value, closest, held, json, weigh, write_with};
 use agentengine_sim::Replay;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -78,8 +78,8 @@ pub(crate) trait Live: Send {
     fn has_room(&self, _who: u8) -> bool {
         true
     }
-    /// What this one has written or made had so many parts, and now it has so many. `at` is the entity that has them.
-    fn grew(&mut self, _who: u8, _at: Option<Entity>, _before: usize, _now: usize) {}
+    /// What this one has written or made had so many parts, and now it has so many.
+    fn grew(&mut self, _who: u8, _what: Grown) {}
     /// What each of them may cost.
     fn share(&self) -> Share {
         Share::of(1)
@@ -330,12 +330,11 @@ impl Code {
             let name = work.done.names.get(usize::from(who)).map_or("", String::as_str);
             // What is in a recording was checked before it came there.
             let mut spent = spent.get_mut(usize::from(who)).filter(|_| !played);
-            let grows = matches!(act, Act::Write { .. } | Act::Spawn { .. });
-            let is_full = grows && self.live.as_ref().is_some_and(|(_, live)| !live.has_room(who));
+            let is_full = self.live.as_ref().is_some_and(|(_, live)| !live.has_room(who));
             let right = match &mut spent {
                 Some(spent) if spent.refused == REFUSED => continue,
                 // It has done nothing wrong now, so this does not count as a mistake.
-                Some(_) if is_full => {
+                Some(_) if is_full && adds(&act, game) => {
                     self.heard.tell(tick.0, name, full(), told);
                     continue;
                 }
@@ -343,9 +342,9 @@ impl Code {
                     let advise = FOR_AUTHORS && self.heard.is_quiet(tick.0, name);
                     spent.check(&act, game, base, &mut site, advise)
                 }
-                None => Ok(Adds::Nothing),
+                None => Ok(None),
             };
-            let done = right.and_then(|adds| {
+            let done = right.and_then(|written| {
                 work.done.did.acts.push((who, act.clone()));
                 let made = match act {
                     Act::Tell(text) => {
@@ -354,15 +353,20 @@ impl Code {
                     }
                     act => apply(act, name, game, base, told, &mut work.sent)?,
                 };
-                Ok(match adds {
-                    Adds::Nothing => None,
-                    Adds::Entity(parts) => Some((made, 0, parts)),
-                    Adds::To { at, path, before } => Some((at, before, parts_of(game, &path))),
-                })
+                Ok((written, made))
             });
             if let Some((_, live)) = self.live.as_mut().filter(|_| !played) {
-                if let Ok(Some((at, before, now))) = done {
-                    live.grew(who, at, before, now);
+                if let Ok((written, made)) = &done {
+                    if let Some(written) = written {
+                        live.grew(who, Grown { now: held(game, &written.path), ..written.clone() });
+                    }
+                    let world = game.world().filter(|_| made.is_some());
+                    let mut all = Vec::from_iter(*made);
+                    while let (Some(world), Some(one)) = (world, all.pop()) {
+                        all.extend(world.children(one));
+                        let now = held(world, &world.label(one)) + ENTITY;
+                        live.grew(who, Grown { at: Some(one), now, ..Grown::default() });
+                    }
                 }
                 live.took(who, began.elapsed());
             }
@@ -483,30 +487,43 @@ struct Spent {
     refused: usize,
 }
 
-/// What the state gets for good from an act.
-enum Adds {
-    Nothing,
-    /// So many parts, with a new entity.
-    Entity(usize),
-    /// What is at `path` changes, and had so many parts.
-    To {
-        at: Option<Entity>,
-        path: String,
-        before: usize,
-    },
+/// A part of the state that a mod has written, and how many parts it had and has, see [`held`].
+#[derive(Clone, Default)]
+pub(crate) struct Grown {
+    pub at: Option<Entity>,
+    /// Empty for a new entity.
+    pub path: String,
+    pub before: usize,
+    pub now: usize,
 }
-/// An entity takes a place, a name and an origin besides its components, which counts as so many parts.
-const ENTITY: usize = 16;
+/// A place for an entity counts as so many parts. With that all mods together can take about 60,000 of [`ENTITIES`], and
+/// the game keeps the others.
+const ENTITY: usize = 64;
+
+/// Whether the state could have more after this than before.
+fn adds(act: &Act, game: &dyn AnyGame) -> bool {
+    fn parts(value: &Value) -> usize {
+        1 + match value {
+            Value::Array(all) => all.iter().map(parts).sum(),
+            Value::Object(all) => all.iter().map(|(key, one)| key.len() / 64 + parts(one)).sum(),
+            Value::String(text) => text.len() / 64,
+            _ => 0,
+        }
+    }
+    match act {
+        Act::Spawn { .. } => true,
+        Act::Write { path, value } => {
+            let mut left = parts(value);
+            weigh(game, path, &mut left);
+            left > 0
+        }
+        _ => false,
+    }
+}
 
 fn full() -> Fault {
     Fault::new("it has added so much to the state that it may add nothing more for now")
         .fix("remove what it has added and nobody needs, and make its texts and lists shorter")
-}
-
-fn parts_of(game: &dyn AnyGame, path: &str) -> usize {
-    let mut left = usize::MAX;
-    weigh(game, path, &mut left);
-    usize::MAX - left
 }
 
 impl Spent {
@@ -522,14 +539,14 @@ impl Spent {
         base: &Base,
         site: &mut Option<Site>,
         advise: bool,
-    ) -> Result<Adds> {
+    ) -> Result<Option<Grown>> {
         match act {
             Act::Send(command) => game.check_command(command, reader(base))?,
             Act::Write { path, .. } => {
                 return self.write(path.trim_matches('/'), game, site.get_or_insert_with(|| world_at(game)), advise);
             }
             Act::Spawn { prefab, .. } => {
-                let (world, before) = (world(game)?, self.parts);
+                let world = world(game)?;
                 // Whoever makes it says what is wrong with it.
                 let count = base.scenes.entities_of(world.types(), prefab, &mut self.parts).unwrap_or(0);
                 if world.len() + count > ENTITIES {
@@ -538,7 +555,6 @@ impl Spent {
                 }
                 self.moves(count)?;
                 self.has_parts()?;
-                return Ok(Adds::Entity(before - self.parts + count * ENTITY));
             }
             Act::Remove { entity } => {
                 let world = world(game)?;
@@ -560,7 +576,7 @@ impl Spent {
             }
             Act::Play { .. } | Act::Tell(_) => {}
         }
-        Ok(Adds::Nothing)
+        Ok(None)
     }
 
     fn moves(&mut self, count: usize) -> Result<()> {
@@ -571,7 +587,7 @@ impl Spent {
         Ok(())
     }
 
-    fn write(&mut self, path: &str, game: &dyn AnyGame, site: &Site, advise: bool) -> Result<Adds> {
+    fn write(&mut self, path: &str, game: &dyn AnyGame, site: &Site, advise: bool) -> Result<Option<Grown>> {
         // Nothing at all is the whole state.
         let keys: Vec<&str> = path.split('/').filter(|_| !path.is_empty()).collect();
         site.check()?;
@@ -593,10 +609,9 @@ impl Spent {
                 (Some(found?), keys[..own.len() + 2].iter().map(|key| key.len() + 1).sum::<usize>() - 1)
             }
         };
-        let left = self.parts;
         weigh(game, &path[..whole], &mut self.parts);
         self.has_parts()?;
-        Ok(Adds::To { at, path: path[..whole].to_owned(), before: left - self.parts })
+        Ok(Some(Grown { at, path: path[..whole].to_owned(), before: held(game, &path[..whole]), now: 0 }))
     }
 
     fn has_parts(&self) -> Result<()> {

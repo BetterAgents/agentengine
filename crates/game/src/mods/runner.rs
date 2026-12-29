@@ -1,6 +1,6 @@
 //! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
-use super::code::{Broken, FOR_AUTHORS, Keeps, Live, REFUSED, Wrong};
+use super::code::{Broken, FOR_AUTHORS, Grown, Keeps, Live, REFUSED, Wrong};
 use super::reads::{Place, at, gather};
 use super::rights::{Rights, Site, digest, world_at};
 use super::share::{Share, WINDOW};
@@ -71,7 +71,7 @@ impl Net {
     /// At the end of each tick. The slowest one, if all have taken too much for too long.
     fn turn(&mut self) -> Option<usize> {
         let all: Duration = self.took.iter().map(|[now, _]| *now).sum();
-        self.took.iter_mut().for_each(|[now, sum]| *sum += std::mem::take(now));
+        self.took.iter_mut().for_each(|[now, sum]| *sum += std::mem::take(now).min(Self::HICCUP));
         self.excess = (self.excess + all.min(Self::HICCUP)).saturating_sub(Self::MOST);
         let is_long = self.excess > Self::LONG;
         let most = (0..self.took.len()).max_by_key(|who| self.took[*who][1]).filter(|_| is_long);
@@ -91,6 +91,9 @@ struct Program {
     settings: Map<String, Value>,
     wasm: Arc<[u8]>,
 }
+
+/// An entity and one of its components, or a path outside of the world. Without either it is the entity itself.
+type Made = (Option<Entity>, String);
 
 struct One {
     name: String,
@@ -125,8 +128,8 @@ struct One {
     /// By how much the state may still grow, see [`Share::store`]. An act can take it below 0.
     store: i64,
     /// What each entity has from this mod, and the state outside of them, and where the search for those that are gone goes on.
-    made: BTreeMap<Option<Entity>, usize>,
-    swept: Option<Option<Entity>>,
+    made: BTreeMap<Made, usize>,
+    swept: Option<Made>,
     /// The window after the last one in which somebody has looked for a name that it could have meant.
     advised: u64,
 }
@@ -354,9 +357,9 @@ impl Live for Runner {
         self.mods.get(usize::from(who)).is_none_or(|one| one.store > 0)
     }
 
-    fn grew(&mut self, who: u8, at: Option<Entity>, before: usize, now: usize) {
+    fn grew(&mut self, who: u8, what: Grown) {
         if let Some(one) = self.mods.get_mut(usize::from(who)) {
-            one.grew(at, before, now);
+            one.grew(what);
         }
     }
 
@@ -646,20 +649,26 @@ impl One {
     }
 
     /// Whoever writes a text shorter gets back what it took before, but nothing for what the game has made.
-    fn grew(&mut self, at: Option<Entity>, before: usize, now: usize) {
-        let made = self.made.entry(at).or_default();
-        let after = (*made + now).saturating_sub(before);
-        self.store += *made as i64 - after as i64;
-        *made = after;
+    fn grew(&mut self, Grown { at, path, before, now }: Grown) {
+        let key = (at, path);
+        let made = self.made.get(&key).copied().unwrap_or(0);
+        let after = (made + now).saturating_sub(before);
+        self.store += made as i64 - after as i64;
+        if after > 0 {
+            self.made.insert(key, after);
+        } else {
+            self.made.remove(&key);
+        }
     }
 
     /// Give back what was in entities that are gone, whoever has removed them.
     fn sweep(&mut self, world: &World) {
-        let from = self.swept.map_or(Bound::Unbounded, Bound::Excluded);
-        let some: Vec<_> = self.made.range((from, Bound::Unbounded)).take(SWEPT).map(|(at, _)| *at).collect();
-        self.swept = some.last().copied().filter(|_| some.len() == SWEPT);
-        for at in some.into_iter().filter(|at| at.is_some_and(|at| !world.contains(at))) {
-            self.store += self.made.remove(&at).unwrap_or(0) as i64;
+        let from = self.swept.take().map_or(Bound::Unbounded, Bound::Excluded);
+        let some: Vec<_> =
+            self.made.range((from, Bound::Unbounded)).take(SWEPT).map(|(made, _)| made.clone()).collect();
+        self.swept = some.last().filter(|_| some.len() == SWEPT).cloned();
+        for made in some.into_iter().filter(|(at, _)| at.is_some_and(|at| !world.contains(at))) {
+            self.store += self.made.remove(&made).unwrap_or(0) as i64;
         }
     }
 

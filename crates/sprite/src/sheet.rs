@@ -347,9 +347,7 @@ impl From<&str> for Frames {
             match (part.parse::<u32>(), range) {
                 (Ok(number), _) => list.push(Frame::Number(number)),
                 // Nobody means more, and a typing error should not fill the memory.
-                (_, Some((a, b))) if a.abs_diff(b) as usize + list.len() > 100_000 => {
-                    list.push(Frame::Name(part.to_owned()))
-                }
+                (_, Some((a, b))) if a.abs_diff(b) > 100_000 => list.push(Frame::Name(part.to_owned())),
                 (_, Some((a, b))) if a <= b => list.extend((a..=b).map(Frame::Number)),
                 (_, Some((a, b))) => list.extend((b..=a).rev().map(Frame::Number)),
                 _ => list.push(Frame::Name(part.to_owned())),
@@ -362,9 +360,6 @@ impl From<&str> for Frames {
 impl Reflect for Frames {
     fn to_value(&self) -> Value {
         self.0.iter().map(Reflect::to_value).collect()
-    }
-    fn text_bytes(&self) -> usize {
-        size_of_val(&*self.0)
     }
     fn to_save(&self) -> Value {
         self.to_value()

@@ -428,9 +428,12 @@ impl Reflect for Cells {
         let (at, rows) = self.rows();
         json!({ "at": at, "rows": rows })
     }
-    /// A quarter of a byte for each cell, as a copy shares the chunks.
-    fn text_bytes(&self) -> usize {
-        self.spread(None).saturating_mul((SIDE * SIDE / 4) as usize)
+    /// A copy shares the chunks, and each cell between them is looked at when it is shown or saved.
+    fn more_bytes(&self, shared: bool) -> usize {
+        let names: usize = self.terrain_names().map(|name| size_of::<(String, u64)>() + name.len()).sum();
+        let (cells, chunks) = (self.spread(None).saturating_mul((SIDE * SIDE) as usize), size_of_val(&self.chunks));
+        let chunks = chunks + self.chunks.len() * size_of::<Chunk>();
+        names.saturating_add(if shared { cells.saturating_add(chunks) } else { cells / 4 })
     }
     fn to_save(&self) -> Value {
         self.to_value()
@@ -626,7 +629,7 @@ mod tests {
             let is_new = write(&mut cells, "4,4", json!(format!("ground{n}"))).is_ok();
             assert_eq!(is_new, n < TERRAINS, "{n}");
         }
-        assert!(cells.text_bytes() > 100 * 64);
+        assert!(cells.more_bytes(false) > 100 * 64);
     }
 
     #[test]

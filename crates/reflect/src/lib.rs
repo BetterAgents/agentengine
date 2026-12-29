@@ -20,7 +20,9 @@ pub use diff::{Change, brief, diff};
 pub use fields::{Group, same_name, whole};
 #[doc(hidden)]
 pub use fields::{hash_added, says_something};
-pub use look::{find, find_within, fits, meant, outline, state_hash, variant, weigh, write, write_value, write_with};
+pub use look::{
+    find, find_within, fits, held, meant, outline, state_hash, variant, weigh, write, write_value, write_with,
+};
 pub use reader::{Problem, Reader, exact};
 pub use roles::{LeftOut, Marked};
 pub use serde_json::{self, Map, Value, json};
@@ -85,9 +87,10 @@ pub trait Reflect: Send + Sync {
     fn each_part(&self, _visit: &mut dyn FnMut(Part<'_>)) {}
 
     /// How many bytes a value without parts holds besides itself, such as the letters of a text. Whoever counts parts for
-    /// a limit, as [`weigh`] does, counts them too.
-    fn text_bytes(&self) -> usize {
-        0
+    /// a limit, as [`weigh`] does, counts them too. Without an implementation of its own it is what it shows as JSON. A
+    /// type that holds more than it shows has to say so, with `shared` also what its copies have in common.
+    fn more_bytes(&self, shared: bool) -> usize {
+        if self.part_kind() == Kind::Leaf { self.to_value().more_bytes(shared) } else { 0 }
     }
 
     /// Visit what shows itself as a whole, such as the worlds of a game, to connect them to other files.

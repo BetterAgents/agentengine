@@ -22,18 +22,28 @@ pub fn find_within(root: &dyn Reflect, path: &str, left: &mut usize) -> Option<V
 /// text, down to 0. So whoever has a limit knows
 /// before it reads or changes a large part.
 pub fn weigh(root: &dyn Reflect, path: &str, left: &mut usize) -> bool {
-    fn down(item: &dyn Reflect, keys: &[&str], visit: &mut dyn FnMut(&dyn Reflect)) {
-        match keys.split_first() {
-            None => visit(item),
-            Some((key, rest)) => _ = item.with_part(key, &mut |part| down(part, rest, visit)),
-        }
+    down(root, &split(path), &mut |item| count(item, false, left))
+}
+
+/// The same without a limit, and with what copies share: how much a program holds of what is at `path`. A long name of
+/// its place counts too. 0 if there is nothing.
+pub fn held(root: &dyn Reflect, path: &str) -> usize {
+    let mut left = usize::MAX;
+    if down(root, &split(path), &mut |item| count(item, true, &mut left)) {
+        left -= path.rsplit('/').next().map_or(0, str::len) / 64;
     }
-    let mut is_there = false;
-    down(root, &split(path), &mut |item| {
-        is_there = true;
-        count(item, left);
-    });
-    is_there
+    usize::MAX - left
+}
+
+/// Visit what is there without a word if it is not.
+fn down(item: &dyn Reflect, keys: &[&str], visit: &mut dyn FnMut(&dyn Reflect)) -> bool {
+    let Some((key, rest)) = keys.split_first() else {
+        visit(item);
+        return true;
+    };
+    let mut found = false;
+    item.with_part(key, &mut |part| found = down(part, rest, visit));
+    found
 }
 
 /// A value without its `transient` fields.
@@ -62,13 +72,13 @@ fn lasting(item: &dyn Reflect) -> Value {
     }
 }
 
-fn count(item: &dyn Reflect, left: &mut usize) {
-    *left = left.saturating_sub(1 + item.text_bytes() / 64);
+fn count(item: &dyn Reflect, shared: bool, left: &mut usize) {
+    *left = left.saturating_sub(1 + item.more_bytes(shared) / 64);
     if *left > 0 && item.part_kind() != Kind::Leaf {
         item.each_part(&mut |part| {
             if *left > 0 {
                 *left = left.saturating_sub(part.key.len() / 64);
-                count(part.item, left);
+                count(part.item, shared, left);
             }
         });
     }
@@ -173,7 +183,7 @@ impl Walk<'_> {
     fn go(&mut self, item: &dyn Reflect, keys: &[&str], at: &str, starred: bool) -> Result<()> {
         let Some((key, rest)) = keys.split_first() else {
             if let Some(left) = &mut self.left {
-                count(item, left);
+                count(item, false, left);
                 if **left == 0 {
                     return Ok(());
                 }
