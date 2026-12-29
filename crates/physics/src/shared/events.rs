@@ -120,7 +120,7 @@ pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
 
 impl PhysicsHooks for Rules<'_> {
     fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
-        (!passes(self.1, context)).then(SolverFlags::default)
+        (!passes(self.1, context) && !rises_through(context, self.0.dt)).then(SolverFlags::default)
     }
 
     fn filter_intersection_pair(&self, context: &PairFilterContext) -> bool {
@@ -158,12 +158,17 @@ impl PhysicsHooks for Rules<'_> {
     }
 }
 
+/// Only limbs look ahead, see `configure_limb`.
+pub(super) fn is_limb(body: &RigidBody) -> bool {
+    body.soft_ccd_prediction() > 0.
+}
+
 /// Whether contacts of a limb lie ahead of it, but not on its way. Rapier makes one with anything that the box
 /// around the limb sweeps over, which would stop it in the air as it passes an edge.
 fn passes_by(context: &ContactModificationContext, step: &IntegrationParameters) -> bool {
     let body = |handle: Option<RigidBodyHandle>| handle.and_then(|handle| context.bodies.get(handle));
     let (one, other) = (body(context.rigid_body1), body(context.rigid_body2));
-    if ![one, other].iter().flatten().any(|body| body.soft_ccd_prediction() > 0.) {
+    if ![one, other].iter().flatten().any(|body| is_limb(body)) {
         return false;
     }
     let ModifiableContacts::Rigid(part) = &context.contacts else { return false };
@@ -179,6 +184,22 @@ fn passes_by(context: &ContactModificationContext, step: &IntegrationParameters)
     let options = ShapeCastOptions { max_time_of_impact: step.dt, ..Default::default() };
     let (v, w) = (speed(one, next.anchor1), speed(other, next.anchor2));
     matches!(cast_shapes(a.position(), v, a.shape(), b.position(), w, b.shape(), options), Ok(None))
+}
+
+/// Whether a fast limb comes through a one-way platform from below. Rapier's sweep for fast bodies knows only the
+/// filter of pairs. It would hold this limb back for a step while its neighbours go on.
+fn rises_through(context: &PairFilterContext, step: f32) -> bool {
+    let rises = |platform: ColliderHandle, limb: ColliderHandle| {
+        let (platform, limb) = (context.colliders.get(platform)?, context.colliders.get(limb)?);
+        let up = one_way(platform)?;
+        let body = context.bodies.get(limb.parent()?).filter(|body| is_limb(body))?;
+        let ground =
+            platform.parent().and_then(|body| context.bodies.get(body)).map_or(Vector::ZERO, RigidBody::linvel);
+        // Rapier sweeps what moves more than half its thickness in a step.
+        Some((body.linvel() - ground).dot(up) * step > 0.5 * limb.shape().ccd_thickness())
+    };
+    let (a, b) = (context.collider1, context.collider2);
+    rises(a, b).or_else(|| rises(b, a)).unwrap_or(false)
 }
 
 impl Physics {
@@ -288,7 +309,7 @@ impl State {
     fn looks_ahead(&self, pair: &ContactPair) -> bool {
         let ahead = |handle| {
             let body = self.colliders.get(handle).and_then(|solid| self.bodies.get(solid.parent()?));
-            body.is_some_and(|body| body.soft_ccd_prediction() > 0.)
+            body.is_some_and(is_limb)
         };
         ahead(pair.collider1) || ahead(pair.collider2)
     }
@@ -299,7 +320,6 @@ impl State {
     }
 
     /// They were together before the step, or came together in it.
-    /// Contacts with the parts of a compound or a mesh are merged for the solver.
     fn meets(&self, pair: &ContactPair, near: f32) -> bool {
         let solid = pair.solver_manifolds().iter().filter(|part| !part.data.solver_contacts.is_empty());
         solid.flat_map(|part| &part.points).any(|point| point.dist <= near || point.data.impulse > 0.)
@@ -307,7 +327,7 @@ impl State {
 
     fn limb_events(&mut self, near: f32, events: &mut Vec<Event>) {
         let limbs = self.islands.active_bodies().filter_map(|handle| self.bodies.get(handle));
-        let limbs = limbs.filter(|body| body.soft_ccd_prediction() > 0.).flat_map(|body| body.colliders());
+        let limbs = limbs.filter(|body| is_limb(body)).flat_map(|body| body.colliders());
         let mut changed = BTreeMap::new();
         for pair in limbs.flat_map(|&solid| self.narrow.contact_pairs_with(solid)) {
             let key = key(pair.collider1, pair.collider2);
@@ -336,8 +356,8 @@ impl State {
         let ahead = self.looks_ahead(pair);
         let mut touch = Touch::of(owner(one), owner(other), false);
         let mut deepest = f32::INFINITY;
-        let parts = if ahead { pair.solver_manifolds() } else { pair.manifolds() };
-        for manifold in parts.iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
+        // Rapier merges the parts of a mesh, of heights or of a compound. Then only the merged ones have contacts.
+        for manifold in pair.solver_manifolds().iter().filter(|manifold| !manifold.data.solver_contacts.is_empty()) {
             for point in &manifold.points {
                 // From before the step a limb can have come a long way.
                 let gap = if ahead { gap_now(one, other, manifold, point) } else { point.dist };

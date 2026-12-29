@@ -1,6 +1,7 @@
 //! Takes over what the game has changed in the world: compares each entity with how it was last
 //! seen. Nothing here may depend on more than the two, so that a loaded save goes on in the same way.
 use super::dim::*;
+use super::events::is_limb;
 use super::physics::{Link, Outfit, Physics, State};
 use super::shape::{build, is_near, scaled};
 use super::{Body, Character, Collider, Joint, PreparedColliders, Shape};
@@ -603,7 +604,7 @@ impl Physics {
             if grouped {
                 filter_pairs(solid, true);
             }
-            if rigid.is_some_and(|rigid| state.bodies[rigid].soft_ccd_prediction() > 0.) {
+            if rigid.is_some_and(|rigid| is_limb(&state.bodies[rigid])) {
                 solid.set_active_hooks(solid.active_hooks() | ActiveHooks::MODIFY_SOLVER_CONTACTS);
             }
         }
