@@ -961,3 +961,55 @@ fn a_walk_under_trees_keeps_the_bake_when_the_nearest_lamp_changes() {
     let again = stage.still.field.as_ref().unwrap().plan.as_ref().unwrap().as_ref().unwrap();
     assert_eq!(again.grids, field.grids);
 }
+
+#[test]
+fn probe_ray_cost_counts_each_shared_pass_once() {
+    let pass = |name: &str, ms| (name.to_owned(), std::time::Duration::from_millis(ms));
+    let mut passes = vec![pass("whole", 30), pass("solid", 7)];
+    assert_eq!(ray_cost(&passes), None);
+    passes.extend([pass("trace probes", 3), pass("probe shadows", 2), pass("exclude probes", 1)]);
+    passes.extend([pass("measure blockers", 1), pass("light blockers", 2), pass("bounce blockers", 4)]);
+    assert_eq!(ray_cost(&passes), Some(13.));
+}
+
+#[test]
+fn probe_layers_split_mixed_meshes_and_keep_children_of_a_marked_wall() {
+    let mut world = World::new();
+    let [still, moving, wall, child, lamp, grid] =
+        ["still", "moving", "wall", "child", "lamp", "grid"].map(|name| world.spawn(name));
+    for (i, id) in [still, moving, wall, child].into_iter().enumerate() {
+        world.with(id, Mesh::cube(1.)).with(id, at(i as f32, 0., 0.));
+    }
+    world.with(moving, Movable).with(wall, crate::BlocksLight::default());
+    world.attach(child, Some(wall)).unwrap();
+    world.with(grid, Probes::default());
+    world.with(lamp, Movable).with(lamp, Light::lamp(Color::WHITE, 1., 4.));
+    let mut stage = crate::stage::Stage::default();
+    let library = crate::library::Library::new(Default::default());
+    for on in [false, true, false, true] {
+        let sky = Sky { rays: Some(crate::Rays { probes: on, ..Default::default() }), ..Default::default() };
+        stage.sync((&world, &sky), &Places::default(), 1., &[], &library, true);
+        let (mut baked, mut live, mut lights) = (Vec::new(), Vec::new(), 0);
+        stage.scene.visit(LAYER, |id, node, _| {
+            let mover = stage.scene.probe_mover(id);
+            if let Content::MultiMesh(copies) = &node.content {
+                for copy in &copies.instances {
+                    let x = copy.transform.origin.x as i32;
+                    if mover {
+                        live.push(x);
+                    } else {
+                        baked.push(x);
+                    }
+                }
+            } else if matches!(node.content, Content::Light(_)) {
+                assert!(mover);
+                lights += 1;
+            }
+        });
+        live.sort_unstable();
+        assert_eq!(baked, [0]);
+        // The wall is at 2. Its child is at 2 + 3.
+        assert_eq!(live, if on { vec![1, 5] } else { vec![] });
+        assert_eq!(lights, usize::from(on));
+    }
+}

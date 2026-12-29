@@ -15,9 +15,6 @@ impl Pending for Sky {
             if rays.mirrors {
                 tell("sky.rays.mirrors");
             }
-            if rays.probes {
-                tell("sky.rays.probes");
-            }
             if rays.sun {
                 tell("sky.rays.sun");
             }
