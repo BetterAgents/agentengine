@@ -28,6 +28,11 @@ pub struct Heard {
     pub distance: Option<f64>,
 }
 
+/// Whether a sound with this range is as loud wherever one is.
+pub fn is_everywhere(range: Option<f32>) -> bool {
+    range.is_some_and(|range| range <= 0.)
+}
+
 /// How far a sound carries in space if nobody says so.
 const RANGE: f32 = 40.;
 
@@ -49,7 +54,7 @@ impl Ear {
     /// What the mixer has to know about the place of a sound. `None` for one that is as loud everywhere.
     pub fn spatial(&self, sound: &Sound) -> Option<Spatial> {
         let range = sound.range;
-        if range.is_some_and(|range| range <= 0.) {
+        if is_everywhere(range) {
             return None;
         }
         // However near it is, it is no louder than recorded.

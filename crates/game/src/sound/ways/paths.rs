@@ -4,8 +4,9 @@ use super::doors::Choice;
 use super::obstacles::Obstacles;
 use super::{Doors, Finder, Route};
 use crate::game::{Place, Sound};
-use crate::sound::far::Mesh;
+use crate::sound::far::{Mesh, Trail};
 use crate::sound::gaps::Gaps;
+use crate::sound::motion::Motion;
 use crate::sound::rays::Rays;
 use crate::sound::space::{ABOVE, ASIDE, Box3, Measured, solid};
 use crate::sound::{Around, Ear, EchoMode, Hearing, SoundSource};
@@ -13,6 +14,7 @@ use agentengine_audio::Air;
 use agentengine_core::{Aabb, Vec3};
 use agentengine_reflect::Wall;
 use agentengine_world::{Entity, Transform, Transform2, World};
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 /// Lazily allocated in a session, also usable by the offline speaker.
@@ -34,7 +36,7 @@ pub(in crate::sound) enum Listener {
 #[derive(Default)]
 pub struct Paths {
     pub doors: Doors,
-    mesh: Mesh,
+    pub(in crate::sound) mesh: Mesh,
     tracks: Vec<Track>,
     picture: u64,
     next: usize,
@@ -63,6 +65,8 @@ pub struct Paths {
 /// this picture, `air` follows it over the same 90 ms as the old wall.
 #[derive(Default)]
 pub struct Track {
+    /// The number of a delayed play, whose sound can leave its source.
+    play: Option<u32>,
     by: Option<Entity>,
     place: Place,
     follows: bool,
@@ -74,6 +78,11 @@ pub struct Track {
     proven: bool,
     choice: Choice,
     gaps: Gaps,
+    trail: Trail,
+    /// Whether the route comes from the walking mesh.
+    pub via_mesh: bool,
+    /// Whether somebody still looks for a way, so that the wall is not the last word.
+    pub waits: bool,
     pub wall: f32,
     pub route: Option<Route>,
     pub air: Air,
@@ -103,6 +112,17 @@ impl Paths {
         self.tracks.iter().find(|track| track.matches(sound))
     }
 
+    /// The same for a play. The answers have the order of the question, so the
+    /// next one is nearly always at `next`.
+    pub(in crate::sound) fn get_play(&self, sound: &Sound, play: Option<u32>, next: &mut usize) -> Option<&Track> {
+        let fits = |track: &Track| track.play == play && track.matches(sound);
+        if !self.tracks.get(*next).is_some_and(fits) {
+            *next = self.tracks.iter().position(fits)?;
+        }
+        *next += 1;
+        self.tracks.get(*next - 1)
+    }
+
     #[cfg(feature = "voice")]
     pub(in crate::sound) fn forget(&mut self, by: Option<Entity>) {
         self.tracks.retain(|track| track.by != by);
@@ -128,6 +148,7 @@ impl Paths {
             && self.poses == poses(around)
             && places.eq(self.preview.iter().copied())
             && self.doors.matches(&ask, &around.rooms())
+            && self.mesh.fresh(&ask)
             && self.obstacles.matches(&ask)
     }
 
@@ -147,25 +168,36 @@ impl Paths {
             track.direct = None;
             track.choice = Choice::default();
             track.gaps = Gaps::default();
+            track.trail = Trail::default();
             track.route = None;
         }
     }
 
-    /// Cover the straight lines, the largest unmarked detour and the marks in
-    /// range. A cached gap may still be a quarter metre from the new endpoints.
-    fn walls(&mut self, ask: &Rays, ear: Vec3, range: f32, echo: bool) {
-        if !ask.physics || self.tracks.is_empty() && !echo {
-            return;
-        }
+    /// Cover the straight lines, the largest unmarked detour, the ways over
+    /// the mesh and the marks in range. A cached gap may still be a quarter
+    /// metre from the new endpoints.
+    fn area(&self, ask: &Rays, ear: Vec3, range: f32, echo: bool) -> Aabb {
         let mut area = Aabb::new(ear, Vec3::ZERO);
+        let mut trails = None;
         if !self.tracks.is_empty() {
             for track in &self.tracks {
                 area = area.expand(track.at);
+                trails = trails.into_iter().chain(track.trail.area()).reduce(Aabb::merge);
             }
             let margin = ASIDE[ASIDE.len() - 1].max(ABOVE[ABOVE.len() - 1]) + 0.25;
             area = area.grow(margin * f64::from(ask.metre));
         }
-        let area = self.doors.area(area, ear, range, echo);
+        if let Some(trails) = trails {
+            area = area.merge(trails);
+        }
+        self.doors.area(area, ear, range, echo)
+    }
+
+    fn walls(&mut self, ask: &Rays, ear: Vec3, range: f32, echo: bool) {
+        if !ask.physics || self.tracks.is_empty() && !echo {
+            return;
+        }
+        let area = self.area(ask, ear, range, echo);
         let changes = self.obstacles.changes(ask, area);
         if changes.is_empty() {
             return;
@@ -178,20 +210,23 @@ impl Paths {
                 track.direct = None;
             }
             track.gaps.invalidate(&changes);
+            track.trail.invalidate(&changes);
         }
     }
 
     /// Ask about all starts and updates together. A glide of one gives the
     /// instantaneous answer for inspection without a speaker.
     pub fn work<'a>(&mut self, ask: &Rays, rooms: &[Box3], sounds: impl Iterator<Item = &'a Sound>, glide: f32) {
-        self.work_at(ask, rooms, sounds, glide, Listener::Scene);
+        self.work_plays(ask, rooms, sounds.map(|sound| (sound, None, None)), glide, Listener::Scene);
     }
 
-    pub(in crate::sound) fn work_at<'a>(
+    /// The same for plays. The last value is for one that is still on its way:
+    /// the place that its first sample left, wherever the source is by now.
+    pub(in crate::sound) fn work_plays<'a>(
         &mut self,
         ask: &Rays,
         rooms: &[Box3],
-        sounds: impl Iterator<Item = &'a Sound>,
+        sounds: impl Iterator<Item = (&'a Sound, Option<u32>, Option<Place>)>,
         glide: f32,
         listener: Listener,
     ) {
@@ -225,8 +260,13 @@ impl Paths {
         // A reused entity slot has a different generation.
         let mut count = 0;
         let mut range = 0f32;
-        for sound in sounds {
-            let Some(source) = around.ear.spatial(sound) else { continue };
+        for (sound, play, from) in sounds {
+            let heard = match from {
+                None => Motion::sounding(around, sound, self.head),
+                Some(from) if from == sound.place => Cow::Borrowed(sound),
+                Some(from) => Cow::Owned(Motion::elsewhere(sound, from)),
+            };
+            let Some(source) = around.ear.spatial(&heard) else { continue };
             let at = source.position;
             let far = match around.ear {
                 Ear::Flat { height, .. } => sound.range.unwrap_or(height * 1.5),
@@ -235,14 +275,16 @@ impl Paths {
             let reach = far / ask.metre;
             // The camera controls the mixer's distance falloff. A separate
             // hearing.ear changes the walls and rooms, not that falloff.
-            if !reach.is_finite() || reach <= 0. || !at.is_finite() || around.ear.hears(sound).loud <= 0. {
+            if !reach.is_finite() || reach <= 0. || !at.is_finite() || around.ear.hears(&heard).loud <= 0. {
                 continue;
             }
             let rest = &self.tracks[count..];
-            let exact = rest.iter().position(|old| old.matches(sound));
+            let exact = rest.iter().position(|old| old.play == play && (play.is_some() || old.matches(sound)));
             let previous = exact.or_else(|| {
-                if sound.follows && sound.by.is_some() {
-                    rest.iter().position(|old| old.follows && sound.by == old.by && old.range == sound.range)
+                if play.is_none() && sound.follows && sound.by.is_some() {
+                    rest.iter().position(|old| {
+                        old.play.is_none() && old.follows && sound.by == old.by && old.range == sound.range
+                    })
                 } else {
                     None
                 }
@@ -255,6 +297,9 @@ impl Paths {
                 self.tracks.swap(count, last);
             }
             let track = &mut self.tracks[count];
+            track.play = play;
+            // Nothing has to glide before somebody hears it.
+            track.started &= from.is_none();
             (track.by, track.place, track.range) = (sound.by, sound.place, sound.range);
             track.follows = sound.follows;
             (track.at, track.reach) = (at, reach);
@@ -341,6 +386,7 @@ impl Paths {
             );
             if track.wall == 0. {
                 track.gaps = Gaps::default();
+                track.trail = Trail::default();
             } else if !track.marked
                 && let Some(wall) = wall
             {
@@ -430,11 +476,20 @@ impl Paths {
         // 3. The unmarked edges, then the walking mesh. A search stopped in
         // mid-leg continues next picture, starting with the next waiting sound.
         let mut next = self.gap;
-        let mut far = 0;
+        self.mesh = Mesh::default();
+        // A known way over the mesh needs only its two ends. Check them
+        // before new searches can use up the rays.
+        for track in &mut self.tracks {
+            if track.route.is_none() && track.trail.is_open() {
+                self.mesh.route(ask, &mut track.trail, ear, track.at, track.reach);
+            }
+        }
         for n in 0..count {
             let index = (self.gap + n) % count;
             let track = &mut self.tracks[index];
             let mut path = track.route.take();
+            track.via_mesh = false;
+            let mut asked = false;
             // Spend only spare approach rays on the precise edge of a
             // shutter. All voices have had their ordinary turn by now.
             if track.marked && ask.physics {
@@ -447,17 +502,17 @@ impl Paths {
                 if track.marked {
                     track.gaps.behind(wall, ear, track.at, flat);
                 }
-                let before = ask.remaining();
+                let (before, searches) = (ask.remaining(), self.mesh.searches);
                 path = track.gaps.routes(&ask.share(96), ear, track.at, track.reach);
-                if track.marked && path.as_ref().is_some_and(|way| self.doors.crosses_closed(track.at, way)) {
-                    path = None;
+                let closed = |way: &Route| track.marked && self.doors.crosses_closed(track.at, way);
+                let shut = path.as_ref().is_some_and(closed);
+                if shut || path.is_none() && (track.gaps.failed() || track.trail.is_open()) {
+                    asked = true;
+                    path = self.mesh.route(ask, &mut track.trail, ear, track.at, track.reach);
+                    path = path.filter(|way| !closed(way));
+                    track.via_mesh = path.is_some();
                 }
-                if path.is_none() && track.gaps.failed() && ask.remaining() > 0 && far < 2 {
-                    far += 1;
-                    next = index + 1;
-                    path = self.mesh.routes(ask, ear, track.at, track.reach);
-                }
-                if ask.remaining() < before {
+                if ask.remaining() < before || self.mesh.searches > searches {
                     next = index + 1;
                 }
             }
@@ -465,10 +520,22 @@ impl Paths {
             if let (Some(route), Some(factor)) = (&mut path, self.factor) {
                 (route.loss, route.treble) = super::loss(route.detour, route.open, factor);
             }
+            track.waits = path.is_none()
+                && ask.physics
+                && (track.direct.is_none()
+                    || track.marked && (!self.doors.measured(track.at) || legs.remaining() == 0)
+                    || track.gaps.needs_checks(ear, track.at)
+                    || asked && self.mesh.waits(&track.trail));
             track.route = path.map(|way| way.and_wall(track.wall, ask.metre));
             track.follow(glide);
         }
         self.gap = next;
+        if self.mesh.searches > 0 {
+            // A new way can reach outside the old box. Record those walls
+            // now, so that one removed before the next picture is seen.
+            let area = self.area(ask, ear, range, echo);
+            self.obstacles.changes(ask, area);
+        }
         self.rays = ask.spent.get();
     }
 }
