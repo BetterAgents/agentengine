@@ -196,11 +196,7 @@ pub fn mesh(model: &Model, materials: &[Material]) -> Result<Mesh> {
     let places = places(model);
     let joints = model.joints();
     let still: Vec<_> = joints.iter().map(|joint| places[joint.node as usize] * joint.inverse_bind).collect();
-    let weights: Vec<f32> = (0..model.nodes.len())
-        .filter_map(|node| model.nodes[node].mesh)
-        .filter_map(|mesh| Some(model.morph(mesh)?.weights.clone()))
-        .flatten()
-        .collect();
+    let weights: Vec<f32> = model.morphs.iter().flat_map(|m| m.weights.iter().copied()).collect();
     let skin = skin(model, materials)?;
     let figure = skin.figure();
     figure.pose(&still, &weights)?;
@@ -254,8 +250,13 @@ pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit:
     let mut bends: Vec<Bends> = Vec::new();
     // Small parts with one material become one surface.
     let mut open: HashMap<Option<u32>, usize> = HashMap::new();
-    let targets: usize = (0..model.nodes.len()).map(|node| model.targets_of(node as u32)).sum();
-    let mut first_target = 0;
+    // Rig and clip weights follow model.morphs, once per mesh even if several nodes show it.
+    let mut targets = 0;
+    let mut morphs = HashMap::new();
+    for morph in &model.morphs {
+        morphs.insert(morph.mesh, (targets, morph));
+        targets += morph.names.len();
+    }
     for (i, node) in model.nodes.iter().enumerate() {
         let Some(mesh) = node.mesh else { continue };
         let (skin, whole) = model.joints_of(i as u32);
@@ -264,7 +265,7 @@ pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit:
         let basis = (places[first.node as usize] * first.inverse_bind).basis;
         let mirrored = basis.determinant() < 0.;
         let scale = basis.get_scale().to_array().into_iter().fold(0., |a: f32, b| a.max(b.abs()));
-        let morph = model.morph(mesh);
+        let morph = morphs.get(&mesh).copied();
         if node.visible {
             for (k, source) in model.meshes[mesh as usize].surfaces.iter().enumerate() {
                 let (mut surface, mut own) =
@@ -283,9 +284,10 @@ pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit:
                 if joined {
                     open.insert(source.material, surfaces.len());
                 }
-                if let Some(morph) = morph {
-                    own.morphs = vec![Vec::new(); targets];
-                    for target in 0..morph.names.len().max(morph.weights.len()) {
+                // Even an unreferenced or hidden mesh has weights in the model's pose.
+                own.morphs.resize_with(targets, Vec::new);
+                if let Some((first_target, morph)) = morph {
+                    for target in 0..morph.names.len() {
                         own.morphs[first_target + target] = model.morph_offsets(morph, k, target);
                     }
                 }
@@ -293,7 +295,6 @@ pub fn skin_with(model: &Model, materials: &[Material], method: Skinning, limit:
                 bends.push(own);
             }
         }
-        first_target += model.targets_of(i as u32);
     }
     if surfaces.is_empty() {
         return Err(Fault::new("The model shows no mesh").fix("Export at least one visible mesh with it"));
@@ -541,6 +542,65 @@ pub fn lights(model: &Model) -> Vec<(usize, Transform3D, Light)> {
 #[cfg(doctest)]
 #[doc = include_str!("../Figures.md")]
 struct Figures;
+
+#[test]
+fn skin_morphs_follow_the_mesh_order_even_for_repeated_nodes() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":1},{"mesh":0},{"mesh":1}],
+        "meshes":[
+            {"weights":[0.25],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]},
+            {"weights":[0.5],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":1}]}]}],
+        "buffers":[{"uri":"points.bin","byteLength":72}],
+        "bufferViews":[{"buffer":0,"byteLength":72}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5126,"type":"VEC3","byteOffset":36,"count":3}]
+    }"#;
+    let points = [Vec3::ZERO, Vec3::UP, Vec3::BACK, Vec3::RIGHT, Vec3::RIGHT, Vec3::RIGHT];
+    let bytes: Vec<_> = points.into_iter().flat_map(Vec3::to_array).flat_map(f32::to_le_bytes).collect();
+    let model = agentengine_assets::read_gltf("pair.gltf", text, |_| Some(bytes.clone()))?.model;
+    let suit = skin(&model, &[])?;
+    assert_eq!(suit.targets(), 2);
+    let figure = suit.figure();
+    figure.pose(&[Transform3D::IDENTITY; 3], &[1., 2.])?;
+    let rest = mesh(&model, &[])?;
+    for (i, x) in [2., 1., 2.].into_iter().enumerate() {
+        assert!(figure.mesh().points(i).iter().all(|p| p.x == x));
+        assert!(rest.points(i).iter().all(|p| p.x == x / 4.));
+    }
+    Ok(())
+}
+
+#[test]
+fn skin_keeps_the_morph_slots_of_an_unreferenced_mesh() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0}],
+        "meshes":[
+            {"primitives":[{"attributes":{"POSITION":0}}]},
+            {"weights":[0.5],"primitives":[{"attributes":{"POSITION":0},"targets":[{"POSITION":0}]}]}],
+        "buffers":[{"uri":"points.bin","byteLength":36}],
+        "bufferViews":[{"buffer":0,"byteLength":36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}]
+    }"#;
+    let points = [Vec3::ZERO, Vec3::UP, Vec3::BACK];
+    let bytes: Vec<_> = points.into_iter().flat_map(Vec3::to_array).flat_map(f32::to_le_bytes).collect();
+    let mut model = agentengine_assets::read_gltf("pair.gltf", text, |_| Some(bytes.clone()))?.model;
+    for hidden in [false, true] {
+        if hidden {
+            model.nodes.push(agentengine_assets::Node { mesh: Some(1), visible: false, ..model.nodes[0].clone() });
+        }
+        let rest = mesh(&model, &[])?;
+        let suit = skin(&model, &[])?;
+        assert_eq!(suit.targets(), 1);
+        let figure = suit.figure();
+        figure.pose(&vec![Transform3D::IDENTITY; suit.joints()], &[1.])?;
+        assert_eq!(rest.points(0), suit.mesh().points(0));
+        assert_eq!(figure.mesh().points(0), rest.points(0));
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 pub(crate) mod tests;

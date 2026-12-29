@@ -101,8 +101,11 @@ impl Data {
 
 enum Build {
     // A command buffer that is merely dropped must never make a BLAS reusable.
-    Recorded(Weak<()>, Submission),
-    Compacting(Arc<AtomicBool>),
+    // Both keep the vertices that the GPU may still read, see `pending`.
+    Recorded(Weak<()>, Submission, Buffer),
+    Compacting(Arc<AtomicBool>, Buffer),
+    // wgpu orders no build after this copy, on any system. Use the original until it is done.
+    Copying(Blas, Arc<AtomicBool>),
     Compact,
 }
 
@@ -115,7 +118,7 @@ pub(super) struct Geometry {
 // Keep all inputs together until the combined BLAS and TLAS build.
 pub(super) struct Input {
     size: BlasTriangleGeometrySizeDescriptor,
-    positions: Buffer,
+    pub positions: Buffer,
     indices: Buffer,
     blas: Blas,
 }
@@ -141,8 +144,17 @@ impl Input {
 impl Geometry {
     pub fn usable(&self, graph: &Graph) -> bool {
         match &self.build {
-            Build::Recorded(recording, receipt) => receipt.submitted() || recording.ptr_eq(&graph.recording()),
+            Build::Recorded(recording, receipt, _) => receipt.submitted() || recording.ptr_eq(&graph.recording()),
             _ => true,
+        }
+    }
+
+    /// The vertices of a build that the GPU may not have finished. Known until
+    /// the compact size arrives, which it does only after the build.
+    pub fn pending(&self) -> Option<&Buffer> {
+        match &self.build {
+            Build::Recorded(_, _, input) | Build::Compacting(_, input) => Some(input),
+            Build::Copying(..) | Build::Compact => None,
         }
     }
 
@@ -161,8 +173,8 @@ impl Geometry {
             // override this with FORCE_OPAQUE on their instance.
             flags: AccelerationStructureGeometryFlags::empty(),
         };
-        let positions =
-            initialized(gpu, "ray positions", bytemuck::cast_slice(&data.positions), BufferUsages::BLAS_INPUT)?;
+        let usage = BufferUsages::BLAS_INPUT | BufferUsages::COPY_DST;
+        let positions = initialized(gpu, "ray positions", bytemuck::cast_slice(&data.positions), usage)?;
         let indices = initialized(gpu, "ray indices", bytemuck::cast_slice(&data.indices), BufferUsages::BLAS_INPUT)?;
         let blas = gpu.device.create_blas(
             &CreateBlasDescriptor {
@@ -173,23 +185,25 @@ impl Geometry {
             BlasGeometrySizeDescriptors::Triangles { descriptors: vec![size.clone()] },
         );
         gpu.check()?;
+        let build = Build::Recorded(graph.recording(), graph.submission(), positions.clone());
         inputs.push(Input { size, positions, indices, blas: blas.clone() });
         let shape = Arc::new(Shape { mesh: mesh.clone(), faces: data.faces, colors: data.colors });
-        Ok(Self { shape, blas, build: Build::Recorded(graph.recording(), graph.submission()) })
+        Ok(Self { shape, blas, build })
     }
 
     /// Request the compact size only after submission. Until the result is ready
-    /// every view can keep using the original. Neither step waits for the GPU.
-    pub fn compact(&mut self, gpu: &Gpu) -> Result<bool> {
-        if let Build::Recorded(_, receipt) = &self.build
+    /// every view can keep using the original, and also until the copy is done.
+    /// `copied` becomes true then. No step waits for the GPU.
+    pub fn compact(&mut self, gpu: &Gpu, copied: &Arc<AtomicBool>) -> Result<bool> {
+        if let Build::Recorded(_, receipt, input) = &self.build
             && receipt.submitted()
         {
             let failed = Arc::new(AtomicBool::new(false));
             let result = failed.clone();
             self.blas.prepare_compaction_async(move |ready| result.store(ready.is_err(), Ordering::Release));
-            self.build = Build::Compacting(failed);
+            self.build = Build::Compacting(failed, input.clone());
         }
-        if let Build::Compacting(failed) = &self.build {
+        if let Build::Compacting(failed, _) = &self.build {
             if failed.load(Ordering::Acquire) {
                 return Err(Fault::new("Cannot read the compact size of a ray mesh")
                     .fix("Reduce nearby geometry, update the graphics driver or leave out rays"));
@@ -199,7 +213,12 @@ impl Geometry {
             }
             let compact = gpu.queue.compact_blas(&self.blas);
             gpu.check()?;
-            self.blas = compact;
+            self.build = Build::Copying(compact, copied.clone());
+        }
+        if let Build::Copying(compact, done) = &self.build
+            && done.load(Ordering::Acquire)
+        {
+            self.blas = compact.clone();
             self.build = Build::Compact;
         }
         Ok(matches!(self.build, Build::Compact))
