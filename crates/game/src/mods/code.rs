@@ -54,7 +54,7 @@ pub(crate) trait Live: Send {
         Vec::new()
     }
     /// Whose code does not run, and why. None of them is there if the player has only not allowed it.
-    fn broken(&self) -> Option<&BTreeMap<String, String>> {
+    fn broken(&self) -> Option<&BTreeMap<String, Broken>> {
         None
     }
     /// Their files are new, and the state is the same.
@@ -67,6 +67,14 @@ pub(crate) trait Live: Send {
     fn keeps(&mut self) -> Vec<(u8, Vec<u8>)>;
     /// The game goes on from another state. This is what each had kept there, by its name.
     fn restore(&mut self, keeps: &Keeps);
+}
+
+/// Why the code of a mod does not run.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Broken {
+    pub why: String,
+    /// Which code that is. Empty if it could not be read.
+    pub digest: String,
 }
 
 /// Something is wrong with a mod.
@@ -684,7 +692,7 @@ impl<G: ?Sized> State<G> {
         self.mods.as_ref().map_or(Ok(()), |code| code.memory.check_end(until))
     }
     /// See [`Live::broken`].
-    pub(crate) fn mods_broken(&self) -> Option<&BTreeMap<String, String>> {
+    pub(crate) fn mods_broken(&self) -> Option<&BTreeMap<String, Broken>> {
         self.mods.as_ref()?.live.as_ref()?.1.broken()
     }
     /// Whether a command of a mod was in the last tick. Then nobody knows who has asked for something.
@@ -714,14 +722,18 @@ impl Session<dyn AnyGame> {
         let base = self.base().clone();
         let Some(layers) = &base.layers else { return };
         let (runner, faults) = Runner::new(layers, true, &self.state.game, &base);
-        faults.iter().for_each(|fault| self.once(&shown(fault.clone())));
-        let State { mods, told, .. } = &mut self.state;
-        let Some(Code { live: Some((names, live)), heard, since, .. }) = mods.as_deref_mut() else { return };
+        // Whoever has changed the file hears of each mistake, also of one that was there before.
+        faults.iter().for_each(|fault| self.fault(&shown(fault.clone())));
+        let Some(code) = &mut self.state.mods else { return };
+        let Code { live: Some((names, live)), heard, since, .. } = &mut **code else { return };
         // With other rights a question can be answered that was not before.
         *since = None;
         *names = runner.names().into_iter().map(str::to_owned).collect();
         live.reload(runner);
-        heard.wrong(self.tick.0, names, live.wrong(), told);
+        heard.of.clear();
+        let mut told = Told::default();
+        heard.wrong(self.tick.0, names, live.wrong(), &mut told);
+        told.faults.iter().for_each(|fault| self.fault(fault));
     }
 }
 

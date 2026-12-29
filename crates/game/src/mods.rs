@@ -326,9 +326,8 @@ impl Layer {
     }
 
     /// Whether the player has allowed this code. Whoever runs it has got these very bytes.
-    fn check(&self, consent: &Consent, code: &Code, wasm: &[u8]) -> Result<()> {
-        let digest = rights::digest(&self.active.manifest.name, code, wasm);
-        if consent.is_for(&digest, &self.path) {
+    fn check(&self, consent: &Consent, digest: &str) -> Result<()> {
+        if consent.is_for(digest, &self.path) {
             return Ok(());
         }
         Err(Fault::new("its code or what it asks for is new").fix("allow it again where the game lists its mods"))

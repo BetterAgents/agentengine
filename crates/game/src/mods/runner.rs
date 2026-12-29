@@ -1,8 +1,8 @@
 //! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
-use super::code::{Keeps, Live, PARTS, REFUSED, Wrong};
+use super::code::{Broken, Keeps, Live, PARTS, REFUSED, Wrong};
 use super::reads::{Place, gather, size};
-use super::rights::Rights;
+use super::rights::{Rights, digest};
 use super::{Choice, Layer, Layers};
 use crate::any::AnyGame;
 use crate::base::Base;
@@ -36,7 +36,7 @@ pub(crate) struct Runner {
     place: Place,
     wrong: Vec<Wrong>,
     /// Why the code of a mod does not run, by its name.
-    broken: BTreeMap<String, String>,
+    broken: BTreeMap<String, Broken>,
 }
 
 /// What makes one run as it does. As long as it is the same, the mod goes on.
@@ -50,6 +50,8 @@ struct Program {
 
 struct One {
     name: String,
+    /// Of the code that lay there. Empty if it could not be read.
+    digest: String,
     /// `None` if it cannot run at all.
     program: Option<Program>,
     /// Because something is wrong with it, and not because it has no code.
@@ -88,6 +90,7 @@ fn program(
     again: bool,
     game: &dyn AnyGame,
     base: &Base,
+    read: &mut String,
 ) -> Result<Found, Vec<Fault>> {
     let one = |fault: Fault| vec![fault];
     let manifest = &layer.active.manifest;
@@ -96,7 +99,8 @@ fn program(
         return Err(one(Fault::new("this game lets mods run no code").fix("use only the files of the mod")));
     }
     let wasm = layer.wasm(again).map_err(one)?;
-    if let Err(fault) = layer.check(consent, code, &wasm) {
+    *read = digest(&manifest.name, code, &wasm);
+    if let Err(fault) = layer.check(consent, read) {
         return Ok(Found::Waits(fault));
     }
     let rights = Rights::new(code, allowed, game, base)?;
@@ -119,10 +123,11 @@ impl Runner {
                     ..fault
                 });
             };
+            let mut digest = String::new();
             let found = if mods.len() == MOST {
                 Err(vec![Fault::new(format!("a game runs the code of {MOST} mods")).fix("switch another one off")])
             } else {
-                program((layer, choice), &layers.permissions, again, game, base)
+                program((layer, choice), &layers.permissions, again, game, base, &mut digest)
             };
             let (program, is_broken) = match found {
                 Ok(Found::Nothing) => (None, false),
@@ -132,7 +137,8 @@ impl Runner {
                     (None, true)
                 }
                 Err(faults) => {
-                    broken.insert(name.clone(), faults.first().map_or_else(String::new, ToString::to_string));
+                    let why = faults.first().map_or_else(String::new, ToString::to_string);
+                    broken.insert(name.clone(), Broken { why, digest: digest.clone() });
                     faults.into_iter().for_each(tell);
                     (None, true)
                 }
@@ -140,7 +146,7 @@ impl Runner {
             if mods.len() == MOST {
                 continue;
             }
-            mods.push(One::new(name, program, is_broken));
+            mods.push(One { digest, ..One::new(name, program, is_broken) });
         }
         // By the set alone, so that no mod can tell what the others do.
         let on = mods.iter().filter(|one| one.program.is_some()).count();
@@ -258,7 +264,8 @@ impl Live for Runner {
             let mut old = self.mods.swap_remove(at);
             let goes_on = one.is_broken || (one.program == old.program && one.fuel == old.fuel);
             if goes_on && old.running.is_some() {
-                if let Some(text) = self.broken.remove(&old.name) {
+                // What was wrong with a file is repaired if it says again what runs.
+                if let Some(text) = self.broken.remove(&old.name).filter(|_| old.is_off()) {
                     next.broken.entry(old.name.clone()).or_insert(text);
                 }
                 *one = old;
@@ -272,6 +279,8 @@ impl Live for Runner {
             }
             if let Err(fault) = one.open() {
                 // What ran before goes on until somebody has repaired it.
+                let why = agentengine_assets::shown(&fault.to_string());
+                next.broken.insert(one.name.clone(), Broken { why, digest: one.digest.clone() });
                 next.wrong.push(one.wrong(who, fault));
                 *one = old;
             }
@@ -282,13 +291,16 @@ impl Live for Runner {
 
     fn wrong(&mut self) -> Vec<Wrong> {
         for Wrong { who, fault, .. } in self.wrong.iter().filter(|wrong| wrong.last) {
-            self.broken
-                .insert(self.mods[usize::from(*who)].name.clone(), agentengine_assets::shown(&fault.to_string()));
+            let one = &self.mods[usize::from(*who)];
+            self.broken.entry(one.name.clone()).or_insert_with(|| Broken {
+                why: agentengine_assets::shown(&fault.to_string()),
+                digest: one.digest.clone(),
+            });
         }
         std::mem::take(&mut self.wrong)
     }
 
-    fn broken(&self) -> Option<&BTreeMap<String, String>> {
+    fn broken(&self) -> Option<&BTreeMap<String, Broken>> {
         Some(&self.broken)
     }
 }
@@ -323,6 +335,7 @@ impl One {
     fn new(name: &str, program: Option<Program>, is_broken: bool) -> Self {
         Self {
             name: name.to_owned(),
+            digest: String::new(),
             program,
             is_broken,
             fuel: 0,

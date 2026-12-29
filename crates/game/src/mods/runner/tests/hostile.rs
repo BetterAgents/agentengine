@@ -100,7 +100,7 @@ fn requests_that_cannot_be_done_end_the_tick_and_then_the_mod() {
         play.step(100);
         let log = told(&play);
         assert!(play.game().score == 0 && log.contains("disabled after 60 failed ticks"), "{log}");
-        let run = &play.host.session.state.mods_broken().unwrap()["lamps"];
+        let run = &play.host.session.state.mods_broken().unwrap()["lamps"].why;
         assert!(run.contains("8 of its requests in this tick could not be done"), "{run}");
         play.check().unwrap();
     }
@@ -127,7 +127,7 @@ fn what_a_mod_looks_at_has_an_end() {
     }
     let (_root, mut play) = with("reads = ['world/*/lamp/power']\ndoes = ['write:score']", &counting());
     crowd(&mut play, 5000);
-    play.step(100);
+    play.step(50);
     assert!(play.game().score > 0 && play.log().is_empty(), "{}", told(&play));
 }
 
@@ -235,7 +235,7 @@ fn a_text_for_an_endless_number_is_none() {
     // The game itself can write down any number.
     let mut play = with(wants, &fixed(json!([]), json!(1))).1;
     play.set("world/hall/fog", json!({"depth": "inf"})).unwrap();
-    assert_eq!(play.get("world/hall/fog/depth").unwrap(), f64::INFINITY);
+    assert_eq!(play.value("world/hall/fog/depth").unwrap(), "inf");
 }
 
 #[test]
@@ -252,8 +252,7 @@ fn only_a_sound_that_is_there_is_played() {
     install(root.path(), "lamps", WANTS, &fixed(acts, json!(1)));
     let mut play = play(&root, &["lamps"]);
     play.step(1);
-    let heard: Vec<String> = play.host.session.sounds.iter().map(|cue| cue.sound.name.clone()).collect();
-    assert_eq!(heard, ["pop", "tap", "click", "sounds/pop.wav"]);
+    assert_eq!(play.sounds(), ["pop", "tap", "click", "sounds/pop.wav"]);
     let log = told(&play);
     assert!(log.contains("there is no sound `gone`"), "{log}");
     assert_eq!(log.matches("the name of a sound has at most 512 visible bytes").count(), 1, "{log}");

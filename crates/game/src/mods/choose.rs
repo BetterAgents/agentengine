@@ -1,4 +1,5 @@
 //! What a page shows of the installed mods, what the player chooses there, and whether the game lives with it.
+use super::code::Broken;
 use super::{Choice, Code, Consent, Manifest, Selection, bad, package, rights};
 use crate::Mods;
 use crate::game::Ask;
@@ -42,7 +43,7 @@ pub(crate) struct Choosing {
     listed: Vec<Listed>,
     looked: Option<Instant>,
     /// What is wrong with the code that runs, by the name of its mod.
-    broken: BTreeMap<String, String>,
+    broken: BTreeMap<String, Broken>,
     /// The code that was read, for as long as its file and what it asks for stay the same.
     read: BTreeMap<PathBuf, Known>,
 }
@@ -132,7 +133,12 @@ impl Choosing {
         listed.manifest = manifest;
         listed.fault = match (fault, self.broken.get(&listed.name)) {
             (Some(fault), _) => fault.to_string(),
-            (None, Some(broken)) if on && listed.allowed => broken.clone(),
+            // The next start has the code that lies there now, and that can be another one.
+            (None, Some(Broken { why, digest }))
+                if on && listed.allowed && [&listed.digest, ""].contains(&&**digest) =>
+            {
+                why.clone()
+            }
             _ => String::new(),
         };
         listed
@@ -152,7 +158,7 @@ impl Choosing {
     }
 
     /// What is wrong with the code that runs now.
-    pub fn tell(&mut self, broken: &BTreeMap<String, String>) {
+    pub fn tell(&mut self, broken: &BTreeMap<String, Broken>) {
         if self.broken != *broken {
             (self.broken, self.looked) = (broken.clone(), None);
         }

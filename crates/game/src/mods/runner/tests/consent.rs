@@ -185,3 +185,57 @@ fn a_mod_cannot_say_yes_for_the_player() {
     session.step();
     assert!(!page.look().allowed);
 }
+
+#[test]
+fn a_page_shows_only_what_is_wrong_with_the_code_that_the_next_start_has() {
+    let page = Page::new(WANTS, &guest("", "unreachable", "REPLY0", &[packed(json!([[], null]))]));
+    page.all().allow_code("lamps", &page.look().digest).unwrap();
+    let (_, _, mut session) = page.run();
+    session.step();
+    let now = |session: &mut Session<Town>| {
+        session.step();
+        let mut all = session.mods.borrow_mut();
+        // As if a second had passed.
+        all.choose(&["lamps".to_owned()]).unwrap();
+        all.list().remove(0)
+    };
+    assert!(now(&mut session).fault.contains("disabled after 60"));
+    page.pack(WANTS, &counting());
+    page.all().allow_code("lamps", &page.look().digest).unwrap();
+    let listed = now(&mut session);
+    assert!(listed.allowed && listed.fault.is_empty(), "{listed:?}");
+}
+
+#[test]
+fn each_mistake_is_told_when_it_is_made_and_gone_when_it_is_repaired() {
+    let page = Page::new(WANTS, &counting());
+    fs::remove_file(page.player.path().join("mods/lamps.mod")).unwrap();
+    install(page.root.path(), "lamps", WANTS, &counting());
+    page.all().allow_code("lamps", &page.look().digest).unwrap();
+    let (ran, _, mut session) = page.run();
+    assert!(ran);
+    let mut try_it = |wants: &str, wasm: &[u8]| {
+        std::thread::sleep(std::time::Duration::from_millis(130));
+        install(page.root.path(), "lamps", wants, wasm);
+        std::thread::sleep(std::time::Duration::from_millis(130));
+        let from = session.tick;
+        (0..3).for_each(|_| session.step());
+        let told: String = session.log(from).iter().map(|(_, event)| event.to_string()).collect();
+        let mut all = session.mods.borrow_mut();
+        all.choose(&["lamps".to_owned()]).unwrap();
+        (told, all.list().remove(0).fault)
+    };
+    for _ in 0..2 {
+        for (wants, wasm, what) in [
+            ("reads = ['lief']", counting(), "did you mean `life`?"),
+            (WANTS, b"none".to_vec(), "expected a WebAssembly module"),
+            (WANTS, guest("unreachable", "REPLY0", "REPLY0", &[vec![0]]), "begin failed"),
+        ] {
+            let (told, shown) = try_it(wants, &wasm);
+            assert!(told.contains(what), "{what}: {told}");
+            assert!(shown.contains(what.trim_end_matches(" module")), "{what}: {shown}");
+            let (told, shown) = try_it(WANTS, &counting());
+            assert_eq!((told, shown), (String::new(), String::new()), "after {what}");
+        }
+    }
+}
