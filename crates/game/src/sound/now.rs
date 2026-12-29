@@ -154,10 +154,12 @@ pub(crate) struct Sounding {
     pub place: Place,
     /// From where it arrives, if that is somewhere else.
     from: Option<Vec3>,
-    heard: Heard,
+    pub heard: Heard,
     pub loud: f64,
     /// Why nobody hears it.
     pub silent: Option<String>,
+    /// It is silent because it is out of its range.
+    pub far: bool,
     /// What is left after its volume, the distance, the way with its walls, and what the player has set.
     parts: [f64; 4],
     /// How far it is heard, if not everywhere.
@@ -176,11 +178,12 @@ impl Sounding {
         if let Some(silent) = &self.silent {
             entry["silent"] = silent.as_str().into();
         } else {
-            // A part that is missing is 0. All four of them would be too wide for the table of `agentengine inspect`.
+            // Short, or the table of `agentengine inspect` falls apart. A part that is missing is 0.
             for (key, part) in ["volume", "distance", "way", "settings"].into_iter().zip(self.parts) {
-                let db = round(20. * part.log10(), 1);
+                let db = 20. * part.log10();
+                let db = if db > -9.95 { json!(round(db, 1)) } else { json!(db.round() as i64) };
                 if db != 0. {
-                    entry["db"][key] = json!(db);
+                    entry["db"][key] = db;
                 }
             }
         }
@@ -820,11 +823,13 @@ impl Now {
             };
             let way = track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain);
             let range = around.ear.range(sound);
+            let mut far = false;
             let silent = if let Err(fault) = find(&sound.name, library) {
                 Some(missing(&fault))
             } else if sound.volume <= 0. {
                 Some("its `volume` is 0".into())
             } else if let (true, Some(range), Some(distance)) = (heard.loud <= 0., range, heard.distance) {
+                far = true;
                 Some(format!(
                     "it is {} away and heard up to {}, its `range`",
                     round(distance, 1),
@@ -851,6 +856,7 @@ impl Now {
                 heard,
                 loud: if silent.is_some() { 0. } else { loud * f64::from(way) },
                 silent,
+                far,
                 parts: [volume, heard.loud / volume, way.into(), settings],
                 range,
                 moving,
@@ -874,6 +880,7 @@ impl Now {
                 from: None,
                 loud: 0.,
                 silent: Some("its `on` is false".into()),
+                far: false,
                 parts: [0.; 4],
                 range: None,
                 moving: None,

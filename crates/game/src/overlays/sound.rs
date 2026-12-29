@@ -15,7 +15,7 @@ const SILENT: Color = Color::rgb(0.72, 0.74, 0.78);
 /// `own` is the view of the player, where a cross at the eye would only be in the way.
 pub(crate) fn draw(session: &Session<dyn AnyGame>, camera: Ear, own: bool, library: &Library, marks: &mut Marks) {
     let loudness = session.preferences().loudness();
-    let (metre, (ear, all)) = session
+    let (metre, (ear, mut all)) = session
         .heard_from(camera, |around| (around.metre(), session.now.sounds(around, session.tick, library, loudness)));
     let Some(ear) = ear else { return };
     if !(own && matches!(camera, Ear::Space(eye) if eye.origin == ear)) {
@@ -24,12 +24,14 @@ pub(crate) fn draw(session: &Session<dyn AnyGame>, camera: Ear, own: bool, libra
         }
         marks.label(ear, "ear", Color::WHITE);
     }
+    // The later ones cover the earlier ones.
+    all.sort_by_key(|sound| sound.silent.is_none());
     let mut doors = Vec::new();
     for sound in &all {
         let Some(at) = point(sound.place) else { continue };
         let ink = ink(sound);
         marks.label(at, label(sound), ink);
-        if sound.silent.is_some() || sound.pending {
+        if sound.silent.is_some() || sound.pending || sound.heard.distance.is_none() {
             continue;
         }
         if let Some(route) = &sound.route {
@@ -75,6 +77,9 @@ fn label(sound: &Sounding) -> String {
     } else {
         format!("{}: {}", sound.by, sound.name)
     };
+    if sound.far {
+        return format!("{who}, too far");
+    }
     if let Some(why) = &sound.silent {
         return format!("{who}, silent: {why}");
     }

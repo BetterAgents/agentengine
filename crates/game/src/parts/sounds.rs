@@ -1,6 +1,8 @@
 //! What entities say about their sounds, and how somebody without ears gets to know it.
 use super::*;
 use crate::Marks;
+use crate::canvas::Draw;
+use crate::picture::Composed;
 use crate::sound::Ear;
 
 /// The debug events of the log that tell a sound: its name, its volume and by whom.
@@ -54,13 +56,17 @@ fn inspect_tells_why_a_sound_is_quiet_or_not_heard() {
     let by = |name: &str| all.iter().find(|one| one["by"] == name).unwrap_or_else(|| panic!("{all:?}"));
     for name in ["behind", "near", "wind"] {
         let one = by(name);
-        let sum: f64 = one["db"].as_object().unwrap().values().map(|db| db.as_f64().unwrap()).sum();
+        let parts = one["db"].as_object().unwrap();
+        let sum: f64 = parts.values().map(|db| db.as_f64().unwrap()).sum();
+        // What is lost where the parts and `loud` are rounded.
+        let lost: f64 = parts.values().map(|db| if db.is_i64() { 0.5 } else { 0.05 }).sum();
         let loud = one["loud"].as_f64().unwrap();
-        // Four parts of one digit, and `loud` has three.
-        assert!((10f64.powf(sum / 20.) - loud).abs() < 0.03 * loud + 0.001, "{one}");
+        assert!((sum - 20. * loud.log10()).abs() < lost + 0.0045 / loud, "{one}");
         assert!(one.get("silent").is_none() && one.get("rays").is_none(), "{one}");
     }
     let db = |name: &str, part: &str| by(name)["db"][part].as_f64().unwrap_or(0.);
+    // Whole from -10 on, so that all four fit into a table.
+    assert!(db("wind", "volume") == -12. && by("wind")["db"]["volume"].is_i64(), "{all:?}");
     assert!(db("behind", "way") < -6. && db("near", "way") == 0., "{all:?}");
     assert!(db("behind", "distance") < db("near", "distance") - 1. && db("near", "volume") == -6., "{all:?}");
     assert_eq!((db("wind", "distance"), by("wind").get("range")), (0., None));
@@ -494,17 +500,41 @@ fn says<'a>(marks: &'a Marks, who: &str) -> &'a str {
     let of = |text: &&String| text.split([':', ' ', ',']).next() == Some(who);
     marks.labels.iter().map(|(_, text, _)| text).find(of).unwrap_or_else(|| panic!("{who}: {:?}", marks.labels))
 }
-/// The ends of all lines that begin in the ear or go on from there, by whether they are green, yellow and red.
-fn inked(marks: &Marks) -> [Vec<(Vec3, Vec3)>; 3] {
+/// The ends of the ways, by whether they are green, yellow and red.
+fn inked<T: Copy>(lines: &[(T, T, Color)]) -> [Vec<(T, T)>; 3] {
     let is = |color: &Color, ink: usize| match ink {
         0 => color.g > color.r * 1.5,
         1 => color.r > color.b * 2.5 && color.g > color.r * 0.7,
         _ => color.r > color.g * 2.,
     };
-    [0, 1, 2].map(|ink| marks.lines.iter().filter(|(.., color)| is(color, ink)).map(|(a, b, _)| (*a, *b)).collect())
+    [0, 1, 2].map(|ink| lines.iter().filter(|(.., color)| is(color, ink)).map(|(a, b, _)| (*a, *b)).collect())
+}
+/// The lines of a picture in its pixels, and its labels with the ground they lie on.
+fn on_paper(picture: &Composed) -> (Vec<(Vec2, Vec2, Color)>, Vec<(String, Rect2)>) {
+    let (mut lines, mut labels, mut ground) = (Vec::new(), Vec::new(), Rect2::default());
+    for one in picture.canvas.resolved() {
+        match one.draw {
+            Draw::Line { from, to, color, .. } => lines.push((from, to, color)),
+            Draw::Style { rect, .. } => ground = rect,
+            Draw::Text { .. } => labels.push((one.text.to_owned(), ground)),
+            _ => {}
+        }
+    }
+    (lines, labels)
+}
+/// Both ends of the only way, which is green, if the ear stands at its beginning.
+fn only_way(picture: &Composed) -> (Vec2, Vec2) {
+    let (lines, labels) = on_paper(picture);
+    let [straight, around, wall] = inked(&lines);
+    assert_eq!((straight.len(), around.len(), wall.len()), (1, 0, 0), "{labels:?}");
+    let (from, to) = straight[0];
+    let ear = labels.iter().find(|(text, _)| text == "ear").unwrap_or_else(|| panic!("{labels:?}")).1;
+    let foot = ear.position + Vec2::new(ear.size.x * 0.5, ear.size.y);
+    assert!((foot - from).length() < 2., "the ear is at {foot:?}, and the way begins at {from:?}");
+    (from, to)
 }
 
-/// Straight, through a door, through a wall, too far away, and everywhere.
+/// Straight, through a door, through a wall, too far away, as loud everywhere, and without a place.
 const WAYS: &str = r#"
 [entities.sky]
 sky = { mood = "day" }
@@ -543,7 +573,7 @@ solid = {}
 at = [0, 1.5, -8]
 sound.file = "rain"
 [entities.fire]
-at = [-3, 1.5, 1]
+at = [-14, 1.5, 1]
 sound.file = "fire"
 [entities.mill]
 at = [0, 1.5, 9]
@@ -551,6 +581,9 @@ sound.file = "engine"
 [entities.bell]
 at = [0, 1.5, -90]
 sound.file = "hum"
+[entities.crowd]
+at = [14, 1.5, 1]
+sound = { file = "hum", range = 0 }
 "#;
 
 /// The same in a flat world, seen from the side: the hall is above.
@@ -589,6 +622,9 @@ sound.file = "engine"
 [entities.bell]
 at = [90, 0]
 sound.file = "hum"
+[entities.crowd]
+at = [5, -1]
+sound = { file = "hum", range = 0 }
 "##;
 
 #[test]
@@ -613,7 +649,7 @@ fn the_overlay_draws_what_inspect_tells() {
             None => Ear::Flat { center: Vec2::ZERO, height: 14. },
         };
         let marks = ways(&host, ear, false);
-        let [straight, around, wall] = inked(&marks);
+        let [straight, around, wall] = inked(&marks.lines);
         assert_eq!(straight, [(place("eye"), place("fire"))]);
         assert_eq!(wall, [(place("eye"), place("mill"))]);
         assert!(around.len() >= 2, "{around:?}");
@@ -629,7 +665,10 @@ fn the_overlay_draws_what_inspect_tells() {
             let loud = by(name)["loud"].as_f64().unwrap();
             assert!((db - 20. * loud.log10()).abs() < 0.7, "{text} and {loud}");
         }
-        assert!(says(&marks, "bell").contains("silent: it is 90 away"), "{:?}", marks.labels);
+        assert!(says(&marks, "bell").ends_with(", too far"), "{:?}", marks.labels);
+        assert!(says(&marks, "crowd").contains(" dB"), "{:?}", marks.labels);
+        let turn = |name: &str| marks.labels.iter().position(|(_, text, _)| text == says(&marks, name));
+        assert!(["fire", "rain", "mill", "crowd"].iter().all(|name| turn("bell") < turn(name)), "{:?}", marks.labels);
         assert_eq!((says(&marks, "door"), says(&marks, "ear")), ("door", "ear"));
         for (name, of) in [("door", "door"), ("ear", "eye"), ("rain", "rain"), ("fire", "fire")] {
             let text = says(&marks, name);
@@ -644,18 +683,102 @@ fn the_overlay_draws_what_inspect_tells() {
         let sight = view.map_or(Sight::Game, |view| Sight::parse(&json!(view), host.session.world()).unwrap());
         let size = [960, 540];
         let plain = host.take(&Shot { sight: sight.clone(), size, ..with(&[]) }).unwrap();
-        let drawn = host.take(&Shot { sight, size, ..with(&["sound"]) }).unwrap();
+        let drawn = host.take(&Shot { sight: sight.clone(), size, ..with(&["sound"]) }).unwrap();
         keep(&drawn, if view.is_some() { "sound-space" } else { "sound-flat" });
-        let count = |is: fn([i32; 3]) -> bool| {
-            let both = plain.rgba.chunks(4).zip(drawn.rgba.chunks(4)).filter(|(a, b)| a != b);
-            both.filter(|(_, b)| is([b[0], b[1], b[2]].map(i32::from))).count()
-        };
-        let seen = [
-            count(|[r, g, b]| g > r + 60 && g > b + 60),
-            count(|[r, g, b]| r > b + 100 && g > b + 80),
-            count(|[r, g, b]| r > g + 80 && r > b + 80),
+        // In the middle of a way there is its ink and no label.
+        let (lines, labels) = on_paper(&host.compose(&Shot { sight, size, ..with(&["sound"]) }).unwrap());
+        let inks: [fn([i32; 3]) -> bool; 3] = [
+            |[r, g, b]| g > r + 60 && g > b + 60,
+            |[r, g, b]| r > b + 100 && g > b + 80,
+            |[r, g, b]| r > g + 80 && r > b + 80,
         ];
-        assert!(seen.iter().all(|count| *count > 60), "{seen:?}");
+        for (ways, is) in inked(&lines).iter().zip(inks) {
+            for (from, to) in ways {
+                let middle = (*from + *to) * 0.5;
+                assert!(!labels.iter().any(|(_, ground)| ground.grow(4.).has_point(middle)), "{middle:?} {labels:?}");
+                let has = |picture: &Pixels| {
+                    let near = (-2..3).flat_map(|y| (-2..3).map(move |x| [middle.x as i32 + x, middle.y as i32 + y]));
+                    near.map(|[x, y]| (y * size[0] as i32 + x) as usize * 4)
+                        .any(|at| is([0, 1, 2].map(|i| i32::from(picture.rgba[at + i]))))
+                };
+                assert!(has(&drawn) && !has(&plain), "{middle:?}");
+            }
+        }
         assert_eq!(host.session.hash(), before, "a picture changes nothing");
     }
+}
+
+/// A flat world that the game draws by itself.
+#[derive(Clone, Reflect)]
+struct Pond {
+    world: World,
+}
+impl Game for Pond {
+    const NAME: &str = "pond";
+    type Command = ();
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let frog = world.spawn("frog");
+        world.with(frog, Transform2::at(vec2(5., 3.))).with(frog, SoundSource::new("fire"));
+        Ok(Self { world })
+    }
+    fn step(&mut self, _: &mut Step<()>) {}
+    fn draw(&self, frame: &mut Frame) {
+        frame.flat(vec2(1., 2.), 10.);
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+}
+
+#[test]
+fn a_flat_world_that_the_game_draws_has_an_ear_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let mut host = Host::<Pond>::new(Session::new(1, None, folder.path().into()).unwrap());
+    host.session.step();
+    let (from, to) = only_way(&host.compose(&with(&["sound"])).unwrap());
+    let unit = f64::from(SMALL[1]) / 10.;
+    let middle = Vec2::new(SMALL[0] as f32, SMALL[1] as f32) * 0.5;
+    assert!((from - middle).length() < 0.5, "{from:?}");
+    assert!((to - middle - vec2(4., -1.) * unit).length() < 0.5, "{to:?}");
+}
+
+#[test]
+fn a_scene_without_a_camera_has_the_ear_of_its_usual_view() {
+    let ground = "[entities.ground]\nmesh.box.size = [8, 0.4, 8]\n";
+    let (_folder, mut host) = game(&format!("{ground}[entities.fire]\nat = [1, 1, 0]\nsound.file = \"fire\""));
+    step(&mut host, 1);
+    let told = heard(&mut host)[0]["distance"].as_f64().unwrap();
+    let Ear::Space(ear) = host.compose(&with(&[])).unwrap().ear() else { panic!("no ear") };
+    assert!((ear.origin.distance_to(vec3(1., 1., 0.)) - told).abs() < 0.01, "{told}");
+
+    let top = Sight::parse(&json!("top"), host.session.world()).unwrap();
+    let picture = host.compose(&Shot { sight: top, ..with(&["sound"]) }).unwrap();
+    let from = picture.eye.unwrap().project(ear.origin, Vec2::new(SMALL[0] as f32, SMALL[1] as f32)).unwrap();
+    assert!((only_way(&picture).0 - from).length() < 0.5, "{from:?}");
+}
+
+/// The camera of a player from behind is above what a plan cuts off.
+#[test]
+fn a_plan_shows_the_ways_up_to_the_ear() {
+    let (_folder, mut host) = game(
+        r#"
+        [entities.player]
+        at = [0, 0, 0]
+        [entities.eye]
+        at = [0, 6, 5]
+        camera = {}
+        [entities.ground]
+        mesh.box.size = [20, 0.2, 20]
+        [entities.fire]
+        at = [3, 1, -3]
+        sound.file = "fire"
+    "#,
+    );
+    step(&mut host, 1);
+    let plan = Sight::parse(&json!("plan"), host.session.world()).unwrap();
+    let (from, to) = only_way(&host.compose(&Shot { sight: plan, ..with(&["sound"]) }).unwrap());
+    let middle = Vec2::new(SMALL[0] as f32, SMALL[1] as f32) * 0.5;
+    assert!((from.x - middle.x).abs() < 0.5 && from.y > middle.y + 40., "{from:?}");
+    assert!(to.x > middle.x + 20. && to.y < middle.y - 20., "{to:?}");
 }
