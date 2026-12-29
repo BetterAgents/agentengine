@@ -322,7 +322,7 @@ impl Skin {
                     &mut rest.surfaces,
                     &bindings,
                     &mut rest.alternate,
-                    crate::models::Seams::Prepared,
+                    crate::models::Seams::Prepared(rest.redistributed.as_deref_mut().filter(|m| !m.is_empty())),
                 );
             }
             if changed || !rest.alternate.is_empty() {
