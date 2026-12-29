@@ -61,7 +61,7 @@ impl Found {
 }
 
 /// About as many bytes as the value has on its way to the mod.
-pub(super) fn size(value: &Value) -> usize {
+fn size(value: &Value) -> usize {
     match value {
         Value::Null | Value::Bool(_) => 1,
         Value::Number(_) => 9,

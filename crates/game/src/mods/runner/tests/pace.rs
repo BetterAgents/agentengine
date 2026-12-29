@@ -39,21 +39,21 @@ fn a_tick_with_a_hundred_reads() {
             for one in &lamps {
                 game.world.get_mut::<Lamp>(*one).unwrap().power = at as f32 / 1000.;
             }
-            black_box(runner.tick(Tick(at), &*game));
+            black_box(runner.tick(Tick(at), &*game, &base));
         });
         let writes = median(|at| {
             for one in &lamps {
                 game.world.get_mut::<Lamp>(*one).unwrap().power = at as f32 / 1000.;
             }
         });
-        let same = median(|at| drop(black_box(runner.tick(Tick(at), &*game))));
+        let same = median(|at| drop(black_box(runner.tick(Tick(at), &*game, &base))));
         let asked = json!(2.);
         let answer = median(|at| {
-            runner.tick(Tick(at), &*game);
+            runner.tick(Tick(at), &*game, &base);
             black_box(runner.answer(Tick(at), "damage", &asked, &|_| Ok(())));
         });
         runner.mods[0].program.as_mut().unwrap().every = 1_000_000;
-        let idle = median(|at| drop(black_box(runner.tick(Tick(at + 1), &*game))));
+        let idle = median(|at| drop(black_box(runner.tick(Tick(at + 1), &*game, &base))));
         assert!(runner.wrong.is_empty());
         println!(
             "{many} entities: {:.1} us with 100 new values, {same:.1} with the same, {:.1} for an answer, {idle:.2} not due",

@@ -61,7 +61,7 @@ struct Helper {
     calls: Arc<AtomicU32>,
 }
 impl Live for Helper {
-    fn tick(&mut self, tick: Tick, game: &dyn AnyGame) -> Vec<(u8, Act)> {
+    fn tick(&mut self, tick: Tick, game: &dyn AnyGame, _: &Base) -> Vec<(u8, Act)> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         assert!(game.to_value()["life"].is_number());
         let mut acts = Vec::new();
@@ -411,7 +411,7 @@ impl Large {
     }
 }
 impl Live for Large {
-    fn tick(&mut self, tick: Tick, _: &dyn AnyGame) -> Vec<(u8, Act)> {
+    fn tick(&mut self, tick: Tick, _: &dyn AnyGame, _: &Base) -> Vec<(u8, Act)> {
         self.tick = tick.0.min(self.last);
         Vec::new()
     }
@@ -546,7 +546,7 @@ fn a_recording_begins_anew_when_the_mods_did_too_much() {
 /// Answers with what does not fit.
 struct Wrong;
 impl Live for Wrong {
-    fn tick(&mut self, _: Tick, _: &dyn AnyGame) -> Vec<(u8, Act)> {
+    fn tick(&mut self, _: Tick, _: &dyn AnyGame, _: &Base) -> Vec<(u8, Act)> {
         vec![
             (0, Act::Send(json!("Dance"))),
             (0, Act::Write { path: "pwoer".into(), value: json!(2) }),
@@ -584,7 +584,7 @@ fn what_does_not_fit_is_told_and_left_out() {
 /// Says too much, and something else in every tick.
 struct Loud;
 impl Live for Loud {
-    fn tick(&mut self, tick: Tick, _: &dyn AnyGame) -> Vec<(u8, Act)> {
+    fn tick(&mut self, tick: Tick, _: &dyn AnyGame, _: &Base) -> Vec<(u8, Act)> {
         let path = format!("a{}\u{1b}[2J{}", tick.0, "b".repeat(5000));
         let write = Act::Write { path, value: json!(1) };
         vec![(0, write.clone()), (0, write), (1, Act::Tell(format!("\u{1b}[31mred{}", "é".repeat(5000))))]
@@ -685,7 +685,7 @@ struct Shift {
     now: bool,
 }
 impl Live for Shift {
-    fn tick(&mut self, tick: Tick, _: &dyn AnyGame) -> Vec<(u8, Act)> {
+    fn tick(&mut self, tick: Tick, _: &dyn AnyGame, _: &Base) -> Vec<(u8, Act)> {
         self.now = self.on.contains(&tick.0);
         Vec::new()
     }
@@ -842,7 +842,7 @@ struct Pair {
     sends: Vec<Value>,
 }
 impl Live for Pair {
-    fn tick(&mut self, tick: Tick, _: &dyn AnyGame) -> Vec<(u8, Act)> {
+    fn tick(&mut self, tick: Tick, _: &dyn AnyGame, _: &Base) -> Vec<(u8, Act)> {
         let write = |value: f64| Act::Write { path: "value".into(), value: json!(value) };
         let mut acts = vec![(0, lamp("one")), (0, lamp("two")), (1, remove("a:one"))];
         if tick.0.is_multiple_of(3) {

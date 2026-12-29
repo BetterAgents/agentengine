@@ -9,11 +9,23 @@ struct Lamp {
     #[reflect(min = 0., max = 5.)]
     power: f32,
     tint: Color,
+    #[reflect(transient, default)]
+    flicker: f32,
+}
+/// It has a field that another component keeps for itself.
+#[derive(Clone, Reflect, Component)]
+struct Label {
+    flicker: f32,
 }
 #[derive(Clone, Reflect)]
 enum Mood {
     Calm,
-    Angry { at: String, since: u32 },
+    Angry {
+        at: String,
+        since: u32,
+        #[reflect(transient, default)]
+        red: f32,
+    },
 }
 #[derive(Clone, Reflect)]
 struct House {
@@ -36,6 +48,7 @@ impl Game for House {
     type Command = Command;
     fn types(types: &mut Types) {
         types.add::<Lamp>();
+        types.add::<Label>();
     }
     fn new(_: &mut Start) -> Result<Self> {
         let mut world = World::new();
@@ -52,7 +65,7 @@ const ALL: Mods = Mods {
     reads: &["world/**", "score", "mood", "mood/**", "bag/*/weight"],
     sends: &["Say"],
     does: &["write:world/*/lamp/**", "write:score", "spawn:*", "remove:lamp-*", "play", "tell"],
-    answers: &["damage", "price-*"],
+    answers: &[("damage", f32::describe), ("price-*", u32::describe)],
 };
 
 fn house() -> (TempDir, Session<House>) {
@@ -109,7 +122,7 @@ fn a_right_lies_within_one_of_the_game() {
 fn what_exists_and_is_allowed_is_a_right() {
     let (_root, session) = house();
     let reads: &[&str] = &["world/*/lamp/power", "world/*/parent", "world/hall/lamp/**", "score", "mood/angry/since"];
-    let more: &[&str] = &["bag/*/weight", "world/*/la*/tint"];
+    let more: &[&str] = &["bag/*/weight", "world/*/la*/tint", "world/*/label/flicker", "world/*/*/*", "mood/*/*"];
     let does: &[&str] = &["write:world/*/lamp/tint", "spawn:firefly", "remove:lamp-7", "play", "tell"];
     let rights = rights(&session, [&[reads, more].concat(), &["Say"], does, &["damage", "price-of-bread"]]).unwrap();
     assert_eq!(world_at(&session.state.game), Some(vec!["world".to_owned()]));
@@ -120,10 +133,17 @@ fn what_exists_and_is_allowed_is_a_right() {
 #[test]
 fn a_mistake_says_what_was_meant() {
     let (_root, session) = house();
-    let cases: [(usize, &str, &str); 20] = [
+    let cases: [(usize, &str, &str); 27] = [
         (0, "world/*/lmap/power", "there is no component `lmap` (fix: did you mean `lamp`?)"),
         (0, "world/*/lamp/pwer", "there is no `pwer` (fix: did you mean `power`?)"),
         (0, "scor", "there is no `scor` (fix: did you mean `score`?)"),
+        (0, "world/*/lamp/flicker", "`flicker` is in no save"),
+        (0, "world/hall/lamp/flicker", "`flicker` is in no save"),
+        (0, "world/*/*/flicker", "`flicker` is in no save"),
+        (0, "world/*/lamp/fl*", "there is no `fl*`"),
+        (0, "mood/angry/red", "`red` is in no save"),
+        (0, "mood/*/red", "`red` is in no save"),
+        (2, "write:world/*/lamp/flicker", "`flicker` is in no save"),
         (0, "score/now", "there is no `now` in a single value"),
         (0, "bag/first/weight", "in a single value"),
         (0, "mood/angry/sinse", "did you mean `since`?"),
@@ -228,5 +248,16 @@ fn what_hangs_on_another_thing_has_to_be_named() {
         let own = Rights { does: vec![right.into()], ..Rights::default() };
         let may = own.allow(&act, Some(&["world".to_owned()]), true).is_ok();
         assert_eq!(may, right.ends_with("/parent"), "{right}");
+    }
+}
+
+#[test]
+fn a_right_sees_the_parts_of_what_it_stands_for() {
+    let own = Rights { reads: vec!["world/*/lamp".into(), "score".into()], ..Rights::default() };
+    for path in ["world/hall/lamp", "world/hall/lamp/power", "world/none/lamp/x/y", "score", "score/x"] {
+        assert!(own.sees(path), "{path}");
+    }
+    for path in ["world", "world/hall", "world/hall/label/power", "scores", "", "/score"] {
+        assert!(!own.sees(path), "{path}");
     }
 }

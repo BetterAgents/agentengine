@@ -97,10 +97,15 @@ pub enum Consent {
     },
     /// To whatever lies in this folder, for whoever writes the mod. Only a development build reads folders.
     Folder(PathBuf),
-    /// For a test, which cannot be saved.
+    /// For one run, by [`Choice::with_code`]. It cannot be saved.
     #[serde(skip)]
-    Test,
+    #[doc(hidden)]
+    Once(Once),
 }
+
+/// Nobody else can make one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Once(());
 
 impl Consent {
     /// To what the player has seen. Whoever writes a mod builds it again and again, so a folder counts as a whole.
@@ -122,7 +127,7 @@ impl Consent {
                     && path.is_dir()
                     && std::fs::canonicalize(path).is_ok_and(|own| own == *folder)
             }
-            Self::Test => !cfg!(feature = "packaged"),
+            Self::Once(_) => !cfg!(feature = "packaged"),
         }
     }
 }
@@ -132,10 +137,10 @@ impl Choice {
     pub fn files(name: impl Into<String>) -> Self {
         Self { name: name.into(), files: true, ..Self::default() }
     }
-    /// Enable its files and its code, in a test. No player can be asked there.
+    /// Enable its files and its code for one run, such as a test or one with `--with-mods`. No player is asked.
     #[cfg(not(feature = "packaged"))]
     pub fn with_code(name: impl Into<String>) -> Self {
-        Self { code: Some(Consent::Test), ..Self::files(name) }
+        Self { code: Some(Consent::Once(Once(()))), ..Self::files(name) }
     }
 }
 

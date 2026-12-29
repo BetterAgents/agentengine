@@ -4,11 +4,11 @@
 //! the right is for what stands before it and for everything below that.
 use super::manifest::Code;
 use crate::Mods;
-use crate::any::AnyGame;
+use crate::any::{AnyGame, GameKind};
 use crate::base::Base;
 use agentengine_core::{Fault, Result, closest};
 use agentengine_mods::Act;
-use agentengine_reflect::{Kind, Reflect, Shape, Shapes, TypeKind, Value, exact, fits, json};
+use agentengine_reflect::{FieldShape, Kind, Reflect, Shape, Shapes, TypeKind, Value, exact, fits, json};
 use agentengine_world::World;
 
 #[cfg(test)]
@@ -74,7 +74,7 @@ impl Rights {
             faults.extend(right.err().map(|fault| about("does", fault)));
         }
         for name in &rights.answers {
-            let right = check(name).and_then(|()| allow("answer", name, allowed.answers.iter().copied()));
+            let right = check(name).and_then(|()| allow("answer", name, allowed.answers.iter().map(|(name, _)| *name)));
             faults.extend(right.err().map(|fault| about("answers", fault)));
         }
         // `a/**` is all of `a`, and that is one value.
@@ -96,6 +96,12 @@ impl Rights {
     /// Whether what a save says that it has read is still for it.
     pub fn may_read(&self, path: &str) -> bool {
         self.reads.iter().any(|own| holds(own, path))
+    }
+
+    /// Whether one of its rights stands for this path or for something around it.
+    pub fn sees(&self, path: &str) -> bool {
+        let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
+        ends.into_iter().any(|end| self.may_read(&path[..end]))
     }
 
     /// Whether it may do this. The game still says whether it can be done. `world` is where the world of the game is.
@@ -293,8 +299,15 @@ struct Look<'a> {
 }
 
 impl Look<'_> {
-    /// Whether this path can lead to something.
+    /// Whether this path can lead to something that a save has. If only one of several types keeps the field for itself,
+    /// that is a mistake too.
     fn path(&mut self, path: &str, write: bool) -> Result<()> {
+        let mut unsaved = None;
+        let right = self.way(path, write, &mut unsaved);
+        unsaved.map_or(right, Err)
+    }
+
+    fn way(&mut self, path: &str, write: bool, unsaved: &mut Option<Fault>) -> Result<()> {
         check(path)?;
         let (keys, _) = split(path);
         let world =
@@ -303,7 +316,7 @@ impl Look<'_> {
             if write {
                 is_part(path, self.world)?;
             }
-            return below(&self.state, &self.shapes, &keys);
+            return below(&self.state, &self.shapes, &keys, unsaved);
         };
         let Some((name, rest)) = keys[world.len()..].get(1..).and_then(<[_]>::split_first) else {
             return if write { is_part(&keys.join("/"), self.world) } else { Ok(()) };
@@ -313,24 +326,25 @@ impl Look<'_> {
             return if write && *name == "id" {
                 Err(Fault::new("nobody can write the id of an entity").fix("write one of its components"))
             } else {
-                below(&Shape::Any, &self.shapes, rest)
+                below(&Shape::Any, &self.shapes, rest, unsaved)
             };
         }
         if name.contains('*') {
             let mut fault = Fault::new(format!("no component is like `{name}`")).fix(closest(name, types.names()));
+            let mut is_there = false;
             for own in types.names().filter(|own| fits(name, own)) {
                 let Some(shape) = types.shape(own, &mut self.shapes) else { continue };
-                match below(&shape, &self.shapes, rest) {
-                    Ok(()) => return Ok(()),
+                match below(&shape, &self.shapes, rest, unsaved) {
+                    Ok(()) => is_there = true,
                     Err(other) => fault = other,
                 }
             }
-            return Err(fault);
+            return if is_there { Ok(()) } else { Err(fault) };
         }
         let Some(shape) = types.shape(name, &mut self.shapes) else {
             return Err(Fault::new(format!("there is no component `{name}`")).fix(closest(name, types.names())));
         };
-        below(&shape, &self.shapes, rest)
+        below(&shape, &self.shapes, rest, unsaved)
     }
 
     fn act(&mut self, right: &str) -> Result<()> {
@@ -357,26 +371,29 @@ impl Look<'_> {
     }
 }
 
-/// Whether a value of this shape can have such a part.
-fn below(shape: &Shape, shapes: &Shapes, keys: &[&str]) -> Result<()> {
+/// Whether a value of this shape can have such a part. A field that is named and that no save has comes into `unsaved`.
+fn below(shape: &Shape, shapes: &Shapes, keys: &[&str], unsaved: &mut Option<Fault>) -> Result<()> {
     let Some((key, rest)) = keys.split_first() else { return Ok(()) };
-    let among = |parts: Vec<(&str, &Shape)>| {
-        let mut fault = None;
+    let mut among = |parts: Vec<(&str, &Shape)>| {
+        let (mut fault, mut is_there) = (None, false);
         for (_, shape) in parts.iter().filter(|(name, _)| fits(key, name)) {
-            match below(shape, shapes, rest) {
-                Ok(()) => return Ok(()),
+            match below(shape, shapes, rest, unsaved) {
+                Ok(()) => is_there = true,
                 Err(other) => fault = Some(other),
             }
+        }
+        if is_there {
+            return Ok(());
         }
         let missing = || Fault::new(format!("there is no `{key}`")).fix(closest(key, parts.iter().map(|part| part.0)));
         Err(fault.unwrap_or_else(missing))
     };
     match shape {
         Shape::Any => Ok(()),
-        Shape::Optional(inner) => below(inner, shapes, keys),
-        Shape::Map(inner) => below(inner, shapes, rest),
+        Shape::Optional(inner) => below(inner, shapes, keys, unsaved),
+        Shape::Map(inner) => below(inner, shapes, rest, unsaved),
         Shape::List(inner) | Shape::Array(inner, _) if key.contains('*') || key.parse::<usize>().is_ok() => {
-            below(inner, shapes, rest)
+            below(inner, shapes, rest, unsaved)
         }
         Shape::Tuple(inner) => {
             let names: Vec<_> = (0..inner.len()).map(|at| at.to_string()).collect();
@@ -385,33 +402,74 @@ fn below(shape: &Shape, shapes: &Shapes, keys: &[&str]) -> Result<()> {
         Shape::Record(_, fields) => among(fields.iter().map(|(name, shape)| (*name, shape)).collect()),
         // Its parts are numbers, and only the type knows what they are called.
         Shape::Vector(..) if rest.is_empty() => Ok(()),
-        Shape::Either(ways) if ways.iter().any(|way| below(way, shapes, keys).is_ok()) => Ok(()),
+        Shape::Either(ways) if ways.iter().any(|way| below(way, shapes, keys, unsaved).is_ok()) => Ok(()),
         Shape::Named(name) => match shapes.get(name).map(|shape| &shape.kind) {
             None => Ok(()),
-            Some(TypeKind::Struct { fields, .. }) => {
-                among(fields.iter().map(|field| (field.name, &field.shape)).collect())
-            }
+            Some(TypeKind::Struct { fields, .. }) => among_fields(fields, shapes, keys, unsaved),
             Some(TypeKind::Enum { variants }) => {
                 let fits = variants.iter().filter(|variant| fits(key, variant.name));
                 let mut fault = Fault::new(format!("there is no `{key}`"))
                     .fix(closest(key, variants.iter().map(|variant| variant.name)));
+                let mut is_there = false;
                 for variant in fits {
                     let part = match (&variant.fields[..], variant.bare, rest.split_first()) {
                         (_, _, None) => Ok(()),
-                        ([only], true, _) => below(&only.shape, shapes, rest),
-                        (fields, ..) => {
-                            let fields = fields.iter().map(|field| (field.name, field.shape.clone())).collect();
-                            below(&Shape::Record("", fields), shapes, rest)
-                        }
+                        ([only], true, _) => below(&only.shape, shapes, rest, unsaved),
+                        (fields, ..) => among_fields(fields, shapes, rest, unsaved),
                     };
                     match part {
-                        Ok(()) => return Ok(()),
+                        Ok(()) => is_there = true,
                         Err(other) => fault = other,
                     }
                 }
-                Err(fault)
+                if is_there { Ok(()) } else { Err(fault) }
             }
         },
         _ => Err(Fault::new(format!("there is no `{key}` in a single value")).fix("end the path before it")),
     }
+}
+
+fn among_fields(fields: &[FieldShape], shapes: &Shapes, keys: &[&str], unsaved: &mut Option<Fault>) -> Result<()> {
+    if let Some(field) = fields.iter().find(|field| field.transient && keys.first() == Some(&field.name)) {
+        let fault = Fault::new(format!("`{}` is in no save, so a mod can neither see nor change it", field.name));
+        return Err(unsaved.insert(fault.fix("name another part, or let the game save it")).clone());
+    }
+    let lasting = fields.iter().filter(|field| !field.transient);
+    let fields = lasting.map(|field| (field.name, field.shape.clone())).collect();
+    below(&Shape::Record("", fields), shapes, keys, unsaved)
+}
+
+/// Whether the game asks this with the type that `answers` in its settings says. Whoever writes a mod knows only that one.
+#[cfg(not(feature = "packaged"))]
+pub(crate) fn check_question<T: Reflect>(name: &str, kind: GameKind) -> Option<Fault> {
+    use std::any::{TypeId, type_name};
+    use std::cell::RefCell;
+    use std::collections::{BTreeSet, HashMap};
+    thread_local! {
+        /// The questions that are right, of each game and type.
+        static RIGHT: RefCell<HashMap<(TypeId, &'static str), BTreeSet<String>>> = RefCell::default();
+    }
+    let key = (kind.id, type_name::<T>());
+    if RIGHT.with_borrow(|all| all.get(&key).is_some_and(|names| names.contains(name))) {
+        return None;
+    }
+    let mut shapes = Shapes::default();
+    let own = T::describe(&mut shapes);
+    let answers = crate::Settings::by(kind).mods.answers;
+    let mut said =
+        answers.iter().filter(|(right, _)| holds(right, name)).map(|(_, shape)| shape(&mut shapes)).peekable();
+    let first = said.peek().map(Shape::text);
+    let Some(first) = first.filter(|_| said.all(|shape| shape != own)) else {
+        RIGHT.with_borrow_mut(|all| {
+            let names = all.entry(key).or_default();
+            // A name can have a number in it.
+            if names.len() == 4096 {
+                names.clear();
+            }
+            names.insert(name.to_owned());
+        });
+        return None;
+    };
+    let cause = format!("the game asks `{name}` with {}, and `answers` in `settings.mods` says {first}", own.text());
+    Some(Fault::new(cause).fix(format!("write `(\"{name}\", <{}>::describe)` there", type_name::<T>())))
 }

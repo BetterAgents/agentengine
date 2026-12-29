@@ -37,6 +37,8 @@ pub use manifest::{Choice, Code, Consent, Identity, Manifest, Selection};
 pub(crate) use package::any_installed;
 #[cfg(not(feature = "packaged"))]
 pub use package::pack;
+#[cfg(not(feature = "packaged"))]
+pub(crate) use rights::check_question;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub(crate) use saves::start_physics_over;
 pub(crate) use saves::{omit_models, omit_unknown, requirements};
@@ -270,7 +272,9 @@ impl Selection {
     /// order and assets. A disabled or unrelated installation is never opened.
     pub(crate) fn resolve(&self, root: &Path, player: Option<&Path>, game: &str, permissions: Mods) -> Result<Layers> {
         self.check()?;
-        if !permissions.files && self.active.iter().any(|c| c.files) {
+        // Code can run without its files.
+        let runs = |choice: &Choice| permissions.code && choice.code.is_some();
+        if !permissions.files && self.active.iter().any(|choice| choice.files && !runs(choice)) {
             return Err(bad("this game has not enabled mod files"));
         }
         let (found, faults) =
@@ -296,7 +300,8 @@ impl Selection {
 
 impl Layer {
     fn open(choice: &Choice, path: &Path, root: &Path, game: &str, permissions: Mods) -> Result<Arc<Self>> {
-        let opened = package::open(path, root, choice.files).map_err(|fault| named(fault, path))?;
+        let opened =
+            package::open(path, root, choice.files && permissions.files).map_err(|fault| named(fault, path))?;
         let manifest = opened.manifest;
         if manifest.name != choice.name {
             return Err(named(bad(format!("expected mod `{}`, found `{}`", choice.name, manifest.name)), path));
@@ -330,7 +335,11 @@ impl Layer {
         if consent.is_for(digest, &self.path) {
             return Ok(());
         }
-        Err(Fault::new("its code or what it asks for is new").fix("allow it again where the game lists its mods"))
+        let mut fix = "allow it again where the game lists its mods".to_owned();
+        if cfg!(not(feature = "packaged")) {
+            fix += &format!(", or run it once with `--with-mods {}`", self.active.manifest.name);
+        }
+        Err(Fault::new("its code or what it asks for is new").fix(fix))
     }
 
     /// A pack stays as it was, and a folder until one of its files is another one.

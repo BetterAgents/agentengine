@@ -13,7 +13,7 @@ use crate::sound::Hearing;
 use crate::tuning::Tuning;
 use crate::view::View;
 use agentengine_core::{Color, Fault, Reload, Result, Tick, Vec2, Vec3};
-use agentengine_reflect::{Reflect, Value, closest};
+use agentengine_reflect::{Reflect, Shape, Shapes, Value, closest};
 use agentengine_scene::map::{Batch, Event};
 use agentengine_scene::{Changes, Map, Scenes};
 use agentengine_sprite::AnimationEvent;
@@ -204,7 +204,7 @@ pub enum Mouse {
 }
 
 /// Which files and actions a game allows mods to supply.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Mods {
     /// The game's version for `needs` in mod.toml. Set this to `env!("CARGO_PKG_VERSION")` in the game.
     /// An empty version accepts only mods with no version requirement.
@@ -219,9 +219,21 @@ pub struct Mods {
     pub sends: &'static [&'static str],
     /// Actions they can request, such as `play` or `spawn:lamp`.
     pub does: &'static [&'static str],
-    /// Names of questions they can answer in [`Step::ask`].
-    pub answers: &'static [&'static str],
+    /// Questions they can answer in [`Step::ask`], each with the type of its value: `("damage", f32::describe)`.
+    pub answers: &'static [(&'static str, fn(&mut Shapes) -> Shape)],
 }
+
+/// A question counts by its name.
+impl PartialEq for Mods {
+    fn eq(&self, other: &Self) -> bool {
+        fn all(mods: &Mods) -> impl PartialEq {
+            (mods.version, mods.files, mods.code, mods.reads, mods.sends, mods.does)
+        }
+        let names = |mods: &Self| mods.answers.iter().map(|(name, _)| *name);
+        all(self) == all(other) && names(self).eq(names(other))
+    }
+}
+impl Eq for Mods {}
 
 impl Mods {
     /// No files, code or permissions.
@@ -896,6 +908,8 @@ impl<C> Step<'_, C> {
     /// Ask enabled mods a question. Without an answer the original value comes back unchanged.
     #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
     pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        self.told.faults.extend(crate::mods::check_question::<T>(name, self.base.kind));
         #[cfg(feature = "mods")]
         if let Some(code) = &mut self.mods {
             return code.ask(name, asked, self.base, self.told);

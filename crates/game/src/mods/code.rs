@@ -46,11 +46,15 @@ const WORDS: usize = 1024;
 /// The mods that run beside a game. Only the session that somebody plays has them, and never a copy of it.
 pub(crate) trait Live: Send {
     /// What they do at the start of a tick, each act with the number of its mod. The rights are checked already.
-    fn tick(&mut self, tick: Tick, game: &dyn AnyGame) -> Vec<(u8, Act)>;
+    fn tick(&mut self, tick: Tick, game: &dyn AnyGame, base: &Base) -> Vec<(u8, Act)>;
     /// This tick counts as a failed one of this mod.
     fn fail(&mut self, _who: u8, _fault: Fault) {}
     /// What went wrong since somebody asked for it.
     fn wrong(&mut self) -> Vec<Wrong> {
+        Vec::new()
+    }
+    /// The lines that they have written into their logs since somebody asked, for whoever writes a mod.
+    fn said(&mut self) -> Vec<(u8, String)> {
         Vec::new()
     }
     /// Whose code does not run, and why. None of them is there if the player has only not allowed it.
@@ -282,7 +286,7 @@ impl Code {
             if take(&mut self.stale) {
                 live.restore(&self.memory.keeps);
             }
-            acts = live.tick(tick, game);
+            acts = live.tick(tick, game, base);
             self.heard.wrong(tick.0, &work.done.names, live.wrong(), told);
         }
         let live = self.live.as_ref().filter(|_| !played);
@@ -378,7 +382,7 @@ impl Code {
     }
 
     /// The tick is computed, or it broke. What mods keep comes only from a whole one.
-    fn end(&mut self, tick: Tick, whole: bool, warnings: &mut Vec<Fault>) {
+    fn end(&mut self, tick: Tick, whole: bool, told: &mut Told) {
         self.last = None;
         // Another tick must not fill the slot of one that broke before its start.
         self.slot = Slot::default();
@@ -388,7 +392,15 @@ impl Code {
         let Some(Work { slot, mut done, played, keeps, .. }) = self.work.take() else { return };
         if whole {
             let keeps = match &mut self.live {
-                Some((_, live)) if !played => live.keeps(),
+                Some((names, live)) if !played => {
+                    let keeps = live.keeps();
+                    self.heard.wrong(tick.0, names, live.wrong(), told);
+                    for (who, line) in live.said() {
+                        let name = names.get(usize::from(who)).map_or("", String::as_str);
+                        self.heard.say(tick.0, name, &line, told);
+                    }
+                    keeps
+                }
                 _ => keeps,
             };
             for (who, bytes) in keeps {
@@ -401,7 +413,7 @@ impl Code {
             if self.unanswered > 0 && self.memory.table.as_ref().is_some_and(|table| table.until == tick.0) {
                 let cause = format!("{} questions to mods had no recorded answer", self.unanswered);
                 let fix = "the game went on with its own values; play it anew with the mods to hear their answers";
-                warnings.push(Fault::new(cause).fix(fix));
+                told.warnings.push(Fault::new(cause).fix(fix));
             }
         }
         if done.did != Did::default() || !done.turns.is_empty() {
@@ -620,7 +632,7 @@ impl State<dyn AnyGame> {
     }
     pub(crate) fn mods_end(&mut self, tick: Tick, whole: bool) {
         if let Some(code) = &mut self.mods {
-            code.end(tick, whole, &mut self.told.warnings);
+            code.end(tick, whole, &mut self.told);
         }
     }
 }

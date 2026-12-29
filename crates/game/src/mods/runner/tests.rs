@@ -12,7 +12,10 @@ use std::path::Path;
 use tempfile::TempDir;
 
 mod consent;
+#[cfg(feature = "mods-fast")]
+mod engines;
 mod hostile;
+mod order;
 mod pace;
 
 #[derive(Clone, Reflect, Component)]
@@ -38,6 +41,8 @@ enum Command {
     Leave,
     Crowd(u32),
     Allow(String),
+    Ask(u32),
+    AskWrongly,
 }
 impl Game for Town {
     const NAME: &str = "town";
@@ -57,7 +62,7 @@ impl Game for Town {
                 "play",
                 "tell",
             ],
-            answers: &["damage", "price"],
+            answers: &[("damage", f32::describe), ("price", u32::describe)],
             ..crate::Mods::off()
         };
     }
@@ -79,6 +84,10 @@ impl Game for Town {
                 Command::Hit(by) => self.life -= step.ask("damage", *by),
                 Command::Leave => panic!("nobody can leave"),
                 Command::Allow(digest) => step.allow_mod_code("lamps", digest),
+                Command::Ask(count) => {
+                    self.price = (0..*count).filter(|_| step.ask("price", 1_u32) == 7).count() as u32;
+                }
+                Command::AskWrongly => self.price = step.ask("damage", 1_u32),
                 Command::Crowd(count) => (0..*count).for_each(|_| _ = self.world.spawn("")),
             }
         }
@@ -99,7 +108,11 @@ const WANTS: &str = "reads = ['life', 'world/*/lamp/power']\nsends = ['Hit']\nan
 
 /// `REPLY0` in the code is the first of these replies. `$n` counts what somebody wants to count.
 fn guest(on_begin: &str, on_tick: &str, on_answer: &str, replies: &[Vec<u8>]) -> Vec<u8> {
-    let (mut data, mut text, mut at) = (String::new(), [on_begin, on_tick, on_answer].map(str::to_owned), 1024);
+    // There is a null at the start of the memory.
+    guest_that_keeps(on_begin, on_tick, on_answer, "i64.const 1", replies)
+}
+fn guest_that_keeps(begin: &str, tick: &str, answer: &str, keep: &str, replies: &[Vec<u8>]) -> Vec<u8> {
+    let (mut data, mut text, mut at) = (String::new(), [begin, tick, answer, keep].map(str::to_owned), 1024);
     for (number, reply) in replies.iter().enumerate() {
         write!(data, "(data (i32.const {at}) \"").unwrap();
         reply.iter().for_each(|byte| write!(data, "\\{byte:02x}").unwrap());
@@ -110,7 +123,7 @@ fn guest(on_begin: &str, on_tick: &str, on_answer: &str, replies: &[Vec<u8>]) ->
         }
         at += reply.len();
     }
-    let [on_begin, on_tick, on_answer] = text;
+    let [on_begin, on_tick, on_answer, on_keep] = text;
     let text = format!(
         r#"(module
         (import "engine" "log" (func $log (param i32 i32)))
@@ -122,6 +135,7 @@ fn guest(on_begin: &str, on_tick: &str, on_answer: &str, replies: &[Vec<u8>]) ->
         (func (export "mod_call") (param $what i32) (param $at i32) (param $size i32) (result i64)
             local.get $what i32.eqz if {on_begin} i64.const 1 return end
             local.get $what i32.const 1 i32.eq if {on_tick} return end
+            local.get $what i32.const 3 i32.eq if {on_keep} return end
             {on_answer}))"#
     );
     wat::parse_str(&text).unwrap_or_else(|fault| panic!("{fault}: {text}"))
@@ -131,7 +145,7 @@ fn packed(value: Value) -> Vec<u8> {
 }
 /// Always the same acts and the same answer.
 fn fixed(acts: Value, answer: Value) -> Vec<u8> {
-    guest("", "REPLY0", "REPLY1", &[packed(json!([acts, null])), packed(json!([answer, null]))])
+    guest("", "REPLY0", "REPLY1", &[packed(json!([acts, null])), packed(answer)])
 }
 /// It counts its ticks and answers, keeps the number, writes it into `score` and answers with it.
 fn counting() -> Vec<u8> {
@@ -139,10 +153,11 @@ fn counting() -> Vec<u8> {
     let next = "global.get $n i32.const 1 i32.add i32.const 100 i32.rem_u global.set $n";
     let store = |place: &str, back: usize| format!("{place} i32.const {back} i32.add global.get $n i32.store8");
     let on_tick = [next, &store("PLACE0", ticks.len() - 3), &store("PLACE0", ticks.len() - 1), "REPLY0"].join("\n");
-    let on_answer = [next, &store("PLACE1", 3), &store("PLACE1", 5), "REPLY1"].join("\n");
+    let on_answer = [next, &store("PLACE1", 1), "REPLY1"].join("\n");
+    let on_keep = [&store("PLACE1", 1), "REPLY1"].join("\n");
     let on_begin = "local.get $at i32.load8_u offset=2 i32.const 3 i32.eq
         if local.get $at i32.load8_u offset=3 global.set $n end";
-    guest(on_begin, &on_tick, &on_answer, &[ticks, packed(json!([0, 0]))])
+    guest_that_keeps(on_begin, &on_tick, &on_answer, &on_keep, &[ticks, packed(json!(0))])
 }
 
 fn install(root: &Path, name: &str, wants: &str, wasm: &[u8]) {
@@ -456,4 +471,110 @@ fn a_save_gives_a_mod_only_what_it_may_still_read() {
     };
     assert_eq!(reads(&mut same), ["life", "world/gate/lamp/power", "world/hall/lamp/power"]);
     assert_eq!(reads(&mut less), ["world/hall/lamp/power"]);
+}
+
+#[test]
+fn a_game_may_ask_more_than_a_mod_can_answer() {
+    let (_root, mut play) = with(WANTS, &fixed(json!([]), json!(7)));
+    for _ in 0..100 {
+        play.send(Command::Ask(2000)).step(1);
+        // In some ticks the game asks once more, and counts its own 10.
+        assert!(play.game().price <= 1025 + 10, "{}", play.game().price);
+    }
+    let log = told(&play);
+    assert_eq!(log.matches("more questions in this tick than it can answer").count(), 1, "{log}");
+    assert!(!log.contains("disabled") && play.game().price >= 1023, "{}: {log}", play.game().price);
+    play.check().unwrap();
+
+    // What it keeps is no smaller with more questions, and counts once.
+    let kept = packed(json!("x".repeat(60_000)));
+    let large = packed(json!([[], "x".repeat(60_000)]));
+    let wasm = guest_that_keeps("", "REPLY0", "REPLY1", "REPLY2", &[large, packed(json!(7)), kept]);
+    let (_root, mut play) = with(WANTS, &wasm);
+    for _ in 0..100 {
+        play.send(Command::Ask(100)).step(1);
+        assert!(play.game().price >= 100, "{}: {}", play.game().price, told(&play));
+    }
+    assert!(play.log().is_empty(), "{}", told(&play));
+    play.check().unwrap();
+}
+
+#[test]
+fn an_author_hears_what_the_code_logs_and_looks_for_in_vain() {
+    let missed = json!([[], null, ["world/hall/lamb", "world/hall/lamp/power", "world/none/lamp/power", "life/x"]]);
+    let text = b"ready\nalso\x1b!".to_vec();
+    let [on_begin, on_tick] = [5, text.len()].map(|size| format!("PLACE2 i32.const {size} call $log"));
+    let wasm = guest(&on_begin, &(on_tick + " REPLY0"), "REPLY1", &[packed(missed), packed(json!(1)), text]);
+    let (_root, mut play) = with("reads = ['world/*/lamp', 'life']\nevery = 100", &wasm);
+    play.step(100);
+    let log = told(&play);
+    assert_eq!(log.matches("info: ready").count(), 2, "at its start and in its only tick: {log}");
+    assert!(log.contains("info: also") && !log.contains('\u{1b}'), "{log}");
+    assert!(log.contains("it looks for `world/hall/lamb`"), "{log}");
+    assert_eq!(log.matches("it looks for").count(), 1, "{log}");
+}
+
+#[test]
+fn a_question_has_the_type_that_the_game_has_told() {
+    let (_root, mut play) = with(WANTS, &fixed(json!([]), json!(1)));
+    play.send(Command::Hit(1.)).send(Command::Ask(1)).step(3);
+    assert!(play.log().is_empty(), "{}", told(&play));
+    play.send(Command::AskWrongly).step(1);
+    let log = told(&play);
+    assert!(log.contains("asks `damage` with") && log.contains("(\"damage\", <u32>::describe)"), "{log}");
+    // Also without any mod, so the one who writes the game hears it.
+    let mut plain = Play::<Town>::at(folder().path().into(), 1, None).unwrap();
+    plain.send(Command::AskWrongly).step(1);
+    assert!(told(&plain).contains("asks `damage` with"), "{}", told(&plain));
+}
+
+#[test]
+fn code_is_compiled_once() {
+    let (_root, play) = with(WANTS, &counting());
+    let session = &play.host.session;
+    let base = session.base();
+    let new = || Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, base).0;
+    let module = |runner: &Runner| runner.mods[0].module.clone().unwrap();
+    let mut runner = new();
+    assert!(runner.mods[0].module.is_none(), "not before it runs");
+    runner.restore(&Keeps::default());
+    let first = module(&runner);
+    runner.restore(&Keeps::default());
+    assert!(Arc::ptr_eq(&first, &module(&runner)));
+    // Other rights are another program with the same code.
+    let mut next = new();
+    next.mods[0].program.as_mut().unwrap().every = 5;
+    runner.reload(next);
+    assert_eq!(runner.mods[0].program.as_ref().unwrap().every, 5);
+    assert!(Arc::ptr_eq(&first, &module(&runner)));
+}
+
+#[test]
+fn a_game_that_takes_no_files_runs_the_code_alone() {
+    let root = folder();
+    install(root.path(), "lamps", WANTS, &counting());
+    let choices = Selection { active: vec![Choice::with_code("lamps")] };
+    let permissions = crate::Mods { files: false, ..Settings::of::<Town>().mods };
+    let layers = choices.resolve(root.path(), None, "town", permissions).unwrap();
+    assert_eq!((layers.with_code().count(), layers.of_files().count()), (1, 0));
+    let choices = Selection { active: vec![Choice::files("lamps")] };
+    assert!(choices.resolve(root.path(), None, "town", permissions).is_err());
+}
+
+#[test]
+fn a_mod_that_has_said_too_much_rests_and_goes_on() {
+    let mut acts = vec![json!(["tell", "x".repeat(900)]); 255];
+    acts.push(json!(["write", "score", 5]));
+    let acts = Value::Array(acts);
+    let (_root, mut play) = with(WANTS, &fixed(acts, json!(1)));
+    let mut wrote = Vec::new();
+    for tick in 1..=80 {
+        play.set("score", 0).unwrap();
+        play.step(1);
+        if play.game().score == 5 {
+            wrote.push(tick);
+        }
+    }
+    assert!(wrote.starts_with(&[1, 2, 3]) && wrote.contains(&64) && !wrote.contains(&40), "{wrote:?}");
+    assert!(told(&play).contains("so it rests for a second"), "{}", told(&play));
 }

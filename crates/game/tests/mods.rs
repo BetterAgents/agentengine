@@ -91,7 +91,7 @@ mod packaged {
             settings.mods.files = true;
             settings.mods.code = true;
             settings.mods.does = &["write:score"];
-            settings.mods.answers = &["price"];
+            settings.mods.answers = &[("price", u32::describe)];
         }
         fn new(_: &mut Start) -> Result<Self> {
             Ok(Self { score: 0, price: 0 })
@@ -126,15 +126,16 @@ mod packaged {
         let wasm = wat::parse_str(format!(
             r#"(module (memory (export "memory") 1)
             (data (i32.const 8) "\08\02\08\01\08\03\06\05write\06\05score\03\{score:02x}\00")
-            (data (i32.const 64) "\08\02\03\05\00")
+            (data (i32.const 64) "\03\05")
             (func (export "mod_abi") (result i32) i32.const 1)
             (func (export "mod_space") (param i32) (result i32) i32.const 1024)
             (func (export "mod_call") (param $what i32) (param i32 i32) (result i64)
                 local.get $what i32.eqz if i64.const 1 return end
                 local.get $what i32.const 1 i32.eq if i64.const {} return end
+                local.get $what i32.const 3 i32.eq if i64.const 1 return end
                 i64.const {}))"#,
             (8_u64 << 32) | 23,
-            (64_u64 << 32) | 5,
+            (64_u64 << 32) | 2,
         ))
         .unwrap();
         let text = format!("name='till'\nversion='1.0.0'\ngame='shop'\n[code]\nfile='till.wasm'\n{wants}");
@@ -222,7 +223,7 @@ mod code {
             settings.mods.code = true;
             settings.mods.reads = &["score"];
             settings.mods.does = &["spawn:light"];
-            settings.mods.answers = &["score"];
+            settings.mods.answers = &[("score", u32::describe)];
         }
         fn new(start: &mut Start) -> Result<Self> {
             Ok(Self { world: start.world(), score: 0, shown: 0 })
