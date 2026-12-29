@@ -15,6 +15,7 @@ clips_from = "animations/person.glb"          # Or several. Each is read once, w
 - Who lies, sits or kneels in a clip does so on the floor, whatever the length of the legs. For that each figure keeps
   its own height of the hips, worked out from its skin when it is loaded. In the air, on a wall and on a chair the hips
   keep the height of the clip. A fast roll can still sink in or hover, and tails, cloaks and held things may sink in.
+  A clip with a word in its name that starts with `swim`, `float` or `dive` has no floor and is played as it is.
 - A model that is only a part of a body, such as the arms of a first person view, is not brought to the floor.
 - If fewer than the most important bones fit, a fault names the file, the line and the bones that are missing.
 - [tidy](Tidy.md) makes such files. A changed file counts while the game runs.

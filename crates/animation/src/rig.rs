@@ -286,6 +286,11 @@ fn hull(model: &Model) -> Vec<(usize, Vec3)> {
 
 /// Whether the name of a clip says that it goes on foot, so that its steps can run along with others.
 fn is_gait(name: &str) -> bool {
+    says(name, &["walk", "run", "jog", "sprint", "strafe", "march", "trot", "gallop", "sneak"])
+}
+
+/// Whether a word in the name of a clip starts with one of these.
+pub(crate) fn says(name: &str, starts: &[&str]) -> bool {
     let mut words = vec![String::new()];
     let mut small = false;
     for c in name.chars() {
@@ -297,8 +302,7 @@ fn is_gait(name: &str) -> bool {
             words.last_mut().into_iter().for_each(|word| word.extend(c.to_lowercase()));
         }
     }
-    let gaits = ["walk", "run", "jog", "sprint", "strafe", "march", "trot", "gallop", "sneak"];
-    words.iter().any(|word| gaits.iter().any(|gait| word.starts_with(gait)))
+    words.iter().any(|word| starts.iter().any(|start| word.starts_with(start)))
 }
 
 /// Which side of the body a bone is on, from its name: `Left`, `_l`, `.L`, `L_`.

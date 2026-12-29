@@ -1,6 +1,6 @@
 //! Clips of one skeleton for another one.
 use crate::clip::{Clip, Lift, Seat};
-use crate::rig::{Rig, side};
+use crate::rig::{Rig, says, side};
 use crate::skeleton::{Skeleton, plain};
 use crate::space::By;
 use crate::space::{self, conjugate, direction, turn, turn_to};
@@ -486,6 +486,10 @@ impl<'a> Ground<'a> {
     }
 
     fn lift(&self, clip: &Clip, made: &Clip) -> Option<Lift> {
+        // Who swims has water below. The height tells nothing, as a fall ends as deep.
+        if says(&clip.name, &["swim", "float", "dive"]) {
+            return None;
+        }
         let (there, here) = (&*self.from.skeleton, &*self.to.skeleton);
         let bone = std::iter::successors(Some(self.hips), |bone| here.bones[*bone].parent).find(|b| made.shifts(*b))?;
         let keys = (clip.length * RATE).ceil().max(1.0) as usize;
@@ -933,6 +937,20 @@ mod floor {
             borrowed(&body(TALL, &[]), SHORT, "grave", &[[0.0, -3.0, BACK, 0.0, 0.0], [1.0, -3.0, BACK, 0.0, 0.0]])
         {
             assert!(heights(&rig, "grave")[30][1] < -1.5);
+        }
+    }
+
+    #[test]
+    fn who_swims_has_no_floor() {
+        for name in ["swim_idle", "Armature|Floating", "DiveDeep"] {
+            assert!(borrowed(&body(TALL, &[]), SHORT, name, &down()).iter().all(|rig| is_plain(rig)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_only_ends_like_to_dive_keeps_its_floor() {
+        for name in ["nosedive", "aswim"] {
+            assert!(!borrowed(&body(TALL, &[]), SHORT, name, &down()).iter().any(|rig| is_plain(rig)), "{name}");
         }
     }
 
