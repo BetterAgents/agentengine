@@ -27,7 +27,7 @@ fn asking_to_rise_with_a_blow_waits_until_the_fall_is_over() {
         let mut events = Vec::new();
         let mut gathered = false;
         let mut rising = false;
-        for tick in 1..=600 {
+        for tick in 1..=900 {
             if early {
                 scene.animate(&figures);
                 step(&mut scene.world, &mut scene.solver, &figures, true, tick);
@@ -51,7 +51,7 @@ fn asking_to_rise_with_a_blow_waits_until_the_fall_is_over() {
             }
             request_rise(&mut scene.world, &figures, figure).unwrap();
         }
-        assert!(gathered && rising);
+        assert!(gathered && rising, "{:?}", scene.world.get::<Doll>(figure));
         assert_eq!(events, ["limp", "lies", "rose"]);
         assert!(!scene.world.has::<Doll>(figure));
         scene.tick(&figures);
@@ -81,7 +81,7 @@ fn a_ceiling_keeps_the_figure_down_and_tries_again_after_thirty_steps() {
     let mut cold = scene.reload();
     let other = stander();
     let mut stages = Vec::new();
-    for _ in 0..300 {
+    for _ in 0..500 {
         scene.tick(&figures);
         cold.tick(&other);
         assert_eq!(state_hash(&scene), state_hash(&cold));
@@ -165,7 +165,9 @@ fn a_sleeping_neighbour_falls_when_its_only_support_gets_up() {
     }
     let top = scene.world.get::<Doll>(upper).unwrap().limbs[0];
     assert!(scene.solver.is_asleep(base) && scene.solver.is_asleep(top));
-    assert!(scene.solver.touching(top).iter().any(|h| h.b == base && !h.sensor));
+    let touching = scene.solver.touching(top);
+    let places = [base, top].map(|e| scene.world.global(e).origin);
+    assert!(touching.iter().any(|h| h.b == base && !h.sensor), "{places:?} {touching:?}");
     request_rise(&mut scene.world, &figures, lower).unwrap();
     scene.tick(&figures);
     assert_eq!(scene.world.get::<Doll>(lower).unwrap().phase, DollPhase::Gathering);
@@ -314,7 +316,8 @@ fn only_an_obstacle_that_meets_the_actor_can_prevent_a_rise() {
     }
     request_rise(&mut scene.world, &figures, figure).unwrap();
     scene.tick(&figures);
-    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Gathering);
+    let doll = scene.world.get::<Doll>(figure).unwrap();
+    assert_eq!(doll.phase, DollPhase::Gathering, "{}", doll.problem);
     scene.world.get_mut::<Collider>(beam).unwrap().hits = "actor".into();
     scene.tick(&figures);
     let doll = scene.world.get::<Doll>(figure).unwrap();
@@ -355,7 +358,8 @@ fn a_sensor_on_a_child_figure_follows_the_change_of_carrier_origin() {
                 break;
             }
         }
-        assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+        let doll = scene.world.get::<Doll>(figure).unwrap();
+        assert_eq!(doll.phase, DollPhase::Rising, "{}", doll.problem);
         for copy in [&scene, &scene.reload()] {
             let at = figures.bone(&copy.world, figure, name).unwrap().origin;
             assert!(at.distance_to(copy.world.global(belt).origin) < 1e-4);
@@ -392,7 +396,7 @@ fn a_session_can_get_up_with_its_feet_and_events_in_both_step_orders() {
         session.send(early);
         session.step();
         let mut events = vec![];
-        for _ in 0..600 {
+        for _ in 0..900 {
             let scene = &session.state.game;
             let animator = scene.world.get::<Animator>(figure).unwrap();
             events.extend(animator.fired.iter().filter(|s| matches!(s.as_str(), "limp" | "lies" | "rose")).cloned());
@@ -429,9 +433,10 @@ fn returning_to_the_frozen_state_does_not_reuse_its_old_instant_fade() {
     scene.world.get_mut::<Animator>(figure).unwrap().stand_up("wait", 0.6);
     scene.tick(&figures);
     scene.tick(&figures);
+    let doll = scene.world.get::<Doll>(figure).unwrap();
+    assert_eq!(doll.phase, DollPhase::Rising, "{}", doll.problem);
     let actor = scene.world.get::<Animator>(figure).unwrap();
     assert_eq!(actor.current().unwrap().fade, 0.6);
-    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
     for _ in 0..35 {
         scene.tick(&figures);
         assert!(!scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
@@ -527,21 +532,19 @@ fn an_end_of_a_tilted_and_scaled_capsule_touches_the_slope() {
         body.rotation = Quat::from_axis_angle(Vec3::FORWARD, tilt.to_radians());
         scene.solver.sync(world);
         let doll = world.get::<Doll>(figure).unwrap();
-        let frame = figures.rise_frame(world, figure, doll, 0, false).unwrap();
+        let frame = figures.rise_frame(world, figure, doll, 0).unwrap();
         let place = standing(world, &scene.solver, figure, doll, &frame).unwrap();
-        // Ask the solver itself: a hair lower it touches, a hair higher it does not.
+        // Ask the solver itself: twice the gap of a character lower, it is as deep in the slope as it was above it.
         world.insert(figure, place);
-        let probe = world.spawn("probe");
         let shape = world.get::<Collider>(figure).unwrap().clone();
-        for (lift, touches) in [(-0.004, true), (0.004, false)] {
-            let place = Transform { position: place.position + Vec3::UP * lift, ..place };
-            world.with(probe, place).with(probe, Body::dynamic()).with(probe, shape.clone().on("probe"));
-            scene.solver = Physics::new();
-            scene.solver.gravity = Vec3::ZERO;
-            scene.solver.step(world);
-            let hit = scene.solver.touching(probe).iter().any(|touch| touch.b == floor);
-            assert_eq!(hit, touches, "{tilt} {lift}");
-        }
+        let probe = world.spawn("probe");
+        let place = Transform { position: place.position + Vec3::DOWN * 0.02, ..place };
+        world.with(probe, place).with(probe, Body::dynamic()).with(probe, shape.on("probe"));
+        scene.solver = Physics::new();
+        scene.solver.gravity = Vec3::ZERO;
+        scene.solver.step(world);
+        let touch = scene.solver.touching(probe).into_iter().find(|touch| touch.b == floor).unwrap();
+        assert!((f64::from(touch.depth) - 0.01 * normal.y()).abs() < 0.002, "{tilt} {}", touch.depth);
     }
 }
 
@@ -562,7 +565,7 @@ fn nobody_stands_up_over_an_edge() {
     request_rise(world, &figures, figure).unwrap();
     scene.solver.sync(&mut scene.world);
     let doll = scene.world.get::<Doll>(figure).unwrap();
-    let frame = figures.rise_frame(&scene.world, figure, doll, 0, false).unwrap();
+    let frame = figures.rise_frame(&scene.world, figure, doll, 0).unwrap();
     let fault = standing(&scene.world, &scene.solver, figure, doll, &frame).unwrap_err();
     assert!(fault.cause.contains("no ground"), "{}", fault.cause);
 }
@@ -599,21 +602,26 @@ fn what_the_game_plays_over_a_rise_covers_the_difference_without_a_jump() {
 }
 
 #[test]
-fn a_faster_clip_shortens_the_fade_and_a_slower_one_does_not_stretch_it() {
+fn the_clip_begins_when_the_difference_is_gone_at_any_speed() {
     let figures = stander();
-    let fade = |speed: f64| {
+    let mut fades = Vec::new();
+    for speed in [1., 0.1, 5.] {
         let mut scene = Scene::new();
         let (figure, _) = sleeping(&mut scene, &figures);
         scene.world.get_mut::<Animator>(figure).unwrap().speed = speed;
         request_rise(&mut scene.world, &figures, figure).unwrap();
-        scene.tick(&figures);
-        scene.tick(&figures);
-        assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
-        scene.world.get::<Animator>(figure).unwrap().playing[0].fade
-    };
-    assert_eq!(fade(1.), fade(0.01));
-    let actor = Animator::with_graph("mannequin", "move");
-    let length = figures.movement(&actor, "rise").unwrap().length;
-    let fast = length / 0.1;
-    assert!((0.05..=0.1 + 1e-6).contains(&fade(fast)));
+        for _ in 0..60 {
+            if scene.world.get::<Doll>(figure).unwrap().phase != DollPhase::Rising {
+                scene.tick(&figures);
+            }
+        }
+        let playing = |scene: &Scene| scene.world.get::<Animator>(figure).unwrap().playing[0].clone();
+        fades.push(playing(&scene).fade);
+        while playing(&scene).seconds < playing(&scene).fade {
+            assert!(playing(&scene).time < 1e-9);
+            scene.tick(&figures);
+        }
+        assert!((0. ..=speed * Tick::DT + 1e-6).contains(&(playing(&scene).time + 1e-9)));
+    }
+    assert!(fades.iter().all(|fade| *fade == fades[0] && (0.4..=1.6).contains(fade)), "{fades:?}");
 }

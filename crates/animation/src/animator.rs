@@ -473,13 +473,13 @@ pub(crate) fn mix(machine: &Machine, state: &Ready, at: [f64; 2], pace: Option<P
 }
 
 impl Playing {
-    /// The second of a clip that is shown. `ends` is for a state that does not repeat.
+    /// The second of a clip that is shown. `ends` is for a state that does not repeat. Before 0 it waits.
     pub(crate) fn second(&self, facts: &ClipFacts, ends: bool) -> f64 {
         let length = facts.length;
         match (facts.gait, ends) {
             (true, false) if facts.shift != 0.0 => (self.phase + facts.shift).fract() * length,
-            (true, _) => self.phase * length,
-            (false, true) => self.time.min(length),
+            (true, _) => self.phase.max(0.) * length,
+            (false, true) => self.time.min(length).max(0.),
             (false, false) => self.time % length,
         }
     }
@@ -695,11 +695,8 @@ impl Slot<'_> {
             if i + 1 == count {
                 let heaviest = mix.clips.iter().fold((usize::MAX, 0.0), |a, b| if b.1 > a.1 { *b } else { a }).0;
                 if let Some(facts) = machine.clips.get(heaviest) {
-                    let first = if fresh && from_time == 0.0 && from_phase == 0.0 {
-                        -1.0
-                    } else {
-                        now(facts, from_time, from_phase)
-                    };
+                    let begins = if from_time < 0.0 { playing.time >= 0.0 } else { fresh && from_time == 0.0 };
+                    let first = if begins && from_phase <= 0.0 { -1.0 } else { now(facts, from_time, from_phase) };
                     let last = now(facts, playing.time, playing.phase);
                     if self.layer.is_empty()
                         && let Some(at) = state.limp

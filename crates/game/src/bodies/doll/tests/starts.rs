@@ -139,9 +139,9 @@ fn changes(figures: &animation::Library, clip: &str) -> Vec<f64> {
     world.with(figure, animator).with(figure, Transform::default());
     let mut all = Vec::new();
     // A state that has nothing before it shows its first picture without an own fade.
-    for _ in 0..(length / Tick::DT) as usize {
-        figures.animate_collect(&mut world, Tick::DT, 0);
+    for _ in 0..(length / Tick::DT).ceil() as usize + 1 {
         all.push(points(figures, &world, figure));
+        figures.animate_collect(&mut world, Tick::DT, 0);
     }
     let moves: Vec<_> = all.windows(2).map(|two| moves(&two[0], &two[1])).collect();
     let mut most = vec![0_f64; all[0].len()];
@@ -160,11 +160,19 @@ struct Rise {
     before: f64,
     after: f64,
     ticks: usize,
-    begin: f64,
+    /// Seconds until the clip has the figure alone.
     fade: f64,
+    /// Degrees of the hips to the clip, once the figure is turned to its heading.
+    turned: f64,
     /// Metres in a tick: the first picture against its last velocity, and all others against the clip.
     first: f64,
     added: f64,
+    /// Where that was: pictures after the handover, and the bone.
+    at: (usize, String),
+    /// Metres between figure and clip once the difference should be gone.
+    left: f64,
+    /// How far the lowest joint came below the floor while the difference faded, against the clip and the fall.
+    below: f64,
     /// Metres a second: the largest change, and by how much one is above the largest of that bone in the clip.
     change: f64,
     over: f64,
@@ -175,9 +183,10 @@ fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, mut show
     let mut told = Rise::default();
     let distance = |scene: &Scene| {
         let doll = scene.world.get::<Doll>(figure).unwrap();
-        figures.rise_frame(&scene.world, figure, doll, 0, false).unwrap().distance
+        figures.rise_frame(&scene.world, figure, doll, 0).unwrap().distance
     };
     told.before = distance(&scene);
+    told.after = told.before;
     request_rise(&mut scene.world, figures, figure).unwrap();
     let mut seen = vec![points(figures, &scene.world, figure)];
     let phase = |scene: &Scene| scene.world.get::<Doll>(figure).map(|d| d.phase);
@@ -197,7 +206,14 @@ fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, mut show
     plain.remove::<Feet>(figure);
     let mut clip = vec![points(figures, &plain, figure)];
     let rise = scene.world.get::<Animator>(figure).unwrap().playing[0].clone();
-    (told.clip, told.begin, told.fade) = (rise.state, rise.time, rise.fade);
+    (told.clip, told.fade) = (rise.state, rise.fade);
+    let hips = |world: &World| {
+        let skeleton = &figures.rig("mannequin").unwrap().skeleton;
+        let bone = figures.doll_plan("mannequin", "move").unwrap().limbs[0].bone;
+        let place = world.global(figure) * figures.pose(world, figure).unwrap().places(skeleton)[bone];
+        place.basis.get_rotation_quaternion()
+    };
+    told.turned = hips(&scene.world).angle_to(hips(&plain)).to_degrees();
     let mut other = scene.reload();
     let released = seen.len() - 1;
     let mut rose = 0;
@@ -210,21 +226,57 @@ fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, mut show
         seen.push(points(figures, &scene.world, figure));
         clip.push(points(figures, &plain, figure));
         show(&scene.world);
-        assert!(seen.len() < 400);
+        assert!(seen.len() < 500);
     }
     assert_eq!(rose, 1);
     let shown: Vec<_> = seen.windows(2).map(|two| moves(&two[0], &two[1])).collect();
     let meant: Vec<_> = clip.windows(2).map(|two| moves(&two[0], &two[1])).collect();
     told.first = largest(apart(&shown[released], &shown[released - 1]));
-    told.added = largest(meant.iter().enumerate().skip(1).flat_map(|(i, meant)| apart(&shown[released + i], meant)));
+    let bones = &figures.rig("mannequin").unwrap().skeleton.bones;
+    for (picture, meant) in meant.iter().enumerate().skip(1) {
+        for (bone, added) in apart(&shown[released + picture], meant).into_iter().enumerate() {
+            if added > told.added {
+                (told.added, told.at) = (added, (picture, bones[bone].name.clone()));
+            }
+        }
+    }
+    // Afterwards it should be the clip and nothing else.
+    let fading = (told.fade / Tick::DT).ceil() as usize + 1;
+    told.left = largest((fading..clip.len() - 1).flat_map(|picture| apart(&seen[released + picture], &clip[picture])));
+    let lowest = |all: &[Vec3]| all.iter().map(|p| f64::from(p.y())).fold(0., f64::min);
+    let floor = lowest(&seen[released]).min(clip.iter().map(|all| lowest(all)).fold(0., f64::min));
+    let during = seen[released..].iter().take(fading).map(|all| lowest(all)).fold(0., f64::min);
+    told.below = floor - during;
     let most = changes(figures, &told.clip);
-    for i in released..shown.len() {
+    // Until the clip has begun.
+    for i in released..shown.len().min(released + fading + 2) {
         for (change, most) in apart(&shown[i], &shown[i - 1]).into_iter().zip(&most) {
             told.change = told.change.max(change * 60.);
             told.over = told.over.max(change * 60. - most);
         }
     }
     told
+}
+
+const LONGEST: f64 = 1.6 - 1e-9;
+
+fn sum_up(name: &str, rises: &[Rise], clips: f64) {
+    let both = |of: &dyn Fn(&Rise) -> f64| (middle(rises.iter().map(of)), largest(rises.iter().map(of)));
+    let (distance, fade) = (both(&|r| r.after), both(&|r| r.fade));
+    let (first, added) = (both(&|r| r.first * 1e3), both(&|r| r.added * 1e3));
+    let (change, over) = (both(&|r| r.change), both(&|r| r.over));
+    let longest: Vec<_> = rises.iter().filter(|r| r.fade >= LONGEST).map(|r| format!("{:.0}", r.added * 1e3)).collect();
+    println!(
+        "{name} middle/worst: distance {:.3}/{:.3}, fade {:.2}/{:.2} s, first {:.1}/{:.1} mm, added {:.1}/{:.1} mm, change {:.2}/{:.2} m/s where clips have {clips:.2}, over {:.2}/{:.2}",
+        distance.0, distance.1, fade.0, fade.1, first.0, first.1, added.0, added.1, change.0, change.1, over.0, over.1,
+    );
+    println!(
+        "{name}: {} of {} add at most 30 mm, {} stay within the changes of the clip, {} take the longest fade: {longest:?} mm",
+        rises.iter().filter(|r| r.added.max(r.first) <= 0.03).count(),
+        rises.len(),
+        rises.iter().filter(|r| r.over <= 0.).count(),
+        longest.len(),
+    );
 }
 
 fn measure(starts: impl Iterator<Item = usize> + Clone) {
@@ -236,34 +288,29 @@ fn measure(starts: impl Iterator<Item = usize> + Clone) {
             let (scene, figure) = fallen(&figures, clips[start], start);
             let rise = rise(&figures, scene, figure, |_| {});
             println!(
-                "{name} {start:2} {:9} {:.3} -> {:.3} in {:2}, from {:.2} s fade {:.2} s, first {:5.1} mm, added {:5.1} mm, change {:.2} m/s, over {:.2}",
+                "{name} {start:2} {:9} {:.3} -> {:.3} in {:2}, hips {:3.0} deg, fade {:.2} s{}, first {:5.1} mm, added {:5.1} mm at {:2} {:12}, change {:.2} m/s, over {:.2}, below {:3.0} mm, left {:.1} mm",
                 rise.clip,
                 rise.before,
                 rise.after,
                 rise.ticks,
-                rise.begin,
+                rise.turned,
                 rise.fade,
+                if rise.fade >= LONGEST { " (longest)" } else { "" },
                 rise.first * 1e3,
                 rise.added * 1e3,
+                rise.at.0,
+                rise.at.1,
                 rise.change,
                 rise.over,
+                rise.below * 1e3,
+                rise.left * 1e3,
             );
             rises.push(rise);
         }
-        println!(
-            "{name}: distance {:.3} -> {:.3}, worst {:.3}; first {:.1} mm, added {:.1} mm; change {:.2} m/s, over {:.2}; clips change {:.2} m/s",
-            middle(rises.iter().map(|r| r.before)),
-            middle(rises.iter().map(|r| r.after)),
-            largest(rises.iter().map(|r| r.after)),
-            largest(rises.iter().map(|r| r.first)) * 1e3,
-            largest(rises.iter().map(|r| r.added)) * 1e3,
-            largest(rises.iter().map(|r| r.change)),
-            largest(rises.iter().map(|r| r.over)),
-            largest(rises.iter().flat_map(|r| changes(&figures, &r.clip))),
-        );
+        sum_up(name, &rises, largest(rises.iter().flat_map(|r| changes(&figures, &r.clip))));
         all.extend(rises);
     }
-    println!("all {}: middle distance after gathering {:.3}", all.len(), middle(all.iter().map(|r| r.after)));
+    sum_up("all", &all, 0.);
 }
 
 #[test]

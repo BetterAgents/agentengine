@@ -107,9 +107,13 @@ pub(super) fn standing(
             at.y += (depth / hit.normal.y()).max(0.) as f32;
         }
     }
+    if shape.is_some() && world.has::<Character>(carrier) {
+        // It keeps so far from its floor when it walks.
+        at.y += 0.01;
+    }
     if let Some((collider, mut middle)) = shape {
         // A little above the floor on which it stands.
-        middle.position += at + Vec3::UP * 0.03;
+        middle.position += at + Vec3::UP * 0.02;
         let mut filter = Filter::on(collider.hits).without(carrier);
         filter.without.extend_from_slice(&doll.limbs);
         let layers = physics.layer_bits(collider.layers);
@@ -150,28 +154,34 @@ fn gather(
     figures: &animation::Library,
     entity: Entity,
     doll: &mut Doll,
-    tick: u64,
-) -> Result<()> {
-    let Some(animator) = world.get::<Animator>(entity) else { return Ok(()) };
+    (animated, tick): (bool, u64),
+) -> Result<bool> {
+    let Some(animator) = world.get::<Animator>(entity) else { return Ok(false) };
     // A game can also name a standing state itself, with `stand_up`.
     if !animator.down && doll.clip != animator.state {
         doll.clip.clone_from(&animator.state);
         doll.problem.clear();
     }
     if doll.clip.is_empty() || doll.resumed {
-        return Ok(());
+        return Ok(false);
     }
     if !doll.problem.is_empty() {
         doll.since += 1;
         if doll.since < 30 {
-            return Ok(());
+            return Ok(false);
         }
     }
     doll.since = 0;
-    let frame = figures.rise_frame(world, entity, doll, tick, false).ok_or_else(|| {
+    let frame = figures.rise_frame(world, entity, doll, tick).ok_or_else(|| {
         Fault::new(format!("{} cannot stand up with {}", world.label(entity), doll.clip))
             .fix("choose a state of its graph with a single clip")
     })?;
+    if !env("GATHER") {
+        doll.clip.clone_from(&frame.clip);
+        // It lies still, so there is no velocity to carry on.
+        let still = figures.fallen(world, entity, doll, tick);
+        return hand_back(world, physics, figures, entity, doll, still, (animated, tick));
+    }
     standing(world, physics, root(world, entity), doll, &frame)?;
     doll.clip = frame.clip;
     doll.phase = DollPhase::Gathering;
@@ -179,7 +189,7 @@ fn gather(
     doll.quiet = 0;
     drag(world, physics, doll);
     pull(world, doll, Some(&frame.aims));
-    Ok(())
+    Ok(false)
 }
 
 /// The most ticks in which the limbs come to the first pose, and how near is near enough in heights of the hips.
@@ -201,8 +211,9 @@ fn hand_back(
             .fix("keep its model, graph and standing clip until it `rose`")
     };
     doll.since += 1;
-    let frame = figures.rise_frame(world, entity, doll, tick, false).ok_or_else(changed)?;
-    if doll.since < GATHER && frame.distance > NEAR {
+    let frame = figures.rise_frame(world, entity, doll, tick).ok_or_else(changed)?;
+    if doll.phase == DollPhase::Gathering && doll.since < GATHER && (frame.distance > NEAR || !slow(world, doll, SLOW))
+    {
         return Ok(false);
     }
     let carrier = root(world, entity);
@@ -210,7 +221,6 @@ fn hand_back(
         return Err(Fault::new(format!("{} lost its footing while getting up", world.label(carrier)))
             .fix("it tries again when it has landed"));
     }
-    let frame = figures.rise_frame(world, entity, doll, tick, true).ok_or_else(changed)?;
     let next = standing(world, physics, carrier, doll, &frame)?;
     let poses = before.zip(figures.fallen(world, entity, doll, tick)).ok_or_else(changed)?;
     let changed = changed();
@@ -285,7 +295,7 @@ impl Pass {
             let Some(doll) = world.get_mut::<Doll>(entity) else { continue };
             let mut doll = std::mem::take(doll);
             let result = match doll.phase {
-                DollPhase::Lying => gather(world, physics, figures, entity, &mut doll, tick).map(|()| false),
+                DollPhase::Lying => gather(world, physics, figures, entity, &mut doll, (animated, tick)),
                 DollPhase::Gathering => {
                     let rises = hand_back(world, physics, figures, entity, &mut doll, before, (animated, tick));
                     if rises.is_err() {
@@ -310,4 +320,8 @@ impl Pass {
             }
         }
     }
+}
+
+fn env(name: &str) -> bool {
+    std::env::var(name).map_or(true, |value| value != "0")
 }
