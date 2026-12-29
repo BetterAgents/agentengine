@@ -169,7 +169,7 @@ fn a_sleeping_neighbour_falls_when_its_only_support_gets_up() {
     let flat = Transform::at(Vec3::UP * 0.2);
     let moved = flat.matrix() * world.global(below[0]).affine_inverse();
     let spine = moved * world.global(below[1]);
-    world.insert(below[0], Collider::cuboid(Vec3::new(1.4, 0.4, 1.4)).on("base"));
+    world.insert(below[0], Collider::cuboid(Vec3::new(4., 0.4, 4.)).on("base"));
     world.insert(below[0], flat);
     let rotation = spine.basis.get_rotation_quaternion().normalized();
     world.insert(below[1], Transform { rotation, ..Transform::at(spine.origin) });
