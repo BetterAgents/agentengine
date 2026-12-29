@@ -132,9 +132,9 @@ impl Motions {
         self.pauses(i) || displacement(&steps[20], &steps[30]) < 0.25 * displacement(&steps[0], &steps[10])
     }
 
-    // A step can begin with a sideways sway. Project its first frame onto
-    // the predicted second, including turns at a metre's reach. Less than
-    // half the mean pace counts as a lead-in.
+    // A step can begin with a sway or a rock back onto the supporting
+    // foot. Check each possible cut up to the next scheduled search.
+    // Less than half the mean progress along the step counts as a lead-in.
     pub(super) fn lead_in(&self, i: usize) -> bool {
         let Some(rows) = self.frames.get(i..=i + 30) else { return false };
         let start = &rows[0];
@@ -144,7 +144,7 @@ impl Motions {
         };
         let step = delta(30);
         let span = step.dot(step);
-        delta(1).dot(step) * 60. < span
+        (1..=ROWS).any(|n| delta(n).dot(step) * 60. < span * n as f64)
     }
 
     // Compare full steps from their selected rows, not the remaining distance,
@@ -175,15 +175,13 @@ impl Motions {
             Some((walked, turned))
         };
         let (Some((walk, turn)), Some((next_walk, next_turn))) = (pace(from), pace(next)) else { return false };
-        // Require one search interval of improvement in the changing component.
-        // A shared turn must not drown out an acceleration, or vice versa.
-        let better = |wanted: f64, a: f64, b: f64| {
-            let margin = a.abs().max(b.abs()) * EVERY as f64 * Tick::DT;
-            (wanted - a).abs() - (wanted - b).abs() > margin
-        };
-        let error = |d: f64, t: f64| (distance - d).abs() + (heading - t).abs();
-        error(next_walk, next_turn) < error(walk, turn)
-            && (better(distance, walk, next_walk) || better(heading, turn, next_turn))
+        // Judge the net gain, including what the new take loses on
+        // the other axis. An unchanged turn cannot mask an acceleration.
+        let gain = |want: f64, a: f64, b: f64| (want - a).abs() - (want - b).abs();
+        let forward = gain(distance, walk, next_walk);
+        let angular = gain(heading, turn, next_turn);
+        let scale = if forward >= angular { walk.max(next_walk) } else { turn.abs().max(next_turn.abs()) };
+        forward + angular > scale * EVERY as f64 * Tick::DT
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {

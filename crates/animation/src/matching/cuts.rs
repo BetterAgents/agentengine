@@ -118,11 +118,19 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
 fn across(path: [Vec3; 3], other: [Vec3; 3]) -> bool {
     let mut alignment = 0.;
     let mut weight = 0.;
+    let mut horizontal = 0.;
+    let mut ground = 0.;
     for (old, new) in path.into_iter().zip(other) {
         alignment += old.dot(new);
         weight += old.length() * new.length();
+        let a = Vec3::new(old.x, 0., old.z);
+        let b = Vec3::new(new.x, 0., new.z);
+        horizontal += a.dot(b);
+        ground += a.length() * b.length();
     }
-    weight > f64::from(SWAY_SQUARED) && alignment < std::f64::consts::FRAC_1_SQRT_2 * weight
+    // Facing can keep turning while the requested travel reverses.
+    let turns = |dot, span| span > f64::from(SWAY_SQUARED) && dot < std::f64::consts::FRAC_1_SQRT_2 * span;
+    turns(alignment, weight) || turns(horizontal, ground)
 }
 
 impl Sequence {
