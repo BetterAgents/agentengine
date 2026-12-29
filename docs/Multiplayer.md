@@ -258,7 +258,8 @@ No size of the world sends a guest away. What does not fit comes later or is lef
 - A reference is `None` until its target has come. When a target goes and the change of the reference has to wait, the
   handle names an entity that the world no longer contains.
 - When not all roots fit into the samples, the own root and those of other players go first, then what has moved. The
-  last place of what stops goes twice more. On a link with space every other root is confirmed within two seconds.
+  last place of what stops goes twice more, and a part of each sample is for the roots that have waited longest. In a
+  test with 1,024 roots of which 400 move, each that stands is confirmed again within 1.2 seconds.
 - The host logs a warning at four fifths of a limit, when roots are left out, and when something has waited for more
   than five seconds. It names the kind that takes the most, and says it again only after a calm time.
   `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.
@@ -289,8 +290,8 @@ its prefab, one figure for each root.
 - Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
   sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection
   stalls through the whole fall.
-- Somebody who joins gets the lying bodies in the first frame of 64 KiB, about 200 of them with 24 limbs. More come in
-  the ticks after it.
+- Somebody who joins gets the lying bodies in the first frame of 64 KiB, in a test 219 of them with 24 limbs. More come
+  in the ticks after it.
 - A root with more than 888 bytes of sampled fields has no room for a pose. Its figure goes from the start of the fall
   to the pose at rest at once.
 
