@@ -77,7 +77,7 @@ impl Function {
         let numbers = first_line(text).map_err(here)?;
         let words = words(text).map_err(here)?;
         size::deep(&words).and_then(|()| size::written_out(&words)).map_err(here)?;
-        names(&words).map_err(here)?;
+        names(&words).and_then(|()| size::types(&words)).map_err(here)?;
 
         // The text of the author first: then all lines are right.
         let joined = format!("{text}\n;{}{}{}", made(&numbers), engine(POINT), engine(NOISE));
