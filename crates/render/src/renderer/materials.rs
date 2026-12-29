@@ -449,6 +449,15 @@ pub struct Bound {
     pub group: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Previous<'a> {
+    /// Share rows whose revisions are still current.
+    Shared(&'a super::ScenePass, &'a [u64]),
+    /// The front of the list is the last complete picture's surfaces.
+    /// Keep their bindings even when their replacements are being edited.
+    Visible(&'a Materials, usize),
+}
+
 #[derive(Clone)]
 pub struct Materials {
     pub kinds: Vec<Kind>,
@@ -865,7 +874,7 @@ impl Materials {
         quality: &super::Quality,
         cache: &mut Programs,
         textures: &mut Textures,
-        previous: Option<(&super::ScenePass, &[u64])>,
+        previous: Option<Previous<'_>>,
     ) -> Result<Self> {
         let device = &gpu.device;
         let mut names = Vec::new();
@@ -878,7 +887,12 @@ impl Materials {
         // part of a table in use, with its rows in a different order.
         let mut reuse = HashMap::new();
         let mut kept = vec![None; scene.materials.len()];
-        if let Some((pass, revisions)) = previous.filter(|_| cache.sealed) {
+        if let Some(Previous::Visible(old, surfaces)) = previous {
+            for (i, row) in kept[..surfaces].iter_mut().enumerate() {
+                let entry = old.bound[i].as_ref().expect("bound material");
+                *row = Some((entry, &old.groups[entry.group]));
+            }
+        } else if let Some(Previous::Shared(pass, revisions)) = previous.filter(|_| cache.sealed) {
             for &name in &names {
                 let mut old = pass.batch.materials.iter().enumerate().filter(|(_, m)| m.shader() == name);
                 let mut rows = Vec::new();
@@ -949,7 +963,15 @@ impl Materials {
             for (i, m) in scene.materials.iter().enumerate().filter(|(_, m)| m.shader() == kind.name) {
                 if let Some((entry, _)) = kept[i] {
                     partial = true;
-                    bound[i] = Some(entry.clone());
+                    let mut entry = entry.clone();
+                    if let Some(Previous::Visible(old, _)) = previous {
+                        // Each target has its own shader order. Keep the choice of
+                        // variant without reading the incoming material's fields.
+                        let base = template.base(name, &old.kinds[entry.base].constants)?;
+                        entry.kind = base + (entry.kind - entry.base);
+                        entry.base = base;
+                    }
+                    bound[i] = Some(entry);
                     continue;
                 }
                 if m.typed() {
