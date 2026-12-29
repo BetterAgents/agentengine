@@ -556,15 +556,61 @@ fn an_export_has_the_light_of_the_walls_that_are_there() {
     let cellar = "[entities.light]\nprobes = { spacing = 4 }\n[entities.wall]\nmesh.box.size = [4, 3, 0.2]\n\
                   material.color = \"red\"\n[entities.eye]\nat = [0, 1, 5]\ncamera = {}\n";
     std::fs::write(root.path().join("assets/scenes/cellar.toml"), cellar).unwrap();
-    let lit = scenes(&Base::open::<House>(root.path()).unwrap());
+    let base = Base::open::<House>(root.path()).unwrap();
+    let lit = scenes(&base);
     let old = format!("{}-old", lit[0].1);
     Kept::new(root.path()).save(&old, b"light");
     std::thread::sleep(std::time::Duration::from_millis(20));
     let lost = ("nowhere".to_owned(), String::new());
-    let undrawn = crate::export::light::<House>(root.path(), vec![lost, lit[0].clone()]);
+    let undrawn = crate::export::light::<House>(&base, vec![lost, lit[0].clone()]);
     assert!(undrawn.len() == 1 && undrawn[0].0 == "nowhere", "{undrawn:?}");
     let newest = &current(root.path())[0];
     assert!(boxes_of(newest) == lit[0].1 && newest.file_stem().unwrap().to_string_lossy() != old, "{newest:?}");
+}
+
+#[test]
+fn an_export_bakes_the_textures_in_the_pack_even_if_the_source_changes() -> Result<()> {
+    use crate::export;
+    use crate::session::Session;
+    let root = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    std::fs::create_dir_all(assets.join("scenes"))?;
+    std::fs::write(assets.join("assets.toml"), "[[texture]]\nfiles = ['tile.svg']\ncompress = 'small'")?;
+    let tile = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>"#;
+    std::fs::write(assets.join("tile.svg"), tile)?;
+    std::fs::write(
+        assets.join("scenes/cellar.toml"),
+        "[entities.light]\nprobes = { spacing = 4 }\n[entities.wall]\nmesh.box.size = [4, 3, 0.2]\n\
+         material.texture = 'tile.svg'\n[entities.eye]\nat = [0, 1, 5]\ncamera = {}\n",
+    )?;
+    let source = Base::open::<House>(root.path())?;
+    let pack = export::pack::<House>(&source, out.path(), true)?.unwrap();
+    // Even on a card that takes BC7 in both cases, these two textures have different keys.
+    std::fs::write(assets.join("tile.svg"), tile.replace("red", "blue"))?;
+    let baked = export::cooked::<House>(root.path(), &pack)?;
+    let planned = scenes(&baked);
+    assert_eq!(planned.len(), 1);
+    assert!(export::light::<House>(&baked, planned).is_empty());
+    assert_eq!(current(root.path()).len(), 1);
+
+    let packed = export::cooked::<House>(root.path(), &pack)?;
+    let session = Session::from_base(
+        1,
+        Some("cellar"),
+        Default::default(),
+        crate::Settings::of::<House>(),
+        packed,
+        crate::files::Files::none(),
+        vec![],
+    )?;
+    let mut player = Host::<House>::new(session);
+    take(&mut player);
+    assert_eq!(bakes(&mut player), 0);
+    let mut editor = Host::new(Session::<House>::new(1, Some("cellar"), root.path().into())?);
+    take(&mut editor);
+    assert_eq!(bakes(&mut editor), 1);
+    Ok(())
 }
 
 #[test]
@@ -584,6 +630,73 @@ fn a_wood_on_the_floor_keeps_the_same_walkable_area() {
     assert_eq!(bare["grids"], planted["grids"]);
 }
 
+#[cfg(feature = "remote")]
+#[test]
+fn the_small_print_reports_its_bytes_and_warns_once_when_unpacked() -> Result<()> {
+    use agentengine_assets::{Assets, Format, Root, Texture, TextureTarget, cook_for};
+    let root = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    std::fs::create_dir_all(assets.join("scenes"))?;
+    let recipe = include_str!("../../../../docs/recipes/small-images.md");
+    let print = &recipe[recipe.find("<svg ").unwrap()..recipe.find("</svg>").unwrap() + 6];
+    let settings = recipe.split_once("[[texture]]").unwrap().1;
+    let (rule, scene) = settings.split_once("# In `assets/scenes/main.toml`:").unwrap();
+    std::fs::write(assets.join("print.svg"), print)?;
+    std::fs::write(assets.join("assets.toml"), format!("[[texture]]{rule}"))?;
+    std::fs::write(assets.join("scenes/main.toml"), scene.split_once("```").unwrap().0)?;
+
+    let cooked = root.path().join("cooked");
+    let roots = [Root::new("", assets)];
+    for (target, format, top, total) in [
+        (TextureTarget::DESKTOP, Format::Rgba8, 2_250_000, 2_998_156),
+        (TextureTarget { bc: false, astc: true }, Format::Astc6, 250_000, 335_376),
+    ] {
+        let report = cook_for(&roots, &cooked, target)?;
+        assert!(report.faults.is_empty(), "{:?}", report.faults);
+        let image = Assets::open(&cooked)?.get::<Texture>("print.svg")?;
+        assert_eq!((image.format, image.level(0, 0).len(), image.data().len()), (format, top, total));
+    }
+
+    let session = crate::session::Session::from_base(
+        1,
+        Some("main"),
+        Default::default(),
+        crate::Settings::of::<House>(),
+        crate::export::cooked::<House>(root.path(), &cooked)?,
+        crate::files::Files::none(),
+        vec![],
+    )?;
+    let mut host = Host::<House>::new(session);
+    let mut gpu = agentengine_gpu::Gpu::headless()?;
+    gpu.features.remove(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    host.open(gpu)?;
+    let mut shot = Shot::new([640, 360]);
+    keep(&host.take(&shot)?, "print");
+    shot.overlays.push("textures".into());
+    keep(&host.take(&shot)?, "textures");
+    let drawn = host.painter()?.drawn();
+    assert_eq!(drawn["astc"]["stored_bytes"], 335_376);
+    assert_eq!(drawn["astc"]["resident_bytes"], 2_998_156);
+    assert!(drawn["astc"]["fault"].to_string().contains("assets.toml"));
+    let mut marks = crate::Marks::default();
+    crate::overlays::draw(
+        "textures",
+        &host.session.state.game.world,
+        &host.session.places,
+        0.,
+        &host.composer.stage,
+        &mut marks,
+    );
+    assert_eq!(marks.labels.len(), 1);
+    assert_eq!(marks.labels[0].1, "ASTC 6x6  750x750  335376 B");
+    let log = host.session.log(agentengine_core::Tick(0));
+    let messages = log.iter().filter(|(_, event)| event["text"].to_string().contains("ASTC")).collect::<Vec<_>>();
+    assert_eq!(messages.len(), 1, "{log:?}");
+    assert_eq!(messages[0].1["level"], "warn");
+    assert!(messages[0].1["text"].to_string().contains("assets.toml"));
+    Ok(())
+}
+
 #[test]
 fn an_export_finds_the_same_automatic_grid_as_a_picture() {
     let root = tempfile::tempdir().unwrap();
@@ -592,9 +705,10 @@ fn an_export_finds_the_same_automatic_grid_as_a_picture() {
     let field = "[entities.sky]\nsky = { bounce = true }\n[entities.floor]\nmesh.plane.size = [8, 8]\n\
                  [entities.eye]\nat = [0, 1, 4]\ncamera = {}\n";
     std::fs::write(folder.join("field.toml"), field).unwrap();
-    let planned = scenes(&Base::open::<House>(root.path()).unwrap());
+    let base = Base::open::<House>(root.path()).unwrap();
+    let planned = scenes(&base);
     assert_eq!(planned.len(), 1);
-    assert!(crate::export::light::<House>(root.path(), planned.clone()).is_empty());
+    assert!(crate::export::light::<House>(&base, planned.clone()).is_empty());
     assert!(has_light(&planned[0].1, &current(root.path())));
 }
 

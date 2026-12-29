@@ -1,3 +1,4 @@
+use super::super::SkyAir;
 use super::*;
 use crate::{Camera, Eye, Hidden, library::Library, places::Places, sky::Weather};
 use agentengine_core::Result;
@@ -24,6 +25,27 @@ fn old_settings_leave_no_new_fields_in_a_save() -> Result<()> {
 }
 
 #[test]
+fn a_cloud_that_casts_a_shadow_needs_the_maps_of_the_sky() -> Result<()> {
+    let sky: Sky = parse(&json!({"air":{"shadows":true,"density":0.03,"sun":0.4}}))?;
+    let cloud: Air = parse(&json!({"shadow":0.75,"density":0.1}))?;
+    assert_eq!(sky.air.unwrap().sun, 0.4);
+    assert_eq!(cloud.shadow, 0.75);
+    let mut world = World::new();
+    let mist = world.spawn("mist");
+    world.with(mist, cloud);
+    let mut faults = vec![];
+    check(&world, &sky, false, &mut faults);
+    assert!(faults.is_empty());
+    check(&world, &Sky::default(), false, &mut faults);
+    assert_eq!(faults.len(), 1);
+    assert!(faults[0].cause.contains("mist") && faults[0].cause.contains("air.shadow"));
+    assert!(faults[0].fix.contains("shadows = true"));
+    assert!(parse::<Air>(&json!({"shadow":1.5})).is_err());
+    assert!(parse::<Sky>(&json!({"air":{"sun":-1}})).is_err());
+    Ok(())
+}
+
+#[test]
 fn settings_that_are_not_ready_name_the_field_and_the_line() {
     let mut types = Types::new();
     crate::types(&mut types);
@@ -46,13 +68,10 @@ material = { roughness = 0.12, polish = true }
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
     for (line, field) in [
-        (2, "sky.air.shadows"),
-        (2, "sky.air.sun"),
         (3, "sky.cover"),
         (4, "sky.reflections"),
         (5, "sky.rays"),
         (6, "sky.upscale"),
-        (8, "air.shadow"),
         (10, "mirror_room"),
         (13, "blocks_light"),
         (15, "material.polish"),
@@ -63,7 +82,7 @@ material = { roughness = 0.12, polish = true }
             "{field}: {faults:?}"
         );
     }
-    assert_eq!(faults.len(), 10, "{faults:?}");
+    assert_eq!(faults.len(), 7, "{faults:?}");
     for name in ["auto", "fsr"] {
         let sky = parse::<Sky>(&json!({"upscale": name})).unwrap();
         assert_eq!(sky.upscale.temporal([800, 600]).unwrap().method, render::Method::Fsr);

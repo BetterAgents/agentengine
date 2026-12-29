@@ -12,7 +12,7 @@ pub struct Air {
     pub cutoff_hz: f32,
     /// How much of the sound each room gets, 0 to 1. See [`Controller::room`](crate::Controller::room).
     pub rooms: [f32; ROOMS],
-    /// Pitch multiplier, 0.5 to 2.
+    /// Pitch multiplier, 0.5 to 2. Changes glide over 1024 output frames.
     pub pitch: f32,
     /// Where the sound seems to come from. Without it the player's own position counts.
     pub from: Option<Vec3>,
@@ -177,12 +177,12 @@ mod tests {
         std::thread::scope(|scope| {
             for choice in &choices {
                 scope.spawn(|| {
-                    for _ in 0..50_000 {
+                    for _ in 0..500_000 {
                         shared.store(*choice);
                     }
                 });
             }
-            for _ in 0..100_000 {
+            for _ in 0..1_000_000 {
                 if let Some(air) = shared.changed(&mut version) {
                     assert!(choices.contains(&air));
                 }
@@ -191,6 +191,6 @@ mod tests {
         if let Some(air) = shared.changed(&mut version) {
             assert!(choices.contains(&air));
         }
-        assert_eq!(version, 200_000);
+        assert_eq!(version, 2_000_000);
     }
 }

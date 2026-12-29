@@ -10,7 +10,7 @@ mod focus;
 mod guest;
 mod halves;
 pub use guest::{Area, Guest, GuestLayouts, Offer, Offers, Sight};
-pub use smoke::LightView;
+pub use smoke::{CloudReport, LightView};
 pub use world::Warmup;
 pub use world::cells::{StreamBudget, StreamReport};
 pub use world::residency::{Bytes as StreamBytes, Kind as StreamKind};
@@ -514,7 +514,7 @@ impl ScenePass {
                 &self.quality,
                 &mut cache.programs,
                 &mut cache.textures,
-                Some((self, revisions)),
+                Some(materials::Previous::Shared(self, revisions)),
             )?;
         }
         let previous = Some(&self.world);
@@ -544,7 +544,7 @@ impl ScenePass {
         batch: Batch,
         cache: &mut device::Resources,
         quality: Quality,
-        shared: Option<(&Self, &[u64])>,
+        shared: Option<materials::Previous<'_>>,
     ) -> Result<Self> {
         let shaders = cache.shaders.as_path();
         gpu.poll()?;
@@ -837,7 +837,7 @@ impl ScenePass {
         let center = frustum.center();
         // Move in steps of whole texels so that shadow edges do not crawl. Two of them, because with two maps they are
         // twice as high as wide, and those of smoke are larger.
-        let guests = self.batch.environment.smoke();
+        let guests = self.coarse_shadows();
         let step = if guests { f64::from(2 * smoke::COARSE).min(0.5 * size) } else { 2.0 };
         let radius = frustum.corners.iter().map(|c| length(sub(*c, center))).fold(0.0, f64::max) * size / (size - step);
         let unit = radius * (2.0 * step) / size;
@@ -947,6 +947,7 @@ impl ScenePass {
             fill: [0.0, 1.0, 0.0],
             origin: v3(scene.origin),
             air: air::Numbers::new(env, view, scene.origin),
+            mist_sun: air::sun(env),
             fast_cutouts: u32::from(env.fast_cutouts),
             ..Default::default()
         };
@@ -1043,6 +1044,7 @@ impl ScenePass {
             None => self.world.choose(gpu, view),
         }
         self.world.range(view.pose.origin);
+        let mut boxes = self.cloud_casters(view);
         let ([mut main, near, far], [a, b]) = self.uniforms(view, camera.time);
         if let Some(MirrorPass::Lit { source, to_source }) = &reflection {
             main.borrow_sun(source, to_source);
@@ -1079,8 +1081,7 @@ impl ScenePass {
             };
             casters[2] = Frustum::new(&pose, half, half, [0.; 2], near, far, false).planes.to_vec();
         }
-        // What a guest hides of the light.
-        let mut boxes = vec![];
+        // What a guest hides of the light, in the same maps as the clouds.
         if let Some(guest) = guest.as_deref_mut().filter(|_| camera.environment.guest_shadows) {
             let near = |p: V3| sub(p, self.batch.origin);
             boxes.extend(guest.casters(gpu)?.into_iter().map(|(min, max)| Bounds { min: near(min), max: near(max) }));
@@ -1088,7 +1089,7 @@ impl ScenePass {
         let mut lights = self.smoke_views(&frames, &casters, range, &boxes);
         let mut lamps = self.light(gpu, view, &mut frames[0], &boxes)?;
         lights.append(&mut lamps.smoke);
-        self.smoke_maps(gpu, &lights, &mut frames[0]);
+        self.smoke_maps(gpu, &mut lights, &boxes, &mut frames[0]);
         {
             let post = self.temporal.as_ref().map(|_| {
                 let viewport = self.display_size().map(|s| s as f32);

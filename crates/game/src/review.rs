@@ -6,7 +6,7 @@ use crate::places::Places;
 #[cfg(feature = "physics")]
 use agentengine_animation::solid;
 use agentengine_animation::{Animator, Graph, Picture, Remedy, Review, review, review_text};
-use agentengine_assets::{Assets, Kind, Model, Root, Rules, Texture, cook, read_gltf};
+use agentengine_assets::{Assets, Kind, Model, Root, Rules, Texture, cook_for_edit, read_gltf};
 use agentengine_core::{Fault, Result, Vec3, jobs};
 use agentengine_world::{Entity, Transform, World};
 use std::cell::RefCell;
@@ -178,10 +178,10 @@ fn outside(file: &Path, game: &Path) -> Result<String> {
     let own = sources.join("assets.toml");
     let _ = std::fs::copy(game.join("assets/assets.toml"), &own);
     let roots = [Root::new("", &sources)];
-    if cook(&roots, &out).is_err() {
+    if cook_for_edit(&roots, &out).is_err() {
         // Those with a mistake in them are told by a plain `check`.
         let _ = std::fs::remove_file(own);
-        cook(&roots, &out)?;
+        cook_for_edit(&roots, &out)?;
     }
     let (assets, rules) = (Assets::open(&out)?, rules(&sources));
     // Without its pictures it is not cooked, and there is still something to say.

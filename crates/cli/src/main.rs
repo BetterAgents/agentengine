@@ -346,6 +346,15 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         "watch" => watch::run(context, &mut args),
         "worktree" => {
             let (gone, branch) = (args.flag("--remove"), args.text("--branch")?);
+            if let Some(name) = args.text("--clean")? {
+                if gone || branch.is_some() || name.is_empty() {
+                    return Err(
+                        Problem::usage("`--clean` takes only a name").fix("use `agentengine worktree --clean NAME`")
+                    );
+                }
+                args.end()?;
+                return worktree::clean(context, &name);
+            }
             let name = args.need("a name")?.text;
             args.end()?;
             match branch {
