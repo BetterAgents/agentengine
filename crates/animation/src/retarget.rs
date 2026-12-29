@@ -198,10 +198,10 @@ fn carries(source: &Skeleton, pairs: &[Option<usize>], bone: usize) -> bool {
 fn pairs(from: &Skeleton, to: &Skeleton) -> Vec<Option<usize>> {
     let mut found: Vec<Option<usize>> = to.bones.iter().map(|bone| from.find(&bone.name)).collect();
     // Other tools have other words for the same parts of a body.
+    let roles: Vec<_> = from.bones.iter().map(|bone| role(&bone.name)).collect();
     for (i, bone) in to.bones.iter().enumerate() {
         let Some(role) = role(&bone.name).filter(|_| found[i].is_none()) else { continue };
-        let same =
-            (0..from.len()).find(|k| self::role(&from.bones[*k].name) == Some(role) && !found.contains(&Some(*k)));
+        let same = (0..from.len()).find(|k| roles[*k] == Some(role) && !found.contains(&Some(*k)));
         found[i] = same;
     }
     found

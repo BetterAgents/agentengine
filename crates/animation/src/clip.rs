@@ -3,6 +3,7 @@ use crate::skeleton::{Pose, Skeleton};
 use crate::space::{By, between, mix, unit};
 use agentengine_assets::{Interpolation, Model, Path};
 use agentengine_core::{Quat, Vec3, math::real};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// A recorded movement of the bones of one skeleton. It begins at 0 even if its file did not.
@@ -97,6 +98,8 @@ impl Clip {
                 .collect(),
             ..Self::empty(&animation.name, 0.0)
         };
+        // By their bits, because comparing each track with all before it is square. Adding zero turns -0 into 0.
+        let mut known = HashMap::<Vec<u32>, usize>::new();
         for channel in &animation.channels {
             let (target, width) = match channel.path {
                 Path::Rotation => (channel.node as usize, 4),
@@ -110,7 +113,13 @@ impl Clip {
             let parts = if channel.interpolation == Interpolation::Cubic { 3 } else { 1 };
             let times: Vec<f32> = slice(channel.times, channel.count as usize).iter().map(|t| t - start).collect();
             let values = slice(channel.values, channel.count as usize * width * parts);
-            clip.push(times, target, channel.path, channel.interpolation, values, width);
+            let track =
+                Track { times: 0, target, path: channel.path, interpolation: channel.interpolation, first: 0, width };
+            clip.add(times, track, values, |all, times| {
+                let next = all.len();
+                let place = *known.entry(times.iter().map(|t| (t + 0.0).to_bits()).collect()).or_insert(next);
+                (place < next).then_some(place)
+            });
         }
         Arc::make_mut(&mut clip.keys).tracks.sort_by_key(|track| track.times);
         clip
@@ -119,29 +128,42 @@ impl Clip {
     /// Add a track. One that never changes keeps a single key.
     pub(crate) fn push(
         &mut self,
-        mut times: Vec<f32>,
+        times: Vec<f32>,
         target: usize,
         path: Path,
-        mut interpolation: Interpolation,
-        mut values: &[f32],
+        interpolation: Interpolation,
+        values: &[f32],
         width: usize,
     ) {
-        let cubic = interpolation == Interpolation::Cubic;
+        let track = Track { times: 0, target, path, interpolation, first: 0, width };
+        self.add(times, track, values, |all, times| all.iter().position(|known| known == times));
+    }
+
+    /// `find` gives the place of times that are already there.
+    fn add(
+        &mut self,
+        mut times: Vec<f32>,
+        mut track: Track,
+        mut values: &[f32],
+        find: impl FnOnce(&[Vec<f32>], &[f32]) -> Option<usize>,
+    ) {
+        let width = track.width;
+        let cubic = track.interpolation == Interpolation::Cubic;
         let same = |row: &[f32]| row.iter().zip(values).all(|(a, b)| (a - b).abs() < 1e-5);
         if !cubic && values.chunks_exact(width).all(same) {
             values = &values[..width];
             times.truncate(1);
-            interpolation = Interpolation::Step;
+            track.interpolation = Interpolation::Step;
         }
         let keys = Arc::make_mut(&mut self.keys);
-        let known = keys.times.iter().position(|known| *known == times);
-        let times = known.unwrap_or_else(|| {
+        let known = find(&keys.times, &times);
+        track.times = known.unwrap_or_else(|| {
             keys.times.push(times);
             keys.times.len() - 1
         });
-        let first = keys.values.len();
+        track.first = keys.values.len();
         keys.values.extend(values);
-        keys.tracks.push(Track { times, target, path, interpolation, first, width });
+        keys.tracks.push(track);
     }
 
     /// The same keys for another skeleton and its meshes.

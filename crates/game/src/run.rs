@@ -945,6 +945,14 @@ impl<G: Game> Screen<G> {
             None if speed != 1. => shot.caption = format!("speed {speed}"),
             None => {}
         }
+        #[cfg(feature = "mods")]
+        if let Some(fault) = session
+            .without_mods
+            .as_ref()
+            .filter(|_| shot.notice.is_empty() && session.tick.0 < 10 * u64::from(agentengine_core::Tick::RATE))
+        {
+            shot.notice = format!("The game runs without mods.\n\n{fault}");
+        }
         shot
     }
 

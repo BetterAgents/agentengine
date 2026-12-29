@@ -102,72 +102,98 @@ fn inspect(path: &Path, name: &str) -> Result<Installed> {
     Ok(Installed { path: path.to_owned(), manifest })
 }
 
-/// List both roots in name order. No selection, asset cooking or profile writes.
-pub fn discover(root: &Path, player: Option<&Path>) -> Result<Vec<Installed>> {
-    candidates(root, player, None)?
-        .into_iter()
-        .map(|(name, path)| inspect(&path, &name).map_err(|f| named(f, &path)))
-        .collect()
+/// Everything that is installed in both places, in name order: a mod, or what is wrong with it. One broken mod does not
+/// hide the others. Selects, cooks and writes nothing.
+pub fn discover(root: &Path, player: Option<&Path>) -> Vec<Result<Installed>> {
+    let (found, faults) = candidates(root, player, None);
+    let mods = found
+        .into_values()
+        .map(|one| one.usable.and_then(|()| inspect(&one.path, &one.name)).map_err(|fault| named(fault, &one.path)));
+    faults.into_iter().map(Err).chain(mods).collect()
 }
 
+/// A folder or pack that may be a mod.
+pub(super) struct Candidate {
+    pub name: String,
+    pub path: PathBuf,
+    pub usable: Result<()>,
+}
+
+/// All of them by their names in lower case, and what is wrong with the directories themselves.
 pub(super) fn candidates(
     root: &Path,
     player: Option<&Path>,
     selection: Option<&super::Selection>,
-) -> Result<BTreeMap<String, PathBuf>> {
-    let mut found = BTreeMap::new();
-    let mut known = BTreeMap::new();
+) -> (BTreeMap<String, Candidate>, Vec<Fault>) {
+    let mut found = BTreeMap::<String, Candidate>::new();
+    let mut faults = Vec::new();
     let mut seen = Vec::new();
     for parent in [Some(root), player].into_iter().flatten() {
         let base = parent.join("mods");
-        if !base.try_exists()? {
-            continue;
-        }
-        if !plain(&base)?.is_dir() {
-            return Err(named(bad("expected a mods directory"), &base));
-        }
-        let canonical = fs::canonicalize(&base)?;
-        if seen.contains(&canonical) {
-            continue;
-        }
-        seen.push(canonical);
-        for item in fs::read_dir(&base)? {
-            let item = item?;
-            let path = item.path();
+        let paths = entries(&base, &mut seen).unwrap_or_else(|fault| {
+            faults.push(named(fault, &base));
+            Vec::new()
+        });
+        for path in paths {
             let Some(file) = path.file_name().and_then(|n| n.to_str()).filter(|s| !s.starts_with('.')) else {
                 continue;
             };
-            let name = file.strip_suffix(".mod").unwrap_or(file);
-            if selection.is_some_and(|s| !s.active.iter().any(|c| c.name.eq_ignore_ascii_case(name))) {
+            let name = file.strip_suffix(".mod").unwrap_or(file).to_owned();
+            if selection.is_some_and(|s| !s.active.iter().any(|c| c.name.eq_ignore_ascii_case(&name))) {
                 continue;
             }
-            let kind = item.file_type()?;
-            if kind.is_symlink() {
-                return Err(named(bad("a mod installation cannot be a link"), &path));
+            let usable = match installation(&path, &name, file) {
+                Ok(true) => Ok(()),
+                Ok(false) => continue,
+                Err(fault) => Err(fault),
+            };
+            let key = name.to_ascii_lowercase();
+            if let Some(first) = found.get_mut(&key) {
+                let cause = format!("two installations of `{name}`, the other at {}", path.display());
+                let fix = "keep only one folder or pack with this name in the two mods directories";
+                first.usable = Err(Fault::new(cause).fix(fix));
+            } else {
+                found.insert(key, Candidate { name, path, usable });
             }
-            if kind.is_dir() {
-                if cfg!(feature = "packaged") || !path.join("mod.toml").try_exists()? {
-                    continue;
-                }
-                if name != file {
-                    return Err(named(bad("a .mod must be a packed file"), &path));
-                }
-            } else if !kind.is_file() || file == name {
-                continue;
-            }
-            check_name(name)?;
-            if let Some(first) = known.insert(name.to_ascii_lowercase(), path.clone()) {
-                return Err(Fault::new(format!(
-                    "two installations of `{name}` at {} and {}",
-                    first.display(),
-                    path.display()
-                ))
-                .fix("keep only one folder or pack with this name in the two mods directories"));
-            }
-            found.insert(name.to_owned(), path);
         }
     }
-    Ok(found)
+    (found, faults)
+}
+
+/// What lies in a mods directory, unless it is one of those `seen` before.
+fn entries(base: &Path, seen: &mut Vec<PathBuf>) -> Result<Vec<PathBuf>> {
+    if !base.try_exists()? {
+        return Ok(Vec::new());
+    }
+    if !plain(base)?.is_dir() {
+        return Err(bad("expected a mods directory"));
+    }
+    let canonical = fs::canonicalize(base)?;
+    if seen.contains(&canonical) {
+        return Ok(Vec::new());
+    }
+    seen.push(canonical);
+    Ok(fs::read_dir(base)?.map(|item| item.map(|item| item.path())).collect::<std::io::Result<_>>()?)
+}
+
+/// Whether this is a mod at all, and may be one.
+fn installation(path: &Path, name: &str, file: &str) -> Result<bool> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if kind.is_symlink() {
+        return Err(bad("a mod installation cannot be a link"));
+    }
+    if kind.is_dir() {
+        if cfg!(feature = "packaged") || !path.join("mod.toml").try_exists()? {
+            return Ok(false);
+        }
+        if name != file {
+            return Err(bad("a .mod must be a packed file"));
+        }
+    } else if !kind.is_file() || file == name {
+        return Ok(false);
+    }
+    check_name(name)?;
+    Ok(true)
 }
 
 pub(super) struct Opened {

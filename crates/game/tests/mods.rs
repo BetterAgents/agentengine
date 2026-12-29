@@ -35,7 +35,7 @@ mod packaged {
         let mods = root.path().join("mods");
         fs::create_dir_all(mods.join("source"))?;
         fs::write(mods.join("source/mod.toml"), b"invalid")?;
-        assert!(discover(root.path(), None)?.is_empty());
+        assert!(discover(root.path(), None).is_empty());
 
         // Make the test input separately from the installed files.
         let input = root.path().join("input");

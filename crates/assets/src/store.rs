@@ -8,6 +8,7 @@
 //! time to load everything. A folder is checked on every read, because tools and
 //! interrupted copies change it. A pack is checked as a whole when it is new.
 mod mods;
+pub use mods::{hidden, shown};
 pub(crate) mod readers;
 use crate::manifest::{Entry, Kind, Manifest};
 use crate::names::Names;

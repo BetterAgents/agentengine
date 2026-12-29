@@ -98,16 +98,19 @@ fn version(text: &str) -> Result<Version> {
 }
 
 fn check_settings(values: &Map<String, Value>) -> Result<()> {
+    fn is_name(key: &str) -> bool {
+        !key.is_empty() && key.len() <= 128 && !key.contains(agentengine_assets::hidden)
+    }
     fn valid(v: &Value, depth: usize) -> bool {
         depth <= 16
             && match v {
-                Value::Object(map) => map.iter().all(|(k, v)| !k.is_empty() && k.len() <= 128 && valid(v, depth + 1)),
+                Value::Object(map) => map.iter().all(|(k, v)| is_name(k) && valid(v, depth + 1)),
                 Value::Array(items) => items.iter().all(|v| valid(v, depth + 1)),
                 Value::Null => false,
                 _ => true,
             }
     }
-    if values.iter().any(|(k, v)| k.is_empty() || k.len() > 128 || !valid(v, 0)) {
+    if values.iter().any(|(k, v)| !is_name(k) || !valid(v, 0)) {
         return Err(bad("mod settings need named, finite values at most 16 levels deep"));
     }
     Ok(())
@@ -119,14 +122,18 @@ impl Manifest {
         if text.len() > package::MANIFEST {
             return Err(bad("mod.toml exceeds 64 KiB").at("mod.toml", 0));
         }
-        let manifest: Self = agentengine_core::table::parse("mod.toml", text).map_err(|mut errors| errors.remove(0))?;
+        let mut manifest: Self =
+            agentengine_core::table::parse("mod.toml", text).map_err(|mut errors| errors.swap_remove(0))?;
         manifest.check().map_err(|f| f.at("mod.toml", 0))?;
+        for text in [&mut manifest.about, &mut manifest.author] {
+            *text = agentengine_assets::shown(text);
+        }
         Ok(manifest)
     }
     fn check(&self) -> Result<()> {
         check_name(&self.name)?;
         version(&self.version)?;
-        if self.game.is_empty() || self.game.len() > 256 || self.game.chars().any(char::is_control) {
+        if self.game.is_empty() || self.game.len() > 256 || self.game.contains(agentengine_assets::hidden) {
             return Err(bad("expected the exact game name in `game`"));
         }
         if let Some(needs) = &self.needs {

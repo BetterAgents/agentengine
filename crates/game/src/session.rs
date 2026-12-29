@@ -373,6 +373,9 @@ pub(crate) struct Session<G: ?Sized> {
     pub quit: bool,
     /// Why the game cannot go on.
     pub broken: Option<Fault>,
+    /// Why this is the plain game although mods are switched on.
+    #[cfg(feature = "mods")]
+    pub without_mods: Option<Fault>,
     /// A page asks for them while it is described.
     pub saves: Rc<RefCell<Saves>>,
     /// Saved games that want a picture of this moment.
@@ -438,9 +441,24 @@ impl<G: Game> Session<G> {
         if settings.mods.files
             && let Some(root) = player.file().and_then(|file| file.parent())
         {
-            let choices = crate::mods::Selection::load(root, G::NAME)?;
-            if !choices.active.is_empty() {
-                return Self::selected(seed, scene, folder, player, &choices);
+            let modded = crate::mods::Selection::load(root, G::NAME).and_then(|choices| {
+                if choices.active.is_empty() {
+                    return Ok(None);
+                }
+                let begin = || Self::selected(seed, scene, folder.clone(), player.clone(), &choices);
+                crate::crash::guard(begin)?.map(Some)
+            });
+            match modded {
+                Ok(Some(session)) => return Ok(session),
+                Ok(None) => {}
+                // Whoever plays can neither repair a mod nor reach the page that switches it off while nothing starts.
+                Err(fault) => {
+                    let mut session = Self::stock(seed, scene, folder, player, settings)?;
+                    let cause = format!("the game runs without mods: {}", fault.cause);
+                    session.fault(&Fault { cause, ..fault.clone() });
+                    session.without_mods = Some(fault);
+                    return Ok(session);
+                }
             }
         }
         Self::stock(seed, scene, folder, player, settings)
@@ -613,6 +631,8 @@ impl<G: Game> Session<G> {
             edited_at: None,
             quit: false,
             broken: None,
+            #[cfg(feature = "mods")]
+            without_mods: None,
             loud: false,
             talks: false,
             queue: Commands::of::<G>(),
@@ -2122,6 +2142,8 @@ impl<G: Game> Session<G> {
             edited_at: None,
             quit: false,
             broken: other.broken.clone(),
+            #[cfg(feature = "mods")]
+            without_mods: other.without_mods.clone(),
             saves: shared(other.saves.borrow().branch()),
             unseen: Vec::new(),
             player: other.player.copy(),

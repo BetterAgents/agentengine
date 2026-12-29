@@ -204,8 +204,9 @@ impl Problems {
             Some(table) => locate_toml(table.get_ref(), key),
             None => locate_json(text, key),
         };
+        let lines = Lines::of(text);
         let mut faults: Vec<Fault> =
-            self.0.into_iter().map(|(key, fault)| fault.at(path, line(text, place(&key)))).collect();
+            self.0.into_iter().map(|(key, fault)| fault.at(path, lines.at(place(&key)))).collect();
         faults.sort_by_key(|fault| fault.line);
         faults
     }
@@ -215,9 +216,18 @@ fn is_toml(path: &str) -> bool {
     path.ends_with(".toml")
 }
 
-/// The number of the line with this byte.
-fn line(text: &str, offset: usize) -> u32 {
-    1 + text.as_bytes()[..offset.min(text.len())].iter().filter(|byte| **byte == b'\n').count() as u32
+/// Where each line of a text ends. A broken file can have a fault for nearly every byte, so none of them counts
+/// the lines again.
+struct Lines(Vec<usize>);
+
+impl Lines {
+    fn of(text: &str) -> Self {
+        Self(text.match_indices('\n').map(|(at, _)| at).collect())
+    }
+    /// The number of the line with this byte.
+    fn at(&self, offset: usize) -> u32 {
+        1 + self.0.partition_point(|end| *end < offset) as u32
+    }
 }
 
 /// Read a data file. `path` names it in the faults, and its ending chooses the format. Reports every
@@ -231,9 +241,10 @@ pub fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T, Vec<Fault
             vec![Fault::new(cause).at(path, error.line() as u32).fix(misfit(cause))]
         });
     }
+    let lines = Lines::of(text);
     let fault = |error: &toml::de::Error, fix: &str| {
         let start = error.span().map_or(0, |span| span.start);
-        Fault::new(error.message().trim().replace('\n', ", ")).at(path, line(text, start)).fix(fix)
+        Fault::new(error.message().trim().replace('\n', ", ")).at(path, lines.at(start)).fix(fix)
     };
     let (table, errors) = DeTable::parse_recoverable(text);
     if !errors.is_empty() {
@@ -480,6 +491,14 @@ zinc = 2
     }
 
     #[test]
+    fn a_fault_on_every_line_has_its_own() {
+        let text = "=\n".repeat(32 << 10);
+        let faults = parse::<Tuning>("data/broken.toml", &text).err().unwrap();
+        assert!(faults.len() >= 32 << 10, "{}", faults.len());
+        assert_eq!(faults.last().unwrap().line, 32 << 10);
+    }
+
+    #[test]
     fn keys_lead_to_the_closest_place() {
         let toml = DeTable::parse(PARTS_TOML).unwrap();
         for (key, in_toml, in_json) in [
@@ -491,8 +510,10 @@ zinc = 2
             ("metals.lead", 11, 9),
             ("nothing", 1, 1),
         ] {
-            let found =
-                (line(PARTS_TOML, locate_toml(toml.get_ref(), key)), line(PARTS_JSON, locate_json(PARTS_JSON, key)));
+            let found = (
+                Lines::of(PARTS_TOML).at(locate_toml(toml.get_ref(), key)),
+                Lines::of(PARTS_JSON).at(locate_json(PARTS_JSON, key)),
+            );
             assert_eq!(found, (in_toml, in_json), "{key}");
         }
     }

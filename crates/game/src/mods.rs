@@ -35,7 +35,7 @@ pub(crate) use saves::{omit_unknown, requirements};
 
 use crate::library::{Library, Origin};
 use crate::{Game, Mods, Play};
-use agentengine_assets::{Assets, Kind, Text};
+use agentengine_assets::{Assets, Kind, Text, names_of};
 use agentengine_core::{Fault, Reload, Result};
 use agentengine_scene::{Finished, Overlay, Scenes, target};
 use serde_json::{Map, Value};
@@ -55,6 +55,10 @@ fn named(mut fault: Fault, path: &Path) -> Fault {
     }
     if fault.fix.is_empty() {
         fault.fix = "repair the mod installation or disable it".into();
+    }
+    // It can repeat words of a file that a stranger wrote.
+    for text in [&mut fault.file, &mut fault.cause, &mut fault.fix] {
+        *text = agentengine_assets::shown(text);
     }
     fault
 }
@@ -232,17 +236,22 @@ impl Selection {
         if !permissions.files && self.active.iter().any(|c| c.files) {
             return Err(bad("this game has not enabled mod files"));
         }
-        let paths =
-            if self.active.is_empty() { BTreeMap::new() } else { package::candidates(root, player, Some(self))? };
+        let (found, faults) =
+            if self.active.is_empty() { Default::default() } else { package::candidates(root, player, Some(self)) };
         let mut left = package::LIMIT;
         let mut layers = Vec::new();
         for choice in &self.active {
-            let path = paths.get(&choice.name).ok_or_else(|| {
-                let help = agentengine_core::closest(&choice.name, paths.keys().map(String::as_str));
-                Fault::new(format!("enabled mod `{}` is not installed", choice.name))
-                    .fix(format!("install it in mods/ or disable it. {help}"))
+            let own = found.get(&choice.name.to_ascii_lowercase());
+            let own = own.filter(|one| one.name == choice.name || one.usable.is_err());
+            let own = own.ok_or_else(|| {
+                let help = agentengine_core::closest(&choice.name, found.values().map(|one| one.name.as_str()));
+                let missing = Fault::new(format!("enabled mod `{}` is not installed", choice.name))
+                    .fix(format!("install it in mods/ or disable it. {help}"));
+                // It may lie in a directory that cannot be read.
+                faults.first().cloned().unwrap_or(missing)
             })?;
-            layers.push(Layer::open(choice, path, game, permissions, &mut left)?);
+            own.usable.clone().map_err(|fault| named(fault, &own.path))?;
+            layers.push(Layer::open(choice, &own.path, game, permissions, &mut left)?);
         }
         Layers::new(layers, self.clone(), game, permissions, left, root)
     }
@@ -270,6 +279,34 @@ impl Layer {
             stamps: opened.stamps,
         }))
     }
+}
+
+/// The files of one mod that hide those of another. The game may ask for a file by a part of its path, so
+/// `more/models/fox.glb` also hides `models/fox.glb`.
+fn overrides(layers: &[Arc<Layer>]) -> Vec<Fault> {
+    let mut hints = Vec::new();
+    for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Texture] {
+        let files: Vec<_> =
+            layers.iter().map(|layer| (&*layer.active.manifest.name, layer.assets.list(kind, ""))).collect();
+        let mut owners = BTreeMap::<&str, (&str, &str)>::new();
+        for (own, paths) in &files {
+            for path in paths {
+                let Some((name, (other, old))) =
+                    names_of(path).find_map(|name| owners.get(name).map(|owner| (name, *owner)))
+                else {
+                    continue;
+                };
+                let what = if old == path { String::new() } else { format!(" for `{name}`, which was {old}") };
+                hints.push(
+                    Fault::new(format!("warning: `{own}` overrides `{other}`{what}"))
+                        .at(path, 0)
+                        .fix("change the mod order to choose the other file"),
+                );
+            }
+            owners.extend(paths.iter().flat_map(|path| names_of(path).map(move |name| (name, (*own, &**path)))));
+        }
+    }
+    hints
 }
 
 impl Layers {
@@ -304,30 +341,16 @@ impl Layers {
             layers.push(layer);
         }
         let mut documents = BTreeMap::<String, Vec<_>>::new();
-        let mut hints = Vec::new();
-        let mut owners = BTreeMap::<String, String>::new();
         for layer in &layers {
-            let name = &layer.active.manifest.name;
-            for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Texture, Kind::Text] {
-                let mut paths = layer.assets.list(kind, "");
-                // A layer can supply both the file and a patch of it.
-                if kind == Kind::Text {
-                    paths.sort_by_key(|path| target(path) != *path);
-                }
-                for path in paths {
-                    if kind == Kind::Text {
-                        let text = layer.assets.get::<Text>(&path)?;
-                        documents.entry(target(&path)).or_default().push((name.clone(), path, text));
-                    } else if let Some(previous) = owners.insert(path.clone(), name.clone()) {
-                        hints.push(
-                            Fault::new(format!("warning: `{name}` overrides `{previous}`"))
-                                .at(path, 0)
-                                .fix("change the mod order to choose the other file"),
-                        );
-                    }
-                }
+            let mut paths = layer.assets.list(Kind::Text, "");
+            // A layer can supply both the file and a patch of it.
+            paths.sort_by_key(|path| target(path) != *path);
+            for path in paths {
+                let text = layer.assets.get::<Text>(&path)?;
+                documents.entry(target(&path)).or_default().push((layer.active.manifest.name.clone(), path, text));
             }
         }
+        let hints = overrides(&layers);
         Ok(Self {
             layers,
             remaining,

@@ -66,8 +66,10 @@ install the pack in one of them.
 
 A packaged game reads packs only. A development build also reads folders. Keep just one copy of
 a name across both places, including the source folder. `mods::discover(root, Some(player))`
-lists the declarations without activating anything. To keep a player's choices, call
-`choice.save(player, G::NAME)?` with the directory containing the profile. They apply at next start.
+lists every installation without activating anything: its declaration, or the fault that makes it unusable.
+To keep a player's choices, call `choice.save(player, G::NAME)?` with the directory containing the
+profile. They apply at next start. If a mod that is switched on cannot be used then, the game starts without
+mods, shows the fault for ten seconds and keeps it in the log. The choices stay as they are.
 
 ## Which file wins
 
@@ -81,12 +83,19 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
   table to remove an entity. When two mods set the same field, a hint names both and the later
   value wins, and so if one removes what another writes. `Scenes::where_from` can trace a path such as `lamp/at` to its source.
 - A component that the game gives as a `$value` is replaced whole: write all of its fields.
+- A game can ask for a file by the end of its path, so `more/models/fox.glb` also replaces `models/fox.glb`.
+  A hint names both if they come from two mods.
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 
 The complete set has a 512 MiB limit. A picture can be at most 8,192 pixels on either side,
-a sound ten minutes, a scene 100,000 entities and a model two million triangles. Leave shaders,
-fonts and SVG files out of file mods.
+a sound ten minutes, a scene 100,000 entities and a model two million triangles. A model has at most 8,192
+nodes and 8,192 surfaces, its nodes show at most 65,536 surfaces together, and with a skin or an animation
+it has at most 1,024 nodes. Leave shaders, fonts and SVG files out of file mods. File names have no control
+characters and none that a reader cannot see.
+
+The engine checks a whole pack before the game gets any of it. A library in C, zstd, unpacks its data: one frame
+for each file, with a limited window and never more than the 512 MiB.
 
 ## Open a save
 

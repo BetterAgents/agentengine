@@ -3,6 +3,7 @@
 use crate::model::{Mesh, Model, Surface};
 use agentengine_core::{Fault, Result, Transform3D, Vec3};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// The bones that bend some meshes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -278,7 +279,9 @@ impl Model {
                 }
             }
         }
+        let mut targets = HashMap::new();
         for morph in &self.morphs {
+            targets.entry(morph.mesh).or_insert(morph.names.len());
             let Some(mesh) = self.meshes.get(morph.mesh as usize) else {
                 return bad("a morph target of a mesh that is not there".into());
             };
@@ -298,8 +301,14 @@ impl Model {
                 let width = match channel.path {
                     Path::Rotation => 4,
                     Path::Translation | Path::Scale => 3,
-                    Path::Weights => self.targets_of(channel.node),
+                    Path::Weights => {
+                        let mesh = self.nodes.get(channel.node as usize).and_then(|node| node.mesh);
+                        mesh.and_then(|mesh| targets.get(&mesh)).copied().unwrap_or(0)
+                    }
                 };
+                if width == 0 {
+                    return bad(format!("animation {} moves morph targets that are not there", animation.name));
+                }
                 let width = width as u64 * if channel.interpolation == Interpolation::Cubic { 3 } else { 1 };
                 let ends = [
                     u64::from(channel.times) + u64::from(channel.count),

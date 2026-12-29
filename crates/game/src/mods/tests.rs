@@ -3,6 +3,7 @@ use super::*;
 use crate::player::Player;
 use crate::session::Session;
 use crate::{Settings, Start, Step, Tuning, glb};
+use agentengine_assets::{Model, Numbers, Texture};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_world::{Types, World};
 use serde_json::json;
@@ -1606,7 +1607,9 @@ mod geometry {
             play.host.session.base().library.cook_now();
             play.step(1);
             assert_eq!(play.host.session.edits, edits);
-            assert!(play.host.reload().is_empty());
+            // Two mods have a file for `platform.glb`, which is only told.
+            let told = play.host.reload();
+            assert!(told.len() == names.len() - 1 && told.iter().all(agentengine_scene::is_warning), "{told:?}");
             assert_eq!(play.host.session.edits, edits);
             assert!((platform_distance(play.step(1)) - distance).abs() < 0.001);
             let history = play.host.history.get::<crate::tape::Tape<Field>>().unwrap();
@@ -2182,7 +2185,7 @@ fn no_choice_ignores_even_broken_installs_and_preserves_an_old_save() -> Result<
     assert_eq!(same.hash(), hash);
     assert!(same.load_without_missing_mods(&bytes)?.is_empty());
     assert!(same.active_mods().is_empty());
-    assert!(discover(root.path(), None).is_err());
+    assert_eq!(discover(root.path(), None).iter().filter(|found| found.is_err()).count(), 2);
     Ok(())
 }
 
@@ -2211,6 +2214,140 @@ fn player_choices_are_per_game_and_loaded_before_start() -> Result<()> {
     let plain = Play::from_session(Session::<Sample>::begin(1, None, root.path().into(), open())?);
     assert!(plain.file_mods().is_empty());
     assert_eq!(plain.game().greeting, "stock");
+    Ok(())
+}
+
+#[test]
+fn one_broken_mod_does_not_hide_the_others() -> Result<()> {
+    let (root, player) = (tempdir()?, tempdir()?);
+    let good = install(root.path(), "good", "");
+    write(&good, "words.txt", "good");
+    install(player.path(), "own", "");
+    write(root.path(), "mods/broken.mod", "bad");
+    write(root.path(), "mods/torn/mod.toml", "bad = [");
+    write(root.path(), "mods/other-name/mod.toml", declaration("another", ""));
+    write(root.path(), "mods/bad name.mod", "bad");
+    install(root.path(), "Twice", "");
+    install(player.path(), "twice", "");
+    let found = discover(root.path(), Some(player.path()));
+    let names: Vec<_> = found.iter().flatten().map(|one| one.manifest.name.as_str()).collect();
+    assert_eq!(names, ["good", "own"]);
+    let faults: Vec<_> = found.iter().filter_map(|one| one.as_ref().err()).collect();
+    assert_eq!(faults.len(), 5, "{faults:?}");
+    for file in ["broken.mod", "torn", "other-name", "bad name.mod", "wice"] {
+        assert!(faults.iter().any(|fault| fault.file.contains(file) && !fault.fix.is_empty()), "{file}: {faults:?}");
+    }
+    let open = |name| selected(&[name]).resolve(root.path(), Some(player.path()), "sample", allow());
+    assert_eq!(open("good")?.active().count(), 1);
+    assert!(text_failure(open("twice")).contains("two installations"));
+    // One of the two places is no directory.
+    let odd = tempdir()?;
+    write(odd.path(), "mods", "a file");
+    let found = discover(odd.path(), Some(player.path()));
+    assert!(matches!(&found[..], [Err(_), Ok(_), Ok(_)]), "{found:?}");
+    assert!(selected(&["own"]).resolve(odd.path(), Some(player.path()), "sample", allow()).is_ok());
+    let fault = text_failure(selected(&["good"]).resolve(odd.path(), Some(player.path()), "sample", allow()));
+    assert!(fault.contains("expected a mods directory"), "{fault}");
+    Ok(())
+}
+
+#[test]
+fn a_broken_mod_that_is_switched_on_leaves_the_plain_game() -> Result<()> {
+    /// It stops on words that it does not expect.
+    #[derive(Clone, Reflect)]
+    struct Strict(String);
+    impl Game for Strict {
+        const NAME: &str = "sample";
+        type Command = String;
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn types(types: &mut Types) {
+            Sample::types(types);
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            let words = start.read("assets/words.txt")?;
+            assert_eq!(words, "stock");
+            Ok(Self(words))
+        }
+        fn step(&mut self, _: &mut Step<String>) {}
+    }
+    let (root, player) = (tempdir()?, tempdir()?);
+    stock(root.path());
+    let folder = install(root.path(), "one", "");
+    let open = || Player::open(player.path().join("player.json"));
+    let begin = || Session::<Sample>::begin(1, None, root.path().into(), open());
+    let choices = selected(&["one"]);
+    choices.save(player.path(), Sample::NAME)?;
+    let plain = |session: Result<Session<Sample>>, cause: &str| -> Result<()> {
+        let session = session?;
+        let fault = session.without_mods.as_ref().expect("a fault about the mod").to_string();
+        assert!(fault.contains(cause), "{fault}");
+        let told = session.log(agentengine_core::Tick(0));
+        let told = told.iter().filter(|(_, line)| line.to_string().contains("the game runs without mods"));
+        assert_eq!(told.count(), 1);
+        let play = Play::from_session(session);
+        assert_eq!(play.game().greeting, "stock");
+        assert!(play.active_mods().is_empty());
+        Ok(())
+    };
+    for (path, text, cause) in [
+        ("tune.add.toml", "= 1", "tune.add.toml"),
+        ("scenes/main.toml", "[entities.pen]\nunknown.amount = 1", "unknown"),
+        ("mod.toml", "bad = [", "mod.toml"),
+    ] {
+        write(&folder, path, text);
+        assert!(Play::<Sample>::with_mods(root.path(), 1, None, &choices).is_err(), "{path}");
+        plain(begin(), cause)?;
+        fs::remove_file(folder.join(path))?;
+    }
+    fs::remove_dir_all(&folder)?;
+    plain(begin(), "not installed")?;
+    let folder = install(root.path(), "one", "");
+    write(&folder, "words.txt", "modded");
+    let session = begin()?;
+    assert!(session.without_mods.is_none());
+    assert_eq!(Play::from_session(session).game().greeting, "modded");
+    // The game itself cannot live with it.
+    let session = Session::<Strict>::begin(1, None, root.path().into(), open())?;
+    let fault = session.without_mods.as_ref().unwrap();
+    assert!(fault.cause.contains("panicked"), "{fault}");
+    assert_eq!(Play::from_session(session).game().0, "stock");
+    fs::write(Selection::path(player.path(), Sample::NAME), "{")?;
+    plain(begin(), "preferences")
+}
+
+#[test]
+fn a_file_that_hides_another_by_a_short_name_is_told() -> Result<()> {
+    let root = tempdir()?;
+    let sound = |folder: &Path, path: &str| write(folder, path, crate::sound::wav(8000, &[1; 64]));
+    let one = install(root.path(), "one", "");
+    sound(&one, "sounds/fox.wav");
+    sound(&one, "sounds/owl.wav");
+    sound(&one, "sounds/crow.wav");
+    let two = install(root.path(), "two", "after = ['one']");
+    sound(&two, "more/sounds/fox.wav");
+    sound(&two, "sounds/owl.wav");
+    sound(&two, "sounds/frog.wav");
+    let layers = selected(&["one", "two"]).resolve(root.path(), None, "sample", allow())?;
+    let told: Vec<_> = layers.hints.iter().map(|hint| (hint.file.as_str(), hint.cause.as_str())).collect();
+    let short = "warning: `two` overrides `one` for `sounds/fox.wav`, which was sounds/fox.wav";
+    let whole = "warning: `two` overrides `one`";
+    assert_eq!(told, [("more/sounds/fox.wav", short), ("sounds/owl.wav", whole)]);
+    Ok(())
+}
+
+#[test]
+fn words_of_a_stranger_are_shown_without_hidden_characters() -> Result<()> {
+    let text = "about = \"One\\u202e line\\nand\\u001b[2J another\"\nauthor = \"A\\u200bnn\"";
+    let manifest = Manifest::parse(&declaration("m", text))?;
+    assert_eq!((manifest.about.as_str(), manifest.author.as_str()), ("One line\nand[2J another", "Ann"));
+    assert!(Manifest::parse(&declaration("m", "[settings]\n\"co\\u200blor\" = 1")).is_err());
+    assert!(Manifest::parse(&declaration("m", "").replace("'sample'", "\"sam\\u200bple\"")).is_err());
+    let root = tempdir()?;
+    write(root.path(), "mods/m/mod.toml", declaration("m", "\"\\u001b[2J\" = 1"));
+    let [Err(fault)] = &discover(root.path(), None)[..] else { panic!("expected a fault") };
+    assert!(!fault.to_string().contains('\u{1b}'), "{fault:?}");
     Ok(())
 }
 
@@ -2263,8 +2400,8 @@ fn game_versions_names_and_settings_are_checked() -> Result<()> {
     let root = tempdir()?;
     let layer = install(root.path(), "sized", "author = 'test'\n[settings]\nsize = 2");
     write(&layer, "words.txt", "file");
-    let found = discover(root.path(), None)?;
-    assert_eq!(found[0].manifest.author, "test");
+    let found = discover(root.path(), None);
+    assert_eq!(found[0].as_ref().unwrap().manifest.author, "test");
     let mut choices = selected(&["sized"]);
     let open = |choices: &Selection, rights| choices.resolve(root.path(), None, "sample", rights);
     assert!(open(&choices, Mods::off()).is_err());
@@ -2312,8 +2449,10 @@ fn a_folder_and_its_pack_are_the_same_layer() -> Result<()> {
     let assets = installed.assets().next().unwrap();
     assert_eq!(assets.list(Kind::Text, ""), ["scenes/main.add.toml", "words.txt"]);
     assert_eq!(assets.get::<agentengine_assets::Sound>("sounds/note.wav")?.frames, 64);
-    assert_eq!(discover(root.path(), Some(player.path()))?[0].manifest.name, "mixed");
-    assert!(discover(source.path(), Some(player.path())).is_err());
+    let found = discover(root.path(), Some(player.path()));
+    assert_eq!(found[0].as_ref().unwrap().manifest.name, "mixed");
+    let [Err(twice)] = &discover(source.path(), Some(player.path()))[..] else { panic!("expected one fault") };
+    assert!(twice.cause.contains("two installations"));
     assert!(choices.resolve(source.path(), Some(player.path()), "sample", allow()).is_err());
     choices.save(player.path(), Sample::NAME)?;
     let p = Player::open(player.path().join("player.json"));
@@ -2335,7 +2474,7 @@ fn discovery_does_not_cook_unselected_sources_and_ambiguous_installs_fail() -> R
     write(&folder, "large.png", "bad image");
     let choices = selected(&["off"]);
     let open = || choices.resolve(root.path(), None, "sample", allow());
-    assert_eq!(discover(root.path(), None)?.len(), 1);
+    assert!(matches!(&discover(root.path(), None)[..], [Ok(_)]));
     assert!(text_failure(open()).contains("large.png"));
     let good = install(root.path(), "on", "");
     write(&good, "words.txt", "ok");
@@ -2372,6 +2511,30 @@ fn open_bytes(bytes: Vec<u8>, mut limit: usize) -> Result<()> {
     for path in layer.assets.list(Kind::Sound, "") {
         layer.assets.get::<agentengine_assets::Sound>(&path)?.samples()?;
     }
+    for path in layer.assets.list(Kind::Texture, "") {
+        let image = layer.assets.get::<Texture>(&path)?;
+        (0..image.layers).for_each(|layer| (0..image.levels).for_each(|level| drop(image.rgba(layer, level))));
+    }
+    for path in layer.assets.list(Kind::Numbers, "") {
+        let numbers = layer.assets.get::<Numbers>(&path)?;
+        let _ = (numbers.floats(), numbers.integers());
+    }
+    for path in layer.assets.list(Kind::Model, "") {
+        let model = layer.assets.get::<Model>(&path)?;
+        for surface in model.meshes.iter().flat_map(|mesh| &mesh.surfaces) {
+            let _ = (model.tangents_of(surface), model.influences(surface));
+        }
+        for morph in &model.morphs {
+            let surfaces = 0..model.meshes[morph.mesh as usize].surfaces.len();
+            surfaces.for_each(|at| (0..morph.names.len()).for_each(|name| drop(model.morph_offsets(morph, at, name))));
+        }
+        let rig = agentengine_animation::Rig::of(&model);
+        for clip in agentengine_animation::Clip::of(&model) {
+            for time in [0., 0.4 * clip.length, clip.length] {
+                rig.show(&rig.sample(&clip, time));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2396,54 +2559,197 @@ fn bad_outer_lengths_never_reach_the_inner_reader() -> Result<()> {
     Ok(())
 }
 
-/// Fixed seed. Truncation, extension, bit flips and overwrites in the wrapper, declaration,
-/// index and compressed frames. Keep the same code path as a normal installed file.
-fn mutate(original: &[u8], seed: &mut u64) {
-    let mut draw = || {
-        *seed ^= *seed << 13;
-        *seed ^= *seed >> 7;
-        *seed ^= *seed << 17;
-        *seed as usize
-    };
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 as usize
+    }
+    fn of<T: Copy>(&mut self, list: &[T]) -> T {
+        list[self.next() % list.len()]
+    }
+}
+
+/// Truncation, extension, bit flips and overwrites in the wrapper, declaration, index and compressed frames. Nearly all
+/// of them stop at the hash of a blob. Keep the same code path as a normal installed file.
+fn change_pack(original: &[u8], draw: &mut Draw) {
     let mut bytes = original.to_vec();
-    for _ in 0..=draw() % 5 {
+    for _ in 0..=draw.next() % 5 {
         if bytes.is_empty() {
             break;
         }
-        let index = draw() % bytes.len();
-        match draw() % 8 {
+        let index = draw.next() % bytes.len();
+        match draw.next() % 8 {
             0 => bytes.truncate(index),
-            1 => bytes.extend_from_slice(&draw().to_le_bytes()),
-            2 if index + 4 <= bytes.len() => bytes[index..index + 4].copy_from_slice(&(draw() as u32).to_le_bytes()),
-            3 => bytes[index] = draw() as u8,
-            _ => bytes[index] ^= 1 << (draw() % 8),
+            1 => bytes.extend_from_slice(&draw.next().to_le_bytes()),
+            2 if index + 4 <= bytes.len() => {
+                bytes[index..index + 4].copy_from_slice(&(draw.next() as u32).to_le_bytes());
+            }
+            3 => bytes[index] = draw.next() as u8,
+            _ => bytes[index] ^= 1 << (draw.next() % 8),
         }
     }
     let _ = open_bytes(bytes, package::LIMIT);
 }
 
+/// A pack with a single asset, taken apart to be packed again with a valid index and hash.
+#[derive(Clone)]
+struct Single {
+    declaration: Vec<u8>,
+    path: String,
+    entry: agentengine_assets::Entry,
+    data: Vec<u8>,
+    header: Vec<u8>,
+}
+
+impl Single {
+    fn new(path: &str, file: impl AsRef<[u8]>) -> Result<Self> {
+        let root = tempdir()?;
+        let folder = install(root.path(), "test", "");
+        write(&folder, path, file);
+        let dest = root.path().join("test.mod");
+        pack(&folder, &dest)?;
+        let bytes = fs::read(dest)?;
+        let length = |at: usize| u32::from_le_bytes(*bytes[at..].first_chunk().unwrap()) as usize;
+        let (declaration, files) = bytes[13..].split_at(length(5));
+        let (index, blob) = files[12..].split_at(u32::from_le_bytes(*files[4..].first_chunk().unwrap()) as usize);
+        let index: agentengine_assets::Manifest = serde_json::from_slice(index).unwrap();
+        let [(path, entry)] = &index.assets.into_iter().collect::<Vec<_>>()[..] else { panic!("one asset expected") };
+        let mut data = zstd::decode_all(&blob[4..])?;
+        let header = u32::from_le_bytes(*data.last_chunk().unwrap()) as usize;
+        data.truncate(data.len() - 4);
+        let header = data.split_off(data.len() - header);
+        Ok(Self { declaration: declaration.to_vec(), path: path.clone(), entry: entry.clone(), data, header })
+    }
+
+    fn pack(&self) -> Vec<u8> {
+        let raw = [&self.data[..], &self.header, &(self.header.len() as u32).to_le_bytes()].concat();
+        let blob = [b"ACB1".as_slice(), &zstd::bulk::compress(&raw, 1).unwrap()].concat();
+        let mut entry = self.entry.clone();
+        entry.blob = blake3::hash(&blob).to_hex()[..32].to_owned();
+        entry.bytes = blob.len() as u64;
+        let index = agentengine_assets::Manifest { assets: [(self.path.clone(), entry)].into() };
+        let index = serde_json::to_vec_pretty(&index).unwrap();
+        let files = [b"ACP1".as_slice(), &(index.len() as u64).to_le_bytes(), &index, &blob].concat();
+        let lengths = [self.declaration.len(), files.len()].map(|n| (n as u32).to_le_bytes()).concat();
+        [b"AMOD1".as_slice(), &lengths, &self.declaration, &files].concat()
+    }
+
+    /// Other values in the data, or other numbers in the description, which keeps its form.
+    fn change(&mut self, draw: &mut Draw) {
+        for _ in 0..=draw.next() % 3 {
+            let numbers: Vec<_> = (0..self.header.len())
+                .filter(|&at| self.header[at].is_ascii_digit() && (at == 0 || b":[,-".contains(&self.header[at - 1])))
+                .collect();
+            if !numbers.is_empty() && draw.next().is_multiple_of(2) {
+                let start = draw.of(&numbers);
+                let rest = &self.header[start..];
+                let length = rest.iter().take_while(|byte| b"0123456789.e-".contains(byte)).count();
+                let old = std::str::from_utf8(&rest[..length]).unwrap();
+                let new = if old.contains(['.', 'e']) {
+                    draw.of(&["0.0", "1.0", "0.5", "1000.0", "1e30"]).to_owned()
+                } else {
+                    let old: u64 = old.parse().unwrap_or(0);
+                    let near = [old.wrapping_add(1), old.saturating_sub(1), old * 2, draw.next() as u64 % 64];
+                    let far = [0, 1, 255, 8193, 65_535, 65_536, u64::from(u32::MAX)];
+                    if draw.next().is_multiple_of(2) { draw.of(&near) } else { draw.of(&far) }.to_string()
+                };
+                self.header.splice(start..start + length, new.into_bytes());
+            } else if self.data.len() >= 4 {
+                let at = draw.next() % (self.data.len() - 3);
+                match draw.next() % 8 {
+                    0 => self.data.truncate(at),
+                    1 => {
+                        let number = draw.of(&[f32::NAN, f32::INFINITY, f32::MAX, -1., 1e-40]);
+                        self.data[at..at + 4].copy_from_slice(&number.to_le_bytes());
+                    }
+                    2 => self.data[at..at + 4].fill(0xff),
+                    _ => self.data[at] ^= 1 << (draw.next() % 8),
+                }
+            }
+        }
+    }
+}
+
+/// One asset for each decoder, and compressed pictures, which a mod gets only from a tool.
+fn singles() -> Result<Vec<Single>> {
+    use crate::picture::Pixels;
+    let folder = tempdir()?;
+    let file = folder.path().join("dot.png");
+    let rgba = (0..144u8).flat_map(|at| [at, 255 - at, 9, 255]).collect();
+    Pixels { width: 12, height: 12, rgba }.write_png(&file)?;
+    let picture = Single::new("dot.png", fs::read(file)?)?;
+    let mut all = vec![
+        Single::new("scenes/main.toml", "[entities.thing]\nink.amount = 14")?,
+        Single::new("sounds/test.wav", crate::sound::wav(8000, &[5; 80]))?,
+        Single::new("curve.npy", npy(&[2, 3], &[1., 2., 3., 4., 5., 6.]))?,
+        Single::new("doll.glb", agentengine_animation::MANNEQUIN)?,
+    ];
+    for (format, side) in [("bc3", 4), ("bc5", 4), ("bc7", 4), ("astc4", 4), ("astc6", 6)] {
+        let mut made = picture.clone();
+        let mut header: Value = serde_json::from_slice(&made.header).unwrap();
+        (header["format"], header["levels"]) = (json!(format), json!(1));
+        made.header = serde_json::to_vec(&header).unwrap();
+        // A block of one colour in ASTC. The others take any bytes.
+        let block = [0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+        made.data = block.repeat((12 / side) * (12 / side));
+        all.push(made);
+    }
+    all.push(picture);
+    Ok(all)
+}
+
+fn npy(shape: &[usize], values: &[f32]) -> Vec<u8> {
+    let shape: String = shape.iter().map(|n| format!("{n}, ")).collect();
+    let header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({shape}), }}\n");
+    let head = [b"\x93NUMPY\x01\x00".as_slice(), &(header.len() as u16).to_le_bytes(), header.as_bytes()].concat();
+    head.into_iter().chain(values.iter().flat_map(|value| value.to_le_bytes())).collect()
+}
+
+/// Change packs with a fixed seed while `goes_on` says so, both as a whole and behind a valid hash. The answer has how
+/// many each decoder took and refused.
+fn change_packs(mut goes_on: impl FnMut(u64) -> bool) -> Result<(u64, BTreeMap<String, [u64; 2]>)> {
+    let (whole, singles) = (example_pack()?, singles()?);
+    let mut decoders = BTreeMap::<String, [u64; 2]>::new();
+    for single in &singles {
+        open_bytes(single.pack(), package::LIMIT).map_err(|fault| fault.at(&single.path, 0))?;
+    }
+    let (mut draw, mut count) = (Draw(51_002), 0);
+    while goes_on(count) {
+        count += 1;
+        change_pack(&whole, &mut draw);
+        let mut single = singles[draw.next() % singles.len()].clone();
+        single.change(&mut draw);
+        let format = serde_json::from_slice(&single.header).ok();
+        let format = format.and_then(|header: Value| Some(format!(" {}", header.get("format")?.as_str()?)));
+        let reached = decoders.entry(format!("{:?}{}", single.entry.kind, format.unwrap_or_default())).or_default();
+        match open_bytes(single.pack(), package::LIMIT) {
+            Ok(()) => reached[0] += 1,
+            Err(fault) if fault.file.contains(&single.path) && fault.cause != "damaged mod asset" => reached[1] += 1,
+            Err(fault) => panic!("a valid pack stopped before its asset: {fault}"),
+        }
+    }
+    assert_eq!(decoders.len(), singles.len(), "{decoders:?}");
+    let [taken, refused] = [0, 1].map(|at| decoders.values().all(|reached| reached[at] > 0));
+    assert!(taken && refused, "a decoder was never reached: {decoders:?}");
+    Ok((count, decoders))
+}
+
 #[test]
 fn malformed_pack_smoke_test() -> Result<()> {
-    let bytes = example_pack()?;
-    let mut seed = 51_002;
-    for _ in 0..512 {
-        mutate(&bytes, &mut seed);
-    }
-    Ok(())
+    change_packs(|count| count < 1024).map(drop)
 }
 
 #[test]
 #[ignore = "ten minutes of synthetic malformed mod packs in a long turn"]
 fn malformed_packs_for_ten_minutes() -> Result<()> {
-    use std::time::{Duration, Instant};
-    let bytes = example_pack()?;
-    let mut seed = 51_002;
-    let start = Instant::now();
-    let mut mutations = 0_u64;
-    while start.elapsed() < Duration::from_secs(600) {
-        mutate(&bytes, &mut seed);
-        mutations += 1;
-    }
-    println!("Checked {mutations} mutated packs in ten minutes with seed 51002.");
+    let start = std::time::Instant::now();
+    let (count, decoders) = change_packs(|_| start.elapsed().as_secs() < 600)?;
+    println!(
+        "Checked {count} changed packs and {count} changed assets in ten minutes, taken and refused: {decoders:?}"
+    );
     Ok(())
 }
