@@ -47,7 +47,12 @@ impl Fit {
             .skip(attack + RATE as usize / 1000)
             .find(|(_, frame)| frame.iter().any(|x| x.abs() >= peak * 0.03))
             .map_or(0., |(i, _)| (i - attack) as f32 / RATE as f32);
-        let decay = [125., 1000., 6000.].map(|hz| band_decay(samples, hz));
+        let noisy = noise(samples).is_some();
+        let decay = [125., 1000., 6000.].map(|hz| band_decay(samples, hz, noisy));
+        // Where noise covers a whole band, that one falls like the others.
+        let heard = decay.iter().flatten();
+        let usual = heard.clone().sum::<f32>() / heard.count().max(1) as f32;
+        let decay = decay.map(|time| time.unwrap_or(usual.max(0.05)));
         let energy = |f: &[[f32; 2]]| f.iter().flatten().map(|&x| f64::from(x).powi(2)).sum::<f64>();
         let (first, rest) = samples.split_at(samples.len().min(attack + RATE as usize / 20));
         let (early, late) = (energy(first), energy(rest));
@@ -86,7 +91,7 @@ impl Fit {
                 t *= 1.0435;
                 push(t.round() as usize, level(v));
             }
-            bands[band] = decay(&curve);
+            bands[band] = decay(&curve, 0.).unwrap_or(0.05);
             // The two filtered noise carriers together contribute this much
             // energy for each 10 ms of a bin at unit level.
             let a = 0.5 * real::sin(TAU * hz / f64::from(RATE));
@@ -140,13 +145,13 @@ fn reflection_power(gain: [f32; 4]) -> f64 {
 
 // Two band-pass sections reject the longer tail of a neighbouring band. Keep
 // the ears separate until after squaring, including in anti-phase recordings.
-fn band_decay(samples: &[[f32; 2]], hz: f64) -> f32 {
+fn band_decay(samples: &[[f32; 2]], hz: f64, noisy: bool) -> Option<f32> {
     let turn = TAU * hz / f64::from(RATE);
     let alpha = real::sin(turn) / 2.4;
     let [a, b, g] = [2. * real::cos(turn), alpha - 1., alpha].map(|x| x / (1. + alpha));
     let mut filters = [[[0.; 4]; 2]; 2];
     let mut curve = Vec::new();
-    for (i, chunk) in samples.chunks(RATE as usize / 200).enumerate() {
+    for (i, chunk) in samples.chunks(BIN).enumerate() {
         let mut power = 0.;
         for pair in chunk {
             for (&sample, ear) in pair.iter().zip(&mut filters) {
@@ -161,15 +166,54 @@ fn band_decay(samples: &[[f32; 2]], hz: f64) -> f32 {
         }
         curve.push((i as f64 * 0.005, power));
     }
-    decay(&curve)
+    if !noisy {
+        return Some(decay(&curve, 0.).unwrap_or(0.05));
+    }
+    // Take the noise off, and stop at the last 50 ms that stand 6 dB above it.
+    const WINDOW: usize = 10;
+    let end = curve.len() - curve.len() / 10;
+    let floor = curve[end..].iter().map(|&(_, power)| power).sum::<f64>() / (curve.len() - end) as f64;
+    let sum = |part: &[(f64, f64)]| part.iter().map(|&(_, power)| power).sum::<f64>();
+    let last = curve.chunks_exact(WINDOW).rposition(|part| sum(part) > 4. * floor * WINDOW as f64)?;
+    curve.truncate((last + 1) * WINDOW);
+    curve.iter_mut().for_each(|(_, power)| *power -= floor);
+    // Under the noise the echo goes on falling in the same way. That belongs to the sum, so
+    // begin without it and let the time and the rest settle each other.
+    let edge = sum(&curve[last * WINDOW..]);
+    let mut time = decay(&curve, 0.)?;
+    for _ in 0..8 {
+        let fall = 6. * LN_10 * 0.05 / f64::from(time);
+        time = decay(&curve, edge / (real::exp(fall) - 1.))?;
+    }
+    Some(time)
 }
 
-// Fit the slope of the backward-integrated energy between -5 and -35 dB.
-// Skip the direct impulse. For a lone return there may be no measurable slope.
-fn decay(curve: &[(f64, f64)]) -> f32 {
+const BIN: usize = RATE as usize / 200;
+
+/// The mean power of a sample in the last tenth of a recording, if that is noise. Noise goes on
+/// where an echo falls: from the tenth before it, by less than half of what is usual in this recording.
+pub(super) fn noise(samples: &[[f32; 2]]) -> Option<f64> {
+    let part = samples.len() / 10;
+    if part < BIN {
+        return None;
+    }
+    let power = |part: &[[f32; 2]]| part.iter().flatten().map(|&x| f64::from(x).powi(2)).sum::<f64>();
+    let parts: Vec<_> = samples.rchunks_exact(part).map(power).collect();
+    let (last, before) = (parts[0], parts[1]);
+    let loudest = parts.iter().copied().fold(0., f64::max);
+    if last == 0. || last > 2. * before {
+        return None;
+    }
+    let usual = real::log(loudest / last) / 9.;
+    (real::log(before / last) < 0.5 * usual).then(|| last / (2 * part) as f64)
+}
+
+// Fit the slope of the backward-integrated energy between -5 and -35 dB. `after` is what
+// follows the curve. Skip the direct impulse. A lone return may have no measurable slope.
+fn decay(curve: &[(f64, f64)], after: f64) -> Option<f32> {
     let tail = |&&(t, _): &&(f64, f64)| t >= 0.01;
-    let total = curve.iter().filter(tail).map(|&(_, power)| power).sum::<f64>();
-    let mut remaining = 0.;
+    let total = curve.iter().filter(tail).map(|&(_, power)| power).sum::<f64>() + after;
+    let mut remaining = after;
     let (mut n, mut x, mut y, mut xx, mut xy) = (0., 0., 0., 0., 0.);
     for &(time, power) in curve.iter().rev().filter(tail) {
         remaining += power;
@@ -188,7 +232,7 @@ fn decay(curve: &[(f64, f64)]) -> f32 {
     }
     let fall = x * y - n * xy;
     if n < 3. || fall <= 0. {
-        return 0.05;
+        return None;
     }
-    (6. * LN_10 * (n * xx - x * x) / fall).clamp(0.05, 30.) as f32
+    Some((6. * LN_10 * (n * xx - x * x) / fall).clamp(0.05, 30.) as f32)
 }

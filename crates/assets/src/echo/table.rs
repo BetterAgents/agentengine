@@ -17,7 +17,8 @@ pub struct Reflection {
     pub from: [f32; 3],
 }
 
-/// The `.echo` file is exactly `700 + 32 * count` bytes. All floats are little-endian f32.
+/// The answer of a scene, for the bake of the engine itself, which is not there yet. Do not write one
+/// by hand. A file is exactly `700 + 32 * count` bytes. All floats are little-endian f32.
 ///
 /// * `AER1`, duration in seconds, then one byte giving the number of reflections (0 to 24).
 /// * 691 bytes in field order, innermost index fastest. Zero means silence. Other levels

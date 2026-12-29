@@ -66,11 +66,12 @@ room = { size = [18, 6, 26], response = "church" }
 The recording is the answer of a church, a spring or a pipe to one short impulse, such as a clap, a balloon or a
 deconvolved sweep. It is a WAV with one or two channels, 8 to 192 kHz, at most 16 MiB, and at most 6 seconds long from
 the impulse on. All that comes before the impulse is cut. The impulse itself is left out too, because the game plays
-the dry sound already. Only a radio or a small speaker, which has no echo later than 10 ms, keeps it. Cut the
-tail yourself where it disappears in the noise, or the noise becomes a part of the echo and makes it seem longer.
+the dry sound already. Only a radio or a small speaker, which has no echo later than 20 ms, keeps it. Cut the
+tail yourself where it disappears in the noise, or the noise is heard in the echo.
 
-`kind` and `decay` count for nothing in such a room, `level` does. The bare sweep, or a sound that swells, is refused
-with the place to cut. A file in `assets/echo` is no sound, so `step.sound("church", at)` cannot play it.
+`kind` and `decay` count for nothing in such a room, `level` does. A bare sweep and a sound that swells are refused, and
+the fault says what to do. A WAV in `assets/echo` is no sound, so `step.sound("church", at)` cannot play it. An `.ogg` or
+a `.qoa` there is a sound as anywhere else, and no echo.
 
 `response_exact = false` plays a cheaper echo that is fitted to the recording. It also plays for the first moments and
 while the computer is too busy. `inspect` tells under `echo` what is heard: `plays` is `"recording"`, `"fitted"` with

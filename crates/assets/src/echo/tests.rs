@@ -248,7 +248,7 @@ fn a_loud_impulse_followed_by_a_dense_diffuse_decay_is_a_response() {
 }
 
 #[test]
-fn a_fading_room_mode_and_a_moving_tone_have_different_pitches_over_time() {
+fn a_fading_tone_may_keep_its_pitch_or_change_it() {
     for rate in [8000, 44100, 96000] {
         for slope in [0., -700., 700.] {
             let mut samples = vec![[0i16; 2]; rate];
@@ -260,11 +260,7 @@ fn a_fading_room_mode_and_a_moving_tone_have_different_pitches_over_time() {
             }
             let data: Vec<_> = samples.iter().flatten().flat_map(|s| s.to_le_bytes()).collect();
             let heard = wav::read(&wave(1, 16, 2, rate as u32, &data));
-            if slope == 0. {
-                assert!(heard.is_ok(), "{rate} Hz");
-            } else {
-                assert!(heard.is_err_and(|f| f.cause.contains("swept tone")), "{rate} Hz, {slope} Hz/s");
-            }
+            assert!(heard.is_ok(), "{rate} Hz, {slope} Hz/s");
         }
     }
 }
@@ -284,22 +280,10 @@ fn a_slowly_decaying_dense_room_is_not_a_sweep() {
 }
 
 #[test]
-fn bass_sweeps_move_but_fading_room_modes_can_ring_and_beat() {
+fn fading_room_modes_can_ring_and_beat_but_a_steady_tone_is_no_echo() {
     for rate in [8000, 44100, 96000] {
         let seconds = |i| f64::from(i) / f64::from(rate);
         let tone = |cycles| real::cos(std::f64::consts::TAU * cycles);
-        for (start, end, duration) in [(50., 90., 1), (90., 50., 1), (25., 55., 1), (50., 90., 6)] {
-            let slope = (end - start) / f64::from(duration);
-            let samples: Vec<_> = (0..rate * duration)
-                .map(|i| {
-                    let t = seconds(i);
-                    let gain = if i < rate / 5 { 30000. } else { 12000. };
-                    (gain * tone(start * t + 0.5 * slope * t * t)) as i16
-                })
-                .collect();
-            let bad = wav::read(&mono(rate, &samples));
-            assert!(bad.is_err_and(|f| f.cause.contains("swept tone")), "{rate} Hz, {start} to {end} in {duration} s");
-        }
         for (low, high) in [(30., 30.), (50., 50.), (90., 90.), (50., 52.), (50., 85.)] {
             let mut samples: Vec<_> = (0..rate)
                 .map(|i| {
@@ -331,25 +315,6 @@ fn beating_bass_modes_can_fade_together_over_six_seconds() {
         samples[0] = 30000;
         let heard = wav::read(&mono(8000, &samples));
         assert!(heard.is_ok(), "{low} and {high} Hz, {:?}", heard.err());
-    }
-}
-
-#[test]
-fn short_bass_sweeps_move_even_after_their_gain_drops() {
-    for (start, end) in [(50., 90.), (90., 50.), (40., 70.)] {
-        for (rate, ms) in [(8000, 300), (48000, 300), (8000, 160), (48000, 225)] {
-            let duration = f64::from(ms) / 1000.;
-            let samples: Vec<_> = (0..rate * ms / 1000)
-                .map(|i| {
-                    let t = f64::from(i) / f64::from(rate);
-                    let gain = if i < rate / 10 { 30000. } else { 6000. };
-                    let phase = std::f64::consts::TAU * t * (start + (end - start) * t / (2. * duration));
-                    (gain * real::cos(phase)) as i16
-                })
-                .collect();
-            let heard = wav::read(&mono(rate, &samples));
-            assert!(heard.is_err_and(|f| f.cause.contains("swept tone")), "{rate} Hz, {start} to {end}, {ms} ms");
-        }
     }
 }
 
@@ -455,12 +420,12 @@ fn the_direct_sound_is_left_out_of_a_place_but_not_of_a_radio() {
         assert_eq!(left.len(), whole.len());
         (whole, left, attack)
     };
-    for echo in [-10., -20., -30.] {
+    for (echo, share) in [(-10., 0.04), (-20., 0.27), (-30., 0.79)] {
         let (whole, left, attack) = cooked(&hall(48000, -80., 30, echo));
         assert!(left[..attack + 96].iter().all(|pair| *pair == [0.; 2]));
-        assert_eq!(left[attack + 144..], whole[attack + 144..], "nothing else changes, and no gap closes");
+        assert_eq!(left[attack + 160..], whole[attack + 160..], "nothing else changes, and no gap closes");
         let direct = 1. - energy(&left[attack..]) / energy(&whole);
-        eprintln!("first echoes at {echo} dB: the direct sound had {:.0} % of the energy", 100. * direct);
+        assert!((direct - share).abs() < 0.02, "echoes at {echo} dB, a direct sound of {direct}");
         let fit = Fit::recording(&left, attack);
         assert!((fit.delay - 0.012).abs() < 0.001, "{fit:?}");
     }
@@ -579,6 +544,14 @@ fn compressed_truncated_or_inconsistent_waves_never_reach_the_mixer() {
     let size = (huge.len() - 8) as u32;
     huge[4..8].copy_from_slice(&size.to_le_bytes());
     assert!(wav::read(&huge).unwrap_err().cause.contains("metadata"));
+    // A program that writes into a pipe leaves the lengths open. Others put something behind the sound.
+    let (mut open, mut data) = (mono(RATE, &[2000, 0]), mono(RATE, &[2000, 0]));
+    open[4..8].fill(255);
+    data[40..44].fill(255);
+    let spare = [&mono(RATE, &[2000, 0])[..], &[0; 3]].concat();
+    for bytes in [open, data, spare] {
+        assert!(wav::read(&bytes).unwrap_err().fix.contains("save the file again as a WAV"));
+    }
 }
 
 #[test]
@@ -735,5 +708,130 @@ fn fitted_reflection_power_matches_a_click_through_each_crossover() {
             energy += output * output;
         }
         assert!((Fit::baked(&table).early - energy.sqrt()).abs() < 1e-5, "{band}");
+    }
+}
+
+#[test]
+fn noise_after_the_echo_does_not_make_it_longer() {
+    let decay = |noise, echo, cut: f64| {
+        let (mut samples, attack) = wav::read(&hall(48000, noise, 30, echo)).unwrap();
+        samples.truncate((cut * 48000.) as usize);
+        leave_out_direct(&mut samples, attack);
+        Fit::recording(&samples, attack).decay
+    };
+    for (noise, echo) in [(-80., -10.), (-60., -10.), (-60., -20.), (-50., -10.), (-40., -5.), (-40., -10.)] {
+        let found = decay(noise, echo, 9.);
+        assert!(found.iter().all(|time| (time / 1.2 - 1.).abs() < 0.15), "noise {noise}, echoes {echo}: {found:?}");
+    }
+    // With 20 dB between the two, the bass has too few swings to tell.
+    let found = decay(-40., -20., 9.);
+    assert!(found[1..].iter().all(|time| (time / 1.2 - 1.).abs() < 0.2), "{found:?}");
+    // A file that ends before its noise has none.
+    for cut in [0.15, 0.3, 0.5, 0.8, 1.2] {
+        let (samples, _) = wav::read(&hall(48000, -90., 30, -10.)).unwrap();
+        assert_eq!(fit::noise(&samples[..(cut * 48000.) as usize]), None, "{cut} s");
+    }
+}
+
+#[test]
+fn a_damped_room_loses_its_second_dry_sound_and_a_noisy_radio_keeps_its_body() {
+    let mut seed = 3u32;
+    let mut white = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        f64::from(seed) / f64::from(u32::MAX) * 2. - 1.
+    };
+    let level = |db: f64| real::pow(10., db / 20.);
+    let mut left = |tail: f64, noise: f64, body: f64| {
+        let samples: Vec<_> = (0..24000)
+            .map(|i| {
+                let t = f64::from(i) / 48000.;
+                let own =
+                    0.6 * real::cos(12000. * t) * level(-t / 0.00004) + body * real::sin(1885. * t) * level(-1800. * t);
+                let echo = if t > 0.008 { level(tail) * white() * level(-200. * t) } else { 0. };
+                ((own + echo + level(noise) * white()).clamp(-1., 1.) * 32767.) as i16
+            })
+            .collect();
+        let (whole, attack) = wav::read(&mono(RATE, &samples)).unwrap();
+        let mut left = whole.clone();
+        leave_out_direct(&mut left, attack);
+        left != whole
+    };
+    // A clap close by. What comes back is 38 dB below it, and gone after 0.3 s.
+    assert!(left(-38., -90., 0.));
+    assert!(left(-38., -65., 0.));
+    for noise in [-33., -50., -90.] {
+        assert!(!left(-200., noise, 0.), "noise {noise} dB");
+        // One that booms at 300 Hz.
+        assert!(!left(-200., noise, 0.15), "noise {noise} dB");
+    }
+}
+
+#[test]
+fn each_of_two_microphones_far_apart_loses_its_own_impulse() {
+    for apart in [0, 24, 240] {
+        let mut samples = vec![[0i16; 2]; 48000];
+        for (ear, late) in [(0, 0), (1, apart)] {
+            samples[late][ear] = 30000;
+            samples[late + 30][ear] = -9000;
+            samples[late + 1500][ear] = 8000;
+            samples[late + 9000][ear] = 4000;
+        }
+        // The second one stands in a shadow and hears an echo louder than its impulse.
+        samples[apart][1] = 12000;
+        let data: Vec<_> = samples.iter().flatten().flat_map(|s| s.to_le_bytes()).collect();
+        let (whole, attack) = wav::read(&wave(1, 16, 2, RATE, &data)).unwrap();
+        let mut left = whole.clone();
+        leave_out_direct(&mut left, attack);
+        for (ear, late) in [(0, 0), (1, apart)] {
+            let sound: Vec<_> = (0..left.len()).filter(|&i| left[i][ear] != 0.).collect();
+            assert_eq!(sound, [late + 1500, late + 9000], "ear {ear}, {apart} frames apart");
+            assert_eq!(left[late + 1500][ear], whole[late + 1500][ear]);
+        }
+    }
+}
+
+#[test]
+fn a_long_spring_is_an_echo_and_a_raw_sweep_is_none() {
+    let tau = std::f64::consts::TAU;
+    for long in [0.12, 0.25, 0.5] {
+        for loud in [6000., 16000.] {
+            // A click, then passes that each fall from high to low.
+            let mut spring = vec![0f64; 144000];
+            spring[0] = 30000.;
+            for k in 0..6 {
+                let from = 1440 + (k as f64 * (long + 0.02) * 48000.) as usize;
+                for (i, x) in spring.iter_mut().skip(from).take((long * 48000.) as usize).enumerate() {
+                    let t = i as f64 / 48000.;
+                    *x = loud * real::pow(0.6, k as f64) * real::sin(tau * (4000. * t - 1800. * t * t / long));
+                }
+            }
+            let spring: Vec<_> = spring.into_iter().map(|x| x as i16).collect();
+            let heard = wav::read(&mono(RATE, &spring));
+            assert!(heard.is_ok(), "{long} s at {loud}: {:?}", heard.err());
+        }
+    }
+    for seconds in [1., 3., 5.] {
+        for (low, high) in [(20., 20000.), (20., 200.), (200., 8000.), (1000., 100.)] {
+            for (even, room) in [(true, false), (true, true), (false, false), (false, true)] {
+                let mut sweep = vec![0f64; (seconds * 48000.) as usize + 24000];
+                let turns = real::log(high / low);
+                for (i, x) in sweep.iter_mut().take((seconds * 48000.) as usize).enumerate() {
+                    let t = i as f64 / 48000.;
+                    let cycles = match even {
+                        true => low * t + 0.5 * (high - low) * t * t / seconds,
+                        false => low * seconds / turns * (real::exp(t / seconds * turns) - 1.),
+                    };
+                    *x = 15000. * real::sin(tau * cycles);
+                }
+                if room {
+                    for (late, gain) in [(3100, -0.2), (1300, 0.3), (480, 0.4)] {
+                        (late..sweep.len()).rev().for_each(|i| sweep[i] += gain * sweep[i - late]);
+                    }
+                }
+                let sweep: Vec<_> = sweep.into_iter().map(|x| x as i16).collect();
+                let fault = wav::read(&mono(RATE, &sweep)).unwrap_err();
+                assert!(fault.fix.contains("deconvolve"), "{low} to {high} Hz in {seconds} s: {fault}");
+            }
+        }
     }
 }

@@ -183,6 +183,14 @@ fn a_file_among_the_echoes_is_no_sound_and_says_so() {
         assert!(fault.fix.contains("move the file"), "{fault}");
     }
     assert!(!find("stnoe", &stage.library).unwrap_err().cause.contains("echo"));
+    // Any other file there is a sound and no echo. This one has 20 samples of silence.
+    let mut stage = Stage::new();
+    let start = [&b"qoaf"[..], &[0, 0, 0, 20, 1, 0, 0xbb, 0x80, 0, 20, 0, 32]].concat();
+    stage.file("echo/church.qoa", [&start[..], &[0; 24]].concat());
+    assert!(find("church", &stage.library).is_ok());
+    let fault = stage.library.echo("church").unwrap_err();
+    assert!(fault.cause.contains("assets/echo/church.qoa is no WAV"), "{fault}");
+    assert!(fault.fix.contains("assets/echo/church.wav"), "{fault}");
 }
 
 #[test]

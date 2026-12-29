@@ -10,6 +10,11 @@ fn invalid(cause: impl Into<String>) -> Fault {
     Fault::new(cause).fix("export a mono or stereo WAV as 8, 16, 24 or 32-bit PCM or 32-bit float at 8 to 192 kHz")
 }
 
+/// Some programs leave the length open or put more behind the sound.
+fn damaged(cause: &str) -> Fault {
+    Fault::new(cause).fix("open the recording in an audio editor and save the file again as a WAV")
+}
+
 fn word(bytes: &[u8]) -> u16 {
     u16::from_le_bytes([bytes[0], bytes[1]])
 }
@@ -33,28 +38,31 @@ impl<'a> Wave<'a> {
                 Fault::new("room recording exceeds 16 MiB").fix("trim the recording and remove unused metadata")
             );
         }
-        let (header, mut rest) = bytes.split_first_chunk::<12>().ok_or_else(|| invalid("incomplete WAV header"))?;
+        let (header, mut rest) = bytes.split_first_chunk::<12>().ok_or_else(|| damaged("incomplete WAV header"))?;
         if &header[..4] != b"RIFF" || &header[8..] != b"WAVE" || long(&header[4..]) as usize != bytes.len() - 8 {
-            return Err(invalid("wrong WAV signature or RIFF length"));
+            return Err(damaged("this is no WAV, or its RIFF length is not that of the file"));
         }
         let (mut fmt, mut data) = (None, None);
         let mut metadata = 12;
         let mut chunks = 0;
         while !rest.is_empty() {
-            let (header, tail) = rest.split_first_chunk::<8>().ok_or_else(|| invalid("incomplete WAV chunk header"))?;
+            let (header, tail) = rest
+                .split_first_chunk::<8>()
+                .ok_or_else(|| damaged("incomplete WAV chunk header, or spare bytes at the end"))?;
             let size = long(&header[4..]) as usize;
-            let (chunk, tail) = tail.split_at_checked(size).ok_or_else(|| invalid("truncated WAV chunk"))?;
+            let (chunk, tail) =
+                tail.split_at_checked(size).ok_or_else(|| damaged("a WAV chunk is longer than the file"))?;
             rest = if size % 2 == 1 && !tail.is_empty() { &tail[1..] } else { tail };
             metadata += 8 + usize::from(size % 2 == 1);
             chunks += 1;
             if &header[..4] == b"data" {
                 if data.replace(chunk).is_some() {
-                    return Err(invalid("more than one WAV data chunk"));
+                    return Err(damaged("more than one WAV data chunk"));
                 }
             } else {
                 metadata += size;
                 if &header[..4] == b"fmt " && fmt.replace(chunk).is_some() {
-                    return Err(invalid("more than one WAV format"));
+                    return Err(damaged("more than one WAV format"));
                 }
             }
             if metadata > METADATA || chunks > 256 {
@@ -64,7 +72,7 @@ impl<'a> Wave<'a> {
         }
         let fmt =
             fmt.filter(|f| matches!(f.len(), 16 | 18 | 40)).ok_or_else(|| invalid("missing or invalid WAV format"))?;
-        let data = data.ok_or_else(|| invalid("missing WAV samples"))?;
+        let data = data.ok_or_else(|| damaged("missing WAV samples"))?;
         let channels = word(&fmt[2..]);
         let rate = long(&fmt[4..]) as usize;
         let stride = usize::from(word(&fmt[12..]));
@@ -122,91 +130,6 @@ fn loudest([l, r]: [f32; 2]) -> f32 {
     l.abs().max(r.abs())
 }
 
-// Estimate a half period only where zero crossings are regularly spaced.
-// Interpolation avoids changes of a whole sample at low sample rates.
-fn half_period(span: &[[f32; 2]], ear: usize, peak: f32, step: usize) -> Option<f64> {
-    let (mut previous, mut count) = (None, 0.);
-    let (mut sum, mut squares) = (0., 0.);
-    let mut high = 0f32;
-    for (i, pair) in span.windows(2).enumerate() {
-        // Measure through the next step. Bass notes need longer, so keep
-        // going until there are two full cycles to compare.
-        if i + 1 >= step && count >= 4. {
-            break;
-        }
-        let (a, b) = (pair[0][ear], pair[1][ear]);
-        high = high.max(a.abs());
-        if (a < 0.) == (b < 0.) {
-            continue;
-        }
-        let at = i as f64 + f64::from(a) / (f64::from(a) - f64::from(b));
-        if let Some(last) = previous.replace(at) {
-            let period = at - last;
-            sum += period;
-            squares += period * period;
-            count += 1.;
-        }
-    }
-    // Ignore very quiet tails and require at least two cycles. Diffuse returns
-    // have irregular spacing even when they are loud for a long time.
-    if high < peak * 0.01 || count < 4. {
-        return None;
-    }
-    let mean = sum / count;
-    let variance = squares / count - mean * mean;
-    (variance < (0.15 * mean).powi(2)).then_some(mean)
-}
-
-// Follow a monotone run, including sweeps too slow to notice in just six
-// windows. A pair of fixed room modes can beat against one another. Require
-// enough movement to resolve a whole extra cycle over the observed time.
-fn moving(periods: impl Iterator<Item = Option<f64>>, step: usize) -> bool {
-    let mut last = None;
-    let (mut first, mut change, mut squares, mut steps) = (0., 0., 0., 0);
-    for period in periods {
-        let Some(half) = period else {
-            last = None;
-            continue;
-        };
-        let current = 0.5 / half; // cycles per frame
-        let Some(previous) = last.replace(current) else {
-            steps = 0;
-            continue;
-        };
-        let delta = current - previous;
-        if steps == 0 || delta * change <= 0. {
-            first = previous;
-            steps = 0;
-            squares = 0.;
-        }
-        change = delta;
-        squares += delta * delta;
-        steps += 1;
-        // Beats shift pitch abruptly near cancellation. For a sweep the
-        // mean step in frequency must exceed its standard deviation.
-        let shift = (current - first).abs();
-        let observed = ((steps + 1) * step) as f64;
-        if steps >= 5 && shift > 0.02 * first && observed * shift > 1. && 2. * shift * shift > steps as f64 * squares {
-            return true;
-        }
-    }
-    false
-}
-
-fn sweep(frames: &[[f32; 2]], rate: usize, peak: f32) -> bool {
-    // Estimate the pitch every 20 ms. At 20 Hz it can take 125 ms to
-    // observe five crossings, including the wait for the first one.
-    let step = rate / 50;
-    let Some(last) = frames.len().checked_sub(step) else { return false };
-    (0..2).any(|ear| {
-        let periods = (0..=last).step_by(step).map(|start| {
-            let end = (start + rate / 8).min(frames.len());
-            half_period(&frames[start..end], ear, peak, step)
-        });
-        moving(periods, step)
-    })
-}
-
 /// Stereo samples from just before the impulse, and the frame where it has reached half the peak.
 pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
     let mut wave = Wave::parse(bytes)?;
@@ -261,8 +184,6 @@ pub(super) fn read(bytes: &[u8]) -> Result<(Vec<[f32; 2]>, usize)> {
     });
     let problem = if late {
         Some("the room recording has no loud start: more than 5 ms pass between -30 dB and half its peak")
-    } else if sweep(&frames, wave.rate, peak) {
-        Some("a swept tone continues after the loud start of the room recording")
     } else if sustained {
         Some("the room recording does not fade after its loud start")
     } else {

@@ -1,10 +1,10 @@
-//! A room can answer with a measured impulse or with the energy and reflections of a scene.
+//! A room can answer with the recording of a real place.
 //!
-//! Put one of `echo/NAME.wav` and `echo/NAME.echo` below the asset root. A recording is mono
-//! or stereo PCM (8, 16, 24 or 32 bits) or 32-bit float, at 8 to 192 kHz. Keep at most six
-//! seconds from the impulse on. Cooking cuts what comes before it, takes the impulse itself out,
-//! converts both ears together and fits a cheaper network of delays. The baked format is described
-//! on [`Table`].
+//! Put `echo/NAME.wav` below the asset root. A recording is mono or stereo PCM (8, 16, 24 or 32
+//! bits) or 32-bit float, at 8 to 192 kHz. Keep at most six seconds from the impulse on. Cooking
+//! cuts what comes before it, takes the impulse itself out, converts both ears together and fits a
+//! cheaper network of delays. The format of [`Table`] is for echoes that the engine computes
+//! itself. Nothing writes one yet.
 
 mod fit;
 mod table;
@@ -14,7 +14,7 @@ pub use fit::Fit;
 pub use table::{Reflection, Table};
 
 use crate::{Asset, Kind, blob};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, math::real};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -67,20 +67,28 @@ pub(crate) fn cook(name: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// The game plays the dry sound itself. The impulse on its straight way to the microphone would be a
-/// second one, and from close by it has most of the energy. Fade in 2 to 3 ms after it, before anything
-/// is scaled. A radio or a loudspeaker answers with nothing else: what is below -35 dB of its peak
-/// after 10 ms stays whole.
+/// second one, and from close by it has most of the energy. Each ear fades in 2 to 3 ms after its own,
+/// before anything is scaled. A radio or a loudspeaker answers with nothing else: it stays whole if
+/// nothing after 20 ms is above -45 dB of its peak and stands out of the noise.
 fn leave_out_direct(samples: &mut [[f32; 2]], attack: usize) {
     let ms = RATE as usize / 1000;
     let peak = |part: &[[f32; 2]]| part.iter().flatten().fold(0f32, |peak, x| peak.max(x.abs()));
-    if peak(samples.get(attack + 10 * ms..).unwrap_or_default()) < 0.0178 * peak(samples) {
+    // The peaks of plain noise lie up to five times above its mean.
+    let noise = fit::noise(samples).map_or(0., |power| 6. * real::sqrt(power) as f32);
+    let place = samples.get(attack + 20 * ms..).unwrap_or_default();
+    if peak(place) <= noise.max(0.0056 * peak(samples)) {
         return;
     }
-    let silent = attack + 2 * ms;
-    samples[..silent].fill([0.; 2]);
-    for (i, pair) in samples[silent..silent + ms].iter_mut().enumerate() {
-        let part = i as f32 / ms as f32;
-        *pair = pair.map(|x| x * part * part * (3. - 2. * part));
+    for ear in 0..2 {
+        // Microphones up to 2 m apart. One in the shadow hears its first echo louder than the impulse.
+        let near = &samples[attack..attack + 6 * ms];
+        let loud = near.iter().fold(0f32, |loud, pair| loud.max(pair[ear].abs()));
+        let own = near.iter().position(|pair| pair[ear].abs() >= 0.25 * loud).unwrap_or(0);
+        let silent = attack + own + 2 * ms;
+        for (i, pair) in samples[..silent + ms].iter_mut().enumerate() {
+            let part = i.saturating_sub(silent) as f32 / ms as f32;
+            pair[ear] *= part * part * (3. - 2. * part);
+        }
     }
 }
 

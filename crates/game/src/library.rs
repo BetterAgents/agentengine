@@ -393,7 +393,12 @@ impl Library {
                 let known = self.list(Kind::Echo, "echo/");
                 let names = known.iter().filter_map(|path| path.strip_prefix("echo/")?.rsplit_once('.').map(|p| p.0));
                 let near = closest(name, names);
-                fault.fix = if near.is_empty() {
+                let other = self.path(Kind::Sound, name).filter(|path| path.starts_with("echo/"));
+                fault.fix = if let Some(path) = other {
+                    fault.cause = format!("assets/{path} is no WAV");
+                    let stem = path.rsplit_once('.').map_or(&*path, |parts| parts.0);
+                    format!("the echo of a room has to be one: save the recording as assets/{stem}.wav")
+                } else if near.is_empty() {
                     "put the recording of a place into assets/echo, such as assets/echo/church.wav for `church`".into()
                 } else {
                     near
