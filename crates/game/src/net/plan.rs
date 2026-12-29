@@ -1,7 +1,7 @@
 //! Only the components and directions declared here can cross a connection.
 use super::messages::{Event, Request, Sender};
 use super::{Multiplayer, PeerId, Wire};
-use agentengine_core::{Fault, Result, closest};
+use agentengine_core::{Fault, Result, Tick, closest};
 use agentengine_net::stream::malformed;
 use agentengine_reflect::{Component, Reflect};
 use agentengine_world::{Entity, World};
@@ -17,7 +17,7 @@ pub struct Owner(pub PeerId);
 
 pub(super) type Names = BTreeMap<Entity, NetId>;
 pub(super) type Local = BTreeMap<NetId, Entity>;
-pub(super) type Change = Box<dyn FnOnce(&mut World, Entity, &Local) -> Result>;
+pub(super) type Change = Box<dyn FnOnce(&mut World, Entity, &Local, Tick) -> Result>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum When {
@@ -66,7 +66,7 @@ fn component<T: Component + Wire>(when: When, private: bool) -> Field {
             if !bytes.is_empty() {
                 return Err(malformed());
             }
-            Ok(Box::new(move |world, entity, _| {
+            Ok(Box::new(move |world, entity, _, _| {
                 if let Some(value) = value {
                     world.insert(entity, value);
                 } else {
@@ -114,12 +114,12 @@ impl Prefab {
             encode: Box::new(|world, entity, _| crate::speak::encode(world, entity)),
             decode: Box::new(|bytes| {
                 let (saying, from_parent) = crate::speak::decode(bytes)?;
-                Ok(Box::new(move |world, entity, _| {
+                Ok(Box::new(move |world, entity, _, tick| {
                     let actor = crate::speak::figure(world, entity);
                     if from_parent && actor == entity {
                         return Err(malformed());
                     }
-                    crate::speak::install(world, actor, saying, from_parent);
+                    crate::speak::install(world, actor, saying, from_parent, tick);
                     Ok(())
                 }))
             }),
@@ -159,7 +159,7 @@ impl Prefab {
                 if !bytes.is_empty() {
                     return Err(malformed());
                 }
-                Ok(Box::new(move |world, entity, local| {
+                Ok(Box::new(move |world, entity, local, _| {
                     if let Some(id) = value {
                         let target = id.map(|id| local.get(&id).copied().ok_or_else(malformed)).transpose()?;
                         world.insert(entity, make(target));

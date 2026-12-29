@@ -177,11 +177,13 @@ impl State<dyn AnyGame> {
         let library = &self.base.library;
         hints::look(&mut self.game, self.ran, tick.0, library, &mut self.told.warnings);
         let Some(world) = self.game.world_mut() else { return };
-        crate::speak::advance(world, library, tick);
         let still = !self.told.animated && freeze::left(world) > 0;
         if !still && !self.told.animated && figures::moves(world) {
             Step::empty(tick, sprite_events, &mut self.told, &self.base, &mut self.kept, &mut self.order)
                 .animate_figures(world);
+        } else if !self.told.animated {
+            // A recording can end even if its animator is frozen or has gone away.
+            crate::speak::advance(world, library, tick);
         }
         freeze::pass(world, still);
         Flash::pass(world);
@@ -1384,6 +1386,7 @@ impl<G: Game> Session<G> {
         self.queue.clear();
         self.log.clear();
         self.forget_told();
+        self.resume_speech();
     }
 }
 

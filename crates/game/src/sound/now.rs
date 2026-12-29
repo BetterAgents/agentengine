@@ -240,7 +240,7 @@ impl Now {
         self.lines.retain(|entity, weak| {
             let Some(line) = weak.upgrade() else { return false };
             let age = tick.0.checked_sub(line.began).filter(|&age| {
-                age < line.duration && world.is_some_and(|world| world.contains(*entity) && world.contains(line.by))
+                age < line.duration && world.is_none_or(|world| world.contains(*entity) && world.contains(line.by))
             });
             line.age.set(age);
             age.is_some()
@@ -263,10 +263,27 @@ impl Now {
             }
             let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
             let line = if let Some(began) = began {
-                let Some((speaker, world)) = by else { continue };
-                let actor = crate::speak::figure(world, speaker);
+                // A game can draw its own world. The step already supplied its speaker and place.
+                let Some(speaker) = sound.by else { continue };
+                if world.is_some() && by.is_none() {
+                    continue;
+                }
+                let actor = world.map_or(speaker, |world| crate::speak::figure(world, speaker));
                 self.end_line(actor);
+                if speaker != actor {
+                    self.end_line(speaker);
+                }
+                if let Some(world) = world {
+                    for &child in world.children(speaker) {
+                        if self.lines.get(&child).and_then(Weak::upgrade).is_some_and(|line| line.by == speaker) {
+                            self.end_line(child);
+                        }
+                    }
+                }
                 let Some(duration) = library.prepare_mouth(&file) else { continue };
+                let duration = world
+                    .and_then(|w| crate::speak::stop_tick(w, actor, began))
+                    .map_or(duration, |until| duration.min(until.saturating_sub(began)));
                 let Some(age) = tick.0.checked_sub(began).filter(|&age| age < duration) else { continue };
                 let line = Rc::new(Line { by: speaker, began, duration, age: Cell::new(Some(age)) });
                 self.lines.insert(actor, Rc::downgrade(&line));

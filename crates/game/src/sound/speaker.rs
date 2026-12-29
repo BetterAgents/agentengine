@@ -82,8 +82,8 @@ pub struct Speaker {
     falls: crate::water::Falls,
     /// The short ones that move or for which walls and rooms matter.
     short: Vec<Short>,
-    /// Before the first picture, neither the listener nor the speech volume has been set.
-    first_lines: Option<Vec<Cue>>,
+    /// Only the next listen knows this picture's listener and mute settings.
+    pending_lines: Vec<Cue>,
     space: Space,
     next: u32,
     last: Instant,
@@ -200,7 +200,7 @@ impl Speaker {
             going: Vec::new(),
             falls: crate::water::Falls::default(),
             short: Vec::new(),
-            first_lines: Some(Vec::new()),
+            pending_lines: Vec::new(),
             space: Space::default(),
             next: FIRST,
             last: Instant::now(),
@@ -232,8 +232,9 @@ impl Speaker {
             self.ear = around.ear;
             let _ = self.controller.listener(self.ear.listener());
         }
-        let duck = self.band.duck(self.speaks);
-        for (bus, volume) in wanted.loudness().into_iter().enumerate() {
+        let duck = self.band.duck(self.speaks || self.pending_lines.iter().any(Cue::current));
+        let loudness = wanted.loudness();
+        for (bus, volume) in loudness.into_iter().enumerate() {
             let level = Level { volume, under: if bus == MUSIC_BUS { duck } else { [0.; 2] } };
             let own = Bus {
                 volume_db: linear_to_db(volume),
@@ -252,10 +253,13 @@ impl Speaker {
         let rooms = self.enter(around, seconds);
         self.go_on(around, &rooms, library, seconds);
         self.walls(around, &rooms, seconds);
-        if let Some(lines) = self.first_lines.take()
-            && !lines.is_empty()
+        // If a full queue refused the new mute, wait with the line as well.
+        if !self.pending_lines.is_empty()
+            && self.buses[0].volume == loudness[0]
+            && self.buses[SPEECH_BUS].volume == loudness[SPEECH_BUS]
         {
-            self.play(lines, around, library);
+            let lines = std::mem::take(&mut self.pending_lines);
+            self.admit(lines, around, library, true);
         }
     }
 
@@ -283,6 +287,10 @@ impl Speaker {
     }
 
     pub fn play(&mut self, sounds: Vec<Cue>, around: &Around, library: &Library) {
+        self.admit(sounds, around, library, false);
+    }
+
+    fn admit(&mut self, sounds: Vec<Cue>, around: &Around, library: &Library, listening: bool) {
         self.refresh(library);
         let matters = around.matters();
         let rooms = if matters && !sounds.is_empty() { around.rooms() } else { Vec::new() };
@@ -295,18 +303,14 @@ impl Speaker {
             if !cue.current() {
                 continue;
             }
-            if cue.line.is_some() && !checked_lines {
-                self.short.retain(|one| !one.replaced(&mut self.controller));
-                if let Some(first) = &mut self.first_lines {
-                    first.retain(Cue::current);
+            if cue.line.is_some() && !listening {
+                if !checked_lines {
+                    self.short.retain(|one| !one.replaced(&mut self.controller));
+                    self.pending_lines.retain(Cue::current);
+                    checked_lines = true;
                 }
-                checked_lines = true;
-            }
-            if cue.line.is_some()
-                && let Some(first) = &mut self.first_lines
-            {
-                if first.len() < AT_ONCE {
-                    first.push(cue);
+                if self.pending_lines.len() < AT_ONCE {
+                    self.pending_lines.push(cue);
                     attempts += 1;
                 }
                 continue;
@@ -426,6 +430,8 @@ impl Speaker {
             }
             if let Some(place) = &one.following {
                 one.sound.place = place.get();
+            }
+            if one.following.is_some() || one.line.is_some() {
                 let gain = line_gain(&self.buses, one.bus, one.line.is_some());
                 let own = Player { bus: one.bus, ..player(one.id, &one.sound, gain, &self.ear) };
                 let _ = self.controller.update(own);

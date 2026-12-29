@@ -649,6 +649,69 @@ fn first_muted_picture(stage: &mut Stage, master: bool, updates: usize) {
 }
 
 #[test]
+fn a_said_line_uses_the_current_mute_even_with_a_previous_listener() {
+    for master in [false, true] {
+        let mut stage = Stage::new();
+        stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+        let who = stage.at(-4., 0., 0.);
+        stage.listen(1);
+        if master {
+            stage.wanted.volume = 0.;
+        } else {
+            stage.wanted.speech = 0.;
+        }
+        let voice = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
+        let asked = Asked { said: &[0], ..Default::default() };
+        let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![voice], asked, &stage.library);
+        stage.begin(cues);
+        // The device can pull before this picture has applied the player's new preferences.
+        stage.room.advance(PICTURE);
+        assert!(stage.room.frames.iter().all(|frame| *frame == [0.; 2]));
+        assert!(stage.listen(2).iter().all(|frame| *frame == [0.; 2]));
+        stage.wanted = Preferences::default();
+        assert!(loud(&stage.listen(3)[2 * PICTURE..]) > 0.01);
+    }
+}
+
+#[test]
+fn a_said_line_without_a_world_keeps_its_place_through_mute_and_unmute() {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+    let who = stage.at(4., 0., 0.);
+    let voice = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", Vec3::new(-4., 0., 0.)) };
+    let asked = Asked { said: &[0], ..Default::default() };
+    let (cues, _) = stage.now.hear(None, Tick(1), vec![voice], asked, &stage.library);
+    stage.begin(cues);
+    stage.now.advance_cues(None, Tick(2));
+    first_muted_picture(&mut stage, false, 2);
+    let heard = stage.listen(4).split_off(3 * PICTURE);
+    assert!(side(&heard, 0) > 0.01 && side(&heard, 0) > 1.5 * side(&heard, 1));
+    assert_eq!(stage.speaker.short[0].sound.from, 1. / 60.);
+}
+
+#[test]
+fn a_said_line_replaces_a_pending_word_even_in_a_full_picture() {
+    let mut stage = Stage::new();
+    let speakers: Vec<_> = (0..AT_ONCE).map(|_| stage.at(1., 0., 0.)).collect();
+    let voice = |who, name| Sound { by: Some(who), follows: true, speech: true, ..Sound::new(name, ()) };
+    let voices = speakers.iter().map(|&who| voice(who, "win")).collect();
+    let indices: Vec<_> = (0..AT_ONCE).collect();
+    let asked = Asked { said: &indices, ..Default::default() };
+    stage.listen(1);
+    let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), voices, asked, &stage.library);
+    stage.begin(cues);
+    let new = vec![voice(speakers[0], "hurt")];
+    let asked = Asked { said: &[0], ..Default::default() };
+    let (cues, _) = stage.now.hear(Some(&stage.world), Tick(2), new, asked, &stage.library);
+    stage.begin(cues);
+    assert!(stage.speaker.short.is_empty());
+    stage.listen(1);
+    assert_eq!(stage.speaker.short.len(), AT_ONCE);
+    let words = stage.speaker.short.iter().filter(|s| s.sound.by == Some(speakers[0]));
+    assert_eq!(words.map(|s| s.sound.name.as_str()).collect::<Vec<_>>(), ["hurt"]);
+}
+
+#[test]
 fn a_said_line_stays_muted_across_updates_before_the_first_pull() {
     let hear = |master: bool, updates: usize| {
         let mut stage = Stage::new();
@@ -725,8 +788,8 @@ fn loading_a_said_line_twice_stops_only_the_replaced_voice_even_when_the_queue_f
     stage.listen(1);
     stage.begin(cues);
     stage.listen(30);
-    let ordinary = stage.speaker.short[1].play.clone();
-    let mut previous = stage.speaker.short[0].play.clone();
+    let ordinary = stage.speaker.short.iter().find(|one| one.line.is_none()).unwrap().play.clone();
+    let mut previous = stage.speaker.short.iter().find(|one| one.line.is_some()).unwrap().play.clone();
     assert!((previous.position().unwrap() - 0.5).abs() < 0.002);
     for _ in 0..2 {
         stage.now.jump(Some(&stage.world));

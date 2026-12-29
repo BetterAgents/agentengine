@@ -176,6 +176,11 @@ fn source(world: &World, actor: Entity, from_parent: bool) -> Entity {
 pub(crate) struct SpokenLine {
     current: Option<(Saying, bool)>,
     next: Option<(Saying, bool)>,
+    /// Either word can have received its reliable stop before the guest gets to that tick.
+    #[reflect(added)]
+    until: Option<u64>,
+    #[reflect(added)]
+    next_until: Option<u64>,
 }
 
 fn available<T: Component>(world: &World) -> bool {
@@ -192,7 +197,7 @@ fn current(world: &World, actor: Entity) -> Option<(Entity, &Saying)> {
     Some((source(world, actor, *parent), saying))
 }
 
-/// The last installed value is what must round-trip through wire verification, even before its tick.
+/// A guest can know its next word before it reaches its first tick.
 fn latest(world: &World, actor: Entity) -> Option<(Entity, &Saying)> {
     if let Some((saying, parent)) = world.get::<SpokenLine>(actor).and_then(|line| line.next.as_ref()) {
         return Some((source(world, actor, *parent), saying));
@@ -223,8 +228,36 @@ pub(crate) fn assign(world: &mut World, figure: Entity, saying: Option<Saying>, 
     true
 }
 
+fn clear(world: &mut World, actor: Entity) {
+    world.remove::<SpokenLine>(actor);
+    if world.get::<Face>(actor).is_some_and(|face| face.says.is_some()) {
+        assign(world, actor, None, false);
+    }
+}
+
+/// The same speaker may have gained, lost or changed its animated part since its last word.
+/// Leave any child that spoke for itself alone.
+fn replace(world: &mut World, actor: Entity, who: Entity) {
+    if who != actor {
+        clear(world, who);
+    }
+    for i in 0..world.children(who).len() {
+        let part = world.children(who)[i];
+        if part != actor
+            && (world.get::<Face>(part).is_some_and(|face| face.voice_from_parent)
+                || world
+                    .get::<SpokenLine>(part)
+                    .is_some_and(|line| line.current.iter().chain(&line.next).any(|(_, from_parent)| *from_parent)))
+        {
+            clear(world, part);
+        }
+    }
+}
+
 /// Return the reason for speaking without a mouth, if any. Keep just one voice per figure.
 fn begin(world: &mut World, library: &Library, actor: Entity, saying: Saying, parent: bool) -> Option<String> {
+    let who = source(world, actor, parent);
+    replace(world, actor, who);
     world.remove::<SpokenLine>(actor);
     let end = library.prepare_mouth(&saying.line);
     let moves = world.get::<Animator>(actor).is_some_and(|a| library.figures_of(world).can_speak(&a.model, &a.graph));
@@ -240,28 +273,49 @@ fn begin(world: &mut World, library: &Library, actor: Entity, saying: Saying, pa
     };
     assign(world, actor, None, false);
     if end.is_some() && available::<SpokenLine>(world) {
-        world.insert(actor, SpokenLine { current: Some((saying, parent)), next: None });
+        world.insert(actor, SpokenLine { current: Some((saying, parent)), ..Default::default() });
     }
     Some(why)
 }
 
 #[cfg(feature = "multiplayer")]
-pub(crate) fn install(world: &mut World, actor: Entity, saying: Option<Saying>, parent: bool) {
+pub(crate) fn install(world: &mut World, actor: Entity, saying: Option<Saying>, parent: bool, tick: Tick) {
     let Some(saying) = saying else {
-        world.remove::<SpokenLine>(actor);
-        assign(world, actor, None, false);
+        if latest(world, actor).is_some() {
+            stop_at(world, actor, tick.0);
+        }
         return;
     };
-    if latest(world, actor) == Some((source(world, actor, parent), &saying)) {
+    if latest(world, actor) == Some((source(world, actor, parent), &saying))
+        && stop_tick(world, actor, saying.began).is_none()
+    {
         return;
     }
     if let Some(line) = world.get_mut::<SpokenLine>(actor) {
         line.next = Some((saying, parent));
+        line.next_until = None;
     } else if available::<SpokenLine>(world) {
-        world.insert(actor, SpokenLine { current: None, next: Some((saying, parent)) });
+        world.insert(actor, SpokenLine { next: Some((saying, parent)), ..Default::default() });
     } else {
         assign(world, actor, Some(saying), parent);
     }
+}
+
+fn stop_at(world: &mut World, actor: Entity, tick: u64) {
+    if let Some(line) = world.get_mut::<SpokenLine>(actor) {
+        let end = if line.next.is_some() { &mut line.next_until } else { &mut line.until };
+        *end = Some(end.map_or(tick, |prev| prev.min(tick)));
+    } else if available::<SpokenLine>(world) {
+        world.insert(actor, SpokenLine { until: Some(tick), ..Default::default() });
+    } else {
+        // The game has given the component's name to a type of its own.
+        clear(world, actor);
+    }
+}
+
+pub(crate) fn stop_tick(world: &World, actor: Entity, began: u64) -> Option<u64> {
+    let line = world.get::<SpokenLine>(actor)?;
+    if line.next.as_ref().is_some_and(|(next, _)| next.began == began) { line.next_until } else { line.until }
 }
 
 fn active(library: &Library, saying: &Saying, tick: Tick) -> bool {
@@ -272,24 +326,46 @@ fn active(library: &Library, saying: &Saying, tick: Tick) -> bool {
 /// A speaker need not have an animator. Run on saved games and on guests before posing the new tick.
 pub(crate) fn advance(world: &mut World, library: &Library, tick: Tick) {
     let mut changes = Vec::new();
+    for (actor, face) in world.all::<Face>() {
+        if face.says.as_ref().is_some_and(|saying| !active(library, saying, tick)) {
+            changes.push(actor);
+        }
+    }
+    for actor in changes.drain(..) {
+        assign(world, actor, None, false);
+    }
+    let stopped = |end: Option<u64>| end.is_some_and(|until| until <= tick.0);
     for (actor, line) in world.all::<SpokenLine>() {
-        if line.next.as_ref().is_some_and(|(saying, _)| saying.began <= tick.0)
-            || current(world, actor).is_some_and(|(_, saying)| !active(library, saying, tick))
+        if stopped(line.until)
+            || stopped(line.next_until)
+            || line.next.as_ref().is_some_and(|(saying, _)| saying.began <= tick.0)
+            || line.current.as_ref().is_some_and(|(saying, _)| !active(library, saying, tick))
         {
             changes.push(actor);
         }
     }
     for actor in changes {
-        if let Some((saying, parent)) = world.remove::<SpokenLine>(actor).and_then(|line| line.next) {
-            if saying.began > tick.0 {
-                // The previous recording ended in the gap between two words.
-                assign(world, actor, None, false);
-                world.insert(actor, SpokenLine { current: None, next: Some((saying, parent)) });
-            } else if active(library, &saying, tick) {
-                begin(world, library, actor, saying, parent);
-            } else {
-                assign(world, actor, None, false);
+        let Some(line) = world.remove::<SpokenLine>(actor) else { continue };
+        if stopped(line.until) || stopped(line.next_until) {
+            assign(world, actor, None, false);
+        }
+        if stopped(line.next_until) {
+            continue;
+        }
+        let Some((saying, parent)) = line.next else { continue };
+        if saying.began > tick.0 {
+            // Keep the silence between the old stop and a replacement already on the way.
+            world.insert(
+                actor,
+                SpokenLine { next: Some((saying, parent)), next_until: line.next_until, ..Default::default() },
+            );
+        } else if active(library, &saying, tick) {
+            begin(world, library, actor, saying, parent);
+            if let Some(until) = line.next_until {
+                stop_at(world, actor, until);
             }
+        } else {
+            assign(world, actor, None, false);
         }
     }
 }
@@ -333,18 +409,7 @@ impl<C> Step<'_, C> {
     }
 
     pub(crate) fn animate_speech(&mut self, world: &mut World) {
-        if world.first::<Face>().is_none() {
-            return;
-        }
-        let mut ended = Vec::new();
-        for (figure, face) in world.all::<Face>() {
-            if face.says.as_ref().is_some_and(|saying| !active(&self.base.library, saying, self.tick)) {
-                ended.push(figure);
-            }
-        }
-        for figure in ended {
-            assign(world, figure, None, false);
-        }
+        advance(world, &self.base.library, self.tick);
     }
 }
 
@@ -487,8 +552,14 @@ impl Guest {
         self.pending.retain(|&root| {
             let actor = figure(world, root);
             let next = latest(world, actor);
+            let stopping = next.is_some_and(|(_, saying)| stop_tick(world, actor, saying.began).is_some());
             if let Some((who, saying)) = next {
                 if tick.0 < saying.began {
+                    if current(world, actor).is_none()
+                        && let Some((part, ..)) = self.heard.remove(&root)
+                    {
+                        now.end_line(part);
+                    }
                     return true;
                 }
                 if self
@@ -496,7 +567,7 @@ impl Guest {
                     .get(&root)
                     .is_some_and(|(part, by, previous)| *part == actor && *by == who && previous == saying)
                 {
-                    return false;
+                    return stopping;
                 }
             }
             if let Some((part, ..)) = self.heard.remove(&root) {
@@ -510,7 +581,7 @@ impl Guest {
                     voices.push(sound);
                 }
             }
-            false
+            stopping
         });
         enqueue(world, library, tick, now, sounds, voices);
     }
@@ -521,7 +592,8 @@ pub(crate) fn encode(world: &World, root: Entity) -> Result<Vec<u8>> {
     use agentengine_net::{Wire, stream::put};
     let mut bytes = Vec::new();
     let actor = figure(world, root);
-    let saying = latest(world, actor);
+    // Verify the installed value even while presentation is still showing an earlier word.
+    let saying = latest(world, actor).filter(|(_, saying)| stop_tick(world, actor, saying.began).is_none());
     saying.is_some().write(&mut bytes)?;
     if let Some((by, saying)) = saying {
         saying.began.write(&mut bytes)?;

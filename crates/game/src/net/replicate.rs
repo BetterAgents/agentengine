@@ -311,7 +311,7 @@ impl Replica {
         verify: &Option<(PeerId, Names)>,
     ) -> Result {
         for Update { field, original, apply } in updates {
-            apply(world, entity, &self.local)?;
+            apply(world, entity, &self.local, tick)?;
             if let Some((peer, names)) = verify
                 && (field.encode)(world, entity, names)? != original
             {
