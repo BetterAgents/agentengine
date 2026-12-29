@@ -3,7 +3,7 @@ use crate::kit_files as kit;
 use crate::problem::Problem;
 use crate::recipes::{ENGINE, Parts, new_game, recipe, template};
 use crate::step::{self, Action, Step};
-use agentengine_game::{Game, Play};
+use agentengine_game::{Game, Play, Sight};
 use agentengine_reflect::{Reader, Reflect, find};
 use agentengine_remote::{Compare, Meant};
 use recipe::Recipe;
@@ -154,7 +154,7 @@ trait Player {
     fn act(&mut self, path: &str, act: &str, value: Value) -> Result<()>;
     fn point(&mut self, x: f32, y: f32);
     fn find(&self, path: &str) -> Result<Vec<(String, Value)>>;
-    fn picture(&mut self, file: &Path, view: &str) -> Result<()>;
+    fn picture(&mut self, file: Option<&Path>, view: &Value, overlays: &[String]) -> Result<()>;
 }
 
 impl<G: Game> Player for Play<G> {
@@ -201,8 +201,16 @@ impl<G: Game> Player for Play<G> {
     fn find(&self, path: &str) -> Result<Vec<(String, Value)>> {
         find(self.game(), path).map_err(|fault| fault.to_string())
     }
-    fn picture(&mut self, file: &Path, view: &str) -> Result<()> {
-        self.shot_of(file, view).map_err(|fault| fault.to_string())
+    fn picture(&mut self, file: Option<&Path>, view: &Value, overlays: &[String]) -> Result<()> {
+        let sight = if view.is_null() {
+            Sight::Game
+        } else {
+            Sight::parse(view, self.game().world()).map_err(|fault| fault.to_string())?
+        };
+        if let Some(file) = file {
+            self.shot_from(file, sight, overlays).map_err(|fault| fault.to_string())?;
+        }
+        Ok(())
     }
 }
 
@@ -352,13 +360,11 @@ impl Script<'_> {
                 "ui" | "inspect" | "controls" | "describe" => {}
                 other => return Err(format!("the proof cannot do `{other}` yet: see docs/recipes/proof/src/proof.rs")),
             },
-            // With PICTURES=folder everybody can look at all recipes.
-            Action::Shot { view, .. } => {
-                if let Some(folder) = std::env::var_os("PICTURES") {
-                    let view = view.as_str().unwrap_or("game");
-                    let file = PathBuf::from(folder).join(format!("{}.png", self.name));
-                    self.game.picture(&file, view)?;
-                }
+            // Check the camera even without a card. PICTURES=folder also draws the view.
+            Action::Shot { view, overlays, .. } => {
+                let file =
+                    std::env::var_os("PICTURES").map(|dir| PathBuf::from(dir).join(format!("{}.png", self.name)));
+                self.game.picture(file.as_deref(), view, overlays)?;
             }
             Action::Log { .. } | Action::Stats { .. } => {}
             other => return Err(format!("the proof cannot do {other:?} yet: see docs/recipes/proof/src/proof.rs")),

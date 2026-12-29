@@ -74,6 +74,7 @@ fn files(base: &Base) -> Vec<Fault> {
     let library = Library::new(base.folder.clone());
     let mut all = crate::effects::mistakes(&library);
     all.extend(crate::sound::mistakes(&library));
+    all.extend(crate::speak::mistakes(&library));
     all.extend(crate::ground::mistakes(&library));
     all.extend(crate::materials::mistakes(&library));
     for (_, path, text) in library.texts("animations").unwrap_or_default() {

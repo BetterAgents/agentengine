@@ -1472,3 +1472,198 @@ fn a_tail_on_its_way_ends_as_before_when_the_scene_switches_the_delay_off() {
     }
     assert!(stage.speaker.going.is_empty());
 }
+
+/// Somebody to the right begins a line of so many ticks, with a recording of the same length.
+fn saying(late: bool, x: f32, ticks: u64) -> (Stage, Entity) {
+    let mut stage = Stage::new();
+    stage.file("assets.toml", r#"sound = [{ files = ["word.wav"], compress = false }]"#);
+    stage.file("word.wav", wav(RATE, &tone(ticks as f32 / 60., 1000., 0.25)));
+    let sky = stage.world.spawn("sky");
+    stage.world.with(sky, hearing(late));
+    let who = stage.at(x, 0., 0.);
+    let last = Spoken { line: "word.wav".into(), began: 1, until: 1 + ticks };
+    stage.world.insert(who, SpokenLine { last, before: None });
+    (stage, who)
+}
+
+/// So many ticks with a picture each, in which somebody moves.
+fn walk(stage: &mut Stage, who: Entity, ticks: usize, step: f32) -> Vec<Frame> {
+    let mut heard = Vec::new();
+    for _ in 0..ticks {
+        stage.world.get_mut::<Transform>(who).unwrap().position.x += step;
+        let cues = observe(stage, Told::default());
+        heard.extend(listen(stage, cues));
+    }
+    heard
+}
+
+/// How many seconds the only voice is behind the mouth, and how many it should be.
+fn behind(stage: &Stage) -> (f64, f64) {
+    let [one] = &stage.speaker.short[..] else { panic!("{} voices", stage.speaker.short.len()) };
+    (stage.tick.0 as f64 / 60. - one.play.position().unwrap(), one.line.as_ref().unwrap().late)
+}
+
+#[test]
+fn what_was_said_before_a_line_ended_still_arrives_unless_another_world_begins() {
+    for case in ["ends", "hushed", "ends and loads", "hushed and loads"] {
+        // The way takes six pictures.
+        let (mut stage, who) = saying(true, 34.3, 60);
+        let last = if case.starts_with("ends") { 60 } else { 30 };
+        let mut heard = walk(&mut stage, who, last, 0.);
+        assert_eq!(loud(&heard[..6 * PICTURE]), 0., "{case}");
+        let level = loud(&heard[8 * PICTURE..]);
+        assert!(level > 0.0001, "{case}: {level}");
+        stage.world.remove::<SpokenLine>(who);
+        heard = walk(&mut stage, who, 2, 0.);
+        assert!(loud(&heard) > 0.9 * level, "{case}");
+        let loads = case.ends_with("loads");
+        if loads {
+            stage.now.jump(Some(&stage.world));
+            stage.now.end_lines();
+        }
+        heard = walk(&mut stage, who, 8, 0.);
+        assert_eq!(loud(&heard[PICTURE..3 * PICTURE]) > 0.9 * level, !loads, "{case}");
+        assert_eq!(loud(&heard[6 * PICTURE..]), 0., "{case}");
+        assert!(stage.speaker.short.is_empty(), "{case}");
+    }
+}
+
+#[test]
+fn a_line_on_its_way_has_no_voice_and_is_not_heard_once_it_has_ended() {
+    for hushed in [false, true] {
+        let (mut stage, who) = saying(true, 686., 60);
+        walk(&mut stage, who, 30, 0.);
+        assert!(stage.speaker.short.is_empty() && stage.speaker.starting.is_empty());
+        assert_eq!(stage.speaker.pending_lines.len(), 1);
+        if hushed {
+            stage.world.remove::<SpokenLine>(who);
+        }
+        for _ in 0..120 {
+            walk(&mut stage, who, 1, 0.);
+            assert!(stage.speaker.short.is_empty(), "hushed: {hushed}");
+        }
+        assert!(stage.speaker.pending_lines.is_empty());
+    }
+}
+
+#[test]
+fn neither_motion_nor_another_way_makes_the_voice_of_a_line_jump() {
+    let (mut stage, who) = saying(true, 343., 480);
+    walk(&mut stage, who, 90, 0.);
+    let (lag, late) = behind(&stage);
+    assert!((lag - 1.).abs() < 0.002 && (late - 1.).abs() < 1e-6, "{lag}, {late}");
+
+    // A way that is suddenly shorter by 0.29 seconds, as when a door opens. Then towards the ear at 30 metres a second.
+    for (ticks, first, step) in [(30, -100., 0.), (180, 0., -0.5), (30, 0., 0.)] {
+        stage.world.get_mut::<Transform>(who).unwrap().position.x += first;
+        for _ in 0..ticks {
+            let before = stage.speaker.short[0].play.position().unwrap();
+            walk(&mut stage, who, 1, step);
+            let pitch = 60. * (stage.speaker.short[0].play.position().unwrap() - before);
+            assert!((0.99..1.11).contains(&pitch), "pitch {pitch} at {:?}", stage.tick);
+            let (lag, late) = behind(&stage);
+            assert!((lag - late).abs() < 0.01, "{lag} and not {late} at {:?}", stage.tick);
+        }
+    }
+    let (lag, _) = behind(&stage);
+    assert!((0.7..0.85).contains(&lag), "the pitch has to make up for more than the voice may be off: {lag}");
+
+    // After a hold it goes on from where the way of 153 metres is.
+    stage.speaker.pace(0.);
+    for _ in 0..10 {
+        listen(&mut stage, Vec::new());
+    }
+    stage.speaker.pace(1.);
+    walk(&mut stage, who, 3, 0.);
+    let (lag, late) = behind(&stage);
+    assert!((lag - 153. / 343.).abs() < 0.02 && (late - 153. / 343.).abs() < 0.001, "{lag}, {late}");
+}
+
+#[test]
+fn the_way_of_a_line_counts_once_at_any_speed_of_the_game() {
+    // In the middle of the line there are two seconds of it before the first picture.
+    for since in [0, 120] {
+        for (pace, ticks, pictures) in [(0.5, 1, 2), (1., 1, 1), (2., 2, 1)] {
+            let case = format!("{since} ticks in, {pace} times as fast");
+            let (mut stage, _) = saying(true, 171.5, 480);
+            stage.tick = Tick(since);
+            stage.speaker.pace(pace);
+            for _ in 0..80 {
+                let mut cues = Vec::new();
+                for _ in 0..ticks {
+                    cues.extend(observe(&mut stage, Told::default()));
+                }
+                for _ in 0..pictures {
+                    listen(&mut stage, std::mem::take(&mut cues));
+                }
+            }
+            let (lag, late) = behind(&stage);
+            // Half a second of the player, and the last picture can have two ticks.
+            let expected = 0.5 * f64::from(pace);
+            assert!((lag - expected).abs() < 0.02 && (late - expected).abs() < 0.001, "{case}: {lag}, {late}");
+            assert_eq!(stage.speaker.short[0].line.as_ref().unwrap().slack, SLACK, "{case}: it never had to jump");
+        }
+    }
+}
+
+#[test]
+fn a_line_without_motion_has_no_way() {
+    let (mut stage, who) = saying(true, 34.3, 60);
+    let sky = stage.world.find("sky").unwrap();
+    stage.world.remove::<Hearing>(sky);
+    let heard = stage.pass(20);
+    assert!(loud(&heard[..PICTURE]) > 0. && behind(&stage).0.abs() < 0.002);
+    let level = loud(&heard[10 * PICTURE..]);
+    stage.world.remove::<SpokenLine>(who);
+    let heard = stage.pass(4);
+    assert!(loud(&heard[2 * PICTURE..]) < 0.01 * level && stage.speaker.short.is_empty());
+}
+
+#[test]
+fn the_speed_of_the_game_changes_no_sound_but_a_line() {
+    let hear = |pace: f32| {
+        let (mut stage, who) = saying(true, 34.3, 60);
+        stage.world.remove::<SpokenLine>(who);
+        stage.speaker.pace(pace);
+        let sound = Sound { by: Some(who), follows: true, ..Sound::new("word.wav", ()) };
+        let cues = observe(&mut stage, Told { sounds: vec![sound], ..Told::default() });
+        let mut heard = listen(&mut stage, cues);
+        heard.extend(walk(&mut stage, who, 80, -0.25));
+        heard
+    };
+    let usual = hear(1.);
+    assert!(loud(&usual[..6 * PICTURE]) == 0. && loud(&usual[8 * PICTURE..]) > 0.);
+    assert!(usual == hear(0.5) && usual == hear(0.));
+}
+
+#[test]
+fn the_speed_of_the_game_and_the_motion_both_change_the_pitch_of_a_line() {
+    for (pace, pictures) in [(1., 1), (0.5, 2)] {
+        let (mut stage, who) = saying(false, -30., 120);
+        stage.speaker.pace(pace);
+        let mut heard = Vec::new();
+        for _ in 0..50 {
+            heard.extend(walk(&mut stage, who, 1, 0.5));
+            for _ in 1..pictures {
+                heard.extend(listen(&mut stage, Vec::new()));
+            }
+        }
+        let hz = hertz(&heard[10 * pictures * PICTURE..]);
+        let expected = 1096. * pace;
+        assert!((hz / expected - 1.).abs() < 0.003, "{hz} Hz, expected {expected}");
+    }
+}
+
+#[test]
+fn a_resumed_line_has_the_motion_of_its_speaker() {
+    let (mut stage, who) = saying(false, 30., 120);
+    walk(&mut stage, who, 10, 0.);
+    stage.now.jump(Some(&stage.world));
+    stage.now.end_lines();
+    let cues = stage.speak(stage.tick.0);
+    assert_eq!(cues.len(), 1);
+    listen(&mut stage, cues);
+    walk(&mut stage, who, 5, -0.5);
+    let entry = live_entry(&mut stage);
+    assert_eq!((&entry["pitch"], &entry["speed"]), (&1.096.into(), &30.0.into()), "{entry}");
+}

@@ -15,34 +15,35 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   [dark speckles](docs/Linux.md#dark-speckles-in-sunlight).
 - **Builds.** A release build of `kits` uses too much memory. It puts every piece and start in one program.
 - [Map and startup timings](docs/benchmarks/2026-12-28-streamed-walks.md) on the M5 Pro
-  - **Plain pictures.** Inspect command recording first. Picture work at p95 took 19.85 ms against 16.6 ms.
-  - **Town steps.** Profile the step applying one arrival. Cell changes added 5.93 ms at p99 against 4 ms.
+  - **Plain pictures.** A picture that rebuilds its draw lists takes 7 ms of the processor, the median one 2 ms.
+    Preparing pages and uploading buffers cost the most, see [the walk](docs/benchmarks/2026-12-28-walk-frame-times.md).
+  - **Town steps.** The slowest ticks with an arriving or leaving cell take 4 ms, 2.4 of them for navigation.
   - **First response without a map.** Separate process startup from connection time. The 2.4% rise exceeded 1.4% noise.
-- **Pictures.** Mist and clouds of air that cast a shadow. Smoke and other particles can.
+- **Pictures.** Clouds in what mirrors the distant sky, such as lakes and metal, and clouds to fly through.
+  [Today's](crates/render/Cover.md) are flat.
 - **Ears and hands.** The sounds, the music and the feel of the pieces have been measured and played by bots, but
   nobody has listened to them or played with their own hands yet.
-- **Sound.** Doppler in the mixer, and sound that comes through a door from its side.
-- **Models.** Coarser versions of leaves, and of faces without smooth normals. Pictures in blocks for
-  phones (ASTC), beside BC5 and BC7.
+- **Models.** Coarser versions of leaves, and of faces without smooth normals.
 - **Localisation and accessibility:** string tables, screen readers, right-to-left text.
 - **Input:** touch, and rumble on macOS. Texts of the ready page with keys in other languages.
 
 ## Then: what some kinds of games need
 
 - Soft bodies, cloth and water in the physics. Four rays carry the cars of `move/car`.
-- Animation with more than four joints for a vertex, dual quaternions, motion matching.
 - Hexagonal and isometric tile maps, compressed layers and Wang sets from Tiled, shaders of a game for sprites.
 - Terrain with caves, [maps](crates/game/Maps.md) beyond 8 km from the origin and endless worlds
   generated during play.
-- Scripting or mods in a sandbox.
+- Mods that a game loads by itself. [The host](crates/mods) runs one in a sandbox, and the game has to call it.
 
 ## Later: reach
 
 - The web, then consoles and phones.
 - [Multiplayer](docs/Multiplayer.md) across separate networks and operating systems. Verify real router changes,
   blocked UDP and relay outages. [Prediction](docs/Prediction.md) on moving supports needs support history.
-- Light that goes from wall to wall while the walls move. `probes` works it out for what stands still, and the air and
-  particles still take the light from everywhere. Ray tracing, upscaling.
+- Light from wall to wall in the air and on particles. They still take the light from everywhere.
+- Rays for mirrors and for the shadows of the sun. They serve [the probes](docs/recipes/ray-probes.md) and
+  [an overlay](docs/recipes/ray-scene.md) today, and do not see bent figures.
+- Enlargement from several pictures. [Today's](crates/render/Edges.md#a-smaller-scene-on-a-large-display) reads one.
 - **Depth pyramid.** Reconsider only when hidden objects still cost more than 15% of GPU time.
   [On the town walk](docs/benchmarks/2026-12-28-map-visibility.md), room clipping and a small
   depth grid together removed 91% of the camera triangles in direct draws and 79%

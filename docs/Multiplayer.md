@@ -216,6 +216,8 @@ net::message! { struct Used { times: u16 } }
   removals. `sample` sends absolute values every third tick, within a budget of eight 1,000-byte packets per
   guest, and fewer while the link still has earlier ones to send. The owner comes first, then roots waiting
   longest. `step.cut(entity)` sends a discontinuity reliably.
+- `speech()` sends what the root says with `step.say`. Its guests hear the voice and see the mouth move, also when they
+  join in the middle of a word. The root of a guest needs no figure for the voice.
 - Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. Hidden targets
   become `None`. Cycles work because all visible roots are created before any references are resolved.
   Use `room.id(host_entity)` for the network number and `room.entity(peer, number)` for a local handle.
