@@ -23,10 +23,9 @@ listener transforms. The simulation has no audio dependency.
   Vorbis seeks use a page and preroll for exact overlap. Live underruns
   advance the transport and discard stale samples on recovery. Offline
   rendering waits for the decoder outside the callback.
-- `Spatial` uses a 0.5 global panning strength. Supply an orthonormal
-  listener basis. `Bus` zero is master. Each other bus sends to an earlier
-  bus. There are 16 buses, 256 voices and 1024 command slots. Full queues
-  return a Fault. Overlapping plays of one ID fade the oldest voices first.
+- `Spatial` uses a 0.5 global panning strength. Supply an orthonormal listener basis. `Bus` zero is master. Each other
+  bus sends to an earlier bus. There are 16 buses, 256 voices and 1024 command slots. Full queues return a Fault.
+  Overlapping plays of one ID fade the oldest voices first.
   A 257th voice replaces one that fades out, else the oldest that ends by itself, else the oldest loop.
 - `Controller::room(slot, Some(Place::Network(Reverb::CAVE)))` puts a place into one
   of two slots. Each has early reflections and a tail of sixteen delays with a decay
@@ -34,7 +33,8 @@ listener transforms. The simulation has no audio dependency.
   places to a size or a time. Networks fade out before replacement.
 - `Place::Response` takes `Response::from_samples(stereo, rate)` or
   `Response::from_energy(&energy, &bounces, rate, seconds)`. It uses up to six
-  seconds at 48 kHz with automatic rate conversion. During play, call
+  seconds at 48 kHz with automatic rate conversion. Leave the direct sound out of
+  the samples of a room, as the mixer plays the dry one beside them. During play, call
   `Response::prepare(energy, bounces, rate, seconds, controller.load())` and poll
   `try_recv`. Above half device load, a new response lasts at most two seconds.
   `controller.response_stats(slot)` gives the accepted seconds and limit flag.

@@ -844,7 +844,7 @@ fn a_silent_mouth_tells_how_to_make_its_file() -> Result {
     let log = play.log();
     let hint = "agentengine mouths assets/word.wav --text";
     assert!(log.iter().any(|s| s.starts_with("info:") && s.contains(hint)), "{log:?}");
-    // Made without the words of the line, the file has poor shapes.
+    // A generated file belongs to the words of its line.
     fs::write(assets.join("word.mouth.toml"), format!("sound = \"{hash}\"\nkeys = \"0 aa, .5 sil\"\n"))?;
     let play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
     let faults: Vec<_> = play.mistakes().into_iter().filter(|f| f.file.ends_with(".mouth.toml")).collect();

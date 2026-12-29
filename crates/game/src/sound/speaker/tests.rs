@@ -10,6 +10,8 @@ use agentengine_reflect::Reflect;
 use agentengine_world::{Transform, World};
 use std::path::Path;
 
+mod responses;
+
 const PICTURE: usize = RATE as usize / 60;
 
 struct Stage {
@@ -976,7 +978,7 @@ fn live_inspection_uses_the_published_camera_even_between_ticks() {
         let picture = Around { now: Some(now), walls: &walls, ..*around };
         speaker.listen(&picture, wanted, library, 1. / 60.);
         let published = now.list(&picture, Tick(1), library, [1.; 4], 10);
-        let rooms = Now::echo(&picture);
+        let rooms = Now::echo(&picture, library);
         assert_eq!(published[0]["via"], "hall-door");
         assert_eq!(published[0]["rays"], speaker.space.rays);
         assert_eq!(rooms[0]["neighbor"]["via"], "hall-door");
@@ -984,7 +986,7 @@ fn live_inspection_uses_the_published_camera_even_between_ticks() {
         let exact = Ear::Space(Transform3D { origin: Vec3::new(-2.8, 1.5, 4.), ..Transform3D::IDENTITY });
         let tick = Around { ear: exact, ..picture };
         assert_eq!(now.list(&tick, Tick(1), library, [1.; 4], 10), published);
-        assert_eq!(Now::echo(&tick), rooms);
+        assert_eq!(Now::echo(&tick, library), rooms);
         assert_eq!(count.get(), speaker.space.rays);
     });
     // A named listener can also move between publication and inspection.
@@ -994,12 +996,12 @@ fn live_inspection_uses_the_published_camera_even_between_ticks() {
     let rooms = stage.around(|speaker, around, wanted, library, now| {
         let live = Around { now: Some(now), ..*around };
         speaker.listen(&live, wanted, library, 1. / 60.);
-        Now::echo(&live)
+        Now::echo(&live, library)
     });
     assert_eq!(rooms[0]["room"], "court");
     stage.world.get_mut::<Transform>(listener).unwrap().position.z = -4.;
-    stage.around(|_, around, _, _, now| {
-        assert_eq!(Now::echo(&Around { now: Some(now), ..*around }), rooms);
+    stage.around(|_, around, _, library, now| {
+        assert_eq!(Now::echo(&Around { now: Some(now), ..*around }, library), rooms);
     });
 }
 
@@ -1033,13 +1035,13 @@ fn inspection_between_ticks_and_pictures_cannot_change_the_mix_or_spend_another_
                 speaker.play(cues, &around, library);
                 if inspect {
                     let _ = now.list(&around, tick, library, [1.; 4], 20);
-                    let _ = Now::echo(&around);
+                    let _ = Now::echo(&around, library);
                 }
                 speaker.listen(&around, wanted, library, 1. / 60.);
                 if inspect {
                     let list = now.list(&around, tick, library, [1.; 4], 20);
                     assert_eq!(list[0]["rays"], speaker.space.rays);
-                    let _ = Now::echo(&around);
+                    let _ = Now::echo(&around, library);
                     assert_eq!(list, now.list(&around, tick, library, [1.; 4], 20));
                 }
                 assert_eq!(count.get(), speaker.space.rays);

@@ -12,6 +12,7 @@ mod names;
 mod now;
 mod parts;
 mod rays;
+mod response;
 mod score;
 mod space;
 mod speaker;
@@ -109,6 +110,7 @@ mod compatibility {
         assert_eq!(play.game().hearing.echo, EchoMode::Kinds);
         assert!(play.game().hearing.walls && play.game().hearing.measure);
         assert_eq!(play.game().room.response, None);
+        assert!(play.game().room.response_exact);
         assert_eq!(play.game().sound.doppler, None);
         assert_eq!(play.save_bytes(), saved.as_bytes());
         play.send(3).step(1);
@@ -130,6 +132,11 @@ mod compatibility {
         let room = parse::<Room>(&json!({"response": "hall"}))?;
         let sound = parse::<SoundSource>(&json!({"file": "fire", "doppler": 0.0}))?;
         assert_eq!(room.response.as_deref(), Some("hall"));
+        assert!(room.response_exact);
+        let fitted = parse::<Room>(&json!({"response": "hall", "response_exact": false}))?;
+        assert!(!fitted.response_exact);
+        assert_ne!(state_hash(&room), state_hash(&fitted));
+        assert_eq!(load::<Room>(&save(&fitted))?.0, fitted);
         assert_eq!(sound.doppler, Some(0.));
         assert_ne!(state_hash(&hearing), state_hash(&Hearing::default()));
         assert_ne!(state_hash(&sound), state_hash(&SoundSource::new("fire")));

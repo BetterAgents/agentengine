@@ -108,7 +108,7 @@ pub(crate) fn mistakes(library: &Library) -> Vec<Fault> {
                 } else if head.text.is_none() {
                     issues.at(
                         "sound",
-                        format!("the mouth for `{line}` was made without its words, and only guesses the shapes"),
+                        format!("the mouth for `{line}` does not say which words it was made for"),
                         format!("run `agentengine mouths assets/{line} --text \"...\"` with the words of the line"),
                     );
                 }
