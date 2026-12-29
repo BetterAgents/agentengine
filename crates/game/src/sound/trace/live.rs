@@ -2,30 +2,36 @@
 //! moves meanwhile. Four passes take turns, and the echo is that of the last four together, or else a door
 //! that only one ray in a pass finds would come and go. Each sends the very same rays again, so a scene
 //! that has not changed keeps its filter, and nobody has to find out what has moved.
+use super::field::steady;
 use super::{FIRST, Materials, PARTS, Rays, Round, Survey};
 use crate::library::Library;
 use crate::sound::Now;
 use crate::sound::response::network;
 use crate::sound::space::{Answer, Whose};
 use agentengine_assets::echo;
-use agentengine_audio::{Place, Response, Reverb};
+use agentengine_audio::{Place, ROOMS, Response, Reverb};
 use agentengine_core::{Fault, Result, Vec3};
 use agentengine_world::Entity;
 use std::rc::Weak;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-/// In each picture, for all rooms together. A pass takes up to 1,050.
-pub(in crate::sound) const RAYS: u32 = 288;
+/// In a second, for both places together, and the most in a slow picture. A pass takes up to 1,050.
+const RAYS: f32 = 17_280.;
+pub(in crate::sound) const MOST: u32 = 768;
 /// Seconds between two new filters of a room.
 const REST: f32 = 0.25;
 /// Metres after which the ear is at another place, and in one picture so many that nobody has walked there.
 const STEP: f64 = 1.;
 const LEAP: f64 = 10.;
+/// Seconds for which the next room stays when nobody could ask its door.
+const HELD: f32 = 0.3;
 
-/// A room that wants the echo of the scene, and from where it is measured.
+/// The ear or the next room, and from where it is measured.
 #[derive(Clone, Copy)]
 pub(in crate::sound) struct Target {
     pub answer: Answer,
+    /// The room to tell of. The echo at the ear is one, whatever rooms are marked there.
+    pub room: Whose,
     pub at: Vec3,
     /// The next room is heard through this door, and from that direction.
     pub via: Option<Entity>,
@@ -62,7 +68,7 @@ pub(in crate::sound) struct Scene {
     busy: bool,
 }
 
-/// One room: the pass that runs, the last ones, what they say, the filter being made of it, and the one that plays.
+/// One place: the pass that runs, the last ones, what they say, the filter being made of it, and the one that plays.
 struct Lane {
     id: u64,
     target: Target,
@@ -73,11 +79,28 @@ struct Lane {
     heard: Option<Survey>,
     building: Option<(Survey, Receiver<Result<Response>>)>,
     ready: Option<(Survey, Response)>,
+    /// Instead of the filter. It stays while it is about right, because each new one begins silent.
+    network: Option<Reverb>,
     rest: f32,
+    /// Seconds since somebody wanted this place.
+    missed: f32,
+}
+
+/// How many rays a picture of this length may send. So a slow computer hears a door as soon as a fast one.
+pub(in crate::sound) fn allowance(seconds: f32) -> u32 {
+    ((RAYS * seconds).round() as u32).clamp(96, MOST)
 }
 
 impl Scene {
-    pub fn work(&mut self, ask: &Rays, ear: Vec3, targets: &[Target], library: &Library, load: f32, seconds: f32) {
+    pub fn work(
+        &mut self,
+        ask: &Rays,
+        ear: Vec3,
+        (mut targets, wanted): (Vec<Target>, &mut Vec<Answer>),
+        library: &Library,
+        load: f32,
+        seconds: f32,
+    ) {
         let world = ask.around.now.map(Now::room_world).unwrap_or_default();
         let leap = self.ear.distance_to(ear) > LEAP * f64::from(ask.metre);
         if leap || self.flat != ask.flat || !self.world.ptr_eq(&world) {
@@ -95,8 +118,20 @@ impl Scene {
         let Some((_, materials)) = &self.materials else { return };
         // As for a response that a room names: half load is where a new one can have its full length again.
         self.busy = load > 0.75 || self.busy && load > 0.5;
-        self.lanes.retain(|lane| targets.iter().any(|t| t.answer.whose == lane.target.answer.whose));
-        for target in targets {
+        self.lanes.retain_mut(|lane| {
+            lane.missed += seconds;
+            let next = lane.target.via.is_some() && targets.iter().all(|t| t.via.is_none());
+            if next && lane.missed < HELD && wanted.len() < ROOMS {
+                wanted.push(lane.target.answer);
+                targets.push(lane.target);
+            } else if targets.iter().any(|t| t.answer.whose == lane.target.answer.whose) {
+                lane.missed = 0.;
+            } else {
+                return false;
+            }
+            true
+        });
+        for target in &targets {
             if let Some(lane) = self.lanes.iter_mut().find(|lane| lane.target.answer.whose == target.answer.whose) {
                 lane.target = *target;
             } else {
@@ -111,18 +146,20 @@ impl Scene {
                     heard: None,
                     building: None,
                     ready: None,
+                    network: None,
                     rest: 0.,
+                    missed: 0.,
                 });
             }
         }
-        let share = RAYS / self.lanes.len().max(1) as u32;
+        let share = ask.remaining() / self.lanes.len().max(1) as u32;
         for lane in &mut self.lanes {
             lane.measure(&ask.share(share), materials);
             lane.build(library, load, self.busy, seconds);
         }
     }
 
-    /// What a room plays now. `None` for one that is not measured.
+    /// What a slot plays now. `None` for one that is not measured.
     pub fn choice(&self, whose: Whose) -> Option<(Option<Place>, Info)> {
         let lane = self.lanes.iter().find(|lane| lane.target.answer.whose == whose)?;
         let ready = lane.ready.as_ref().filter(|_| !self.busy);
@@ -130,13 +167,13 @@ impl Scene {
         let answer = lane.target.answer;
         let place = match (&lane.heard, ready) {
             // A room has its kind until the first pass has ended. Of any other place nothing is known.
-            (None, _) => matches!(whose, Whose::Room(_)).then(|| network(answer.reverb, answer.level)),
+            (None, _) => matches!(info.whose, Whose::Room(_)).then(|| network(answer.reverb, answer.level)),
             (Some(heard), _) if !heard.audible() => None,
             (_, Some((_, response))) => {
                 (info.plays, info.length, info.limited) = ("scene", response.seconds(), response.limited());
                 response.with_level(answer.level).ok().map(Place::Response)
             }
-            (Some(heard), None) => Some(network(heard.fit(), answer.level)),
+            (_, None) => lane.network.map(|own| network(own, answer.level)),
         };
         Some((place, info))
     }
@@ -146,20 +183,18 @@ impl Lane {
     fn measure(&mut self, ask: &Rays, materials: &Materials) {
         let Target { at, via, .. } = self.target;
         let pass = self.pass.get_or_insert_with(|| {
-            // Small steps of the ear keep the filter.
-            let old = self.at.filter(|old| old.distance_to(at) < STEP * f64::from(ask.metre));
+            // Small steps of the ear keep the filter, but not one through a wall.
+            let old = self.at.filter(|old| {
+                old.distance_to(at) < STEP * f64::from(ask.metre)
+                    && ask.wall_between(*old, at).is_none_or(|wall| !wall.parts())
+            });
             let part = (self.turn as u32, PARTS as u32);
             Box::new(Round::new(*self.at.insert(old.unwrap_or(at)), FIRST, part, via.is_none()))
         });
         if !pass.advance(ask, materials) {
             return;
         }
-        let Some(pass) = self.pass.take().filter(|pass| !pass.inside) else {
-            // The next pass begins where the ear is by then.
-            self.at = None;
-            return;
-        };
-        self.last[self.turn] = Some(pass);
+        self.last[self.turn] = self.pass.take();
         let passes = self.last.iter().flatten().map(|pass| &**pass);
         self.heard = self.last[self.turn].as_deref().map(|last| Survey::of(last, passes));
         self.turn = (self.turn + 1) % PARTS;
@@ -185,6 +220,15 @@ impl Lane {
             }
         }
         let Some(new) = self.heard.as_ref().filter(|new| new.audible()) else { return };
+        let fit = new.fit();
+        // While a filter plays, the network can follow without a sound.
+        let free = if busy { self.rest <= 0. } else { self.ready.is_some() };
+        if self.network.is_none_or(|old| free && !alike(&old, &fit)) {
+            self.network = Some(fit);
+            if busy {
+                self.rest = REST;
+            }
+        }
         let done = self.ready.as_ref().is_some_and(|(old, response)| {
             let longer = response.limited() && load <= 0.5;
             !longer && !old.differs(new)
@@ -211,7 +255,7 @@ impl Info {
     pub fn new(target: &Target, heard: Option<&Survey>) -> Self {
         Self {
             lane: 0,
-            whose: target.answer.whose,
+            whose: target.room,
             plays: heard.map_or("measuring", |heard| if heard.audible() { "fitted" } else { "nothing" }),
             length: 0.,
             limited: false,
@@ -244,11 +288,20 @@ impl Survey {
     /// A delay network that is about like it, until the filter is ready or while the mixer is too busy for one.
     fn fit(&self) -> Reverb {
         let base = Reverb::HALL.sized(self.size);
-        let loud = (1. - self.open).sqrt();
+        let early = self.early.iter().map(|tap| tap.gain[1].powi(2)).sum::<f32>().sqrt();
         let [low, a, b, high] = self.decay;
         let decay = [low, (a + b) * 0.5, high].map(|t| t.clamp(0.05, 30.));
-        Reverb { decay, early: base.early * loud, late: base.late * loud, ..base }
+        Reverb { decay, early: early.min(4.), late: steady(&self.energy).sqrt().min(4.), ..base }
     }
+}
+
+/// Whether nobody would hear the difference well enough to want a new network for it.
+fn alike(old: &Reverb, new: &Reverb) -> bool {
+    let near = |a: f32, b: f32, most: f32| a.max(0.01) < b.max(0.01) * most && b.max(0.01) < a.max(0.01) * most;
+    let decays = old.decay.iter().zip(&new.decay);
+    decays.chain(old.size.iter().zip(&new.size)).all(|(&a, &b)| near(a, b, 1.4))
+        && near(old.early, new.early, 1.6)
+        && near(old.late, new.late, 1.4)
 }
 
 #[cfg(test)]

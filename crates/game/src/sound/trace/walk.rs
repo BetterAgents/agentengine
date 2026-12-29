@@ -1,5 +1,5 @@
 //! Sample the boundary first, then follow each path. This makes the distinction
-//! between this side of a wall and the space beyond a gap independent of ray order.
+//! between this side of all planes and the space beyond one independent of ray order.
 use super::field::{Field, attenuate};
 use super::{FAR, Materials, Rays, SPEED, TAPS};
 use agentengine_audio::Bounce;
@@ -21,8 +21,6 @@ pub(super) struct Round {
     first: u32,
     pub landed: u32,
     pub spans: [f32; 6],
-    /// The ear is in something solid, and has heard nothing of the place.
-    pub inside: bool,
     panels: Vec<Panel>,
     checked: usize,
     pub early: Vec<Bounce>,
@@ -62,7 +60,6 @@ impl Round {
             first: 0,
             landed: 0,
             spans: [0.; 6],
-            inside: false,
             panels: Vec::with_capacity(TAPS),
             checked: 0,
             early: Vec::with_capacity(TAPS),
@@ -78,10 +75,6 @@ impl Round {
         let way = direction(i, self.count, self.part, ask.flat);
         self.first += 1;
         let Some(hit) = ask.first_hit(self.ear, way, FAR * ask.metre) else { return };
-        if hit.distance <= 0. || hit.normal == Vec3::ZERO {
-            self.inside = true;
-            return;
-        }
         self.landed += 1;
         let length = hit.distance / ask.metre;
         if (!ask.flat || i < 4)
@@ -124,6 +117,22 @@ impl Round {
             let from = if self.directed { panel.from } else { Vec3::ZERO };
             self.early.push(Bounce { delay: distance / SPEED, gain, from });
         }
+    }
+
+    /// The part of a line on this side of all planes, from 0 to 1, or an end before its start. This side is
+    /// convex, so a line comes in and goes out only once.
+    fn near(&self, from: Vec3, to: Vec3, metre: f32) -> (f32, f32) {
+        let large = self.panels.iter().filter(|p| p.hits >= (self.count / 32).max(2));
+        large.fold((0., 1.), |(start, end), p| {
+            let [a, b] = [from, to].map(|at| p.from.dot(at - self.ear) as f32 / metre - p.metres - 0.15);
+            let there = a / (a - b);
+            match (a > 0., b > 0.) {
+                (true, true) => (1., 0.),
+                (true, false) => (there.max(start), end),
+                (false, true) => (start, there.min(end)),
+                (false, false) => (start, end),
+            }
+        })
     }
 
     /// Spend what is left of the allowance. True at the end of the pass.
@@ -176,35 +185,35 @@ impl Round {
                 }
                 continue;
             };
-            if hit.distance <= 0. || hit.normal == Vec3::ZERO {
-                continue;
-            }
             let point = path.origin + path.way * f64::from(hit.distance);
             let normal = hit.normal.normalized();
             let origin = point + normal * f64::from(OFFSET * ask.metre);
-            let back = self.ear - origin;
-            let visible = ask.first_hit(origin, back, back.length() as f32).is_none();
+            // What the ear is in, such as its own car, is not in the way.
+            let visible = ask.wall_between(origin, self.ear).is_none_or(|wall| !wall.parts());
             let relative = (point - self.ear) / f64::from(ask.metre);
             let from = relative.normalized();
             let distance = relative.length() as f32;
             let leg = hit.distance / ask.metre;
             let keep = surfaces.keep(ask.around.world, hit.entity);
-            let far = self
-                .panels
-                .iter()
-                .any(|p| p.hits >= (self.count / 32).max(2) && p.from.dot(relative) as f32 > p.metres + 0.15);
-            // A ray must pass the near wall, not just approach it. The first
+            let (start, end) = self.near(path.origin, point, ask.metre);
+            let far = end < 1.;
+            // A ray must pass the plane, not just approach it. The first
             // crossing gives the bearing even if the ray then turns many times.
             if far && !path.far {
                 path.through = from;
             }
-            if path.legs > 0 && path.far != far {
-                self.fields[usize::from(path.far)].escaped += 1;
+            if path.legs == 0 {
+                self.fields[usize::from(far)].begun += 1;
+            } else {
+                let within = (end - start).max(0.);
+                for (field, part) in self.fields.iter_mut().zip([within, 1. - within]) {
+                    field.length += leg * part;
+                }
+                self.fields[0].crossed += u32::from(within > 0. && far);
+                self.fields[1].crossed += u32::from(within > 0. && start > 0.);
+                self.fields[usize::from(far)].land(keep);
             }
             let field = &mut self.fields[usize::from(far)];
-            if path.legs > 0 && path.far == far {
-                field.chord(leg, keep);
-            }
             path.length += leg;
             for (p, k) in path.power.iter_mut().zip(keep) {
                 *p *= k;
@@ -212,7 +221,8 @@ impl Round {
             let cosine = (-from.dot(normal) as f32).max(0.);
             if visible && cosine > 0. {
                 let scattering = if path.legs == 0 { 0.25 } else { 1. };
-                let factor = scattering * cosine / (std::f32::consts::PI * distance.powi(2).max(0.25));
+                // On the scale of the images: a source of this power is heard with 0.25 / r^2 at r metres.
+                let factor = scattering * cosine / distance.powi(2).max(0.25);
                 let total = path.length + distance;
                 let power = attenuate(path.power, total).map(|p| p * factor);
                 let from = if far { path.through } else { from };

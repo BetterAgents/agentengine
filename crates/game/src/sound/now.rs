@@ -4,7 +4,7 @@ use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::response::{self, Model};
 use super::score::{Score, Tune, VOLUME};
-use super::space::{Answer, Around, Whose};
+use super::space::{Answer, Around, Box3, Whose};
 use super::trace::{Info, Survey, Target, survey};
 use super::ways::{Paths, Shared};
 use super::{Ear, EchoMode, Hearing, Music, Room, SoundSource};
@@ -590,10 +590,11 @@ impl Now {
             None
         };
         let Some((ear, _)) = paths.and_then(|p| p.head).or_else(|| around.head()) else { return Vec::new() };
-        let mut answers = around.answers_at(ear, &around.rooms(), measured.map(|measured| (0, measured)));
+        let rooms = around.rooms();
+        let mut answers = around.answers_at(ear, &rooms, measured.map(|measured| (0, measured)));
         let mut scene = Vec::new();
         if around.hearing().is_some_and(|hearing| hearing.echo == EchoMode::Scene) {
-            scene = Self::scene(&around, library, ear, &mut answers);
+            scene = Self::scene(&around, library, ear, &rooms, &mut answers, paths);
             answers.retain(|answer| around.names_response(answer.whose));
         }
         let told = answers.into_iter().map(|answer| {
@@ -620,12 +621,20 @@ impl Now {
     }
 
     /// What is heard of the scene itself. Without a speaker, what one would play after a moment.
-    fn scene(around: &Around, library: &Library, ear: Vec3, answers: &mut Vec<Answer>) -> Vec<Value> {
+    fn scene(
+        around: &Around,
+        library: &Library,
+        ear: Vec3,
+        rooms: &[Box3],
+        answers: &mut Vec<Answer>,
+        paths: Option<&Paths>,
+    ) -> Vec<Value> {
         let held = around.now.and_then(|now| *now.scene.borrow());
         let slots: Vec<_> = if let Some(slots) = held {
             slots.into_iter().flatten().collect()
         } else {
-            let targets = around.scene_targets(&[], answers, None, ear, 1.);
+            let metre = around.unit().unwrap_or_else(|| around.metre());
+            let targets = around.scene_targets(rooms, answers, paths, ear, metre);
             let heard = |target: &Target| {
                 let heard = survey(around, library, target.at, false).ok();
                 let mut info = Info::new(target, heard.as_ref());

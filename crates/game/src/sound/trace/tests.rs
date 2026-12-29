@@ -295,7 +295,8 @@ fn explicit_point_and_physics_scale_apply_to_the_bake_too() {
         assert!((bake.early[0].delay * SPEED - 2.).abs() < 0.001);
         assert!(bake.decay.windows(2).all(|t| t[0] > t[1]));
         assert!(bake.early[0].gain.windows(2).all(|g| g[0] > g[1]));
-        assert!(survey(around, &library, Vec3::new(-5., 50., 50.), false).is_err());
+        // In the wall, both sides are heard.
+        assert!(survey(around, &library, Vec3::new(-5., 50., 50.), false).unwrap().open > 0.1);
         let response = agentengine_audio::Response::from_energy(&bake.energy, &bake.early, 48000, bake.seconds);
         assert!(response.is_ok());
     });
@@ -374,5 +375,81 @@ fn four_passes_together_hear_the_hall_as_a_bake_does() {
             most = most.max(together.abs());
         });
     }
-    assert!(most < 4., "{most} dB");
+    assert!(most < 3., "{most} dB");
+}
+
+/// Places in one piece, of which the ear sees some side that ends in the middle of the room.
+fn pieces() -> Vec<(&'static str, Level, Vec3, f32, f32)> {
+    let hall = |solids: &[([f32; 3], [f32; 3])], size: [f32; 3]| {
+        let mut level = Level { world: World::new(), physics: Physics::new() };
+        enclosure(&mut level.world, Vec3::ZERO, size.into(), None, "stone", 1.);
+        for (center, size) in solids {
+            wall(&mut level.world, (*center).into(), (*size).into(), "stone");
+        }
+        level.physics.sync(&mut level.world);
+        level
+    };
+    let big = [20., 8., 20.];
+    let ear = Vec3::new(10., 1.6, 10.3);
+    let step = |i: usize| {
+        let y = 0.5 * (i + 1) as f32;
+        ([6., y * 0.5, 10.5 + i as f32], [12., y, 1.])
+    };
+    let steps: Vec<_> = (0..8).map(step).collect();
+    let row = |i: usize| ([4. + 3. * (i % 5) as f32, 4., 6. + 6. * (i / 5) as f32], [1., 8., 1.]);
+    let pillars: Vec<_> = (0..10).map(row).collect();
+    vec![
+        ("empty hall", hall(&[], big), ear, 3200., 1440.),
+        ("crate", hall(&[([13., 1., 10.], [2.; 3])], big), ear, 3192., 1456.),
+        ("pillars", hall(&pillars, big), ear, 3120., 1740.),
+        ("table", hall(&[([10., 0.9, 11.5], [3., 0.1, 1.5])], big), ear, 3199.5, 1450.),
+        ("L", hall(&[([15., 3., 15.], [10., 6., 10.])], [20., 6., 20.]), Vec3::new(3., 1.6, 16.), 1800., 1080.),
+        ("stairs", hall(&steps, [12., 6., 18.]), Vec3::new(6., 1.6, 4.), 1080., 756.),
+    ]
+}
+
+#[test]
+fn what_stands_in_a_room_leaves_its_decay() {
+    let (_dir, library) = library("stone = [0.05, 0.05, 0.05, 0.05]");
+    let mut wrong = Vec::new();
+    for (name, level, ear, volume, area) in pieces() {
+        let expected = 0.161 * volume / (-area * 0.95_f32.ln() + 4. * AIR[1] * 0.2303 * volume);
+        let [fast, bake] = [false, true].map(|bake| level.at(ear, |a| survey(a, &library, ear, bake).unwrap()));
+        let encoded = measured(&fast.energy.late[1]);
+        eprintln!(
+            "piece {name}: Eyring {expected:.2} s, decay {:.2}, bake {:.2}, encoded {encoded:.2}, from {:?}",
+            fast.decay[1], bake.decay[1], fast.energy.from
+        );
+        // The late sound comes from all around.
+        let points = fast.energy.from.iter().any(|v| v.abs() > 12);
+        if (fast.decay[1] / expected - 1.).abs() > 0.2 || (encoded / expected - 1.).abs() > 0.1 || points {
+            wrong.push(name);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Diffuse sound and images have one scale, on which a source is heard with 0.25 / r^2 at r metres.
+#[test]
+fn diffuse_sound_has_the_level_of_theory() {
+    let (_dir, library) = library("plaster = [0.2, 0.2, 0.2, 0.2]");
+    let powers = |level: &Level, ear| {
+        let heard = level.at(ear, |around| survey(around, &library, ear, true).unwrap());
+        (heard.early.iter().map(|tap| tap.gain[1].powi(2)).sum::<f32>(), field::steady(&heard.energy))
+    };
+    // A mirror returns 1 / 16 h^2 from a wall at h metres, a matt wall twice that. This one is a quarter matt.
+    let mut level = Level { world: World::new(), physics: Physics::new() };
+    wall(&mut level.world, Vec3::new(0., -2.05, 0.), Vec3::new(100., 0.1, 100.), "plaster");
+    level.physics.sync(&mut level.world);
+    let (images, matt) = powers(&level, Vec3::ZERO);
+    assert!((images / (0.75 * 0.8 / 64.) - 1.).abs() < 0.02, "{images}");
+    assert!((matt / images * 1.5 - 1.).abs() < 0.1, "{}", matt / images);
+    // All together is the field 4 W / R of a closed room, for a source of pi watts.
+    let (level, ear) = Level::closed(BOXES[0].1, 1.);
+    let [x, y, z] = BOXES[0].1;
+    let theory = 4. * std::f32::consts::PI * 0.8 / (0.2 * 2. * (x * y + y * z + z * x));
+    let (images, matt) = powers(&level, ear);
+    let louder = 10. * ((images + matt) / theory).log10();
+    eprintln!("{louder:.1} dB more than the diffuse field");
+    assert!(louder.abs() < 1.5, "{louder} dB");
 }

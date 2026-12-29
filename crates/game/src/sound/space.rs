@@ -263,8 +263,9 @@ impl<'a> Around<'a> {
         self.world.and_then(|world| world.get::<Room>(id)).is_some_and(|room| room.response.is_some())
     }
 
-    /// Who wants the echo of the scene, and from where it is measured. What no room covers has one too. A free
-    /// slot is for the largest room behind an open door, also while nothing sounds there.
+    /// What has the echo of the scene, and from where it is measured. That at the ear is one for all rooms there and
+    /// for what no room covers, so its tail goes on across their edges. Only a room that names a response has its
+    /// own. A free slot is for the largest room behind an open door, also while nothing sounds there.
     pub(super) fn scene_targets(
         &self,
         rooms: &[Box3],
@@ -273,33 +274,47 @@ impl<'a> Around<'a> {
         ear: Vec3,
         metre: f32,
     ) -> Vec<Target> {
-        let left = 1. - wanted.iter().map(|answer| answer.part).sum::<f32>();
-        if left > 0.01 && wanted.len() < ROOMS {
-            wanted.push(Answer {
-                whose: Whose::Measured(0),
-                part: left,
-                reverb: Reverb::SMALL_ROOM,
-                level: 1.,
-                dull: 0.,
-            });
+        let next = paths.filter(|paths| paths.current).and_then(|paths| {
+            let (last, _) = paths.head.filter(|(last, _)| last.distance_to(ear) < f64::from(metre))?;
+            let next = paths.doors.neighbor(last)?;
+            let room = rooms.iter().find(|room| room.entity == next.room)?;
+            wanted.iter().all(|answer| answer.whose != Whose::Room(next.room)).then_some((next, room))
+        });
+        let left = (1. - wanted.iter().map(|answer| answer.part).sum::<f32>()).max(0.);
+        let whose = Whose::Measured(0);
+        let mut here = Answer { whose, part: left, reverb: Reverb::SMALL_ROOM, level: left, dull: 0. };
+        let (mut most, mut room) = (left, whose);
+        wanted.retain(|own| {
+            let named = self.names_response(own.whose);
+            if !named {
+                here.part += own.part;
+                here.level += own.part * own.level;
+                here.dull += own.part * own.dull;
+                if own.part >= most {
+                    (most, room, here.reverb) = (own.part, own.whose, own.reverb);
+                }
+            }
+            named
+        });
+        let mut targets = Vec::new();
+        if here.part > 0.01 {
+            (here.level, here.dull) = (here.level / here.part, here.dull / here.part);
+            wanted.push(here);
         }
-        let here = |answer: &Answer| Target { answer: *answer, at: ear, via: None, turn: Vec3::ZERO };
-        let mut targets: Vec<Target> = wanted.iter().map(here).collect();
-        if wanted.len() < ROOMS
-            && let Some(paths) = paths.filter(|paths| paths.current)
-            && let Some((last, _)) = paths.head
-            && last.distance_to(ear) < f64::from(metre)
-            && let Some(next) = paths.doors.neighbor(last)
-            && let Some(room) = rooms.iter().find(|room| room.entity == next.room)
-            && wanted.iter().all(|answer| answer.whose != Whose::Room(next.room))
-        {
+        wanted.sort_by(|a, b| b.part.total_cmp(&a.part));
+        wanted.truncate(ROOMS);
+        if wanted.iter().any(|answer| answer.whose == whose) {
+            targets.push(Target { answer: here, room, at: ear, via: None, turn: Vec3::ZERO });
+        }
+        if let Some((next, room)) = next.filter(|_| wanted.len() < ROOMS) {
             let distance = ear.distance_to(next.center) as f32 / metre;
             let answer = room.answer(0.25 * next.open.sqrt() / (1. + distance * 0.25));
-            let at = room.inverse.affine_inverse().origin;
             wanted.push(answer);
-            targets.push(Target { answer, at, via: Some(next.opening), turn: ear.direction_to(next.center) });
+            if !self.names_response(answer.whose) {
+                let (at, turn) = (room.inverse.affine_inverse().origin, ear.direction_to(next.center));
+                targets.push(Target { answer, room: answer.whose, at, via: Some(next.opening), turn });
+            }
         }
-        targets.retain(|target| !self.names_response(target.answer.whose));
         targets
     }
 

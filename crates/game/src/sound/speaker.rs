@@ -9,7 +9,7 @@ use super::rays::Rays;
 use super::response::{Model, Responses};
 use super::score::{Piece, Score, Tune, VOLUME};
 use super::space::{Answer, Around, Box3, Measured, Whose};
-use super::trace::{Info, RAYS, Scene};
+use super::trace::{Info, Scene, allowance};
 use super::ways::{Shared, Track};
 use crate::game::{Place, Sound};
 use crate::library::Library;
@@ -402,17 +402,17 @@ impl Speaker {
         }
         let rooms = around.rooms();
         let mut wanted = around.answers(&rooms, self.space.measured);
-        wanted.truncate(ROOMS);
         if let Some(ear) = scene {
             let spent = Cell::new(0);
-            let rays = Rays::limited(around, &spent, RAYS);
+            let rays = Rays::limited(around, &spent, allowance(seconds));
             let paths = around.now.map_or(&self.paths, |now| &now.paths).borrow();
             let targets = around.scene_targets(&rooms, &mut wanted, paths.as_deref(), ear, rays.metre);
             let scene = self.space.scene.get_or_insert_default();
-            scene.work(&rays, ear, &targets, library, self.controller.load(), seconds);
+            scene.work(&rays, ear, (targets, &mut wanted), library, self.controller.load(), seconds);
             self.space.traced = spent.get();
         } else {
             self.space.scene = None;
+            wanted.truncate(ROOMS);
             if let [only] = wanted[..] {
                 // The other slot is free for a place that somebody hears from outside.
                 wanted.extend(self.elsewhere(around, &rooms, only.whose));

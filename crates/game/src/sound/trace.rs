@@ -14,7 +14,9 @@ use crate::library::Library;
 use agentengine_audio::{Bounce, Energy};
 use agentengine_core::{Fault, Result, Vec3};
 use field::{Field, encode};
-pub(super) use live::{Info, RAYS, Scene, Target};
+#[cfg(test)]
+pub(super) use live::MOST;
+pub(super) use live::{Info, Scene, Target, allowance};
 use materials::Materials;
 use std::cell::Cell;
 use walk::Round;
@@ -53,9 +55,6 @@ pub(crate) fn survey(around: &Around, library: &Library, at: Vec3, bake: bool) -
     let count = FIRST * if bake { 100 } else { PARTS as u32 };
     let mut round = Round::new(at, count, (0, 1), true);
     round.advance(&ask, &Materials::read(library)?);
-    if round.inside {
-        return Err(Fault::new("the listening point is in a solid").fix("move the point away from the wall"));
-    }
     Ok(Survey::of(&round, [&round].into_iter()))
 }
 
