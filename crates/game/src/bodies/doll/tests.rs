@@ -1639,6 +1639,25 @@ fn a_figure_comes_to_rest_on_a_mesh_and_on_heights() {
 }
 
 #[test]
+fn a_figure_thrown_up_through_a_one_way_board_lands_on_it() {
+    let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let (mut scene, doll) = thrown(&figures, Vec3::UP * 0.05, Vec3::UP * 11., Vec3::ZERO);
+    let board = scene.world.spawn("board");
+    scene.world.with(board, Transform::at(Vec3::UP * 2.5));
+    scene.world.with(board, Collider::cuboid(Vec3::new(12., 0.05, 12.)).one_way());
+    let hips = |scene: &Scene| scene.world.get::<Transform>(doll.limbs[0]).unwrap().position.y;
+    let mut top = 0f32;
+    for tick in 0..240 {
+        scene.tick(&figures);
+        top = top.max(hips(&scene));
+        let gap = gap(&scene, &doll) * 1e3;
+        assert!(tick >= 60 || gap < 5., "the board pulled a joint {gap} mm open on tick {tick}");
+    }
+    assert!(top > 5., "the board stopped it at {top} m");
+    assert!(hips(&scene) > 2.5, "it fell back through the board to {} m", hips(&scene));
+}
+
+#[test]
 fn a_heavy_chest_does_not_fold_a_light_spine() {
     let figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
     let plan = figures.doll_plan("mannequin", "move").unwrap().clone();

@@ -120,7 +120,7 @@ pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
 
 impl PhysicsHooks for Rules<'_> {
     fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
-        (!passes(self.1, context)).then(SolverFlags::default)
+        (!passes(self.1, context) && !rises_through(context, self.0.dt)).then(SolverFlags::default)
     }
 
     fn filter_intersection_pair(&self, context: &PairFilterContext) -> bool {
@@ -179,6 +179,22 @@ fn passes_by(context: &ContactModificationContext, step: &IntegrationParameters)
     let options = ShapeCastOptions { max_time_of_impact: step.dt, ..Default::default() };
     let (v, w) = (speed(one, next.anchor1), speed(other, next.anchor2));
     matches!(cast_shapes(a.position(), v, a.shape(), b.position(), w, b.shape(), options), Ok(None))
+}
+
+/// Whether a fast limb comes through a one-way platform from below. Rapier's sweep for fast bodies knows only the
+/// filter of pairs. It would hold this limb back for a step while its neighbours go on.
+fn rises_through(context: &PairFilterContext, step: f32) -> bool {
+    let rises = |platform: ColliderHandle, limb: ColliderHandle| {
+        let (platform, limb) = (context.colliders.get(platform)?, context.colliders.get(limb)?);
+        let up = one_way(platform)?;
+        let body = context.bodies.get(limb.parent()?).filter(|body| body.soft_ccd_prediction() > 0.)?;
+        let ground =
+            platform.parent().and_then(|body| context.bodies.get(body)).map_or(Vector::ZERO, RigidBody::linvel);
+        // Rapier sweeps what moves more than half its thickness in a step.
+        Some((body.linvel() - ground).dot(up) * step > 0.5 * limb.shape().ccd_thickness())
+    };
+    let (a, b) = (context.collider1, context.collider2);
+    rises(a, b).or_else(|| rises(b, a)).unwrap_or(false)
 }
 
 impl Physics {
