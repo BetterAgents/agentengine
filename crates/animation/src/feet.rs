@@ -201,6 +201,7 @@ pub fn plant_feet_on(
                         pose.position(&machine.rig.skeleton, soles[i].toe).y
                             - rest_height(&machine.rig, soles[i].toe, legs, &pose),
                     ),
+                reach: recorded.and_then(|_| reach_of(&machine.rig, soles[i].ankle, &place, &pose, LOWER * leg)),
             });
             let way = feet.was.map_or(Vec3::ZERO, |was| place.origin - was - carried);
             Gait {
@@ -226,8 +227,9 @@ pub fn plant_feet_on(
             feet.was = Some(place.origin);
             if recorded.is_some() {
                 // Before a foot is so far away that it takes a step, a straight leg no longer reaches it.
-                hips = lowest.min(-stretch(&machine.rig, feet, &place, &pose)).max(lowest - 0.15 * gaits[0].leg);
-                rate = 20.0;
+                hips = lowest.min(-stretch(&machine.rig, feet, &place, &pose)).max(lowest - LOWER * gaits[0].leg);
+                // At once with the foot that goes away, and softly back when it has taken its step.
+                rate = if hips < feet.hips { 60.0 } else { 10.0 };
             }
         }
         let near = |rate: f64| 1.0 - real::exp(-seconds * rate);
@@ -276,6 +278,8 @@ struct Clipped {
     heading: f64,
     /// Of the toes above where they are when the figure stands, in metres.
     height: f64,
+    /// In a recording: where the ankle is, seen from the hip, and how far from there the leg gets over the ground.
+    reach: Option<(Vec3, f64)>,
 }
 
 /// What decides whether a foot stays.
@@ -291,6 +295,9 @@ struct Gait {
     speed: f64,
     seconds: f64,
 }
+
+/// The hips come down by so much of a leg for a foot that a recording holds.
+const LOWER: f64 = 0.15;
 
 /// How long a step to catch up takes, in seconds.
 const CATCH_UP: f64 = 0.24;
@@ -331,6 +338,10 @@ impl Gait {
                 sole.turned = wrapped(sole.heading + sole.turned - clip.heading);
                 let gap = f64::from(space::length(sole.away)) / self.leg;
                 *need = (gap / if walks { 0.45 } else { 0.15 }).max(sole.turned.abs() / if walks { 1.0 } else { 0.5 });
+                // Beyond that the leg would drag it.
+                if let Some((ankle, far)) = clip.reach {
+                    *need = need.max(f64::from(space::length(ankle + sole.away)) / far);
+                }
                 // A body that is somewhere else at once did not walk there.
                 if strides && *need > 1.0 || gap > 1.2 {
                     (sole.stands, *need) = (false, 0.0);
@@ -435,6 +446,16 @@ fn stretch(rig: &Rig, feet: &Feet, place: &Transform3D, pose: &Pose) -> f64 {
         too_short(rig, &Planted { ankle: foot.ankle, target, heading: Quat::IDENTITY, down: 1.0 }, pose)
     });
     f64::from(short.fold(0.0, f32::max) * size)
+}
+
+/// Where a clip has an ankle over the ground, seen from the hip, and how far the leg gets if the hip comes down so much.
+fn reach_of(rig: &Rig, ankle: usize, place: &Transform3D, pose: &Pose, lower: f64) -> Option<(Vec3, f64)> {
+    let above = |bone: usize| rig.skeleton.bones[bone].parent;
+    let knee = above(ankle)?;
+    let [hip, knee, ankle] = [above(knee)?, knee, ankle].map(|bone| *place * pose.position(&rig.skeleton, bone));
+    let leg = f64::from(space::length(knee - hip) + space::length(ankle - knee)) * 0.998;
+    let down = (f64::from(hip.y - ankle.y) - lower).max(0.0);
+    Some((Vec3::new(ankle.x - hip.x, 0.0, ankle.z - hip.z), (leg * leg - down * down).max(1e-6).sqrt()))
 }
 
 /// Where a foot goes, in the space of the model.

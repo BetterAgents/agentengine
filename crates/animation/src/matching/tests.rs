@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Animator, Event, Feet, Playing, animate_at, animate_with, plant_feet};
+use crate::{Animator, Event, Feet, Playing, animate_at, animate_with, feet::Sole, plant_feet};
 use agentengine_assets::{Interpolation, Path};
 use agentengine_core::Quat;
 use agentengine_core::math::real;
@@ -1241,11 +1241,21 @@ fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn
 }
 
 /// Walk ahead at 1 m/s with the legs of the rest pose, so that only the contacts of the recording tell the feet apart.
-/// After each tick `see` gets whether each foot is down, and where its toes are.
-fn walk_on(down: impl Fn(u32) -> [bool; 2], mut see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
+/// `back` turns both legs back at the hip, in radians. After each tick `see` gets whether each foot is down, and where
+/// its toes are.
+fn walk_on(back: f64, down: impl Fn(u32) -> [bool; 2], mut see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
     let (mut world, mut lib, who) = stage(GRAPH);
     let mut set = walks();
-    set.clips = set.clips.iter().map(|clip| Arc::new(Clip::empty(&clip.name, clip.length))).collect();
+    let legs = Rig::of(mannequin()).skeleton;
+    let still = |clip: &Arc<Clip>| {
+        let mut still = Clip::empty(&clip.name, clip.length);
+        for thigh in ["thigh.l", "thigh.r"].map(|name| legs.find(name).unwrap()) {
+            let q = (Quat::from_axis_angle(Vec3::RIGHT, -back) * legs.rest.bones[thigh].rotation).normalized();
+            still.push(vec![0.], thigh, Path::Rotation, Interpolation::Linear, &[q.x, q.y, q.z, q.w], 4);
+        }
+        Arc::new(still)
+    };
+    set.clips = set.clips.iter().map(still).collect();
     set.frames.iter_mut().for_each(|frame| frame.planted = down(frame.index));
     lib.add_motions("walks", set);
     world.with(who, Feet { stay: true, ..Feet::default() });
@@ -1266,7 +1276,7 @@ fn a_foot_stays_while_the_recording_has_it_down_and_only_then() {
     let mut last: Option<([bool; 2], [Vec3; 2])> = None;
     let (mut held, mut free, mut count) = (0., 0., 0.);
     let down = |row: u32| [(row / 9).is_multiple_of(2), !(row / 9).is_multiple_of(2)];
-    walk_on(down, |_, down, toes| {
+    walk_on(0., down, |_, down, toes| {
         for foot in 0..2 {
             let Some((before, was)) = last else { continue };
             let way = toes[foot].distance_to(was[foot]);
@@ -1285,18 +1295,34 @@ fn a_foot_stays_while_the_recording_has_it_down_and_only_then() {
 }
 
 #[test]
-fn a_foot_that_a_recording_holds_for_too_long_takes_a_step() {
-    let (mut steps, mut most) = ([false; 2], 0f64);
-    walk_on(
-        |_| [true; 2],
-        |feet, _, _| {
-            for (sole, stepped) in [feet.left, feet.right].iter().zip(&mut steps) {
-                *stepped |= sole.step > 0.;
-                most = most.max(sole.away.length());
-            }
-        },
-    );
-    assert!(steps == [true; 2] && most < 1., "{steps:?} {most}");
+fn a_foot_that_a_recording_holds_for_too_long_takes_a_step_before_the_leg_drags_it() {
+    for back in [0., 0.35] {
+        let (mut steps, mut most, mut dragged) = ([0; 2], 0f64, 0f64);
+        let (mut hips, mut jump) = (0f64, 0f64);
+        let mut last: Option<([Sole; 2], [Vec3; 2])> = None;
+        walk_on(
+            back,
+            |_| [true; 2],
+            |feet, _, toes| {
+                let soles = [feet.left, feet.right];
+                (hips, jump) = (feet.hips, jump.max(feet.hips - hips));
+                assert!(soles.iter().any(|sole| sole.step == 0.), "both feet are in the air");
+                for (i, sole) in soles.iter().enumerate() {
+                    most = most.max(sole.away.length());
+                    let Some((before, was)) = last else { continue };
+                    steps[i] += usize::from(sole.step > 0. && before[i].step == 0.);
+                    // One waits while the other steps.
+                    if before[i].stands && soles.iter().chain(&before).all(|sole| sole.step == 0.) {
+                        dragged += Vec3::new(toes[i].x - was[i].x, 0., toes[i].z - was[i].z).length();
+                    }
+                }
+                last = Some((soles, toes));
+            },
+        );
+        assert!(steps.iter().all(|steps| (2..=6).contains(steps)) && most < 1., "{back}: {steps:?} {most}");
+        assert!(jump < 0.03, "{back}: the hips jump up by {jump} m in a tick");
+        assert!(dragged < 0.02, "{back}: the leg drags its foot for {dragged} m of 2 m");
+    }
 }
 
 #[test]
