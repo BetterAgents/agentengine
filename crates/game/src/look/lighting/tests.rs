@@ -67,7 +67,7 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    let pending = [(5, "sky.rays.mirrors"), (5, "sky.rays.probes"), (6, "sky.upscale")];
+    let pending = [(5, "sky.rays.mirrors"), (6, "sky.upscale")];
     for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -102,9 +102,8 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     world.with(mist, Air { shadow: 0.5, ..Air::default() });
     let mut faults = Vec::new();
     check(&world, &sky, None, &mut faults);
-    let built = ["sky.cover", "polish", "reflections"];
+    let built = ["sky.cover", "polish", "reflections", "sky.rays.probes"];
     assert!(faults.iter().all(|f| built.iter().all(|name| !f.cause.contains(name))));
-    assert!(faults.iter().any(|f| f.cause.contains("sky.rays.probes")));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
     let library = Library::from_origin(Default::default(), crate::library::Origin::Cooked(None));
@@ -179,7 +178,9 @@ fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Resul
     assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false,"sun":false}}))?);
     world.with(id, sky);
     assert!(crate::overlays::rays::requested(Some(&world)));
-    for key in ["mirrors", "probes", "sun"] {
+    let active = parse::<Sky>(&json!({"rays":{"probes":true}}))?;
+    assert_eq!(active.rays, Some(Rays { probes: true, ..Default::default() }));
+    for key in ["mirrors", "sun"] {
         let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
         assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
         assert!(!fault.fix.is_empty());

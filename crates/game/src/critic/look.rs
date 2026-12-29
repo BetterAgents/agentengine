@@ -276,6 +276,7 @@ impl<G: Game> Host<G> {
         faults.extend(self.session.problems(true));
         faults.extend(crate::effects::mistakes(library));
         faults.extend(crate::sound::mistakes(library));
+        faults.extend(crate::speak::mistakes(library));
         faults.extend(crate::ground::mistakes(library));
         let mut told: BTreeSet<String> = faults.iter().map(|fault| fault.cause.clone()).collect();
         tell_faults(faults, 0, flaws);

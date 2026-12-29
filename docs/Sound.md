@@ -77,6 +77,8 @@ Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Eac
 - Up to 512 short sounds can be on their way. Of more, those that would arrive last are left out.
   A short sound that begins while there is no camera is not heard later either.
 - The way takes real time, also while the game is held or in slow motion.
+- A line of `step.say` takes its way too, while the mouth moves at once. If it is hushed, what was said before still
+  arrives. One that has ended before its first word arrives is not heard.
 - A guest of a network game hears neither effect. Each sound there keeps its pitch and begins at once.
 
 ```rust,no_run
@@ -254,6 +256,10 @@ step.stinger("found");             // On the next beat.
 step.speech("greeting.ogg", at);   // Music with `duck` gives way.
 # }
 ```
+
+`step.speech` is a sound alone. `step.say(&mut self.world, who, "greeting")` also moves the mouth of the speaker with it,
+goes on in the middle of a word after a load, and ends with `step.hush` or the next line, see the recipe
+[speak](recipes/speak.md).
 
 A `music` in the scene wins over `step.music`. Players have a volume for music, sounds and speech, see
 [Player.md](Player.md).
