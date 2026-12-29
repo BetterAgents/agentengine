@@ -119,14 +119,30 @@ fn changing_cover(live: bool, soft: bool) -> Result<()> {
     let light = |far| edge(far).sunlight([0.; 3], to_sun);
     let start =
         (0..1200).map(f64::from).find(|far| (0.08..0.12).contains(&(light(*far) - light(far + 6.)).abs())).unwrap();
-    let mut last = None::<Vec<[u8; 3]>>;
+    // A card may round the filtered cloud to 1/255. That moves the direct sun by up to 3 % at once, which is no fault of
+    // the light. So compare the floor in the sun with the exact sunlight there. Nothing filters what the probes give.
+    let floor: Vec<_> = (0..clear.len()).step_by(89).filter_map(|i| Some((i, on_floor(&v, i)?))).collect();
+    assert!(floor.len() > 200);
+    let red = |image: &[[u8; 3]], i: usize| Color::rgb(f64::from(image[i][0]) / 255., 0., 0.).srgb_to_linear().r;
+    let mut last = None::<(Vec<[u8; 3]>, f32)>;
     for tick in 0..=60 {
-        v.environment.cover = Some(edge(start + f64::from(tick) / 10.));
+        let cover = edge(start + f64::from(tick) / 10.);
+        v.environment.cover = Some(cover);
         let image = stage.draw(&scene, &v)?;
-        if let Some(last) = last.replace(image.clone()) {
+        for ((light, all), mean) in values(&stage.report()).into_iter().zip(original).zip(means(cover)) {
+            let share = light.x / all.x;
+            assert!((share - mean).abs() < 0.005, "the probes have {share} of the sun at tick {tick}, wanted {mean}");
+        }
+        for (i, at) in floor.iter().filter(|_| !soft) {
+            let (share, exact) = (red(&image, *i) / red(&clear, *i), cover.sunlight(*at, to_sun));
+            assert!((share - exact).abs() < 0.03, "{at:?} has {share} of the sun at tick {tick}, wanted {exact}");
+        }
+        let now = cover.sunlight([0.; 3], to_sun);
+        if let Some((last, before)) = last.replace((image.clone(), now)) {
+            assert!((now - before).abs() < 0.004, "the sun goes from {before} to {now} at tick {tick}");
             let pairs = last.as_flattened().iter().zip(image.as_flattened());
             let step = pairs.map(|(a, b)| a.abs_diff(*b)).max().unwrap();
-            assert!(step <= 2, "a step of {step} at tick {tick}");
+            assert!(!soft || step <= 2, "a step of {step} at tick {tick}");
         } else {
             updates = stage.report().updates;
         }
@@ -142,4 +158,16 @@ fn changing_cover(live: bool, soft: bool) -> Result<()> {
     let after = again.report();
     assert_eq!((after.bakes, after.lit), (0, 0));
     Ok(())
+}
+
+/// Where this pixel sees the floor.
+fn on_floor(v: &View, pixel: usize) -> Option<[f64; 3]> {
+    let Projection::Perspective { fov_y } = v.projection else { return None };
+    let [w, h] = SIZE.map(f64::from);
+    let [x, y] = [pixel % SIZE[0] as usize, pixel / SIZE[0] as usize].map(|n| n as f64 + 0.5);
+    let scale = (fov_y.to_radians() / 2.).tan() / (h / 2.);
+    let [from, to] = [v.camera.origin, v.camera.apply([(x - w / 2.) * scale, (h / 2. - y) * scale, -1.])];
+    let t = from[1] / (from[1] - to[1]);
+    let at = [0, 1, 2].map(|i| from[i] + (to[i] - from[i]) * t);
+    (t > 0. && at[0].abs() < 4. && at[2].abs() < 3.).then_some(at)
 }
