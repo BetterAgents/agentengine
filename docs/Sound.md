@@ -34,8 +34,13 @@ chance, none comes twice in a row, and the order is the same in each run.
 
 ## Hear a sound through a door
 
-Set `hearing = { doors = true }` on the sky in the example above. Leave `walls` on. With a clear line
-to the source you hear it directly. Behind a wall you can hear it from a doorway or a nearby gap.
+The first scene of a new game has `hearing = { doors = true }`. In an older game write it on the sky. Leave `walls` on.
+With a clear line to the source you hear it directly. Behind a wall you can hear it from a doorway or a nearby gap. The
+recipe [hear through a door](recipes/hear-through-a-door.md) has a whole scene with a door that shuts.
+
+It sends at most 160 rays a picture (`rays`). With 64 loops and 30 doors that takes 0.05 ms, and 0.03 ms with `walls`
+alone. `hearing` also gives a place without a `room` an echo that fits its size, unless `measure = false`. Take the line
+out, and every sound is heard straight through the walls, without a ray.
 
 For a doorway from the hall to the outside, leave a gap in the solid wall and mark it like this.
 
@@ -139,6 +144,15 @@ ceilings away. In the player's own view each way ends in the eye, so only the la
 sound has a label and no way. What has no place, such as music and wind, is not drawn. What lies outside the picture is
 not hinted at: `inspect` has all of them.
 
+## Which echo to take
+
+| Wish | Line | Cost | Follows doors and walls |
+| --- | --- | --- | --- |
+| A mood, or a weak computer | `room = { kind = "cave" }` | The least, and no rays | no |
+| Right without work, also where walls break | `hearing = { echo = "scene" }` | Rays in each picture, and a filter for each room | yes |
+| The same, but still and exact | `agentengine echo --bake hall`, then `room = { response = "hall" }` | Only the filter | no |
+| One real place, a spring, a radio or a pipe | `room = { response = "church" }` with a recording | Only the filter | no |
+
 ## The echo of the scene itself
 
 Write `echo = "scene"`, and every place sounds as it is built. No room has to be marked.
@@ -230,6 +244,7 @@ up to a quarter longer.
 
 ## The echo of a real place
 
+The recipe [echo of a real place](recipes/echo-of-a-real-place.md) goes from a scene to a file and to a recording.
 Put a recording of the place into `assets/echo`, here `assets/echo/church.wav`, and name it in the room:
 
 ```toml
@@ -318,7 +333,7 @@ kind of room, how much a wall takes from low, middle and high tones, that layers
 begins on the bar, the largest step between two samples while something changes, and that the callback never asks for
 memory. The tests of `agentengine-game` do the same with a level of real colliders.
 
-On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.6 ms.
+On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind walls and in two rooms, it takes 0.3 ms.
 `hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one. `echo = "scene"` costs
 up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With 288 rays
 it takes 0.04 ms in a room or a hall, 0.05 ms from inside a car and 0.07 ms among 2,000 large colliders. With 768 it
@@ -331,7 +346,7 @@ it together. Whatever stays below that comes out as it is.
 ## What it does not do
 
 - Two rooms are heard at once, the one of the ear and one more. A third one fades in when one of them has faded out.
-- A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
+- A marked path crosses at most eight openings.
 - `echo = "scene"` is the echo at the ear. A sound in another room brings the echo of that room only through a
   marked door.
 - A scene file cannot supply a custom audio filter.
