@@ -236,6 +236,7 @@ pub enum Skinning {
     Linear,
     Dual,
     /// Use dual quaternions along a bone and between neighbours, linear blending where bones branch.
+    /// A twist keeps its width, but a bent elbow gets rounder and stands out further.
     Mixed,
 }
 

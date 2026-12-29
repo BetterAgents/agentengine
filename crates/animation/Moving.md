@@ -116,12 +116,15 @@ joints = 8                                    # For a vertex, 4 or 8.
 | `skin` | Take it for |
 |---|---|
 | `"linear"` | Nearly every model. Artists see this while they paint the weights, so it stays the best for those |
-| `"mixed"` | Forearms, thighs or necks that get thin when they twist, and elbows that lose volume. Dual quaternions along a bone, linear where bones branch, such as at the hip and the shoulder |
+| `"mixed"` | A wrist, forearm, thigh or neck that gets thin when it twists. Dual quaternions along a bone, linear where bones branch, such as at the hip and the shoulder |
 | `"dual"` | The same everywhere. It bulges and stretches more where bones branch |
 
+`mixed` has a price: a bend gets rounder and larger than with linear, so an elbow or a knee can stand out like a ball.
+The engine chooses the share for each vertex itself. A wrist and an elbow get the same, and it cannot be set for one of
+them. So look at a bent elbow before you keep it.
+
 A model painted for linear gets worse with the others. In 1,639 poses of the knight in `kits`, 0.007 % of its edges are
-stretched to more than twice their length with linear, 0.035 % with mixed and 0.077 % with dual. So look at your own
-model in both before you decide.
+stretched to more than twice their length with linear, 0.035 % with mixed and 0.077 % with dual.
 
 Write `joints = 8` if reading the model warns that it has more than four joints for a vertex. Without that it changes
 nothing. A twist of nearly half a turn between two bones folds with each `skin`: give the forearm a bone more.
