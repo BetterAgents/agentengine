@@ -1488,6 +1488,14 @@ impl Painter {
             if let Some(renderer) = &self.renderer {
                 value["scene_size"] = json!([renderer.width, renderer.height]);
                 value["mesh_bytes"] = renderer.mesh_bytes().into();
+                if let Some((stored, resident)) = renderer.astc_bytes() {
+                    value["astc"] = json!({"stored_bytes": stored, "resident_bytes": resident});
+                    if !self.gpu.supports_astc() {
+                        let fault = Fault::new("This card cannot read ASTC. Materials use decoded RGBA8")
+                            .fix("Export on this system or remove the small compression rule from assets.toml");
+                        value["astc"]["fault"] = json!(fault);
+                    }
+                }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
                 if let Some(report) = renderer.streamed() {
@@ -1631,6 +1639,65 @@ fn cut(canvas: &mut Canvas, at: usize) -> Canvas {
     above
 }
 
+fn canvas_rgba(pixels: &agentengine_render::Pixels, levels: u32, limit: u32) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let [width, height, _] = pixels.size;
+    if pixels.kind != agentengine_render::TextureKind::D2 || width.max(height) > limit {
+        return Err(Fault::new("The canvas needs a single picture that fits the graphics card")
+            .fix(format!("Use one layer no wider or taller than {limit} pixels")));
+    }
+    pixels.rgba8(levels)
+}
+
+#[test]
+fn canvas_checks_and_decodes_every_level_of_bc_and_astc_pictures() -> Result<()> {
+    use agentengine_render::{Format, Pixels, TextureKind};
+    let mut gpu = Gpu::headless()?;
+    gpu.features.remove(wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let blit = gpu.blitter(OUTPUT);
+    // Solid red. The BC7 mode 6 endpoints share the low bit of all four channels.
+    let bc3 = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0xf8, 0, 0, 0, 0, 0, 0];
+    let bc7 = [0xc0, 255, 31, 0, 0, 0, 0xfe, 255, 1, 0, 0, 0, 0, 0, 0, 0];
+    let astc = [0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255];
+    for (format, block) in [(Format::Bc3, bc3), (Format::Bc7, bc7), (Format::Astc4, astc), (Format::Astc6, astc)] {
+        let n = format.block();
+        let p = Pixels { size: [n, n, 1], kind: TextureKind::D2, format, bytes: block.repeat(3) };
+        let red = if format == Format::Bc7 { [255, 1, 1, 255] } else { [255, 0, 0, 255] };
+        let expected = red.repeat((n * n + n * n / 4 + 1) as usize);
+        assert_eq!(&*canvas_rgba(&p, 3, n)?, expected);
+        assert!(canvas_rgba(&p, 3, n - 1).is_err());
+        let texture = upload(&gpu, &Texture::mipmapped(p, 3)?)?;
+        for level in 0..3 {
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                base_mip_level: level,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+            let size = texture.size().mip_level_size(level, wgpu::TextureDimension::D2);
+            let target = agentengine_gpu::texture(
+                &gpu.device,
+                "canvas",
+                size,
+                OUTPUT,
+                1,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            );
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            blit.copy(&gpu.device, &mut encoder, &view, &target.create_view(&Default::default()));
+            gpu.submit(encoder)?;
+            assert_eq!(gpu.arrived(gpu.bring(&target)?)?, red.repeat((size.width * size.height) as usize));
+        }
+        let mut p = Pixels { size: [n, n, 1], kind: TextureKind::D2, format, bytes: block.repeat(3) };
+        p.bytes.pop();
+        assert!(canvas_rgba(&p, 3, n).is_err());
+        p.format = Format::Rgba8;
+        p.bytes = expected;
+        assert!(matches!(canvas_rgba(&p, 3, n)?, std::borrow::Cow::Borrowed(_)));
+        p.bytes.push(0);
+        assert!(upload(&gpu, &Texture::Mipmapped(Arc::new(p), 3)).is_err());
+    }
+    gpu.check()
+}
+
 fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
     let (pixels, levels) = match texture {
         Texture::Image(pixels) => (pixels, 1),
@@ -1638,6 +1705,7 @@ fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
         _ => return Err(Fault::new("this is no picture")),
     };
     let [width, height, _] = pixels.size;
+    let rgba = canvas_rgba(pixels, levels, gpu.device.limits().max_texture_dimension_2d)?;
     let made = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("canvas picture"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1652,10 +1720,10 @@ fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
     let mut start = 0;
     for level in 0..levels {
         let (w, h) = ((width >> level).max(1), (height >> level).max(1));
-        let bytes = (w * h * 4) as usize;
+        let bytes = w as usize * h as usize * 4;
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo { mip_level: level, ..made.as_image_copy() },
-            &pixels.bytes[start..start + bytes],
+            &rgba[start..start + bytes],
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );

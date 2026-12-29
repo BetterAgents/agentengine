@@ -20,7 +20,7 @@ multiplayer = ["dep:agentengine-net", "dep:serde"]
 # Explicit host and join with an authenticated peer connection.
 p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3"]
 # The socket for agents, and what counts and samples the work of a game for them.
-remote = ["dep:agentengine-remote", "agentengine-platform/counters"]
+remote = ["dep:agentengine-remote", "agentengine-platform/counters", "agentengine-assets/astc-encoder"]
 # Lets `AGENTENGINE_VARIANTS` choose between the versions of `variant!`. Only for trying out what is faster.
 variants = ["agentengine-core/variants"]
 # Bodies and colliders in space and in the plane. Each takes some seconds of a clean build, so a game takes what it needs.

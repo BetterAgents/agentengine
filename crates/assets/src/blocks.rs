@@ -2,7 +2,7 @@
 //! is a quarter of the memory, and faster to draw.
 //!
 //! Colors become BC7, with all eight modes available. Bumps become BC5, which keeps red and green apart.
-use crate::texture::Format;
+use crate::texture::{Format, WIDEST};
 use agentengine_core::{Fault, Result, jobs};
 use pnblock::{Effort, PixelFormat, Pixels, PixelsMut, bc7};
 
@@ -48,8 +48,24 @@ pub(crate) fn encode(format: Format, width: u32, height: u32, rgba: &[u8], effor
     Ok(jobs::map(&rows, row).concat())
 }
 
+/// Check the size of a whole level before decoding, including partial blocks of smaller levels.
+pub fn decode_checked(format: Format, width: u32, height: u32, bytes: &[u8]) -> Result<Vec<u8>> {
+    if !(1..=WIDEST).contains(&width) || !(1..=WIDEST).contains(&height) || bytes.len() != format.size(width, height) {
+        return Err(Fault::new(format!("invalid {width} x {height} {format:?} image with {} bytes", bytes.len()))
+            .fix("give the complete rows of this level, including whole blocks at each edge"));
+    }
+    if format.is_astc() {
+        return crate::astc::decode(format, width, height, bytes);
+    }
+    Ok(decode(format, width, height, bytes))
+}
+
 /// One level as RGBA8, for whatever cannot read blocks. The blue of bumps is made again from the other two.
+/// Use [`decode_checked`] for untrusted slices. A malformed ASTC level here gives an empty image.
 pub fn decode(format: Format, width: u32, height: u32, bytes: &[u8]) -> Vec<u8> {
+    if format.is_astc() {
+        return decode_checked(format, width, height, bytes).unwrap_or_default();
+    }
     if format == Format::Rgba8 {
         return bytes.to_vec();
     }
@@ -83,7 +99,7 @@ pub(crate) fn loss(format: Format, width: u32, height: u32, bytes: &[u8], rgba: 
 
 fn visit(format: Format, width: u32, height: u32, bytes: &[u8], mut see: impl FnMut(usize, Texel)) {
     let one: fn(&[u8; 16]) -> [Texel; 16] = match format {
-        Format::Rgba8 => unreachable!("only blocks"),
+        Format::Rgba8 | Format::Astc4 | Format::Astc6 => unreachable!("only BC blocks"),
         Format::Bc3 => old_texels,
         Format::Bc5 => bump_texels,
         Format::Bc7 => color_texels,

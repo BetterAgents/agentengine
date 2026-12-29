@@ -461,6 +461,11 @@ impl Renderer {
     pub fn warm_texture(&mut self, image: &Texture) {
         self.resources.textures.warm(image);
     }
+    /// Stored and resident payload of loaded ASTC materials. Excludes driver padding and pending uploads.
+    pub fn astc_bytes(&self) -> Option<(usize, usize)> {
+        let bytes = self.resources.textures.astc_bytes;
+        (bytes.0 != 0).then_some(bytes)
+    }
     /// Advance one chain by at most one MiB per displayed frame.
     pub fn advance_textures(&mut self, gpu: &Gpu) -> Result<()> {
         self.resources.textures.advance(gpu, 1024 * 1024)

@@ -6,7 +6,7 @@ use crate::host::Host;
 use crate::library::{Library, Origin};
 use crate::picture::{Pixels, Shot};
 use crate::session::Session;
-use agentengine_assets::{Assets, Root, cook, write_pack};
+use agentengine_assets::{Assets, Root, TextureTarget, cook_for, write_pack};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Value, serde_json};
 use std::path::{Path, PathBuf};
@@ -164,6 +164,11 @@ fn fresh(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+// Peers compare the hashes of cooked files, including pictures. Match the common cook in net/live/identity.
+fn texture_target(peers: bool) -> TextureTarget {
+    if peers { TextureTarget::DESKTOP } else { TextureTarget::NATIVE }
+}
+
 /// Everything below `assets`, as the program for players reads it.
 fn pack<G: Game>(base: &Base, out: &Path) -> Result<Option<PathBuf>> {
     let folder = &base.folder;
@@ -177,7 +182,7 @@ fn pack<G: Game>(base: &Base, out: &Path) -> Result<Option<PathBuf>> {
     }
     let cooked = folder.join(".x/assets");
     std::fs::create_dir_all(&cooked)?;
-    let report = cook(&[Root::new("", assets)], &cooked)?;
+    let report = cook_for(&[Root::new("", assets)], &cooked, texture_target(cfg!(feature = "p2p")))?;
     if let Some(fault) = report.faults.into_iter().next() {
         return Err(fault);
     }
@@ -283,6 +288,40 @@ fn link(folder: &Path, plan: &Plan) -> Result<Vec<String>> {
 fn programs(messages: &str) -> Vec<PathBuf> {
     let all = messages.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok());
     all.filter_map(|message| message["executable"].as_str().map(PathBuf::from)).collect()
+}
+
+#[test]
+fn small_pictures_for_peers_have_the_same_hash_as_the_common_cook() -> Result<()> {
+    use crate::alone::Stand;
+    use agentengine_assets::{Format, Texture, cook};
+    let root = tempfile::tempdir()?;
+    let out = tempfile::tempdir()?;
+    let assets = root.path().join("assets");
+    std::fs::create_dir_all(&assets)?;
+    std::fs::write(assets.join("assets.toml"), "[[texture]]\nfiles = ['tile.svg']\ncompress = 'small'")?;
+    std::fs::write(
+        assets.join("tile.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24" fill="red"/></svg>"#,
+    )?;
+    let roots = [Root::new("", &assets)];
+    let cooked = root.path().join(".x/assets");
+    let base = Base::open::<Stand>(root.path())?;
+    let pack = Assets::open(pack::<Stand>(&base, out.path())?.unwrap())?;
+    let native = cfg!(feature = "remote") && !cfg!(feature = "p2p") && TextureTarget::NATIVE.astc;
+    assert_eq!(pack.get::<Texture>("tile.svg")?.format, if native { Format::Astc6 } else { Format::Bc7 });
+
+    cook_for(&roots, &cooked, texture_target(true))?;
+    let portable = Assets::open(&cooked)?;
+    assert_eq!(portable.get::<Texture>("tile.svg")?.format, Format::Bc7);
+    assert!(cook(&roots, &cooked)?.cooked.is_empty());
+    let independent = root.path().join("admission");
+    assert!(cook(&roots, &independent)?.faults.is_empty());
+    let admitted = Assets::open(independent)?.blob("tile.svg").unwrap();
+    assert_eq!(portable.blob("tile.svg").unwrap(), admitted);
+    if !native {
+        assert_eq!(pack.blob("tile.svg").unwrap(), admitted);
+    }
+    Ok(())
 }
 
 #[test]

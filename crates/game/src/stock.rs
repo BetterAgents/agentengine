@@ -68,7 +68,7 @@ Most files need no rule. Those that do have one in `assets/assets.toml`, and a l
     compress = true            # Large pictures inside in blocks: a quarter of the memory.
     [[texture]]
     files = ["paint/*.png"]
-    compress = "color"         # Or "normal" for bumps, or "none".
+    compress = "color"         # Or "small" for colors, "normal" for bumps, "none" for plain pixels.
     mipmaps = true             # Smaller versions for the distance.
     alpha_border = true        # Color around what is cut out, so that no edge shows.
     scale = 2.0                # Of an svg.
@@ -76,6 +76,10 @@ Most files need no rule. Those that do have one in `assets/assets.toml`, and a l
     files = ["*-loop.wav"]
     loop = [0, -1]             # The first and the last frame that repeat. -1 is the end.
     compress = false
+
+For colors, `compress = "small"` also works on large pictures inside a model. On Apple silicon, use sides
+divisible by 6 for ASTC. The cooker can try 4 by 4, BC7 or plain pixels to keep each picture above 40 dB
+and every alpha exact. Peer games export the same BC7 or plain pictures on every system.
 
 `agentengine check --model FILE` tells the triangles of a model, near and far, and what it costs.
 "#;

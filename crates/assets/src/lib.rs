@@ -5,6 +5,7 @@
 //! [`Watcher`] cooks and reloads what changes while the game runs, and the
 //! tuning tables of [`agentengine_core::Table`] too.
 mod assets;
+mod astc;
 mod blob;
 mod blockers;
 mod blocks;
@@ -34,9 +35,10 @@ mod texture;
 mod watch;
 
 pub use assets::{Asset, Assets, Handle};
+pub use astc::TextureTarget;
 pub use blockers::blocker_boxes;
-pub use blocks::decode;
-pub use cook::{Report, Root, Rules, cook, cook_for_edit};
+pub use blocks::{decode, decode_checked};
+pub use cook::{Report, Root, Rules, cook, cook_for, cook_for_edit};
 pub use far::{FarModel, Stationary, far_model};
 pub use figure::{
     Alpha, Animation, Channel, Event, Finish, Interpolation, Joint, Light, LightKind, Morph, Path, Skin, UvTransform,

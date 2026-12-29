@@ -7,8 +7,10 @@ use std::path::Path;
 use std::process::Command;
 
 /// The engine and what is built into it.
-const ENGINE: [(&str, &str); 9] = [
+const ENGINE: [(&str, &str); 10] = [
     ("Agent Engine", include_str!("../../../../LICENSE-MIT")),
+    // The published 0.2.1 crate omits the licence at the root of image_dds.
+    ("bcdec_rs", include_str!("../../../assets/BCDEC-LICENSE.txt")),
     ("Godot Engine, parts of which are adapted here", include_str!("../../../canvas/GODOT-LICENSE.txt")),
     (
         "FreeType. Portions of this software are copyright (c) 2026 The FreeType Project (https://freetype.org). All \
@@ -107,7 +109,7 @@ fn text(used: &[&Value]) -> String {
 fn licences(manifest: &Path) -> Vec<String> {
     let is_text = |name: &str| {
         let name = name.to_ascii_uppercase();
-        ["LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE"]
+        ["LICENSE", "LICENCE", "COPYING", "COPYRIGHT", "NOTICE", "UNLICENSE", "THIRD-PARTY-NOTICES"]
             .iter()
             .any(|start| name.starts_with(start))
     };
@@ -126,6 +128,7 @@ fn packages_of_others_are_named_with_their_terms() {
         let folder = folder.path().join(name);
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(folder.join("LICENSE-MIT"), "Be kind.\r\n").unwrap();
+        std::fs::write(folder.join("THIRD-PARTY-NOTICES.md"), "And their contributors.").unwrap();
         folder.join("Cargo.toml").display().to_string()
     };
     let package = |name: &str, source: Value| {
@@ -151,5 +154,6 @@ fn packages_of_others_are_named_with_their_terms() {
     let text = text(&used);
     assert!(text.contains("bytes 1.2.3: MIT") && text.contains("SIL OPEN FONT LICENSE"), "{text}");
     assert_eq!(text.matches("Be kind.").count(), 1, "the same text for both");
+    assert!(text.contains("Copyright (c) 2023 SMG") && text.contains("And their contributors."));
     assert!(text.contains("bytes 1.2.3, deep 1.2.3\n"));
 }
