@@ -1,6 +1,6 @@
 //! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
-use super::code::{Keeps, Live, Wrong};
+use super::code::{Keeps, Live, PARTS, REFUSED, Wrong};
 use super::reads::{Place, gather, size};
 use super::rights::Rights;
 use super::{Choice, Layer, Layers};
@@ -19,6 +19,9 @@ mod tests;
 const MOST: usize = 16;
 /// What all mods together may compute in a tick.
 const FUEL: u64 = 8_000_000;
+/// Of the parts of the state and of the entities that one mod may touch in a tick, all together have so many times as
+/// much.
+const SHARES: usize = 4;
 /// The text of what one mod does in so many ticks, as a recording has it.
 const TEXT: usize = 1 << 20;
 const WINDOW: u64 = 64;
@@ -52,6 +55,8 @@ struct One {
     /// Because something is wrong with it, and not because it has no code.
     is_broken: bool,
     fuel: u64,
+    /// So many parts of the state may be looked at for what it reads.
+    parts: usize,
     running: Option<Running>,
     /// What it has to see once more, because nothing but its start had place in the last tick.
     pending: Option<Map<String, Value>>,
@@ -65,6 +70,8 @@ struct One {
     failed: bool,
     /// The window and the text in it.
     used: (u64, usize),
+    /// The window after the last one in which somebody has looked for a name that it could have meant.
+    advised: u64,
 }
 
 enum Found {
@@ -136,9 +143,10 @@ impl Runner {
             mods.push(One::new(name, program, is_broken));
         }
         // By the set alone, so that no mod can tell what the others do.
-        let on = mods.iter().filter(|one| one.program.is_some()).count() as u64;
+        let on = mods.iter().filter(|one| one.program.is_some()).count();
         for one in &mut mods {
-            one.fuel = Limits::default().fuel.min(FUEL / on.max(1));
+            one.fuel = Limits::default().fuel.min(FUEL / on.max(1) as u64);
+            one.parts = share(PARTS, on);
         }
         (Self { mods, place: Place::default(), wrong: Vec::new(), broken }, faults)
     }
@@ -157,19 +165,34 @@ impl Live for Runner {
                 self.wrong.push(one.wrong(who, fault));
                 Vec::new()
             });
+            let mut refused = 0;
             for act in wanted {
                 let Some(program) = &one.program else { break };
-                match program.rights.allow(&act, self.place.keys()) {
+                match program.rights.allow(&act, self.place.keys(), one.advised != tick.0 / WINDOW + 1) {
                     Ok(()) if one.spend(tick, act_size(&act)) => acts.push((who, act)),
                     Ok(()) => {
                         self.wrong.push(one.wrong(who, too_much()));
                         break;
                     }
-                    Err(fault) => self.wrong.push(one.wrong(who, fault)),
+                    Err(fault) => {
+                        one.advised = tick.0 / WINDOW + 1;
+                        refused += 1;
+                        self.wrong.push(one.wrong(who, fault));
+                        if refused == REFUSED {
+                            self.wrong.extend(one.fail(who, refused_much()));
+                            break;
+                        }
+                    }
                 }
             }
         }
         acts
+    }
+
+    fn fail(&mut self, who: u8, fault: Fault) {
+        if let Some(one) = self.mods.get_mut(usize::from(who)) {
+            self.wrong.extend(one.fail(who, fault));
+        }
     }
 
     fn answers(&self, name: &str) -> bool {
@@ -274,6 +297,17 @@ fn too_much() -> Fault {
     Fault::new("it did more than a recording can hold").fix("write only what has changed, or every few ticks")
 }
 
+/// For a mod whose requests cannot be done: the time that they take is not its own.
+pub(super) fn refused_much() -> Fault {
+    Fault::new(format!("{REFUSED} of its requests in this tick could not be done, so the others are left out"))
+        .fix("ask only for what is there and what it may do")
+}
+
+/// What one of so many mods has of something. One alone does not get all of it.
+pub(super) fn share(most: usize, mods: usize) -> usize {
+    most.min(SHARES * most / mods.max(1))
+}
+
 fn act_size(act: &Act) -> usize {
     16 + match act {
         Act::Send(value) => size(value),
@@ -292,6 +326,7 @@ impl One {
             program,
             is_broken,
             fuel: 0,
+            parts: 0,
             running: None,
             pending: None,
             kept: Vec::new(),
@@ -299,6 +334,7 @@ impl One {
             open: false,
             failed: false,
             used: (0, 0),
+            advised: 0,
         }
     }
 
@@ -318,6 +354,14 @@ impl One {
         Wrong { who, fault, last: self.is_off() }
     }
 
+    /// This tick counts as a failed one.
+    fn fail(&mut self, who: u8, fault: Fault) -> Option<Wrong> {
+        let running = self.running.as_mut()?;
+        let fault = running.fail(fault);
+        self.open &= !running.disabled();
+        Some(self.wrong(who, fault))
+    }
+
     fn tick(&mut self, tick: Tick, place: &Place, game: &dyn AnyGame) -> Result<Vec<Act>> {
         self.open = !self.is_off();
         self.failed = false;
@@ -326,15 +370,27 @@ impl One {
         };
         let reads = match self.pending.take() {
             Some(pending) => Ok(Some(pending)),
-            None if tick.0.is_multiple_of(program.every.into()) => gather(&program.rights.reads, place, game).map(Some),
+            None if tick.0.is_multiple_of(program.every.into()) => {
+                gather(&program.rights.reads, place, game, self.parts).map(Some)
+            }
             None => Ok(None),
         };
-        let Ok(Some(reads)) = reads else {
-            // It may be asked, and that has a budget for each tick.
-            let ready = if program.rights.answers_any() { running.skip_tick() } else { Ok(()) };
-            self.failed = ready.is_err();
-            self.open = !running.disabled();
-            return reads.and(ready).map(|()| Vec::new());
+        let reads = match reads {
+            Ok(Some(reads)) => reads,
+            Ok(None) => {
+                // It may be asked, and that has a budget for each tick.
+                let ready = if program.rights.answers_any() { running.skip_tick() } else { Ok(()) };
+                self.failed = ready.is_err();
+                self.open = !running.disabled();
+                return ready.map(|()| Vec::new());
+            }
+            Err(fault) => {
+                // It has cost the time all the same.
+                let fault = running.skip_tick().map_or_else(|other| other, |()| running.fail(fault));
+                self.failed = true;
+                self.open = !running.disabled();
+                return Err(fault);
+            }
         };
         self.ran = true;
         let acts = running.tick(&reads);

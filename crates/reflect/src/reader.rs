@@ -22,6 +22,7 @@ pub struct Problem {
 pub struct Reader {
     strict: bool,
     quiet: bool,
+    finite: bool,
     path: Vec<String>,
     problems: Vec<Problem>,
     notes: Vec<String>,
@@ -30,7 +31,15 @@ pub struct Reader {
 
 impl Reader {
     fn new(strict: bool, quiet: bool) -> Self {
-        Self { strict, quiet, path: Vec::new(), problems: Vec::new(), notes: Vec::new(), context: Vec::new() }
+        Self {
+            strict,
+            quiet,
+            finite: false,
+            path: Vec::new(),
+            problems: Vec::new(),
+            notes: Vec::new(),
+            context: Vec::new(),
+        }
     }
     /// For what somebody has written: unknown and missing fields are problems.
     pub fn strict() -> Self {
@@ -46,6 +55,15 @@ impl Reader {
     }
     pub fn is_strict(&self) -> bool {
         self.strict
+    }
+    /// For what a stranger has written: the texts `inf` and `nan` are no numbers.
+    pub fn finite(mut self) -> Self {
+        self.finite = true;
+        self
+    }
+    /// Whether a type that reads a number from a text has to refuse one that is not [`finite`](Self::finite).
+    pub fn is_finite(&self) -> bool {
+        self.finite
     }
 
     /// Something that a type needs to read its values, such as the components that exist.

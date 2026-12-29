@@ -20,7 +20,7 @@ pub use diff::{Change, brief, diff};
 pub use fields::{Group, same_name, whole};
 #[doc(hidden)]
 pub use fields::{hash_added, says_something};
-pub use look::{find, fits, meant, outline, state_hash, variant, write, write_value};
+pub use look::{find, find_within, fits, meant, outline, state_hash, variant, weigh, write, write_value, write_with};
 pub use reader::{Problem, Reader, exact};
 pub use roles::{LeftOut, Marked};
 pub use serde_json::{self, Map, Value, json};

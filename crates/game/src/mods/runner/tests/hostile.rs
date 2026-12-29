@@ -12,7 +12,7 @@ fn code_that_never_ends_or_breaks_stops_nothing_and_is_off_after_a_while() {
         go(&mut play, 100);
         assert_eq!((play.tick().0, play.game().price), (100, 200));
         let log = told(&play);
-        assert!(begin.is_empty() == log.contains("disabled after 60 consecutive failed ticks"), "{log}");
+        assert!(begin.is_empty() == log.contains("disabled after 60 failed ticks"), "{log}");
         assert!(log.contains("mod `lamps`: ") && log.lines().count() < 12, "{log}");
         play.check().unwrap();
         // A new beginning tries it again.
@@ -31,7 +31,7 @@ fn a_mod_that_wants_more_memory_than_there_is_for_it_is_stopped() {
     let (_root, mut play) = with(WANTS, &guest("", grow, "REPLY0", &[packed(json!([[["write", "score", 5]], null]))]));
     go(&mut play, 100);
     assert_eq!((play.game().score, play.game().price), (0, 200));
-    assert!(told(&play).contains("disabled after 60 consecutive failed ticks"), "{}", told(&play));
+    assert!(told(&play).contains("disabled after 60 failed ticks"), "{}", told(&play));
     play.check().unwrap();
 }
 
@@ -54,27 +54,107 @@ fn a_mod_can_keep_much_in_every_tick_but_not_more_than_its_share() {
 
 #[test]
 fn a_request_without_a_right_is_left_out_alone() {
-    let acts = json!([
-        ["write", "life", 1],
-        ["write", "world/hall", null],
-        ["write", "world/*/lamp/power", 3],
-        ["write", "world/hall/lamp/power", 9],
-        ["write", "world/hall/lamp/power", "nan"],
-        ["write", "world//lamp/power", 3],
-        ["write", "world/../lamp/power", 3],
-        ["spawn", "owl", "a", [0, 0, 0]],
-        ["remove", "hall"],
-        ["remove", "flying"],
-        ["send", "leave"],
-        ["send", {"hit": "much"}],
-        ["write", "world/hall/lamp/power", 3],
-    ]);
-    let (_root, mut play) = with(WANTS, &fixed(acts, json!(1)));
+    let wrong = [
+        json!(["write", "life", 1]),
+        json!(["write", "world/hall", null]),
+        json!(["write", "world/*/lamp/power", 3]),
+        json!(["write", "world/hall/lamp/power", 9]),
+        json!(["write", "world/hall/lamp/power", "nan"]),
+        json!(["write", "world//lamp/power", 3]),
+        json!(["write", "world/../lamp/power", 3]),
+        json!(["spawn", "owl", "a", [0, 0, 0]]),
+        json!(["remove", "hall"]),
+        json!(["remove", "flying"]),
+        json!(["send", "leave"]),
+        json!(["send", {"hit": "much"}]),
+    ];
+    for wrong in wrong.chunks(4) {
+        let acts = Value::Array([wrong, &[json!(["write", "world/hall/lamp/power", 3])]].concat());
+        let (_root, mut play) = with(WANTS, &fixed(acts, json!(1)));
+        play.step(1);
+        assert_eq!(play.get("world/hall/lamp/power").unwrap(), 3., "the right one happens");
+        assert_eq!((play.game().life, play.game().world.len()), (1000., 2));
+        let log = told(&play);
+        assert_eq!(log.matches("mod `lamps`: ").count(), wrong.len(), "{log}");
+        play.check().unwrap();
+    }
+}
+
+#[test]
+fn requests_that_cannot_be_done_end_the_tick_and_then_the_mod() {
+    let kinds: [fn(usize) -> Value; 4] = [
+        |n| json!(["write", format!("world/nobody-{n}/lamp/power"), 1]),
+        |n| json!(["write", format!("life/{n}"), 1]),
+        |n| json!(["remove", format!("fly-{n}")]),
+        |n| json!(["write", "score", format!("much-{n}")]),
+    ];
+    for wrong in kinds {
+        let acts = |count: usize| {
+            let wrong: Vec<Value> = (0..count).map(wrong).collect();
+            Value::Array([wrong, vec![json!(["write", "score", 5])]].concat())
+        };
+        let (_root, mut play) = with(WANTS, &fixed(acts(7), json!(1)));
+        play.step(100);
+        assert!(play.game().score == 5 && !told(&play).contains("disabled"), "{}", told(&play));
+        let (_root, mut play) = with(WANTS, &fixed(acts(255), json!(1)));
+        play.step(100);
+        let log = told(&play);
+        assert!(play.game().score == 0 && log.contains("disabled after 60 failed ticks"), "{log}");
+        let run = &play.host.session.state.mods_broken().unwrap()["lamps"];
+        assert!(run.contains("8 of its requests in this tick could not be done"), "{run}");
+        play.check().unwrap();
+    }
+}
+
+#[test]
+fn what_a_mod_looks_at_has_an_end() {
+    let crowd = |play: &mut Play<Town>, many: usize| {
+        let world = &mut play.game_mut().world;
+        for at in 0..many {
+            let one = world.spawn(&format!("lamp-{at}"));
+            world.insert(one, Lamp { power: 1. });
+        }
+    };
+    let many: Vec<String> = (0..256).map(|n| format!("'world/a*{n}/lamp/power'")).collect();
+    // Nothing fits the second list, which costs the same.
+    for reads in ["'world/*/*'".to_owned(), many.join(", ")] {
+        let (_root, mut play) = with(&format!("reads = [{reads}]\ndoes = ['write:score']"), &counting());
+        crowd(&mut play, 8000);
+        play.step(100);
+        let log = told(&play);
+        assert!(log.contains("among more than") && log.contains("disabled after 60 failed ticks"), "{log}");
+        assert_eq!(play.game().score, 0);
+    }
+    let (_root, mut play) = with("reads = ['world/*/lamp/power']\ndoes = ['write:score']", &counting());
+    crowd(&mut play, 5000);
+    play.step(100);
+    assert!(play.game().score > 0 && play.log().is_empty(), "{}", told(&play));
+}
+
+#[test]
+fn a_mod_adds_and_removes_only_so_many_entities_in_a_tick() {
+    let root = folder();
+    let parts: String = (0..99).map(|n| format!("[parts.p{n}]\nlamp.power = 1\n")).collect();
+    fs::write(root.path().join("assets/prefabs/swarm.toml"), format!("spawned = true\n{parts}")).unwrap();
+    let acts = Value::Array(vec![json!(["spawn", "swarm", "", [0, 0, 0]]); 256]);
+    install(root.path(), "lamps", "does = ['spawn:*']", &fixed(acts, json!(1)));
+    let mut play = play(&root, &["lamps"]);
     play.step(1);
-    assert_eq!(play.get("world/hall/lamp/power").unwrap(), 3., "the right one happens");
-    assert_eq!((play.game().life, play.game().world.len()), (1000., 2));
-    assert!(told(&play).contains("mod `lamps`: it may not write `life`"), "{}", told(&play));
-    play.check().unwrap();
+    assert_eq!(play.game().world.len(), 2 + 500, "{}", told(&play));
+    assert!(told(&play).contains("adds or removes more than 12 entities"), "{}", told(&play));
+
+    let remove = fixed(json!([["remove", "crowd"], ["remove", "few"]]), json!(1));
+    let (_root, mut play) = with("does = ['remove:*']", &remove);
+    let world = &mut play.game_mut().world;
+    for (name, count) in [("crowd", 600), ("few", 500)] {
+        let parent = world.spawn(name);
+        for _ in 0..count {
+            let one = world.spawn("");
+            world.attach(one, Some(parent)).unwrap();
+        }
+    }
+    play.step(1);
+    assert_eq!(play.game().world.len(), 2 + 601, "{}", told(&play));
 }
 
 #[test]
@@ -84,7 +164,7 @@ fn too_many_acts_values_and_texts_have_an_end() {
     play.step(3);
     assert!(play.game().score == 0 && told(&play).contains("256 actions"), "{}", told(&play));
 
-    // 256 of them in each tick, but not more entities than a game can bear.
+    // 256 of them in each tick.
     let (_root, mut play) = with(WANTS, &fixed(many(256, json!(["spawn", "firefly", "fly", [0, 1, 0]])), json!(1)));
     play.step(3);
     assert_eq!(play.game().world.len(), 2 + 3 * 256);

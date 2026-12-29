@@ -100,7 +100,7 @@ impl Reflect for f64 {
     cloned!();
     leaf!();
     fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
-        let read = number(value);
+        let read = number(value).filter(|n| n.is_finite() || !reader.is_finite());
         if read.is_none() {
             reader.expected("a number", value);
         }

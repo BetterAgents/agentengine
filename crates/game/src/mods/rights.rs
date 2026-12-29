@@ -18,6 +18,8 @@ mod tests;
 const TOLD: usize = 8;
 /// Of a path or a name in what a mod wants. The closest names are looked up for a wrong one, and that takes its time.
 const LONGEST: usize = 512;
+/// Nobody looks for the closest one to a longer name while the game runs.
+const SHORT: usize = 64;
 const VERBS: [&str; 5] = ["write", "spawn", "remove", "play", "tell"];
 
 /// What a mod asks for and the game allows, checked against the game as it is.
@@ -96,7 +98,11 @@ impl Rights {
     }
 
     /// Whether it may do this. The game still says whether it can be done. `world` is where the world of the game is.
-    pub fn allow(&self, act: &Act, world: Option<&[String]>) -> Result<()> {
+    /// `advise` looks for the name that was meant, which takes its time.
+    pub fn allow(&self, act: &Act, world: Option<&[String]>, advise: bool) -> Result<()> {
+        let near = |name: &str, own: &mut dyn Iterator<Item = &str>| {
+            if advise && name.len() <= SHORT { closest(name, own) } else { String::new() }
+        };
         let one = |verb: &str, name: &str| {
             if name.len() > LONGEST {
                 return Err(
@@ -108,7 +114,8 @@ impl Rights {
                 return Ok(());
             }
             let fault = Fault::new(format!("it may not {verb} `{name}`"));
-            Err(fault.fix(or(closest(name, own), &format!("write `{verb}:{name}` into `does` of its mod.toml"))))
+            Err(fault
+                .fix(or(near(name, &mut own.clone()), &format!("write `{verb}:{name}` into `does` of its mod.toml"))))
         };
         let word = |verb: &str, what: &str| {
             if self.does.iter().any(|right| right == verb) {
@@ -127,9 +134,9 @@ impl Rights {
                 if self.sends.iter().any(|own| fits(own, name)) {
                     return Ok(());
                 }
-                let known = self.sends.iter().map(String::as_str);
+                let mut known = self.sends.iter().map(String::as_str);
                 let fault = Fault::new(format!("it may not send the command `{name}`"));
-                Err(fault.fix(or(closest(name, known), "write its name into `sends` of the mod.toml")))
+                Err(fault.fix(or(near(name, &mut known), "write its name into `sends` of the mod.toml")))
             }
             Act::Write { path, .. } => {
                 let path = path.trim_matches('/');
@@ -228,16 +235,17 @@ fn is_part(path: &str, world: Option<&[String]>) -> Result<()> {
 
 /// The keys to the world of a game, also if the game does not say that it has one.
 pub(super) fn world_at(game: &dyn AnyGame) -> Option<Vec<String>> {
-    fn look(item: &dyn Reflect, own: Option<&World>, at: &mut Vec<String>, depth: usize) -> bool {
+    fn look(item: &dyn Reflect, own: Option<&World>, at: &mut Vec<String>, depth: usize, left: &mut usize) -> bool {
         if let Some(any) = item.as_any() {
             return any.downcast_ref::<World>().is_some_and(|world| own.is_none_or(|own| std::ptr::eq(world, own)));
         }
         let mut found = false;
         if depth > 0 && item.part_kind() == Kind::Object {
             item.each_part(&mut |part| {
-                if !found {
+                if !found && *left > 0 {
+                    *left -= 1;
                     at.push(part.key.to_owned());
-                    found = look(part.item, own, at, depth - 1);
+                    found = look(part.item, own, at, depth - 1, left);
                     at.truncate(at.len() - usize::from(!found));
                 }
             });
@@ -245,7 +253,8 @@ pub(super) fn world_at(game: &dyn AnyGame) -> Option<Vec<String>> {
         found
     }
     let mut at = Vec::new();
-    look(game, game.world(), &mut at, 4).then_some(at)
+    // Nobody searches a large state in every tick for one that is not there.
+    look(game, game.world(), &mut at, 4, &mut 4096).then_some(at)
 }
 
 /// The variants of an enum.

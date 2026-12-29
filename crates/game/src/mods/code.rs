@@ -4,14 +4,15 @@
 //! mods. Both are written down as [`Done`]. A copy, a recording and a rewind take them from there, so no mod runs twice.
 use super::log::Log;
 use super::record::{self, Question};
-use super::runner::Runner;
+use super::rights::world_at;
+use super::runner::{Runner, refused_much, share};
 use crate::any::AnyGame;
 use crate::base::{Base, shown};
 use crate::game::{Game, Place, Sound, Told};
 use crate::session::{Session, State};
 use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
 use agentengine_mods::{Act, Answer, Did};
-use agentengine_reflect::{Reader, Reflect, StateHash, Value, closest, json, write_value};
+use agentengine_reflect::{Reader, Reflect, StateHash, Value, closest, json, weigh, write_with};
 use agentengine_sim::Replay;
 use agentengine_world::{Transform, Transform2, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -29,6 +30,14 @@ const FAULT_TICKS: u64 = 64;
 const TEXTS: usize = 32;
 /// A mod can fill a world, but not without an end.
 const ENTITIES: usize = 100_000;
+/// So many parts of the state a mod may look at for what it reads in a tick, and touch with what it changes.
+pub(super) const PARTS: usize = 1 << 15;
+/// So many entities it may add and remove in a tick.
+const MOVED: usize = 512;
+/// After so many requests that cannot be done the others of this tick are left out.
+pub(super) const REFUSED: usize = 8;
+/// In a larger world nobody looks for the entity that was meant.
+const SEARCHED: usize = 10_000;
 /// So many bytes of what a mod says are shown at once.
 const WORDS: usize = 1024;
 
@@ -36,6 +45,8 @@ const WORDS: usize = 1024;
 pub(crate) trait Live: Send {
     /// What they do at the start of a tick, each act with the number of its mod. The rights are checked already.
     fn tick(&mut self, tick: Tick, game: &dyn AnyGame) -> Vec<(u8, Act)>;
+    /// This tick counts as a failed one of this mod.
+    fn fail(&mut self, _who: u8, _fault: Fault) {}
     /// What went wrong since somebody asked for it.
     fn wrong(&mut self) -> Vec<Wrong> {
         Vec::new()
@@ -175,6 +186,11 @@ impl Heard {
             *self = Self { window: tick / FAULT_TICKS, ..Self::default() };
         }
     }
+    /// Whether nothing was told of this mod in these ticks.
+    fn is_quiet(&mut self, tick: u64, who: &str) -> bool {
+        self.turn(tick);
+        self.of.get(who).is_none_or(BTreeSet::is_empty)
+    }
     /// What a mod writes into the log. One that writes in every tick would leave no place there either.
     fn say(&mut self, tick: u64, who: &str, text: &str, told: &mut Told) {
         self.turn(tick);
@@ -266,12 +282,16 @@ impl Code {
                 }
             }
         }
+        let mut spent = Vec::new();
+        spent.resize_with(work.done.names.len(), || Spent::new(work.done.names.len()));
         for (who, act) in acts {
             let name = work.done.names.get(usize::from(who)).map_or("", String::as_str);
-            // A recording is read as an older version may have written it. What a mod sends now has to be right.
-            let right = match &act {
-                Act::Send(command) if !played => game.check_command(command, Reader::strict().give(base.types.clone())),
-                _ => Ok(()),
+            // What is in a recording was checked before it came there.
+            let mut spent = spent.get_mut(usize::from(who)).filter(|_| !played);
+            let right = match &mut spent {
+                Some(spent) if spent.refused == REFUSED => continue,
+                Some(spent) => spent.check(&act, game, base, self.heard.is_quiet(tick.0, name)),
+                None => Ok(()),
             };
             let done = right.and_then(|()| {
                 work.done.did.acts.push((who, act.clone()));
@@ -281,8 +301,13 @@ impl Code {
                 }
                 Ok(())
             });
-            if let Err(fault) = done {
-                self.heard.tell(tick.0, name, fault, told);
+            let Err(fault) = done else { continue };
+            self.heard.tell(tick.0, name, fault, told);
+            let Some(spent) = spent else { continue };
+            spent.refused += 1;
+            if let Some((names, live)) = self.live.as_mut().filter(|_| spent.refused == REFUSED) {
+                live.fail(who, refused_much());
+                self.heard.wrong(tick.0, names, live.wrong(), told);
             }
         }
     }
@@ -375,6 +400,93 @@ impl Code {
     }
 }
 
+/// What the acts of one mod may still cost in a tick. The time that they take is that of the game and not of the mod.
+struct Spent {
+    parts: usize,
+    entities: usize,
+    refused: usize,
+    /// Where the world is, once that was looked for.
+    place: Option<Option<Vec<String>>>,
+}
+
+impl Spent {
+    fn new(mods: usize) -> Self {
+        Self { parts: share(PARTS, mods), entities: share(MOVED, mods), refused: 0, place: None }
+    }
+
+    /// Whether this can be done, before anything of it is done. `advise` says what was meant instead.
+    fn check(&mut self, act: &Act, game: &mut dyn AnyGame, base: &Base, advise: bool) -> Result<()> {
+        match act {
+            Act::Send(command) => game.check_command(command, reader(base)),
+            Act::Write { path, .. } => self.write(path.trim_matches('/'), game, advise),
+            Act::Spawn { prefab, .. } => {
+                let world = world(game)?;
+                // Whoever makes it says what is wrong with it.
+                let count = base.scenes.entities_of(world.types(), prefab).unwrap_or(0);
+                if world.len() + count > ENTITIES {
+                    let fault = Fault::new(format!("there are {} entities, and mods may not add more", world.len()));
+                    return Err(fault.fix("remove those that nobody needs"));
+                }
+                self.moves(count)
+            }
+            Act::Remove { entity } => {
+                let world = world(game)?;
+                let found = world.find(entity).ok_or_else(|| missing(world, entity, advise))?;
+                let mut count = 0;
+                let mut all = vec![found];
+                while let Some(one) = all.pop().filter(|_| count <= self.entities) {
+                    count += 1;
+                    all.extend(world.children(one));
+                }
+                self.moves(count)
+            }
+            Act::Play { .. } | Act::Tell(_) => Ok(()),
+        }
+    }
+
+    fn moves(&mut self, count: usize) -> Result<()> {
+        self.entities = self.entities.checked_sub(count).ok_or_else(|| {
+            Fault::new(format!("it adds or removes more than {} entities in this tick", self.entities))
+                .fix("do it over several ticks")
+        })?;
+        Ok(())
+    }
+
+    fn write(&mut self, path: &str, game: &dyn AnyGame, advise: bool) -> Result<()> {
+        let keys: Vec<&str> = path.split('/').collect();
+        let place = self.place.get_or_insert_with(|| world_at(game)).as_ref();
+        let place = place.filter(|own| keys.len() > own.len() + 1 && own.iter().eq(&keys[..own.len()]));
+        // A component is copied before one of its parts is changed.
+        let whole = match place.map(|own| own.len() + 1) {
+            None => path.len(),
+            Some(entity) => {
+                if !weigh(game, &keys[..entity].join("/"), &mut 1) {
+                    let name = keys[entity - 1];
+                    let fault = Fault::new(format!("there is no entity `{name}`"));
+                    return Err(game.world().map_or(fault, |world| missing(world, name, advise)));
+                }
+                keys[..=entity].iter().map(|key| key.len() + 1).sum::<usize>() - 1
+            }
+        };
+        weigh(game, &path[..whole], &mut self.parts);
+        if self.parts == 0 {
+            let fault = Fault::new("it changes parts of the state that are too large for one tick");
+            return Err(fault.fix("write less often, or name a smaller part"));
+        }
+        Ok(())
+    }
+}
+
+/// `advise` looks for the one that was meant.
+fn missing(world: &World, name: &str, advise: bool) -> Fault {
+    let fault = Fault::new(format!("there is no entity `{name}`"));
+    if !advise || world.len() > SEARCHED {
+        return fault;
+    }
+    let names: Vec<String> = world.entities().map(|one| world.label(one)).collect();
+    fault.fix(closest(name, names.iter().map(String::as_str)))
+}
+
 /// Whether the last of these turns was on.
 fn is_on(turns: &[u64]) -> bool {
     turns.len() % 2 == 1
@@ -388,8 +500,13 @@ fn question(name: &str, asked: &dyn Reflect) -> u64 {
     hash.finish()
 }
 
+/// For what a mod says, now or in a recording.
+fn reader(base: &Base) -> Reader {
+    Reader::strict().finite().give(base.types.clone())
+}
+
 fn read<T: Reflect>(value: &Value, base: &Base) -> Result<T> {
-    let mut reader = Reader::strict().give(base.types.clone());
+    let mut reader = reader(base);
     let read = T::from_value(value, &mut reader);
     reader.finish()?;
     read.ok_or_else(|| Fault::new(format!("{value} does not fit here")))
@@ -398,13 +515,9 @@ fn read<T: Reflect>(value: &Value, base: &Base) -> Result<T> {
 fn apply(act: Act, game: &mut dyn AnyGame, base: &Base, told: &mut Told, sent: &mut Vec<Value>) -> Result<()> {
     match act {
         Act::Send(command) => sent.push(command),
-        Act::Write { path, value } => write_value(game, &path, &value)?,
+        Act::Write { path, value } => write_with(game, &path, &value, reader(base))?,
         Act::Spawn { prefab, name, at } => {
             let world = world(game)?;
-            if world.len() >= ENTITIES {
-                let fault = Fault::new(format!("there are {ENTITIES} entities, and mods may not add more"));
-                return Err(fault.fix("remove those that nobody needs"));
-            }
             let at: Vec3 = read(&at, base)?;
             if base.scenes.is_flat(world.types(), &prefab).unwrap_or_else(|| is_flat(world)) {
                 base.scenes.spawn(world, &prefab, &name, Vec2::new(at.x, at.y))?;
@@ -414,11 +527,7 @@ fn apply(act: Act, game: &mut dyn AnyGame, base: &Base, told: &mut Told, sent: &
         }
         Act::Remove { entity } => {
             let world = world(game)?;
-            let Some(found) = world.find(&entity) else {
-                let names: Vec<String> = world.entities().map(|one| world.label(one)).collect();
-                let fix = closest(&entity, names.iter().map(String::as_str));
-                return Err(Fault::new(format!("there is no entity `{entity}`")).fix(fix));
-            };
+            let found = world.find(&entity).ok_or_else(|| missing(world, &entity, false))?;
             world.despawn(found);
         }
         Act::Play { sound, at } => {
@@ -462,7 +571,7 @@ pub(crate) fn with_sent<G: Game>(
     }
     let mut all = commands.to_vec();
     for value in sent {
-        match State::<G>::command(value.to_string().as_bytes(), base.reader()) {
+        match State::<G>::command(value.to_string().as_bytes(), base.reader().finite()) {
             Ok(command) => all.push(command),
             Err(fault) => code.heard.tell(work.tick, "", fault, told),
         }

@@ -175,7 +175,7 @@ fn each_request_is_checked_against_the_rights() {
         Act::Send(json!({"say": "a"})),
     ];
     for act in fine {
-        assert_eq!(own.allow(&act, world), Ok(()), "{act:?}");
+        assert_eq!(own.allow(&act, world, true), Ok(()), "{act:?}");
     }
     let refused = [
         write("score"),
@@ -198,12 +198,12 @@ fn each_request_is_checked_against_the_rights() {
         Act::Send(json!(null)),
     ];
     for act in refused {
-        assert!(own.allow(&act, world).is_err(), "{act:?}");
+        assert!(own.allow(&act, world, true).is_err(), "{act:?}");
     }
     let nothing = rights(&session, [&[], &[], &[], &[]]).unwrap();
-    assert!(nothing.allow(&Act::Tell("a".into()), None).is_err() && !nothing.may_answer(""));
+    assert!(nothing.allow(&Act::Tell("a".into()), None, true).is_err() && !nothing.may_answer(""));
     // A right for everything below still names a component.
     let own = Rights { does: vec!["write:**".into()], ..own };
-    assert!(own.allow(&write("world/hall"), world).is_err() && own.allow(&write("world"), world).is_err());
-    assert_eq!(own.allow(&write("world/hall/lamp"), world), Ok(()));
+    assert!(own.allow(&write("world/hall"), world, true).is_err() && own.allow(&write("world"), world, true).is_err());
+    assert_eq!(own.allow(&write("world/hall/lamp"), world, true), Ok(()));
 }

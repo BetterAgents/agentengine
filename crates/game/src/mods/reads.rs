@@ -3,7 +3,7 @@ use super::rights::world_at;
 use crate::any::AnyGame;
 use agentengine_core::{Fault, Result};
 use agentengine_mods::pack::MAX_READS;
-use agentengine_reflect::{Map, Reflect, Value, find, fits};
+use agentengine_reflect::{Map, Reflect, Value, find_within, fits};
 use agentengine_world::World;
 
 /// So many bytes of values at most. More would not reach the mod in one piece.
@@ -17,7 +17,7 @@ impl Place {
     pub fn follow(&mut self, game: &dyn AnyGame) {
         let is_there = self.0.as_deref().is_some_and(|keys| at(game, keys, &mut |_| ()));
         if !is_there {
-            self.0 = game.world().and_then(|_| world_at(game));
+            self.0 = world_at(game);
         }
     }
     pub fn keys(&self) -> Option<&[String]> {
@@ -40,6 +40,8 @@ fn at(item: &dyn Reflect, keys: &[String], visit: &mut dyn FnMut(&World)) -> boo
 struct Found {
     all: Map<String, Value>,
     size: usize,
+    /// So many parts of the state may still be looked at.
+    left: usize,
 }
 
 impl Found {
@@ -48,7 +50,13 @@ impl Found {
         self.all.insert(path, value);
     }
     fn is_full(&self) -> bool {
-        self.all.len() > MAX_READS || self.size > LARGEST
+        self.left == 0 || self.all.len() > MAX_READS || self.size > LARGEST
+    }
+    /// What is at this path below `item`. What a right names can be away for a while, such as an entity.
+    fn look(&mut self, item: &dyn Reflect, path: &str, before: &str) {
+        for (path, value) in find_within(item, path, &mut self.left).unwrap_or_default() {
+            self.add(format!("{before}{path}"), value);
+        }
     }
 }
 
@@ -63,19 +71,21 @@ pub(super) fn size(value: &Value) -> usize {
     }
 }
 
-/// Everything at these paths that is there now, each by its own path.
-pub(super) fn gather(paths: &[String], place: &Place, game: &dyn AnyGame) -> Result<Map<String, Value>> {
-    let mut found = Found::default();
+/// Everything at these paths that is there now, each by its own path. It ends after `most` parts of the state.
+pub(super) fn gather(paths: &[String], place: &Place, game: &dyn AnyGame, most: usize) -> Result<Map<String, Value>> {
+    let mut found = Found { left: most, ..Found::default() };
     for path in paths {
         if !of_components(path, place, game, &mut found) {
-            // What a right names can be away for a while, such as an entity.
-            for (path, value) in find(game, path).unwrap_or_default() {
-                found.add(path, value);
-            }
+            found.look(game, path, "");
         }
         if found.is_full() {
             let fix = "narrow `reads` in its mod.toml, or read what the game has counted already";
-            return Err(Fault::new(format!("it reads more than {MAX_READS} values or 1 MB in a tick")).fix(fix));
+            let cause = if found.left == 0 {
+                format!("what it reads is among more than {most} parts of the state")
+            } else {
+                format!("it reads more than {MAX_READS} values or 1 MB in a tick")
+            };
+            return Err(Fault::new(cause).fix(fix));
         }
     }
     Ok(found.all)
@@ -95,18 +105,18 @@ fn of_components(path: &str, place: &Place, game: &dyn AnyGame, found: &mut Foun
     let before = world.join("/");
     at(game, world, &mut |world| {
         world.each_named(name, &mut |one, item| {
+            if found.is_full() {
+                return;
+            }
+            found.left -= 1;
             let label = world.label(one);
-            if found.is_full() || !fits(entity, &label) {
+            if !fits(entity, &label) {
                 return;
             }
             let path = format!("{before}/{label}/{name}");
             match rest {
-                None => found.add(path, item.to_value()),
-                Some(rest) => {
-                    for (below, value) in find(item, rest).unwrap_or_default() {
-                        found.add(format!("{path}/{below}"), value);
-                    }
-                }
+                None => found.look(item, "", &path),
+                Some(rest) => found.look(item, rest, &format!("{path}/")),
             }
         });
     })

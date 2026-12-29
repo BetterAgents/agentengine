@@ -111,6 +111,12 @@ impl Scenes {
         self.template(types, &Kind::Prefab.path(prefab)).ok()?.pieces.first()?.is_flat()
     }
 
+    /// How many entities [`spawn`](Self::spawn) makes of a prefab. `None` if there is none of this name, or if it has a
+    /// mistake.
+    pub fn entities_of(&self, types: &Types, prefab: &str) -> Option<usize> {
+        Some(self.template(types, &Kind::Prefab.path(prefab)).ok()?.pieces.len())
+    }
+
     /// Add one prefab to a world. With an empty name it has none, which is best for bullets and
     /// the like. `changes` is a place, or the table that a scene file would have:
     /// see [`Changes`]. After a fault the world is as before.

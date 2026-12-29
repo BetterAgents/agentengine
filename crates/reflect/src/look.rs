@@ -5,13 +5,50 @@ use agentengine_core::{Fault, Result, closest};
 /// Everything at `path`, each with its own path. Keys are joined by `/`. `*` stands for any
 /// characters within one key, and may match nothing. The empty path is the whole.
 pub fn find(root: &dyn Reflect, path: &str) -> Result<Vec<(String, Value)>> {
-    visit(root, path, &mut |item| item.to_value())
+    visit(root, path, true, &mut |item| item.to_value())
+}
+
+/// Like [`find`], for a path that a stranger has written. Each part that is looked at or read takes one from `left`.
+/// `None` if that was not enough. What is not there is no fault, and nobody looks for the name that was meant.
+pub fn find_within(root: &dyn Reflect, path: &str, left: &mut usize) -> Option<Vec<(String, Value)>> {
+    let mut walk = Walk { look: &mut |item| item.to_value(), found: Vec::new(), left: Some(left), is_told: false };
+    let done = walk.go(root, &split(path), "", false);
+    let found = walk.found;
+    if *left == 0 { None } else { Some(done.map_or_else(|_| Vec::new(), |()| found)) }
+}
+
+/// Whether there is something at `path`. Each of its parts takes one from `left`, down to 0. So whoever has a limit knows
+/// before it reads or changes a large part.
+pub fn weigh(root: &dyn Reflect, path: &str, left: &mut usize) -> bool {
+    fn down(item: &dyn Reflect, keys: &[&str], visit: &mut dyn FnMut(&dyn Reflect)) {
+        match keys.split_first() {
+            None => visit(item),
+            Some((key, rest)) => _ = item.with_part(key, &mut |part| down(part, rest, visit)),
+        }
+    }
+    let mut is_there = false;
+    down(root, &split(path), &mut |item| {
+        is_there = true;
+        count(item, left);
+    });
+    is_there
+}
+
+fn count(item: &dyn Reflect, left: &mut usize) {
+    *left = left.saturating_sub(1);
+    if *left > 0 && item.part_kind() != Kind::Leaf {
+        item.each_part(&mut |part| {
+            if *left > 0 {
+                count(part.item, left);
+            }
+        });
+    }
 }
 
 /// Like [`find`], but only down to `depth`: `{12}` stands for an object with 12 parts.
 /// Use it to look around in a large state.
 pub fn outline(root: &dyn Reflect, path: &str, depth: usize) -> Result<Vec<(String, Value)>> {
-    visit(root, path, &mut |item| shallow(item, depth))
+    visit(root, path, true, &mut |item| shallow(item, depth))
 }
 
 fn shallow(item: &dyn Reflect, depth: usize) -> Value {
@@ -36,7 +73,7 @@ fn shallow(item: &dyn Reflect, depth: usize) -> Value {
 /// A name that no variant has is a fault. The two could never be equal, and nobody should wait for that.
 pub fn meant(root: &dyn Reflect, path: &str, text: &str, several: bool) -> Result<Option<String>> {
     let (mut known, mut only) = (Vec::new(), true);
-    visit(root, path, &mut |item| {
+    visit(root, path, true, &mut |item| {
         only &= !item.variants().is_empty();
         known.extend(item.variants());
         Value::Null
@@ -74,11 +111,11 @@ pub fn meant(root: &dyn Reflect, path: &str, text: &str, several: bool) -> Resul
 
 type Look<'a> = &'a mut dyn FnMut(&dyn Reflect) -> Value;
 
-fn visit(root: &dyn Reflect, path: &str, look: Look<'_>) -> Result<Vec<(String, Value)>> {
-    let keys: Vec<&str> = split(path);
-    let mut found = Vec::new();
-    descend(root, &keys, "", false, look, &mut found)?;
-    Ok(found)
+/// `is_told` says whether somebody reads the fault. To look for the name that was meant takes time in a large state.
+fn visit(root: &dyn Reflect, path: &str, is_told: bool, look: Look<'_>) -> Result<Vec<(String, Value)>> {
+    let mut walk = Walk { look, found: Vec::new(), left: None, is_told };
+    walk.go(root, &split(path), "", false)?;
+    Ok(walk.found)
 }
 
 fn split(path: &str) -> Vec<&str> {
@@ -86,42 +123,68 @@ fn split(path: &str) -> Vec<&str> {
     if path.is_empty() { Vec::new() } else { path.split('/').collect() }
 }
 
-fn descend(
-    item: &dyn Reflect,
-    keys: &[&str],
-    at: &str,
-    starred: bool,
-    look: Look<'_>,
-    found: &mut Vec<(String, Value)>,
-) -> Result<()> {
-    let Some((key, rest)) = keys.split_first() else {
-        found.push((at.to_owned(), look(item)));
-        return Ok(());
-    };
-    let join = |key: &str| if at.is_empty() { key.to_owned() } else { format!("{at}/{key}") };
-    let mut result = Ok(());
-    if key.contains('*') {
-        item.each_part(&mut |part| {
-            if result.is_ok() && fits(key, part.key) {
-                result = descend(part.item, rest, &join(part.key), true, look, found);
+/// On the way through a state.
+struct Walk<'a> {
+    look: Look<'a>,
+    found: Vec<(String, Value)>,
+    /// So many parts may still be touched, if there is a limit.
+    left: Option<&'a mut usize>,
+    is_told: bool,
+}
+
+impl Walk<'_> {
+    /// Whether there is time for one more part.
+    fn spend(&mut self) -> bool {
+        self.left.as_mut().is_none_or(|left| {
+            **left = left.saturating_sub(1);
+            **left > 0
+        })
+    }
+
+    fn go(&mut self, item: &dyn Reflect, keys: &[&str], at: &str, starred: bool) -> Result<()> {
+        let Some((key, rest)) = keys.split_first() else {
+            if let Some(left) = &mut self.left {
+                count(item, left);
+                if **left == 0 {
+                    return Ok(());
+                }
+            }
+            let value = (self.look)(item);
+            self.found.push((at.to_owned(), value));
+            return Ok(());
+        };
+        let join = |key: &str| if at.is_empty() { key.to_owned() } else { format!("{at}/{key}") };
+        let mut result = Ok(());
+        if key.contains('*') {
+            item.each_part(&mut |part| {
+                if result.is_ok() && self.spend() && fits(key, part.key) {
+                    result = self.go(part.item, rest, &join(part.key), true);
+                }
+            });
+            return result;
+        }
+        let here = item.with_part(key, &mut |part| {
+            if self.spend() {
+                result = self.go(part, rest, &join(key), starred);
             }
         });
-        return result;
+        // Not every match of a star has all the parts.
+        if here || starred {
+            return result;
+        }
+        if !self.is_told {
+            return Err(Fault::new(""));
+        }
+        let mut keys = Vec::new();
+        item.each_part(&mut |part| keys.push(part.key.to_owned()));
+        let place = if at.is_empty() { String::new() } else { format!(" in `{at}`") };
+        let cause = if keys.is_empty() {
+            format!("there is no `{key}`{place}: it has no parts")
+        } else {
+            format!("there is no `{key}`{place}")
+        };
+        Err(Fault::new(cause).fix(advice(key, keys.iter().map(String::as_str))))
     }
-    let here = item.with_part(key, &mut |part| result = descend(part, rest, &join(key), starred, look, found));
-    // Not every match of a star has all the parts.
-    if here || starred {
-        return result;
-    }
-    let mut keys = Vec::new();
-    item.each_part(&mut |part| keys.push(part.key.to_owned()));
-    let place = if at.is_empty() { String::new() } else { format!(" in `{at}`") };
-    let cause = if keys.is_empty() {
-        format!("there is no `{key}`{place}: it has no parts")
-    } else {
-        format!("there is no `{key}`{place}")
-    };
-    Err(Fault::new(cause).fix(advice(key, keys.iter().map(String::as_str))))
 }
 
 /// Whether `text` fits a pattern in which `*` stands for any characters.
@@ -165,12 +228,16 @@ pub fn write(root: &mut dyn Reflect, path: &str, text: &str) -> Result<()> {
 
 /// Like [`write`], with a value.
 pub fn write_value(root: &mut dyn Reflect, path: &str, value: &Value) -> Result<()> {
+    write_with(root, path, value, Reader::strict())
+}
+
+/// Like [`write_value`], with a reader that knows more about the value or takes less.
+pub fn write_with(root: &mut dyn Reflect, path: &str, value: &Value, mut reader: Reader) -> Result<()> {
     let keys = split(path);
     if path.contains('*') {
         return Err(Fault::new("only one part can be changed at a time").fix("use a path without `*`"));
     }
     let before = Seen::at(root, path, &keys);
-    let mut reader = Reader::strict();
     root.set_at(&keys, value, &mut reader);
     // Many types have changed nothing then, and a type can count its changes.
     if !reader.problems().is_empty() && before != Seen::at(root, path, &keys) {
@@ -196,7 +263,7 @@ struct Seen {
 impl Seen {
     fn at(root: &dyn Reflect, path: &str, keys: &[&str]) -> Option<Self> {
         let mut transient = Vec::new();
-        let saved = visit(root, path, &mut |item| {
+        let saved = visit(root, path, false, &mut |item| {
             loose(item, &mut keys.iter().map(|key| (*key).to_owned()).collect(), &mut transient);
             item.to_save()
         });

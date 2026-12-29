@@ -62,3 +62,59 @@ fn a_tick_with_a_hundred_reads() {
         );
     }
 }
+
+/// What a mod can cost that wants to cost much. Each is switched off after 60 such ticks.
+#[test]
+#[ignore = "a measurement"]
+fn the_worst_ticks_of_a_hostile_mod() {
+    let all = |one: &dyn Fn(usize) -> Value| fixed(Value::Array((0..256).map(one).collect()), json!(1));
+    let list = |one: &dyn Fn(usize) -> String| (0..256).map(|n| format!("'{}'", one(n))).collect::<Vec<_>>().join(", ");
+    let nothing = fixed(json!([]), json!(1));
+    let long = "x".repeat(490);
+    let cases = [
+        ("nothing", String::new(), nothing.clone()),
+        ("no such entity", WANTS.into(), all(&|n| json!(["write", format!("world/nobody-{n}/lamp/power"), 1]))),
+        ("no such name", WANTS.into(), all(&|n| json!(["remove", format!("fly-{n}")]))),
+        (
+            "long names against long rights",
+            format!("does = [{}]", list(&|n| format!("write:world/{long}{n}/lamp/power"))),
+            all(&|n| json!(["write", format!("world/{long}a{n}/lamp/power"), 1])),
+        ),
+        ("all that is there", "reads = ['world/*/*']".into(), nothing.clone()),
+        ("all lamps", "reads = ['world/*/lamp']".into(), nothing.clone()),
+        ("many patterns", format!("reads = [{}]", list(&|n| format!("world/a*{n}/lamp/power"))), nothing.clone()),
+        ("many names", format!("reads = [{}]", list(&|n| format!("world/lamp-{n}/*"))), nothing),
+        ("changes", WANTS.into(), all(&|n| json!(["write", format!("world/lamp-{n}/lamp/power"), n % 5]))),
+        ("changes that do not fit", WANTS.into(), all(&|n| json!(["write", format!("world/lamp-{n}/lamp/power"), 9]))),
+        ("new ones", WANTS.into(), all(&|_| json!(["spawn", "firefly", "fly", [0, 0, 0]]))),
+        ("a large one", "does = ['spawn:*']".into(), all(&|_| json!(["spawn", "swarm", "fly", [0, 0, 0]]))),
+        ("never ends", WANTS.into(), guest("", "loop br 0 end unreachable", "unreachable", &[])),
+    ];
+    for (what, wants, wasm) in cases {
+        let root = folder();
+        let parts: String = (0..99).map(|n| format!("[parts.p{n}]\nlamp.power = 1\n")).collect();
+        fs::write(root.path().join("assets/prefabs/swarm.toml"), format!("spawned = true\n{parts}")).unwrap();
+        install(root.path(), "lamps", &wants, &wasm);
+        let mut play = play(&root, &["lamps"]);
+        let world = &mut play.game_mut().world;
+        for at in 0..5000 {
+            let one = world.spawn(&format!("lamp-{at}"));
+            world.insert(one, Lamp { power: 1. });
+        }
+        // The first one makes a save of the whole state.
+        play.step(1);
+        let session = &mut play.host.session;
+        let mut times: Vec<_> = (0..58)
+            .map(|_| {
+                let began = Instant::now();
+                session.step();
+                began.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        session.step();
+        session.step();
+        let is_off = session.state.mods_broken().is_some_and(|broken| !broken.is_empty());
+        times.sort_by(f64::total_cmp);
+        println!("{what}: {:.2} ms, at most {:.2}, off: {is_off}", times[29], times[57]);
+    }
+}
