@@ -376,6 +376,9 @@ pub(crate) struct Session<G: ?Sized> {
     /// Why this is the plain game although mods are switched on.
     #[cfg(feature = "mods")]
     pub without_mods: Option<Fault>,
+    /// The seconds for which its pictures were on the screen.
+    #[cfg(feature = "mods")]
+    shown: f64,
     /// The first second with the mods of the player.
     #[cfg(feature = "mods")]
     trial: Option<crate::mods::Trial>,
@@ -655,6 +658,8 @@ impl<G: Game> Session<G> {
             broken: None,
             #[cfg(feature = "mods")]
             without_mods: None,
+            #[cfg(feature = "mods")]
+            shown: 0.,
             #[cfg(feature = "mods")]
             trial: None,
             #[cfg(feature = "mods")]
@@ -1091,6 +1096,15 @@ impl Session<dyn AnyGame> {
     }
     /// Bring what has changed in the scene files into the world. Returns what that was.
     pub fn reload_scenes(&mut self) -> Result<String, Vec<Fault>> {
+        self.bring(false)
+    }
+    /// For somebody who asks for it: also what has changed in a mod without another time and length of the file.
+    pub fn reload_all_scenes(&mut self) -> Result<String, Vec<Fault>> {
+        self.bring(true)
+    }
+    fn bring(&mut self, exact: bool) -> Result<String, Vec<Fault>> {
+        #[cfg(not(all(feature = "mods", not(feature = "packaged"))))]
+        let _ = exact;
         if self.recording.is_some() || self.script.is_some() {
             let fault = Fault::new("a recording needs the scene files as they were").fix("end it first");
             return Err(vec![fault]);
@@ -1099,7 +1113,7 @@ impl Session<dyn AnyGame> {
         let State { game, base, .. } = &mut self.state;
         #[cfg(all(feature = "mods", not(feature = "packaged")))]
         let changes = if let Some(current) = base.layers.clone().filter(|_| self.owns_layers) {
-            let mut next = current.reread().map_err(|f| vec![f])?;
+            let mut next = current.reread(exact).map_err(|f| vec![f])?;
             self.files.retry = self.files.mods.as_ref().map(|_| next.watch(&base.folder));
             next.resolve_texts(&base.folder, &base.library, &self.settings.tables).map_err(|f| vec![f])?;
             next.prepare_tables(&base.folder, &self.settings.tables)?;
@@ -1922,6 +1936,71 @@ impl Session<dyn AnyGame> {
         self.fault(&fault);
         self.break_off(fault);
     }
+    /// There is no picture of this state, which can still be looked at with overlays, or be repaired.
+    pub(crate) fn has_no_picture(&mut self, fault: Fault) {
+        self.motion_history.missed();
+        self.once(&fault);
+        if self.broken.is_none() {
+            self.break_off(fault);
+        }
+    }
+
+    /// A picture was there for so many seconds, and the game has made a step for it or not.
+    #[cfg(feature = "mods")]
+    pub(crate) fn pictured(&mut self, seconds: f64, stepped: bool) {
+        // Nobody has seen anything while the game hung.
+        let seconds = seconds.min(0.25);
+        self.shown += seconds;
+        if !stepped && self.broken.is_none() && self.trial.as_mut().is_some_and(|trial| trial.wait(seconds)) {
+            self.trial = None;
+        }
+    }
+
+    /// What stands over the picture: why the game cannot go on, or for ten seconds why it has no mods.
+    pub(crate) fn notice(&self) -> Option<String> {
+        let Some(fault) = &self.broken else {
+            #[cfg(feature = "mods")]
+            return self
+                .without_mods
+                .as_ref()
+                .filter(|_| self.shown < 10.)
+                .map(|fault| format!("The game runs without mods.\n\n{fault}"));
+            #[cfg(not(feature = "mods"))]
+            return None;
+        };
+        let text = if cfg!(feature = "packaged") {
+            format!("Something went wrong, and the game cannot go on.\n\n{}", fault.cause)
+        } else {
+            fault.to_string()
+        };
+        #[cfg(feature = "mods")]
+        let text = text + &self.mods_to_blame();
+        Some(text)
+    }
+
+    #[cfg(feature = "mods")]
+    fn mods_to_blame(&self) -> String {
+        let names: Vec<_> = self.base().file_mods().into_iter().map(|one| one.name).collect();
+        if names.is_empty() {
+            return String::new();
+        }
+        let file = self.mods.borrow().file();
+        let file = file.map_or_else(String::new, |file| format!(", or delete {} to start without any", file.display()));
+        format!(
+            "\n\nThese mods are on: `{}`. If one of them is the reason, switch it off where the game lists its mods{file}.",
+            names.join("`, `")
+        )
+    }
+
+    /// Whoever starts without a player has chosen no mod, and may wonder why the installed ones do nothing.
+    #[cfg(feature = "mods")]
+    pub(crate) fn tell_unused_mods(&mut self) {
+        if self.settings.mods.files && self.player.file().is_none() && crate::mods::any_installed(&self.base().folder) {
+            let cause = "warning: the installed mods are off, because nobody has chosen them without a player";
+            self.fault(&Fault::new(cause).fix("give the player who has: `--player .x/saves/player.profile.json`"));
+        }
+    }
+
     /// The game cannot go on.
     pub(crate) fn break_off(&mut self, fault: Fault) {
         self.broken = Some(fault);
@@ -2208,6 +2287,8 @@ impl<G: Game> Session<G> {
             broken: other.broken.clone(),
             #[cfg(feature = "mods")]
             without_mods: other.without_mods.clone(),
+            #[cfg(feature = "mods")]
+            shown: other.shown,
             #[cfg(feature = "mods")]
             trial: None,
             #[cfg(feature = "mods")]

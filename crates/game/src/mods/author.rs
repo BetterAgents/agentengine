@@ -175,6 +175,15 @@ impl Drop for Stage {
     }
 }
 
+/// Until the result is dropped nobody else cooks this mod, in this program or another one. What is packed then is what
+/// was cooked, and the stamps are those of its sources.
+pub(super) fn lock(output: &Path) -> Result<fs::File> {
+    fs::create_dir_all(output)?;
+    let path = output.join("pack.lock");
+    let file = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path);
+    file.and_then(|file| file.lock().map(|()| file)).map_err(|e| named(e.into(), &path))
+}
+
 fn manifest_stamp(folder: &Path) -> Result<(PathBuf, Stamp)> {
     let path = folder.join("mod.toml");
     let meta = plain(&path)?;
@@ -195,6 +204,8 @@ pub(super) fn cook(folder: &Path, kept: Option<&Path>) -> Result<(Vec<u8>, Vec<u
     if !meta.is_dir() {
         return Err(bad("expected a mod directory"));
     }
+    let kept = kept.zip(folder.file_name()).map(|(kept, name)| kept.join(name));
+    let _lock = kept.as_deref().map(lock).transpose()?;
     let mut stamps = vec![manifest_stamp(folder)?];
     let text = read_file(&folder.join("mod.toml"), MANIFEST)?;
     let manifest = package::declaration(&text)?;
@@ -204,7 +215,7 @@ pub(super) fn cook(folder: &Path, kept: Option<&Path>) -> Result<(Vec<u8>, Vec<u
     let sources = scan(folder)?;
     let stage = Stage::new()?;
     let input = stage.0.join("in");
-    let output = kept.map_or_else(|| stage.0.join("out"), |kept| kept.join(&manifest.name));
+    let output = kept.clone().unwrap_or_else(|| stage.0.join("out"));
     fs::create_dir(&input)?;
     let mut names = std::collections::BTreeSet::new();
     for (name, (file, _)) in &sources {

@@ -587,7 +587,7 @@ impl Host<dyn AnyGame> {
         let mut faults = self.session.files.read(true);
         #[cfg(all(feature = "mods", not(feature = "packaged")))]
         if self.session.files.mods.is_some()
-            && let Err(problems) = self.session.reload_scenes()
+            && let Err(problems) = self.session.reload_all_scenes()
         {
             faults.extend(problems);
             return faults;

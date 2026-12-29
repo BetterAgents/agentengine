@@ -58,15 +58,6 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     done.map_err(|e| named(e.into(), path))
 }
 
-/// An installed mod, whether enabled or not. Its author comes from mod.toml.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Installed {
-    /// Authoring directory or installed .mod file.
-    pub path: PathBuf,
-    /// The declaration.
-    pub manifest: Manifest,
-}
-
 fn lengths(head: &[u8], total: u64) -> Result<[usize; 2]> {
     let wrong = || bad("invalid AMOD1 header or section lengths");
     let fields = head.strip_prefix(MAGIC).and_then(|rest| rest.first_chunk::<8>()).ok_or_else(wrong)?;
@@ -83,7 +74,7 @@ pub(super) fn declaration(bytes: &[u8]) -> Result<Manifest> {
     Manifest::parse(std::str::from_utf8(bytes).map_err(|_| bad("mod.toml is not UTF-8"))?)
 }
 
-pub(super) fn inspect(path: &Path, name: &str) -> Result<Installed> {
+pub(super) fn inspect(path: &Path, name: &str) -> Result<Manifest> {
     let info = plain(path)?;
     let manifest = if info.is_dir() && !cfg!(feature = "packaged") {
         declaration(&read_file(&path.join("mod.toml"), MANIFEST)?)?
@@ -99,17 +90,13 @@ pub(super) fn inspect(path: &Path, name: &str) -> Result<Installed> {
     if manifest.name != name {
         return Err(bad(format!("installed as `{name}`, but mod.toml declares `{}`", manifest.name)));
     }
-    Ok(Installed { path: path.to_owned(), manifest })
+    Ok(manifest)
 }
 
-/// Everything that is installed in both places, in name order: a mod, or what is wrong with it. One broken mod does not
-/// hide the others. Selects, cooks and writes nothing.
-pub fn discover(root: &Path, player: Option<&Path>) -> Vec<Result<Installed>> {
-    let (found, faults) = candidates(root, player, None);
-    let mods = found
-        .into_values()
-        .map(|one| one.usable.and_then(|()| inspect(&one.path, &one.name)).map_err(|fault| named(fault, &one.path)));
-    faults.into_iter().map(Err).chain(mods).collect()
+/// Whether anything lies beside the assets that may be a mod. Opens none.
+pub(crate) fn any_installed(root: &Path) -> bool {
+    let (found, faults) = candidates(root, None, None);
+    !found.is_empty() || !faults.is_empty()
 }
 
 /// A folder or pack that may be a mod.
@@ -202,6 +189,8 @@ pub(super) struct Opened {
     pub manifest: Manifest,
     pub assets: Assets,
     pub identity: Identity,
+    /// What it takes of [`LIMIT`].
+    pub bytes: usize,
 }
 
 /// `root` is the folder of the game, where a development build keeps what it has cooked.
@@ -263,6 +252,7 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened>
         manifest,
         assets,
         identity,
+        bytes: LIMIT - allowance,
     })
 }
 

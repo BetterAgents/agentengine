@@ -51,7 +51,20 @@ fn try_lamps<G: Game>(root: &Path) -> Result<Play<G>> {
 }
 ```
 
-Change the height from 3 to 4 while the game runs in development. Edit the mod's file directly.
+A game that you start with `cargo run` has the mods that its player has chosen. Until the game has
+[a page](#install-and-choose) for that, choose them for the player of the development build. The folder is that of the game.
+
+```rust,no_run
+use agentengine_game::mods::{Choice, Selection};
+# use agentengine_game::prelude::Result;
+
+fn choose_lamps(root: &std::path::Path) -> Result<()> {
+    let choice = Selection { active: vec![Choice::files("lamps")] };
+    choice.save(&root.join(".x/saves"), "sample")
+}
+```
+
+Start the game, and change the height from 3 to 4 while it runs. Edit the mod's file directly.
 The game checks the new files together. If it reports an error, the previous set stays in use.
 Repair the file and the game will try again.
 
@@ -136,12 +149,13 @@ assert!(play.ui()?.contains("toggle \"lamps\" = true"));
 ```
 
 A run without a window, a test and a playtest have no player, so they start without mods and forget such a choice at the
-end. Give a run the choices of a player with `--player .x/saves/player.profile.json`. A tool of your own can use
-`mods::discover(root, Some(player))` and `choice.save(player, G::NAME)?` with the folder of the profile.
+end. A run says so if mods are installed. Give it the choices of a player with `--player .x/saves/player.profile.json`.
 
 If a mod that is switched on cannot be used at the start, the game starts without mods, shows the fault for ten seconds
 and keeps it in the log. The choices stay as they are. It does the same once if the last start with mods did not last a
-second, because the game stopped or hung. A mod that was broken at the start is not watched: start again after the repair.
+second, because the game stopped, hung or could not show its picture. A game that waits in a lobby or for its player has
+lasted after ten seconds. If it stops later, the message names the mods that are on and the file with the choice.
+A mod that was broken at the start is not watched: start again after the repair.
 
 A room of a [multiplayer game](Multiplayer.md) has the plain game for everybody, and says so to a player whose mods are on.
 
@@ -163,7 +177,8 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
   `tap-2.wav` stays out of the group.
 
 Each mod has at most 512 MiB. Pictures count as they are cooked, and sounds as they are played: a song of four minutes
-takes 92 MB, stereo or mono. The texts that all mods change together have the same limit. A picture can be at most
+takes 92 MB, stereo or mono. All mods that are on have at most 2 GiB together, counted in the same way, and the texts
+that they change together at most 512 MiB. A picture can be at most
 8,192 pixels on either side, a sound ten minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene
 100,000 entities and a model two million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show
 at most 65,536 surfaces together, and if it moves it has at most 1,024 nodes. Its animations last 20 minutes together,

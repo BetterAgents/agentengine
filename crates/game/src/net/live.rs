@@ -482,6 +482,13 @@ mod tests {
             assert_eq!(log.iter().filter(|(_, line)| line.to_string().contains("plain game")).count(), names.len());
             assert_eq!(session.without_mods.is_some(), !names.is_empty());
             drop(menu);
+            // A guest comes from a page of the game with its mods too.
+            let mut room = room;
+            let menu = crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)?;
+            let guest = crate::net::tests::live::pair(&mut room, dir.path())?;
+            let notice = guest.host.session.notice();
+            assert_eq!(notice.is_some_and(|text| text.contains("plain game")), !names.is_empty());
+            drop(menu);
         }
         Ok(())
     }

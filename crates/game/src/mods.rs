@@ -27,9 +27,9 @@ pub(crate) use author::Watch;
 pub use choose::Listed;
 pub(crate) use choose::{Choosing, Trial};
 pub use manifest::{Choice, Identity, Manifest, Selection};
+pub(crate) use package::any_installed;
 #[cfg(not(feature = "packaged"))]
 pub use package::pack;
-pub use package::{Installed, discover};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub(crate) use saves::start_physics_over;
 pub(crate) use saves::{omit_models, omit_unknown, requirements};
@@ -39,7 +39,7 @@ use crate::{Game, Mods, Play};
 use agentengine_assets::{Assets, Kind, Text, names_of};
 use agentengine_core::{Fault, Reload, Result};
 use agentengine_scene::{Finished, Overlay, Scenes, target};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,8 +69,6 @@ fn named(mut fault: Fault, path: &Path) -> Fault {
 pub struct Active {
     /// What the mod declares.
     pub manifest: Manifest,
-    /// Defaults with the player's overrides applied.
-    pub settings: Map<String, Value>,
     /// The files that were validated.
     pub identity: Identity,
 }
@@ -78,6 +76,8 @@ pub struct Active {
 struct Layer {
     active: Active,
     assets: Assets,
+    /// What it takes of its [`package::LIMIT`].
+    bytes: usize,
     path: PathBuf,
     #[cfg(not(feature = "packaged"))]
     stamps: Option<author::Stamps>,
@@ -258,6 +258,7 @@ impl Selection {
             })?;
             own.usable.clone().map_err(|fault| named(fault, &own.path))?;
             layers.push(Layer::open(choice, &own.path, root, game, permissions)?);
+            fit(&layers)?;
         }
         Layers::new(layers, self.clone(), game, permissions, root)
     }
@@ -271,11 +272,11 @@ impl Layer {
             return Err(named(bad(format!("expected mod `{}`, found `{}`", choice.name, manifest.name)), path));
         }
         manifest.accepts(game, permissions.version).map_err(|f| named(f, path))?;
-        let settings = manifest.settings_for(choice).map_err(|f| named(f, path))?;
-        let active = Active { manifest, settings, identity: opened.identity };
+        let active = Active { manifest, identity: opened.identity };
         Ok(Arc::new(Self {
             active,
             assets: opened.assets,
+            bytes: opened.bytes,
             path: path.into(),
             #[cfg(not(feature = "packaged"))]
             stamps: opened.stamps,
@@ -287,6 +288,21 @@ impl Layer {
     fn is_current(&self) -> bool {
         self.stamps.as_ref().is_none_or(|then| author::stamps(&self.path).is_ok_and(|now| now == *then))
     }
+}
+
+/// What all mods together may take, counted as the limit of each.
+const TOTAL: usize = 2 << 30;
+
+/// Asked after each mod, so that those past the limit are not even read.
+fn fit(layers: &[Arc<Layer>]) -> Result<()> {
+    if layers.iter().map(|layer| layer.bytes).sum::<usize>() <= TOTAL {
+        return Ok(());
+    }
+    let mut largest: Vec<_> = layers.iter().map(|layer| (layer.bytes >> 20, &layer.active.manifest.name)).collect();
+    largest.sort_unstable_by(|a, b| b.cmp(a));
+    let names: Vec<_> = largest.iter().take(3).map(|(size, name)| format!("`{name}` with {size} MiB")).collect();
+    Err(Fault::new("the mods that are on need more than 2 GiB together")
+        .fix(format!("switch one of the largest off: {}", names.join(", "))))
 }
 
 /// The files of one mod that hide those of another. The game may ask for a file by a part of its path, so
@@ -376,7 +392,7 @@ impl Layers {
         })
     }
 
-    /// The declarations, effective settings and file identities in the order in which they apply.
+    /// The declarations and file identities in the order in which they apply.
     pub(crate) fn active(&self) -> impl Iterator<Item = &Active> {
         self.layers.iter().map(|layer| &layer.active)
     }
@@ -493,9 +509,10 @@ impl Layers {
         Watch::new(folders, bases)
     }
 
-    /// The same mods with their files of now. Those that nobody has edited are not read again.
+    /// The same mods with their files of now. Those that nobody has edited are not read again: their files have the times
+    /// and lengths of before, or with `exact` the same content.
     #[cfg(not(feature = "packaged"))]
-    pub(crate) fn reread(&self) -> Result<Self> {
+    pub(crate) fn reread(&self, exact: bool) -> Result<Self> {
         let mut layers = Vec::new();
         for choice in &self.selection.active {
             let layer = self
@@ -503,11 +520,14 @@ impl Layers {
                 .iter()
                 .find(|l| l.active.manifest.name == choice.name)
                 .ok_or_else(|| bad("the active mod list changed"))?;
-            if layer.is_current() {
+            let current = layer.is_current();
+            if current && !(exact && layer.stamps.is_some()) {
                 layers.push(layer.clone());
             } else {
-                layers.push(Layer::open(choice, &layer.path, &self.root, &self.game, self.permissions)?);
+                let read = Layer::open(choice, &layer.path, &self.root, &self.game, self.permissions)?;
+                layers.push(if current && read.active == layer.active { layer.clone() } else { read });
             }
+            fit(&layers)?;
         }
         Self::new(layers, self.selection.clone(), &self.game, self.permissions, &self.root)
     }
@@ -529,7 +549,7 @@ impl<G: Game> Play<G> {
         self.host.session.base().file_mods()
     }
 
-    /// The active declarations and their effective settings. The list is empty by default.
+    /// The active declarations. The list is empty by default.
     pub fn active_mods(&self) -> Vec<Active> {
         self.host.session.base().layers.as_ref().map_or_else(Vec::new, |m| m.active().cloned().collect())
     }

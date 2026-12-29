@@ -78,11 +78,16 @@ impl Choosing {
         self.listed = listed;
     }
 
+    /// Where the choice lies, if there is a player.
+    pub fn file(&self) -> Option<PathBuf> {
+        self.home.as_deref().map(|home| Selection::path(home, self.game))
+    }
+
     fn describe(&self, one: package::Candidate, on: bool) -> Listed {
         let (manifest, fault) = match one.usable.and_then(|()| package::inspect(&one.path, &one.name)) {
-            Ok(mod_) => {
-                let accepted = mod_.manifest.accepts(self.game, self.permissions.version);
-                (Some(mod_.manifest), accepted.err())
+            Ok(manifest) => {
+                let accepted = manifest.accepts(self.game, self.permissions.version);
+                (Some(manifest), accepted.err())
             }
             Err(fault) => (None, Some(super::named(fault, &one.path))),
         };
@@ -96,15 +101,12 @@ impl Choosing {
         }
     }
 
-    /// Keep these for the next start, the first with the lowest priority. The settings of each stay.
+    /// Keep these for the next start, the first with the lowest priority.
     pub fn choose(&mut self, names: &[String]) -> Result<()> {
         if !self.permissions.files {
             return Err(bad("this game has not enabled mod files"));
         }
-        self.read();
-        let known = |name: &String| self.choice.active.iter().find(|choice| choice.name == *name).cloned();
-        let active = names.iter().map(|name| known(name).unwrap_or_else(|| Choice::files(name))).collect();
-        let choice = Selection { active };
+        let choice = Selection { active: names.iter().map(Choice::files).collect() };
         choice.check()?;
         if let Some(home) = &self.home {
             choice.save(home, self.game)?;
@@ -119,14 +121,19 @@ impl Choosing {
 pub(crate) struct Trial {
     file: PathBuf,
     ticks: u64,
+    /// The seconds of pictures for which the game made no step, as in a lobby.
+    still: f64,
 }
+
+/// After so many seconds the player has seen the page on which the mods are switched off.
+const STILL: f64 = 10.;
 
 impl Trial {
     /// A player without a place for it plays all the same.
     pub fn begin(home: &Path, game: &str) -> Self {
         let file = Self::file(home, game);
         let _ = std::fs::write(&file, "the game has started with mods and has not yet run for a second\n");
-        Self { file, ticks: 0 }
+        Self { file, ticks: 0, still: 0. }
     }
     fn file(home: &Path, game: &str) -> PathBuf {
         Selection::path(home, game).with_extension("trial")
@@ -144,6 +151,11 @@ impl Trial {
     pub fn pass(&mut self) -> bool {
         self.ticks += 1;
         self.ticks >= u64::from(Tick::RATE)
+    }
+    /// The same for a picture without a step.
+    pub fn wait(&mut self, seconds: f64) -> bool {
+        self.still += seconds;
+        self.still >= STILL
     }
     /// The game has stopped, and the next start has to know it.
     pub fn leave(mut self) {

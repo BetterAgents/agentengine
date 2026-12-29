@@ -3,7 +3,6 @@ use super::{bad, named, package};
 use agentengine_core::{Fault, Result};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -32,9 +31,6 @@ pub struct Manifest {
     /// As written by the author. This is no proof of identity.
     #[serde(default)]
     pub author: String,
-    /// Defaults for the player's choices.
-    #[serde(default)]
-    pub settings: Map<String, Value>,
 }
 
 /// One enabled mod.
@@ -46,15 +42,12 @@ pub struct Choice {
     /// Allow its file layer.
     #[serde(default)]
     pub files: bool,
-    /// Overrides of settings declared in the manifest.
-    #[serde(default)]
-    pub settings: Map<String, Value>,
 }
 
 impl Choice {
     /// Enable its files.
     pub fn files(name: impl Into<String>) -> Self {
-        Self { name: name.into(), files: true, ..Self::default() }
+        Self { name: name.into(), files: true }
     }
 }
 
@@ -97,25 +90,6 @@ fn version(text: &str) -> Result<Version> {
     Version::parse(text).map_err(|_| bad(format!("invalid version `{text}`, expected major.minor.patch")))
 }
 
-fn check_settings(values: &Map<String, Value>) -> Result<()> {
-    fn is_name(key: &str) -> bool {
-        !key.is_empty() && key.len() <= 128 && !key.contains(agentengine_assets::hidden)
-    }
-    fn valid(v: &Value, depth: usize) -> bool {
-        depth <= 16
-            && match v {
-                Value::Object(map) => map.iter().all(|(k, v)| is_name(k) && valid(v, depth + 1)),
-                Value::Array(items) => items.iter().all(|v| valid(v, depth + 1)),
-                Value::Null => false,
-                _ => true,
-            }
-    }
-    if values.iter().any(|(k, v)| !is_name(k) || !valid(v, 0)) {
-        return Err(bad("mod settings need named, finite values at most 16 levels deep"));
-    }
-    Ok(())
-}
-
 impl Manifest {
     /// Parse and check the declaration.
     pub fn parse(text: &str) -> Result<Self> {
@@ -149,7 +123,6 @@ impl Manifest {
         if self.after.len() >= MAX_MODS {
             return Err(bad("too many dependencies in `after`"));
         }
-        check_settings(&self.settings)?;
         Ok(())
     }
 
@@ -175,21 +148,6 @@ impl Manifest {
             }
         }
         Ok(())
-    }
-
-    pub(super) fn settings_for(&self, choice: &Choice) -> Result<Map<String, Value>> {
-        let mut values = self.settings.clone();
-        for (name, value) in &choice.settings {
-            let Some(default) = values.get(name) else {
-                let help = agentengine_core::closest(name, values.keys().map(String::as_str));
-                return Err(Fault::new(format!("mod `{}` has no setting `{name}`", self.name)).fix(help));
-            };
-            if std::mem::discriminant(value) != std::mem::discriminant(default) {
-                return Err(bad(format!("setting `{name}` of `{}` has another type", self.name)));
-            }
-            values.insert(name.clone(), value.clone());
-        }
-        Ok(values)
     }
 }
 
@@ -249,7 +207,6 @@ impl Selection {
             if !choice.files {
                 return Err(bad(format!("remove disabled mod `{}` from the active list", choice.name)));
             }
-            check_settings(&choice.settings)?;
         }
         Ok(())
     }

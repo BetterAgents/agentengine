@@ -181,11 +181,12 @@ fn each_mod_has_the_whole_limit_and_a_picture_counts_as_it_is_cooked() -> Result
     stock(root.path());
     let picture = root.path().join("wall.png");
     Pixels { width: SIDE, height: SIDE, rgba: [90, 60, 30, 255].repeat((SIDE * SIDE) as usize) }.write_png(&picture)?;
-    for name in ["one", "two"] {
+    let names = ["one", "two", "three", "four", "five"];
+    for name in names {
         let folder = install(root.path(), name, "");
         write(&folder, "words.txt", name);
         write(&folder, "assets.toml", "texture = [{ files = ['wall*.png'], compress = 'color' }]");
-        for i in 0..13 {
+        for i in 0..22 {
             fs::copy(&picture, folder.join(format!("wall{i}.png")))?;
         }
     }
@@ -199,5 +200,63 @@ fn each_mod_has_the_whole_limit_and_a_picture_counts_as_it_is_cooked() -> Result
     write(root.path(), "mods/two/words.txt", "edited");
     play.host.session.reload_scenes().unwrap();
     assert_eq!(play.host.session.base().layers.as_ref().unwrap().text("words.txt").unwrap(), "edited");
+    drop((play, layers));
+    // Together they have a limit too.
+    let open = |names: &[&str]| selected(names).resolve(root.path(), None, "sample", allow());
+    assert_eq!(open(&names[..4])?.layers.len(), 4);
+    let fault = text_failure(open(&names));
+    assert!(fault.contains("2 GiB together") && fault.contains("with 4"), "{fault}");
+    Ok(())
+}
+
+/// Give the file other words of the same length, and the time it had.
+fn swap(file: &Path, words: &str) -> Result<()> {
+    let old = fs::metadata(file)?;
+    assert_eq!(old.len(), words.len() as u64);
+    fs::write(file, words)?;
+    fs::File::options().write(true).open(file)?.set_modified(old.modified()?)?;
+    Ok(())
+}
+
+#[test]
+fn whoever_asks_for_a_reload_gets_an_edit_without_another_time_or_length() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    let layers = |play: &Play<Sample>| play.host.session.base().layers.as_ref().unwrap().layers.clone();
+    let words =
+        |play: &Play<Sample>| play.host.session.base().layers.as_ref().unwrap().text("words.txt").unwrap().clone();
+    let before = layers(&play);
+    swap(&root.path().join("mods/gold/words.txt"), "tsal")?;
+    play.host.session.reload_scenes().unwrap();
+    assert_eq!(words(&play), "last");
+    let faults = play.host.reload();
+    assert!(faults.iter().all(agentengine_scene::is_warning), "{faults:?}");
+    assert_eq!(words(&play), "tsal");
+    let same: Vec<_> = before.iter().zip(&layers(&play)).map(|(a, b)| Arc::ptr_eq(a, b)).collect();
+    assert_eq!(same, [true, true, false]);
+    Ok(())
+}
+
+#[test]
+fn only_one_at_a_time_cooks_and_packs_a_mod() -> Result<()> {
+    let root = tempdir()?;
+    let folder = install(root.path(), "one", "");
+    write(&folder, "words.txt", "old");
+    let root = root.path().to_owned();
+    let digest = move || selected(&["one"]).resolve(&root, None, "sample", allow()).unwrap().digest();
+    let old = digest();
+    let held = author::lock(&folder.join("../../.x/mods/one"))?;
+    let (send, answer) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn({
+        let digest = digest.clone();
+        move || send.send(digest())
+    });
+    assert!(answer.recv_timeout(std::time::Duration::from_millis(300)).is_err());
+    write(&folder, "words.txt", "another");
+    drop(held);
+    let new = answer.recv().unwrap();
+    thread.join().unwrap().unwrap();
+    assert!(new != old && new == digest());
     Ok(())
 }

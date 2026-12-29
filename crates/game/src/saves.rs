@@ -130,24 +130,34 @@ impl Clone for Pen {
     }
 }
 
-/// Write the file of a saved game, whose picture is then that of the game before it.
-fn put(file: &Path, bytes: &[u8]) -> Result<Stamp> {
+/// Write the file of a saved game, whose picture is then that of the game before it. That one goes to the file in `old`
+/// first, if there is one, and its fault tells it.
+fn put(file: &Path, bytes: &[u8], old: Option<(PathBuf, Fault)>) -> Result<Written> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    // A crash while writing leaves the old one.
+    // A crash or a full disk while writing leaves the old one.
     let new = file.with_extension("tmp");
-    std::fs::write(&new, bytes)
-        .and_then(|()| std::fs::rename(&new, file))
-        .map_err(|e| Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions"))?;
-    drop(std::fs::remove_file(file.with_extension("png")));
-    Ok(stamp_of(file))
+    let place = || {
+        std::fs::write(&new, bytes)?;
+        let Some((other, _)) = &old else { return std::fs::rename(&new, file) };
+        std::fs::rename(file, other)?;
+        std::fs::rename(&new, file).inspect_err(|_| drop(std::fs::rename(other, file)))
+    };
+    place().map_err(|e| Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions"))?;
+    // The old one may have none.
+    let picture = file.with_extension("png");
+    drop(match &old {
+        Some((other, _)) => std::fs::rename(picture, other.with_extension("png")),
+        None => std::fs::remove_file(picture),
+    });
+    Ok(Written { stamp: Some(stamp_of(file)), kept: old.map(|(_, fault)| fault) })
 }
 
-/// A saved game that needs a mod which is not `on` stays under another name. Whoever has started without a broken mod would
-/// lose it otherwise.
+/// Where a saved game stays that needs a mod which is not `on`, and what to say about it. Whoever has started without a
+/// broken mod would lose it otherwise.
 #[cfg(feature = "mods")]
-fn keep_modded(file: &Path, name: &str, on: &[String]) -> Result<Option<Fault>> {
+fn modded(file: &Path, name: &str, on: &[String]) -> Option<(PathBuf, Fault)> {
     #[derive(serde::Deserialize, Default)]
     struct Head {
         #[serde(default)]
@@ -157,20 +167,18 @@ fn keep_modded(file: &Path, name: &str, on: &[String]) -> Result<Option<Fault>> 
     struct Mod {
         name: String,
     }
-    let Ok(bytes) = std::fs::read(file) else { return Ok(None) };
+    let bytes = std::fs::read(file).ok()?;
     let head: Head = serde_json::from_slice(&bytes).unwrap_or_default();
-    let Some(missing) = head.file_mods.into_iter().find(|one| !on.contains(&one.name)) else { return Ok(None) };
-    let names = std::iter::once(format!("{name} with mods")).chain((2..).map(|n| format!("{name} with mods {n}")));
+    let missing = head.file_mods.into_iter().find(|one| !on.contains(&one.name))?;
+    // The name of a file has at most 255 bytes.
+    let short = &name[..name.floor_char_boundary(230)];
+    let names = std::iter::once(format!("{short} with mods")).chain((2..).map(|n| format!("{short} with mods {n}")));
     let mut free = names.map(|name| (file.with_file_name(format!("{name}.json")), name));
-    let Some((new, other)) = free.find(|(file, _)| !file.exists()) else { return Ok(None) };
-    std::fs::rename(file, &new)
-        .map_err(|e| Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions"))?;
-    // It may have none.
-    drop(std::fs::rename(file.with_extension("png"), new.with_extension("png")));
+    let (new, other) = free.find(|(file, _)| !file.exists())?;
     let missing = agentengine_assets::shown(&missing.name);
     let cause =
         format!("warning: the saved game `{name}` needs the mod `{missing}`, which is not on: it is now `{other}`");
-    Ok(Some(Fault::new(cause).fix("switch the mod on again to go on with it")))
+    Some((new, Fault::new(cause).fix("switch the mod on again to go on with it")))
 }
 
 #[derive(Clone)]
@@ -266,10 +274,10 @@ impl Saves {
                 self.send(name.clone(), false, move || {
                     let bytes = make();
                     #[cfg(feature = "mods")]
-                    let kept = mods.map_or(Ok(None), |on| keep_modded(&file, &own, &on))?;
+                    let old = mods.and_then(|on| modded(&file, &own, &on));
                     #[cfg(not(feature = "mods"))]
-                    let (kept, _) = (None, (mods, own));
-                    Ok(Written { stamp: Some(put(&file, &bytes)?), kept })
+                    let (old, _) = (None, (mods, own));
+                    put(&file, &bytes, old)
                 });
             }
         }
@@ -348,16 +356,26 @@ impl Saves {
         }
         Ok(())
     }
+    /// What is known about one of them. Nobody may have asked for the list yet.
+    fn about(&mut self, name: &str) -> Option<&mut Known> {
+        let name = plain(name);
+        if !self.known.contains_key(&name) {
+            self.settle(true);
+            self.look();
+        }
+        self.known.get_mut(&name)
+    }
+
     /// It could not be loaded. A page tells it from now on, until the file is another one.
     pub fn fail(&mut self, name: &str, cause: &str) {
-        if let Some(known) = self.known.get_mut(&plain(name)) {
+        if let Some(known) = self.about(name) {
             known.saved.fault = cause.into();
         }
     }
 
     /// It was loaded without some of its mods, and this is what it has lost.
     pub fn loaded_without(&mut self, name: &str, omitted: &[String]) {
-        if let Some(known) = self.known.get_mut(&plain(name)) {
+        if let Some(known) = self.about(name) {
             known.saved.fault.clear();
             known.saved.omitted = omitted.to_vec();
         }

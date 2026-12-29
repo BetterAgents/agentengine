@@ -165,13 +165,7 @@ fn start<G: Game>(
         .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
     (session.files.prepare, session.files.made) = (prepare, made);
     #[cfg(feature = "mods")]
-    if session.settings.mods.files
-        && session.player.file().is_none()
-        && !crate::mods::discover(&args.folder(), None).is_empty()
-    {
-        let cause = "warning: the installed mods are off, because nobody has chosen them without a player";
-        session.fault(&Fault::new(cause).fix("give the player who has: `--player .x/saves/player.profile.json`"));
-    }
+    session.tell_unused_mods();
     session.talk();
     if let Some(root) = root {
         session.write_to(root);
@@ -850,7 +844,15 @@ impl<G: Game> Screen<G> {
                 self.host.session.break_off(fault);
             }
         }
+        #[cfg(feature = "mods")]
+        let tick = self.host.session.tick;
         self.advance(held, elapsed)?;
+        #[cfg(feature = "mods")]
+        {
+            let session = &mut self.host.session;
+            let stepped = session.tick != tick;
+            session.pictured(elapsed.as_secs_f64(), stepped);
+        }
         if std::mem::take(&mut self.host.session.played)
             && let Some(socket) = &mut self.socket
         {
@@ -999,23 +1001,12 @@ impl<G: Game> Screen<G> {
             shot.overlays.extend(session.settings.overlays.iter().cloned());
         }
         let speed = self.speed * if self.slow { 0.25 } else { 1. };
-        match &session.broken {
-            Some(fault) if cfg!(feature = "packaged") => {
-                shot.notice = format!("Something went wrong, and the game cannot go on.\n\n{}", fault.cause);
-            }
-            Some(fault) => shot.notice = fault.to_string(),
-            None if held => shot.caption = format!("held at tick {} (F9 goes on, F10 one tick)", session.tick.0),
-            None if speed != 1. => shot.caption = format!("speed {speed}"),
-            None => {}
+        if held && session.broken.is_none() {
+            shot.caption = format!("held at tick {} (F9 goes on, F10 one tick)", session.tick.0);
+        } else if speed != 1. && session.broken.is_none() {
+            shot.caption = format!("speed {speed}");
         }
-        #[cfg(feature = "mods")]
-        if let Some(fault) = session
-            .without_mods
-            .as_ref()
-            .filter(|_| shot.notice.is_empty() && session.tick.0 < 10 * u64::from(agentengine_core::Tick::RATE))
-        {
-            shot.notice = format!("The game runs without mods.\n\n{fault}");
-        }
+        shot.notice = session.notice().unwrap_or_default();
         shot
     }
 
@@ -1054,10 +1045,7 @@ impl<G: Game> Screen<G> {
         let shown = match shown {
             Ok(shown) => shown,
             Err(fault) => {
-                // The state can still be looked at with overlays, or be repaired.
-                self.host.session.motion_history.missed();
-                self.host.session.once(&fault);
-                self.host.session.broken.get_or_insert(fault);
+                self.host.session.has_no_picture(fault);
                 return Ok(());
             }
         };

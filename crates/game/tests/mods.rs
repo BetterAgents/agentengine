@@ -3,7 +3,7 @@
 mod packaged {
     use agentengine_assets::{Assets, Root, cook};
     use agentengine_core::Result;
-    use agentengine_game::mods::{Choice, Selection, discover};
+    use agentengine_game::mods::{Choice, Selection};
     use agentengine_game::{Game, Play, Settings, Start, Step};
     use agentengine_reflect::Reflect;
     use std::fs;
@@ -35,7 +35,9 @@ mod packaged {
         let mods = root.path().join("mods");
         fs::create_dir_all(mods.join("source"))?;
         fs::write(mods.join("source/mod.toml"), b"invalid")?;
-        assert!(discover(root.path(), None).is_empty());
+        let source = Selection { active: vec![Choice::files("source")] };
+        let fault = Play::<Sample>::with_mods(root.path(), 3, None, &source).err().unwrap();
+        assert!(fault.cause.contains("not installed"), "{fault}");
 
         // Make the test input separately from the installed files.
         let input = root.path().join("input");

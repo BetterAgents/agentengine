@@ -22,7 +22,7 @@ impl<G: Game> Host<G> {
             "check" => known(args, verb, &["model"]).and_then(|()| self.check(args["model"].as_str())),
             "scene_text" => self.scene_text(args),
             "spawn" => self.spawn(args),
-            "reload_scenes" => known(args, verb, &[]).map(|()| match self.session.reload_scenes() {
+            "reload_scenes" => known(args, verb, &[]).map(|()| match self.session.reload_all_scenes() {
                 Ok(changes) => json!({"errors": [], "changes": changes}),
                 Err(faults) => json!({"errors": faults, "changes": ""}),
             }),

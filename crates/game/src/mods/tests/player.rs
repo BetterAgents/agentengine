@@ -1,6 +1,6 @@
 //! What a player chooses, how the game starts with it, and what becomes of their saved games.
 use super::*;
-use crate::saves::Saved;
+use crate::saves::{Saved, Saves};
 
 /// A game and the folder of its player.
 struct Home {
@@ -21,11 +21,14 @@ impl Home {
         selected(names).save(self.player.path(), Sample::NAME)
     }
     fn begin(&self) -> Result<Play<Sample>> {
+        self.begin_as()
+    }
+    fn begin_as<G: Game>(&self) -> Result<Play<G>> {
         let player = Player::open(self.player.path().join("player.json"));
-        let session = Session::<Sample>::begin(1, None, self.root.path().into(), player)?;
+        let session = Session::<G>::begin(1, None, self.root.path().into(), player)?;
         let mut play = Play::from_session(session);
         play.host.session.loud = false;
-        play.host.session.saves = crate::saves::shared(crate::saves::Saves::folder(self.player.path().into()));
+        play.host.session.saves = crate::saves::shared(Saves::folder(self.player.path().into()));
         Ok(play)
     }
     fn mark(&self) -> PathBuf {
@@ -33,7 +36,7 @@ impl Home {
     }
 }
 
-fn why(play: &Play<Sample>) -> Option<String> {
+fn why<G: Game>(play: &Play<G>) -> Option<String> {
     play.host.session.without_mods.as_ref().map(Fault::to_string)
 }
 
@@ -68,6 +71,11 @@ fn a_start_that_did_not_last_a_second_leads_to_one_without_mods() -> Result<()> 
     play.step(1);
     assert!(!home.mark().exists());
     play.send("crash".into()).step(1);
+    // Now it is the player who has to know what to do.
+    let notice = play.host.session.notice().unwrap();
+    let file = Selection::path(home.player.path(), Sample::NAME);
+    assert!(notice.contains("stop mid-tick") && notice.contains("`one`"), "{notice}");
+    assert!(notice.contains(&file.display().to_string()), "{notice}");
     drop(play);
     home.begin()?.step(3);
     assert!(!home.mark().exists());
@@ -81,6 +89,92 @@ fn a_start_that_did_not_last_a_second_leads_to_one_without_mods() -> Result<()> 
     let mut test = Play::<Sample>::with_mods(home.root.path(), 1, None, &selected(&["one"]))?;
     test.step(1).send("choose one".into()).step(1);
     assert_eq!(fs::read_dir(home.player.path())?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_mod_that_breaks_a_picture_leads_to_a_start_without_mods() -> Result<()> {
+    /// Its page stops on words that it does not expect.
+    #[derive(Clone, Reflect)]
+    struct Page(String);
+    impl Game for Page {
+        const NAME: &str = "sample";
+        type Command = String;
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn types(types: &mut Types) {
+            Sample::types(types);
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self(start.read("assets/words.txt")?))
+        }
+        fn step(&mut self, _: &mut Step<String>) {}
+        fn ui(&self, _: &mut crate::prelude::Ui, _: &mut Vec<String>) {
+            assert_eq!(self.0, "stock");
+        }
+    }
+    let home = Home::new()?;
+    home.choose(&["one"])?;
+    let mut play = home.begin_as::<Page>()?;
+    let fault = play.host.describe_ui([640, 360], false).unwrap_err();
+    // As the window does it with what it cannot show.
+    play.host.session.has_no_picture(fault);
+    play.step(3);
+    assert_eq!(play.tick().0, 0);
+    drop(play);
+    let mut plain = home.begin_as::<Page>()?;
+    assert!(why(&plain).is_some_and(|why| why.contains("`one`")), "{:?}", why(&plain));
+    plain.host.describe_ui([640, 360], false)?;
+    Ok(())
+}
+
+#[test]
+fn a_game_that_waits_passes_after_ten_seconds_of_pictures() -> Result<()> {
+    let home = Home::new()?;
+    home.choose(&["one"])?;
+    let mut play = home.begin()?;
+    let session = &mut play.host.session;
+    // One picture took very long, and with the others the game went on.
+    session.pictured(1000., false);
+    (0..100).for_each(|_| session.pictured(0.25, true));
+    (0..38).for_each(|_| session.pictured(0.25, false));
+    assert!(home.mark().exists());
+    session.pictured(0.25, false);
+    assert!(!home.mark().exists());
+
+    // The reason for a start without mods goes away in a lobby too.
+    fs::remove_dir_all(home.root.path().join("mods/one"))?;
+    let mut plain = home.begin()?;
+    let session = &mut plain.host.session;
+    assert!(session.notice().unwrap().contains("not installed"));
+    (0..40).for_each(|_| session.pictured(0.25, false));
+    assert!(session.notice().is_none() && session.tick.0 == 0);
+    Ok(())
+}
+
+#[test]
+fn a_run_without_a_player_says_that_it_has_no_mods() -> Result<()> {
+    let home = Home::new()?;
+    let told = |root: &Path| -> Result<usize> {
+        let mut session = Session::<Sample>::begin(1, None, root.into(), Player::default())?;
+        session.tell_unused_mods();
+        let log = session.log(agentengine_core::Tick(0));
+        Ok(log.iter().filter(|(_, line)| line.to_string().contains("without a player")).count())
+    };
+    assert_eq!(told(home.root.path())?, 1);
+    fs::remove_dir_all(home.root.path().join("mods"))?;
+    assert_eq!(told(home.root.path())?, 0);
+    Ok(())
+}
+
+#[test]
+fn a_test_sees_the_tables_of_the_mods_where_it_asks_for_them() -> Result<()> {
+    let home = Home::new()?;
+    write(home.root.path(), "mods/one/tune.add.toml", "rate = 77");
+    let play = Play::<Sample>::with_mods(home.root.path(), 1, None, &selected(&["one"]))?;
+    assert_eq!(play.with_tables(|game| (game.greeting.clone(), RULES.rate)), ("one".into(), 77));
+    assert_ne!(RULES.rate, 77);
     Ok(())
 }
 
@@ -186,6 +280,15 @@ fn an_old_save_with_a_mod_that_is_off_stays_when_its_slot_is_written() -> Result
 
     home.choose(&[])?;
     let mut plain = home.begin()?;
+    // The new one cannot be written, as on a full disk.
+    fs::create_dir(slot("here").with_extension("tmp"))?;
+    plain.send("save".into()).step(1);
+    plain.host.session.look_at_saves(true);
+    assert_eq!(fs::read(slot("here"))?, old);
+    assert_eq!(fs::read(slot("here").with_extension("png"))?, b"its picture");
+    assert!(!other.exists());
+    fs::remove_dir(slot("here").with_extension("tmp"))?;
+
     plain.send("save".into()).step(1);
     plain.host.session.look_at_saves(true);
     assert_eq!(fs::read(&other)?, old);
@@ -200,6 +303,36 @@ fn an_old_save_with_a_mod_that_is_off_stays_when_its_slot_is_written() -> Result
     let mut names: Vec<_> = list.iter().map(|saved: &Saved| saved.name.as_str()).collect();
     names.sort_unstable();
     assert_eq!(names, ["here", "here with mods"]);
+
+    // A name that is just short enough for a file.
+    let mut saves = Saves::folder(tempdir()?.path().into());
+    let name = format!("{}ä{}", "a".repeat(229), "a".repeat(19));
+    for text in [r#"{"file_mods":[{"name":"one"}]}"#, "{}", "{}"] {
+        let saved = Saved { name: name.clone(), ..Saved::default() };
+        saves.write(saved, Box::new(|| text.into()), Some(Vec::new()));
+    }
+    let told = saves.take_faults(true);
+    assert!(matches!(&told[..], [one] if one.cause.contains("with mods")), "{told:?}");
+    assert_eq!(saves.list().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a_page_learns_what_a_load_left_out_even_if_nobody_had_listed_the_saves() -> Result<()> {
+    let home = Home::new()?;
+    home.choose(&["one", "two"])?;
+    home.begin()?.send("save".into()).step(1);
+    home.choose(&["one"])?;
+    let after = |command: &str| -> Result<Saved> {
+        let mut play = home.begin()?;
+        play.send(command.into()).step(1);
+        let list = play.host.session.saves.borrow_mut().list();
+        Ok(list.into_iter().next().unwrap())
+    };
+    let refused = after("load")?;
+    assert!(refused.fault.contains("`two`") && refused.omitted.is_empty(), "{refused:?}");
+    let loaded = after("recover")?;
+    assert!(loaded.fault.is_empty() && loaded.omitted.iter().any(|one| one.contains("two")), "{loaded:?}");
     Ok(())
 }
 

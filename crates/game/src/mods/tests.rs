@@ -40,6 +40,11 @@ fn selected(names: &[&str]) -> Selection {
     Selection { active: names.iter().map(|name| Choice::files(*name)).collect() }
 }
 
+/// What the page of a player lists who has chosen nothing.
+fn found(root: &Path, player: Option<&Path>) -> Vec<Listed> {
+    Choosing::new(root, player, "sample", allow(), Selection::default()).list()
+}
+
 fn allow() -> Mods {
     Mods { files: true, version: "1.5.0", ..Mods::off() }
 }
@@ -185,13 +190,11 @@ fn three(root: &Path) -> Selection {
     write(&second, "assets/tune.add.toml", "rate = 4");
     write(&second, "assets/cost.add.toml", "extra = 18");
     write(&second, "assets/sounds/pop.wav", crate::sound::wav(8000, &[8; 80]));
-    let last = install(root, "gold", "after = ['red']\n[settings]\nsize = 4");
+    let last = install(root, "gold", "after = ['red']");
     write(&last, "scenes/main.add.toml", "entities.pen.ink.amount = 17");
     write(&last, "sounds/tap-3.wav", crate::sound::wav(8000, &[9; 64]));
     write(&last, "words.txt", "last");
-    let mut choices = selected(&["gold", "red", "blue"]);
-    choices.active[0].settings.insert("size".into(), json!(7));
-    choices
+    selected(&["gold", "red", "blue"])
 }
 
 #[test]
@@ -201,7 +204,7 @@ fn three_layers_are_in_place_before_the_first_scene_and_step() -> Result<()> {
     let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
     let ids = play.file_mods();
     assert_eq!(ids.iter().map(|id| id.name.as_str()).collect::<Vec<_>>(), ["blue", "red", "gold"]);
-    assert_eq!(play.active_mods()[2].settings["size"], 7);
+    assert_eq!(play.active_mods()[0].manifest.about, "First");
     assert_eq!(play.game().greeting, "last");
     assert!(play.game().world.find("spare").is_none());
     assert_eq!(ink(&play, "pen").amount, 17);
@@ -441,12 +444,12 @@ fn an_edit_during_validation_is_seen_even_when_the_watcher_starts_later() -> Res
     write(&layer, "tune.add.toml", "rate = 3");
     let choices = selected(&["edit"]);
     let layers = choices.resolve(root.path(), None, "sample", allow())?;
-    let next = layers.reread()?;
+    let next = layers.reread(false)?;
     write(&layer, "tune.add.toml", "rate = 111");
     let mut watch = next.watch(root.path());
     assert!(watch.changed());
     assert!(!watch.changed());
-    let again = next.reread()?;
+    let again = next.reread(false)?;
     assert_ne!(again.digest(), next.digest());
     assert!(!again.watch(root.path()).changed());
     write(&layer, "mod.toml", declaration("edit", "about = 'new'"));
@@ -1898,7 +1901,7 @@ fn no_choice_ignores_even_broken_installs_and_preserves_an_old_save() -> Result<
     assert_eq!(same.hash(), hash);
     assert!(same.load_without_missing_mods(&bytes)?.is_empty());
     assert!(same.active_mods().is_empty());
-    assert_eq!(discover(root.path(), None).iter().filter(|found| found.is_err()).count(), 2);
+    assert_eq!(found(root.path(), None).iter().filter(|one| !one.fault.is_empty()).count(), 2);
     Ok(())
 }
 
@@ -1908,18 +1911,16 @@ fn player_choices_are_per_game_and_loaded_before_start() -> Result<()> {
     stock(root.path());
     let first = install(root.path(), "one", "");
     write(&first, "words.txt", "one");
-    let two = install(player.path(), "two", "after = ['one']\n[settings]\nperiod = 5");
+    let two = install(player.path(), "two", "after = ['one']");
     write(&two, "words.txt", "two");
     assert_eq!(Selection::load(player.path(), "sample")?, Selection::default());
-    let mut choices = selected(&["two", "one"]);
-    choices.active[0].settings.insert("period".into(), json!(8));
+    let choices = selected(&["two", "one"]);
     choices.save(player.path(), Sample::NAME)?;
     assert_eq!(Selection::load(player.path(), Sample::NAME)?, choices);
     assert_eq!(Selection::load(player.path(), "another")?, Selection::default());
     let open = || Player::open(player.path().join("player.json"));
     let mut play = Play::from_session(Session::<Sample>::begin(1, None, root.path().into(), open())?);
     assert_eq!(play.game().greeting, "two");
-    assert_eq!(play.active_mods()[1].settings["period"], 8);
     Selection::default().save(player.path(), Sample::NAME)?;
     play.step(1);
     assert_eq!(play.file_mods().len(), 2);
@@ -1942,13 +1943,13 @@ fn one_broken_mod_does_not_hide_the_others() -> Result<()> {
     write(root.path(), "mods/bad name.mod", "bad");
     install(root.path(), "Twice", "");
     install(player.path(), "twice", "");
-    let found = discover(root.path(), Some(player.path()));
-    let names: Vec<_> = found.iter().flatten().map(|one| one.manifest.name.as_str()).collect();
-    assert_eq!(names, ["good", "own"]);
-    let faults: Vec<_> = found.iter().filter_map(|one| one.as_ref().err()).collect();
+    let (faults, usable): (Vec<_>, Vec<_>) =
+        found(root.path(), Some(player.path())).into_iter().partition(|one| !one.fault.is_empty());
+    assert_eq!(usable.iter().map(|one| one.name.as_str()).collect::<Vec<_>>(), ["good", "own"]);
+    let faults: Vec<_> = faults.into_iter().map(|one| one.fault).collect();
     assert_eq!(faults.len(), 5, "{faults:?}");
     for file in ["broken.mod", "torn", "other-name", "bad name.mod", "wice"] {
-        assert!(faults.iter().any(|fault| fault.file.contains(file) && !fault.fix.is_empty()), "{file}: {faults:?}");
+        assert!(faults.iter().any(|fault| fault.contains(file) && fault.contains("fix")), "{file}: {faults:?}");
     }
     let open = |name| selected(&[name]).resolve(root.path(), Some(player.path()), "sample", allow());
     assert_eq!(open("good")?.active().count(), 1);
@@ -1956,8 +1957,9 @@ fn one_broken_mod_does_not_hide_the_others() -> Result<()> {
     // One of the two places is no directory.
     let odd = tempdir()?;
     write(odd.path(), "mods", "a file");
-    let found = discover(odd.path(), Some(player.path()));
-    assert!(matches!(&found[..], [Err(_), Ok(_), Ok(_)]), "{found:?}");
+    let all = found(odd.path(), Some(player.path()));
+    assert_eq!(all.iter().map(|one| one.fault.is_empty()).collect::<Vec<_>>(), [true, true, false], "{all:?}");
+    assert!(all[2].fault.contains("expected a mods directory"), "{all:?}");
     assert!(selected(&["own"]).resolve(odd.path(), Some(player.path()), "sample", allow()).is_ok());
     let fault = text_failure(selected(&["good"]).resolve(odd.path(), Some(player.path()), "sample", allow()));
     assert!(fault.contains("expected a mods directory"), "{fault}");
@@ -2055,12 +2057,11 @@ fn words_of_a_stranger_are_shown_without_hidden_characters() -> Result<()> {
     let text = "about = \"One\\u202e line\\nand\\u001b[2J another\"\nauthor = \"A\\u200bnn\"";
     let manifest = Manifest::parse(&declaration("m", text))?;
     assert_eq!((manifest.about.as_str(), manifest.author.as_str()), ("One line\nand[2J another", "Ann"));
-    assert!(Manifest::parse(&declaration("m", "[settings]\n\"co\\u200blor\" = 1")).is_err());
     assert!(Manifest::parse(&declaration("m", "").replace("'sample'", "\"sam\\u200bple\"")).is_err());
     let root = tempdir()?;
     write(root.path(), "mods/m/mod.toml", declaration("m", "\"\\u001b[2J\" = 1"));
-    let [Err(fault)] = &discover(root.path(), None)[..] else { panic!("expected a fault") };
-    assert!(!fault.to_string().contains('\u{1b}'), "{fault:?}");
+    let [Listed { fault, .. }] = &found(root.path(), None)[..] else { panic!("expected a fault") };
+    assert!(!fault.is_empty() && !fault.contains('\u{1b}'), "{fault:?}");
     Ok(())
 }
 
@@ -2091,7 +2092,7 @@ fn dependencies_have_a_stable_order_and_an_ordered_identity() -> Result<()> {
 }
 
 #[test]
-fn game_versions_names_and_settings_are_checked() -> Result<()> {
+fn game_versions_and_names_are_checked() -> Result<()> {
     let valid = Manifest::parse(&declaration("m", "after = ['first']"))?;
     valid.accepts("sample", "1.4.0")?;
     for (game, version) in [("other", "1.4.0"), ("sample", ""), ("sample", "1.3.0"), ("sample", "2.0.0")] {
@@ -2106,25 +2107,22 @@ fn game_versions_names_and_settings_are_checked() -> Result<()> {
         assert!(Manifest::parse(&declaration("m", extra)).is_err(), "{extra}");
     }
     // A mod for a later version is refused, and not loaded in part.
-    assert!(text_failure(Manifest::parse(&declaration("m", "[code]\nfile='go.wasm'"))).contains("`code`"));
+    for (table, line) in [("code", "file='go.wasm'"), ("settings", "size=2")] {
+        let fault = text_failure(Manifest::parse(&declaration("m", &format!("[{table}]\n{line}"))));
+        assert!(fault.contains(&format!("`{table}`")), "{fault}");
+    }
     assert!(Manifest::parse(&" ".repeat(package::MANIFEST + 1)).is_err());
     assert!(Manifest::parse(&declaration("m", "").replace("1.2.3", "bad")).is_err());
     assert!(Manifest::parse(&declaration("m", "").replace("1.4", "bad")).is_err());
     let root = tempdir()?;
-    let layer = install(root.path(), "sized", "author = 'test'\n[settings]\nsize = 2");
+    let layer = install(root.path(), "sized", "author = 'test'");
     write(&layer, "words.txt", "file");
-    let found = discover(root.path(), None);
-    assert_eq!(found[0].as_ref().unwrap().manifest.author, "test");
-    let mut choices = selected(&["sized"]);
+    assert_eq!(found(root.path(), None)[0].manifest.as_ref().unwrap().author, "test");
+    let choices = selected(&["sized"]);
     let open = |choices: &Selection, rights| choices.resolve(root.path(), None, "sample", rights);
     assert!(open(&choices, Mods::off()).is_err());
     let files = open(&choices, allow())?;
     assert_eq!(files.active().count(), 1);
-    choices.active[0].settings.insert("size".into(), json!("no"));
-    assert!(open(&choices, allow()).is_err());
-    choices.active[0].settings.clear();
-    choices.active[0].settings.insert("rights".into(), json!(true));
-    assert!(open(&choices, allow()).is_err());
     Ok(())
 }
 
@@ -2165,10 +2163,11 @@ fn a_folder_and_its_pack_are_the_same_layer() -> Result<()> {
     assert_eq!(assets.list(Kind::Text, ""), ["scenes/main.add.toml", "words.txt"]);
     assert_eq!(assets.get::<agentengine_assets::Sound>("sounds/note.wav")?.frames, 64);
     assert_eq!(assets.get::<agentengine_assets::Sound>("sounds/keys/c4.wav")?.frames, 32);
-    let found = discover(root.path(), Some(player.path()));
-    assert_eq!(found[0].as_ref().unwrap().manifest.name, "mixed");
-    let [Err(twice)] = &discover(source.path(), Some(player.path()))[..] else { panic!("expected one fault") };
-    assert!(twice.cause.contains("two installations"));
+    assert!(
+        matches!(&found(root.path(), Some(player.path()))[..], [one] if one.name == "mixed" && one.fault.is_empty())
+    );
+    let [twice] = &found(source.path(), Some(player.path()))[..] else { panic!("expected one fault") };
+    assert!(twice.fault.contains("two installations"));
     assert!(choices.resolve(source.path(), Some(player.path()), "sample", allow()).is_err());
     choices.save(player.path(), Sample::NAME)?;
     let p = Player::open(player.path().join("player.json"));
@@ -2190,7 +2189,7 @@ fn discovery_does_not_cook_unselected_sources_and_ambiguous_installs_fail() -> R
     write(&folder, "large.png", "bad image");
     let choices = selected(&["off"]);
     let open = || choices.resolve(root.path(), None, "sample", allow());
-    assert!(matches!(&discover(root.path(), None)[..], [Ok(_)]));
+    assert!(matches!(&found(root.path(), None)[..], [one] if one.fault.is_empty()));
     assert!(text_failure(open()).contains("large.png"));
     let good = install(root.path(), "on", "");
     write(&good, "words.txt", "ok");
@@ -2209,7 +2208,7 @@ fn discovery_does_not_cook_unselected_sources_and_ambiguous_installs_fail() -> R
 
 fn example_pack() -> Result<Vec<u8>> {
     let root = tempdir()?;
-    let folder = install(root.path(), "test", "[settings]\ncolor = 'blue'");
+    let folder = install(root.path(), "test", "about = 'blue'");
     write(&folder, "sounds/test.wav", crate::sound::wav(8000, &[5; 80]));
     write(&folder, "scenes/main.toml", "[entities.thing]\nink.amount = 14");
     let dest = root.path().join("test.mod");
