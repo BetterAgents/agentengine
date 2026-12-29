@@ -1,0 +1,396 @@
+use super::*;
+use crate::{Rig, mannequin, space};
+use agentengine_assets::Motion;
+use agentengine_core::{Quat, Vec3};
+use std::fmt::Write;
+
+fn recording(frames: usize, row: impl Fn(usize) -> (f32, f32, f32)) -> String {
+    let mut text = String::from(
+        "HIERARCHY\nROOT Hips { OFFSET 0 0 0\nCHANNELS 6 Xposition Yposition Zposition Zrotation Xrotation Yrotation\n",
+    );
+    for (side, x) in [("Left", -10), ("Right", 10)] {
+        writeln!(
+            text,
+            "JOINT {side}Hip {{ OFFSET {x} 0 0 CHANNELS 0
+JOINT {side}Knee {{ OFFSET 0 -40 0 CHANNELS 0
+JOINT {side}Ankle {{ OFFSET 0 -40 0 CHANNELS 0
+JOINT {side}Toe {{ OFFSET 0 -5 -12 CHANNELS 0 End Site {{ OFFSET 0 0 -5 }} }} }} }} }}"
+        )
+        .unwrap();
+    }
+    writeln!(text, "}}\nMOTION\nFrames: {frames}\nFrame Time: 0.03333333333333").unwrap();
+    for i in 0..frames {
+        let (x, z, yaw) = row(i);
+        writeln!(text, "{x} 90 {z} 0 0 {yaw}").unwrap();
+    }
+    text
+}
+
+fn walk() -> String {
+    recording(81, |i| (0.0, -160.0 * (i.min(60) as f32 / HZ), 0.0))
+}
+
+fn bvh(text: &str, options: &str) -> Result<(Vec<u8>, String)> {
+    make("motions/steps.toml", &format!("from = [\"walk.bvh\"]\n{options}"), |file| {
+        Ok(vec![Input::Bvh { name: file.into(), text: text.into() }])
+    })
+}
+
+fn figure(table: &str) -> Result<(Vec<u8>, String)> {
+    let model = Arc::new(mannequin().clone());
+    make("motions/steps.toml", table, |source| {
+        let (name, clip) = source.split_once('#').unwrap();
+        Ok(vec![Input::Model { name: name.into(), model: model.clone(), clip: clip.into(), blob: String::new() }])
+    })
+}
+
+#[test]
+fn recording_is_in_place_and_the_file_repeats() {
+    let text = walk();
+    let cooked = bvh(&text, "mirror = true").unwrap();
+    assert_eq!(cooked, bvh(&text, "mirror = true").unwrap());
+    let (bytes, report) = cooked;
+    let different = bvh(&(text + "\n"), "mirror = true").unwrap().0;
+    assert_ne!(bytes[8..40], different[8..40]);
+    assert_eq!(Motion::payload("steps", &bytes).unwrap(), Motion::payload("steps", &different).unwrap());
+    let db = Motions::read("steps", &bytes).unwrap();
+    assert_eq!((db.clips.len(), db.frames.len(), db.feel), (2, 162, 0.5));
+    assert!(report.contains("1.6 m/s") && report.contains("100.0%  walk.bvh") && report.contains("--"), "{report}");
+    let rig = Rig::of(mannequin());
+    let hips = rig.skeleton.find("hips").unwrap();
+    for (id, clip) in db.clips.iter().enumerate() {
+        let frames = &db.frames[id * 81..][..81];
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!((f.clip, f.index, f.last), (id as u16, i as u32, i >= 49));
+        }
+        let p = rig.sample(clip, 1.0).position(&rig.skeleton, hips);
+        assert!(p.z.abs() < 1e-4 && (frames[30].root.z + 1.6).abs() < 1e-4, "{p:?} {:?}", frames[30]);
+        assert_eq!(frames[30].planted, [false; 2]);
+        assert_eq!(frames[78].planted, [true; 2]);
+        assert_eq!(clip.events.len(), 1);
+        assert_eq!(clip.events[0].name, "footstep");
+    }
+}
+
+#[test]
+fn heading_crosses_pi_and_mirroring_swaps_the_feet() {
+    let text = recording(70, |i| (i as f32 * 2.0, 0.0, 150.0 + i as f32));
+    let bytes = bvh(&text, "mirror = true").unwrap().0;
+    let db = Motions::read("steps", &bytes).unwrap();
+    assert!(db.frames[45].yaw > std::f32::consts::PI);
+    for (i, f) in db.frames[..70].iter().enumerate() {
+        let other = db.frames[i + 70];
+        assert_eq!(other.root.x, -f.root.x);
+        assert_eq!(other.yaw, -f.yaw);
+        assert_eq!(other.planted, [f.planted[1], f.planted[0]]);
+    }
+    let raw = |row: usize, k: usize| db.scale[k][0] + db.scale[k][1] * f32::from(db.features[row][k]) / 4096.;
+    for k in [0, 3, 6, 9] {
+        let pair = if k % 6 == 0 { k + 3 } else { k - 3 };
+        assert!((raw(30, k) + raw(100, pair)).abs() < 0.001);
+    }
+    assert!(raw(30, 21) < 0. && raw(30, 22) < 0.);
+}
+
+#[test]
+fn loops_have_three_rounds_and_a_searchable_stop() {
+    let table = "from = [\"mannequin#walk\"]\nfeel = 0.7\n[loops]\nturns = [0, 60, 60]\nspeeds = [1.0, 1.25]";
+    let db = Motions::read("steps", &figure(table).unwrap().0).unwrap();
+    assert_eq!(db.clips.len(), 4);
+    assert_eq!(db.feel, 0.7);
+    let rig = Rig::of(mannequin());
+    let cycle = rig.clip("walk").unwrap().length * HZ;
+    let pace = rig.pace("walk").unwrap();
+    for (j, clip) in db.clips.iter().enumerate() {
+        let factor = if j % 2 == 0 { 1.0 } else { 1.25 };
+        let step = (0.5 * cycle / factor).round() as usize;
+        let n = (3. * cycle / factor).round() as usize + 2 * step + 33;
+        let take: Vec<_> = db.frames.iter().filter(|f| f.clip == j as u16).collect();
+        assert_eq!(take.len(), n, "{}", clip.name);
+        assert!(!take[n - 33].last && take[n - 32].last);
+        assert_eq!(take[n - 33].root, take[n - 1].root);
+        let speed = |i: usize| space::length(take[i + 1].root - take[i].root) * HZ;
+        assert!(speed(0) < speed(step) * 0.1);
+        assert!((speed(step) - pace * factor).abs() < 0.001);
+        let angle = take[step + 1].yaw - take[step].yaw;
+        let degrees = if j < 2 { 0.0 } else { 60.0 };
+        assert!((angle.to_degrees() * HZ - degrees).abs() < 0.001);
+    }
+}
+
+#[test]
+fn the_set_can_name_a_short_clip_without_variations() {
+    let bytes = figure("from = [\"mannequin#idle\", \"mannequin#walk\", \"mannequin#run\"]").unwrap().0;
+    let db = Motions::read("steps", &bytes).unwrap();
+    assert_eq!(db.clips.len(), 3);
+    for clip in 0..3 {
+        assert!(db.frames.iter().any(|f| f.clip == clip && !f.last));
+    }
+}
+
+#[test]
+fn bvh_channels_follow_the_order_in_the_file() {
+    let text = recording(33, |_| (0., 0., 0.)).replace(" 0 0 0\n", " 90 90 0\n");
+    let source = bvh::read(&text, 0.9).unwrap();
+    let p = source.sample(&source.clips[0], 0.);
+    let angle = std::f64::consts::FRAC_PI_2;
+    let turn = Quat::from_axis_angle(Vec3::BACK, angle) * Quat::from_axis_angle(Vec3::RIGHT, angle);
+    let from = space::turn(p.bones[0].rotation, Vec3::FORWARD);
+    assert!(space::length(from - space::turn(turn, Vec3::FORWARD)) < 1e-4);
+}
+#[test]
+fn errors_in_recordings_point_at_the_bad_row() {
+    let good = walk();
+    let line = good.lines().position(|s| s.starts_with("Frame Time:")).unwrap() as u32 + 2;
+    for (bad, expected) in [
+        (good.replace("Xrotation", "Xrotaton"), 3),
+        (good.replace("Xposition", "Zposition"), 3),
+        (good.replace("CHANNELS 6", "CHANNELS 7"), 3),
+        (good.replace("LeftKnee", "LeftHip"), 5),
+        (good.replace("Frames: 81", "Frames: 1000000"), line - 2),
+        (good.replace("0.03333333333333", "0"), line - 1),
+        (good.replace("0.03333333333333", "100"), line - 1),
+        (good.replacen(" 90 ", " NaN ", 1), line),
+        (good.replacen(" 90 ", " ", 1), line),
+        (good.replacen(" 90 ", " 90 0 ", 1), line),
+        (format!("{good}0 0 0 0 0 0\n"), line + 81),
+    ] {
+        let error = bvh(&bad, "").unwrap_err();
+        assert_eq!(error.file, "walk.bvh");
+        assert_eq!(error.line, expected, "{error:?}");
+        assert!(!error.fix.is_empty());
+    }
+    let mut deep = "HIERARCHY ROOT Hips { OFFSET 0 0 0 CHANNELS 0".to_string();
+    for i in 0..65 {
+        writeln!(deep, " JOINT b{i} {{ OFFSET 0 0 0 CHANNELS 0").unwrap();
+    }
+    let fault = bvh(&deep, "").unwrap_err();
+    assert!(fault.fix.contains("64 levels"), "{fault:?}");
+    let mut wide = "HIERARCHY ROOT Hips { OFFSET 0 0 0 CHANNELS 0".to_string();
+    for i in 0..256 {
+        writeln!(wide, " JOINT b{i} {{ OFFSET 0 0 0 CHANNELS 0 }}").unwrap();
+    }
+    assert!(bvh(&wide, "").unwrap_err().fix.contains("256 joints"));
+}
+
+#[test]
+fn bad_recipes_and_missing_clips_offer_repairs() {
+    let table = "from = [\"mannequin#walk\"]";
+    for option in [
+        "miror = true",
+        "feel = -0.1",
+        "feel = 1.1",
+        "feel = nan",
+        "feel = inf",
+        "[loops]\nspeeds = [0]",
+        "[loops]\nturns = [6000]",
+        "[loops]\nspeed = [1]",
+    ] {
+        let problem = figure(&format!("{table}\n{option}")).unwrap_err();
+        assert_eq!(problem.file, "motions/steps.toml");
+        assert!(!problem.fix.is_empty() && problem.line != 0, "{option} {problem:?}");
+    }
+    for value in ["", "from = []", "from = [\"\"]"] {
+        let fault = figure(value).unwrap_err();
+        assert!(!fault.cause.is_empty() && !fault.fix.is_empty());
+    }
+    let fault = figure("from = [\"mannequin#wlak\"]").unwrap_err();
+    assert!(fault.fix.contains("walk"), "{fault:?}");
+    let fault = make("motions/steps.toml", table, |_| Ok(Vec::new())).unwrap_err();
+    assert!(fault.cause.contains("mannequin#walk"));
+}
+
+#[test]
+fn groups_keep_one_scale_and_both_sizes_of_box_cover_their_rows() {
+    let mut set = Motions::default();
+    let mut rows = vec![[0.0; 27]; 130];
+    for (i, row) in rows[..128].iter_mut().enumerate() {
+        row.fill(if i % 2 == 0 { 1.0 } else { -1.0 });
+    }
+    rows[128][6] = 1000.0;
+    rows[129][6] = -1000.0;
+    features::index(&rows, &mut set);
+    assert_eq!(set.features[128][6], i16::MAX);
+    assert_eq!(set.features[129][6], i16::MIN);
+    assert!(set.features.iter().all(|row| row[27..] == [0; 5]));
+    let base = set.scale[15][1];
+    assert_eq!(set.scale[0][1], base / 0.75);
+    assert_eq!(set.scale[21][1], base / 1.5);
+    assert_eq!(set.scale[6], set.scale[11]);
+    for (n, boxes) in [(16, &set.small), (64, &set.large)] {
+        assert_eq!(boxes.len(), rows.len().div_ceil(n));
+        for (chunk, bounds) in set.features.chunks(n).zip(boxes) {
+            for axis in 0..32 {
+                assert_eq!(bounds[0][axis], chunk.iter().map(|v| v[axis]).min().unwrap());
+                assert_eq!(bounds[1][axis], chunk.iter().map(|v| v[axis]).max().unwrap());
+            }
+        }
+    }
+}
+
+#[test]
+fn broken_counts_indices_bounds_and_numbers_are_refused() {
+    // Renew the checksum so each case still exercises the table decoder.
+    let mut bytes = bvh(&walk(), "").unwrap().0;
+    bytes.truncate(bytes.len() - Motion::TRAILER);
+    let n = 81usize;
+    let boxes = bytes.len() - 220 - 128 * (n.div_ceil(16) + n.div_ceil(64));
+    let features = boxes - n * 64;
+    let frames = features - n * 23;
+    let length = 44 + "walk.bvh".len();
+    let check = |bad: &[u8]| {
+        let mut bytes = bad.to_owned();
+        bytes.extend(Motion::checksum(bad));
+        let fault = Motions::read("motions/steps.motion", &bytes).unwrap_err();
+        assert_eq!(fault.fix, "cook again with `agentengine motions steps`");
+    };
+    for cut in [0, 8, 39, 40, 41, 42, length, frames + 3, features, boxes, bytes.len() - 1] {
+        check(&bytes[..cut]);
+    }
+    for (offset, value) in [
+        (40, 0),
+        (44, 255),
+        (length + 3, 255),
+        (frames, 1),
+        (frames + 2, 2),
+        (frames + 6, 4),
+        (features + 54, 1),
+        (boxes, bytes[boxes] ^ 1),
+    ] {
+        let mut bad = bytes.clone();
+        bad[offset] = value;
+        check(&bad);
+    }
+    for (offset, value) in
+        [(frames + 7, f32::INFINITY), (bytes.len() - 220, f32::NAN), (bytes.len() - 8, 0.0), (bytes.len() - 4, 1.1)]
+    {
+        let mut bad = bytes.clone();
+        bad[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        check(&bad);
+    }
+    let mut extra = bytes;
+    extra.push(0);
+    check(&extra);
+}
+
+#[test]
+fn ground_distance_is_independent_of_the_height_of_the_skeleton() {
+    let text = walk().replacen("OFFSET 0 0 0", "OFFSET 0 90 0", 1).replace(" 90 -", " 0 -");
+    let set = Motions::read("steps", &bvh(&text, "").unwrap().0).unwrap();
+    assert!((set.frames[30].root.z + 1.6).abs() < 0.001);
+}
+
+#[test]
+fn a_recording_which_comes_back_is_not_an_in_place_loop() {
+    let text = recording(90, |i| (0., -(i.min(89 - i) as f32) * 3., 0.));
+    let body = Body::new().unwrap();
+    let rig = bvh::read(&text, body.rig.skeleton.rest.bones[body.hips].position.y).unwrap();
+    let rules = Loops { turns: vec![90.], speeds: vec![0.85] };
+    let take = body.model(&rig, "recording", Some((&rules, &Model::default()))).unwrap();
+    assert_eq!(take.variants.len(), 1);
+    let samples = body.sample(&take, take.variants[0], LIMIT).unwrap();
+    assert_eq!(samples.len(), 90);
+    assert!(samples[45].root.z < -1.);
+}
+
+#[test]
+fn feet_speeds_are_measured_before_turning_into_the_figures_axes() {
+    let body = Body::new().unwrap();
+    let samples: Vec<_> = (0..33)
+        .map(|i| {
+            let yaw = (90.0 + 9.0 * i as f32).to_radians();
+            let root = Vec3::LEFT * (i as f64 / HZ as f64);
+            let pinned = features::turn(Vec3::LEFT - root, -yaw);
+            Sample { root, yaw, pose: body.rig.skeleton.rest.clone(), local: [pinned, Vec3::RIGHT, Vec3::UP] }
+        })
+        .collect();
+    let (mut frames, mut rows) = (Vec::new(), Vec::new());
+    features::add(&samples, 0, &mut frames, &mut rows);
+    assert!(frames[0].planted[0] && !frames[0].planted[1]);
+    assert!(rows[0][6..9].iter().all(|v| v.abs() < 1e-4));
+    let want = [0., 0., -1., 0., -1. / 3., 0., -2. / 3., 0., -1., -1., 0., 0., 1., 1., 0.];
+    for (&x, y) in rows[0][12..].iter().zip(want) {
+        assert!((x - y).abs() < 1e-4, "{x} should be {y}");
+    }
+}
+
+#[test]
+fn the_one_hour_limit_includes_the_mirror_and_every_made_round() {
+    let table = "from = [\"mannequin#walk\"]\nmirror = true\n[loops]\nspeeds = [0.002]";
+    let fault = figure(table).unwrap_err();
+    assert!(fault.cause.contains("60 minutes") && fault.fix.contains("fewer"));
+}
+
+fn clip_with_events(seconds: f32, distance: f32, events: &[(f32, &str)]) -> Motions {
+    use agentengine_assets::{Interpolation, Path};
+    let mut cook = Cook::new().unwrap();
+    let mut rig = cook.body.rig.clone();
+    let hips = cook.body.hips;
+    let y = rig.skeleton.rest.bones[hips].position.y;
+    let mut clip = crate::Clip::empty("step", seconds);
+    clip.push(vec![0.0, seconds], hips, Path::Translation, Interpolation::Linear, &[0., y, 0., 0., y, -distance], 3);
+    clip.events = events.iter().map(|&(time, name)| crate::Event { time, name: name.into() }).collect();
+    rig.add_clip(clip);
+    let take = cook.body.model(&rig, "step", None).unwrap();
+    cook.add("steps.glb", "steps.glb#step", &take, false).unwrap();
+    features::index(&cook.rows, &mut cook.set);
+    Motions::read("steps", &cook.writer.finish(&cook.set, &[0; 32])).unwrap()
+}
+
+#[test]
+fn a_marker_after_the_last_rounded_sample_lands_on_that_sample() {
+    let db = clip_with_events(2.01, 2.0, &[(2.005, "end"), (2.01, "done")]);
+    let clip = &db.clips[0];
+    assert_eq!(clip.length, 2.0);
+    let end: Vec<_> = clip.events.iter().filter(|e| e.time == clip.length).map(|e| e.name.as_str()).collect();
+    assert_eq!(end, ["end", "done"]);
+}
+
+#[test]
+fn every_phase_of_an_in_place_loop_can_start_a_match() {
+    for steps in [1, 15, 31, 32, 33, 34, 60] {
+        let db = clip_with_events(steps as f32 / HZ, 0.0, &[]);
+        assert_eq!(db.frames.len(), steps + 1 + 32);
+        assert_eq!(db.frames.iter().filter(|f| !f.last).count(), steps + 1);
+    }
+}
+
+#[test]
+fn short_loops_repeat_authored_events_through_the_sampled_look_ahead() {
+    let db = clip_with_events(0.5, 0.0, &[(0.1, "call"), (0.2, "footstep")]);
+    let clip = &db.clips[0];
+    assert_eq!(db.frames.len(), 48);
+    assert_eq!(clip.events.len(), 6);
+    for (i, pair) in clip.events.chunks_exact(2).enumerate() {
+        assert_eq!((&*pair[0].name, &*pair[1].name), ("call", "footstep"));
+        assert!((pair[0].time - (i as f32 * 0.5 + 0.1)).abs() < 1e-6);
+        assert!((pair[1].time - (i as f32 * 0.5 + 0.2)).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn loop_markers_follow_the_ramps_and_stop_before_the_idle_tail() {
+    let body = Body::new().unwrap();
+    let mut take = body.model(&body.rig, "walk", Some((&Loops::default(), mannequin()))).unwrap();
+    let variant = take.variants[0];
+    let samples = body.sample(&take, variant, LIMIT).unwrap();
+    let mut frames = vec![Frame::default(); samples.len()];
+    // Also provide a contact which would otherwise produce an extra footstep.
+    frames[2].planted[0] = true;
+    take.clip.events = vec![
+        crate::Event { time: take.clip.length * 0.25, name: "footstep".into() },
+        crate::Event { time: take.clip.length * 0.75, name: "call".into() },
+    ];
+    let mut events = Vec::new();
+    variant
+        .events(&take, &frames, |time, name| {
+            events.push((time, name));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(events.len(), 8);
+    for (i, &(time, name)) in events.iter().enumerate() {
+        assert_eq!(name, if i % 2 == 0 { "call" } else { "footstep" });
+        assert!(time > 0. && time < (frames.len() - 33) as f32 / HZ);
+    }
+}
