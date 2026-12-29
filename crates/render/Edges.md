@@ -110,14 +110,31 @@ that view before `finish_loading`. Keep the token from `Renderer::recorded_motio
 recording another view and call `presented` only after successful submission and presentation.
 A missed frame, resize, camera change, cut or load restarts the sequence. Set `Temporal::cut`
 on a discontinuity and `seconds` to the elapsed time. Inspect `Renderer::upscale` for the
-actual method and sample count, and `take_upscale_warning` for a backend failure.
+method and sample count. Without the card, the memory or the build for a method, `used` is None,
+the picture is only enlarged from its one sample, and `take_upscale_warning` says why once. Leave
+out `temporal` from then on for four samples. A window that can grow beyond its limit later needs
+both kinds of view loaded, the temporal one at any small size.
 
 The camera shifts by a fraction of a scene pixel. Motion excludes that shift. Built-in surface
 maps sample one mip level finer, including cutouts. The resolver reads linear colour, reversed
-depth, motion and a mask for blending after transparency. The lens, focus, motion blur and bloom
-use the display dimensions. There is no sharpening pass. Four writable textures per compute
+depth, motion and [two masks](Motion.md#reading-a-pixel). The lens, focus, motion blur and bloom
+use the display dimensions. Four writable textures per compute
 stage suffice. Cards without texture atomics use a storage buffer for previous depth and copy
 its padded rows to a texture before depth clipping.
+
+These choices came from two scenes at 360 to 540 lines, with the mean error of 255 against 16 samples:
+
+- **Masks.** The past is rejected only where it was hidden for a whole pixel around, FSR keeps a
+  tenth of it even there, and locks on thin lines only fear what blends. Before, rails and leaves
+  never settled. A still yard fell from 2.75 to below 1.2.
+- **Rounding.** Some cards cut off what a half cannot hold. The history lost light in every picture.
+  A still hall fell from 1.77 to 1.42.
+- **Exposure.** FSR gets that of the picture, so the result does not depend on how bright the world is.
+- **Mip levels.** One finer. On a floor with fine grain it had 3.73, none 4.40, and more changed nothing.
+- **No sharpening.** At half strength the yard rose from 0.97 to 1.20 and shimmered more.
+
+Four samples enlarged in space have 1.37 in the hall and 1.28 in the yard. In a moving view of the
+hall they stay ahead, with 1.37 against 1.97, and FSR takes longer on the card.
 
 ## Earlier smoothing experiments
 
