@@ -13,7 +13,7 @@ const MS: i64 = RATE as i64 / 1000;
 // Between worker steps the device can take a whole 1024-frame callback
 // plus the end of a shorter block. Refill before it can empty the ring.
 const CALLBACK: usize = 1024;
-const RESERVE: usize = CALLBACK + STEP as usize;
+pub(super) const RESERVE: usize = CALLBACK + STEP as usize;
 const INPUT: usize = 64;
 const QUEUE: usize = 16;
 const FILL: u8 = 5;
@@ -72,6 +72,11 @@ impl Listener {
 
     /// One 10 ms step. Incoming work is capped even if the line never empties.
     pub fn step(&mut self, line: &dyn Line, ear: &mut dyn Ear) {
+        self.receive(line, ear);
+        self.play(ear);
+    }
+
+    pub(super) fn receive(&mut self, line: &dyn Line, ear: &mut dyn Ear) {
         for speaker in 0..8 {
             if self.clear & (1 << speaker) != 0 {
                 let index = usize::from(speaker);
@@ -116,19 +121,20 @@ impl Listener {
                 slot.wait.discard(packet.number, self.now);
                 continue;
             }
-            if slot.accept(packet, self.now, report) {
+            if slot.accept(packet, self.now, report) && restarted & (1 << speaker) == 0 {
                 restarted |= 1 << speaker;
+                ear.clear(speaker);
             }
         }
         if let Some((speaker, cause)) = rejected {
             self.fault = Some((speaker, bad(speaker, cause)));
         }
+    }
+
+    pub(super) fn play(&mut self, ear: &mut dyn Ear) {
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let speaker = index as u8;
             let report = &mut self.speakers[index];
-            if restarted & (1 << index) != 0 {
-                ear.clear(speaker);
-            }
             if let Err(fault) = slot.play(self.now, speaker, self.volume[index], report, ear) {
                 report.invalid += 1;
                 report.level = 0.;
@@ -156,14 +162,41 @@ impl Listener {
         let Some(&old) = self.volume.get(index) else { return };
         let volume = crate::gain(volume);
         if old != 0. && volume == 0. {
-            let slot = &self.slots[index];
-            let wait = slot.wait.muted(slot.played);
-            self.slots[index] = Slot { wait, vacant: slot.vacant, ..Slot::default() };
-            self.flush(speaker);
+            self.mute(speaker);
         } else if old == 0. && volume != 0. {
             self.clear |= 1 << speaker;
         }
         self.volume[index] = volume;
+    }
+
+    // The worker already flushed the former occupant in Voice::reset.
+    // Repeating that flush on activation would drop the first new packet.
+    pub(super) fn update(&mut self, speaker: u8, gain: f32, reset: bool, muted: bool) {
+        let index = usize::from(speaker);
+        if reset {
+            self.reset(speaker);
+        }
+        if muted {
+            self.mute(speaker);
+        }
+        if self.slots[index].vacant {
+            self.slots[index].vacant = gain == 0.;
+            self.clear &= !(1 << speaker);
+            self.volume[index] = gain;
+        } else {
+            self.set(speaker, gain);
+        }
+    }
+
+    // Only a transition from audible to muted reaches here. That proves
+    // there is an occupant, even if the preceding reset has yet to flush.
+    fn mute(&mut self, speaker: u8) {
+        let index = usize::from(speaker);
+        let slot = &self.slots[index];
+        let wait = slot.wait.muted(slot.played);
+        self.slots[index] = Slot { wait, ..Slot::default() };
+        self.volume[index] = 0.;
+        self.flush(speaker);
     }
 
     /// Forget a departing speaker and mute this slot until [`Self::set`].
@@ -265,7 +298,7 @@ impl Slot {
     }
 
     // Exclude samples already due from the time left to wait for repair.
-    fn available(&mut self, queued: usize) -> usize {
+    fn available(&mut self, queued: usize, bound: usize) -> usize {
         let step = STEP as usize;
         let consumed = self.queued.saturating_sub(queued);
         self.queued = queued;
@@ -273,16 +306,17 @@ impl Slot {
 
         if self.stream.is_none() {
             self.callback_lag = None;
-        } else if self.buffered && (self.callback_lag.is_some() || consumed.abs_diff(step) > 1) {
-            // A smooth clock can move by a sample. Once reads come in
-            // bursts, add one step and subtract the measured consumption.
-            // After any read, less than a step can remain due. Without a
-            // read, everything due must still fit inside one callback.
+        } else if self.buffered {
+            // Even a run of whole-step reads may precede a larger one.
+            // After a read, less than one step can remain due. With no
+            // read, everything due still fits inside one callback.
             let limit = if consumed == 0 { CALLBACK } else { step } - 1;
             let remaining = self.callback_lag.map_or(limit, |lag| (lag + step).saturating_sub(consumed));
             self.callback_lag = Some(remaining.min(limit));
         }
-        queued.saturating_sub(self.callback_lag.unwrap_or(0))
+        // A tighter bound permits waiting longer for repair. It says
+        // nothing about the callback phase if the bound changes later.
+        queued.saturating_sub(self.callback_lag.unwrap_or(0).min(bound.saturating_sub(step)))
     }
 
     fn play(&mut self, now: i64, speaker: u8, volume: f32, report: &mut Speaker, ear: &mut dyn Ear) -> Result {
@@ -300,7 +334,7 @@ impl Slot {
         report.target_ms = (target / MS) as u32;
         let earliest = self.wait.earliest(seq);
         let queued = ear.waiting(speaker);
-        let available = self.available(queued);
+        let available = self.available(queued, ear.read_bound(speaker));
         if queued >= RESERVE {
             return Ok(());
         }

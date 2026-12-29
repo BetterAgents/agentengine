@@ -1,7 +1,7 @@
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
-fn prepared(name: &str, active: Arc<AtomicUsize>, failed: Arc<AtomicU8>, rate: u32) -> Input {
+fn prepared(name: &str, active: Arc<AtomicUsize>, rate: u32) -> Input {
     let (mut send, read) = buffer(1, Resample::new(rate).unwrap());
     send(&vec![16384i16; rate as usize / 100]);
     Input {
@@ -12,16 +12,11 @@ fn prepared(name: &str, active: Arc<AtomicUsize>, failed: Arc<AtomicU8>, rate: u
             Ok(())
         }),
         read,
-        failed,
     }
 }
 
 impl Cpal {
-    fn read_with(
-        &mut self,
-        mono: &mut [f32],
-        open: impl FnOnce(Option<&str>) -> Result<Option<Opening>>,
-    ) -> Result<usize> {
+    fn read_with(&mut self, mono: &mut [f32], open: impl FnOnce(&Self) -> Result<Option<Opening>>) -> Result<usize> {
         self.read_block_with(mono, false, open).map(|(n, _)| n)
     }
 }
@@ -32,7 +27,7 @@ fn ready(input: Result<Input, Error>) -> Result<Option<Opening>> {
     Ok(Some(receive))
 }
 
-fn unexpected(_: Option<&str>) -> Result<Option<Opening>> {
+fn unexpected(_: &Cpal) -> Result<Option<Opening>> {
     panic!("unexpected device request")
 }
 
@@ -52,13 +47,7 @@ pub(crate) fn simulated() -> (Box<dyn Mic>, Receiver<Callback>) {
             self.0.read_block_with(mono, missed, |_| {
                 let (record, read) = buffer(1, Resample::new(RATE)?);
                 self.1.send(Box::new(record)).unwrap();
-                ready(Ok(Input {
-                    name: "test".into(),
-                    id: "test".into(),
-                    play: Box::new(|| Ok(())),
-                    failed: Arc::default(),
-                    read,
-                }))
+                ready(Ok(Input { name: "test".into(), id: "test".into(), play: Box::new(|| Ok(())), read }))
             })
         }
 
@@ -96,8 +85,8 @@ fn talk_does_not_start_a_late_or_denied_microphone() {
     assert!(matches!(mic.state, DeviceState::Off));
     assert_eq!(mic.read_with(&mut [], unexpected).unwrap(), 0);
     assert_eq!(
-        mic.read_with(&mut block, |name| {
-            assert!(name.is_none());
+        mic.read_with(&mut block, |source| {
+            assert!(source.selected.is_none());
             Ok(Some(receive))
         })
         .unwrap(),
@@ -105,7 +94,7 @@ fn talk_does_not_start_a_late_or_denied_microphone() {
     );
     assert_eq!(mic.read_with(&mut block, unexpected).unwrap(), 0);
     mic.close();
-    assert!(send.send(Ok(prepared("input", starts.clone(), Arc::default(), RATE))).is_err());
+    assert!(send.send(Ok(prepared("input", starts.clone(), RATE))).is_err());
     assert_eq!(starts.load(Ordering::Relaxed), 0);
 
     let error = mic.read_with(&mut block, |_| ready(Err(ErrorKind::PermissionDenied.into()))).unwrap_err();
@@ -141,15 +130,15 @@ fn talk_cancelling_a_blocked_setup_never_opens_a_second_one_or_plays_the_first()
         assert_eq!(n, 0);
         mic.close();
     }
-    assert!(send.send(Ok(prepared("original", active.clone(), Arc::default(), RATE))).is_err());
+    assert!(send.send(Ok(prepared("original", active.clone(), RATE))).is_err());
     drop(outstanding);
     assert_eq!(active.load(Ordering::Relaxed), 0);
     let n = mic
-        .read_with(&mut mono, |name| {
+        .read_with(&mut mono, |source| {
             Setup::start(&BUSY, |_| {
-                assert_eq!(name, Some("another"));
+                assert_eq!(source.selected.as_deref(), Some("another"));
                 let (send, receive) = mpsc::sync_channel(1);
-                assert!(send.send(Ok(prepared("another", active.clone(), Arc::default(), RATE))).is_ok());
+                assert!(send.send(Ok(prepared("another", active.clone(), RATE))).is_ok());
                 Ok(receive)
             })
         })
@@ -166,8 +155,8 @@ fn talk_startup_failure_backs_off_and_revocation_discards_queued_samples() {
     assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
     let DeviceState::Retry(next) = &mut mic.state else { panic!() };
     *next = Instant::now();
-    let failed = Arc::new(AtomicU8::new(0));
-    let input = prepared("microphone", Arc::default(), failed.clone(), RATE);
+    let failed = mic.status.clone();
+    let input = prepared("microphone", Arc::default(), RATE);
     assert_eq!(mic.read_with(&mut mono[..1], |_| ready(Ok(input))).unwrap(), 1);
     stream_error(&failed, ErrorKind::PermissionDenied);
     stream_error(&failed, ErrorKind::DeviceNotAvailable);
@@ -178,10 +167,65 @@ fn talk_startup_failure_backs_off_and_revocation_discards_queued_samples() {
 }
 
 #[test]
+fn talk_denial_survives_closing_before_or_after_the_setup_result() {
+    for close_first in [false, true] {
+        let mut mic = Cpal::default();
+        let mut mono = [0.; 480];
+        let (send, receive) = mpsc::sync_channel(1);
+        assert_eq!(mic.read_with(&mut mono, |_| Ok(Some(receive))).unwrap(), 0);
+        let failed = mic.status.clone();
+        if close_first {
+            mic.close();
+        }
+        let result = prepare(&failed, || Err(ErrorKind::PermissionDenied.into()));
+        assert_eq!(send.send(result).is_err(), close_first);
+        mic.close();
+        // A competing press may already have reached the setup slot.
+        assert!(prepare(&failed, || panic!("second permission request")).is_err());
+        let problem = mic.read_with(&mut mono, unexpected).unwrap_err();
+        assert!(problem.fix.contains("privacy"));
+        assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
+        mic.close();
+        assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
+    }
+}
+
+#[test]
+fn talk_a_stopped_stream_revoked_before_play_never_starts() {
+    let mut mic = Cpal::default();
+    let starts = Arc::new(AtomicUsize::new(0));
+    let problem = mic
+        .read_with(&mut [0.; 480], |source| {
+            let input = prepared("headset", starts.clone(), RATE);
+            stream_error(&source.status, ErrorKind::PermissionDenied);
+            ready(Ok(input))
+        })
+        .unwrap_err();
+    assert!(problem.fix.contains("privacy"));
+    assert_eq!(starts.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn talk_closing_after_revocation_reports_it_before_any_new_request() {
+    let mut mic = Cpal::named("headset");
+    let mut mono = [0.; 480];
+    let failed = mic.status.clone();
+    let input = prepared("headset", Arc::default(), RATE);
+    assert_eq!(mic.read_with(&mut mono[..1], |_| ready(Ok(input))).unwrap(), 1);
+    stream_error(&failed, ErrorKind::PermissionDenied);
+    mic.close();
+    mic.close();
+    let fault = mic.read_with(&mut mono, unexpected).unwrap_err();
+    assert!(fault.fix.contains("privacy") && fault.cause.contains("headset"));
+    mic.close();
+    assert_eq!(mic.read_with(&mut mono, unexpected).unwrap(), 0);
+}
+
+#[test]
 fn talk_a_driver_overrun_discards_pending_samples_without_hiding_a_revocation() {
     let mut mic = Cpal::default();
-    let failed = Arc::new(AtomicU8::new(0));
-    let input = prepared("test", Arc::default(), failed.clone(), RATE);
+    let failed = mic.status.clone();
+    let input = prepared("test", Arc::default(), RATE);
     let mut one = [0.];
     assert_eq!(mic.read_with(&mut one, |_| ready(Ok(input))).unwrap(), 1);
     stream_error(&failed, ErrorKind::Xrun);
@@ -197,11 +241,11 @@ fn talk_reopens_the_same_device_after_loss_and_resets_the_rate() {
     let mut mic = Cpal::named("input");
     let mut block = [0.; 480];
     let starts = Arc::new(AtomicUsize::new(0));
-    let failed = Arc::new(AtomicU8::new(0));
+    let failed = mic.status.clone();
     let n = mic
-        .read_with(&mut block, |name| {
-            assert_eq!(name, Some("input"));
-            ready(Ok(prepared("input", starts.clone(), failed.clone(), 44100)))
+        .read_with(&mut block, |source| {
+            assert_eq!(source.selected.as_deref(), Some("input"));
+            ready(Ok(prepared("input", starts.clone(), 44100)))
         })
         .unwrap();
     assert_eq!(n, 480);
@@ -217,9 +261,9 @@ fn talk_reopens_the_same_device_after_loss_and_resets_the_rate() {
     let DeviceState::Retry(when) = &mut mic.state else { panic!() };
     *when = Instant::now();
     let n = mic
-        .read_with(&mut block, |name| {
-            assert_eq!(name, Some("input (one)"));
-            ready(Ok(prepared("input", starts.clone(), Arc::default(), 96000)))
+        .read_with(&mut block, |source| {
+            assert_eq!(source.selected.as_deref(), Some("input (one)"));
+            ready(Ok(prepared("input", starts.clone(), 96000)))
         })
         .unwrap();
     assert_eq!(n, 480);
@@ -263,29 +307,35 @@ fn talk_partial_callbacks_form_one_contiguous_capture_block() {
 
 #[test]
 fn talk_recurring_1024_frame_callbacks_at_8_khz_keep_every_sample() {
-    let (mut record, mut next) = buffer(2, Resample::new(8000).unwrap());
-    let mut mono = [0.; 480];
-    let mut samples = 0;
-    for i in 1..=10 {
-        let level = i as f32 / 16.;
-        record(&[level; 2 * 1024]);
-        // 128 ms callbacks leave a different fraction of a 10 ms block
-        // pending each time. Include the longest remainder before wrap.
-        while samples + 480 <= i * 1024 * 6 {
-            assert_eq!(next(&mut mono, false), (480, false));
-            assert_eq!(mono[479], level);
-            samples += 480;
+    // The worker takes at most one block each 10 ms. A first callback
+    // at 2.5 ms leaves 64, then 128 frames queued before the next one.
+    for phase in 0..80 {
+        let (mut record, mut next) = buffer(2, Resample::new(8000).unwrap());
+        let mut mono = [0.; 480];
+        let mut samples = 0;
+        let mut callbacks = 0;
+        for tick in 0..=130 {
+            if callbacks < 10 && tick * 80 >= phase + callbacks * 1024 {
+                callbacks += 1;
+                record(&[callbacks as f32 / 16.; 2 * 1024]);
+            }
+            let (n, interrupted) = next(&mut mono, false);
+            assert!(!interrupted, "phase {phase}, tick {tick}");
+            let ready = samples + 480 <= callbacks * 1024 * 6;
+            assert_eq!(n, if ready { 480 } else { 0 });
+            if ready {
+                samples += n;
+                assert_eq!(mono[479], samples.div_ceil(1024 * 6) as f32 / 16.);
+            }
         }
-        assert_eq!(next(&mut mono, false), (0, false));
+        assert_eq!(samples, 10 * 1024 * 6);
     }
-    assert_eq!(samples, 10 * 1024 * 6);
 }
 
 #[test]
 fn talk_recovers_after_a_full_low_rate_ring_and_reports_persistent_overruns() {
     let (mut record, read) = buffer(1, Resample::new(8000).unwrap());
-    let input =
-        Input { name: "test".into(), id: "test".into(), play: Box::new(|| Ok(())), failed: Arc::default(), read };
+    let input = Input { name: "test".into(), id: "test".into(), play: Box::new(|| Ok(())), read };
     let mut mic = Cpal::default();
     let mut mono = [0.; 480];
     record(&[0.25f32; 1024]);
@@ -337,7 +387,7 @@ fn talk_discards_stale_input_and_filter_history_after_missed_steps_and_overruns(
 fn talk_a_missed_tick_before_start_does_not_discard_the_first_callback() {
     let mut mic = Cpal::default();
     let mut mono = [0.; 480];
-    let opening = prepared("input", Arc::default(), Arc::default(), RATE);
+    let opening = prepared("input", Arc::default(), RATE);
     let first = mic.read_block_with(&mut mono, true, |_| ready(Ok(opening))).unwrap();
     assert_eq!(first, (480, false));
     assert_eq!(mono, [0.5; 480]);

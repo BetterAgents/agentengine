@@ -217,6 +217,31 @@ fn mute_leave_and_immediate_reuse_flush_the_line_decoder_and_ear_only_for_that_s
 }
 
 #[test]
+fn muting_the_replacement_before_its_first_step_retains_only_its_cutoff() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let packet = packets(1, false).pop().unwrap();
+    let offer = |number| wire.offer(Packet { number, ..packet.clone() });
+    offer(1200);
+    steps(&mut listener, &wire, &mut ear, 4);
+    listener.reset(0);
+    listener.set(0, 1.);
+    offer(10);
+    listener.set(0, 0.);
+    listener.set(0, 1.);
+    listener.step(&wire, &mut ear);
+    offer(10);
+    steps(&mut listener, &wire, &mut ear, 4);
+    assert_eq!(listener.state()[0].received, 0);
+    assert!(ear.audio[0].is_empty());
+    offer(11);
+    steps(&mut listener, &wire, &mut ear, 4);
+    assert_eq!(listener.slots[0].played, Some(11));
+    assert_eq!(ear.audio[0].len(), FRAME);
+}
+
+#[test]
 fn delayed_copies_after_unmute_do_not_replay_even_after_a_long_pause() {
     let wire = Wire::default();
     let mut listener = Listener::new();
@@ -429,6 +454,7 @@ fn seeded_jitter_reordering_duplicates_and_bursts_stay_inside_the_delay_budget()
 struct Clock {
     queued: usize,
     sent: usize,
+    bound: Option<usize>,
 }
 
 impl Ear for Clock {
@@ -438,6 +464,9 @@ impl Ear for Clock {
     }
     fn waiting(&self, _: u8) -> usize {
         self.queued
+    }
+    fn read_bound(&self, _: u8) -> usize {
+        self.bound.unwrap_or(RESERVE)
     }
     fn clear(&mut self, _: u8) {
         self.queued = 0;
@@ -471,23 +500,27 @@ fn a_missing_packet_is_repaired_or_filled_before_the_next_large_read() {
 #[test]
 fn a_smooth_device_leaves_one_last_step_for_repair() {
     let (input, next) = packets_with_repair();
-    let wire = Wire::default();
-    let mut listener = Listener::new();
-    let mut ear = Clock::default();
-    wire.offer(input[next - 2].clone());
-    steps(&mut listener, &wire, &mut ear, 2);
-    assert_eq!(ear.queued, 0);
-    listener.step(&wire, &mut ear);
-    assert_eq!(ear.queued, FRAME);
-    ear.queued -= STEP as usize;
-    listener.step(&wire, &mut ear);
-    assert_eq!(listener.state()[0].lost, 0);
-    ear.queued -= STEP as usize;
-    wire.offer(input[next].clone());
-    listener.step(&wire, &mut ear);
-    assert_eq!(listener.state()[0].repaired, 1);
-    assert_eq!(listener.state()[0].delay_ms, 20);
-    assert_eq!(ear.queued, FRAME);
+    // Include a one-sample clock slip and seven then eight 64-sample
+    // callbacks. There is exactly enough audio to wait one more step.
+    for bound in [480, 481, 512] {
+        let wire = Wire::default();
+        let mut listener = Listener::new();
+        let mut ear = Clock { bound: Some(bound), ..Clock::default() };
+        wire.offer(input[next - 2].clone());
+        steps(&mut listener, &wire, &mut ear, 2);
+        assert_eq!(ear.queued, 0);
+        listener.step(&wire, &mut ear);
+        assert_eq!(ear.queued, FRAME);
+        ear.queued -= FRAME - bound;
+        listener.step(&wire, &mut ear);
+        assert_eq!(listener.state()[0].lost, 0);
+        ear.queued -= bound;
+        wire.offer(input[next].clone());
+        listener.step(&wire, &mut ear);
+        assert_eq!(listener.state()[0].repaired, 1);
+        assert_eq!(listener.state()[0].delay_ms, 20);
+        assert_eq!(ear.queued, FRAME);
+    }
 }
 
 fn callbacks(blocks: &[usize], batches: Vec<Vec<Packet>>, warmup: i64) -> (Speaker, u32, usize) {
@@ -526,6 +559,40 @@ fn callbacks(blocks: &[usize], batches: Vec<Vec<Packet>>, warmup: i64) -> (Speak
     assert_eq!(report.dropped, 0);
     assert_eq!(report.lost, report.repaired + report.filled);
     (report, peak, shortfall)
+}
+
+#[test]
+fn widening_the_read_bound_after_smooth_playback_protects_the_next_callback() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock { bound: Some(480), ..Clock::default() };
+    let input = packets(3, false);
+    wire.offer(input[0].clone());
+    steps(&mut listener, &wire, &mut ear, 2);
+    wire.offer(input[1].clone());
+    listener.step(&wire, &mut ear);
+    for _ in 0..2 {
+        ear.queued -= 480;
+        listener.step(&wire, &mut ear);
+    }
+    assert_eq!(ear.queued, FRAME);
+    assert_eq!(listener.state()[0].lost, 0);
+    ear.queued -= 480;
+    ear.bound = None;
+    listener.step(&wire, &mut ear);
+    assert!(ear.queued >= 896);
+    assert_eq!(listener.state()[0].filled, 1);
+}
+
+#[test]
+fn a_smooth_run_of_reads_can_end_with_a_large_callback_during_loss() {
+    let input = packets(32, false);
+    let mut batches = arrivals(&input, false, 0, false);
+    batches[4].clear();
+    let (report, peak, shortfall) = callbacks(&[512, 480, 480, 480, 896], batches, 1);
+    assert_eq!(shortfall, 0);
+    assert_eq!((report.filled, report.decoded), (1, 31));
+    assert!(peak <= 40);
 }
 
 #[test]
@@ -628,7 +695,7 @@ impl Line for Flood {
 fn an_infinite_line_and_a_stalled_ear_have_bounded_work_and_storage() {
     let line = Flood { packet: packets(2, false)[0].clone(), reads: AtomicUsize::default() };
     let mut listener = Listener::new();
-    let mut ear = Clock { queued: usize::MAX, sent: 0 };
+    let mut ear = Clock { queued: usize::MAX, ..Clock::default() };
     for n in 1..=40 {
         listener.step(&line, &mut ear);
         assert_eq!(line.reads.load(Ordering::Relaxed), n * INPUT);

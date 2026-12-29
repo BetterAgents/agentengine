@@ -100,8 +100,13 @@ fn devices() -> (Arc<Wire>, Receiver<Instant>, Box<dyn Ear>, Receiver<(u8, Vec<f
 }
 
 pub(super) fn manual(ear: Box<dyn Ear>) -> Voice {
+    manual_line(ear, Arc::new(Wire::default()))
+}
+
+fn manual_line(ear: Box<dyn Ear>, line: Arc<dyn Line>) -> Voice {
     let input = Input { mic: None, tap: None, how: How::default() };
-    Voice { controls: Arc::new(Mutex::new(Controls::new(input, ear))), worker: None }
+    let incoming = Arc::new(Mutex::new(Incoming::new(line)));
+    Voice { controls: Arc::new(Mutex::new(Controls::new(input, ear))), incoming, worker: None }
 }
 
 #[test]
@@ -271,14 +276,15 @@ fn disabling_input_while_the_listener_is_busy_cancels_the_first_read() {
 
     let (_, _, ear, _) = devices();
     let (mic, read, gone) = source(false);
-    let mut voice = manual(ear);
-    voice.input(Some(mic), None, How::default());
-    voice.talk(true);
-    let controls = voice.controls.clone();
     let (entered, paused) = mpsc::channel();
     let (resume, ready) = mpsc::channel();
     let line = Paused { entered, resume: Mutex::new(Some(ready)) };
-    voice.worker = Some(thread::spawn(move || run(&controls, &line)));
+    let mut voice = manual_line(ear, Arc::new(line));
+    voice.input(Some(mic), None, How::default());
+    voice.talk(true);
+    let controls = voice.controls.clone();
+    let incoming = voice.incoming.clone();
+    voice.worker = Some(thread::spawn(move || run(&controls, &incoming)));
     paused.recv_timeout(TIMEOUT).unwrap();
     voice.input(None, None, How::default());
     resume.send(()).unwrap();
@@ -399,39 +405,93 @@ fn packet_time_survives_replacement_silence_and_missed_deadlines() {
 }
 
 #[test]
+fn muting_a_replacement_survives_every_worker_boundary() {
+    let packet = packets(1, false).pop().unwrap();
+    for boundaries in 0..16 {
+        let (wire, _, ear, samples) = devices();
+        let voice = manual_line(ear, wire.clone());
+        let mut listener = Listener::new();
+        let mut ports = Ports { controls: &voice.controls, line: wire.as_ref() };
+        let mut step = || {
+            voice.controls.lock().unwrap().clear = 0;
+            voice.incoming.lock().unwrap().receive(&mut listener, &mut ports);
+            listener.play(&mut ports);
+        };
+        let offer = |number| wire.offer(Packet { number, ..packet.clone() });
+        offer(1200);
+        voice.reset(0);
+        if boundaries & 1 != 0 {
+            step();
+        }
+        voice.set(0, 1.);
+        if boundaries & 2 != 0 {
+            step();
+        }
+        offer(10);
+        if boundaries & 4 != 0 {
+            step();
+        }
+        voice.set(0, 0.);
+        if boundaries & 8 != 0 {
+            step();
+        }
+        voice.set(0, 1.);
+        step();
+        offer(10);
+        for _ in 0..4 {
+            step();
+        }
+        assert!(samples.try_recv().is_err(), "replayed with boundaries {boundaries:04b}");
+        offer(11);
+        for _ in 0..4 {
+            step();
+        }
+        assert_eq!(samples.try_recv().unwrap().1.len(), FRAME);
+    }
+}
+
+#[test]
 fn a_quick_mute_flushes_both_adapters_without_marking_a_slot_as_reused() {
     let (wire, _, ear, _) = devices();
-    let voice = manual(ear);
+    let voice = manual_line(ear, wire.clone());
+    let mut p = packets(1, false).pop().unwrap();
+    for slot in [2, 3, 4] {
+        let number = if slot == 2 { 10 } else { 1200 };
+        wire.offer(Packet { speaker: slot, number, ..p.clone() });
+    }
     voice.set(2, 0.);
     voice.set(2, 0.75);
+    voice.set(3, 0.);
     voice.reset(3);
     voice.set(3, 1.);
+    voice.reset(4);
+    voice.set(4, 1.);
+    wire.offer(Packet { speaker: 4, number: 10, ..p.clone() });
+    voice.set(4, 0.);
+    voice.set(4, 0.5);
     let mut listener = Listener::new();
-    {
-        let controls = voice.controls.lock().unwrap();
-        assert_eq!(controls.clear, 0b1100);
-        assert_eq!(controls.reset, 0b1000);
-        apply_volume(&mut listener, controls.volume, controls.clear, controls.reset);
-    }
-    let mut p = packets(1, false).pop().unwrap();
-    for slot in [2, 3] {
-        p.speaker = slot;
-        wire.offer(p.clone());
-    }
+    // The third slot's first packet can arrive before the worker runs.
+    wire.offer(Packet { speaker: 3, number: 0, ..p.clone() });
     let mut ear = Output(mpsc::channel().0);
-    listener.step(wire.as_ref(), &mut ear);
-    for slot in [2, 3] {
+    voice.incoming.lock().unwrap().receive(&mut listener, &mut ear);
+    listener.play(&mut ear);
+    assert_eq!(listener.state()[3].received, 1);
+    p.number = 10;
+    for slot in [2, 4] {
         assert_eq!(listener.state()[slot].received, 0);
         p.speaker = slot as u8;
         wire.offer(p.clone());
     }
     listener.step(wire.as_ref(), &mut ear);
-    // Only the new occupant may start at the number that was just flushed.
+    // Slot 3 flushed a previous occupant. Slot 4 muted its replacement.
+    assert_eq!(listener.state()[4].received, 0);
     assert_eq!(listener.state()[2].received, 0);
     assert_eq!(listener.state()[3].received, 1);
-    p.speaker = 2;
     p.number += 1;
+    wire.offer(p.clone());
+    p.speaker = 2;
     wire.offer(p);
     listener.step(wire.as_ref(), &mut ear);
+    assert_eq!(listener.state()[4].received, 1);
     assert_eq!(listener.state()[2].received, 1);
 }

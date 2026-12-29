@@ -15,12 +15,16 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
   new input needs another press. Input failures leave the listener running.
 - `set(slot, volume)` uses linear gain from 0 to 2. Zero mutes and clears the
   decoder, pending speech and measurements. A temporary mute keeps the newest
-  discarded packet number so delayed copies stay silent. Call `reset(slot)`
-  when a player leaves. This also forgets the packet number so the next player
-  can start at zero. The slot stays muted until a positive `set`.
+  discarded packet number so delayed copies stay silent. When a player leaves,
+  close reception and call [`Voice::reset`] outside adapter locks. It clears
+  the old queue before returning and forgets the packet number so a
+  replacement can start at zero. Clear saved discard numbers before
+  enabling the new peer. The slot stays muted until a positive
+  `set`. A later mute applies to the replacement even between worker steps.
 - Slot 0 is the host. Slots 1 through 7 identify current guests. Resolve them
   against the active roster. A slot alone cannot distinguish a delayed packet
-  from a former occupant. Reject stale memberships **before** [`Line::next`].
+  from a former occupant. Reject stale memberships in both [`Line::next`]
+  and [`Line::clear`] before handing packets to the listener.
   Buffered adapters must implement [`Line::clear`] and [`Ear::clear`]. Detach that
   slot's bounded packet queue and release any locks before passing the removed
   packets to `discarded`. Clear queued audio even on a quick mute and unmute.
@@ -54,9 +58,12 @@ bounded to 20–200 ms. Delay excludes network travel on the fastest path.
 
 During speech the listener matches overlapping waves 5–15 ms apart to change
 duration by up to 15% without shifting pitch. It follows [`Ear::waiting`] in
-samples at 48 kHz. An unbuffered sink returns zero. If a device skips a read
-for a worker step, the listener prepares for a callback of up to 1,024 samples.
-It waits for a missing packet while the queued samples can cover the next read,
+samples at 48 kHz. An unbuffered sink returns zero. [`Ear::read_bound`] limits
+the total samples the sink can take in the next 10 ms. The default of 1,504
+covers variable callbacks up to 1,024 samples. A sink guaranteed to consume
+480 samples per step can return 480 to leave more time for repair.
+
+The listener waits while queued samples can cover the next read,
 then uses repair data from the following packet when available or up to 100 ms
 of fading Opus concealment. A gap after `last` is silence. A jump over five
 seconds starts anew. The first packet supplies 960 samples. A sink that may

@@ -244,7 +244,6 @@ struct Input {
     id: String,
     play: Box<dyn Fn() -> Result<(), Error> + Send>,
     read: ReadBlock,
-    failed: Arc<AtomicU8>,
 }
 
 enum DeviceState {
@@ -261,12 +260,15 @@ pub struct Cpal {
     selected: Option<String>,
     name: String,
     state: DeviceState,
+    // A permission refusal belongs to the source. Either setup or the
+    // stream can report it even as close() drops the receiver or device.
+    status: Arc<AtomicU8>,
 }
 
 impl Default for Cpal {
     /// Use the system's default input each time the microphone is opened.
     fn default() -> Self {
-        Self { selected: None, name: "default microphone".into(), state: DeviceState::Off }
+        Self { selected: None, name: "default microphone".into(), state: DeviceState::Off, status: Arc::default() }
     }
 }
 
@@ -274,7 +276,7 @@ impl Cpal {
     /// Use just this input. An unavailable device never falls back to another.
     pub fn named(name: impl Into<String>) -> Self {
         let name = name.into();
-        Self { selected: Some(name.clone()), name, state: DeviceState::Off }
+        Self { selected: Some(name.clone()), name, state: DeviceState::Off, status: Arc::default() }
     }
 
     /// Enumerate inputs without starting a stream. Identical names include
@@ -288,7 +290,7 @@ impl Cpal {
         &mut self,
         mono: &mut [f32],
         missed: bool,
-        open: impl FnOnce(Option<&str>) -> Result<Option<Opening>>,
+        open: impl FnOnce(&Self) -> Result<Option<Opening>>,
     ) -> Result<(usize, bool)> {
         if mono.is_empty() {
             return Ok((0, false));
@@ -298,7 +300,12 @@ impl Cpal {
             DeviceState::Denied => return Ok((0, false)),
             DeviceState::Retry(next) if Instant::now() < next => return Ok((0, false)),
             DeviceState::Off | DeviceState::Retry(_) => {
-                let Some(pending) = open(self.selected.as_deref()).inspect_err(|_| {
+                // Forget a previous stream's overrun or disconnect only.
+                if self.status.try_update(Ordering::AcqRel, Ordering::Acquire, |s| (s != DENIED).then_some(0)).is_err()
+                {
+                    return Err(self.failed(ErrorKind::PermissionDenied.into()));
+                }
+                let Some(pending) = open(self).inspect_err(|_| {
                     self.state = DeviceState::Retry(Instant::now() + Duration::from_secs(1));
                 })?
                 else {
@@ -316,6 +323,9 @@ impl Cpal {
                 Ok(Ok(input)) => input,
             };
             self.name.clone_from(&input.name);
+            if self.status.load(Ordering::Acquire) == DENIED {
+                return Err(self.failed(ErrorKind::PermissionDenied.into()));
+            }
             if self.selected.is_some() {
                 // Keep the exact device on a reconnect even if another one
                 // with the same display name has since appeared.
@@ -327,7 +337,7 @@ impl Cpal {
         let DeviceState::Live(input, last) = &mut self.state else { return Ok((0, false)) };
         // A driver overrun also breaks continuity. Acknowledge only that
         // event, never a concurrent disconnection or permission revocation.
-        let missed = match input.failed.compare_exchange(XRUN, 0, Ordering::AcqRel, Ordering::Acquire) {
+        let missed = match self.status.compare_exchange(XRUN, 0, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) => true,
             Err(0) => stalled,
             Err(DENIED) => return Err(self.failed(ErrorKind::PermissionDenied.into())),
@@ -410,16 +420,26 @@ impl Drop for Setup {
     }
 }
 
-fn begin(selected: Option<&str>) -> Result<Option<Opening>> {
+fn prepare(failed: &AtomicU8, open: impl FnOnce() -> Result<Input, Error>) -> Result<Input, Error> {
+    // Check again after claiming the setup slot. A cancelled prompt may
+    // have finished between the reader's check and this attempt.
+    if failed.load(Ordering::Acquire) == DENIED {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    open().inspect_err(|e| stream_error(failed, e.kind()))
+}
+
+fn begin(mic: &Cpal) -> Result<Option<Opening>> {
     static BUSY: AtomicBool = AtomicBool::new(false);
     Setup::start(&BUSY, |slot| {
-        let name = selected.map(str::to_owned);
+        let name = mic.selected.clone();
+        let failed = mic.status.clone();
         let (tx, rx) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("open microphone".into())
             .spawn(move || {
                 let _slot = slot;
-                let _ = tx.send(open_input(name.as_deref()));
+                let _ = tx.send(prepare(&failed, || open_input(name.as_deref(), failed.clone())));
             })
             .map_err(|e| {
                 Fault::new(format!("cannot start microphone setup: {e}"))
@@ -480,7 +500,7 @@ fn devices() -> Result<Vec<Choice>, Error> {
     Ok(available)
 }
 
-fn open_input(selected: Option<&str>) -> Result<Input, Error> {
+fn open_input(selected: Option<&str>, failed: Arc<AtomicU8>) -> Result<Input, Error> {
     let choice = if let Some(name) = selected {
         Choice::select(devices()?, name)?
     } else {
@@ -503,7 +523,7 @@ fn open_input(selected: Option<&str>) -> Result<Input, Error> {
         SampleFormat::U64 => stream::<u64>,
         _ => return Err(ErrorKind::UnsupportedConfig.into()),
     };
-    build(choice, config.into())
+    build(choice, config.into(), failed)
 }
 
 // The data callback only copies complete, interleaved frames. Ring capacity
@@ -514,7 +534,7 @@ fn write<T: Copy>(ring: &mut Producer<T>, data: &[T], channels: usize) -> bool {
     !dropped.is_empty()
 }
 
-fn stream<T>(choice: Choice, config: StreamConfig) -> Result<Input, Error>
+fn stream<T>(choice: Choice, config: StreamConfig, failed: Arc<AtomicU8>) -> Result<Input, Error>
 where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
@@ -525,15 +545,13 @@ where
     }
     let convert = Resample::new(config.sample_rate).map_err(|_| ErrorKind::UnsupportedConfig)?;
     let (mut record, read) = buffer(channels, convert);
-    let failed = Arc::new(AtomicU8::new(0));
-    let flag = failed.clone();
     let stream = choice.device.build_input_stream(
         config,
         move |data: &[T], _| record(data),
-        move |error| stream_error(&flag, error.kind()),
+        move |error| stream_error(&failed, error.kind()),
         Some(Duration::from_secs(2)),
     )?;
-    Ok(Input { name: choice.name, id: choice.id, play: Box::new(move || stream.play()), read, failed })
+    Ok(Input { name: choice.name, id: choice.id, play: Box::new(move || stream.play()), read })
 }
 
 fn buffer<T>(channels: usize, mut rate: Resample) -> (impl FnMut(&[T]), ReadBlock)
@@ -541,10 +559,10 @@ where
     T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    // Leave space for a 1024-frame callback and the partial 10 ms block
-    // preceding it. At 8 kHz the usual 100 ms alone holds only 800 frames.
+    // A partial block can delay a read by a full worker step. Leave room
+    // for both when the next 1024-frame callback arrives just before a read.
     let hz = rate.rate as usize;
-    let capacity = hz.div_ceil(10).max(1024 + hz.div_ceil(100)) * channels;
+    let capacity = hz.div_ceil(10).max(1024 + 2 * hz.div_ceil(100)) * channels;
     let (mut send, mut ring) = RingBuffer::new(capacity);
     let overrun = Arc::new(AtomicBool::new(false));
     let lost = overrun.clone();

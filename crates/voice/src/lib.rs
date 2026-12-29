@@ -100,6 +100,12 @@ pub trait Ear: Send {
     fn push(&mut self, speaker: u8, mono: &[f32]);
     /// Samples queued for this speaker.
     fn waiting(&self, speaker: u8) -> usize;
+    /// Maximum samples at [`RATE`] the sink can drain before the next 10 ms
+    /// worker step, summed across all callbacks. The default covers variable
+    /// callbacks of up to 1024 samples. A steady 10 ms reader can return 480.
+    fn read_bound(&self, _speaker: u8) -> usize {
+        listen::RESERVE
+    }
     /// Discard any audio still waiting for this slot. Required for buffered ears.
     fn clear(&mut self, _speaker: u8) {}
 }
@@ -130,17 +136,14 @@ struct Input {
     how: How,
 }
 
-// Only the latest commands matter, except that a mute must survive an
-// unmute between worker steps. Do not hold this lock across codec work.
+// Do not hold this lock across codec work or while receiving packets.
 struct Controls {
     input: Option<Input>,
     held: bool,
     open: bool,
     until: Option<Instant>,
     discard: bool,
-    volume: [f32; 8],
     clear: u8,
-    reset: u8,
     stop: bool,
     state: State,
     ear: Box<dyn Ear>,
@@ -154,9 +157,7 @@ impl Controls {
             held: false,
             until: None,
             discard: false,
-            volume: [1.; 8],
             clear: 0,
-            reset: 0,
             stop: false,
             state: State::default(),
             ear,
@@ -187,10 +188,37 @@ impl Controls {
     }
 }
 
+// Keep applying the slot changes and taking packets on the same side of
+// a reset. This lock covers only the bounded receive pass, never decoding.
+struct Incoming {
+    line: Arc<dyn Line>,
+    volume: [f32; 8],
+    reset: u8,
+    // Mutes of the current occupant only, including after a pending reset.
+    muted: u8,
+}
+
+impl Incoming {
+    fn new(line: Arc<dyn Line>) -> Self {
+        Self { line, volume: [1.; 8], reset: 0, muted: 0 }
+    }
+
+    fn receive(&mut self, listener: &mut Listener, ear: &mut dyn Ear) {
+        for (index, gain) in self.volume.into_iter().enumerate() {
+            let bit = 1 << index;
+            listener.update(index as u8, gain, self.reset & bit != 0, self.muted & bit != 0);
+        }
+        self.reset = 0;
+        self.muted = 0;
+        listener.receive(self.line.as_ref(), ear);
+    }
+}
+
 /// Controls for the worker that runs the microphone and playback every 10 ms.
 /// Dropping the handle stops the worker and joins its thread.
 pub struct Voice {
     controls: Arc<Mutex<Controls>>,
+    incoming: Arc<Mutex<Incoming>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -205,14 +233,15 @@ impl Voice {
         how: How,
     ) -> Result<Self> {
         let controls = Arc::new(Mutex::new(Controls::new(Input { mic, tap, how }, ear)));
+        let incoming = Arc::new(Mutex::new(Incoming::new(line)));
+        let receive = incoming.clone();
         let shared = controls.clone();
-        let worker = thread::Builder::new().name("voice".into()).spawn(move || run(&shared, line.as_ref())).map_err(
-            |error| {
+        let worker =
+            thread::Builder::new().name("voice".into()).spawn(move || run(&shared, &receive)).map_err(|error| {
                 Fault::new(format!("cannot start the voice worker ({error})"))
                     .fix("free a thread or disable voice for this room")
-            },
-        )?;
-        Ok(Self { controls, worker: Some(worker) })
+            })?;
+        Ok(Self { controls, incoming, worker: Some(worker) })
     }
 
     /// Whether the talk key is held. The first press also arms open-mic mode.
@@ -239,22 +268,29 @@ impl Voice {
 
     /// Set one speaker's volume from 0 to 2. Zero mutes and clears queued speech.
     pub fn set(&self, speaker: u8, volume: f32) {
-        let mut controls = self.controls.lock().unwrap();
-        let Some(&old) = controls.volume.get(usize::from(speaker)) else { return };
+        let mut incoming = self.incoming.lock().unwrap();
+        let Some(&old) = incoming.volume.get(usize::from(speaker)) else { return };
         let volume = gain(volume);
         if (old == 0.) != (volume == 0.) {
-            controls.clear(speaker);
+            if volume == 0. {
+                incoming.muted |= 1 << speaker;
+            }
+            self.controls.lock().unwrap().clear(speaker);
         }
-        controls.volume[usize::from(speaker)] = volume;
+        incoming.volume[usize::from(speaker)] = volume;
     }
 
     /// Forget the old occupant of a slot. It stays muted until [`Self::set`].
+    /// This drains the old line before returning. Enable the replacement
+    /// only afterwards so its first packet and any later mute belong to it.
     pub fn reset(&self, speaker: u8) {
         if speaker < 8 {
-            let mut controls = self.controls.lock().unwrap();
-            controls.volume[usize::from(speaker)] = 0.;
-            controls.reset |= 1 << speaker;
-            controls.clear(speaker);
+            let mut incoming = self.incoming.lock().unwrap();
+            incoming.volume[usize::from(speaker)] = 0.;
+            incoming.reset |= 1 << speaker;
+            incoming.muted &= !(1 << speaker);
+            self.controls.lock().unwrap().clear(speaker);
+            incoming.line.clear(speaker, &mut drop);
         }
     }
 
@@ -307,6 +343,9 @@ impl Ear for Ports<'_> {
     fn waiting(&self, speaker: u8) -> usize {
         self.controls.lock().unwrap().ear.waiting(speaker)
     }
+    fn read_bound(&self, speaker: u8) -> usize {
+        self.controls.lock().unwrap().ear.read_bound(speaker)
+    }
     fn clear(&mut self, speaker: u8) {
         self.controls.lock().unwrap().ear.clear(speaker);
     }
@@ -353,20 +392,6 @@ impl CaptureWorker {
     }
 }
 
-fn apply_volume(listener: &mut Listener, volume: [f32; 8], clear: u8, reset: u8) {
-    for (index, gain) in volume.into_iter().enumerate() {
-        let slot = index as u8;
-        if reset & (1 << index) != 0 {
-            listener.reset(slot);
-        } else if clear & (1 << index) != 0 {
-            // Preserve the sequence watermark even if a mute and unmute
-            // arrived together. Only reset means a different occupant.
-            listener.set(slot, 0.);
-        }
-        listener.set(slot, gain);
-    }
-}
-
 // Count every elapsed deadline exactly once, keeping the original cadence.
 fn due(next: &mut Instant, now: Instant) -> u32 {
     let Some(elapsed) = now.checked_duration_since(*next) else { return 0 };
@@ -376,12 +401,14 @@ fn due(next: &mut Instant, now: Instant) -> u32 {
     (ticks + 1).min(u32::MAX.into()) as u32
 }
 
-fn run(shared: &Mutex<Controls>, line: &dyn Line) {
-    let mut ports = Ports { controls: shared, line };
+fn run(shared: &Mutex<Controls>, incoming: &Mutex<Incoming>) {
+    let line = incoming.lock().unwrap().line.clone();
+    let mut ports = Ports { controls: shared, line: line.as_ref() };
     let mut listener = Listener::new();
     let mut sender = CaptureWorker::default();
     let mut next = Instant::now();
     loop {
+        let mut receiving = incoming.lock().unwrap();
         let mut controls = shared.lock().unwrap();
         if controls.stop {
             break;
@@ -389,6 +416,7 @@ fn run(shared: &Mutex<Controls>, line: &dyn Line) {
         let now = Instant::now();
         if now < next {
             drop(controls);
+            drop(receiving);
             thread::park_timeout(next - now);
             continue;
         }
@@ -396,13 +424,12 @@ fn run(shared: &Mutex<Controls>, line: &dyn Line) {
         // missed deadlines instead of running a burst of capture calls.
         let missed = due(&mut next, now) - 1;
         listener.skip(i64::from(missed));
-        let clear = std::mem::take(&mut controls.clear);
-        let reset = std::mem::take(&mut controls.reset);
-        let volume = controls.volume;
+        controls.clear = 0;
         drop(controls);
 
-        apply_volume(&mut listener, volume, clear, reset);
-        listener.step(line, &mut ports);
+        receiving.receive(&mut listener, &mut ports);
+        drop(receiving);
+        listener.play(&mut ports);
         let late = due(&mut next, Instant::now());
         listener.skip(i64::from(late));
         sender.step(&ports, missed.wrapping_add(late));
