@@ -277,6 +277,34 @@ fn distant_air_loses_the_shadow_gradually_as_the_ray_rises_above_the_layer() -> 
 }
 
 #[test]
+fn a_cloud_splits_the_sunlight_scattered_by_mist_at_the_horizon_and_overhead() -> Result<()> {
+    let mut stage = Stage::large([17; 2], 1)?;
+    let mut picture = view(None);
+    picture.projection = Projection::Orthographic { height: 1. };
+    // Each ray has optical depth one. The cloud lies halfway through it in optical depth.
+    // The rays nearer the horizon travel further, so use proportionally less mist.
+    let height = 1000. * std::f32::consts::LN_2;
+    picture.environment.cover = Some(Cover { amount: 1., shade: 1., height, ..layer() });
+    let way = |rise: f32| Vec3::new(0., rise, -(1. - rise * rise).sqrt());
+    for (rise, sun, strength) in [(1., 1., 1.), (1., 0.5, 1.), (1., 0.01, 4.), (0.08, 0.08, 1.), (0.08, 0.04, 1.)] {
+        picture.camera =
+            if rise == 1. { Pose { axes: UP, ..Default::default() } } else { aim(Vec3::ZERO, way(rise)).into() };
+        picture.environment.sun = sun_from(way(sun));
+        picture.environment.air = Some(Air { density: rise * 0.001, height: 1000., sun: strength, ..air() });
+        let sky = stage.draw(&Scene::new(), &picture)?;
+        // Along the lit half of the ray, integrate exp(-t - k * (1 - t)) from 0.5 to 1.
+        // Equal slopes cancel. A low sun can leave nearly all of the light at the far end.
+        let k = strength * rise / sun.max(0.034_899_496);
+        let light = if k == 1. { 0.5 * (-1f32).exp() } else { ((-1f32).exp() - (-0.5 * (1. + k)).exp()) / (k - 1.) };
+        let light = f64::from(light);
+        let expected = (Color::rgb(light, light, light).linear_to_srgb().to_array()[1] * 255.).round() as u8;
+        let center = sky[sky.len() / 2];
+        assert!(center.abs_diff(expected) <= 3, "rise {rise}, sun {sun}, expected {expected}, got {center}");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_direct_beam_in_air_stays_in_shadow_beyond_the_grid() -> Result<()> {
     let mut stage = Stage::large([64; 2], 1)?;
     let mut picture = view(Some(Air { density: 0.001, ..air() }));

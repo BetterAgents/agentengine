@@ -84,7 +84,7 @@ fn covered_air_sun(through: f32) -> vec3f {
 // Past the last slice there are no local shadow maps, but the clouds still reach the air.
 // Sample the middle of each half of the scattered light. In thick fog this puts both samples
 // close to the grid even when the far end is a kilometre away.
-fn air_cover(start: vec3f, way: vec3f, more: f32) -> f32 {
+fn air_cover(start: vec3f, way: vec3f, more: f32, rate: f32) -> f32 {
     let a = air_height(start);
     let b = air_height(start + way);
     let plane = frame.air.height + (frame.cover_height - frame.camera.y);
@@ -93,22 +93,36 @@ fn air_cover(start: vec3f, way: vec3f, more: f32) -> f32 {
     }
     let depth = frame.air.density * length(way);
     let thickness = depth * air_between(a, b);
+    // In mist, light arriving from the sun can grow faster than light towards the eye falls.
+    // Count from the brighter end so the exponential always decays, even with a grazing sun.
+    let reverse = rate < -0.0001;
+    let slope = select(0.0, abs(rate), abs(rate) > 0.0001);
+    let fall = slope * thickness;
+    var scattered = 1.0 - more;
+    if rate != 1.0 {
+        scattered = 1.0 - exp(-fall);
+    }
     // Only air below the cloud can lie in its shadow. Split in scattered light, so that
     // crossing the plane cannot switch the shadow of half the column in a single pixel.
     var below = vec2f(0.0, 1.0);
     if max(a, b) > plane {
-        let part = depth * ((plane - a) / (b - a)) * air_between(a, plane);
+        let first = select(a, b, reverse);
+        let last = select(b, a, reverse);
+        let part = depth * ((plane - first) / (last - first)) * air_between(first, plane);
         var split = part / max(thickness, 1e-12);
-        if thickness > 0.001 {
-            split = (1.0 - exp(-part)) / (1.0 - more);
+        if fall > 0.001 {
+            split = (1.0 - exp(-slope * part)) / scattered;
         }
         split = saturate(split);
-        below = select(vec2f(split, 1.0), vec2f(0.0, split), a < plane);
+        below = select(vec2f(split, 1.0), vec2f(0.0, split), first < plane);
     }
     let weight = below.y - below.x;
     var t = vec2f(below.x) + weight * vec2f(0.25, 0.75);
-    if thickness > 0.001 {
-        t = -log(max(vec2f(1e-7), vec2f(1.0) - t * (1.0 - more))) / thickness;
+    if fall > 0.001 {
+        t = -log(max(vec2f(1e-7), vec2f(1.0) - t * scattered)) / fall;
+    }
+    if reverse {
+        t = vec2f(1.0) - t;
     }
     if abs(b - a) * frame.air.thinner >= 0.02 {
         let column = mix(vec2f(air_column(a)), vec2f(air_column(b)), t);
@@ -160,11 +174,11 @@ fn air_before(place: vec3f) -> vec4f {
             }
             var from_sun = frame.air.sun * air_phase(dot(way / long, frame.air.sun_way));
             if COVER {
-                from_sun = covered_air_sun(air_cover(start, way, more)) * air_phase(dot(way / long, frame.air.sun_way));
+                from_sun = covered_air_sun(air_cover(start, way, more, rate)) * air_phase(dot(way / long, frame.air.sun_way));
             }
             light += left * frame.air.color * (frame.ambient * (1.0 - more) + from_sun * clamp(sun, 0.0, 1.0 - more));
         } else if COVER {
-            let sun = covered_air_sun(air_cover(start, way, more));
+            let sun = covered_air_sun(air_cover(start, way, more, 1.0));
             let open = frame.air.color * (frame.ambient + sun * air_phase(dot(way / long, frame.air.sun_way)));
             light += open * (left * (1.0 - more));
         } else {
