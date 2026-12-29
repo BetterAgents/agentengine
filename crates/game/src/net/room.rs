@@ -10,8 +10,8 @@ use crate::any::Commands;
 use crate::host::Host;
 use crate::session::Session;
 use agentengine_core::{Fault, Result, Tick};
-use agentengine_net::stream::{BACKLOG, FRAME, malformed};
-use agentengine_net::{History, Inputs, SNAPSHOT, decode, encode};
+use agentengine_net::stream::{BACKLOG, FRAME, MESSAGES, malformed};
+use agentengine_net::{DATAGRAM, History, Inputs, SNAPSHOT, decode, encode};
 use std::collections::BTreeMap;
 
 pub(super) const SAMPLE: u8 = 3;
@@ -46,8 +46,9 @@ impl<G: Multiplayer> Player<G> {
     }
 }
 
-/// So often, in ticks, what has waited gets its part of a link that always has datagrams to send.
-const SHARE: u64 = 60;
+/// So often, in ticks, what has waited gets [`PIECE`] bytes of a busy link.
+const SHARE: u64 = 15;
+const PIECE: usize = 2 * 1024;
 
 /// What the link to one guest can take in this tick, in bytes.
 #[derive(Clone, Copy)]
@@ -58,9 +59,19 @@ pub(super) struct Line {
     pub free: usize,
 }
 impl Line {
-    /// Half of the queue stays for events, answers and the roster.
-    pub fn new(waiting: usize, queued: usize) -> Self {
-        Self { waiting, free: (BACKLOG / 2).saturating_sub(queued) }
+    /// Half of the queue stays for events, answers and the roster. `queued` bytes in so many `frames` are in it.
+    pub fn new(waiting: usize, (queued, frames): (usize, usize)) -> Self {
+        let free = if frames < MESSAGES / 2 { (BACKLOG / 2).saturating_sub(queued) } else { 0 };
+        Self { waiting, free }
+    }
+    /// To somebody who loads. Samples begin right behind these frames, so they are as small as on a busy link.
+    #[cfg(feature = "p2p")]
+    pub fn loading(queue: (usize, usize)) -> Self {
+        Self::new(DATAGRAM, queue)
+    }
+    /// Less than a datagram can be speech.
+    fn is_busy(self) -> bool {
+        self.waiting >= DATAGRAM
     }
 }
 
@@ -268,7 +279,7 @@ impl<G: Multiplayer> Authority<G> {
 
     /// Reliable changes and independent absolute samples for just one admitted peer.
     pub fn outgoing(&mut self, session: &Session<G>, id: PeerId, baseline: bool) -> Result<Outgoing> {
-        self.outgoing_on(session, id, baseline, Line::new(0, 0))
+        self.outgoing_on(session, id, baseline, Line::new(0, (0, 0)))
     }
     /// The same for a link that has other things to send as well.
     pub fn outgoing_on(&mut self, session: &Session<G>, id: PeerId, baseline: bool, line: Line) -> Result<Outgoing> {
@@ -286,10 +297,17 @@ impl<G: Multiplayer> Authority<G> {
             peer.changed = false;
         }
         let before = view.revision;
+        let alone = line.free.min(FRAME).saturating_sub(HEAD);
         // Roots that have waited give way to speech and movement, but not for ever.
-        let turn = line.waiting == 0 || (session.tick.0 + u64::from(id)).is_multiple_of(SHARE);
-        let late = if turn { PART } else { 0 };
-        let space = Space { all: line.free.min(FRAME).saturating_sub(HEAD), late };
+        let turn = (session.tick.0 + u64::from(id)).is_multiple_of(SHARE);
+        let mut space = match line.is_busy() {
+            false => Space { all: alone, alone, late: PART },
+            true => Space { all: alone.min(PART - HEAD), alone, late: if turn { PIECE } else { 0 } },
+        };
+        if !peer.active {
+            // Who loads gets what changes. The rest of a large world would only make it load again.
+            space.late = 0;
+        }
         if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts, space)? {
             let mut packet = vec![messages::CHANGES];
             session.tick.0.write(&mut packet)?;
@@ -315,13 +333,17 @@ impl<G: Multiplayer> Authority<G> {
         }
         out.datagrams.push(snapshot(session, id, view.revision, peer.inputs.stats().arrival)?);
         let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
-        // A guest that still knows another owner or another place for its root has no use for the motor.
-        let mut owned = self.objects.owned(id).iter().filter_map(|&e| self.objects.id(e));
-        let known = !owned.any(|root| view.is_behind_a_cut(root));
         if (sample_now || baseline || before != view.revision)
-            && known
-            && let Some(packet) =
-                self.plan.checkpoint(game, &self.objects, id, &view.names, session.tick, view.revision, peer.grant)?
+            && let Some(packet) = self.plan.checkpoint(
+                game,
+                &self.objects,
+                id,
+                &view.names,
+                session.tick,
+                view.revision,
+                peer.grant,
+                |root| view.is_behind_a_cut(root),
+            )?
         {
             out.datagrams.push(packet);
         }

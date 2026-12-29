@@ -403,7 +403,7 @@ impl Crowd {
         let session = &mut self.host.host.session;
         session.tick = Tick(tick);
         self.room.objects.sync(&session.state.game, &self.room.plan, &session.state.base.library)?;
-        self.room.outgoing_on(session, 2, false, Line::new(waiting, 0))
+        self.room.outgoing_on(session, 2, false, Line::new(waiting, (0, 0)))
     }
 
     fn drop(&mut self, which: usize) {
@@ -731,7 +731,7 @@ impl Pair {
     /// A tick in which nothing has space.
     fn starve(&mut self) -> Result<crate::net::crowd::Load> {
         self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
-        let space = Space { all: 0, late: 0 };
+        let space = Space { all: 0, alone: 0, late: 0 };
         assert!(self.view.changes(&self.objects, &self.host, &self.plan, 2, &[], space)?.is_none());
         Ok(self.view.load)
     }

@@ -134,12 +134,16 @@ fn distance(place: Transform3D, size: Aabb, from: Vec3) -> f64 {
     if far.is_finite() { far } else { f64::MAX }
 }
 
-/// The roots that one of these holds, stands on or names, and those that name one of these. One step, no chains.
+/// The roots that one of these names, stands on or hangs on, those that hang on one of these, and those at the other end
+/// of a joint. One step, no chains. Who only names one of these is not among them, for that can be everybody.
 fn linked<G: Multiplayer>(world: &World, plan: &Plan<G>, objects: &Objects, own: &[Entity]) -> BTreeSet<Entity> {
+    let own: BTreeSet<_> = own.iter().copied().collect();
     let root = |e: Entity| above(world, e).find(|&e| objects.owner(e).is_some());
     let mut pairs = Vec::new();
-    for &one in own {
+    for &one in &own {
         pairs.extend(above(world, one).skip(1).map(|e| (one, Some(e))));
+        let fields = objects.kind(one).map_or(&[][..], |kind| &plan.kinds[kind].fields);
+        pairs.extend(fields.iter().filter_map(|field| Some((one, field.target.as_ref()?(world, one)))));
         #[cfg(feature = "physics")]
         pairs.extend(world.get::<crate::physics::Character>(one).map(|c| (one, c.ground)));
         #[cfg(feature = "physics-flat")]
@@ -149,10 +153,8 @@ fn linked<G: Multiplayer>(world: &World, plan: &Plan<G>, objects: &Objects, own:
     pairs.extend(world.all::<crate::physics::Joint>().map(|(e, joint)| (e, joint.to)));
     #[cfg(feature = "physics-flat")]
     pairs.extend(world.all::<crate::physics::Joint2>().map(|(e, joint)| (e, joint.to)));
-    for (entity, kind) in objects.kinds() {
+    for entity in objects.entities() {
         pairs.extend(above(world, entity).skip(1).map(|e| (entity, Some(e))));
-        let targets = plan.kinds[kind].fields.iter().filter_map(|field| field.target.as_ref());
-        pairs.extend(targets.map(|target| (entity, target(world, entity))));
     }
     let mut all = BTreeSet::new();
     for (a, b) in pairs {
@@ -167,8 +169,9 @@ fn linked<G: Multiplayer>(world: &World, plan: &Plan<G>, objects: &Objects, own:
 }
 
 /// The one place that decides who comes in and who comes first: the roots of this player, what they hold, stand on or
-/// name, the roots of other players, those that are always shown, those without a place, and then the nearest. `known`
-/// for those that the guest sees already.
+/// name, the roots of other players, those that are always shown, those without a place, and then all others. The last
+/// and the roots of players and of what is always shown go by distance. `known` for those that the guest sees already.
+/// `eyes` are where the player has been last, for somebody who has lost the figure still looks from there.
 pub(super) fn order<G: Multiplayer>(
     objects: &Objects,
     game: &G,
@@ -176,14 +179,18 @@ pub(super) fn order<G: Multiplayer>(
     peer: PeerId,
     names: &Names,
     known: impl Fn(NetId) -> bool,
+    eyes: &mut Vec<Vec3>,
 ) -> Vec<(Entity, NetId)> {
     let Some(world) = game.world() else { return Vec::new() };
     let own = objects.owned(peer);
     let linked = linked(world, plan, objects, own);
-    let mut eyes: Vec<_> = own.iter().filter_map(|&e| Some(place(world, e)?.origin)).collect();
-    if eyes.is_empty() {
+    let mut now: Vec<_> = own.iter().filter_map(|&e| Some(place(world, e)?.origin)).collect();
+    if now.is_empty() {
         // Somebody who has yet to join has no figure.
-        eyes.extend(game.map_anchor(peer).and_then(|e| Some(place(world, e)?.origin)));
+        now.extend(game.map_anchor(peer).and_then(|e| Some(place(world, e)?.origin)));
+    }
+    if !now.is_empty() {
+        *eyes = now;
     }
     let mut all: Vec<_> = names
         .iter()
@@ -200,12 +207,12 @@ pub(super) fn order<G: Multiplayer>(
             } else {
                 4
             };
-            let Some(place) = (if class < 4 { None } else { place(world, entity) }) else {
+            let Some(place) = (if class < 2 { None } else { place(world, entity) }) else {
                 return (class, 0., id, entity);
             };
             let size = objects.size(entity);
             let far = eyes.iter().map(|&eye| distance(place, size, eye)).min_by(f64::total_cmp).unwrap_or(0.);
-            (5, if known(id) { far * SEEN } else { far }, id, entity)
+            (if class == 4 { 5 } else { class }, if known(id) { far * SEEN } else { far }, id, entity)
         })
         .collect();
     all.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)));

@@ -153,11 +153,10 @@ impl Member {
             return Err(fault);
         }
         // The last baseline stays, however long the guest loads. What finds no space beside it comes when it has joined.
-        let last = self.waiting.as_ref().filter(|wait| wait.serial == agentengine_net::peer::BASELINES);
-        let line = match last {
-            Some(wait) if wait.catch_up.len() >= MESSAGES / 2 => Line { waiting: 0, free: 0 },
-            Some(wait) => Line::new(0, wait.bytes),
-            None => Line::new(self.pipe.waiting(), self.stats.queued),
+        let line = match &self.waiting {
+            Some(wait) if wait.serial < agentengine_net::peer::BASELINES => Line::loading((0, 0)),
+            Some(wait) => Line::loading((wait.bytes, wait.catch_up.len())),
+            None => Line::new(self.pipe.waiting(), self.pipe.queue()),
         };
         let view = room.outgoing_on(session, id, false, line)?;
         if let Some(wait) = &mut self.waiting {

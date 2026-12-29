@@ -3,7 +3,7 @@ use super::*;
 use crate::net::crowd::{self, Load, PATIENCE, Watch};
 use crate::net::replicate::{HEAD, Objects, PART, Projection, ROOTS, Replica, Space};
 use crate::net::room::Line;
-use agentengine_net::stream::{BACKLOG, FRAME, get};
+use agentengine_net::stream::{BACKLOG, FRAME, MESSAGES, get};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Default, Reflect, Component)]
@@ -27,12 +27,19 @@ message! {
     struct Huge { words: [u32; 20000] }
 }
 
-const KEYS: [&str; 5] = ["n", "m", "w", "o", "right"];
+message! {
+    /// A frame has no space for it and one label.
+    #[derive(Clone, PartialEq, Reflect, Component)]
+    struct Bulk { words: [u32; 16300] }
+}
+
+const KEYS: [&str; 6] = ["n", "m", "w", "o", "right", "b"];
 const ONE: u8 = 1;
 const MANY: u8 = 2;
 const WRITE_ALL: u8 = 3;
 const WRITE_ONE: u8 = 4;
 const WALK: u8 = 5;
+const BULK: u8 = 6;
 
 #[derive(Clone, Reflect)]
 struct Yard {
@@ -66,7 +73,7 @@ impl Game for Yard {
     type Command = Order;
     fn types(types: &mut Types) {
         types.add::<Stroller>().add::<Parcel>().add::<Label>().add::<Owner>();
-        types.add::<Monument>().add::<Tucked>().add::<Inside>().add::<Huge>();
+        types.add::<Monument>().add::<Tucked>().add::<Inside>().add::<Huge>().add::<Bulk>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         Ok(Self { world: start.world() })
@@ -102,6 +109,11 @@ impl Game for Yard {
                     let walker = self.walker(id).unwrap();
                     self.world.get_mut::<Transform>(walker).unwrap().position.x += 1.;
                 }
+                Order::Key(_, BULK) => {
+                    let monument = self.world.spawn_unnamed();
+                    self.world.with(monument, Monument).with(monument, Transform::default());
+                    self.world.insert(monument, Bulk { words: [1; 16300] });
+                }
                 Order::Key(..) => {}
             }
         }
@@ -112,13 +124,13 @@ impl Multiplayer for Yard {
     type Input = u8;
     type View = ();
     fn network(plan: &mut Plan<Self>) {
-        plan.entity::<Stroller>().sample::<Transform>();
+        plan.entity::<Stroller>().reference::<Inside>(|inside| inside.0, Inside).sample::<Transform>();
         plan.entity::<Parcel>()
             .visible(|world, parcel, _| !world.has::<Tucked>(parcel))
             .on_change::<Label>()
             .reference::<Inside>(|inside| inside.0, Inside)
             .sample::<Transform>();
-        plan.entity::<Monument>().always().on_change::<Huge>().sample::<Transform>();
+        plan.entity::<Monument>().always().on_change::<Huge>().on_change::<Bulk>().sample::<Transform>();
     }
     fn input(&self, _: PeerId, c: &Controls) -> u8 {
         KEYS.iter().position(|key| c.held(key)).map_or(0, |i| 1 + i as u8)
@@ -269,32 +281,153 @@ fn loads_while(makes: &str, writes: &str, ticks: u64) -> Result {
     Ok(())
 }
 
+/// While it loads the host has nothing in its link, and could take that for a link with space.
+#[cfg(feature = "p2p")]
+#[test]
+fn a_large_world_at_rest_is_loaded_once_however_slow_the_guest_is() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut host = Room::<Yard>::host_in(folder.path(), 7, None, Route::local(), true)?;
+    hold(&mut host, "m", 14)?;
+    hold(&mut host, "w", 1)?;
+    let labels = host.game().labels();
+    assert!(labels.len() * 400 > BACKLOG);
+    let pass = super::live::ticket(&mut host)?;
+    let mut join = Room::<Yard>::join_in(folder.path(), None, Route::local(), &pass)?;
+    super::live::wait(|| {
+        host.step()?;
+        Ok(host.connection.stats(2).ok())
+    })?;
+    for _ in 0..200 {
+        host.step()?;
+    }
+    let sent = host.connection.stats(2)?.route.sent;
+    assert!(sent < 3 * FRAME as u64 / 2, "it was sent {sent} bytes");
+    let mut guest = super::live::wait(|| {
+        host.step()?;
+        join.poll()
+    })?;
+    super::live::wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((guest.game().labels() == labels).then_some(()))
+    })
+}
+
+/// In the tick in which it joins, everything that catches up is still in the queue.
+#[cfg(feature = "p2p")]
+#[test]
+fn the_first_changes_after_loading_count_what_has_yet_to_go() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut host = Room::<Yard>::host_in(folder.path(), 7, None, Route::local(), true)?;
+    hold(&mut host, "m", 4)?;
+    let pass = super::live::ticket(&mut host)?;
+    let mut join = Room::<Yard>::join_in(folder.path(), None, Route::local(), &pass)?;
+    super::live::wait(|| {
+        host.step()?;
+        Ok(host.connection.stats(2).ok())
+    })?;
+    host.key("w", true)?;
+    for _ in 0..200 {
+        host.step()?;
+    }
+    let mut guest = None;
+    let before = super::live::wait(|| {
+        // The count is that of the start of the step.
+        host.step()?;
+        if guest.is_none() {
+            guest = join.poll()?;
+        }
+        let joined = host.connection.roster().contains(&2);
+        Ok(joined.then_some(host.connection.stats(2)?.route.sent))
+    })?;
+    host.step()?;
+    let sent = host.connection.stats(2)?.route.sent - before;
+    // And at most eight samples and a view.
+    assert!(sent > FRAME as u64 && sent < (BACKLOG / 2 + 10_000) as u64, "{sent} bytes in one tick");
+    Ok(())
+}
+
+/// Its worker waits for space, so QUIC holds the host back, and the host sends less.
+#[cfg(feature = "p2p")]
+#[test]
+fn a_guest_that_stands_still_for_a_moment_stays() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut host = Room::<Yard>::host_in(folder.path(), 7, None, Route::local(), true)?;
+    hold(&mut host, "m", 4)?;
+    let mut guest = super::live::pair(&mut host, folder.path())?;
+    // Four times what all the queues between them hold.
+    host.key("w", true)?;
+    for _ in 0..60 {
+        host.step()?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    host.key("w", false)?;
+    let labels = host.game().labels();
+    super::live::wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((guest.game().labels() == labels).then_some(()))
+    })?;
+    assert_eq!(host.connection.roster(), [1, 2]);
+    Ok(())
+}
+
+/// Each is small, but the queue holds only so many of them.
+#[test]
+fn a_small_change_in_every_tick_of_an_outage_throws_nobody_out() -> Result {
+    let mut room = NetPlay::<Yard>::new(7, 2)?;
+    room.step(1)?;
+    fill(&mut room, 12)?;
+    let lost = Conditions { loss: 1., ..Conditions::default() };
+    room.link(2, Conditions::default(), lost)?.hold(HOST, "o")?.step(300)?;
+    room.release(HOST, "o")?.link(2, Conditions::default(), Conditions::default())?.step(300)?;
+    assert_eq!(room.peer(2)?.game().labels(), room.peer(HOST)?.game().labels());
+    Ok(())
+}
+
 /// Voice and samples can keep a link busy for as long as the room lasts.
 #[test]
 fn what_waits_arrives_although_the_link_always_has_datagrams_to_send() -> Result {
     let mut room = NetPlay::<Yard>::new(7, 2)?;
     room.step(1)?;
     fill(&mut room, 202)?;
+    let sent = |room: &NetPlay<Yard>| room.stats(2).map(|stats| stats.reliable_to_guest);
+    let before = sent(&room)?;
     room.narrow(2, Some((5000, FRAME)))?.press(HOST, "w")?.step(1)?;
+    // A frame has five seconds, and on a thin link the datagrams go first.
+    let bytes = sent(&room)? - before;
+    assert!(PART / 2 < bytes as usize && bytes as usize <= PART + 8, "{bytes}");
     let labels = room.peer(HOST)?.game().labels();
     let waiting = room.stats(2)?.waiting_roots;
-    assert!(waiting > 0);
     assert_eq!(room.peer(2)?.game().labels().len(), 200 - waiting);
-    // A second without a share for them would be too long, and more than one share a second would delay the datagrams.
     let (mut shares, mut before) = (Vec::new(), waiting);
-    for _ in 0..240 {
+    for _ in 0..900 {
         room.step(1)?;
         let now = room.stats(2)?.waiting_roots;
-        assert!(before - now <= PART / 400);
+        assert!(before - now <= 2048 / 400);
         if now < before {
             shares.push(room.tick().0);
         }
         before = now;
     }
-    assert!(shares.len() > 1 && shares.windows(2).all(|two| two[1] - two[0] == 60), "{shares:?}");
+    assert!(shares.len() > 9 && shares.windows(2).all(|two| two[1] - two[0] == 15), "{shares:?}");
     assert_eq!(room.peer(2)?.game().labels(), labels);
     assert_eq!(room.stats(2)?.waiting_roots, 0);
+    // What alone needs more than that goes alone.
+    room.press(HOST, "b")?.step(20)?;
+    assert_eq!(room.peer(2)?.game().world.all::<Bulk>().count(), 1);
     walks(&mut room, 2)
+}
+
+/// Less than one datagram is speech, which leaves space for everything else.
+#[test]
+fn a_line_with_nothing_but_speech_is_not_busy() -> Result {
+    let mut room = NetPlay::<Yard>::new(7, 2)?;
+    room.step(1)?;
+    fill(&mut room, 202)?;
+    room.narrow(2, Some((900, FRAME)))?.press(HOST, "w")?.step(10)?;
+    assert_eq!(room.peer(2)?.game().labels(), room.peer(HOST)?.game().labels());
+    Ok(())
 }
 
 const WHOLE: usize = Space::WHOLE.all;
@@ -363,7 +496,7 @@ impl Pair {
         self.tick += 1;
         self.objects.sync(&self.yard, &self.plan, &self.guest.host.session.base().library)?;
         self.replica.cuts.clear();
-        let space = Space { all, late };
+        let space = Space { all, alone: all, late };
         let ops = self.view.changes(&self.objects, &self.yard, &self.plan, 2, cuts, space)?;
         self.ops = ops.unwrap_or_default();
         assert!(self.ops.len() <= all);
@@ -660,6 +793,91 @@ fn the_nearest_come_in_and_the_far_ones_leave_when_the_guest_walks_on() -> Resul
     Ok(())
 }
 
+/// A crowd that has the same target would fill all places with its oldest.
+#[test]
+fn who_only_names_the_player_goes_by_distance() -> Result {
+    let mut pair = Pair::new(1100)?;
+    for i in 0..1100 {
+        pair.yard.world.insert(pair.parcels[i], Inside(Some(pair.walker)));
+        pair.put(pair.parcels[i], Vec3::BACK * (1100 - i) as f64);
+    }
+    let (other, monument) = (pair.yard.world.spawn_unnamed(), pair.yard.world.spawn_unnamed());
+    let far = Transform::at(Vec3::BACK * 5000.);
+    pair.yard.world.with(other, Stroller).with(other, Owner(3)).with(other, far);
+    pair.yard.world.with(monument, Monument).with(monument, far);
+    pair.settle()?;
+    assert!(pair.local(other).is_some() && pair.local(monument).is_some());
+    assert!(pair.local(pair.parcels[1099]).is_some() && pair.local(pair.parcels[0]).is_none());
+    Ok(())
+}
+
+#[test]
+fn of_too_many_roots_of_players_the_nearest_come_in() -> Result {
+    let mut pair = Pair::new(1100)?;
+    for i in 0..1100 {
+        pair.yard.world.insert(pair.parcels[i], Owner(3));
+        pair.put(pair.parcels[i], Vec3::BACK * (1100 - i) as f64);
+    }
+    pair.settle()?;
+    assert!(pair.seen().into_iter().eq(1100 - NEAREST + 1..=1100));
+    Ok(())
+}
+
+#[test]
+fn who_has_lost_the_figure_still_sees_what_was_around_it() -> Result {
+    let mut pair = Pair::new(1200)?;
+    pair.put(pair.walker, Vec3::BACK * 1200.);
+    pair.settle()?;
+    assert!(pair.local(pair.parcels[1199]).is_some());
+    pair.yard.world.despawn(pair.walker);
+    pair.settle()?;
+    assert!(pair.local(pair.parcels[1199]).is_some() && pair.local(pair.parcels[0]).is_none());
+    Ok(())
+}
+
+#[test]
+fn a_player_with_many_roots_keeps_neither_them_nor_others_waiting() -> Result {
+    const OWN: usize = 160;
+    let mut pair = Pair::new(OWN + 5)?;
+    for i in 0..OWN {
+        pair.yard.world.insert(pair.parcels[i], Owner(2));
+    }
+    let other = pair.yard.world.spawn_unnamed();
+    pair.yard.world.with(other, Stroller).with(other, Owner(3)).with(other, Transform::default());
+    pair.settle()?;
+    let (mut last, mut sampled) = ([0; OWN], BTreeMap::new());
+    for i in OWN..OWN + 5 {
+        pair.write(pair.parcels[i], 7);
+    }
+    let start = pair.tick;
+    for tick in 1..=240 {
+        for i in 0..OWN {
+            pair.write(pair.parcels[i], tick);
+        }
+        for root in pair.parcels.clone().into_iter().chain([other]) {
+            pair.put(root, Vec3::RIGHT * f64::from(tick));
+        }
+        pair.step(WHOLE, PART, &[])?;
+        for (last, &parcel) in last.iter_mut().zip(&pair.parcels) {
+            if pair.word(parcel) == Some(tick) {
+                *last = tick;
+            }
+            assert!(tick - *last <= 3, "one of its own has waited since tick {last} at {tick}");
+        }
+        if pair.tick.is_multiple_of(3) {
+            for id in pair.samples()?.into_iter().flat_map(|(ids, _)| ids) {
+                sampled.insert(id, pair.tick);
+            }
+        }
+        for root in pair.parcels.iter().chain([&other]) {
+            let last = sampled.get(&pair.id(*root)).copied().unwrap_or(start);
+            assert!(pair.tick - last <= 12, "one stands still for {} ticks", pair.tick - last);
+        }
+    }
+    assert!(pair.parcels[OWN..].iter().all(|&parcel| pair.word(parcel) == Some(7)));
+    Ok(())
+}
+
 #[test]
 fn a_large_thing_is_as_near_as_its_edge() -> Result {
     let mut pair = Pair::new(1100)?;
@@ -678,8 +896,10 @@ fn a_large_thing_is_as_near_as_its_edge() -> Result {
 fn what_the_player_needs_comes_before_what_is_near() -> Result {
     use crate::physics::{Character, Character2, Joint, Joint2};
     let mut pair = Pair::new(2)?;
-    let far: Vec<_> = (0..9).map(|_| pair.parcel(5000.)).collect();
-    let [stood, stood_flat, held, held_flat, names, carried, nowhere, small, wide] = far[..] else { unreachable!() };
+    let far: Vec<_> = (0..10).map(|_| pair.parcel(5000.)).collect();
+    let [stood, stood_flat, held, held_flat, names, carried, nowhere, small, wide, follower] = far[..] else {
+        unreachable!()
+    };
     let monument = pair.yard.world.spawn_unnamed();
     let other = pair.yard.world.spawn_unnamed();
     let world = &mut pair.yard.world;
@@ -687,25 +907,28 @@ fn what_the_player_needs_comes_before_what_is_near() -> Result {
     world.with(pair.walker, Character2 { ground: Some(stood_flat), ..Default::default() });
     world.with(held, Joint { to: Some(pair.walker), ..Default::default() });
     world.with(held_flat, Joint2 { to: Some(pair.walker), ..Default::default() });
-    world.with(names, Inside(Some(pair.walker)));
+    world.with(pair.walker, Inside(Some(names)));
     world.attach(carried, Some(pair.walker))?;
     world.remove::<Transform>(nowhere);
     world.with(monument, Monument).with(monument, Transform::at(Vec3::BACK * 6000.));
     world.with(other, Stroller).with(other, Owner(3)).with(other, Transform::at(Vec3::BACK * 7000.));
     // Its size counts only when there are more roots than one guest sees.
     world.with(wide, Transform::at(Vec3::BACK * 4000.));
+    // It names the player, but everybody could.
+    world.with(follower, Transform::at(Vec3::BACK * 4500.)).with(follower, Inside(Some(pair.walker)));
     pair.step(WHOLE, PART, &[])?;
     let names = pair.view.names.clone();
-    let order = crowd::order(&pair.objects, &pair.yard, &pair.plan, 2, &names, |_| false);
+    let order = crowd::order(&pair.objects, &pair.yard, &pair.plan, 2, &names, |_| false, &mut Vec::new());
     let order: Vec<_> = order.into_iter().map(|(entity, _)| entity).collect();
     let near = &pair.parcels;
     let linked = [stood, stood_flat, held, held_flat, far[4], carried];
-    let wanted = [&[pair.walker][..], &linked, &[other, monument, nowhere, near[0], near[1], wide, small]].concat();
+    let wanted =
+        [&[pair.walker][..], &linked, &[other, monument, nowhere, near[0], near[1], wide, follower, small]].concat();
     assert_eq!(order, wanted);
     // For somebody whose figure is not there yet the place of the map counts.
     let gate = pair.yard.world.spawn("gate");
     pair.yard.world.with(gate, Transform::at(Vec3::BACK * 4000.));
-    let order = crowd::order(&pair.objects, &pair.yard, &pair.plan, 9, &names, |_| false);
+    let order = crowd::order(&pair.objects, &pair.yard, &pair.plan, 9, &names, |_| false, &mut Vec::new());
     assert_eq!((order.len(), order.last().map(|last| last.0)), (names.len(), Some(near[0])));
     Ok(())
 }
@@ -822,8 +1045,9 @@ fn the_host_hears_once_what_its_guests_miss_until_the_room_has_been_calm() -> Re
 #[test]
 fn the_space_of_a_tick_leaves_the_header_its_place() {
     assert_eq!(WHOLE + HEAD, FRAME);
-    assert_eq!(Line::new(0, BACKLOG / 2 - 7).free, 7);
-    assert_eq!(Line::new(0, BACKLOG).free, 0);
+    assert_eq!(Line::new(0, (BACKLOG / 2 - 7, 0)).free, 7);
+    assert_eq!(Line::new(0, (BACKLOG, 0)).free, 0);
+    assert_eq!(Line::new(0, (0, MESSAGES / 2)).free, 0);
 }
 
 #[test]
@@ -845,12 +1069,16 @@ fn in_a_small_space_the_own_come_first_then_what_waits_and_then_the_nearest() ->
     };
     assert_eq!(next(&mut pair, 1)?, [9]);
     assert_eq!(next(&mut pair, 1)?, [8, 9]);
+    // The two do not fit into one tick, so the own one gives way once and then not again.
     pair.write(own, 2);
-    assert_eq!(next(&mut pair, 1)?, [8, 9]);
-    assert_eq!(pair.word(own), Some(2));
+    assert_eq!((next(&mut pair, 1)?, pair.word(own)), (vec![7, 8, 9], None));
+    for word in 2..10 {
+        pair.write(own, word);
+        assert_eq!((next(&mut pair, 1)?, pair.word(own)), (vec![7, 8, 9], Some(word)));
+    }
     // What is new and near does not pass what has waited.
     pair.write(pair.parcels[9], 3);
-    assert_eq!(next(&mut pair, 1)?, [7, 8, 9]);
+    assert_eq!(next(&mut pair, 1)?, [6, 7, 8, 9]);
     Ok(())
 }
 
@@ -867,6 +1095,87 @@ fn nothing_small_takes_the_space_for_which_a_large_one_waits() -> Result {
     }
     pair.step(ONE_LABEL, ONE_LABEL, &[])?;
     assert_eq!(pair.word(large), Some(1));
+    Ok(())
+}
+
+/// The own roots go first in every tick, but not for ever.
+#[test]
+fn own_roots_that_always_change_leave_a_tick_to_what_has_waited_long() -> Result {
+    for own_is_large in [false, true] {
+        let mut pair = Pair::settled(50)?;
+        let large = pair.yard.world.spawn_unnamed();
+        pair.yard.world.with(large, Monument).with(large, Transform::default());
+        let own = pair.parcel(1.);
+        pair.yard.world.insert(own, Owner(2));
+        pair.yard.world.insert(large, Owner(if own_is_large { 2 } else { 0 }));
+        pair.settle()?;
+        // One of them changes in every tick, the other once.
+        let bulk = |pair: &mut Pair, word| drop(pair.yard.world.insert(large, Bulk { words: [word; 16300] }));
+        let has = |pair: &Pair| Some(pair.guest.game().world.get::<Bulk>(pair.local(large)?)?.words[0]);
+        let (mut late, mut last) = (0, 0);
+        for tick in 1..=400 {
+            if own_is_large || tick == 1 {
+                bulk(&mut pair, tick);
+            }
+            if !own_is_large || tick == 1 {
+                pair.write(own, tick);
+            }
+            if tick == 2 {
+                for i in 0..50 {
+                    pair.write(pair.parcels[i], 7);
+                }
+            }
+            pair.step(WHOLE, PART, &[])?;
+            let now = if own_is_large { has(&pair) } else { pair.word(own) };
+            if now == Some(tick) {
+                last = tick;
+            } else {
+                late += 1;
+            }
+            // Whoever waits for a tick keeps its place in the samples and its motor.
+            assert!(tick - last <= 3, "the own root waits since tick {last}");
+            assert!(!pair.view.is_behind_a_cut(pair.id(own)) && !pair.view.is_behind_a_cut(pair.id(large)));
+            let sampled = pair.samples()?;
+            assert!(sampled[0].0.contains(&pair.id(own)));
+        }
+        let arrived = pair.parcels.iter().filter(|&&parcel| pair.word(parcel) == Some(7)).count();
+        assert_eq!((pair.word(own).is_some(), has(&pair).is_some(), arrived), (true, true, 50));
+        assert!(late <= 10, "the own root has waited in {late} ticks");
+    }
+    Ok(())
+}
+
+/// Its voice would come from the old place, for it gets no samples until the guest knows the cut.
+#[test]
+fn a_player_who_is_put_somewhere_else_does_not_stand_behind_what_has_waited_long() -> Result {
+    let mut pair = Pair::new(950)?;
+    // What it needs does not find space behind the others.
+    let (own, other) = (pair.parcel(1.), pair.parcel(1.));
+    pair.yard.world.insert(other, Owner(3));
+    pair.yard.world.insert(own, Owner(2));
+    pair.settle()?;
+    for i in 0..950 {
+        pair.write(pair.parcels[i], 1);
+    }
+    let busy = |pair: &mut Pair, tick: u32, cuts: &[Entity]| -> Result {
+        pair.write(own, tick);
+        pair.step(PART, if tick.is_multiple_of(15) { 2048 } else { 0 }, cuts)?;
+        assert_eq!(pair.word(own), Some(tick));
+        Ok(())
+    };
+    for tick in 1..=PATIENCE as u32 + 30 {
+        busy(&mut pair, tick, &[])?;
+    }
+    assert!(pair.view.load.bytes > 300_000 && pair.view.load.since > PATIENCE);
+    pair.put(other, Vec3::RIGHT * 100.);
+    pair.write(other, 9);
+    pair.step(0, 0, &[other])?;
+    assert!(pair.view.is_behind_a_cut(pair.id(other)));
+    for tick in 1..=15 {
+        busy(&mut pair, 1000 + tick, &[])?;
+    }
+    assert!(!pair.view.is_behind_a_cut(pair.id(other)), "it still waits");
+    assert_eq!(pair.place(other), Some(Vec3::RIGHT * 100.));
     Ok(())
 }
 

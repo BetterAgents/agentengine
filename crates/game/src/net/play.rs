@@ -419,7 +419,7 @@ impl<G: Multiplayer> NetPlay<G> {
         }
         self.host_time = start.elapsed();
         for (&id, guest) in &mut self.guests {
-            let line = Line::new(0, guest.changes.queued());
+            let line = Line::new(0, (guest.changes.queued(), guest.changes.frames()));
             #[cfg(test)]
             let line = guest.line.unwrap_or(line);
             let start = Instant::now();
