@@ -277,7 +277,7 @@ pub(super) fn open(path: &Path, root: &Path, wanted: bool) -> Result<Opened> {
         let (text, files, stamps) = super::author::cook(path, Some(&root.join(".x/mods")))?;
         let manifest = declaration(&text)?;
         let code = manifest.code.as_ref().map(|code| super::author::code(path, code));
-        let mut opened = validated(manifest, if wanted { files } else { no_files() }, text.len())?;
+        let mut opened = validated(manifest, if wanted { files } else { Assets::pack_empty_mod()? }, text.len())?;
         (opened.stamps, opened.code) = (Some(stamps), code);
         return Ok(opened);
     }
@@ -292,12 +292,6 @@ pub(super) fn open(path: &Path, root: &Path, wanted: bool) -> Result<Opened> {
     from_bytes(read_rest(path, file, &head, meta.len() as usize)?, wanted)
 }
 
-/// A layer of files with nothing in it.
-fn no_files() -> Vec<u8> {
-    let index = br#"{"assets":{}}"#;
-    [b"ACP1", &(index.len() as u64).to_le_bytes()[..], index].concat()
-}
-
 pub(super) fn from_bytes(mut bytes: Vec<u8>, wanted: bool) -> Result<Opened> {
     let sizes = Sizes::read(&bytes, bytes.len() as u64)?;
     let (text, rest) = bytes[sizes.head..].split_at(sizes.text);
@@ -305,7 +299,7 @@ pub(super) fn from_bytes(mut bytes: Vec<u8>, wanted: bool) -> Result<Opened> {
     let code = manifest.code.is_some().then(|| Wasm::new(&rest[..sizes.code]));
     let first = sizes.head + sizes.text + sizes.code;
     bytes.drain(..first);
-    let files = if wanted { bytes } else { no_files() };
+    let files = if wanted { bytes } else { Assets::pack_empty_mod()? };
     Ok(Opened { code, ..validated(manifest, files, first)? })
 }
 

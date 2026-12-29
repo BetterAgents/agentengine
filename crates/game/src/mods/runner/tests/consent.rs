@@ -122,3 +122,20 @@ fn a_folder_is_allowed_once_for_whoever_writes_the_mod() {
     let listed = page.look();
     assert!(listed.on && !listed.allowed && listed.fault.contains("WebAssembly"), "{listed:?}");
 }
+
+#[test]
+fn the_code_of_a_mod_runs_without_its_files() {
+    let page = Page::new(WANTS, &counting());
+    install(page.root.path(), "loose", WANTS, &counting());
+    fs::create_dir_all(page.root.path().join("mods/loose/prefabs")).unwrap();
+    fs::write(page.root.path().join("mods/loose/prefabs/owl.toml"), "spawned = true").unwrap();
+    for name in ["lamps", "loose"] {
+        page.all().allow_code(name, &page.all().list().iter().find(|one| one.name == name).unwrap().digest).unwrap();
+        let mut choices = Selection::load(page.player.path(), Town::NAME).unwrap();
+        choices.active.retain(|choice| choice.name == name);
+        choices.active[0].files = false;
+        choices.save(page.player.path(), Town::NAME).unwrap();
+        let (ran, told, session) = page.run();
+        assert!(ran && !session.base().scenes.prefabs().any(|prefab| prefab == "owl"), "{name}: {told}");
+    }
+}

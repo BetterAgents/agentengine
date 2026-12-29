@@ -2,10 +2,9 @@
 #[cfg(all(feature = "mods", feature = "packaged"))]
 mod packaged {
     use agentengine_assets::{Assets, Root, cook};
-    use agentengine_core::Result;
-    use agentengine_game::mods::{Choice, Selection};
-    use agentengine_game::{Game, Play, Settings, Start, Step};
-    use agentengine_reflect::Reflect;
+    use agentengine_game::mods::{Choice, Consent, Listed, Selection};
+    use agentengine_game::prelude::*;
+    use std::cell::RefCell;
     use std::fs;
 
     #[derive(Clone, Reflect)]
@@ -68,6 +67,131 @@ mod packaged {
         fs::write(mods.join("sample.mod"), pack)?;
         assert!(Play::<Sample>::with_mods(root.path(), 3, None, &choice).is_err());
         assert_eq!(play.step(1).game().count, 5);
+        Ok(())
+    }
+
+    #[derive(Clone, Reflect)]
+    struct Shop {
+        score: u32,
+        price: u32,
+    }
+    #[derive(Clone, Reflect)]
+    enum Ask {
+        Allow(String, String),
+        On(Vec<String>),
+    }
+    thread_local! {
+        static LISTED: RefCell<Vec<Listed>> = const { RefCell::new(Vec::new()) };
+    }
+
+    impl Game for Shop {
+        const NAME: &str = "shop";
+        type Command = Ask;
+        fn settings(settings: &mut Settings) {
+            settings.mods.files = true;
+            settings.mods.code = true;
+            settings.mods.does = &["write:score"];
+            settings.mods.answers = &["price"];
+        }
+        fn new(_: &mut Start) -> Result<Self> {
+            Ok(Self { score: 0, price: 0 })
+        }
+        fn step(&mut self, step: &mut Step<Ask>) {
+            for ask in step.commands {
+                match ask {
+                    Ask::Allow(name, digest) => step.allow_mod_code(name, digest),
+                    Ask::On(names) => step.choose_mods(names),
+                }
+            }
+            self.price = step.ask("price", 3);
+        }
+        fn ui(&self, ui: &mut Ui, send: &mut Vec<Ask>) {
+            let all = ui.mods();
+            ui.anchor(Anchor::Center).id("mods").panel(|ui| {
+                for one in all.iter().filter(|one| !one.wants.is_empty()) {
+                    one.wants.iter().for_each(|line| ui.label(line));
+                    let mut allowed = one.allowed;
+                    if ui.id(&one.name).toggle("Let its code run", &mut allowed).changed() {
+                        let digest = if allowed { one.digest.clone() } else { String::new() };
+                        send.push(Ask::Allow(one.name.clone(), digest));
+                    }
+                }
+            });
+            LISTED.replace(all);
+        }
+    }
+
+    /// A mod that writes 7 into `score` and answers 5.
+    fn pack(score: u8, wants: &str) -> Vec<u8> {
+        let wasm = wat::parse_str(format!(
+            r#"(module (memory (export "memory") 1)
+            (data (i32.const 8) "\08\02\08\01\08\03\06\05write\06\05score\03\{score:02x}\00")
+            (data (i32.const 64) "\08\02\03\05\00")
+            (func (export "mod_abi") (result i32) i32.const 1)
+            (func (export "mod_space") (param i32) (result i32) i32.const 1024)
+            (func (export "mod_call") (param $what i32) (param i32 i32) (result i64)
+                local.get $what i32.eqz if i64.const 1 return end
+                local.get $what i32.const 1 i32.eq if i64.const {} return end
+                i64.const {}))"#,
+            (8_u64 << 32) | 23,
+            (64_u64 << 32) | 5,
+        ))
+        .unwrap();
+        let text = format!("name='till'\nversion='1.0.0'\ngame='shop'\n[code]\nfile='till.wasm'\n{wants}");
+        let files = Assets::pack_empty_mod().unwrap();
+        let sizes = [text.len(), wasm.len(), files.len()].map(|size| (size as u32).to_le_bytes());
+        [b"AMOD2", sizes.as_flattened(), text.as_bytes(), &wasm, &files].concat()
+    }
+
+    #[test]
+    fn a_player_allows_the_code_of_a_pack_and_only_that_code_runs() -> Result<()> {
+        let (root, player) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let file = root.path().join("mods/till.mod");
+        // Whoever unpacks a mod beside the game cannot get code into it that way.
+        fs::create_dir_all(root.path().join("mods/loose"))?;
+        fs::write(root.path().join("mods/loose/mod.toml"), "name='loose'\nversion='1.0.0'\ngame='shop'")?;
+        let wants = "does=['write:score']\nanswers=['price']";
+        fs::write(&file, pack(7, wants))?;
+        let listed = |play: &mut Play<Shop>| {
+            play.ui().unwrap();
+            LISTED.with_borrow(|all| (all.len(), all[0].clone()))
+        };
+
+        let mut play = Play::<Shop>::in_folder(root.path(), 1, None)?;
+        let (count, shown) = listed(&mut play);
+        assert_eq!((count, shown.name.as_str(), shown.on, shown.allowed), (1, "till", false, false));
+        let lines = ["It cannot reach your files, the network or other programs.", "It changes `score`."];
+        assert_eq!(shown.wants, [&lines[..], &["It decides about `price`."]].concat(), "{shown:?}");
+        play.send(Ask::On(vec!["till".into()])).step(1);
+        assert!(!listed(&mut play).1.allowed, "its files alone are no yes");
+        play.click("mods/till")?.step(2);
+        let after = listed(&mut play).1;
+        assert!(after.on && after.allowed, "{after:?}");
+        assert_eq!((play.game().score, play.game().price), (0, 3), "only the next start has it");
+
+        // As the player keeps it for the next start.
+        let rights = shown.manifest.unwrap().code.unwrap();
+        let start = |consent: Consent, files: bool| -> Result<(u32, u32, String)> {
+            let choice = Choice { code: Some(consent), files, ..Choice::files("till") };
+            Selection { active: vec![choice] }.save(player.path(), "shop")?;
+            let mut play = Play::<Shop>::with_mods(root.path(), 1, None, &Selection::load(player.path(), "shop")?)?;
+            play.step(5);
+            Ok((play.game().score, play.game().price, play.log().join("\n")))
+        };
+        let yes = Consent::Exact { digest: shown.digest, rights };
+        for files in [true, false] {
+            assert_eq!(start(yes.clone(), files)?, (7, 5, String::new()));
+        }
+        // A folder is for whoever writes a mod, and that is nobody here.
+        for folder in [fs::canonicalize(&file)?, fs::canonicalize(root.path().join("mods"))?] {
+            let (score, price, _) = start(Consent::Folder(folder), true)?;
+            assert_eq!((score, price), (0, 3));
+        }
+        for other in [pack(8, wants), pack(7, "does=['write:score']")] {
+            fs::write(&file, other)?;
+            let (score, price, log) = start(yes.clone(), true)?;
+            assert!((score, price) == (0, 3) && log.contains("its code or what it asks for is new"), "{log}");
+        }
         Ok(())
     }
 }
