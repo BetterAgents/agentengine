@@ -523,42 +523,137 @@ fn a_smooth_device_leaves_one_last_step_for_repair() {
     }
 }
 
+#[test]
+fn a_pause_before_the_deadline_leaves_time_for_repair() {
+    let (input, next) = packets_with_repair();
+    for read in [0, 448, 1024] {
+        let wire = Wire::default();
+        let mut listener = Listener::new();
+        let mut ear = Clock { bound: Some(512), ..Clock::default() };
+        wire.offer(input[next - 2].clone());
+        steps(&mut listener, &wire, &mut ear, 3);
+        assert_eq!(ear.queued, FRAME);
+        ear.queued -= 512;
+        ear.bound = Some(0);
+        listener.step(&wire, &mut ear);
+        assert_eq!(listener.state()[0].lost, 0);
+        wire.offer(input[next].clone());
+        ear.bound = Some(read);
+        listener.step(&wire, &mut ear);
+        let report = listener.state()[0];
+        assert_eq!((report.lost, report.repaired, report.filled), (1, 1, 0));
+        assert!(ear.queued >= read);
+    }
+}
+
 fn callbacks(blocks: &[usize], batches: Vec<Vec<Packet>>, warmup: i64) -> (Speaker, u32, usize) {
+    scheduled_callbacks(blocks, batches, warmup, 0, |_| false)
+}
+
+fn scheduled_callbacks(
+    blocks: &[usize],
+    batches: Vec<Vec<Packet>>,
+    warmup: i64,
+    primed: usize,
+    announce: impl Fn(usize) -> bool,
+) -> (Speaker, u32, usize) {
     let wire = Wire::default();
     let mut listener = Listener::new();
-    let mut ear = Clock::default();
+    let mut ear = Clock { queued: primed, ..Clock::default() };
     let mut sizes = blocks.iter().copied().cycle();
     let mut size = sizes.next().unwrap();
     let mut callback = size;
     let mut shortfall = 0;
     let mut peak = 0;
     for (tick, batch) in batches.into_iter().enumerate() {
-        // Consume whole callbacks at their exact cumulative sample times.
-        while callback <= tick * STEP as usize {
-            let slot = &listener.slots[0];
-            if slot.stream.is_some() {
-                shortfall += size.saturating_sub(ear.queued);
-                // A single packet cannot prime a larger callback on its own.
-                // Under jitter allow the window time to learn the line.
-                if slot.played.unwrap() >= warmup {
-                    assert!(ear.queued >= size, "sample {callback}, need {size}, have {}", ear.queued);
-                }
-            }
-            ear.queued = ear.queued.saturating_sub(size);
+        // Sum whole callbacks at their exact cumulative sample times.
+        let mut read = 0;
+        while callback <= (tick + 1) * STEP as usize {
+            read += size;
             size = sizes.next().unwrap();
             callback += size;
         }
+        ear.bound = announce(tick).then_some(read);
         for packet in batch {
             wire.offer(packet);
         }
         listener.step(&wire, &mut ear);
         peak = peak.max(listener.state()[0].delay_ms);
         assert!(ear.queued <= RESERVE + 2 * FRAME);
+        let slot = &listener.slots[0];
+        if slot.stream.is_some() {
+            shortfall += read.saturating_sub(ear.queued);
+            // A single packet cannot prime a larger callback on its own.
+            // Under jitter allow the window time to learn the line.
+            if slot.played.unwrap() >= warmup {
+                assert!(ear.queued >= read, "tick {tick}, need {read}, have {}", ear.queued);
+            }
+        }
+        ear.queued = ear.queued.saturating_sub(read);
     }
     let report = listener.state()[0];
     assert_eq!(report.dropped, 0);
     assert_eq!(report.lost, report.repaired + report.filled);
     (report, peak, shortfall)
+}
+
+#[test]
+fn a_deadline_between_callbacks_prepares_for_two_reads_in_one_step() {
+    let input = packets(32, false);
+    let mut batches = arrivals(&input, false, 0, false);
+    batches[4].clear();
+    // No callbacks after sample 2352 until 3376 and 3824 both fall in
+    // the step starting at 3360. The missing packet is due at 2880.
+    let blocks = [432, 480, 480, 480, 480, 1024, 448];
+    let (report, peak, shortfall) = scheduled_callbacks(&blocks, batches, 1, 0, |_| true);
+    assert_eq!(shortfall, 0);
+    assert_eq!((report.filled, report.decoded, report.target_ms), (1, 31, 20));
+    assert!(peak <= 40, "{peak} ms");
+}
+
+#[test]
+fn a_tighter_read_bound_preserves_lag_from_previous_callbacks() {
+    let input = packets(32, false);
+    let mut blocks = [480; 21];
+    blocks[20] = 1024;
+    // At tick 23 the 1024-sample callback has left 416 samples due.
+    // The next read is exactly 480, regardless of that lag.
+    let (report, peak, shortfall) =
+        scheduled_callbacks(&blocks, arrivals(&input, false, 0, false), 1, 0, |tick| tick == 23);
+    assert_eq!(shortfall, 0);
+    assert_eq!((report.filled, report.decoded, report.target_ms), (0, 32, 20));
+    assert!(peak <= 40, "{peak} ms");
+}
+
+#[test]
+fn alternating_exact_and_default_bounds_do_not_lose_on_time_packets() {
+    let input = packets(96, false);
+    let mut rng = Random(89);
+    let varying = (0..192).map(|_| 64 + rng.below(961) as usize).collect::<Vec<_>>();
+    // A first read larger than a packet needs silence for the difference.
+    for (blocks, primed) in
+        [(&[512][..], 0), (&[1024], RESERVE - FRAME), (&[256, 768, 1024, 512, 1024], 0), (&varying, 0)]
+    {
+        for loss in [0, 12] {
+            for phase in 0..2 {
+                let batches = arrivals(&input, false, loss, false);
+                let sent = batches.iter().map(Vec::len).sum::<usize>();
+                let (report, peak, shortfall) =
+                    scheduled_callbacks(blocks, batches, 1, primed, |tick| tick % 2 == phase);
+                assert_eq!(shortfall, 0);
+                assert_eq!(report.decoded as usize, sent, "{report:?}, first read {}, phase {phase}", blocks[0]);
+                assert_eq!(report.filled as usize, input.len() - sent);
+                assert!(peak <= 40, "{peak} ms");
+            }
+        }
+    }
+}
+
+#[test]
+fn steady_reads_do_not_grow_a_reserve_for_larger_callbacks() {
+    let input = packets(32, false);
+    let (report, peak, shortfall) = scheduled_callbacks(&[480], arrivals(&input, false, 0, false), 1, 0, |_| true);
+    assert_eq!((report.decoded, report.lost, peak, shortfall), (32, 0, 20, 0));
 }
 
 #[test]

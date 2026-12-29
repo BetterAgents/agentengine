@@ -68,9 +68,10 @@ the total samples the sink can take in the next 10 ms. The default of 1,504
 covers variable callbacks up to 1,024 samples. A sink guaranteed to consume
 480 samples per step can return 480 to leave more time for repair.
 
-The listener can release the unplayed end of a decoded wave to cover the next
-read. It waits for a missing packet only while the queue covers that read,
-then uses repair data from the following packet when available or up to 100 ms
+The listener waits for a missing packet until its target playout time.
+Pausing reads does not move that deadline. The wait ends sooner if the next
+read could exceed the queued samples plus the unplayed end of a decoded wave.
+The listener then uses repair data from the following packet or up to 100 ms
 of fading Opus concealment. A gap after `last` is silence. A jump over five
 seconds starts anew. The first packet supplies 960 samples. A sink that may
 read more before the next worker step should prime its output with enough

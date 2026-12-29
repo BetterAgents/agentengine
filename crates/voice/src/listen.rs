@@ -151,6 +151,7 @@ impl Listener {
             for slot in &mut self.slots {
                 // Two queue measurements no longer span one worker step.
                 slot.callback_lag = None;
+                slot.previous_bound = 0;
             }
         }
     }
@@ -253,6 +254,8 @@ struct Slot {
     buffered: bool,
     // Expected queue depth after the previous step, before the next read.
     queued: usize,
+    // A packet spans two steps. Its reserve must allow for both reads.
+    previous_bound: usize,
     // Smallest and largest possible number of samples already due but
     // still waiting for a device callback.
     callback_lag: Option<(usize, usize)>,
@@ -307,6 +310,7 @@ impl Slot {
 
         if self.stream.is_none() {
             self.callback_lag = None;
+            self.previous_bound = 0;
         } else if self.buffered {
             // Even a run of whole-step reads may precede a larger one.
             // After a read, less than one step can remain due. With no
@@ -315,11 +319,11 @@ impl Slot {
             let advance = |lag: usize| (lag + step).saturating_sub(consumed).min(limit);
             self.callback_lag = Some(self.callback_lag.map_or((0, limit), |(low, high)| (advance(low), advance(high))));
         }
-        // A tighter bound limits the current lag estimate. It says
-        // nothing about the callback phase if the bound changes later.
+        // A tighter bound can narrow the estimate for this step, but
+        // the next read cannot erase lag established by earlier reads.
         let (low, high) = self.callback_lag.unwrap_or_default();
-        let remaining = |lag: usize| queued.saturating_sub(lag.min(bound.saturating_sub(step)));
-        (remaining(high), remaining(low))
+        let lag = bound.saturating_sub(step).clamp(low, high);
+        (queued.saturating_sub(lag), queued.saturating_sub(low))
     }
 
     fn play(&mut self, now: i64, speaker: u8, volume: f32, report: &mut Speaker, ear: &mut dyn Ear) -> Result {
@@ -336,33 +340,35 @@ impl Slot {
         let target = self.wait.target();
         report.target_ms = (target / MS) as u32;
         let earliest = self.wait.earliest(seq);
+        let deadline = earliest + target;
         let queued = ear.waiting(speaker);
-        // A pause in device reads does not stop the packet clock. Keep
-        // at least one step ready for the transition back to playback.
-        let bound = ear.read_bound(speaker).max(STEP as usize);
+        let bound = ear.read_bound(speaker);
         let (available, latest) = self.available(queued, bound);
+        let previous = std::mem::replace(&mut self.previous_bound, bound);
         if queued >= RESERVE.max(bound) {
             return Ok(());
         }
         let at = now + queued as i64;
         let start = if self.stream.is_none() {
-            (earliest + target).max(self.due).max(at)
+            deadline.max(self.due).max(at)
         } else if !self.buffered {
             self.due.max(at)
         } else {
             now + available as i64
         };
         let present = self.packets.front().is_some_and(|&(n, _)| n == seq);
-        // History estimates delay, but only the sink can bound its next
-        // pull. Wait for repair only if that entire pull is covered.
+        // The target includes one packet for repair. Before its deadline
+        // wait only if we can cover the next read. At the deadline decode
+        // even if the next callback is still more than a step away.
         if self.buffered && !present {
-            if queued >= bound {
+            let deficit = bound.saturating_sub(queued);
+            if now < deadline && deficit == 0 {
                 return Ok(());
             }
             // Playout may have held back the end of an already decoded
             // wave. Use it before declaring the next packet lost.
-            let deficit = bound - queued;
-            if let Some(stream) = &mut self.stream
+            if now < deadline
+                && let Some(stream) = &mut self.stream
                 && let Some(tail) = stream.stretch.take(deficit)
             {
                 let mut extra = [0.; FRAME];
@@ -386,10 +392,11 @@ impl Slot {
             self.stream = Some(Box::new(Stream::new(speaker)?));
         }
         let stream = self.stream.as_mut().unwrap();
-        // One step before the latest expected arrival, keep enough in the
-        // ear for the entire read. The advertised jitter target stays put.
+        // A single read bound covers only half a packet. Until the final
+        // step before repair, plan for the larger of the two recent reads.
         let jitter = target - FRAME as i64;
-        let reserve = if self.buffered { (jitter - STEP).max(0) + bound.min(RESERVE) as i64 } else { 0 };
+        let read = if now + STEP < deadline { bound.max(previous) } else { bound };
+        let reserve = if self.buffered { (jitter - STEP).max(0) + read.min(RESERVE) as i64 } else { 0 };
         let delay = (start - earliest).max(0);
         report.delay_ms = ((delay + stream.stretch.pending() as i64 + MS / 2) / MS) as u32;
         let mut out = [0.; 2 * FRAME];
