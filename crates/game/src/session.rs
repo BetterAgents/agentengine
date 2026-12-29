@@ -313,6 +313,8 @@ pub(crate) struct Session<G: ?Sized> {
     pub view: Option<View>,
     pub sounds: Vec<Cue>,
     #[cfg(feature = "multiplayer")]
+    pub(crate) guest_speech: Option<Box<crate::speak::Guest>>,
+    #[cfg(feature = "multiplayer")]
     pub emitted: Vec<crate::net::Emitted>,
     #[cfg(feature = "multiplayer")]
     pub effects: Vec<crate::net::Effect>,
@@ -485,6 +487,8 @@ impl<G: Game> Session<G> {
             view: None,
             sounds: Vec::new(),
             #[cfg(feature = "multiplayer")]
+            guest_speech: None,
+            #[cfg(feature = "multiplayer")]
             emitted: Vec::new(),
             #[cfg(feature = "multiplayer")]
             effects: Vec::new(),
@@ -655,6 +659,11 @@ impl Session<dyn AnyGame> {
     #[cfg(feature = "multiplayer")]
     pub(crate) fn presented(&mut self, tick: Tick) {
         self.tick = tick;
+        if let Some(guest) = &mut self.guest_speech
+            && let Some(world) = self.state.game.world()
+        {
+            guest.present(world, &self.state.base.library, tick, &mut self.now, &mut self.sounds);
+        }
         self.trail.keep(self.state.game.world(), tick);
         self.pose();
         self.aim();
@@ -964,11 +973,23 @@ impl Session<dyn AnyGame> {
         if told.cut_all {
             self.now.leave_world();
         }
+        let mut kept = 0;
         told.sounds.retain(|sound| {
             if let Some(fault) = sound.problem() {
                 told.faults.push(fault);
+                // Preserve the association even if an earlier, unrelated sound was invalid.
+                told.said.retain_mut(|at| {
+                    if *at == kept {
+                        return false;
+                    }
+                    if *at > kept {
+                        *at -= 1;
+                    }
+                    true
+                });
                 return false;
             }
+            kept += 1;
             true
         });
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
@@ -999,7 +1020,7 @@ impl Session<dyn AnyGame> {
         }
         let world = self.state.game.world();
         let library = &self.state.base.library;
-        let asked = Asked { music: told.music.as_ref(), heat: told.heat, stingers: &told.stingers };
+        let asked = Asked { music: told.music.as_ref(), heat: told.heat, stingers: &told.stingers, said: &told.said };
         let sounds = std::mem::take(&mut told.sounds);
         let (cues, heard) = self.now.hear(world, self.tick, sounds, asked, library);
         let missing = self.now.problems(world, &cues, &told.stingers, library);
@@ -1018,8 +1039,11 @@ impl Session<dyn AnyGame> {
             }
         }
         // Nobody may listen for hours.
+        if !told.said.is_empty() || told.cut_all {
+            self.sounds.retain(Cue::current);
+        }
         if self.sounds.len() < 256 {
-            self.sounds.extend(cues);
+            self.sounds.extend(cues.into_iter().filter(Cue::current));
             self.stingers.append(&mut told.stingers);
         }
         for rumble in told.rumbles {
@@ -1231,6 +1255,10 @@ impl Session<dyn AnyGame> {
             &mut self.now,
             &mut self.sounds,
         );
+        #[cfg(feature = "multiplayer")]
+        if let Some(guest) = &mut self.guest_speech {
+            guest.restored(self.state.game.world());
+        }
     }
 }
 
@@ -1723,6 +1751,8 @@ impl<G: Game> Session<G> {
             previous: None,
             view: None,
             sounds: Vec::new(),
+            #[cfg(feature = "multiplayer")]
+            guest_speech: None,
             #[cfg(feature = "multiplayer")]
             emitted: Vec::new(),
             #[cfg(feature = "multiplayer")]

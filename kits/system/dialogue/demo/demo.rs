@@ -100,9 +100,8 @@ mod tests {
         best.and_then(|(entity, _)| world.name(entity)).unwrap()
     }
 
-    #[test]
-    fn a_recorded_line_moves_the_speaker_in_place_of_letter_sounds() -> Result<()> {
-        let folder = std::env::temp_dir().join(format!("dialogue-voice-{}", std::process::id()));
+    fn speaker_scene(name: &str) -> Result<std::path::PathBuf> {
+        let folder = std::env::temp_dir().join(format!("dialogue-{name}-{}", std::process::id()));
         std::fs::create_dir(&folder)?;
         let assets = folder.join("assets");
         for sub in ["scenes/system", "animations", "dialogues"] {
@@ -110,22 +109,57 @@ mod tests {
         }
         std::fs::write(
             assets.join("scenes/system/dialogue.toml"),
-            "[entities.reader]\ntransform = {}\nspeaker = {}\nanimator = { model = 'mannequin', graph = 'voice' }",
+            "[entities.reader]\ntransform = {}\nspeaker = {}\n\
+             [entities.reader.parts.body]\ntransform = {}\nanimator = { model = 'mannequin', graph = 'voice' }",
         )?;
         std::fs::write(
             assets.join("animations/voice.toml"),
             "[face.bones]\njawOpen = { bone = 'head', turn = [18,0,0] }",
         )?;
+        Ok(folder)
+    }
+
+    #[test]
+    fn a_recorded_line_moves_the_speaker_in_place_of_letter_sounds() -> Result<()> {
+        let folder = speaker_scene("voice")?;
+        let assets = folder.join("assets");
         std::fs::write(assets.join("hurt.mouth.toml"), "keys = '0 PP, .1 aa, .3 sil'")?;
         std::fs::write(assets.join("dialogues/line.txt"), "reader: [sound hurt][sound coin] Stay here.\n")?;
         let mut play = Play::<Demo>::in_folder(&folder, 1, None)?;
         play.send(Command::Talk(Wish::Begin("line".into()))).step(16);
         let world = &play.game().world;
-        let actor = world.find("reader").unwrap();
+        let reader = world.find("reader").unwrap();
+        let actor = world.children(reader)[0];
         let saying = world.get::<Face>(actor).and_then(|face| face.says.as_ref());
         assert_eq!(saying.map(|s| s.line.as_str()), Some("hurt"), "{:?}", play.log());
+        assert!(world.get::<Face>(actor).unwrap().voice_from_parent);
+        assert_eq!(play.heard()[0].1.by, Some(reader));
         let sounds: Vec<_> = play.heard().iter().map(|(_, voice)| (voice.name.as_str(), voice.speech)).collect();
         assert_eq!(sounds, [("hurt", true), ("coin", false)]);
+        drop(play);
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_plain_sound_beside_two_spoken_takes_still_needs_a_take_number() -> Result<()> {
+        let folder = speaker_scene("takes")?;
+        let assets = folder.join("assets");
+        // A tenth of a second of silence, mono, 16 kHz.
+        let mut wav =
+            b"RIFF\xa4\x0c\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x80>\0\0\0}\0\0\x02\0\x10\0data\x80\x0c\0\0".to_vec();
+        wav.resize(44 + 3200, 0);
+        std::fs::write(assets.join("halt.wav"), &wav)?;
+        for take in ["halt-1", "halt-2"] {
+            std::fs::write(assets.join(format!("{take}.wav")), &wav)?;
+            std::fs::write(assets.join(format!("{take}.mouth.toml")), "keys = '0 aa, .1 sil'")?;
+        }
+        std::fs::write(assets.join("dialogues/line.txt"), "reader: [sound halt] Stay here.\n")?;
+        let mut play = Play::<Demo>::in_folder(&folder, 1, None)?;
+        play.send(Command::Talk(Wish::Begin("line".into()))).step(16);
+        let log = play.log();
+        assert!(log.iter().any(|s| s.contains("variants") && s.contains("halt-1.wav")), "{log:?}");
+        assert!(!play.sounds().iter().any(|name| name.contains("halt")));
         drop(play);
         std::fs::remove_dir_all(folder)?;
         Ok(())

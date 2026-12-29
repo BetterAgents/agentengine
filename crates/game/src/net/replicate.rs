@@ -344,6 +344,7 @@ impl Replica {
         let mut touched = BTreeSet::new();
         let mut changes = Vec::new();
         let mut cuts = Vec::new();
+        let mut speech = Vec::new();
         while !bytes.is_empty() {
             let op = u8::read(&mut bytes)?;
             let id = u64::read(&mut bytes)?;
@@ -384,6 +385,9 @@ impl Replica {
                 UPDATE if next.kinds.get(&id) == Some(&key) => next.local[&id],
                 _ => return Err(malformed()),
             };
+            if values.iter().any(|update| update.field.is_speech()) {
+                speech.push(entity);
+            }
             if op == UPDATE && !cut && world.get::<Owner>(entity).map_or(0, |o| o.0) != owner {
                 return Err(malformed());
             }
@@ -420,6 +424,10 @@ impl Replica {
         next.revision = revision;
         next.changed = Some(tick);
         *self = next;
+        // Only a successfully installed transaction can affect the next presentation.
+        if !speech.is_empty() || session.guest_speech.is_some() && !self.cuts.is_empty() {
+            session.guest_speech.get_or_insert_with(Default::default).installed(speech, &self.cuts);
+        }
         Ok(())
     }
     pub fn sample<G: Multiplayer>(

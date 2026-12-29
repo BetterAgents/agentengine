@@ -71,12 +71,18 @@ pub struct Cue {
     /// Which of its files it is this time, or its name.
     pub file: String,
     pub(super) following: Option<Following>,
+    /// Shared with the loudspeaker, never sent to the mixer. Only Step::say can replace a line.
+    pub(super) line: Option<Rc<Cell<bool>>>,
 }
 impl Cue {
     /// One of the interface.
     pub fn plain(sound: Sound, library: &Library) -> Self {
         let file = lasting(&sound.name, None, library);
-        Self { sound, file, following: None }
+        Self { sound, file, following: None, line: None }
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.line.as_ref().is_none_or(|line| line.get())
     }
 }
 
@@ -86,6 +92,7 @@ pub struct Asked<'a> {
     pub music: Option<&'a Option<String>>,
     pub heat: Option<f32>,
     pub stingers: &'a [String],
+    pub said: &'a [usize],
 }
 
 /// Not a part of the state: it only looks at that.
@@ -98,6 +105,7 @@ pub struct Now {
     recent: VecDeque<(Tick, String, Cue)>,
     /// One place per moving entity, only while somebody can still hear it.
     followers: BTreeMap<Entity, Weak<Cell<Place>>>,
+    lines: BTreeMap<Entity, Weak<Cell<bool>>>,
     turns: Turns,
     /// What the scene wants to be played, or else the code.
     pub tune: Option<Tune>,
@@ -119,6 +127,16 @@ impl Now {
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
         self.followers.clear();
+        for line in std::mem::take(&mut self.lines).into_values().filter_map(|weak| weak.upgrade()) {
+            line.set(false);
+        }
+    }
+
+    /// Revoke this speaker's line, even after its cue has left the session.
+    pub(crate) fn end_line(&mut self, speaker: Entity) {
+        if let Some(line) = self.lines.remove(&speaker).and_then(|weak| weak.upgrade()) {
+            line.set(false);
+        }
     }
 
     /// After a jump to another moment: what plays there is not new.
@@ -176,20 +194,55 @@ impl Now {
             }
             self.playing = now;
         }
-        while self.recent.front().is_some_and(|(at, ..)| at.0 + RECENT <= tick.0) {
+        self.advance_cues(world, tick);
+        let sounds = sounds.into_iter().enumerate().map(|(i, sound)| (sound, asked.said.binary_search(&i).is_ok()));
+        let cues = self.collect_cues(world, tick, sounds, library, &mut told);
+        (cues, told)
+    }
+
+    /// Guests present the same tick several times, and do not run the host's sound sources or music.
+    pub(crate) fn advance_cues(&mut self, world: Option<&World>, tick: Tick) {
+        while self.recent.front().is_some_and(|(at, ..)| tick.0.saturating_sub(at.0) >= RECENT) {
             self.recent.pop_front();
         }
         // Several ticks can pass before the next picture, and a voice can outlast `recent`.
         if !self.followers.is_empty() {
             self.followers.retain(|entity, place| follow(world, *entity, place));
         }
+        self.lines.retain(|entity, weak| {
+            let Some(line) = weak.upgrade() else { return false };
+            if world.is_some_and(|world| world.contains(*entity)) {
+                return true;
+            }
+            line.set(false);
+            false
+        });
+    }
+
+    pub(crate) fn collect_cues(
+        &mut self,
+        world: Option<&World>,
+        tick: Tick,
+        sounds: impl ExactSizeIterator<Item = (Sound, bool)>,
+        library: &Library,
+        told: &mut Vec<Value>,
+    ) -> Vec<Cue> {
         let mut cues = Vec::with_capacity(sounds.len());
-        for mut sound in sounds {
+        for (mut sound, said) in sounds {
             let file = self.turns.next(&sound.name, library);
             if sound.from > 0. && duration(&file, library).is_some_and(|end| sound.from >= end) {
                 continue;
             }
             let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
+            let line = if said {
+                let Some((speaker, _)) = by else { continue };
+                self.end_line(speaker);
+                let line = Rc::new(Cell::new(true));
+                self.lines.insert(speaker, Rc::downgrade(&line));
+                Some(line)
+            } else {
+                None
+            };
             let following = if sound.follows
                 && let Some((entity, world)) = by
             {
@@ -204,7 +257,7 @@ impl Now {
                 None
             };
             let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
-            let cue = Cue { file, sound, following };
+            let cue = Cue { file, sound, following, line };
             let mut event = event(&cue.sound, &by);
             if cue.file != cue.sound.name {
                 event["file"] = cue.file.as_str().into();
@@ -213,7 +266,7 @@ impl Now {
             self.recent.push_back((tick, by, cue.clone()));
             cues.push(cue);
         }
-        (cues, told)
+        cues
     }
 
     /// Whether nothing has begun or ended, as in most ticks.
@@ -344,6 +397,9 @@ impl Now {
             }
         }
         for (at, by, cue) in &self.recent {
+            if !cue.current() {
+                continue;
+            }
             let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
             if let Some(place) = &cue.following {
                 add(&Sound { place: place.get(), ..cue.sound.clone() }, by, when);
@@ -378,7 +434,7 @@ impl Now {
 }
 
 /// Read the length of the selected take without making or decoding its samples.
-fn duration(file: &str, library: &Library) -> Option<f64> {
+pub(crate) fn duration(file: &str, library: &Library) -> Option<f64> {
     if is_own(file, library) {
         super::made::duration(file)
     } else {

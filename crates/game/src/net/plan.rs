@@ -38,6 +38,14 @@ pub(super) struct Field {
     pub decode: Decode,
 }
 
+const SPEECH: &str = "optional(tick:u64,voice_from_parent:bool,length:u16,line:utf8)";
+
+impl Field {
+    pub(super) fn is_speech(&self) -> bool {
+        self.name == "speech" && self.format == SPEECH
+    }
+}
+
 fn component<T: Component + Wire>(when: When, private: bool) -> Field {
     Field {
         name: T::NAME,
@@ -95,18 +103,23 @@ impl Prefab {
         self.fields.push(component::<T>(When::Change, false));
         self
     }
-    /// Send the line and its starting tick reliably. The guest poses its own face from the same mouth file.
+    /// Send the line and its starting tick reliably. Guests pose the face and start the recording
+    /// at the elapsed time, also when joining during a word.
     pub fn speech(&mut self) -> &mut Self {
         self.fields.push(Field {
             name: "speech",
-            format: "optional(tick:u64,length:u16,line:utf8)".into(),
+            format: SPEECH.into(),
             when: When::Change,
             private: false,
             encode: Box::new(|world, entity, _| crate::speak::encode(world, entity)),
             decode: Box::new(|bytes| {
-                let saying = crate::speak::decode(bytes)?;
+                let (saying, from_parent) = crate::speak::decode(bytes)?;
                 Ok(Box::new(move |world, entity, _| {
-                    crate::speak::assign(world, entity, saying);
+                    let actor = crate::speak::figure(world, entity);
+                    if from_parent && actor == entity {
+                        return Err(malformed());
+                    }
+                    crate::speak::assign(world, actor, saying, from_parent);
                     Ok(())
                 }))
             }),

@@ -617,6 +617,63 @@ fn another_piece_begins_with_the_next_bar() {
 }
 
 #[test]
+fn a_said_line_waits_for_the_listener_and_begins_muted_when_requested() {
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(0.5, 480., 0.2)));
+    let who = stage.at(-4., 0., 0.);
+    let sound = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
+    let asked = Asked { said: &[0], ..Default::default() };
+    let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![sound], asked, &stage.library);
+    stage.begin(cues);
+    assert!(stage.speaker.short.is_empty());
+    stage.room.advance(PICTURE);
+    stage.wanted.speech = 0.;
+    assert_eq!(loud(&stage.listen(2)), 0.);
+    stage.wanted.speech = 1.;
+    let heard = stage.listen(4).split_off(2 * PICTURE);
+    assert!(side(&heard, 0) > 0.01 && side(&heard, 0) > 1.5 * side(&heard, 1));
+}
+
+#[test]
+fn loading_a_said_line_twice_stops_only_the_replaced_voice_even_when_the_queue_fills() {
+    use crate::animation::{Face, Saying};
+
+    let mut stage = Stage::new();
+    stage.file("word.wav", wav(RATE, &tone(1., 480., 0.2)));
+    stage.file("word.mouth.toml", "keys = '0 aa, .25 sil'");
+    let who = stage.at(-4., 0., 0.);
+    let says = Some(Saying { line: "word.wav".into(), began: 1 });
+    stage.world.insert(who, Face { says, ..Face::default() });
+    let sound = Sound { by: Some(who), follows: true, speech: true, ..Sound::new("word.wav", ()) };
+    let asked = Asked { said: &[0], ..Default::default() };
+    let (cues, _) = stage.now.hear(Some(&stage.world), Tick(1), vec![sound; 2], asked, &stage.library);
+    stage.listen(1);
+    stage.begin(cues);
+    stage.listen(30);
+    let ordinary = stage.speaker.short[1].play.clone();
+    let mut previous = stage.speaker.short[0].play.clone();
+    assert!((previous.position().unwrap() - 0.5).abs() < 0.002);
+    for _ in 0..2 {
+        stage.now.jump(Some(&stage.world));
+        let mut cues = Vec::new();
+        crate::speak::resume(Some(&stage.world), &stage.library, Tick(16), &mut stage.now, &mut cues);
+        assert_eq!(cues[0].sound.from, 0.25);
+        stage.begin(cues);
+        stage.listen(2);
+        assert!(!previous.playing() && ordinary.playing());
+        assert_eq!(stage.speaker.short.len(), 2);
+        previous = stage.speaker.short.iter().find(|one| one.line.is_some()).unwrap().play.clone();
+        assert!((previous.position().unwrap() - (0.25 + 2. / 60.)).abs() < 0.002);
+    }
+    stage.now.jump(None);
+    assert!((0..10_000).any(|_| stage.speaker.controller.stop(0).is_err()));
+    stage.listen(1);
+    assert!(previous.playing());
+    stage.listen(2);
+    assert!(!previous.playing() && ordinary.playing());
+}
+
+#[test]
 fn music_makes_room_for_speech() {
     let mut stage = Stage::new();
     stage.file("music.wav", wav(48000, &tone(2., 200., 0.5)));
@@ -653,7 +710,7 @@ fn music_of_the_scene_wins_over_that_of_the_code() {
     world.with(sky, Music { heat: 0.4, ..Music::new("forest") });
     let mut now = super::super::Now::default();
     let mut ask = |world: &World, music: Option<&Option<String>>, heat| {
-        let asked = super::super::Asked { music, heat, stingers: &[] };
+        let asked = super::super::Asked { music, heat, ..Default::default() };
         now.hear(Some(world), agentengine_core::Tick(1), Vec::new(), asked, &stage.library);
         now.tune.as_ref().map(|tune| (tune.name.clone(), tune.heat))
     };

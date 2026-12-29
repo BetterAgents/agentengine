@@ -651,6 +651,8 @@ pub(crate) struct Told {
     #[cfg(feature = "multiplayer")]
     pub effects: Vec<crate::net::Effect>,
     pub sounds: Vec<Sound>,
+    /// Indices of calls to Step::say. A game may also use ordinary speech that follows an entity.
+    pub said: Vec<usize>,
     /// `Some(None)` stops the music.
     pub music: Option<Option<String>>,
     pub heat: Option<f32>,

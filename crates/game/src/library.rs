@@ -513,6 +513,13 @@ impl Library {
         self.figures()
     }
 
+    /// A recording and its keys share the visible edition of the models and graphs.
+    pub(crate) fn prepare_mouth(&self, line: &str) -> Option<u64> {
+        self.version();
+        let mut figures = self.0.figures.borrow_mut();
+        crate::speak::load(self, figures.get_or_insert_with(Figures::default), line)
+    }
+
     /// Load the models, graphs and fonts that the world names.
     pub fn prepare(&self, world: &World) {
         if world.first::<animation::Animator>().is_some() {
@@ -543,8 +550,8 @@ impl Library {
         self.0.stock.assets().map(|assets| assets.list(kind, prefix)).unwrap_or_default()
     }
     /// Read a text from the same edition and drafts that supply the pictures.
-    pub(crate) fn text(&self, path: &str) -> Result<String> {
-        Sheets(self.0.stock.clone()).text(path)?.ok_or_else(|| self.0.stock.missing(path))
+    pub(crate) fn text(&self, path: &str) -> Result<Option<String>> {
+        Sheets(self.0.stock.clone()).text(path)
     }
     /// Only the author has the original bytes. Never compare a recording with its cooked or packed form.
     pub(crate) fn source_hash(&self, kind: Kind, path: &str) -> Result<Option<String>> {
@@ -554,10 +561,12 @@ impl Library {
         {
             return Ok(None);
         }
-        let bytes = std::fs::read(self.0.stock.root.join("assets").join(path)).map_err(|e| {
-            Fault::from(e).at(format!("assets/{path}"), 0).fix("restore the file or check its permissions")
-        })?;
-        Ok(Some(agentengine_assets::source_hash(&bytes)))
+        std::fs::File::open(self.0.stock.root.join("assets").join(path))
+            .and_then(agentengine_assets::source_hash)
+            .map(Some)
+            .map_err(|e| {
+                Fault::from(e).at(format!("assets/{path}"), 0).fix("restore the file or check its permissions")
+            })
     }
     pub(crate) fn origin(&self) -> Result<Origin> {
         self.0.stock.origin()

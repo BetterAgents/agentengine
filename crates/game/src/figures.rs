@@ -21,6 +21,9 @@ pub const TOLD: [&str; 8] = ["speed", "grounded", "ahead", "side", "turning", "r
 
 pub struct Figures {
     pub library: animation::Library,
+    /// The first silent tick after each recording, or a missing companion. Cleared with the graphs on edits.
+    pub(crate) ends: BTreeMap<String, Option<u64>>,
+    faces: u64,
     models: BTreeSet<String>,
     graphs: BTreeSet<String>,
     pairs: BTreeSet<(String, String)>,
@@ -32,6 +35,8 @@ impl Default for Figures {
     fn default() -> Self {
         Self {
             library: animation::Library::with_mannequin(),
+            ends: BTreeMap::new(),
+            faces: 0,
             models: BTreeSet::from(["mannequin".into()]),
             graphs: BTreeSet::new(),
             pairs: BTreeSet::new(),
@@ -51,6 +56,16 @@ impl Figures {
             last = Some(pair);
             self.load(&animator.model, &animator.graph, library);
             self.pairs.insert((animator.model.clone(), animator.graph.clone()));
+        }
+        // A saved line can outlive the graph that started it.
+        let version = world.version::<animation::Face>();
+        if self.faces != version {
+            self.faces = version;
+            for (_, face) in world.all::<animation::Face>() {
+                if let Some(saying) = &face.says {
+                    crate::speak::load(library, self, &saying.line);
+                }
+            }
         }
     }
 
@@ -92,7 +107,6 @@ impl Figures {
                     self.told(graph, &path, &text, library);
                     if self.library.graph(graph).is_some() {
                         crate::matching::load(library, &mut self.library, graph);
-                        crate::speak::load(library, &mut self.library, graph);
                     }
                 }
                 None => library.fault(

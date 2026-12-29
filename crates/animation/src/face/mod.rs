@@ -42,11 +42,14 @@ pub struct Face {
     #[reflect(min = 0)]
     pub blinks: f32,
     pub says: Option<Saying>,
+    /// The speaker owns this animated part. Its voice comes from the parent.
+    #[reflect(added)]
+    pub voice_from_parent: bool,
 }
 
 impl Default for Face {
     fn default() -> Self {
-        Self { mood: String::new(), strength: 1., look: None, blinks: 1., says: None }
+        Self { mood: String::new(), strength: 1., look: None, blinks: 1., says: None, voice_from_parent: false }
     }
 }
 
@@ -186,6 +189,21 @@ mod tests {
     use agentengine_core::Transform3D;
     use agentengine_reflect::{load, save, state_hash};
     use agentengine_world::{Entity, Transform};
+
+    #[test]
+    fn a_voice_on_the_figure_keeps_the_old_save() {
+        let mut face = Face { says: Some(Saying { line: "word".into(), began: 5 }), ..Face::default() };
+        assert!(face.to_save().get("voice_from_parent").is_none());
+        let before = save(&face);
+        let hash = state_hash(&face);
+        face.voice_from_parent = true;
+        assert_ne!(state_hash(&face), hash);
+        assert_eq!(load::<Face>(&save(&face)).unwrap().0, face);
+        let restored = load::<Face>(&before).unwrap().0;
+        assert!(!restored.voice_from_parent);
+        assert_eq!(state_hash(&restored), hash);
+        assert_eq!(save(&restored), before);
+    }
 
     #[test]
     fn the_last_key_on_a_tick_wins_even_with_rounded_tenths() {

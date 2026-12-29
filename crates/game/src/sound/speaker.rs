@@ -23,6 +23,7 @@ use agentengine_core::{Result, Vec3};
 use agentengine_world::Entity;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
@@ -81,6 +82,8 @@ pub struct Speaker {
     falls: crate::water::Falls,
     /// The short ones that move or for which walls and rooms matter.
     short: Vec<Short>,
+    /// Before the first picture, neither the listener nor the speech volume has been set.
+    first_lines: Option<Vec<Cue>>,
     space: Space,
     next: u32,
     last: Instant,
@@ -104,7 +107,15 @@ struct Short {
     bus: usize,
     sound: Sound,
     following: Option<Following>,
+    line: Option<Rc<Cell<bool>>>,
     way: Way,
+}
+
+impl Short {
+    /// A full queue leaves the old voice here to be stopped again on the next picture.
+    fn replaced(&self, controller: &mut Controller) -> bool {
+        self.line.as_ref().is_some_and(|line| !line.get()) && (!self.play.playing() || controller.stop(self.id).is_ok())
+    }
 }
 
 /// A sound that goes on.
@@ -182,6 +193,7 @@ impl Speaker {
             going: Vec::new(),
             falls: crate::water::Falls::default(),
             short: Vec::new(),
+            first_lines: Some(Vec::new()),
             space: Space::default(),
             next: FIRST,
             last: Instant::now(),
@@ -233,6 +245,11 @@ impl Speaker {
         let rooms = self.enter(around, seconds);
         self.go_on(around, &rooms, library, seconds);
         self.walls(around, &rooms, seconds);
+        if let Some(lines) = self.first_lines.take()
+            && !lines.is_empty()
+        {
+            self.play(lines, around, library);
+        }
     }
 
     /// Files that have changed are read again.
@@ -263,10 +280,30 @@ impl Speaker {
         let matters = around.matters();
         let rooms = if matters && !sounds.is_empty() { around.rooms() } else { Vec::new() };
         let mut attempts = 0;
-        for Cue { mut sound, file, following } in sounds {
+        let mut checked_lines = false;
+        for cue in sounds {
             if attempts == AT_ONCE {
                 break;
             }
+            if !cue.current() {
+                continue;
+            }
+            if cue.line.is_some() && !checked_lines {
+                self.short.retain(|one| !one.replaced(&mut self.controller));
+                if let Some(first) = &mut self.first_lines {
+                    first.retain(Cue::current);
+                }
+                checked_lines = true;
+            }
+            if cue.line.is_some()
+                && let Some(first) = &mut self.first_lines
+            {
+                if first.len() < AT_ONCE {
+                    first.push(cue);
+                }
+                continue;
+            }
+            let Cue { mut sound, file, following, line } = cue;
             // A missing file was told by the session.
             let clip = self.clips.entry(file.clone()).or_insert_with(|| load(&file, library, false).ok());
             // A seek past the end would play the tail of the clip.
@@ -281,13 +318,17 @@ impl Speaker {
                 // Updates reach every voice with the same id, even when another entity plays the same file.
                 sound.place = place.get();
                 self.next_id()
+            } else if line.is_some() {
+                self.next_id()
             } else {
                 // The first ones belonged to the music once.
                 let next = self.ids.len() as u32 + 8;
                 *self.ids.entry(file).or_insert(next)
             };
             let bus = self.bus(&sound);
-            let mut own = Player { polyphony: 8, bus, ..player(id, &sound, 1., &self.ear) };
+            // Bus changes fade over a block. A muted first syllable must be silent from sample zero.
+            let muted = line.is_some() && (self.buses[0].volume == 0. || self.buses[bus].volume == 0.);
+            let mut own = Player { polyphony: 8, bus, ..player(id, &sound, if muted { 0. } else { 1. }, &self.ear) };
             if sound.from > 0. {
                 // The cursor rounds down. Recover a whole sample when dividing by the rate rounded it just below.
                 let rate = f64::from(clip.rate());
@@ -310,9 +351,9 @@ impl Speaker {
             }
             // A full queue loses a sound, which nobody misses among so many.
             if let Ok(play) = self.controller.play(own, clip)
-                && (following.is_some() || matters && self.short.len() < 128)
+                && (line.is_some() || following.is_some() || matters && self.short.len() < 128)
             {
-                self.short.push(Short { play, id, bus, sound, following, way });
+                self.short.push(Short { play, id, bus, sound, following, line, way });
             }
         }
     }
@@ -369,7 +410,7 @@ impl Speaker {
     fn walls(&mut self, around: &Around, rooms: &[Box3], seconds: f32) {
         // Following works also without hearing or rooms. Updates never seek or start the voice again.
         self.short.retain_mut(|one| {
-            if !one.play.playing() {
+            if !one.play.playing() || one.replaced(&mut self.controller) {
                 return false;
             }
             if let Some(place) = &one.following {
