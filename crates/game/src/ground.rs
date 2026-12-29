@@ -133,8 +133,6 @@ fn below(_: &World, _: Entity) -> f32 {
     0.
 }
 
-#[cfg(all(feature = "mods", feature = "physics"))]
-pub(crate) use solid::fitted;
 #[cfg(feature = "physics")]
 pub use solid::{fit, fit_prepared, give, is_land};
 #[cfg(feature = "physics")]
@@ -151,50 +149,6 @@ mod solid {
     pub fn is_land(name: &str) -> bool {
         name.starts_with(LAND) || name.starts_with(THINGS)
     }
-    /// Only an edit knows which generated shapes lost their owners. Once
-    /// the last terrain is gone, normal fitting has no more work to do.
-    #[cfg(feature = "mods")]
-    pub(crate) struct Fitted(Vec<(Entity, String)>);
-
-    #[cfg(feature = "mods")]
-    pub(crate) fn fitted(world: &World) -> Fitted {
-        let mut old = Vec::new();
-        for id in world.all::<Terrain>().map(|(id, _)| id).chain(world.all::<Scatter>().map(|(id, _)| id)) {
-            if let Some(Collider { shape: Shape::Model { name, hull: false }, .. }) = world.get::<Collider>(id)
-                && is_land(name)
-            {
-                old.push((id, name.clone()));
-            }
-        }
-        Fitted(old)
-    }
-
-    #[cfg(feature = "mods")]
-    impl Fitted {
-        pub(crate) fn retire(self, world: &mut World, scenes: &agentengine_scene::Scenes) -> Result<()> {
-            for (id, old) in self.0 {
-                if !world.has::<Terrain>(id)
-                    && !world.has::<Scatter>(id)
-                    && let Some(Collider { shape: Shape::Model { name, hull: false }, .. }) = world.get::<Collider>(id)
-                    && *name == old
-                {
-                    // Fit borrowed only the shape. A collider authored in
-                    // both revisions was unchanged as far as reload knew.
-                    let path = format!("{}/collider", world.label(id));
-                    if let Ok(source) = scenes.where_from(world, &path) {
-                        let original = agentengine_reflect::parse::<Collider>(&source.value)?;
-                        if let Some(collider) = world.get_mut::<Collider>(id) {
-                            collider.shape = original.shape;
-                        }
-                    } else {
-                        world.remove::<Collider>(id);
-                    }
-                }
-            }
-            Ok(())
-        }
-    }
-
     fn nothing(world: &World) -> bool {
         world.first::<Terrain>().is_none() && world.first::<Scatter>().is_none()
     }

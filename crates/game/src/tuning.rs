@@ -140,15 +140,6 @@ impl<T: Reflect> Tuning<T> {
         let _global = agentengine_core::table::Scope::enter(None);
         read(self.path, text)
     }
-    fn publish(&self, value: T) {
-        let next: &'static T = Box::leak(Box::new(value));
-        let key = std::ptr::from_ref(self) as usize;
-        if APART.with_borrow_mut(|own| own.as_mut().map(|own| own.insert(key, next)).is_none())
-            && let Ok(mut newer) = self.newer.write()
-        {
-            *newer = Some(next);
-        }
-    }
     fn newer(&self) -> Option<&'static T> {
         #[cfg(feature = "mods")]
         if let Some(value) = agentengine_core::table::Scope::get(self) {
@@ -186,12 +177,15 @@ impl<T: Reflect> Reload for Tuning<T> {
         read::<T>(self.path, self.text).err().unwrap_or_default()
     }
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>> {
-        self.publish(self.for_publication(text)?);
+        let next: &'static T = Box::leak(Box::new(self.for_publication(text)?));
+        let key = std::ptr::from_ref(self) as usize;
+        if APART.with_borrow_mut(|own| own.as_mut().map(|own| own.insert(key, next)).is_some()) {
+            return Ok(());
+        }
+        if let Ok(mut newer) = self.newer.write() {
+            *newer = Some(next);
+        }
         Ok(())
-    }
-    fn prepare(&self, text: &str) -> Result<Box<dyn FnOnce() + '_>, Vec<Fault>> {
-        let value = self.for_publication(text)?;
-        Ok(Box::new(move || self.publish(value)))
     }
     #[cfg(feature = "mods")]
     fn stage(&'static self, text: &str, scope: &mut agentengine_core::table::Scope) -> Result<(), Vec<Fault>> {
@@ -229,15 +223,12 @@ mod tests {
         static FIRST: Tuning<FromBase> = Tuning::new("first.toml", "");
         static LATER: Tuning<FromBase> = Tuning::new("later.toml", "");
         let scope = Scope::build(&[(&BASE, "speed = 3\nlives = []")]).unwrap();
-        let publish = {
+        {
             let _entered = Scope::enter(Some(&scope));
             assert_eq!((FIRST.speed, LATER.get().speed), (1., 1.));
-            let publish = FIRST.prepare("").unwrap();
             LATER.replace("").unwrap();
             assert_eq!(BASE.speed, 3.);
-            publish
-        };
-        publish();
+        }
         assert_eq!((BASE.speed, FIRST.speed, LATER.speed), (1., 1., 1.));
     }
 
@@ -258,9 +249,7 @@ mod tests {
                     assert_eq!((BASE.speed, FIRST.speed), (7., 1.));
                     FIRST.replace("").unwrap();
                     assert_eq!(FIRST.speed, 7.);
-                    FIRST.prepare("").unwrap()();
-                    assert_eq!(FIRST.speed, 7.);
-                    assert!(FIRST.prepare("speed = 'bad'").is_err());
+                    assert!(FIRST.replace("speed = 'bad'").is_err());
                     assert_eq!(BASE.speed, 7.);
                 })
                 .join()

@@ -71,7 +71,7 @@ pub struct Source {
 
 impl Source {
     fn add(&mut self, scenes: &Scenes, layer: &Layer<'_>, node: &Node) {
-        let (file, at) = scenes.source_for(layer.file, node.key, Some(node));
+        let (file, at) = scenes.source(layer.file, node.key, Some(node));
         let (line, _) = file.place(at);
         if !self.lines.iter().any(|(known, number, _)| *known == file.path && *number == line) {
             self.lines.push((file.path.clone(), line, file.line(line).to_owned()));
@@ -221,7 +221,7 @@ impl Scenes {
         source.value = found.cloned().or_else(|| part?.pop().map(|(_, value)| value)).unwrap_or_default();
         let other = piece.get(component).and_then(|component| otherwise(component.item(), rest));
         for layer in &layers {
-            let (at, last) = says_either(self, layer, component, rest, other.as_deref());
+            let (at, last) = says_either(self.sources.is_some(), layer, component, rest, other.as_deref());
             at.into_iter().for_each(|at| source.add(self, layer, at));
             if last {
                 break;
@@ -304,25 +304,15 @@ fn says<'a>(layer: &Layer<'a>, component: &str, rest: &[&str], layered: bool) ->
 
 /// The same for a field that can be written in two ways. `other` is the path with its other name.
 pub(crate) fn says_either<'a>(
-    scenes: &Scenes,
+    layered: bool,
     layer: &Layer<'a>,
     component: &str,
     rest: &[&str],
     other: Option<&[&str]>,
 ) -> (Option<&'a Node>, bool) {
-    let find = |path: &[&str]| says(layer, component, path, scenes.sources.is_some());
+    let find = |path: &[&str]| says(layer, component, path, layered);
     match (find(rest), other) {
         ((None, false), Some(other)) => find(other),
-        (found @ (Some(first), _), Some(other)) if scenes.sources.is_some() => {
-            let second = find(other);
-            if let Some(second) = second.0
-                && !std::ptr::eq(first, second)
-                && scenes.alias_order(layer.file, first, second).is_some_and(|order| !order.first_wins)
-            {
-                return (Some(second), true);
-            }
-            found
-        }
         (found, _) => found,
     }
 }

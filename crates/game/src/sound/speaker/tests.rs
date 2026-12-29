@@ -8,6 +8,8 @@ use agentengine_physics::{Collider, Physics};
 use agentengine_reflect::Reflect;
 use agentengine_world::{Transform, World};
 use std::path::Path;
+#[cfg(feature = "mods")]
+use std::sync::Arc;
 
 const PICTURE: usize = RATE as usize / 60;
 

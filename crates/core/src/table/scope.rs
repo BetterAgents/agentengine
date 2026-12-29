@@ -279,14 +279,12 @@ mod tests {
             assert_eq!((rate, worker, *BASE.get()), (1, (1, 3), 3));
         }
         assert_eq!((OUTSIDE.get().rate, ON_WORKER.get().rate, *BASE.get()), (1, 1, 1));
-        let publish = {
+        {
             let _entered = Scope::enter(Some(&selected));
-            let publish = OUTSIDE.prepare("{}").unwrap();
+            OUTSIDE.replace("{}").unwrap();
             ON_WORKER.replace("{}").unwrap();
             assert_eq!(*BASE.get(), 3);
-            publish
-        };
-        publish();
+        }
         assert_eq!((OUTSIDE.get().rate, ON_WORKER.get().rate, *BASE.get()), (1, 1, 1));
     }
 

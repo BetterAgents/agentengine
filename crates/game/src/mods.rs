@@ -37,7 +37,7 @@ use crate::library::{Library, Origin};
 use crate::{Game, Mods, Play};
 use agentengine_assets::{Assets, Kind, Text};
 use agentengine_core::{Fault, Reload, Result};
-use agentengine_scene::{Overlay, Scenes, target};
+use agentengine_scene::{Finished, Overlay, Scenes, target};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -394,12 +394,12 @@ impl Layers {
         self.layers.iter().rev().map(|layer| &layer.assets)
     }
 
-    fn document(&self, path: &str, base: Option<String>, left: &mut usize) -> Result<(Option<String>, Vec<Fault>)> {
+    fn document(&self, path: &str, base: Option<String>, left: &mut usize) -> Result<Finished> {
         let mut doc = Overlay::new(path, base);
         for (name, source, text) in self.documents.get(path).into_iter().flatten() {
             doc.put_bounded(name, source, &text.0, left)?;
         }
-        Ok(doc.finish())
+        doc.finish(left)
     }
 
     pub(crate) fn scenes(&self, stock: &Scenes) -> Result<Scenes> {
@@ -438,7 +438,7 @@ impl Layers {
                         .transpose()?,
                 }
             };
-            let (text, hints) = self.document(key, base, &mut left)?;
+            let Finished { text, hints, .. } = self.document(key, base, &mut left)?;
             self.hints.extend(hints);
             if let Some(text) = text {
                 self.texts.insert(key.clone(), text);

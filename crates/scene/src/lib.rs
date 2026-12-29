@@ -14,7 +14,7 @@ mod spawn;
 mod text;
 mod write;
 
-pub use add::{Overlay, target};
+pub use add::{Finished, Overlay, target};
 pub use agentengine_reflect::Change;
 pub use look::{Source, summary};
 pub use map::{Anchor, Cell, Map, Stays};
@@ -28,9 +28,10 @@ pub use write::Written;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::closest;
 use agentengine_sim::StateHash;
-use agentengine_world::{AnyComponent, Later, Transform, Transform2, Types};
+use agentengine_world::{AnyComponent, Later, Registration, Transform, Transform2, Types};
 use build::{Builder, PREFAB_WORDS, Template, WORDS};
 use file::{File, Kind, VALUES, short};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -73,10 +74,12 @@ struct Cache {
     ready: BTreeMap<String, Ready>,
     copies: Option<Box<add::Copies>>,
     types: Option<Arc<Types>>,
-}
-
-fn same_types(a: &Types, b: &Types) -> bool {
-    a.names().eq(b.names()) && a.makers().eq(b.makers()) && a.names().all(|name| a.agree(b, name))
+    /// These are known to be the same as `types`.
+    seen: Vec<Registration>,
+    /// The game without its layers.
+    stock: Option<Arc<Scenes>>,
+    /// The names in a file that only layers have.
+    added: BTreeMap<String, Arc<BTreeSet<String>>>,
 }
 
 #[derive(Clone)]
@@ -84,6 +87,8 @@ struct Ready {
     template: Arc<Template>,
     /// Nothing is wrong with it, nor with what it uses.
     clean: bool,
+    /// It has its warnings.
+    advised: bool,
 }
 
 impl Clone for Scenes {
@@ -187,6 +192,8 @@ impl Scenes {
             built.ready.remove(path);
         }
         new.mapped = Arc::new(mapped);
+        built.seen.clear();
+        built.added.clear();
         new.built = Mutex::new(built);
         new
     }
@@ -199,12 +206,19 @@ impl Scenes {
     /// subtrees. Forget the templates, but keep the allowance already spent.
     fn cache_for(&self, types: &Types) -> std::sync::MutexGuard<'_, Cache> {
         let mut cache = self.cache();
-        if self.sources.is_some() {
-            let types = self.with_map_types(types);
-            if !cache.types.as_ref().is_some_and(|known| same_types(known, &types)) {
+        if self.sources.is_some() && !cache.seen.contains(types.registration()) {
+            add::step(1);
+            let own = self.with_map_types(types);
+            if !cache.types.as_ref().is_some_and(|known| known.same(&own)) {
                 cache.ready.clear();
-                cache.types = Some(Arc::new(types.into_owned()));
+                cache.added.clear();
+                cache.stock = None;
+                cache.seen.clear();
+                cache.types = Some(Arc::new(own.into_owned()));
             }
+            // Worlds that add a type of their own must not make this grow.
+            cache.seen.truncate(7);
+            cache.seen.insert(0, types.registration().clone());
         }
         cache
     }
@@ -284,7 +298,7 @@ impl Scenes {
         self.cache_for(types).ready.retain(|_, ready| ready.template.faults.is_empty());
         let mut templates = Vec::new();
         for file in self.files.values() {
-            faults.extend(file.faults.iter().cloned());
+            faults.extend(self.mistakes(file));
             // A circle is only noticed in the first round through it.
             faults.extend(
                 self.cache_for(types).ready.get(&file.path).into_iter().flat_map(|ready| ready.template.faults.clone()),
@@ -294,11 +308,7 @@ impl Scenes {
                     templates.push(template);
                     continue;
                 }
-                let template = Arc::new(self.build(types, file, &[], true));
-                self.cache_for(types)
-                    .ready
-                    .insert(file.path.clone(), Ready { template: template.clone(), clean: false });
-                templates.push(template);
+                templates.push(self.build(types, file, &[], true));
             }
         }
         // What a prefab names can be in the scene that uses it.
@@ -355,7 +365,9 @@ impl Scenes {
         if self.files.values().any(|file| file.is_broken) {
             return faults;
         }
-        let mut used: BTreeSet<&str> = self.files.values().flat_map(|file| file.prefabs()).collect();
+        // Neither is it a mistake of the game if a layer has no use for one of its files.
+        let files = || self.files.values().chain(self.game_files());
+        let mut used: BTreeSet<&str> = files().flat_map(|file| file.prefabs()).collect();
         // Those that a component has asked for stand in no file.
         for template in templates {
             used.extend(template.uses.iter().filter(|path| **path != template.file).map(|path| short(path)));
@@ -363,26 +375,55 @@ impl Scenes {
         for file in self.files.values().filter(|file| file.kind == Kind::Prefab) {
             if !self.is_spawned(file) && !used.contains(short(&file.path)) {
                 let cause = format!("{WARNING}no scene or prefab uses this one");
-                faults.push(file.fault(0, cause, "delete it, or write `spawned = true` if the program spawns it"));
+                faults.push(self.fault(
+                    file,
+                    0,
+                    cause,
+                    "delete it, or write `spawned = true` if the program spawns it",
+                ));
             }
         }
         if let Some(values) = self.files.get(VALUES) {
             for (name, node) in values.root.table().into_iter().flatten() {
-                if !self.files.values().any(|file| file.used.contains(name))
-                    && !self.sources.as_ref().is_some_and(|s| s.constants.values().any(|used| used.contains(name)))
-                {
+                if !files().any(|file| file.used.contains(name)) {
                     let cause = format!("{WARNING}the value `{name}` is not used");
-                    faults.push(values.fault(node.key, cause, format!("write `\"${name}\"`, or delete it")));
+                    faults.push(self.fault(values, node.key, cause, format!("write `\"${name}\"`, or delete it")));
                 }
             }
         }
         faults
     }
 
-    fn build(&self, types: &Types, file: &Arc<File>, stack: &[String], advise: bool) -> Template {
-        let types = self.with_map_types(types);
-        let builder = Builder::new(self, &types, &file.path, stack, advise);
-        if file.kind == Kind::Scene { builder.scene(file) } else { builder.prefab(file) }
+    /// Make the template of a file and keep it.
+    fn build(&self, types: &Types, file: &Arc<File>, stack: &[String], advise: bool) -> Arc<Template> {
+        let own = self.own_template(types, &file.path, advise);
+        let template = match &own {
+            // Most files of a game have nothing to do with its layers.
+            Some(own) if self.is_unchanged(own) => own.clone(),
+            _ => {
+                let known = self.cache_for(types).types.clone();
+                let types = known.as_deref().map_or_else(|| self.with_map_types(types), Cow::Borrowed);
+                let mut builder = Builder::new(self, &types, &file.path, stack, advise);
+                if self.stock(&types).is_some() {
+                    builder.limit(own);
+                }
+                Arc::new(if file.kind == Kind::Scene { builder.scene(file) } else { builder.prefab(file) })
+            }
+        };
+        if stack.is_empty() || template.depth <= 64 {
+            let ready = Ready { template: template.clone(), clean: false, advised: advise };
+            self.cache_for(types).ready.insert(file.path.clone(), ready);
+        }
+        template
+    }
+
+    /// What the game itself has in this file, if there are layers.
+    fn own_template(&self, types: &Types, path: &str, advise: bool) -> Option<Arc<Template>> {
+        let stock = self.stock(types)?;
+        if advise && !stock.cache_for(types).ready.get(path).is_some_and(|ready| ready.advised) {
+            return Some(stock.build(types, stock.files.get(path).filter(|file| !file.is_broken)?, &[], true));
+        }
+        stock.template_in(types, path, &[])
     }
 
     /// The template of a file, which is made on the first use. `None` for a file with mistakes in
@@ -393,11 +434,7 @@ impl Scenes {
             return Some(known);
         }
         let file = self.files.get(path).filter(|file| !file.is_broken)?;
-        let template = Arc::new(self.build(types, file, stack, false));
-        if stack.is_empty() || template.depth <= 64 {
-            self.cache_for(types).ready.insert(path.to_owned(), Ready { template: template.clone(), clean: false });
-        }
-        Some(template)
+        Some(self.build(types, file, stack, false))
     }
 
     /// The template of a file without any mistake, also in what it uses.
@@ -415,17 +452,19 @@ impl Scenes {
             };
             return Err(Fault::new(format!("there is no {what} `{name}`")).fix(fix));
         };
-        let mut faults = file.faults.clone();
+        let mut faults = self.mistakes(file);
         let template = self.template_in(types, path, &[]);
         for used in template.iter().flat_map(|template| &template.uses) {
             if used != path {
-                faults.extend(self.files.get(used).into_iter().flat_map(|file| file.faults.clone()));
+                faults.extend(self.files.get(used).into_iter().flat_map(|file| self.mistakes(file)));
             }
             faults.extend(self.template_in(types, used, &[]).into_iter().flat_map(|t| t.faults.clone()));
         }
         match template {
             Some(template) if faults.is_empty() => {
-                self.cache_for(types).ready.insert(path.to_owned(), Ready { template: template.clone(), clean: true });
+                if let Some(ready) = self.cache_for(types).ready.get_mut(path) {
+                    ready.clean = true;
+                }
                 Ok(template)
             }
             _ => Err(one(faults)),

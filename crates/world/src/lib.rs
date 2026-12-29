@@ -18,7 +18,7 @@ pub use maker::{Maker, Mistake, Part, Parts, Spot};
 pub use query::{AnyOf, Query, Without};
 pub use random::Random;
 pub use transform::{Transform, Transform2};
-pub use types::Types;
+pub use types::{Registration, Types};
 
 use agentengine_core::{Fault, Result, Transform3D};
 use column::{AnyColumn, Column};

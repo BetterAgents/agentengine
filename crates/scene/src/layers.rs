@@ -82,7 +82,7 @@ pub(crate) fn included<'a>(scenes: &'a Scenes, file: &File, name: &'a str) -> Ve
 pub(crate) fn scene_files<'a>(scenes: &'a Scenes, path: &str) -> Vec<&'a File> {
     fn collect<'a>(scenes: &'a Scenes, path: &str, above: &mut Vec<String>, files: &mut Vec<&'a File>) {
         // Match the builder's depth bound even when inspecting a file before it is checked.
-        if scenes.sources.is_some() && above.len() >= DEEPEST {
+        if scenes.layered_in(above) >= DEEPEST {
             return;
         }
         let is_known = above.iter().any(|known| known == path) || files.iter().any(|known| known.path == path);
@@ -132,7 +132,7 @@ pub(crate) fn means_all(node: &Node) -> bool {
 }
 
 /// More prefabs inside each other than this are a circle, which the builder tells of.
-const DEEPEST: usize = 64;
+pub(crate) const DEEPEST: usize = 64;
 
 /// Return true when this declaration reset the requested entity or an
 /// ancestor. Older prefab and include layers can no longer supply a field.

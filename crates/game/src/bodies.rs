@@ -8,8 +8,6 @@ mod space;
 
 #[cfg(feature = "physics-flat")]
 pub use flat::fit2;
-#[cfg(all(feature = "mods", feature = "physics"))]
-pub(crate) use space::removed_solid;
 #[cfg(feature = "physics")]
 pub use space::{fit, give_models, hold, step, tell, triangles, turn};
 #[cfg(feature = "physics")]

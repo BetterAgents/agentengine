@@ -31,31 +31,6 @@ pub fn fit(world: &mut World) {
     }
 }
 
-/// The exact collider that fit would have added to this file entity.
-/// A game override or a collider supplied by either file stays in place.
-#[cfg(feature = "mods")]
-pub(crate) fn removed_solid(
-    old: &[agentengine_world::AnyComponent],
-    new: &[agentengine_world::AnyComponent],
-) -> Option<agentengine_world::AnyComponent> {
-    use agentengine_world::AnyComponent;
-
-    fn fitted(parts: &[AnyComponent]) -> Option<Shape> {
-        parts.iter().find_map(AnyComponent::get::<Solid>)?;
-        let mesh = parts.iter().find_map(AnyComponent::get::<Mesh>)?;
-        let moves = parts.iter().any(|part| part.get::<Body>().is_some());
-        Some(shape_of(mesh, moves))
-    }
-
-    // A sleeping cell will not run fit between two edits. Discard the old
-    // default on a change of shape too, while it can still be identified.
-    let shape = fitted(old)?;
-    if fitted(new).as_ref() == Some(&shape) {
-        return None;
-    }
-    Some(AnyComponent::new(Collider { shape, ..Default::default() }))
-}
-
 fn shape_of(mesh: &Mesh, moves: bool) -> Shape {
     match mesh {
         Mesh::Box { size } | Mesh::RoundedBox { size, .. } => Shape::Box { size: *size },

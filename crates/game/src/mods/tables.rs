@@ -32,11 +32,11 @@ impl Layers {
             let text = if edited {
                 let mut left = self.remaining;
                 let original = stock.map(|text| super::copy_text(path, text, left)).transpose().map_err(|f| vec![f])?;
-                let (text, hints) = self.document(key, original, &mut left).map_err(|f| vec![f])?;
+                let agentengine_scene::Finished { text, hints, .. } =
+                    self.document(key, original, &mut left).map_err(|f| vec![f])?;
                 self.remaining = left;
                 self.hints.extend(hints);
-                let text = text.ok_or_else(|| vec![bad("a registered table has no source").at(path, 0)])?;
-                text
+                text.ok_or_else(|| vec![bad("a registered table has no source").at(path, 0)])?
             } else {
                 // A custom table with no source and no file has nothing to substitute.
                 let Some(text) = stock else { continue };

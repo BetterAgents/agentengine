@@ -134,6 +134,7 @@ pub(crate) fn read(node: &Node, flat: Option<bool>, likely: bool) -> Result<At, 
         Places::One(place) => std::slice::from_ref(place),
         Places::Many(places) => places,
     };
+    crate::add::step(places.len());
     // A file can say `1e999`, and then everything that is near such an entity is lost.
     let is_fine = |n: &f64| (*n as f32).is_finite();
     if places.iter().all(|place| place.position.iter().chain(&place.scale).chain([&place.turn]).all(is_fine)) {

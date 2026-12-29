@@ -1,16 +1,22 @@
-//! File overlays. A replacement starts a new document. An addition changes only the named
-//! fields. Keep the original texts as well as the resolved one, for source locations.
-mod aliases;
+//! File layers. A replacement starts a new document. An addition changes only the fields that it names. The original
+//! texts stay beside the resolved one, to tell where a value comes from.
+mod added;
 mod budget;
+mod merge;
 mod source;
-pub(crate) use aliases::Aliases;
-pub(crate) use budget::{Copies, bytes, cost as copy_cost, declaration, dependency, embedding, part_name, references};
+mod text;
+pub(crate) use added::{protected, transfer};
+pub(crate) use budget::{
+    Copies, bytes, cost as copy_cost, declaration, dependency, embedding, part_name, references, step,
+};
+pub use merge::{Finished, Overlay};
 
-use crate::file::{Data, File, Kind, Node, VALUES};
-use crate::{Edits, Scenes, WARNING};
+use crate::build::Template;
+use crate::file::{File, Kind, VALUES};
+use crate::{Edits, Scenes};
 use agentengine_core::{Fault, Result};
-use agentengine_reflect::{StateHash, Value, serde_json};
-use agentengine_world::{Entity, Types, World};
+use agentengine_reflect::StateHash;
+use agentengine_world::Types;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -24,650 +30,60 @@ pub fn target(path: &str) -> String {
     path.into()
 }
 
-/// A TOML or JSON document built in layer order. Also used for the game's tuning tables.
-pub struct Overlay {
-    path: String,
-    text: Option<String>,
-    by: Written,
-    warnings: Vec<Fault>,
-    /// Names already removed from the literal document. The native removal must
-    /// still run in case an included scene or a prefab supplies the same name.
-    cleared: Cleared,
-    /// Structured references receiving a partial edit, resolved after all constant edits.
-    references: References,
-}
-
-type Cleared = BTreeMap<Vec<String>, BTreeSet<String>>;
-type References = BTreeMap<Vec<String>, Reference>;
-
-struct Reference {
-    name: String,
-    /// Removals written above this constant must run before its local edits.
-    removed: Vec<Removal>,
-}
-
-struct Removal {
-    /// Prefix of the reference path where the original `remove` was written.
-    depth: usize,
-    name: String,
-    /// The part of the path still inside the constant.
-    rest: String,
-}
-
-/// Store a long common prefix only once, even for a patch with many sibling fields.
-/// Each key is literal, so a dot in a quoted key stays a dot.
-#[derive(Default)]
-struct Written {
-    owner: Option<String>,
-    fields: BTreeMap<String, Written>,
-}
-
-impl Written {
-    fn mark<'a>(
-        &mut self,
-        name: &str,
-        keys: &mut Vec<&'a str>,
-        value: &'a Value,
-        replace: bool,
-        source: &str,
-        warnings: &mut Vec<Fault>,
-    ) {
-        // Adding an empty table over fields keeps their writers. A replacement
-        // clears them. An empty component of its own still has a writer.
-        let keep_fields = !replace && !self.fields.is_empty();
-        if let Some(table) = value.as_object().filter(|t| keep_fields || !t.is_empty()) {
-            self.owner = None;
-            if replace {
-                self.fields.retain(|key, _| table.contains_key(key));
-            }
-            for (key, item) in table {
-                keys.push(key);
-                self.fields.entry(key.clone()).or_default().mark(name, keys, item, replace, source, warnings);
-                keys.pop();
-            }
-        } else {
-            self.fields.clear();
-            if let Some(previous) = self.owner.replace(name.to_owned())
-                && previous != name
-                && warnings.len() < 256
-            {
-                let cause =
-                    format!("{WARNING}both `{previous}` and `{name}` write `{}`, `{name}` wins", keys.join("/"));
-                warnings.push(Fault::new(cause).at(source, 0).fix("change the mod order to choose the other value"));
-            }
-        }
-    }
-}
-
-impl Overlay {
-    /// Begin with the game's file, if any.
-    pub fn new(path: &str, text: Option<String>) -> Self {
-        Self {
-            path: path.into(),
-            text,
-            by: Written::default(),
-            warnings: Vec::new(),
-            cleared: Cleared::new(),
-            references: BTreeMap::new(),
-        }
-    }
-
-    /// Add a replacement or a patch. The path is relative to the root of the named layer.
-    pub fn put(&mut self, name: &str, path: &str, text: &str) -> Result<()> {
-        self.put_bounded(name, path, text, &mut (512 << 20))
-    }
-
-    /// Apply a replacement or patch using the same remaining decoded bytes as the other files.
-    pub fn put_bounded(&mut self, name: &str, path: &str, text: &str, left: &mut usize) -> Result<()> {
-        let source = format!("mods/{name}/{path}");
-        if target(path) != self.path {
-            return Err(Fault::new(format!("this file cannot change `{}`", self.path))
-                .at(source, 0)
-                .fix("use the same path with .add before its extension"));
-        }
-        budget::take(left, &source, text.len())?;
-        if !path.ends_with(".toml") && !path.ends_with(".json") {
-            self.text = Some(text.into());
-            return Ok(());
-        }
-        budget::syntax(*left, &source, text)?;
-        let patch = parse(&source, text)?;
-        budget::tree(left, &source, &patch)?;
-        if self.path == path {
-            self.cleared.clear();
-            self.references.clear();
-            self.by.mark(name, &mut Vec::new(), &patch, true, &source, &mut self.warnings);
-            self.text = Some(text.into());
-            return Ok(());
-        }
-        let base = self.text.as_deref().ok_or_else(|| {
-            Fault::new(format!("there is no `{}` to change", self.path))
-                .at(&source, 0)
-                .fix("add the whole file first, or remove .add from the name")
-        })?;
-        budget::take(left, &source, base.len())?;
-        budget::syntax(*left, &source, base)?;
-        let mut data = parse(&self.path, base)?;
-        budget::tree(left, &source, &data)?;
-        merge(
-            &mut data,
-            &patch,
-            &self.path,
-            &mut Vec::new(),
-            &mut self.cleared,
-            &mut self.references,
-            Some(&self.by),
-            left,
-        )
-        .map_err(|f| f.at(&source, 0))?;
-        self.by.mark(name, &mut Vec::new(), &patch, false, &source, &mut self.warnings);
-        self.store(&source, data, left)
-    }
-
-    fn store(&mut self, source: &str, data: Value, left: &mut usize) -> Result<()> {
-        budget::spelling(*left, source, &data)?;
-        let text = if self.path.ends_with(".json") {
-            data.to_string()
-        } else {
-            toml::to_string(&data).map_err(|e| Fault::new(e.to_string()).at(source, 0).fix("correct the TOML"))?
-        };
-        if text.len() > 16 << 20 {
-            return Err(Fault::new("the combined file exceeds 16 MiB").at(source, 0).fix("use smaller tables"));
-        }
-        budget::take(left, source, text.len())?;
-        self.text = Some(text);
-        Ok(())
-    }
-
-    /// A nested patch overrides only the corresponding fields of a table constant.
-    /// In particular a later change to a different field of the constant still applies.
-    fn fill_references(&mut self, shared: &Value, left: &mut usize) -> Result<BTreeSet<String>> {
-        let mut used = BTreeSet::new();
-        let mut current = parse(&self.path, self.text.as_deref().unwrap_or_default())?;
-        let own = current.get_mut("values").map(Value::take).unwrap_or_default();
-        for (keys, Reference { name, removed }) in &self.references {
-            let Some(target) = keys.iter().try_fold(&mut current, |node, key| node.get_mut(key)) else { continue };
-            let Some(base) = own.get(name).or_else(|| shared.get(name)) else {
-                return Err(Fault::new(format!("there is no value `{name}`"))
-                    .at(&self.path, 0)
-                    .fix("define the constant or replace the entire component"));
-            };
-            if base.is_object() {
-                budget::tree(left, &self.path, base)?;
-                // Start with the definition just as for a literal table. This keeps
-                // its declaration order and composes both sets of native removals.
-                let mut resolved = base.clone();
-                for cut in removed {
-                    if remove(&mut resolved, &cut.rest) {
-                        mark_cleared(&mut self.cleared, &keys[..cut.depth], &self.path, &cut.name, left)?;
-                    }
-                }
-                merge(
-                    &mut resolved,
-                    target,
-                    &self.path,
-                    &mut keys.clone(),
-                    &mut self.cleared,
-                    &mut BTreeMap::new(),
-                    None,
-                    left,
-                )
-                .map_err(|fault| fault.at(&self.path, 0))?;
-                *target = resolved;
-                used.insert(name.clone());
-            } else if !removed.is_empty() {
-                return Err(Fault::new(format!("cannot remove a member of `{name}`, which is not a table"))
-                    .at(&self.path, 0)
-                    .fix("use a table constant or remove the whole value"));
-            }
-        }
-        if !own.is_null() {
-            current["values"] = own;
-        }
-        self.store(&self.path.clone(), current, left)?;
-        Ok(used)
-    }
-
-    /// The resolved text and the places where two layers wrote the same field.
-    pub fn finish(self) -> (Option<String>, Vec<Fault>) {
-        (self.text, self.warnings)
-    }
-}
-
-fn parse(path: &str, text: &str) -> Result<Value> {
-    let wrong = |why: &str| Fault::new(why).at(path, 0).fix("correct the file before applying this layer");
-    if text.len() > 16 << 20 {
-        return Err(wrong("a layered text exceeds 16 MiB"));
-    }
-    let v: Value = if path.ends_with(".json") {
-        serde_json::from_str(text).map_err(|e| wrong(&e.to_string()).at(path, e.line() as u32))?
-    } else {
-        toml::from_str(text).map_err(|e: toml::de::Error| {
-            let at = e.span().map_or(0, |s| s.start.min(text.len()));
-            let line = text.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count() as u32 + 1;
-            wrong(e.message()).at(path, line)
-        })?
-    };
-    fn bounded(value: &Value, depth: usize, left: &mut usize) -> bool {
-        if depth > 48 || *left == 0 {
-            return false;
-        }
-        *left -= 1;
-        match value {
-            Value::Array(items) => items.iter().all(|v| bounded(v, depth + 1, left)),
-            Value::Object(table) => table.iter().all(|(k, v)| k.len() <= 1024 && bounded(v, depth + 1, left)),
-            _ => true,
-        }
-    }
-    if !bounded(&v, 0, &mut 1_000_000) {
-        return Err(wrong("too many or too deeply nested fields in this layer"));
-    }
-    Ok(v)
-}
-
-fn mark_cleared(cleared: &mut Cleared, keys: &[String], file: &str, name: &str, left: &mut usize) -> Result<()> {
-    if let Some(old) = cleared.get_mut(keys) {
-        old.insert(name.to_owned());
-    } else {
-        budget::stored_path(left, file, keys, name)?;
-        cleared.insert(keys.to_vec(), [name.to_owned()].into());
-    }
-    Ok(())
-}
-
-fn remove(target: &mut Value, path: &str) -> bool {
-    let Some(table) = target.as_object_mut() else { return false };
-    if let Some((first, rest)) = path.split_once('.') {
-        return table.get_mut(first).is_some_and(|v| remove(v, rest));
-    }
-    table.shift_remove(path).is_some()
-}
-
-/// Paths with a common prefix are consecutive. Do not scan every unrelated
-/// constant on each scalar assignment or removal.
-fn discard(references: &mut References, prefix: &[String]) {
-    use std::ops::Bound::{Included, Unbounded};
-    while let Some((path, _)) = references.range::<[String], _>((Included(prefix), Unbounded)).next() {
-        if !path.starts_with(prefix) {
-            break;
-        }
-        references.remove(&path.clone());
-    }
-}
-
-/// A partial edit of a constant is a table of changes until all writers
-/// of the constant itself are known. A removal is a partial edit too.
-fn open_reference(
-    to: &mut Value,
-    file: &str,
-    keys: &[String],
-    references: &mut References,
-    left: &mut usize,
-) -> Result<()> {
-    if matches!(Kind::of(file), Some(Kind::Scene | Kind::Prefab))
-        && let Some(name) = to.as_str().and_then(|text| text.strip_prefix('$')).filter(|s| !s.starts_with('$'))
-    {
-        budget::stored_path(left, file, keys, name)?;
-        references.insert(keys.to_vec(), Reference { name: name.to_owned(), removed: Vec::new() });
-        *to = Value::Object(Default::default());
-    }
-    Ok(())
-}
-
-fn remove_local(
-    to: &mut Value,
-    file: &str,
-    keys: &[String],
-    name: &str,
-    native: bool,
-    references: &mut References,
-    left: &mut usize,
-) -> Result<bool> {
-    use std::borrow::Cow;
-    // Both parts.gun.sight and parts.gun.parts.sight name the same part.
-    let path = if keys.is_empty() && Kind::of(file) == Some(Kind::Scene) {
-        Cow::Owned(format!("entities.{name}"))
-    } else if native && let Some(parts) = name.strip_prefix("parts.") {
-        Cow::Owned(format!("parts.{}", parts.replace(".parts.", ".").replace('.', ".parts.")))
-    } else {
-        Cow::Borrowed(name)
-    };
-    let mut prefix = keys.to_vec();
-    let mut target = to;
-    let mut path = path.as_ref();
-    while let Some((key, rest)) = path.split_once('.') {
-        let Some(child) = target.get_mut(key) else { return Ok(false) };
-        prefix.push(key.to_owned());
-        if native {
-            open_reference(child, file, &prefix, references, left)?;
-        }
-        if native && let Some(reference) = references.get_mut(&prefix) {
-            budget::stored_path(left, file, &[], name)?;
-            budget::take(left, file, rest.len())?;
-            reference.removed.push(Removal { depth: keys.len(), name: name.into(), rest: rest.into() });
-        }
-        target = child;
-        path = rest;
-    }
-    let gone = remove(target, path);
-    if gone && !references.is_empty() {
-        prefix.push(path.to_owned());
-        discard(references, &prefix);
-    }
-    Ok(gone)
-}
-
-/// A scene starts with entities, a prefab with parts. Below either,
-/// each step into another collection goes through a name and then `parts`.
-fn declarations(kind: Kind, keys: &[String]) -> bool {
-    let Some((first, rest)) = keys.split_first() else { return false };
-    matches!((kind, first.as_str()), (Kind::Scene, "entities") | (Kind::Prefab, "parts"))
-        && rest.chunks(2).all(|pair| matches!(pair, [_, parts] if parts == "parts"))
-}
-
-fn merge(
-    to: &mut Value,
-    patch: &Value,
-    file: &str,
-    keys: &mut Vec<String>,
-    cleared: &mut Cleared,
-    references: &mut References,
-    previous: Option<&Written>,
-    left: &mut usize,
-) -> Result<()> {
-    let invalid = |why: String| Fault::new(why).fix("use a table of fields and a list of names to remove");
-    let Some(table) = patch.as_object() else {
-        if keys.is_empty() {
-            return Err(invalid("an addition must be a table".into()));
-        }
-        if !references.is_empty() {
-            discard(references, keys);
-        }
-        *to = patch.clone();
-        return Ok(());
-    };
-    if !to.is_object() {
-        open_reference(to, file, keys, references, left)?;
-        *to = Value::Object(Default::default());
-    }
-    let scene = Kind::of(file) == Some(Kind::Scene);
-    let native = (scene && keys.is_empty())
-        || (Kind::of(file) == Some(Kind::Prefab) && keys.is_empty())
-        || keys.len() >= 2 && matches!(keys[keys.len() - 2].as_str(), "entities" | "parts") && Kind::of(file).is_some();
-    if let Some(names) = table.get("remove") {
-        let names = names.as_array().map_or_else(|| std::slice::from_ref(names), Vec::as_slice);
-        let mut retained = BTreeSet::new();
-        if let Some(old) = to.get("remove") {
-            let values = old.as_array().map_or_else(|| std::slice::from_ref(old), Vec::as_slice);
-            retained.extend(values.iter().filter_map(Value::as_str).map(str::to_owned));
-        }
-        for name in names {
-            let name = name
-                .as_str()
-                .filter(|s| !s.is_empty() && s.split('.').count() <= 48)
-                .ok_or_else(|| invalid("invalid name in remove".into()))?;
-            let gone = remove_local(to, file, keys, name, native, references, left)?;
-            if !native && !gone {
-                return Err(invalid(format!("no field `{name}` to remove")));
-            }
-            if native {
-                if gone {
-                    mark_cleared(cleared, keys, file, name, left)?;
-                }
-                let list = &mut to["remove"];
-                if !list.is_array() {
-                    let old = list.take();
-                    *list = Value::Array((!old.is_null()).then_some(old).into_iter().collect());
-                }
-                if let Value::Array(list) = list
-                    && retained.insert(name.to_owned())
-                {
-                    list.push(Value::String(name.into()));
-                }
-            }
-        }
-    }
-    // Scene entities and dotted component fields are removed after declarations.
-    // Whole components and named parts are reset before local changes, so keep
-    // those resets when a later layer changes only one of their fields.
-    if native && let Some(removals) = to.get_mut("remove") {
-        let added = if scene && keys.is_empty() { patch.get("entities") } else { Some(patch) };
-        let restored = |name: &str| {
-            if !(scene && keys.is_empty()) && (!name.contains('.') || name.starts_with("parts.")) {
-                return None;
-            }
-            name.split('.').try_fold(added?, |node, key| node.get(key))
-        };
-        let entity = scene && keys.is_empty();
-        if entity {
-            // This removal no longer belongs at the end of the scene. Keep
-            // its meaning for declarations inherited from included scenes.
-            let names = removals.as_array().map_or_else(|| std::slice::from_ref(&*removals), Vec::as_slice);
-            for name in names.iter().filter_map(Value::as_str).filter(|name| restored(name).is_some()) {
-                cleared.entry(Vec::new()).or_default().insert(name.to_owned());
-            }
-        }
-        let keep = |value: &Value| value.as_str().is_none_or(|name| restored(name).is_none());
-        if let Some(list) = removals.as_array_mut() {
-            list.retain(keep);
-        } else if !keep(removals) {
-            *removals = Value::Array(Vec::new());
-        }
-        if !entity && let Some(old) = cleared.get_mut(keys) {
-            old.retain(|name| restored(name).is_none());
-        }
-    }
-    // Different spellings of a numeric field may be aliases. Even before
-    // types are known, preserve their last-write order in the text and hash.
-    // Never reorder entity or part declarations, including table constants.
-    let number = |value: &Value| value.is_number() || value.as_str().is_some_and(|s| s.starts_with('$'));
-    if let Some(kind @ (Kind::Scene | Kind::Prefab | Kind::Values)) = Kind::of(file)
-        && !declarations(kind, keys)
-        && let Some(current) = to.as_object_mut()
-        // When expanding a constant, replay the local fields in the order
-        // already established by their writers, even over existing keys.
-        && previous.is_none_or(|old| old.fields.keys().any(|key| !table.contains_key(key) && current.get(key).is_some_and(number)))
-    {
-        current.retain(|key, _| key == "remove" || !table.get(key).is_some_and(number));
-    }
-    let unwritten = Written::default();
-    for (key, value) in table.iter().filter(|(key, _)| key.as_str() != "remove") {
-        keys.push(key.clone());
-        let old = previous.map(|writer| writer.fields.get(key).unwrap_or(&unwritten));
-        merge(&mut to[key], value, file, keys, cleared, references, old, left)?;
-        keys.pop();
-    }
-    Ok(())
-}
-
-/// A comment or formatting change must not turn inherited fields into
-/// literals. Compare raw fields, including declaration order and signed zero.
-/// The temporary trees are dropped before the layer is rebuilt.
-fn same_fields(path: &str, a: &str, b: &str, mut left: usize) -> Result<bool> {
-    let mut read = |text: &str| {
-        budget::syntax(left, path, text)?;
-        let value = parse(path, text)?;
-        budget::tree(&mut left, path, &value)?;
-        Ok::<_, Fault>(value)
-    };
-    Ok(crate::reload::same_save(&read(a)?, &read(b)?))
-}
-
-/// A direct edit of a layered document replaces its effective text, while
-/// resets which are still present retain their meaning under new byte offsets.
-struct Edited {
-    text: String,
-    removed: Arc<Cleared>,
-}
-
-impl Edited {
-    fn overlay(&self, path: &str, left: &mut usize) -> Result<Overlay> {
-        budget::take(left, path, self.text.len())?;
-        budget::syntax(*left, path, &self.text)?;
-        let data = parse(path, &self.text)?;
-        budget::tree(left, path, &data)?;
-        let mut doc = Overlay::new(path, Some(self.text.clone()));
-        for (keys, names) in self.removed.iter() {
-            // The direct input itself retains the earlier reset names, even
-            // when this edit no longer needs all of them.
-            for (index, name) in names.iter().enumerate() {
-                budget::stored_path(left, path, if index == 0 { keys } else { &[] }, name)?;
-            }
-            let Some(node) = keys.iter().try_fold(&data, |node, key| node.get(key)) else { continue };
-            let mut keep = BTreeSet::new();
-            let mut retain = |name: &str| -> Result<()> {
-                if names.contains(name) && !keep.contains(name) {
-                    budget::stored_path(left, path, if keep.is_empty() { keys } else { &[] }, name)?;
-                    keep.insert(name.to_owned());
-                }
-                Ok(())
-            };
-            if let Some(removed) = node.get("remove") {
-                let list = removed.as_array().map_or_else(|| std::slice::from_ref(removed), Vec::as_slice);
-                for name in list.iter().filter_map(Value::as_str) {
-                    retain(name)?;
-                }
-            }
-            // An include can be introduced by a later layer.
-            if keys.is_empty()
-                && let Some(entities) = node.get("entities").and_then(Value::as_object)
-            {
-                for name in entities.keys() {
-                    retain(name)?;
-                }
-            }
-            if !keep.is_empty() {
-                doc.cleared.insert(keys.clone(), keep);
-            }
-        }
-        Ok(doc)
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Sources {
-    /// The pre-layer definitions share their parsed files with the resolved scenes.
+    /// The files of the game itself. They share what is parsed with the resolved ones.
     original: Option<Box<Scenes>>,
-    /// Keep the original edits in order. The parsed files are shared with
-    /// source lookup, so another layering call need not copy their text.
-    layers: Vec<(String, String, Arc<File>)>,
-    /// Only the latest direct edit of any layered file is needed.
-    edited: BTreeMap<String, Arc<Edited>>,
-    /// Preserve the most recent spelling of a resolved file
-    /// only while it still says what the original layers produce.
-    spelling: BTreeMap<String, Arc<str>>,
-    /// Logical paths of resets, before conversion to source locations.
-    removed: BTreeMap<String, Arc<Cleared>>,
-    /// Allowance before resolving these layers, for direct reloads of the base.
-    limit: usize,
-    introduced: std::sync::OnceLock<Arc<Introductions>>,
-    /// Remaining bytes after parsing and resolving the documents, before building templates.
-    remaining: usize,
-    cleared: BTreeMap<String, BTreeSet<u32>>,
-    /// Remove these included entities before applying their new declarations.
-    recreated: BTreeMap<String, BTreeSet<String>>,
+    /// What each changed file is made of, in order. It begins with that of the game, unless a layer has replaced it.
     files: BTreeMap<String, Vec<Arc<File>>>,
-    pub(super) constants: BTreeMap<String, BTreeSet<String>>,
+    /// The bytes that the templates can still take.
+    remaining: usize,
+    /// Places of names in a `remove` that a layer has taken out of the file itself.
+    cleared: BTreeMap<String, BTreeSet<u32>>,
+    /// Take these included entities away before the file makes them anew.
+    recreated: BTreeMap<String, BTreeSet<String>>,
     pub(super) warnings: Vec<Fault>,
 }
 
-pub(crate) struct Introductions {
-    types: Types,
-    files: BTreeMap<String, Introduced>,
-}
-
-impl Introductions {
-    fn added(&self, origin: &crate::Origin) -> bool {
-        self.files.get(&origin.file).is_some_and(|file| file.names.contains(&origin.name))
-    }
-}
-
-struct Introduced {
-    inputs: Vec<String>,
-    names: BTreeSet<String>,
-}
-
-/// Binding the stamp to both handles prevents a new entity in the same slot or
-/// a new adoption into another group from taking over a previous declaration.
-fn stamp(entity: Entity, origin: &crate::Origin) -> u64 {
-    let mut hash = StateHash::new();
-    hash.word(entity.to_bits());
-    hash.word(origin.group.to_bits());
-    hash.bytes(origin.file.as_bytes());
-    hash.bytes(origin.name.as_bytes());
-    hash.finish()
-}
-
-/// An unstamped instance of a layer declaration may be a replacement or an old save.
-/// Once that declaration leaves the layer, its name alone would look like ordinary
-/// stock on the next reload. Remember the exception on the instance across saves.
-pub(crate) fn protected(
-    world: &mut World,
-    old: Option<&Introductions>,
-    new: Option<&Introductions>,
-    changes: &mut Vec<crate::Change>,
-) -> BTreeSet<Entity> {
-    let mut protected: BTreeSet<_> = world.protected_sources().collect();
-    let Some(old) = old else { return protected };
-    let mut remember = Vec::new();
-    for (entity, origin) in world.all::<crate::Origin>() {
-        if !old.added(origin) || world.source_stamp(entity) == Some(stamp(entity, origin)) {
-            continue;
-        }
-        if protected.insert(entity) && !new.is_some_and(|next| next.added(origin)) {
-            remember.push(entity);
-        }
-    }
-    for entity in remember {
-        let name = world.label(entity);
-        if let Some(stale) = world.source_stamp(entity) {
-            changes.push(crate::Change {
-                path: format!("{name}/source_stamp"),
-                before: stale.into(),
-                after: Value::Null,
-            });
-        }
-        world.protect_source(entity);
-        changes.push(crate::Change {
-            path: format!("{name}/source_protected"),
-            before: Value::Null,
-            after: true.into(),
-        });
-    }
-    protected
-}
-
-/// A surviving definition can move between stock and a layer without
-/// changing a single field. A stamp is saved and hashed, so report it too.
-pub(crate) fn transfer(
-    world: &mut World,
-    entity: Entity,
-    old: Option<&Introductions>,
-    new: Option<&Introductions>,
-) -> Option<crate::Change> {
-    let origin = world.get::<crate::Origin>(entity)?;
-    let was = old.is_some_and(|added| added.added(origin));
-    let now = new.is_some_and(|added| added.added(origin));
-    if was == now {
-        return None;
-    }
-    let before = world.source_stamp(entity);
-    let after = now.then(|| stamp(entity, origin));
-    world.set_source_stamp(entity, after);
-    Some(crate::Change {
-        path: format!("{}/source_stamp", world.label(entity)),
-        before: before.into(),
-        after: after.into(),
-    })
-}
-
 impl Scenes {
-    fn stock(&self) -> &Self {
-        self.sources.as_ref().and_then(|sources| sources.original.as_deref()).unwrap_or(self)
+    /// The files of the game itself, if there are layers.
+    pub(crate) fn game_files(&self) -> impl Iterator<Item = &Arc<File>> {
+        self.sources.iter().filter_map(|sources| sources.original.as_ref()).flat_map(|game| game.files.values())
+    }
+
+    /// The scenes of the game without any layer, for these types. They count what their templates need, but nothing
+    /// limits them.
+    pub(crate) fn stock(&self, types: &Types) -> Option<Arc<Self>> {
+        let original = self.sources.as_ref()?.original.as_ref()?;
+        let make = || {
+            let mut stock = original.with_cache(Default::default());
+            stock.sources = Some(Arc::default());
+            Arc::new(stock)
+        };
+        Some(self.cache_for(types).stock.get_or_insert_with(make).clone())
+    }
+
+    /// Whether this template of the game is the same with the layers.
+    pub(crate) fn is_unchanged(&self, own: &Template) -> bool {
+        let Some(sources) = &self.sources else { return true };
+        let Some(original) = &sources.original else { return true };
+        let used = || own.uses.iter().filter_map(|path| self.files.get(path));
+        // `include = ["props/*"]` can mean a scene that a layer has added.
+        let is_open = |file: &Arc<File>| {
+            let include = file.root.get("include");
+            let names = include.map(|node| node.list().unwrap_or(std::slice::from_ref(node)));
+            names.into_iter().flatten().any(|name| name.text().is_some_and(|text| text.contains('*')))
+        };
+        let is_new = |path: &String| Kind::of(path) == Some(Kind::Scene) && !original.files.contains_key(path);
+        own.faults.is_empty()
+            && !own.uses.iter().any(|path| sources.files.contains_key(path))
+            && self.mapped.contains(&own.file) == original.mapped.contains(&own.file)
+            && !(sources.files.contains_key(VALUES) && used().any(|file| !file.used.is_empty()))
+            && !(sources.files.keys().any(is_new) && used().any(is_open))
     }
 
     pub(crate) fn copies_fit(&self, path: &str, total: usize) -> bool {
-        self.sources.as_ref().is_none_or(|sources| {
+        self.sources.as_ref().filter(|sources| sources.original.is_some()).is_none_or(|sources| {
             self.cache().copies.get_or_insert_with(|| Box::new(Copies::new(sources.remaining))).reserve(path, total)
         })
     }
@@ -697,103 +113,6 @@ impl Scenes {
         }
     }
 
-    /// A missing file may take away only an actual instance of its old definition.
-    /// An absent stamp in an older save leaves the entity alone.
-    pub fn missing_instance(&self, world: &World, entity: Entity, origin: &crate::Origin) -> bool {
-        world.source_stamp(entity) == Some(stamp(entity, origin))
-            && !self
-                .template_in(world.types(), &origin.file, &[])
-                .is_some_and(|template| origin.name.is_empty() || template.find(&origin.name).is_some())
-    }
-
-    pub(crate) fn mark_instances(&self, world: &mut World, entities: impl IntoIterator<Item = Entity>) {
-        let Some(added) = self.introduced(world.types()) else { return };
-        for entity in entities {
-            if let Some(origin) = world.get::<crate::Origin>(entity)
-                && added.added(origin)
-            {
-                world.set_source_stamp(entity, Some(stamp(entity, origin)));
-            }
-        }
-    }
-
-    pub(crate) fn introduced(&self, types: &Types) -> Option<Arc<Introductions>> {
-        let sources = self.sources.as_ref()?;
-        let original = sources.original.as_ref()?;
-        if let Some(known) = sources.introduced.get().filter(|known| crate::same_types(&known.types, types)) {
-            return Some(known.clone());
-        }
-        // Inspection with missing component registrations must not change a later load.
-        // Keep partial comparisons local and only share a complete, matching result.
-        let (files, complete) = self.differences(types, original);
-        let added = Arc::new(Introductions { types: types.clone(), files });
-        if complete {
-            let _ = sources.introduced.set(added.clone());
-        }
-        Some(added)
-    }
-
-    /// Definitions introduced by file layers, including included entities and prefab parts.
-    /// A runtime change or adoption never enters either template. A scene marker or a
-    /// prefab root has the empty name. The input files let a save identify its contributing layers.
-    pub fn additions(&self, types: &Types, mut visit: impl FnMut(&str, &[String], &BTreeSet<String>)) {
-        if let Some(added) = self.introduced(types) {
-            for (file, changes) in &added.files {
-                visit(file, &changes.inputs, &changes.names);
-            }
-        }
-    }
-
-    /// A maker can expand a different set of templates under other registrations.
-    /// Inspecting those templates must neither spend nor bypass the live allowance.
-    fn for_comparison(&self) -> Self {
-        self.with_cache(Default::default())
-    }
-
-    fn differences(&self, types: &Types, original: &Scenes) -> (BTreeMap<String, Introduced>, bool) {
-        let mut added = BTreeMap::new();
-        let mut complete = true;
-        // Build scratch templates only for this comparison. The original can have an error
-        // which a replacement fixed. When uncertain, keep the saved entities.
-        let original = original.for_comparison();
-        let resolved = self.for_comparison();
-        for (path, file) in &self.files {
-            if !matches!(file.kind, Kind::Scene | Kind::Prefab) {
-                continue;
-            }
-            let Some(current) = resolved.template_in(types, path, &[]).filter(|t| t.faults.is_empty()) else {
-                complete = false;
-                continue;
-            };
-            let was = original.template_in(types, path, &[]);
-            if original.files.contains_key(path) && was.as_ref().is_none_or(|old| !old.faults.is_empty()) {
-                complete = false;
-                continue;
-            }
-            let mut names = BTreeSet::new();
-            if was.is_none() {
-                names.insert(String::new());
-            }
-            names.extend(
-                current
-                    .names()
-                    .filter(|name| was.as_ref().is_none_or(|old| old.find(name).is_none()))
-                    .map(str::to_owned),
-            );
-            if !names.is_empty() {
-                let mut inputs = current.uses.iter().cloned().collect::<Vec<_>>();
-                if inputs.iter().any(|path| {
-                    self.files.get(path).is_some_and(|file| !file.used.is_empty())
-                        || self.sources.as_ref().is_some_and(|sources| sources.constants.contains_key(path))
-                }) {
-                    inputs.push(VALUES.into());
-                }
-                added.insert(path.clone(), Introduced { inputs, names });
-            }
-        }
-        (added, complete)
-    }
-
     /// Apply (layer name, asset path, text) in precedence order. The file read for a
     /// replacement precedes its addition. A game with no layers need not call this.
     pub fn layered(&self, files: impl IntoIterator<Item = (String, String, String)>) -> Result<Self> {
@@ -806,111 +125,45 @@ impl Scenes {
         files: impl IntoIterator<Item = (S, S, S)>,
         left: &mut usize,
     ) -> Result<Self> {
-        // Appending layers is equivalent to applying them all in one call.
-        // Merged TOML alone cannot preserve resets or partially patched constants.
-        let original = self.stock();
-        let previous = self.sources.iter().flat_map(|sources| &sources.layers);
-        let edited = self.sources.as_ref().map(|s| s.edited.clone()).unwrap_or_default();
-        let spelling = self.sources.as_ref().map(|s| s.spelling.clone()).unwrap_or_default();
-        Self::apply_layers(original, edited, spelling, previous, files, *left, left)
-    }
-
-    fn apply_layers<'a, S: AsRef<str>>(
-        original: &Self,
-        edited: BTreeMap<String, Arc<Edited>>,
-        spelling: BTreeMap<String, Arc<str>>,
-        previous: impl IntoIterator<Item = &'a (String, String, Arc<File>)>,
-        files: impl IntoIterator<Item = (S, S, S)>,
-        limit: usize,
-        left: &mut usize,
-    ) -> Result<Self> {
-        let mut documents = BTreeMap::new();
-        let mut sources = Sources { limit, edited, ..Sources::default() };
-        for (path, edit) in &sources.edited {
-            documents.insert(path.clone(), edit.overlay(path, left)?);
-            sources.files.insert(path.clone(), Vec::new());
+        if self.sources.is_some() {
+            return Err(Fault::new("these scenes have layers already").fix("give all layers to the scenes of the game"));
         }
-        let mut add = |name: &str, path: &str, text: &str, previous: Option<&Arc<File>>| -> Result<()> {
+        let mut documents = BTreeMap::new();
+        let mut sources = Sources::default();
+        for (name, path, text) in files {
+            let (name, path, text) = (name.as_ref(), path.as_ref(), text.as_ref());
             let key = target(path);
             if Kind::of(&key).is_none() {
-                return Ok(());
+                continue;
             }
-            use std::collections::btree_map::Entry;
-            let doc = match documents.entry(key.clone()) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    let stock = original.text(&key).filter(|_| key != path);
-                    if let Some(text) = stock {
-                        budget::take(left, &key, text.len())?;
-                    }
-                    entry.insert(Overlay::new(&key, stock.map(str::to_owned)))
-                }
-            };
-            doc.put_bounded(name, path, text, left)?;
-            let list = sources
-                .files
+            let stock = self.files.get(&key).filter(|_| key != path);
+            documents
                 .entry(key.clone())
-                .or_insert_with(|| original.files.get(&key).cloned().into_iter().collect());
+                .or_insert_with(|| Overlay::new(&key, stock.map(|file| file.text.clone())))
+                .put_bounded(name, path, text, left)?;
+            let inputs = sources.files.entry(key.clone()).or_insert_with(|| stock.cloned().into_iter().collect());
             if key == path {
-                list.clear();
+                inputs.clear();
             }
-            // Keep literal key locations here. Only the combined file resolves $ references.
-            let file = previous
-                .cloned()
-                .unwrap_or_else(|| Arc::new(File::parse(&format!("mods/{name}/{path}"), Kind::Values, text, None)));
-            list.push(file.clone());
-            sources.layers.push((name.into(), path.into(), file));
-            Ok(())
-        };
-        for (name, path, file) in previous {
-            add(name, path, &file.text, Some(file))?;
-        }
-        for (name, path, text) in files {
-            add(name.as_ref(), path.as_ref(), text.as_ref(), None)?;
+            // Every key keeps its place here. Only the combined file puts constants in.
+            inputs.push(Arc::new(File::parse(&format!("mods/{name}/{path}"), Kind::Values, text, None)));
         }
         if documents.is_empty() {
-            return Ok(original.clone());
+            return Ok(self.clone());
         }
-        if documents.values().any(|doc| !doc.references.is_empty()) {
-            let values = documents.get(VALUES).and_then(|doc| doc.text.as_deref()).or_else(|| original.text(VALUES));
-            let shared = values.map(|text| parse(VALUES, text)).transpose()?.unwrap_or_default();
-            for (path, doc) in &mut documents {
-                if !doc.references.is_empty() {
-                    sources.constants.insert(path.clone(), doc.fill_references(&shared, left)?);
-                }
-            }
+        let (mut texts, mut cleared) = (BTreeMap::new(), Vec::new());
+        for (path, document) in documents {
+            let done = document.finish(left)?;
+            sources.warnings.extend(done.hints);
+            cleared.push((path.clone(), done.cleared));
+            texts.extend(done.text.map(|text| (path, text)));
         }
-        for (path, text) in spelling {
-            if let Some(doc) = documents.get_mut(&path)
-                && let Some(resolved) = &doc.text
-                && same_fields(&path, resolved, &text, *left)?
-            {
-                budget::stored_path(left, &path, &[], &path)?;
-                budget::take(left, &path, text.len().saturating_mul(2))?;
-                doc.text = Some(text.to_string());
-                sources.spelling.insert(path, text);
-            }
-        }
-        budget::expansions(original, &documents, left)?;
-        let mut cleared = Vec::new();
-        let texts = documents
-            .into_iter()
-            .map(|(key, mut doc)| {
-                if !doc.cleared.is_empty() {
-                    cleared.push((key.clone(), std::mem::take(&mut doc.cleared)));
-                }
-                let (text, warnings) = doc.finish();
-                sources.warnings.extend(warnings);
-                (key, text.map(Ok))
-            })
-            .collect::<Vec<_>>();
-        let mut next = original.with(texts);
-        for (path, removed) in cleared {
+        budget::expansions(self, &texts, left)?;
+        let mut next = self.with(texts.into_iter().map(|(path, text)| (path, Some(Ok(text)))));
+        for (path, removed) in cleared.into_iter().filter(|(_, removed)| !removed.is_empty()) {
             let Some(file) = next.files.get(&path) else { continue };
-            let removed = Arc::new(removed);
-            sources.removed.insert(path.clone(), removed.clone());
             let places = sources.cleared.entry(path).or_default();
-            for (keys, names) in removed.iter() {
+            for (keys, names) in &removed {
                 if keys.is_empty()
                     && file.kind == Kind::Scene
                     && file.root.get("include").is_some()
@@ -928,7 +181,7 @@ impl Scenes {
                 );
             }
         }
-        sources.original = Some(Box::new(original.clone()));
+        sources.original = Some(Box::new(self.clone()));
         sources.remaining = *left;
         next.folder = None;
         next.sources = Some(Arc::new(sources));
@@ -936,69 +189,18 @@ impl Scenes {
         Ok(next)
     }
 
-    /// A direct reload replaces the whole resolved file. A later addition
-    /// must start from the edited file, with the other layers still in order.
-    /// Reapplying them also resolves partial edits of changed shared constants.
-    pub(crate) fn edited(&self, edits: &Edits) -> Result<Self, Vec<Fault>> {
-        let Some(sources) = self.sources.as_ref().filter(|_| self.next_sources.is_none()) else {
-            return Ok(self.with(edits.0.clone()));
-        };
-        let Some(original) = &sources.original else { return Ok(self.with(edits.0.clone())) };
-        let mut changed = edits.0.clone();
-        changed.retain(|path, text| match text {
-            Some(Ok(text)) => self.text(path) != Some(text),
-            Some(Err(_)) => true,
-            None => self.files.contains_key(path),
-        });
-        if changed.is_empty() {
-            return Ok(self.clone());
+    /// The scenes after these edits. With layers they have to come from [`towards`](Self::towards), because a text
+    /// alone does not say which layer has changed. A copy from there is good for one attempt.
+    pub(crate) fn edited(&mut self, edits: &Edits) -> Result<Self, Vec<Fault>> {
+        if self.sources.is_some() && self.next_sources.is_none() && !edits.is_empty() {
+            let fault = Fault::new("these scenes have layers, so an edit does not say which file it is for");
+            return Err(vec![
+                fault.fix("apply the layers to the edited files, and compare both with `Scenes::towards`"),
+            ]);
         }
-        let mut spelling = sources.spelling.clone();
-        let mut replaced = BTreeSet::new();
-        let mut edited = sources.edited.clone();
-        let mut left = sources.limit;
-        let mut untouched = BTreeMap::new();
-        let mut stock = BTreeMap::new();
-        for (path, text) in changed {
-            if sources.files.contains_key(&path)
-                && let Some(Ok(next)) = &text
-                && let Some(current) = self.text(&path)
-                && same_fields(&path, current, next, sources.limit).map_err(|fault| vec![fault])?
-            {
-                spelling.insert(path, Arc::from(next.as_str()));
-                continue;
-            }
-            spelling.remove(&path);
-            replaced.insert(path.clone());
-            // Check every new text before parsing it with the other files.
-            // Even a previously untouched values.toml can expand in all scenes.
-            if Kind::of(&path).is_some()
-                && let Some(Ok(text)) = text
-            {
-                let removed = sources.removed.get(&path).cloned().unwrap_or_default();
-                let edit = Edited { text, removed };
-                if sources.files.contains_key(&path) {
-                    edited.insert(path, Arc::new(edit));
-                } else {
-                    // An unrelated layer must not claim new stock entities.
-                    // Resolve these edits on both sides of the comparison.
-                    let doc = edit.overlay(&path, &mut left).map_err(|fault| vec![fault])?;
-                    untouched.insert(path, doc);
-                }
-            } else {
-                edited.remove(&path);
-                stock.insert(path, text);
-            }
-        }
-        if !untouched.is_empty() {
-            budget::expansions(original, &untouched, &mut left).map_err(|fault| vec![fault])?;
-            stock.extend(untouched.into_iter().map(|(path, doc)| (path, doc.text.map(Ok))));
-        }
-        let previous = sources.layers.iter().filter(|(_, path, _)| !replaced.contains(&target(path)));
-        let mut base = original.with(stock);
-        base.folder.clone_from(&self.folder);
-        Self::apply_layers::<&str>(&base, edited, spelling, previous, [], sources.limit, &mut left)
-            .map_err(|fault| vec![fault])
+        let new = self.with(edits.0.clone());
+        self.next_sources = None;
+        Ok(new)
     }
 
     /// Compare resolved texts, including deletions. Use the returned copy with `reload`
@@ -1013,7 +215,7 @@ impl Scenes {
             // In that case the caller must still reload the live instances.
             if self.text(path) != Some(&file.text)
                 || self.recreated(path) != next.recreated(path)
-                || self.stock().text(path) != next.stock().text(path)
+                || self.game_text(path) != next.game_text(path)
             {
                 edits = edits.write(path, &file.text);
             }
@@ -1029,13 +231,18 @@ impl Scenes {
         }
         (old, edits)
     }
+
+    /// What the game itself has at this path.
+    fn game_text(&self, path: &str) -> Option<&str> {
+        self.sources.as_ref().and_then(|sources| sources.original.as_deref()).unwrap_or(self).text(path)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agentengine_reflect::{Component, Reflect};
-    use agentengine_world::{Types, World};
+    use agentengine_reflect::{Also, Component, Reflect, Value};
+    use agentengine_world::{Entity, Types, World};
 
     #[derive(Clone, Reflect, Component)]
     struct Ink {
@@ -1109,55 +316,6 @@ mod tests {
         let where_from = scenes.where_from(&world, "pen/ink/amount")?;
         assert_eq!(where_from.value, 10);
         assert_eq!(where_from.lines[0], ("mods/two/scenes/main.add.toml".into(), 2, "values.power = 10".into()));
-        Ok(())
-    }
-
-    #[test]
-    fn a_partial_edit_keeps_the_other_fields_and_each_constants_last_writer() -> Result<()> {
-        let base = Scenes::from_texts([
-            ("values.toml", "paint = { amount = 1, strength = 7 }"),
-            ("scenes/main.toml", "entities.pen.ink = '$paint'\nentities.brush.ink = '$paint'"),
-            ("scenes/local.toml", "values.paint = { amount = 2, strength = 8 }\nentities.pencil.ink = '$paint'"),
-        ]);
-        let scenes = base.layered([
-            layer("draw", "scenes/main.add.toml", "entities.pen.ink.amount = 12"),
-            layer("write", "scenes/local.add.toml", "entities.pencil.ink.amount = 13"),
-            layer("red", "values.add.toml", "paint.amount = 3"),
-            layer("green", "values.add.toml", "paint.strength = 11"),
-            layer("blue", "scenes/local.add.toml", "values.paint.strength = 10"),
-        ])?;
-        let mut world = world();
-        scenes.load(&mut world, "main")?;
-        scenes.load(&mut world, "local")?;
-        for (field, value, layer) in [
-            ("pen/ink/amount", 12, "draw"),
-            ("pen/ink/strength", 11, "green"),
-            ("brush/ink/amount", 3, "red"),
-            ("brush/ink/strength", 11, "green"),
-            ("pencil/ink/amount", 13, "write"),
-            ("pencil/ink/strength", 10, "blue"),
-        ] {
-            let found = scenes.where_from(&world, field)?;
-            assert_eq!(found.value, value, "{found}");
-            assert!(found.lines[0].0.starts_with(&format!("mods/{layer}/")), "{found}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_partial_edit_keeps_the_order_of_entities_and_parts_in_a_constant() -> Result<()> {
-        let stock = Scenes::from_texts([
-            ("values.toml", "crew = { a = {}, b = { parts = { first = {}, second = { ink = { amount = 2 } } } } }"),
-            ("scenes/main.toml", "entities = '$crew'"),
-        ]);
-        let edited =
-            stock.layered([layer("draw", "scenes/main.add.toml", "entities.b.parts.second.ink.amount = 2")])?;
-        let (mut before, mut after) = (world(), world());
-        stock.load(&mut before, "main")?;
-        edited.load(&mut after, "main")?;
-        for name in ["a", "b", "b.first", "b.second"] {
-            assert_eq!(before.find(name), after.find(name), "{name}");
-        }
         Ok(())
     }
 
@@ -1300,33 +458,6 @@ mod tests {
     }
 
     #[test]
-    fn removing_or_replacing_one_patched_constant_keeps_its_neighbours() -> Result<()> {
-        let base = Scenes::from_texts([
-            ("values.toml", "paint = { amount = 1, strength = 7 }\nother = { amount = 2, strength = 8 }"),
-            ("scenes/main.toml", "entities.a.ink = '$paint'\nentities.ab.ink = '$paint'\nentities.b.ink = '$paint'"),
-        ]);
-        let scenes = base.layered([
-            layer(
-                "draw",
-                "scenes/main.add.toml",
-                "entities.a.ink.amount = 10\nentities.ab.ink.amount = 20\nentities.b.ink.amount = 30",
-            ),
-            layer(
-                "reset",
-                "scenes/main.add.toml",
-                "remove = ['a']\nentities.a.ink.amount = 11\nentities.b.ink = '$other'",
-            ),
-        ])?;
-        let mut world = world();
-        scenes.load(&mut world, "main")?;
-        for (name, expected) in [("a", (11, 0)), ("ab", (20, 7)), ("b", (2, 8))] {
-            let ink = world.get::<Ink>(world.find(name).unwrap()).unwrap();
-            assert_eq!((ink.amount, ink.strength), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn patching_a_recreated_part_does_not_restore_its_inherited_fields() -> Result<()> {
         let stock = Scenes::from_texts([
             ("prefabs/tip.toml", "parts.cap.ink = { amount = 4, strength = 7 }"),
@@ -1395,7 +526,7 @@ mod tests {
         ]);
         let change = layer("two", "scenes/main.add.toml", "entities.paper.ink.amount = 11");
         let earlier = base.layered([change.clone()])?;
-        let reset = base.layered([layer("one", "scenes/main.add.toml", "remove = ['paper']"), change])?;
+        let reset = base.layered([layer("one", "scenes/main.add.toml", "remove = ['paper']"), change.clone()])?;
         let types = world().types().clone();
         let hashes = |scenes: &Scenes| -> Result<_> { Ok((scenes.hash(), scenes.map(&types, "field")?.files_hash())) };
         // Captured before adding reset semantics. Existing saves and recordings
@@ -1405,17 +536,23 @@ mod tests {
         assert_eq!(earlier.text("scenes/main.toml"), reset.text("scenes/main.toml"));
         assert_ne!(hashes(&earlier)?.0, hashes(&reset)?.0);
         assert_ne!(hashes(&earlier)?.1, hashes(&reset)?.1);
-        let further = reset.layered([layer("three", "prefabs/extra.toml", "ink.amount = 12")])?;
+        let with = |more: &[(String, String, String)]| {
+            let first = [layer("one", "scenes/main.add.toml", "remove = ['paper']"), change.clone()];
+            base.layered(first.into_iter().chain(more.iter().cloned()))
+        };
+        let extra = layer("three", "prefabs/extra.toml", "ink.amount = 12");
+        let further = with(std::slice::from_ref(&extra))?;
         let mut unchanged = further.map(&types, "field")?;
         assert_eq!(unchanged.files_hash(), hashes(&reset)?.1);
         let paper = unchanged.world.find("paper").unwrap();
         assert_eq!(unchanged.world.get::<Ink>(paper).unwrap().strength, 0);
-        let edited = further.layered([layer("four", "scenes/main.add.toml", "entities.paper.ink.amount = 22")])?;
+        let fourth = layer("four", "scenes/main.add.toml", "entities.paper.ink.amount = 22");
+        let edited = with(&[extra.clone(), fourth.clone()])?;
         unchanged = edited.map(&types, "field")?;
         let ink = unchanged.world.get::<Ink>(unchanged.world.find("paper").unwrap()).unwrap();
         assert_eq!((ink.amount, ink.strength), (22, 0));
         let replacement =
-            edited.layered([layer("five", "scenes/main.toml", base.text("scenes/main.toml").unwrap())])?;
+            with(&[extra, fourth, layer("five", "scenes/main.toml", base.text("scenes/main.toml").unwrap())])?;
         assert_eq!(replacement.map(&types, "field")?.files_hash(), hashes(&base)?.1);
         let mut map = earlier.map(&types, "field")?;
         let paper = map.world.find("paper").unwrap();
@@ -1821,18 +958,24 @@ mod tests {
     fn a_drawing_must_fit_before_computing_the_positions() -> Result<()> {
         // Even below the pattern limit, the copies must fit the remaining allowance.
         let drawing = format!("entities.paper.at = {{ letter = 'p', rows = '{}' }}", "p".repeat(10_000));
-        let base = Scenes::from_texts([("scenes/main.toml", drawing)]);
-        let set = base.layered_bounded([layer("a", "scenes/other.toml", "")], &mut (32 << 10))?;
-        let faults = set.check(world().types());
-        assert!(faults.iter().any(|fault| fault.cause.contains("budget")), "{faults:?}");
+        let faults = |left: usize| -> Result<_> {
+            let set = stock().layered_bounded([layer("a", "scenes/other.toml", &drawing)], &mut { left })?;
+            budget::STEPS.set(0);
+            Ok((set.check(world().types()), budget::STEPS.get()))
+        };
+        let (refused, steps) = faults(32 << 10)?;
+        assert!(refused.iter().any(|fault| fault.cause.contains("budget")), "{refused:?}");
+        assert!(steps < 100, "{steps}");
+        let (fine, steps) = faults(64 << 20)?;
+        assert!(fine.iter().all(crate::is_warning), "{fine:?}");
+        assert!(steps > 10_000, "{steps}");
         Ok(())
     }
 
     #[test]
     fn placed_names_count_on_the_piece_and_in_the_index() -> Result<()> {
         let drawing = format!("entities.{}.at = {{ ring = 100, radius = 2 }}", "p".repeat(1024));
-        let base = Scenes::from_texts([("scenes/main.toml", drawing)]);
-        let set = base.layered_bounded([layer("a", "scenes/other.toml", "")], &mut (160 << 10))?;
+        let set = stock().layered_bounded([layer("a", "scenes/other.toml", &drawing)], &mut (160 << 10))?;
         let faults = set.check(world().types());
         assert!(faults.iter().any(|fault| fault.cause.contains("budget")), "{faults:?}");
         Ok(())
@@ -1861,12 +1004,12 @@ mod tests {
     #[test]
     fn editing_an_untouched_scene_does_not_make_its_entities_belong_to_a_layer() -> Result<()> {
         let path = "scenes/main.toml";
-        let open =
-            |text| Scenes::from_texts([(path, text)]).layered([layer("a", "prefabs/tip.toml", "ink.amount = 3")]);
-        let mut hot = open("")?;
+        let tip = || layer("a", "prefabs/tip.toml", "ink.amount = 3");
+        let game = |text| Scenes::from_texts([(path, text)]);
         let text = "entities.pen.ink.amount = 4";
-        let cold = open(text)?;
-        hot.reload(&mut world(), &Edits::new().write(path, text)).unwrap();
+        let (cold, hot) = (game(text).layered([tip()])?, game("").layered([tip()])?);
+        let (mut next, edits) = hot.towards(&cold);
+        next.reload(&mut world(), &edits).unwrap();
         let snapshot = |scenes: &Scenes| -> Result<_> {
             let mut world = world();
             scenes.load(&mut world, "main")?;
@@ -1876,10 +1019,10 @@ mod tests {
             world.hash_state(&mut hash);
             Ok((hash.finish(), agentengine_reflect::save(&world)))
         };
-        assert_eq!(snapshot(&hot)?, snapshot(&cold)?);
-        let patched = hot.layered([layer("b", "scenes/main.add.toml", "entities.brush.ink.amount = 5")])?;
+        assert_eq!(snapshot(&next)?, snapshot(&cold)?);
+        let brush = layer("b", "scenes/main.add.toml", "entities.brush.ink.amount = 5");
         let mut current = world();
-        patched.load(&mut current, "main")?;
+        game(text).layered([tip(), brush])?.load(&mut current, "main")?;
         assert!(current.source_stamp(current.find("pen").unwrap()).is_none());
         assert!(current.source_stamp(current.find("brush").unwrap()).is_some());
         Ok(())
@@ -1887,195 +1030,21 @@ mod tests {
 
     #[test]
     fn editing_stock_values_only_attributes_parts_supplied_by_the_layer() -> Result<()> {
-        let stock = Scenes::from_texts([
-            (VALUES, "crew = {}"),
-            ("scenes/main.toml", "entities = '$crew'"),
-            ("prefabs/tip.toml", "ink.amount = 4"),
-        ]);
-        let mut scenes = stock.layered([layer("blue", "prefabs/tip.add.toml", "parts.cap = {}")])?;
+        let open = |values| {
+            let stock = Scenes::from_texts([
+                (VALUES, values),
+                ("scenes/main.toml", "entities = '$crew'"),
+                ("prefabs/tip.toml", "ink.amount = 4"),
+            ]);
+            stock.layered([layer("blue", "prefabs/tip.add.toml", "parts.cap = {}")])
+        };
+        let scenes = open("crew = {}")?;
         let mut world = world();
         scenes.load(&mut world, "main")?;
-        scenes.reload(&mut world, &Edits::new().write(VALUES, "crew.pen.prefab = 'tip'")).unwrap();
+        let (mut next, edits) = scenes.towards(&open("crew.pen.prefab = 'tip'")?);
+        next.reload(&mut world, &edits).unwrap();
         assert!(world.source_stamp(world.find("pen").unwrap()).is_none());
         assert!(world.source_stamp(world.find("pen.cap").unwrap()).is_some());
-        Ok(())
-    }
-
-    #[test]
-    fn a_later_layer_preserves_direct_reloads_and_deletions() -> Result<()> {
-        let base = Scenes::from_texts([("scenes/main.toml", "entities.a = {}")]);
-        let mut set = base.layered([
-            layer("a", "scenes/other.toml", "entities.c = {}"),
-            layer("a", "scenes/extra.toml", "entities.d = {}"),
-            layer("a", "scenes/drop.toml", "entities.e = {}"),
-        ])?;
-        let edits = Edits::new()
-            .write("scenes/main.toml", "entities.b = {}")
-            .write("scenes/extra.toml", "entities.f = {}")
-            .delete("scenes/drop.toml");
-        set.reload(&mut world(), &edits).unwrap();
-        let original = set.hash();
-        assert!(set.reload(&mut world(), &Edits::new().write("scenes/main.toml", "[broken")).is_err());
-        let same = set.layered([])?;
-        assert_eq!(same.hash(), original);
-        let next = same.layered([layer("b", "scenes/extra.add.toml", "entities.f.ink.amount = 4")])?;
-        let mut current = world();
-        next.load(&mut current, "main")?;
-        next.load(&mut current, "other")?;
-        next.load(&mut current, "extra")?;
-        assert!(current.find("b").is_some() && current.find("c").is_some());
-        assert_eq!(current.get::<Ink>(current.find("f").unwrap()).unwrap().amount, 4);
-        assert!(next.text("scenes/drop.toml").is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn editing_a_resolved_removal_preserves_its_meaning_across_layers() -> Result<()> {
-        let path = "scenes/main.toml";
-        let mut set = stock().layered([layer(
-            "a",
-            "scenes/main.add.toml",
-            "remove = ['spare']\nentities.extra.ink.amount = 2",
-        )])?;
-        let types = world().types().clone();
-        for i in 0..3 {
-            let text = format!("# note {i}\n{}\n# edited\n", set.text(path).unwrap());
-            set.reload(&mut world(), &Edits::new().write(path, text.clone())).unwrap();
-            set = set.layered([])?.layered([])?;
-            assert_eq!(set.text(path), Some(text.as_str()));
-            let mut current = world();
-            set.load(&mut current, "main")?;
-            assert!(current.find("spare").is_none());
-            assert!(set.introduced(&types).unwrap().files[path].names.contains("extra"));
-        }
-        let text = set.text(path).unwrap().replace("amount = 2", "amount = 5");
-        set.reload(&mut world(), &Edits::new().write(path, text)).unwrap();
-        let next = set.layered([layer("b", "scenes/main.add.toml", "entities.extra.ink.strength = 9")])?;
-        let mut current = world();
-        next.load(&mut current, "main")?;
-        let ink = current.get::<Ink>(current.find("extra").unwrap()).unwrap();
-        assert_eq!((ink.amount, ink.strength), (5, 9));
-        assert!(current.find("spare").is_none());
-        assert!(set.layered_bounded::<&str>([], &mut 16).is_err());
-        let stale = Edits::new().write(path, "remove = ['unknown']");
-        assert!(set.reload(&mut world(), &stale).is_err());
-        let replacement = set.layered([layer("c", path, "remove = ['spare']")])?;
-        assert!(replacement.load(&mut world(), "main").is_err());
-        // Dropping a removal must not allow a subsequent invalid removal.
-        set.reload(&mut world(), &Edits::new().write(path, "entities.extra.ink.amount = 4")).unwrap();
-        let invalid = Edits::new().write(path, "remove = ['spare']");
-        assert!(set.reload(&mut world(), &invalid).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn effective_edits_preserve_resets_of_inherited_entities_and_nested_fields() -> Result<()> {
-        let path = "scenes/main.toml";
-        let base = Scenes::from_texts([
-            ("scenes/first.toml", "entities.pen.ink = { amount = 1, strength = 3 }"),
-            (path, "include = ['first']\nentities.pen.ink.amount = 4\nentities.other.ink.amount = 2"),
-        ]);
-        let mut set = base.layered([
-            layer("a", "scenes/main.add.toml", "remove = ['pen']\nentities.other.remove = ['ink']"),
-            layer("b", "scenes/main.add.toml", "entities.pen.ink.amount = 11"),
-        ])?;
-        let hash = set.hash();
-        let text = format!("\n# header\n{}", set.text(path).unwrap());
-        set.reload(&mut world(), &Edits::new().write(path, text.clone())).unwrap();
-        assert_eq!(set.hash(), hash);
-        set = set.layered([])?.layered([])?;
-        set.reload(&mut world(), &Edits::new().write(path, text.replace("amount = 11", "amount = 12"))).unwrap();
-        let mut current = world();
-        set.layered([])?.load(&mut current, "main")?;
-        let pen = current.get::<Ink>(current.find("pen").unwrap()).unwrap();
-        assert_eq!((pen.amount, pen.strength), (12, 0));
-        assert!(current.get::<Ink>(current.find("other").unwrap()).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn an_include_can_arrive_after_the_reset_and_an_effective_edit() -> Result<()> {
-        let path = "scenes/main.toml";
-        let base = Scenes::from_texts([
-            ("scenes/first.toml", "entities.pen.ink = { amount = 1, strength = 3 }"),
-            (path, "entities.pen.ink.amount = 4"),
-        ]);
-        let mut edited = base.layered([
-            layer("a", "scenes/main.add.toml", "remove = 'pen'"),
-            layer("b", "scenes/main.add.toml", "entities.pen.ink.amount = 11"),
-        ])?;
-        let include = layer("c", "scenes/main.add.toml", "include = 'first'");
-        let expected = edited.layered([include.clone()])?;
-        let text = format!("# before the first include\n{}", edited.text(path).unwrap());
-        edited.reload(&mut world(), &Edits::new().write(path, text)).unwrap();
-        assert!(edited.recreated(path).is_none());
-        let next = edited.layered([])?.layered([include])?;
-        assert_eq!(next.hash(), expected.hash());
-        let mut current = world();
-        next.load(&mut current, "main")?;
-        let pen = current.get::<Ink>(current.find("pen").unwrap()).unwrap();
-        assert_eq!((pen.amount, pen.strength), (11, 0));
-        Ok(())
-    }
-
-    #[test]
-    fn effective_removals_can_switch_between_single_names_and_lists() -> Result<()> {
-        let path = "scenes/main.toml";
-        let mut set = stock().layered([layer("a", "scenes/main.add.toml", "remove = ['spare']")])?;
-        for removal in ["'spare'", "['spare']", "'spare'"] {
-            let text = format!("remove = {removal}\n[entities.pen]\nprefab = 'tip'");
-            set.reload(&mut world(), &Edits::new().write(path, text)).unwrap();
-            set = set.layered([])?;
-            let mut current = world();
-            set.load(&mut current, "main")?;
-            assert!(current.find("spare").is_none() && current.find("pen").is_some());
-        }
-        let mut nested = stock().layered([layer("a", "scenes/main.add.toml", "entities.spare.remove = 'ink'")])?;
-        let text = "entities.spare.remove = 'ink'\nentities.pen.prefab = 'tip'";
-        nested.reload(&mut world(), &Edits::new().write(path, text)).unwrap();
-        let mut current = world();
-        nested.layered([])?.load(&mut current, "main")?;
-        assert!(current.get::<Ink>(current.find("spare").unwrap()).is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn a_direct_map_reload_rechecks_partial_edits_of_shared_constants() -> Result<()> {
-        let base = Scenes::from_texts([
-            ("values.toml", "paint = { amount = 1, strength = 3 }"),
-            ("scenes/row/0_0.toml", "entities.pen.ink = '$paint'"),
-            ("maps/field.toml", "cell = 100\nnear = 1\nahead = 1\ncells = 'row/*'"),
-        ]);
-        let patch = layer("draw", "scenes/row/0_0.add.toml", "entities.pen.ink.amount = 7");
-        let mut scenes = base.layered([patch])?;
-        let mut world = world();
-        let mut map = scenes.map(world.types(), "field")?;
-        let before = map.files_hash();
-        let path = "scenes/row/0_0.toml";
-        for i in 0..2 {
-            let text = format!("# note {i}\n{}\n# after\n", scenes.text(path).unwrap());
-            assert!(scenes.reload_map(&mut map, &Edits::new().write(path, text.clone())).unwrap().is_empty());
-            scenes = scenes.layered([])?;
-            assert_eq!(scenes.text(path), Some(text.as_str()));
-            assert_eq!(map.files_hash(), before);
-        }
-        let mut direct = scenes.clone();
-        let text = direct.text(path).unwrap().replace("strength = 3", "strength = 13");
-        assert_ne!(direct.text(path), Some(text.as_str()));
-        direct.reload(&mut world, &Edits::new().write(path, text)).unwrap();
-        let edits = Edits::new().write("values.toml", "paint = { amount = 2, strength = 8 }");
-        direct.reload(&mut world, &edits).unwrap();
-        let mut revised = World::with_types(world.types().clone());
-        direct.layered([])?.load(&mut revised, "row/0_0")?;
-        let ink = revised.get::<Ink>(revised.find("pen").unwrap()).unwrap();
-        assert_eq!((ink.amount, ink.strength), (7, 13));
-        scenes.reload_map(&mut map, &edits).unwrap();
-        assert_ne!(before, map.files_hash());
-        let again = scenes.layered([])?;
-        assert_eq!(map.files_hash(), again.map(world.types(), "field")?.files_hash());
-        again.load(&mut world, "row/0_0")?;
-        let pen = world.get::<Ink>(world.find("pen").unwrap()).unwrap();
-        assert_eq!((pen.amount, pen.strength), (7, 8));
         Ok(())
     }
 
@@ -2103,17 +1072,22 @@ mod tests {
     #[test]
     fn warm_map_templates_cannot_bypass_a_new_allowance() -> Result<()> {
         let base = Scenes::from_texts([
-            ("scenes/row/0_0.toml", "entities.pen.at = { ring = 100, radius = 2, center = [4, 0, 4] }"),
+            ("scenes/row/0_0.toml", "entities.pen = {}"),
             ("maps/field.toml", "cell = 100\nnear = 1\nahead = 1\ncells = 'row/*'"),
         ]);
+        let many = layer(
+            "a",
+            "scenes/row/0_0.add.toml",
+            "remove = ['pen']\nentities.pen.at = { ring = 100, radius = 2, center = [4, 0, 4] }",
+        );
         let types = world().types().clone();
         let mut map = base.map(&types, "field")?;
-        let small = base.layered_bounded([layer("a", "prefabs/extra.toml", "ink.amount = 1")], &mut (32 << 10))?;
+        let small = base.layered_bounded([many.clone()], &mut (32 << 10))?;
         let (mut before, edits) = base.towards(&small);
         let faults = before.reload_map(&mut map, &edits).unwrap_err();
         assert!(faults.iter().any(|fault| fault.cause.contains("budget")), "{faults:?}");
         assert!(small.check(&types).iter().any(|fault| fault.cause.contains("budget")));
-        let wide = base.layered_bounded([layer("a", "prefabs/extra.toml", "ink.amount = 1")], &mut (192 << 10))?;
+        let wide = base.layered_bounded([many], &mut (192 << 10))?;
         let mut map = wide.map(&types, "field")?;
         let (mut before, edits) = wide.towards(&small);
         assert!(edits.is_empty());
@@ -2127,9 +1101,8 @@ mod tests {
         for i in 0..160 {
             text.push_str(&format!("part{i} = {{}}\n"));
         }
-        let base = Scenes::from_texts([("scenes/main.toml", text)]);
         let check = |mut limit| -> Result<_> {
-            let set = base.layered_bounded([layer("a", "scenes/other.toml", "")], &mut limit)?;
+            let set = stock().layered_bounded([layer("a", "scenes/other.toml", &text)], &mut limit)?;
             Ok(set.check(world().types()))
         };
         let faults = check(96 << 10)?;
@@ -2192,8 +1165,9 @@ mod tests {
             }
         }
         let text = "x".repeat(4096);
-        let base = Scenes::from_texts([("scenes/main.toml", format!("entities.book.press.text = '{text}'"))]);
-        let make = |mut limit| base.layered_bounded([layer("a", "scenes/extra.toml", "")], &mut limit);
+        let book = layer("a", "scenes/main.toml", &format!("entities.book.press.text = '{text}'"));
+        let base = Scenes::from_texts([("scenes/main.toml", "")]);
+        let make = |mut limit| base.layered_bounded([book.clone()], &mut limit);
         let mut types = Types::new();
         crate::types(&mut types);
         types.add::<Label>().add_maker::<Press>();
@@ -2250,10 +1224,13 @@ mod tests {
         }
         let base = Scenes::from_texts([
             ("prefabs/large.toml", format!("label.text = '{}'", "x".repeat(8192))),
-            ("scenes/a.toml", "entities.paper.press.enabled = true".to_string()),
-            ("scenes/b.toml", "entities.book.prefab = 'large'".to_string()),
+            ("scenes/b.toml", String::new()),
         ]);
-        let make = || base.layered_bounded([layer("a", "scenes/extra.toml", "")], &mut (16 << 10));
+        let files = [
+            layer("a", "scenes/a.toml", "entities.paper.press.enabled = true"),
+            layer("a", "scenes/b.toml", "entities.book.prefab = 'large'"),
+        ];
+        let make = || base.layered_bounded(files.clone(), &mut (16 << 10));
         let mut plain = Types::new();
         plain.add::<Label>().add::<Press>();
         let mut maker = Types::new();
@@ -2273,7 +1250,7 @@ mod tests {
         let fault = warm.clone().visit_components(&maker, "scenes/a.toml", |_| {}).unwrap_err();
         assert!(fault.cause.contains("budget"), "{fault}");
         assert!(warm.check(&plain).iter().all(crate::is_warning));
-        let ample = base.layered_bounded([layer("a", "scenes/extra.toml", "")], &mut (128 << 10))?;
+        let ample = base.layered_bounded(files.clone(), &mut (128 << 10))?;
         let labels = |set: &Scenes, types: &Types| -> Result<_> {
             let mut labels = Vec::new();
             set.visit_components(types, "scenes/a.toml", |part| {
@@ -2387,142 +1364,27 @@ mod tests {
         assert!(original.layered_bounded([local, next], &mut almost).is_err());
         let mut document = Overlay::new("tune.toml", Some("price = 1".into()));
         assert!(document.put_bounded("one", "tune.add.toml", "price = 2", &mut 12).is_err());
-        assert_eq!(document.finish().0.as_deref(), Some("price = 1"));
-        Ok(())
-    }
-
-    #[test]
-    fn a_reset_precedes_inheritance_from_a_structured_constant() -> Result<()> {
-        let original = Scenes::from_texts([
-            (
-                "values.toml",
-                "drawing = { ink = { amount = 4, strength = 7 }, parts = { cap = { ink = { amount = 6, strength = 9 } } } }",
-            ),
-            ("scenes/main.toml", "entities.pen = '$drawing'"),
-        ]);
-        let erase = layer(
-            "erase",
-            "scenes/main.add.toml",
-            "entities.pen.remove = ['ink']\nentities.pen.parts.cap.remove = 'ink'",
-        );
-        let empty = original.layered([erase.clone()])?;
-        let mut blank = world();
-        empty.load(&mut blank, "main")?;
-        for name in ["pen", "pen.cap"] {
-            assert!(blank.get::<Ink>(blank.find(name).unwrap()).is_none());
-        }
-        let draw =
-            layer("draw", "scenes/main.add.toml", "entities.pen.ink.amount = 5\nentities.pen.parts.cap.ink.amount = 8");
-        let redraw = original.layered([erase, draw])?;
-        let mut picture = world();
-        redraw.load(&mut picture, "main")?;
-        for (name, amount) in [("pen", 5), ("pen.cap", 8)] {
-            let ink = picture.get::<Ink>(picture.find(name).unwrap()).unwrap();
-            assert_eq!((ink.amount, ink.strength), (amount, 0));
-        }
-        let typo = original.layered([layer("bad", "scenes/main.add.toml", "entities.pen.remove = ['paint']")])?;
-        assert!(typo.load(&mut world(), "main").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn a_patch_keeps_earlier_removals_in_an_entity_constant() -> Result<()> {
-        let stock = Scenes::from_texts([
-            ("prefabs/tip.toml", "ink.amount = 4\nparts.cap = {}"),
-            ("values.toml", "drawing = { prefab = 'tip', remove = ['ink'] }"),
-            ("scenes/main.toml", "entities.pen = '$drawing'"),
-        ]);
-        let scenes = stock.layered([layer("erase", "scenes/main.add.toml", "entities.pen.remove = ['parts.cap']")])?;
-        let mut world = world();
-        scenes.load(&mut world, "main")?;
-        assert!(world.find("pen.cap").is_none());
-        assert!(world.get::<Ink>(world.find("pen").unwrap()).is_none());
+        assert_eq!(document.finish(&mut 0)?.text.as_deref(), Some("price = 1"));
         Ok(())
     }
 
     #[test]
     fn removing_an_inherited_part_also_clears_its_local_table_entry() -> Result<()> {
-        for parts in ["parts = '$caps'", "parts.cap.ink.amount = 2"] {
-            let base = Scenes::from_texts([
-                (VALUES, "caps.cap.ink.amount = 2".to_owned()),
-                ("prefabs/tip.toml", "parts.cap.ink = { amount = 1, strength = 7 }".to_owned()),
-                ("scenes/main.toml", format!("[entities.pen]\nprefab = 'tip'\n{parts}")),
-            ]);
-            let erase = layer("erase", "scenes/main.add.toml", "entities.pen.remove = 'parts.cap'");
-            let draw = layer("draw", "scenes/main.add.toml", "entities.pen.parts.cap.ink.amount = 4");
-            for edits in [vec![erase.clone()], vec![draw.clone(), erase.clone()]] {
-                let mut current = world();
-                base.layered(edits)?.load(&mut current, "main")?;
-                assert!(current.find("pen.cap").is_none(), "{parts}");
-            }
-            let mut current = world();
-            base.layered([erase, draw])?.load(&mut current, "main")?;
-            let ink = current.get::<Ink>(current.find("pen.cap").unwrap()).unwrap();
-            assert_eq!((ink.amount, ink.strength), (4, 0));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn removing_a_part_from_a_nested_constant_keeps_the_rest_and_rejects_unknown_names() -> Result<()> {
         let base = Scenes::from_texts([
-            ("prefabs/tip.toml", "parts.nib.parts.cap.ink.amount = 1"),
-            (
-                "scenes/main.toml",
-                "values.caps.cap.ink.amount = 2\nvalues.caps.clip.ink.amount = 3\n[entities.pen]\nprefab = 'tip'\nparts.nib.parts = '$caps'",
-            ),
+            ("prefabs/tip.toml", "parts.cap.ink = { amount = 1, strength = 7 }"),
+            ("scenes/main.toml", "[entities.pen]\nprefab = 'tip'\nparts.cap.ink.amount = 2"),
         ]);
-        let erase = |part| {
-            base.layered([layer("erase", "scenes/main.add.toml", &format!("entities.pen.remove = 'parts.nib.{part}'"))])
-        };
-        for part in ["parts.cap", "cap"] {
-            let mut live = world();
-            let scenes = erase(part)?;
-            scenes.load(&mut live, "main")?;
-            assert!(live.find("pen.nib.cap").is_none(), "{part}");
-            assert_eq!(live.get::<Ink>(live.find("pen.nib.clip").unwrap()).unwrap().amount, 3);
+        let erase = layer("erase", "scenes/main.add.toml", "entities.pen.remove = 'parts.cap'");
+        let draw = layer("draw", "scenes/main.add.toml", "entities.pen.parts.cap.ink.amount = 4");
+        for edits in [vec![erase.clone()], vec![draw.clone(), erase.clone()]] {
+            let mut current = world();
+            base.layered(edits)?.load(&mut current, "main")?;
+            assert!(current.find("pen.cap").is_none());
         }
-        assert!(erase("parts.typo")?.load(&mut world(), "main").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn recreating_a_member_of_a_table_constant_discards_its_old_fields() -> Result<()> {
-        for (body, remove, field, name) in [
-            ("entities = '$crew'", "remove = 'pen'", "entities.pen", "pen"),
-            ("entities.art.parts = '$crew'", "entities.art.remove = 'parts.pen'", "entities.art.parts.pen", "art.pen"),
-        ] {
-            let stock = Scenes::from_texts([
-                (VALUES, "crew.pen.ink = { amount = 4, strength = 7 }"),
-                ("scenes/main.toml", body),
-            ]);
-            let scenes = stock.layered([
-                layer("erase", "scenes/main.add.toml", remove),
-                layer("draw", "scenes/main.add.toml", &format!("{field}.ink.amount = 5")),
-            ])?;
-            let mut world = world();
-            scenes.load(&mut world, "main")?;
-            let ink = world.get::<Ink>(world.find(name).unwrap()).unwrap();
-            assert_eq!((ink.amount, ink.strength), (5, 0), "{body}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn reloading_a_stock_constant_charges_all_its_uses_before_publication() -> Result<()> {
-        let fields = (0..40).map(|i| format!("entities.pen{i}.ink = '$big'")).collect::<Vec<_>>().join("\n");
-        let base = Scenes::from_texts([("scenes/main.toml", fields), ("values.toml", "big = { amount = 1 }".into())]);
-        let extra = layer("blue", "prefabs/tip.toml", "ink.amount = 2");
-        let mut scenes = base.layered_bounded([extra], &mut (96 << 10))?;
-        let original = scenes.hash();
-        let value = format!("big = {{ amount = 4, words = '{}' }}", "x".repeat(4096));
-        let faults = scenes.edited(&Edits::new().write(VALUES, value)).err().unwrap();
-        assert!(faults.iter().any(|f| f.cause.contains("budget") && f.file == "scenes/main.toml"), "{faults:?}");
-        assert_eq!(scenes.hash(), original);
-        scenes.reload(&mut world(), &Edits::new().write(VALUES, "big = { amount = 3 }")).unwrap();
         let mut current = world();
-        scenes.load(&mut current, "main")?;
-        assert_eq!(current.get::<Ink>(current.find("pen39").unwrap()).unwrap().amount, 3);
+        base.layered([erase, draw])?.load(&mut current, "main")?;
+        let ink = current.get::<Ink>(current.find("pen.cap").unwrap()).unwrap();
+        assert_eq!((ink.amount, ink.strength), (4, 0));
         Ok(())
     }
 
@@ -2530,10 +1392,11 @@ mod tests {
     fn an_empty_table_forgets_earlier_writers_only_in_a_replacement() -> Result<()> {
         for (middle, conflicts) in [("data.add.toml", true), ("data.toml", false)] {
             let mut doc = Overlay::new("data.toml", Some(String::new()));
-            doc.put("red", "data.add.toml", "ink.amount = 1")?;
-            doc.put("empty", middle, "ink = {}")?;
-            doc.put("gold", "data.add.toml", "ink.amount = 2")?;
-            let (_, hints) = doc.finish();
+            let left = &mut (1 << 20);
+            doc.put_bounded("red", "data.add.toml", "ink.amount = 1", left)?;
+            doc.put_bounded("empty", middle, "ink = {}", left)?;
+            doc.put_bounded("gold", "data.add.toml", "ink.amount = 2", left)?;
+            let hints = doc.finish(left)?.hints;
             let both = hints.iter().any(|hint| hint.cause.contains("red") && hint.cause.contains("gold"));
             assert_eq!(both, conflicts, "{middle}: {hints:?}");
         }
@@ -2541,34 +1404,329 @@ mod tests {
     }
 
     #[test]
-    fn a_comment_keeps_the_patch_writer_and_collision_warning() -> Result<()> {
-        let path = "scenes/main.toml";
-        let mut scenes = stock().layered([
-            layer("red", "scenes/main.add.toml", "entities.pen.ink.amount = 13"),
-            layer("gold", "scenes/main.add.toml", "entities.pen.ink.amount = 16"),
-        ])?;
-        let mut current = world();
-        scenes.load(&mut current, "main")?;
-        let text = format!("# note\n{}", scenes.text(path).unwrap());
-        let hash = scenes.hash();
-        assert!(scenes.reload(&mut current, &Edits::new().write(path, text.clone())).unwrap().is_empty());
-        let scenes = scenes.layered([])?;
-        assert_eq!(scenes.text(path), Some(text.as_str()));
-        assert_eq!(scenes.hash(), hash);
-        let pen = scenes.where_from(&current, "pen/ink/amount")?;
-        assert_eq!(pen.lines[0].0, "mods/gold/scenes/main.add.toml");
-        assert!(scenes.check(current.types()).iter().any(|f| f.cause.contains("red") && f.cause.contains("gold")));
+    fn tables_remove_nested_keys_and_lists_replace_whole() -> Result<()> {
+        let mut doc = Overlay::new("data.json", Some(r#"{"a":{"b":1,"c":[1,2],"d":5}}"#.into()));
+        let left = &mut (1 << 20);
+        doc.put_bounded("change", "data.add.json", r#"{"remove":["a.b"],"a":{"c":[9]}}"#, left)?;
+        assert_eq!(doc.finish(left)?.text.unwrap(), r#"{"a":{"c":[9],"d":5}}"#);
+        let mut doc = Overlay::new("data.toml", Some("a.b=1".into()));
+        assert!(doc.put_bounded("change", "data.add.toml", "remove=['a.typo']", left).is_err());
+        assert!(stock().layered([layer("new", "scenes/missing.add.toml", "")]).is_err());
         Ok(())
     }
 
     #[test]
-    fn tables_remove_nested_keys_and_lists_replace_whole() -> Result<()> {
-        let mut doc = Overlay::new("data.json", Some(r#"{"a":{"b":1,"c":[1,2],"d":5}}"#.into()));
-        doc.put("change", "data.add.json", r#"{"remove":["a.b"],"a":{"c":[9]}}"#)?;
-        assert_eq!(doc.finish().0.unwrap(), r#"{"a":{"c":[9],"d":5}}"#);
-        let mut doc = Overlay::new("data.toml", Some("a.b=1".into()));
-        assert!(doc.put("change", "data.add.toml", "remove=['a.typo']").is_err());
-        assert!(stock().layered([layer("new", "scenes/missing.add.toml", "")]).is_err());
+    fn a_part_of_a_constant_is_a_fault_that_says_what_to_write() -> Result<()> {
+        let base = Scenes::from_texts([
+            (
+                VALUES,
+                "paint = { amount = 1, strength = 7 }\ndrawing.ink = '$$'\ncaps.cap.ink.amount = 2\nart.ink.amount = 2",
+            ),
+            ("prefabs/tip.toml", "parts.cap.ink = { amount = 4, strength = 3 }"),
+            (
+                "scenes/main.toml",
+                "entities.pen.ink = '$paint'\nentities.brush.ink = '$paint'\nentities.art = '$art'\n\
+                 [entities.box]\nprefab = 'tip'\nparts = '$caps'",
+            ),
+            ("scenes/all.toml", "entities = '$caps'"),
+        ]);
+        let patch = |text: &str| base.layered([layer("draw", "scenes/main.add.toml", text)]);
+        for (text, path, fix) in [
+            ("entities.pen.ink.amount = 12", "entities/pen/ink", "add `remove = [\"ink\"]` beside it"),
+            ("entities.art.ink.amount = 12", "entities/art", "add `remove = [\"art\"]` at the top of the file"),
+            ("entities.box.parts.cap.ink.amount = 5", "entities/box/parts", "change `caps` where it is defined"),
+            ("entities.box.remove = 'parts.cap'", "entities/box/parts", "change `caps` where it is defined"),
+        ] {
+            let fault = patch(text).err().unwrap();
+            assert!(fault.cause.contains(&format!("`{path}` is the value `$")), "{fault}");
+            assert!(fault.fix.contains(fix) && fault.file == "mods/draw/scenes/main.add.toml", "{fault}");
+        }
+        assert!(base.layered([layer("draw", "scenes/all.add.toml", "entities.cap.ink.amount = 1")]).is_err());
+        let scenes = patch("[entities.pen]\nremove = ['ink']\nink.amount = 12")?;
+        let mut live = world();
+        scenes.load(&mut live, "main")?;
+        for (name, expected) in [("pen", (12, 0)), ("brush", (1, 7))] {
+            let ink = live.get::<Ink>(live.find(name).unwrap()).unwrap();
+            assert_eq!((ink.amount, ink.strength), expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_field_under_both_of_its_names_is_a_fault_of_the_layer() -> Result<()> {
+        const FOV: Also =
+            Also { key: "fov", doc: "", min: 1., max: 179., read: |fov| fov / 2., show: |lens| lens * 2. };
+        #[derive(Clone, Reflect, Component)]
+        struct View {
+            #[reflect(also = FOV)]
+            lens: f32,
+        }
+        let mut types = Types::new();
+        types.add::<View>();
+        let base = Scenes::from_texts([("scenes/main.toml", "entities.eye.view.lens = 30")]);
+        for text in ["entities.eye.view.fov = 60", "entities.eye.view = { fov = 60 }"] {
+            let faults = base.layered([layer("wide", "scenes/main.add.toml", text)])?.check(&types);
+            let told = faults.iter().find(|f| f.cause.contains("fov") && f.to_string().contains("lens"));
+            assert_eq!(told.unwrap().file, "mods/wide/scenes/main.add.toml", "{faults:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn types_are_compared_once_for_each_registration() -> Result<()> {
+        let set = stock().layered([layer("a", "prefabs/tip.add.toml", "ink.amount = 5")])?;
+        let mut live = world();
+        set.spawn(&mut live, "tip", "", ())?;
+        budget::STEPS.set(0);
+        let mut other = World::with_types(live.types().clone());
+        for _ in 0..50 {
+            set.spawn(&mut live, "tip", "", ())?;
+            set.spawn(&mut other, "tip", "", ())?;
+        }
+        assert_eq!(budget::STEPS.get(), 0);
+        #[derive(Clone, Reflect, Component)]
+        struct Late;
+        let mut more = live.types().clone();
+        more.add::<Late>();
+        let mut late = World::with_types(more);
+        for _ in 0..50 {
+            set.spawn(&mut late, "tip", "", ())?;
+        }
+        assert!((1..20).contains(&budget::STEPS.get()), "{}", budget::STEPS.get());
+        Ok(())
+    }
+
+    #[test]
+    fn twice_as_many_removals_are_about_twice_the_work() -> Result<()> {
+        let steps = |count: usize, included: bool| -> Result<usize> {
+            let names = |form: &str| (0..count).map(|n| form.replace('#', &n.to_string())).collect::<String>();
+            let make = if included { names("entities.e# = {}\n") } else { String::new() };
+            let base =
+                Scenes::from_texts([("scenes/first.toml", make), ("scenes/main.toml", "include = 'first'".into())]);
+            let add = if included { String::new() } else { names("entities.e# = {}\n") };
+            let remove = format!("remove = [{}]", names("'e#',"));
+            let layers = [layer("a", "scenes/main.add.toml", &add), layer("b", "scenes/main.add.toml", &remove)];
+            budget::STEPS.set(0);
+            let set = base.layered(layers)?;
+            let mut live = world();
+            set.load(&mut live, "main")?;
+            assert_eq!(live.len(), 1);
+            Ok(budget::STEPS.get())
+        };
+        for included in [false, true] {
+            let (one, two) = (steps(1000, included)?, steps(2000, included)?);
+            assert!(one >= 1000 && two < one * 5 / 2, "{one} and {two}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mistakes_of_a_file_name_the_layer_and_its_line() -> Result<()> {
+        let first = layer("one", "scenes/main.add.toml", "# a\n# b\nentities.pen.ink.amount = 5");
+        for (text, line, cause) in [
+            ("\nentities.brush.ink = '$nothing'", 2, "no value `nothing`"),
+            ("entities.brush.ink.amount = 123456789012345678901234567890", 1, "too large"),
+            ("\n\nvalues.a = '$b'", 3, "cannot refer"),
+        ] {
+            let set = stock().layered([first.clone(), layer("two", "scenes/main.add.toml", text)])?;
+            let faults = set.check(world().types());
+            let fault = faults.iter().find(|f| f.cause.contains(cause)).unwrap();
+            assert_eq!((fault.file.as_str(), fault.line), ("mods/two/scenes/main.add.toml", line), "{faults:?}");
+            assert_eq!(fault.cause.matches("(column").count(), 1);
+            let fault = set.load(&mut world(), "main").err().unwrap();
+            assert_eq!((fault.file.as_str(), fault.line), ("mods/two/scenes/main.add.toml", line), "{fault}");
+        }
+        // A mistake of the game stays in its file.
+        let base = Scenes::from_texts([("scenes/main.toml", "\n\nentities.pen.ink = '$nothing'")]);
+        let set = base.layered([layer("two", "scenes/main.add.toml", "entities.brush = {}")])?;
+        let fault = set.load(&mut world(), "main").err().unwrap();
+        assert_eq!((fault.file.as_str(), fault.line), ("scenes/main.toml", 3), "{fault}");
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_names_and_circles_are_told_in_the_layer() -> Result<()> {
+        #[derive(Clone, Reflect, Component)]
+        struct Hunts(Entity);
+        let mut types = world().types().clone();
+        types.add::<Hunts>();
+        for (text, cause) in [
+            ("\nentities.pen.hunts = 'nobody'", "no entity `nobody`"),
+            ("\nentities.pen.parent = 'spare'\nentities.spare.parent = 'pen'", "attached to each other"),
+        ] {
+            let faults = stock().layered([layer("a", "scenes/main.add.toml", text)])?.check(&types);
+            let fault = faults.iter().find(|f| f.cause.contains(cause)).unwrap();
+            assert_eq!(fault.file, "mods/a/scenes/main.add.toml", "{faults:?}");
+            assert!(fault.line >= 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn limits_count_only_what_layers_add() -> Result<()> {
+        let crowds = |name: &str| {
+            let crowd = |i| format!("entities.{name}{i}.at = {{ grid = [100, 2, 100], step = 2 }}\n");
+            (0..6).map(crowd).collect::<String>()
+        };
+        let mut files = vec![("scenes/many.toml".to_owned(), crowds("own"))];
+        for i in 0..80 {
+            let text = if i < 79 { format!("extends = 'p{}'", i + 1) } else { "ink.amount = 1".into() };
+            files.push((format!("prefabs/p{i}.toml"), text));
+            let text = if i < 79 { format!("include = 's{}'", i + 1) } else { "entities.pen.ink.amount = 1".into() };
+            files.push((format!("scenes/s{i}.toml"), text));
+        }
+        files.push(("scenes/deep.toml".into(), "entities.a.prefab = 'p0'".into()));
+        let base = Scenes::from_texts(files);
+        let count = |set: &Scenes, file: &str| {
+            set.template(world().types(), &format!("scenes/{file}.toml")).map(|template| template.pieces.len())
+        };
+        // Neither a change elsewhere nor one entity more brings a limit for what the game has.
+        let add = |file: &str| layer("a", &format!("scenes/{file}.add.toml"), "entities.extra = {}");
+        for layers in [vec![add("s79")], vec![add("many"), add("s0"), add("deep")]] {
+            let is_far = layers.len() == 1;
+            let set = base.layered_bounded(layers, &mut (1 << 20))?;
+            assert_eq!(count(&set, "many")?, 120_000 + usize::from(!is_far));
+            assert_eq!(count(&set, "s0")?, 2);
+            assert_eq!(count(&set, "deep")?, 1 + usize::from(!is_far));
+        }
+        let set = base.layered([layer("a", "scenes/many.add.toml", &crowds("more"))])?;
+        let fault = count(&set, "many").unwrap_err();
+        assert!(fault.cause.contains("more than 220000"), "{fault}");
+        assert_eq!(fault.file, "mods/a/scenes/many.add.toml");
+        Ok(())
+    }
+
+    #[test]
+    fn numbers_and_dates_outside_of_a_change_stay_as_they_are() -> Result<()> {
+        let text = "when = 1979-05-27T07:32:00Z\nfar = inf\nnear = [-inf, 07:32:00]\nname = \"\\u0000inf\"\n";
+        let mut doc = Overlay::new("tune.toml", Some(text.into()));
+        let left = &mut (1 << 20);
+        doc.put_bounded("a", "tune.add.toml", "rate = 2\nlow = -inf", left)?;
+        let text = doc.finish(left)?.text.unwrap();
+        for line in ["when = 1979-05-27T07:32:00Z", "far = inf", "near = [-inf, 07:32:00]", "rate = 2", "low = -inf"] {
+            assert!(text.lines().any(|known| known == line), "{text}");
+        }
+        assert!(text.contains("\\u0000inf"), "{text}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_order_of_the_game_stays_and_what_layers_add_comes_after_it() -> Result<()> {
+        let base = Scenes::from_texts([
+            (VALUES, "k.ink.amount = 1"),
+            ("scenes/main.toml", "[entities]\nz = {}\nb = '$k'\n[entities.a]\nink.amount = 1\n[entities.q]"),
+        ]);
+        let set = base.layered([
+            layer("one", "scenes/main.add.toml", "entities.c = {}\nentities.q.ink.amount = 4"),
+            layer("two", "scenes/main.add.toml", "entities.b = '$k'"),
+        ])?;
+        let (mut plain, mut live) = (world(), world());
+        base.load(&mut plain, "main")?;
+        set.load(&mut live, "main")?;
+        for name in ["z", "b", "a", "q"] {
+            assert_eq!(plain.find(name), live.find(name), "{name}");
+        }
+        assert_eq!(live.find("c").unwrap().index(), live.len() - 1);
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_of_what_another_layer_writes_names_both() -> Result<()> {
+        let red = layer("red", "scenes/main.add.toml", "entities.pen.ink.amount = 7");
+        for remove in ["remove = ['pen']", "entities.pen.remove = ['ink']"] {
+            let gold = layer("gold", "scenes/main.add.toml", remove);
+            for (edits, last) in [([red.clone(), gold.clone()], "gold"), ([gold.clone(), red.clone()], "red")] {
+                let faults = stock().layered(edits)?.check(world().types());
+                let hint = faults.iter().find(|f| f.cause.contains("`red`") && f.cause.contains("`gold`"));
+                let hint = hint.unwrap_or_else(|| panic!("{remove}, {last} last: {faults:?}"));
+                assert!(crate::is_warning(hint) && hint.file.contains(last), "{hint}");
+            }
+        }
+        // The game has written it, so nobody else has to know.
+        let alone = stock().layered([layer("gold", "scenes/main.add.toml", "remove = ['pen']")])?;
+        assert!(alone.check(world().types()).iter().all(|f| !f.cause.contains("gold")));
+        Ok(())
+    }
+
+    #[test]
+    fn what_no_layer_touches_is_built_once() -> Result<()> {
+        let base = Scenes::from_texts([
+            ("prefabs/tip.toml", "ink.amount = 4"),
+            ("prefabs/other.toml", "ink.amount = 4"),
+            ("scenes/main.toml", "entities.pen.prefab = 'tip'"),
+            ("scenes/other.toml", "entities.pen.prefab = 'other'"),
+            ("scenes/star.toml", "include = 'row/*'"),
+        ]);
+        let types = world().types().clone();
+        let set = base.layered([
+            layer("a", "prefabs/tip.add.toml", "ink.amount = 5"),
+            layer("a", "scenes/row/1.toml", "entities.new = {}"),
+        ])?;
+        for advise in [false, true] {
+            if advise {
+                set.check(&types);
+            }
+            for (file, is_shared) in [("main", false), ("other", true), ("star", false)] {
+                let path = format!("scenes/{file}.toml");
+                let own = set.stock(&types).unwrap().template(&types, &path)?;
+                assert_eq!(Arc::ptr_eq(&own, &set.template(&types, &path)?), is_shared, "{file}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn edits_of_layered_scenes_come_from_towards_and_only_for_one_attempt() -> Result<()> {
+        let make = |amount: &str| {
+            stock().layered([layer("a", "scenes/main.add.toml", &format!("entities.pen.ink.amount = {amount}"))])
+        };
+        let mut set = make("5")?;
+        let mut live = world();
+        set.load(&mut live, "main")?;
+        let direct = Edits::new().write("scenes/main.toml", "entities.pen.ink.amount = 6");
+        assert!(set.reload(&mut live, &direct).unwrap_err()[0].fix.contains("towards"));
+        assert!(set.layered([]).is_err());
+        let (mut next, bad) = set.towards(&make("'wrong'")?);
+        assert!(next.reload(&mut live, &bad).unwrap_err()[0].cause.contains("ink/amount"));
+        // What was refused cannot come in with a later edit.
+        assert!(next.reload(&mut live, &direct).unwrap_err()[0].fix.contains("towards"));
+        assert_eq!(next.where_from(&live, "pen/ink/amount")?.lines[0].2, "entities.pen.ink.amount = 5");
+        Ok(())
+    }
+
+    #[test]
+    fn the_brackets_of_a_text_are_counted_before_it_is_read() {
+        let mut doc = Overlay::new("tune.toml", Some("a = 1".into()));
+        let text = format!("a = [{}]", "1,".repeat(1000));
+        budget::STEPS.set(0);
+        assert!(doc.put_bounded("a", "tune.add.toml", &text, &mut (16 << 10)).is_err());
+        assert_eq!(budget::STEPS.get(), 0);
+        assert!(doc.put_bounded("a", "tune.add.toml", &text, &mut (1 << 20)).is_ok());
+        assert!(budget::STEPS.get() > 0);
+    }
+
+    #[test]
+    fn a_look_at_nested_includes_ends_where_the_builder_does() -> Result<()> {
+        let files = (0..100).map(|i| layer("a", &format!("scenes/s{i}.toml"), &format!("include = 's{}'", i + 1)));
+        let set = stock().layered(files)?;
+        assert_eq!(crate::layers::scene_files(&set, "scenes/s0.toml").len(), crate::layers::DEEPEST);
+        let faults = set.check(world().types());
+        assert!(faults.iter().any(|f| f.cause.contains("64 nested scene includes")), "{faults:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn two_uses_in_each_prefab_do_not_double_the_work_with_every_level() -> Result<()> {
+        let files = (0..100).map(|i| {
+            layer(
+                "a",
+                &format!("prefabs/p{i}.toml"),
+                &format!("parts.a.prefab = 'p{0}'\nparts.b.prefab = 'p{0}'", i + 1),
+            )
+        });
+        let set = stock().layered(files)?;
+        let visit = |name| set.visit_components(world().types(), name, |_| {});
+        assert!(visit("prefabs/p0.toml").unwrap_err().to_string().contains("64 nested prefabs"));
         Ok(())
     }
 }

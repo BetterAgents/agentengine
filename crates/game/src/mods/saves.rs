@@ -183,6 +183,8 @@ pub(crate) fn omit_unknown(base: &Base, state: &mut dyn AnyGame, recovery: &mut 
         let children = world.children(id).to_vec();
         for child in children {
             if !missing.contains(&child) {
+                let own = format!("{} from {}", world.label(child), world.label(id));
+                recovery.omissions.push(format!("detached entity {own}"));
                 world.attach(child, None)?;
             }
         }

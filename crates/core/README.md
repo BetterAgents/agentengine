@@ -76,7 +76,6 @@ Transform3D 48. `Basis` is stored by rows, `Transform2D` by columns.
 
 ## Tables
 
-`Reload::prepare` checks a single change without publishing it. Dropping it leaves the live value alone.
 With `table-scopes`, `table::Scope::build` parses a complete set before checking references between tables.
 Hold the guard from `Scope::enter` during a call. Nested calls restore the previous snapshot, also on panic.
 A table can retain 1024 versions and 64 MiB of source text. Repeated input shares a version. The limit

@@ -51,6 +51,7 @@ assert!(world.has::<Frozen>(player));
 - `Types` are the components that scene files, saves and agents can name. What the program inserts is added
   by itself, but a scene can be the first to use a type, so a game lists its types at the start.
   A component that the engine gets later is added with `offer`: a game that has one of this name keeps its own.
+  `types.registration()` stays the same until something is added, for whoever keeps what follows from the types.
 - `AnyComponent` holds a component of a type that is only known by name: `Types::read`, `World::put`,
   `copy_component`, `component_names`. With `Later` in the `Reader`, files can name entities that do not exist
   yet. [`agentengine-scene`](../scene) is made of these.

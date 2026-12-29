@@ -79,7 +79,8 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 - An `.add.toml` changes the parts it names in an existing document. Scenes, prefabs, tables
   and `values.toml` accept additions. In a scene, put `remove = ["spare"]` before the first
   table to remove an entity. When two mods set the same field, a hint names both and the later
-  value wins. `Scenes::where_from` can trace a path such as `lamp/at` to its source.
+  value wins, and so if one removes what another writes. `Scenes::where_from` can trace a path such as `lamp/at` to its source.
+- A component that the game gives as a `$value` is replaced whole: write all of its fields.
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 
@@ -97,6 +98,8 @@ If a mod is missing, offer the player a choice. They can restore it, or try to c
 it. Only after they choose to continue, use `Step::load_without_missing_mods` for a slot or
 `Play::load_without_missing_mods` for bytes. Show the omissions to the player. This option
 still rejects changed versions, changed contents and changes in the order of the remaining mods.
+Something of the game that hangs on an object of a missing mod is detached and stays, and the omissions say so. An edit
+that removes the object while the game runs removes what hangs on it too, as any edit of a scene does.
 
 A state from `Play::copy` goes back only into a game with the same set of mods, such as one from
 `Play::another`; an edited file does not make another set. Use a save to change the set.

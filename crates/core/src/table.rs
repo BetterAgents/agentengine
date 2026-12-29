@@ -92,15 +92,6 @@ pub trait Reload: Sync {
     fn check(&self) -> Vec<Fault>;
     /// Check and take over new contents. Keeps the old ones on any fault, and returns all of them.
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>>;
-    /// Check a proposed replacement without publishing it. Call the returned closure
-    /// only once every file in the same change has passed its checks.
-    fn prepare(&self, _text: &str) -> Result<Box<dyn FnOnce() + '_>, Vec<Fault>> {
-        Err(vec![
-            Fault::new("this table cannot stage a change")
-                .at(self.path(), 0)
-                .fix("implement Reload::prepare to support changes together with other files"),
-        ])
-    }
     /// Parse one input of a complete snapshot, without checking references or publishing it.
     #[cfg(feature = "table-scopes")]
     fn stage(&'static self, _text: &str, _scope: &mut Scope) -> Result<(), Vec<Fault>> {
@@ -127,14 +118,6 @@ pub trait Reload: Sync {
 }
 
 impl<T: DeserializeOwned + Send + Sync> Table<T> {
-    // Defaults and cross-table checks of a global replacement must agree
-    // with the first global read, even when publication happens later.
-    fn for_publication(&self, text: &str) -> Result<T, Vec<Fault>> {
-        #[cfg(feature = "table-scopes")]
-        let _global = Scope::enter(None);
-        self.read(text)
-    }
-
     fn read(&self, text: &str) -> Result<T, Vec<Fault>> {
         let value = parse(self.path, text)?;
         let mut problems = Problems::default();
@@ -157,7 +140,10 @@ impl<T: DeserializeOwned + Send + Sync> Reload for Table<T> {
     }
 
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>> {
-        let next = self.for_publication(text)?;
+        // Defaults and checks may read other tables. They have to see those of everybody, like the first read.
+        #[cfg(feature = "table-scopes")]
+        let _global = Scope::enter(None);
+        let next = self.read(text)?;
         self.newer.store(Box::leak(Box::new(next)), Ordering::Release);
         Ok(())
     }
@@ -174,11 +160,6 @@ impl<T: DeserializeOwned + Send + Sync> Reload for Table<T> {
             (self.check)(value, &mut problems);
         }
         problems.faults(self.path, text)
-    }
-
-    fn prepare(&self, text: &str) -> Result<Box<dyn FnOnce() + '_>, Vec<Fault>> {
-        let next = self.for_publication(text)?;
-        Ok(Box::new(move || self.newer.store(Box::leak(Box::new(next)), Ordering::Release)))
     }
 }
 
@@ -470,19 +451,6 @@ zinc = 2
 
     fn lines(table: &'static dyn Reload, text: &str) -> Vec<(u32, String)> {
         table.replace(text).unwrap_err().into_iter().map(|fault| (fault.line, fault.cause)).collect()
-    }
-
-    #[test]
-    fn prepared_changes_are_checked_and_only_published_on_request() {
-        static TABLE: Table<Parts> = Table::new("data/parts.toml", PARTS_TOML).checked(rules);
-        let change = PARTS_TOML.replace("mass = 12", "mass = 24");
-        drop(TABLE.prepare(&change).unwrap());
-        assert_eq!(TABLE.get().part[0].mass, 12.);
-        assert!(TABLE.prepare(&change.replace("24", "-2")).is_err());
-        let publish = TABLE.prepare(&change).unwrap();
-        assert_eq!(TABLE.get().part[0].mass, 12.);
-        publish();
-        assert_eq!(TABLE.get().part[0].mass, 24.);
     }
 
     #[test]

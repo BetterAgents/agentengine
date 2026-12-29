@@ -1,7 +1,9 @@
 //! Account for the resolved data, in addition to the pack. Bound both the temporary
 //! spelling of a merged table and each copy of a local or shared scene constant.
-use super::{Data, Node, Overlay, Scenes, VALUES, parse};
+use super::text::own;
+use crate::Scenes;
 use crate::build::{Piece, Template};
+use crate::file::{Data, Node, VALUES};
 use crate::links::Target;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Kind, Reflect, Value};
@@ -9,7 +11,19 @@ use agentengine_world::Later;
 use std::collections::BTreeMap;
 
 // Charge a fixed amount per node and key slot on every target.
-const NODE: usize = 160;
+pub(super) const NODE: usize = 160;
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread has parsed, removed or placed, for tests of how the work grows.
+    pub(crate) static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count work in tests, because their time says little.
+pub(crate) fn step(_count: usize) {
+    #[cfg(test)]
+    STEPS.set(STEPS.get() + _count);
+}
 
 fn full(path: &str) -> Fault {
     Fault::new("the expanded files exceed the remaining mod budget")
@@ -60,114 +74,42 @@ pub(crate) fn bytes(value: &Value) -> usize {
     total
 }
 
-pub(super) fn tree(left: &mut usize, path: &str, value: &Value) -> Result<()> {
-    take(left, path, bytes(value))
-}
-
-/// TOML can repeat the full path in each nested table header. Reserve for those headers
-/// and for escaped strings before asking a serializer to allocate the result.
-pub(super) fn spelling(left: usize, path: &str, value: &Value) -> Result<()> {
-    fn quoted(s: &str) -> usize {
-        2 + s
-            .bytes()
-            .map(|b| match b {
-                0..=31 | 127 => 6,
-                b'"' | b'\\' => 2,
-                _ => 1,
-            })
-            .sum::<usize>()
-    }
-    fn visit(left: &mut usize, path: &str, value: &Value, prefix: usize) -> Result<()> {
-        match value {
-            Value::Object(table) => {
-                take(left, path, prefix + 8)?;
-                for (key, child) in table {
-                    let n = quoted(key) + 4;
-                    take(left, path, n)?;
-                    visit(left, path, child, prefix + n)?;
-                }
-            }
-            Value::Array(list) => {
-                take(left, path, 4)?;
-                for item in list {
-                    visit(left, path, item, prefix)?;
-                }
-            }
-            Value::String(s) => take(left, path, quoted(s) + 6)?,
-            _ => take(left, path, 32)?,
-        }
-        Ok(())
-    }
-    let mut allowance = left;
-    visit(&mut allowance, path, value, 0)
-}
-
 type Sizes<'a> = BTreeMap<&'a str, usize>;
 
 fn sizes(values: &Value) -> Sizes<'_> {
     values.as_object().into_iter().flatten().map(|(name, value)| (name.as_str(), bytes(value))).collect()
 }
 
-fn copies(left: &mut usize, path: &str, value: &Value, own: &Sizes, shared: &Sizes) -> Result<()> {
-    match value {
-        Value::Object(table) => {
-            for child in table.values() {
-                copies(left, path, child, own, shared)?;
-            }
+/// What all the `$names` in a file bring into it.
+fn copies(file: &Value, shared: &Sizes<'_>) -> usize {
+    fn visit(value: &Value, own: &Sizes<'_>, shared: &Sizes<'_>) -> usize {
+        match value {
+            Value::Object(table) => table.values().fold(0, |n, child| n.saturating_add(visit(child, own, shared))),
+            Value::Array(list) => list.iter().fold(0, |n, child| n.saturating_add(visit(child, own, shared))),
+            Value::String(text) => text
+                .strip_prefix('$')
+                .map_or(0, |name| own.get(name).or_else(|| shared.get(name)).copied().unwrap_or_default()),
+            _ => 0,
         }
-        Value::Array(list) => {
-            for child in list {
-                copies(left, path, child, own, shared)?;
-            }
-        }
-        Value::String(s) => {
-            if let Some(name) = s.strip_prefix('$').filter(|name| !name.starts_with('$'))
-                && let Some(&n) = own.get(name).or_else(|| shared.get(name))
-            {
-                take(left, path, n)?;
-            }
-        }
-        _ => {}
     }
-    Ok(())
+    let own = sizes(&file["values"]);
+    let rest = file.as_object().into_iter().flatten().filter(|(key, _)| *key != "values");
+    rest.fold(0, |n, (_, child)| n.saturating_add(visit(child, &own, shared)))
 }
 
-/// This mirrors the non-recursive substitution in File::parse. Run it before Scenes::with
-/// reparses all the untouched files that can also reference a changed values.toml.
-pub(super) fn expansions(stock: &Scenes, documents: &BTreeMap<String, Overlay>, left: &mut usize) -> Result<()> {
-    let values = documents.get(VALUES).and_then(|doc| doc.text.as_deref()).or_else(|| stock.text(VALUES));
-    let constants = values.map(|text| parse(VALUES, text)).transpose()?.unwrap_or_default();
-    let shared = sizes(&constants);
-    let mut check = |path: &str, text: &str, changed: bool| -> Result<()> {
-        if !changed {
-            take(left, path, text.len())?;
-            syntax(*left, path, text)?;
-        }
-        let value = parse(path, text)?;
-        if !changed {
-            tree(left, path, &value)?;
-        }
-        let own = sizes(&value["values"]);
-        for (key, field) in value.as_object().into_iter().flatten() {
-            if key != "values" {
-                copies(left, path, field, &own, &shared)?;
-            }
-        }
-        Ok(())
-    };
-    for (path, doc) in documents {
-        if path != VALUES
-            && let Some(text) = &doc.text
-        {
-            check(path, text, true)?;
-        }
-    }
-    if documents.contains_key(VALUES) {
-        for (path, file) in &stock.files {
-            if !file.is_broken && !documents.contains_key(path) {
-                check(path, &file.text, false)?;
-            }
-        }
+/// Run this before [`Scenes::with`] puts the constants into all files. A changed value also grows the files that no
+/// layer has touched. What the game itself needs is free.
+pub(super) fn expansions(stock: &Scenes, texts: &BTreeMap<String, String>, left: &mut usize) -> Result<()> {
+    let game = |path: &str| stock.files.get(path).filter(|file| !file.is_broken).map(|file| own(path, &file.text));
+    let old = game(VALUES).transpose()?.unwrap_or_default();
+    let new = texts.get(VALUES).map(|text| own(VALUES, text)).transpose()?;
+    let (before, after) = (sizes(&old), sizes(new.as_ref().unwrap_or(&old)));
+    let others = stock.files.keys().filter(|path| new.is_some() && !texts.contains_key(*path));
+    for path in texts.keys().chain(others).filter(|path| *path != VALUES) {
+        let was = game(path).transpose()?;
+        let is = texts.get(path).map(|text| own(path, text)).transpose()?;
+        let all = is.as_ref().or(was.as_ref()).map_or(0, |file| copies(file, &after));
+        take(left, path, all.saturating_sub(was.as_ref().map_or(0, |file| copies(file, &before))))?;
     }
     Ok(())
 }
@@ -247,8 +189,8 @@ fn name_bytes(prefix: usize, name: &str) -> usize {
     prefix.saturating_add(1).saturating_add(name.len()).saturating_mul(3)
 }
 
-pub(crate) fn part_name(around: &str, name: &str) -> usize {
-    NODE.saturating_add(name_bytes(around.len(), name))
+pub(crate) fn part_name(around: usize, name: &str) -> usize {
+    NODE.saturating_add(name_bytes(around, name))
 }
 
 /// Each embedding also carries the requirements of its prefab.

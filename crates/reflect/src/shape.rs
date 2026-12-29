@@ -111,9 +111,7 @@ impl Shapes {
     pub fn also(&mut self, full: &'static str, field: &'static str, also: Also) {
         self.also.push((full, field, also));
     }
-    /// The fields of a named type that have another spelling, with the
-    /// conversion for each. Use the type name from [`Shape::Named`].
-    pub fn also_of(&self, name: &str) -> impl Iterator<Item = (&'static str, &Also)> {
+    fn also_of(&self, name: &str) -> impl Iterator<Item = (&'static str, &Also)> {
         let full = self.types.iter().find(|(_, shape)| shape.name == name).map(|(full, _)| *full);
         self.also.iter().filter(move |(of, ..)| Some(*of) == full).map(|(_, field, also)| (*field, also))
     }

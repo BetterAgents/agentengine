@@ -1,7 +1,5 @@
 //! What a state is made with, beside itself: the folder of the game, the components and the scene files.
 use crate::any::{AnyGame, GameKind};
-#[cfg(all(feature = "mods", feature = "physics"))]
-use crate::bodies::removed_solid;
 use crate::game::{Game, Settings};
 use crate::library::{self, Library};
 use agentengine_assets::{Kind, Text};
@@ -15,14 +13,6 @@ use std::any::TypeId;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-#[cfg(all(feature = "mods", not(feature = "physics")))]
-fn removed_solid(
-    _: &[agentengine_world::AnyComponent],
-    _: &[agentengine_world::AnyComponent],
-) -> Option<agentengine_world::AnyComponent> {
-    None
-}
 
 #[derive(Clone)]
 pub(crate) struct Base {
@@ -123,20 +113,6 @@ fn check_models(world: &World, next: &Library, from_file: &dyn Fn(&str) -> bool)
             );
         }
     }
-}
-
-#[cfg(feature = "mods")]
-fn reload_room(
-    scenes: &mut Scenes,
-    world: &mut World,
-    edits: &agentengine_scene::Edits,
-) -> Result<Vec<agentengine_scene::Change>, Vec<Fault>> {
-    #[cfg(feature = "physics")]
-    let fitted = crate::ground::fitted(world);
-    let changes = scenes.reload_with_derived(world, edits, removed_solid)?;
-    #[cfg(feature = "physics")]
-    fitted.retire(world, scenes).map_err(|fault| vec![fault])?;
-    Ok(changes)
 }
 
 impl Base {
@@ -275,7 +251,7 @@ impl Base {
         if !edits.is_empty()
             && let Some(world) = game.world_mut()
         {
-            reload_room(&mut scenes, world, &edits).map_err(|faults| {
+            scenes.reload(world, &edits).map_err(|faults| {
                 faults.into_iter().next().unwrap_or_else(|| {
                     Fault::new("the older room cannot use the files as they are now").fix("undo the last edit")
                 })
@@ -484,13 +460,6 @@ impl Base {
         } else {
             let mut empty = None;
             let world = game.world_mut().unwrap_or_else(|| empty.insert(self.world()));
-            #[cfg(all(feature = "mods", feature = "physics"))]
-            if self.layers.is_some() {
-                reload_room(&mut scenes, world, edits)
-            } else {
-                scenes.reload(world, edits)
-            }
-            #[cfg(not(all(feature = "mods", feature = "physics")))]
             scenes.reload(world, edits)
         };
         let changes = changes.map_err(|all| all.into_iter().map(shown).collect::<Vec<_>>())?;
@@ -558,7 +527,7 @@ impl Base {
                 Vec::new()
             } else {
                 scenes
-                    .reload_map_with_derived(&mut staged, &edits, removed_solid)
+                    .reload_map(&mut staged, &edits)
                     .map_err(|faults| faults.into_iter().map(shown).collect::<Vec<_>>())?
             };
             // Even an asset-only edit can replace an installed collider. Keep
@@ -603,7 +572,7 @@ impl Base {
                     check_room(world)?;
                 } else {
                     let mut projected = world.clone();
-                    reload_room(&mut scenes.clone(), &mut projected, &edits)?;
+                    scenes.clone().reload(&mut projected, &edits)?;
                     check_room(&projected)?;
                 }
             }

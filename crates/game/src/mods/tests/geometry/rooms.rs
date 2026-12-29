@@ -1,7 +1,6 @@
 //! A room can get an older state of its own, or a save whose mods are not here.
 use super::*;
 use crate::physics::Collider;
-use crate::picture::Pixels;
 
 /// The game alone, and with a mod that has nothing to do with the room.
 const RECEIVERS: [&[&str]; 2] = [&[], &["notes"]];
@@ -50,49 +49,6 @@ fn recovery_drops_an_explicit_model_pending_at_the_save_tick() -> Result<()> {
         assert!(clear(room.step(2)));
     }
     assert!((distance(donor.step(1)) - 5.).abs() < 0.001);
-    Ok(())
-}
-
-fn remove_hill(parts: &str) -> Result<(tempfile::TempDir, Play<Room>)> {
-    let root = scene(&format!("[entities.platform]\nat=[8,0,9]\n{parts}"))?;
-    let layer = install(root.path(), "hill", "");
-    let change = "scenes/main.add.toml";
-    write(
-        &layer,
-        change,
-        "[entities.platform.terrain]\nkind='flat'\nsize=[8,8]\nheight=4\npicture='heights/field.png'\nrough=0\nflat=0",
-    );
-    fs::create_dir_all(layer.join("heights"))?;
-    Pixels { width: 4, height: 4, rgba: vec![255; 64] }.write_png(layer.join("heights/field.png"))?;
-    let mut play = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["hill"]))?;
-    assert!((distance(play.step(1)) - 6.).abs() < 0.001);
-    if !parts.is_empty() {
-        let world = &mut play.game_mut().world;
-        let id = world.find("platform").unwrap();
-        world.get_mut::<Collider>(id).unwrap().friction = 0.25;
-    }
-    fs::remove_file(layer.join(change))?;
-    play.host.session.reload_scenes().unwrap();
-    Ok((root, play))
-}
-
-#[test]
-fn removing_a_terrain_override_restores_the_authored_collider() -> Result<()> {
-    let (root, mut play) = remove_hill("collider.shape.box.size=[4,2,4]")?;
-    let mut fresh = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["hill"]))?;
-    assert!((distance(fresh.step(1)) - 9.).abs() < 0.001);
-    assert_eq!(distance(play.step(1)), distance(&fresh));
-    let world = &play.game().world;
-    assert_eq!(world.get::<Collider>(world.find("platform").unwrap()).unwrap().friction, 0.25);
-    Ok(())
-}
-
-#[test]
-fn removing_the_last_terrain_retires_the_fitted_height_collider() -> Result<()> {
-    let (_root, mut play) = remove_hill("")?;
-    assert!(clear(play.step(1)));
-    let world = &play.game().world;
-    assert!(!world.has::<Collider>(world.find("platform").unwrap()));
     Ok(())
 }
 

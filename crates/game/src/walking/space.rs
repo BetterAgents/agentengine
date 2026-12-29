@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Links and pieces of your own can be put into `mesh`. A piece of scenery has the name of its entity, and so has a
 /// [`WalkLink`].
 #[derive(Clone, Debug, Default, Reflect)]
-#[reflect(default, typed)]
+#[reflect(default)]
 pub struct Navigation {
     pub mesh: NavMesh,
     /// Which scenery it was made of, by name, and the hash of each.

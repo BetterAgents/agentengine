@@ -73,10 +73,10 @@ that it is written), `to_prefab`, `diff`, `extends`, `needs` and `remove`.
   itself, and `check` warns when nothing fits. Two that make the same entity are a mistake, unless one includes the other.
 - The same files and calls give the same entities with the same ids. They appear in the order of the file, an
   included scene first and an entity before its parts.
-- `Scenes::layered` applies additions in order. Write a field only once per table, even if it has two names.
-  `where_from` gives the winning writer. `remove = ["spare"]` also clears inherited definitions.
-  `layered_bounded` counts copied values, maker output and dependency paths. Clones spend separately.
-- Tables change named fields. Lists and maps replace the whole. Removing and setting a component starts it afresh.
+- A table changes only the fields that it names. Lists and maps are replaced as a whole. Removing and setting a component
+  starts it afresh.
+- `Scenes::layered` puts additions over the files, all in one call. The last one wins, and only what they add counts
+  toward the limits. A field under both of its names or a part of a `$value` is a mistake. Edit them with `towards`.
 - A name is looked for inside the entity that says it, then around it. `"."` is itself, `".."` the one
   around it, `"/gun"` begins at the top. It can stand further down in the file.
 - Everything made has an `Origin`: file, name in the file, and the `group` of its `load` or `spawn`. It is in
@@ -84,9 +84,9 @@ that it is written), `to_prefab`, `diff`, `extends`, `needs` and `remove`.
 - A component can bring parts, see `Maker` in [`agentengine-world`](../world): a plan of rooms brings its walls. They are
   parts like those in the file. So a file can change one, `parts.door-1.light = {}`, or remove it, `remove = ["parts.door-1"]`,
   and a mistake in them is told at the field, or at the letter of a text, that asked for it.
-- `reload` applies only **file** changes. Other game changes stay, and removed entities stay gone. Replacements
-  for layer entities stay protected across saves even if the base file takes over their names. A recording is valid
-  up to the first reload with changes. Keep `scenes.hash()` with it. The hash stays the same while the files mean the same.
+- `reload` applies what differs between the old and the new **file**. What the game has changed since stays, and what it
+  has removed stays away. It is no command of the simulation, so a recording that runs is only true up to it, unless the
+  list of changes is empty. Keep `scenes.hash()` with a recording: it is the same as long as the files mean the same.
 - `to_text` gives the same state again, bit for bit. What a file cannot say is in its `notes`.
 
 ## Speed

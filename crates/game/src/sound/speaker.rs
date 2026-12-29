@@ -22,7 +22,6 @@ use agentengine_core::{Result, Vec3};
 use agentengine_world::Entity;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;

@@ -45,6 +45,9 @@ mod framing;
 mod freeze;
 mod game;
 mod geometry;
+#[cfg(all(test, not(feature = "packaged")))]
+#[path = "../../scene/examples/worlds/fixture/glb.rs"]
+mod glb;
 mod grip;
 mod ground;
 mod hints;

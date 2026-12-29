@@ -95,7 +95,6 @@ fn open(lines: &[String]) -> bool {
 #[derive(Default)]
 struct Options {
     skip: bool,
-    typed: bool,
     transient: bool,
     /// It changes by itself, so its default says something too.
     live: bool,
@@ -128,7 +127,6 @@ fn options(attributes: &[Attribute], allowed: &[&str]) -> Result<Options> {
             let text = |meta: &syn::meta::ParseNestedMeta<'_>| meta.value()?.parse::<syn::LitStr>().map(|t| t.value());
             match key.as_str() {
                 "skip" => found.skip = true,
-                "typed" => found.typed = true,
                 "transient" => found.transient = true,
                 "live" => found.live = true,
                 "memory" => found.memory = true,
@@ -472,12 +470,7 @@ fn bounded(generics: &Generics, root: &TokenStream) -> Generics {
 
 fn expand(input: &DeriveInput) -> Result<TokenStream> {
     let root = root();
-    let allowed: &[&str] = if matches!(input.data, Data::Struct(_)) {
-        &["default", "name", "text", "check", "typed"]
-    } else {
-        &["default", "name", "text", "check"]
-    };
-    let own = options(&input.attrs, allowed)?;
+    let own = options(&input.attrs, &["default", "name", "text", "check"])?;
     let title = own.name.clone().unwrap_or_else(|| input.ident.to_string());
     let about = doc(&input.attrs);
     let whole_default = own.default.is_some();
@@ -490,10 +483,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
         Data::Union(_) => return Err(Error::new(Span::call_site(), "a union cannot be reflected")),
     };
     let name = &input.ident;
-    let mut generics = bounded(&input.generics, &root);
-    if own.typed {
-        generics.make_where_clause().predicates.push(syn::parse_quote!(Self: 'static));
-    }
+    let generics = bounded(&input.generics, &root);
     let (with, names, filter) = generics.split_for_impl();
     Ok(quote! {
         #[automatically_derived]
@@ -546,14 +536,9 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         quote!(Self::from_value(&#root::Value::Null, &mut #root::Reader::quiet(strict)))
     };
     let copy = shape.copy(root, &quote!(Self));
-    let visit = if own.typed {
-        quote!(visit(self);)
-    } else {
-        let fields = shape.visit_mut(root);
-        quote!(#of_self #fields)
-    };
+    let visit = shape.visit_mut(root);
     let common = quote! {
-        fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn ::core::any::Any)) { #visit }
+        fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn ::core::any::Any)) { #of_self #visit }
         #[allow(unused_variables)]
         fn set_at(&mut self, path: &[&str], value: &#root::Value, reader: &mut #root::Reader) { #set }
         fn from_value(value: &#root::Value, reader: &mut #root::Reader) -> Option<Self> { #read }

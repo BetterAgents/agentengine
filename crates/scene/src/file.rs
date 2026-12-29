@@ -175,8 +175,9 @@ pub(crate) struct File {
     pub kind: Kind,
     pub text: String,
     pub root: Node,
-    /// Mistakes in the TOML itself, and names of values that do not exist.
-    pub faults: Vec<Fault>,
+    /// Mistakes in the TOML itself, and names of values that do not exist, with their places. With layers
+    /// [`Scenes::mistakes`](crate::Scenes::mistakes) tells whose they are.
+    pub faults: Vec<(u32, Fault)>,
     /// The values that this file uses, its own and the shared ones.
     pub used: BTreeSet<String>,
     /// It is no TOML, so nobody knows what it says.
@@ -197,14 +198,14 @@ impl File {
         };
         let (table, errors) = DeTable::parse_recoverable(text);
         if !errors.is_empty() {
-            let mut faults: Vec<(usize, Fault)> = Vec::new();
+            let mut faults = Vec::new();
             for error in errors {
-                let at = error.span().map_or(0, |span| span.start);
+                let at = error.span().map_or(0, |span| span.start) as u32;
                 let cause = error.message().trim().replace('\n', ", ");
-                faults.push((at, file.fault(at as u32, cause, "correct the TOML")));
+                faults.push((at, file.fault(at, cause, "correct the TOML")));
             }
             faults.sort_by_key(|(at, _)| *at);
-            file.faults = faults.into_iter().map(|(_, fault)| fault).collect();
+            file.faults = faults;
             file.is_broken = true;
             return file;
         }
@@ -232,7 +233,7 @@ impl File {
     /// For a file that cannot be read at all.
     pub fn unreadable(path: &str, kind: Kind, cause: String) -> Self {
         let mut file = Self::parse(path, kind, "", None);
-        file.faults.push(Fault::new(cause).at(path, 0).fix("save it as UTF-8 text"));
+        file.faults.push((0, Fault::new(cause).at(path, 0).fix("save it as UTF-8 text")));
         file.is_broken = true;
         file
     }
@@ -303,6 +304,11 @@ struct Convert<'a> {
 }
 
 impl Convert<'_> {
+    fn wrong(&mut self, at: u32, cause: String, fix: impl Into<String>) {
+        let fault = self.file.fault(at, cause, fix);
+        self.file.faults.push((at, fault));
+    }
+
     fn table(&mut self, table: &DeTable<'_>, replace: bool) -> Data {
         let node = |(key, value): (&Spanned<DeString<'_>>, _)| {
             (key.get_ref().to_string(), self.node(key.span().start, value, replace))
@@ -321,11 +327,11 @@ impl Convert<'_> {
                 Some(rest) if rest.starts_with('$') => Data::Value(rest.into()),
                 Some(name) if replace => return self.constant(name, key, at),
                 Some(_) => {
-                    self.file.faults.push(self.file.fault(
+                    self.wrong(
                         at,
                         format!("a value cannot refer to another one, such as `{text}`"),
                         "write the value itself, or `$$` for a text that begins with `$`",
-                    ));
+                    );
                     Data::Value(Value::Null)
                 }
                 None => Data::Value(text.to_string().into()),
@@ -333,7 +339,7 @@ impl Convert<'_> {
             DeValue::Integer(number) => match whole(number) {
                 Some(number) => Data::Value(number),
                 None => {
-                    self.file.faults.push(self.file.fault(at, format!("{number} is too large"), "use fewer digits"));
+                    self.wrong(at, format!("{number} is too large"), "use fewer digits");
                     Data::Value(0.into())
                 }
             },
@@ -341,7 +347,7 @@ impl Convert<'_> {
                 let text = number.as_str().replace('_', "");
                 let number: f64 = text.parse().unwrap_or(f64::NAN);
                 if number.is_infinite() && !text.ends_with("inf") {
-                    self.file.faults.push(self.file.fault(at, format!("{text} is too large"), "use a smaller number"));
+                    self.wrong(at, format!("{text} is too large"), "use a smaller number");
                 }
                 Data::Value(agentengine_reflect::Reflect::to_value(&number))
             }
@@ -365,12 +371,12 @@ impl Convert<'_> {
             }
             advice => advice,
         };
-        self.file.faults.push(self.file.fault(at, format!("there is no value `{name}`"), fix));
+        self.wrong(at, format!("there is no value `{name}`"), fix);
         Node { key, at, data: Data::Value(Value::Null) }
     }
 }
 
-fn whole(number: &DeInteger<'_>) -> Option<Value> {
+pub(crate) fn whole(number: &DeInteger<'_>) -> Option<Value> {
     let (digits, radix) = (number.as_str().replace('_', ""), number.radix());
     let small = i64::from_str_radix(&digits, radix).map(Value::from);
     small.or_else(|_| u64::from_str_radix(&digits, radix).map(Value::from)).ok()

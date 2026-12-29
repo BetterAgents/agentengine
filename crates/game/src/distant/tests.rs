@@ -176,13 +176,12 @@ fn the_exported_tiles_load_from_the_pack_without_a_source_folder() -> Result {
 }
 
 #[cfg(feature = "mods")]
-#[path = "../../../scene/examples/worlds/fixture/glb.rs"]
-mod glb;
-
-#[cfg(feature = "mods")]
 #[test]
 fn layered_models_and_scene_edits_replace_exported_tiles_only_in_memory() -> Result {
-    use crate::mods::{Choice, Selection};
+    use crate::{
+        glb,
+        mods::{Choice, Selection},
+    };
     let root = coast();
     let out = tempfile::tempdir()?;
     let model = |folder: &Path, height| -> Result {

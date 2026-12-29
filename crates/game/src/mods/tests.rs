@@ -2,7 +2,7 @@
 use super::*;
 use crate::player::Player;
 use crate::session::Session;
-use crate::{Settings, Start, Step, Tuning};
+use crate::{Settings, Start, Step, Tuning, glb};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_world::{Types, World};
 use serde_json::json;
@@ -1027,7 +1027,7 @@ fn lost_layers_need_a_separate_choice_for_bytes_and_for_a_player_slot() -> Resul
     assert!(failure.contains("blue") && failure.contains("1.2.3"));
     assert_eq!(plain.save_bytes(), before);
     let list = plain.load_without_missing_mods(&bytes)?;
-    assert_eq!(list.len(), 4, "{list:?}");
+    assert_eq!(list.len(), 5, "{list:?}");
     for name in ["blue", "red", "gold", "note"] {
         assert!(list.iter().any(|s| s.contains(name)));
     }
@@ -1035,6 +1035,7 @@ fn lost_layers_need_a_separate_choice_for_bytes_and_for_a_player_slot() -> Resul
     assert!(world.find("note").is_none());
     assert!(world.find("pen").is_some());
     assert!(world.contains(child) && world.parent(child).is_none());
+    assert!(list.iter().any(|s| s == "detached entity kept from note"), "{list:?}");
     assert_eq!(plain.game().points, 12);
     plain.load_bytes(&before)?;
     plain.host.session.saves = slots;
@@ -1251,9 +1252,6 @@ fn recovery_cannot_approve_changes_to_a_save_or_reorder_layers() -> Result<()> {
     assert!(requirements(&mut json!({}), &ids, true).is_err());
     Ok(())
 }
-
-#[path = "../../../scene/examples/worlds/fixture/glb.rs"]
-mod glb;
 
 #[test]
 fn one_and_all_models_can_be_inspected_without_a_stock_store() -> Result<()> {
@@ -1820,35 +1818,6 @@ mod geometry {
     }
 
     #[test]
-    fn removing_a_solid_in_a_room_drops_only_the_untouched_fitted_collider() -> Result<()> {
-        use crate::physics::Collider;
-        for (changed, authored) in [(false, false), (true, false), (false, true)] {
-            let (_root, layer, mut play) = room()?;
-            let id = play.game().world.find("platform").unwrap();
-            if changed {
-                play.game_mut().world.get_mut::<Collider>(id).unwrap().friction = 0.25;
-            }
-            let extra = if authored { "collider.shape.box.size = [4, 4, 4]" } else { "" };
-            write(
-                &layer,
-                "scenes/main.toml",
-                format!("[entities.platform]\nat = [8, 0, 9]\nmesh.model.file = 'platform.glb'\n{extra}"),
-            );
-            play.host.session.reload_scenes().unwrap();
-            let game = play.step(1).game();
-            let hit = game.physics.ray(Vec3::new(8.5, 10., 8.25), -Vec3::UP, 20., &Filter::all());
-            assert_eq!(hit.is_some(), changed || authored);
-            if changed {
-                assert_eq!(game.world.get::<Collider>(id).unwrap().friction, 0.25);
-            }
-            if authored {
-                assert!((hit.unwrap().distance - 8.).abs() < 0.001);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
     fn deleting_a_sleeping_cells_model_is_rejected_before_it_returns() -> Result<()> {
         use agentengine_scene::Cell;
         use agentengine_world::Transform;
@@ -1893,72 +1862,6 @@ mod geometry {
         assert!(faults.iter().any(|f| f.to_string().contains("field.png") && !f.fix.is_empty()), "{faults:?}");
         assert_eq!((play.file_mods(), play.save_bytes(), play.host.session.edits), before);
         assert!((platform_distance(play.step(1)) - 6.).abs() < 0.001);
-        Ok(())
-    }
-
-    #[test]
-    fn removing_a_solid_while_the_cell_sleeps_preserves_only_the_game_override() -> Result<()> {
-        use crate::physics::Collider;
-        use agentengine_scene::Cell;
-        use agentengine_world::Transform;
-
-        for (changed, reshape) in [(false, false), (true, false), (false, true), (true, true)] {
-            let root = field()?;
-            let layer = bridge(root.path())?;
-            let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
-            let world = &mut play.step(5).game_mut().map.world;
-            let eye = world.find("eye").unwrap();
-            let id = world.find("platform").unwrap();
-            if changed {
-                world.get_mut::<Collider>(id).unwrap().friction = 0.25;
-            }
-            world.get_mut::<Transform>(eye).unwrap().position.x = 500.;
-            assert!(!play.step(12).game().map.is_live(&Cell::Grid(0, 0)));
-            let patch = "scenes/row/0_0.add.toml";
-            if reshape {
-                write(&layer, patch, "[entities.platform]\nmesh.box.size = [4, 2, 4]\nsolid = {}");
-                play.host.session.reload_scenes().unwrap();
-                assert!(!play.game().map.is_live(&Cell::Grid(0, 0)));
-                write(&layer, patch, "entities.platform.mesh.box.size = [4, 2, 4]");
-            } else {
-                write(&layer, patch, "entities.platform.mesh.model.file = 'platform.glb'");
-            }
-            play.host.session.reload_scenes().unwrap();
-            play.game_mut().map.world.get_mut::<Transform>(eye).unwrap().position.x = 4.;
-            let game = play.step(12).game();
-            assert!(game.map.is_live(&Cell::Grid(0, 0)));
-            let hit = game.physics.ray(Vec3::new(8.5, 10., 8.25), -Vec3::UP, 20., &Filter::all());
-            assert_eq!(hit.is_some(), changed);
-            assert_eq!(game.map.world.get::<Collider>(id).map(|c| c.friction), changed.then_some(0.25));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn navigation_sees_removed_and_authored_colliders_without_touching_a_spare_physics() -> Result<()> {
-        let root = field()?;
-        let layer = install(root.path(), "bridge", "");
-        write(&layer, "items/tool.toml", "rate = 3\nextra = 1");
-        let change = |extra: &str| {
-            write(&layer, "scenes/row/0_0.add.toml", format!("[entities.platform]\nmesh.box.size = [4, 2, 4]\n{extra}"))
-        };
-        for add in [true, false] {
-            change(if add { "" } else { "solid = {}" });
-            let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
-            play.game_mut().spare = Some(Physics::new());
-            play.step(14);
-            change(if add { "collider.shape.box.size = [4, 2, 4]" } else { "" });
-            play.host.session.reload_scenes().unwrap();
-            for tick in 15..=16 {
-                let game = play.step(1).game();
-                let hit =
-                    |physics: &Physics| physics.ray(Vec3::new(8., 10., 9.), -Vec3::UP, 20., &Filter::all()).is_some();
-                assert_eq!(hit(&game.physics), add, "tick {tick}");
-                assert!(!hit(game.spare.as_ref().unwrap()));
-                let ground = game.navigation.mesh.nearest_within(Vec3::new(8., 1., 9.), 1.);
-                assert_eq!(ground.is_some(), add, "tick {tick}, ground {ground:?}");
-            }
-        }
         Ok(())
     }
 
@@ -2419,7 +2322,7 @@ fn a_folder_and_its_pack_are_the_same_layer() -> Result<()> {
     assert_eq!(ink(&play, "pen").amount, 81);
     fs::write(&dest, "broken")?;
     play.host.session.reload_scenes().unwrap();
-    assert_eq!(play.file_mods(), [id.clone()]);
+    assert_eq!(play.file_mods(), std::slice::from_ref(id));
     assert_eq!(ink(&play, "pen").amount, 81);
     assert!(choices.resolve(root.path(), Some(player.path()), "sample", allow()).is_err());
     Ok(())
