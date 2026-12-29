@@ -177,8 +177,9 @@ pub struct Talking {
     pace: f32,
     /// The next of the cues of the line.
     cue: u32,
-    /// Seconds since the last sound of the voice, and since the line was finished.
+    /// Seconds since the last letter sound. Negative for the rest of a recorded line.
     quiet: f32,
+    /// Seconds since the line was finished.
     done: f32,
     /// What the camera shows: who, over whose shoulder, and on which side.
     shot: Option<Shot>,
@@ -401,7 +402,7 @@ impl Dialogue {
                 self.act_out(world, step, &mut now);
                 self.now = Some(now);
             } else {
-                self.end(world, now, &mut told);
+                self.end(world, step, now, &mut told);
             }
         }
         told
@@ -467,7 +468,7 @@ impl Dialogue {
         told: &mut Vec<Told>,
     ) {
         if let Some(before) = self.now.take() {
-            self.end(world, before, told);
+            self.end(world, step, before, told);
         }
         let you = self.player(world);
         self.story.tell("you", you.map_or("You".into(), |you| title(world, you).0));
@@ -481,14 +482,12 @@ impl Dialogue {
             Err(fault) => step.fault(fault),
         }
     }
-    fn end(&mut self, world: &mut World, now: Talking, told: &mut Vec<Told>) {
+    fn end<C>(&mut self, world: &mut World, step: &mut Step<C>, now: Talking, told: &mut Vec<Told>) {
+        leave(world, step, &now);
         for stood in now.stood {
             if let Some(at) = &stood.at {
                 write_part(world, stood.part, "turns", "at", at);
             }
-        }
-        if let Some(by) = now.by {
-            calm(world, by);
         }
         // The camera of the game takes over again, and its rig goes there softly.
         if let Some(camera) = self.camera.and_then(|camera| world.get_mut::<Camera>(camera)) {
@@ -545,7 +544,9 @@ impl Dialogue {
                 }
             }
             Doing::Says => {
-                now.quiet += step.seconds as f32;
+                if now.quiet >= 0. {
+                    now.quiet += step.seconds as f32;
+                }
                 self.letters(world, step, now, seconds, told);
                 if now.letters >= count(&now.line.text) && now.hold <= 0. {
                     (now.doing, now.done) = (Doing::Rests, 0.);
@@ -557,8 +558,12 @@ impl Dialogue {
             Doing::Rests => {
                 now.done += seconds;
                 let reads = 1.1 + count(&now.line.text) * 0.03;
-                if self.story.asks(world, &now.at) || self.habits.auto && now.done > reads || now.fast && now.done > 1.
-                {
+                // The last mouth key may come long before the end of the recording.
+                // A reader can still ask to skip ahead.
+                let advance = self.habits.auto
+                    && now.done > reads
+                    && !(now.quiet < 0. && now.by.is_some_and(|who| step.speaking(world, who)));
+                if self.story.asks(world, &now.at) || advance || now.fast && now.done > 1. {
                     (now.doing, now.hold) = (Doing::Goes, 0.);
                 }
             }
@@ -567,10 +572,8 @@ impl Dialogue {
         true
     }
 
-    fn say<C>(&mut self, world: &mut World, step: &Step<C>, now: &mut Talking, line: Line) {
-        if let Some(before) = now.by {
-            calm(world, before);
-        }
+    fn say<C>(&mut self, world: &mut World, step: &mut Step<C>, now: &mut Talking, line: Line) {
+        leave(world, step, now);
         let named = Self::whom(world, now, &line.who).filter(|_| !line.who.is_empty());
         (now.name, now.color) = match named {
             Some(who) => title(world, who),
@@ -645,7 +648,12 @@ impl Dialogue {
         now.cue += 1;
         let act = cue.and_then(|cue| Act::read(&cue.what).ok());
         let act = act.and_then(|act| self.story.act(world, &now.at.talk, &act));
-        if let Some(act) = act {
+        if let (Some(Act::Sound(name)), Some(who)) = (&act, now.by)
+            && step.has_mouth(name)
+        {
+            step.say(world, who, name);
+            now.quiet = -1.;
+        } else if let Some(act) = act {
             self.act(world, step, now, act, told);
         }
     }
@@ -945,6 +953,14 @@ pub(super) fn portrait(world: &World, who: Entity, mood: &str) -> Option<String>
         return Some(mood.unwrap_or(picture).clone()).filter(|picture| !picture.is_empty());
     }
     world.has::<Transform>(who).then(|| format!("face:{}#{}", world.label(who), title(world, who).1.to_html(false)))
+}
+/// The line is over or skipped: its hands rest, and its recording ends.
+fn leave<C>(world: &mut World, step: &mut Step<C>, now: &Talking) {
+    let Some(by) = now.by else { return };
+    calm(world, by);
+    if now.quiet < 0. {
+        step.hush(world, by);
+    }
 }
 /// No more talking hands. A mood goes on to its end.
 fn calm(world: &mut World, who: Entity) {

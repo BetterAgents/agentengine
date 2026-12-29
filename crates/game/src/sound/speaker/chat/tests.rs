@@ -84,6 +84,47 @@ fn a_silent_peer_shares_a_single_ray_with_an_audible_loop() {
     assert_eq!(out.waiting(1), 0);
 }
 
+#[test]
+fn a_live_voice_keeps_its_share_of_the_rays_while_somebody_says_a_line() {
+    use crate::speak::{Spoken, SpokenLine};
+    use agentengine_core::Tick;
+    let folder = tempfile::tempdir().unwrap();
+    let assets = folder.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("word.wav"), crate::sound::wav(48_000, &[3200; 48_000])).unwrap();
+    let library = Library::new(folder.path().to_owned());
+    let mut world = World::new();
+    let who = world.spawn("reader");
+    world.with(who, Transform::at(-Vec3::RIGHT * 2.));
+    let last = Spoken { line: "word.wav".into(), began: 1, until: 61 };
+    world.insert(who, SpokenLine { last, before: None });
+    let (game, chat) = (Cell::new(0), Cell::new(0));
+    let walls = |_: Vec3, to: Vec3, _: bool| {
+        let count = if to.x < 0. { &game } else { &chat };
+        count.set(count.get() + 1);
+        None
+    };
+    let around = Around {
+        walls: &walls,
+        usual: Some(crate::Hearing { walls: true, rays: 1, measure: false, ..Default::default() }),
+        ..environment(Some(&world))
+    };
+    let (mut speaker, mut mixer) = Speaker::offline();
+    let (out, mut now) = (Output::new(480), crate::sound::Now::default());
+    let mut frames = [[0.; 2]; 800];
+    for tick in 1..=20 {
+        speaker.voices(Some(voices(&out, Place::At(Vec3::ZERO), Place::At(Vec3::RIGHT), 20.)));
+        let cues = now.speak(Some(&world), Tick(tick), &mut Vec::new());
+        speaker.play(cues, &around, &library);
+        let before = game.get() + chat.get();
+        speaker.listen(&around, &Default::default(), &library, 1. / 60.);
+        mixer.mix(&mut frames);
+        assert!(game.get() + chat.get() <= before + 1, "one ray in a picture");
+    }
+    assert!(game.get() >= 3 && chat.get() >= 3, "line {}, live voice {}", game.get(), chat.get());
+    assert!(speaker.short.len() == 1 && frames.iter().flatten().any(|v| v.abs() > 1e-4));
+}
+
 fn crowd(out: &Output, x: f32) -> Voices {
     let head = Vec3::new(x, 0., 0.);
     let source = Place::At(head + Vec3::RIGHT);
