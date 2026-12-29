@@ -509,3 +509,11 @@ fn a_registration_changes_only_with_what_the_types_know() {
     other.add_maker::<Plan>().add::<Wall>();
     assert!(types.registration() != other.registration() && types.same(&other));
 }
+
+#[test]
+fn a_world_is_found_where_it_is_not_always_there() {
+    use agentengine_reflect::Reflect;
+    let is_world = |item: &dyn Reflect| item.as_any().is_some_and(|any| any.is::<World>());
+    assert!(is_world(&Some(World::default())) && is_world(&Box::new(World::default())));
+    assert!(!is_world(&None::<World>) && !is_world(&Some(1)));
+}
