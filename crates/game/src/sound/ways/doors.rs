@@ -143,6 +143,9 @@ struct Chain {
 pub(super) struct Choice {
     next: usize,
     sweep: usize,
+    /// The last primary that used the whole turn before it could try
+    /// another entrance at a shared doorway.
+    deferred: Option<usize>,
     previous: [Option<Chain>; 2],
 }
 
@@ -605,13 +608,12 @@ impl Doors {
         // Unknown bends may turn out to lie on measured points. Finish
         // their probes before deciding how many crossings are needed.
         if legs > 3
-            && (!self.later.is_empty() || !full && missing)
+            && !full
+            && missing
             && let Some((room, way, probes)) = self.probe_chain(left)
         {
             self.priority = Some((room, way));
-            if !full && missing {
-                return probes.max((left / 4).min(left.saturating_sub(legs)));
-            }
+            return probes.max((left / 4).min(left.saturating_sub(legs)));
         }
         if full {
             return need;
@@ -923,7 +925,7 @@ impl Doors {
         }
     }
 
-    fn retry(&self, more: &mut Alternatives) -> Option<(Chain, usize)> {
+    fn retry(&self, room: usize, more: &mut Alternatives) -> Option<(Chain, usize)> {
         while more.left > 0 {
             let mut list = more.pending.pop_front()?;
             more.left -= 1; // Even a rejected join costs one attempt.
@@ -938,7 +940,7 @@ impl Doors {
                 more.pending.push_back(list);
             }
             if let Some(chain) = joined
-                && self.priority.is_none_or(|(_, first)| chain != first)
+                && self.ways[room].first.is_none_or(|first| chain != self.ways[room].chains[first])
                 && other.steps().iter().all(|&i| self.doors[i].open.is_some())
             {
                 return Some((chain, other.count));
@@ -986,29 +988,43 @@ impl Doors {
             if !measured {
                 ways.chains.retain(|chain| chain.steps().iter().all(known));
             }
-            // A measured deferred way gets its own turn even if neither
-            // primary entrance has a complete measurement. It uses the
-            // same first attempt and retry allowance as any other way.
+            // A room-wide starting index can give the same entrance to
+            // the same voice on every sweep. Only new deferred entrances
+            // and incomplete measurements need the shared probe turn.
             if let Some((end, way)) = self.priority
                 && end == room
                 && way.steps().iter().all(known)
             {
-                ways.first = Some(ways.chains.iter().position(|&other| other == way).unwrap_or_else(|| {
+                if let Some(index) = ways.chains.iter().position(|&other| other == way) {
+                    ways.first = (!measured).then_some(index);
+                } else {
+                    ways.first = Some(ways.chains.len());
                     ways.chains.push(way);
-                    ways.chains.len() - 1
-                }));
+                }
             }
             ways.measured = Some(measured);
         }
         let count = ways.chains.len();
         let start = ways.first.unwrap_or(choice.next);
+        let measured = ways.measured == Some(true);
         let limit = self.extra.min(EXTRA_PER_VOICE);
         let mut more = Alternatives { left: limit, sweep: choice.sweep, ..Alternatives::default() };
         let mut best = [None; 2];
         let mut tried = 0;
         let allowance = ask.remaining();
+        // A blocked primary can consume every available ray. On this
+        // voice's next turn, try its deferred entrances first, with the
+        // current graph and the same retry limit as an immediate retry.
+        if measured
+            && allowance > 0
+            && let Some(index) = choice.deferred.take()
+            && let Some(&way) = ways.chains.get(index)
+        {
+            let first = self.first_possible_join(&way, ear, sound, range);
+            self.resume(room, &way, way.count, first, &mut more);
+        }
         loop {
-            let (chain, prefix, primary) = if let Some((chain, prefix)) = self.retry(&mut more) {
+            let (chain, prefix, primary) = if let Some((chain, prefix)) = self.retry(room, &mut more) {
                 #[cfg(test)]
                 {
                     self.retries += 1;
@@ -1042,6 +1058,19 @@ impl Doors {
                 choice.next = (index + 1) % count;
                 if choice.next == 0 {
                     choice.sweep = choice.sweep.wrapping_add(1);
+                }
+            }
+            if measured && allowance > 0 && !self.later.is_empty() && ask.remaining() == 0 {
+                if let Some(index) = primary
+                    && chain.count > 2
+                    && before == allowance
+                    && !matches!(result, Ok(Some(_)))
+                {
+                    choice.deferred = Some(index);
+                } else if primary.is_none() && tried > 0 && before < allowance && result.is_err() {
+                    // A deferred approach started on the tail of this
+                    // primary's turn. Give that list a full turn too.
+                    choice.deferred = Some((start + tried - 1) % count);
                 }
             }
             match result {

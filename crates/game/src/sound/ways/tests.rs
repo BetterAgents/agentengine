@@ -1115,6 +1115,71 @@ fn shared_doorways() -> (World, Physics) {
 }
 
 #[test]
+fn each_voice_gets_the_clear_entrance_with_27_rays() {
+    // Two straight lines and four sets of probes leave just five checks.
+    voice_turns(2, 27, 3, false, [1, 0, 2]);
+}
+
+#[test]
+fn each_voice_gets_the_clear_entrance_with_160_rays() {
+    // Five straight lines and thirty sets leave the same five checks.
+    voice_turns(5, 160, 29, false, [2, 1, 28]);
+}
+
+#[test]
+fn each_voice_gets_the_clear_entrance_beyond_a_shared_door() {
+    // The clear prefix may be deferred at the first shared doorway.
+    voice_turns(3, 35, 3, true, [2, 0, 1]);
+}
+
+fn voice_turns(voices: usize, budget: u32, entrances: usize, farther: bool, positions: [usize; 3]) {
+    for (delay, clear) in positions.into_iter().enumerate() {
+        let (mut world, physics) = shared_doorways();
+        let mut marks = ["first", "second", "third"].map(|name| world.find(name).unwrap()).to_vec();
+        for _ in 3..entrances {
+            marks.push(opening(&mut world, "blocked", Vec3::ZERO, &[]));
+        }
+        let blocked = world.get::<Transform>(marks[clear]).unwrap().position.x;
+        world.get_mut::<Transform>(marks[2]).unwrap().position.x = blocked;
+        world.get_mut::<Transform>(marks[clear]).unwrap().position.x = 5.;
+        let walls = |a, b, flat| physics.wall_between(a, b, flat);
+        let sounds =
+            [1.7, 1.9, 2.1, 2.3, 2.5].map(|y| Sound::new("bell", Vec3::new(0., y, if farther { -10. } else { -6. })));
+        let mut paths = Paths::default();
+        let mut heard = vec![false; voices];
+        let round = voices * entrances * if farther { 2 } else { 1 };
+        for picture in 0..delay + 2 * round {
+            let head = ear([0., -0.1, 0.1][delay]) + Vec3::UP * (0.005 * picture as f64);
+            let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+            around.usual.as_mut().unwrap().rays = budget;
+            let spent = Cell::new(0);
+            let count = if picture < delay { voices - 1 } else { voices };
+            paths.work(&Rays::limited(&around, &spent, budget), &around.rooms(), sounds[..count].iter(), 1.);
+            assert!(spent.get() <= budget && paths.doors.attempts <= count + 256);
+            if picture < delay {
+                continue;
+            }
+            if picture == 0 {
+                assert_eq!(spent.get(), budget);
+            }
+            for (heard, sound) in heard.iter_mut().zip(&sounds) {
+                let track = paths.get(sound).unwrap();
+                if let Some(way) = track.route.filter(|way| way.via[0].is_some()) {
+                    assert_eq!(way.via[0], Some(marks[clear]));
+                    assert_eq!(way.via[1], world.find("last"));
+                    assert_eq!(way.via[2], if farther { world.find("extra") } else { None });
+                    *heard = true;
+                }
+            }
+            if (picture + 1 - delay).is_multiple_of(round) {
+                assert!(heard.iter().all(|&ok| ok), "{budget} rays, clear {clear}, picture {picture}: {heard:?}");
+                heard.fill(false);
+            }
+        }
+    }
+}
+
+#[test]
 fn changing_shared_doors_and_entrances_leave_a_turn_for_the_third_approach() {
     let bell = Sound::new("bell", Vec3::new(0., 1.5, -10.));
     // Include the cold start at 23 rays where only the last shared door
