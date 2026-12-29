@@ -732,6 +732,65 @@ mod tests {
     }
 
     #[test]
+    fn mod_skins_charge_joints_and_implicit_inverse_binds() -> Result<()> {
+        let mut nodes = vec![json!({}); 100];
+        nodes[0]["children"] = json!((1..100).collect::<Vec<_>>());
+        let mut rig = json!({"asset": {"version": "2.0"}, "scenes": [{"nodes": [0]}], "nodes": nodes});
+        let bare = Assets::mod_source_size("rig.gltf", &serde_json::to_vec(&rig).unwrap(), |_| None)?;
+        rig["skins"] = json!([{"joints": (0..100).collect::<Vec<_>>()}]);
+        let bytes = serde_json::to_vec(&rig).unwrap();
+        assert!(bytes.len() < 2048);
+        let model = crate::read_gltf("rig.gltf", &bytes, |_| None)?.model;
+        let skin = &model.skins[0];
+        assert_eq!((model.nodes.len(), skin.joints.len(), skin.inverse_binds.len()), (100, 100, 100));
+        let estimate = Assets::mod_source_size("rig.gltf", &bytes, |_| None)?;
+        assert!(estimate > 2048, "the expanded rig was charged only {estimate} bytes");
+        assert!(bare >= size_of_val(&model.nodes[..]));
+        let joints = size_of_val(&skin.joints[..]) + size_of_val(&skin.inverse_binds[..]);
+        assert!(estimate >= bare + size_of_val(skin) + joints);
+        Ok(())
+    }
+
+    #[test]
+    fn mod_skins_charge_the_whole_inverse_bind_accessor_on_each_use() -> Result<()> {
+        // Each skin keeps just one bind, but the reader converts the entire accessor for each skin.
+        let estimate = |rows: usize, uses: usize| {
+            let rig = json!({
+                "asset": {"version": "2.0"}, "nodes": [{}],
+                "skins": vec![json!({"joints": [0], "inverseBindMatrices": 0}); uses],
+                "accessors": [{"componentType": 5126, "type": "MAT4", "count": rows}]
+            });
+            Assets::mod_source_size("rig.gltf", &serde_json::to_vec(&rig).unwrap(), |_| None)
+        };
+        let row = size_of::<[f32; 16]>() + size_of::<agentengine_core::Transform3D>();
+        assert!(estimate(100, 2)? >= estimate(100, 1)? + 100 * row);
+        // No large buffers are needed to check the aggregate limit.
+        assert!(estimate(3_000_000, 1).is_ok());
+        assert!(estimate(3_000_000, 2).unwrap_err().cause.contains("512 MiB"));
+        Ok(())
+    }
+
+    #[test]
+    fn mod_models_charge_default_materials_and_each_placed_light() -> Result<()> {
+        let mut materials = vec![json!({}); 16];
+        materials[0] = json!({"doubleSided": true});
+        let lamp = json!({"extensions": {"KHR_lights_punctual": {"light": 0}}});
+        let bytes = serde_json::to_vec(&json!({
+            "asset": {"version": "2.0"}, "materials": materials,
+            "extensionsUsed": ["KHR_lights_punctual"],
+            "extensions": {"KHR_lights_punctual": {"lights": [{"type": "point"}]}},
+            "scenes": [{"nodes": (0..16).collect::<Vec<_>>()}], "nodes": vec![lamp; 16]
+        }))
+        .unwrap();
+        let model = crate::read_gltf("lamps.gltf", &bytes, |_| None)?.model;
+        assert_eq!((model.finishes.len(), model.lights.len()), (16, 16));
+        let materials = size_of_val(&model.materials[..]) + size_of_val(&model.finishes[..]);
+        let placed = size_of_val(&model.nodes[..]) + size_of_val(&model.lights[..]);
+        assert!(Assets::mod_source_size("lamps.gltf", &bytes, |_| None)? >= materials + placed);
+        Ok(())
+    }
+
+    #[test]
     fn flat_mod_surfaces_charge_vertices_and_morphs_per_corner() {
         // Accessor counts suffice. No vertex or index buffers need to be allocated.
         let estimate = |mode: u32, indices: usize, normals: bool, targets: usize| {

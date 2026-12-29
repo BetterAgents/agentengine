@@ -139,6 +139,29 @@ pub(crate) fn mod_size(
     // Optional streams span the whole model, even surfaces without the attribute.
     let stride = 28 + 4 * usize::from(tangents) + 8 * usize::from(uv2) + 16 * usize::from(bends);
     charge(vertices, stride)?;
+    // The reader makes a finish for every material before checking whether all are plain.
+    charge(source.materials.len(), size_of::<crate::Material>() + size_of::<crate::Finish>())?;
+    // Even an empty node gets a transform. Skin users and lights are recorded per node.
+    charge(source.nodes.len(), size_of::<Node>())?;
+    let lights = &source.extensions.lights.lights;
+    for node in &source.nodes {
+        if node.mesh.is_some() && node.skin.is_some_and(|i| i < source.skins.len()) {
+            charge(1, size_of::<u32>())?;
+        }
+        if node.extensions.light.as_ref().is_some_and(|entry| entry.light < lights.len()) {
+            charge(1, size_of::<crate::Light>())?;
+        }
+    }
+    charge(source.skins.len(), size_of::<crate::Skin>())?;
+    for skin in &source.skins {
+        charge(skin.joints.len(), size_of::<u32>())?;
+        // Each use converts all the matrices to transforms before keeping just the joint prefix.
+        // Without an accessor the reader makes an identity transform for each joint.
+        match skin.inverse_bind_matrices {
+            Some(id) => charge(count(id)?, size_of::<[f32; 16]>() + size_of::<Transform3D>())?,
+            None => charge(skin.joints.len(), size_of::<Transform3D>())?,
+        }
+    }
     for animation in &source.animations {
         for channel in &animation.channels {
             let Some(sampler) = animation.samplers.get(channel.sampler) else { continue };
