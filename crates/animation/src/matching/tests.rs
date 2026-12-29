@@ -142,6 +142,66 @@ fn boxes_agree_with_plain_search_where_steps_play_as_fast_as_the_wish() {
     }
 }
 
+/// Stands, walks and runs that turn all the while. In every other clip they change several times in a second.
+fn winding(n: usize) -> Motions {
+    let mut set = Motions { scale: [[0., 1.]; 27], ..Motions::default() };
+    let (mut root, mut yaw) = (Vec3::ZERO, 0f32);
+    for i in 0..n {
+        let part = i / if i / 211 % 2 == 0 { 7 } else { 45 };
+        let speed = [0., 1., 3., 0.1, 1.6, -2., 0.7][part % 7] * (1. + (part % 5) as f32 / 10.);
+        set.frames.push(Frame {
+            clip: (i / 211) as u16,
+            index: (i % 211) as u32,
+            last: i % 211 + 32 >= 211 || i + 32 >= n,
+            root,
+            yaw,
+            planted: [true; 2],
+        });
+        let (s, c) = real::sincosf(yaw);
+        root = root + Vec3::new(-s, 0., -c) * f64::from(speed / 30.);
+        yaw += [0.02, -0.05, 0.][part % 3];
+    }
+    for i in 0..n {
+        let mut row = [0; 32];
+        row[14] = (set.leads(i, 1.).0.z * 30. * 4096.).round() as i16;
+        for third in 0..3 {
+            let (place, turned) = set.leads(i, 10. * (third + 1) as f64);
+            let (s, c) = real::sincosf(turned);
+            for (lane, x) in [(15, place.x), (16, place.z), (21, -s), (22, -c)] {
+                row[lane + 2 * third] = (x * 4096.).round() as i16;
+            }
+        }
+        set.features.push(row);
+    }
+    index(&mut set);
+    set
+}
+
+#[test]
+fn no_row_costs_less_than_its_box_where_steps_stop_and_turn_within_a_second() {
+    let set = winding(211 * 16);
+    let speeds = Speeds::of(&set);
+    for i in 0..60 {
+        let (s, c) = real::sincosf(i as f32 * 0.7);
+        let pace = 0.06 + 0.08 * i as f32;
+        let wish = Wish { speed: Vec3::new(pace * s, 0., -pace * c), heading: f64::from(s), path: None };
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
+        let mut query = set.query_at(Some(i * 20), aim, aim.haste(i as usize * 20));
+        // Far off on each side, where every limit of a box counts.
+        for (bit, lane) in [14, 19, 20].into_iter().enumerate() {
+            query[lane] = if i >> bit & 1 == 0 { 30_000 } else { -30_000 };
+        }
+        let costs: Vec<_> =
+            (0..set.frames.len()).map(|row| set.cost(&query, row, aim.speed().unwrap(), i64::MAX)).collect();
+        for (rows, boxes, spans) in [(16, &set.small, &speeds.small), (64, &set.large, &speeds.large)] {
+            for (n, costs) in costs.chunks(rows).enumerate() {
+                let least = set.least(&query, &boxes[n], &spans[n], aim.speed().unwrap().0, i64::MAX);
+                assert!(least <= *costs.iter().min().unwrap(), "box {n} of {rows} rows, query {i}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_forced_exit_breaks_ties_by_row_across_large_boxes() {
     let mut set = walker(54_000);

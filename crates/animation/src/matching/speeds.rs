@@ -109,9 +109,7 @@ impl Span {
                 let [x, z] = set.offset(i, set.later(i, rows).0, turned);
                 [set.lane(19, x), set.lane(20, z)]
             });
-            // As recorded it is what the table says.
-            let recorded = (from <= HZ && HZ <= to).then(|| [set.features[i][19], set.features[i][20]]);
-            ways.chain(recorded).fold([[i16::MAX, i16::MIN]; 2], |[x, z], [a, b]| {
+            ways.fold([[i16::MAX, i16::MIN]; 2], |[x, z], [a, b]| {
                 [[x[0].min(a), x[1].max(a)], [z[0].min(b), z[1].max(b)]]
             })
         });

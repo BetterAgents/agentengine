@@ -384,7 +384,7 @@ impl Motions {
     }
 
     // What a row costs as fast as it would be played, or anything above `limit` if that is more.
-    fn cost(&self, query: &[i16; 32], i: usize, (speed, speeds): (f64, &Speeds), limit: i64) -> i64 {
+    pub(super) fn cost(&self, query: &[i16; 32], i: usize, (speed, speeds): (f64, &Speeds), limit: i64) -> i64 {
         let miss = |k: usize, x: i64| (i64::from(query[k]) - x).pow(2);
         let row = &self.features[i];
         // Where the feet are is the same at any speed. With the price of the speed it tells most rows apart.
@@ -407,7 +407,7 @@ impl Motions {
     }
 
     // No row of a box costs less, as fast as it would be played, or else the box costs more than `limit`.
-    fn least(&self, query: &[i16; 32], lanes: &[[i16; 32]; 2], span: &Span, speed: f64, limit: i64) -> i64 {
+    pub(super) fn least(&self, query: &[i16; 32], lanes: &[[i16; 32]; 2], span: &Span, speed: f64, limit: i64) -> i64 {
         let [low, high] = lanes;
         let miss = |k: usize, from: i64, to: i64| {
             let x = i64::from(query[k]);
