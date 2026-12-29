@@ -531,12 +531,14 @@ impl Listening {
         Ok(slot)
     }
 
+    fn speaker(&self, speaker: u8) -> Option<PeerId> {
+        let peer = *self.roster.peers.get(usize::from(speaker))?;
+        (peer != 0 && speaker != self.local && self.listen & (1 << speaker) != 0).then_some(peer)
+    }
+
     fn unpack(&self, bytes: &[u8]) -> Option<Vec<u8>> {
         let speaker = *bytes.get(2)? & !EXTENDED;
-        let peer = *self.roster.peers.get(usize::from(speaker))?;
-        if peer == 0 || speaker == self.local || self.listen & (1 << speaker) == 0 {
-            return None;
-        }
+        let peer = self.speaker(speaker)?;
         let extended = self.roster.reused & (1 << speaker) != 0;
         let header = HEADER + 4 * usize::from(extended);
         if !valid(bytes, header) || (bytes[2] & EXTENDED != 0) != extended {
@@ -713,6 +715,33 @@ impl VoiceEnd {
                 client.state.try_lock().ok()?.inbox.next()
             }
         }
+    }
+
+    /// Detach up to 32 packets in arrival order for the current speaker. Inactive,
+    /// closed or disallowed speakers return an empty queue. Call before muting to
+    /// inspect the discarded packet numbers after the transport lock is released.
+    pub fn take_queued(&self, slot: u8) -> VecDeque<Vec<u8>> {
+        let i = usize::from(slot);
+        if i >= PLAYERS {
+            return VecDeque::new();
+        }
+        // Membership changes purge old occupants under this same lock. Move the
+        // queue as a whole and drop even a closed speaker's packets outside it.
+        let (packets, live) = match &self.0 {
+            Some(Side::Host(switch)) => {
+                let mut table = switch.state();
+                let live = table.hears(0, switch.0.game[0].load(Ordering::Acquire), i, 0)
+                    && table.ports[i].as_ref().is_some_and(|port| port.conn.close_reason().is_none());
+                (std::mem::take(&mut table.inbox.speakers[i]), live)
+            }
+            Some(Side::Guest(client)) => {
+                let mut state = client.state.lock().unwrap_or_else(|e| e.into_inner());
+                let live = state.speaker(slot).is_some() && client.port.conn.close_reason().is_none();
+                (std::mem::take(&mut state.inbox.speakers[i]), live)
+            }
+            None => return VecDeque::new(),
+        };
+        if live { packets } else { VecDeque::new() }
     }
 
     /// Discard buffered speech when muting or resetting a slot.

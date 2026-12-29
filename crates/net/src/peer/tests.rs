@@ -83,6 +83,7 @@ async fn plain_rooms_keep_speech_out_of_the_game_even_in_a_voice_build() -> Resu
     {
         assert!(host.switch().is_none());
         assert!(!client.voice().send(&speech));
+        assert!(client.voice().take_queued(1).is_empty());
         assert!(server.confirm_voice(1, 255, 0).is_err());
         assert!(Switch::default().bind(&server, 2).is_err());
     }
@@ -336,6 +337,11 @@ mod chat {
         until(|| Ok(Some(pipe.poll()?).filter(&ready))).await
     }
 
+    async fn enqueued(pipe: &Pipe, total: u64) -> Result {
+        let inbox = pipe.voice.as_ref().unwrap();
+        until(|| Ok((inbox.enqueued() == total).then_some(()))).await
+    }
+
     #[tokio::test]
     async fn capability_has_to_match_in_both_directions() -> Result {
         for voice_host in [false, true] {
@@ -418,8 +424,7 @@ mod chat {
 
         // Same-revision mutes flush both the host and the listening guest immediately.
         assert!(talk.send(&packet(1, 5)));
-        let inbox = b.client.voice.as_ref().unwrap();
-        until(|| Ok((inbox.enqueued() == 3).then_some(()))).await?;
+        enqueued(&b.client, 3).await?;
         assert_eq!((local.queued(1), listen.queued(1)), (1, 1));
         switch.allow(0, 0b100);
         b.client.set_voice(&roster, 257, 1)?;
@@ -475,6 +480,64 @@ mod chat {
     }
 
     #[tokio::test]
+    async fn detach_only_the_current_speaker_and_keep_the_other_queues_intact() -> Result {
+        let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
+        let switch = host.switch().unwrap();
+        let mut a = Guest::connect(&mut host, None).await?;
+        let mut b = Guest::connect(&mut host, None).await?;
+        a.ready(&switch, 2).await?;
+        b.ready(&switch, 3).await?;
+        let roster = switch.roster();
+        a.acknowledge(&roster, 2, 255, 0).await?;
+        b.acknowledge(&roster, 3, 255, 0).await?;
+        switch.allow(0, 0b110);
+        switch.allow(2, 0b011);
+        let local = switch.voice();
+        let ear = b.client.voice();
+        assert!(ear.send(&packet(0, 7)));
+        enqueued(&b.server, 1).await?;
+        assert_eq!(local.queued(2), 1);
+        assert!(local.send(&packet(2, 8)));
+        enqueued(&b.client, 1).await?;
+        // Packet numbers may arrive out of order.
+        for (n, total) in [(9, 2), (1, 3)] {
+            assert!(a.client.voice().send(&packet(7, n)));
+            enqueued(&b.client, total).await?;
+        }
+        for (end, other) in [(&local, 2), (&ear, 0)] {
+            assert!(end.take_queued(255).is_empty());
+            assert!(end.take_queued(7).is_empty());
+            let packets = end.take_queued(1);
+            assert!(end.take_queued(1).is_empty());
+            assert_eq!(packets, [packet(1, 9), packet(1, 1)]);
+            assert_eq!(end.queued(other), 1);
+            end.clear(other as u8);
+            assert!(end.take_queued(other as u8).is_empty());
+        }
+
+        // Both endpoints have a pending packet as the slot changes occupants.
+        assert!(a.client.voice().send(&packet(1, 3)));
+        enqueued(&b.client, 4).await?;
+        assert_eq!((local.queued(1), ear.queued(1)), (1, 1));
+        a.leave();
+        let mut c = Guest::connect(&mut host, None).await?;
+        assert_eq!(c.ready(&switch, 258).await?, 1);
+        let next = switch.roster();
+        b.acknowledge(&next, 3, 255, 0).await?;
+        c.acknowledge(&next, 258, 255, 0).await?;
+        switch.allow(0, 2);
+        switch.allow(2, 2);
+        assert!(c.client.voice().send(&packet(0, 4)));
+        enqueued(&b.client, 5).await?;
+        assert_eq!(local.take_queued(1), [packet(1, 4)]);
+        assert_eq!(ear.take_queued(1), [packet(1, 4)]);
+        b.leave();
+        c.leave();
+        host.shutdown();
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn a_closed_source_cannot_relay_backlogged_frames_before_the_game_drops_its_pipe() -> Result {
         let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
         let switch = host.switch().unwrap();
@@ -488,11 +551,12 @@ mod chat {
         switch.allow(0, 2);
         switch.allow(2, 2);
         assert!(a.client.voice().send(&packet(1, 1)));
-        assert_eq!(until(|| Ok(b.client.voice().next())).await?, packet(1, 1));
-        assert_eq!(until(|| Ok(switch.voice().next())).await?, packet(1, 1));
+        enqueued(&b.client, 1).await?;
+        assert_eq!((switch.voice().queued(1), b.client.voice().queued(1)), (1, 1));
         drop(a.client);
         until(|| Ok(a.server.closed().then_some(()))).await?;
         assert_eq!(switch.roster().slot(2), Some(1));
+        assert!(switch.voice().take_queued(1).is_empty());
         // The network worker may finish a buffered read before observing closure.
         let source = a.server.voice.as_ref().unwrap();
         source.receive(&packet(1, 2), &mut super::super::voice::Rate::default());
@@ -503,7 +567,12 @@ mod chat {
         assert_eq!(b.server.poll()?.voice_sent, 1);
         drop(a.server);
         a.node.shutdown();
-        b.leave();
+        drop(b.server);
+        until(|| Ok(b.client.closed().then_some(()))).await?;
+        assert!(b.client.voice().take_queued(1).is_empty());
+        assert_eq!(b.client.voice().queued(1), 0);
+        drop(b.client);
+        b.node.shutdown();
         host.shutdown();
         Ok(())
     }
@@ -686,8 +755,7 @@ mod chat {
         assert_eq!(b.server.poll()?.voice_sent, 48);
         assert_eq!(b.client.poll()?.voice_dropped, 16);
         assert!(switch.voice().next().is_none());
-        assert!(ear.next().is_some());
-        ear.clear(1);
+        assert_eq!(ear.take_queued(1).len(), 32);
         assert!(ear.next().is_none());
 
         // Even a peer bypassing the local encoder cannot place bad frames in
