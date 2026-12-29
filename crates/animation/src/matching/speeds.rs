@@ -1,7 +1,7 @@
 //! How fast the recorded steps go. Where the game moves the figure, each is played as fast as the wish.
 use super::search::{HZ, LARGE, SMALL};
 use super::{Motions, Wish};
-use agentengine_core::math::real;
+use agentengine_core::{Vec3, math::real};
 use std::f64::consts::{FRAC_1_SQRT_2, SQRT_2};
 
 /// Beyond these limits a figure looks asleep or hasty, and a longer or shorter stride is the lesser evil.
@@ -21,10 +21,11 @@ pub(super) struct Aim<'a> {
 
 impl<'a> Aim<'a> {
     /// The speed that steps are made to have by playing them quicker or slower, if they are. Who only turns plays them
-    /// as recorded.
+    /// as recorded. Of a path the quickest third counts, as of a recording: around a corner and up to its end the body
+    /// goes as fast as before, and only the straight way gets short.
     pub fn speed(&self) -> Option<(f64, &'a Speeds)> {
-        let wanted = self.wish.path.map_or(self.wish.speed, |path| path[2].0);
-        let speed = real::hypot(wanted.x(), wanted.z());
+        let path = self.wish.path.map_or(0., |[a, b, c]| quickest([Vec3::ZERO, a.0, b.0, c.0]));
+        let speed = path.max(real::hypot(self.wish.speed.x(), self.wish.speed.z()));
         self.speeds.filter(|_| speed >= 0.05).map(|speeds| (speed, speeds))
     }
 
@@ -94,10 +95,14 @@ impl Speeds {
 /// The speed of the quickest third of the second after a row. With the mean of the second a run that comes to a stop, or
 /// a start from a stand, would count as a walk, and its legs would run in a hurry.
 fn own(set: &Motions, i: usize) -> f32 {
-    let at = [0., 10., 20., 30.].map(|rows| set.later(i, rows).0);
+    quickest([0., 10., 20., 30.].map(|rows| set.later(i, rows).0)) as f32
+}
+
+/// The speed of the quickest third of a second, between four places over the ground.
+fn quickest(at: [Vec3; 4]) -> f64 {
     let third = |k: usize| real::hypot((at[k + 1].x - at[k].x).into(), (at[k + 1].z - at[k].z).into());
     // To the millimetre. Else noise in the places hurries a step a little that goes just as fast as the wish.
-    ((3000. * third(0).max(third(1)).max(third(2))).round() / 1000.) as f32
+    (3000. * third(0).max(third(1)).max(third(2))).round() / 1000.
 }
 
 impl Span {

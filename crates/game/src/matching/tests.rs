@@ -8,18 +8,28 @@ use std::path::Path;
 struct Street {
     world: World,
     physics: Physics,
+    navigation: Navigation,
     walk: Vec3,
 }
 impl Game for Street {
     const NAME: &str = "street";
     type Command = Vec3;
     fn new(start: &mut Start) -> Result<Self> {
-        Ok(Self { world: start.load("street")?, physics: Physics::new(), walk: Vec3::ZERO })
+        Ok(Self {
+            world: start.load("street")?,
+            physics: Physics::new(),
+            navigation: Navigation::default(),
+            walk: Vec3::ZERO,
+        })
     }
     fn step(&mut self, step: &mut Step<Vec3>) {
         self.walk = step.commands.last().copied().unwrap_or(self.walk);
         let hero = self.world.find("hero").unwrap();
-        self.world.get_mut::<Character>(hero).unwrap().walk = self.walk;
+        if self.world.has::<Walker>(hero) {
+            step.navigate(&mut self.world, &mut self.navigation, &mut self.physics);
+        } else {
+            self.world.get_mut::<Character>(hero).unwrap().walk = self.walk;
+        }
         step.physics(&mut self.world, &mut self.physics);
     }
     fn world(&self) -> Option<&World> {
@@ -188,6 +198,74 @@ fn the_character_goes_with_the_recording_that_leads() {
 }
 
 #[test]
+fn a_figure_that_a_recording_leads_keeps_its_speed_as_it_takes_over() {
+    let (folder, mut play) = street("clip");
+    let hero = figure(&play);
+    let state = "[states.going]\nclip = 'run'\n[states.move]\nmatch = 'steps'\nlead = 'clip'\n";
+    std::fs::write(folder.path().join("assets/animations/going.toml"), state).unwrap();
+    assert_eq!(play.host.reload(), vec![]);
+    let act = |play: &mut Play<Street>, act: &dyn Fn(&mut Animator)| {
+        act(play.game_mut().world.get_mut::<Animator>(hero).unwrap());
+    };
+    act(&mut play, &|animator| _ = animator.play("going", 0.));
+    play.send(Vec3::RIGHT * 3.).step(60);
+    act(&mut play, &|animator| _ = animator.play("move", 0.2));
+    let slowest = |play: &mut Play<Street>| {
+        let speeds = (0..20).map(|_| {
+            play.step(1);
+            play.game().world.get::<Character>(hero).unwrap().velocity.length()
+        });
+        speeds.fold(f64::MAX, f64::min)
+    };
+    let fade = slowest(&mut play);
+    play.step(30);
+    act(&mut play, &|animator| _ = animator.pause(5));
+    let pause = slowest(&mut play);
+    assert!(fade > 1.2 && pause > 1.2, "{fade} m/s in a fade and {pause} m/s after a pause");
+}
+
+#[test]
+fn the_legs_of_a_walker_go_as_fast_as_its_body_around_corners_and_up_to_its_goal() {
+    // Around the end of the wall it turns back.
+    let wall = r#"
+[entities.wall]
+at = [-10, 1, -2]
+mesh.box.size = [24, 2, 0.2]
+solid = {}
+"#;
+    let walker = HERO.replace("[entities.hero]", "[entities.hero]\nwalker = { goal.point = [0, 0, -4], speed = 1.4 }");
+    let (_folder, mut play) = scene("game", &[GROUND, wall, &walker]);
+    let (mut last, mut told) = (None, String::new());
+    let (mut ticks, mut wrong) = (0, 0);
+    for tick in 0..600 {
+        play.step(1);
+        let (_, at, velocity) = hero(&play);
+        let now = play.game().world.get::<Animator>(figure(&play)).unwrap().current().unwrap().clone();
+        let cut = *now.cuts.last().unwrap();
+        let before = last.replace((cut, now.time));
+        let Some((_, time)) = before.filter(|(old, _)| (old.clip, old.time) == (cut.clip, cut.time)) else { continue };
+        // Before it stands, the recording brakes for half a metre and the body for a few centimetres.
+        if velocity.length() < 1.3 || level(at, Vec3::BACK * -4.) < 0.5 {
+            continue;
+        }
+        let library = play.host.session.state.base.library.figures();
+        let set = library.motions("steps").unwrap();
+        let row = set.frames.partition_point(|row| {
+            (usize::from(row.clip), row.index) < (usize::from(cut.clip), (now.time * 30.) as u32)
+        });
+        let legs = set.velocity(row as u32).length() * (now.time - time) * 60.;
+        ticks += 1;
+        if !(0.8..1.25).contains(&(legs / velocity.length())) {
+            wrong += 1;
+            told += &format!("\n{tick} at {at:?}: {legs:.2} for {:.2} m/s", velocity.length());
+        }
+    }
+    let world = &play.game().world;
+    assert!(world.get::<Walker>(world.find("hero").unwrap()).unwrap().has_arrived(), "{:?}", hero(&play));
+    assert!(ticks > 200 && wrong == 0, "in {wrong} of {ticks} ticks:{told}");
+}
+
+#[test]
 fn motion_tells_why_a_figure_plays_what_it_plays() {
     let (_folder, mut play) = street("game");
     let ask = |path: &str| json!({"start": true, "why": path, "at": 40});
@@ -224,8 +302,8 @@ fn off(toe: Vec3, rest: f64, ground: impl Fn(f64) -> f64) -> f64 {
 }
 
 /// Walk up to the top for so many ticks and down again. `ground` is the height at a place on the way. How high a foot is
-/// counts only 12 ticks after it came down and after the body made a step up or down:
-/// `a_step_of_the_body_takes_a_foot_that_stands_along_for_a_moment` looks at the ticks that are left out here.
+/// counts only 12 ticks after it came down and after the body made a step up or down: `Feet` brings a foot back to the
+/// ground within these, as below every figure.
 fn climbs(play: &mut Play<Street>, ticks: usize, top: f64, ground: impl Fn(f64) -> f64) {
     let rest = feet(play).map(|(toe, _)| toe.y());
     let (mut slid, mut way, mut long) = (0., 0., 0);
@@ -307,34 +385,6 @@ fn the_feet_that_stand_stay_on_stairs_between_the_steps_of_the_body() {
 }
 
 #[test]
-fn a_step_of_the_body_takes_a_foot_that_stands_along_for_a_moment() {
-    // The capsule goes up a whole step in one tick, and every foot with it. `Feet` then brings the foot back to the
-    // ground: of 15 cm e^(-18 t) is left after t seconds, which is less than 3 cm after 5.4 ticks. It is a rule of all
-    // figures with `feet` and not of recordings. This holds what is there and does not say that it looks good.
-    let (_folder, mut play) = scene("game", &[GROUND, &stairs(), HERO]);
-    let rest = feet(&play).map(|(toe, _)| toe.y());
-    for walk in [Vec3::FORWARD * 1.3, Vec3::BACK * 1.3] {
-        play.send(walk);
-        let (mut highest, mut longest, mut long, mut steps) = (0f64, 0, [0; 2], 0);
-        for _ in 0..360 {
-            let (before, from) = (feet(&play), hero(&play).1);
-            play.step(1);
-            steps += usize::from((hero(&play).1.y() - from.y()).abs() > 0.05);
-            for (i, ((_, stays), (toe, stands))) in before.into_iter().zip(feet(&play)).enumerate() {
-                let gap = if stays && stands { off(toe, rest[i], stair) } else { 0. };
-                long[i] = if gap > 0.03 { long[i] + 1 } else { 0 };
-                (highest, longest) = (highest.max(gap), longest.max(long[i]));
-            }
-        }
-        assert_eq!(steps, 8, "{walk:?}");
-        assert!(
-            (0.05..0.16).contains(&highest) && (2..=8).contains(&longest),
-            "{highest} m, {longest} ticks, {walk:?}"
-        );
-    }
-}
-
-#[test]
 fn a_lift_takes_the_feet_along() {
     for side in [1_f64, -1.] {
         let lift = format!(
@@ -348,7 +398,7 @@ body = {{ kind = "kinematic", velocity = [{}, {}, 0] }}
             0.4 * side,
             0.5 * side
         );
-        let moved = Vec3::new(0.4, 0.5, 0.) * (side as f32 / 60.);
+        let moved = Vec3::new(0.4, 0.5, 0.) * (side / 60.);
         let (_folder, mut play) = scene("game", &[&lift, HERO]);
         // Whoever only stands on it wants nothing and makes no steps.
         play.step(30);

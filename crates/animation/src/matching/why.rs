@@ -162,9 +162,11 @@ fn playing<'a>(machine: &'a Machine, animator: &Animator) -> Option<(&'a Matched
     Some((matched, set, [sequence.pace(set, cut.time, playing.time), sequence.row(playing.time)]))
 }
 
-/// Which feet stand at this moment of the recording, if a recording is played.
+/// Which feet stand at this moment of the recording, if the game moves a figure that plays one. Where the recording
+/// moves it the feet are in place already.
 pub(crate) fn planted(machine: &Machine, animator: &Animator) -> Option<[bool; 2]> {
-    playing(machine, animator).map(|(_, set, [_, row])| set.frames[row].planted)
+    let (_, set, [_, row]) = playing(machine, animator).filter(|(matched, ..)| matched.lead == Lead::Game)?;
+    Some(set.frames[row].planted)
 }
 
 /// Whether a recording moves the figure over the ground.
@@ -174,7 +176,8 @@ pub(crate) fn leads(machine: &Machine, animator: &Animator) -> bool {
 
 impl Library {
     /// How fast the last step of a recording that leads this figure went over the ground, in metres per second in
-    /// the world. `None` where the game leads. A body has this speed to stay below its figure.
+    /// the world, as far as the figure shows it already in a fade. `None` where the game leads. A body has this speed to
+    /// stay below its figure.
     pub fn led(&self, world: &World, entity: Entity) -> Option<Vec3> {
         let animator = world.get::<Animator>(entity)?;
         let machine = self.machine(&animator.model, &animator.graph).ok()?;

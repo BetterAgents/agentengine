@@ -163,6 +163,9 @@ pub(super) fn step_with_suspended(
         }
         let entity = if world.has::<Character>(entity) { Some(entity) } else { world.parent(entity) };
         if let Some((entity, character)) = entity.and_then(|entity| Some((entity, world.get::<Character>(entity)?))) {
+            // What still fades out below the recording goes as it is asked to.
+            let fades = 1. - animator.current().map_or(1., |playing| playing.weight);
+            let led = led.map(|led| led + character.walk * fades);
             before.push((entity, character.clone(), part, led, animator.paused > 0));
         }
     }

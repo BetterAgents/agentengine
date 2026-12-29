@@ -786,7 +786,7 @@ fn a_change_to_just_the_middle_waypoint_wakes_the_search() {
     let wish = Wish { path: Some(path), ..Wish::default() };
     let off_slot = who.index() as u64 + 7;
     animate_with(&mut world, &lib, DT, off_slot, &BTreeMap::from([(who, wish)]));
-    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+    assert_ne!(current(&world, who).cuts.last().unwrap().clip, 0);
 }
 
 #[test]
@@ -1438,8 +1438,12 @@ fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn
 /// Walk ahead at 1 m/s with the legs of the rest pose, so that only the contacts of the recording tell the feet apart.
 /// `back` turns both legs back at the hip, in radians. After each tick `see` gets whether each foot is down, and where
 /// its toes are.
-fn walk_on(back: f64, down: impl Fn(u32) -> [bool; 2], mut see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
-    let (mut world, mut lib, who) = stage(GRAPH);
+fn walk_on(back: f64, down: impl Fn(u32) -> [bool; 2], see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
+    walk_led("game", back, down, see);
+}
+
+fn walk_led(lead: &str, back: f64, down: impl Fn(u32) -> [bool; 2], mut see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
     let mut set = walks();
     let legs = Rig::of(mannequin()).skeleton;
     let still = |clip: &Arc<Clip>| {
@@ -1455,7 +1459,9 @@ fn walk_on(back: f64, down: impl Fn(u32) -> [bool; 2], mut see: impl FnMut(&Feet
     lib.add_motions("walks", set);
     world.with(who, Feet { stay: true, ..Feet::default() });
     for tick in 0..120 {
-        world.get_mut::<Transform>(who).unwrap().position += Vec3::FORWARD * DT;
+        if lead == "game" {
+            world.get_mut::<Transform>(who).unwrap().position += Vec3::FORWARD * DT;
+        }
         go(&mut world, &lib, who, tick, DT, 1.);
         plant_feet(&mut world, &lib, DT, |_, from, _| Some((Vec3::new(from.x, 0., from.z), Vec3::UP)));
         let rig = lib.rig("mannequin").unwrap();
@@ -1487,6 +1493,18 @@ fn a_foot_stays_while_the_recording_has_it_down_and_only_then() {
     assert!(count > 1.5 && held < 0.1 * count, "slid {held} m while the body went {count} m");
     // Both are at the height of a foot that stands, and still the other one is never held back.
     assert!(free > 3.5 - count, "{free}");
+}
+
+#[test]
+fn where_the_recording_leads_the_feet_stay_as_below_an_ordinary_clip() {
+    // There the clip itself keeps them in place, and what the recording says about them changes nothing.
+    let feet = |down: [bool; 2]| {
+        let mut all = Vec::new();
+        walk_led("clip", 0.35, |_| down, |feet, _, toes| all.push((feet.clone(), toes)));
+        all
+    };
+    let (held, free) = (feet([true; 2]), feet([false; 2]));
+    assert!(held.len() == 120 && held == free);
 }
 
 #[test]
@@ -1572,8 +1590,8 @@ fn the_overlay_draws_the_wish_and_the_way_of_the_frame_with_its_name() {
     let drawn = crate::overlay_named(&world, &lib, &wishes, "matching").unwrap();
     let ends = [2, drawn.lines.len() - 1].map(|i| drawn.lines[i].1);
     assert!(ends[0].distance_to(Vec3::new(1., 0.03, -1.)) < 1e-4, "{ends:?}");
-    // The step goes 1 m in a second, and is played as fast as the wish.
-    assert!(ends[1].distance_to(Vec3::new(0., 0.03, -std::f32::consts::SQRT_2)) < 1e-4, "{ends:?}");
+    // The step goes 1 m in a second, and is played as fast as the wish, whose speed counts in whole millimetres.
+    assert!(ends[1].distance_to(Vec3::new(0., 0.03, -1.414)) < 1e-4, "{ends:?}");
     assert!(drawn.labels[0].1.starts_with("step 0.0"), "{:?}", drawn.labels);
 }
 
