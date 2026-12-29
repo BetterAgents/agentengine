@@ -163,7 +163,7 @@ impl Slot {
         }
         if stream.cells.is_some() {
             self.pass.batch.cells.clone_from(&stream.cells);
-            self.pass.batch.update_panels(scene, &view.environment);
+            self.pass.batch.update_panels(scene, view);
         }
         true
     }
@@ -559,6 +559,9 @@ impl Renderer {
     }
     fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
+        if view.environment.rays.is_some_and(|r| r.probes) && view.environment.probes.is_some() {
+            self.baker.trace_programs(gpu, &self.resources);
+        }
         self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
         let quality = self.view_quality(view);
         let window = matches!(view.target, Target::Window);
@@ -721,6 +724,11 @@ impl Renderer {
         let r = &mut self.resources;
         r.programs.anticipate(gpu, &r.shaders, shader)
     }
+    #[cfg(test)]
+    pub(in crate::renderer) fn probe_words(&self) -> Option<(&wgpu::Texture, &wgpu::Texture)> {
+        self.baker.words()
+    }
+
     /// Prepare ray queries explicitly when no scene is available to load yet.
     /// A device without rays keeps drawing. See [`Self::ray_report`] after recording.
     pub fn prepare_rays(&mut self, gpu: &Gpu) {
@@ -749,6 +757,7 @@ impl Renderer {
         if view.environment.rays.is_some() {
             r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
             self.slots[i].pass.load_rays(gpu, &mut r.rays, view)?;
+            self.baker.prepare_trace(gpu, r, scene, view, self.slots[i].pass.quality);
         }
         self.slots[i].pass.load_mirrors(gpu, scene, view, r)?;
         self.slots[i].loaded = true;
@@ -771,6 +780,11 @@ impl Renderer {
         self.baker.prepare_live(gpu, r, live)?;
         if sets.iter().any(|(_, set)| set.scenes.iter().any(|(_, view)| view.environment.rays.is_some())) {
             self.prepare_rays(gpu);
+            for (quality, set) in &sets {
+                for (scene, view) in &set.scenes {
+                    self.baker.prepare_trace(gpu, &mut self.resources, scene, view, *quality);
+                }
+            }
         }
         // Warm common compute pipelines even if the registry has no nodes yet.
         self.load(gpu, &Scene::new(), &View::default())
@@ -789,6 +803,7 @@ impl Renderer {
             + pages.skins.pipelines()
             + usize::from(pages.place_copies.is_some())
             + usize::from(self.ray_layout().is_some())
+            + self.baker.trace_pipelines()
     }
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;

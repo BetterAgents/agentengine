@@ -2,6 +2,7 @@
 //! belong to the view, just like the rest of a picture waiting for submission.
 mod mesh;
 mod paint;
+pub(super) mod probes;
 mod scene;
 mod select;
 mod show;
@@ -56,6 +57,8 @@ pub(super) struct Source<'a> {
     pub materials: &'a Materials,
     /// Distance selection in scene axes relative to batch.origin.
     pub eye: [f64; 3],
+    /// Match the material transfer of the drawn probe baker.
+    pub probes: bool,
     pub overlay: Option<(&'a View, [u32; 2])>,
 }
 
@@ -184,6 +187,7 @@ impl ScenePass {
                 batch: &self.batch,
                 materials: &self.materials,
                 eye: camera.pose.origin,
+                probes: false,
                 overlay: cache.show.then_some((&camera, size)),
             };
             cache.trace(gpu, graph, source, previous, &mut report)

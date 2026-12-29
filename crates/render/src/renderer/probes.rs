@@ -18,10 +18,12 @@ mod file;
 mod panels;
 mod shade;
 mod still;
+mod visible;
 use bake::{From, Going, Set, Tools, live};
 pub(super) use panels::Panels;
 use shade::Shade;
 pub(super) use still::{Name, Names, Still, counts, hash};
+pub(super) use visible::{Input, Visible};
 
 /// Texels along a side of the six pictures of a probe, as in `include/probes.wgsl`.
 const SIDE: u32 = 16;
@@ -584,11 +586,19 @@ pub struct ProbeReport {
     pub probes: Vec<ProbeSeen>,
     /// Points in the grids and how many of them are inside a solid.
     pub points: usize,
+    /// A counts-only report includes the boxes. An inspection also counts
+    /// homes inside current ray geometry, which are known only on the GPU.
     pub inside: usize,
     /// Moving boxes in this view. Each grid uses the nearest 32.
     pub blockers: usize,
-    /// Rays per point for visibility and direct light, or zero without moving boxes.
+    /// Directions per point used for visibility and direct light. Zero for the drawn bake.
     pub rays: u32,
+    /// The last submitted ray scene used by this light, if any.
+    pub ray_revision: Option<u64>,
+    /// Primary queries made for this picture. Zero on reuse and fallback.
+    pub ray_queries: u64,
+    /// Why this picture used the drawn bake despite having a ray scene.
+    pub ray_fault: Option<Fault>,
     /// Rays per point on each of the three later bounces.
     pub bounce_rays: u32,
     /// Live updates since the start, and whether this picture needed one.
@@ -630,6 +640,7 @@ pub(super) struct Baker {
     live_programs: Option<live::Programs>,
     wants_live: bool,
     live: Option<Box<live::State>>,
+    tracer: bake::current::Tracer,
     live_updates: u64,
     live_changed: bool,
     /// Draw the probe overlay before submitting the view.
@@ -690,6 +701,7 @@ impl Baker {
         cache: &mut Resources,
     ) -> Result<()> {
         let env = pass.batch.panels.light(&view.environment, pass.batch.cells.is_some())?;
+        let scene = Input { scene, visible: pass.batch.probe_input.as_deref() };
         let from = &From { scene, env: &env, wanted, pass };
         let moving = from.env.blockers.as_ref().is_some_and(|boxes| !boxes.is_empty());
         if moving {
@@ -697,6 +709,24 @@ impl Baker {
         }
         self.sky = view.environment.probe_sky.clamp(0., 1.);
         self.local_only = view.environment.local_probes || self.sky > 0.;
+        self.live_changed = false;
+        if self.trace(gpu, graph, from, cache)? {
+            return Ok(());
+        }
+        self.stop_trace();
+        let still = self.authored(gpu, from, cache)?;
+        if moving {
+            self.moving(gpu, graph, from, &still.lamps, cache, None)
+        } else {
+            if self.live.take().is_some() {
+                self.colors.clear();
+            }
+            self.shine(gpu, from, &still.lamps, cache)
+        }
+    }
+
+    fn authored(&mut self, gpu: &Gpu, from: &From, cache: &mut Resources) -> Result<Still> {
+        let &From { scene, wanted, .. } = from;
         let still = Still::new(scene, wanted);
         (self.nodes, self.unused) = (still.nodes, 0);
         let text = self.tools(gpu, cache)?.text;
@@ -717,15 +747,7 @@ impl Baker {
                 break;
             }
         }
-        self.live_changed = false;
-        if moving {
-            self.moving(gpu, graph, from, &still.lamps, cache)
-        } else {
-            if self.live.take().is_some() {
-                self.colors.clear();
-            }
-            self.shine(gpu, from, &still.lamps, cache)
-        }
+        Ok(still)
     }
 
     /// Another scene stands still now. Take it from the store, or begin to work it out.
@@ -836,12 +858,14 @@ impl Baker {
     pub fn forget(&mut self) {
         (self.tools, self.stamp, self.going) = (None, None, None);
         self.live_programs = None;
+        self.tracer = Default::default();
         self.change(None);
     }
     /// This picture has no probes.
     pub fn rest(&mut self) {
         self.unused = self.unused.saturating_add(1);
         if self.unused == UNUSED {
+            self.stop_trace();
             (self.names, self.stamp, self.going) = (Names::default(), None, None);
             if let Some(bake) = &mut self.bake {
                 bake.set = None;
@@ -851,13 +875,25 @@ impl Baker {
             }
         }
     }
+    #[cfg(test)]
+    pub fn words(&self) -> Option<(&Texture, &Texture)> {
+        let atlas = self.tracer.atlas()?;
+        atlas.revision()?;
+        Some((self.bake.as_ref()?.set.as_ref()?.words(), &atlas.seen))
+    }
+
     pub fn report(&self, individual: bool) -> Option<ProbeReport> {
         let bake = self.bake.as_ref().filter(|_| self.unused == 0)?;
         let live = self.live.as_deref();
-        let places = live.map_or(&bake.places, |live| &live.places);
+        let mut places = live.map_or(bake.places.as_slice(), live::State::known_places);
+        let atlas = self.tracer.atlas().filter(|_| live.is_some_and(live::State::submitted));
         let probes = if individual {
             let light = match live {
-                Some(live) => live.values()?,
+                Some(live) => {
+                    let (light, found) = live.values()?;
+                    places = found;
+                    light
+                }
                 None => &self.light,
             };
             let seen = |((home, place), light): ((V3, &u32), &Light)| ProbeSeen {
@@ -874,9 +910,12 @@ impl Baker {
             inside: places.iter().filter(|&&place| place == NOWHERE).count(),
             blockers: live.map_or(0, |live| live.boxes.len()),
             rays: live.map_or(0, |_| live::rays(bake.plan.count)),
-            bounce_rays: live.map_or(0, |_| live::bounce_rays(bake.plan.count)),
-            updates: self.live_updates,
-            changed: self.live_changed,
+            bounce_rays: live.map_or(0, |live| live.bounce_rays),
+            ray_revision: atlas.and_then(|a| a.revision()),
+            ray_queries: if self.tracer.queried { atlas.map_or(0, |a| a.queries()) } else { 0 },
+            ray_fault: self.tracer.fault.clone(),
+            updates: self.live_updates + self.tracer.completed(),
+            changed: self.live_changed && (self.tracer.atlas().is_none() || atlas.is_some()),
             seconds: bake.seconds,
             lamps: self
                 .colors

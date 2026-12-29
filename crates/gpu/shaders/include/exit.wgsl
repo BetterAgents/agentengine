@@ -58,16 +58,7 @@ fn surface_value(s: SurfaceLight) -> vec4f {
 // where it faces in the world, its own light, and how far away it is, below zero for the back of something solid.
 fn surface_packed(s: SurfaceLight) -> vec4f {
     let normal = mat3_from4(frame.inv_view) * normalize(s.normal);
-    let e = normal.xy / (abs(normal.x) + abs(normal.y) + abs(normal.z));
-    let folded = (1.0 - abs(e.yx)) * select(vec2f(-1.0), vec2f(1.0), e >= vec2f(0.0));
-    let facing = vec2u(saturate(select(folded, e, normal.z >= 0.0) * 0.5 + 0.5) * 4095.0 + 0.5);
-    // Whoever takes no light throws none back.
-    let takes_light = any(s.emission != s.albedo);
-    let color = vec3u(sqrt(saturate(select(vec3f(0.0), s.albedo, takes_light))) * 255.0 + 0.5);
-    let glow = max(s.emission, vec3f(0.0));
-    let most = max(max(glow.r, glow.g), max(glow.b, 1e-6));
-    let power = clamp(floor(log2(most)) + 27.0, 0.0, 62.0);
-    let light = vec3u(min(glow * exp2(32.0 - power), vec3f(63.0)));
+#include "probe_word.wgsl"
     let is_back = !FRONT_FACING && (SURFACE_PASS & 2u) == 0u;
     if (SURFACE_PASS & 32u) != 0u {
         // Each component is an integer that fits in a float. Keep two bytes of normal
