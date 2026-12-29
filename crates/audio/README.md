@@ -48,11 +48,10 @@ listener transforms. The simulation has no audio dependency.
 - `Player.air` sets the initial sound. Call `Playback::set_air` each picture without a command. `Air.rooms` sends a
   share to each room. `Air::behind(wall)` sets gain and cutoff together. `Air.from` replaces a spatial player's
   position. `Air.pitch` multiplies its pitch by 0.5 to 2 and glides over 1024 frames.
-- `Player.at` begins a play at a `Moment`, when another player reaches a point in
-  its source. `stop_at` ends several there, to the sample. `Player.after` adds up
-  to ten seconds after the moment. Pause freezes that delay. The countdown for
-  `stop_after(id, delay, fade)` continues during pause. `stop(id)` cancels the wait.
-  `Player.glide` sets the duration of a volume change.
+- `Player.at` begins a play at a `Moment`, when another player reaches a point in its source. `stop_at` ends several
+  there, to the sample. `Player.after` adds up to ten seconds after the moment. Pause freezes that delay. The countdown
+  for `stop_after(id, delay, fade)` continues during pause. `stop(id)` cancels the wait. `Player.glide` sets the
+  duration of a volume change.
 - `live(rate, seconds)` returns a mono input and a source. Gaps fade over 5 ms.
   `push` returns the accepted prefix and `waiting` counts queued samples. For
   speech, if the ring fills, call `clear()` and retry the newest packet. Also
