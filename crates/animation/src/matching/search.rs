@@ -99,14 +99,43 @@ impl Motions {
         let best = self.search(query, current)?;
         let end = current.and_then(|i| self.frames.get(i as usize)).is_some_and(|f| f.last);
         if (end || stop) && !self.room(best as usize) && !self.still(best as usize) {
-            // A short stand can hold through the entire tail. When a step was
-            // requested, keep it playable even if it is the only moving row.
-            let moving = !stop && self.moves(best as usize);
-            return self
-                .nearest(query, current, |i| self.room(i) && (!moving || self.moves(i)) || stop && self.still(i))
-                .or(Some(best));
+            return self.nearest(query, current, self.alternative(best as usize, stop)).or(Some(best));
         }
         Some(best)
+    }
+
+    /// A longer run can replace a step only when it makes progress the same way.
+    /// The six offset lanes share a scale. Subtract the origin in those units
+    /// before comparing directions, as a set may contain mostly forward motion.
+    pub(super) fn alternative(&self, best: usize, stop: bool) -> impl Fn(usize) -> bool + '_ {
+        let moving = !stop && self.moves(best);
+        // A turn in place has no offset. Keep the sign of the turn instead.
+        let turn = |i: usize| {
+            let a = &self.frames[i];
+            self.frames.get(i + ROWS).filter(|b| b.clip == a.clip && b.root == a.root).map_or(0., |b| b.yaw - a.yaw)
+        };
+        let yaw = turn(best);
+        let zero: [i32; 6] = std::array::from_fn(|k| {
+            let [mean, scale] = self.scale[15 + k];
+            i32::from((-UNIT * mean / scale).round() as i16)
+        });
+        let path =
+            move |i: usize| -> [i32; 6] { std::array::from_fn(|k| i32::from(self.features[i][15 + k]) - zero[k]) };
+        let step = path(best);
+        move |i| {
+            if !self.room(i) {
+                return stop && self.still(i);
+            }
+            if !moving {
+                return true;
+            }
+            if yaw != 0. {
+                return yaw * turn(i) > 0.;
+            }
+            self.moves(i)
+                && (step == [0; 6]
+                    || step.into_iter().zip(path(i)).map(|(a, b)| i64::from(a) * i64::from(b)).sum::<i64>() > 0)
+        }
     }
 
     /// A recorded stop can use the remainder of the clip. A turn in place or

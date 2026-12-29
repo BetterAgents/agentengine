@@ -20,7 +20,8 @@ pub(super) struct Sequence {
     clip: Arc<Clip>,
     start: usize,
     count: usize,
-    rest: Option<usize>,
+    anchor: Option<usize>,
+    short: bool,
     stances: Vec<(f64, usize)>,
     support: [f64; 2],
 }
@@ -77,8 +78,18 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
             }
             stances.push((0.5 * (2 * c + width) as f64 / HZ, to));
         }
-        let rest = rows.iter().rposition(|f| !f.last).map(|i| start + i).filter(|&i| set.still(i));
-        sequences.push(Sequence { clip, start, count, rest, stances, support: support.map(|i| i as f64 / HZ) });
+        // A take with less than a second of searchable rows cannot play
+        // even its first prediction without entering the tail.
+        let last = rows.iter().rposition(|f| !f.last);
+        let short = last.is_some_and(|i| i < HZ as usize);
+        let anchor = last.map(|i| start + i).filter(|&i| short || set.still(i));
+        let mut support = support.map(|i| i as f64 / HZ);
+        // Only extrapolate the cadence into the outer half stances when a
+        // whole stride was observed. A lone transfer accounts for half a stride.
+        if let [(a, _), (b, _)] = *stances {
+            support = [a, b];
+        }
+        sequences.push(Sequence { clip, start, count, anchor, short, stances, support });
         start += count;
     }
     if start != set.frames.len() {
@@ -281,28 +292,36 @@ pub(crate) fn step(
     } else {
         time.tick
     };
-    let due = changed(playing, &wish) || tick % EVERY == time.entity.index() as u64 % EVERY;
+    let new_wish = changed(playing, &wish);
+    let due = new_wish || tick % EVERY == time.entity.index() as u64 % EVERY;
     let once = playing.once || matched.once;
-    // The tail cannot win a search, but a stop already playing there can finish
-    // its gesture. Ask on schedule and on changed wishes, and cut at the real end.
-    let resting = playing.cuts.last().and_then(|cut| {
+    // Never select a tail row. While its anchor is still playing, use the
+    // actual pose for the query and discount the anchor for continuity.
+    let anchor = playing.cuts.last().and_then(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
         sequence
-            .rest
+            .anchor
             .filter(|&at| current.is_some_and(|i| i >= at) && cut.time + cut.since < f64::from(sequence.clip.length))
     });
     let mut switched = false;
-    if current.is_none_or(|i| !once && (due || (set.frames[i].last && resting.is_none()))) {
-        let row = current.map(|i| i as u32);
-        let query = set.query(row, &wish);
-        let stop = wish.stops();
-        let next = if resting.is_some() && !stop {
-            // There is no forced exit. A changed wish may start even a very short move.
-            set.search(&query, row)
-        } else {
-            set.choose(&query, row, stop)
+    if current.is_none_or(|i| !once && (due || (set.frames[i].last && anchor.is_none()))) {
+        let query = set.query(current.map(|i| i as u32), &wish);
+        let seed = anchor.or(current).map(|i| i as u32);
+        let next = set.choose(&query, seed, wish.stops());
+        // A short take can begin with a wait. Rewinding on each search
+        // would erase the step it predicted. Other takes and new wishes
+        // can still replace it immediately.
+        let replay = |next: u32| {
+            !new_wish
+                && playing.cuts.last().is_some_and(|cut| {
+                    let take = &matched.clips[usize::from(cut.clip)];
+                    take.short
+                        && cut.since < 1.
+                        && cut.time + cut.since < f64::from(take.clip.length)
+                        && (take.start..=take.row(cut.time + cut.since)).contains(&(next as usize))
+                })
         };
-        if let Some(next) = next.filter(|&next| Some(next) != row && Some(next as usize) != resting) {
+        if let Some(next) = next.filter(|&next| Some(next) != seed && !replay(next)) {
             push(&mut playing.cuts, &set.frames[next as usize], |cut| {
                 let mut pose = machine.rig.skeleton.rest.clone();
                 matched.clips[usize::from(cut.clip)].clip.sample(cut.time as f32, &mut pose);

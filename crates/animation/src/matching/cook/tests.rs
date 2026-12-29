@@ -45,6 +45,37 @@ fn figure(table: &str) -> Result<(Vec<u8>, String)> {
 }
 
 #[test]
+fn a_short_take_can_start_moving_after_its_last_searchable_frame() {
+    use crate::{Animator, Library, Wish, animate_with};
+    use agentengine_world::{Transform, World};
+    use std::collections::BTreeMap;
+
+    for frames in 33..=62 {
+        let text = recording(frames, |i| (0., -4. * i.saturating_sub(7) as f32, 0.));
+        let (bytes, _) = bvh(&text, "").unwrap();
+        let set = Motions::read("steps", &bytes).unwrap();
+        assert_eq!(set.frames.iter().filter(|row| !row.last).count(), frames - 32);
+        let path = [10, 20, 30].map(|i| (set.frames[i].root, 0.));
+        let wish = Wish { path: Some(path), ..Wish::default() };
+        let first = set.search(&set.query(None, &wish), None).unwrap() as usize;
+        let expected = set.frames[first + 30].root - set.frames[first].root;
+        assert!(expected.length() > 0.8, "{frames} frames start at {first} with {expected:?}");
+        let mut lib = Library::with_mannequin();
+        lib.add_motions("steps", set);
+        lib.add_graph("person", "person.toml", "[states.move]\nmatch = 'steps'\nlead = 'clip'").unwrap();
+        let mut world = World::new();
+        let who = world.spawn("walker");
+        world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
+        let wishes = BTreeMap::from([(who, wish)]);
+        for tick in 0..60 {
+            animate_with(&mut world, &lib, 1. / 60., tick, &wishes);
+        }
+        let travelled = world.global(who).origin;
+        assert!((travelled - expected).length() < 1e-4, "{frames} frames: {travelled:?} vs {expected:?}");
+    }
+}
+
+#[test]
 fn recording_is_in_place_and_the_file_repeats() {
     let text = walk();
     let cooked = bvh(&text, "mirror = true").unwrap();

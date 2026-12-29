@@ -643,8 +643,11 @@ impl Slot<'_> {
                 continue;
             }
             let Some(index) = machine.find(name) else {
-                *told.problem = format!("there is no state or clip `{name}`: {}", machine.advice(name));
-                break;
+                if told.problem.is_empty() {
+                    *told.problem = format!("there is no state or clip `{name}`: {}", machine.advice(name));
+                }
+                // An outgoing state may have disappeared in the same edit that changed the incoming one.
+                continue;
             };
             if !playing.cuts.is_empty() && machine.states[index].matching.is_none() {
                 // A reloaded graph kept the state name but replaced its matching table with ordinary clips.

@@ -469,6 +469,23 @@ fn a_reloaded_ordinary_clip_does_not_inherit_a_heading_or_path_identity() {
 }
 
 #[test]
+fn a_missing_state_during_a_fade_does_not_hide_a_replaced_match() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}[states.old]\nclip = 'idle'"));
+    world.get_mut::<Animator>(who).unwrap().play("old", 0.);
+    go(&mut world, &lib, who, 0, DT, 0.);
+    world.get_mut::<Animator>(who).unwrap().play("move", 2. * DT);
+    let wish = Wish { heading: std::f64::consts::FRAC_PI_2, ..Wish::default() };
+    animate_with(&mut world, &lib, DT, 1, &BTreeMap::from([(who, wish)]));
+    assert_ne!(current(&world, who).warp, 0.);
+    lib.add_graph("person", "person.toml", "[states.move]\nclip = 'idle'").unwrap();
+    animate_at(&mut world, &lib, DT, 2);
+    let played = current(&world, who);
+    assert_eq!((played.warp, played.at), (0., [0.; 2]));
+    assert!(played.cuts.is_empty());
+    assert!(world.get::<Animator>(who).unwrap().problem.contains("old"));
+}
+
+#[test]
 fn only_a_new_contact_sounds_on_a_cut_and_only_the_recorded_delta_moves_the_figure() {
     let (mut world, lib, who) = stage(&format!("{GRAPH}lead = 'clip'"));
     let fired = |world: &World| world.get::<Animator>(who).unwrap().fired.clone();
@@ -537,6 +554,7 @@ fn a_short_transfer_does_not_keep_the_layer_stepping_in_a_long_hold() {
         }
         lib.add_motions("walks", set);
         go(&mut world, &lib, who, 1, 0.1, 0.);
+        assert_eq!(world.get::<Animator>(who).unwrap().fired, ["footstep"], "both {both}");
         let phase = current(&world, who).phase;
         for tick in 2..=120 {
             go(&mut world, &lib, who, tick, DT, 0.);
@@ -608,6 +626,30 @@ fn a_long_stand_cannot_interrupt_the_only_moving_step() {
 }
 
 #[test]
+fn a_long_backward_clip_cannot_replace_a_short_forward_step() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n"));
+    let mut set = short_step();
+    let original = walks();
+    set.clips.push(original.clips[2].clone());
+    for (mut frame, mut row) in original.frames.into_iter().zip(original.features).skip(242) {
+        frame.root.x = -frame.root.x;
+        for lane in [16, 18, 20] {
+            row[lane] = -row[lane];
+        }
+        set.frames.push(frame);
+        set.features.push(row);
+    }
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let start = who.index() as u64 + 6;
+    for tick in start..start + 60 {
+        go(&mut world, &lib, who, tick, DT, 1.);
+    }
+    let place = world.global(who).origin;
+    assert!((place - Vec3::FORWARD).length() < 1e-4, "{place:?}");
+}
+
+#[test]
 fn a_forced_turn_can_repeat_or_yield_to_a_longer_turn() {
     let mut set = short_step();
     for row in &mut set.frames[121..] {
@@ -620,6 +662,12 @@ fn a_forced_turn_can_repeat_or_yield_to_a_longer_turn() {
     // Several longer choices now lead into a turn. Prefer the first tie.
     set.frames[6].yaw += 0.1;
     assert_eq!(set.choose(&q, Some(122), false), Some(3));
+    // The only longer turn now leads the other way.
+    let start = set.frames[0].yaw;
+    for row in &mut set.frames[6..121] {
+        row.yaw = start - 0.1;
+    }
+    assert_eq!(set.choose(&q, Some(122), false), Some(121));
 }
 
 #[test]
@@ -663,7 +711,7 @@ fn an_explicit_stop_does_not_repeat_a_short_step_forever() {
 }
 
 #[test]
-fn restarting_the_only_eligible_row_still_lets_the_first_pose_fade() {
+fn playing_past_the_only_eligible_row_still_lets_the_first_pose_fade() {
     let (mut world, mut lib, who) = stage(GRAPH);
     let mut short = short_step();
     // Neither clip has room for a whole search interval. The only moving row must still play.
@@ -687,9 +735,10 @@ fn restarting_the_only_eligible_row_still_lets_the_first_pose_fade() {
     }
     let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
     let x = lib.pose(&world, who).unwrap().bones[hips].position.x;
-    // The hips begin at 0.2 m and move 1/60 m per recorded frame. Neither the old standing
-    // pose nor the remainder of the short clip can have taken over after five half-lives.
-    assert!((0.2..0.24).contains(&x), "{x}");
+    // Half a second into the clip the hips have travelled 25 cm past the 20 cm
+    // initial offset. After five half-lives the correction still accounts for 1/32 of it.
+    assert!((x - (0.45 - 0.2 / 32.)).abs() < 1e-5, "{x}");
+    assert!((current(&world, who).time - 0.5).abs() < 1e-8);
 }
 
 #[test]
@@ -892,6 +941,25 @@ fn the_first_forced_cut_leaves_a_search_interval_to_play() {
         assert!((latest.time - 85. / 30.).abs() < 1e-9);
         assert!((latest.since - (tick + 1 - first) as f64 * DT).abs() < 1e-9);
     }
+}
+
+#[test]
+fn a_stop_keeps_its_discount_while_finishing_the_gesture() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    let mut set = walks();
+    for (frame, row) in set.frames[..121].iter_mut().zip(&mut set.features) {
+        frame.planted = [true; 2];
+        row[0] = i16::from(frame.index != 88);
+    }
+    let at = 88. / 30.;
+    Arc::make_mut(&mut set.clips[0]).events = vec![Event { time: at + 0.25, name: "beat".into() }];
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let first = who.index() as u64 + 6;
+    go(&mut world, &lib, who, first - 1, 0.1, 0.);
+    assert!((current(&world, who).time - 91. / 30.).abs() < 1e-6);
+    go(&mut world, &lib, who, first, 0.2, 0.);
+    assert!(world.get::<Animator>(who).unwrap().has_fired("beat"));
 }
 
 #[test]
