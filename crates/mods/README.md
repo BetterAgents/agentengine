@@ -76,3 +76,7 @@ Rust guests built for `wasm32-unknown-unknown`. Omit the feature flag to test Wa
 The ignored `hundred_changes` test measures the whole host tick with an empty Rust mod and
 100 changed values. In a quiet turn, run
 `cargo test --release -p agentengine-mods --test guest -- --ignored --exact hundred_changes --nocapture`.
+For a breakdown, substitute `hundred_components`. It measures host packing and slot updates,
+then the same prepacked requests with a constant Wasmi reply and with both Rust decoders.
+The ordinary test `numbered_ticks_use_less_fuel_for_identical_packets_and_replies` compares
+fuel and byte-for-byte results without using a clock.

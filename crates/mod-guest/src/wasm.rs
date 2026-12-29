@@ -24,6 +24,7 @@ pub struct Guest<T> {
     buffer: Vec<u8>,
     input: pack::Decoder,
     output: pack::Encoder,
+    numbers: pack::NumericChanges,
     running: Option<Try<T>>,
 }
 
@@ -37,13 +38,38 @@ impl<T: Mod + Default> Guest<T> {
     }
 
     pub fn call(&mut self, what: i32, ptr: i32, len: i32) -> i64 {
+        self.dispatch::<true>(what, ptr, len)
+    }
+
+    // Used by the reference guest to exercise the complete ABI 1 decoder
+    // on exactly the same bytes as the optimized build.
+    pub fn call_full(&mut self, what: i32, ptr: i32, len: i32) -> i64 {
+        self.dispatch::<false>(what, ptr, len)
+    }
+
+    fn dispatch<const NUMBERS: bool>(&mut self, what: i32, ptr: i32, len: i32) -> i64 {
         if ptr != self.buffer.as_ptr() as i32 || len as usize != self.buffer.len() {
             fail("mod_call did not use the buffer returned by mod_space");
         }
-        let value = self.input.decode(&self.buffer).unwrap_or_else(|error| fail(&error.to_string()));
-        let reply = self.run(what, value).unwrap_or_else(|error| fail(&error));
+        let result = if NUMBERS
+            && what == Call::Tick as i32
+            && let Some(running) = &mut self.running
+            && self.numbers.try_apply(&mut self.input, &self.buffer, &mut running.game.reads)
+        {
+            Self::tick(running)
+        } else {
+            let value = self.input.decode(&self.buffer).unwrap_or_else(|error| fail(&error.to_string()));
+            self.run(what, value)
+        };
+        let reply = result.unwrap_or_else(|error| fail(&error));
         self.buffer = self.output.encode(&reply).unwrap_or_else(|error| fail(&error.to_string()));
         ((self.buffer.as_ptr() as i64) << 32) | self.buffer.len() as i64
+    }
+
+    fn tick(running: &mut Try<T>) -> Result<Value, String> {
+        let (acts, kept) = running.run_tick()?;
+        let actions = Value::Array(acts.items.into_iter().map(Act::into_value).collect());
+        Ok(Value::Array(vec![actions, kept]))
     }
 
     fn run(&mut self, what: i32, value: Value) -> Result<Value, String> {
@@ -66,7 +92,7 @@ impl<T: Mod + Default> Guest<T> {
         }
         let running = self.running.as_mut().ok_or("expected begin before the first tick or question")?;
         let [first, second] = fields(value)?;
-        let (answer, kept) = if what == Call::Tick as i32 {
+        if what == Call::Tick as i32 {
             let (Value::Object(changes), Value::Array(removed)) = (first, second) else {
                 return Err("expected changed paths and a list of removed paths".into());
             };
@@ -79,14 +105,13 @@ impl<T: Mod + Default> Guest<T> {
             if reads.len() != before {
                 reads.sort_keys();
             }
-            let (acts, kept) = running.run_tick()?;
-            (Value::Array(acts.items.into_iter().map(Act::into_value).collect()), kept)
+            Self::tick(running)
         } else if what == Call::Answer as i32 {
-            running.run_answer(first.as_str().ok_or("expected a question name")?, second)?
+            let (answer, kept) = running.run_answer(first.as_str().ok_or("expected a question name")?, second)?;
+            Ok(Value::Array(vec![answer, kept]))
         } else {
-            return Err("unknown mod_call number".into());
-        };
-        Ok(Value::Array(vec![answer, kept]))
+            Err("unknown mod_call number".into())
+        }
     }
 }
 

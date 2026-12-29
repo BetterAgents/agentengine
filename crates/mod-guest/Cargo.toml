@@ -25,5 +25,9 @@ name = "empty"
 crate-type = ["cdylib"]
 
 [[example]]
+name = "reference"
+crate-type = ["cdylib"]
+
+[[example]]
 name = "manual"
 crate-type = ["cdylib"]

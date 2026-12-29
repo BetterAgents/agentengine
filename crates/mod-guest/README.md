@@ -87,4 +87,9 @@ Each direction numbers its first 16,384 literals of at most 128 bytes, including
 order. Dictionaries start empty for a new instance and for each independent save. Each packet
 allows 1 MiB on the wire, 1 MiB of expanded text, 65,536 values including keys and depth 64.
 
+For numeric changes to known paths, the host can send tag 7 keys in lexical path order
+with tag 3, 4 or 5 values and an empty removal list. The guest checks the entire packet
+before updating its existing slots. The ordinary decoder accepts the very same bytes.
+No new call, tag or export is needed.
+
 Run `cargo test -p agentengine-mod`. The [counter](examples/counter.rs) also runs in both sandboxes.

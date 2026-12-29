@@ -253,6 +253,9 @@ pub use wasm::Guest;
 #[macro_export]
 macro_rules! export {
     ($program:ty) => {
+        $crate::export!(@entry $program, call);
+    };
+    (@entry $program:ty, $call:ident) => {
         #[cfg(target_arch = "wasm32")]
         const _: () = {
             ::std::thread_local! {
@@ -275,7 +278,7 @@ macro_rules! export {
             #[allow(unsafe_code)]
             #[unsafe(no_mangle)]
             pub extern "C" fn mod_call(what: i32, ptr: i32, len: i32) -> i64 {
-                GUEST.with_borrow_mut(|guest| guest.call(what, ptr, len))
+                GUEST.with_borrow_mut(|guest| guest.$call(what, ptr, len))
             }
         };
     };

@@ -2,13 +2,19 @@
 //! has two, one for each direction, lasting until the instance is replaced.
 
 use crate::{Map, Value};
+use serde_json::Number;
 use std::collections::BTreeMap;
 use std::fmt;
+
+mod numbers;
+pub use numbers::{NumericChanges, same};
 
 /// Limit both the wire size and the expanded UTF-8 in a single value.
 pub const MAX_BYTES: usize = 1024 * 1024;
 /// Maximum independent save, in bytes.
 pub const MAX_KEEP: usize = 64 * 1024;
+/// Maximum paths in one permitted snapshot.
+pub const MAX_READS: usize = 10_000;
 const MAX_NODES: usize = 65_536;
 const MAX_DEPTH: usize = 64;
 const DICTIONARY: usize = 16_384;
@@ -191,19 +197,7 @@ impl Encoder {
         match value {
             Value::Null => out.push(NULL),
             Value::Bool(b) => out.push(if *b { TRUE } else { FALSE }),
-            Value::Number(n) => {
-                if let Some(n) = n.as_u64() {
-                    out.push(POSITIVE);
-                    integer(n, out);
-                } else if let Some(n) = n.as_i64() {
-                    out.push(NEGATIVE);
-                    integer(!n as u64, out);
-                } else {
-                    out.push(FLOAT);
-                    let n = n.as_f64().filter(|x| x.is_finite()).ok_or(Error("expected a finite number"))?;
-                    out.extend_from_slice(&n.to_le_bytes());
-                }
-            }
+            Value::Number(n) => number(n, out)?,
             Value::String(s) => self.text(s, out),
             Value::Array(items) => {
                 out.push(ARRAY);
@@ -242,6 +236,21 @@ impl Encoder {
         integer(s.len() as u64, out);
         out.extend_from_slice(s.as_bytes());
     }
+}
+
+fn number(n: &Number, out: &mut Vec<u8>) -> Result<(), Error> {
+    if let Some(n) = n.as_u64() {
+        out.push(POSITIVE);
+        integer(n, out);
+    } else if let Some(n) = n.as_i64() {
+        out.push(NEGATIVE);
+        integer(!n as u64, out);
+    } else {
+        out.push(FLOAT);
+        let n = n.as_f64().filter(|x| x.is_finite()).ok_or(Error("expected a finite number"))?;
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+    Ok(())
 }
 
 fn integer(mut n: u64, out: &mut Vec<u8>) {
@@ -341,25 +350,28 @@ impl<'a> Reader<'a> {
         }
     }
 
+    fn number(&mut self, tag: u8) -> Result<Number, Error> {
+        match tag {
+            POSITIVE => Ok(Number::from(self.integer()?)),
+            NEGATIVE => {
+                let n = i64::try_from(self.integer()?).map_err(|_| Error("negative number below i64::MIN"))?;
+                Ok(Number::from(!n))
+            }
+            FLOAT => {
+                let bytes = self.take(8)?.try_into().map_err(|_| SHORT_PACKET)?;
+                Number::from_f64(f64::from_le_bytes(bytes)).ok_or(Error("expected a finite number"))
+            }
+            _ => Err(Error("expected a packed number")),
+        }
+    }
+
     fn value(&mut self, depth: usize) -> Result<Value, Error> {
         self.budget.node(depth)?;
         let tag = self.byte()?;
         Ok(match tag {
             NULL => Value::Null,
             FALSE | TRUE => Value::Bool(tag == TRUE),
-            POSITIVE => Value::from(self.integer()?),
-            NEGATIVE => {
-                let n = i64::try_from(self.integer()?).map_err(|_| Error("negative number below i64::MIN"))?;
-                Value::from(!n)
-            }
-            FLOAT => {
-                let bytes = self.take(8)?.try_into().map_err(|_| SHORT_PACKET)?;
-                let n = f64::from_le_bytes(bytes);
-                if !n.is_finite() {
-                    return Err(Error("expected a finite number"));
-                }
-                Value::from(n)
-            }
+            POSITIVE | NEGATIVE | FLOAT => Value::Number(self.number(tag)?),
             TEXT | REPEAT => Value::String(self.text(tag)?),
             ARRAY | OBJECT => {
                 let count = self.size()?;

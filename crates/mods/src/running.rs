@@ -4,7 +4,6 @@
 use crate::{Act, Call, Fault, Instance, Limits, Map, Result, Sandbox, Spent, Value, pack};
 use agentengine_core::closest;
 
-const READS: usize = 10_000;
 const ACTS: usize = 256;
 const STOP: u8 = 60;
 // A recovery shares its input budget with the tick. Leave room for [ {}, [] ].
@@ -38,6 +37,7 @@ pub struct Running {
     snapshot_budget: pack::BeginBudget,
     send: pack::Encoder,
     receive: pack::Decoder,
+    numbers: pack::NumericChanges,
     outcome: Outcome,
     recovery: Option<Recovery>,
     failures: u8,
@@ -64,7 +64,7 @@ fn saved(bytes: &[u8]) -> Result<Value> {
 }
 
 fn snapshot(budget: pack::BeginBudget, reads: &Map<String, Value>) -> Result<pack::BeginBudget> {
-    if reads.len() > READS {
+    if reads.len() > pack::MAX_READS {
         return Err(Fault::new("more than 10000 paths for one mod").fix("narrow the reads in mod.toml"));
     }
     budget.with_reads(reads).map_err(restore_error)
@@ -128,6 +128,7 @@ impl Running {
             snapshot_budget,
             send: pack::Encoder::default(),
             receive: pack::Decoder::default(),
+            numbers: pack::NumericChanges::default(),
             outcome: Outcome::Idle,
             recovery: None,
             failures: 0,
@@ -181,9 +182,19 @@ impl Running {
         self.next()?;
         self.guest.prepare_tick()?;
         let budget = snapshot(self.settings_budget, reads)?;
+        // Recovery has an additional aggregate allowance check. Use the
+        // general codec there, including its dictionary rollback.
+        if self.recovery.is_none()
+            && let Some(bytes) = self.numbers.encode(&self.send, &self.reads, reads)
+        {
+            let reply = self.invoke(Call::Tick, &bytes)?;
+            let actions = self.finish_tick(reply, reads, budget)?;
+            self.numbers.apply(&mut self.reads);
+            return Ok(actions);
+        }
         let changes = reads
             .iter()
-            .filter(|(key, value)| self.reads.get(*key).is_none_or(|old| !same(old, value)))
+            .filter(|(key, value)| self.reads.get(*key).is_none_or(|old| !pack::same(old, value)))
             .map(|(key, value)| (key.to_owned(), value.clone()))
             .collect();
         let removed: Vec<Value> = self
@@ -194,14 +205,9 @@ impl Running {
             .collect();
         let has_removals = !removed.is_empty();
         let request = Value::Array(vec![Value::Object(changes), Value::Array(removed)]);
-        let [actions, kept] = pair(self.exchange(Call::Tick, &request)?)?;
-        let Value::Array(actions) = actions else { return Err(protocol("expected a list of actions")) };
-        if actions.len() > ACTS {
-            return Err(Fault::new("more than 256 actions in one tick").fix("spread the requests over more ticks"));
-        }
-        let actions = actions.into_iter().map(action).collect::<Result<Vec<_>>>()?;
+        let reply = self.exchange(Call::Tick, &request)?;
         let [Value::Object(changes), _] = pair(request)? else { return Err(protocol("expected changed paths")) };
-        self.commit(kept, Some((reads, budget)))?;
+        let actions = self.finish_tick(reply, reads, budget)?;
         if has_removals {
             self.reads.retain(|path, _| reads.contains_key(path));
         }
@@ -210,6 +216,17 @@ impl Running {
         if self.reads.len() != before {
             self.reads.sort_keys();
         }
+        Ok(actions)
+    }
+
+    fn finish_tick(&mut self, reply: Value, reads: &Map<String, Value>, budget: pack::BeginBudget) -> Result<Vec<Act>> {
+        let [actions, kept] = pair(reply)?;
+        let Value::Array(actions) = actions else { return Err(protocol("expected a list of actions")) };
+        if actions.len() > ACTS {
+            return Err(Fault::new("more than 256 actions in one tick").fix("spread the requests over more ticks"));
+        }
+        let actions = actions.into_iter().map(action).collect::<Result<Vec<_>>>()?;
+        self.commit(kept, Some((reads, budget)))?;
         Ok(actions)
     }
 
@@ -368,21 +385,6 @@ impl Running {
     /// Whether 60 consecutive failed ticks have stopped this mod.
     pub fn disabled(&self) -> bool {
         self.failures >= STOP
-    }
-}
-
-// A guest can observe the sign of zero and the order of fields. JSON
-// equality ignores both, including when they occur inside another value.
-fn same(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
-            a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits)
-        }
-        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same(a, b)),
-        (Value::Object(a), Value::Object(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|((key, a), (other, b))| key == other && same(a, b))
-        }
-        _ => a == b,
     }
 }
 

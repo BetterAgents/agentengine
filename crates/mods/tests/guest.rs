@@ -256,6 +256,157 @@ fn the_same_rust_guest_returns_identical_bytes() {
     }
 }
 
+// The timing control accepts the same input lengths and returns null for
+// Begin and [[], null] for Tick without decoding the request.
+fn constant_reply() -> Vec<u8> {
+    wat::parse_str(
+        r#"(module
+        (memory (export "memory") 1)
+        (data (i32.const 64) "\08\02\08\00\00")
+        (func (export "mod_abi") (result i32) i32.const 1)
+        (func (export "mod_space") (param i32) (result i32) i32.const 128)
+        (func (export "mod_call") (param i32 i32 i32) (result i64)
+            local.get 0 i32.eqz if i64.const 1 return end i64.const 0x4000000005))"#,
+    )
+    .unwrap()
+}
+
+#[test]
+fn numbered_ticks_use_less_fuel_for_identical_packets_and_replies() {
+    let fast = guest("empty");
+    let full = guest("reference");
+    let initial: Map<_, _> = (0..100).map(|n| (format!("world/{n}/health"), Value::from(n))).collect();
+    for engine in engines() {
+        let mut quick = engine.open(&fast, Limits::default()).unwrap();
+        let mut general = engine.open(&full, Limits::default()).unwrap();
+        let mut control = engine.open(&constant_reply(), Limits::default()).unwrap();
+        let mut send = pack::Encoder::default();
+        let mut receive = pack::Decoder::default();
+        let mut changes = pack::NumericChanges::default();
+        for (what, value) in [(Call::Begin, json!([null, {}, {}])), (Call::Tick, json!([initial, []]))] {
+            let bytes = send.encode(&value).unwrap();
+            let reply = quick.call(what, &bytes).unwrap();
+            assert_eq!(reply, general.call(what, &bytes).unwrap());
+            assert_eq!(reply, control.call(what, &bytes).unwrap());
+            receive.decode(&reply).unwrap();
+        }
+        let mut previous = initial.clone();
+        previous.sort_keys();
+        for round in 0..3 {
+            let mut next = initial.clone();
+            for (index, value) in next.values_mut().enumerate() {
+                *value = Value::from(1000 + round + index);
+            }
+            let bytes = changes.encode(&send, &previous, &next).unwrap();
+            next.sort_keys();
+            assert_eq!(bytes.len(), 506);
+            assert_eq!(bytes, send.encode(&json!([next, []])).unwrap());
+            let reply = quick.call(Call::Tick, &bytes).unwrap();
+            assert_eq!(reply, general.call(Call::Tick, &bytes).unwrap());
+            assert_eq!(reply, control.call(Call::Tick, &bytes).unwrap());
+            assert_eq!(receive.decode(&reply).unwrap(), json!([[], null]));
+            let (optimized, baseline) = (quick.spent().fuel, general.spent().fuel);
+            assert!(optimized < baseline, "{optimized} vs {baseline}");
+            if round == 2 {
+                println!("100 numeric changes, 506 bytes: general {baseline} fuel, in-place {optimized} fuel");
+            }
+            changes.apply(&mut previous);
+            assert!(previous.iter().eq(next.iter()));
+            quick.skip_tick().unwrap();
+            general.skip_tick().unwrap();
+            let question = send.encode(&json!(["snapshot", null])).unwrap();
+            let reply = quick.call(Call::Answer, &question).unwrap();
+            assert_eq!(reply, general.call(Call::Answer, &question).unwrap());
+            let answer = receive.decode(&reply).unwrap();
+            assert!(answer[0].as_object().unwrap().iter().eq(next.iter()));
+        }
+    }
+}
+
+#[test]
+fn a_numeric_tick_commits_its_slots_only_after_the_whole_reply() {
+    let wasm = guest("counter");
+    for engine in engines() {
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({"count":4})).unwrap();
+        let mut reads = Map::new();
+        reads.insert("score".into(), 10.into());
+        reads.insert("sample".into(), 4.into());
+        assert!(run.tick(&reads).unwrap().is_empty());
+        reads.insert("sample".into(), 9.into());
+        reads.insert("score".into(), 11.into());
+        let actions = run.tick(&reads).unwrap();
+        assert!(matches!(&actions[..], [Act::Spawn { name, .. }] if name == "light-0"));
+        let good = run.kept().to_vec();
+        assert_eq!(pack::decode(&good).unwrap()["sample"], 3.0);
+        reads.insert("score".into(), 12.into());
+        reads.insert("sample".into(), (-1).into());
+        assert!(run.tick(&reads).unwrap_err().cause.contains("finite f32"));
+        assert_eq!(run.kept(), good);
+        assert_eq!(run.reads()["score"], 11);
+        assert_eq!(run.reads()["sample"], 9);
+        run.skip_tick().unwrap();
+        assert_eq!(run.answer("initial_score", Value::Null).unwrap(), 11);
+        reads.insert("sample".into(), 16.into());
+        let actions = run.tick(&reads).unwrap();
+        assert!(matches!(&actions[..], [Act::Spawn { name, .. }] if name == "light-1"));
+        assert_eq!(pack::decode(run.kept()).unwrap()["sample"], 4.0);
+        assert_eq!(run.answer("score", Value::Null).unwrap(), 12);
+    }
+}
+
+#[test]
+fn numeric_and_general_ticks_can_alternate_across_a_reload() {
+    let wasm = guest("empty");
+    let long = "p".repeat(129);
+    for engine in engines() {
+        let mut run = Running::open(engine, "reads", &wasm, Limits::default(), &[], json!({})).unwrap();
+        for (index, value) in [
+            json!({"b":1,"a":0.0,"c":{"b":1,"a":2}}),
+            json!({"a":-0.0,"c":{"b":1,"a":2},"b":u64::MAX}),
+            json!({"a":1.0,"b":i64::MIN,"c":{"b":1,"a":2}}),
+            json!({"a":1,"b":-1.5,"c":{"a":2,"b":1}}),
+            json!({"a":null,"b":true,"x":"x"}),
+            json!({"a":1,"b":2,"c":3}),
+            json!({"c":4,"a":0.5,"b":-1}),
+            json!({&long:1,"a":[{"nested":1}]}),
+            json!({&long:2,"a":[{"nested":1}]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Value::Object(mut reads) = value else { unreachable!() };
+            run.tick(&reads).unwrap();
+            reads.sort_keys();
+            let expected = pack::encode(&Value::Object(reads)).unwrap();
+            let answer = run.answer("snapshot", Value::Null).unwrap();
+            assert_eq!(pack::encode(&answer).unwrap(), expected);
+            assert_eq!(pack::encode(&json!(run.reads())).unwrap(), expected);
+            if index == 1 {
+                run = Running::restore(engine, "reads", &wasm, Limits::default(), run.kept(), json!({}), run.reads())
+                    .unwrap();
+            }
+        }
+    }
+}
+
+#[test]
+fn an_unsorted_legacy_delta_falls_back_and_a_duplicate_still_traps() {
+    let wasm = guest("empty");
+    for engine in engines() {
+        let mut guest = engine.open(&wasm, Limits::default()).unwrap();
+        let mut send = pack::Encoder::default();
+        let begin = send.encode(&json!([null, {}, {"a":1,"b":2}])).unwrap();
+        guest.call(Call::Begin, &begin).unwrap();
+        let reverse = send.encode(&json!([{"b":20, "a":10}, []])).unwrap();
+        guest.call(Call::Tick, &reverse).unwrap();
+        let reply = guest.call(Call::Answer, &send.encode(&json!(["snapshot", null])).unwrap()).unwrap();
+        assert_eq!(pack::decode(&reply).unwrap(), json!([{"a":10,"b":20}, null]));
+        let duplicate = [8, 2, 9, 2, 7, 0, 3, 30, 7, 0, 3, 40, 8, 0];
+        assert!(guest.call(Call::Tick, &duplicate).is_err());
+        assert!(guest.log().contains("duplicate object key"));
+    }
+}
+
 fn hundred() -> (Running, Map<String, Value>) {
     let mut guest = Running::open(&Wasmi, "empty", &guest("empty"), Limits::default(), &[], json!({})).unwrap();
     let reads = (0..100).map(|n| (format!("world/{n}/health"), Value::from(n))).collect();
@@ -301,4 +452,60 @@ fn hundred_changes() {
         guest.spent().fuel,
         guest.spent().memory
     );
+}
+
+/// Diagnostic companion to hundred_changes. The raw calls use the same
+/// prepacked requests, so their difference isolates work inside the guest.
+#[test]
+#[ignore = "measure in a quiet turn in release mode"]
+fn hundred_components() {
+    use agentengine_mods::Sandbox;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    fn measure(name: &str, mut run: impl FnMut(usize)) {
+        const TICKS: usize = 10_000;
+        for n in 0..100 {
+            run(n);
+        }
+        let start = Instant::now();
+        for n in 0..TICKS {
+            run(n);
+        }
+        let mean = start.elapsed().as_secs_f64() * 1e6 / TICKS as f64;
+        println!("{name}, 100 changes, {TICKS} ticks: mean {mean:.2} us");
+    }
+
+    let snapshot = |offset: usize| -> Map<String, Value> {
+        (0..100).map(|n| (format!("world/{n}/health"), Value::from(n + offset))).collect()
+    };
+    let mut previous = snapshot(0);
+    let next = [snapshot(1000), snapshot(1001)];
+    let mut send = pack::Encoder::default();
+    let begin = send.encode(&json!([null, {}, {}])).unwrap();
+    let first = send.encode(&json!([previous, []])).unwrap();
+    previous.sort_keys();
+    let mut changes = pack::NumericChanges::default();
+    let requests = next.each_ref().map(|reads| changes.encode(&send, &previous, reads).unwrap());
+    let settings = pack::BeginBudget::new(&json!({})).unwrap();
+    measure("host snapshot checks, packing and slot updates", |n| {
+        let reads = &next[n % 2];
+        let budget = settings.with_reads(reads).unwrap();
+        black_box(changes.encode(&send, &previous, reads).unwrap());
+        black_box(budget.with_keep(&Value::Null).unwrap());
+        changes.apply(&mut previous);
+    });
+
+    for (label, module) in [
+        ("Wasmi calls and copies, constant reply", constant_reply()),
+        ("Wasmi calls and copies plus in-place guest", guest("empty")),
+        ("Wasmi calls and copies plus general guest", guest("reference")),
+    ] {
+        let mut instance = Wasmi.open(&module, Limits::default()).unwrap();
+        instance.call(Call::Begin, &begin).unwrap();
+        instance.call(Call::Tick, &first).unwrap();
+        measure(label, |n| {
+            black_box(instance.call(Call::Tick, &requests[n % 2]).unwrap());
+        });
+    }
 }
