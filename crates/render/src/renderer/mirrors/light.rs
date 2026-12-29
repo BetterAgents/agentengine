@@ -47,13 +47,17 @@ impl Job {
         };
         let [min, max] = room.bounds;
         let bounds = Bounds { min, max };
+        // Moving clouds change the colour of sunlight, never which walls it reaches.
+        let through = env.sun_for_box(bounds.center(), sub(max, min));
+        let fill = if through < 1. && env.fill_is_sun() { through } else { 1. };
         let mut row = 0;
-        for sun in [env.sun, env.fill].into_iter().flatten() {
+        for (source, factor) in [(env.sun, through), (env.fill, fill)] {
+            let Some(sun) = source else { continue };
             let to = sun.pose.orthonormal().axes[2];
             let (_, map) = Face::sun(room, to, row);
             job.sources[job.count as usize] = Source {
                 to: to.map(|v| v as f32),
-                color: linear(sun.color.to_array(), sun.energy),
+                color: linear(sun.color.to_array(), sun.energy * factor),
                 specular: sun.specular,
                 depth: [row as f32, WIDTH as f32],
                 map,
@@ -132,5 +136,51 @@ impl Job {
             }
         }
         (faces, row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Cover, Directional};
+    use agentengine_core::Color;
+
+    #[test]
+    fn cloud_shade_uses_the_whole_room_and_changes_only_its_sun_colour() {
+        // Three quarters of the room are below the cloud. Its eye is above.
+        let room = RoomMirror {
+            bounds: [[100_000., -1., -12.], [100_008., 3., -4.]],
+            eye: [100_001., 2.5, -10.],
+            ..Default::default()
+        };
+        let pose = Pose { axes: [[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]], ..Default::default() };
+        let sun = Directional { pose, ..Default::default() };
+        let fill = Directional { layers: 0, ..sun };
+        let off = Directional { energy: 0., ..sun };
+        let cover = Cover { amount: 1., shade: 0.75, height: 2., size: 100., ..Default::default() };
+        let lamp = [(Pose { origin: room.eye, ..Default::default() }, Light::default(), 0.)];
+        let cases = [
+            (sun, fill, [0.4375, 1.]),
+            (off, fill, [0., 0.4375]),
+            (off, sun, [0., 1.]),
+            (off, Directional { color: Color::RED, ..fill }, [0., 1.]),
+            (off, Directional { pose: Pose::default(), ..fill }, [0., 1.]),
+        ];
+        for (sun, fill, [direct, other]) in cases {
+            let mut sky = Environment { sun: Some(sun), fill: Some(fill), ..Default::default() };
+            let clear = Job::new(&room, &sky, &lamp);
+            sky.cover = Some(cover);
+            let dim = Job::new(&room, &sky, &lamp);
+            assert_eq!(dim.count, 3);
+            assert_eq!(dim.sources[0].color, [direct; 3]);
+            assert_eq!(dim.sources[1].color, clear.sources[1].color.map(|v| v * other));
+            assert_eq!(dim.sources[2].color, clear.sources[2].color);
+            assert_eq!(clear.keys().0, dim.keys().0);
+            assert_eq!(clear.keys().1 == dim.keys().1, direct == 0. && other == 1.);
+        }
+        let mut sky = Environment { fill: Some(fill), ..Default::default() };
+        let alone = Job::new(&room, &sky, &lamp);
+        sky.cover = Some(cover);
+        assert_eq!(alone.keys(), Job::new(&room, &sky, &lamp).keys());
     }
 }

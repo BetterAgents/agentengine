@@ -408,9 +408,7 @@ mod tests {
             for (part, holds) in [
                 ("scene_alpha", Holds { light: true, ..none }),
                 ("air_and_fog", Holds { air: true, ..none }),
-                ("sun_through", Holds { smoke: true, ..none }),
                 ("smoke_through", Holds { smoke: true, ..none }),
-                ("sun_through", Holds { cover: true, ..none }),
                 ("cover_through", Holds { cover: true, ..none }),
             ] {
                 let has = |holds: Holds| {

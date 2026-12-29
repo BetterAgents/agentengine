@@ -86,4 +86,106 @@ mod tests {
         assert!(limits(&Limits::default()).is_err());
         gpu.check()
     }
+
+    /// Whether this block sends a new ray, itself or in a function that it calls.
+    fn sends(block: &naga::Block, module: &naga::Module) -> bool {
+        use naga::{RayQueryFunction, Statement as S};
+        block.iter().any(|statement| match statement {
+            S::RayQuery { fun, .. } => matches!(fun, RayQueryFunction::Initialize { .. }),
+            S::Call { function, .. } => sends(&module.functions[*function].body, module),
+            S::Block(b) => sends(b, module),
+            S::If { accept, reject, .. } => sends(accept, module) || sends(reject, module),
+            S::Loop { body, continuing, .. } => sends(body, module) || sends(continuing, module),
+            S::Switch { cases, .. } => cases.iter().any(|c| sends(&c.body, module)),
+            _ => false,
+        })
+    }
+
+    /// Whether something in this block of a loop leaves the loop.
+    fn leaves(block: &naga::Block, in_other: bool) -> bool {
+        use naga::Statement as S;
+        block.iter().any(|statement| match statement {
+            S::Break => !in_other,
+            S::Return { .. } | S::Kill => true,
+            S::Block(b) => leaves(b, in_other),
+            S::If { accept, reject, .. } => leaves(accept, in_other) || leaves(reject, in_other),
+            S::Loop { body, continuing, .. } => leaves(body, true) || leaves(continuing, true),
+            S::Switch { cases, .. } => cases.iter().any(|c| leaves(&c.body, true)),
+            _ => false,
+        })
+    }
+
+    /// `i < 4` at the start of a `for`, with a number that is the same for all.
+    fn counts(statement: &naga::Statement, function: &naga::Function) -> bool {
+        use naga::{BinaryOperator as B, Expression as E, Statement as S};
+        let S::If { condition, accept, reject } = statement else { return false };
+        let E::Binary { op, left, right } = function.expressions[*condition] else { return false };
+        accept.is_empty()
+            && matches!(reject[..], [S::Break])
+            && matches!(op, B::Less | B::LessEqual | B::Greater | B::GreaterEqual)
+            && matches!(function.expressions[left], E::Load { .. })
+            && matches!(function.expressions[right], E::Literal(_) | E::Constant(_) | E::Override(_))
+    }
+
+    /// The first loop that sends rays and that one ray can leave before the others.
+    fn uneven(block: &naga::Block, function: &naga::Function, module: &naga::Module) -> Option<naga::Span> {
+        use naga::Statement as S;
+        let inside = |b| uneven(b, function, module);
+        block.span_iter().find_map(|(statement, span)| match statement {
+            S::Loop { body, continuing, break_if } => {
+                let mut rest = body.clone();
+                if let Some(i) = body.iter().position(|s| !matches!(s, S::Emit(_)))
+                    && counts(&body[i], function)
+                {
+                    rest.cull(..=i);
+                }
+                let early = break_if.is_some() || leaves(&rest, false) || leaves(continuing, false);
+                (early && (sends(body, module) || sends(continuing, module)))
+                    .then_some(*span)
+                    .or_else(|| inside(body))
+                    .or_else(|| inside(continuing))
+            }
+            S::Block(b) => inside(b),
+            S::If { accept, reject, .. } => inside(accept).or_else(|| inside(reject)),
+            S::Switch { cases, .. } => cases.iter().find_map(|c| inside(&c.body)),
+            _ => None,
+        })
+    }
+
+    fn first_uneven(module: &naga::Module) -> Option<naga::Span> {
+        let entries = module.entry_points.iter().map(|e| &e.function);
+        module.functions.iter().map(|(_, f)| f).chain(entries).find_map(|f| uneven(&f.body, f, module))
+    }
+
+    /// On an M5 Pro a loop that some rays left before others gave wrong hits to 32 neighbours at once, in one of
+    /// eight pictures. With as many rounds for all, 2000 pictures were right. No picture tells that reliably.
+    #[test]
+    fn no_ray_leaves_a_loop_before_the_others() -> Result<()> {
+        let mut asking = Vec::new();
+        for (name, _) in crate::LIBRARY.iter().filter(|(name, _)| !name.contains('/')) {
+            let read = crate::reflect(name)?;
+            if read.source.contains("rayQueryInitialize") {
+                let place = first_uneven(&read.module).map(|span| span.location(&read.source));
+                assert!(place.is_none(), "{name}: {place:?} of the text with its includes");
+                asking.push(*name);
+            }
+        }
+        assert!(asking.contains(&"ray_scene.wgsl") && asking.contains(&"ray_probes.wgsl"), "{asking:?}");
+
+        let trace = crate::compose("include/trace_scene.wgsl")?;
+        for (body, right) in [
+            ("for (var i = 0u; i < 4u; i++) { hit = trace(at, way, 9.0); if !hit.back { break; } }", false),
+            ("for (var i = 0u; i < 4u; i++) { hit = trace(at, way, 9.0); if !hit.back { return hit; } }", false),
+            ("while hit.back { hit = trace(at, way, 9.0); }", false),
+            ("loop { hit = trace(at, way, 9.0); continuing { break if !hit.back; } }", false),
+            ("for (var i = 0u; i < 4u; i++) { if hit.back { continue; } hit = trace(at, way, 9.0); }", true),
+            ("hit = trace(at, way, 9.0); for (var i = 0u; i < 4u; i++) { if hit.back { break; } }", true),
+        ] {
+            let text =
+                format!("{trace}\nfn ask(at: vec3f, way: vec3f) -> RayHit {{ var hit: RayHit; {body} return hit; }}");
+            let module = naga::front::wgsl::parse_str(&text).unwrap_or_else(|e| panic!("{body}: {e}"));
+            assert_eq!(first_uneven(&module).is_none(), right, "{body}");
+        }
+        Ok(())
+    }
 }

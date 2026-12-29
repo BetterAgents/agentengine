@@ -484,6 +484,13 @@ fn only_the_sunlit_part_of_a_submerged_floor_gets_caustics() {
     };
     let (sunlit, shaded) = (sum(45), sum(105));
     assert!(sunlit > 300 && shaded < sunlit / 5, "light {sunlit}, shadow {shaded}");
+    // The same caustics vanish under a thick cloud even with the local maps off.
+    let layer = crate::Cover { amount: 1., shade: 1., size: 120., height: 60., ..Default::default() };
+    host.session.state.game.world.with(sun, Sky { cover: Some(layer), shadows: false, ..sky.clone() });
+    let covered = shot(&mut host, "cloud-caustics", Sight::Game);
+    host.session.state.game.world.with(sheet, WaterOptics::default());
+    assert!(shot(&mut host, "cloud-plain", Sight::Game).rgba == covered.rgba);
+    host.session.state.game.world.with(sheet, WaterOptics { caustics: 1., ..Default::default() });
     host.session.state.game.world.with(sun, Sky { sun_energy: 0., ..sky });
     let dark = shot(&mut host, "dark-caustics", Sight::Game);
     host.session.state.game.world.with(sheet, WaterOptics::default());

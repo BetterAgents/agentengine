@@ -58,10 +58,20 @@ fn ray_alpha(image: vec4u, at: vec2i) -> f32 {
     return textureLoad(ray_masks, vec2u(i % side, i / side % side), i / (side * side), 0).r;
 }
 
-fn ray_solid(hit: RayIntersection, mask: u32) -> bool {
+fn ray_solid(hit: RayIntersection, mask: u32, way: vec3f) -> bool {
     let face = ray_face(hit);
     let paint = ray_paint[hit.instance_custom_data + face.surface];
     if (paint.image.w & (mask << 29u)) != 0u { return false; }
+    var image = paint.image;
+    // model_surface.wgsl discards a back-facing fragment on a one-sided
+    // card even when hardware culling is off. Only probe batches set this bit.
+    if (image.y & 0x80000000u) != 0u {
+        image.y &= 0x7fffffffu;
+        let m = hit.world_to_object;
+        let plane = (ray_normal(face.plane) * m).xyz;
+        let mirrored = dot(cross(m[0], m[1]), m[2]) < 0.0;
+        if (dot(plane, way) > 0.0) != mirrored { return false; }
+    }
     // Canopy bark has no holes, even when it shares a material with the leaves.
     if paint.uv_y.w == -2.0 && (face.alpha >> 24u) != 0u { return true; }
     if paint.uv_x.w <= 0.0 {
@@ -70,11 +80,11 @@ fn ray_solid(hit: RayIntersection, mask: u32) -> bool {
     let w = ray_weights(hit);
     let uv = vec3f(w.x * face.a + w.y * face.b + w.z * face.c, 1.0);
     let placed = vec2f(dot(paint.uv_x.xyz, uv), dot(paint.uv_y.xyz, uv));
-    let p = fract(placed) * vec2f(paint.image.yz) - 0.5;
+    let p = fract(placed) * vec2f(image.yz) - 0.5;
     let q = vec2i(floor(p));
     let b = fract(p);
-    let top = mix(ray_alpha(paint.image, q), ray_alpha(paint.image, q + vec2i(1, 0)), b.x);
-    let bottom = mix(ray_alpha(paint.image, q + vec2i(0, 1)), ray_alpha(paint.image, q + vec2i(1)), b.x);
+    let top = mix(ray_alpha(image, q), ray_alpha(image, q + vec2i(1, 0)), b.x);
+    let bottom = mix(ray_alpha(image, q + vec2i(0, 1)), ray_alpha(image, q + vec2i(1)), b.x);
     var alpha = mix(top, bottom, b.y);
     if paint.uv_y.w >= 0.0 {
         alpha *= paint.uv_y.w * dot(w, unpack4x8unorm(face.alpha).xyz);
@@ -87,7 +97,7 @@ fn ray_intersection(at: vec3f, way: vec3f, far: f32, flags: u32, mask: u32) -> R
     rayQueryInitialize(&query, ray_scene, RayDesc(flags, mask, 0.0001, far, at, way));
     while rayQueryProceed(&query) {
         let candidate = rayQueryGetCandidateIntersection(&query);
-        if ray_solid(candidate, mask) {
+        if ray_solid(candidate, mask, way) {
             rayQueryConfirmIntersection(&query);
         }
     }
@@ -103,6 +113,8 @@ fn ray_normal(code: u32) -> vec3f {
 
 // The visible side faces the ray origin. A miss keeps the requested distance
 // and has a zero normal. Both colors are linear, without camera exposure.
+// In a loop send as many rays for every invocation, without `break` or `return`.
+// Otherwise Apple cards now and then give wrong hits to a whole group.
 fn trace(at: vec3f, way: vec3f, far: f32) -> RayHit {
     var result: RayHit;
     result.far = far;

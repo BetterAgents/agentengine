@@ -16,18 +16,6 @@ fn sun_smoke_in(place: mat4x4f, point: vec3f) -> f32 {
     return smoke_light(textureSampleLevel(sun_smoke, linear_clamp, at.xy, 0.0), at.z - place[3].z);
 }
 // How much of the sun gets through to a point in view space.
-// At each call, keep SMOKE and COVER in separate branches. A short-circuit
-// expression can survive shader preparation with both parts off.
-fn sun_through(point: vec3f) -> f32 {
-    var light = 1.0;
-    if SMOKE {
-        light = smoke_through(point);
-    }
-    if COVER {
-        light *= cover_through(point);
-    }
-    return light;
-}
 fn smoke_through(point: vec3f) -> f32 {
     let depth = -point.z;
     if (frame.smoke & 1u) == 0u || depth >= frame.shadow_split.y {

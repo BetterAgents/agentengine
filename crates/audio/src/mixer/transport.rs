@@ -1,5 +1,6 @@
 //! Arrival times belong to the output clock. Pitch advances the source clock.
-use super::{Cursor, Moment, Voice};
+use super::{Cursor, Moment, Request, Voice};
+use crate::source::ONE;
 
 /// Remaining time in seconds. Round to device frames before subtracting a block,
 /// so arriving on a sample stays exact even through a change of device.
@@ -70,7 +71,7 @@ impl Pitch {
 
 impl Voice {
     /// Read once, before scheduling anything that depends on this block's pitch.
-    pub(super) fn listen(&mut self) {
+    pub(super) fn listen(&mut self, request: Request, rate: u32) {
         if let Some((air, falloff)) = self.handle.air.changed(&mut self.version) {
             self.air = air;
             self.falloff = falloff;
@@ -80,11 +81,11 @@ impl Voice {
                 self.pitch.to(air.pitch);
             }
         }
-        self.begin_live(self.paused && self.gain.left == 0);
+        self.begin_live(self.paused && self.gain.left == 0, Some((request, rate)));
     }
 
-    pub(super) fn begin_live(&mut self, paused: bool) {
-        if self.source.begin_live(paused) {
+    pub(super) fn begin_live(&mut self, paused: bool, request: Option<(Request, u32)>) {
+        if self.source.begin_live(paused, request) {
             self.cursor.clear_history();
             self.shelf.reset_history([0.; 2]);
             self.muffle.reset_history([0.; 2]);
@@ -94,6 +95,22 @@ impl Voice {
     fn fastest(&self, rate: u32) -> u64 {
         let multiplier = self.pitch.current().max(self.pitch.target);
         Cursor::step(self.source.rate, self.player.pitch * multiplier, rate)
+    }
+
+    /// How much would be lost without it: least for a voice that stops, most for one without an end.
+    /// Then the device frames until it is over, also those before it begins.
+    pub(super) fn left(&self, rate: u32) -> (bool, bool, u64) {
+        let step = Cursor::step(self.source.rate, self.player.pitch * self.pitch.target, rate);
+        // Nobody knows how long it waits for a moment.
+        let wait = if self.player.at.is_some() { u64::MAX } else { self.delay.frames(rate) as u64 };
+        let end = self.cursor.left(&self.source).map(|left| wait.saturating_add(left * ONE / step));
+        let stop = match self.end {
+            _ if self.stopping => Some(self.gain.left as u64),
+            Some((When::After(delay), fade, _)) => Some((delay.frames(rate) + (fade * rate as f32) as usize) as u64),
+            _ => None,
+        };
+        let left = end.into_iter().chain(stop).min();
+        (!self.stopping, left.is_none(), left.unwrap_or(0))
     }
 
     pub(super) fn prefetch(&mut self, n: usize, rate: u32) {
@@ -216,7 +233,7 @@ mod tests {
             assert!(block[511][0] > 0.);
             assert_eq!(input.waiting(), remaining);
 
-            mixer.schedule(block.len());
+            mixer.schedule(block.len(), Default::default());
             input.clear();
             assert_eq!(input.push(&[0.; 512]), 512);
             mixer.render(&mut block);

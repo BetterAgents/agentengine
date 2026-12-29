@@ -1,5 +1,6 @@
 //! Build into a separate command buffer. Only a complete, validated scene
-//! enters the graph. No queue wait or submission in the middle of a picture.
+//! enters the graph. No queue wait, and nothing of the picture is submitted
+//! early. Only the compact copy of a mesh goes ahead of it.
 use super::*;
 use agentengine_gpu::initialized;
 use mesh::{Face, Input};
@@ -41,6 +42,7 @@ impl Cache {
         source: Source<'_>,
         mut old: Option<Traced>,
         report: &mut RayReport,
+        copied: &Arc<AtomicBool>,
     ) -> Result<Traced> {
         gpu.can_trace()?;
         let tools = self
@@ -51,16 +53,17 @@ impl Cache {
                     .fix("Load a view with rays or call Renderer::prepare_rays before finish_loading")
             })?
             .clone()?;
-        let Source { batch, materials, eye, overlay } = source;
+        let Source { batch, materials, eye, probes, overlay } = source;
         let limits = gpu.device.limits();
-        let limit = select::MAX.min(limits.max_tlas_instance_count as usize);
+        let limit = most_copies(gpu);
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
         let chosen = select::near(batch, materials, eye, limit, report);
         let count = chosen.len();
         report.instances = count;
-        let palette = Palette::prepare(gpu, batch, materials, &chosen, old.as_ref().map(|o| &o.palette))?;
+        let palette = Palette::prepare(gpu, batch, materials, probes, &chosen, old.as_ref().map(|o| &o.palette))?;
         report.reduced = palette.reduced;
         let mut inputs = Vec::new();
+        let mut pending = Vec::new();
         let mut starts = vec![None; batch.meshes.len()];
         let mut shapes = Vec::new();
         let mut placements = Vec::with_capacity(count);
@@ -71,12 +74,16 @@ impl Cache {
             let mesh = &batch.meshes[source.mesh];
             let id = mesh.key();
             if starts[source.mesh].is_none() {
-                if self.meshes.get(&id).is_none_or(|g| !g.usable(graph)) {
+                let new = self.meshes.get(&id).is_none_or(|g| !g.usable(graph));
+                if new {
                     self.meshes.insert(id, Geometry::new(gpu, graph, &mut inputs, mesh)?);
                     report.built += 1;
                 }
                 let geometry = self.meshes.get_mut(&id).unwrap();
-                report.compacted += usize::from(geometry.compact(gpu)?);
+                report.compacted += usize::from(geometry.compact(gpu, copied)?);
+                if !new {
+                    pending.extend(geometry.pending().cloned());
+                }
                 let shape = &geometry.shape;
                 starts[source.mesh] = Some(report.triangles as u32);
                 report.triangles += shape.faces.len();
@@ -101,7 +108,7 @@ impl Cache {
                 AccelerationStructureInstanceFlags::empty()
             };
             instances.push(TlasInstance::new(&geometry.blas, entry.transform, base as u32, entry.mask, 0, flags));
-            placements.push(Placement { mesh: id, transform: entry.transform, mask: entry.mask });
+            placements.push(Placement { mesh: id, row: base as u32, transform: entry.transform, mask: entry.mask });
         }
         report.meshes = shapes.len();
         let origin = batch.origin;
@@ -166,10 +173,24 @@ impl Cache {
             *slot = Some(instance);
         }
         let mut encoder = gpu.device.create_command_encoder(&CommandEncoderDescriptor { label: Some("ray build") });
-        // One call lets wgpu order the dependent builds. On Metal a separate
-        // call for the TLAS can miss a new mesh for its very first picture.
+        // Metal does not see that a TLAS reads its meshes, and wgpu places no barrier
+        // there. Within one call the shared scratch memory orders the builds. For a
+        // mesh of an earlier call rays would miss what the GPU has not finished.
         let new_meshes: Vec<_> = inputs.iter().map(Input::entry).collect();
-        encoder.build_acceleration_structures(&new_meshes, [&tlas]);
+        if pending.is_empty() || gpu.adapter.get_info().backend != Backend::Metal {
+            encoder.build_acceleration_structures(&new_meshes, [&tlas]);
+        } else {
+            // Metal does see that a build reads these vertices, so clearing some waits
+            // for it. The TLAS waits for its instances, copied in the same blit pass.
+            // Nothing reads the vertices again.
+            if !new_meshes.is_empty() {
+                encoder.build_acceleration_structures(&new_meshes, None);
+            }
+            for input in pending.iter().chain(inputs.iter().map(|i| &i.positions)) {
+                encoder.clear_buffer(input, 0, Some(4));
+            }
+            encoder.build_acceleration_structures(None, [&tlas]);
+        }
         let group = reusable.unwrap_or_else(|| {
             gpu.device.create_bind_group(&BindGroupDescriptor {
                 label: Some("ray scene"),

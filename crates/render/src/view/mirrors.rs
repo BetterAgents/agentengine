@@ -2,8 +2,12 @@
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Mirrors {
     pub rooms: Vec<RoomMirror>,
-    /// Trace polished surfaces in the solid picture.
+    /// Trace polished surfaces in the solid picture, even in a view without a sky.
+    /// Zero [background energy](crate::Environment::background_energy) disables the pass.
+    /// Otherwise a hit retains the light of the original surface.
     pub screen: bool,
+    /// Search single pixels near the surface. Otherwise take two-pixel steps after the first contact.
+    /// Each choice has pipelines of its own. Load a view with both if it can change after `finish_loading`.
     pub fine: bool,
 }
 

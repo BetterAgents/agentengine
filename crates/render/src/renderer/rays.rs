@@ -2,6 +2,7 @@
 //! belong to the view, just like the rest of a picture waiting for submission.
 mod mesh;
 mod paint;
+pub(super) mod probes;
 mod scene;
 mod select;
 mod show;
@@ -12,7 +13,14 @@ use agentengine_gpu::wgpu::*;
 use mesh::{Geometry, Shape};
 use paint::{Palette, Row};
 use show::{Overlay, Tools};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 /// The last picture's ray scene. A fault leaves the ordinary picture intact.
 /// No report is made for a view that did not request rays.
@@ -56,6 +64,8 @@ pub(super) struct Source<'a> {
     pub materials: &'a Materials,
     /// Distance selection in scene axes relative to batch.origin.
     pub eye: [f64; 3],
+    /// Match the material transfer of the drawn probe baker.
+    pub probes: bool,
     pub overlay: Option<(&'a View, [u32; 2])>,
 }
 
@@ -83,11 +93,21 @@ impl Cache {
         // Never rewrite the inputs of an earlier query in the recording.
         let old = previous.filter(|t| t.recording.strong_count() == 0);
         *report = RayReport::default();
-        let result = self.build(gpu, graph, source, old, report);
+        let copied = Arc::new(AtomicBool::new(false));
+        let result = self.build(gpu, graph, source, old, report, &copied);
+        // One callback for all the meshes whose compact copy began here.
+        if Arc::strong_count(&copied) > 1 {
+            gpu.queue.on_submitted_work_done(move || copied.store(true, Ordering::Release));
+        }
         // An aborted build has not entered the graph. Drop its new meshes
         // before another batch in this recording can find them.
         self.collect();
         result
+    }
+
+    #[cfg(test)]
+    pub fn meshes(&self) -> usize {
+        self.meshes.len()
     }
 
     pub fn collect(&mut self) {
@@ -95,9 +115,16 @@ impl Cache {
     }
 }
 
+/// The most copies that one ray scene holds on this device.
+pub(super) fn most_copies(gpu: &Gpu) -> usize {
+    select::MAX.min(gpu.device.limits().max_tlas_instance_count as usize)
+}
+
 #[derive(PartialEq)]
 struct Placement {
     mesh: usize,
+    // Its first material row.
+    row: u32,
     transform: [f32; 12],
     mask: u8,
 }
@@ -184,6 +211,7 @@ impl ScenePass {
                 batch: &self.batch,
                 materials: &self.materials,
                 eye: camera.pose.origin,
+                probes: false,
                 overlay: cache.show.then_some((&camera, size)),
             };
             cache.trace(gpu, graph, source, previous, &mut report)

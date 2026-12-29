@@ -24,7 +24,7 @@ surface = "wood"                                   # Whoever has `sounds` walks 
 
 | | |
 | --- | --- |
-| `room` | Whoever hears is in it, and a sound has the echo of the place where it is. From one to the next it goes smoothly, `edge` metres wide. Kinds: `small_room`, `hall`, `cave`, `cathedral`, `forest`, `street`, `metal_corridor`, `underwater`. A larger `size` sounds longer, `decay` says how long in seconds |
+| `room` | Whoever hears is in it, and a sound has the echo of the place where it is. From one to the next it goes smoothly, `edge` metres wide. Kinds: `small_room`, `hall`, `cave`, `cathedral`, `forest`, `street`, `metal_corridor`, `underwater`. A larger `size` sounds longer, `decay` says how long in seconds. `response` is the recording of a real place, see below |
 | `hearing` | A few rays of the physics go from the ear to each sound that is near and loud enough. Behind something solid it is dull and quieter, beside a door less so. Where no `room` is, the distances to the walls tell how large the place is. `ear = "player"` is for a camera that is not where the player is. For all scenes of a game: `settings.hearing = Some(Hearing::default())` |
 | `surface` | For steps, jumps, landings and hits: `step-wood`, `jump-wood`, `land-wood`, `thud-wood` if there is such a sound, or else the plain one. The engine has steps on wood, stone, metal, grass, sand, snow and water |
 | `sound`, `sounds` | One that goes on, and those of steps, jumps, landings, hits and events of an animation |
@@ -51,8 +51,80 @@ Keep the marker still and slide a solid panel across it. Physics measures the pa
 Without physics, set `open = false` in `opening` when the door shuts.
 
 In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
-listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
+listener, a single name for one opening, `"gap"` for an unmarked path around the nearest wall or `"mesh"`
+for a longer one, as below. `way` is the distance travelled,
 `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+
+A game with a `Navigation` needs no marks for its doorways. Where no gap is near, the sound takes the walking
+path from the ear, if the physics leaves it free at the height of a head. A way with more than eight turns counts
+as blocked: the sound comes dull through the wall, and `inspect` shows `muffled` instead of `via`. Mark a window or
+a hatch, as nobody walks through it. A closed door stops the sound even if the mesh leads through it.
+
+## Hear motion and distance
+
+Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Each works on its own.
+
+- With `doppler = 1` the note rises on approach and falls on departure. Turning the camera leaves it
+  alone. Through a door, the directions at the two ends of the path determine the shift. Set
+  `doppler = 0` on an individual `sound` to keep its original pitch. Music and sounds without a
+  position keep their pitch.
+- With `late = true`, sound travels at 343 metres a second, with a delay of at most ten seconds.
+  Thunder a kilometre away arrives about 2.92 seconds after the flash, if its `range` reaches that far,
+  as in the example below. The end of a loop travels too. Between 50 and 100 metres, a moving sound
+  begins to come from an earlier position, with up to three seconds of history.
+- Only a loop that begins while the game runs is late. One that already sounds is heard at once, for
+  example after a load or when the listener comes into range.
+- Up to 512 short sounds can be on their way. Of more, those that would arrive last are left out.
+  A short sound that begins while there is no camera is not heard later either.
+- The way takes real time, also while the game is held or in slow motion.
+- A guest of a network game hears neither effect. Each sound there keeps its pitch and begins at once.
+
+```rust,no_run
+# use agentengine_game::prelude::*;
+# fn strike(step: &mut Step<()>, at: Vec3) {
+let thunder = step.sound("thunder.ogg", at);
+thunder.range = Some(3000.); // In metres. Without it nobody hears a sound from more than 40 metres.
+# }
+```
+
+With or without these effects, a loop that lost its voice to others returns when there is room. A sound that
+cannot be stopped because the mixer has too much to do is stopped with the next picture.
+
+Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
+speed of that one. A sound already on its way still arrives, also after a cut to another camera. Only
+`step.cut_all()`, a load or another world ends it. In a flat scene, give the
+physics a scale so the game knows how long a metre is. In `inspect`, `pitch` is the multiplier,
+`speed` is the closing speed in metres per second and `late` is the delay in seconds. Try the
+[passing car](recipes/passing-car.md) to compare the note on either side of the listener.
+
+## The echo of a real place
+
+Put a recording of the place into `assets/echo`, here `assets/echo/church.wav`, and name it in the room:
+
+```toml
+[entities.church]
+room = { size = [18, 6, 26], response = "church" }
+```
+
+The recording is the answer of a church, a spring or a pipe to one short impulse, such as a clap, a balloon or a
+deconvolved sweep. It is a WAV with one or two channels, 8 to 192 kHz, at most 16 MiB, and at most 6 seconds long from
+the impulse on. All that comes before the impulse is cut. The impulse itself is left out too, because the game plays
+the dry sound already. Only a radio or a small speaker, which has no echo later than 20 ms, keeps it. Cut the
+tail yourself where it disappears in the noise, or the noise is heard in the echo.
+
+`kind` and `decay` count for nothing in such a room, `level` does. A bare sweep and a sound that swells are refused, and
+the fault says what to do. A WAV in `assets/echo` is no sound, so `step.sound("church", at)` cannot play it. An `.ogg` or
+a `.qoa` there is a sound as anywhere else, and no echo.
+
+`response_exact = false` plays a cheaper echo that is fitted to the recording. It also plays for the first moments and
+while the computer is too busy. `inspect` tells under `echo` what is heard: `plays` is `"recording"`, `"fitted"` with
+the reason in `because`, or `"nothing"` with the `problem`. `length` is how much of the recording is used, `seconds`
+the time in which it falls by 60 dB. `pending` means that the mixer has not taken the room yet.
+
+Free recordings, each with its licence: the
+[BUT database](https://speech.fit.vut.cz/software/but-speech-fit-reverb-database) has offices, stairs and lecture halls
+under CC BY 4.0. [OpenAIR](https://www.openair.hosted.york.ac.uk) has churches and caves, with a licence for each. For a
+game that is sold, EchoThief needs a paid licence, and the MIT survey names none.
 
 ## Start partway through a sound
 
@@ -121,4 +193,4 @@ it together. Whatever stays below that comes out as it is.
 
 - Two rooms are heard at once, the one of the ear and one more. A third one fades in when one of them has faded out.
 - A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
-- No Doppler effect, and no filters of your own from a scene file.
+- A scene file cannot supply a custom audio filter.
