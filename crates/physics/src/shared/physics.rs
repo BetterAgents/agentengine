@@ -224,7 +224,7 @@ impl Physics {
             &mut self.work.multibodies,
             &mut self.work.soft,
             &mut self.work.ccd,
-            &Rules(parameters.length_unit, &state.groups),
+            &Rules(parameters, &state.groups),
             &listener,
         );
         self.remember_steps(parameters.num_solver_iterations);

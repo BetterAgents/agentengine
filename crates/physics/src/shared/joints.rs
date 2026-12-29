@@ -157,7 +157,14 @@ impl Physics {
                 if data.user_data != 0 {
                     data.limits = joint.data.limits;
                 }
-                configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+                configure_limb(
+                    &wanted.kind,
+                    &mut data,
+                    (&mut state.bodies, &mut state.colliders, &mut state.joints),
+                    that,
+                    this,
+                    self.unit,
+                )?;
                 state.joints.get_mut(handle, true).expect("it was just there").data = data;
             }
             return Ok(());
@@ -179,7 +186,14 @@ impl Physics {
         let length = (this_pose * own.translation).distance(that_pose * anchor);
         let mut data = rule(wanted, length)?;
         (data.local_frame1, data.local_frame2) = (far, own);
-        configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+        configure_limb(
+            &wanted.kind,
+            &mut data,
+            (&mut state.bodies, &mut state.colliders, &mut state.joints),
+            that,
+            this,
+            self.unit,
+        )?;
         let previous = link.fastened.take();
         if let Some(old) = previous {
             remove_joint(&mut state.joints, old);
@@ -272,6 +286,13 @@ impl Physics {
             world.remove::<Joint>(entity);
             self.state.events.push(Event::Broke { joint: entity });
         }
+    }
+
+    /// Where the solver holds a joint: the point on its own body, then that on the other body or in the world.
+    /// The scale at fastening is in them. Nothing if the solver refused the joint.
+    pub fn joint_anchors(&self, entity: Entity) -> Option<(Point, Point)> {
+        let joint = self.state.joints.get(self.link(entity)?.held()?)?;
+        Some((outward(joint.data.local_frame2.translation), outward(joint.data.local_frame1.translation)))
     }
 
     /// How hard the joint of an entity was pulled in the last step, in newtons.

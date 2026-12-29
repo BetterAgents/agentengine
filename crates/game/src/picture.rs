@@ -975,7 +975,13 @@ impl Composer {
             }
         }
         for name in agentengine_animation::OVERLAYS.into_iter().filter(|name| has(name)) {
-            if let Some(overlay) = agentengine_animation::overlay_named(world, &self.library.figures(), name) {
+            let library = self.library.figures();
+            let overlay = match name {
+                #[cfg(feature = "physics")]
+                "dolls" => Some(crate::motion::doll_overlay(world, &library)),
+                _ => agentengine_animation::overlay_named(world, &library, name),
+            };
+            if let Some(overlay) = overlay {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
                 overlay.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
             }
@@ -1610,6 +1616,16 @@ impl Painter {
                 }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.polish() {
+                    value["polish"] = json!({
+                        "draws": report.draws, "direct_triangles": report.triangles,
+                        "levels": report.levels, "fine": report.fine,
+                    });
+                    let spent = self.latest().iter().filter(|(name, _)| name == "polish" || name == "polish blur");
+                    if let Some(time) = spent.map(|(_, time)| *time).reduce(|a, b| a + b) {
+                        value["polish"]["last_gpu_ms"] = (time.as_secs_f64() * 1000.).into();
+                    }
+                }
                 if let Some(report) = renderer.ray_report() {
                     value["rays"] = crate::overlays::rays::report(report);
                 }

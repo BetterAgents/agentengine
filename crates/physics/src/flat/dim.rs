@@ -225,9 +225,10 @@ pub fn add_inertia(_: &mut MassProperties, _: f32) {}
 pub fn configure_limb(
     _: &JointKind2,
     _: &mut GenericJoint,
-    _: &mut ImpulseJointSet,
+    _: (&mut RigidBodySet, &mut ColliderSet, &mut ImpulseJointSet),
     _: RigidBodyHandle,
     _: RigidBodyHandle,
+    _: f32,
 ) -> Result<(), Refusal> {
     Ok(())
 }

@@ -360,7 +360,7 @@ impl DollPlan {
         let Selected { bones, turns: samples } = select(rig, &rest, &mut points, size, &mut plan.notes)?;
 
         let height = if span.y > 1e-6 { span.y } else { size };
-        let inertia = 0.04 * (rules.mass / 70.) * (height / 1.8) * (height / 1.8);
+        let inertia = 0.08 * (rules.mass / 70.) * (height / 1.8) * (height / 1.8);
         let mut capsules = Vec::new();
         for (i, &bone) in bones.iter().enumerate() {
             let scale = rest[bone].basis.get_scale().abs();
