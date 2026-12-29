@@ -309,3 +309,50 @@ fn an_area_in_a_margin_uses_its_own_cost_until_its_owner_arrives() {
     assert!(nav.mesh.path(at(33.), at(43.)).is_ok());
     assert_eq!(nav.mesh.hidden_pieces().collect::<Vec<_>>(), ["strip (area)"]);
 }
+
+#[test]
+fn a_failed_edit_is_tried_again_on_the_next_tick_also_after_a_restore() {
+    let map = Arc::new(map());
+    let (mut world, mut physics) = terrain();
+    let gate = world.spawn("gate");
+    world.with(gate, Transform::at(at(20.))).with(gate, WalkLink { to: at(4.), ..WalkLink::default() });
+    let wall = world.spawn("wall");
+    world.with(wall, Transform::at(Vec3::new(32., 1., 16.))).with(wall, Collider::cuboid(Vec3::new(2., 3., 34.)));
+    physics.sync(&mut world);
+    let [one, two] = [WEST, EAST].map(|cell| prepare(&map, cell, &world, &physics));
+    let both = [(&one, 4, true), (&two, 4, true)];
+    // The game has opened the wall since the cells were prepared.
+    world.with(wall, Transform::at(Vec3::new(32., 1., 60.)));
+    physics.sync(&mut world);
+
+    // First without a fault: nothing is left to repeat. Then the cost goes back to that of the file, or to a new one.
+    for (bad, good) in [(None, None), (Some(-1.), None), (Some(-1.), Some(0.5))] {
+        let case = format!("cost {bad:?}, then {good:?}");
+        let mut nav = Navigation::default();
+        nav.stream("field", &map, both).unwrap();
+        world.get_mut::<WalkLink>(gate).unwrap().cost = bad;
+        let faults = nav.look_streamed(&world, &physics, 1, |id| owner(&world, id));
+        assert_eq!(faults.len(), usize::from(bad.is_some()), "{faults:?}");
+        assert!(faults.iter().all(|fault| fault.cause.contains("`gate`")), "{faults:?}");
+        let path = |nav: &Navigation| nav.mesh.path(at(3.), at(58.));
+        assert_eq!(path(&nav).is_err(), bad.is_some());
+
+        let reader = || Reader::tolerant().give(map.clone());
+        let (loaded, notes): (Navigation, _) = load_with(&save(&nav), reader()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let mut others = [loaded, copy_with(&nav, reader()).unwrap().0];
+        world.get_mut::<WalkLink>(gate).unwrap().cost = good;
+        for tick in 2..3 * OFTEN {
+            for nav in others.iter_mut().chain([&mut nav]) {
+                nav.stream("field", &map, both).unwrap();
+                look(nav, &world, &physics, tick);
+            }
+            assert!(path(&nav).is_ok(), "{case}, tick {tick}");
+            for other in &others {
+                assert_eq!(path(other), path(&nav), "{case}, tick {tick}");
+                assert_eq!(other.mesh.version(), nav.mesh.version(), "{case}, tick {tick}");
+                assert_eq!(state_hash(other), state_hash(&nav), "{case}, tick {tick}");
+            }
+        }
+    }
+}

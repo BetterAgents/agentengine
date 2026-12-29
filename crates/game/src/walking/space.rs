@@ -24,8 +24,8 @@ pub struct Navigation {
     made: BTreeMap<String, u64>,
     /// The links that come from entities.
     links: BTreeSet<String>,
-    /// Supplied with the current tick's prefixes before looking at the live world.
-    #[reflect(skip, default)]
+    /// What has arrived or left. It says something between two ticks only after a failed edit, and is saved only then.
+    #[reflect(added, default, memory)]
     arriving: stream::Arriving,
 }
 
