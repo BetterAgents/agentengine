@@ -574,9 +574,13 @@ impl Host<dyn AnyGame> {
         if shot.sight == Sight::Game {
             let loudness = session.preferences().loudness();
             let library = &self.composer.library;
-            let (heard, echo) = session.heard_from(picture.ear(), |around| {
-                (session.now.list(around, session.tick, library, loudness, most), Now::echo(around, library))
+            let (heard, echo, cost) = session.heard_from(picture.ear(), |around| {
+                let heard = session.now.list(around, session.tick, library, loudness, most);
+                (heard, Now::echo(around, library), session.now.cost(around))
             });
+            if let Some(cost) = cost {
+                seen["hearing"] = cost;
+            }
             for (key, list) in [("sounds", heard), ("echo", echo)] {
                 if !list.is_empty() {
                     seen[key] = list.into();

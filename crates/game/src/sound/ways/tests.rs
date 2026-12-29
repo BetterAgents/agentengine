@@ -2640,21 +2640,21 @@ fn inspect_reuses_the_same_answers_and_a_world_cut_forgets_them() {
         let around = Around { game: Some(&physics), walls: &walls, now: Some(now), ..scene(world, space(ear(3.))) };
         let list = now.list(&around, Tick(1), &library, [1.; 4], 10);
         let _ = Now::echo(&around, &library);
-        list
+        (list, now.cost(&around).unwrap())
     };
-    let first = inspect(&now, &world);
+    let (first, cost) = inspect(&now, &world);
     assert_eq!(first[0]["via"], "door");
     // Straight, five probes, and entry, crossing and exit at the tight point.
-    assert_eq!(first[0]["rays"], 9);
+    assert_eq!((&cost["rays"], cost.get("echo_rays")), (&9.into(), None));
     assert!(first[0]["from"].is_array() && first[0]["way"].as_f64().unwrap() > 8.);
     assert!(first[0]["loss"].is_array() && first[0]["detour"].as_f64().unwrap() > 0.);
-    assert_eq!(first, inspect(&now, &world));
+    assert_eq!((first, cost), inspect(&now, &world));
     assert_eq!(calls.get(), 9);
     assert!(now.paths.borrow().is_none(), "headless inspection must never create a live picture");
     let mut around = Around { game: Some(&physics), walls: &walls, now: Some(&now), ..scene(&world, space(ear(3.))) };
     around.usual.as_mut().unwrap().rays = 0;
-    let current = now.list(&around, Tick(1), &library, [1.; 4], 10);
-    assert_eq!(current[0]["rays"], 0, "the current settings supersede a cached allowance");
+    let _ = now.list(&around, Tick(1), &library, [1.; 4], 10);
+    assert_eq!(now.cost(&around).unwrap()["rays"], 0, "the current settings supersede a cached allowance");
     assert_eq!(calls.get(), 9);
     now.jump(None);
     let mut next = World::new();

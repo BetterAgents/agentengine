@@ -46,6 +46,8 @@ pub(in crate::sound) struct Info {
     pub whose: Whose,
     /// `scene`, `fitted`, `measuring` or `nothing`.
     pub plays: &'static str,
+    /// Why it is only fitted.
+    pub because: Option<&'static str>,
     /// Length of the response in seconds.
     pub length: f32,
     pub limited: bool,
@@ -182,7 +184,10 @@ impl Scene {
                 (info.plays, info.length, info.limited) = ("scene", response.seconds(), response.limited());
                 response.with_level(answer.level).ok().map(Place::Response)
             }
-            (_, None) => lane.network.map(Place::Network),
+            (_, None) => {
+                info.because = Some(if self.busy { "mixer load" } else { "preparing" });
+                lane.network.map(Place::Network)
+            }
         };
         Some((place, info))
     }
@@ -266,6 +271,7 @@ impl Info {
             lane: 0,
             whose: target.room,
             plays: heard.map_or("measuring", |heard| if heard.audible() { "fitted" } else { "nothing" }),
+            because: None,
             length: 0.,
             limited: false,
             size: heard.map_or(target.answer.reverb.size, |heard| heard.size),

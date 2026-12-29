@@ -1,5 +1,6 @@
 //! What entities say about their sounds, and how somebody without ears gets to know it.
 use super::*;
+use crate::sound::Ear;
 
 /// The debug events of the log that tell a sound: its name, its volume and by whom.
 fn told(host: &Host<Parts>) -> Vec<(u64, String, f64, String)> {
@@ -11,6 +12,69 @@ fn told(host: &Host<Parts>) -> Vec<(u64, String, f64, String)> {
 fn heard(host: &mut Host<Parts>) -> Vec<Value> {
     let seen = host.inspect(&Shot::new(SMALL), 40).unwrap();
     seen["sounds"].as_array().cloned().unwrap_or_default()
+}
+
+#[test]
+fn inspect_tells_why_a_sound_is_quiet_or_not_heard() {
+    let scene = r#"
+        [entities.eye]
+        at = [0, 1.5, 0]
+        camera = {}
+        hearing = { doors = true, measure = false }
+        [entities.wall]
+        at = [0, 1.5, -4]
+        collider.shape.box = { size = [60, 30, 0.4] }
+        [entities.behind]
+        at = [0, 1.5, -8]
+        sound = { file = "fire", volume = 0.5 }
+        [entities.near]
+        at = [0, 1.5, 3]
+        sound = { file = "fire", volume = 0.5 }
+        [entities.wind]
+        sound = { file = "wind", volume = 0.25 }
+        [entities.far]
+        at = [0, 1.5, 90]
+        sound.file = "fire"
+        [entities.mute]
+        at = [0, 1.5, 3]
+        sound = { file = "fire", volume = 0 }
+        [entities.off]
+        at = [0, 1.5, 3]
+        sound = { file = "fire", on = false }
+    "#;
+    let (_folder, mut host) = game(scene);
+    step(&mut host, 2);
+    let before = host.session.hash();
+    let seen = host.inspect(&Shot::new(SMALL), 40).unwrap();
+    assert_eq!(host.session.hash(), before);
+    let hearing = &seen["hearing"];
+    assert!(hearing["rays"].as_u64() > Some(0) && hearing["of"] == 160, "{hearing}");
+    let all = seen["sounds"].as_array().unwrap();
+    let by = |name: &str| all.iter().find(|one| one["by"] == name).unwrap_or_else(|| panic!("{all:?}"));
+    for name in ["behind", "near", "wind"] {
+        let one = by(name);
+        let sum: f64 = one["db"].as_object().unwrap().values().map(|db| db.as_f64().unwrap()).sum();
+        let loud = one["loud"].as_f64().unwrap();
+        // Four parts of one digit, and `loud` has three.
+        assert!((10f64.powf(sum / 20.) - loud).abs() < 0.03 * loud + 0.001, "{one}");
+        assert!(one.get("silent").is_none() && one.get("rays").is_none(), "{one}");
+    }
+    let db = |name: &str, part: &str| by(name)["db"][part].as_f64().unwrap();
+    assert!(db("behind", "way") < -6. && db("near", "way") == 0., "{all:?}");
+    assert!(db("behind", "distance") < db("near", "distance") - 1. && db("near", "volume") == -6., "{all:?}");
+    assert_eq!((db("wind", "distance"), by("wind").get("range")), (0., None));
+    assert_eq!(by("near")["range"], 40.);
+    for (name, why) in [("far", "90 away and heard up to 40"), ("mute", "`volume` is 0"), ("off", "`on` is false")] {
+        let one = by(name);
+        assert!(one["silent"].as_str().unwrap().contains(why) && one["loud"] == 0. && one.get("db").is_none(), "{one}");
+    }
+
+    // What the player has turned off is told as such.
+    let quiet = host.session.heard_from(Ear::Nowhere, |around| {
+        host.session.now.list(around, host.session.tick, &host.session.base().library, [1., 1., 0., 1.], 40)
+    });
+    let near = quiet.iter().find(|one| one["by"] == "near").unwrap();
+    assert!(near["silent"].as_str().unwrap().contains("volume of sounds to 0"), "{near}");
 }
 
 const PERSON: &str = r#"
@@ -161,7 +225,10 @@ fn sounds_that_go_on_are_told_with_their_place_and_loudness() {
     step(&mut host, 1);
     let last = host.session.log(Tick(101)).last().cloned().unwrap().1;
     assert!(last["sound"] == "fire" && last["ends"] == true, "{last}");
-    assert!(super::sounds::heard(&mut host).iter().all(|one| one["sound"] != "fire" && one["sound"] != "coin"));
+    let all = super::sounds::heard(&mut host);
+    assert!(all.iter().all(|one| one["sound"] != "coin"), "{all:?}");
+    let fire = all.iter().find(|one| one["sound"] == "fire").unwrap();
+    assert_eq!((&fire["silent"], &fire["loud"]), (&json!("its `on` is false"), &json!(0.)));
 
     // A state that was saved goes on without ringing the bell again. A new beginning rings it.
     let bytes = host.session.save();

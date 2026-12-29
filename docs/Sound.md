@@ -2,7 +2,7 @@
 
 A game sounds without files: `describe assets` lists the sounds of the engine, and a file of the same name in `assets`
 takes the place of one. All that is below is off until a scene or a game asks for it. Nothing of it is in the state, and
-no recording depends on it. `inspect` tells what is heard: from where, how loud, how muffled, in which room.
+no recording depends on it. `inspect` [tells what is heard](#why-is-it-quiet-dull-late-or-missing).
 
 ## In a scene file
 
@@ -50,10 +50,7 @@ rooms, name both in `rooms`. Leave out `rooms` to use the smallest room box 30 c
 Keep the marker still and slide a solid panel across it. Physics measures the part that stays clear.
 Without physics, set `open = false` in `opening` when the door shuts.
 
-In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
-listener, a single name for one opening, `"gap"` for an unmarked path around the nearest wall or `"mesh"`
-for a longer one, as below. `way` is the distance travelled,
-`detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+In `inspect`, `via` names the door that the sound comes through.
 
 A game with a `Navigation` needs no marks for its doorways. Where no gap is near, the sound takes the walking
 path from the ear, if the physics leaves it free at the height of a head. A way with more than eight turns counts
@@ -96,9 +93,32 @@ Use `step.cut(entity)` when you teleport a sound source, the listener or the cam
 speed of that one. A cut of the listener or its camera also ends the echo of what was heard before. A sound
 already on its way still arrives, also after a cut to another camera. Only `step.cut_all()`, a load or
 another world ends it. In a flat scene, give the
-physics a scale so the game knows how long a metre is. In `inspect`, `pitch` is the multiplier,
-`speed` is the closing speed in metres per second and `late` is the delay in seconds. Try the
-[passing car](recipes/passing-car.md) to compare the note on either side of the listener.
+physics a scale so the game knows how long a metre is. Try the [passing car](recipes/passing-car.md) to compare the note
+on either side of the listener.
+
+## Why is it quiet, dull, late or missing?
+
+Ask `agentengine inspect`, which sends no more rays than the game does with `doors = true`, and changes nothing. It
+lists each sound under `sounds`, the loudest first:
+
+```json
+{"sound": "rain", "loud": 0.226, "db": {"volume": 0, "distance": -7.1, "way": -5.8, "settings": 0},
+ "via": "door", "from": [0.03, 1.5, -2.91], "way": 6.23, "detour": 0.23, "open": 1, "loss": [5.85, 13.04],
+ "by": "rain", "distance": 6.23, "side": "left", "range": 20, "goes_on": true}
+```
+
+| Question | Look at |
+| --- | --- |
+| Is it quiet? | `loud` is 1 as it was recorded. The parts of `db` add up to it: its own `volume`, the `distance`, the `way` with all walls and doors on it, and the `settings` of the player |
+| Is it dull? | `muffled` is the part of a wall that is between, from 0 to 1. On a way around it, `loss` has the dB at 500 Hz and at 4 kHz, and `open` how much of the narrowest door is clear |
+| Is it missing? | `silent` has the reason: out of `range`, `volume` 0, `on` false, turned off by the player, or 96 loops play already. Not in the list: a short sound after a second, and an entity that is gone. A tick begins 24 short sounds at most, and those beyond are listed as if they played. `pending` waits for a ray |
+| Is it late? | `late` is the delay in seconds. `pitch` is the multiplier of `doppler`, and `speed` how many metres a second it comes closer |
+| From where? | `from` is the place it seems to come from, `side` is `left`, `middle` or `right`, and `distance` is along the way. `way` is the length in metres, and `detour` how much longer than straight |
+| Through what? | `via` has the first four openings from the listener on, `"gap"` for a way around the nearest wall without a mark, or `"mesh"` for one along the walking mesh |
+
+`hearing` has the `rays` of the last picture, `of` how many it may send, and `echo_rays` those of `echo = "scene"`. If
+`rays` is always at its limit, answers come some pictures later: give `hearing.rays` more. `echo` has the rooms, as below.
+With `doors` off, `inspect` itself sends one ray more for each sound that can be heard.
 
 ## The echo of the scene itself
 
@@ -130,9 +150,10 @@ ever. Rooms side by side share the one echo at the ear, so a tail goes on from o
 and an `opening` the next room is heard through its door, from there. `measure` counts for nothing here.
 
 `inspect` tells under `echo` what is heard. `plays` is `"scene"`, `"fitted"` for a cheaper echo at the beginning or
-while the computer is too busy, `"measuring"`, or `"nothing"` where no shape is within 120 m. Under the open sky the
-ground still gives one reflection. `seconds` is the time in which it falls by 60 dB, `decay` the same in the four bands,
-`length` how long the filter is, and `open` how much of the surroundings is sky. The next room has its door in `via`.
+while the computer is too busy, with the reason in `because`, `"measuring"`, or `"nothing"` where no shape is within
+120 m. Under the open sky the ground still gives one reflection. `seconds` is the time in which it falls by 60 dB,
+`decay` the same in the four bands, `length` how long the filter is, and `open` how much of the surroundings is sky.
+The next room has its door in `via`.
 
 ## Ask how a place sounds, and bake it
 
