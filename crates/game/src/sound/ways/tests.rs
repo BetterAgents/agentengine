@@ -988,6 +988,47 @@ fn successive_blocked_approaches_keep_both_exits_on_nested_retries() {
 }
 
 #[test]
+fn a_long_list_of_deferred_entrances_gets_more_than_its_first_window() {
+    let mut world = World::new();
+    for z in [-2., -6., -10.] {
+        room(&mut world, "room", Vec3::new(0., 1.5, z), Vec3::new(20., 3., 4.));
+    }
+    // More than a whole turn's worth of nearer entrances, all behind the
+    // same partition. The one clear approach is last in the shared list.
+    for _ in 0..35 {
+        opening(&mut world, "near", Vec3::ZERO, &[]);
+    }
+    let clear = opening(&mut world, "far", Vec3::new(5., 0., 0.), &[]);
+    let shared = opening(&mut world, "shared", Vec3::new(0., 0., -4.), &[]);
+    let exit = opening(&mut world, "exit", Vec3::new(0., 0., -8.), &[]);
+    box_at(&mut world, Vec3::new(0., 1.5, 2.), Vec3::new(2.4, 3., 0.3));
+    let mut physics = Physics::new();
+    physics.sync(&mut world);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+    let mut doors = Doors::default();
+    let sound = Vec3::new(0., 1.5, -10.);
+    let mut reached = false;
+    for picture in 1..=24 {
+        let spent = Cell::new(0);
+        let rays = Rays::limited(&around, &spent, 160);
+        doors.refresh(&rays, &around.rooms());
+        doors.start(ear(0.), 30., false);
+        assert!(doors.want(sound));
+        doors.measure(&rays, picture);
+        let route = doors.routes(&rays, ear(0.), sound, 30.);
+        assert!(spent.get() <= 160 && doors.retries <= 32);
+        if let Some(route) = route {
+            assert_eq!(route.via, [Some(clear), Some(shared), Some(exit), None]);
+            reached = true;
+        } else {
+            assert!(!reached, "a proven, stationary path disappeared in picture {picture}");
+        }
+    }
+    assert!(reached, "the far entrance never got a turn");
+}
+
+#[test]
 fn an_unmeasured_or_exhausted_approach_does_not_expand_its_alternatives() {
     let mut world = World::new();
     for z in [0., -4., -8.] {

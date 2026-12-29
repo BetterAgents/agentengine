@@ -138,12 +138,14 @@ struct Chain {
 #[derive(Default)]
 pub(super) struct Choice {
     next: usize,
+    sweep: usize,
     previous: [Option<Chain>; 2],
 }
 
 #[derive(Default)]
 struct Alternatives {
     left: usize,
+    sweep: usize,
     seen: HashSet<Chain>,
     pending: VecDeque<(Chain, usize)>,
 }
@@ -729,21 +731,36 @@ impl Doors {
         Ok(route.map(|route| Route { via: ideal.via, ..route }))
     }
 
-    /// Try other prefixes only when the shared continuation is possible.
-    /// The key includes all later exits, even on a nested retry.
-    fn resume(
-        &self,
-        mut room: usize,
-        way: &Chain,
-        prefix: usize,
-        ends: [Vec3; 2],
-        reach: f32,
-        more: &mut Alternatives,
-    ) {
-        let mut suffix = Chain::default();
+    /// The nearest points of successive boxes give a lower bound on the
+    /// length, even if each segment uses a different part of the aperture.
+    /// A prefix before a closed or unreachable suffix cannot help.
+    fn first_possible_join(&self, way: &Chain, ear: Vec3, sound: Vec3, range: f32) -> usize {
+        if way.count == 1 {
+            return 0;
+        }
+        let (mut next, mut extent) = (sound, Vec3::ZERO);
+        let mut length = 0.;
         for (pos, &index) in way.steps().iter().enumerate().rev() {
             let door = &self.doors[index];
-            if more.left == 0 || door.open == Some(0.) || !door.shape.reachable(ends, reach) {
+            let shape = &door.shape;
+            let half = shape.x.abs() + shape.y.abs();
+            length += ((next - shape.center).abs() - extent - half).max(Vec3::ZERO).length();
+            let approach = ((ear - shape.center).abs() - half).max(Vec3::ZERO).length();
+            if door.open == Some(0.) || (length + approach) as f32 / self.metre > range.next_up() {
+                return pos + 1;
+            }
+            (next, extent) = (shape.center, half);
+        }
+        0
+    }
+
+    /// Try other prefixes only when the shared continuation is possible.
+    /// The key includes all later exits, even on a nested retry.
+    fn resume(&self, mut room: usize, way: &Chain, prefix: usize, first: usize, more: &mut Alternatives) {
+        let mut suffix = Chain::default();
+        for (pos, &index) in way.steps().iter().enumerate().skip(first).rev() {
+            let door = &self.doors[index];
+            if more.left == 0 {
                 break;
             }
             suffix.doors[suffix.count] = index;
@@ -758,7 +775,10 @@ impl Doors {
                 // failed chain cannot build an unbounded queue of alternatives.
                 let count = others.len().min(more.left);
                 more.left -= count;
-                for other in &others[..count] {
+                // Rotate every time this voice works through its main
+                // candidates. Even a list longer than the limit gets turns.
+                let (head, tail) = others.split_at(more.sweep % others.len());
+                for other in tail.iter().chain(head).take(count) {
                     if other.steps().iter().all(|&i| self.doors[i].open.is_some())
                         && let Some(chain) = other.then(&self.doors, room, rest)
                     {
@@ -778,10 +798,6 @@ impl Doors {
         sound: Vec3,
         range: f32,
     ) -> Result<Option<Route>, Exhausted> {
-        #[cfg(test)]
-        {
-            self.attempts += 1;
-        }
         let Some(ideal) = self.tighten(&chain, ear, sound).filter(|way| way.length <= range) else {
             return Ok(None);
         };
@@ -817,7 +833,7 @@ impl Doors {
         }
         let count = ways.chains.len();
         let limit = self.extra.min(EXTRA_PER_VOICE);
-        let mut more = Alternatives { left: limit, ..Alternatives::default() };
+        let mut more = Alternatives { left: limit, sweep: choice.sweep, ..Alternatives::default() };
         let mut best = [None; 2];
         let mut tried = 0;
         loop {
@@ -837,15 +853,24 @@ impl Doors {
                 // keeps its place until it gets an actual turn at the rays.
                 if !self.physics || ask.remaining() > 0 {
                     choice.next = (index + 1) % count;
+                    if choice.next == 0 {
+                        choice.sweep = choice.sweep.wrapping_add(1);
+                    }
                 }
                 (chain, chain.count)
             };
-            match self.try_chain(ask, chain, ear, sound, range) {
+            #[cfg(test)]
+            {
+                self.attempts += 1;
+            }
+            let first = self.first_possible_join(&chain, ear, sound, range);
+            let result = if first == 0 { self.try_chain(ask, chain, ear, sound, range) } else { Ok(None) };
+            match result {
                 Ok(Some(route)) => keep(&mut best, chain, route),
                 Ok(None) if !self.later.is_empty() && (!self.physics || ask.remaining() > 0) => {
                     #[cfg(test)]
                     let before = more.pending.len();
-                    self.resume(room, &chain, prefix, [ear, sound], range * self.metre, &mut more);
+                    self.resume(room, &chain, prefix, first, &mut more);
                     #[cfg(test)]
                     {
                         self.retries += more.pending.len() - before;
@@ -921,14 +946,6 @@ impl Door {
 }
 
 impl Rectangle {
-    /// Any route through the aperture must at least reach its enclosing
-    /// box from both ends. The closest points need not be the same.
-    fn reachable(&self, [ear, sound]: [Vec3; 2], reach: f32) -> bool {
-        let half = self.x.abs() + self.y.abs();
-        let nearest = |at: Vec3| ((at - self.center).abs() - half).max(Vec3::ZERO).length();
-        (nearest(ear) + nearest(sound)) as f32 <= reach
-    }
-
     fn in_range(&self, ear: Vec3, reach: f32) -> bool {
         ear.distance_to(self.center) - (self.x.length() + self.y.length()) <= f64::from(reach)
     }
