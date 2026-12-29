@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 /// A separate manifest for the common desktop cook. The editor can replace its own at any time.
+#[cfg(any(not(feature = "packaged"), feature = "p2p"))]
 pub(crate) const PEER_ASSETS: &str = ".x/peer-assets";
 
 /// A handle: all copies are the same shelf.
