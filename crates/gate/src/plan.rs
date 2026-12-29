@@ -1,6 +1,8 @@
 //! What a small check has to run for the files that a pull request changes.
+use crate::cargo::draws;
 use agentengine_core::{Fault, Result};
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
@@ -9,6 +11,9 @@ const HEAVY: [&str; 3] = ["agentengine-cli", "kits", "recipes"];
 /// Almost everything meets here. Whoever reaches it runs one fixed set, because Cargo builds the libraries again for
 /// each other set of packages with other features.
 const HUB: &str = "agentengine-game";
+
+/// What GitHub runs. A change of it tries everything.
+const CHECKS: &str = ".github/workflows/ci.yml";
 
 #[derive(Default)]
 struct Package {
@@ -115,6 +120,9 @@ impl Workspace {
                 plan.systems |= file.ends_with(".rs") && other_systems(&text(file));
             } else if file.starts_with("tools/check-") {
                 plan.systems = true;
+            } else if file == CHECKS {
+                changed.extend(HEAVY.into_iter().chain([HUB]));
+                plan.threads = true;
             } else if !file.contains('/') && !file.starts_with("LICENSE") && !file.starts_with(".git")
                 || file.starts_with("vendor/")
                 || file.starts_with(".cargo/")
@@ -123,7 +131,7 @@ impl Workspace {
                 plan.systems = true;
             }
         }
-        plan.threads = changed.contains("agentengine-physics");
+        plan.threads |= changed.contains("agentengine-physics");
         plan.code |= !changed.is_empty();
         let mut reached: BTreeSet<&str> = changed.clone();
         loop {
@@ -144,6 +152,43 @@ impl Workspace {
             plan.pieces.clear();
         }
         plan
+    }
+}
+
+impl Plan {
+    /// The outputs of the first job in `ci.yml`, one in a line. On `main` code also brings what takes minutes.
+    pub fn jobs(&self, main: bool) -> String {
+        fn packages<'a>(names: impl Iterator<Item = &'a str>) -> String {
+            names.map(|name| format!("-p {name}")).collect::<Vec<_>>().join(" ")
+        }
+        let tests = || self.tests.iter().map(String::as_str);
+        let heavy = |name: &&str| main && self.code || self.tests.contains(*name);
+        let mut jobs = vec![
+            ("crates", packages(tests().filter(|name| !HEAVY.contains(name))), String::new()),
+            (
+                "docs",
+                if self.docs.is_empty() {
+                    String::new()
+                } else {
+                    format!("--doc {}", packages(self.docs.iter().map(String::as_str)))
+                },
+                String::new(),
+            ),
+            ("cli", packages(HEAVY[..1].iter().copied().filter(heavy)), String::new()),
+            ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
+        ];
+        if jobs[3].1.is_empty() && !self.pieces.is_empty() {
+            let pieces: String = self.pieces.iter().map(|piece| format!(" pieces::{piece}")).collect();
+            jobs[3] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
+        }
+        jobs.retain(|(_, packages, _)| !packages.is_empty());
+        let linux: Vec<Value> = jobs
+            .iter()
+            .map(|(part, packages, only)| json!({"part": part, "packages": packages, "only": only}))
+            .collect();
+        let windows = packages(tests().filter(|name| !draws(name) || *name == "agentengine-gpu"));
+        let (code, threads, linux) = (self.code, self.threads, Value::Array(linux));
+        format!("code={code}\nthreads={threads}\nlinux={linux}\nwindows={windows}\n")
     }
 }
 
@@ -253,6 +298,35 @@ mod tests {
         assert_eq!((one.pieces, one.tests, one.code), (names(&["move_first_person"]), names(&[]), true));
         let all = plan(&["kits/move/car/kit.toml", "kits/src/stage.rs"]);
         assert_eq!((all.pieces, all.tests), (names(&[]), names(&["kits"])));
+    }
+
+    #[test]
+    fn github_runs_only_what_a_file_reaches() {
+        let jobs = |file: &str, main| plan(&[file]).jobs(main);
+        let nothing = "code=false\nthreads=false\nlinux=[]\nwindows=\n";
+        for file in ["docs/Design.md", "AGENTS.md", ".github/workflows/nightly.yml"] {
+            assert_eq!((jobs(file, false), jobs(file, true)), (nothing.into(), nothing.into()), "{file}");
+        }
+        let parts = |jobs: &str| {
+            let line = jobs.lines().find_map(|line| line.strip_prefix("linux=")).unwrap();
+            let all: Vec<Value> = serde_json::from_str(line).unwrap();
+            all.iter().map(|job| job["part"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
+        };
+        for (file, branch, main) in [
+            ("docs/Interface.md", "docs", "docs"),
+            ("crates/cli/src/main.rs", "cli", "cli kits"),
+            ("kits/move/car/src/car.rs", "kits", "cli kits"),
+            ("crates/physics/src/lib.rs", "crates", "crates cli kits"),
+            (CHECKS, "crates cli kits", "crates cli kits"),
+        ] {
+            assert_eq!((&*parts(&jobs(file, false)), &*parts(&jobs(file, true))), (branch, main), "{file}");
+        }
+        let video = jobs("crates/video/src/lib.rs", false);
+        assert!(video.contains(r#""packages":"-p agentengine-video""#), "{video}");
+        assert!(video.contains("threads=false") && video.ends_with("windows=-p agentengine-video\n"), "{video}");
+        let car = jobs("kits/move/car/src/car.rs", false);
+        assert!(car.contains("tests:: pieces::move_car") && car.ends_with("windows=\n"), "{car}");
+        assert!(jobs("crates/physics/src/lib.rs", false).contains("threads=true"));
     }
 
     #[test]
