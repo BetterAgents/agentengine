@@ -474,7 +474,7 @@ impl Game for Row {
     }
     fn step(&mut self, step: &mut Step<()>) {
         // There and back, to stay in the picture.
-        let x = if step.tick.0 % 2 == 0 { STEP } else { -STEP };
+        let x = if step.tick.0.is_multiple_of(2) { STEP } else { -STEP };
         for (name, x) in [("box", x), ("whole", x), ("put", 2. * x)] {
             let one = self.world.find(name).unwrap();
             self.world.get_mut::<Transform>(one).unwrap().position.x += x;
