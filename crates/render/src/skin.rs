@@ -62,8 +62,8 @@ impl Bends {
         self.joints[i].iter().zip(&self.weights[i]).chain(more).filter_map(|(&j, &w)| (w > 0.).then_some((j, w)))
     }
 
-    /// Choose the hemisphere before rounding the weights for the card. Keep the first of a tie.
-    pub(crate) fn strongest(&self, i: usize) -> u16 {
+    /// Procedural or redistributed weights can be in any order. Keep the first of a tie.
+    fn strongest(&self, i: usize) -> u16 {
         self.parts(i).fold((0, 0.), |a, b| if b.1 > a.1 { b } else { a }).0
     }
 
@@ -125,6 +125,9 @@ pub(crate) struct Rest {
     pub joints: usize,
     pub targets: usize,
     pub blend: Blend,
+    /// Imported rows are sorted before rounding. Only a palette can change their weights.
+    /// No mask is needed without a palette. Procedural skins have no source order.
+    redistributed: Option<Vec<Vec<bool>>>,
     /// What each joint moves: the lowest and the highest corner before it is bent.
     boxes: Vec<Option<[Vec3; 2]>>,
     /// The points bent by the same joints, with the strongest joint first. Only for dual blending.
@@ -133,13 +136,37 @@ pub(crate) struct Rest {
     reach: Vec<[Vec3; 2]>,
 }
 
+impl Rest {
+    pub(crate) fn pivot(&self, surface: usize, i: usize) -> u16 {
+        let own = &self.surfaces[surface];
+        if let Some(changed) = &self.redistributed
+            && changed.get(surface).is_none_or(|row| !row[i])
+            && own.weights[i][0] > 0.
+        {
+            // The cooker gives the rounding residual to the first joint. Comparing
+            // the rounded weights again can point the blend into another hemisphere.
+            return own.joints[i][0];
+        }
+        own.strongest(i)
+    }
+}
+
 /// More vertices than this in one surface need too many groups of a compute pass.
 const MOST: usize = 64 * 65_535;
 
 impl Skin {
     /// `mesh` is the shape without a pose. There is one entry in `surfaces` for each of its surfaces, and
     /// `joints` matrices will come with each pose.
-    pub fn new(mesh: Mesh, mut surfaces: Vec<Bends>, joints: usize) -> Result<Self> {
+    pub fn new(mesh: Mesh, surfaces: Vec<Bends>, joints: usize) -> Result<Self> {
+        Self::prepare(mesh, surfaces, joints, None)
+    }
+
+    pub(crate) fn prepare(
+        mesh: Mesh,
+        mut surfaces: Vec<Bends>,
+        joints: usize,
+        redistributed: Option<Vec<Vec<bool>>>,
+    ) -> Result<Self> {
         if surfaces.len() != mesh.surfaces().len() || mesh.bent().is_some() {
             let cause = format!("{} surfaces of a mesh with {}", surfaces.len(), mesh.surfaces().len());
             return Err(Fault::new(cause).fix("Give one `Bends` for each surface of a mesh that is no figure"));
@@ -202,6 +229,7 @@ impl Skin {
             joints,
             targets,
             blend: Blend::Linear,
+            redistributed,
             boxes,
             shared: BTreeMap::new(),
             reach,
@@ -215,9 +243,9 @@ impl Skin {
             rest.blend = blend;
             rest.shared.clear();
             if blend == Blend::Dual {
-                for (own, shape) in rest.surfaces.iter().zip(rest.mesh.surfaces()) {
+                for (s, (own, shape)) in rest.surfaces.iter().zip(rest.mesh.surfaces()).enumerate() {
                     for (i, &p) in shape.positions.iter().enumerate().filter(|(i, _)| own.share(*i) != 0) {
-                        let pivot = own.strongest(i);
+                        let pivot = rest.pivot(s, i);
                         let mut together: Vec<_> = own.parts(i).map(|(j, _)| j).collect();
                         together.sort_unstable_by_key(|&j| (j != pivot, j));
                         if together.last().is_some_and(|&j| j != pivot) {
@@ -336,7 +364,8 @@ impl Pose {
         Ok(Self { joints: rows, turns, morphs: morphs.iter().enumerate().filter_map(active).collect() })
     }
 
-    fn point(&self, own: &Bends, i: usize, p: Vec3) -> Vec3 {
+    fn point(&self, rest: &Rest, surface: usize, i: usize, p: Vec3) -> Vec3 {
+        let own = &rest.surfaces[surface];
         let add = |sum, (joint, w): (u16, f32)| sum + place(&self.joints[usize::from(joint)], p) * f64::from(w);
         // Keep existing linear queries at their original precision. With dual blending even
         // one packed weight unit can change the direction of nearly cancelling turns.
@@ -357,7 +386,7 @@ impl Pose {
         if self.turns.is_empty() || own.share(i) == 0 {
             return linear;
         }
-        let pivot = self.turns[usize::from(own.strongest(i))];
+        let pivot = self.turns[usize::from(rest.pivot(surface, i))];
         let mut turn = Quat::ZERO;
         let mut twice = turn;
         let mut scaled = Vec3::ZERO;
@@ -510,7 +539,7 @@ impl Bent {
                         Some(own.morphs[*target as usize].get(i)?.0 * f64::from(*weight))
                     });
                 let point = offsets.fold(*point, |a, b| a + b);
-                now.pose.point(own, i, point)
+                now.pose.point(&self.rest, surface, i, point)
             })
             .collect()
     }

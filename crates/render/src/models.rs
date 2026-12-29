@@ -337,23 +337,30 @@ pub fn skin_with(
     if method != Skinning::Linear {
         shares(model, &joints, mesh.surfaces(), &mut bends, method == Skinning::Mixed);
     }
+    let mut redistributed = Vec::new();
     if let Some(palette) = &palette {
         for (surface, own) in mesh.surfaces().iter().zip(&mut bends) {
+            let mut changed = Vec::with_capacity(surface.positions.len());
             for (i, &point) in surface.positions.iter().enumerate() {
                 if let Some((more, weights)) = own.more.get_mut(i) {
                     let mut j: [u16; 8] = bytemuck::cast([own.joints[i], *more]);
                     let mut w: [f32; 8] = bytemuck::cast([own.weights[i], *weights]);
+                    let before = w;
                     (palette.spread)(point, &mut j, &mut w);
+                    changed.push(w != before);
                     [own.joints[i], *more] = bytemuck::cast(j);
                     [own.weights[i], *weights] = bytemuck::cast(w);
                 } else {
+                    let before = own.weights[i];
                     (palette.spread)(point, &mut own.joints[i], &mut own.weights[i]);
+                    changed.push(own.weights[i] != before);
                 }
             }
+            redistributed.push(changed);
         }
     }
     let blend = if method == Skinning::Linear { Blend::Linear } else { Blend::Dual };
-    Ok(Skin::new(mesh, bends, count)?.blend(blend))
+    Ok(Skin::prepare(mesh, bends, count, Some(redistributed))?.blend(blend))
 }
 
 /// A cooked quartet gives its rounding error to the first joint. Equal weights can then
@@ -999,6 +1006,66 @@ fn skin_seams_recognize_a_tie_across_quartets_but_keep_distinct_weights_apart() 
     assert_ne!(seam_key(&own, 0, &bindings), seam_key(&own, 1, &bindings));
 }
 
+#[cfg(test)]
+pub(crate) fn near_tie_model() -> Result<Model> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{},{}],
+        "skins":[{"joints":[1,2,3,4,5]}],
+        "meshes":[{"primitives":[
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":156}],
+        "bufferViews":[{"buffer":0,"byteLength":156,"byteStride":52}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+            {"bufferView":0,"componentType":5126,"type":"VEC4","byteOffset":16,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":32,"count":3},
+            {"bufferView":0,"componentType":5126,"type":"VEC4","byteOffset":36,"count":3}]
+    }"#;
+    // The strongest joint comes after a zero in the file. Only the corner at the
+    // origin needs a fifth joint, so both layouts see the same two near ties.
+    let mut bytes = Vec::new();
+    for p in [Vec3::UP, Vec3::ZERO, Vec3::new(0.001, 1., 0.)] {
+        let delta = if p.x == 0. { 1. / 1_048_576. } else { 1. / 32768. };
+        let fifth = if p == Vec3::ZERO { 0.01 } else { 0. };
+        bytes.extend(p.to_array().into_iter().flat_map(f32::to_le_bytes));
+        bytes.extend([1, 2, 3, 4]);
+        bytes.extend([0.25, 0.25, 0.25 - delta, 0.].into_iter().flat_map(f32::to_le_bytes));
+        bytes.extend([0, 4, 0, 0]);
+        bytes.extend([0.25 + delta, fifth, 0., 0.].into_iter().flat_map(f32::to_le_bytes));
+    }
+    Ok(agentengine_assets::read_gltf("pivot.gltf", text, |_| Some(bytes.clone()))?.model)
+}
+
+#[test]
+fn skin_keeps_the_source_pivot_until_a_palette_changes_the_weights() -> Result<()> {
+    let model = near_tie_model()?;
+    let plain = skin(&model, &[])?;
+    let rows = model.influence_data().as_chunks::<16>().0;
+    for (i, p) in plain.mesh().surfaces()[0].positions.iter().enumerate() {
+        let row = bytemuck::pod_read_unaligned::<[u16; 8]>(&rows[i]).map(u16::from_le);
+        let weights = if p.x == 0. { [16383, 16384, 16384, 16384] } else { [16385, 16384, 16384, 16382] };
+        assert_eq!(row[..4], [0, 1, 2, 3]);
+        assert_eq!(row[4..], weights);
+        assert_eq!(plain.surfaces()[0].packed(i)[0], weights);
+    }
+    for limit in [4, 8] {
+        let spread = |p: Vec3, _: &mut [u16], w: &mut [f32]| {
+            if p.x > 0. {
+                w.fill(0.);
+                w[1] = 1.;
+            }
+        };
+        let palette = Palette { joints: plain.joints(), spread: &spread };
+        let suit = skin_with(&model, &[], Skinning::Dual, limit, Some(palette))?;
+        for (i, p) in suit.mesh().surfaces()[0].positions.iter().enumerate() {
+            assert_eq!(suit.0.pivot(0, i), u16::from(p.x > 0.));
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn pure_dual_skin_keeps_a_three_way_tie_closed_across_materials() -> Result<()> {
     let text = br#"{
@@ -1025,7 +1092,7 @@ fn pure_dual_skin_keeps_a_three_way_tie_closed_across_materials() -> Result<()> 
     let model = agentengine_assets::read_gltf("split.gltf", text, |_| Some(bytes.clone()))?.model;
     let finishes = materials(&model, |_| Ok(Texture::WHITE))?;
     let plain = skin(&model, &finishes)?;
-    let pivots = |suit: &Skin| suit.surfaces().iter().map(|own| own.strongest(0)).collect::<Vec<_>>();
+    let pivots = |suit: &Skin| (0..suit.surfaces().len()).map(|s| suit.0.pivot(s, 0)).collect::<Vec<_>>();
     assert_eq!(pivots(&plain), [0, 1]);
     let dual = skin_with(&model, &finishes, Skinning::Dual, 4, None)?;
     assert_eq!(pivots(&dual), [0, 0]);
