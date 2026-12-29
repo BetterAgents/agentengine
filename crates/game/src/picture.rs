@@ -1884,7 +1884,8 @@ impl Painter {
     pub fn reload(&mut self, stage: &Scene) -> Result<()> {
         let size = [64, 64];
         let Some(renderer) = &mut self.renderer else { return Ok(()) };
-        let view = View::to(&Texture::target(size[0], size[1])?)?;
+        // A map uploads nothing for the layer of the probes, and refuses a camera that asks for it.
+        let view = View { layers: !probes::LAYER, ..View::to(&Texture::target(size[0], size[1])?)? };
         #[cfg(not(feature = "packaged"))]
         {
             self.passes = None;

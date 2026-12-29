@@ -538,3 +538,22 @@ fn what_no_file_tells_says_where_to_write_it() -> Result<()> {
     assert!(fault.fix.contains("spawned = true"), "{fault}");
     Ok(())
 }
+
+fn shader(root: &Path, name: &str, text: &str) {
+    std::fs::create_dir_all(root.join("shaders")).unwrap();
+    std::fs::write(root.join("shaders").join(format!("{name}.wgsl")), text).unwrap();
+}
+
+#[test]
+fn shaders_are_read_again_while_a_map_streams() -> Result<()> {
+    let _alone = software_world();
+    let root = files("", "mesh.ball.radius = 0.4");
+    let mut host = open(root.path())?;
+    host.take(&shot())?;
+    assert_eq!(host.reload(), []);
+    // A shader of the project takes the place of that of the engine.
+    shader(root.path(), "studio", "//! pass=sky\nthis is no shader");
+    let faults = host.reload();
+    assert!(faults.iter().any(|fault| fault.file.ends_with("studio.wgsl")), "{faults:?}");
+    Ok(())
+}
