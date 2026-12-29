@@ -113,6 +113,8 @@ fn ray_normal(code: u32) -> vec3f {
 
 // The visible side faces the ray origin. A miss keeps the requested distance
 // and has a zero normal. Both colors are linear, without camera exposure.
+// In a loop send as many rays for every invocation, without `break` or `return`.
+// Otherwise Apple cards now and then give wrong hits to a whole group.
 fn trace(at: vec3f, way: vec3f, far: f32) -> RayHit {
     var result: RayHit;
     result.far = far;
