@@ -53,6 +53,18 @@ impl Resample {
         (count * self.rate as usize).saturating_sub(self.time as usize).div_ceil(RATE as usize)
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.time = 0;
+        self.previous = 0.;
+        self.current = 0.;
+        self.started = false;
+        if let Some(stages) = &mut self.low_pass {
+            for stage in stages {
+                stage.reset();
+            }
+        }
+    }
+
     pub fn read(&mut self, out: &mut [f32], mut next: impl FnMut() -> Option<f32>) -> usize {
         for (i, dest) in out.iter_mut().enumerate() {
             while self.time < self.rate {
@@ -208,24 +220,28 @@ impl Mic for Tone {
 // stream. Only the still-authorized reader may start it, never the opener.
 type Opening = Receiver<Result<Input, Error>>;
 
-const DISCONNECTED: u8 = 1;
-const DENIED: u8 = 2;
+const XRUN: u8 = 1;
+const DISCONNECTED: u8 = 2;
+const DENIED: u8 = 3;
 
 fn stream_error(flag: &AtomicU8, kind: ErrorKind) {
     // A later disconnection must not turn a refusal into an automatic retry.
     let status = match kind {
-        ErrorKind::Xrun | ErrorKind::RealtimeDenied => return,
+        ErrorKind::RealtimeDenied => return,
+        ErrorKind::Xrun => XRUN,
         ErrorKind::PermissionDenied => DENIED,
         _ => DISCONNECTED,
     };
     flag.fetch_max(status, Ordering::Release);
 }
 
+type ReadBlock = Box<dyn FnMut(&mut [f32], bool) -> (usize, bool) + Send>;
+
 struct Input {
     name: String,
     id: String,
     play: Box<dyn Fn() -> Result<(), Error> + Send>,
-    read: Box<dyn FnMut(&mut [f32]) -> usize + Send>,
+    read: ReadBlock,
     failed: Arc<AtomicU8>,
 }
 
@@ -266,23 +282,25 @@ impl Cpal {
         Ok(list.iter().map(|d| d.label(&list).to_owned()).collect())
     }
 
-    fn read_with(
+    fn read_block_with(
         &mut self,
         mono: &mut [f32],
+        missed: bool,
         open: impl FnOnce(Option<&str>) -> Result<Option<Opening>>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         if mono.is_empty() {
-            return Ok(0);
+            return Ok((0, false));
         }
+        let missed = missed && matches!(self.state, DeviceState::Live(..));
         match self.state {
-            DeviceState::Denied => return Ok(0),
-            DeviceState::Retry(next) if Instant::now() < next => return Ok(0),
+            DeviceState::Denied => return Ok((0, false)),
+            DeviceState::Retry(next) if Instant::now() < next => return Ok((0, false)),
             DeviceState::Off | DeviceState::Retry(_) => {
                 let Some(pending) = open(self.selected.as_deref()).inspect_err(|_| {
                     self.state = DeviceState::Retry(Instant::now() + Duration::from_secs(1));
                 })?
                 else {
-                    return Ok(0);
+                    return Ok((0, false));
                 };
                 self.state = DeviceState::Opening(pending);
             }
@@ -290,7 +308,7 @@ impl Cpal {
         }
         if let DeviceState::Opening(pending) = &self.state {
             let input = match pending.try_recv() {
-                Err(TryRecvError::Empty) => return Ok(0),
+                Err(TryRecvError::Empty) => return Ok((0, false)),
                 Err(TryRecvError::Disconnected) => return Err(self.failed(ErrorKind::HostUnavailable.into())),
                 Ok(Err(e)) => return Err(self.failed(e)),
                 Ok(Ok(input)) => input,
@@ -304,19 +322,22 @@ impl Cpal {
             (input.play)().map_err(|e| self.failed(e))?;
             self.state = DeviceState::Live(input, Instant::now());
         }
-        let DeviceState::Live(input, last) = &mut self.state else { return Ok(0) };
-        match input.failed.load(Ordering::Acquire) {
-            0 => {}
-            DENIED => return Err(self.failed(ErrorKind::PermissionDenied.into())),
-            _ => return Err(self.failed(ErrorKind::DeviceNotAvailable.into())),
-        }
-        let count = (input.read)(mono);
-        if count != 0 {
+        let DeviceState::Live(input, last) = &mut self.state else { return Ok((0, false)) };
+        // A driver overrun also breaks continuity. Acknowledge only that
+        // event, never a concurrent disconnection or permission revocation.
+        let missed = match input.failed.compare_exchange(XRUN, 0, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => true,
+            Err(0) => missed,
+            Err(DENIED) => return Err(self.failed(ErrorKind::PermissionDenied.into())),
+            Err(_) => return Err(self.failed(ErrorKind::DeviceNotAvailable.into())),
+        };
+        let (count, dropped) = (input.read)(mono, missed);
+        if count != 0 || dropped {
             *last = Instant::now();
         } else if last.elapsed() >= Duration::from_secs(1) {
             return Err(self.failed(ErrorKind::DeviceNotAvailable.into()));
         }
-        Ok(count)
+        Ok((count, missed || dropped))
     }
 
     fn failed(&mut self, error: Error) -> Fault {
@@ -331,7 +352,11 @@ impl Cpal {
 
 impl Mic for Cpal {
     fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
-        self.read_with(mono, begin)
+        self.read_block(mono, false).map(|(n, _)| n)
+    }
+
+    fn read_block(&mut self, mono: &mut [f32], missed: bool) -> Result<(usize, bool)> {
+        self.read_block_with(mono, missed, begin)
     }
 
     fn device(&self) -> &str {
@@ -472,10 +497,11 @@ fn open_input(selected: Option<&str>) -> Result<Input, Error> {
 }
 
 // The data callback only copies complete, interleaved frames. Ring capacity
-// and all reads are multiples of channels. Drop excess input without waiting.
-fn write<T: Copy>(ring: &mut Producer<T>, data: &[T], channels: usize) {
+// and all reads are multiples of channels. Signal any loss to the reader.
+fn write<T: Copy>(ring: &mut Producer<T>, data: &[T], channels: usize) -> bool {
     let end = data.len() - data.len() % channels;
-    let _ = ring.push_partial_slice(&data[..end]);
+    let (_, dropped) = ring.push_partial_slice(&data[..end]);
+    !dropped.is_empty()
 }
 
 fn stream<T>(choice: Choice, config: StreamConfig) -> Result<Input, Error>
@@ -488,38 +514,58 @@ where
         return Err(ErrorKind::UnsupportedConfig.into());
     }
     let convert = Resample::new(config.sample_rate).map_err(|_| ErrorKind::UnsupportedConfig)?;
-    let capacity = (config.sample_rate as usize).div_ceil(10) * channels;
-    let (mut send, receive) = RingBuffer::new(capacity);
+    let (mut record, read) = buffer(channels, convert);
     let failed = Arc::new(AtomicU8::new(0));
     let flag = failed.clone();
     let stream = choice.device.build_input_stream(
         config,
-        move |data: &[T], _| write(&mut send, data, channels),
+        move |data: &[T], _| record(data),
         move |error| stream_error(&flag, error.kind()),
         Some(Duration::from_secs(2)),
     )?;
-    Ok(Input {
-        name: choice.name,
-        id: choice.id,
-        play: Box::new(move || stream.play()),
-        read: Box::new(reader(receive, channels, convert)),
-        failed,
-    })
+    Ok(Input { name: choice.name, id: choice.id, play: Box::new(move || stream.play()), read, failed })
 }
 
-fn reader<T>(mut ring: Consumer<T>, channels: usize, mut rate: Resample) -> impl FnMut(&mut [f32]) -> usize
+fn buffer<T>(channels: usize, mut rate: Resample) -> (impl FnMut(&[T]), ReadBlock)
 where
-    T: SizedSample,
+    T: SizedSample + Send + 'static,
     f32: FromSample<T>,
 {
-    move |out| {
+    let capacity = (rate.rate as usize).div_ceil(10) * channels;
+    let (mut send, mut ring) = RingBuffer::new(capacity);
+    let overrun = Arc::new(AtomicBool::new(false));
+    let lost = overrun.clone();
+    let record = move |data: &[T]| {
+        if write(&mut send, data, channels) {
+            lost.store(true, Ordering::Release);
+        }
+    };
+    let receive = move |out: &mut [f32], missed: bool| {
         // Keep a partial capture block for the next read. Padding a gap
         // here would split every callback that straddles two worker steps.
-        if ring.slots() / channels < rate.needed(out.len().min(crate::clean::BLOCK)) {
-            return 0;
+        let ready = ring.slots() / channels >= rate.needed(out.len().min(crate::clean::BLOCK));
+        let count = if ready && !missed && !overrun.load(Ordering::Acquire) {
+            read(&mut ring, channels, &mut rate, out)
+        } else {
+            0
+        };
+        // Check again after copying. If the callback dropped any frames
+        // there is no safe way to date what remains in the ring. Resume
+        // with the next callback and forget the filter's last sample.
+        let lost = overrun.load(Ordering::Acquire);
+        if missed || lost {
+            overrun.store(false, Ordering::Release);
+            let queued = ring.slots();
+            if let Ok(pending) = ring.read_chunk(queued) {
+                pending.commit_all();
+            }
+            rate.reset();
+            // A late worker alone is no sign of life from a silent device.
+            return (0, lost || queued != 0);
         }
-        read(&mut ring, channels, &mut rate, out)
-    }
+        (count, false)
+    };
+    (record, Box::new(receive))
 }
 
 // Conversion and averaging happen on the worker, never in the callback.

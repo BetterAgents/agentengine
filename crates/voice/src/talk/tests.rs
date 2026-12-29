@@ -451,17 +451,131 @@ fn background_noise_is_reduced_without_opening_the_gate() {
     assert!(ratio < 0.6, "remaining RMS {ratio}");
 }
 
+struct Sink;
+impl crate::Ear for Sink {
+    fn push(&mut self, _: u8, _: &[f32]) {}
+    fn waiting(&self, _: u8) -> usize {
+        0
+    }
+}
+
+#[test]
+fn talk_worker_drops_pre_gap_speech_and_only_reopens_on_a_new_press() {
+    use crate::{CaptureWorker, mic::tests::simulated};
+    for (missed, pending) in [(2, 3), (0, 11)] {
+        let (mut control, _mixer) = agentengine_audio::Mixer::new(RATE);
+        let voice = crate::tests::manual(Box::new(Sink));
+        let (mic, starts) = simulated();
+        voice.input(Some(mic), Some(control.tap()), How::default());
+        let wire = Wire::default();
+        let ports = Ports { controls: &voice.controls, line: &wire };
+        let mut worker = CaptureWorker::default();
+        worker.step(&ports, 9);
+        assert!(starts.try_recv().is_err());
+
+        voice.talk(true);
+        worker.step(&ports, 0);
+        let mut record = starts.try_recv().unwrap();
+        // Fill the echo canceller, encoder and first half of the next packet.
+        for block in syllables(1).chunks_exact(BLOCK).take(6) {
+            record(block);
+            worker.step(&ports, 0);
+        }
+        let talk = worker.talker.as_ref().unwrap();
+        assert!(talk.encoder.is_some());
+        assert!(level(&talk.frame[..BLOCK]) > 0.01);
+        let sent = wire.packets.lock().unwrap().len();
+        assert!(sent > 0);
+
+        record(&vec![0.75; pending * BLOCK]);
+        worker.step(&ports, missed);
+        let talk = worker.talker.as_ref().unwrap();
+        assert_eq!(talk.state.level, 0.);
+        assert_eq!(talk.frame, [0.; FRAME]);
+        assert!(talk.encoder.is_none());
+        for _ in 0..4 {
+            record(&[0.; BLOCK]);
+            worker.step(&ports, 0);
+            assert_eq!(worker.talker.as_ref().unwrap().state.level, 0.);
+        }
+        assert_eq!(wire.packets.lock().unwrap().len(), sent);
+        assert!(starts.try_recv().is_err());
+        record(&[-0.125; BLOCK]);
+        worker.step(&ports, 0);
+        assert_eq!(worker.talker.as_ref().unwrap().state.level, 0.125);
+
+        // Expire the tail during a stall. A late callback on the old
+        // stream cannot reach the newly authorized microphone.
+        record(&[0.75; 3 * BLOCK]);
+        voice.controls.lock().unwrap().talk(false, Instant::now() - crate::TAIL);
+        worker.step(&ports, 24);
+        record(&[0.75; BLOCK]);
+        worker.step(&ports, 0);
+        assert!(starts.try_recv().is_err());
+        voice.talk(true);
+        worker.step(&ports, 0);
+        let mut fresh = starts.try_recv().unwrap();
+        record(&[0.75; BLOCK]);
+        for _ in 0..4 {
+            fresh(&[0.; BLOCK]);
+            worker.step(&ports, 0);
+        }
+        assert_eq!(wire.packets.lock().unwrap().len(), sent);
+        fresh(&[0.0625; BLOCK]);
+        worker.step(&ports, 0);
+        assert_eq!(worker.talker.as_ref().unwrap().state.level, 0.0625);
+    }
+}
+
+#[test]
+#[ignore = "requires the mixer output tap"]
+fn talk_worker_realigns_the_mixer_after_stalls_overruns_and_mute() {
+    use agentengine_audio::{Clip, Mixer, Player};
+    for (missed, pending, mute) in [(2, 3, false), (0, 11, false), (24, 3, true)] {
+        let (mut control, mut mixer) = Mixer::new(RATE);
+        let mut frames = vec![[0.25; 2]; 4 * BLOCK];
+        frames.extend([[-0.5; 2]; 4 * BLOCK]);
+        let tap = control.tap();
+        control.play(Player::default(), Clip::generated(RATE, frames).unwrap()).unwrap();
+        let voice = crate::tests::manual(Box::new(Sink));
+        let (mic, starts) = crate::mic::tests::simulated();
+        voice.input(Some(mic), Some(tap), How::default());
+        let wire = Wire::default();
+        let ports = Ports { controls: &voice.controls, line: &wire };
+        let mut worker = crate::CaptureWorker::default();
+        voice.talk(true);
+        worker.step(&ports, 0);
+        let mut record = starts.try_recv().unwrap();
+        let mut block = [[0.; 2]; BLOCK];
+        mixer.mix(&mut block[..BLOCK / 2]);
+        record(&[0.; BLOCK]);
+        worker.step(&ports, 0);
+        // Leave a fraction of a render block on both sides of the gap.
+        mixer.mix(&mut [[0.; 2]; 3 * BLOCK + BLOCK / 4]);
+        record(&vec![0.75; pending * BLOCK]);
+        if mute {
+            voice.controls.lock().unwrap().talk(false, Instant::now() - crate::TAIL);
+        }
+        worker.step(&ports, missed);
+        if mute {
+            mixer.mix(&mut block[..BLOCK / 2]);
+            worker.step(&ports, 0);
+            voice.talk(true);
+            worker.step(&ports, 0);
+        }
+        mixer.mix(&mut block);
+        let reference = worker.talker.as_mut().unwrap().render(false).unwrap().unwrap();
+        assert!(level(&reference) > 0.1);
+        for (sample, frame) in reference.iter().zip(block) {
+            assert!((sample - (frame[0] + frame[1]) * 0.5).abs() < 1e-5, "missed {missed}, mute {mute}");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires the mixer output tap"]
 fn talk_first_press_has_current_render_after_three_seconds_of_idle_playback() {
     use agentengine_audio::{Clip, Mixer, Player};
-    struct Sink;
-    impl crate::Ear for Sink {
-        fn push(&mut self, _: u8, _: &[f32]) {}
-        fn waiting(&self, _: u8) -> usize {
-            0
-        }
-    }
     let (mut control, mut mixer) = Mixer::new(RATE);
     let mut frames = vec![[0.25; 2]; 3 * RATE as usize];
     frames.extend([[-0.5; 2]; 4 * BLOCK]);

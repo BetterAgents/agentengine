@@ -62,6 +62,13 @@ pub trait Mic: Send {
     /// Return the number of samples supplied at [`RATE`], without waiting for more.
     fn read(&mut self, mono: &mut [f32]) -> Result<usize>;
 
+    /// Read one worker block without waiting. Buffered devices discard old
+    /// input after missed deadlines or an overrun. Return the sample count
+    /// and whether capture was interrupted, so echo and codec history reset.
+    fn read_block(&mut self, mono: &mut [f32], missed: bool) -> Result<(usize, bool)> {
+        self.read(mono).map(|n| (n, missed))
+    }
+
     /// Local name for the input meter. This must not start capture.
     fn device(&self) -> &str {
         "microphone"

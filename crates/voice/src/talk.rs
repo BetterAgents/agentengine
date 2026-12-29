@@ -97,27 +97,26 @@ impl Talker {
 
     fn render(&mut self, skipped: bool) -> Result<Option<Block>> {
         let recent = self.clean.is_none() || skipped;
-        self.reference.as_mut().map(|tap| tap.read(recent)).transpose()
+        self.reference
+            .as_mut()
+            .map(|tap| {
+                if recent {
+                    tap.discard_partial();
+                }
+                tap.read(recent)
+            })
+            .transpose()
     }
 
     fn advance(&mut self, held: bool, line: &dyn Line, reference: Result<Option<Block>>) -> Result<()> {
         let mut clock = self.clock;
-        let result = self.drive(&mut clock, held, line, reference, None);
+        let result = self.drive(&mut clock, held, line, reference, None, false);
         self.clock = clock;
         result
     }
 
     pub(super) fn live(&mut self, clock: &mut PacketClock, ports: &Ports<'_>, missed: u32) -> Result<()> {
-        if missed != 0 {
-            // Never join halves separated by a worker stall.
-            self.frame.fill(0.);
-            self.encoder = None;
-            let skipped = missed.min(u8::MAX.into()) as u8;
-            self.retry = self.retry.saturating_sub(skipped);
-            if self.automatic {
-                self.tail = self.tail.saturating_sub(skipped);
-            }
-        }
+        self.retry = self.retry.saturating_sub(missed.min(u8::MAX.into()) as u8);
         let reference = self.render(missed != 0);
         let controls = ports.controls.lock().unwrap();
         let now = Instant::now();
@@ -132,7 +131,7 @@ impl Talker {
             let remaining = (end - now).as_nanos().div_ceil(STEP.as_nanos());
             self.tail = self.tail.min(remaining as u8);
         }
-        self.drive(clock, controls.held, ports, reference, Some(controls))
+        self.drive(clock, controls.held, ports, reference, Some(controls), missed != 0)
     }
 
     fn drive(
@@ -142,6 +141,7 @@ impl Talker {
         line: &dyn Line,
         reference: Result<Option<Block>>,
         permission: Option<MutexGuard<'_, Controls>>,
+        missed: bool,
     ) -> Result<()> {
         self.armed |= self.automatic && held;
         if self.retry != 0 {
@@ -156,7 +156,7 @@ impl Talker {
             return Ok(());
         }
 
-        let result = reference.and_then(|block| self.capture(held, line, block.as_ref(), clock, permission));
+        let result = reference.and_then(|block| self.capture(held, line, block.as_ref(), clock, permission, missed));
         clock.steps = clock.steps.wrapping_add(1);
         if result.is_err() {
             // Drop the whole partial frame and all processor history. Never
@@ -174,22 +174,44 @@ impl Talker {
         reference: Option<&Block>,
         clock: &mut PacketClock,
         permission: Option<MutexGuard<'_, Controls>>,
+        missed: bool,
     ) -> Result<()> {
         let mut raw = [0.; BLOCK];
         // Serialize the nonblocking read with input changes. Release the
         // lock before processing. Ports rechecks permission at handoff.
-        let read = self.mic.read(&mut raw);
+        let read = self.mic.read_block(&mut raw, missed && self.clean.is_some());
         drop(permission);
         let tick = clock.steps;
         let sent = std::mem::take(&mut clock.ended_early);
-        if tick.is_multiple_of(2) {
+        let gap = missed || matches!(read, Ok((_, true)));
+        if tick.is_multiple_of(2) || gap {
             self.frame.fill(0.);
+        }
+        if gap {
+            // Never encode a pre-stall half or replay the processor's
+            // delayed speech over a fresh microphone and render block.
+            self.clean = None;
+            self.encoder = None;
+            self.zeros = 0;
+            if self.automatic {
+                self.tail = 0;
+            }
         }
         let clean = self.clean.get_or_insert_with(|| Clean::new(reference.is_some()));
         if self.state.device != self.mic.device() {
             self.mic.device().clone_into(&mut self.state.device);
         }
-        let n = read?;
+        let (n, _) = read?;
+        // A callback overrun can happen without a missed worker deadline.
+        // Discard any queued render up to the same boundary as the mic.
+        let recent = if gap && let Some(tap) = &mut self.reference {
+            let latest = if missed { None } else { Some(tap.read(true)?) };
+            tap.discard_partial();
+            latest
+        } else {
+            None
+        };
+        let reference = recent.as_ref().or(reference);
         if n > BLOCK || !raw[..n].iter().all(|s| s.is_finite()) {
             return Err(Fault::new(format!("invalid samples from {}", self.state.device))
                 .fix("supply up to 480 finite mono samples per read at 48000 Hz"));

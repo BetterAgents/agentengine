@@ -31,6 +31,12 @@ impl Reference {
         self.read_with(recent, Tap::read)
     }
 
+    // A new capture interval cannot finish a block begun before the gap.
+    pub fn discard_partial(&mut self) {
+        self.filled = 0;
+        self.convert.reset();
+    }
+
     fn read_with(&mut self, recent: bool, mut pull: impl FnMut(&mut Tap, &mut [f32]) -> usize) -> Result<Block> {
         let rate = self.tap.rate();
         if self.convert.rate != rate {
@@ -54,6 +60,34 @@ impl Reference {
             self.convert.read(&mut out, || src.next());
         }
         Ok(out)
+    }
+}
+
+#[test]
+fn talk_a_render_discontinuity_forgets_partial_samples_and_filter_history() {
+    for rate in [11025, 48000, 96000] {
+        let (mut control, _mixer) = agentengine_audio::Mixer::new(rate);
+        let mut tap = Reference::new(control.tap()).unwrap();
+        tap.read_with(false, |_, dst| {
+            dst.fill(0.75);
+            dst.len()
+        })
+        .unwrap();
+        tap.read_with(false, |_, dst| {
+            dst.fill(0.5);
+            dst.len() / 2
+        })
+        .unwrap();
+        assert!(tap.filled > 0);
+        tap.discard_partial();
+        let after = tap
+            .read_with(false, |_, dst| {
+                assert_eq!(dst.len(), (rate as usize).div_ceil(100));
+                dst.fill(0.);
+                dst.len()
+            })
+            .unwrap();
+        assert_eq!(after, [0.; BLOCK]);
     }
 }
 

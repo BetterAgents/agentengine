@@ -2,9 +2,8 @@ use super::*;
 use std::sync::atomic::AtomicUsize;
 
 fn prepared(name: &str, active: Arc<AtomicUsize>, failed: Arc<AtomicU8>, rate: u32) -> Input {
-    let (mut send, receive) = RingBuffer::new(rate as usize);
-    write(&mut send, &vec![16384i16; rate as usize / 100], 1);
-    let convert = Resample::new(rate).unwrap();
+    let (mut send, read) = buffer(1, Resample::new(rate).unwrap());
+    send(&vec![16384i16; rate as usize / 100]);
     Input {
         name: name.into(),
         id: format!("{name} (one)"),
@@ -12,8 +11,18 @@ fn prepared(name: &str, active: Arc<AtomicUsize>, failed: Arc<AtomicU8>, rate: u
             active.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }),
-        read: Box::new(reader(receive, 1, convert)),
+        read,
         failed,
+    }
+}
+
+impl Cpal {
+    fn read_with(
+        &mut self,
+        mono: &mut [f32],
+        open: impl FnOnce(Option<&str>) -> Result<Option<Opening>>,
+    ) -> Result<usize> {
+        self.read_block_with(mono, false, open).map(|(n, _)| n)
     }
 }
 
@@ -25,6 +34,41 @@ fn ready(input: Result<Input, Error>) -> Result<Option<Opening>> {
 
 fn unexpected(_: Option<&str>) -> Result<Option<Opening>> {
     panic!("unexpected device request")
+}
+
+// Each authorized open provides a fresh callback. A late invocation on a
+// closed stream can only write to its old, disconnected ring.
+type Callback = Box<dyn FnMut(&[f32]) + Send>;
+
+pub(crate) fn simulated() -> (Box<dyn Mic>, Receiver<Callback>) {
+    struct Device(Cpal, mpsc::Sender<Callback>);
+
+    impl Mic for Device {
+        fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
+            self.read_block(mono, false).map(|(n, _)| n)
+        }
+
+        fn read_block(&mut self, mono: &mut [f32], missed: bool) -> Result<(usize, bool)> {
+            self.0.read_block_with(mono, missed, |_| {
+                let (record, read) = buffer(1, Resample::new(RATE)?);
+                self.1.send(Box::new(record)).unwrap();
+                ready(Ok(Input {
+                    name: "test".into(),
+                    id: "test".into(),
+                    play: Box::new(|| Ok(())),
+                    failed: Arc::default(),
+                    read,
+                }))
+            })
+        }
+
+        fn close(&mut self) {
+            self.0.close();
+        }
+    }
+
+    let (send, receive) = mpsc::channel();
+    (Box::new(Device(Cpal::default(), send)), receive)
 }
 
 #[test]
@@ -134,6 +178,21 @@ fn talk_startup_failure_backs_off_and_revocation_discards_queued_samples() {
 }
 
 #[test]
+fn talk_a_driver_overrun_discards_pending_samples_without_hiding_a_revocation() {
+    let mut mic = Cpal::default();
+    let failed = Arc::new(AtomicU8::new(0));
+    let input = prepared("test", Arc::default(), failed.clone(), RATE);
+    let mut one = [0.];
+    assert_eq!(mic.read_with(&mut one, |_| ready(Ok(input))).unwrap(), 1);
+    stream_error(&failed, ErrorKind::Xrun);
+    assert_eq!(mic.read_block_with(&mut one, false, unexpected).unwrap(), (0, true));
+    assert_eq!(mic.read_block_with(&mut one, false, unexpected).unwrap(), (0, false));
+    stream_error(&failed, ErrorKind::PermissionDenied);
+    stream_error(&failed, ErrorKind::Xrun);
+    assert!(mic.read_with(&mut one, unexpected).unwrap_err().fix.contains("privacy"));
+}
+
+#[test]
 fn talk_reopens_the_same_device_after_loss_and_resets_the_rate() {
     let mut mic = Cpal::named("input");
     let mut block = [0.; 480];
@@ -167,7 +226,7 @@ fn talk_reopens_the_same_device_after_loss_and_resets_the_rate() {
     assert_eq!(starts.load(Ordering::Relaxed), 2);
     let DeviceState::Live(_, last) = &mut mic.state else { panic!() };
     *last -= Duration::from_secs(2);
-    assert!(mic.read_with(&mut block, unexpected).is_err());
+    assert!(mic.read_block_with(&mut block, true, unexpected).is_err());
 }
 
 #[test]
@@ -190,17 +249,51 @@ fn talk_complete_frames_survive_wrap_and_overflow() {
 
 #[test]
 fn talk_partial_callbacks_form_one_contiguous_capture_block() {
-    let (mut tx, rx) = RingBuffer::new(1024);
-    let mut next = reader(rx, 2, Resample::new(44_100).unwrap());
+    let (mut record, mut next) = buffer(2, Resample::new(44_100).unwrap());
     let mut mono = [0.; 480];
-    write(&mut tx, &[8192i16; 640], 2);
-    assert_eq!(next(&mut mono), 0);
-    write(&mut tx, &[-8192; 242], 2);
-    assert_eq!(next(&mut mono), 480);
+    record(&[8192i16; 640]);
+    assert_eq!(next(&mut mono, false), (0, false));
+    record(&[-8192; 242]);
+    assert_eq!(next(&mut mono, false), (480, false));
     assert_eq!(mono[0], 0.25);
     assert_eq!(mono[479], -0.25);
     assert_eq!(mono.windows(2).filter(|p| p[0] >= 0. && p[1] < 0.).count(), 1);
-    assert_eq!(next(&mut mono), 0);
+    assert_eq!(next(&mut mono, false), (0, false));
+}
+
+#[test]
+fn talk_discards_stale_input_and_filter_history_after_missed_steps_and_overruns() {
+    for hz in [11025, 44100, 48000, 96000] {
+        for missed in [false, true] {
+            let (mut record, mut next) = buffer(2, Resample::new(hz).unwrap());
+            let mut block = [0.; 480];
+            let frames = (hz as usize).div_ceil(100);
+            record(&vec![0.5f32; 2 * frames]);
+            assert_eq!(next(&mut block, false), (480, false));
+            assert!(block[479] > 0.49);
+
+            // A stall can leave a partial callback or a full 100 ms ring
+            // followed by dropped frames, even across the end of the ring.
+            let pending = if missed { 3 * frames + 1 } else { (hz as usize).div_ceil(10) + 1 };
+            record(&vec![0.75; 2 * pending]);
+            assert_eq!(next(&mut block, missed), (0, true));
+            assert_eq!(next(&mut block, false), (0, false));
+
+            record(&vec![0.; 2 * frames]);
+            assert_eq!(next(&mut block, false), (480, false));
+            assert_eq!(block, [0.; 480], "rate {hz}, missed {missed}");
+        }
+    }
+}
+
+#[test]
+fn talk_a_missed_tick_before_start_does_not_discard_the_first_callback() {
+    let mut mic = Cpal::default();
+    let mut mono = [0.; 480];
+    let opening = prepared("input", Arc::default(), Arc::default(), RATE);
+    let first = mic.read_block_with(&mut mono, true, |_| ready(Ok(opening))).unwrap();
+    assert_eq!(first, (480, false));
+    assert_eq!(mono, [0.5; 480]);
 }
 
 #[test]
@@ -340,19 +433,18 @@ mod allocation {
 
     #[test]
     fn talk_callback_neither_allocates_nor_frees() {
-        let (mut tx, mut rx) = RingBuffer::new(2048);
+        let (mut record, mut next) = buffer(2, Resample::new(RATE).unwrap());
         let failed = AtomicU8::new(0);
-        let data = [1f32; 1400];
+        let data = [1f32; 4096];
         for _ in 0..50 {
             OPS.set(Some(0));
-            write(&mut tx, &data, 2);
-            write(&mut tx, &data, 2);
-            write(&mut tx, &data, 2);
+            record(&data);
+            record(&data);
+            record(&data);
             stream_error(&failed, ErrorKind::DeviceNotAvailable);
             let count = OPS.replace(None);
             assert_eq!(count, Some(0));
-            assert_eq!(rx.slots(), 2048);
-            rx.read_chunk(1102).unwrap().commit_all();
+            assert_eq!(next(&mut [0.; 480], false), (0, true));
         }
         assert_eq!(failed.load(Ordering::Acquire), DISCONNECTED);
     }
