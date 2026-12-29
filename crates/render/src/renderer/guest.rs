@@ -265,7 +265,7 @@ impl<'a> Visit<'a> {
             air: pass.batch.environment.air.is_some(),
             cloud_shadows: pass.batch.environment.cloud_shadows,
             cover: pass.batch.environment.has_cover(),
-            rooms: pass.batch.environment.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
+            rooms: pass.batch.environment.reads_rooms(),
             samples: pass.quality.samples,
             motion: pass.motion_active(),
             near: view.near,

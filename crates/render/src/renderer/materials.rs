@@ -63,6 +63,8 @@ pub struct Extra {
     /// See `include/smoke.wgsl`.
     pub smoke: bool,
     pub rooms: bool,
+    /// There can be none of them yet.
+    pub rooms_come: bool,
     pub cover: bool,
     /// Only the second drawing of polished solids reads the scene.
     pub polish: bool,
@@ -80,7 +82,11 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
     let zero = |axes: &[agentengine_core::Vec3]| axes.iter().all(|axis| *axis == agentengine_core::Vec3::ZERO);
     let sides = !zero(&env.ambient_along) || env.fog.is_some_and(|fog| !zero(&fog.around));
     let occlusion = env.occlusion.is_some_and(|o| o.is_on());
-    let probes = env.probes.as_ref().map_or(0, |probes| if probes.grids.len() == 1 { 1 } else { 2 });
+    let probes = env.probes.as_ref().map_or(0, |probes| match probes.grids.len() {
+        _ if env.coming.grids => 3,
+        1 => 1,
+        _ => 2,
+    });
     let mirrors = env.mirrors.as_ref();
     let motion = env.temporal.is_some() || env.vectors.is_some();
     let extra = Extra {
@@ -89,7 +95,8 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         sides,
         air: env.air.is_some(),
         smoke: env.smoke(),
-        rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
+        rooms: env.reads_rooms(),
+        rooms_come: env.coming.rooms,
         cover: env.has_cover(),
         polish: false,
         polish_fine: false,
@@ -140,14 +147,14 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.occlusion != other.2.occlusion, "occlusion"),
         (extra.air != other.2.air, "air"),
         (extra.smoke != other.2.smoke, "guest shadows or cloud shadows"),
-        (extra.rooms != other.2.rooms, "room mirrors"),
+        (extra.rooms != other.2.rooms || extra.rooms_come != other.2.rooms_come, "room mirrors"),
         (extra.cover != other.2.cover, "cloud cover"),
         (extra.polish != other.2.polish, "polish"),
         (extra.polish_fine != other.2.polish_fine, "fine screen reflections"),
         (extra.motion != other.2.motion, "pixel motion"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
-        (extra.probes != other.2.probes, "count of probe grids (none, one or several)"),
+        (extra.probes != other.2.probes, "count of probe grids (none, one, several or one that can change)"),
     ]
     .into_iter()
     .filter_map(|(differs, name)| differs.then_some(name))
@@ -173,7 +180,7 @@ struct Slot {
 }
 
 /// The constants that the renderer gives to pipelines. In a material a field with such a name is something else.
-const OWN: [&str; 17] = [
+const OWN: [&str; 18] = [
     "AFTER_CURVE",
     "AIR",
     "AT_CUBEMAP_PASS",
@@ -187,6 +194,7 @@ const OWN: [&str; 17] = [
     "PRESERVE_ALPHA",
     "PROBES",
     "ROOMS",
+    "ROOMS_COME",
     "SCENE_LIGHT",
     "SKY_SIDES",
     "SMOKE",
@@ -1174,6 +1182,7 @@ impl Materials {
             tell(extra.sides, "SKY_SIDES", 1.);
             tell(extra.smoke, "SMOKE", 1.);
             tell(extra.rooms, "ROOMS", 1.);
+            tell(extra.rooms_come, "ROOMS_COME", 1.);
             tell(extra.cover, "COVER", 1.);
             tell(polish, "POLISH", 1.);
             tell(extra.polish_fine, "POLISH_FINE", 1.);

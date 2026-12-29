@@ -1236,8 +1236,14 @@ impl Painter {
             }
             // Also inside of it, where no particles are: otherwise its materials would be compiled once more in play.
             let casts = self.effects.shadows;
-            let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([lit]);
+            let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([&mut *lit]);
             all.for_each(|lit| lit.environment.guest_shadows = casts);
+            if let (Some(map), Some(sky)) = (&composer.map, &composer.weather.known) {
+                let coming = map.reach.coming(sky);
+                lit.environment.coming = coming;
+                let cameras = picture.seconds.iter_mut().filter(|one| !portrait::is_figure(&one.name));
+                cameras.for_each(|one| one.lit.environment.coming = coming);
+            }
         }
         let size = picture.size;
         self.drawn = None;

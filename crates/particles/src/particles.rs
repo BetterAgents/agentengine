@@ -173,7 +173,7 @@ impl Particles {
             air: env.air.is_some(),
             smoke: env.cloud_shadows,
             cover: env.has_cover(),
-            rooms: env.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
+            rooms: env.reads_rooms(),
             motion: env.vectors.is_some() || env.temporal.is_some(),
         };
         self.scenes(gpu, renderer, samples, holds)

@@ -145,17 +145,14 @@ impl Reach {
         let mut all = vec![now.clone()];
         let mut add = |env: Environment, sky: &Sky, is_now: bool| {
             let counts = self.grids(sky, is_now.then_some(&env));
-            for rooms in [false, true].into_iter().filter(|on| if *on { self.rooms.any() } else { !self.rooms.stays }) {
-                for air in self.airs(sky, far) {
-                    for cover in covers(&env) {
-                        for &grids in &counts {
-                            let mut env = env.clone();
-                            set_rooms(&mut env, rooms);
-                            env.air = air.then(|| env.air.take().unwrap_or_default());
-                            env.cover = cover;
-                            set_grids(&mut env, grids);
-                            all.push(env);
-                        }
+            for air in self.airs(sky, far) {
+                for cover in covers(&env) {
+                    for &grids in &counts {
+                        let mut env = env.clone();
+                        env.air = air.then(|| env.air.take().unwrap_or_default());
+                        env.cover = cover;
+                        set_grids(&mut env, grids);
+                        all.push(env);
                     }
                 }
             }
@@ -173,6 +170,7 @@ impl Reach {
             let studio = Sky::default();
             for other in self.skies.iter().chain([&studio]).filter(|other| self.sky.comes && *other != sky) {
                 let mut env = light(other);
+                env.coming = now.coming;
                 env.guest_shadows = now.guest_shadows;
                 env.temporal = now.temporal;
                 env.vectors.clone_from(&now.vectors);
@@ -185,6 +183,19 @@ impl Reach {
             }
         }
         all
+    }
+
+    /// What one set of pipelines has to be ready for. The rest gets one for each case, see [`Self::lights`].
+    pub fn coming(&self, sky: &Sky) -> render::Coming {
+        let others = self.skies.iter().filter(|_| !self.sky.stays);
+        let can_change = |sky: &Sky| {
+            let is_fixed = self.probes[1] == 0 && !self.floors.comes;
+            !is_fixed && self.grids(sky, None).is_superset(&[1, 2].into())
+        };
+        render::Coming {
+            rooms: self.rooms.comes && !self.rooms.stays,
+            grids: [sky].into_iter().chain(others).any(can_change),
+        }
     }
 
     /// With and without air, as far as either can be.
@@ -226,14 +237,6 @@ fn covers(env: &Environment) -> Vec<Option<render::Cover>> {
             [0., 1.].map(|amount| Some(render::Cover { amount, ..own })).into()
         }
         own => vec![own],
-    }
-}
-
-fn set_rooms(env: &mut Environment, on: bool) {
-    if on {
-        env.mirrors.get_or_insert_with(Default::default).rooms = vec![Default::default()];
-    } else if let Some(mirrors) = &mut env.mirrors {
-        mirrors.rooms.clear();
     }
 }
 
@@ -290,8 +293,23 @@ mod tests {
         reach.air.note(false);
         assert_eq!(lights(&reach), [(false, false, false), (true, false, false)].into());
         reach.air.note(true);
-        reach.rooms.note(true);
-        // Both stay. What is there now can still be without them.
-        assert_eq!(lights(&reach), [(false, false, false), (true, true, false)].into());
+        // It stays. What is there now can still be without it.
+        let staying = Reach { air: Comes { stays: true, comes: false }, ..reach.clone() };
+        assert_eq!(lights(&staying), [(false, false, false), (true, false, false)].into());
+
+        assert_eq!(reach.coming(&Sky::default()), render::Coming::default());
+        reach.rooms.note(false);
+        reach.probes = [1, 1];
+        assert_eq!(reach.coming(&Sky::default()), render::Coming { rooms: true, grids: false });
+        reach.probes = [1, 2];
+        assert_eq!(reach.coming(&Sky::default()), render::Coming { rooms: true, grids: true });
+        // The box around all floors gets another one below a roof, which only a cell can bring.
+        let bright = Sky { bounce: Some(true), ..Sky::default() };
+        let mut floors = Reach::default();
+        floors.floors.note(true);
+        assert_eq!(floors.coming(&bright), render::Coming::default());
+        floors.floors.note(false);
+        assert_eq!(floors.coming(&bright), render::Coming { rooms: false, grids: true });
+        assert_eq!(floors.coming(&Sky::default()), render::Coming::default());
     }
 }

@@ -97,7 +97,8 @@ call `renderer.stream_cells(&gpu, &scene, &[&view], true)?`. Load each view.
 Use `load_cell_targets(&gpu, &view, mirrors)?` to include the other smoothing
 modes and an optional planar reflection. If a cell can bring other light, such as the first
 mist, room with mirrors or probes, give each `Environment` that it can make, and that of
-the view, to `load_cell_lights(&gpu, &view, &lights, mirrors)?` instead. Finish with `finish_loading()`.
+the view, to `load_cell_lights(&gpu, &view, &lights, mirrors)?` instead. Set `Environment::coming` from
+the first picture on if rooms or more probe grids can come: then one set of pipelines does for both. Finish with `finish_loading()`.
 
 For each later picture, pass all views together to `stream_cells` after the
 last scene edit and before recording them. Use `true` for exact pictures and

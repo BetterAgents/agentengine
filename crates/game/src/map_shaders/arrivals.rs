@@ -288,6 +288,88 @@ fn a_roof_over_the_light_of_the_sky() -> Result<()> {
     travel("roof", root.path())
 }
 
+/// Solid, polished, glowing, clear, wet and growing things below a sky, with a lamp and one grid of probes.
+const GARDEN: &str = r##"[entities.eye]
+at = [8, 1.6, 9]
+transform.rotation = [-14, 0, 0]
+camera = {}
+[entities.ground]
+terrain = { kind = "flat", size = [40, 40], cell = 0.5, height = 0, rough = 0 }
+grass = {}
+[entities.paving]
+at = [8, 0.1, 3]
+mesh.box.size = [5, 0.2, 6]
+material = { color = "#596374", roughness = 0.4, wet = 0.9, polish = true }
+[entities.balls]
+at = [[6.4, 0.9, 4], [8, 0.9, 3.4], [9.6, 0.9, 4]]
+mesh.ball.radius = 0.6
+material = { color = "#df7755", metallic = 1, roughness = 0.2 }
+[entities.lamp]
+at = [8, 2.4, 5]
+mesh.ball.radius = 0.1
+material = { emission = "#ffcc88", energy = 3 }
+light = { energy = 5, range = 8, shadow = true }
+[entities.glass]
+at = [7.2, 0.8, 5.5]
+mesh.box.size = [0.8, 1.2, 0.1]
+material.finish = "glass"
+[entities.pool]
+at = [11.5, 0.15, 5]
+water = { size = [3, 4], waves = 0.02 }
+water_optics = { depth = 1 }
+[entities.hall]
+at = [8, 1.5, 4]
+probes = { size = [9, 3, 9], spacing = 1.5 }
+"##;
+
+/// The garden below a sky, with `more` that stays and a cell in a far corner.
+fn garden(sky: &str, more: &str, cell: &str) -> Result<(tempfile::TempDir, Host<Field>)> {
+    let root = files("", "");
+    write(root.path(), "scenes/base.toml", &format!("{GARDEN}[entities.day]\nsky = {{ {sky} }}\n{more}"));
+    write(root.path(), "scenes/grid/0_0.toml", &format!("[entities.other]\nat = [80, 2, 80]\n{cell}"));
+    let host = open(root.path())?;
+    Ok((root, host))
+}
+const SKIES: [&str; 2] =
+    ["mood = 'dusk', tone = 'agx', reflections = { screen = true }", "mood = 'day', style = 'naturalistic'"];
+
+fn coming(host: &Host<Field>, sky: &str) -> Result<[bool; 2]> {
+    let style = (sky == SKIES[1]).then_some(crate::Style::Naturalistic);
+    let sky = crate::Sky { style, ..Default::default() };
+    let coming = super::Reach::of(host.session.base(), &host.session.state.game.map)?.coming(&sky.styled());
+    Ok([coming.rooms, coming.grids])
+}
+
+/// One set of pipelines for a scene with and without rooms, and for one and for several grids, draws the same as those
+/// that know what is there.
+#[test]
+fn what_may_come_changes_no_picture() -> Result<()> {
+    let still = format!("[entities.still]\nat = [80, 2, 80]\n{PROBES}");
+    let den = "[entities.den]\nat = [8, 2, 6]\nmirror_room = { size = [10, 4, 10] }\n";
+    for sky in SKIES {
+        let see = |more: &str, cell: &str, may_come: [bool; 2], is_there: bool| -> Result<Vec<Pixels>> {
+            let (_root, mut host) = garden(sky, more, cell)?;
+            assert_eq!(coming(&host, sky)?, may_come);
+            host.take(&shot())?;
+            if is_there {
+                arrive(&mut host)?;
+            }
+            game(&mut host)
+        };
+        let one = see("", "", [false; 2], false)?;
+        assert!(one == see("", PROBES, [false, true], false)?, "one grid, {sky}");
+        assert!(one == see("", ROOM, [true, false], false)?, "no room, {sky}");
+        let two = see(&still, "", [false; 2], true)?;
+        assert!(two == see("", PROBES, [false, true], true)?, "two grids, {sky}");
+        let one = see(den, "", [false; 2], true)?;
+        assert!(one == see("", den, [true, false], true)?, "a room came, {sky}");
+        let two = see(&format!("{den}{still}"), "", [false; 2], true)?;
+        assert!(two == see(den, PROBES, [false, true], true)?, "a grid came to a room, {sky}");
+        assert!(two == see("", &format!("{PROBES}{den}"), [true; 2], true)?, "both came, {sky}");
+    }
+    Ok(())
+}
+
 /// Ordinary maps for comparison, and one with all of it.
 fn load(name: &str, base: &str, cell: &str) -> Result<()> {
     let root = files(base, cell);
