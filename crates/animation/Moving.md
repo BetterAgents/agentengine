@@ -104,6 +104,36 @@ other.play_once_on("arms", "block", 0.1); // A layer of the graph, or the name o
 - `step.movement(&world, hero, "hurt_hard")` of `agentengine-game` is `None` if a figure has no such state or clip, and
   else tells its layer, length and windows. `step.bone(&world, hero, "hand.r")` is where a bone is.
 
+## Arms that twist and models with many joints
+
+```toml
+# assets/animations/fighter.toml
+[figure]
+skin = "mixed"                                # Or "dual". "linear" if you write nothing.
+joints = 8                                    # For a vertex, 4 or 8.
+```
+
+| `skin` | Take it for |
+|---|---|
+| `"linear"` | Nearly every model. Artists see this while they paint the weights, so it stays the best for those |
+| `"mixed"` | A wrist, forearm, thigh or neck that gets thin when it twists. Dual quaternions along a bone, linear where bones branch, such as at the hip and the shoulder |
+| `"dual"` | The same everywhere. It bulges and stretches more where bones branch |
+
+`mixed` has a price: a bend gets rounder and larger than with linear, so an elbow or a knee can stand out like a ball.
+The engine chooses the share for each vertex itself. A wrist and an elbow get the same, and it cannot be set for one of
+them. So look at a bent elbow before you keep it.
+
+A model painted for linear gets worse with the others. In 1,639 poses of the knight in `kits`, 0.007 % of its edges are
+stretched to more than twice their length with linear, 0.035 % with mixed and 0.077 % with dual.
+
+Write `joints = 8` if reading the model warns that it has more than four joints for a vertex. Without that it changes
+nothing. A twist of nearly half a turn between two bones folds with each `skin`: give the forearm a bone more.
+
+A map prepares what all graphs in `assets/animations` ask for, so a figure of a later cell compiles nothing. To bend
+200 knights on the card of an Apple M5 Pro takes 0.22 ms linear, 0.28 ms mixed or dual, and with eight joints 0.25 ms
+linear and 0.56 ms dual. `dual` also takes time of the processor for its bounds, more than `mixed`, in models with many
+joints.
+
 ## Other proportions
 
 `build = { height = 1.1, width = 0.9, head = 0.8, arms = 1.1, legs = 1.2 }` beside the `animator`, compared to the

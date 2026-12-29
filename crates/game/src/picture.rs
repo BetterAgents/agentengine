@@ -17,7 +17,7 @@ use crate::saves;
 use crate::session::{Live, Session};
 use crate::sky::{Lit, Weather};
 use crate::sound::Ear;
-use crate::stage::{Item, Stage, around, has_scene};
+use crate::stage::{Item, Stage, around, has_scene, lighting::vectors};
 use crate::veil::Line;
 use crate::view::{self, Eye, Sight};
 mod cells;
@@ -164,6 +164,8 @@ fn widened(part: Part, whole: [u32; 2], moving: bool) -> Part {
 
 /// Everything that makes a picture, before the graphics card.
 pub struct Composed {
+    /// The poses of a picture for the window, if it has vectors.
+    pub(crate) figures: vectors::Figures,
     /// What is drawn.
     pub size: [u32; 2],
     /// Where that begins which somebody wants to have of it, and how large it is, if it is not all.
@@ -269,11 +271,14 @@ fn entity(world: &World, name: &str) -> Result<Entity> {
     world.find(name).ok_or_else(|| Fault::new(format!("there is no entity `{name}`")))
 }
 
+type Skins = std::collections::BTreeSet<(agentengine_render::skin::Blend, bool)>;
+
 struct MapShaders {
     name: String,
     files: u64,
     version: u32,
     names: Arc<[String]>,
+    skins: Skins,
     pieces: bool,
     budget: agentengine_render::StreamBudget,
 }
@@ -383,6 +388,7 @@ impl Composer {
                     files: map.files_hash(),
                     version,
                     names: crate::map_shaders::names(session.base(), map)?.into(),
+                    skins: figures::skins(&self.library),
                     pieces: !session.base().library.list(agentengine_assets::Kind::Pieces, "").is_empty(),
                     budget: session.settings.streaming,
                 });
@@ -790,6 +796,7 @@ impl Composer {
                 }
             }
         }
+        let mut moved = vectors::Figures::new();
         let preferences = session.preferences();
         let render_height = if shot.fine == 1 && shot.part.is_none() {
             preferences.render_height.unwrap_or(sky.render_height)
@@ -810,7 +817,13 @@ impl Composer {
             if motion_overlay
                 || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
             {
-                env.vectors = Some(crate::stage::lighting::vectors::request(
+                let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
+                let earlier = own.then_some(window);
+                faults.extend(vectors::bend(session, &self.stage, earlier).err());
+                if earlier == Some(true) {
+                    moved = self.stage.poses(shown);
+                }
+                env.vectors = Some(vectors::request(
                     session,
                     shot,
                     &self.stage,
@@ -849,6 +862,7 @@ impl Composer {
             }
         }
         let mut composed = Composed {
+            figures: moved,
             size,
             keep,
             shift: [0.; 2],
@@ -1042,7 +1056,7 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<(Arc<[String]>, bool, bool)>,
+    map_shaders: Option<(Arc<[String]>, Skins, bool, bool)>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1185,10 +1199,11 @@ impl Painter {
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
                 let motion = view.environment.vectors.is_some() || view.environment.temporal.is_some();
-                if let Some((loaded, pieces, prepared_motion)) = &self.map_shaders
+                if let Some((loaded, skins, pieces, prepared_motion)) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
                         (map.pieces && !pieces)
                             || (motion && !prepared_motion)
+                            || !map.skins.is_subset(skins)
                             || (!Arc::ptr_eq(loaded, &map.names)
                                 && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
                     })
@@ -1198,7 +1213,16 @@ impl Painter {
                 }
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
-                    None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
+                    None => {
+                        let mut new = renderer(&self.gpu, &self.shaders, quality)?;
+                        // A figure can come later also without a map, which prepares its own below.
+                        if composer.map.is_none() {
+                            for (blend, eight) in figures::skins(&composer.library) {
+                                new.anticipate_skin(&self.gpu, blend, eight)?;
+                            }
+                        }
+                        self.renderer.insert(new)
+                    }
                 };
                 renderer.set_ray_overlay(false);
                 if view.environment.rays.is_some() {
@@ -1237,6 +1261,9 @@ impl Painter {
                         for name in &*map.names {
                             renderer.anticipate(&self.gpu, name)?;
                         }
+                        for &(blend, eight) in &map.skins {
+                            renderer.anticipate_skin(&self.gpu, blend, eight)?;
+                        }
                     }
                     let capture = waters.reflection(scene, Some((&view, scene_size)))?;
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
@@ -1251,7 +1278,7 @@ impl Painter {
                             }
                         }
                         renderer.finish_loading();
-                        self.map_shaders = Some((map.names.clone(), map.pieces, motion));
+                        self.map_shaders = Some((map.names.clone(), map.skins.clone(), map.pieces, motion));
                     }
                 }
                 if !inside.is_empty() {

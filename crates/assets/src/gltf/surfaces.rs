@@ -19,6 +19,9 @@ pub(crate) struct Streams {
     wide: bool,
     /// Joints and weights, filled up with zeros where a surface has none.
     influences: Vec<u8>,
+    /// The strongest eight of each vertex, kept only if one has more than four.
+    influences8: Vec<u8>,
+    eight: bool,
     bends: bool,
     /// Of morph targets: position and normal.
     offsets: Vec<[f32; 6]>,
@@ -35,12 +38,12 @@ struct Vertices {
     colors: Option<Vec<[u8; 4]>>,
     uvs: Option<Vec<[f32; 2]>>,
     uvs2: Option<Vec<[f32; 2]>>,
-    influences: Option<Vec<([u16; 4], [f32; 4])>>,
+    influences: Option<Vec<Influences>>,
     targets: Vec<Vec<[f32; 6]>>,
 }
 
 impl Vertices {
-    fn read(reader: &Reader, primitive: &Primitive, mesh: &str) -> Result<Option<Self>> {
+    fn read(reader: &Reader, primitive: &Primitive, mesh: &str, bones: &[usize]) -> Result<Option<Self>> {
         let find = |name: &str| primitive.attributes.get(name).copied();
         let Some(position) = find("POSITION") else {
             reader.note(format!("a surface of {mesh} has no positions and is left out"));
@@ -83,7 +86,7 @@ impl Vertices {
             colors: find("COLOR_0").map(|i| reader.colors(i, points.len())).transpose()?,
             uvs: find("TEXCOORD_0").map(|i| reader.numbers::<2>(i, count)).transpose()?,
             uvs2: find("TEXCOORD_1").map(|i| reader.numbers::<2>(i, count)).transpose()?,
-            influences: influences(reader, primitive, points.len(), mesh)?,
+            influences: influences(reader, primitive, points.len(), mesh, bones)?,
             targets,
             points,
         }))
@@ -111,13 +114,30 @@ impl Vertices {
     }
 }
 
-/// The four strongest joints of each vertex, with weights that add up to one.
+type Strongest<const N: usize> = ([u16; N], [f32; N]);
+
+/// The four strongest joints of a vertex, the eight strongest, and whether it has more than four.
+type Influences = (Strongest<4>, Strongest<8>, bool);
+
+/// The first joints of a list, with weights that add up to one. Nothing if they have no weight.
+fn strongest<const N: usize>(list: &[(u32, f32)]) -> Option<Strongest<N>> {
+    let kept: f32 = list.iter().take(N).map(|(_, weight)| weight).sum();
+    let (mut joints, mut weights) = ([0; N], [0.0; N]);
+    for (i, (joint, weight)) in list.iter().take(N).enumerate() {
+        joints[i] = u16::try_from(*joint).unwrap_or(u16::MAX);
+        weights[i] = weight / kept;
+    }
+    (kept > 0.0 && kept.is_finite()).then_some((joints, weights))
+}
+
+/// The strongest joints of each vertex. `bones` has the node of each joint.
 fn influences(
     reader: &Reader,
     primitive: &Primitive,
     count: usize,
     mesh: &str,
-) -> Result<Option<Vec<([u16; 4], [f32; 4])>>> {
+    bones: &[usize],
+) -> Result<Option<Vec<Influences>>> {
     let mut all: Vec<Vec<(u32, f32)>> = Vec::new();
     for set in 0.. {
         let part = |name: &str| primitive.attributes.get(&format!("{name}_{set}")).copied();
@@ -132,29 +152,35 @@ fn influences(
     if all.is_empty() {
         return Ok(None);
     }
-    let (mut many, mut uneven, mut loose) = (0, 0, 0);
+    let (mut many, mut dropped, mut uneven, mut loose) = (0, 0, 0, 0);
     let reduce = |mut list: Vec<(u32, f32)>| {
         let whole: f32 = list.iter().map(|(_, weight)| weight).sum();
         many += usize::from(list.len() > 4);
+        dropped += usize::from(list.len() > 8);
         uneven += usize::from(!list.is_empty() && (whole - 1.0).abs() > 0.02);
         // The first of equal ones stays first.
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
-        list.truncate(4);
-        let kept: f32 = list.iter().map(|(_, weight)| weight).sum();
-        let (mut joints, mut weights) = ([0; 4], [0.0; 4]);
-        for (i, (joint, weight)) in list.iter().enumerate() {
-            joints[i] = u16::try_from(*joint).unwrap_or(u16::MAX);
-            weights[i] = weight / kept;
-        }
-        if !(kept > 0.0 && kept.is_finite()) {
-            loose += 1;
-            (joints, weights) = ([0; 4], [1.0, 0.0, 0.0, 0.0]);
-        }
-        (joints, weights)
+        let four = strongest(&list);
+        loose += usize::from(four.is_none());
+        // Two copies of a vertex can name equal joints in another order. Both must drop the same ones.
+        let bone = |joint: u32| (bones.get(joint as usize), joint);
+        list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| bone(a.0).cmp(&bone(b.0))));
+        let first = |i| f32::from(i == 0);
+        (
+            four.unwrap_or(([0; 4], std::array::from_fn(first))),
+            strongest(&list).unwrap_or(([0; 8], std::array::from_fn(first))),
+            list.len() > 4,
+        )
     };
     let rows = all.into_iter().map(reduce).collect();
     if many > 0 {
-        reader.note(format!("{many} vertices of {mesh} hang on more than 4 joints, the strongest 4 are kept"));
+        let kept = "the strongest 4 are kept, or 8 if its figure has `joints = 8`";
+        reader.note(format!("{many} vertices of {mesh} hang on more than 4 joints, {kept}"));
+    }
+    if dropped > 0 {
+        reader.note(format!(
+            "{dropped} vertices of {mesh} hang on more than 8 joints, of which 8 are the most a figure can use"
+        ));
     }
     if uneven > 0 {
         reader.note(format!("the weights of {uneven} vertices of {mesh} did not add up to 1 and were scaled"));
@@ -169,10 +195,13 @@ impl Streams {
     pub(super) fn add_mesh(&mut self, reader: &Reader, index: usize, mesh: &SourceMesh) -> Result<Mesh> {
         let mut surfaces = Vec::with_capacity(mesh.primitives.len());
         let mut first = Vec::new();
+        let document = reader.document;
+        let skin = document.nodes.iter().find(|node| node.mesh == Some(index as u32)).and_then(|node| node.skin);
+        let bones = skin.and_then(|skin| document.skins.get(skin)).map_or(&[][..], |skin| &skin.joints);
         let targets = mesh.primitives.iter().map(|p| p.targets.len()).max().unwrap_or(0);
         for primitive in &mesh.primitives {
             let start = self.offsets.len() as u32;
-            if let Some(surface) = self.add_surface(reader, primitive, &mesh.name)? {
+            if let Some(surface) = self.add_surface(reader, primitive, &mesh.name, bones)? {
                 // Every surface has as many targets as the mesh, some of them empty.
                 self.offsets.resize(start as usize + targets * surface.vertices as usize, [0.0; 6]);
                 first.push(start);
@@ -189,7 +218,13 @@ impl Streams {
         Ok(Mesh { name: mesh.name.clone(), bounds, surfaces })
     }
 
-    fn add_surface(&mut self, reader: &Reader, primitive: &Primitive, mesh: &str) -> Result<Option<Surface>> {
+    fn add_surface(
+        &mut self,
+        reader: &Reader,
+        primitive: &Primitive,
+        mesh: &str,
+        bones: &[usize],
+    ) -> Result<Option<Surface>> {
         let mode = primitive.mode.unwrap_or(4);
         if !(4..=6).contains(&mode) {
             reader.note(format!("{mesh} has points or lines, which are left out"));
@@ -200,7 +235,7 @@ impl Streams {
                 return Err(compressed(name));
             }
         }
-        let Some(mut from) = Vertices::read(reader, primitive, mesh)? else { return Ok(None) };
+        let Some(mut from) = Vertices::read(reader, primitive, mesh, bones)? else { return Ok(None) };
         let mut lods = &primitive.extras.lods[..];
         let mut corners = reader.corners(primitive.indices, mode, from.points.len() as u32)?;
         if from.normals.is_none() {
@@ -273,8 +308,15 @@ impl Streams {
             self.attributes.push(row);
         }
         match &from.influences {
-            Some(list) => self.influences.extend(list.iter().flat_map(influence_code)),
-            None => self.influences.resize(self.influences.len() + 16 * count, 0),
+            Some(list) => {
+                self.influences.extend(list.iter().flat_map(|(four, ..)| influence_code(four)));
+                self.influences8.extend(list.iter().flat_map(|(_, eight, _)| influence_code(eight)));
+                self.eight |= list.iter().any(|(.., more)| *more);
+            }
+            None => {
+                self.influences.resize(self.influences.len() + 16 * count, 0);
+                self.influences8.resize(self.influences8.len() + 32 * count, 0);
+            }
         }
         self.bends |= from.influences.is_some();
         self.offsets.extend(from.targets.into_iter().flatten());
@@ -291,6 +333,7 @@ impl Streams {
         model.indices = self.corners.len() as u32;
         (model.wide, model.tangents, model.uv2) = (self.wide, self.has_tangents, self.has_uv2);
         (model.bends, model.offsets, model.keys) = (self.bends, self.offsets.len() as u32, self.keys.len() as u32);
+        model.eight_joints = self.eight;
         model.morphs = self.morphs;
         let mut data = self.positions;
         data.extend(self.normals);
@@ -307,6 +350,9 @@ impl Streams {
         if self.bends {
             data.extend(self.influences);
         }
+        if self.eight {
+            data.extend(self.influences8);
+        }
         data.extend(self.offsets.as_flattened().iter().flat_map(|n| n.to_le_bytes()));
         data.extend(self.keys.iter().flat_map(|n| n.to_le_bytes()));
         model.data = data;
@@ -320,12 +366,11 @@ pub(super) fn compressed(name: &str) -> Fault {
 }
 
 /// The weights add up to exactly one after rounding too, or a figure would shrink a little.
-fn influence_code((joints, weights): &([u16; 4], [f32; 4])) -> [u8; 16] {
+fn influence_code<const N: usize>((joints, weights): &Strongest<N>) -> impl Iterator<Item = u8> + use<N> {
     let mut code = weights.map(|w| (w * 65535.0).round() as u16);
     // The first is the strongest.
     code[0] = 65535 - code[1..].iter().fold(0u16, |sum, w| sum.saturating_add(*w));
-    let [a, b, c, d] = *joints;
-    bytemuck::cast([a, b, c, d, code[0], code[1], code[2], code[3]].map(u16::to_le))
+    (*joints).into_iter().chain(code).flat_map(u16::to_le_bytes)
 }
 
 /// The size of a flat surface across it, as in Godot, so that its box is never
@@ -350,4 +395,165 @@ fn merge(a: Aabb, b: Aabb) -> Aabb {
     let low = Vec3::new(a.position.x.min(b.position.x), a.position.y.min(b.position.y), a.position.z.min(b.position.z));
     let high = Vec3::new(a_end.x.max(b_end.x), a_end.y.max(b_end.y), a_end.z.max(b_end.z));
     Aabb { position: low, size: high - low }
+}
+
+#[test]
+fn skin_reads_the_original_four_joint_blob_with_offsets_and_keys() -> Result<()> {
+    use crate::Asset;
+    // The original header says nothing about eight joints. Each stream follows the one before, up to the last key.
+    let header = serde_json::json!({
+        "nodes":[], "meshes":[], "materials":[], "vertices":2, "indices":0,
+        "wide":false, "tangents":false, "uv2":false, "bends":true, "offsets":1, "keys":1
+    });
+    let mut data = vec![0; 2 * (12 + 4 + 12)];
+    let joints = [0, 1, 0, 0, 32767, 32768, 0, 0, 1, 0, 0, 0, 65535, 0, 0, 0]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect::<Vec<_>>();
+    let offset = [1., 2., 3., 0., 0., 0.].into_iter().flat_map(f32::to_le_bytes).collect::<Vec<_>>();
+    data.extend(&joints);
+    data.extend(&offset);
+    data.extend(0.75f32.to_le_bytes());
+    let model = Model::decode("pair.gltf", &crate::blob::pack(&header, data)?)?;
+    assert_eq!(model.influence_data(), joints);
+    assert!(model.influence8_data().is_empty());
+    assert_eq!(model.offset_data(), offset);
+    assert_eq!(model.keys(), [0.75]);
+    assert_eq!(serde_json::to_value(&model).unwrap(), header);
+    Ok(())
+}
+
+#[test]
+fn skin_drops_the_same_bone_of_a_tie_whatever_the_file_calls_it() -> Result<()> {
+    use crate::{Asset, read_gltf};
+    use serde_json::json;
+    // Two meshes meet at a seam. Their skins number the last two bones the other way around.
+    let mut accessors = Vec::new();
+    let mut data: Vec<u8> = Vec::new();
+    for (mesh, [a, b]) in [[7, 8], [8, 7]].into_iter().enumerate() {
+        let at = 108 * mesh;
+        accessors.push(json!({"bufferView":0,"componentType":5126,"type":"VEC3","byteOffset":at,"count":3}));
+        for part in 0..6 {
+            accessors.push(json!({"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":at + 12 + 4 * part,
+                "count":3,"normalized":part % 2 == 1}));
+        }
+        // The first two name the bones that tie for the eighth place in another order. All nine of the last tie.
+        for (point, row) in [
+            (Vec3::ZERO, [0, 1, 2, 3, 31, 31, 31, 31, 4, 5, 6, a, 31, 31, 31, 19, b, 0, 0, 0, 19, 0, 0, 0]),
+            (Vec3::RIGHT, [0, 1, 2, 3, 31, 31, 31, 31, 4, 5, 6, b, 31, 31, 31, 19, a, 0, 0, 0, 19, 0, 0, 0]),
+            (Vec3::UP, [b, a, 6, 5, 28, 28, 28, 28, 4, 3, 2, 1, 28, 28, 28, 28, 0, 0, 0, 0, 28, 0, 0, 0]),
+        ] {
+            data.extend(point.to_array().into_iter().flat_map(f32::to_le_bytes));
+            data.extend(row);
+        }
+    }
+    let mesh = |i: usize| {
+        json!({"primitives":[{"attributes":{"POSITION":i,"JOINTS_0":i + 1,"WEIGHTS_0":i + 2,
+        "JOINTS_1":i + 3,"WEIGHTS_1":i + 4,"JOINTS_2":i + 5,"WEIGHTS_2":i + 6}}]})
+    };
+    let text = json!({
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{},{},{},{},{},{},{"mesh":1,"skin":1}],
+        "skins":[{"joints":[1,2,3,4,5,6,7,8,9]},{"joints":[1,2,3,4,5,6,7,9,8]}],
+        "meshes":[mesh(0), mesh(7)],
+        "buffers":[{"uri":"points.bin","byteLength":data.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":data.len(),"byteStride":36}],
+        "accessors":accessors
+    });
+    let read = |data: &[u8]| read_gltf("ties.gltf", text.to_string().as_bytes(), |_| Some(data.to_vec()));
+    let model = read(&data)?.model;
+    let model = Model::decode("", &model.encode()?)?;
+    let rows = |model: &Model, mesh: usize| model.influences8(&model.meshes[mesh].surfaces[0]);
+    for (mesh, last) in [(0, 7), (1, 8)] {
+        for (joints, weights) in rows(&model, mesh) {
+            assert_eq!(joints, [0, 1, 2, 3, 4, 5, 6, last]);
+            assert!(weights.iter().all(|w| (w - 1. / 8.).abs() < 0.05));
+        }
+    }
+    // Flattening the face reverses the last two corners. The four of a linear skin keep the order of the file.
+    assert_eq!(model.influences(&model.meshes[0].surfaces[0])[1].0, [8, 7, 6, 5]);
+    // A weaker ninth never displaces the eighth, even if its bone comes first.
+    for row in data.chunks_exact_mut(36) {
+        row[16..20].copy_from_slice(&[40, 37, 34, 32]);
+        row[24..28].copy_from_slice(&[30, 27, 23, 19]);
+        row[32] = 18;
+    }
+    let last = |mesh| rows(&read(&data).unwrap().model, mesh).iter().map(|(j, _)| j[7]).collect::<Vec<_>>();
+    assert_eq!([last(0), last(1)], [[7, 1, 8], [8, 1, 7]]);
+    Ok(())
+}
+
+#[test]
+fn skin_keeps_eight_weights_through_flattening_and_cooking() -> Result<()> {
+    use crate::{Asset, read_gltf};
+
+    // No normals: the loader gives each corner its own vertex. The strongest joint
+    // is in the second quartet, and two equal weights straddle the fourth place.
+    let source = r#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{},{},{},{},{}],
+        "skins":[{"joints":[1,2,3,4,5,6,7,8]}],
+        "meshes":[{"name":"triangle","primitives":[
+            {"attributes":{"POSITION":0}},
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4}},
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2}},
+            {"attributes":{"POSITION":0}}]}],
+        "buffers":[{"uri":"data.bin","byteLength":84}],
+        "bufferViews":[{"buffer":0,"byteLength":84,"byteStride":28}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":3,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":24,"count":3,"normalized":true}]
+    }"#;
+    let mut data = Vec::new();
+    for point in [[0f32, 0., 0.], [1., 0., 0.], [0., 1., 0.]] {
+        data.extend(point.into_iter().flat_map(f32::to_le_bytes));
+        data.extend([0, 1, 2, 3, 50, 40, 20, 10, 4, 5, 6, 7, 100, 20, 9, 6]);
+    }
+    let read = |text: &str, bytes: &[u8]| read_gltf("triangle.gltf", text.as_bytes(), |_| Some(bytes.to_vec()));
+    let model = read(source, &data)?.model;
+    let [before, surface, ordinary, after] = model.meshes[0].surfaces.as_slice() else { panic!("four surfaces") };
+    for other in [before, after] {
+        assert_eq!(model.influences8(other), vec![([0; 8], [0.; 8]); 3]);
+    }
+    let four = model.influences(surface);
+    let eight = model.influences8(surface);
+    let plain = read(&source.replace(",\"JOINTS_1\":3,\"WEIGHTS_1\":4", ""), &data)?.model;
+    assert!(plain.influences8(surface).is_empty());
+    assert!(serde_json::to_value(&plain).unwrap().get("eight_joints").is_none());
+    assert!(plain.influence8_data().is_empty());
+    assert_eq!(plain.influence_data().len(), 12 * 16);
+    assert_eq!(model.influence_data().len(), 12 * 16);
+    assert_eq!(model.influence8_data().len(), 12 * 32);
+    assert_eq!(model.influences(ordinary), plain.influences(ordinary));
+    let range = ordinary.first_vertex as usize * 16..after.first_vertex as usize * 16;
+    assert_eq!(model.influence_data()[range.clone()], plain.influence_data()[range]);
+    for (j, w) in four {
+        assert_eq!(j, [4, 0, 1, 2]);
+        for (got, expected) in w.into_iter().zip([100., 50., 40., 20.]) {
+            assert!((got - expected / 210.).abs() < 3e-5);
+        }
+    }
+    for (j, w) in eight {
+        assert_eq!(j, [4, 0, 1, 2, 5, 3, 6, 7]);
+        for (got, expected) in w.into_iter().zip([100., 50., 40., 20., 20., 10., 9., 6.]) {
+            assert!((got - expected / 255.).abs() < 3e-5);
+        }
+        assert!((w.iter().sum::<f32>() - 1.).abs() < 1e-6);
+    }
+    assert_eq!(Model::decode("", &model.clone().encode()?)?, model);
+    let mut broken = model.clone();
+    let start = broken.data.len() - broken.influence8_data().len();
+    broken.data[start + 32 * surface.first_vertex as usize] = 8;
+    assert!(broken.checked().unwrap_err().cause.contains("does not have"));
+    let twelve = source.replace("\"WEIGHTS_1\":4", "\"WEIGHTS_1\":4,\"JOINTS_2\":3,\"WEIGHTS_2\":4");
+    let twelve = read(&twelve, &data)?.model;
+    assert!(twelve.notes.iter().any(|s| s.contains("more than 8")));
+    assert_eq!(twelve.influences8(surface)[0].0, [4, 4, 0, 1, 2, 5, 5, 3]);
+    data[23] = 8;
+    let fault = read(source, &data).unwrap_err();
+    assert!(fault.cause.contains("joint") && !fault.fix.is_empty());
+    Ok(())
 }

@@ -1859,6 +1859,7 @@ impl Programs {
         gpu: &Gpu,
         shaders: &Path,
         layouts: &Layouts,
+        skins: &mut super::skin::Skins,
         sets: &[(super::Quality, &crate::Preload)],
     ) -> Result<Recipes> {
         let mut targets: Vec<(TargetKey, Vec<ShaderRecipe>)> = vec![];
@@ -1888,6 +1889,7 @@ impl Programs {
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
                 let scene = Batch::new(scene, view, &Default::default(), assemblies, None);
+                skins.prepare(gpu, &scene.meshes)?;
                 let names: Vec<_> = scene.materials.iter().map(|m| m.shader()).collect();
                 self.sources(gpu, shaders, &names, Some(set.shaders))?;
                 let constants =
