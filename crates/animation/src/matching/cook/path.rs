@@ -1,5 +1,7 @@
 //! The mannequin is the common skeleton for a set. It walks in place, with a separate path in metres.
 use super::features::turn;
+use super::support::{self, Cycle};
+use super::transitions::{Gait, Part};
 use super::{HZ, LIMIT, Loops, Model, inputs, too_long};
 use crate::space::{self, By};
 use crate::{Clip, Pose, Rig, mannequin, retarget};
@@ -15,6 +17,7 @@ pub(super) struct Body {
 pub(super) struct Take {
     pub clip: Clip,
     pub variants: Vec<Variant>,
+    pub gait: Option<Gait>,
     idle: Option<Clip>,
     /// Undo the change of scale made by retargeting a recorded ground path.
     metres: f32,
@@ -88,8 +91,8 @@ impl Body {
         Ok(Self::recorded(clip, scale))
     }
 
-    fn recorded(clip: Clip, scale: f32) -> Take {
-        Take { clip, variants: vec![Variant::default()], idle: None, metres: scale.recip() }
+    pub fn recorded(clip: Clip, scale: f32) -> Take {
+        Take { clip, variants: vec![Variant::default()], idle: None, metres: scale.recip(), gait: None }
     }
 
     /// Clips which already travel keep their course. For a loop in place the feet tell both pace and direction.
@@ -114,13 +117,69 @@ impl Body {
         // The same joint angles take longer steps on a taller figure. Shorten them towards idle
         // where possible and change cadence for the rest, preserving the source's metres per second.
         let ratio = if pace > 0.0 { source.pace(key).unwrap_or(pace) / pace } else { 1.0 };
+        Self::looped(clip, loops.map(|(options, _)| options), idle, pace, way, ratio)
+    }
+
+    pub fn in_place(&self, source: &Rig, key: &str) -> Result<Clip> {
+        let (clip, _) = self.fit(source, key)?;
+        if !clip.travel(&self.rig.skeleton).is_still() || self.excursion(&clip) {
+            return Err(Fault::new(format!("transition clip `{key}` travels"))
+                .fix("use an in-place loop for this role or list the travelling clip outside [loops.transitions]"));
+        }
+        Ok(clip)
+    }
+
+    /// The declared role supplies the gait independently of the export name. Work on
+    /// the same mannequin as the ordinary loops and retain the source metres per second.
+    pub fn transition(&self, source: &Rig, key: &str, options: &Loops, part: Part, idle: &Clip) -> Result<Take> {
+        let mut take = if part == Part::Idle {
+            // One stationary variant. A constant rotation with two anchored feet would twist both legs.
+            Self::looped(idle.clone(), Some(&Loops::default()), None, 0.0, Vec3::ZERO, 1.0)?
+        } else {
+            let clip = self.in_place(source, key)?;
+            let moving = || {
+                Fault::new(format!("cannot measure a step in transition clip `{key}`"))
+                    .fix("use a moving loop whose feet lift and push against the ground")
+            };
+            let pace = self.rig.measure(&clip).filter(|n| n.is_finite()).ok_or_else(moving)?;
+            let way = self.rig.way(&clip).ok_or_else(moving)?;
+            if space::dot(way, part.direction()) < 0.5 * space::length(way) {
+                return Err(Fault::new(format!("transition clip `{key}` moves in another direction"))
+                    .fix("list each gait in forward, left, back, right order in [loops.transitions]"));
+            }
+            let original = source.clip(key).and_then(|c| source.measure(c)).unwrap_or(pace);
+            Self::looped(clip, Some(options), Some(idle.clone()), pace, way, original / pace)?
+        };
+        // A wide lateral stride crosses the lower legs. Take a shorter step more often.
+        for v in &mut take.variants {
+            if let Some(velocity) = v.velocity {
+                let lateral = velocity.x.abs() * take.clip.length;
+                let ratio = (0.73 / lateral.max(0.01)).clamp(0.72, 1.0);
+                v.speed /= ratio;
+                v.stride *= ratio;
+                v.velocity = Some(velocity.by(ratio));
+            }
+        }
+        let base = take.variants[0];
+        let way = base.velocity.unwrap_or(Vec3::ZERO);
+        take.gait = Some(Gait {
+            left: self.rig.stance(&take.clip, space::direction(way, Vec3::FORWARD)) as f32,
+            run: if matches!(part, Part::Run(_)) { 1.0 } else { 0.0 },
+            seconds: take.clip.length / base.speed,
+            distance: space::length(way) * take.clip.length,
+            stride: base.stride,
+        });
+        Ok(take)
+    }
+
+    fn looped(clip: Clip, loops: Option<&Loops>, idle: Option<Clip>, pace: f32, way: Vec3, ratio: f32) -> Result<Take> {
         let stride = if idle.is_some() { ratio.min(1.0) } else { 1.0 };
         let rate = if idle.is_some() { ratio.max(1.0) } else { ratio };
         let velocity = space::direction(way, Vec3::ZERO).by(pace).by(stride);
         let mut variants = Vec::new();
         let rounds = if loops.is_some() { 3 } else { 1 };
         let defaults = Loops::default();
-        let options = loops.map_or(&defaults, |(options, _)| options);
+        let options = loops.unwrap_or(&defaults);
         if (options.turns.len() + 1).saturating_mul(options.speeds.len() + 1) > LIMIT / 33 {
             return Err(too_long());
         }
@@ -129,7 +188,7 @@ impl Body {
                 variants.push(Variant { velocity: Some(velocity), speed: factor * rate, factor, stride, turn, rounds });
             }
         }
-        Ok(Take { clip, idle, variants, metres: 1.0 })
+        Ok(Take { clip, idle, variants, metres: 1.0, gait: None })
     }
 
     // A recording can come back to the same spot. Look inside as well as at the two ends.
@@ -175,7 +234,6 @@ impl Body {
             return Err(Fault::new(format!("only {} frames of `{}` at 30 Hz", count + 1, clip.name))
                 .fix("supply at least 33 samples, or use [loops] for a short clip in place"));
         }
-        let skeleton = &self.rig.skeleton;
         let mut samples = Vec::with_capacity(count + 1);
         let (mut root, mut yaw) = (Vec3::ZERO, 0.0);
         let angle = degrees.to_radians() / HZ;
@@ -194,14 +252,7 @@ impl Body {
                 let rest = self.rig.sample(idle, (i as f32 / HZ) % idle.length);
                 pose.blend(&rest, 1.0 - variant.stride * ramp(i as f32));
             }
-            let at = pose.position(skeleton, self.hips);
-            let rotation = pose.heading(skeleton, Some(self.hips));
-            // Fold any animated root above the pelvis into it before taking out the ground path.
-            if let Some(parent) = skeleton.bones[self.hips].parent {
-                pose.bones[parent] = skeleton.rest.bones[parent];
-            }
-            pose.bones[self.hips].position = at;
-            pose.bones[self.hips].rotation = rotation;
+            let (at, rotation) = self.fold_root(&mut pose);
             if let Some(way) = velocity {
                 if i > 0 {
                     let weight = ramp(i as f32 - 0.5);
@@ -219,10 +270,40 @@ impl Body {
         }
         if velocity.is_none() {
             smooth(&mut samples, self.hips, take.metres);
+        } else if let Some(gait) = take.gait {
+            let stride = velocity.unwrap_or(Vec3::ZERO).by(clip.length);
+            let phases: Vec<_> = (0..samples.len())
+                .map(|i| Cycle {
+                    phase: (i as f32 - step as f32) / cycle - gait.left,
+                    run: gait.run,
+                    moving: if idle.is_some() { ramp(i as f32) } else { 0.0 },
+                    stride,
+                })
+                .collect();
+            support::apply(self, &mut samples, &phases)?;
         } else if idle.is_some() {
             self.support(&mut samples);
         }
-        for s in &mut samples {
+        self.finish(&mut samples)?;
+        Ok(samples)
+    }
+
+    pub fn fold_root(&self, pose: &mut Pose) -> (Vec3, Quat) {
+        let skeleton = &self.rig.skeleton;
+        let at = pose.position(skeleton, self.hips);
+        let rotation = pose.heading(skeleton, Some(self.hips));
+        // Fold any animated root above the pelvis into it before taking out the ground path.
+        if let Some(parent) = skeleton.bones[self.hips].parent {
+            pose.bones[parent] = skeleton.rest.bones[parent];
+        }
+        pose.bones[self.hips].position = at;
+        pose.bones[self.hips].rotation = rotation;
+        (at, rotation)
+    }
+
+    pub fn finish(&self, samples: &mut [Sample]) -> Result<()> {
+        let skeleton = &self.rig.skeleton;
+        for s in samples {
             s.local = [self.toes[0], self.toes[1], self.hips].map(|i| s.pose.position(skeleton, i));
             if !s.root.is_finite()
                 || !s.yaw.is_finite()
@@ -236,7 +317,7 @@ impl Body {
                 return Err(Fault::new("a movement is not finite").fix("export finite bone poses in metres"));
             }
         }
-        Ok(samples)
+        Ok(())
     }
 
     // A bent path or a shortened stride moves the ground under the toes. For each low
