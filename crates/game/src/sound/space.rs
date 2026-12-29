@@ -8,7 +8,7 @@ use super::parts::{Echo, EchoMode, Hearing, Room, Surface};
 use super::rays::Rays;
 use super::trace::Target;
 use super::ways::Paths;
-use crate::game::Place;
+use crate::game::{Place, Sound};
 use agentengine_audio::{ROOMS, Reverb};
 use agentengine_core::{Transform3D, Vec3};
 use agentengine_reflect::{Hit, Reflect, Wall};
@@ -163,6 +163,10 @@ impl<'a> Around<'a> {
     pub fn hearing(&self) -> Option<Hearing> {
         Hearing::of(self.world, self.usual)
     }
+    /// Whether a sound takes time to get here.
+    pub(super) fn delays(&self, sound: &Sound) -> bool {
+        self.motion.is_some_and(|motion| motion.delayed(sound))
+    }
     /// Whether the place matters at all.
     pub fn matters(&self) -> bool {
         self.ear != Ear::Nowhere
@@ -192,6 +196,11 @@ impl<'a> Around<'a> {
         } else {
             self.metre()
         };
+        Self::rooms_for(world, flat, metre)
+    }
+
+    /// The listener domain and world scale can be known without a camera.
+    pub(super) fn rooms_for(world: &World, flat: bool, metre: f32) -> Vec<Box3> {
         let mut all: Vec<Box3> = Vec::new();
         for (entity, room) in world.all::<Room>() {
             // One with a place belongs to that kind of world, and one without to both.
@@ -338,6 +347,42 @@ impl<'a> Around<'a> {
         }
         let rays = Rays::new(self, spent);
         between(&|from, to| rays.wall_between(from, to), head, at, flat)
+    }
+
+    /// Player speech follows the player's own anchor even when the camera
+    /// and the ear for ordinary sounds are elsewhere. An exhausted budget
+    /// cannot turn a wall into an opening.
+    #[cfg(feature = "voice")]
+    pub(super) fn voice_wall(&self, ear: Place, place: Place, spent: &Cell<u32>, limit: u32) -> f32 {
+        self.bounded_wall(point(ear), place, spent, limit)
+    }
+
+    #[cfg(feature = "voice")]
+    pub(super) fn bounded_wall(&self, head: Option<(Vec3, bool)>, place: Place, spent: &Cell<u32>, limit: u32) -> f32 {
+        let (Some((head, flat)), Some((at, is_flat))) = (head, point(place)) else { return 0. };
+        if flat != is_flat {
+            return 0.;
+        }
+        if spent.get() >= limit {
+            return 1.;
+        }
+        let rays = Rays::new(self, spent);
+        let first = Cell::new(None);
+        between(
+            &|from, to| {
+                if spent.get() >= limit {
+                    return first.get();
+                }
+                let wall = rays.wall_between(from, to);
+                if first.get().is_none() {
+                    first.set(wall);
+                }
+                wall
+            },
+            head,
+            at,
+            flat,
+        )
     }
 
     /// The size of the place from the distances to its walls. `None` outside.

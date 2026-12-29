@@ -7,8 +7,12 @@ fn fog_at(point: vec3f) -> vec4f {
     var color = frame.fog_color;
     if frame.sun_scatter > 0.001 {
         let view = normalize(point);
-        color += frame.fill_color * pow(max(dot(view, frame.fill), 0.0), 8.0) * frame.sun_scatter;
-        color += frame.sun_color * pow(max(dot(view, frame.sun), 0.0), 8.0) * frame.sun_scatter;
+        if COVER {
+            color += cloud_scatter(point, view);
+        } else {
+            color += frame.fill_color * pow(max(dot(view, frame.fill), 0.0), 8.0) * frame.sun_scatter;
+            color += frame.sun_color * pow(max(dot(view, frame.sun), 0.0), 8.0) * frame.sun_scatter;
+        }
     }
     let depth = smoothstep(frame.fog_begin, frame.fog_end, length(point));
     let fog = vec4f(color, pow(depth, frame.fog_curve) * frame.fog_density);
@@ -107,7 +111,7 @@ fn fill_through(point: vec3f, radius: f32) -> f32 {
     if depth >= frame.shadow_split.y || dot(frame.fill, frame.sun) < 0.999 {
         return 1.0;
     }
-    var light = sun_through(point + frame.sun * radius);
+    var light = smoke_through(point + frame.sun * radius);
     light = mix(light, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, light, frame.shadow_opacity);
 }
@@ -119,8 +123,11 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
     var fill = max((dot(normal, frame.fill) + wrap) / (1.0 + wrap), 0.0);
     if SMOKE {
         fill *= fill_through(point, radius);
-    } else if COVER {
-        fill *= fill_through(point, radius);
+    }
+    if COVER {
+        if fill_is_sun() {
+            fill *= cover_through(point);
+        }
     }
     if AIR != 0u {
         if dot(frame.fill, frame.sun) >= 0.999 {
@@ -134,7 +141,7 @@ fn lit_color(color: vec3f, normal: vec3f, point: vec3f, glow: vec3f, inside: f32
     // In a soft scene the sun has no light of its own, so there is nothing to look up.
     if COVER {
         if any(frame.sun_color > vec3f(0.0)) {
-            reach = sun_reaches_ball(point, radius);
+            reach = sun_reaches_ball(point, radius) * cover_through(point);
         }
     } else if !SMOKE || any(frame.sun_color > vec3f(0.0)) {
         reach = sun_reaches_ball(point, radius);

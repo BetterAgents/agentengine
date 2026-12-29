@@ -357,12 +357,24 @@ fn a_tail_goes_on_when_the_scene_is_measured_again_but_not_after_a_cut() {
     let heard = |change: &str| {
         let (mut stage, _) = chambers(false, EchoMode::Scene);
         stage.ear = Vec3::new(10., 1.6, 5.);
+        let [ear, camera] = [0, 1].map(|_| stage.at(10., 1.6, 5.));
+        stage.world.with(camera, crate::prelude::Camera::default());
+        let sky = stage.world.find("sky").unwrap();
+        stage.world.get_mut::<Hearing>(sky).unwrap().ear = Some(ear);
         pictures(&mut stage, 30);
         let lane = exact(&stage)[0].lane;
+        let mut told = crate::game::Told::default();
         knock(&mut stage, Vec3::new(9., 1.6, 5.));
         pictures(&mut stage, 6);
         match change {
-            "a walk" => stage.ear.x += 1.5,
+            "a walk" => {
+                stage.world.get_mut::<Transform>(ear).unwrap().position.x += 1.5;
+                // Another view of the same place, and a jump of something else.
+                stage.world.with(camera, Transform::at(stage.ear).turned(Vec3::UP, 90.));
+                told.cuts.push(sky);
+            }
+            "a cut of the ear" => told.cuts.push(ear),
+            "a cut of the camera" => told.cuts.push(camera),
             // The same shapes, in a world that begins anew.
             "a load" => stage.now.leave_world(),
             // The same hall, far away from here.
@@ -372,16 +384,18 @@ fn a_tail_goes_on_when_the_scene_is_measured_again_but_not_after_a_cut() {
                     stage.world.get_mut::<Transform>(wall).unwrap().position.x += 1000.;
                 }
                 stage.physics.sync(&mut stage.world);
-                stage.ear.x += 1000.;
+                stage.world.get_mut::<Transform>(ear).unwrap().position.x += 1000.;
             }
         }
+        let hearing = stage.world.get::<Hearing>(sky).copied();
+        stage.now.follow_cuts(&stage.world, hearing, &told);
         pictures(&mut stage, 24);
         assert_eq!(exact(&stage)[0].lane == lane, change == "a walk", "{change}");
         loud(&pictures(&mut stage, 12))
     };
     let walk = heard("a walk");
     assert!(walk > 1e-5, "{walk}");
-    for change in ["a load", "a jump"] {
+    for change in ["a load", "a jump", "a cut of the ear", "a cut of the camera"] {
         let rest = heard(change);
         assert!(rest < walk * 1e-3, "{change}: {rest} against {walk}");
     }
@@ -449,23 +463,49 @@ fn a_named_response_wins_and_inspection_tells_both() {
 #[test]
 fn the_echo_has_its_own_rays_and_costs_none_when_it_is_off() {
     let _workers = WORKERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    for echo in [EchoMode::Kinds, EchoMode::Scene] {
+    for (echo, doors) in [(EchoMode::Kinds, true), (EchoMode::Scene, true), (EchoMode::Scene, false)] {
         let mut stage = house();
         let sky = stage.world.find("courtyard").unwrap();
-        stage.world.get_mut::<Hearing>(sky).unwrap().echo = echo;
+        let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+        (hearing.echo, hearing.doors) = (echo, doors);
+        // Somebody speaks, and has the walls and the echo of all the others.
+        #[cfg(feature = "voice")]
+        stage.speaker.voices(Some(speech(stage.ear)));
         for frame in 0..48 {
             stage.ear.x = (frame / 8) as f32 * 1.2;
             let cues = stage.tick(Vec::new());
             let (count, _) = house_picture(&mut stage, cues);
             let space = &stage.speaker.space;
             assert_eq!(stage.speaker.going.len(), 64);
-            assert_eq!(count, space.rays + space.traced);
+            // The first walls of loops without doors have no limit.
+            assert!(count == space.rays + space.traced || !doors && frame == 0, "picture {frame}");
             assert!(space.rays <= 160 && space.traced <= allowance(1. / 60.));
+            assert!(echo == EchoMode::Kinds || space.measured_at.is_none());
             assert_eq!((space.traced > 0, space.scene.is_some()), (echo == EchoMode::Scene, echo == EchoMode::Scene));
+            if let Some(scene) = &mut stage.speaker.space.scene {
+                scene.wait_for_workers();
+            }
             stage.room.advance(PICTURE);
             stage.room.frames.clear();
         }
+        let place = Place::At(stage.ear);
+        let sends = stage.around(|speaker, around, _, _, _| speaker.space.sends(around, &[], place).0);
+        let accepted = stage.speaker.space.slots.map(|slot| slot.is_some_and(|slot| slot.scene.is_some()));
+        // No room is marked here, so only the scene can have an echo.
+        assert_eq!(
+            (sends.iter().any(|send| *send > 0.9), accepted.contains(&true)),
+            (echo == EchoMode::Scene, echo == EchoMode::Scene)
+        );
     }
+}
+
+#[cfg(feature = "voice")]
+fn speech(ear: Vec3) -> crate::net::voice::Voices {
+    use crate::net::voice::{Hearing, Output, Voices};
+    let (mut peers, mut sources) = ([0; crate::net::PLAYERS], [None; crate::net::PLAYERS]);
+    (peers[1], sources[1]) = (300, Some(Place::At(ear + Vec3::RIGHT)));
+    let hearing = Hearing { ear: Some(Place::At(ear)), sources, metre: 1., range: 20., ..Hearing::default() };
+    Voices { peers, output: Output::new(480), active: 2, gain: 1., duck_db: 0., peak: 0., hearing }
 }
 
 #[test]

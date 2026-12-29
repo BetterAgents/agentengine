@@ -51,8 +51,51 @@ Keep the marker still and slide a solid panel across it. Physics measures the pa
 Without physics, set `open = false` in `opening` when the door shuts.
 
 In `inspect`, look for `via` on the sound. It gives the first four opening names along the way from the
-listener, a single name for one opening, or `"gap"` for an unmarked path. `way` is the distance travelled,
-`detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+listener, a single name for one opening, `"gap"` for an unmarked path around the nearest wall or `"mesh"`
+for a longer one, as below. `way` is the distance travelled, `detour` the extra distance in metres, and `loss` the reduction in dB at 500 Hz and 4 kHz.
+
+A game with a `Navigation` needs no marks for its doorways. Where no gap is near, the sound takes the walking
+path from the ear, if the physics leaves it free at the height of a head. A way with more than eight turns counts
+as blocked: the sound comes dull through the wall, and `inspect` shows `muffled` instead of `via`. Mark a window or
+a hatch, as nobody walks through it. A closed door stops the sound even if the mesh leads through it.
+
+## Hear motion and distance
+
+Set `hearing = { doppler = 1, late = true }` on the sky to use both effects. Each works on its own.
+
+- With `doppler = 1` the note rises on approach and falls on departure. Turning the camera leaves it
+  alone. Through a door, the directions at the two ends of the path determine the shift. Set
+  `doppler = 0` on an individual `sound` to keep its original pitch. Music and sounds without a
+  position keep their pitch.
+- With `late = true`, sound travels at 343 metres a second, with a delay of at most ten seconds.
+  Thunder a kilometre away arrives about 2.92 seconds after the flash, if its `range` reaches that far,
+  as in the example below. The end of a loop travels too. Between 50 and 100 metres, a moving sound
+  begins to come from an earlier position, with up to three seconds of history.
+- Only a loop that begins while the game runs is late. One that already sounds is heard at once, for
+  example after a load or when the listener comes into range.
+- Up to 512 short sounds can be on their way. Of more, those that would arrive last are left out.
+  A short sound that begins while there is no camera is not heard later either.
+- The way takes real time, also while the game is held or in slow motion.
+- A guest of a network game hears neither effect. Each sound there keeps its pitch and begins at once.
+
+```rust,no_run
+# use agentengine_game::prelude::*;
+# fn strike(step: &mut Step<()>, at: Vec3) {
+let thunder = step.sound("thunder.ogg", at);
+thunder.range = Some(3000.); // In metres. Without it nobody hears a sound from more than 40 metres.
+# }
+```
+
+With or without these effects, a loop that lost its voice to others returns when there is room. A sound that
+cannot be stopped because the mixer has too much to do is stopped with the next picture.
+
+Use `step.cut(entity)` when you teleport a sound source, the listener or the camera. It forgets only the
+speed of that one. A cut of the listener or its camera also ends the echo of what was heard before. A sound
+already on its way still arrives, also after a cut to another camera. Only `step.cut_all()`, a load or
+another world ends it. In a flat scene, give the physics a scale so the game knows how long a metre is. In
+`inspect`, `pitch` is the multiplier,
+`speed` is the closing speed in metres per second and `late` is the delay in seconds. Try the
+[passing car](recipes/passing-car.md) to compare the note on either side of the listener.
 
 ## The echo of the scene itself
 
@@ -189,4 +232,4 @@ it together. Whatever stays below that comes out as it is.
 - A marked path crosses at most eight openings. With `doors` off, a sound stays in its original direction.
 - `echo = "scene"` is the echo at the ear. A sound in another room brings the echo of that room only through a
   marked door.
-- No Doppler effect, and no filters of your own from a scene file.
+- A scene file cannot supply a custom audio filter.
