@@ -21,7 +21,7 @@ make that loop short, and to make its answers few and exact.
 |---|---|---|
 | State | `core`, `sim`, `reflect`, `world`, `physics`, `nav`, `land`, `animation`, `scene` | No graphics card, window or clock. Deterministic |
 | Picture and sound | `gpu`, `render`, `canvas`, `ui`, `sprite`, `particles`, `audio` | Reads the state and never changes it |
-| Program | `platform`, `assets`, `remote`, `net`, `game` | The loop, input, files and connections |
+| Program | `platform`, `assets`, `remote`, `net`, `game`, `voice`, `mods` | The loop, input, files and connections |
 | Tools | `cli`, `turns`, `testkit` | Work with every game that is built on `game` |
 
 `animation` computes poses in the state layer, because a hit can depend on them. `ui` and `particles` are
@@ -61,6 +61,9 @@ picture: a click becomes a command, and only the command changes the state.
 | [`agentengine-remote`](../crates/remote) | The socket of a running game, and its client |
 | [`agentengine-net`](../crates/net) | Messages between players, ticked inputs, prediction and simulated or live links |
 | [`agentengine-turns`](../crates/turns) | Shares the processors between all builds and tests on a computer |
+| [`agentengine-voice`](../crates/voice) | Interfaces for a microphone, packets and listeners |
+| [`agentengine-mods`](../crates/mods) | Host interfaces for bounded calls and the actions returned by mods |
+| [`agentengine-mod`](../crates/mod-guest) | Guest interface for a mod written in Rust |
 | [`agentengine-video`](../crates/video) | Makes an mp4 of pictures with the encoder that the system has |
 | [`agentengine-testkit`](../crates/testkit) | Picture comparison, contact sheets, tests in a process of their own |
 

@@ -31,6 +31,9 @@ gpu = ["dep:agentengine-gpu"]
 render = ["gpu", "canvas", "dep:agentengine-render"]
 canvas = ["dep:agentengine-canvas"]
 audio = ["dep:agentengine-audio"]
+voice = ["dep:agentengine-voice", "agentengine-game?/voice", "agentengine-net?/voice"]
+mods = ["dep:agentengine-mods", "agentengine-game?/mods"]
+mods-fast = ["mods", "agentengine-mods/mods-fast", "agentengine-game?/mods-fast"]
 platform = ["dep:agentengine-platform"]
 assets = ["dep:agentengine-assets"]
 # The socket for agents. Leave it out of a build for players, so that it has no code that could listen.
@@ -58,6 +61,8 @@ agentengine-gpu = { workspace = true, optional = true }
 agentengine-render = { workspace = true, optional = true }
 agentengine-canvas = { workspace = true, optional = true }
 agentengine-audio = { workspace = true, optional = true }
+agentengine-voice = { workspace = true, optional = true }
+agentengine-mods = { workspace = true, optional = true }
 agentengine-platform = { workspace = true, optional = true }
 agentengine-assets = { workspace = true, optional = true }
 agentengine-remote = { workspace = true, optional = true }

@@ -277,7 +277,7 @@ impl<G: Game> Host<G> {
             let old = k.checked_sub(1).and_then(|k| stretches[k].hands.last());
             let is_last = k + 1 == stretches.len() && tape.is_up_to(&self.session);
             let now = is_last.then_some(&self.session);
-            let trace = twin::look(&stretches[*k], *ticks, old.map(|(controls, _)| controls).or(before), now)?;
+            let trace = twin::look(&stretches[*k], *ticks, old.map(|hands| &hands.controls).or(before), now)?;
             match &mut all {
                 Some(all) => all.add(trace),
                 None => all = Some(trace),

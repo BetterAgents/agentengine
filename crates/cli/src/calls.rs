@@ -38,7 +38,9 @@ fn is_long(command: &str, words: &[Word]) -> bool {
         | "sweep" => !asks,
         "describe" => matches!(words, [one] if one.text=="net"),
         // It waits for a build that runs.
-        "worktree" => !(asks || has("--remove")),
+        "worktree" => {
+            !(asks || has("--remove") || has("--clean") || words.iter().any(|w| w.text.starts_with("--clean=")))
+        }
         "record" => has("--again"),
         _ => false,
     }

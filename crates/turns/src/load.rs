@@ -1,10 +1,17 @@
 //! Work outside a command. Compare processor times, as the percentages of `ps` include work before the turn.
+#[cfg(windows)]
+mod windows;
+#[cfg(any(not(windows), test))]
 use crate::rest::time;
 use std::collections::BTreeMap;
+#[cfg(any(not(windows), test))]
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
+use windows::sample;
 
 const EVERY: Duration = Duration::from_secs(5);
 
@@ -20,8 +27,11 @@ pub struct Load {
 }
 
 /// Run a command and sample the work outside this process and its children until it returns or quiet ends.
-/// Without `ps` the command still runs and the load is unknown.
+/// Uses a Windows job object or `ps`. If accounting fails, the command still runs with unknown load.
 pub fn outside<T>(deadline: Instant, run: impl FnOnce() -> T) -> (T, Option<Load>) {
+    if Instant::now() >= deadline {
+        return (run(), None);
+    }
     let Some(mut previous) = sample() else { return (run(), None) };
     let (done, ends) = channel::<()>();
     let start = Instant::now();
@@ -33,7 +43,10 @@ pub fn outside<T>(deadline: Instant, run: impl FnOnce() -> T) -> (T, Option<Load
             let finished = ends.recv_timeout(wait) != Err(RecvTimeoutError::Timeout);
             let now = sample()?;
             let at = Instant::now();
+            #[cfg(not(windows))]
             work.add(&previous, &now, at.duration_since(last));
+            #[cfg(windows)]
+            work.add_system(&previous, &now, at.duration_since(last))?;
             (previous, last) = (now, at);
             if finished {
                 break;
@@ -46,18 +59,18 @@ pub fn outside<T>(deadline: Instant, run: impl FnOnce() -> T) -> (T, Option<Load
     (result, watch.ok().and_then(|thread| thread.join().ok().flatten()))
 }
 
+#[cfg(any(not(windows), test))]
 struct Process {
     name: String,
     seconds: f64,
     own: bool,
 }
 
+#[cfg(any(not(windows), test))]
 type Snapshot = BTreeMap<u32, Process>;
 
+#[cfg(not(windows))]
 fn sample() -> Option<Snapshot> {
-    if cfg!(windows) {
-        return None;
-    }
     let out = Command::new("ps").args(["-axo", "pid=,ppid=,time=,comm="]).stdin(Stdio::null()).output().ok()?;
     if !out.status.success() {
         return None;
@@ -65,6 +78,7 @@ fn sample() -> Option<Snapshot> {
     read(&String::from_utf8_lossy(&out.stdout), std::process::id())
 }
 
+#[cfg(any(not(windows), test))]
 fn read(list: &str, root: u32) -> Option<Snapshot> {
     let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     let mut found = Snapshot::new();
@@ -91,14 +105,37 @@ fn read(list: &str, root: u32) -> Option<Snapshot> {
     Some(found)
 }
 
+/// Processor time in 100 ns ticks. Kernel time includes the idle processors.
+#[cfg(any(windows, test))]
+struct Times {
+    idle: u64,
+    kernel: u64,
+    user: u64,
+    own: u64,
+}
+
 #[derive(Default)]
 struct Work {
+    total: f64,
     elapsed: Duration,
     peak: f64,
     seconds: BTreeMap<String, f64>,
 }
 
 impl Work {
+    #[cfg(any(windows, test))]
+    fn add_system(&mut self, previous: &Times, now: &Times, elapsed: Duration) -> Option<()> {
+        let idle = now.idle.checked_sub(previous.idle)?;
+        let kernel = now.kernel.checked_sub(previous.kernel)?;
+        let user = now.user.checked_sub(previous.user)?;
+        let own = now.own.checked_sub(previous.own)?;
+        // The counters are read a little apart, so the difference can be slightly negative.
+        let ticks = kernel.checked_add(user)?.saturating_sub(idle).saturating_sub(own);
+        self.interval(ticks as f64 / 10_000_000., elapsed);
+        Some(())
+    }
+
+    #[cfg(any(not(windows), test))]
     fn add(&mut self, previous: &Snapshot, now: &Snapshot, elapsed: Duration) {
         if elapsed.is_zero() {
             return;
@@ -118,6 +155,14 @@ impl Work {
                 total += used;
             }
         }
+        self.interval(total, elapsed);
+    }
+
+    fn interval(&mut self, total: f64, elapsed: Duration) {
+        if elapsed.is_zero() {
+            return;
+        }
+        self.total += total;
         self.elapsed += elapsed;
         self.peak = self.peak.max(total / elapsed.as_secs_f64());
     }
@@ -126,7 +171,7 @@ impl Work {
         if self.elapsed.is_zero() {
             return None;
         }
-        let average = self.seconds.values().sum::<f64>() / self.elapsed.as_secs_f64();
+        let average = self.total / self.elapsed.as_secs_f64();
         let busiest = self.seconds.into_iter().max_by(|a, b| a.1.total_cmp(&b.1));
         Some(Load { average, peak: self.peak, busiest })
     }
@@ -135,6 +180,26 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expired_reservation_still_runs_the_command() {
+        let (result, load) = outside(Instant::now(), || 7);
+        assert_eq!(result, 7);
+        assert!(load.is_none());
+    }
+
+    #[test]
+    fn system_times_subtract_idle_and_every_process_in_our_job() {
+        let start = Times { idle: 20, kernel: 30, user: 50, own: 10 };
+        let then = Times { idle: 10_000_020, kernel: 20_000_030, user: 30_000_050, own: 25_000_010 };
+        let end = Times { idle: 10_000_020, kernel: 20_000_030, user: 30_000_051, own: 25_000_012 };
+        let mut work = Work::default();
+        work.add_system(&start, &then, Duration::from_secs(1)).unwrap();
+        work.add_system(&then, &end, Duration::from_secs(2)).unwrap();
+        assert!(work.add_system(&end, &start, EVERY).is_none());
+        let load = work.load().unwrap();
+        assert_eq!((load.average, load.peak, load.busiest), (0.5, 1.5, None));
+    }
 
     #[test]
     fn only_work_outside_the_whole_tree_and_since_the_first_look() {
