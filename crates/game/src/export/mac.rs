@@ -73,6 +73,11 @@ fn list(plan: &Plan, program: &str) -> String {
         let text = text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         out += &format!("\t<key>{key}</key>\n\t<string>{text}</string>\n");
     }
+    // A program that opens the microphone without a reason is ended. The player reads it when the system asks.
+    if cfg!(all(feature = "voice", feature = "p2p")) {
+        out +=
+            "\t<key>NSMicrophoneUsageDescription</key>\n\t<string>Talk to the other players in your room.</string>\n";
+    }
     // Without this it is drawn with half of the pixels and enlarged.
     out += "\t<key>NSHighResolutionCapable</key>\n\t<true/>\n";
     out += "\t<key>NSSupportsAutomaticGraphicsSwitching</key>\n\t<true/>\n</dict>\n</plist>\n";
@@ -92,4 +97,7 @@ fn a_bundle_has_a_name_that_a_file_can_have() {
     };
     let list = list(&plan, "cats");
     assert!(list.contains("<string>Cats &amp; Dogs</string>") && list.contains("<string>1.2.0</string>"));
+    // The system ends a program that opens the microphone without saying why.
+    let why = "<key>NSMicrophoneUsageDescription</key>\n\t<string>";
+    assert_eq!(list.contains(why), cfg!(all(feature = "voice", feature = "p2p")));
 }

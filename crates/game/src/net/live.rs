@@ -319,7 +319,7 @@ impl<G: Multiplayer> Room<G> {
         let node = Node::listen(route, identity)?;
         #[cfg(feature = "voice")]
         let (node, server) = if session.settings.voice.on {
-            let profile = play.then(|| profile::Profile::open(G::NAME, folder, player)).transpose()?;
+            let profile = play.then(|| profile::Profile::enter(G::NAME, folder, player)).transpose()?;
             let node = Node::listen_voice(route, identity, profile.as_ref().map(|(_, seed)| *seed), play)?;
             let switch = node.switch().ok_or_else(malformed)?;
             let settings = &session.settings.voice;

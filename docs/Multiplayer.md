@@ -401,7 +401,7 @@ with a `PeerId`. A vacant voice slot can be given to somebody else.
 | Silence one player | `room.mute(peer, true)?` stops reception. Pass `false` to undo it. |
 | Set a slider | `room.volume(peer, gain)?` accepts 0 to 2. Zero closes reception. |
 | Stop both directions | `room.block(peer, true)?` also remembers the identity in the local profile. Guests rely on the host for other guests' identities. |
-| Select a microphone | `room.microphone(Some(name))?` asks again on the next press. `None` selects the system default. |
+| Select a microphone | `room.microphone(Some(name))?` asks again on the next press. `None` selects the source in `settings.voice.from`, or the system default without one. |
 
 When `room.voice()` returns `Some(chat)`, use `chat.consent()` for the prompt state,
 `chat.devices()?` on opening the input menu and `chat.state()` for levels and faults.
@@ -411,6 +411,15 @@ supply a `settings.voice.from` factory. To carry audio through a game's own serv
 `voice::RoomLine` with `Voice::with_line` on the host and every guest.
 Enforce the host's latest `Routes` before
 forwarding and clear queued packets on revocation, replacement or departure.
+
+The identity and the blocked players are in the saves folder. Two copies of a game that
+run from one folder can meet: the second one says so and gets a new identity until it ends,
+so nobody can block it for longer. If the file is damaged, only the voice of that
+player is off, and `chat.state().fault` says how to repair it.
+
+An exported Mac app with `voice` and `p2p` tells the system why it asks for the microphone.
+If you sign it with the hardened runtime, add the entitlement
+`com.apple.security.device.audio-input`.
 
 With `settings.voice.mic_axis = true`, the level is available as the `mic` axis.
 The game can include it in ordinary input, so other players and replays can see the

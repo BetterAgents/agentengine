@@ -8,6 +8,10 @@ use agentengine_audio::Tap;
 use agentengine_core::{Fault, Result};
 use agentengine_platform::{Input, KEY_ENTER, KEY_ESCAPE, KEY_KP_ENTER, KEY_N, KEY_Y};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::time::{Duration, Instant};
+
+/// How long a refusal stays on the screen. The input menu can still ask for it.
+const REFUSED: Duration = Duration::from_secs(6);
 
 /// Report an input failure separately from bad incoming packets. A fresh
 /// press can then construct a new source after the user fixes permission.
@@ -48,6 +52,7 @@ pub(super) struct Capture {
     answer_key: Option<u32>,
     answer_text: bool,
     installed: Option<Receiver<Fault>>,
+    refused: Option<Instant>,
 }
 
 impl Capture {
@@ -78,7 +83,12 @@ impl Capture {
             answer_key: None,
             answer_text: false,
             installed: None,
+            refused: None,
         }
+    }
+
+    fn refusing(&self) -> bool {
+        self.consent == Consent::Denied && self.refused.is_some_and(|at| at.elapsed() < REFUSED)
     }
 
     pub fn notice(&self) -> Option<&'static str> {
@@ -90,7 +100,7 @@ impl Capture {
                 "Allow voice chat? The host can hear everything sent.\nYour microphone sends while you hold talk and for 0.2 seconds afterwards.\nEnter or Y to allow, Esc or N to listen only."
             }
             Consent::Pending => "Waiting for microphone permission. Release the talk key to cancel.",
-            Consent::Denied => {
+            Consent::Denied if self.refusing() => {
                 "Microphone off. You can keep listening.\nCheck microphone access in system settings. Press Esc to dismiss or talk to try again."
             }
             _ => return None,
@@ -105,9 +115,13 @@ impl Capture {
     pub fn device(&mut self, worker: &Voice, name: Option<String>) {
         self.stop(worker);
         self.named = name;
-        self.from = None;
         self.consent = Consent::Idle;
         self.fault = None;
+    }
+
+    /// The game's own source, unless the player has chosen another input.
+    fn source(&self) -> Option<fn() -> Result<Box<dyn Mic>>> {
+        self.from.filter(|_| self.named.is_none())
     }
 
     pub fn stop(&mut self, worker: &Voice) {
@@ -124,6 +138,7 @@ impl Capture {
 
     fn deny(&mut self, fault: Fault) {
         self.consent = Consent::Denied;
+        self.refused = Some(Instant::now());
         self.fault = Some(fault);
         self.held = false;
     }
@@ -164,7 +179,7 @@ impl Capture {
                 Fault::new("microphone use was declined")
                     .fix("press the talk key again to allow voice chat in this room"),
             ),
-            (Consent::Denied, KEY_ESCAPE) => self.consent = Consent::Idle,
+            (Consent::Denied, KEY_ESCAPE) if self.refusing() => self.refused = None,
             _ => return false,
         }
         self.answer_key = Some(code);
@@ -228,13 +243,13 @@ impl Capture {
         }
         let permission = self
             .permission
-            .map_or_else(|| if self.from.is_some() { Ok(true) } else { platform_permission() }, |check| check());
+            .map_or_else(|| if self.source().is_some() { Ok(true) } else { platform_permission() }, |check| check());
         match permission {
             Ok(false) => return,
             Err(fault) => return self.deny(fault),
             Ok(true) => {}
         }
-        let mic: Box<dyn Mic> = match self.from {
+        let mic: Box<dyn Mic> = match self.source() {
             Some(make) => match make() {
                 Ok(mic) => mic,
                 Err(fault) => return self.deny(fault),
@@ -417,6 +432,52 @@ mod tests {
         capture.event(&worker, &key(KEY_V, true), false);
         assert_eq!(capture.consent, Consent::Idle);
         assert!(capture.notice().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn the_default_microphone_is_again_the_source_of_the_game() -> Result {
+        static STARTS: AtomicU32 = AtomicU32::new(0);
+        let worker = worker()?;
+        let mut capture = Capture::new(&crate::Voice {
+            on: true,
+            from: Some(|| {
+                STARTS.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Tone::new(233., 0.25)?))
+            }),
+            ..crate::Voice::off()
+        });
+        capture.device(&worker, Some("another input".into()));
+        capture.device(&worker, None);
+        // Never open a real input if the source is gone.
+        assert!(capture.source().is_some());
+        capture.event(&worker, &key(KEY_V, true), false);
+        capture.presented();
+        assert!(capture.event(&worker, &key(KEY_Y, true), false));
+        capture.poll(&worker, || None);
+        assert_eq!((STARTS.load(Ordering::SeqCst), capture.consent), (1, Consent::Allowed));
+        Ok(())
+    }
+
+    #[test]
+    fn a_refusal_leaves_the_screen_by_itself_and_then_escape_belongs_to_the_game() -> Result {
+        let worker = worker()?;
+        let settings = crate::Voice { on: true, from: Some(|| panic!("refused")), ..crate::Voice::off() };
+        for wait in [false, true] {
+            let mut capture = Capture::new(&settings);
+            capture.event(&worker, &key(KEY_V, true), false);
+            capture.presented();
+            assert!(capture.answer(&key(KEY_N, true)));
+            assert!(capture.notice().is_some());
+            if wait {
+                capture.refused = Instant::now().checked_sub(REFUSED);
+            } else {
+                assert!(capture.answer(&key(KEY_ESCAPE, true)));
+            }
+            assert!(capture.notice().is_none());
+            assert!(!capture.answer(&key(KEY_ESCAPE, true)));
+            assert_eq!(capture.consent, Consent::Denied);
+        }
         Ok(())
     }
 }

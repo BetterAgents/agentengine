@@ -257,13 +257,82 @@ fn a_block_follows_a_rejoining_identity_but_not_the_next_occupant_of_its_slot() 
 }
 
 #[test]
+fn copies_started_from_one_folder_meet_and_hear_each_other() -> Result {
+    let folder = tempfile::tempdir()?;
+    let mut host = Endpoint::host_in(folder.path(), 41, None, Route::local(), true)?;
+    let mut first = pair(&mut host, folder.path())?;
+    let mut second = pair(&mut host, folder.path())?;
+    wait(|| {
+        host.step()?;
+        first.step()?;
+        second.step()?;
+        Ok((granted(&first, HOST) && granted(&second, HOST) && granted(&second, 2)).then_some(()))
+    })?;
+    let keys = host.connection.voice().unwrap().roster.keys;
+    assert!(keys[0] != keys[1] && keys[0] != keys[2] && keys[1] != keys[2]);
+    let (_a, _b, _first, mut near) = hear(&first, HOST)?;
+    let (_c, _d, _second, mut far) = hear(&second, HOST)?;
+    start(&mut host);
+    wait(|| {
+        host.step()?;
+        first.step()?;
+        second.step()?;
+        near.mix(&mut [[0.; 2]; 720]);
+        far.mix(&mut [[0.; 2]; 720]);
+        Ok((first.connection.speaking(HOST) > 0. && second.connection.speaking(HOST) > 0.).then_some(()))
+    })?;
+    // A block names one key, though all three have the same folder. The
+    // copy with a key of its own for today still writes into that list.
+    second.connection.block(HOST, true)?;
+    assert!(!granted(&second, HOST) && granted(&second, 2) && granted(&first, HOST));
+    first.connection.block(3, true)?;
+    first.close();
+    second.close();
+    host.close();
+    let (kept, _) = Profile::open("meter", folder.path(), None)?;
+    assert!(kept.contains(&keys[0]) && kept.contains(&keys[2]) && !kept.contains(&keys[1]));
+    // The first copy had the key that stays.
+    drop(kept);
+    let again = Endpoint::host_in(folder.path(), 41, None, Route::local(), true)?;
+    assert!(again.connection.voice().unwrap().roster.keys[0] == keys[0]);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_profile_turns_off_only_the_voice_of_that_player() -> Result {
+    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    for folder in [&home, &away] {
+        let (profile, _) = Profile::open("meter", folder.path(), None)?;
+        std::fs::write(profile.file(), [0; 31])?;
+    }
+    let mut host = Endpoint::host_in(home.path(), 43, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, away.path())?;
+    for (room, other) in [(&mut host, 2), (&mut guest, HOST)] {
+        let fault = room.connection.voice().unwrap().state().fault.unwrap();
+        assert!(fault.cause.contains("voice profile"), "{fault}");
+        assert!(room.connection.block(other, true).is_err());
+        let chat = room.connection.chat().unwrap();
+        chat.event(&Input::Key { code: KEY_V, down: true, label: KEY_V, repeat: false }, false);
+        assert_eq!(chat.consent(), Consent::Idle);
+    }
+    let tick = guest.tick();
+    wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok((guest.tick().0 > tick.0 + 20).then_some(()))
+    })?;
+    assert!(!granted(&host, 2) && !granted(&guest, HOST));
+    Ok(())
+}
+
+#[test]
 fn a_stalled_device_reports_local_overrun_without_replacing_another_fault() -> Result {
     use agentengine_net::peer::Switch;
     use agentengine_voice::{Ear, FRAME};
     let folder = tempfile::tempdir()?;
     let (profile, _) = Profile::open("test", folder.path(), None)?;
     let settings = crate::Voice { on: true, ..crate::Voice::off() };
-    let mut chat = Chat::new(HOST, &settings, profile, Switch::default().voice());
+    let mut chat = Chat::new(HOST, &settings, Ok(profile), Switch::default().voice());
     // Feed the device directly so the loss counter is independent of
     // arrival jitter and the operating system's loopback scheduling.
     chat.roster = VoiceRoster { peers: [HOST, 2, 0, 0, 0, 0, 0, 0], revision: 1, ..Default::default() };
@@ -564,7 +633,7 @@ fn a_custom_line_has_no_media_before_the_grant_or_after_a_route_failure() -> Res
     let settings = crate::Voice { on: true, ..crate::Voice::off() }.with_line(line.clone());
     let folder = tempfile::tempdir()?;
     let (profile, _) = Profile::open("test", folder.path(), None)?;
-    let mut chat = Chat::new(520, &settings, profile, Switch::default().voice());
+    let mut chat = Chat::new(520, &settings, Ok(profile), Switch::default().voice());
     let packet = Packet { speaker: 0, number: 1, level: 2, last: false, data: vec![3] };
     chat.install(VoiceRoster { peers: [1, 0, 0, 0, 0, 0, 520, 300], revision: 14, ..Default::default() });
     assert!(!chat.media.send(&packet));
@@ -579,6 +648,77 @@ fn a_custom_line_has_no_media_before_the_grant_or_after_a_route_failure() -> Res
     assert!(chat.state().fault.is_some());
     assert_eq!(*line.routes.lock().unwrap(), Routes::default());
     assert!(!chat.media.send(&packet));
+    Ok(())
+}
+
+/// The same path as below in simulated time: the steps of both workers, the
+/// routes and the PCM queues, without a thread, a socket or a clock.
+#[test]
+fn speech_goes_on_through_a_300_ms_hitch_of_both_games() -> Result {
+    use crate::net::voice::tests::wav;
+    use crate::voice::{Line, Listener, Packet, RoomLine, Talker};
+    use agentengine_net::peer::Switch;
+    use std::{collections::VecDeque, sync::Mutex};
+    type Queue = Arc<Mutex<VecDeque<Packet>>>;
+    struct Wire {
+        out: Queue,
+        back: Queue,
+    }
+    impl RoomLine for Wire {
+        fn routes(&self, _: Routes) -> Result {
+            Ok(())
+        }
+    }
+    impl Line for Wire {
+        fn send(&self, packet: &Packet) -> bool {
+            self.out.lock().unwrap().push_back(packet.clone());
+            true
+        }
+        fn next(&self) -> Option<Packet> {
+            self.back.lock().unwrap().pop_front()
+        }
+        fn loss(&self) -> f32 {
+            0.
+        }
+    }
+    let folder = tempfile::tempdir()?;
+    let roster = VoiceRoster { peers: [HOST, 2, 0, 0, 0, 0, 0, 0], revision: 1, ..Default::default() };
+    let wires = [Queue::default(), Queue::default()];
+    let mut ends = Vec::new();
+    for slot in 0..2 {
+        let line = Arc::new(Wire { out: wires[slot].clone(), back: wires[1 - slot].clone() });
+        let settings = crate::Voice { on: true, ..crate::Voice::off() }.with_line(line);
+        let (profile, _) = Profile::open("test", &folder.path().join(slot.to_string()), None)?;
+        let mut chat = Chat::new(roster.peers[slot], &settings, Ok(profile), Switch::default().voice());
+        chat.install(roster);
+        let other = 1 - slot;
+        chat.hearing = Hearing::for_player(&Meter::default(), &roster.peers, roster.peers[slot], settings.range);
+        chat.grant(1 << other, 1 << other);
+        assert_eq!(chat.current.listen, 1 << other);
+        // The test takes the steps of the worker from here on.
+        chat.worker = None;
+        let (mut controller, mixer) = Mixer::new(RATE);
+        controller.play(Player::default(), chat.output.source(other))?;
+        chat.output.level(other, 1.);
+        let talker = Talker::new(wav(266. + 131. * slot as f32)?, None, How::default())?;
+        ends.push((chat, Listener::new(), talker, controller, mixer));
+    }
+    // Nothing below calls the game, the room or the controls of the voice.
+    let mut heard = [[false; 30]; 2];
+    for step in 0..30 {
+        for ((chat, listener, talker, _, mixer), heard) in ends.iter_mut().zip(&mut heard) {
+            listener.step(&*chat.media, &mut chat.output);
+            talker.step(true, &*chat.media)?;
+            let mut frames = [[0.; 2]; 480];
+            mixer.mix(&mut frames);
+            heard[step] = frames.iter().any(|frame| frame[0].abs() > 0.0001);
+        }
+    }
+    for heard in heard {
+        let first = heard.iter().position(|&heard| heard).unwrap();
+        assert!(first < 14, "{heard:?}");
+        assert!(heard[first..].iter().all(|&heard| heard), "{heard:?}");
+    }
     Ok(())
 }
 

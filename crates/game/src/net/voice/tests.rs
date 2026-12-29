@@ -88,6 +88,72 @@ fn two_wavs_cross_separate_seeded_links_and_replay_only_the_level_byte() -> Resu
     Ok(())
 }
 
+/// Words of 400 ms in two WAVs, one each second, over links that lose and
+/// reorder packets. Every time here is simulated. The usual word starts within
+/// 150 ms and the usual way of a packet. One that lost its first packet, or came
+/// before the jitter was known, starts within 150 ms and the longest way.
+#[test]
+fn words_reach_every_ear_in_time_over_links_with_loss_and_jitter() -> Result {
+    const WORDS: usize = 10;
+    const DELAY: usize = 80;
+    const JITTER: usize = 80;
+    // Listener, speaker, the block of the first word and the legs between them.
+    const ROUTES: [(PeerId, PeerId, usize, usize); 3] = [(1, 2, 10, 1), (3, 2, 10, 2), (2, 3, 45, 2)];
+    let words = |hz, first: usize| -> Result<Box<dyn Mic>> {
+        let mut samples = vec![0.; RATE as usize * (WORDS + 1)];
+        Tone::new(hz, 0.6)?.read(&mut samples)?;
+        let word = |i: usize| (i / 480).checked_sub(first).is_some_and(|block| block % 100 < 40);
+        let level = |i| if word(i) { 32767. } else { 100. };
+        let pcm: Vec<_> = samples.iter().enumerate().map(|(i, s)| (s * level(i)) as i16).collect();
+        Ok(Box::new(File::wav(&crate::sound::wav(RATE, &pcm))?))
+    };
+    // For each route the ms from mouth to ear and the blocks heard of each word.
+    let run = |loss, seed| -> Result<[Vec<(usize, usize)>; 3]> {
+        let leg = Conditions { delay_ms: DELAY as u32, jitter_ms: JITTER as u32, loss, duplicate: 0. };
+        let mut room = NetPlay::<Meter>::with(seed, 3, Network { to_host: leg, to_guest: leg, lead: None })?;
+        room.speak(2, words(241., 10)?)?.speak(3, words(357., 45)?)?.hold(2, "v")?.hold(3, "v")?;
+        let mut levels = [const { Vec::new() }; 3];
+        // Three ticks are five blocks of 10 ms.
+        for _ in 0..(WORDS + 1) * 20 {
+            room.step(3)?;
+            for (levels, (listener, speaker, ..)) in levels.iter_mut().zip(ROUTES) {
+                let window = room.blocks(listener, speaker)?;
+                levels.extend_from_slice(&window[window.len() - 5..]);
+            }
+        }
+        let mut heard = [const { Vec::new() }; 3];
+        for ((heard, levels), (_, _, first, _)) in heard.iter_mut().zip(&levels).zip(ROUTES) {
+            // Up to the next word, and to the end of the block where it starts.
+            for second in levels[first..].chunks(100).take(WORDS) {
+                let start = second.iter().position(|&level| level > 0.1).map_or(usize::MAX, |i| i * 10 + 10);
+                heard.push((start, second.iter().filter(|&&level| level > 0.1).count().min(40)));
+            }
+        }
+        Ok(heard)
+    };
+    for loss in [0.05, 0.12] {
+        let runs: Vec<_> = std::thread::scope(|scope| {
+            let threads = [0, 1, 2, 3].map(|seed| scope.spawn(move || run(loss, seed)));
+            threads.into_iter().map(|thread| thread.join().unwrap()).collect::<Result<_>>()
+        })?;
+        for (route, (listener, speaker, _, legs)) in ROUTES.into_iter().enumerate() {
+            let mut words: Vec<_> = runs.iter().flat_map(|run| run[route].iter().copied()).collect();
+            words.sort_unstable();
+            let (usual, last) = (words[words.len() / 2].0, words[words.len() - 1].0);
+            let blocks: usize = words.iter().map(|(_, blocks)| blocks).sum();
+            let report = format!(
+                "loss {loss}, {speaker} to {listener}: usually {usual} ms, at most {last} ms, {blocks} of {} blocks",
+                words.len() * 40
+            );
+            println!("{report}");
+            assert!(usual < 150 + legs * DELAY, "{report}");
+            assert!(last <= 150 + legs * (DELAY + JITTER), "{report}");
+            assert!(blocks * 10 >= words.len() * 40 * 9, "{report}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_nearly_silent_speaker_does_not_inherit_another_speakers_level() -> Result {
     let mut room = NetPlay::<Meter>::new(26, 3)?;

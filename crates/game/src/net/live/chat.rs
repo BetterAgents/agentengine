@@ -25,7 +25,8 @@ pub struct Chat {
     output: Output,
     gain: f32,
     duck_db: f32,
-    profile: Profile,
+    // None if its files could not be read. Voice is off then.
+    profile: Option<Profile>,
     media: Arc<Media>,
     worker: Option<Voice>,
     capture: Capture,
@@ -38,10 +39,16 @@ pub struct Chat {
 }
 
 impl Chat {
-    pub(super) fn new(id: PeerId, settings: &crate::Voice, profile: Profile, end: VoiceEnd) -> Self {
+    pub(super) fn new(id: PeerId, settings: &crate::Voice, profile: Result<Profile>, end: VoiceEnd) -> Self {
         let media = Arc::new(Media::new(end, settings.line.clone()));
         let output = Output::device();
-        let start = if settings.line.is_some() != settings.on_routes.is_some() {
+        let (profile, unread) = match profile {
+            Ok(profile) => (Some(profile), None),
+            Err(fault) => (None, Some(fault)),
+        };
+        let start = if let Some(fault) = unread {
+            Err(fault)
+        } else if settings.line.is_some() != settings.on_routes.is_some() {
             Err(Fault::new("the custom voice transport and its routing callback must be installed together")
                 .fix("use Voice::with_line with a RoomLine that enforces the host's routes"))
         } else {
@@ -85,10 +92,12 @@ impl Chat {
     /// Input diagnostics and per-slot playout. Levels follow samples drained
     /// by the device after local gain. The decoder's delay excludes any
     /// extra hardware buffering. A cold stream can wait for the next
-    /// callback and start partway into it. Reads up to 1,024 frames
-    /// are covered at 8 kHz and above. Beyond the 200 ms PCM capacity
-    /// a stalled output loses old speech and reports a playback fault
-    /// until the slot clears. Packet loss counts are unaffected.
+    /// callback and start partway into it. The first read that is wider than
+    /// all before, or that does not meet the packets, can leave one short
+    /// gap. After it reads of up to 128 ms are covered, whatever their size.
+    /// Beyond the 200 ms PCM capacity a stalled output loses old speech and
+    /// reports a playback fault until the slot clears. Packet loss counts
+    /// are unaffected.
     pub fn state(&self) -> State {
         let mut state = self.worker.as_ref().map(Voice::state).unwrap_or_default();
         for (i, report) in state.speakers.iter_mut().enumerate() {
@@ -241,7 +250,8 @@ impl Chat {
                     worker.reset(slot as u8);
                 }
                 self.output.remove(slot);
-                self.mix.replace(slot, peer != 0 && self.profile.contains(&next.keys[slot]));
+                self.mix
+                    .replace(slot, peer != 0 && self.profile.as_ref().is_some_and(|p| p.contains(&next.keys[slot])));
                 if peer != 0 && peer != self.id {
                     self.media.close(slot as u8, peer);
                 }
@@ -364,8 +374,9 @@ impl<G: Multiplayer> Connection<G> {
         chat.state().speakers[usize::from(slot)].level
     }
 
-    /// Select a local device by name, or the system default. This stops
-    /// capture and waits for a new physical press and consent.
+    /// Select a local device by name. `None` returns to the source in
+    /// `settings.voice.from`, or to the system default without one. This
+    /// stops capture and waits for a new physical press and consent.
     pub fn microphone(&mut self, name: Option<String>) -> Result {
         let chat = self.chat().ok_or_else(disabled)?;
         let worker = chat.worker.as_ref().ok_or_else(disabled)?;
@@ -397,7 +408,7 @@ impl<G: Multiplayer> Connection<G> {
             let slot = chat.slot(peer).filter(|_| peer != chat.id).ok_or_else(|| absent(peer))?;
             let key = chat.roster.keys[usize::from(slot)];
             if !on {
-                chat.profile.block(&key, false)?;
+                chat.profile.as_mut().ok_or_else(disabled)?.block(&key, false)?;
             }
             Some(key)
         } else {
@@ -410,7 +421,7 @@ impl<G: Multiplayer> Connection<G> {
         };
         if let (Change::Block(true), Some(key)) = (change, key) {
             let chat = self.chat().ok_or_else(disabled)?;
-            chat.profile.block(&key, true)?;
+            chat.profile.as_mut().ok_or_else(disabled)?.block(&key, true)?;
         }
         applied
     }

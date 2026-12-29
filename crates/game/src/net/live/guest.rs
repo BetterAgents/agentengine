@@ -15,7 +15,7 @@ pub struct Joining<G: Multiplayer> {
     staged: Option<(u32, Client<G>, Session<G>)>,
     since: Instant,
     #[cfg(feature = "voice")]
-    profile: Option<profile::Profile>,
+    profile: Option<Result<profile::Profile>>,
 }
 impl<G: Multiplayer> Joining<G> {
     pub(super) fn new(
@@ -32,7 +32,7 @@ impl<G: Multiplayer> Joining<G> {
         let node = Node::join(route, identity, pass)?;
         #[cfg(feature = "voice")]
         let (node, profile) = if _settings.voice.on {
-            let (profile, seed) = profile::Profile::open(G::NAME, folder, player)?;
+            let (profile, seed) = profile::Profile::enter(G::NAME, folder, player)?;
             (Node::join_voice(route, identity, pass, Some(seed))?, Some(profile))
         } else {
             (Node::join(route, identity, pass)?, None)

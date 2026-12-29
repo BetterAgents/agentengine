@@ -7,6 +7,7 @@ use std::{
     fs::{self, File},
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::Once,
 };
 
 const LIMIT: usize = 4096;
@@ -17,6 +18,8 @@ pub(super) struct Profile {
     blocked: BTreeSet<Key>,
     // A packaged lobby already holds this lock. A standalone room owns it.
     _owner: Option<agentengine_platform::Profile>,
+    // Two copies in one room need two keys. The first holds the lasting one.
+    _lock: Option<File>,
 }
 
 fn problem() -> Fault {
@@ -55,6 +58,25 @@ fn create(path: &Path, data: &[u8]) -> Result {
     Ok(())
 }
 
+fn blocks(file: &Path) -> Result<BTreeSet<Key>> {
+    let bytes = read(file, LIMIT * 32)?.unwrap_or_default();
+    let (keys, partial) = bytes.as_chunks::<32>();
+    if !partial.is_empty() {
+        return Err(problem());
+    }
+    Ok(keys.iter().copied().collect())
+}
+
+/// The file that this copy holds, or None if another one has it. A disk
+/// without locks cannot tell, so the lasting key is used there.
+fn hold(path: &Path) -> Result<Option<File>> {
+    let file = File::options().write(true).create(true).truncate(false).open(path).map_err(|_| problem())?;
+    match file.try_lock() {
+        Err(fs::TryLockError::WouldBlock) => Ok(None),
+        _ => Ok(Some(file)),
+    }
+}
+
 fn random() -> Result<Key> {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| {
@@ -64,6 +86,15 @@ fn random() -> Result<Key> {
 }
 
 impl Profile {
+    /// Files that cannot be read cost this player the voice, not the room.
+    /// Without the block list nobody may be heard.
+    pub fn enter(name: &'static str, folder: &Path, player: Option<&Path>) -> Result<(Result<Self>, Key)> {
+        match Self::open(name, folder, player) {
+            Ok((profile, seed)) => Ok((Ok(profile), seed)),
+            Err(fault) => Ok((Err(fault), random()?)),
+        }
+    }
+
     pub fn open(name: &'static str, folder: &Path, player: Option<&Path>) -> Result<(Self, Key)> {
         let mut owner = None;
         let player = if let Some(file) = player {
@@ -91,21 +122,31 @@ impl Profile {
             return Err(problem());
         }
         let file = dir.join("blocked");
-        let bytes = read(&file, LIMIT * 32)?.unwrap_or_default();
-        let (keys, partial) = bytes.as_chunks::<32>();
-        if !partial.is_empty() {
-            return Err(problem());
-        }
+        let blocked = blocks(&file)?;
+        let lock = hold(&dir.join("lock"))?;
         let seed = dir.join("identity");
-        let key = match read(&seed, 32)? {
-            Some(bytes) => bytes.try_into().map_err(|_| problem())?,
-            None => {
-                let key = random()?;
-                create(&seed, &key)?;
-                key
-            }
+        let key = if lock.is_none() {
+            static TOLD: Once = Once::new();
+            TOLD.call_once(|| {
+                eprintln!(
+                    "another copy of {name} uses the voice identity of this folder, so this one has a new identity \
+                     until it closes, and nobody can block it for longer"
+                );
+            });
+            random()?
+        } else if let Some(bytes) = read(&seed, 32)? {
+            bytes.try_into().map_err(|_| problem())?
+        } else {
+            let key = random()?;
+            create(&seed, &key)?;
+            key
         };
-        Ok((Self { file, blocked: keys.iter().copied().collect(), _owner: owner }, key))
+        Ok((Self { file, blocked, _owner: owner, _lock: lock }, key))
+    }
+
+    #[cfg(all(test, not(feature = "packaged")))]
+    pub fn file(&self) -> &Path {
+        &self.file
     }
 
     pub fn contains(&self, public: &Key) -> bool {
@@ -117,10 +158,11 @@ impl Profile {
             return Ok(());
         }
         let key = *blake3::hash(public).as_bytes();
-        if on && self.blocked.len() >= LIMIT {
+        // Another copy may have written since. Keep its blocks.
+        let mut next = blocks(&self.file)?;
+        if on && next.len() >= LIMIT {
             return Err(Fault::new("the voice block list is full").fix("unblock another player before adding a block"));
         }
-        let mut next = self.blocked.clone();
         if on {
             next.insert(key);
         } else {

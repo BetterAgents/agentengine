@@ -12,7 +12,7 @@ pub(in crate::net::live) struct Listening {
 }
 
 impl Listening {
-    pub(super) fn new(id: PeerId, settings: &crate::Voice, profile: Profile, end: VoiceEnd) -> Self {
+    pub(super) fn new(id: PeerId, settings: &crate::Voice, profile: Result<Profile>, end: VoiceEnd) -> Self {
         Self {
             local: Chat::new(id, settings, profile, end),
             requests: Requests::default(),

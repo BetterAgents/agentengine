@@ -376,6 +376,14 @@ impl<G: Multiplayer> NetPlay<G> {
         Ok(heard)
     }
 
+    /// The played level of each 10 ms block in the same window, oldest first.
+    #[cfg(test)]
+    pub(in crate::net) fn blocks(&self, listener: PeerId, speaker: PeerId) -> Result<Vec<f32>> {
+        let room = self.voice.as_deref().ok_or_else(disabled)?;
+        let player = room.players[room.slot(listener)?].as_ref().ok_or_else(|| absent(listener))?;
+        Ok(player.history[room.slot(speaker)?].iter().map(|block| block.level).collect())
+    }
+
     /// True only for fresh, audible, decoded speech from this player.
     pub fn hears(&self, listener: PeerId, speaker: PeerId) -> Result<bool> {
         Ok(self.heard(listener, speaker)?.level > 0.)
