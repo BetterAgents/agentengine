@@ -181,7 +181,7 @@ impl Physics {
     }
 
     /// A non-sensor that can take sound, even when it belongs to another entity's body.
-    fn obstructs(&self, solid: &Solid) -> bool {
+    pub(super) fn obstructs(&self, solid: &Solid) -> bool {
         let carrier = solid.parent().and_then(|body| self.state.bodies.get(body));
         let carrier = carrier.and_then(|body| self.link(Entity::from_bits(body.user_data as u64)));
         !carrier.is_some_and(|link| link.walks)

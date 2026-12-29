@@ -990,6 +990,9 @@ impl Session<dyn AnyGame> {
         told.sounds.splice(0..0, said);
         // A cut can be followed by another tick before the next picture. Observe it before draining Told.
         let hearing = sound::Hearing::of(self.world(), self.settings.hearing);
+        if let Some(world) = self.state.game.world() {
+            self.now.follow_cuts(world, hearing, &told);
+        }
         let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late)
             || self.now.source_motion(self.state.game.world());
         let routes = hearing.is_some_and(sound::Hearing::routes);

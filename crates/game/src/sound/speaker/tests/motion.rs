@@ -165,14 +165,20 @@ fn a_camera_cut_lets_a_delayed_click_arrive_and_a_load_does_not() -> Result<()> 
         play.send(Action::Click);
         let mut heard = picture(&mut stage, &mut play);
         assert_eq!(stage.speaker.starting.len(), 1);
+        // The rooms forget what they have heard, but not when only the source jumps.
+        let echo = play.host.session.now.room_world();
+        play.send(Action::Cut);
+        heard.extend(picture(&mut stage, &mut play));
+        assert!(play.host.session.now.room_world().ptr_eq(&echo));
         if load {
             play.load_bytes(&save)?;
         } else {
             play.send(Action::CutCamera);
         }
-        for _ in 1..12 {
+        for _ in 2..12 {
             heard.extend(picture(&mut stage, &mut play));
         }
+        assert!(!play.host.session.now.room_world().ptr_eq(&echo));
         assert_eq!(loud(&heard[..6 * PICTURE]), 0.);
         assert_eq!(loud(&heard[6 * PICTURE..]) > 0., !load);
     }

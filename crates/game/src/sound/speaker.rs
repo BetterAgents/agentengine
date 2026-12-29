@@ -10,7 +10,7 @@ use super::rays::Rays;
 use super::response::{Model, Responses};
 use super::score::{Piece, Score, Tune, VOLUME};
 use super::space::{Answer, Around, Box3, Measured, Whose};
-use super::trace::Tracer;
+use super::trace::{Info, Scene, allowance};
 use super::ways::{Listener, Shared, Track};
 use crate::game::{Place, Sound};
 use crate::library::Library;
@@ -413,7 +413,10 @@ struct Space {
     /// Actual counts for the last picture. Scene echo has its own allowance.
     rays: u32,
     traced: u32,
-    tracer: Tracer,
+    /// Only while the scene itself is the echo.
+    scene: Option<Box<Scene>>,
+    /// From where each slot of the mixer is heard.
+    turned: [Vec3; ROOMS],
     responses: Responses,
 }
 
@@ -455,6 +458,8 @@ struct Slot {
     response: bool,
     /// The mixer has accepted this owner at least once.
     admitted: bool,
+    /// What the mixer has accepted, if that is the echo of the scene.
+    scene: Option<Info>,
 }
 
 /// Opening the device can take a tenth of a second, so it happens beside the first pictures.
@@ -777,22 +782,43 @@ impl Speaker {
         }
         self.space.used = true;
         self.space.picture += 1;
+        self.space.traced = 0;
         #[cfg(feature = "voice")]
         let shared = self.chat.as_ref().is_some_and(|chat| chat.positioned());
         #[cfg(not(feature = "voice"))]
         let shared = false;
-        if !around.hearing().is_some_and(|hearing| (hearing.routes() || shared) && hearing.measure) {
+        let hearing = around.hearing();
+        let scene = hearing.filter(|hearing| hearing.echo == EchoMode::Scene).and(around.head());
+        let scene = scene.map(|(ear, _)| ear).filter(|ear| ear.is_finite());
+        if scene.is_some() {
+            (self.space.measured, self.space.measured_at) = (None, None);
+        } else if !hearing.is_some_and(|hearing| (hearing.routes() || shared) && hearing.measure) {
             self.space.measure(&Rays::new(around, &Cell::new(0)), seconds);
         }
         let rooms = around.rooms();
         let mut wanted = around.answers(&rooms, self.space.measured);
-        wanted.truncate(ROOMS);
-        if let [only] = wanted[..] {
-            // The other slot is free for a place that somebody hears from outside.
-            wanted.extend(self.elsewhere(around, &rooms, only.whose));
+        if let Some(ear) = scene {
+            let spent = Cell::new(0);
+            let rays = Rays::limited(around, &spent, allowance(seconds));
+            let paths = around.now.map_or(&self.paths, |now| &now.paths).borrow();
+            let targets = around.scene_targets(&rooms, &mut wanted, paths.as_deref(), ear, rays.metre);
+            let scene = self.space.scene.get_or_insert_default();
+            scene.work(&rays, ear, (targets, &mut wanted), library, self.controller.load(), seconds);
+            self.space.traced = spent.get();
+        } else {
+            self.space.scene = None;
+            wanted.truncate(ROOMS);
+            if let [only] = wanted[..] {
+                // The other slot is free for a place that somebody hears from outside.
+                wanted.extend(self.elsewhere(around, &rooms, only.whose));
+            }
         }
         let slots = self.space.follow(&wanted, &rooms, seconds);
         self.install(around, library, self.controller.load(), slots);
+        if let Some(now) = around.now {
+            let heard = |slot: Option<Slot>| slot.and_then(|own| own.scene.map(|info| (own.part, info)));
+            *now.echoes.borrow_mut() = self.space.scene.is_some().then(|| self.space.slots.map(heard));
+        }
         rooms
     }
 
@@ -812,9 +838,19 @@ impl Speaker {
         }
         let answers = proposed.map(|slot| slot.map(|own| own.answer));
         let places = self.space.responses.places(answers, around.world, library, load, around.now);
-        for (slot, (place, model, keep)) in places.into_iter().enumerate() {
+        for (slot, (mut place, model, keep)) in places.into_iter().enumerate() {
+            // A response that the room names wins over the scene, and the scene over the network.
+            let scene = answers[slot].filter(|_| model.is_none());
+            let scene = scene.and_then(|own| self.space.scene.as_ref()?.choice(own.whose));
+            let mut info = None;
+            if let Some((own, heard)) = scene {
+                (place, info) = (own, Some(heard));
+            }
             // Another room does not answer to what this one has heard, so empty the slot first.
-            let another = self.space.responses.another(slot, keep.as_ref());
+            let exact = |info: Option<Info>| info.filter(|own| own.plays == "scene").map(|own| own.lane);
+            let before = self.space.slots[slot].and_then(|own| exact(own.scene));
+            let another = self.space.responses.another(slot, keep.as_ref())
+                || exact(info).is_some_and(|lane| before != Some(lane));
             let ready = !another || self.controller.room(slot, None).is_ok();
             if another && ready {
                 self.space.slots[slot] = None;
@@ -826,9 +862,20 @@ impl Speaker {
             }
             // The same again costs nothing, and a full queue takes it with the next picture.
             if ready && self.controller.room(slot, place).is_ok() {
-                self.space.slots[slot] =
-                    proposed[slot].map(|next| Slot { response: model.is_some(), admitted: true, ..next });
+                if let (Some(info), Some((seconds, limited))) = (&mut info, self.controller.response_stats(slot)) {
+                    (info.length, info.limited) = (seconds, limited);
+                }
+                self.space.slots[slot] = proposed[slot].map(|next| Slot {
+                    response: model.is_some() || info.is_some(),
+                    admitted: true,
+                    scene: info,
+                    ..next
+                });
                 self.space.responses.accepted(slot, keep);
+                let turn = info.map_or(Vec3::ZERO, |info| info.turn);
+                if self.space.turned[slot] != turn && self.controller.turn_room(slot, turn).is_ok() {
+                    self.space.turned[slot] = turn;
+                }
                 // The mixer may shorten the first tail it accepts. A wet level change
                 // keeps that tail even when the load has changed since then.
                 let model = match (model, self.controller.response_stats(slot)) {
@@ -847,7 +894,7 @@ impl Speaker {
                 }
             } else if let Some(owner) = &mut self.space.slots[slot]
                 && owner.admitted
-                && (owner.response || model.is_some())
+                && (owner.response || model.is_some() || info.is_some())
                 && answers[slot].is_none_or(|next| next.whose != owner.answer.whose)
             {
                 // A rejected replacement cannot claim a share of a sounding slot.
@@ -857,8 +904,8 @@ impl Speaker {
             } else {
                 // The same owner keeps following the listener. A first request
                 // in an empty slot can still be cancelled before admission.
-                self.space.slots[slot] =
-                    proposed[slot].map(|next| Slot { response: next.response || model.is_some(), ..next });
+                self.space.slots[slot] = proposed[slot]
+                    .map(|next| Slot { response: next.response || model.is_some() || info.is_some(), ..next });
             }
         }
     }
@@ -931,7 +978,6 @@ impl Speaker {
         if let Some(hearing) = hearing.filter(|h| h.routes()) {
             self.through(around, rooms, seconds, hearing, &budget);
         } else {
-            self.space.rays = 0;
             *self.paths.get_mut() = None;
             if !self.starting.is_empty() {
                 // The first walls of new sounds are only counted next to a voice.
@@ -955,31 +1001,23 @@ impl Speaker {
                 }
                 if chat.positioned()
                     && self.space.used
-                    && let Some(h) = hearing.filter(|h| h.measure)
+                    && let Some(h) = hearing.filter(|h| h.measure && self.space.scene.is_none())
                 {
                     let rays = Rays::limited(around, &budget.spent, h.rays);
                     if rays.remaining() >= if rays.flat { 8 } else { 13 } {
                         self.space.measure(&rays, seconds);
                     }
                 }
-                if chat.positioned() {
-                    self.space.rays = budget.spent.get();
-                }
             }
+            self.space.rays = budget.spent.get();
             if !self.space.used {
                 return;
             }
         }
-        if hearing.is_some_and(|hearing| hearing.echo == EchoMode::Scene)
-            && let Some((ear, _)) = around.head()
+        if self.space.scene.is_some()
+            && let Some(paths) = around.now.map_or(&self.paths, |now| &now.paths).borrow_mut().as_mut()
         {
-            let spent = Cell::new(0);
-            let ask = Rays::limited(around, &spent, 600);
-            let _ = self.space.tracer.work(&ask, ear, ask.remaining());
-            self.space.traced = spent.get();
-            if let Some(paths) = around.now.map_or(&self.paths, |now| &now.paths).borrow_mut().as_mut() {
-                paths.echo_rays = self.space.traced;
-            }
+            paths.echo_rays = self.space.traced;
         }
     }
 
@@ -1048,7 +1086,7 @@ impl Speaker {
         }
         // A room measurement asks eight rays in a flat world and thirteen in space.
         // Never start a partial measurement or let it displace a voice.
-        if !hearing.measure || rays.remaining() >= if rays.flat { 8 } else { 13 } {
+        if self.space.scene.is_none() && (!hearing.measure || rays.remaining() >= if rays.flat { 8 } else { 13 }) {
             self.space.measure(&rays, seconds);
         }
         paths.measured = self.space.measured.map(|(_, measured)| measured);
@@ -1340,7 +1378,10 @@ impl Space {
         let mut slots = self.slots;
         for candidate in &mut slots {
             let Some(slot) = candidate else { continue };
-            if slot.response && !slot.admitted && !wanted.iter().any(|new| new.whose == slot.answer.whose) {
+            if slot.response
+                && (!slot.admitted || slot.scene.is_some())
+                && !wanted.iter().any(|new| new.whose == slot.answer.whose)
+            {
                 *candidate = None;
             } else {
                 slot.answer.part = 0.;
@@ -1366,6 +1407,7 @@ impl Space {
                 part,
                 response: old.is_some_and(|slot| slot.response),
                 admitted: old.is_some_and(|slot| slot.admitted),
+                scene: old.and_then(|slot| slot.scene),
             });
         }
         let near = 1. - (-seconds / ENTERS).exp();
@@ -1432,14 +1474,16 @@ impl Space {
         let mut dull = 0f32;
         for (slot, send) in self.slots.iter().zip(&mut sends) {
             let Some(slot) = slot else { continue };
-            if slot.response && !slot.admitted {
+            if slot.response && (!slot.admitted || slot.scene.is_some() && slot.answer.part == 0.) {
                 *send = 0.;
                 continue;
             }
             let inside = *send;
             // Everything that reaches the ear sounds in its room. From another one its own echo comes along.
             *send = slot.part.max(inside * 0.7).clamp(0., 1.);
-            dull = dull.max(slot.answer.dull * slot.part.max(inside));
+            // Of the next room, only what is in it is dull.
+            let next = slot.scene.is_some_and(|info| info.via.is_some());
+            dull = dull.max(slot.answer.dull * if next { inside } else { slot.part.max(inside) });
         }
         (sends, dull)
     }
