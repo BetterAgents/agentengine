@@ -1672,6 +1672,82 @@ fn canvas_rgba(pixels: &agentengine_render::Pixels, levels: u32, limit: u32) -> 
     pixels.rgba8(levels)
 }
 
+#[cfg(test)]
+fn read_level(gpu: &Gpu, blit: &wgpu::util::TextureBlitter, texture: &wgpu::Texture, level: u32) -> Result<Vec<u8>> {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let size = texture.size().mip_level_size(level, wgpu::TextureDimension::D2);
+    let target = agentengine_gpu::texture(
+        &gpu.device,
+        "canvas",
+        size,
+        OUTPUT,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    blit.copy(&gpu.device, &mut encoder, &view, &target.create_view(&Default::default()));
+    gpu.submit(encoder)?;
+    gpu.arrived(gpu.bring(&target)?)
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn cooked_cutouts_keep_every_level_on_the_card_and_when_unpacked() -> Result<()> {
+    use agentengine_assets::{Assets, Format, Root, TextureTarget, cook_for};
+    let root = tempfile::tempdir()?;
+    let input = root.path().join("source");
+    let cooked = root.path().join("cooked");
+    std::fs::create_dir(&input)?;
+    std::fs::write(input.join("assets.toml"), "texture = [{ files = ['bars.svg'], compress = 'small' }]")?;
+    std::fs::write(
+        input.join("bars.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+        <path d="M0 0h4v24H0zM8 0h4v24H8zM16 0h4v24h-4z" fill="green"/></svg>"#,
+    )?;
+    let target = TextureTarget { astc: true, bc: false };
+    let report = cook_for(&[Root::new("", input)], &cooked, target)?;
+    assert!(report.faults.is_empty(), "{:?}", report.faults);
+    let bars = Assets::open(cooked)?.get::<agentengine_assets::Texture>("bars.svg")?;
+    assert_eq!((bars.format, bars.levels), (Format::Astc6, 5));
+    let mut gpu = Gpu::headless()?;
+    let blit = gpu.blitter(OUTPUT);
+    let mut renderer =
+        Renderer::new(&gpu, "built in", Quality { size: [32, 32], shadow_size: 64, ..Default::default() })?;
+    for native in [true, false] {
+        if native && !gpu.supports_astc() {
+            continue;
+        }
+        if !native {
+            gpu.features.remove(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        }
+        let image = agentengine_render::models::texture(&bars)?;
+        let texture = renderer.texture(&gpu, &image)?;
+        assert_eq!(matches!(texture.format(), wgpu::TextureFormat::Astc { .. }), native);
+        for level in 0..bars.levels {
+            let sampled = read_level(&gpu, &blit, &texture, level)?;
+            let decoded = bars.rgba(0, level);
+            assert_eq!(sampled.len(), decoded.len());
+            for (i, (pixel, expected)) in sampled.chunks_exact(4).zip(decoded.chunks_exact(4)).enumerate() {
+                let x = i % (24 >> level);
+                let alpha = if level >= 3 {
+                    128
+                } else if x & (4 >> level) == 0 {
+                    255
+                } else {
+                    0
+                };
+                assert_eq!((pixel[3], expected[3]), (alpha, alpha), "{native} {level} {i}");
+                assert!(pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= u8::from(native)));
+            }
+        }
+    }
+    gpu.check()
+}
+
 #[test]
 fn canvas_checks_and_decodes_every_level_of_bc_and_astc_pictures() -> Result<()> {
     use agentengine_render::{Format, Pixels, TextureKind};
@@ -1691,24 +1767,8 @@ fn canvas_checks_and_decodes_every_level_of_bc_and_astc_pictures() -> Result<()>
         assert!(canvas_rgba(&p, 3, n - 1).is_err());
         let texture = upload(&gpu, &Texture::mipmapped(p, 3)?)?;
         for level in 0..3 {
-            let view = texture.create_view(&wgpu::TextureViewDescriptor {
-                base_mip_level: level,
-                mip_level_count: Some(1),
-                ..Default::default()
-            });
             let size = texture.size().mip_level_size(level, wgpu::TextureDimension::D2);
-            let target = agentengine_gpu::texture(
-                &gpu.device,
-                "canvas",
-                size,
-                OUTPUT,
-                1,
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            );
-            let mut encoder = gpu.device.create_command_encoder(&Default::default());
-            blit.copy(&gpu.device, &mut encoder, &view, &target.create_view(&Default::default()));
-            gpu.submit(encoder)?;
-            assert_eq!(gpu.arrived(gpu.bring(&target)?)?, red.repeat((size.width * size.height) as usize));
+            assert_eq!(read_level(&gpu, &blit, &texture, level)?, red.repeat((size.width * size.height) as usize));
         }
         let mut p = Pixels { size: [n, n, 1], kind: TextureKind::D2, format, bytes: block.repeat(3) };
         p.bytes.pop();
