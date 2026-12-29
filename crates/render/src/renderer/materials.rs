@@ -748,6 +748,8 @@ pub(super) const POSITION: &[VertexAttribute] = &vertex_attr_array![0 => Float32
 pub(super) const REST: &[VertexAttribute] =
     &vertex_attr_array![1 => Unorm16x2, 2 => Unorm16x2, 3 => Unorm8x4, 4 => Float32x2, 5 => Float32x2];
 
+const EARLIER: &[VertexAttribute] = &vertex_attr_array![super::motion::shader::EARLIER => Float32x3];
+
 /// Tells a shader that its early parts are ready.
 fn early(mut recipe: Recipe) -> Recipe {
     recipe.constants.push(("EARLY".into(), 1.0));
@@ -772,13 +774,14 @@ struct Fixed {
 struct Recipe {
     layout: Fixed,
     vertex: &'static str,
-    /// Position only, all attributes, or none for a triangle over the whole screen.
+    /// Position only, all attributes, those and the earlier position, or none for a triangle over the whole screen.
     buffers: usize,
     pixel: &'static str,
     fragment: &'static [TextureFormat],
     /// Runs the fragment shader without a target, only to leave out pixels.
     clips: bool,
     blend: Option<BlendState>,
+    writes: ColorWrites,
     cull: Option<Face>,
     depth: Option<DepthStencilState>,
     samples: u32,
@@ -811,9 +814,10 @@ impl Recipe {
         let buffers = [
             Some(VertexBufferLayout { array_stride: 12, step_mode: VertexStepMode::Vertex, attributes: POSITION }),
             Some(VertexBufferLayout { array_stride: 28, step_mode: VertexStepMode::Vertex, attributes: REST }),
+            Some(VertexBufferLayout { array_stride: 12, step_mode: VertexStepMode::Vertex, attributes: EARLIER }),
         ];
         let target = |format: &TextureFormat| {
-            Some(ColorTargetState { format: *format, blend: self.blend, write_mask: ColorWrites::ALL })
+            Some(ColorTargetState { format: *format, blend: self.blend, write_mask: self.writes })
         };
         let targets: Vec<_> = self.fragment.iter().map(target).collect();
         let named = self.constants.iter().map(|(name, v)| (name.as_str(), *v));
@@ -1099,6 +1103,7 @@ impl Materials {
             },
             clips: false,
             blend: None,
+            writes: ColorWrites::ALL,
             cull: None,
             depth: None,
             samples: 1,
@@ -1227,11 +1232,20 @@ impl Materials {
                         if s.depth == Depth::Write {
                             depth.depth_compare = Some(CompareFunction::Equal);
                         }
+                        // What is painted over the picture moves with what it covers. It only adds its rejection.
+                        let most = BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::One,
+                            operation: BlendOperation::Max,
+                        };
+                        let paints = s.paints();
                         let motion = Recipe {
                             layout: Fixed { raw, groups: Arc::default() },
+                            buffers: 3,
                             pixel: "fs",
                             fragment: &[HALF],
-                            blend: None,
+                            blend: paints.then_some(BlendState { color: most, alpha: most }),
+                            writes: if paints { ColorWrites::BLUE } else { ColorWrites::ALL },
                             depth: Some(depth),
                             ..color.clone()
                         };
@@ -1390,6 +1404,7 @@ impl Materials {
                             &kind.text,
                             kind.state.blend != Blend::None,
                             kind.state.reads_scene,
+                            kind.state.paints(),
                         )
                         .map_err(|error| error.at(*file, 0))?,
                     );
