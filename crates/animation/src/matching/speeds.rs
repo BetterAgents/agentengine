@@ -59,6 +59,8 @@ fn price(speed: f64, own: f64) -> i64 {
 pub(super) struct Speeds {
     /// Of the step from each row, in metres per second.
     rows: Vec<f32>,
+    /// No speed at all, in the units of the lanes 6 to 14.
+    pub zeros: [f64; 9],
     pub small: Vec<Span>,
     pub large: Vec<Span>,
 }
@@ -77,7 +79,7 @@ impl Speeds {
         let spans: Vec<_> = rows.iter().enumerate().map(|(i, &own)| Span::of(set, i, own)).collect();
         let join = |part: &[Span]| part[1..].iter().fold(part[0].clone(), Span::join);
         let boxes = |count: usize| -> Vec<Span> { spans.chunks(count).map(join).collect() };
-        Self { small: boxes(SMALL), large: boxes(LARGE), rows }
+        Self { small: boxes(SMALL), large: boxes(LARGE), zeros: std::array::from_fn(|k| set.zero(6 + k)), rows }
     }
 
     pub fn haste(&self, row: usize, speed: f64) -> f64 {

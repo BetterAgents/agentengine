@@ -158,7 +158,7 @@ impl Motions {
     }
 
     /// Where 0 m or 0 m/s is in the units of a lane, counted down from its mean.
-    fn zero(&self, lane: usize) -> f64 {
+    pub(super) fn zero(&self, lane: usize) -> f64 {
         let [mean, scale] = self.scale[lane].map(f64::from);
         f64::from(UNIT) * mean / scale
     }
@@ -168,8 +168,7 @@ impl Motions {
         if haste == 1. {
             return x.into();
         }
-        let zero = self.zero(lane);
-        (haste * (f64::from(x) + zero) - zero).round() as i64
+        quicker(x, self.zero(lane), haste)
     }
 
     /// Where a row that is played so much quicker leads in one, two or three thirds of a second, and its heading there,
@@ -220,7 +219,7 @@ impl Motions {
     /// The best eligible row. With a current row, `feel` discounts its cost by up to one squared spread.
     /// Ties go to the lower row, including ties with the discounted cost.
     pub fn search(&self, query: &[i16; 32], current: Option<u32>) -> Option<u32> {
-        self.nearest(query, current, None, |_| true)
+        self.nearest(query, current, None, None, |_| true)
     }
 
     /// On a stop, prefer a recorded pause or a stride that slows down. Leave
@@ -232,16 +231,20 @@ impl Motions {
             // the path at least as close to rest. Ignore the current pose and momentum.
             let limit = self.drift(best as usize);
             let fits = |i| self.can_stop(i) && self.drift(i) <= limit;
-            if let Some(brake) = self.nearest(query, current, None, |i| self.slows(i) && fits(i)) {
+            // The way of the whole second is a part of the drift.
+            let within = |limit: f32| Some((Vec3::ZERO, f64::from(limit).sqrt()));
+            if let Some(brake) = self.nearest(query, current, None, within(limit), |i| self.slows(i) && fits(i)) {
                 return Some(brake);
             }
             // Even an idle too short to search again beats going on, also while the best
             // row still has room. Take what covers less than half the ground of that row.
-            if let Some(calmer) = self.nearest(query, current, None, |i| self.drift(i) < 0.25 * limit) {
+            if let Some(calmer) =
+                self.nearest(query, current, None, within(0.25 * limit), |i| self.drift(i) < 0.25 * limit)
+            {
                 return Some(calmer);
             }
             if !self.can_stop(best as usize) {
-                return self.nearest(query, current, None, fits).or(Some(best));
+                return self.nearest(query, current, None, within(limit), fits).or(Some(best));
             }
         }
         Some(best)
@@ -251,7 +254,7 @@ impl Motions {
     pub(super) fn best(&self, query: &[i16; 32], current: Option<u32>, aim: Aim<'_>) -> Option<u32> {
         match aim.speed() {
             None => self.choose(query, current, aim.wish.stops()),
-            speed => self.nearest(query, current, speed, |_| true),
+            speed => self.nearest(query, current, speed, None, |_| true),
         }
     }
 
@@ -270,7 +273,7 @@ impl Motions {
             #[cfg(test)]
             INSISTS.set(INSISTS.get() + 1);
             let near = |i: usize| miss(second(i), wanted, path) < 0.5 * asked;
-            return self.nearest(query, current, aim.speed(), near).or(Some(best));
+            return self.nearest(query, current, aim.speed(), Some((wanted, 0.5 * asked)), near).or(Some(best));
         }
         Some(best)
     }
@@ -409,8 +412,8 @@ impl Motions {
             return sum;
         }
         let haste = speeds.haste(i, speed);
-        for k in 6..15 {
-            sum += miss(k, self.quicker(k, row[k], haste));
+        for (k, zero) in (6..15).zip(speeds.zeros) {
+            sum += miss(k, quicker(row[k], zero, haste));
         }
         if sum > limit {
             return sum;
@@ -464,11 +467,28 @@ impl Motions {
         sum
     }
 
+    // Whether all rows of a box end their second farther than `reach` from a place on the ground. The height tells the
+    // turn and does not count here.
+    fn misses(&self, ends: [[i64; 2]; 2], (place, reach): (Vec3, f64)) -> bool {
+        let off = |lane: usize, x: f32, [from, to]: [i64; 2]| {
+            let [mean, scale] = self.scale[lane].map(f64::from);
+            // A millimetre more on both sides makes up for rounding. What lies beyond the largest number has no limit.
+            let from =
+                if from > i16::MIN.into() { from as f64 * scale / f64::from(UNIT) + mean - 0.001 } else { f64::MIN };
+            let to = if to < i16::MAX.into() { to as f64 * scale / f64::from(UNIT) + mean + 0.001 } else { f64::MAX };
+            f64::from(x) - f64::from(x).max(from).min(to)
+        };
+        real::hypot(off(19, place.x, ends[0]), off(20, place.z, ends[1])) > reach
+    }
+
+    // The cheapest row that `allow` takes. It takes none that ends its second farther from a place than `within` says,
+    // so the boxes without such a row need no look.
     fn nearest(
         &self,
         query: &[i16; 32],
         current: Option<u32>,
         speed: Option<(f64, &Speeds)>,
+        within: Option<(Vec3, f64)>,
         allow: impl Fn(usize) -> bool,
     ) -> Option<u32> {
         let cost = |i: usize, limit: i64| match speed {
@@ -476,10 +496,20 @@ impl Motions {
             Some(speed) => self.cost(query, i, speed, limit),
         };
         // A box that is not there can hold the best row.
-        let bound = |lanes: Option<&[[i16; 32]; 2]>, span: Option<&Span>, limit: i64| match (lanes, speed, span) {
-            (Some(lanes), None, _) => bound(query, lanes),
-            (Some(lanes), Some((speed, _)), Some(span)) => self.least(query, lanes, span, speed, limit),
-            _ => 0,
+        let bound = |lanes: Option<&[[i16; 32]; 2]>, span: Option<&Span>, limit: i64| {
+            let Some(lanes) = lanes else { return 0 };
+            let aim = match (speed, span) {
+                (None, _) => None,
+                (Some((speed, _)), Some(span)) => Some((speed, span)),
+                _ => return 0,
+            };
+            if let Some(within) = within {
+                let recorded = || [19, 20].map(|lane| [0, 1].map(|end| i64::from(lanes[end][lane])));
+                if self.misses(aim.map_or_else(recorded, |(speed, span)| span.ends(span.haste(speed))), within) {
+                    return i64::MAX;
+                }
+            }
+            aim.map_or_else(|| bound(query, lanes), |(speed, span)| self.least(query, lanes, span, speed, limit))
         };
         let large = |start: usize, limit: i64| {
             let n = start / LARGE;
@@ -490,7 +520,8 @@ impl Motions {
             bound(self.small.get(n), speed.and_then(|(_, speeds)| speeds.small.get(n)), limit)
         };
         let n = self.frames.len().min(self.features.len());
-        let mut best = (i64::MAX, usize::MAX);
+        // Above every cost, and below the bound of a box without a row that will do.
+        let mut best = (i64::MAX - 1, usize::MAX);
         if let Some(i) = current.map(|i| i as usize).filter(|&i| i < n && !self.frames[i].last && allow(i)) {
             let stay = (self.feel.clamp(0., 1.) * UNIT * UNIT).round() as i64;
             best = (cost(i, i64::MAX) - stay, i);
@@ -549,6 +580,12 @@ fn distance(query: &[i16; 32], row: &[i16; 32]) -> i64 {
         sum += d * d;
     }
     sum
+}
+
+/// A recorded speed played so much quicker, where `zero` is as in [`Motions::zero`].
+#[inline]
+fn quicker(x: i16, zero: f64, haste: f64) -> i64 {
+    (haste * (f64::from(x) + zero) - zero).round() as i64
 }
 
 /// The same from where the feet are to the nearest point between two rows.
