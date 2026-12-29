@@ -2,6 +2,7 @@
 use super::responses::{WORKERS, files};
 use super::*;
 use crate::sound::Surface;
+use crate::sound::space::{ABOVE, ASIDE};
 use crate::sound::trace::tests::{BOXES, enclosure, hall};
 use crate::sound::trace::{MOST, allowance};
 use agentengine_core::Vec2;
@@ -550,6 +551,9 @@ fn the_echo_has_its_own_rays_and_costs_none_when_it_is_off() {
         // Somebody speaks, and has the walls and the echo of all the others.
         #[cfg(feature = "voice")]
         stage.speaker.voices(Some(speech(stage.ear)));
+        // Walls without doors finish the last question they began, unless somebody speaks: the wall, and three
+        // rays for each way around it.
+        let last = if doors || cfg!(feature = "voice") { 0 } else { 3 * (2 * ASIDE.len() + ABOVE.len()) as u32 };
         for frame in 0..48 {
             stage.ear.x = (frame / 8) as f32 * 1.2;
             let cues = stage.tick(Vec::new());
@@ -558,7 +562,7 @@ fn the_echo_has_its_own_rays_and_costs_none_when_it_is_off() {
             assert_eq!(stage.speaker.going.len(), 64);
             // The first walls of loops without doors have no limit.
             assert!(count == space.rays + space.traced || !doors && frame == 0, "picture {frame}");
-            assert!(space.rays <= 160 && space.traced <= allowance(1. / 60.));
+            assert!(space.rays <= 160 + last && space.traced <= allowance(1. / 60.));
             assert!(echo == EchoMode::Kinds || space.measured_at.is_none());
             assert_eq!((space.traced > 0, space.scene.is_some()), (echo == EchoMode::Scene, echo == EchoMode::Scene));
             if let Some(scene) = &mut stage.speaker.space.scene {
