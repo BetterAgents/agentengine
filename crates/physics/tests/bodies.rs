@@ -718,7 +718,7 @@ fn a_body_put_to_sleep_beside_an_awake_one_does_not_sink() {
                 // The transform of a sleeper stays, so ask where its collider is.
                 let hits = scene.physics.ray_all(Vec3::UP * 9., Vec3::DOWN, 30., &Filter::all().without(awake));
                 let top = hits.iter().find(|hit| hit.entity == body).map_or(-9., |hit| hit.point.y);
-                sunk = sunk.max(1. - top as f32).max((0.5 - scene.place(body).y).abs());
+                sunk = sunk.max(1. - top).max((0.5 - scene.place(body).y).abs());
             }
             if sunk > 0.001 {
                 wrong.push(format!("{way:?}, group {group}, on {floor}: {:.1} mm", sunk * 1000.));
