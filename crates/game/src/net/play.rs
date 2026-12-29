@@ -356,7 +356,7 @@ impl<G: Multiplayer> NetPlay<G> {
         let now = self.tick().next();
         #[cfg(feature = "voice")]
         if let Some(mut voice) = self.voice.take() {
-            let result = voice.tick(self, now);
+            let result = voice.tick(self);
             self.voice = Some(voice);
             result?;
         }

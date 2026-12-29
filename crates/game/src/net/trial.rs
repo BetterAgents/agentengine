@@ -297,7 +297,7 @@ impl<'a, G: Multiplayer> Run<'a, G> {
                 self.room.peer(peer)?;
                 self.room.peer(speaker)?;
                 for n in 0..=max {
-                    match voice::hears(&self.room, peer, speaker, not) {
+                    match voice::hears(&self.room, peer, speaker, not)? {
                         Ok((line, data)) => {
                             out.add(line, data)?;
                             break;
