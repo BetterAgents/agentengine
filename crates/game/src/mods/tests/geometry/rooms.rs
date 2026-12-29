@@ -155,6 +155,97 @@ fn a_room_cannot_import_a_missing_scene_with_a_file_only_model() -> Result<()> {
     Ok(())
 }
 
+// Use the same name and scene for a model supplied by the game, one
+// delivered by stock, and one that came from a now absent layer.
+fn request_platform(play: &mut Play<Room>) {
+    let world = &mut play.game_mut().world;
+    let id = world.find("platform").unwrap();
+    world.insert(id, Collider::model("platform.glb"));
+}
+
+#[test]
+fn a_runtime_only_collider_can_move_from_stock_to_a_layered_room() -> Result<()> {
+    let root = scene("entities.platform.at=[8,0,9]")?;
+    let mut donor = Files::Plain.open(root.path())?;
+    request_platform(&mut donor);
+    let points = [(0., 0.), (2., 0.), (2., -2.), (0., -2.)].map(|(x, z)| Vec3::new(x, 3., z));
+    donor.game_mut().physics.add_model("platform.glb", points.into(), vec![[0, 1, 2], [0, 2, 3]]);
+    assert!((distance(donor.step(1)) - 7.).abs() < 0.001);
+    for session in [true, false] {
+        let mut room = Files::Notes.open(root.path())?;
+        let selected = room.file_mods();
+        if session {
+            room.host.session.go_to(donor.host.session.copy()?)?;
+        } else {
+            room.back(&donor.copy());
+        }
+        assert_eq!(room.tick(), donor.tick(), "session {session}");
+        assert_eq!(room.file_mods(), selected);
+        assert!((distance(&room) - 7.).abs() < 0.001);
+        assert!((distance(room.step(2)) - 7.).abs() < 0.001);
+    }
+    Ok(())
+}
+
+fn refuse_platform(moment: &crate::session::Moment<Room>, branch: Session<Room>) -> Result<()> {
+    let root = scene("entities.platform.at=[8,0,9]")?;
+    let mut room = Files::Notes.open(root.path())?;
+    let before = room.save_bytes();
+    room.back(moment);
+    assert_eq!(room.save_bytes(), before);
+    let fault = room.host.session.go_to(branch).unwrap_err();
+    assert!(fault.to_string().contains("platform.glb") && !fault.fix.is_empty(), "{fault}");
+    assert_eq!(room.save_bytes(), before);
+    assert!(clear(room.step(2)));
+    Ok(())
+}
+
+#[test]
+fn a_pinned_layer_model_is_still_a_file_after_removing_its_source() -> Result<()> {
+    let root = scene("entities.platform.at=[8,0,9]")?;
+    let layer = install(root.path(), "bridge", "");
+    platform(&layer, 3.)?;
+    let mut donor = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+    request_platform(&mut donor);
+    assert!((distance(donor.step(1)) - 7.).abs() < 0.001);
+    let (moment, branch) = (donor.copy(), donor.host.session.copy()?);
+    fs::remove_file(layer.join("platform.glb"))?;
+    refuse_platform(&moment, branch)
+}
+
+#[test]
+fn a_stock_model_deleted_just_before_copying_is_still_a_file() -> Result<()> {
+    let root = scene("entities.platform.at=[8,0,9]")?;
+    let assets = root.path().join("assets");
+    platform(&assets, 3.)?;
+    let mut donor = Files::Plain.open(root.path())?;
+    request_platform(&mut donor);
+    assert!((distance(donor.step(1)) - 7.).abs() < 0.001);
+    // The manifest can change between ticks while the solver still
+    // contains the previously delivered triangles.
+    fs::remove_file(assets.join("platform.glb"))?;
+    let library = &donor.host.session.base().library;
+    library.cook_now();
+    assert!(library.path(agentengine_assets::Kind::Model, "platform.glb").is_none());
+    refuse_platform(&donor.copy(), donor.host.session.copy()?)
+}
+
+#[test]
+fn an_unreadable_stock_blob_does_not_turn_a_delivery_into_a_runtime_model() -> Result<()> {
+    let root = scene("entities.platform.at=[8,0,9]")?;
+    platform(&root.path().join("assets"), 3.)?;
+    let mut donor = Files::Plain.open(root.path())?;
+    request_platform(&mut donor);
+    assert!((distance(donor.step(1)) - 7.).abs() < 0.001);
+    let cooked = root.path().join(".x/assets");
+    let assets = agentengine_assets::Assets::open(&cooked)?;
+    let blob = assets.blob("platform.glb").unwrap();
+    fs::remove_file(cooked.join("blobs").join(&blob))?;
+    assert!(assets.get::<agentengine_assets::Model>("platform.glb").is_err());
+    assert_eq!(assets.blob("platform.glb"), Some(blob));
+    refuse_platform(&donor.copy(), donor.host.session.copy()?)
+}
+
 #[test]
 fn a_room_with_an_unusable_receiving_mesh_is_refused_before_install() -> Result<()> {
     let root = scene("entities.platform.at=[8,0,9]")?;
