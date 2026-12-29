@@ -329,6 +329,149 @@ fn a_steering_jitter_does_not_keep_restarting_a_turn() {
     assert!(stuck.is_empty(), "{stuck:#?}");
 }
 
+/// A steady walk of 1.2 m/s and an idle that sways to the side by so many centimetres.
+fn walk_and_idle(walk: usize, idle: usize, sway: f64) -> Motions {
+    let from = "from = ['walk.bvh', 'idle.bvh']";
+    let (bytes, _) = make("motions/steps.toml", from, |file| {
+        let text = if file.ends_with("idle.bvh") {
+            recording(idle, |i| ((sway * real::sin(i as f64 / 5.)) as f32, 0., 0.))
+        } else {
+            recording(walk, |i| (0., -4. * i as f32, 0.))
+        };
+        Ok(vec![Input::Bvh { name: file.into(), text }])
+    })
+    .unwrap();
+    Motions::read("steps", &bytes).unwrap()
+}
+
+#[test]
+fn a_trace_of_a_wish_that_is_left_still_lets_the_figure_rest() {
+    let set = walk_and_idle(300, 120, 0.);
+    let ahead = |speed: f32| Vec3::new(0., 0., -speed);
+    let path = |speed: f32, heading: f64| Some([1. / 3., 2. / 3., 1.].map(|t: f64| (ahead(speed) * t, heading * t)));
+    let mut moving = Vec::new();
+    for (speed, heading) in [(0., 0.), (0., 0.001), (0., -0.03), (0., 0.09), (0.001, 0.), (0.04, 0.03)] {
+        for explicit in [false, true] {
+            let left =
+                crate::Wish { speed: ahead(speed), heading, path: explicit.then(|| path(speed, heading)).flatten() };
+            let walk = crate::Wish { speed: ahead(1.2), ..Default::default() };
+            let [after, held] =
+                [180, 660].map(|ticks| travel(set.clone(), |tick| if tick < 60 { walk } else { left }, ticks));
+            let moved = after.distance_to(held);
+            if moved > 0.001 {
+                moving.push(format!("{speed} m/s and {heading} rad left, path {explicit}: {moved:.2} m"));
+            }
+        }
+    }
+    assert!(moving.is_empty(), "{moving:#?}");
+    // Just above it the figure does what is asked.
+    let turn = crate::Wish { speed: ahead(0.9), heading: 0.11, path: None };
+    assert!(travel(set, |_| turn, 180).length() > 2.);
+}
+
+#[test]
+fn a_stop_during_a_long_walk_finds_an_idle_too_short_to_search_again() {
+    for idle in [33, 34, 35, 36] {
+        let set = walk_and_idle(300, idle, 0.5);
+        for end in [1, 20, 59, 130] {
+            let wish = |tick| crate::Wish {
+                speed: Vec3::new(0., 0., if tick < end { -1.2 } else { 0. }),
+                ..Default::default()
+            };
+            let [release, held] = [end, end + 600].map(|ticks| travel(set.clone(), wish, ticks));
+            let moved = release.distance_to(held);
+            assert!(moved < 0.30, "an idle of {idle} rows, a stop at {end}: {moved} m");
+        }
+    }
+}
+
+#[test]
+fn a_slow_wish_starts_a_figure_that_stands() {
+    let set = walk_and_idle(300, 120, 0.);
+    for speed in [0.95, 1.1] {
+        for explicit in [false, true] {
+            let slow = Vec3::new(0., 0., -speed);
+            let path = explicit.then(|| [1. / 3., 2. / 3., 1.].map(|t| (slow * t, 0.)));
+            let wish = |tick| {
+                if tick < 60 { crate::Wish::default() } else { crate::Wish { speed: slow, path, ..Default::default() } }
+            };
+            let [stand, moved] = [60, 180].map(|ticks| travel(set.clone(), wish, ticks));
+            assert!(stand.length() < 0.001);
+            assert!(moved.z < -1.5, "{speed} m/s, path {explicit}: {moved:?}");
+        }
+    }
+    // Nothing in the set comes near a crawl, so the figure stands rather than run off.
+    let crawl = crate::Wish { speed: Vec3::new(0., 0., -0.3), ..Default::default() };
+    let stands = |tick| if tick < 60 { crate::Wish::default() } else { crawl };
+    assert!(travel(set, stands, 300).length() < 0.001);
+}
+
+#[test]
+fn an_about_turn_does_not_trade_left_for_right() {
+    let (bytes, _) = make("motions/steps.toml", "from = ['left.bvh', 'right.bvh', 'idle.bvh']", |file| {
+        let rate = [("left", 6.), ("right", -6.)].iter().find(|(name, _)| file.contains(name)).map_or(0., |x| x.1);
+        let text = recording(90, |i| (0., 0., rate * i.saturating_sub(5) as f32));
+        Ok(vec![Input::Bvh { name: file.into(), text }])
+    })
+    .unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    for (noise, every) in [(0., 1), (0.01, 1), (0.05, 1), (0.05, 2), (0.05, 5)] {
+        let wish = |tick: u64| {
+            let side = if (tick / every).is_multiple_of(2) { noise } else { -noise };
+            crate::Wish { heading: if tick < 60 { 0. } else { std::f64::consts::PI + side }, ..Default::default() }
+        };
+        let forward = played(set.clone(), wish, 105, 1.).basis * Vec3::FORWARD;
+        // Three quarters of a second into the turn. Facing back is +Z.
+        assert!(forward.z > 0., "noise {noise} every {every} ticks: {forward:?}");
+    }
+}
+
+#[test]
+fn a_broken_wish_neither_panics_nor_harms_the_figure() {
+    use crate::{Animator, Library, Wish, animate_with};
+    use agentengine_reflect::{Reader, load_with, save, state_hash};
+    use agentengine_world::{Transform, Types, World};
+    use std::collections::BTreeMap;
+
+    let mut lib = Library::with_mannequin();
+    lib.add_motions("steps", walk_and_idle(120, 120, 0.));
+    lib.add_graph("person", "person.toml", "[states.move]\nmatch = 'steps'\nlead = 'clip'").unwrap();
+    let mut types = Types::new();
+    types.add::<Transform>();
+    crate::types(&mut types);
+    let types = Arc::new(types);
+    let walk = Wish { speed: Vec3::new(0., 0., -1.2), ..Wish::default() };
+    let (nan, big) = (f32::NAN, f32::MAX);
+    let broken = [
+        Wish { speed: Vec3::new(nan, 0., nan), ..walk },
+        Wish { heading: f64::NAN, ..walk },
+        Wish { heading: f64::INFINITY, ..walk },
+        Wish { path: Some([(Vec3::new(nan, 0., 0.), f64::NAN); 3]), ..walk },
+        Wish { speed: Vec3::new(big, 0., -big), heading: f64::MAX, path: None },
+        Wish { path: Some([(Vec3::new(f32::INFINITY, 0., -big), -f64::MAX); 3]), ..walk },
+    ];
+    for bad in broken {
+        let mut world = World::with_types((*types).clone());
+        let who = world.spawn("walker");
+        world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
+        for tick in 0..180 {
+            let wish = if (60..120).contains(&tick) { bad } else { walk };
+            animate_with(&mut world, &lib, 1. / 60., tick, &BTreeMap::from([(who, wish)]));
+            let at = world.global(who).origin;
+            assert!(at.x.is_finite() && at.y.is_finite() && at.z.is_finite(), "{bad:?}: {at:?}");
+            let again: World = load_with(&save(&world), Reader::tolerant().give(types.clone())).unwrap().0;
+            assert_eq!(state_hash(&again), state_hash(&world), "{bad:?}");
+            let playing = world.get::<Animator>(who).unwrap().current().unwrap();
+            assert_eq!((playing.state.as_str(), playing.cuts.len() <= 3), ("move", true));
+        }
+        let from = world.global(who).origin;
+        for tick in 180..240 {
+            animate_with(&mut world, &lib, 1. / 60., tick, &BTreeMap::from([(who, walk)]));
+        }
+        assert!(world.global(who).origin.distance_to(from) > 1., "{bad:?} stops the figure for good");
+    }
+}
+
 #[test]
 fn a_shared_opening_can_accelerate_from_a_walk_to_a_run() {
     let (bytes, _) = make("motions/steps.toml", "from = ['walk.bvh', 'run.bvh']", |file| {

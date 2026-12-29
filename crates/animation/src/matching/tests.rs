@@ -97,7 +97,21 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
             assert_eq!(set.search(&q, current), raw, "query {i}, {rows} rows");
             if current.is_some_and(|n| set.frames[n as usize].last) {
                 assert_eq!(set.choose(&q, current, false), raw);
-                assert_eq!(set.choose(&q, current, true), plain(&eligible, &q, None).or(raw));
+                // No walker brakes. A stop takes one that covers less than half the ground of the best
+                // row, or else one that goes on for another search.
+                let ground = |j: usize| -> f32 {
+                    let a = &set.frames[j];
+                    let to = |ahead: usize| set.frames.get(j + ahead).filter(|b| b.clip == a.clip);
+                    let far = |b: &Frame| (b.root.z - a.root.z).powi(2) + (b.yaw - a.yaw).powi(2);
+                    [10, 20, 30].map(|ahead| to(ahead).map_or(f32::INFINITY, far)).iter().sum()
+                };
+                let best = ground(raw.unwrap() as usize);
+                let mut calmer = set.clone();
+                for (j, frame) in calmer.frames.iter_mut().enumerate() {
+                    frame.last |= ground(j) >= 0.25 * best;
+                }
+                let expected = plain(&calmer, &q, None).or(plain(&eligible, &q, None)).or(raw);
+                assert_eq!(set.choose(&q, current, true), expected);
             }
         }
     }
@@ -106,6 +120,11 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
 #[test]
 fn a_forced_exit_breaks_ties_by_row_across_large_boxes() {
     let mut set = walker(54_000);
+    // All go equally fast, so that no row is a calmer way to stop.
+    for frame in &mut set.frames {
+        frame.root.z = -(frame.index as f32);
+        frame.yaw = 0.;
+    }
     let mut q = [0; 32];
     q[..27].fill(i16::MAX);
     for row in &mut set.features {
@@ -494,7 +513,8 @@ fn a_layer_counts_complete_strides_but_stops_with_a_finished_one_shot() {
 #[test]
 fn a_reloaded_ordinary_clip_does_not_inherit_a_heading_or_path_identity() {
     let (mut world, mut lib, who) = stage(GRAPH);
-    let wish = Wish { heading: std::f64::consts::FRAC_PI_2, path: Some([(Vec3::ZERO, 0.); 3]), ..Wish::default() };
+    let path = Some([(Vec3::FORWARD, 0.); 3]);
+    let wish = Wish { heading: std::f64::consts::FRAC_PI_2, path, ..Wish::default() };
     animate_with(&mut world, &lib, DT, 1, &BTreeMap::from([(who, wish)]));
     assert_ne!(current(&world, who).at, [0.; 2]);
     assert_ne!(current(&world, who).warp, 0.);

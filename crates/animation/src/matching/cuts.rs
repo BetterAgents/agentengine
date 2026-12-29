@@ -337,6 +337,7 @@ pub(crate) fn step(
             path.iter_mut().for_each(|(offset, _)| *offset = offset.by(scale));
         }
     }
+    wish.settle();
     // animate() has no clock argument. Its fixed steps still share the work between figures.
     let tick = if time.tick == 0 && time.seconds > 0. {
         (playing.seconds / time.seconds - 1.).round() as u64
@@ -377,7 +378,7 @@ pub(crate) fn step(
                         .is_some_and(|cut| set.quiet(matched.clips[usize::from(cut.clip)].row(cut.time), i, 32))
             });
         let seed = if !stop && new_wish { current } else { anchor.or(current) }.map(|i| i as u32);
-        let next = set.choose(&query, seed, stop);
+        let next = set.answer(&query, seed, &wish);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
         // a brake at full speed or play only the first beat of a stationary gesture.
         let replay = |next: u32| {

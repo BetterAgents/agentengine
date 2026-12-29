@@ -30,11 +30,23 @@ fn spring(t: f64) -> (f64, f64) {
 }
 
 impl Wish {
+    /// Below 5 cm/s and a tenth of a radian a figure rests. A game that works the wish out from
+    /// where the figure is and faces almost never asks for exactly nothing.
     pub(super) fn stops(&self) -> bool {
-        let still = |(v, turn): (Vec3, f64)| v.x == 0. && v.z == 0. && turn == 0.;
-        match self.path {
-            Some(path) => path.into_iter().all(still),
-            None => still((self.speed, self.heading)),
+        let still = |at: Vec3, turn: f64, seconds: f64| {
+            let turn = (turn + PI).rem_euclid(TAU) - PI;
+            Vec3::new(at.x, 0., at.z).length() < 0.05 * seconds && turn.abs() < 0.1
+        };
+        match &self.path {
+            Some(path) => path.iter().zip([1. / 3., 2. / 3., 1.]).all(|(&(at, turn), t)| still(at, turn, t)),
+            None => still(self.speed, self.heading, 1.),
+        }
+    }
+
+    /// Nothing at all, once the wish is so small. Its last trace must not count as a new wish.
+    pub(super) fn settle(&mut self) {
+        if self.stops() {
+            *self = Self { path: self.path.map(|_| [(Vec3::ZERO, 0.); 3]), ..Self::default() };
         }
     }
 
@@ -47,6 +59,14 @@ impl Wish {
     /// Its offsets start there. Explicit waypoints always keep their own times and headings.
     pub fn search_trajectory(&self, velocity: Vec3) -> [(Vec3, f64); 3] {
         self.ahead(velocity, EVERY as f64 * Tick::DT)
+    }
+
+    // Where the wish leads in a second from rest, as `Motions::second`.
+    fn second(&self) -> Vec3 {
+        let path = self.search_trajectory(Vec3::ZERO);
+        // Unwrap successive waypoints so a turn past pi keeps its direction.
+        let heading = path.iter().fold(0., |angle, (_, yaw)| angle + (yaw - angle + PI).rem_euclid(TAU) - PI);
+        Vec3::new(path[2].0.x, heading as f32, path[2].0.z)
     }
 
     fn ahead(&self, velocity: Vec3, lead: f64) -> [(Vec3, f64); 3] {
@@ -116,15 +136,27 @@ impl Motions {
             if let Some(brake) = self.nearest(query, current, |i| self.slows(i) && fits(i)) {
                 return Some(brake);
             }
-            if !self.can_stop(best as usize) {
-                // With nothing that fits, an idle too short to search again still beats
-                // going on. Take what covers less than half the ground of the best row.
-                let calmer = |i| self.drift(i) < 0.25 * limit;
-                return self
-                    .nearest(query, current, fits)
-                    .or_else(|| self.nearest(query, current, calmer))
-                    .or(Some(best));
+            // Even an idle too short to search again beats going on, also while the best
+            // row still has room. Take what covers less than half the ground of that row.
+            if let Some(calmer) = self.nearest(query, current, |i| self.drift(i) < 0.25 * limit) {
+                return Some(calmer);
             }
+            if !self.can_stop(best as usize) {
+                return self.nearest(query, current, fits).or(Some(best));
+            }
+        }
+        Some(best)
+    }
+
+    /// As [`Self::choose`]. From a stand each step costs more in the feet and hips than a slow path
+    /// can win back. If the best row all but ignores a wish that moves, take one that answers it.
+    pub(super) fn answer(&self, query: &[i16; 32], current: Option<u32>, wish: &Wish) -> Option<u32> {
+        let stop = wish.stops();
+        let best = self.choose(query, current, stop)?;
+        let asked = wish.second().length();
+        if !stop && self.second(best as usize).length() < 0.25 * asked && self.miss(best as usize, wish) > 0.75 * asked
+        {
+            return self.nearest(query, current, |i| self.miss(i, wish) < 0.5 * asked).or(Some(best));
         }
         Some(best)
     }
@@ -138,23 +170,31 @@ impl Motions {
         self.pauses(i) || displacement(&steps[20], &steps[30]) < 0.25 * displacement(&steps[0], &steps[10])
     }
 
+    // Where a row leads in a second, in its own space: to the side, the turn at a metre's reach, back.
+    fn second(&self, i: usize) -> Vec3 {
+        let start = &self.frames[i];
+        let end = self.frames[i..].iter().take(31).take_while(|row| row.clip == start.clip).last().unwrap_or(start);
+        let step = space::turn(Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw)), end.root - start.root);
+        Vec3::new(step.x, end.yaw - start.yaw, step.z)
+    }
+
+    // How far from the wish a row ends its second.
+    fn miss(&self, i: usize, wish: &Wish) -> f64 {
+        let (row, wanted) = (self.second(i), wish.second());
+        let mut turn = f64::from(row.y - wanted.y);
+        if wish.path.is_none() {
+            // Facing the other way is as near to the left as to the right.
+            turn = (turn + PI).rem_euclid(TAU) - PI;
+        }
+        Vec3::new(row.x - wanted.x, turn as f32, row.z - wanted.z).length()
+    }
+
     /// Whether `next` ends its second clearly closer to the wish than the `running` step ends its own.
     /// Both count from the row they start at, and the wish counts from rest, so neither the playhead
-    /// nor the present speed can change the answer. A turn counts at a metre's reach.
+    /// nor the present speed can change the answer.
     pub(super) fn gains(&self, running: usize, next: usize, wish: &Wish) -> bool {
-        let path = wish.search_trajectory(Vec3::ZERO);
-        // Unwrap successive waypoints so a turn past pi keeps its direction.
-        let heading = path.iter().fold(0., |angle, (_, yaw)| angle + (yaw - angle + PI).rem_euclid(TAU) - PI);
-        let wanted = Vec3::new(path[2].0.x, heading as f32, path[2].0.z);
-        let plan = |i: usize| {
-            let start = &self.frames[i];
-            let end = self.frames[i..].iter().take(31).take_while(|row| row.clip == start.clip).last().unwrap_or(start);
-            let step = space::turn(Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw)), end.root - start.root);
-            Vec3::new(step.x, end.yaw - start.yaw, step.z)
-        };
-        let (old, new) = (plan(running), plan(next));
-        let margin = (0.1 * old.length().max(new.length())).max(0.01);
-        old.distance_to(wanted) - new.distance_to(wanted) > margin
+        let margin = 0.1 * self.second(running).length().max(self.second(next).length());
+        self.miss(running, wish) - self.miss(next, wish) > margin.max(0.01)
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
