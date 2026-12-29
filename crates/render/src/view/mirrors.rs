@@ -7,6 +7,7 @@ pub struct Mirrors {
     /// Otherwise a hit retains the light of the original surface.
     pub screen: bool,
     /// Search single pixels near the surface. Otherwise take two-pixel steps after the first contact.
+    /// Each choice has pipelines of its own. Load a view with both if it can change after `finish_loading`.
     pub fine: bool,
 }
 
