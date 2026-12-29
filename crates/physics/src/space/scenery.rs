@@ -109,6 +109,11 @@ impl Physics {
     pub fn has_model(&self, name: &str) -> bool {
         self.state.models.contains_key(name)
     }
+
+    /// Of the points and triangles that a name stands for now, to see whether somebody has replaced them.
+    pub fn model_hash(&self, name: &str) -> Option<u64> {
+        self.state.models.get(name).map(|model| model.hash)
+    }
 }
 
 /// A body that sleeps has no velocity at all.

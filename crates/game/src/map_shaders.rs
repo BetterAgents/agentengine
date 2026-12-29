@@ -51,6 +51,11 @@ const FAMILIES: &[(&str, &[&str])] = &[
 /// Ask once on loading a map and again after a change to its files. A development
 /// session can use ordinary files or a fixed set of cooked files in a live room.
 pub(crate) fn names(base: &Base, map: &Map) -> Result<Vec<String>> {
+    // The exported list describes stock files. Collect the resolved prefabs while loading.
+    #[cfg(feature = "mods")]
+    if base.layers.is_some() {
+        return collect(base, map).map(|(shaders, _)| shaders);
+    }
     if cfg!(feature = "packaged") {
         return read(base, map);
     }

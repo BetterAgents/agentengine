@@ -35,6 +35,8 @@ pub use parts::{Change, Echo, EchoMode, Hearing, Music, Room, SoundSource, Sound
 pub use score::{FOLDER as MUSIC, Piece, has_music, has_stinger, mistakes, read};
 pub use space::{Around, hit_in, wall_in};
 pub use speaker::Speaker;
+#[cfg(feature = "mods")]
+pub(crate) use trace::check_layers;
 
 /// A file for a test, with one channel.
 #[cfg(test)]

@@ -14,6 +14,7 @@ pub struct Joining<G: Multiplayer> {
     pipe: Option<Pipe>,
     staged: Option<(u32, Client<G>, Session<G>)>,
     since: Instant,
+    without_mods: Option<Fault>,
     #[cfg(feature = "voice")]
     profile: Option<Result<profile::Profile>>,
 }
@@ -25,7 +26,7 @@ impl<G: Multiplayer> Joining<G> {
         pass: &Invitation,
         #[cfg(feature = "voice")] player: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let identity::Setup { base, content, settings: _settings } = identity::open::<G>(folder)?;
+        let identity::Setup { base, content, settings: _settings, without_mods } = identity::open::<G>(folder)?;
         let plan = Plan::<G>::of()?;
         let identity = identity::of(scene, &plan, content);
         #[cfg(not(feature = "voice"))]
@@ -45,6 +46,7 @@ impl<G: Multiplayer> Joining<G> {
             pipe: None,
             staged: None,
             since: Instant::now(),
+            without_mods,
             #[cfg(feature = "voice")]
             profile,
         })
@@ -99,8 +101,9 @@ impl<G: Multiplayer> Joining<G> {
             {
                 return Err(malformed());
             }
-            let (_, mut client, session) = self.staged.take().ok_or_else(malformed)?;
+            let (_, mut client, mut session) = self.staged.take().ok_or_else(malformed)?;
             client.timing = Timing::with_lead(lead);
+            identity::tell(&mut session, self.without_mods.take());
             #[cfg(feature = "voice")]
             let voice = self
                 .profile

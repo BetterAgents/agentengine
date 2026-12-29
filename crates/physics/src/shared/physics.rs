@@ -179,6 +179,17 @@ impl Physics {
         }
     }
 
+    /// Forget all that was built from the world: bodies, contacts, events. The settings, the names
+    /// of the layers and the models stay. The next [`step`](Self::step) or [`sync`](Self::sync)
+    /// builds the rest from the components, so call it after replacing a world as a whole.
+    pub fn start_over(&mut self) {
+        let State { layers, models, .. } = std::mem::take(&mut *self.state);
+        *self.state = State { layers, models, ..State::default() };
+        self.work = Workspace { shapes: self.work.shapes.take(), ..Workspace::default() };
+        self.colliders_seen = None;
+        self.most_extra = 0;
+    }
+
     /// The step of the simulation: 1/60 of a second.
     pub(super) const SECONDS: f32 = Tick::DT as f32;
 
@@ -490,4 +501,37 @@ fn a_body_that_rests_alone_stays_as_sleep_left_it() {
     let before = left(&physics);
     physics.step(&mut world);
     assert_eq!(left(&physics), before);
+}
+
+#[test]
+fn starting_over_builds_the_same_from_what_is_left_in_the_world() {
+    use super::Filter;
+
+    let mut world = World::new();
+    let mut physics = Physics::new();
+    physics.gravity = Point::ZERO;
+    let gone = world.spawn("gone");
+    world.with(gone, Place::default()).with(gone, Collider::ball(1.).on("wall"));
+    let ball = world.spawn("ball");
+    let far = Place { position: Point::RIGHT * 10., ..Place::default() };
+    world.with(ball, far).with(ball, Collider::ball(1.)).with(ball, Body::dynamic());
+    world.get_mut::<Body>(ball).unwrap().velocity = Point::UP * 6.;
+    physics.add_model("kept", vec![Point::ZERO, Point::RIGHT, Point::UP], vec![[0, 1, 2]]);
+    physics.step(&mut world);
+    let wall = physics.layer_bits("wall");
+    let hits = |physics: &Physics, x: f32| {
+        let from = Point::RIGHT * f64::from(x) - Point::UP * 5.;
+        physics.ray(from, Point::UP, 10., &Filter::all()).map(|hit| hit.entity)
+    };
+    assert_eq!((hits(&physics, 0.), hits(&physics, 10.)), (Some(gone), Some(ball)));
+
+    world.despawn(gone);
+    physics.start_over();
+    let height = world.get::<Place>(ball).unwrap().position.y;
+    physics.step(&mut world);
+    assert_eq!((hits(&physics, 0.), hits(&physics, 10.)), (None, Some(ball)));
+    let moved = world.get::<Place>(ball).unwrap().position.y - height;
+    assert!((moved.abs() - 0.1).abs() < 1e-3, "{moved}");
+    assert_eq!((physics.gravity, physics.layer_bits("wall")), (Point::ZERO, wall));
+    assert!(physics.state.models.contains_key("kept"));
 }

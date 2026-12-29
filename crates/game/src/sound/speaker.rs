@@ -13,18 +13,18 @@ use super::space::{Answer, Around, Box3, Measured, Whose};
 use super::trace::{Info, Scene, allowance};
 use super::ways::{Listener, Shared, Track};
 use crate::game::{Place, Sound};
-use crate::library::Library;
+use crate::library::{Library, SeenFiles};
 use crate::player::Preferences;
+use agentengine_assets::Codec;
 use agentengine_audio::{
-    Air, Bus, Clip, Controller, Cpal, Duck, LoopMode, Mixer, Moment, Output, Playback, Player, ROOMS, Source,
+    Air, Bus, Clip, Controller, Cpal, Duck, LoopMode, Mixer, Moment, Music, Output, Playback, Player, ROOMS, Source,
     linear_to_db,
 };
 use agentengine_core::{Result, Tick, Vec3};
 use agentengine_world::Entity;
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
@@ -32,23 +32,115 @@ use std::time::Instant;
 #[cfg(feature = "voice")]
 mod chat;
 
-/// A file below `assets`, or a sound of the engine.
-fn load(name: &str, library: &Library, looping: bool) -> Result<Clip> {
-    let own = if is_own(name, library) { make(name) } else { None };
-    let clip = if let Some(samples) = own {
-        Clip::generated(RATE, samples.into_iter().map(|s| [s; 2]).collect::<Vec<_>>())?
-    } else {
-        find(name, library)?;
-        let sound = library.sound(name)?;
-        let samples = sound.samples()?;
-        let channels = sound.channels.max(1) as usize;
-        let value = |s: i16| f32::from(s) / 32768.;
-        let frames: Vec<[f32; 2]> =
-            samples.chunks_exact(channels).map(|f| [value(f[0]), value(f[channels.min(2) - 1])]).collect();
-        Clip::generated(sound.rate, frames)?
-    };
-    let count = clip.frames().len();
-    if looping { clip.looping(LoopMode::Forward, 0, count) } else { Ok(clip) }
+/// The samples of a file below `assets`, or of a sound of the engine.
+fn load(name: &str, library: &Library) -> Result<Clip> {
+    if is_own(name, library)
+        && let Some(samples) = make(name)
+    {
+        return Clip::generated(RATE, samples.into_iter().map(|s| [s; 2]).collect::<Vec<_>>());
+    }
+    find(name, library)?;
+    let sound = library.sound(name)?;
+    let samples = sound.samples()?;
+    let channels = sound.channels.max(1) as usize;
+    let value = |s: i16| f32::from(s) / 32768.;
+    let frames: Vec<[f32; 2]> =
+        samples.chunks_exact(channels).map(|f| [value(f[0]), value(f[channels.min(2) - 1])]).collect();
+    Clip::generated(sound.rate, frames)
+}
+
+/// What was read, by its content: several names can stand for the same recording, and one name for another one after an
+/// edit. A voice that plays has the samples itself.
+#[derive(Default)]
+struct Clips {
+    /// What each name stands for until a file changes, and `None` for what cannot be played.
+    names: HashMap<String, Option<Rc<Recording>>>,
+    /// The same by content.
+    sounds: HashMap<Rc<str>, Rc<Recording>>,
+}
+
+struct Recording {
+    content: Rc<str>,
+    /// It is compressed: if it goes on, it is decoded while it plays.
+    streams: bool,
+    /// Made for the first who needs all samples at once.
+    clip: OnceCell<Clip>,
+}
+
+impl Clips {
+    /// Files have changed. Only what still sounds is worth keeping, for it can be asked for again.
+    fn forget(&mut self) {
+        self.names.clear();
+        self.sounds.retain(|_, sound| sound.clip.get().is_some_and(Clip::shared));
+    }
+
+    /// What a name stands for now.
+    fn recording(&mut self, name: &str, library: &Library) -> Option<Rc<Recording>> {
+        if let Some(known) = self.names.get(name) {
+            return known.clone();
+        }
+        let sound = self.read(name, library);
+        self.names.insert(name.to_owned(), sound.clone());
+        sound
+    }
+    fn read(&mut self, name: &str, library: &Library) -> Option<Rc<Recording>> {
+        let own = is_own(name, library);
+        let content = if own { format!("own:{name}") } else { library.sound_blob(name)? };
+        if let Some(known) = self.sounds.get(&*content) {
+            return Some(known.clone());
+        }
+        // The file decides, and not its ending: a mod is read as samples.
+        let streams = !own && library.sound(name).ok()?.codec == Codec::Vorbis;
+        let clip = if streams { OnceCell::new() } else { load(name, library).ok()?.into() };
+        let sound = Rc::new(Recording { content: content.into(), streams, clip });
+        self.sounds.insert(sound.content.clone(), sound.clone());
+        Some(sound)
+    }
+
+    /// All samples at once, for a short sound.
+    fn clip(&mut self, name: &str, library: &Library) -> Option<Clip> {
+        let sound = self.recording(name, library)?;
+        self.samples(name, &sound, library)
+    }
+    fn samples(&mut self, name: &str, sound: &Recording, library: &Library) -> Option<Clip> {
+        if let Some(clip) = sound.clip.get() {
+            return Some(clip.clone());
+        }
+        let Ok(clip) = load(name, library) else {
+            self.names.insert(name.to_owned(), None);
+            return None;
+        };
+        Some(sound.clip.get_or_init(|| clip).clone())
+    }
+
+    /// The compressed bytes of what is decoded while it plays.
+    fn stream(&mut self, name: &str, library: &Library) -> Option<Music> {
+        self.recording(name, library)?.music(name, library)
+    }
+
+    /// Something without an end, and its content.
+    fn going(&mut self, name: &str, library: &Library) -> Option<(Source, Rc<str>)> {
+        let sound = self.recording(name, library)?;
+        let source = if let Some(music) = sound.music(name, library) {
+            Source::ogg(music, true, 0.).ok()?
+        } else {
+            let clip = self.samples(name, &sound, library)?;
+            let count = clip.frames().len();
+            clip.looping(LoopMode::Forward, 0, count).ok()?.into()
+        };
+        Some((source, sound.content.clone()))
+    }
+
+    /// The content of each layer of a piece, if none is missing.
+    fn contents(&mut self, piece: &Piece, library: &Library) -> Option<Vec<Rc<str>>> {
+        piece.layers.values().map(|layer| Some(self.recording(&layer.file, library)?.content.clone())).collect()
+    }
+}
+
+impl Recording {
+    fn music(&self, name: &str, library: &Library) -> Option<Music> {
+        if self.streams { Some(library.sound(name).ok()?.into()) } else { None }
+    }
 }
 
 /// The sounds of one round are few. A game that starts hundreds in a tick would only be loud.
@@ -85,10 +177,10 @@ const ENTERS: f32 = 0.2;
 pub struct Speaker {
     controller: Controller,
     output: Device,
-    clips: HashMap<String, Option<Clip>>,
+    clips: Clips,
     ids: BTreeMap<String, u32>,
     band: Band,
-    library: u32,
+    files: SeenFiles,
     ear: Ear,
     going: Vec<Going>,
     /// Which of them are asked in this picture whether they still have a voice.
@@ -180,7 +272,8 @@ struct Start {
     sound: Sound,
     own: Player,
     source: Source,
-    looping: Option<Entity>,
+    /// The entity of a sound that goes on, and the content of its file.
+    looping: Option<(Entity, Rc<str>)>,
     following: Option<Following>,
     /// Always follows its speaker as well.
     line: Option<Rc<Line>>,
@@ -320,6 +413,9 @@ struct Going {
     entity: Entity,
     id: u32,
     name: String,
+    /// What it has begun with, and whether files have changed since that was compared.
+    content: Rc<str>,
+    check: bool,
     /// From 0 to 1, and then back to 0 before it ends.
     level: f32,
     sound: Sound,
@@ -478,10 +574,10 @@ impl Speaker {
         Self {
             controller,
             output,
-            clips: HashMap::new(),
+            clips: Clips::default(),
             ids: BTreeMap::new(),
             band: Band::default(),
-            library: 0,
+            files: SeenFiles::default(),
             ear: Ear::Nowhere,
             going: Vec::new(),
             turn: 0,
@@ -597,11 +693,13 @@ impl Speaker {
         }
     }
 
-    /// Files that have changed are read again.
+    /// Files that have changed are read again. What goes on compares its own once.
     fn refresh(&mut self, library: &Library) {
-        if self.library != library.version() {
-            self.library = library.version();
-            self.clips.clear();
+        if library.changed_since(&mut self.files) {
+            self.clips.forget();
+            self.band.check = true;
+            self.band.failed = None;
+            self.going.iter_mut().for_each(|one| one.check = true);
         }
     }
 
@@ -699,14 +797,14 @@ impl Speaker {
                 continue;
             }
             // A missing file was told by the session.
-            let clip = self.clips.entry(file.clone()).or_insert_with(|| load(&file, library, false).ok());
+            let clip = self.clips.clip(&file, library);
             // A seek past the end would play the tail of the clip.
             if sound.from > 0. && clip.as_ref().is_some_and(|clip| sound.from >= clip.duration()) {
                 continue;
             }
             // Missing recordings and a full queue still cost an attempt.
             attempts += 1;
-            let Some(clip) = clip.clone() else { continue };
+            let Some(clip) = clip else { continue };
             self.speaks |= sound.speech;
             if let Some(place) = &following {
                 sound.place = place.get();
@@ -1169,9 +1267,9 @@ impl Speaker {
                 continue;
             };
             let line = line.map(|line| Said::new(line, late));
-            if let Some(entity) = looping {
-                let name = sound.name.clone();
-                self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus });
+            if let Some((entity, content)) = looping {
+                let (name, check, level, ends) = (sound.name.clone(), false, 0., false);
+                self.going.push(Going { entity, id, name, content, check, level, sound, ends, play, way, bus });
             } else if following.is_some() || self.short.len() < 128 {
                 self.short.push(Short { begins: play.position(), play, id, bus, sound, following, line, way });
             }
@@ -1210,8 +1308,14 @@ impl Speaker {
                 return false;
             }
             let cancelled = one.way.flight.as_ref().is_some_and(Flight::cancelled);
+            // Another recording is heard at once below, so this one fades without the way to the ear.
+            let replaced = std::mem::take(&mut one.check) && !one.ends && {
+                let file = lasting(&one.name, Some(one.entity), library);
+                self.clips.recording(&file, library).is_none_or(|now| now.content != one.content)
+            };
             if !one.ends
                 && !cancelled
+                && !replaced
                 && !around.motion.is_some_and(|motion| motion.ended(one.id))
                 && let std::collections::btree_map::Entry::Occupied(wanted) = wanted.entry(one.entity)
                 && wanted.get().name == one.name
@@ -1234,7 +1338,7 @@ impl Speaker {
             if let Some(flight) = &mut one.way.flight {
                 // The source can move and stop on the very same tick. A
                 // removed entity leaves the last known position behind.
-                if !one.ends && !cancelled {
+                if !one.ends && !cancelled && !replaced {
                     if let Some(world) = around.world.filter(|w| w.contains(one.entity)) {
                         let at = super::place_of(world, one.entity);
                         if at != Place::Everywhere {
@@ -1254,6 +1358,7 @@ impl Speaker {
                 one.ends = true;
                 // The end of a loop is on its way as long as its last sample.
                 let after = one.way.departure.as_ref().map_or(one.way.after, |end| end.remaining());
+                let after = if replaced { 0. } else { after };
                 return !flight.stop(&mut self.controller, one.id, after, FADE);
             }
             one.ends = true;
@@ -1287,7 +1392,7 @@ impl Speaker {
                 continue;
             }
             let file = lasting(&sound.name, Some(entity), library);
-            let Some(source) = going(&file, library, &mut self.clips) else { continue };
+            let Some((source, content)) = self.clips.going(&file, library) else { continue };
             let id = self.next_id();
             // Quiet at first, so that the beginning of a level is no bang.
             // A single picture of emission can end before the very first
@@ -1303,7 +1408,7 @@ impl Speaker {
                         sound,
                         own,
                         source,
-                        looping: Some(entity),
+                        looping: Some((entity, content)),
                         following: None,
                         line: None,
                         flight,
@@ -1321,8 +1426,8 @@ impl Speaker {
                 (own.air, own.after) = self.space.arrival(around, rooms, &sound, way.wall, None);
             }
             if let Ok(play) = self.controller.play(own, source) {
-                let name = sound.name.clone();
-                self.going.push(Going { entity, id, name, level: 0., sound, ends: false, play, way, bus: apart });
+                let (name, check, level, ends) = (sound.name.clone(), false, 0., false);
+                self.going.push(Going { entity, id, name, content, check, level, sound, ends, play, way, bus: apart });
                 queued += 1;
             }
         }
@@ -1494,17 +1599,29 @@ impl Space {
 struct Band {
     playing: Option<Playing>,
     /// Its files are being opened.
-    coming: Option<(Tune, Piece, Receiver<Result<Vec<Source>>>)>,
-    /// What cannot be played, so that nobody tries again in each picture.
-    failed: Option<(String, u32)>,
+    coming: Option<Opening>,
+    /// What cannot be played, so that nobody tries again before a file changes.
+    failed: Option<String>,
+    /// Files have changed, and what plays has not been compared with them.
+    check: bool,
     next: u32,
+}
+
+struct Opening {
+    tune: Tune,
+    piece: Piece,
+    contents: Vec<Rc<str>>,
+    /// The compressed layers, each with its first samples ready.
+    streams: Receiver<Result<Vec<Source>>>,
+    /// The others and their places. They wait, so that all begin together.
+    samples: Vec<(usize, Source)>,
 }
 
 struct Playing {
     tune: Tune,
     piece: Piece,
-    /// The files were read at this state of the library.
-    version: u32,
+    /// What its layers have begun with.
+    contents: Vec<Rc<str>>,
     ids: Vec<u32>,
     plays: Vec<Playback>,
     levels: Vec<f32>,
@@ -1517,9 +1634,6 @@ fn level(volume: f32) -> f32 {
 }
 
 impl Playing {
-    fn files(piece: &Piece) -> Vec<&str> {
-        piece.layers.values().map(|layer| layer.file.as_str()).collect()
-    }
     /// The moment of the next beat or bar.
     fn moment(&self, change: Change) -> Option<Moment> {
         let (id, play) = (*self.ids.first()?, self.plays.first()?);
@@ -1562,13 +1676,7 @@ impl Band {
         ids
     }
 
-    fn follow(
-        &mut self,
-        wanted: Option<&Tune>,
-        controller: &mut Controller,
-        library: &Library,
-        clips: &mut HashMap<String, Option<Clip>>,
-    ) {
+    fn follow(&mut self, wanted: Option<&Tune>, controller: &mut Controller, library: &Library, clips: &mut Clips) {
         if let Some(own) = &mut self.playing
             && own.waits
         {
@@ -1580,22 +1688,21 @@ impl Band {
         }
         self.arrive(controller);
         let name = |tune: Option<&Tune>| tune.map(|tune| tune.name.clone());
-        let now = self.coming.as_ref().map(|(tune, ..)| tune).or(self.playing.as_ref().map(|own| &own.tune));
+        let now = self.coming.as_ref().map(|coming| &coming.tune).or(self.playing.as_ref().map(|own| &own.tune));
         if name(wanted) == name(now) {
-            if let (Some((tune, ..)), Some(wanted)) = (&mut self.coming, wanted) {
-                tune.clone_from(wanted);
+            if let (Some(coming), Some(wanted)) = (&mut self.coming, wanted) {
+                coming.tune.clone_from(wanted);
             }
             if let (Some(own), None, Some(wanted)) = (&mut self.playing, &self.coming, wanted) {
                 own.tune.clone_from(wanted);
-                if own.version != library.version() {
-                    own.version = library.version();
-                    // New numbers count at once. Other files are another piece.
-                    if let Ok(piece) = Score::read(&wanted.name, library).map(|score| score.piece()) {
-                        if Playing::files(&piece) != Playing::files(&own.piece) {
-                            let tune = wanted.clone();
-                            return self.begin(tune, piece, controller, library, clips);
-                        }
-                        own.piece = piece;
+                if std::mem::take(&mut self.check) {
+                    let piece =
+                        Score::read(&wanted.name, library).map_or_else(|_| own.piece.clone(), |new| new.piece());
+                    match clips.contents(&piece, library) {
+                        // New numbers count at once. Other recordings are another piece.
+                        Some(contents) if contents == own.contents => own.piece = piece,
+                        Some(_) => return self.begin(wanted.clone(), piece, controller, library, clips),
+                        None => return self.end(controller),
                     }
                 }
                 own.heat(controller);
@@ -1604,15 +1711,14 @@ impl Band {
         }
         self.coming = None;
         let Some(wanted) = wanted else { return self.end(controller) };
-        let failed = (wanted.name.clone(), library.version());
-        if self.failed.as_ref() == Some(&failed) {
+        if self.failed.as_ref() == Some(&wanted.name) {
             return;
         }
         match Score::read(&wanted.name, library) {
             Ok(score) => self.begin(wanted.clone(), score.piece(), controller, library, clips),
             // The session has told it.
             Err(_) => {
-                self.failed = Some(failed);
+                self.failed = Some(wanted.name.clone());
                 self.end(controller);
             }
         }
@@ -1625,77 +1731,62 @@ impl Band {
     }
 
     /// Open the files of a piece. A single one plays at once.
-    fn begin(
-        &mut self,
-        tune: Tune,
-        piece: Piece,
-        controller: &mut Controller,
-        library: &Library,
-        clips: &mut HashMap<String, Option<Clip>>,
-    ) {
-        let files = Playing::files(&piece);
+    fn begin(&mut self, tune: Tune, piece: Piece, controller: &mut Controller, library: &Library, clips: &mut Clips) {
         let waits = self.playing.as_ref().is_some_and(|own| own.piece.tempo.is_some()) && tune.change != Change::Now;
-        if files.len() == 1 && !waits {
+        let alone = piece.layers.len() == 1 && !waits;
+        if alone {
             self.end(controller);
-            if let Some(source) = going(files[0], library, clips) {
-                self.start(tune, piece, vec![source], None, controller, library.version());
-            } else {
-                self.failed = Some((tune.name, library.version()));
-            }
+        }
+        let Some(contents) = clips.contents(&piece, library) else {
+            self.failed = Some(tune.name);
             return;
-        }
-        let music = |file: &str| library.sound(file).ok().map(|sound| sound.data().to_vec());
-        let streams: Option<Vec<_>> =
-            files
-                .iter()
-                .map(|file| {
-                    if is_stream(file, library) {
-                        music(file).map(|bytes| Arc::<[u8]>::from(bytes).into())
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-        let sources = match streams {
-            Some(streams) => Source::ogg_group(streams, true, 0.),
-            None => {
-                // Recordings without compression are there at once.
-                let all: Vec<_> = files.iter().filter_map(|file| going(file, library, clips)).collect();
-                let (send, receive) = std::sync::mpsc::channel();
-                let _ = send.send(Ok(all));
-                Ok(receive)
-            }
         };
-        match sources {
-            Ok(sources) => self.coming = Some((tune, piece, sources)),
-            Err(_) => self.failed = Some((tune.name, library.version())),
+        let (mut streams, mut samples) = (Vec::new(), Vec::new());
+        for (place, layer) in piece.layers.values().enumerate() {
+            if !alone && let Some(music) = clips.stream(&layer.file, library) {
+                streams.push(music);
+            } else if let Some((source, _)) = clips.going(&layer.file, library) {
+                samples.push((place, source));
+            } else {
+                self.failed = Some(tune.name);
+                return;
+            }
         }
-        self.arrive_from(library.version(), controller);
+        if alone {
+            let sources = samples.into_iter().map(|(_, source)| source).collect();
+            return self.start(tune, piece, contents, sources, None, controller);
+        }
+        let streams = if streams.is_empty() {
+            // Recordings without compression are there at once.
+            let (send, receive) = std::sync::mpsc::channel();
+            let _ = send.send(Ok(Vec::new()));
+            Ok(receive)
+        } else {
+            Source::ogg_group(streams, true, 0.)
+        };
+        match streams {
+            Ok(streams) => self.coming = Some(Opening { tune, piece, contents, streams, samples }),
+            Err(_) => self.failed = Some(tune.name),
+        }
+        self.arrive(controller);
     }
 
-    fn arrive(&mut self, controller: &mut Controller) {
-        let version = self.playing.as_ref().map_or(0, |own| own.version);
-        self.arrive_from(version, controller);
-    }
     /// If the files are open, let them begin with the next bar.
-    fn arrive_from(&mut self, version: u32, controller: &mut Controller) {
-        let Some((tune, piece, sources)) = &self.coming else { return };
-        match sources.try_recv() {
-            Ok(Ok(sources)) if sources.len() == piece.layers.len() => {
-                let (tune, piece) = (tune.clone(), piece.clone());
-                self.coming = None;
+    fn arrive(&mut self, controller: &mut Controller) {
+        let Some(coming) = self.coming.take() else { return };
+        match coming.streams.try_recv() {
+            Ok(Ok(mut sources)) if sources.len() + coming.samples.len() == coming.piece.layers.len() => {
+                let Opening { tune, piece, contents, samples, .. } = coming;
+                samples.into_iter().for_each(|(place, source)| sources.insert(place, source));
                 let at = self.playing.as_ref().and_then(|own| own.moment(tune.change));
                 if let Some(old) = self.playing.take() {
                     let fade = if at.is_some() || old.piece.tempo.is_none() { old.piece.leaves() } else { 0.5 };
                     let _ = controller.stop_at(&old.ids, at, fade);
                 }
-                self.start(tune, piece, sources, at, controller, version);
+                self.start(tune, piece, contents, sources, at, controller);
             }
-            Err(TryRecvError::Empty) => {}
-            _ => {
-                self.failed = Some((tune.name.clone(), version));
-                self.coming = None;
-            }
+            Err(TryRecvError::Empty) => self.coming = Some(coming),
+            _ => self.failed = Some(coming.tune.name),
         }
     }
 
@@ -1703,10 +1794,10 @@ impl Band {
         &mut self,
         tune: Tune,
         piece: Piece,
+        contents: Vec<Rc<str>>,
         sources: Vec<Source>,
         at: Option<Moment>,
         controller: &mut Controller,
-        version: u32,
     ) {
         let ids = self.ids(sources.len());
         let levels: Vec<f32> = piece.levels(tune.heat).map(|(_, own)| own * tune.volume).collect();
@@ -1714,25 +1805,18 @@ impl Band {
             (Player { id: *id, volume_db: level(*volume), bus: MUSIC_BUS, at, ..Player::default() }, source)
         };
         if let Ok(plays) = controller.play_together(ids.iter().zip(&levels).zip(sources).map(one)) {
-            self.playing = Some(Playing { tune, piece, version, ids, plays, levels, waits: at.is_some() });
+            self.playing = Some(Playing { tune, piece, contents, ids, plays, levels, waits: at.is_some() });
         }
     }
 
     /// A short sound on the next beat of what plays.
-    fn sting(
-        &mut self,
-        name: &str,
-        controller: &mut Controller,
-        library: &Library,
-        clips: &mut HashMap<String, Option<Clip>>,
-    ) {
+    fn sting(&mut self, name: &str, controller: &mut Controller, library: &Library, clips: &mut Clips) {
         let own = self.playing.as_ref();
         let file = own.and_then(|own| own.piece.stingers.get(name)).cloned().unwrap_or_else(|| name.to_owned());
         let at = own.filter(|own| !own.waits).and_then(|own| own.moment(Change::Beat));
         let volume = own.map_or(1., |own| own.piece.volume * own.tune.volume);
         let file = lasting(&file, None, library);
-        let clip = clips.entry(file.clone()).or_insert_with(|| load(&file, library, false).ok()).clone();
-        if let Some(clip) = clip {
+        if let Some(clip) = clips.clip(&file, library) {
             let id = self.ids(1)[0];
             // It has to stand out from the layers.
             let volume_db = level(volume) + 3.;
@@ -1751,29 +1835,12 @@ fn player(id: u32, sound: &Sound, level: f32, ear: &Ear) -> Player {
     }
 }
 
-/// Whether a file is decoded while it plays.
-fn is_stream(file: &str, library: &Library) -> bool {
-    file.ends_with(".ogg") || !file.contains('.') && !is_own(file, library) && library.is_stream(file)
-}
-
-/// Something without an end.
-fn going(file: &str, library: &Library, clips: &mut HashMap<String, Option<Clip>>) -> Option<Source> {
-    if is_stream(file, library) {
-        // Decoded while it plays.
-        let bytes: Arc<[u8]> = library.sound(file).ok()?.data().into();
-        return Source::ogg(bytes, true, 0.).ok();
-    }
-    // Under another name than the short one of the same file.
-    let clip = clips.entry(format!("{file} goes on")).or_insert_with(|| load(file, library, true).ok());
-    clip.clone().map(Source::from)
-}
-
 #[cfg(test)]
 mod tests;
 
 #[test]
 fn a_misspelt_sound_is_told_with_the_right_one() {
     let library = Library::new(std::env::temp_dir().join("no such folder"));
-    assert!(load("expolsion", &library, false).err().unwrap().fix.contains("`explosion`"));
-    assert!(load("frie", &library, false).err().unwrap().fix.contains("`fire`"));
+    assert!(load("expolsion", &library).err().unwrap().fix.contains("`explosion`"));
+    assert!(load("frie", &library).err().unwrap().fix.contains("`fire`"));
 }

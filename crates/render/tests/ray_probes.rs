@@ -587,6 +587,30 @@ fn an_unmarked_copy_and_its_lamp_wait_for_their_owners_even_on_a_new_grid() -> R
     Ok(())
 }
 
+#[test]
+fn a_lamp_in_a_cell_lights_the_probes_as_one_outside_once_the_cell_is_there() -> Result<()> {
+    let Some(gpu) = hardware()? else { return Ok(()) };
+    let Room { mut scene, mut view, door, lamp, .. } = room()?;
+    scene.remove(door);
+    scene[lamp].layers = 1 | 2;
+    view.layers = 1 | 4;
+    // The probes do not see the panels, so only the lamp can change their light.
+    panel(&mut scene, 0.)?;
+    let mut r = stream(&gpu, &scene, &view, 1)?;
+    let (_, _, outside) = picture(&mut r, &gpu, &scene, &view, true)?;
+    assert_eq!(outside.lamps, 1);
+    assert!(values(&outside).iter().flatten().sum::<f32>() > 1.);
+    let hall = Some(DrawCell { name: "hall".into(), door: false });
+    let arriving = panel(&mut scene, 0.5)?;
+    scene.set_cell(arriving, hall.clone());
+    scene.set_cell(lamp, hall);
+    let (_, _, waiting) = picture(&mut r, &gpu, &scene, &view, false)?;
+    assert_eq!((waiting.lamps, values(&waiting).iter().flatten().sum::<f32>()), (0, 0.));
+    let (_, _, inside) = picture(&mut r, &gpu, &scene, &view, true)?;
+    assert_eq!((inside.lamps, values(&inside)), (1, values(&outside)));
+    Ok(())
+}
+
 /// What the probes see and the light they give, for a second opinion from a renderer that has just begun.
 fn afresh(gpu: &Gpu, scene: &Scene, view: &View) -> Result<ProbeReport> {
     let mut r = loaded(gpu, scene, view, 1)?;

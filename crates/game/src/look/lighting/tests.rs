@@ -96,6 +96,14 @@ material = { roughness = 0.12, polish = true }
 }
 
 #[test]
+fn the_description_of_the_sky_says_what_is_not_built_yet() {
+    let mut shapes = agentengine_reflect::Shapes::default();
+    <Sky as agentengine_reflect::Reflect>::describe(&mut shapes);
+    let text = shapes.text();
+    assert!(text.contains("`sky.upscale` is not built yet"), "{text}");
+}
+
+#[test]
 fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let sky = Sky {
         air: Some(SkyAir { shadows: true, sun: 0.75, ..Default::default() }),
