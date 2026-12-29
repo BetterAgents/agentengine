@@ -10,7 +10,7 @@ pub(super) use tools::Tools;
 
 use super::{
     Call, Frame, Gpu, Graph, Plan, Renderer, Result, Rows, ScenePass, View, at, depth, guest::Visit, halves::Step,
-    materials, target, temporal,
+    materials, target,
 };
 use crate::{MotionVectors, pose::*};
 use agentengine_core::Fault;
@@ -62,7 +62,10 @@ pub(super) struct Inputs {
     pub color: TextureView,
     pub depth: TextureView,
     pub vectors: TextureView,
+    /// How little of the earlier picture is worth here. One where it shows something else.
     pub reactive: TextureView,
+    /// Only what blended in over the surface that gave depth and motion.
+    pub blend: TextureView,
     pub jitter: [f32; 2],
     pub exposure: f32,
     pub reset: bool,
@@ -135,6 +138,7 @@ pub(super) struct Motion {
     inputs: Inputs,
     before: Option<Before>,
     earlier_depth: TextureView,
+    earlier_blend: TextureView,
     surfaces: TextureView,
     rows: history::History,
     frame: Buffer,
@@ -152,11 +156,22 @@ impl Motion {
                 .create_view(&Default::default())
         };
         let input = |format| view(format, 1, TextureUsages::COPY_SRC);
-        let [color, depth, vectors, reactive] = tools::FORMATS.map(input);
+        let [color, depth, vectors, reactive, blend] = tools::FORMATS.map(input);
         Self {
-            inputs: Inputs { color, depth, vectors, reactive, jitter: [0.; 2], exposure: 1., reset: true, index: 0 },
+            inputs: Inputs {
+                color,
+                depth,
+                vectors,
+                reactive,
+                blend,
+                jitter: [0.; 2],
+                exposure: 1.,
+                reset: true,
+                index: 0,
+            },
             before: None,
             earlier_depth: input(TextureFormat::R32Float),
+            earlier_blend: input(TextureFormat::R8Unorm),
             surfaces: view(materials::HALF, pass.quality.samples, TextureUsages::empty()),
             rows: history::History::new(gpu, &pass.world, &pass.batch),
             frame: buffer(gpu, "previous camera", size_of::<Frame>() as u64, BufferUsages::UNIFORM),
@@ -250,8 +265,7 @@ impl ScenePass {
         };
         inputs.reset = prior.is_none();
         inputs.index = if inputs.reset || sample.is_some() { 0 } else { inputs.index.wrapping_add(1) };
-        inputs.jitter =
-            env.temporal.map_or(vectors.jitter, |t| temporal::jitter(self.quality.size, t.output, inputs.index));
+        inputs.jitter = env.temporal.map_or(vectors.jitter, |t| self.shift(t.output, inputs.index));
         let light = matches!(env.range, crate::Range::Scene { .. });
         inputs.exposure = if light { frame.exposure } else { 1. };
         let (old, previous, prior_origin) = prior.unwrap_or((*frame, camera, origin));
@@ -287,6 +301,7 @@ impl ScenePass {
             shot: sample.is_some(),
         });
         std::mem::swap(&mut inputs.depth, &mut motion.earlier_depth);
+        std::mem::swap(&mut inputs.blend, &mut motion.earlier_blend);
         jitter(frame, inputs.jitter);
         motion.draws.set(0);
         self.motion = Some(motion);
@@ -362,9 +377,10 @@ impl ScenePass {
                 at(2, &motion.earlier_depth),
                 at(3, &self.depth),
                 at(4, &motion.surfaces),
+                at(5, &motion.earlier_blend),
             ],
         });
-        let targets = [&inputs.color, &inputs.depth, &inputs.vectors, &inputs.reactive]
+        let targets = [&inputs.color, &inputs.depth, &inputs.vectors, &inputs.reactive, &inputs.blend]
             .map(|view| Some(target(view, LoadOp::Clear(Color::TRANSPARENT))));
         let mut pass = graph.render("motion", &targets, None);
         pass.set_pipeline(&tools.resolve);

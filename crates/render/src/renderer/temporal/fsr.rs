@@ -77,7 +77,7 @@ impl Fsr {
         ffx_spd_setup(&mut tiles, &mut offset, &mut counts, [0, 0, w, h]);
         let spd = [counts[1], counts[0], offset[0], offset[1], w, h, 0, 0];
         let spd = agentengine_gpu::initialized(gpu, "FSR tile counts", bytemuck::cast_slice(&spd), B::UNIFORM)?;
-        let exposure = texture(gpu, "FSR unit exposure", [1, 1], R32Float, U::COPY_DST);
+        let exposure = texture(gpu, "FSR given exposure", [1, 1], R32Float, U::COPY_DST);
         write(gpu, &exposure, &[1.]);
         let storage = U::STORAGE_BINDING;
         let auto_exposure = if core {
@@ -198,8 +198,9 @@ impl Fsr {
                     at(1, &now.vectors),
                     at(2, &self.dilated_z),
                     at(3, &input.reactive),
-                    // Transparency also shortens the lifetime of a lock.
-                    at(4, &input.reactive),
+                    // This one shortens the life of a lock on a thin line. A surface
+                    // that comes into sight must not, or rails never settle.
+                    at(4, &input.blend),
                     at(5, &old.vectors),
                     at(6, &input.vectors),
                     at(7, &input.color),
@@ -278,6 +279,11 @@ impl Fsr {
             write(gpu, &self.auto_exposure, &[-1., 1e8, 0., 0.][..count]);
         }
         self.upload(gpu, picture);
+        // The colours have the exposure in them already. With the same one here FSR weighs
+        // what the player sees, however bright the world is.
+        if picture.exposure != self.previous_exposure {
+            write(gpu, &self.exposure, &[picture.exposure]);
+        }
         let dispatch = |graph: &mut Graph, i: usize, [x, y]: [u32; 2]| {
             let mut pass = graph.compute(STEPS[i].0);
             pass.set_pipeline(&self.kernels.steps[i]);

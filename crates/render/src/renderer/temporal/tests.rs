@@ -14,9 +14,20 @@ fn valid_sizes_and_jitter() {
         assert!(!fault.fix.is_empty());
     }
     let offset = |i| jitter(small.render, small.display, i);
-    assert_eq!(offset(0), offset(small.phases() as u32));
+    assert_eq!(offset(0), offset(small.phases()));
     assert_ne!(offset(0), offset(1));
     assert!(offset(u32::MAX).into_iter().all(|x| x.abs() <= 0.5));
+    // FSR counts on this sequence. The other methods accept any that covers the pixel evenly.
+    use sp_fidelity::fsr2::{ffx_fsr2_get_jitter_offset, ffx_fsr2_get_jitter_phase_count};
+    for (render, display) in [([640, 360], [960, 540]), ([129, 73], [257, 146]), ([1477, 831], [2560, 1440])] {
+        let count = ffx_fsr2_get_jitter_phase_count(render[0] as i32, display[0] as i32);
+        assert_eq!(Size { render, display }.phases(), count as u32);
+        for i in 0..2 * count {
+            let (x, y) = ffx_fsr2_get_jitter_offset(i, count).unwrap();
+            let own = jitter(render, display, i as u32);
+            assert!((own[0] + x).abs() < 1e-6 && (own[1] + y).abs() < 1e-6, "{i} {own:?} {x} {y}");
+        }
+    }
 }
 
 struct Fixture {
@@ -56,7 +67,13 @@ fn sample(x: f32, y: f32, shift: f32) -> ([f32; 3], f32, u8) {
 
 pub(super) fn inputs(gpu: &Gpu, size: Size) -> Sources {
     let image = |format| texture(gpu, "test input", size.render, format, TextureUsages::COPY_DST);
-    Sources { color: image(Rgba16Float), depth: image(R32Float), vectors: image(Rg16Float), reactive: image(R8Unorm) }
+    Sources {
+        color: image(Rgba16Float),
+        depth: image(R32Float),
+        vectors: image(Rg16Float),
+        reactive: image(R8Unorm),
+        blend: image(R8Unorm),
+    }
 }
 
 impl Fixture {
@@ -89,7 +106,7 @@ impl Fixture {
         let mut picture = self.picture(index);
         let [w, h] = self.size.render;
         let prior = jitter(self.size.render, self.size.display, index.saturating_sub(1));
-        let (mut color, mut depth, mut vectors, mut mask) = (vec![], vec![], vec![], vec![]);
+        let (mut color, mut depth, mut vectors, mut mask, mut blend) = (vec![], vec![], vec![], vec![], vec![]);
         for y in 0..h {
             for x in 0..w {
                 let u = (x as f32 + 0.5 - picture.jitter[0]) / w as f32;
@@ -107,12 +124,14 @@ impl Fixture {
                 let py = previous(v, h, prior[1]);
                 let hidden = reactive == 0 && sample(px, py, shift - speed).1 != z;
                 mask.push(if index == 0 || hidden { 255 } else { reactive });
+                blend.push(reactive);
             }
         }
         write(gpu, &self.input.color, &color);
         write(gpu, &self.input.depth, &depth);
         write(gpu, &self.input.vectors, &vectors);
         write(gpu, &self.input.reactive, &mask);
+        write(gpu, &self.input.blend, &blend);
         picture.jitter = picture.jitter.map(|x| x * sign);
         let picture = Picture { sources: &self.input, ..picture };
         self.fsr.record(gpu, graph, &picture)
@@ -232,6 +251,102 @@ fn fsr_reconstructs_odd_views_and_resets() -> Result<()> {
     Ok(())
 }
 
+/// The last of `count` pictures of something flat, in light of this strength.
+fn still(
+    gpu: &Gpu,
+    kernels: &Arc<fsr::Kernels>,
+    (size, count): (Size, u32),
+    (light, reactive): (f32, u8),
+    color: impl Fn(u32, f32, f32) -> [f32; 3],
+) -> Result<Vec<[u16; 3]>> {
+    let mut graph = Graph::new(gpu, 0)?;
+    let mut fixture = Fixture::new(gpu, kernels.clone(), size)?;
+    let [w, h] = size.render;
+    let input = fixture.input.clone();
+    write(gpu, &input.depth, &vec![0.3f32; (w * h) as usize]);
+    write(gpu, &input.reactive, &vec![reactive; (w * h) as usize]);
+    for index in 0..count {
+        let picture = fixture.picture(index);
+        let mut drawn = vec![];
+        for (y, x) in (0..h).flat_map(|y| (0..w).map(move |x| (y, x))) {
+            let at = |n: u32, axis: usize| (n as f32 + 0.5 - picture.jitter[axis]) / size.render[axis] as f32;
+            let [r, g, b] = color(index, at(x, 0), at(y, 1));
+            drawn.push([r, g, b, 1.].map(half));
+        }
+        write(gpu, &input.color, &drawn);
+        let picture = Picture { sources: &input, exposure: light, ..picture };
+        let image = fixture.fsr.record(gpu, &mut graph, &picture)?;
+        graph.submit(gpu)?;
+        if index + 1 == count {
+            return read(gpu, &image);
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn a_slope_of_light_does_not_grow_darker() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let size = Size { render: [96, 64], display: [144, 96] };
+    let slope = |x: f32, y: f32| [0.08 + 0.05 * x, 0.18 + 0.1 * y, 0.4 + 0.15 * x];
+    for core in [false, true] {
+        let kernels = Arc::new(if core { fsr::Kernels::make(&gpu, true)? } else { fsr::Kernels::load(&gpu)? });
+        let image = still(&gpu, &kernels, (size, 48), (1., 0), |_, x, y| slope(x, y))?;
+        let mut sums = [[0f32; 3]; 2];
+        for (i, pixel) in image.iter().enumerate() {
+            let [x, y] = [i % 144, i / 144];
+            if (8..136).contains(&x) && (8..88).contains(&y) {
+                let right = slope((x as f32 + 0.5) / 144., (y as f32 + 0.5) / 96.);
+                for c in 0..3 {
+                    sums[0][c] += linear(pixel[c]);
+                    sums[1][c] += right[c];
+                }
+            }
+        }
+        let loss = [0, 1, 2].map(|c| 100. * (sums[0][c] / sums[1][c] - 1.));
+        eprintln!("FSR after 48 pictures, core {core}, light changed by {loss:?} percent");
+        assert!(loss.iter().all(|v| v.abs() < 0.2), "{loss:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_brightness_of_the_world_does_not_change_the_picture() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let kernels = Arc::new(fsr::Kernels::load(&gpu)?);
+    let size = Size { render: [96, 64], display: [144, 96] };
+    let shown = |_: u32, x: f32, y: f32| sample(x, y, 0.).0;
+    // The colours arrive with the exposure in them, so all three are the same to the eye.
+    let [dim, plain, bright] = [8., 1., 0.125].map(|exposure| still(&gpu, &kernels, (size, 16), (exposure, 0), shown));
+    let (dim, plain, bright) = (dim?, plain?, bright?);
+    let most = |a: &[[u16; 3]], b: &[[u16; 3]]| {
+        a.iter().flatten().zip(b.iter().flatten()).map(|(a, b)| (linear(*a) / linear(*b) - 1.).abs()).fold(0., f32::max)
+    };
+    let most = [most(&dim, &plain), most(&bright, &plain)];
+    eprintln!("FSR in a dim and a bright world, largest change {most:?}");
+    assert!(most.iter().all(|v| *v < 0.005), "{most:?}");
+    Ok(())
+}
+
+#[test]
+fn a_pixel_without_a_trusted_past_still_smooths_a_little() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let kernels = Arc::new(fsr::Kernels::load(&gpu)?);
+    let size = Size { render: [96, 64], display: [144, 96] };
+    // The last picture is the same. Those before it had less contrast.
+    let last = size.phases();
+    let run = |past: f32| {
+        let fence = |i: u32, x: f32, _: f32| {
+            let light = if (x * 61.).fract() < 0.4 { 0.8 } else { 0.1 };
+            [if i == last { light } else { 0.4 + past * (light - 0.4) }; 3]
+        };
+        still(&gpu, &kernels, (size, last + 1), (1., 255), fence)
+    };
+    let (soft, hard) = (run(0.5)?, run(1.)?);
+    assert!(soft.iter().zip(&hard).filter(|(a, b)| a != b).count() > soft.len() / 4);
+    Ok(())
+}
+
 #[test]
 fn bad_motion_planes_and_invalid_camera_inputs_have_a_fix() -> Result<()> {
     let gpu = Gpu::headless()?;
@@ -246,6 +361,7 @@ fn bad_motion_planes_and_invalid_camera_inputs_have_a_fix() -> Result<()> {
         Sources { depth: input.vectors.clone(), ..input.clone() },
         Sources { reactive: other.reactive, ..input.clone() },
         Sources { vectors: other.vectors, ..input.clone() },
+        Sources { blend: other.blend, ..input.clone() },
     ] {
         let fault = Picture { sources: &broken, ..picture }.check(size).unwrap_err();
         assert!(!fault.fix.is_empty());
@@ -336,6 +452,38 @@ fn display_depth_and_coverage_follow_the_drawn_texel() -> Result<()> {
             assert_eq!(f32::from_le_bytes(d.try_into().unwrap()), expected);
             assert!(color[0].abs_diff(137) <= 1 && color[1..3] == [0, 255]);
             assert!(color[3].abs_diff((expected * 255.).round() as u8) <= 1);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_picture_without_a_method_is_enlarged_where_it_was_drawn() -> Result<()> {
+    use super::{display, materials};
+    use TextureUsages as U;
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let size = Size { render: [16, 9], display: [32, 18] };
+    let target = |format| texture(&gpu, "resolved", size.display, format, U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let (output, z) = (target(Rgba16Float), target(materials::DEPTH));
+    let mut resolve = display::Resolve::new(&gpu, display::pipeline(&gpu, Rgba16Float)?);
+    let input = inputs(&gpu, size);
+    for jitter in [[0.; 2], [0.25, -0.375]] {
+        // A slope has the same value wherever the camera moves its samples.
+        let mut slope = vec![];
+        for (y, x) in (0..9).flat_map(|y| (0..16).map(move |x| (y as f32, x as f32))) {
+            slope.push([(x + 0.5 - jitter[0]) / 16., (y + 0.5 - jitter[1]) / 9., 0.5, 1.].map(half));
+        }
+        write(&gpu, &input.color, &slope);
+        let picture = Picture { sources: &input, jitter, index: 0, exposure: 1., seconds: 0., depth_to_view: [1.; 4] };
+        resolve.draw(&gpu, &mut graph, &picture, &input.color, &output, &z, false);
+        graph.submit(&gpu)?;
+        for (i, pixel) in read(&gpu, &output)?.iter().enumerate() {
+            let [x, y] = [i % 32, i / 32];
+            if (2..30).contains(&x) && (2..16).contains(&y) {
+                let right = [(x as f32 + 0.5) / 32., (y as f32 + 0.5) / 18., 0.5];
+                assert!((0..3).all(|c| (linear(pixel[c]) - right[c]).abs() < 2e-3), "{x} {y} {pixel:?} {right:?}");
+            }
         }
     }
     Ok(())

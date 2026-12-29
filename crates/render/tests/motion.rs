@@ -90,6 +90,52 @@ fn a_box_moves_ten_pixels_and_reveals_what_was_behind_it() -> Result<()> {
 }
 
 #[test]
+fn a_rail_thinner_than_a_pixel_keeps_the_past_of_what_surrounds_it() -> Result<()> {
+    for samples in [1, 4] {
+        let mut s = Stage::new(samples)?;
+        s.slab(0., -8., 15.)?;
+        // Four tenths of a pixel wide, in the middle of the pixel only without a shift.
+        let rail = Node::from(cuboid(Vec3::new(0.02, 8., 0.02))?).material(Material::new(Unshaded::default()));
+        let id = s.scene.add(rail);
+        s.scene[id].transform.origin = Vec3::new(0.025, 0., -3.);
+        s.vectors().jitter = [0.45, 0.];
+        s.present()?;
+        let wall = s.pixel(CENTER)?.depth;
+        // The rail appears, although nothing moved.
+        s.vectors().jitter = [0.; 2];
+        s.present()?;
+        assert!(samples > 1 || s.pixel(CENTER)?.depth > wall);
+        check(s.pixel(CENTER)?, [0.; 2], 0.);
+        // And the wall behind it does again.
+        s.vectors().jitter = [-0.45, 0.];
+        s.present()?;
+        assert!(samples > 1 || s.pixel(CENTER)?.depth == wall);
+        check(s.pixel(CENTER)?, [0.; 2], 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn glass_that_moves_away_takes_its_past_with_it() -> Result<()> {
+    let mut s = Stage::new(1)?;
+    s.slab(0., -8., 15.)?;
+    let glass = Material::new(Glass { albedo: Color::new(0.6, 0.8, 1., 0.4), unshaded: true, ..Default::default() });
+    let id = s.scene.add(Node::from(cuboid(Vec3::new(1., 1., 0.2))?).material(glass));
+    s.scene[id].transform.origin.z = -3.;
+    s.present()?;
+    s.present()?;
+    check(s.pixel(CENTER)?, [0.; 2], 0.4);
+    s.scene[id].transform.origin.x += 2.;
+    s.present()?;
+    // The wall was never hidden, but the last picture shows it through the pane.
+    check(s.pixel(CENTER)?, [0.; 2], 1.);
+    check(s.pixel([60, 50])?, [0.; 2], 0.);
+    s.present()?;
+    check(s.pixel(CENTER)?, [0.; 2], 0.);
+    Ok(())
+}
+
+#[test]
 fn alpha_controls_rejection_even_while_the_camera_moves() -> Result<()> {
     let mut stage = Stage::new(4)?;
     stage.slab(0., -8., 7.)?;

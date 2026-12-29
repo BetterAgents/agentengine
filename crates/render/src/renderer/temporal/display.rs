@@ -1,4 +1,4 @@
-//! Resolve to the lens inputs. No postprocessing pass writes to FSR's history.
+//! Resolve to the lens inputs, and enlarge a picture that no method has. No postprocessing pass writes to FSR's history.
 use super::{Gpu, Graph, Picture, Result, Sources, materials};
 use crate::renderer::{at, depth, target};
 use agentengine_gpu::{Pipeline, Pipelines, wgpu::*};
@@ -65,7 +65,8 @@ impl Resolve {
         z: &TextureView,
         store_depth: bool,
     ) {
-        gpu.queue.write_buffer(&self.shift, 0, bytemuck::bytes_of(&picture.jitter));
+        let size = [destination.texture().width() as f32, destination.texture().height() as f32];
+        gpu.queue.write_buffer(&self.shift, 0, bytemuck::cast_slice(&[picture.jitter, size]));
         let binding = &mut self.bindings[(picture.index % 2) as usize];
         if binding.as_ref().is_none_or(|(old, sources, _)| old != image || sources != picture.sources) {
             let group = gpu.device.create_bind_group(&BindGroupDescriptor {

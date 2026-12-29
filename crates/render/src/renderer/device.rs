@@ -1042,7 +1042,7 @@ impl Renderer {
     pub fn output(&self) -> Result<wgpu::TextureView> {
         Ok(self.last()?.output())
     }
-    /// Prepare the temporal resolver for this colour format and FSR 2 for every requested method.
+    /// Prepare the temporal resolver for this colour format, and FSR 2 if the card can run it.
     /// Loading a temporal view also does this. Call before `finish_loading`.
     pub fn prepare_temporal(&mut self, gpu: &Gpu, environment: &crate::Environment) -> Result<()> {
         let r = &mut self.resources;
@@ -1054,7 +1054,8 @@ impl Renderer {
         self.last().ok()?.temporal.as_ref()?.report
     }
 
-    /// A recoverable backend failure, once. The last view was reconstructed by FSR 2.
+    /// Why the requested method cannot run, once. The last view was only enlarged, from one sample
+    /// per pixel. Leave out `Environment::temporal` for the better spatial way.
     pub fn take_upscale_warning(&mut self) -> Option<Fault> {
         self.slots.get_mut(self.last?)?.pass.temporal.as_mut()?.warning()
     }

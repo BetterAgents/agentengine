@@ -9,7 +9,6 @@ use super::{Gpu, Graph, ScenePass, View, materials};
 use crate::{Method, Temporal};
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::wgpu::*;
-use sp_fidelity::fsr2::{ffx_fsr2_get_jitter_offset, ffx_fsr2_get_jitter_phase_count};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,8 +34,10 @@ impl Size {
         Ok(())
     }
 
-    fn phases(self) -> i32 {
-        ffx_fsr2_get_jitter_phase_count(self.render[0] as i32, self.display[0] as i32)
+    /// Eight for each display pixel that one of the scene covers.
+    fn phases(self) -> u32 {
+        let ratio = self.display[0] as f32 / self.render[0] as f32;
+        (8. * ratio * ratio) as u32
     }
 }
 
@@ -50,15 +51,25 @@ impl Temporal {
     }
 }
 
+/// The digits of a whole number behind the point, in reverse.
+fn halton(mut n: u32, base: u32) -> f32 {
+    let (mut part, mut sum) = (1., 0.);
+    while n > 0 {
+        part /= base as f32;
+        sum += part * (n % base) as f32;
+        n /= base;
+    }
+    sum
+}
+
 /// Geometry displacement in render pixels, positive right and down. The sample
 /// at the centre of pixel p represents the unshifted scene at p + 0.5 - jitter.
-pub(super) fn jitter(input: [u32; 2], output: [u32; 2], index: u32) -> [f32; 2] {
+fn jitter(input: [u32; 2], output: [u32; 2], index: u32) -> [f32; 2] {
     if input[0] == 0 || output[0] < input[0] {
         return [0.; 2];
     }
-    let phases = Size { render: input, display: output }.phases().max(1);
-    let (x, y) = ffx_fsr2_get_jitter_offset((index % phases as u32) as i32, phases).unwrap_or_default();
-    [-x, -y]
+    let n = index % Size { render: input, display: output }.phases().max(1) + 1;
+    [2, 3].map(|base| 0.5 - halton(n, base))
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -67,6 +78,7 @@ struct Sources {
     depth: TextureView,
     vectors: TextureView,
     reactive: TextureView,
+    blend: TextureView,
 }
 
 struct Picture<'a> {
@@ -88,6 +100,7 @@ impl Picture<'_> {
             ("depth", &input.depth, R32Float),
             ("motion", &input.vectors, Rg16Float),
             ("reactivity", &input.reactive, R8Unorm),
+            ("blend", &input.blend, R8Unorm),
         ] {
             let t = view.texture();
             if t.format() != format
@@ -129,11 +142,12 @@ fn texture(
         .create_view(&Default::default())
 }
 
-/// What the last recorded view actually used. The count starts at one after a reset.
+/// What the last recorded view actually used. The count starts at one after a reset
+/// and stays there without a method: then the picture is only enlarged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UpscaleReport {
     pub requested: Method,
-    pub used: Method,
+    pub used: Option<Method>,
     pub render: [u32; 2],
     pub display: [u32; 2],
     pub samples: u32,
@@ -142,13 +156,14 @@ pub struct UpscaleReport {
 /// Only pipelines live across views. Each target has its own history and bindings.
 #[derive(Default)]
 pub(super) struct Pool {
-    kernels: Option<Arc<fsr::Kernels>>,
+    /// Or why this card cannot run them. That is no fault of the other methods.
+    fsr: Option<Result<Arc<fsr::Kernels>>>,
     resolve: Vec<(TextureFormat, RenderPipeline)>,
 }
 
 impl Pool {
     pub(super) fn count(&self) -> usize {
-        self.resolve.len() + self.kernels.as_ref().map_or(0, |k| k.count())
+        self.resolve.len() + self.fsr.iter().flatten().map(|k| k.count()).sum::<usize>()
     }
 
     pub(super) fn prepare(&mut self, gpu: &Gpu, format: TextureFormat, sealed: bool) -> Result<()> {
@@ -159,8 +174,11 @@ impl Pool {
             return Err(Fault::new(format!("Temporal upscaling was not prepared for {format:?}"))
                 .fix("Call Renderer::prepare_temporal before finish_loading, or set sky.upscale to off"));
         }
-        if self.kernels.is_none() {
-            self.kernels = Some(Arc::new(fsr::Kernels::load(gpu)?));
+        if self.fsr.is_none() {
+            self.fsr = Some(match fsr::Kernels::refusal(&gpu.device.limits()) {
+                Some(fault) => Err(fault),
+                None => Ok(Arc::new(fsr::Kernels::load(gpu)?)),
+            });
         }
         self.resolve.push((format, display::pipeline(gpu, format)?));
         Ok(())
@@ -170,7 +188,6 @@ impl Pool {
 pub(super) struct Reconstruction {
     size: Size,
     selection: select::Selection,
-    fsr: fsr::Fsr,
     resolve: display::Resolve,
     pub(super) screen: Vec<TextureView>,
     pub(super) depth: TextureView,
@@ -194,10 +211,8 @@ impl Reconstruction {
         let format = t.format();
         let display = [t.width(), t.height()];
         let size = Size { render, display };
-        let kernels = pool.kernels.as_ref().expect("prepared before allocating the view");
         let (_, pipeline) = pool.resolve.iter().find(|(f, _)| *f == format).expect("prepared this format");
-        let fsr = fsr::Fsr::new(gpu, size, kernels.clone())?;
-        let selection = select::Selection::new(gpu, size, method)?;
+        let selection = select::Selection::new(gpu, pool, size, method)?;
         let resolve = display::Resolve::new(gpu, pipeline.clone());
         let depth = texture(gpu, "display depth", display, materials::DEPTH, U::RENDER_ATTACHMENT);
         let behind = texture(gpu, "shutter", display, format, U::RENDER_ATTACHMENT | U::COPY_SRC);
@@ -211,7 +226,7 @@ impl Reconstruction {
             U::RENDER_ATTACHMENT | U::TRANSIENT_ATTACHMENT,
         )
         .create_view(&Default::default());
-        Ok(Box::new(Self { size, selection, fsr, resolve, screen, depth, half, veils, behind, report: None }))
+        Ok(Box::new(Self { size, selection, resolve, screen, depth, half, veils, behind, report: None }))
     }
 
     pub(super) fn warning(&mut self) -> Option<Fault> {
@@ -220,6 +235,13 @@ impl Reconstruction {
 }
 
 impl ScenePass {
+    /// A picture that is only enlarged stands still.
+    pub(super) fn shift(&self, output: [u32; 2], index: u32) -> [f32; 2] {
+        match &self.temporal {
+            Some(t) if t.selection.used().is_none() => [0.; 2],
+            _ => jitter(self.quality.size, output, index),
+        }
+    }
     pub(super) fn display_size(&self) -> [u32; 2] {
         self.temporal.as_ref().map_or(self.quality.size, |t| t.size.display)
     }
@@ -252,10 +274,11 @@ impl ScenePass {
             depth: inputs.depth.clone(),
             vectors: inputs.vectors.clone(),
             reactive: inputs.reactive.clone(),
+            blend: inputs.blend.clone(),
         };
         let (n, f) = (view.near, view.far);
         let [a, b] = if view.parallel { [f, n - f] } else { [-n / (f - n), n * f / (f - n)] };
-        let mut picture = Picture {
+        let picture = Picture {
             sources: &sources,
             jitter: inputs.jitter,
             exposure: inputs.exposure,
@@ -266,17 +289,15 @@ impl ScenePass {
         let store_depth = self.lens_depth();
         let t = self.temporal.as_mut().expect("prepared temporal scene");
         picture.check(t.size)?;
-        let image = match t.selection.record(gpu, graph, &mut picture)? {
-            Some(image) => image,
-            None => t.fsr.record(gpu, graph, &picture)?,
-        };
+        let image = t.selection.record(gpu, graph, &picture)?;
         t.resolve.draw(gpu, graph, &picture, &image, &t.screen[0], &t.depth, store_depth);
+        let used = t.selection.used();
         t.report = Some(UpscaleReport {
             requested: method,
-            used: t.selection.used(),
+            used,
             render: t.size.render,
             display: t.size.display,
-            samples: picture.index.saturating_add(1),
+            samples: if used.is_some() { picture.index.saturating_add(1) } else { 1 },
         });
         Ok(())
     }

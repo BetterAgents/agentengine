@@ -37,7 +37,11 @@ one pixel counted from the top left. A positive X moves right, a positive Y down
 Subtract this vector from the pixel to find the earlier place. The vector excludes
 the projection shift. Depth runs from one at the near plane to zero at the far
 plane. Colour is linear, before the lens. The reactive value runs from zero for
-a match to one for a missing or unreliable sample.
+a match to one for a missing or unreliable sample. A stationary or solid point is
+rejected where everything within a pixel of its earlier place was nearer to the eye.
+One pixel is not enough, since a shift lets a thin rail fall between two of them.
+What a pane or a particle covered and has left is rejected as well. Upscaling also
+gets a second mask with nothing but the opacity of what blends in.
 
 The renderer projects stationary points from depth. It repeats the vertex shader
 of each moving surface with the earlier frame and instances, including wind,

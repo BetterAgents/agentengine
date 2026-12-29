@@ -1,8 +1,9 @@
-//! A backend stays retired for the life of a view. Ordinary GPU errors propagate.
-//! Only an explicit pre-insertion rejection can use this frame's FSR fallback.
-use super::{Fault, Gpu, Graph, Method, Picture, Result, Size, TextureView};
+//! A method that cannot run stays retired for the life of its view, and the view
+//! is only enlarged from then on. The caller hears why once.
+use super::{Fault, Gpu, Graph, Method, Picture, Pool, Result, Size, TextureView, fsr::Fsr};
 
 pub(super) enum Failure {
+    /// Nothing of this picture was recorded by the method.
     Retire(Fault),
     Fatal(Fault),
 }
@@ -14,68 +15,68 @@ impl From<Fault> for Failure {
 }
 
 enum Backend {
-    Fsr,
+    /// The scene as it was drawn. The resolver enlarges it.
+    Spatial,
+    Fsr(Box<Fsr>),
     #[cfg(test)]
     Broken(Failure),
 }
 
 impl Backend {
-    fn new(gpu: &Gpu, _size: Size, method: Method) -> Result<Self, Failure> {
+    fn new(gpu: &Gpu, pool: &Pool, size: Size, method: Method) -> Result<Self, Failure> {
         let name = match method {
-            Method::Fsr => return Ok(Self::Fsr),
+            Method::Fsr => {
+                let kernels =
+                    pool.fsr.clone().expect("prepared before allocating the view").map_err(Failure::Retire)?;
+                // Too large for the card, or for what is left of its memory.
+                return Ok(Self::Fsr(Box::new(Fsr::new(gpu, size, kernels).map_err(Failure::Retire)?)));
+            }
             Method::MetalFx => "MetalFX",
             Method::Dlss => "DLSS",
         };
         let info = gpu.adapter.get_info();
         Err(Failure::Retire(
-            Fault::new(format!(
-                "{name} is unavailable on {} ({:?}) in this build, using FSR 2",
-                info.name, info.backend
-            ))
-            .fix("Set sky.upscale to fsr or auto, or choose off for spatial enlargement"),
+            Fault::new(format!("{name} is unavailable on {} ({:?}) in this build", info.name, info.backend))
+                .fix("Set sky.upscale to fsr or auto, or choose off for spatial enlargement"),
         ))
     }
 
-    fn record(
-        &mut self,
-        _gpu: &Gpu,
-        _graph: &mut Graph,
-        _picture: &Picture<'_>,
-    ) -> Result<Option<TextureView>, Failure> {
+    fn record(&mut self, gpu: &Gpu, graph: &mut Graph, picture: &Picture<'_>) -> Result<TextureView, Failure> {
         match self {
-            Self::Fsr => Ok(None),
+            Self::Spatial => Ok(picture.sources.color.clone()),
+            Self::Fsr(fsr) => Ok(fsr.record(gpu, graph, picture)?),
             #[cfg(test)]
-            Self::Broken(e) => Err(std::mem::replace(e, Failure::Fatal(Fault::new("Retried a retired backend")))),
+            Self::Broken(e) => Err(std::mem::replace(e, Failure::Fatal(Fault::new("Retried a retired method")))),
         }
     }
 }
 
 pub(super) struct Selection {
     backend: Backend,
-    /// Offset from the presented sample sequence when switching halfway through a run.
-    start: u32,
     pub(super) warning: Option<Fault>,
 }
 
 impl Selection {
-    pub(super) fn new(gpu: &Gpu, size: Size, method: Method) -> Result<Self> {
-        let mut selection = Self { backend: Backend::Fsr, start: 0, warning: None };
-        match Backend::new(gpu, size, method) {
+    pub(super) fn new(gpu: &Gpu, pool: &Pool, size: Size, method: Method) -> Result<Self> {
+        let mut selection = Self { backend: Backend::Spatial, warning: None };
+        match Backend::new(gpu, pool, size, method) {
             Ok(backend) => selection.backend = backend,
-            Err(e) => selection.retire(gpu, e, 0)?,
+            Err(e) => selection.retire(gpu, e)?,
         }
         Ok(selection)
     }
 
-    pub(super) fn used(&self) -> Method {
+    /// None when the picture is only enlarged.
+    pub(super) fn used(&self) -> Option<Method> {
         match &self.backend {
-            Backend::Fsr => Method::Fsr,
+            Backend::Spatial => None,
+            Backend::Fsr(_) => Some(Method::Fsr),
             #[cfg(test)]
-            Backend::Broken(_) => Method::MetalFx,
+            Backend::Broken(_) => Some(Method::MetalFx),
         }
     }
 
-    fn retire(&mut self, gpu: &Gpu, failure: Failure, index: u32) -> Result<()> {
+    fn retire(&mut self, gpu: &Gpu, failure: Failure) -> Result<()> {
         let mut fault = match failure {
             Failure::Fatal(e) => return Err(e),
             Failure::Retire(e) if e.cause == agentengine_gpu::DEVICE_LOST => return Err(e),
@@ -86,45 +87,37 @@ impl Selection {
         if !fault.cause.starts_with("warning: ") {
             fault.cause.insert_str(0, "warning: ");
         }
-        self.backend = Backend::Fsr;
-        self.start = index;
+        fault.cause.push_str(". The picture is enlarged without earlier ones");
+        self.backend = Backend::Spatial;
         self.warning = Some(fault);
         Ok(())
     }
 
-    pub(super) fn record(
-        &mut self,
-        gpu: &Gpu,
-        graph: &mut Graph,
-        picture: &mut Picture<'_>,
-    ) -> Result<Option<TextureView>> {
-        if picture.index == 0 {
-            self.start = 0;
-        }
+    /// The image has the size of the display, or that of the scene without a method.
+    pub(super) fn record(&mut self, gpu: &Gpu, graph: &mut Graph, picture: &Picture<'_>) -> Result<TextureView> {
         match self.backend.record(gpu, graph, picture) {
-            Ok(Some(image)) => return Ok(Some(image)),
-            Ok(None) => (),
-            Err(e) => self.retire(gpu, e, picture.index)?,
+            Ok(image) => Ok(image),
+            Err(e) => {
+                self.retire(gpu, e)?;
+                Ok(picture.sources.color.clone())
+            }
         }
-        // Keep the geometry shift that was actually used for this input. Change
-        // only which history to read and whether the upscaler should reset.
-        picture.index = picture.index.wrapping_sub(self.start);
-        Ok(None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::renderer::temporal::tests::inputs;
+    use crate::renderer::temporal::{fsr::Kernels, tests::inputs};
+    use agentengine_gpu::wgpu::Limits;
 
     #[test]
-    fn fallback_uses_drawn_shift_and_restarts_both_history_sides() -> Result<()> {
+    fn a_method_that_fails_leaves_the_drawn_scene_and_one_warning() -> Result<()> {
         let gpu = Gpu::headless()?;
         let mut graph = Graph::new(&gpu, 0)?;
         let size = Size { render: [17, 9], display: [34, 18] };
         let sources = inputs(&gpu, size);
-        let mut picture = Picture {
+        let picture = Picture {
             sources: &sources,
             jitter: [0.125, -0.375],
             index: 11,
@@ -132,27 +125,35 @@ mod tests {
             exposure: 1.,
             depth_to_view: [-0.01, 0.1, 1., 1.],
         };
-        let mut selection = Selection::new(&gpu, size, Method::Fsr)?;
-        let fault = Fault::new("Failed before insertion").fix("Choose FSR");
-        selection.backend = Backend::Broken(Failure::Retire(fault));
-        assert!(selection.record(&gpu, &mut graph, &mut picture)?.is_none());
-        assert_eq!(picture.index, 0);
-        assert_eq!(picture.jitter, [0.125, -0.375]);
-        assert_eq!(selection.used(), Method::Fsr);
-        let warning = Fault::new("warning: Failed before insertion").fix("Choose FSR");
-        assert_eq!(selection.warning.take(), Some(warning.clone()));
-        for (index, expected) in [(12, 1), (13, 2), (0, 0), (1, 1)] {
-            picture.index = index;
-            assert!(selection.record(&gpu, &mut graph, &mut picture)?.is_none());
-            assert_eq!(picture.index, expected);
-            assert!(selection.warning.take().is_none());
+        // A card without the limits, one without the memory, and a method that is not there.
+        let small = Limits { max_storage_textures_per_shader_stage: 3, ..Limits::default() };
+        assert!(Kernels::refusal(&Limits { max_storage_textures_per_shader_stage: 4, ..small.clone() }).is_none());
+        let refused = |fault: Fault| Pool { fsr: Some(Err(fault)), ..Default::default() };
+        for (pool, method, why) in [
+            (refused(Kernels::refusal(&small).unwrap()), Method::Fsr, "storage textures"),
+            (refused(Fault::new("Out of Memory").fix("Close another program")), Method::Fsr, "Out of Memory"),
+            (Pool::default(), Method::MetalFx, "MetalFX"),
+        ] {
+            let mut selection = Selection::new(&gpu, &pool, size, method)?;
+            assert_eq!(selection.used(), None);
+            let warning = selection.warning.take().unwrap();
+            assert!(warning.cause.starts_with("warning: ") && warning.cause.contains(why), "{warning}");
+            assert!(warning.cause.contains("enlarged") && !warning.fix.is_empty(), "{warning}");
+            for _ in 0..2 {
+                assert!(selection.record(&gpu, &mut graph, &picture)? == sources.color);
+                assert!(selection.warning.take().is_none());
+            }
         }
-        selection.retire(&gpu, Failure::Retire(warning.clone()), 3)?;
-        assert_eq!(selection.warning.take(), Some(warning));
+        let mut selection = Selection { backend: Backend::Spatial, warning: None };
+        selection.backend = Backend::Broken(Failure::Retire(Fault::new("Failed before insertion")));
+        assert_eq!(selection.used(), Some(Method::MetalFx));
+        assert!(selection.record(&gpu, &mut graph, &picture)? == sources.color);
+        assert_eq!(selection.used(), None);
+        assert!(selection.warning.take().unwrap().cause.contains("Failed before insertion"));
         for error in [Failure::Retire(Fault::new(agentengine_gpu::DEVICE_LOST)), Fault::new("Submission failed").into()]
         {
             selection.backend = Backend::Broken(error);
-            assert!(selection.record(&gpu, &mut graph, &mut picture).is_err());
+            assert!(selection.record(&gpu, &mut graph, &picture).is_err());
             assert!(selection.warning.take().is_none());
         }
         Ok(())

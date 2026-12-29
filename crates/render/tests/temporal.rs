@@ -54,7 +54,7 @@ fn two_views_only_reuse_presented_samples() -> Result<()> {
             report,
             UpscaleReport {
                 requested: Method::Fsr,
-                used: Method::Fsr,
+                used: Some(Method::Fsr),
                 render: RENDER,
                 display: DISPLAY,
                 samples: expected_a,
@@ -132,6 +132,72 @@ fn the_lens_uses_display_pixels_after_reconstruction() -> Result<()> {
     let plain = r.read_back(&gpu)?;
     assert!(image.iter().zip(plain).filter(|(x, y)| x.abs_diff(*y) > 3).count() > 100);
     assert_eq!(gpu.pipelines_made(), count);
+    Ok(())
+}
+
+#[test]
+fn a_method_that_is_not_there_leaves_an_enlarged_picture_and_one_warning() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut r = renderer(&gpu)?;
+    let scene = objects()?;
+    let mut v = view(DISPLAY, Color::rgb(0.08, 0.1, 0.12))?;
+    v.environment.temporal.as_mut().unwrap().method = Method::Dlss;
+    r.load(&gpu, &scene, &v)?;
+    r.finish_loading();
+    let count = gpu.pipelines_made();
+    let mut pictures = vec![];
+    for i in 0..3 {
+        r.record(&gpu, &mut graph, &scene, &v)?;
+        let report = r.upscale().unwrap();
+        assert_eq!((report.requested, report.used, report.samples), (Method::Dlss, None, 1));
+        let warning = r.take_upscale_warning();
+        assert_eq!(warning.is_some(), i == 0);
+        assert!(warning.is_none_or(|w| w.cause.starts_with("warning: DLSS") && w.fix.contains("off")));
+        let frame = r.recorded_motion().unwrap();
+        Renderer::submit(&gpu, &mut graph)?.wait(&gpu)?;
+        frame.presented();
+        assert_eq!(r.motion_report().unwrap().jitter, [0.; 2]);
+        pictures.push(r.read_back(&gpu)?);
+    }
+    assert!(r.costs().iter().all(|name| !name.starts_with("FSR")));
+    assert_eq!(gpu.pipelines_made(), count);
+    // It stands still, and shows what the scene has.
+    assert_eq!(pictures[0].len(), 173 * 98 * 4);
+    assert!(pictures[0] == pictures[1] && pictures[1] == pictures[2]);
+    let pixel = |x: usize, y: usize| &pictures[0][4 * (y * 173 + x)..][..3];
+    assert!(pixel(75, 49)[0] > 200 && pixel(5, 5)[0] < 100, "{:?} {:?}", pixel(75, 49), pixel(5, 5));
+    Ok(())
+}
+
+#[test]
+fn a_small_loaded_view_lets_a_window_grow_and_shrink_without_compiling() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let scene = objects()?;
+    let full = Quality { size: RENDER, samples: 4, shadow_size: 32, ..Default::default() };
+    let mut r = Renderer::new(&gpu, "no folder", full)?;
+    let mut window = view(DISPLAY, Color::BLACK)?;
+    window.target = Target::Window;
+    let request = window.environment.temporal.take().unwrap();
+    r.load(&gpu, &scene, &window)?;
+    let mut small = view([128, 72], Color::BLACK)?;
+    small.environment.temporal = Some(Temporal { output: [128, 72], ..request });
+    r.set_smoothing(1, Smoothing::Samples);
+    r.resize(64, 36);
+    r.load(&gpu, &scene, &small)?;
+    r.finish_loading();
+    let made = gpu.pipelines_made();
+    for grown in [false, true, false, true] {
+        window.environment.temporal = grown.then_some(request);
+        r.set_smoothing(if grown { 1 } else { 4 }, Smoothing::Samples);
+        r.resize(RENDER[0], RENDER[1]);
+        r.draw(&gpu, &mut graph, &scene, &window)?;
+        let size = if grown { DISPLAY } else { RENDER };
+        assert_eq!(r.read_back(&gpu)?.len() as u32, 4 * size[0] * size[1]);
+        assert_eq!(r.upscale().is_some(), grown);
+        assert_eq!(gpu.pipelines_made(), made);
+    }
     Ok(())
 }
 

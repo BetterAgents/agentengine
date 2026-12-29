@@ -9,6 +9,8 @@ struct Camera {
 @group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var scene: texture_2d<f32>;
 @group(0) @binding(2) var previous: texture_2d<f32>;
+// What blended in, in the last picture.
+@group(0) @binding(5) var veil: texture_2d<f32>;
 override SAMPLES: i32 = 1;
 
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
@@ -20,6 +22,7 @@ struct Inputs {
     @location(1) depth: f32,
     @location(2) motion: vec2f,
     @location(3) reject: f32,
+    @location(4) blend: f32,
 }
 
 fn stationary(uv: vec2f, d: f32) -> vec4f {
@@ -59,22 +62,32 @@ fn stationary(uv: vec2f, d: f32) -> vec4f {
             m = surface;
         }
     }
-    if camera.reset != 0u { return Inputs(color, d, vec2f(0.0), 1.0); }
+    if camera.reset != 0u { return Inputs(color, d, vec2f(0.0), 1.0, 0.0); }
     let uv = (at.xy - camera.jitter) * camera.pixel;
     let written = m.w >= 0.0;
+    // The surface pass marks what blends with a depth of two.
+    let blend = select(0.0, m.z, m.w > 1.0);
     if !written { m = stationary(uv, d); }
-    if !all(abs(m.xy) < vec2f(65504.0)) { return Inputs(color, d, vec2f(0.0), 1.0); }
+    if !all(abs(m.xy) < vec2f(65504.0)) { return Inputs(color, d, vec2f(0.0), 1.0, 0.0); }
     let prior = uv - m.xy + camera.last_jitter * camera.pixel;
     if any(prior < vec2f(0.0)) || any(prior >= vec2f(1.0)) {
         m.z = 1.0;
     } else if camera.compare != 0u && m.w <= 1.0 {
-        let old = textureLoad(previous, vec2i(prior / camera.pixel), 0).r;
         // The vector pass stores the projected depth in half precision.
         let distance = select(m.w, 1.0 - m.w, camera.parallel != 0u);
         let rounding = select(1e-7, m.w * 0.0005, written);
-        if abs(old - m.w) > max(rounding, 0.01 * distance) || (old == 0.0) != (m.w == 0.0) {
-            m.z = 1.0;
+        let nearest = m.w + max(rounding, 0.01 * distance);
+        // With another shift a thin rail can fall between two pixels, or the wall
+        // behind it. Only what was hidden or veiled all around has no past.
+        var hidden = true;
+        var veiled = true;
+        for (var i = 0; i < 9; i++) {
+            let near = vec2i(prior / camera.pixel) + vec2i(i % 3, i / 3) - 1;
+            let p = clamp(near, vec2i(0), vec2i(textureDimensions(previous)) - 1);
+            hidden = hidden && textureLoad(previous, p, 0).r > nearest;
+            veiled = veiled && textureLoad(veil, p, 0).r > blend + 0.1;
         }
+        if hidden || veiled { m.z = 1.0; }
     }
-    return Inputs(color, d, m.xy, m.z);
+    return Inputs(color, d, m.xy, m.z, blend);
 }

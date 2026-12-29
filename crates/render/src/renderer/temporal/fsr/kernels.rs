@@ -1,5 +1,5 @@
 //! FSR 2.3.3 on wgpu 31. Source generation and host constants are from sp-fidelity.
-//! Use only the six passes that consume a supplied reactive mask and unit exposure.
+//! Use only the six passes that consume a supplied reactive mask and exposure.
 use super::{Fault, Gpu, Result};
 use agentengine_gpu::{Pipeline, Pipelines, wgpu::*};
 use sp_fidelity::{
@@ -60,6 +60,28 @@ fn source(pass: Pass, phase: Option<Phase>, core: bool) -> Result<String> {
     };
     let blob = fsr2_get_permutation_blob_by_index(pass as u32, mask).map_err(|_| invalid())?;
     let mut src = ffx_get_upscaler_wgsl_source(&blob, options).ok_or_else(invalid)?;
+    // Some cards cut off what a half cannot hold, instead of rounding it. The history
+    // is written again in each picture, so it would grow darker until it hits the bounds.
+    let half = match pass {
+        Pass::DepthClip => Some(("rw_prepared_input_color", "fTonemapped")),
+        Pass::AccumulateSharpen => Some(("rw_internal_upscaled_color", "fColorAndWeight")),
+        _ => None,
+    };
+    if let Some((image, value)) = half {
+        let old = format!("textureStore({image}, iPxPos, {value});");
+        if !src.contains(&old) {
+            return Err(invalid());
+        }
+        src = src.replace(&old, &format!("textureStore({image}, iPxPos, quantizeToF16({value}));"));
+    }
+    if pass == Pass::DepthClip {
+        // At one FSR has nothing to smooth with and thin things flicker. AMD asks for 0.9 at most.
+        let old = "return textureLoad(r_reactive_mask, iPxPos, 0).x;";
+        if !src.contains(old) {
+            return Err(invalid());
+        }
+        src = src.replace(old, "return min(textureLoad(r_reactive_mask, iPxPos, 0).x, 0.9);");
+    }
     if core {
         // The core port widens read/write types. The host widens these remaining
         // storage views and their matching allocations together.
@@ -110,15 +132,18 @@ impl Kernels {
         self.steps.len()
     }
 
-    pub(in crate::renderer::temporal) fn load(gpu: &Gpu) -> Result<Self> {
-        let limits = gpu.device.limits();
-        if limits.max_storage_textures_per_shader_stage < 4
+    /// Why no card with these limits can run them.
+    pub(in crate::renderer::temporal) fn refusal(limits: &Limits) -> Option<Fault> {
+        (limits.max_storage_textures_per_shader_stage < 4
             || limits.max_compute_invocations_per_workgroup < 256
-            || limits.max_compute_workgroup_size_x < 256
-        {
-            return Err(Fault::new("FSR 2 needs four storage textures and workgroups of 256 threads")
-                .fix("Use sky.upscale = \"off\" for spatial enlargement on this card"));
-        }
+            || limits.max_compute_workgroup_size_x < 256)
+            .then(|| {
+                Fault::new("FSR 2 needs four storage textures and workgroups of 256 threads")
+                    .fix("Use sky.upscale = \"off\" for spatial enlargement on this card")
+            })
+    }
+
+    pub(in crate::renderer::temporal) fn load(gpu: &Gpu) -> Result<Self> {
         // Select a permutation by device capabilities before creating its pipelines.
         // In particular, preserve a device or allocation error from loading them.
         Self::make(gpu, !narrow(gpu))
