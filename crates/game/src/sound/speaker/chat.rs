@@ -21,7 +21,22 @@ struct Stream {
     peer: PeerId,
     play: Playback,
     wall: f32,
-    checked: Option<(Place, Place)>,
+    checked: Option<Check>,
+    initialized: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Check {
+    ear: Place,
+    source: Place,
+    age: f32,
+    wall: f32,
+}
+
+impl Check {
+    fn moved(self, ear: Place, source: Place) -> f64 {
+        at(self.ear).distance_to(at(ear)).max(at(self.source).distance_to(at(source)))
+    }
 }
 
 struct Reflection {
@@ -71,16 +86,22 @@ impl Speaker {
             && chat.mix.output.same(&mix.output)
         {
             let old = &chat.mix.hearing;
-            if old.listener != mix.hearing.listener
+            let changed = old.listener != mix.hearing.listener
                 || old.metre != mix.hearing.metre
-                || old.ear.as_ref().map(std::mem::discriminant) != mix.hearing.ear.as_ref().map(std::mem::discriminant)
-            {
+                || old.ear.as_ref().map(std::mem::discriminant) != mix.hearing.ear.as_ref().map(std::mem::discriminant);
+            if changed {
                 chat.paths = None;
                 chat.measured = None;
-            } else if let Some(paths) = &mut chat.paths {
-                for slot in 0..PLAYERS {
-                    if chat.mix.peers[slot] != mix.peers[slot] {
+            }
+            for (slot, stream) in chat.streams.iter_mut().enumerate() {
+                if changed || chat.mix.peers[slot] != mix.peers[slot] || old.by[slot] != mix.hearing.by[slot] {
+                    if let Some(paths) = &mut chat.paths {
                         paths.forget(old.by[slot]);
+                    }
+                    if let Some(stream) = stream {
+                        stream.checked = None;
+                        stream.initialized = false;
+                        stream.wall = 1.;
                     }
                 }
             }
@@ -170,7 +191,8 @@ impl Players {
         let metre = self.mix.hearing.metre;
         if let Some(last) = &mut self.measured {
             last.age += seconds;
-            if last.age < 0.15 || last.age < 1. && last.head.distance_to(head) < 0.4 * f64::from(metre) {
+            let moved = last.head.distance_to(head) / f64::from(metre);
+            if moved < 1. && (last.age < 0.15 || last.age < 1. && moved < 0.4) {
                 return;
             }
         }
@@ -178,6 +200,11 @@ impl Players {
         let mut ask = Rays::limited(&here, spent, scene.rays);
         ask.metre = metre;
         if ask.remaining() < if ask.flat { 8 } else { 13 } {
+            // A busy scene may never have a whole set left. A distant
+            // room must still fade away on the private voice inputs.
+            if self.measured.as_ref().is_some_and(|last| last.head.distance_to(head) >= 0.4 * f64::from(metre)) {
+                self.measured = None;
+            }
             return;
         }
         let mut room = here.measure_at(&ask, head, ask.flat);
@@ -216,7 +243,14 @@ impl Players {
         let rooms =
             head.and(here.world).map_or_else(Vec::new, |world| Around::rooms_for(world, flat, mix.hearing.metre));
         let hearing = here.hearing();
-        let measured = self.measured.as_ref().filter(|_| hearing.is_some_and(|h| h.measure)).and_then(|last| last.room);
+        let measured = self
+            .measured
+            .as_ref()
+            .filter(|last| {
+                hearing.is_some_and(|h| h.measure)
+                    && head.is_some_and(|ear| last.head.distance_to(at(ear)) < f64::from(mix.hearing.metre))
+            })
+            .and_then(|last| last.room);
         let listener_rooms =
             head.map_or_else(Vec::new, |anchor| here.answers_at(at(anchor), &rooms, measured.map(|room| (0, room))));
         let glide = 1. - (-seconds / super::OPENS).exp();
@@ -266,26 +300,34 @@ impl Players {
                 && place != Place::Everywhere
             {
                 if let Some(limit) = walls {
-                    let ends = (anchor, place);
+                    let previous = channel.as_ref().and_then(|s| s.checked);
+                    let metre = f64::from(mix.hearing.metre);
+                    let moved = previous.map_or(0., |last| last.moved(anchor, place));
                     if spent.get() < limit {
-                        wall = here.voice_wall(anchor, place, spent, limit);
-                        checked = Some(ends);
+                        let wall = here.voice_wall(anchor, place, spent, limit);
+                        checked = Some(Check { ear: anchor, source: place, wall, age: 0. });
                         self.turn = (i + 1) % PLAYERS;
-                    } else if let Some(old) = channel.as_ref().filter(|_| limit > 0)
-                        && let Some((from, to)) = old.checked
+                    } else if let Some(last) = previous
+                        && limit > 0
+                        && last.age + seconds < 0.25
+                        && moved < metre
                     {
-                        // A step between turns must not alternate silence
-                        // and full gain. Keep the old proof at its actual
-                        // endpoints until another ray replaces it.
-                        let near = 0.25 * f64::from(mix.hearing.metre);
-                        let moved = at(from).distance_to(at(anchor)).max(at(to).distance_to(at(place)));
-                        wall = if moved < near { old.wall } else { old.wall + glide * (1. - old.wall) };
-                        checked = old.checked;
-                    } else {
-                        // No ray has verified these two points yet. Avoid
-                        // a loud first frame through an untested wall.
-                        wall = 1.;
+                        // Seven guests alternating with a scene need up
+                        // to fourteen pictures at 60 Hz. Keep the target
+                        // for that turn, with its original endpoints.
+                        checked = Some(Check { age: last.age + seconds, ..last });
                     }
+                    // Seed the first answer equally whether the first
+                    // picture had a spare ray or not. Once initialized,
+                    // glide both ways, including after a check expires.
+                    // A checked teleport belongs to a different location.
+                    let goal = checked.map_or(1., |check| check.wall);
+                    wall = match channel {
+                        Some(old) if checked.is_none() || old.initialized && moved < metre => {
+                            old.wall + glide * (goal - old.wall)
+                        }
+                        _ => goal,
+                    };
                 }
                 // Never feed a shared effect with revocable speech.
                 let mut dull = 0f32;
@@ -328,8 +370,9 @@ impl Players {
                 let _ = controller.update(own);
                 old.wall = wall;
                 old.checked = checked;
+                old.initialized |= checked.is_some();
             } else if let Ok(play) = controller.play(own, mix.output.source(i)) {
-                *channel = Some(Stream { peer, play, wall, checked });
+                *channel = Some(Stream { peer, play, wall, checked, initialized: checked.is_some() });
             } else {
                 mix.output.remove(i);
                 continue;
@@ -339,7 +382,7 @@ impl Players {
             #[cfg(not(feature = "packaged"))]
             {
                 let direct = head.is_some_and(|anchor| {
-                    checked == Some((anchor, place)) && wall == 0.
+                    checked.is_some_and(|check| check.ear == anchor && check.source == place && check.wall == 0.)
                         || path.is_some_and(|track| track.direct_at(at(anchor), at(place)))
                 });
                 mix.output.path(i, direct, path.and_then(|track| track.route).map_or([None; 4], |path| path.via));
