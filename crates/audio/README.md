@@ -40,8 +40,9 @@ listener transforms. The simulation has no audio dependency.
   `controller.response_stats(slot)` gives the accepted seconds and limit flag.
   Up to eight responses may be active, waiting or being returned. A full queue
   leaves the last request in place. Retry next frame.
-- Responses crossfade over 150 ms. Early taps turn with the listener.
-  `turn_room(slot, direction)` steers the whole return in world space. A zero
+- Responses crossfade over 150 ms. The new one also answers to what the slot heard before, so tails stay. Its part
+  after 8192 frames follows within 24 blocks of 512. Both need the same rate, and `None` or a network ends the tail.
+  Early taps turn with the listener. `turn_room(slot, direction)` steers the whole return in world space. A zero
   vector spreads it around the listener and a unit vector puts it on one side.
 - `Player.air` sets the initial sound. Call `Playback::set_air` each picture
   without a command. `Air.rooms` sends a share to each room. `Air::behind(wall)`

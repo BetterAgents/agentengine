@@ -349,8 +349,9 @@ impl Controller {
         Ok(())
     }
     /// What answers in one of the [`ROOMS`] slots: each play says with [`Air::rooms`] how much it sends
-    /// there. Responses crossfade over 150 ms. Changes between networks fade
-    /// out first. Repeating an accepted request leaves the current echo alone.
+    /// there. Responses of one rate crossfade over 150 ms, and the new one also answers to the last
+    /// six seconds, so tails go on. Changes between networks fade out first. Repeating an accepted
+    /// request leaves the current echo alone.
     pub fn room(&mut self, slot: usize, room: Option<Place>) -> Result<()> {
         if slot >= ROOMS {
             return Err(Fault::new(format!("there is no room {slot}")).fix(format!("use a slot below {ROOMS}")));

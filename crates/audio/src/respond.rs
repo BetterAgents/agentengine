@@ -14,7 +14,7 @@ const RATE: u32 = 48000;
 // Give the top octave room above and below its 8 kHz centre, even if the
 // first device cannot reproduce it. A later device may have a higher rate.
 const SCENE_MIN_RATE: u32 = 32000;
-const SECONDS: usize = 6;
+pub(super) const SECONDS: usize = 6;
 const TAPS: usize = 24;
 
 /// What a slot of [`Controller::room`](crate::Controller::room) plays.
@@ -308,8 +308,8 @@ impl Response {
     }
 
     /// Start a different room with the same prepared filters. The mixer
-    /// starts a new history and checks its load again, even at the same
-    /// level. A bake shortened during preparation still has that length.
+    /// fades to it and checks its load again, even at the same level. Sounds
+    /// from before keep their tail. A bake shortened during preparation still has that length.
     /// Keep the result for that room and adjust it with [`Self::with_level`].
     pub fn for_room(&self) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -993,6 +993,7 @@ mod tests {
                 last = Some(response);
             }
             report(&format!("{seconds} s recording including spawn and join"), workers);
+            let replaced = scene.clone();
             let cases = [
                 ("four directions + 24 taps", scene),
                 ("four directions", diffuse),
@@ -1014,6 +1015,26 @@ mod tests {
                 }
                 report_blocks(&format!("{seconds} s, {name}, 512 frames"), costs);
             }
+
+            // Replace the response at each phase of the late part, with a
+            // whole fade in between. Count the call of the game as well.
+            let (mut c, mut mixer) = crate::Mixer::new(RATE);
+            let (mut calls, mut fades) = (Vec::new(), Vec::new());
+            for i in 0..80 {
+                let place = Some(Place::Response(replaced.for_room()));
+                let start = Instant::now();
+                c.room(0, place).unwrap();
+                calls.push(start.elapsed().as_secs_f64() * 1e6);
+                for block in 0..25 + i % 8 {
+                    let start = Instant::now();
+                    mixer.mix(black_box(&mut output));
+                    if i > 0 && block < 16 {
+                        fades.push(start.elapsed().as_secs_f64() * 1e6);
+                    }
+                }
+            }
+            report(&format!("{seconds} s, Controller::room"), calls);
+            report(&format!("{seconds} s, mixer during a replacement, 512 frames"), fades);
         }
     }
 }
