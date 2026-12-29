@@ -364,7 +364,7 @@ fn what_waits_arrives_although_the_link_always_has_datagrams_to_send() -> Result
     let sent = |room: &NetPlay<Yard>| room.stats(2).map(|stats| stats.reliable_to_guest);
     let before = sent(&room)?;
     room.narrow(2, Some((5000, FRAME)))?.press(HOST, "w")?.step(1)?;
-    // A frame has five seconds, and on a thin link the datagrams go first.
+    // An event waits behind a frame, and on a thin link the datagrams go first.
     let bytes = sent(&room)? - before;
     assert!(PART / 2 < bytes as usize && bytes as usize <= PART + 8, "{bytes}");
     let labels = room.peer(HOST)?.game().labels();
@@ -480,7 +480,8 @@ impl Pair {
     }
     /// The samples of this tick, each with its roots.
     fn samples(&mut self, waiting: usize) -> Result<Vec<(Vec<NetId>, Vec<u8>)>> {
-        let packets = self.view.samples(&self.objects, &self.yard, &self.plan, 2, Tick(self.tick), waiting)?;
+        let packets =
+            self.view.samples(&self.objects, &self.yard, &self.plan, 2, Tick(self.tick), (waiting, usize::MAX))?;
         packets
             .into_iter()
             .map(|packet| {
