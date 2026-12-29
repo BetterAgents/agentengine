@@ -518,10 +518,10 @@ which is more than any of these links takes. The age of a view stands for that o
 
 | Link to the guest | Speech lost | A view arrives after, middle and 99 % | An event, middle and most | An event beside the changes |
 | --- | --- | --- | --- | --- |
-| 300 kbit/s | 5 to 8 % | 250 and 310 ms | 0.2 and 0.4 s | 3.6 and 4.2 s |
-| 600 kbit/s | 2 to 3 % | 170 and 220 ms | 0.15 and 0.2 s | 1.0 and 1.4 s |
-| 1,300 kbit/s | 1 to 3 % | 150 and 170 ms | 0.15 and 0.2 s | 0.4 and 0.7 s |
-| Free | 0 % | 50 and 70 ms | 0.05 and 0.1 s | 0.3 and 0.3 s |
+| 300 kbit/s | 5 to 8 % | 250 and 320 ms | 0.2 and 0.3 s | 3.5 and 4.0 s |
+| 600 kbit/s | 2 to 3 % | 170 and 220 ms | 0.15 and 0.3 s | 0.9 and 1.3 s |
+| 1,300 kbit/s | 1 to 2 % | 150 and 170 ms | 0.13 and 0.2 s | 0.4 and 0.7 s |
+| Free | below 1 % | 50 and 70 ms | 0.07 and 0.07 s | 0.3 and 0.35 s |
 
 Nobody lost the connection.
 
