@@ -1,7 +1,7 @@
 //! The same limits in the model report, in the picture and in a recording of a fall.
 use super::{Doll, DollPlan, Graph, Library, LimbPlan, Model, Overlay, Rig};
 use crate::Animator;
-use crate::space::By;
+use crate::space::{By, unit};
 use agentengine_core::{Color, Quat, Vec3, math::real};
 use agentengine_world::{Entity, Transform, World};
 
@@ -62,7 +62,26 @@ pub(crate) fn tell(model: &Model, rig: &Rig, graph: Option<&Graph>) -> Vec<Strin
         ));
     }
     lines.extend(plan.notes.into_iter().map(|note| format!("  {note}")));
+    lines.extend(one_sided(rig, plan.limbs[0].bone).map(|advice| format!("  {advice}")));
     lines
+}
+
+/// Who falls can come to rest on either side, but a clip to stand up with begins on one.
+fn one_sided(rig: &Rig, hip: usize) -> Option<String> {
+    let skeleton = &rig.skeleton;
+    let turned = |pose: &crate::Pose| unit(pose.places(skeleton)[hip].basis.get_rotation_quaternion());
+    let front = turned(&skeleton.rest).inverse() * skeleton.facing()?;
+    let clips = rig.clips.iter().filter(|clip| clip.name.starts_with("rise") && clip.length > 0.);
+    let backs: Vec<_> = clips.map(|clip| (turned(&rig.sample(clip, 0.)) * front).y > 0.).collect();
+    let (here, there) = match (backs.contains(&true), backs.contains(&false)) {
+        (true, false) => ("back", "front"),
+        (false, true) => ("front", "back"),
+        _ => return None,
+    };
+    Some(format!(
+        "every clip to stand up with begins on its {here}. \
+         fix: add one that begins on its {there}, named `rise_{there}`"
+    ))
 }
 
 const SHELL: Color = Color::rgb(0.12, 0.94, 1.);
@@ -238,6 +257,34 @@ mod tests {
         let model = mannequin();
         let text = tell(model, &Rig::of(model), Some(&graph)).join("\n");
         assert!(text.contains("haed") && text.contains("head") && text.contains("fix"), "{text}");
+    }
+
+    #[test]
+    fn a_figure_that_stands_up_from_one_side_only_is_told_which_clip_is_missing() {
+        use agentengine_assets::{Interpolation, Path};
+        let model = mannequin();
+        let report = |signs: &[f64]| {
+            let mut rig = Rig::of(model);
+            let hip = DollPlan::of(model, &rig, &Default::default()).unwrap().limbs[0].bone;
+            let rest = rig.skeleton.rest.places(&rig.skeleton);
+            let turned = |bone: usize| unit(rest[bone].basis.get_rotation_quaternion());
+            let above = rig.skeleton.bones[hip].parent.map_or(Quat::IDENTITY, turned);
+            let whole = turned(hip);
+            for (i, sign) in signs.iter().enumerate() {
+                let lying = Quat::from_axis_angle(Vec3::RIGHT, sign * std::f64::consts::FRAC_PI_2);
+                let q = unit(above.inverse() * lying * whole);
+                let mut clip = crate::Clip::empty(&format!("rise{i}"), 0.5);
+                clip.push(vec![0.], hip, Path::Rotation, Interpolation::Step, &[q.x, q.y, q.z, q.w], 4);
+                rig.add_clip(clip);
+            }
+            tell(model, &rig, None).join("\n")
+        };
+        // Leaning back by a quarter turn, whichever way it looks.
+        let back = f64::from(-Rig::of(model).skeleton.facing().unwrap().z.signum());
+        assert!(report(&[back]).contains("named `rise_front`"), "{}", report(&[back]));
+        assert!(report(&[-back, -back]).contains("named `rise_back`"));
+        assert!(!report(&[back, -back]).contains("stand up"));
+        assert!(!report(&[]).contains("stand up"));
     }
 
     #[test]
