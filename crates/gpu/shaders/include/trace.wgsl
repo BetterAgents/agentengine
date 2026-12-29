@@ -26,8 +26,8 @@ fn screen_reach(point: vec3f, ray: vec3f, maximum: f32) -> f32 {
 // Both water and polished solids refine a bracket in metres. The sample holds UV, scene depth
 // and ray depth. Water always takes the hit side. For a solid, a silhouette may cut across the
 // ray during refinement. Keep the closest agreement in depth, independently of the bracket.
-fn screen_crossing(point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32, bracket: vec2f,
-                   sample: vec4f, solid: bool, spread: f32) -> ScreenHit {
+fn screen_crossing(depths: texture_2d<f32>, point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32,
+                   bracket: vec2f, sample: vec4f, solid: bool, spread: f32) -> ScreenHit {
     let miss = ScreenHit(SCREEN_UV, point, 0.0, false);
     var near = bracket.x;
     var far = bracket.y;
@@ -38,7 +38,7 @@ fn screen_crossing(point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32
     for (var j = 0; j < 5; j++) {
         let mid = (near + far) * 0.5;
         let probe = screen_projection(point + ray * mid);
-        let z = scene_depth(probe.xy).r;
+        let z = depth_in(depths, probe.xy);
         let difference = abs(z - probe.z);
         if select(z >= probe.z, z > 0.0 && difference < error, solid) {
             uv = probe.xy;
@@ -86,9 +86,9 @@ fn screen_crossing(point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32
     let side = select(vec2f(-1.0), vec2f(1.0), fract(uv * frame.viewport) >= vec2f(0.5)) * frame.pixel;
     let x = vec2f(side.x, 0.0);
     let y = vec2f(0.0, side.y);
-    let neighbours = vec3f(scene_depth(uv + x).r, scene_depth(uv + y).r, scene_depth(uv + side).r);
-    if !mirror && (any(neighbours >= vec3f(FRAGCOORD.z)) || scene_depth(uv - x).r >= FRAGCOORD.z ||
-                   scene_depth(uv - y).r >= FRAGCOORD.z) {
+    let neighbours = vec3f(depth_in(depths, uv + x), depth_in(depths, uv + y), depth_in(depths, uv + side));
+    if !mirror && (any(neighbours >= vec3f(FRAGCOORD.z)) || depth_in(depths, uv - x) >= FRAGCOORD.z ||
+                   depth_in(depths, uv - y) >= FRAGCOORD.z) {
         return miss;
     }
     if any(abs(neighbours - depth) > vec3f(depth * 0.012)) {
@@ -141,7 +141,7 @@ fn water_trace(ray: vec3f, into: vec3f, maximum: f32, mirror: bool, limit: f32) 
             near = far;
             continue;
         }
-        return screen_crossing(VERTEX, ray, into, mirror, end, vec2f(near, far),
+        return screen_crossing(scene_depth_texture, VERTEX, ray, into, mirror, end, vec2f(near, far),
                                vec4f(uv, depth, projected.z), false, 0.0);
     }
     return miss;

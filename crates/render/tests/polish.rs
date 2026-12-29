@@ -1,5 +1,5 @@
 //! Headless checks of the second drawing and its input, including the first pixel below a hit.
-use agentengine_core::{Color, Result, Transform3D, Vec3};
+use agentengine_core::{Basis, Color, Result, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
     library::{Glass, Grade, GradientSky, Standard, Unshaded, cuboid},
@@ -598,5 +598,175 @@ fn a_screen_hit_fades_into_the_room_and_a_miss_leaves_the_room_intact() -> Resul
         assert!(pixel(&miss)[1] > 160);
         assert_eq!(gpu.pipelines_made(), loaded);
     }
+    Ok(())
+}
+
+params! { struct Paving("rich") {
+    mapping: u32 = 1, vary: u32 = 1, over: u32 = 3, pictures: u32 = 0, wets: bool = false,
+    unshaded: bool = false, alone: bool = true, normal_strength: f32 = 1.,
+    tint: Color = Color::rgb(0.75, 0.77, 0.8), surface: Vec4 = Vec4::new(1., 0.1, 0., 0.),
+    tile: f32 = 1., wet: f32 = 0., flow: Vec2 = Vec2::ZERO,
+    over_color: Vec4 = Vec4::new(0.8, 0.7, 0.6, 0.14), over_numbers: Vec4 = Vec4::new(1., 0.4, 0.2, 0.7),
+    rise: Vec4 = Vec4::ZERO, sway: Vec4 = Vec4::ZERO, painted: bool = false, bend: f32 = 0., alpha_cut: f32 = 0.,
+    albedo_texture: Texture = white, normal_texture: Texture = white, orm_texture: Texture = white,
+    emission_texture: Texture = white, height_texture: Texture = white, over_texture: Texture = white,
+    over_normal_texture: Texture = white, mask_texture: Texture = white,
+    waterline: Vec2 = Vec2::ZERO, water_area: Vec4 = Vec4::ZERO,
+} }
+
+/// A floor at an odd angle, so that its depth uses every bit, and a slab of the same stone beside it.
+fn paved(stone: &Material, slab: &Material) -> Result<(Scene, View, NodeId)> {
+    let (mut scene, tile, _) = floor()?;
+    scene[tile].material_override = Some(stone.clone());
+    scene[tile].transform.basis = Basis::from_axis_angle(Vec3::new(0.3, 0.2, 1.).normalized(), 0.021);
+    scene.add(Node::from(cuboid(Vec3::new(0.7, 0.9, 0.7))?).material(slab.clone()).at(at(-1.7, 0.45, 0.4)));
+    let mut view = camera(false);
+    view.camera = at(0.37, 1.13, 4.1).looking_at(Vec3::new(0.05, 0.31, 0.), Vec3::UP).into();
+    Ok((scene, view, tile))
+}
+
+#[test]
+fn a_later_cell_can_polish_stone_that_was_loaded_without_polish() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    // The same constants, and only the later floor is polished.
+    let slab = Material::new(Paving::default());
+    let mut stone = Material::new(Paving::default());
+    stone.polish = true;
+    let (mut scene, mut view, floor) = paved(&stone, &slab)?;
+    view.layers = 1;
+    scene.set_cell(floor, Some(DrawCell { name: "floor".into(), door: false }));
+    for samples in [1, 4] {
+        let mut pictures = vec![];
+        for exact in [true, false] {
+            scene[floor].layers = if exact { 1 } else { 2 };
+            let mut r = Renderer::new(&gpu, "", quality(samples))?;
+            r.load_cells(&gpu, StreamBudget::default())?;
+            r.anticipate(&gpu, "rich")?;
+            assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+            r.load(&gpu, &scene, &view)?;
+            r.load_cell_targets(&gpu, &view, false)?;
+            r.finish_loading();
+            let made = gpu.pipelines_made();
+            scene[floor].layers = 1;
+            assert!(r.stream_cells(&gpu, &scene, &[&view], true)?);
+            let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+            let image = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+            assert_eq!(r.recorded_samples()?, samples);
+            assert_eq!(r.polish().unwrap().draws, 1);
+            assert!(changed(&image, &plain) > 400);
+            assert_eq!(gpu.pipelines_made(), made);
+            pictures.push(image);
+        }
+        assert_eq!(changed(&pictures[0], &pictures[1]), 0, "{samples}x");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_polished_floor_can_become_wet_in_play_beside_wet_stone_without_polish() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let soaked = Paving { wets: true, wet: 0.9, surface: Vec4::new(0., 0.5, 0., 0.), ..Default::default() };
+    let slab = Material::new(soaked.clone());
+    let mut stone = Material::new(Paving { wets: false, wet: 0., ..soaked.clone() });
+    stone.polish = true;
+    for samples in [1, 4] {
+        let mut pictures = vec![];
+        for exact in [true, false] {
+            stone.set(if exact { soaked.clone() } else { Paving { wets: false, wet: 0., ..soaked.clone() } })?;
+            let (scene, view, _) = paved(&stone, &slab)?;
+            let mut r = Renderer::new(&gpu, "", quality(samples))?;
+            r.load(&gpu, &scene, &view)?;
+            r.finish_loading();
+            let made = gpu.pipelines_made();
+            draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+            stone.set(soaked.clone())?;
+            pictures.push(draw(&gpu, &mut graph, &mut r, &scene, &view, false)?);
+            assert_eq!(r.polish().unwrap().draws, 1);
+            assert_eq!(gpu.pipelines_made(), made);
+        }
+        assert_eq!(changed(&pictures[0], &pictures[1]), 0, "{samples}x");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reflection_is_as_bright_at_the_foot_of_a_post_as_higher_up() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let (mut scene, tile, post) = floor()?;
+    scene[post].material_override = Some(Material::new(Unshaded { albedo: Color::rgb(0.6, 0., 0.) }));
+    let look = scene[tile].material_override.as_ref().unwrap();
+    look.edit(|p: &mut Standard| p.roughness = 0.12)?;
+    for samples in [1, 4] {
+        let mut open = camera(false);
+        open.camera = at(0., 1.6, 3.4).looking_at(Vec3::new(0., 0.2, 0.), Vec3::UP).into();
+        let mut corner = open.clone();
+        corner.environment.occlusion = Some(Occlusion { radius: 0.8, ..Default::default() });
+        let mut r = Renderer::new(&gpu, "", quality(samples))?;
+        r.load(&gpu, &scene, &open)?;
+        r.load(&gpu, &scene, &corner)?;
+        r.finish_loading();
+        let mut column = |view: &View, skip| -> Result<Vec<u8>> {
+            let image = draw(&gpu, &mut graph, &mut r, &scene, view, skip)?;
+            assert_eq!(r.recorded_samples()?, samples);
+            Ok((0..H).map(|y| image[4 * (y * W + W / 2)]).collect())
+        };
+        let foot = column(&open, true)?.iter().rposition(|r| *r > 100).expect("the post");
+        // The first row below it still has a part of the post itself.
+        let below = foot + 2..foot + 32;
+        let [free, near] = [column(&open, false)?, column(&corner, false)?].map(|c| c[below.clone()].to_vec());
+        let [low, high] = [near.iter().min(), near.iter().max()].map(|v| *v.unwrap());
+        assert!(low > 100 && high - low <= 6, "{samples}x from the foot down: {near:?}, without occlusion {free:?}");
+        assert!(free.iter().zip(&near).all(|(a, b)| a.abs_diff(*b) <= 1), "{samples}x: {free:?} {near:?}");
+    }
+    Ok(())
+}
+
+params! { struct Soft("early_stone") {
+    albedo: Color = Color::WHITE, emission: Color = Color::BLACK, emission_energy: f32 = 1., metallic: f32 = 0.,
+    metallic_specular: f32 = 0.5, roughness: f32 = 0.6, normal_scale: f32 = 1., vertex_color: bool = false,
+    normal_enabled: bool = false, albedo_texture: Texture = white, normal_texture: Texture = white,
+} }
+
+#[test]
+fn a_lit_shader_with_early_parts_loads_beside_a_polished_floor() -> Result<()> {
+    // Both bring their own pictures in the last group. Only one of them is ever bound.
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let folder = std::env::temp_dir().join(format!("agentengine-early-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let light = "#include \"include/lighting.wgsl\"";
+    let text = agentengine_gpu::library("standard.wgsl")
+        .expect("a shader of the engine")
+        .replacen("shadow=shared", "shadow=shared early=half", 1)
+        .replacen(light, &format!("{light}\n#include \"include/early.wgsl\""), 1)
+        .replacen(
+            "    return lit();",
+            "    if EARLY { ALBEDO *= early_parts(in.clip, in.draw).first.rgb; }\n    return lit();",
+            1,
+        )
+        + "
+@fragment fn fs_half(in: Varyings, @builtin(front_facing) front: bool) -> Early {
+    load_fragment(in.draw, in.clip, in.view_position, front);
+    return Early(vec4f(0.0, 1.0, 0.0, early_owner(in.draw)), vec4f(0.0));
+}
+";
+    std::fs::write(folder.join("early_stone.wgsl"), text)?;
+    let (mut scene, ..) = floor()?;
+    let mut stone = Material::new(Soft::default());
+    stone.polish = true;
+    scene.add(Node::from(cuboid(Vec3::splat(0.6))?).material(stone).at(at(-1.2, 0.3, 0.8)));
+    let mut view = camera(false);
+    view.environment.ambient_energy = 0.8;
+    let mut r = Renderer::new(&gpu, &folder, quality(4))?;
+    r.load(&gpu, &scene, &view)?;
+    r.finish_loading();
+    let image = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+    assert_eq!(r.polish().unwrap().draws, 1, "only the floor traces");
+    let green = image.chunks_exact(4).filter(|p| p[1] > 60 && p[0] < 20 && p[2] < 20).count();
+    assert!(green > 200, "{green} pixels show the early color");
+    std::fs::remove_dir_all(folder)?;
     Ok(())
 }

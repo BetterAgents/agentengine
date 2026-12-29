@@ -1,11 +1,13 @@
 #include "arrive.wgsl"
 #include "trace.wgsl"
 
-override POLISH: bool = false;
 override POLISH_FINE: bool = false;
 
-// Beside the blurred scene and its depth, only for the second drawing of a solid.
+// Only for the second drawing of a solid. Every lit shader has these names, so they keep away from the
+// places that `frame.wgsl` and `early.wgsl` use in this group.
 @group(3) @binding(2) var ray_mirror: texture_2d<f32>;
+@group(3) @binding(3) var solid_picture: texture_2d<f32>;
+@group(3) @binding(4) var solid_depths: texture_2d<f32>;
 
 // Search in picture pixels. In this picture the source itself has depth, unlike water. Start in
 // the very next pixel so a post can touch its reflection, then take longer steps in empty space.
@@ -27,7 +29,7 @@ fn polished_hit(point: vec3f, way: vec3f, normal: vec3f, spread: f32) -> ScreenH
     var at = 0.75;
     for (var i = 0; i < select(18, 26, POLISH_FINE); i++) {
         let probe = start + at * step;
-        let depth = scene_depth(probe.xy).r;
+        let depth = depth_in(solid_depths, probe.xy);
         if depth > 0.0 && depth >= probe.z {
             // Device depth is linear along the projected segment. Undo the division by W to
             // refine in view space, including parallel rays where both W's are one.
@@ -35,7 +37,7 @@ fn polished_hit(point: vec3f, way: vec3f, normal: vec3f, spread: f32) -> ScreenH
             let a = frame.clip[2].w * point.z + frame.clip[3].w;
             let b = frame.clip[2].w * stop.z + frame.clip[3].w;
             let bracket = reach * t * a / mix(vec2f(b), vec2f(a), t);
-            return screen_crossing(point, way, normal, true, maximum, bracket,
+            return screen_crossing(solid_depths, point, way, normal, true, maximum, bracket,
                                    vec4f(probe.xy, depth, probe.z), true, spread);
         }
         if at >= pixels {
@@ -69,7 +71,7 @@ fn arrive_screen(point: vec3f, way: vec3f, roughness: f32) -> Arrived {
     let w = frame.clip[2].w * hit.point.z + frame.clip[3].w;
     let pixel = 2.0 * frame.pixel.y * abs(w / frame.clip[1].y);
     let radius = spread * distance(hit.point, point) / max(pixel, 1e-7);
-    let level = min(log2(max(1.0, radius)), f32(textureNumLevels(scene_color_texture) - 1u));
-    let held = textureSampleLevel(scene_color_texture, linear_mipmap_clamp, hit.uv, level);
+    let level = min(log2(max(1.0, radius)), f32(textureNumLevels(solid_picture) - 1u));
+    let held = textureSampleLevel(solid_picture, linear_mipmap_clamp, hit.uv, level);
     return Arrived(scene_to_light(held.rgb), hit.confidence * (1.0 - smoothstep(0.25, 0.4, roughness)));
 }

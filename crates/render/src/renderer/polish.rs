@@ -51,12 +51,13 @@ pub(super) fn marked(batch: &Batch, layers: u32) -> impl Iterator<Item = &crate:
 
 pub(super) fn eligible(kind: &Kind) -> bool {
     let s = &kind.state;
+    // Every surface has POLISH, and those that trace also have the other one.
     s.pass == Pass::Opaque
         && s.depth == Depth::Write
         && s.blend == Blend::None
         && !s.unshaded
         && !s.early
-        && kind.module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("POLISH"))
+        && kind.module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("POLISH_FINE"))
 }
 
 struct Second {
@@ -117,22 +118,23 @@ impl ScenePass {
             cache.programs.ensure(gpu, &cache.shaders, &cache.layouts, key, &requested)?;
         }
         let loaded = cache.programs.loaded.get(&key);
+        let missing = |name: &str| {
+            Fault::new(format!("Unloaded screen reflection for shader `{name}`"))
+                .fix("Load a scene with this material's polish on and the same screen and fine settings before finish_loading")
+        };
         let mut pipelines = (0..materials.kinds.len()).map(|_| None).collect::<Vec<_>>();
         for base in bases {
-            let state = &materials.kinds[base].state;
+            let Kind { name, constants, state, .. } = &materials.kinds[base];
+            // As in the first drawing, take the general pipelines where nobody loaded these constants. A later
+            // cell can polish what was only there without polish. The vertices are invariant in all of them.
+            let known = loaded.and_then(|l| Some((l, l.base(name, constants).ok()?)));
+            let (loaded, first) = known.ok_or_else(|| missing(name))?;
             // General, each parameter variant and each set of optional fields. A different
             // selection can become current after an edit, even when the renderer is sealed.
             let range = base..=base + state.variants.len() + state.defines.len();
-            for (slot, kind) in pipelines[range.clone()].iter_mut().zip(&materials.kinds[range]) {
-                let pipeline = loaded.and_then(|loaded| {
-                    let j = loaded.kinds.iter().position(|k| k.label == kind.label)?;
-                    Some(Second { color: loaded.color[j].clone()?, plain: loaded.plain[j].clone() })
-                });
-                if pipeline.is_none() {
-                    return Err(Fault::new(format!("Unloaded screen reflection for shader `{}`", kind.name))
-                        .fix("Load a scene with this material's polish on and the same screen and fine settings before finish_loading"));
-                }
-                *slot = pipeline;
+            for (slot, j) in pipelines[range].iter_mut().zip(first..) {
+                let color = loaded.color[j].clone().ok_or_else(|| missing(name))?;
+                *slot = Some(Second { color, plain: loaded.plain[j].clone() });
             }
         }
         let group =
@@ -144,11 +146,11 @@ impl ScenePass {
         // The screen pyramid is free until transparency is resolved. While we read it we write
         // only to the multisampled colour and its separate resolve, or directly to that resolve.
         let pyramid = self.screen[0].texture().create_view(&Default::default());
-        // The reserved third slot is unused. Reuse the ordinary one-texel binding.
+        // The slot of the ray mirror is unused. Reuse the ordinary one-texel binding.
         let group = gpu.device.create_bind_group(&BindGroupDescriptor {
             label: Some("solid picture for polished surfaces"),
             layout: &cache.layouts.polish,
-            entries: &[at(0, &pyramid), at(1, &self.behind_depth), at(2, &self.white)],
+            entries: &[at(2, &self.white), at(3, &pyramid), at(4, &self.behind_depth)],
         });
         gpu.check()?;
         Ok(group)

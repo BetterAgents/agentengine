@@ -692,9 +692,9 @@ impl Layouts {
             polish: make(
                 "polished surfaces",
                 &[
-                    texture_entry(0, smooth, TextureViewDimension::D2),
-                    texture_entry(1, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
                     texture_entry(2, smooth, TextureViewDimension::D2),
+                    texture_entry(3, smooth, TextureViewDimension::D2),
+                    texture_entry(4, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
                 ],
             ),
         };
@@ -1041,7 +1041,7 @@ impl Materials {
         gpu.check()?;
         Ok(Self { bound, groups, ..template.clone() })
     }
-    fn base(&self, name: &str, constants: &[(String, f64)]) -> Result<usize> {
+    pub(super) fn base(&self, name: &str, constants: &[(String, f64)]) -> Result<usize> {
         let find = |values: &[(String, f64)]| {
             self.kinds.iter().position(|k| k.base && k.name == name && k.constants == values)
         };
@@ -2202,6 +2202,58 @@ mod tests {
             let names = kind.module.overrides.iter().filter_map(|(_, constant)| constant.name.clone());
             let wind = |name: String| (name.to_lowercase(), Uniform::Vec3([5., 0., 2.]));
             assert_eq!(kind.constants(&names.map(wind).collect()), [], "{shader}: OWN has to have these");
+        }
+        Ok(())
+    }
+    /// Adds what `block` does in this order: whether it ends pixels or compares them with their neighbours.
+    fn ends_and_slopes(module: &naga::Module, of: &naga::Function, block: &naga::Block, out: &mut Vec<bool>) {
+        use naga::{Expression as E, SampleLevel, Statement as S};
+        for statement in block {
+            match statement {
+                S::Kill => out.push(true),
+                S::Emit(range) => out.extend(range.clone().filter_map(|e| {
+                    let slope = matches!(
+                        of.expressions[e],
+                        E::Derivative { .. } | E::ImageSample { level: SampleLevel::Auto | SampleLevel::Bias(_), .. }
+                    );
+                    slope.then_some(false)
+                })),
+                S::Call { function, .. } => {
+                    let called = &module.functions[*function];
+                    // Its sieve is only for cells that come and go, and both drawings have it.
+                    if called.name.as_deref() != Some("load_fragment") {
+                        ends_and_slopes(module, called, &called.body, out);
+                    }
+                }
+                S::Block(inner) => ends_and_slopes(module, of, inner, out),
+                S::If { accept: first, reject: next, .. } | S::Loop { body: first, continuing: next, .. } => {
+                    // A branch that returns is another way out. Nothing after it follows what it did.
+                    for part in [first, next].into_iter().filter(|b| !matches!(b.last(), Some(S::Return { .. }))) {
+                        ends_and_slopes(module, of, part, out);
+                    }
+                }
+                S::Switch { cases, .. } => cases.iter().for_each(|c| ends_and_slopes(module, of, &c.body, out)),
+                _ => {}
+            }
+        }
+    }
+    #[test]
+    fn a_missed_reflection_ends_after_the_last_derivative() -> Result<()> {
+        // Vulkan stops a pixel at once, and what its neighbours compare with it afterwards has no value.
+        let mut programs = Programs::default();
+        let names = ["standard", "soft", "rich", "terrain"];
+        programs.sources(&Gpu::headless()?, Path::new(""), &names, None)?;
+        for name in names {
+            let kind = &programs.sources[name];
+            let constants = ["POLISH", "OCCLUDED", "SMOKE"].map(|name| (name.to_owned(), 1.));
+            let module = agentengine_gpu::settled(&kind.module, &[&constants]);
+            let fs = &module.entry_points.iter().find(|e| e.name == "fs").expect("a pixel shader").function;
+            let mut found = vec![];
+            ends_and_slopes(&module, fs, &fs.body, &mut found);
+            let first = found.iter().position(|ends| *ends).expect("a miss ends the pixel");
+            let slopes = |part: &[bool]| part.iter().filter(|ends| !**ends).count();
+            assert!(slopes(&found[..first]) > 2, "{name}: {found:?}");
+            assert_eq!(slopes(&found[first..]), 0, "{name}: {found:?}");
         }
         Ok(())
     }
