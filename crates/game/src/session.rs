@@ -1620,15 +1620,15 @@ impl Session<dyn AnyGame> {
         let (state, mut omissions) = {
             let mut state = state;
             if !recovery.omissions.is_empty() {
-                #[cfg(feature = "physics")]
+                #[cfg(any(feature = "physics", feature = "physics-flat"))]
                 let before = crate::mods::PreviousColliders::of(state.world());
                 crate::mods::omit_unknown(self.base(), &mut *state, &mut recovery)?;
                 #[cfg(feature = "physics")]
-                {
-                    crate::mods::omit_models(self.base(), &mut *state, models.as_ref(), &mut recovery)?;
-                    before.retire(&mut *state);
-                    self.base().library.forget_models();
-                }
+                crate::mods::omit_models(self.base(), &mut *state, models.as_ref(), &mut recovery)?;
+                #[cfg(any(feature = "physics", feature = "physics-flat"))]
+                before.retire(&mut *state);
+                #[cfg(feature = "physics")]
+                self.base().library.forget_models();
             }
             (state, recovery.omissions)
         };

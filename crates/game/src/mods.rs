@@ -63,8 +63,10 @@ pub use manifest::{Choice, Code, Grants, Identity, Manifest, Selection};
 #[cfg(not(feature = "packaged"))]
 pub use package::pack;
 pub use package::{Installed, discover};
+#[cfg(any(feature = "physics", feature = "physics-flat"))]
+pub(crate) use saves::PreviousColliders;
 #[cfg(feature = "physics")]
-pub(crate) use saves::{FileModels, PreviousColliders, omit_models};
+pub(crate) use saves::{FileModels, omit_models};
 pub(crate) use saves::{omit_unknown, requirements};
 
 use crate::library::{Library, Origin};

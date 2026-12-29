@@ -278,7 +278,7 @@ impl Base {
             // The caller owns a private copy. Validate it before replacing
             // the receiver, even when only assets differ between the runs.
             let Some(world) = game.world() else { return Ok(()) };
-            #[cfg(feature = "physics")]
+            #[cfg(any(feature = "physics", feature = "physics-flat"))]
             let before = crate::mods::PreviousColliders::of(Some(world));
             let world = if edits.is_empty() {
                 world
@@ -302,7 +302,7 @@ impl Base {
             if let Some(fault) = scratch.take_faults().into_iter().next() {
                 return Err(fault);
             }
-            #[cfg(feature = "physics")]
+            #[cfg(any(feature = "physics", feature = "physics-flat"))]
             before.retire(game);
             return Ok(());
         };
