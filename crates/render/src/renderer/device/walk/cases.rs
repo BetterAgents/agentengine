@@ -1,10 +1,25 @@
 //! Kept lists beside figures, cuts, lamps, polish and clouds, always against lists from scratch.
 use super::*;
 use crate::{
-    Bends, Cover, Directional, Figure, Light, Mirrors, MotionVectors, NodeId, Projection, Skin, Spot,
+    Bends, Cover, Directional, Figure, Light, Mirrors, MotionVectors, NodeId, Projection, Skin, Spot, Texture,
     library::{Standard, cuboid},
 };
-use agentengine_core::{Basis, Transform3D};
+use agentengine_core::{Basis, Transform3D, Vec4};
+
+crate::params! {
+    /// Its texture says where there are holes, in the shadow too.
+    struct Leaf("canopy") {
+        eye: Vec3 = Vec3::ZERO,
+        distance: f32 = 0.,
+        wind: Vec4 = Vec4::ZERO,
+        cover: Color = Color::TRANSPARENT,
+        through: f32 = 0.,
+        faceted: bool = false,
+        alpha_cut: f32 = 0.5,
+        albedo_texture: Texture = white,
+        heights: Texture = white,
+    }
+}
 
 fn paint(color: Color) -> Material {
     Material::new(Unshaded { albedo: color })
@@ -185,7 +200,8 @@ fn an_assembly_outside_cells_keeps_no_old_bounds() -> Result<()> {
 
 /// One lamp with a shadow has its own map. A second one moves both into the atlas, which turns
 /// off both kinds of reuse in `World::new`. Go there and back while other cells come and go.
-/// `exact` draws every shadow map at once, so no budget can differ between the two.
+/// `exact` draws every map that has changed at once, so no budget can differ between the two. The leaf
+/// changes its texture, and with it its shadow, while its cell stays as it is.
 #[test]
 fn lamps_that_come_and_go_with_their_cells_leave_no_old_flags() -> Result<()> {
     let gpu = Gpu::headless()?;
@@ -201,6 +217,9 @@ fn lamps_that_come_and_go_with_their_cells_leave_no_old_flags() -> Result<()> {
         scene.set_cell(id, cell(&format!("box{i}")));
         boxes.push(id);
     }
+    let leaf = Material::new(Leaf::default());
+    let held = scene.add(Node::from(cuboid(Vec3::ONE * 0.5)?).material(leaf.clone()).at(at(0., 0.3, 1.5)));
+    scene.set_cell(held, cell("leaf"));
     let lamps = [0, 1].map(|i| {
         let spot = Some(Spot { shadow: true, angle: 42., attenuation: 1. });
         let light = Light { spot, range: 12., energy: 4., ..Light::default() };
@@ -229,6 +248,13 @@ fn lamps_that_come_and_go_with_their_cells_leave_no_old_flags() -> Result<()> {
     }
     assert!(pictures.first() == pictures.last(), "there and back changed the picture");
     assert!(pictures[0] != pictures[1], "the second lamp lights nothing");
+    let hole = Texture::rgba8(1, 1, vec![255, 255, 255, 0])?;
+    for (step, texture) in [("the leaf is all hole", hole), ("the leaf is whole", Texture::WHITE)] {
+        leaf.edit(|l: &mut Leaf| l.albedo_texture = texture)?;
+        pictures.push(pair.agrees(&gpu, &scene, &view, step)?);
+    }
+    let [.., before, hole, after] = &pictures[..] else { unreachable!() };
+    assert!(differ(before, hole) > 100 && before == after);
     Ok(())
 }
 
