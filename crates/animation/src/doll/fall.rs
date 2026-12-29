@@ -14,7 +14,7 @@ impl Library {
         self.with_handovers(
             world,
             |_| true,
-            |world| crate::library::advance(world, self, seconds, tick, &Default::default()),
+            |world| crate::library::advance(world, self, seconds, tick, &Default::default(), None),
         )
     }
 
@@ -138,7 +138,7 @@ impl DollStart {
         // its target before step decides whether the weight and time advance.
         crate::attach::hold_for(world, library, figure, &mut next);
         let size = own.build.map_or(1., crate::Build::stride);
-        let (travel, _) = next.step(&machine, Tick::DT, size, figure, tick, None);
+        let (travel, _) = next.step(&machine, Tick::DT, size, figure, tick, None, None);
         if let Some(mut transform) = world.get::<Transform>(figure).copied() {
             travel.apply(Some(&mut transform), size);
             // Keep the same order of multiplication as World::global.

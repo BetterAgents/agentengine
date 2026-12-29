@@ -15,7 +15,7 @@ use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Transform, World};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// Models and graphs by name. It is no part of the state: the program fills it while loading, and again when
@@ -479,7 +479,22 @@ pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64)
 
 /// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
 pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
-    advance(world, library, seconds, tick, wishes);
+    advance(world, library, seconds, tick, wishes, None);
+}
+
+/// Figures that follow those of another computer. See [`animate_led`].
+#[derive(Clone, Copy)]
+pub struct Led<'a> {
+    /// Time passes for these alone.
+    pub figures: &'a BTreeSet<Entity>,
+    /// Whether a figure may take a way of its graph by itself. It gets the figure, the layer, the state in which that is,
+    /// and the parameters of the graph on which the way depends.
+    pub leaves: &'a dyn Fn(Entity, &str, &str, &[&str]) -> bool,
+}
+
+/// As [`animate_at`], for figures whose place and states come from another computer. Root motion moves nobody.
+pub fn animate_led(world: &mut World, library: &Library, seconds: f64, tick: u64, led: Led<'_>) {
+    advance(world, library, seconds, tick, &BTreeMap::new(), Some(led));
 }
 
 pub(crate) fn advance(
@@ -488,12 +503,16 @@ pub(crate) fn advance(
     seconds: f64,
     tick: u64,
     wishes: &BTreeMap<Entity, Wish>,
+    led: Option<Led<'_>>,
 ) -> Vec<Entity> {
     let mut ready = Vec::new();
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
     let mut last: Option<(String, String, Arc<Machine>)> = None;
     let mut advance = |entity, animator: &mut Animator, build: Option<&Build>| {
+        if led.is_some_and(|led| !led.figures.contains(&entity)) {
+            return None;
+        }
         let known = last.as_ref().filter(|(model, graph, _)| *model == animator.model && *graph == animator.graph);
         let machine = match known {
             Some((.., machine)) => machine.clone(),
@@ -511,13 +530,13 @@ pub(crate) fn advance(
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity));
+        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity), led);
         if limp {
             ready.push(entity);
         }
         Some((travel, size))
     };
-    if library.dolls.is_empty() || world.first::<crate::Doll>().is_none() {
+    if led.is_none() && (library.dolls.is_empty() || world.first::<crate::Doll>().is_none()) {
         world.each::<(&mut Animator, Option<&mut Transform>, Option<&Build>)>(
             |entity, (animator, transform, build)| {
                 if let Some((travel, size)) = advance(entity, animator, build) {
@@ -531,6 +550,7 @@ pub(crate) fn advance(
         let mut moving = Vec::new();
         world.each::<(&mut Animator, Option<&Build>)>(|entity, (animator, build)| {
             if let Some((travel, size)) = advance(entity, animator, build)
+                && led.is_none()
                 && (travel.distance != Vec3::ZERO || travel.turn != 0.0)
             {
                 moving.push((entity, travel, size));
