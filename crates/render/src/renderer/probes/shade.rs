@@ -1,11 +1,6 @@
 //! Shade changes the colors of a picture only. Keep both the source keys and their sums.
 use super::*;
 
-/// Mean sunlight left in a box. Clear until the sky supplies shade.
-fn sun_for_grid(_env: &Environment, _grid: &crate::ProbeGrid) -> f32 {
-    1.
-}
-
 #[derive(Debug, PartialEq)]
 pub(super) struct Shade {
     pub through: [f32; GRIDS],
@@ -20,7 +15,7 @@ impl Shade {
         }
         let mut through = [1.; GRIDS];
         for (factor, grid) in through.iter_mut().zip(&wanted.grids) {
-            *factor = sun_for_grid(env, grid);
+            *factor = env.sun_for_grid(grid);
         }
         Self::new(env, colors, through)
     }
@@ -32,12 +27,7 @@ impl Shade {
         let sun = env.sun?;
         let first = colors.iter().position(|(source, _)| source[0] == SUN)?;
         // The soft sky moves the sun's energy into a fill on no layers, with the same color and direction.
-        let soft = env.fill.filter(|fill| {
-            sun.energy == 0.
-                && fill.layers == 0
-                && fill.color == sun.color
-                && dot(sun.pose.orthonormal().axes[2], fill.pose.orthonormal().axes[2]) >= 0.999
-        });
+        let soft = env.fill.filter(|_| env.fill_is_sun());
         let mut light = Vec::new();
         directions(Some(sun), soft, &env.probe_suns, &mut light);
         let solar = light.into_iter().map(|(_, rgb)| rgb).collect();

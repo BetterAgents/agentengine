@@ -940,6 +940,20 @@ fn a_queued_cue_uses_the_picture_wall_settings() {
 }
 
 #[test]
+fn new_sounds_take_no_rays_from_the_others_without_a_voice() {
+    let (mut stage, sky, _) = passage(true);
+    let cue = || Sound::new("notes.wav", Vec3::new(0., 1.5, -4.));
+    stage.play(cue());
+    stage.listen(3);
+    stage.play(cue());
+    let hearing = stage.world.get_mut::<Hearing>(sky).unwrap();
+    (hearing.doors, hearing.rays) = (false, 1);
+    stage.listen(1);
+    let asked: Vec<_> = stage.speaker.short.iter().map(|one| one.way.asked).collect();
+    assert_eq!(asked, [stage.speaker.space.picture; 2]);
+}
+
+#[test]
 fn a_distant_wall_listener_does_not_bypass_a_wall_for_an_audible_camera() {
     let play = |walls| {
         let (mut stage, sky, panel) = passage(true);

@@ -5,6 +5,7 @@ use agentengine_reflect::{Also, Component, Reflect};
 use agentengine_world::{Types, World};
 use std::collections::BTreeMap;
 
+mod cover;
 pub(crate) mod far;
 pub(crate) mod lighting;
 pub use lighting::{BlocksLight, Cover, MirrorRoom, Rays, Reflections, Upscale};
@@ -918,7 +919,8 @@ pub struct Sky {
     /// lamps that reach it. A level with many lamps needs that, such as `lamps = 100`.
     #[reflect(added, min = 1, max = 4096)]
     pub lamps: u32,
-    /// Clouds overhead and how they shade the ground.
+    /// Clouds overhead. For moving shadows try `{ amount = 0.45, size = 3000, height = 1500, wind = [6, 2],
+    /// shade = 0.7, seed = 3, draw = true }`. Inspect the shade on the ground with `shot --overlay soft-shadows`.
     #[reflect(added)]
     pub cover: Option<Cover>,
     /// Reflections in polished surfaces.

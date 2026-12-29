@@ -495,10 +495,24 @@ fn window<G: Game>(host: Host<G>, args: &Args) -> Result<bool> {
     play_window(host, args, None)
 }
 
-type LiveStep<G> = Box<dyn FnMut(&mut Host<G>) -> Result>;
+/// Online drivers also see physical window events between ticks. A timed
+/// playback supplies only a step and can never request a microphone.
+pub(crate) trait LiveStep<G: Game> {
+    fn step(&mut self, host: &mut Host<G>) -> Result;
+    #[cfg(all(feature = "voice", feature = "p2p"))]
+    fn chat(&mut self) -> Option<&mut crate::net::Chat> {
+        None
+    }
+}
+
+impl<G: Game, F: FnMut(&mut Host<G>) -> Result> LiveStep<G> for F {
+    fn step(&mut self, host: &mut Host<G>) -> Result {
+        self(host)
+    }
+}
 
 /// A live room supplies the tick and keeps exclusive control of the simulation.
-pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<LiveStep<G>>) -> Result<bool> {
+pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Box<dyn LiveStep<G>>>) -> Result<bool> {
     if live.is_some()
         && (args.hold || args.speed != 1. || args.proof.is_some() || args.state.is_some() || args.replay.is_some())
     {
@@ -593,7 +607,7 @@ impl Output {
 /// very next picture.
 struct Screen<G: Game> {
     socket: Option<Socket>,
-    live: Option<LiveStep<G>>,
+    live: Option<Box<dyn LiveStep<G>>>,
     speaker: Option<Speaker>,
     shaker: Shaker,
     host: Host<G>,
@@ -702,8 +716,20 @@ impl<G: Game> Screen<G> {
         }
         let event = &event;
         self.host.session.controls.notice(event);
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
+            && chat.answer(event)
+        {
+            return;
+        }
         // The panel for whoever makes the game comes first, then the interface. What the window is like concerns all.
         let used = (self.live.is_none() && self.host.panel_window(event)) || self.host.menu.window(event);
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
+            && chat.event(event, used)
+        {
+            return;
+        }
         if used && !matches!(event, Input::Focus(_) | Input::Resize { .. } | Input::Quit) {
             return;
         }
@@ -825,6 +851,18 @@ impl<G: Game> Screen<G> {
         self.host.session.gamepad = crate::Gamepad::of(desktop.gamepad);
         self.rumble(held, elapsed, desktop);
         self.present(held, &desktop.window)?;
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        {
+            let chat = self.live.as_mut().and_then(|live| live.chat());
+            if let Some(chat) = chat {
+                chat.poll(|| self.speaker.as_mut().map(Speaker::tap));
+                if let Some(speaker) = &mut self.speaker {
+                    speaker.voices(Some(chat.voices()));
+                }
+            } else if let Some(speaker) = &mut self.speaker {
+                speaker.voices(None);
+            }
+        }
         if let Some(speaker) = &mut self.speaker {
             let session = &self.host.session;
             let wanted = session.preferences();
@@ -850,30 +888,30 @@ impl<G: Game> Screen<G> {
         let host = &mut self.host;
         let waits = host.session.settings.pauses && !host.session.controls.focused();
         // What spoken lines keep time with.
-        let mut voices = 1.;
+        let mut lines = 1.;
         if let Some(live) = &mut self.live {
             for _ in 0..self.clock.advance(elapsed).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
                 }
-                live(host)?;
+                live.step(host)?;
             }
         } else if self.proof.is_some() {
-            voices = 0.;
+            lines = 0.;
             // The same picture all the time, whenever somebody looks.
             while self.end.is_some_and(|end| host.session.tick.0 < end) && host.session.broken.is_none() {
                 host.step();
             }
         } else if held || waits {
             // This time is not caught up, and the picture is the last tick and not one between two.
-            voices = 0.;
+            lines = 0.;
             self.clock = Clock::default();
             if std::mem::take(&mut self.once) {
                 host.step();
             }
         } else {
             let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session.state.game);
-            voices = speed as f32;
+            lines = speed as f32;
             for _ in 0..self.clock.advance(elapsed.mul_f64(speed)).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
@@ -886,7 +924,7 @@ impl<G: Game> Screen<G> {
         let (mut sounds, stingers) = (std::mem::take(&mut session.sounds), std::mem::take(&mut session.stingers));
         sounds.extend(self.host.menu.sounds.drain(..).map(|sound| Cue::plain(sound, library)));
         if let Some(speaker) = &mut self.speaker {
-            speaker.pace(if session.broken.is_some() { 0. } else { voices });
+            speaker.pace(if session.broken.is_some() { 0. } else { lines });
             session.heard_from(self.host.ear, |around| speaker.play(sounds, around, library));
             speaker.music(session.now.tune.as_ref(), stingers, library);
         }
@@ -930,6 +968,17 @@ impl<G: Game> Screen<G> {
         }
         let next = output.next.take();
         let mut shot = self.shot(held);
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        let question = self
+            .live
+            .as_mut()
+            .and_then(|live| live.chat())
+            .and_then(|chat| chat.notice())
+            .filter(|_| next.is_some() && shot.notice.is_empty());
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if let Some(notice) = question {
+            shot.notice = notice.to_owned();
+        }
         shot.size = size;
         let mut timing = None;
         let shown = if next.is_none() {
@@ -969,6 +1018,12 @@ impl<G: Game> Screen<G> {
             self.host.session.motion_history.presented();
         } else {
             self.host.session.motion_history.missed();
+        }
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if question.is_some()
+            && let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
+        {
+            chat.presented();
         }
         if let (Some(log), Some(cpu)) = (&mut self.frame_log, timing) {
             log.presented(
