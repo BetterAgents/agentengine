@@ -352,6 +352,9 @@ pub struct Environment {
     pub mirror_layers: Option<u32>,
     /// Moving boxes in the light of the probes. An empty list keeps their pipelines ready.
     pub blockers: Option<Arc<Vec<Blocker>>>,
+    /// Optional association from a light blocker's key to its visible panel. While a streamed
+    /// cell waits, these boxes follow the draw list. Unattached boxes always follow the view.
+    pub blocker_panels: Option<Arc<std::collections::HashMap<u64, crate::NodeId>>>,
     /// Uses of ray queries on devices that have them.
     pub rays: Option<Rays>,
     /// Reconstruction from successive pictures, only in the player's window.
@@ -415,6 +418,7 @@ impl Default for Environment {
             mirrors: None,
             mirror_layers: None,
             blockers: None,
+            blocker_panels: None,
             rays: None,
             temporal: None,
             vectors: None,
