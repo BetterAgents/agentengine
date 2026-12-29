@@ -182,11 +182,18 @@ fn separate_recordings_cannot_change_each_others_light() -> Result<()> {
     let mut r = renderer(&gpu, 4)?;
     r.load(&gpu, &hall.scene, &hall.view)?;
     r.finish_loading();
+    // No wait or read-back between submissions. The second one can use the first cube.
+    let _in_flight = r.draw(&gpu, &mut graph, &hall.scene, &hall.view)?;
+    assert_eq!(r.mirrors().unwrap().lit, 1);
     let bright = hall.draw(&gpu, &mut graph, &mut r)?;
+    assert_eq!(r.mirrors().unwrap().lit, 0);
+    marked(&bright);
     hall.switch(0.);
     r.record(&gpu, &mut graph, &hall.scene, &hall.view)?;
+    graph.insert(&gpu, gpu.device.create_command_encoder(&Default::default()).finish());
     graph.begin(&gpu);
     assert!(dark(&hall.draw(&gpu, &mut graph, &mut r)?));
+    assert_eq!(r.mirrors().unwrap().lit, 1);
     hall.switch(2.);
     r.record(&gpu, &mut graph, &hall.scene, &hall.view)?;
     let first = r.output()?;

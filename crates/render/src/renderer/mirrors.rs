@@ -10,18 +10,12 @@ use crate::{
     Mirrors, RoomMirror, Scene, View,
     pose::{Bounds, sub},
 };
-use agentengine_gpu::{initialized, wgpu::*};
+use agentengine_gpu::{Submission, initialized, wgpu::*};
 use bytemuck::{Pod, Zeroable};
 pub(super) use cache::Cache;
 use cache::{Bake, From, tools};
 use light::Job;
-use std::{
-    borrow::Cow,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{borrow::Cow, sync::OnceLock};
 pub(super) use tools::Tools;
 
 const SIDE: u32 = 128;
@@ -133,21 +127,17 @@ struct Stamp {
     sky: f32,
 }
 
-struct Layer {
-    stamp: Stamp,
-    done: Arc<AtomicBool>,
-}
-
 struct Draw {
     light: BindGroup,
     blur: Vec<BindGroup>,
-    done: Arc<AtomicBool>,
+    layer: usize,
 }
 
 pub(super) struct Picture {
     rooms: Rooms,
-    layers: Vec<Option<Layer>>,
+    layers: Vec<Option<Stamp>>,
     pending: Vec<Draw>,
+    submission: OnceLock<Submission>,
     light: ComputePipeline,
     blur: ComputePipeline,
     probes: BindGroup,
@@ -207,6 +197,7 @@ impl Picture {
             rooms: Rooms::default(),
             layers: (0..count).map(|_| None).collect(),
             pending: vec![],
+            submission: OnceLock::new(),
             light: tools.light.clone(),
             blur: tools.blur.clone(),
             probes: Self::probes(pass, &tools.light),
@@ -214,8 +205,19 @@ impl Picture {
         }
     }
 
+    fn begin(&mut self) {
+        // Queue order suffices even while the GPU is still drawing. After an abandoned
+        // or failed submission, only the layers that would have changed are in doubt.
+        if !self.submission.take().is_some_and(|s| s.submitted()) {
+            for draw in &self.pending {
+                self.layers[draw.layer] = None;
+            }
+        }
+        self.pending.clear();
+    }
+
     fn prepare(&mut self, from: &From, bake: &Bake, job: &Job, layer: usize, stamp: Stamp) -> Result<()> {
-        if self.layers[layer].as_ref().is_some_and(|old| old.stamp == stamp && old.done.load(Ordering::Acquire)) {
+        if self.layers[layer].as_ref() == Some(&stamp) {
             return Ok(());
         }
         let pass = from.pass;
@@ -258,9 +260,8 @@ impl Picture {
                 })
             })
             .collect();
-        let done = Arc::new(AtomicBool::new(false));
-        self.layers[layer] = Some(Layer { stamp, done: done.clone() });
-        self.pending.push(Draw { light, blur, done });
+        self.layers[layer] = Some(stamp);
+        self.pending.push(Draw { light, blur, layer });
         Ok(())
     }
 }
@@ -293,7 +294,7 @@ impl ScenePass {
             Some(old) if old.layers.len() == count => old,
             _ => Box::new(Picture::new(gpu, self, tools(cache)?, count)),
         };
-        picture.pending.clear();
+        picture.begin();
         if !selected.is_empty() {
             let from = From { gpu, scene, view, pass: self, store };
             let saved = rooms.get_or_insert_with(Default::default);
@@ -342,6 +343,7 @@ impl ScenePass {
 
     pub(super) fn step_mirrors(&self, graph: &mut Graph) {
         let Some(picture) = self.mirrors.as_ref().filter(|p| !p.pending.is_empty()) else { return };
+        picture.submission.get_or_init(|| graph.submission());
         let mut step = graph.compute("room mirrors");
         step.set_pipeline(&picture.light);
         step.set_bind_group(2, &picture.probes, &[]);
@@ -356,13 +358,6 @@ impl ScenePass {
                 step.set_bind_group(0, group, &[]);
                 step.dispatch_workgroups(side, side, 6);
             }
-        }
-        drop(step);
-        // A recording can be discarded. Until its work is known to be done the
-        // next use must fill the cube again, even if the lights are unchanged.
-        for draw in &picture.pending {
-            let done = draw.done.clone();
-            graph.encoder.on_submitted_work_done(move || done.store(true, Ordering::Release));
         }
     }
 }
