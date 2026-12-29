@@ -113,8 +113,10 @@ fn what_has_no_room_is_off_alone_and_the_page_says_so() -> Result<()> {
 
     let cause = "`lamps` has no room for its surfaces `b`, `c`, `d`, `e`, `f`, `g`, `lava`, so they show a plain color";
     let fix = "switch off a mod with surfaces: `rocks` has 1)";
+    // The scene names one of them, and still it is told once.
     let told = play.log();
-    assert!(told.iter().any(|line| line.contains(cause) && line.contains(fix)), "{told:?}");
+    let lines: Vec<_> = told.iter().filter(|line| line.contains("no room")).collect();
+    assert!(matches!(lines[..], [line] if line.contains(cause) && line.contains(fix)), "{told:?}");
     let faults = |play: &Play<Sample>| {
         let all = play.host.session.mods.borrow_mut().list();
         all.into_iter().map(|one| (one.name, one.fault)).collect::<BTreeMap<_, _>>()
