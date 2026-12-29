@@ -229,6 +229,17 @@ impl<G: Multiplayer> Authority<G> {
 
     /// Reliable changes and independent absolute samples for just one admitted peer.
     pub fn outgoing(&mut self, session: &Session<G>, id: PeerId, baseline: bool) -> Result<Outgoing> {
+        self.outgoing_behind(session, id, baseline, 0)
+    }
+    /// The same behind `waiting` bytes of datagrams that the link has yet to send. They only decide
+    /// how many roots are sampled.
+    pub fn outgoing_behind(
+        &mut self,
+        session: &Session<G>,
+        id: PeerId,
+        baseline: bool,
+        waiting: usize,
+    ) -> Result<Outgoing> {
         let peer = self.players.get_mut(&id).ok_or_else(|| absent(id))?;
         let view = &mut peer.projection;
         let game = &session.state.game;
@@ -278,7 +289,7 @@ impl<G: Multiplayer> Authority<G> {
             out.datagrams.push(packet);
         }
         if !baseline && sample_now {
-            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick)? {
+            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick, waiting)? {
                 out.datagrams.push(encode(SAMPLE, session.tick, &Sample { revision: view.revision, bytes })?);
             }
         }
@@ -393,6 +404,7 @@ impl<G: Multiplayer> Client<G> {
         self.history = History::new(self.grant);
         self.replica.cuts = self.replica.local.values().copied().collect();
         session.places.cut(&self.replica.cuts);
+        session.motion_history.cut(&self.replica.cuts);
         for &e in &self.replica.cuts {
             session.past.forget(e);
             self.vis.forget(e);

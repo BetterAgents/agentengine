@@ -117,6 +117,9 @@ pub struct Model {
     /// There is a stream of joints and weights.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bends: bool,
+    /// Some vertex hangs on more than four joints. The strongest eight have a stream of their own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub eight_joints: bool,
     /// How many vertex offsets of morph targets there are.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offsets: u32,
@@ -168,16 +171,21 @@ impl Model {
         &self.data[self.ranges()[5].clone()]
     }
 
-    /// Six `f32` per offset of a morph target: position, then normal.
-    pub fn offset_data(&self) -> &[u8] {
+    /// Eight joints as `u16` and eight weights as `unorm16` per vertex, or empty.
+    pub(crate) fn influence8_data(&self) -> &[u8] {
         &self.data[self.ranges()[6].clone()]
     }
 
-    pub(crate) fn key_data(&self) -> &[u8] {
+    /// Six `f32` per offset of a morph target: position, then normal.
+    pub fn offset_data(&self) -> &[u8] {
         &self.data[self.ranges()[7].clone()]
     }
 
-    fn ranges(&self) -> [Range<usize>; 8] {
+    pub(crate) fn key_data(&self) -> &[u8] {
+        &self.data[self.ranges()[8].clone()]
+    }
+
+    fn ranges(&self) -> [Range<usize>; 9] {
         let vertices = self.vertices as usize;
         let mut start = 0;
         let tangent = if self.tangents { 4 } else { 0 };
@@ -189,6 +197,7 @@ impl Model {
             self.attribute_stride() * vertices,
             index,
             if self.bends { 16 * vertices } else { 0 },
+            if self.eight_joints { 32 * vertices } else { 0 },
             24 * self.offsets as usize,
             4 * self.keys as usize,
         ];
@@ -293,8 +302,8 @@ impl Model {
 
     fn check(&self) -> Result<()> {
         let bad = |what: String| Err(Fault::new(what).fix("export the model again"));
-        if self.ranges()[7].end != self.data.len() {
-            return bad(format!("{} bytes of vertices instead of {}", self.data.len(), self.ranges()[7].end));
+        if self.ranges()[8].end != self.data.len() {
+            return bad(format!("{} bytes of vertices instead of {}", self.data.len(), self.ranges()[8].end));
         }
         for (&id, &bounds) in &self.blockers {
             if !bounds.is_finite()

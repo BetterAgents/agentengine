@@ -103,6 +103,43 @@ async fn plain_rooms_keep_speech_out_of_the_game_even_in_a_voice_build() -> Resu
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_send_queue_loses_its_front_and_the_pipe_tells_what_waits()
+-> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // One runtime for both ends: QUIC sends nothing between two awaits.
+    let buffer = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(GAME_SEND).build();
+    let guest = Route::local().builder()?.bind().await?;
+    let host = Route::local().builder()?.transport_config(buffer).bind().await?;
+    let (outgoing, incoming) = timeout(HANDSHAKE, async {
+        tokio::join!(host.connect(guest.addr(), PROTOCOL), async { guest.accept().await.unwrap().await })
+    })
+    .await?;
+    let (conn, receiver) = (outgoing?, incoming?);
+    let (tx, rx) = conn.open_bi().await?;
+    let mut pipe = Pipe::open(conn, tx, rx, true, Chat::Off);
+    assert_eq!(pipe.waiting(), 0);
+    // Two samples of a view, a checkpoint and eight packets of roots.
+    let packet = |n: u8| vec![n; if n % 10 < 2 { 50 } else { DATAGRAM }];
+    for n in 10..20 {
+        pipe.datagram(packet(n))?;
+    }
+    assert_eq!(pipe.waiting(), 8100);
+    for n in 20..30 {
+        pipe.datagram(packet(n))?;
+    }
+    // The view and the checkpoint of the first one go before any of its roots.
+    let left: Vec<u8> = (13..30).collect();
+    assert_eq!(pipe.waiting(), left.iter().map(|&n| packet(n).len()).sum::<usize>());
+    for n in left {
+        assert_eq!(timeout(HANDSHAKE, receiver.read_datagram()).await??.as_ref(), packet(n));
+    }
+    assert_eq!(pipe.waiting(), 0);
+    drop(pipe);
+    guest.close().await;
+    host.close().await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn mismatches_and_spent_invitations_do_not_create_members() -> Result {
     let mut host = Node::listen(Route::local(), identity())?;
@@ -1145,12 +1182,12 @@ mod chat {
             let sent = conn.stats().frame_tx.datagram;
             pipe.datagram(first.clone())?;
             let accepted = (0..512).filter(|_| speech.send(&voice)).count();
-            let reserved = if capacity == 16_000 { 10 * (DATAGRAM + descriptor) } else { 16_000 };
+            let reserved = if capacity == 16_000 { 11 * (DATAGRAM + descriptor) } else { 16_000 };
             let expected = (capacity - first.len() - descriptor - reserved) / (voice.len() + descriptor);
             assert_eq!(accepted, expected);
             assert!(accepted > 0 && accepted < 512);
             let count = reserved / (DATAGRAM + descriptor);
-            assert!(count >= 10);
+            assert!(count >= 11);
             for _ in 0..count {
                 pipe.datagram(snapshot.clone())?;
             }
@@ -1163,6 +1200,7 @@ mod chat {
             assert_eq!(conn.stats().frame_tx.datagram, sent);
             let queued = empty - conn.datagram_send_buffer_space();
             assert_eq!(queued, first.len() + accepted * voice.len() + count * DATAGRAM + tail.len());
+            assert_eq!(pipe.waiting(), queued);
 
             // Resume the driver and check what really crossed the connection.
             let (mut starts, mut snapshots, mut tails) = (0, 0, 0);

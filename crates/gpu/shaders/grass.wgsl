@@ -292,9 +292,7 @@ fn sun_here() -> f32 {
         }
     }
     if SMOKE {
-        seen *= sun_through(VERTEX);
-    } else if COVER {
-        seen *= sun_through(VERTEX);
+        seen *= smoke_through(VERTEX);
     }
     seen = mix(seen, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, seen, frame.shadow_opacity);
@@ -330,6 +328,11 @@ fn grass_surface(shine: f32) -> SurfaceLight {
     }
     var sun: Lit;
     var daylight = frame.fill_color * sun_here();
+    if COVER {
+        if fill_is_sun() {
+            daylight *= cover_through(VERTEX);
+        }
+    }
     if AIR != 0u {
         daylight *= mist_through(VERTEX);
     }

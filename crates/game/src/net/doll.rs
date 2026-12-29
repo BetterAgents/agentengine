@@ -83,8 +83,8 @@ pub(super) struct Sent {
     limbs: (Entity, Entity),
     safe: u64,
     latest: u64,
-    /// The last sample that had its pose.
-    pub sampled: Tick,
+    /// The last sample in which its pose had a turn.
+    pub turn: Tick,
 }
 
 /// Read once after each step. One root shows one body.
@@ -161,7 +161,7 @@ impl Body {
         for &turn in &self.pose.turns {
             pack(turn, RESTING).write(&mut out)?;
         }
-        let now = Sent { limbs: self.limbs, safe: self.moves, latest: self.moves, sampled: Tick(0) };
+        let now = Sent { limbs: self.limbs, safe: self.moves, latest: self.moves, turn: Tick(0) };
         Ok(Some((out, now, sent.is_none())))
     }
 
@@ -185,7 +185,7 @@ impl Body {
         if used > 0 {
             out.push(word as u8);
         }
-        Ok(Some((out, Sent { latest: self.moves, sampled: tick, ..sent })))
+        Ok(Some((out, Sent { latest: self.moves, turn: tick, ..sent })))
     }
 }
 

@@ -77,6 +77,11 @@ fn water_focus(bed: vec3f, uv: vec2f, size: f32, trans: vec3f) -> f32 {
         strength *= sun_shadow(normal);
         VERTEX = surface;
     }
+    if COVER {
+        if fill_is_sun() {
+            strength *= cover_through(bed);
+        }
+    }
     if AIR != 0u {
         strength *= mist_through(bed);
     }

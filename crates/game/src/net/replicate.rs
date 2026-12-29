@@ -206,6 +206,10 @@ impl Projection {
 
     /// Pack complete objects. Reserve the first bytes for the owner's roots and rotate the rest
     /// by the last tick on which they fit. No delta depends on a lost packet.
+    /// A link that still has `waiting` bytes to send gets fewer packets, or its full queue would push
+    /// out the oldest, which are always the view, the motor and the owner's roots. The packets with
+    /// the owner's roots, or else the first one, always go. What waits counts twice, so that on a
+    /// thin link a new sample soon gets its turn and speech finds space as well.
     pub fn samples<G: Multiplayer>(
         &mut self,
         objects: &Objects,
@@ -213,39 +217,50 @@ impl Projection {
         plan: &Plan<G>,
         peer: PeerId,
         tick: Tick,
+        waiting: usize,
     ) -> Result<Vec<Vec<u8>>> {
         const BYTES: usize = agentengine_net::DATAGRAM - 18; // version, kind, tick, revision
         const PACKETS: usize = 8;
-        // What the poses of all figures that are down can take of one sample, for which there is a packet more.
-        // If they need more, each gets its pose less often, and no root waits for them.
+        // What the poses of figures that are down can take of one sample, for which there is a packet more.
         const POSES: usize = BYTES;
+        let behind = 2 * waiting / agentengine_net::DATAGRAM;
         let mut result = Vec::new();
         let Some(world) = game.world() else { return Ok(result) };
+        // Poses take turns. Those of the owner's figures go first. The others get less room on a link that is behind,
+        // but one of them always goes. A root with a pose goes before those that only have a place.
+        let mut down: Vec<_> = self
+            .names
+            .iter()
+            .filter_map(|(entity, &id)| {
+                let (body, sent) = (objects.down.get(entity)?, *self.down.get(&id)?);
+                Some((self.sent[&id].owner != peer, sent.turn, id, body, sent))
+            })
+            .collect();
+        down.sort_by_key(|&(other, turn, id, ..)| (other, turn, id));
+        let (mut poses, mut used, mut one) = (BTreeMap::new(), 0, false);
+        for (other, _, id, body, sent) in down {
+            let Some(pose) = body.sample(sent, tick)? else { continue };
+            let room = if other { POSES * PACKETS.saturating_sub(behind) / PACKETS } else { POSES };
+            used += 3 + pose.0.len();
+            if used > room && (one || !other) {
+                break;
+            }
+            one |= other;
+            poses.insert(id, pose);
+        }
+        let packets = PACKETS + usize::from(!poses.is_empty());
+        let most = packets.saturating_sub(behind);
         let mut order: Vec<_> = self
             .names
             .iter()
             .map(|(&e, &id)| {
                 let sent = &self.sent[&id];
-                (sent.owner != peer, sent.sampled, id, e)
+                (sent.owner != peer, !poses.contains_key(&id), sent.sampled, id, e)
             })
             .collect();
         order.sort_unstable();
-        let mut down: Vec<_> = self
-            .names
-            .iter()
-            .filter_map(|(entity, id)| Some((*id, objects.down.get(entity)?, *self.down.get(id)?)))
-            .collect();
-        down.sort_by_key(|(id, _, sent)| (sent.sampled, *id));
-        let (mut poses, mut left) = (BTreeMap::new(), POSES);
-        for (id, body, sent) in down {
-            let Some(pose) = body.sample(sent, tick)? else { continue };
-            let Some(rest) = left.checked_sub(3 + pose.0.len()) else { break };
-            left = rest;
-            poses.insert(id, pose);
-        }
-        let packets = PACKETS + usize::from(!poses.is_empty());
         let mut packet = Vec::new();
-        for (_, _, id, entity) in order {
+        for (other, _, _, id, entity) in order {
             let kind = &plan.kinds[objects.roots[&entity].kind as usize];
             let mut bytes = Vec::new();
             for (index, field) in kind.fields.iter().enumerate() {
@@ -255,8 +270,13 @@ impl Projection {
                 (index as u8).write(&mut bytes)?;
                 put(&mut bytes, &(field.encode)(world, entity, &self.names)?)?;
             }
-            // A root whose fields fill a packet has to wait for the pose in which its figure comes to rest.
-            let pose = poses.remove(&id).filter(|(pose, _)| 13 + bytes.len() + pose.len() <= BYTES);
+            let mut pose = poses.remove(&id);
+            // A root whose fields fill a packet has to wait for the pose in which its figure comes to rest. That pose
+            // is not sent, but it has had its turn, or it would stand in the way of all others.
+            if pose.as_ref().is_some_and(|(pose, _)| 13 + bytes.len() + pose.len() > BYTES) {
+                pose = None;
+                self.down.get_mut(&id).expect("chosen").turn = tick;
+            }
             if let Some((pose, _)) = &pose {
                 doll::FIELD.write(&mut bytes)?;
                 put(&mut bytes, pose)?;
@@ -271,7 +291,7 @@ impl Projection {
             }
             if packet.len() + size > BYTES {
                 result.push(std::mem::take(&mut packet));
-                if result.len() >= packets {
+                if result.len() >= packets || other && result.len() >= most {
                     return Ok(result);
                 }
             }
@@ -480,6 +500,7 @@ impl Replica {
             .ok_or_else(|| Fault::new("a network guest has no mutable world").fix("implement Game::world_mut"))? =
             world;
         session.places.cut(&cuts);
+        session.motion_history.cut(&cuts);
         for &e in &cuts {
             session.past.forget(e);
         }

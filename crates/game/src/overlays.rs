@@ -3,6 +3,7 @@ use crate::{Marks, places::Places, stage::Stage};
 use agentengine_world::World;
 
 mod blockers;
+pub(crate) mod cover;
 mod mirrors;
 pub(crate) mod motion;
 mod polish;

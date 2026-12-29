@@ -1,5 +1,9 @@
 use super::*;
 use crate::base::Base;
+#[cfg(feature = "voice")]
+mod voice;
+#[cfg(feature = "voice")]
+use voice::Listening;
 
 /// Opening a guest. Poll from the lobby. Dropping this cancels the join, including a provisional slot.
 pub struct Joining<G: Multiplayer> {
@@ -10,13 +14,29 @@ pub struct Joining<G: Multiplayer> {
     pipe: Option<Pipe>,
     staged: Option<(u32, Client<G>, Session<G>)>,
     since: Instant,
+    #[cfg(feature = "voice")]
+    profile: Option<Result<profile::Profile>>,
 }
 impl<G: Multiplayer> Joining<G> {
-    pub(super) fn new(folder: &std::path::Path, scene: Option<&str>, route: Route, pass: &Invitation) -> Result<Self> {
-        let identity::Setup { base, content, .. } = identity::open::<G>(folder)?;
+    pub(super) fn new(
+        folder: &std::path::Path,
+        scene: Option<&str>,
+        route: Route,
+        pass: &Invitation,
+        #[cfg(feature = "voice")] player: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let identity::Setup { base, content, settings: _settings } = identity::open::<G>(folder)?;
         let plan = Plan::<G>::of()?;
         let identity = identity::of(scene, &plan, content);
+        #[cfg(not(feature = "voice"))]
         let node = Node::join(route, identity, pass)?;
+        #[cfg(feature = "voice")]
+        let (node, profile) = if _settings.voice.on {
+            let (profile, seed) = profile::Profile::enter(G::NAME, folder, player)?;
+            (Node::join_voice(route, identity, pass, Some(seed))?, Some(profile))
+        } else {
+            (Node::join(route, identity, pass)?, None)
+        };
         Ok(Self {
             node: Some(node),
             scene: scene.map(str::to_owned),
@@ -25,6 +45,8 @@ impl<G: Multiplayer> Joining<G> {
             pipe: None,
             staged: None,
             since: Instant::now(),
+            #[cfg(feature = "voice")]
+            profile,
         })
     }
     /// Returns a room exactly once, after the host has confirmed the same baseline.
@@ -79,6 +101,11 @@ impl<G: Multiplayer> Joining<G> {
             }
             let (_, mut client, session) = self.staged.take().ok_or_else(malformed)?;
             client.timing = Timing::with_lead(lead);
+            #[cfg(feature = "voice")]
+            let voice = self
+                .profile
+                .take()
+                .map(|profile| Box::new(Listening::new(client.id, &session.settings.voice, profile, pipe.voice())));
             let guest = Guest {
                 pipe: self.pipe.take().ok_or_else(malformed)?,
                 plan: self.plan.take().ok_or_else(malformed)?,
@@ -89,6 +116,8 @@ impl<G: Multiplayer> Joining<G> {
                 elapsed: 0,
                 heard: Instant::now(),
                 resets: 0,
+                #[cfg(feature = "voice")]
+                voice,
             };
             let live = Connection::new(self.node.take().ok_or_else(malformed)?, Role::Guest(Box::new(guest)));
             return Ok(Some(Room { host: Host::new(session), connection: live }));
@@ -98,6 +127,8 @@ impl<G: Multiplayer> Joining<G> {
 }
 
 pub(super) struct Guest<G: Multiplayer> {
+    #[cfg(feature = "voice")]
+    pub(super) voice: Option<Box<Listening>>,
     pub pipe: Pipe,
     pub plan: Plan<G>,
     pub client: Client<G>,
@@ -126,17 +157,24 @@ fn samples(next: u64, confirmed: u64, wanted: u64, adjust: bool) -> u64 {
 }
 
 impl<G: Multiplayer> Guest<G> {
-    fn roster(&mut self, mut bytes: &[u8], log: &mut Events) -> Result {
+    fn roster(&mut self, mut bytes: &[u8], log: &mut Events, #[cfg(feature = "voice")] session: &Session<G>) -> Result {
         let count = usize::from(u8::read(&mut bytes)?);
         if count > PLAYERS {
             return Err(malformed());
         }
         let next = (0..count).map(|_| PeerId::read(&mut bytes)).collect::<Result<Vec<_>>>()?;
-        if !bytes.is_empty()
-            || !next.contains(&self.client.id)
-            || next.contains(&0)
-            || next.windows(2).any(|w| w[0] >= w[1])
-        {
+        if !next.contains(&self.client.id) || next.contains(&0) || next.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(malformed());
+        }
+        #[cfg(feature = "voice")]
+        if let Some(voice) = &mut self.voice {
+            let roster = agentengine_net::peer::VoiceRoster::read(&mut bytes)?;
+            if !bytes.is_empty() || !roster.matches(&next) {
+                return Err(malformed());
+            }
+            voice.install(&mut self.pipe, roster, session)?;
+        }
+        if !bytes.is_empty() {
             return Err(malformed());
         }
         for &id in &self.roster {
@@ -160,8 +198,18 @@ impl<G: Multiplayer> Guest<G> {
         self.client.begin(session);
         for _ in 0..messages::LIMIT {
             let Some(packet) = self.pipe.read_control() else { break };
+            #[cfg(feature = "voice")]
+            if packet.first() == Some(&agentengine_net::VOICE) {
+                self.voice.as_mut().ok_or_else(malformed)?.reply(&self.pipe, &packet)?;
+                continue;
+            }
             if packet.first() == Some(&ROSTER) {
-                self.roster(&packet[1..], log)?;
+                self.roster(
+                    &packet[1..],
+                    log,
+                    #[cfg(feature = "voice")]
+                    session,
+                )?;
             } else {
                 self.client.control(session, &self.plan, &packet)?;
             }
@@ -191,7 +239,13 @@ impl<G: Multiplayer> Guest<G> {
         }
         self.elapsed += 1;
         let estimate = confirmed + delay;
-        self.client.finish(session, &self.plan, Tick(estimate), delay)
+        self.client.finish(session, &self.plan, Tick(estimate), delay)?;
+        #[cfg(feature = "voice")]
+        if let Some(voice) = &mut self.voice {
+            voice.local.update(session);
+            voice.preferences(&mut self.pipe)?;
+        }
+        Ok(())
     }
     pub fn request<T: Wire>(&mut self, value: T) -> Result<u64> {
         self.client.requests.send(&self.plan, self.client.grant, &value, |bytes| self.pipe.control(bytes))

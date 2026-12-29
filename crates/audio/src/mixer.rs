@@ -3,6 +3,7 @@ use crate::{
     air::{Falloff, Shared},
     db_to_linear,
     dsp::{Coeff, Filter},
+    live::Request,
     respond::Unit,
     source::{Cursor, OFFLINE_BLOCK},
     tap::Monitor,
@@ -709,7 +710,7 @@ impl Voice {
             return false;
         }
         if self.paused && self.gain.left == 0 {
-            self.begin_live(true);
+            self.begin_live(true, None);
             if self.source.live_drained() {
                 return false;
             }
@@ -836,6 +837,7 @@ pub struct Mixer {
     rooms: Box<[Slot; ROOMS]>,
     /// What the whole is turned down by, as long as it is louder than a loudspeaker can be.
     held: f32,
+    request: Request,
 }
 /// Seconds in which most of that comes back.
 const RECOVERS: f32 = 0.2;
@@ -866,6 +868,7 @@ impl Mixer {
                 buses: (0..BUSES).map(|_| Channel::default()).collect(),
                 rooms: Box::default(),
                 held: 1.,
+                request: Request::default(),
             },
         )
     }
@@ -896,8 +899,7 @@ impl Mixer {
                 }
                 if self.voices.len() == VOICES {
                     // Nobody starts music, a hum or a live voice again, so a sound that ends anyway gives way first.
-                    let oldest = |gives: fn(&Voice) -> bool| self.voices.iter().position(|v| gives(v));
-                    let least = oldest(|v| v.stopping).or_else(|| oldest(|v| !v.source.endless()));
+                    let least = (0..VOICES).min_by_key(|&i| self.voices[i].left(self.rate));
                     self.retire(least.unwrap_or(0));
                 }
                 self.voices.push(voice);
@@ -920,7 +922,7 @@ impl Mixer {
                     if v.player.id == id && !v.stopping {
                         if v.paused && !paused {
                             // Include input queued after the last paused block.
-                            v.begin_live(true);
+                            v.begin_live(true, None);
                         }
                         v.paused = paused;
                         if paused {
@@ -976,6 +978,7 @@ impl Mixer {
             return;
         }
         self.monitor.set_rate(self.rate);
+        self.request = Request::default();
         for voice in self.voices.iter_mut().filter(|v| v.arrival_fade) {
             for ramp in [&mut voice.gain, &mut voice.sent] {
                 if ramp.left != 0 {
@@ -989,7 +992,7 @@ impl Mixer {
         self.sync_rate();
         // 128 frames at the highest supported ratio fit the decode ring.
         for block in output.chunks_mut(OFFLINE_BLOCK) {
-            self.schedule(block.len());
+            self.schedule(block.len(), Request::default());
             for voice in &mut self.voices {
                 voice.prefetch(block.len(), self.rate);
             }
@@ -999,11 +1002,28 @@ impl Mixer {
     /// Bounded callback work. All queues, voices, filters and bus storage
     /// are provisioned off this thread, including places to return dead voices.
     pub fn mix(&mut self, output: &mut [Frame]) {
+        let n = output.len();
+        self.mix_part(output, n);
+    }
+
+    /// A device callback may be split into several scratch buffers. A
+    /// paced live input needs the remaining device request, including the
+    /// other buffers, even though scheduling still uses one block at a time.
+    pub(crate) fn mix_part(&mut self, output: &mut [Frame], remaining: usize) {
         self.sync_rate();
-        for block in output.chunks_mut(BLOCK) {
-            self.schedule(block.len());
-            self.render(block);
+        if self.request.remaining != remaining {
+            self.request.begin(remaining, self.rate);
         }
+        for block in output.chunks_mut(BLOCK) {
+            self.schedule(block.len(), self.request);
+            self.render(block);
+            self.request.remaining -= block.len();
+        }
+    }
+
+    /// The next device has callbacks of its own.
+    pub(crate) fn leave_device(&mut self) {
+        self.request = Request::default();
     }
 
     pub(crate) fn measured(&self, frames: usize, seconds: f32) {
@@ -1011,10 +1031,10 @@ impl Mixer {
     }
 
     /// Capture one pitch per voice before either prefetch or moment prediction.
-    fn schedule(&mut self, n: usize) {
+    fn schedule(&mut self, n: usize, request: Request) {
         self.commands();
         for voice in &mut self.voices {
-            voice.listen();
+            voice.listen(request, self.rate);
         }
         for index in 0..self.voices.len() {
             let voice = &self.voices[index];

@@ -8,6 +8,8 @@ use agentengine_audio::Air;
 use agentengine_core::{Aabb, Vec3};
 use agentengine_world::Entity;
 pub use doors::Doors;
+#[cfg(feature = "voice")]
+pub(super) use paths::Listener;
 pub(super) use paths::Paths;
 pub use paths::{Shared, Track};
 

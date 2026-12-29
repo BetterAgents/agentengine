@@ -332,16 +332,26 @@ fn the_largest_figure_stays_below_two_kilobytes_in_every_second_of_a_fall() -> R
     Ok(())
 }
 
-/// The poses of all figures share one packet a sample. More of them come later, and every root as often as before.
+/// A hundred roots and the falls of some, the first of them that of the guest. More falls than fit come later. On a link
+/// that is behind there is one packet a sample: the own root and its fall are always in it, and the others take turns.
 #[test]
-fn many_falls_get_coarser_and_no_root_waits_for_them() -> Result {
+fn many_falls_get_coarser_and_neither_a_root_nor_the_own_fall_waits_for_them() -> Result {
     const ROOTS: usize = 100;
-    const TICKS: u64 = 120;
     let dir = folder(GRAPH)?;
-    for falls in [0, 1, 5, 10, 30] {
+    // Falls, bytes that wait, and the most ticks between two poses of another figure and between two places of a root.
+    for (falls, waiting, coarse, late) in [
+        (0, 0, 0, 3),
+        (0, 4000, 0, 18),
+        (1, 0, 0, 3),
+        (5, 0, 3, 3),
+        (10, 0, 3, 3),
+        (30, 0, 9, 3),
+        (10, 2000, 9, 6),
+        (10, 4000, 27, 24),
+    ] {
         let mut host = Play::<Stage>::in_folder(dir.path(), 7, None)?.still();
         let stage = host.game_mut();
-        let mut figures = Vec::new();
+        let mut figures = vec![stage.figure()];
         for _ in 1..ROOTS {
             let (root, figure) = (stage.world.spawn_unnamed(), stage.world.spawn_unnamed());
             stage.world.with(root, Pawn).with(root, Transform::default()).with(figure, Transform::default());
@@ -352,9 +362,11 @@ fn many_falls_get_coarser_and_no_root_waits_for_them() -> Result {
         let mut room = Authority::new(&host.host.session)?;
         room.admit(2, Tick(1))?;
         room.outgoing(&host.host.session, 2, true)?;
-        let (mut reliable, mut moving, mut longest) = (0, 0, 0);
-        let mut last = BTreeMap::new();
-        for tick in 1..=TICKS {
+        let own = room.objects.id(host.game().root()).unwrap();
+        let (mut reliable, mut moving) = (0, 0);
+        // The last tick and the longest gap, for the pose and the place of each root.
+        let mut gaps = [BTreeMap::new(), BTreeMap::new()];
+        for tick in 1..=240 {
             for &figure in &figures {
                 match tick {
                     1 => host.game_mut().drop(figure, 9, LIMBS),
@@ -363,27 +375,34 @@ fn many_falls_get_coarser_and_no_root_waits_for_them() -> Result {
             }
             host.host.session.tick = Tick(tick);
             room.objects.sync(host.game(), &room.plan, &host.host.session.base().library)?;
-            let out = room.outgoing(&host.host.session, 2, false)?;
+            let out = room.outgoing_behind(&host.host.session, 2, false, waiting)?;
             reliable += out.reliable.iter().map(|frame| 4 + frame.len()).sum::<usize>();
-            let mut roots = 0;
             for packet in out.datagrams.iter().filter(|packet| packet[1] == crate::net::room::SAMPLE) {
                 let mut bytes = &packet[18..];
                 while !bytes.is_empty() {
                     let id = u64::read(&mut bytes)?;
-                    let sample = get(&mut bytes)?;
-                    roots += 1;
                     // The place of a root needs 44 bytes.
-                    if sample.len() > 44 {
-                        moving += sample.len() - 44;
-                        longest = longest.max(tick - last.insert(id, tick).unwrap_or(1));
+                    let pose = get(&mut bytes)?.len() - 44;
+                    moving += pose;
+                    for gaps in &mut gaps[usize::from(pose == 0)..] {
+                        let (last, longest) = gaps.entry(id).or_insert((1, 0));
+                        (*longest, *last) = (tick.max(*last + *longest) - *last, tick);
                     }
                 }
             }
-            assert_eq!(roots, if tick % 3 == 0 { ROOTS } else { 0 }, "tick {tick}");
         }
-        eprintln!("{falls} falls: {reliable} B to begin, {} B/s, a pose at least every {longest} ticks", moving / 2);
-        assert_eq!(last.len(), falls);
-        assert!(moving / 2 <= 20 * agentengine_net::DATAGRAM && longest <= 3 * falls.div_ceil(11) as u64);
+        let [mut poses, mut places] = gaps.map(|gaps| {
+            gaps.into_iter().map(|(id, (last, longest))| (id, longest.max(240 - last))).collect::<BTreeMap<_, u64>>()
+        });
+        assert_eq!((poses.len(), places.len()), (falls, ROOTS));
+        assert!(poses.remove(&own).is_none_or(|gap| gap == 3) && places.remove(&own) == Some(3));
+        let most = |gaps: BTreeMap<_, u64>| gaps.into_values().max().unwrap_or(0);
+        let (pose, place) = (most(poses), most(places));
+        eprintln!(
+            "{falls} falls, {waiting} B wait: {reliable} B to begin, {} B/s, others: a pose every {pose} ticks, a place every {place}",
+            moving / 4
+        );
+        assert!(moving / 4 <= 20 * agentengine_net::DATAGRAM && pose <= coarse && place <= late);
     }
     Ok(())
 }
@@ -465,7 +484,7 @@ impl Pair {
     fn send(&mut self, tick: u64, cuts: &[Entity]) -> Result {
         self.control(tick, cuts)?;
         if tick.is_multiple_of(3) {
-            for bytes in self.view.samples(&self.objects, &self.host, &self.plan, 2, Tick(tick))? {
+            for bytes in self.view.samples(&self.objects, &self.host, &self.plan, 2, Tick(tick), 0)? {
                 let world = &mut self.guest.host.session.state.game.world;
                 assert!(self.replica.sample(world, &self.plan, Tick(tick), &bytes)?);
             }
@@ -707,7 +726,7 @@ fn a_broken_packet_changes_nothing() -> Result {
     pair.host.set(2.);
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
     assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[])?.is_none());
-    let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3))?.remove(0);
+    let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), 0)?.remove(0);
     let world = &mut pair.guest.host.session.state.game.world;
     for at in 0..sample.len() {
         assert!(pair.replica.sample(world, &pair.plan, Tick(3), &sample[..at]).is_err(), "{at}");
