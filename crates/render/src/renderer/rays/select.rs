@@ -2,7 +2,7 @@
 //! occlusion, assembly and LOD selection. Mirrors need things behind the eye.
 use super::{Batch, Materials, RayReport, paint::Palette};
 use crate::{
-    Content, Instance, Pose, Scene, Shadow,
+    Instance, Pose, Shadow,
     pose::{Bounds, V3, cross, dot, length, sub},
 };
 use std::cmp::Ordering;
@@ -29,14 +29,7 @@ fn trim(list: &mut Vec<Chosen>, limit: usize) {
     }
 }
 
-pub(super) fn near(
-    scene: &Scene,
-    batch: &Batch,
-    materials: &Materials,
-    eye: V3,
-    limit: usize,
-    report: &mut RayReport,
-) -> Vec<Chosen> {
+pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, report: &mut RayReport) -> Vec<Chosen> {
     let mut list = Vec::new();
     let mut count = 0;
     for (object, source) in batch.instances.iter().enumerate() {
@@ -88,12 +81,11 @@ pub(super) fn near(
             }
         };
         if let Some(slots) = &source.slots {
-            let Some(Content::Assembly(parts)) = scene.get(source.id).map(|n| &n.content) else { continue };
+            // The incoming scene may already have edited or removed this assembly.
+            let Some(copies) = batch.assemblies.ray_copies(source.id) else { continue };
             for &slot in slots.iter() {
-                if let Some(Some(part)) = parts.slots().get(slot as usize)
-                    && part.mesh.same(mesh)
-                {
-                    visit(part.instance, source.pose.mul(&part.instance.transform.into()));
+                if let Some(copy) = copies.get(slot as usize) {
+                    visit(copy, source.pose.mul(&copy.transform.into()));
                 }
             }
         } else if let Some(copies) = &source.multimesh {

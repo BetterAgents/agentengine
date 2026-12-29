@@ -63,7 +63,7 @@ impl Blocker {
 }
 
 impl Environment {
-    pub(super) fn check_blockers(&self) -> Result<()> {
+    pub(crate) fn check_blockers(&self) -> Result<()> {
         let Some(boxes) = &self.blockers else { return Ok(()) };
         if boxes.len() > Blocker::MAX {
             return Err(Fault::new(format!("{} light blockers in one view", boxes.len()))

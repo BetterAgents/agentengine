@@ -1,5 +1,5 @@
 //! Only geometry that the camera really draws can hide something else.
-use super::{Aabb, Form, Key, Kind, Library, Stage, World, render, scenery};
+use super::{Aabb, Entity, Form, Key, Kind, Library, Mesh, NodeId, Stage, World, render, scenery};
 
 pub(super) fn interior(key: &Key, mesh: &render::Mesh, library: &Library) -> Option<Aabb> {
     key.cell.as_ref()?;
@@ -28,6 +28,38 @@ pub(super) fn interior(key: &Key, mesh: &render::Mesh, library: &Library) -> Opt
 }
 
 impl Stage {
+    /// A marked collider can carry its mesh on a child. Look up just the
+    /// marked subtree, without walking the other copies in a mesh group.
+    pub(crate) fn light_panel(&self, world: &World, root: Entity) -> Option<NodeId> {
+        if !self.scene.has_cells() {
+            return None;
+        }
+        let mut children = Vec::new();
+        let mut next = Some(root);
+        while let Some(entity) = next {
+            if let Some(node) = self.figures.get(&entity).and_then(|one| one.node) {
+                return Some(node);
+            }
+            if world.has::<Mesh>(entity)
+                && let Some(Some(seen)) = self.seen.get(entity.index())
+                && seen.entity == entity
+                && let Some(node) = seen.parts.iter().find_map(|part| self.groups.get(part.group)?.node)
+            {
+                return Some(node);
+            }
+            children.extend(
+                world
+                    .children(entity)
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&child| !world.has::<crate::Hidden>(child) && !world.has::<crate::BlocksLight>(child)),
+            );
+            next = children.pop();
+        }
+        None
+    }
+
     pub(super) fn blockers(&self, world: &World) -> render::Blockers {
         let mut result = render::Blockers::default();
         for group in &self.groups {
