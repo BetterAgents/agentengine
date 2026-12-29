@@ -519,30 +519,34 @@ fn a_loaded_floor_shares_its_reflection_with_and_without_motion() -> Result<()> 
     let mut graph = Graph::new(&gpu, 0)?;
     let (scene, _, _) = floor()?;
     let empty = Scene::new();
-    let mut view = camera(true);
-    view.environment.vectors = Some(Default::default());
-    let mut sky = View::default();
-    sky.environment.vectors = Some(Default::default());
-    let quality = quality(1);
-    let mut r = Renderer::new(&gpu, "", quality)?;
-    let shaders = Shaders::default();
-    let scenes = vec![(&scene, &view), (&empty, &sky)];
-    r.preload_with(&gpu, &[Preload { shaders: &shaders, quality, scenes }])?;
-    r.load_cell_targets(&gpu, &view, false)?;
-    r.finish_loading();
-    let loaded = gpu.pipelines_made();
-    draw(&gpu, &mut graph, &mut r, &empty, &sky, false)?;
-    assert!(r.motion_report().is_some());
-    assert!(r.polish().is_none());
-    let first = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
-    assert!(r.motion_report().is_some());
-    assert_eq!(r.polish().unwrap().draws, 1);
-    view.environment.vectors = None;
-    let next = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
-    assert!(r.motion_report().is_none());
-    assert_eq!(r.polish().unwrap().draws, 1);
-    assert_eq!(changed(&first, &next), 0);
-    assert_eq!(gpu.pipelines_made(), loaded);
+    for samples in [1, 4] {
+        let mut view = camera(true);
+        view.environment.vectors = Some(Default::default());
+        let mut sky = View::default();
+        sky.environment.vectors = Some(Default::default());
+        let quality = quality(samples);
+        let mut r = Renderer::new(&gpu, "", quality)?;
+        let shaders = Shaders::default();
+        let scenes = vec![(&scene, &view), (&empty, &sky)];
+        r.preload_with(&gpu, &[Preload { shaders: &shaders, quality, scenes }])?;
+        r.load_cell_targets(&gpu, &view, false)?;
+        r.finish_loading();
+        let loaded = gpu.pipelines_made();
+        draw(&gpu, &mut graph, &mut r, &empty, &sky, false)?;
+        assert!(r.motion_report().is_some());
+        assert!(r.polish().is_none());
+        let first = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        assert_eq!(r.recorded_samples()?, samples);
+        assert!(r.motion_report().is_some());
+        assert_eq!(r.polish().unwrap().draws, 1);
+        view.environment.vectors = None;
+        let next = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        assert_eq!(r.recorded_samples()?, samples);
+        assert!(r.motion_report().is_none());
+        assert_eq!(r.polish().unwrap().draws, 1);
+        assert_eq!(changed(&first, &next), 0);
+        assert_eq!(gpu.pipelines_made(), loaded);
+    }
     Ok(())
 }
 
