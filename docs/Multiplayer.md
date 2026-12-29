@@ -393,10 +393,12 @@ privacy, since a sound behind a wall can still be heard.
 
 Joining a room opens no microphone. Press **V** to request it. After the notice
 appears, **Enter** or **Y** allows capture, **Esc** or **N** keeps the player listening
-only. Hold the talk key through the notice, or press it again after accepting. The system
-can ask as well, when the microphone opens for the first time. A game that asks the system
-itself does so in `settings.voice.permission`, and a release cancels the request while that
-returns `false`. Speech can continue for 200 ms after a talk release. If the game stands
+only. Hold the talk key through the notice, or press it again after accepting. Then macOS asks
+as well, once, before the microphone opens. After a refusal nothing opens, and the fault says where to
+change it. Windows and Linux ask nothing: there the microphone gives an error, or only silence. After a
+second of silence with the key held a notice says so, and what to check, as the reason cannot be known.
+A game that asks the system itself does so in `settings.voice.permission`, and a release cancels the
+request while that returns `false`. Speech can continue for 200 ms after a talk release. If the game stands
 still for 1 s, the microphone closes, and push to talk needs a fresh press. With `settings.voice.open = true`, the same deliberate start
 enables automatic speech detection until the player leaves or switches windows.
 Localize the notice with `settings.voice.notice`. Keep the host warning, the mode

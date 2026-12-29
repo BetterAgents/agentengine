@@ -246,11 +246,13 @@ pub struct Voice {
     pub mic_axis: bool,
     /// Check platform permission after the player agrees. Return Ok(false)
     /// while waiting, Ok(true) for permission and a Fault for a refusal.
+    /// Without it the engine asks macOS. Elsewhere only the microphone tells.
     /// Called only while the current physical talk press is still held.
     #[cfg(feature = "voice")]
     pub permission: Option<fn() -> Result<bool>>,
     /// Localized chat notice. Explain that Enter or Y permits, Esc or N
     /// declines and the host can hear speech, including in automatic mode.
+    /// `Allowed` is for a microphone that gives only silence while talking.
     #[cfg(feature = "voice")]
     pub notice: Option<fn(crate::voice::Consent) -> &'static str>,
     /// A source of the game's own, opened only when voice is requested.

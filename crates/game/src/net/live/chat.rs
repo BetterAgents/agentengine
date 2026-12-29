@@ -157,7 +157,7 @@ impl Chat {
     }
 
     pub(crate) fn notice(&self) -> Option<&'static str> {
-        self.capture.notice()
+        self.capture.notice(self.worker.as_ref().is_some_and(|worker| worker.state().capture.zeros))
     }
 
     pub(crate) fn presented(&mut self) {

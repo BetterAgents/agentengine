@@ -27,15 +27,24 @@ impl Right {
                 ask();
                 Ok(false)
             }
-            Self::Denied => Err(Fault::new("the system does not let this program use the microphone").fix(
-                "allow it in System Settings > Privacy & Security > Microphone. A program that was started from a \
-                 terminal or an editor has the right of that one",
-            )),
+            Self::Denied => Err(Fault::new("the system does not let this program use the microphone").fix(CHANGE)),
             Self::Restricted => Err(Fault::new("a rule of this computer forbids the microphone")
                 .fix("ask who manages this computer, or look at the limits of Screen Time")),
         }
     }
 }
+
+/// Where a player changes a refusal.
+pub(crate) const CHANGE: &str = if cfg!(target_os = "macos") {
+    "allow it in the privacy settings (System Settings > Privacy & Security > Microphone) and turn voice on again. A \
+     program that was started from a terminal or an editor has the right of that one"
+} else if cfg!(windows) {
+    "allow it in the privacy settings (Settings > Privacy & security > Microphone), also for desktop apps, and turn \
+     voice on again"
+} else {
+    "look at the sound and privacy settings of the desktop and turn voice on again. In a sandbox such as Flatpak the \
+     game needs access to sound"
+};
 
 /// Whether capture may begin. If nobody has been asked, the system asks the player now, and this gives false until
 /// there is an answer. It never waits. Call it only after the player wanted to talk.

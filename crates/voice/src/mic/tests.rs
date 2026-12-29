@@ -691,3 +691,18 @@ fn talk_render_and_capture_blocks_keep_the_fractional_source_frame() {
         assert_eq!(consumed, rate as usize);
     }
 }
+
+#[test]
+fn talk_windows_reports_a_refusal_by_its_number_in_any_language() {
+    // The kind and the text that cpal makes of E_ACCESSDENIED.
+    let refusal = || Error::with_message(ErrorKind::BackendError, "Zugriff verweigert (os error -2147024891)");
+    let mut mic = Cpal::default();
+    let fault = mic.read_with(&mut [0.; 480], |_| ready(Err(refusal()))).unwrap_err();
+    assert!(fault.fix.contains("privacy"), "{fault}");
+    // It does not try again every second.
+    assert!(matches!(mic.state, DeviceState::Denied));
+    assert_eq!(mic.read_with(&mut [0.; 480], unexpected).unwrap(), 0);
+    let other = Error::with_message(ErrorKind::BackendError, "(os error -2147024882)");
+    let mut mic = Cpal::default();
+    assert!(!mic.read_with(&mut [0.; 480], |_| ready(Err(other))).unwrap_err().fix.contains("privacy"));
+}
