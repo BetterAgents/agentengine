@@ -71,6 +71,8 @@ Keep speech out of logs, state, recordings and reports.
    tracks the latest 64 numbers even under contention. The host also remembers the newest
    number withheld from each listener. The regrant excludes delayed packets up to that number.
    After half a turn of silence the 16-bit number becomes ambiguous and its cutoff expires.
+   Each grant carries the time left in milliseconds, so reopening after a long silence
+   does not restart that interval. Closed routes disclose neither number nor time.
    Restore permissions, confirm the current roster and apply the guest's regrant before calling
    `end.set_muted(slot, peer, false)`. Unrelated joins preserve the mute and cutoff. A replacement
    starts fresh and ignores commands for the previous occupant.

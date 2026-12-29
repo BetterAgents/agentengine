@@ -646,6 +646,13 @@ mod chat {
         // Neither that reply nor a failed install can open the waiting route.
         assert!(!b.grant(first, 1, 3).await?);
         let mut invalid = reopened;
+        invalid.remaining_ms[1] = u32::MAX;
+        assert!(b.client.apply_voice_grant(&invalid).is_err());
+        invalid.remaining_ms[1] = 0;
+        assert!(b.client.apply_voice_grant(&invalid).is_err());
+        invalid = reopened;
+        invalid.remaining_ms[2] = 1;
+        assert!(b.client.apply_voice_grant(&invalid).is_err());
         invalid.through[2] = Some(400);
         assert!(b.client.apply_voice_grant(&invalid).is_err());
         assert!(ear.set_muted(1, 2, false).is_empty());

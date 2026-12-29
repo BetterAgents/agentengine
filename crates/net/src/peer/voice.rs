@@ -90,6 +90,30 @@ crate::message! {
         allowed: u8,
         /// Last number excluded on each open route, including packets in flight.
         through: [Option<u16>; PLAYERS],
+        /// Milliseconds until each number becomes ambiguous, zero for an absent number.
+        remaining_ms: [u32; PLAYERS],
+    }
+}
+
+impl VoiceGrant {
+    fn record(&mut self, slot: usize, cutoff: &Cutoff, now: Instant) {
+        if self.allowed & (1 << slot) != 0
+            && let Some((number, end)) = cutoff.through
+            && end > now
+        {
+            self.through[slot] = Some(number);
+            // Round up so a partial millisecond cannot reopen an excluded packet.
+            self.remaining_ms[slot] = (end - now).as_nanos().div_ceil(1_000_000) as u32;
+        }
+    }
+
+    fn boundary(&self, slot: usize, now: Instant) -> Result<Option<(u16, Instant)>> {
+        let remaining = Duration::from_millis(self.remaining_ms[slot].into());
+        match self.through[slot] {
+            Some(n) if !remaining.is_zero() && remaining <= Cutoff::HALF_TURN => Ok(Some((n, now + remaining))),
+            None if remaining.is_zero() => Ok(None),
+            _ => Err(membership()),
+        }
     }
 }
 
@@ -196,7 +220,7 @@ impl Received {
     }
 }
 
-// Only sequence numbers and local arrival time survive a mute. The sender's
+// Only sequence numbers and local expiry times survive a mute. The sender's
 // 16-bit counter advances every 20 ms, including silence.
 #[derive(Clone, Copy, Default)]
 struct Cutoff {
@@ -214,22 +238,27 @@ impl Cutoff {
     // A reliable grant can arrive behind newer speech. Advance only to the
     // supplied boundary, preserving valid gaps after it on unaffected routes.
     fn include(&mut self, n: u16, at: Instant) {
+        self.include_until(n, at + Self::HALF_TURN);
+    }
+
+    fn include_until(&mut self, n: u16, end: Instant) {
         // A local receipt predating a long mute must not supersede a fresh
         // host cutoff simply because the 16-bit counter has turned.
         let advances = |(last, time)| {
-            at.duration_since(time) >= Self::HALF_TURN || (time.duration_since(at) < Self::HALF_TURN && newer(n, last))
+            end.duration_since(time) >= Self::HALF_TURN
+                || (time.duration_since(end) < Self::HALF_TURN && newer(n, last))
         };
         if self.through.is_none_or(advances) {
-            self.through = Some((n, at));
+            self.through = Some((n, end));
         }
         if self.latest.is_none_or(advances) {
-            self.latest = Some((n, at));
+            self.latest = Some((n, end));
         }
     }
 
     fn admit(&mut self, number: u16, now: Instant, muted: bool) -> bool {
-        if let Some((through, at)) = self.through {
-            if now.duration_since(at) >= Self::HALF_TURN {
+        if let Some((through, end)) = self.through {
+            if now >= end {
                 // After a long silence, the old number is ambiguous.
                 self.through = None;
             } else if !newer(number, through) {
@@ -241,8 +270,8 @@ impl Cutoff {
                 self.through = None;
             }
         }
-        if self.latest.is_none_or(|(last, at)| now.duration_since(at) >= Self::HALF_TURN || newer(number, last)) {
-            self.latest = Some((number, now));
+        if self.latest.is_none_or(|(last, end)| now >= end || newer(number, last)) {
+            self.latest = Some((number, now + Self::HALF_TURN));
         }
         if muted {
             self.revoke();
@@ -1079,12 +1108,7 @@ impl Pipe {
             ..VoiceGrant::default()
         };
         for (i, cutoff) in table.relay[slot].iter().enumerate() {
-            if allowed & (1 << i) != 0
-                && let Some((n, at)) = cutoff.through
-                && now.duration_since(at) < Cutoff::HALF_TURN
-            {
-                grant.through[i] = Some(n);
-            }
+            grant.record(i, cutoff, now);
         }
         Ok(grant)
     }
@@ -1105,7 +1129,10 @@ impl Pipe {
         {
             return Err(membership());
         }
-        for (i, cutoff) in grant.through.iter().enumerate() {
+        let now = Instant::now();
+        let mut boundaries = [None; PLAYERS];
+        for (i, cutoff) in boundaries.iter_mut().enumerate() {
+            *cutoff = grant.boundary(i, now)?;
             let allowed = grant.allowed & (1 << i) != 0;
             if (allowed && state.generation(i) == 0) || (!allowed && cutoff.is_some()) {
                 return Err(membership());
@@ -1113,10 +1140,9 @@ impl Pipe {
         }
         let before = state.allowed();
         state.granted = Some(grant.allowed & state.listen);
-        let now = Instant::now();
-        for (i, cutoff) in grant.through.iter().enumerate() {
-            if let Some(n) = *cutoff {
-                state.inbox.cutoffs[i].include(n, now);
+        for (i, cutoff) in boundaries.into_iter().enumerate() {
+            if let Some((n, end)) = cutoff {
+                state.inbox.cutoffs[i].include_until(n, end);
                 state.inbox.speakers[i].retain(|packet| newer(number(packet), n));
             }
         }
@@ -1362,6 +1388,37 @@ mod tests {
         cutoff.include(14, now);
         assert!(!cutoff.admit(39_999, later, false));
         assert!(cutoff.admit(40_001, later, false));
+    }
+
+    #[test]
+    fn a_regrant_carries_only_the_remaining_life_of_a_mute() -> Result<()> {
+        use crate::Wire;
+
+        let now = Instant::now();
+        let mut host = Cutoff::default();
+        assert!(!host.admit(100, now, true));
+        let mut grant = VoiceGrant { allowed: 2, ..VoiceGrant::default() };
+        grant.record(1, &host, now + 600 * SECOND);
+        grant.record(2, &host, now + 600 * SECOND);
+        assert_eq!(grant.remaining_ms[1], 55_360);
+        assert_eq!((grant.through[2], grant.remaining_ms[2]), (None, 0));
+        let mut bytes = Vec::new();
+        grant.write(&mut bytes)?;
+        let grant = VoiceGrant::read(&mut bytes.as_slice())?;
+
+        // The guest's clock has its own origin. A delayed duplicate is still
+        // dropped, but new speech after 660 seconds must reach both endpoints.
+        let received = now + 5 * SECOND;
+        let mut guest = Cutoff::default();
+        let (number, end) = grant.boundary(1, received)?.unwrap();
+        guest.include_until(number, end);
+        assert!(!guest.admit(100, received + 55 * SECOND, false));
+        let mut last = VoiceGrant { allowed: 2, ..VoiceGrant::default() };
+        last.record(1, &host, now + Cutoff::HALF_TURN);
+        assert_eq!(last.boundary(1, received)?, None);
+        assert!(host.admit(33_100, now + 660 * SECOND, false));
+        assert!(guest.admit(33_100, received + 60 * SECOND, false));
+        Ok(())
     }
 
     #[test]
