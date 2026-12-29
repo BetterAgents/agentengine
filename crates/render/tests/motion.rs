@@ -479,6 +479,46 @@ fn two_targets_need_one_complete_cell_list_each_then_share_the_live_budget() -> 
 }
 
 #[test]
+fn a_pending_material_follows_the_motion_target_but_keeps_the_visible_texture() -> Result<()> {
+    let mut s = Stage::new(4)?;
+    let paint = Material::new(library::Standard::default());
+    let id = s.scene.add(Node::from(cuboid(Vec3::new(2., 2., 0.2))?).material(paint.clone()));
+    s.scene[id].transform.origin.z = -3.;
+    s.scene.set_cell(id, Some(DrawCell { name: "field".into(), door: false }));
+    s.renderer.load_cells(&s.gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
+    assert!(s.renderer.stream_cells(&s.gpu, &s.scene, &[&s.view], true)?);
+    s.renderer.load(&s.gpu, &s.scene, &s.view)?;
+    s.renderer.load_cell_targets(&s.gpu, &s.view, false)?;
+    s.renderer.finish_loading();
+    let pipelines = s.gpu.pipelines_made();
+    s.present()?;
+    let visible = s.renderer.read_back(&s.gpu)?;
+
+    let red = Texture::rgba8(16, 16, [255, 0, 0, 255].repeat(256))?;
+    paint.edit(|p: &mut library::Standard| p.albedo_texture = red)?;
+    for motion in [false, true] {
+        s.view.environment.vectors = motion.then(Default::default);
+        assert!(s.renderer.can_keep_cells(&s.scene, &[&s.view]));
+        assert!(!s.renderer.stream_cells(&s.gpu, &s.scene, &[&s.view], false)?);
+        if motion {
+            assert!(s.present()?.reset);
+            assert!(!s.present()?.reset);
+            check(s.pixel(CENTER)?, [0.; 2], 0.);
+        } else {
+            s.submit()?;
+            assert!(s.renderer.motion_report().is_none());
+        }
+        assert!(s.renderer.read_back(&s.gpu)? == visible);
+        assert!(s.renderer.streamed().unwrap().all.uploaded <= 16);
+    }
+    assert!(s.renderer.stream_cells(&s.gpu, &s.scene, &[&s.view], true)?);
+    s.present()?;
+    assert!(s.renderer.read_back(&s.gpu)? != visible);
+    assert_eq!(s.gpu.pipelines_made(), pipelines);
+    Ok(())
+}
+
+#[test]
 fn motion_can_be_left_out_and_restored_without_changing_the_color_picture() -> Result<()> {
     for samples in [1, 4] {
         let mut s = Stage::new(samples)?;
