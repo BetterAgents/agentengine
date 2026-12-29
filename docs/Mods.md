@@ -1,7 +1,8 @@
-# File mods
+# Mods
 
-A mod can move one object in a scene without distributing a copy of the scene. The game decides
-whether to accept file mods. Each player chooses which ones to use. A mod runs no code.
+A mod can move one object in a scene without distributing a copy of the scene. It can also bring
+[code](#code) that acts in the game. The game decides what it accepts. Each player chooses which mods
+to use, and says yes to the code of each one.
 
 ## Move a lamp
 
@@ -158,6 +159,198 @@ lasted after ten seconds. If it stops later, the message names the mods that are
 A mod that was broken at the start is not watched: start again after the repair.
 
 A room of a [multiplayer game](Multiplayer.md) has the plain game for everybody, and says so to a player whose mods are on.
+
+## Code
+
+The code of a mod is a WebAssembly module. In each tick it sees the values that it may read, and asks for what shall
+happen: a command, another value, a new entity, a sound. It can also answer questions of the game. It cannot reach files,
+the network, the clock or other programs.
+
+The game says what mods may do at most. All of it is off until then.
+
+```rust
+use agentengine_game::prelude::*;
+
+#[derive(Clone, Reflect, Component)]
+struct Lamp {
+    #[reflect(min = 0, max = 5)]
+    power: f32,
+}
+
+#[derive(Clone, Reflect)]
+struct House {
+    world: World,
+    life: f32,
+}
+
+#[derive(Clone, Reflect)]
+enum Command {
+    Hit(f32),
+}
+
+impl Game for House {
+    const NAME: &str = "house";
+    type Command = Command;
+    fn settings(settings: &mut Settings) {
+        settings.mods.files = true;
+        settings.mods.code = true;
+        settings.mods.reads = &["world/**", "life"];
+        settings.mods.sends = &["Hit"];
+        settings.mods.does = &["write:world/*/lamp/**", "spawn:*", "remove:*", "play", "tell"];
+        settings.mods.answers = &["damage"];
+    }
+    fn types(types: &mut Types) {
+        types.add::<Lamp>();
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let hall = world.spawn("hall");
+        world.insert(hall, Lamp { power: 1. });
+        Ok(Self { world, life: 100. })
+    }
+    fn step(&mut self, step: &mut Step<Command>) {
+        for Command::Hit(by) in step.commands {
+            // Without a mod that answers, `ask` returns what it got.
+            self.life -= step.ask("damage", *by);
+        }
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+}
+
+# fn main() -> Result<()> {
+# let folder = std::env::temp_dir().join(format!("mods-code-{}", std::process::id()));
+# std::fs::create_dir_all(&folder)?;
+let mut play = Play::<House>::in_folder(&folder, 1, None)?;
+play.send(Command::Hit(2.)).step(1);
+assert_eq!(play.game().life, 98.);
+# std::fs::remove_dir_all(&folder)?;
+# Ok(())
+# }
+```
+
+Write the mod as a Rust library with `crate-type = ["cdylib"]`. [agentengine-mod](../crates/mod-guest) is all that it
+needs, and `Try` tests it without the game.
+
+```rust
+use agentengine_mod::*;
+
+#[derive(Default, Keep)]
+struct Dim {
+    ticks: u32,
+}
+
+impl Mod for Dim {
+    fn tick(&mut self, game: &Game, act: &mut Acts) {
+        self.ticks += 1;
+        if self.ticks % 60 == 0 && game.f32("world/hall/lamp/power") > 0.5 {
+            act.write("world/hall/lamp/power", 0.5);
+        }
+    }
+    fn answer(&mut self, game: &Game, _question: &str, asked: Value) -> Value {
+        json!(asked.as_f64().unwrap_or(0.) / f64::from(game.setting("strength")))
+    }
+}
+
+export!(Dim);
+
+let mut test = Try::new(Dim::default()).setting("strength", 2);
+assert_eq!(test.answer("damage", json!(3.0)), json!(1.5));
+```
+
+`cargo build --release --target wasm32-unknown-unknown` makes the `.wasm` file. Put it beside `mod.toml`, and say there
+what it wants.
+
+```toml
+name = "dim"
+version = "1.0.0"
+game = "house"
+
+[settings]
+strength = 2
+
+[code]
+file = "dim.wasm"
+reads = ["world/*/lamp/power"]
+does = ["write:world/*/lamp/power", "tell"]
+answers = ["damage"]
+every = 1
+```
+
+| In `[code]` | What it asks for |
+| --- | --- |
+| `reads` | Paths of the state, as `Play::get` has them |
+| `sends` | Commands of the game, by their names |
+| `does` | `write:PATH`, `spawn:PREFAB`, `remove:ENTITY`, `play` for sounds and `tell` for the log |
+| `answers` | Questions of `Step::ask` |
+| `every` | It is called every so many ticks, and else only for an answer |
+
+`*` stands for any characters between two `/`. `**` as the last part stands for what is before it and all below. A mod
+that names something unknown or something that the game does not allow does not run, and the message says what is meant.
+Its files work all the same. In a test, `Choice::with_code("dim")` switches on both.
+
+All mods see the state as it was before the tick. Then their requests happen, one mod after the other in the order of the
+player, and then the step of the game with the commands of the player before those of the mods. An answer goes from mod to
+mod, and each gets what the one before has made of it. What does not fit the type or its limits is left out and told.
+
+While the game runs, a folder is watched: build the mod again, and the new code goes on with what the old one has kept.
+If the new code cannot start, the old one goes on.
+
+### The player says yes
+
+`ui.mods()` has for each mod what its code `wants`, in sentences that say what it can read and change. Show all of them
+before a button, with the author as the mod names them, because nobody has checked that name. The button sends the
+`digest` to `step.allow_mod_code`. The code runs from the next start on.
+
+```rust
+use agentengine_game::prelude::*;
+
+enum Command {
+    Allow { name: String, digest: String },
+}
+
+fn page(ui: &mut Ui, send: &mut Vec<Command>) {
+    for one in ui.mods().into_iter().filter(|one| !one.wants.is_empty()) {
+        for line in &one.wants {
+            ui.label(line);
+        }
+        let mut allowed = one.allowed;
+        if ui.id(&one.name).toggle("Let its code run", &mut allowed).changed() {
+            // Without a digest the player takes the yes back.
+            let digest = if allowed { one.digest } else { String::new() };
+            send.push(Command::Allow { name: one.name, digest });
+        }
+    }
+}
+
+fn step(step: &mut Step<Command>) {
+    for Command::Allow { name, digest } in step.commands {
+        step.allow_mod_code(name, digest);
+    }
+}
+```
+
+The yes is for just this code with just these rights. After an update that changes one of them the files go on to work and
+the code waits, until the player has seen the new sentences. They mark what is new. A yes for a folder in a development
+build is for all that is built there.
+
+### Limits
+
+- A game runs the code of at most 16 mods. All together compute at most 8 million units of fuel in a tick, about 4 ms,
+  and one at most 2 million. The share of each depends on how many are on, not on what the others do.
+- One mod has 16 MB of memory, reads at most 10,000 values or 1 MB in a tick, asks for at most 256 things, keeps at most
+  64 KiB and has at most 1 MB of requests in 64 ticks. Read what the game has counted already, and write only what has
+  changed.
+- A tick that fails counts for nothing, and the next one begins with what was kept before. After 60 failed ticks in a row
+  the code is off until a load or a new start. The page has the reason in `fault`.
+- A recording holds what mods did and not their code, so everybody can play it, without the mods and without a yes. So can
+  a rewind and a crash report. A copy of the game that looks ahead gets its own values as answers.
+- A save has what each mod has kept. Without the mod, the save asks as it does for files.
+- In a room of a multiplayer game no code of a mod runs.
 
 ## Which file wins
 
