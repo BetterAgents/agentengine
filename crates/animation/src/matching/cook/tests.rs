@@ -1,7 +1,7 @@
 use super::*;
 use crate::{Rig, mannequin, space};
 use agentengine_assets::Motion;
-use agentengine_core::{Quat, Vec3};
+use agentengine_core::{Quat, Vec3, math::real};
 use std::fmt::Write;
 
 fn recording(frames: usize, row: impl Fn(usize) -> (f32, f32, f32)) -> String {
@@ -291,6 +291,42 @@ fn an_acceleration_can_overlap_the_previous_step_in_the_same_recording() {
     let expected = set.frames[31].root - set.frames[28].root + (set.frames[32].root - set.frames[5].root);
     let travelled = travel(set, |tick| wishes[usize::from(tick >= 6)], 60);
     assert!(travelled.distance_to(expected) < 0.001, "{travelled:?} vs {expected:?}");
+}
+
+#[test]
+fn a_steering_jitter_does_not_keep_restarting_a_turn() {
+    let mut stuck = Vec::new();
+    for rows in [33, 36, 45, 120] {
+        // Both takes point about 50 degrees off the wish, one to each side.
+        let (bytes, _) = make("motions/steps.toml", "from = ['left.bvh', 'right.bvh']", |file| {
+            let side = if file.ends_with("right.bvh") { 0.5 } else { -0.5 };
+            let text = recording(rows, |i| {
+                let t = i.saturating_sub(8) as f32;
+                (side * t, -0.4 * t, 4. * t)
+            });
+            Ok(vec![Input::Bvh { name: file.into(), text }])
+        })
+        .unwrap();
+        let set = Motions::read("steps", &bytes).unwrap();
+        let turned = |jitter: f32| {
+            let wish = |tick: u64| crate::Wish {
+                speed: Vec3::new(if tick / 2 % 2 == 0 { jitter } else { -jitter }, 0., -0.08),
+                heading: 1.43,
+                path: None,
+            };
+            let forward = played(set.clone(), wish, 60, 1.).basis * Vec3::FORWARD;
+            real::atan2f(-forward.x, -forward.z).rem_euclid(std::f32::consts::TAU).to_degrees()
+        };
+        let steady = turned(0.);
+        assert!(steady > 75., "{rows} rows turn only {steady} degrees");
+        for jitter in [0.005, 0.02, 0.05] {
+            let angle = turned(jitter);
+            if angle < 0.8 * steady {
+                stuck.push(format!("{rows} rows, {jitter} m/s: {angle:.1} of {steady:.1} degrees"));
+            }
+        }
+    }
+    assert!(stuck.is_empty(), "{stuck:#?}");
 }
 
 #[test]

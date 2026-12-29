@@ -138,56 +138,23 @@ impl Motions {
         self.pauses(i) || displacement(&steps[20], &steps[30]) < 0.25 * displacement(&steps[0], &steps[10])
     }
 
-    // A step can begin with a sway or a rock back onto the supporting
-    // foot. Check each possible cut up to the next scheduled search.
-    // Less than half the mean progress along the step counts as a lead-in.
-    pub(super) fn lead_in(&self, i: usize) -> bool {
-        let Some(rows) = self.frames.get(i..=i + 30) else { return false };
-        let start = &rows[0];
-        let delta = |ahead: usize| {
-            let end = &rows[ahead];
-            Vec3::new(end.root.x - start.root.x, end.yaw - start.yaw, end.root.z - start.root.z)
-        };
-        let step = delta(30);
-        let span = step.dot(step);
-        (1..=ROWS).any(|n| delta(n).dot(step) * 60. < span * n as f64)
-    }
-
-    // Compare full steps from their selected rows, not the remaining distance,
-    // which changes every tick. Otherwise a tiny speed change can switch two
-    // different wind-ups back and forth without ever getting to the stride.
-    pub(super) fn closer_pace(&self, from: usize, next: usize, wish: &Wish) -> bool {
-        // A request to turn while moving does not request a faster step.
-        let horizontal = |p: Vec3| Vec3::new(p.x, 0., p.z).length();
-        // At a metre's reach a turn can cover more than the step itself.
+    /// Whether `next` ends its second clearly closer to the wish than the `running` step ends its own.
+    /// Both count from the row they start at, and the wish counts from rest, so neither the playhead
+    /// nor the present speed can change the answer. A turn counts at a metre's reach.
+    pub(super) fn gains(&self, running: usize, next: usize, wish: &Wish) -> bool {
+        let path = wish.search_trajectory(Vec3::ZERO);
         // Unwrap successive waypoints so a turn past pi keeps its direction.
-        let (offset, heading) = if let Some(path) = wish.path {
-            let mut angle = 0.;
-            for (_, yaw) in path {
-                angle += (yaw - angle + PI).rem_euclid(TAU) - PI;
-            }
-            (path[2].0, angle)
-        } else {
-            (wish.speed, (wish.heading + PI).rem_euclid(TAU) - PI)
+        let heading = path.iter().fold(0., |angle, (_, yaw)| angle + (yaw - angle + PI).rem_euclid(TAU) - PI);
+        let wanted = Vec3::new(path[2].0.x, heading as f32, path[2].0.z);
+        let plan = |i: usize| {
+            let start = &self.frames[i];
+            let end = self.frames[i..].iter().take(31).take_while(|row| row.clip == start.clip).last().unwrap_or(start);
+            let step = space::turn(Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw)), end.root - start.root);
+            Vec3::new(step.x, end.yaw - start.yaw, step.z)
         };
-        let distance = horizontal(offset);
-        // Count distance and heading errors separately. If a set offers no
-        // turn, the common error cancels and acceleration still works.
-        let pace = |i: usize| {
-            let start = self.frames.get(i)?;
-            let end = self.frames.get(i + 30).filter(|f| f.clip == start.clip)?;
-            let walked = horizontal(end.root - start.root);
-            let turned = f64::from(end.yaw - start.yaw);
-            Some((walked, turned))
-        };
-        let (Some((walk, turn)), Some((next_walk, next_turn))) = (pace(from), pace(next)) else { return false };
-        // Judge the net gain, including what the new take loses on
-        // the other axis. An unchanged turn cannot mask an acceleration.
-        let gain = |want: f64, a: f64, b: f64| (want - a).abs() - (want - b).abs();
-        let forward = gain(distance, walk, next_walk);
-        let angular = gain(heading, turn, next_turn);
-        let scale = if forward >= angular { walk.max(next_walk) } else { turn.abs().max(next_turn.abs()) };
-        forward + angular > scale * EVERY as f64 * Tick::DT
+        let (old, new) = (plan(running), plan(next));
+        let margin = (0.1 * old.length().max(new.length())).max(0.01);
+        old.distance_to(wanted) - new.distance_to(wanted) > margin
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
@@ -216,11 +183,11 @@ impl Motions {
         sum
     }
 
-    pub(super) fn can_stop(&self, i: usize) -> bool {
+    fn can_stop(&self, i: usize) -> bool {
         self.room_to_search(i) || self.still(i)
     }
 
-    pub(super) fn room_to_search(&self, i: usize) -> bool {
+    fn room_to_search(&self, i: usize) -> bool {
         self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last)
     }
 

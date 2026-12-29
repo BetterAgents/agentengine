@@ -9,7 +9,7 @@ use crate::{Clip, Parameter, Playing, Pose};
 use agentengine_core::math::real;
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use std::collections::BTreeMap;
-use std::f64::consts::{LN_2, PI, TAU};
+use std::f64::consts::LN_2;
 use std::sync::Arc;
 
 const HZ: f64 = 30.;
@@ -19,7 +19,6 @@ const HZ: f64 = 30.;
 pub(super) struct Sequence {
     clip: Arc<Clip>,
     start: usize,
-    take: usize,
     count: usize,
     anchor: Option<usize>,
     resting: bool,
@@ -92,45 +91,13 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
                 span[1] = last.0;
             }
         }
-        // The cooker writes each mirror right after its take. Compare complete
-        // paths once. The same step can win a row earlier on the opposite foot.
-        let take = sequences
-            .last()
-            .filter(|prior| {
-                prior.count == count
-                    && set.frames[prior.start..start]
-                        .iter()
-                        .zip(rows)
-                        .all(|(a, b)| a.root.x == -b.root.x && a.root.z == b.root.z && a.yaw == -b.yaw)
-            })
-            .map_or(i, |prior| prior.take);
-        sequences.push(Sequence { clip, start, take, count, anchor, resting, stances, support: span });
+        sequences.push(Sequence { clip, start, count, anchor, resting, stances, support: span });
         start += count;
     }
     if start != set.frames.len() {
         return Err(wrong());
     }
     Ok(sequences)
-}
-
-// Compare directions at matching times. A step that starts later or changes
-// speed can still point the same way. Look for more across than along.
-fn across(path: [Vec3; 3], other: [Vec3; 3]) -> bool {
-    let mut alignment = 0.;
-    let mut weight = 0.;
-    let mut horizontal = 0.;
-    let mut ground = 0.;
-    for (old, new) in path.into_iter().zip(other) {
-        alignment += old.dot(new);
-        weight += old.length() * new.length();
-        let a = Vec3::new(old.x, 0., old.z);
-        let b = Vec3::new(new.x, 0., new.z);
-        horizontal += a.dot(b);
-        ground += a.length() * b.length();
-    }
-    // Facing can keep turning while the requested travel reverses.
-    let turns = |dot, span| span > f64::from(SWAY_SQUARED) && dot < std::f64::consts::FRAC_1_SQRT_2 * span;
-    turns(alignment, weight) || turns(horizontal, ground)
 }
 
 impl Sequence {
@@ -145,18 +112,6 @@ impl Sequence {
         let i = self.row(from);
         let rows = (to * HZ - f64::from(set.frames[i].index) - 1e-9).ceil() as usize;
         set.quiet(self.row(origin), i, rows)
-    }
-
-    // Sample in the frame's own space, including yaw at a metre's reach.
-    fn directions(&self, set: &Motions, i: usize) -> [Vec3; 3] {
-        let start = &set.frames[i];
-        let back = Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw));
-        let end = self.start + self.count - 1;
-        [10, 20, 30].map(|ahead| {
-            let row = &set.frames[(i + ahead).min(end)];
-            let delta = space::turn(back, row.root - start.root);
-            Vec3::new(delta.x, row.yaw - start.yaw, delta.z)
-        })
     }
 
     fn ground(&self, set: &Motions, second: f64) -> (Vec3, f32) {
@@ -410,39 +365,35 @@ pub(crate) fn step(
     let stop = wish.stops();
     if current.is_none_or(|i| !once && (due || (!stop && set.frames[i].last && anchor.is_none()))) {
         let query = set.query(current.map(|i| i as u32), &wish);
-        // Compare a replacement with how far the current step still has to go. When
-        // the feet have stopped, the same starting row can be a genuinely new step.
-        let left = current.filter(|&i| if stop { set.frames[i].last } else { new_wish }).map(|i| set.excursion(i));
-        // A new step can start anywhere, even halfway through a recording. A shorter
-        // smoothing window over identical samples can also change the last bit.
-        // A gentle first input can leave the idle playing, even before the tail.
-        let restart = !stop
+        // Nothing is running after a stop, in an idle, or once a step has come to rest.
+        let resting = !stop
             && new_wish
             && current.is_some_and(|i| {
                 was_stopped
-                    || left.is_some_and(|d| d <= SWAY_SQUARED)
-                    || playing.cuts.last().is_some_and(|cut| {
-                        let sequence = &matched.clips[usize::from(cut.clip)];
-                        set.quiet(sequence.row(cut.time), i, 32)
-                    })
+                    || set.excursion(i) <= SWAY_SQUARED
+                    || playing
+                        .cuts
+                        .last()
+                        .is_some_and(|cut| set.quiet(matched.clips[usize::from(cut.clip)].row(cut.time), i, 32))
             });
-        let turn = current.filter(|_| !stop && new_wish && !restart).and_then(|i| {
-            let ahead = matched.clips[usize::from(set.frames[i].clip)].directions(set, i);
-            let wanted = wish.search_trajectory(set.velocity(i as u32)).map(|(offset, heading)| {
-                let turn = (heading + PI).rem_euclid(TAU) - PI;
-                Vec3::new(offset.x, turn as f32, offset.z)
-            });
-            across(ahead, wanted).then_some(ahead)
-        });
-        let seed = if restart || turn.is_some() { current } else { anchor.or(current) }.map(|i| i as u32);
+        let seed = if !stop && new_wish { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
         // a brake at full speed or play only the first beat of a stationary gesture.
         let replay = |next: u32| {
             let Some(i) = current else { return false };
             let next = next as usize;
-            let pause = stop && set.pauses(next);
-            if stop && left.is_some_and(|d| set.excursion(next) > d.max(SWAY_SQUARED)) {
+            if !stop {
+                // The search only asks which row is cheapest from this pose. Leave a step
+                // before its second is over only for one that gets clearly closer to the wish.
+                // A small change of the wish can then never trade two steps back and forth.
+                let running = prediction.filter(|_| !resting || set.excursion(next) <= SWAY_SQUARED);
+                return running
+                    .is_some_and(|cut| !set.gains(matched.clips[usize::from(cut.clip)].row(cut.time), next, &wish));
+            }
+            let pause = set.pauses(next);
+            // Compare a replacement with how far the finished step still has to go.
+            if set.frames[i].last && set.excursion(next) > set.excursion(i).max(SWAY_SQUARED) {
                 // Allow the last few frames of a brake to come to rest. A pause
                 // can replace a longer stride even if it leads into another one:
                 // the playhead will stop before it takes that step.
@@ -452,15 +403,9 @@ pub(crate) fn step(
                     return true;
                 }
             }
-            // A new stop can cancel a delayed step. A new step can leave a pause.
-            if stop && !was_stopped || restart && set.excursion(next) > SWAY_SQUARED {
+            // A new stop can cancel a delayed step.
+            if !was_stopped {
                 return false;
-            }
-            // An unfinished brake can be chosen again in a different clip,
-            // including its mirror. Finish it before starting another brake.
-            // A genuine pause can still stop the figure immediately.
-            if stop && !pause && prediction.is_some() {
-                return true;
             }
             // A held stop can finish a quiet gesture, even past the predicted second.
             // Return to a pause if the recording would move before the next search.
@@ -471,49 +416,9 @@ pub(crate) fn step(
                         sequence.quiet(set, cut.time, playing.time, playing.time + elapsed * EVERY as f64)
                     });
             }
-            let row = &set.frames[next];
-            // An imperfect recording can miss the desired heading on every tick.
-            // Rewind for a turn only if the replacement actually turns as well.
-            if turn.is_some_and(|ahead| across(ahead, matched.clips[usize::from(row.clip)].directions(set, next))) {
-                return false;
-            }
-            let Some(cut) = prediction else { return false };
-            let start = matched.clips[usize::from(cut.clip)].row(cut.time);
-            // The requested acceleration can be earlier in this very recording.
-            if new_wish && !stop && set.closer_pace(start, next, &wish) {
-                return false;
-            }
-            if row.clip != set.frames[i].clip {
-                // The opposite foot can win on every search. Avoid replaying
-                // the opening of the same step, even when it moves at once.
-                if stop || set.excursion(i) <= SWAY_SQUARED {
-                    return false;
-                }
-                let current_clip = &matched.clips[usize::from(cut.clip)];
-                let candidate = &matched.clips[usize::from(row.clip)];
-                if current_clip.take == candidate.take
-                    && row.index <= set.frames[i].index
-                    && row.index.abs_diff(set.frames[start].index) < 30
-                {
-                    return true;
-                }
-                // Near the tail we cannot keep this row eligible until the
-                // next search. Finish the predicted step even when a different
-                // take offers a slightly better opening on the other foot.
-                if !set.room_to_search(i) || set.lead_in(start) && set.lead_in(next) {
-                    return true;
-                }
-                let old = current_clip.directions(set, start);
-                let new = candidate.directions(set, next);
-                return old.into_iter().zip(new).all(|(a, b)| {
-                    let d = Vec3::new(a.x.abs() - b.x.abs(), a.y.abs() - b.y.abs(), a.z - b.z);
-                    d.dot(d) <= f64::from(SWAY_SQUARED)
-                });
-            }
-            if next > i {
-                return false;
-            }
-            !new_wish || f64::from(row.index) / HZ + 1. > cut.time + 1e-9
+            // An unfinished brake can be chosen again in a different clip,
+            // including its mirror. Finish it before starting another brake.
+            prediction.is_some()
         };
         // The anchor only discounts the search. Repeating it can still rewind
         // the playhead, including when it is the only searchable row.
