@@ -222,7 +222,8 @@ pub struct Air {
     pub color: Color,
     /// How bright lamps make it, compared to what they do in reality.
     pub lamps: f32,
-    /// How strongly the even mist attenuates sunlight on the way to a surface.
+    /// How strongly the even mist attenuates sunlight on its way to a surface or to the air. 1 is the full column
+    /// of mist and 0 leaves the sun alone. With a height of 0 the column is endless.
     pub sun: f32,
     /// Places with more of it. A picture has the nearest 64, up to 160 metres from the eye.
     pub clouds: Vec<Cloud>,
@@ -256,7 +257,7 @@ pub struct Cloud {
     pub color: Color,
     /// Which part of the way from its side to its middle is soft, up to 1.
     pub edge: f32,
-    /// How strongly this cloud casts a shadow, from 0 to 1.
+    /// Share of its density that casts a shadow, from 0 to 1. Prepare [`Environment::cloud_shadows`] first.
     pub shadow: f32,
 }
 impl Default for Cloud {
@@ -626,14 +627,30 @@ impl View {
             motion.check()?;
         }
         if let Some(air) = &self.environment.air {
+            if !air.sun.is_finite() || air.sun < 0. {
+                return Err(Fault::new(format!("Air::sun is {}", air.sun))
+                    .fix("Give a finite, nonnegative strength, or 0 to leave the sun alone"));
+            }
             let numbers = [air.density, air.height, air.floor, air.scatter, air.lamps];
-            let clouds =
-                air.clouds.iter().all(|c| c.density.is_finite() && c.place.origin.iter().all(|v| v.is_finite()));
-            if !numbers.iter().all(|v| v.is_finite()) || !clouds {
+            if !numbers.iter().all(|v| v.is_finite()) {
                 return Err(Fault::new(format!(
                     "Air with a number that is none: density, height, floor, scatter and lamps are {numbers:?}"
                 ))
                 .fix("Give finite numbers, also to the clouds in it"));
+            }
+            for (i, c) in air.clouds.iter().enumerate() {
+                if !(0. ..=1.).contains(&c.shadow) {
+                    return Err(Fault::new(format!("Air::clouds[{i}].shadow is {}", c.shadow))
+                        .fix("Give a shadow strength from 0 to 1"));
+                }
+                if !c.density.is_finite()
+                    || !c.edge.is_finite()
+                    || !c.size.is_finite()
+                    || !c.place.origin.iter().chain(c.place.axes.iter().flatten()).all(|v| v.is_finite())
+                {
+                    return Err(Fault::new(format!("Air::clouds[{i}] has a non-finite number"))
+                        .fix("Give finite values for density, edge, size and place"));
+                }
             }
         }
         Ok(())

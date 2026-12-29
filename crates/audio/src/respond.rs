@@ -35,7 +35,6 @@ impl Place {
     }
 
     /// Decide once when accepting a new room, never while it is sounding.
-    #[allow(dead_code, reason = "used by the controller when installing a response")]
     pub(crate) fn limited(&self, load: f32) -> Self {
         let mut room = self.clone();
         if let Self::Response(response) = &mut room
@@ -64,7 +63,6 @@ impl Unit {
         }
     }
 
-    #[allow(dead_code, reason = "used by the mixer for each sounding and fading response")]
     pub fn listen(&mut self, listener: Listener, rate: u32) {
         if let Self::Response(unit) = self {
             unit.listen(listener, rate);
