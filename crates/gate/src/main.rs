@@ -12,6 +12,9 @@ const HELP: &str = "agentengine-gate check [--full]
   Before a merge: check the last commit of this branch together with `main`, as far as its files reach.
   --full checks all of `main` and remembers that it passed. One for several merges is enough.
 
+agentengine-gate jobs BEFORE [--main]
+  For GitHub: what the files since the commit BEFORE reach, as the outputs of a step.
+
 agentengine-gate [--list] [-p PACKAGE]...
   From the workspace root, run the tests of the workspace or the named packages.
   Cargo builds them first and runs the documentation tests last.
@@ -50,6 +53,11 @@ fn gate() -> Result<i32> {
                     .push(name.ok_or_else(|| Fault::new("missing package").fix("try -p agentengine-gate"))?);
             }
             Some("--list") => options.list = true,
+            Some("jobs") => {
+                let before = words.next().and_then(|word| word.into_string().ok());
+                let before = before.ok_or_else(|| Fault::new("missing commit").fix("try `jobs HEAD^1`"))?;
+                return check::jobs(&before, words.next().is_some_and(|word| word == "--main"));
+            }
             Some("check") => {
                 return match words.next().as_ref().map(|word| word.to_string_lossy()) {
                     None => check::run(false),
@@ -59,7 +67,7 @@ fn gate() -> Result<i32> {
             }
             _ => {
                 let word = word.to_string_lossy();
-                let fix = closest(&word, ["check", "--list", "--help", "--package", "-p"].into_iter());
+                let fix = closest(&word, ["check", "jobs", "--list", "--help", "--package", "-p"].into_iter());
                 return Err(Fault::new(format!("no option `{word}`")).fix(fix));
             }
         }
