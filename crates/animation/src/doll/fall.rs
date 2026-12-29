@@ -114,11 +114,12 @@ impl DollStart {
         tick: u64,
         inputs: impl FnOnce(&mut Animator),
     ) -> Option<Vec<Transform>> {
-        self.handover(library, world, figure, tick, inputs).map(|(places, _)| places)
+        self.handover(library, world, figure, tick, None, inputs).map(|(places, _)| places)
     }
 
     /// Also keep the playback that supplied the places. Bones without a body
     /// still use the clip, layers and grips when the figure stops advancing.
+    /// `wish` is what [`Library::animate_collect`] would get for this figure.
     #[doc(hidden)]
     pub fn handover(
         &self,
@@ -126,6 +127,7 @@ impl DollStart {
         world: &World,
         figure: Entity,
         tick: u64,
+        wish: Option<&Wish>,
         inputs: impl FnOnce(&mut Animator),
     ) -> Option<(Vec<Transform>, Option<Animator>)> {
         if self.advanced {
@@ -142,7 +144,10 @@ impl DollStart {
         // its target before step decides whether the weight and time advance.
         crate::attach::hold_for(world, library, figure, &mut next);
         let size = own.build.map_or(1., crate::Build::stride);
-        let (travel, _) = next.step(&machine, Tick::DT, size, figure, tick, None);
+        let (mut travel, _) = next.step(&machine, Tick::DT, size, figure, tick, wish);
+        if wish.is_some() && crate::matching::leads(&machine, &next) {
+            travel.distance = Vec3::ZERO;
+        }
         if let Some(mut transform) = world.get::<Transform>(figure).copied() {
             travel.apply(Some(&mut transform), size);
             // Keep the same order of multiplication as World::global.
