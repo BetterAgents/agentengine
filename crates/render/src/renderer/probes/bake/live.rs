@@ -318,7 +318,7 @@ impl State {
         let plan = &bake.plan;
         let [width, height] = plan.size();
         let traced = set.atlas.is_some();
-        let bounce_rays = if traced { rays(plan.count) } else { bounce_rays(plan.count) };
+        let bounce_rays = bounce_rays(plan.count);
         let mut jobs = [rays(plan.count), bounce_rays, bounce_rays]
             .into_iter()
             .enumerate()

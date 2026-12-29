@@ -747,3 +747,26 @@ fn one_light_serves_every_view_until_the_map_or_the_setting_changes() -> Result<
     assert_eq!(values(&other), values(&afresh(&gpu, &next, &view)?));
     Ok(())
 }
+
+#[test]
+fn bounces_of_many_points_take_every_other_ray_and_stay_near_the_drawn_bake() -> Result<()> {
+    let Some(gpu) = hardware()? else { return Ok(()) };
+    let Room { mut scene, mut view, door, .. } = room()?;
+    // 432 points. The fewer rays start at 257.
+    let grid = ProbeGrid { center: Vec3::UP, size: Vec3::new(4., 2., 2.), spacing: 0.334 };
+    view.environment.probes = Some(Arc::new(Probes { grids: vec![grid], layers: 3, ..Default::default() }));
+    for z in [0., 0.3, 1.] {
+        scene[door].transform = at(0., 1., z);
+        let report = |view: &View| -> Result<ProbeReport> {
+            let mut r = loaded(&gpu, &scene, view, 1)?;
+            draw(&mut r, &gpu, &scene, view)?;
+            Ok(r.probes().expect("submitted light"))
+        };
+        let now = report(&view)?;
+        assert_eq!((now.points, now.rays, now.bounce_rays), (432, 1536, 768));
+        assert_eq!(now.ray_queries, 432 * 1536);
+        let env = Environment { rays: None, ..view.environment.clone() };
+        compare(&report(&View { environment: env, ..view.clone() })?, &now);
+    }
+    Ok(())
+}
