@@ -134,7 +134,8 @@ less: 78 % at 150 degrees, and 26 % without. In the clips of `kits` the left for
 - A pose does not say how often a hand went around. So past 180 degrees the extra joints jump to the other side in one
   picture. `check --model` names each clip that goes there or almost, such as `wave` of the mannequin and
   `skeleton_wake` in `kits`, whose left foot turns that far.
-- A foot whose weight goes far up the shin keeps less: 50 % of the shin of the knight in `skeleton_wake`, and 8 % without.
+- A foot whose weight goes far up the shin keeps less: the shin of the knight has 50 % in `skeleton_wake`, and 8 %
+  without.
 - A stiff plate that belongs to the skin, such as a bracer on a forearm, twists with it. As a mesh of its own that hangs
   on the bone it stays stiff.
 - It goes only with a linear skin and four joints. A graph with both is a fault that says what to remove.
