@@ -105,6 +105,7 @@ library![
     "include/std.wgsl",
     "include/terrain_grid.wgsl",
     "include/tone.wgsl",
+    "include/trace.wgsl",
     "include/trail.wgsl",
     "include/water.wgsl",
     "include/water_grid.wgsl",
