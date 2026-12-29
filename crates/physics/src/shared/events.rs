@@ -113,6 +113,10 @@ pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
     (solid.user_data >> 64 & 1 == 1).then(|| solid.position().rotation * Vector::Y)
 }
 
+/// Contact marks shared by the solver and pose queries. Zero means a new contact.
+const SOLID: u32 = 1;
+const THROUGH: u32 = 2;
+
 impl PhysicsHooks for Rules<'_> {
     fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
         (!passes(self.1, context)).then(SolverFlags::default)
@@ -123,10 +127,6 @@ impl PhysicsHooks for Rules<'_> {
     }
 
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
-        /// The contact is one from above. Without a mark it is new.
-        const SOLID: u32 = 1;
-        /// It came from somewhere else, and goes through until it is out again.
-        const THROUGH: u32 = 2;
         let up = |handle| context.colliders.get(handle).and_then(one_way);
         // The normal points from the first to the second.
         let up = match (up(context.collider1), up(context.collider2)) {
@@ -149,6 +149,24 @@ impl PhysicsHooks for Rules<'_> {
 }
 
 impl Physics {
+    /// Crossing a platform from below can leave an upward normal before the body is clear.
+    /// Only the part the body passed through shares that contact's mark.
+    pub(super) fn passing_through(&self, body: ColliderHandle, platform: ColliderHandle, part: u32) -> bool {
+        let Some(pair) = self.state.narrow.contact_pair(body, platform) else { return false };
+        let mut through = false;
+        for contact in pair.manifolds() {
+            let on = if pair.collider1 == platform { contact.subshape1 } else { contact.subshape2 };
+            if on == part {
+                match contact.data.user_data {
+                    SOLID => return false,
+                    THROUGH => through = true,
+                    _ => {}
+                }
+            }
+        }
+        through
+    }
+
     pub(super) fn take_events(&mut self, listener: Listener) {
         let state = &mut *self.state;
         let mut events = std::mem::take(&mut state.upcoming);

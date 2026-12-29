@@ -611,6 +611,69 @@ fn starting_a_watch_while_frozen_does_not_replay_the_first_solve() {
 }
 
 #[test]
+fn a_frozen_watch_reports_structural_damage_before_physics_resumes() {
+    for problem in ["dynamic body", "collider", "disconnected", "character controller", "attached"] {
+        let (_folder, mut play) = start();
+        play.step(6);
+        let world = &mut play.game_mut().world;
+        let child = head(world);
+        let age = world.first::<Doll>().unwrap().1.since;
+        match problem {
+            "dynamic body" => world.get_mut::<Body>(child).unwrap().kind = BodyKind::Kinematic,
+            "collider" => {
+                world.remove::<Collider>(child);
+            }
+            "disconnected" => {
+                world.remove::<Joint>(child);
+            }
+            "character controller" => {
+                world.insert(child, Character::default());
+            }
+            _ => world.attach(child, world.find("figure")).unwrap(),
+        }
+        crate::freeze::begin(world, 1);
+        let report = play
+            .motion(|p| {
+                p.step(1);
+            })
+            .unwrap();
+        assert!(play.game().world.first::<Doll>().is_some());
+        assert_eq!(report.dolls.len(), 1);
+        let fall = &report.dolls[0];
+        assert_eq!((fall.ticks, fall.steps), ([7; 2], age));
+        assert!(fall.first.is_none() && fall.sank.is_none());
+        let bad = report.find(About::Dolls).unwrap_or_else(|| panic!("{problem}: {report}"));
+        assert_eq!((bad.fault, bad.ticks), ("broken", [7; 2]));
+        assert!(bad.what.contains("head") && bad.what.contains(problem), "{report}");
+        assert_eq!(bad.what.contains("twist"), problem != "attached");
+    }
+}
+
+#[test]
+fn a_one_way_crossing_does_not_count_as_a_sunken_limb() {
+    let mut world = World::new();
+    let figure = world.spawn("figure");
+    let limb = world.spawn("limb");
+    world.insert(figure, Doll { phase: DollPhase::Falling, limbs: vec![limb], ..Doll::default() });
+    let mut capsule = Collider::capsule(0.1, 0.4);
+    capsule.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
+    let body = Body { velocity: Vec3::UP * 1.5, group: Some(figure), ..Body::dynamic() };
+    world.with(limb, Transform::at(Vec3::UP * 0.15)).with(limb, body).with(limb, capsule);
+    let board = world.spawn("board");
+    world.with(board, Transform::at(Vec3::UP * 0.28)).with(board, Collider::cuboid(Vec3::new(1., 0.02, 1.)).one_way());
+    let mut physics = Physics::new();
+    physics.gravity = Vec3::ZERO;
+    for _ in 0..6 {
+        physics.step(&mut world);
+    }
+    assert!((world.global(limb).origin.y - 0.30).abs() < 0.0001);
+    let mut watch = DollObservation::default();
+    watch.after(&world, &physics);
+    let sank = watch.recorded(&world).unwrap().solved[&limb].depth;
+    assert!(sank.is_none(), "{sank:?}");
+}
+
+#[test]
 fn the_report_names_an_invalid_limb_before_the_solver_drops_its_chain() {
     for change in ["attached", "dynamic body", "character controller"] {
         let (_folder, mut play) = start();

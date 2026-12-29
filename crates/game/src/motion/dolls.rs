@@ -26,6 +26,7 @@ pub(crate) struct DollObservation {
 #[derive(Default)]
 struct WorldStep {
     token: Option<ObservationToken>,
+    paused: bool,
     lost: Vec<Lost>,
     // Lookups only. The order of measurements comes from the world and the limb plan.
     solved: HashMap<Entity, Solved>,
@@ -94,10 +95,19 @@ fn disconnected(world: &World, figure: Entity, doll: &Doll, i: usize, part: &Lim
     (!connected).then_some(DISCONNECTED)
 }
 
+// Only unparented limb transforms are in the same space.
+fn missing_angles(world: &World, figure: Entity, doll: &Doll, i: usize, part: &LimbPlan) -> Option<(f32, f32)> {
+    let (child, here) = limb(world, figure, doll, i)?;
+    let (parent, up) = limb(world, figure, doll, usize::from(part.parent?))?;
+    (world.parent(child).is_none() && world.parent(parent).is_none())
+        .then(|| part.angles(up.rotation.inverse() * here.rotation))
+}
+
 impl DollObservation {
     pub(super) fn clear(&mut self) {
         for step in &mut self.worlds {
             step.token = None;
+            step.paused = false;
             step.lost.clear();
             step.solved.clear();
             step.frozen.clear();
@@ -133,21 +143,12 @@ impl DollObservation {
             let Some(plan) = library.doll_plan(&animator.model, &animator.graph).filter(|p| p.id == doll.plan) else {
                 continue;
             };
-            let place = |i| limb(world, figure, doll, i);
             for (i, part) in plan.limbs.iter().enumerate() {
                 let Some(problem) = disconnected(world, figure, doll, i, part) else { continue };
-                let here = place(i);
-                let up = part.parent.and_then(|p| place(usize::from(p)));
                 let Some(bone) = library.rig(&animator.model).and_then(|r| r.skeleton.bones.get(part.bone)) else {
                     break;
                 };
-                // Only unparented limb transforms are in the same space.
-                let angles = here
-                    .zip(up)
-                    .filter(|((child, _), (parent, _))| {
-                        world.parent(*child).is_none() && world.parent(*parent).is_none()
-                    })
-                    .map(|((_, here), (_, up))| part.angles(up.rotation.inverse() * here.rotation));
+                let angles = missing_angles(world, figure, doll, i, part);
                 let joint = Missing { bone: bone.name.clone(), problem, angles };
                 self.sample(world).lost.push(Lost { figure, plan: plan.id, limbs: doll.limbs.clone(), joint });
                 break;
@@ -163,6 +164,7 @@ impl DollObservation {
         }
         let token = world.observation_token();
         let step = self.sample(world);
+        step.paused = true;
         step.frozen.clear();
         step.refused.clear();
         for (_, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
@@ -185,6 +187,7 @@ impl DollObservation {
     /// Use the solver that actually stepped the limbs. A game can own several.
     pub(crate) fn after(&mut self, world: &World, physics: &Physics) {
         let step = self.sample(world);
+        step.paused = false;
         for (_, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
             for &entity in &doll.limbs {
                 let asleep = physics.is_asleep(entity);
@@ -328,6 +331,14 @@ impl Falls {
                 let old = watch.held.take();
                 let Some(bone) = rig.skeleton.bones.get(part.bone).map(|bone| bone.name.as_str()) else { continue };
                 let broken = |problem, angles| (Missing { bone: bone.to_owned(), problem, angles }, tick);
+                // During a freeze there is no pre-solve check. Inspect the structure on display,
+                // even if the solver still holds the old joint and both transforms remain.
+                if observation.is_some_and(|step| step.paused)
+                    && let Some(problem) = disconnected(world, figure, doll, i, part)
+                {
+                    own.broken.get_or_insert_with(|| broken(problem, missing_angles(world, figure, doll, i, part)));
+                    continue;
+                }
                 let Some((entity, here)) = place(i) else {
                     own.broken.get_or_insert_with(|| broken(DISCONNECTED, None));
                     continue;

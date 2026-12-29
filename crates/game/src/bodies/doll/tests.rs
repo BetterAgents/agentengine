@@ -572,6 +572,73 @@ fn slide_at_corner(parent_on_floor: bool, slope: bool, y: f32) {
 }
 
 #[test]
+fn a_hand_against_the_wall_can_rise_with_the_arm_and_hips() {
+    let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.truncate(3);
+    plan.apart = vec![(0, 1), (1, 2)];
+    for (parent, part) in plan.limbs[1..].iter_mut().enumerate() {
+        part.parent = Some(parent as u16);
+        part.middle = Quat::IDENTITY;
+    }
+    figures.add_doll_plan("mannequin", "move", plan);
+    let mut scene = Scene::new();
+    let figure = scene.figure("move");
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    scene.tick(&figures);
+    let world = &mut scene.world;
+    let mut doll = world.get::<Doll>(figure).unwrap().clone();
+    doll.phase = DollPhase::Lying;
+    let (hip, arm, hand) = (doll.limbs[0], doll.limbs[1], doll.limbs[2]);
+    let anchor = Vec3::new(0.05, 0.35, 0.);
+    for (limb, x, y) in [(hip, -0.05, 0.05), (arm, 0., 0.4), (hand, 0., 0.75)] {
+        world.with(limb, Collider::capsule(0.04, 0.10)).with(limb, Transform::at(Vec3::new(x, y, 0.)));
+        if limb != hip {
+            let joint = world.get_mut::<Joint>(limb).unwrap();
+            joint.anchor = Vec3::ZERO;
+            joint.to_anchor = Some(anchor);
+        }
+    }
+    corner(world, Vec3::new(-0.05, 0.04, 0.), 0.);
+    scene.solver.sync(world);
+    assert!(constrain(world, &scene.solver, &figures, figure, &doll));
+    let [a, b, c] = [hip, arm, hand].map(|limb| world.global(limb).origin);
+    assert!(a.x + a.y >= -0.0001 && c.x <= 0.0001, "{a:?}, {c:?}");
+    for gap in [b - a - anchor, c - b - anchor] {
+        assert!(gap.length() < 0.005, "{gap:?}, hips {a:?}, arm {b:?}, hand {c:?}");
+    }
+}
+
+fn corner(world: &mut World, cap: Vec3, clearance: f64) {
+    let wall = world.spawn("wall");
+    world.with(wall, Transform::at(Vec3::new(0.08, 0.5, 0.))).with(wall, Collider::cuboid(Vec3::new(0.08, 1., 2.)));
+    let floor = world.find("floor").unwrap();
+    let normal = (Vec3::RIGHT + Vec3::UP).normalized();
+    world.insert(floor, Transform::at(cap - normal * (0.54 + clearance)).turned(Vec3::FORWARD, 45.));
+}
+
+#[test]
+fn turning_out_of_a_slope_must_not_press_the_other_end_through_a_wall() {
+    let mut scene = Scene::new();
+    let arm = scene.world.spawn("arm");
+    let mut place = Transform::at(Vec3::new(-0.001, 0.25, 0.)).turned(Vec3::BACK, 45.);
+    let shape = Collider::capsule(0.04, 0.4).at(Vec3::UP * 0.16);
+    scene.world.with(arm, place).with(arm, shape.clone()).with(arm, Body::dynamic());
+    let pivot = place.position;
+    corner(&mut scene.world, pivot, 0.002);
+    scene.solver.sync(&mut scene.world);
+    let to = place.turned(Vec3::BACK, 5.).rotation;
+    turn_clear(&scene.world, &scene.solver, arm, &mut place, to);
+    assert_eq!(place.rotation, to);
+    let (a, b, _) = shape.capsule_at(&place).unwrap();
+    let normal = (Vec3::RIGHT + Vec3::UP).normalized();
+    for cap in [a, b] {
+        assert!(cap.x <= 0.0001, "wall {cap:?}");
+        assert!((cap - pivot).dot(normal) >= -0.0021, "slope {cap:?}");
+    }
+}
+
+#[test]
 fn a_twist_about_the_long_axis_turns_the_whole_way() {
     let mut scene = Scene::new();
     let arm = scene.world.spawn("arm");

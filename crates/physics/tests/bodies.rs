@@ -470,6 +470,60 @@ fn a_shallow_capsule_contact_does_not_depend_on_the_width_of_the_slope() {
 }
 
 #[test]
+fn a_capsule_passing_through_a_one_way_board_is_clear_until_it_leaves() {
+    for split in [false, true] {
+        let mut scene = Scene::new();
+        scene.physics.gravity = Vec3::ZERO;
+        let size = Vec3::new(1., 0.02, 1.);
+        let board = if split {
+            let slab = |x| Piece { shape: Shape::Box { size }, offset: Vec3::RIGHT * x, rotation: Quat::IDENTITY };
+            Collider::from(Shape::Compound { parts: vec![slab(2.), slab(0.)] })
+        } else {
+            Collider::cuboid(size)
+        };
+        let board = scene.add("board", at(0., 0.28, 0.), None, board.one_way());
+        let mut limb = Collider::capsule(0.1, 0.4);
+        limb.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
+        let body = Body { velocity: Vec3::UP * 1.5, ..Body::dynamic() };
+        let actor = scene.add("limb", at(0., 0.15, 0.), Some(body), limb);
+        let filter = Filter::all().still();
+        let depths = |scene: &Scene, pose: Option<&Transform>| {
+            let mut hits = Vec::new();
+            scene.physics.penetrations(actor, pose, &filter, |entity, _, depth| {
+                assert_eq!(entity, board);
+                hits.push(depth);
+            });
+            hits
+        };
+
+        // The centre has crossed the top, but the lower 90 mm are still passing through.
+        scene.run(6);
+        near(scene.place(actor).y, 0.30, 0.0001);
+        let crossing = at(0., 0.30, 0.);
+        let hits = depths(&scene, None);
+        assert!(hits.is_empty(), "split {split}: {hits:?}");
+        assert!(depths(&scene, Some(&crossing)).is_empty());
+        assert!(scene.physics.sweep(actor, &crossing, Vec3::DOWN * 0.02, &filter).is_none());
+        if split {
+            // A different part of this very collider was never crossed.
+            let other = at(2., 0.30, 0.);
+            let found = depths(&scene, Some(&other));
+            assert_eq!(found.len(), 1);
+            near(found[0], 0.09, 0.0001);
+            assert_eq!(scene.physics.sweep(actor, &other, Vec3::DOWN * 0.02, &filter).unwrap().entity, board);
+        }
+
+        scene.run(6);
+        let found = depths(&scene, Some(&crossing));
+        assert_eq!(found.len(), 1);
+        near(found[0], 0.09, 0.0001);
+        let landing = scene.physics.sweep(actor, &at(0., 0.45, 0.), Vec3::DOWN * 0.20, &filter).unwrap();
+        assert_eq!(landing.entity, board);
+        near(landing.distance, 0.06, 0.0001);
+    }
+}
+
+#[test]
 fn a_sweep_passes_up_through_a_platform_but_lands_on_top() {
     let mut scene = Scene::new();
     let actor = scene.add("ball", at(0., 0.2, 0.), Some(Body::dynamic()), Collider::ball(0.05));

@@ -272,9 +272,17 @@ impl Physics {
             ask.filter.exclude_collider = Some(handle);
             ask.filter.exclude_rigid_body = source.parent();
             let moving = Moving { state: &self.state, form: source.shape(), exact_faces: true };
-            let stop = moving.sweep(ask, from, motion, 0.000001 * self.unit, |solid, normal| {
-                one_way(solid).is_none_or(|up| motion.dot(up) <= 0. && normal.dot(up) > 0.7)
-            })?;
+            let stop =
+                moving.sweep(ask, from, motion, 0.000001 * self.unit, |other, solid, (part, at, form), hit| {
+                    one_way(solid).is_none_or(|up| {
+                        motion.dot(up) <= 0.
+                        && hit.normal.dot(up) > 0.7
+                        // A contact mark can outlive the actual overlap. Only
+                        // waive a surface the body is still passing through.
+                        && (hit.distance >= 0. || !self.passing_through(handle, other, part)
+                            || moving.nearest(at, form, source.position(), 0.).is_none())
+                    })
+                })?;
             let solid = self.state.colliders.get(stop.solid)?;
             Some(Hit::new(solid, stop.point, stop.normal, stop.time * motion.length()))
         })
@@ -282,7 +290,8 @@ impl Physics {
 
     /// Visit the penetrations of a collider at its last step or sync, or at a given body pose
     /// as in [Self::sweep]. Each overlapping part gives its entity, the direction out and the
-    /// depth. A wall and floor in one compound can both contribute. Use both colliders' layers.
+    /// depth. A wall and floor in one compound can both contribute. Use both colliders' layers
+    /// and skip one-way contacts the solver is letting through.
     pub fn penetrations(
         &self,
         entity: Entity,
@@ -296,13 +305,17 @@ impl Physics {
             ask.filter.groups = Some(source.collision_groups());
             ask.filter.exclude_collider = Some(handle);
             ask.filter.exclude_rigid_body = source.parent();
-            for (_, other) in ask.intersect_aabb_conservative(source.shape().compute_aabb(&from)) {
+            for (other_handle, other) in ask.intersect_aabb_conservative(source.shape().compute_aabb(&from)) {
                 let relative = other.position().inv_mul(&from);
                 let bounds = source.shape().compute_aabb(&relative);
-                each_part(other.position(), other.shape(), &bounds, &mut |at, part| {
+                each_part(other.position(), other.shape(), &bounds, &mut |index, at, part| {
                     if let Some(hit) = moving.nearest(at, part, &from, 0.)
                         && hit.distance < 0.
-                        && one_way(other).is_none_or(|up| hit.normal.dot(up) > 0.7)
+                        && one_way(other).is_none_or(|up| {
+                            hit.normal.dot(up) > 0.7
+                                && (!self.passing_through(handle, other_handle, index)
+                                    || moving.nearest(at, part, source.position(), 0.).is_none())
+                        })
                     {
                         visit(Entity::from_bits(other.user_data as u64), outward(hit.normal), -hit.distance);
                     }

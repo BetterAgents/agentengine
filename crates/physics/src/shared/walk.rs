@@ -81,12 +81,12 @@ fn along(motion: Vector, normal: Vector, up: Vector) -> Vector {
 }
 
 /// The simple shapes of a thing that come near the box, which is seen from there.
-pub(super) fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose, &dyn Form)) {
-    let Some(parts) = form.as_composite_shape() else { return look(at, form) };
+pub(super) fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(u32, &Pose, &dyn Form)) {
+    let Some(parts) = form.as_composite_shape() else { return look(0, at, form) };
     for part in parts.bvh().leaves(|node| node.aabb().intersects(near)) {
         parts.map_part_at(part, &mut |within, form, _| match within {
-            Some(within) => look(&(at * *within), form),
-            None => look(at, form),
+            Some(within) => look(part, &(at * *within), form),
+            None => look(part, at, form),
         });
     }
 }
@@ -108,7 +108,7 @@ impl Moving<'_> {
         from: Pose,
         motion: Vector,
         gap: f32,
-        accepts: impl Fn(&Solid, Vector) -> bool,
+        accepts: impl Fn(ColliderHandle, &Solid, (u32, &Pose, &dyn Form), &Near) -> bool,
     ) -> Option<Stop> {
         let reach = motion.length() + 2. * gap;
         let meets = |at: &Pose, form: &dyn Form| {
@@ -134,12 +134,12 @@ impl Moving<'_> {
         let bounds = self.form.compute_aabb(&from).loosened(reach);
         for (solid, thing) in ask.intersect_aabb_conservative(bounds) {
             let bounds = self.form.compute_aabb(&thing.position().inv_mul(&from)).loosened(reach);
-            each_part(thing.position(), thing.shape(), &bounds, &mut |at, form| {
-                if let Some((time, Near { point, normal, .. })) = meets(at, form)
-                    && accepts(thing, normal)
+            each_part(thing.position(), thing.shape(), &bounds, &mut |part, at, form| {
+                if let Some((time, near)) = meets(at, form)
+                    && accepts(solid, thing, (part, at, form), &near)
                     && first.as_ref().is_none_or(|first| time < first.time)
                 {
-                    first = Some(Stop { time, solid, point, normal });
+                    first = Some(Stop { time, solid, point: near.point, normal: near.normal });
                 }
             });
         }
@@ -306,7 +306,7 @@ impl Way<'_> {
 
     fn look_closely(&self, motion: Vector, fits: &dyn Fn(ColliderHandle, &Solid) -> bool) -> Option<Stop> {
         let moving = Moving { state: self.state, form: self.form, exact_faces: false };
-        self.ask(fits, |ask| moving.sweep(ask, self.pose * self.offset, motion, self.gap, |_, _| true))
+        self.ask(fits, |ask| moving.sweep(ask, self.pose * self.offset, motion, self.gap, |_, _, _, _| true))
     }
 
     /// How far it is from something, and in which direction that is away from it.
@@ -314,7 +314,7 @@ impl Way<'_> {
         let (solid, from) = (self.solid(solid)?, self.pose * self.offset);
         let bounds = self.form.compute_aabb(&solid.position().inv_mul(&from)).loosened(within);
         let mut found: Option<(f32, Vector)> = None;
-        each_part(solid.position(), solid.shape(), &bounds, &mut |at, form| {
+        each_part(solid.position(), solid.shape(), &bounds, &mut |_, at, form| {
             if let Some(near) =
                 (Moving { state: self.state, form: self.form, exact_faces: false }).nearest(at, form, &from, within)
                 && found.is_none_or(|(distance, _)| near.distance < distance)
