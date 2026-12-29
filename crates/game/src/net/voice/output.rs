@@ -3,11 +3,13 @@
 use super::PLAYERS;
 use agentengine_audio::{LiveIn, Reverb, Source, live_room};
 use agentengine_voice::{Ear, FRAME, RATE};
+use std::collections::VecDeque;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
 
+const STEP: usize = FRAME / 2;
 /// A 10 ms step plus a full device read, in 48 kHz mono samples.
 #[cfg(any(test, feature = "p2p"))]
 const RESERVE: usize = FRAME / 2 + 1024;
@@ -19,10 +21,61 @@ const PRIME: [f32; MAX_BOUND - FRAME] = [0.; MAX_BOUND - FRAME];
 struct Channel {
     input: LiveIn,
     gain: f32,
+    // A device read can consume 128 ms in one call. The decoder still
+    // releases one 10 ms block per worker step into that physical FIFO.
+    planned: usize,
+    levels: Levels,
     #[cfg(not(feature = "packaged"))]
     direct: bool,
     #[cfg(not(feature = "packaged"))]
     via: [Option<agentengine_world::Entity>; 4],
+}
+
+/// Short scalar peaks in write order. Silence used to prime the device
+/// occupies its own run and cannot turn on a speaking indicator.
+#[derive(Default)]
+struct Levels {
+    bins: VecDeque<(usize, f32)>,
+    waiting: usize,
+    peak: f32,
+}
+
+impl Levels {
+    fn append(&mut self, silence: usize, samples: &[f32]) {
+        if silence > 0 {
+            self.bins.push_back((silence, 0.));
+        }
+        for block in samples.chunks(RATE as usize / 1000) {
+            let peak = block.iter().fold(0f32, |peak, x| peak.max(x.abs()));
+            self.bins.push_back((block.len(), peak));
+        }
+        self.waiting += silence + samples.len();
+    }
+
+    fn heard(&mut self, waiting: usize) -> f32 {
+        let mut drained = self.waiting.saturating_sub(waiting);
+        self.waiting = waiting;
+        while let Some((count, peak)) = self.bins.front_mut() {
+            if drained < *count {
+                *count -= drained;
+                break;
+            }
+            drained -= *count;
+            self.peak = self.peak.max(*peak);
+            self.bins.pop_front();
+        }
+        self.peak
+    }
+}
+
+impl Channel {
+    fn clear(&mut self) {
+        self.input.clear();
+        self.planned = 0;
+        self.levels.bins.clear();
+        self.levels.waiting = 0;
+        self.levels.peak = 0.;
+    }
 }
 
 #[derive(Clone)]
@@ -52,7 +105,7 @@ impl Output {
         let mut channels = self.channels.lock().unwrap();
         if self.bound.swap(bound, Ordering::Relaxed) != bound {
             for channel in channels.iter_mut().flatten() {
-                channel.input.clear();
+                channel.clear();
             }
         }
     }
@@ -62,12 +115,14 @@ impl Output {
     }
 
     pub fn source(&self, slot: usize) -> Source {
-        let seconds = if self.read_bound(slot as u8) == FRAME / 2 { 0.1 } else { 0.16 };
+        let seconds = if self.bound.load(Ordering::Relaxed) == STEP { 0.1 } else { 0.2 };
         let (input, source) = live_room(RATE, seconds);
         self.remove(slot);
         self.channels.lock().unwrap()[slot] = Some(Channel {
             input,
             gain: 0.,
+            planned: 0,
+            levels: Levels::default(),
             #[cfg(not(feature = "packaged"))]
             direct: false,
             #[cfg(not(feature = "packaged"))]
@@ -76,9 +131,25 @@ impl Output {
         source
     }
 
+    #[cfg(all(test, not(feature = "packaged")))]
     pub fn gain(&self, slot: usize) -> f32 {
         let channels = self.channels.lock().unwrap();
         channels[slot].as_ref().filter(|c| c.input.connected()).map_or(0., |c| c.gain)
+    }
+
+    /// Peak drained in this playout step, after the listener's gain. A
+    /// repeated query in the same step sees the same peak.
+    pub fn audible(&self, slot: usize) -> f32 {
+        let mut channels = self.channels.lock().unwrap();
+        let Some(channel) = channels[slot].as_mut().filter(|c| c.input.connected()) else { return 0. };
+        let level = channel.levels.heard(channel.input.waiting()) * channel.gain;
+        if level > 1e-6 { level.min(1.) } else { 0. }
+    }
+
+    /// Physical FIFO depth, including the hardware reserve.
+    #[cfg(test)]
+    pub fn queued(&self, slot: u8) -> usize {
+        self.channels.lock().unwrap()[usize::from(slot)].as_ref().map_or(0, |c| c.input.waiting())
     }
 
     pub fn level(&self, slot: usize, gain: f32) {
@@ -118,43 +189,56 @@ impl Output {
 }
 
 impl Ear for Output {
+    fn advance(&mut self) {
+        for channel in self.channels.lock().unwrap().iter_mut().flatten() {
+            channel.planned = channel.planned.saturating_sub(STEP);
+            channel.levels.peak = 0.;
+            channel.levels.heard(channel.input.waiting());
+        }
+    }
+
     fn waiting(&self, speaker: u8) -> usize {
+        let device = self.bound.load(Ordering::Relaxed) > STEP;
         self.channels
             .lock()
             .unwrap()
             .get(usize::from(speaker))
             .and_then(Option::as_ref)
-            .map_or(0, |c| c.input.waiting())
+            .filter(|c| c.input.connected())
+            .map_or(0, |c| if device { c.planned } else { c.input.waiting() })
     }
 
     fn read_bound(&self, _: u8) -> usize {
-        self.bound.load(Ordering::Relaxed)
+        STEP
     }
 
     fn clear(&mut self, speaker: u8) {
         if let Some(Some(channel)) = self.channels.lock().unwrap().get_mut(usize::from(speaker)) {
-            channel.input.clear();
+            channel.clear();
         }
     }
 
     fn push(&mut self, speaker: u8, mono: &[f32]) {
         let mut channels = self.channels.lock().unwrap();
         let Some(Some(channel)) = channels.get_mut(usize::from(speaker)) else { return };
-        let input = &mut channel.input;
-        // A cold decoder has just one packet ready. The first output interrupt
-        // can fall immediately, taking more than that before the next step.
-        let prime = &PRIME[..self.read_bound(speaker).saturating_sub(FRAME)];
-        if input.waiting() == 0 {
-            input.push(prime);
-        }
-        if input.push(mono) < mono.len() {
-            input.clear();
-            input.push(prime);
-            if input.push(mono) < mono.len() {
-                // Multiple rapid clears can fill the reserve until the next
-                // callback. Never let a partial stale frame escape.
-                input.clear();
+        // Only the hardware FIFO needs the cold-start reserve. Including
+        // it in the decoder's bound would request future packets as soon
+        // as a large, infrequent callback drains it.
+        let bound = self.bound.load(Ordering::Relaxed);
+        let prime = &PRIME[..bound.saturating_sub(FRAME)];
+        for _ in 0..2 {
+            let queued = channel.input.waiting();
+            channel.levels.heard(queued);
+            let silence = if queued == 0 { prime } else { &[] };
+            if channel.input.push(silence) == silence.len() && channel.input.push(mono) == mono.len() {
+                if bound > STEP {
+                    channel.planned += mono.len();
+                }
+                channel.levels.append(silence.len(), mono);
+                return;
             }
+            // After an overrun discard the stale audio and retry once.
+            channel.clear();
         }
     }
 }
@@ -164,23 +248,155 @@ mod tests {
     use super::*;
     use agentengine_audio::{Mixer, Player};
 
+    #[cfg(feature = "p2p")]
+    mod callbacks {
+        use super::*;
+        use agentengine_voice::{How, Line, Listener, Packet, Talker, Tone};
+
+        #[derive(Default)]
+        struct Queue(Mutex<VecDeque<Packet>>);
+        impl Line for Queue {
+            fn send(&self, packet: &Packet) -> bool {
+                self.0.lock().unwrap().push_back(packet.clone());
+                true
+            }
+            fn next(&self) -> Option<Packet> {
+                self.0.lock().unwrap().pop_front()
+            }
+            fn loss(&self) -> f32 {
+                0.
+            }
+        }
+
+        fn generated() -> agentengine_core::Result<Packet> {
+            let wire = Queue::default();
+            let mut talker = Talker::new(Box::new(Tone::new(286., 0.75)?), None, How::default())?;
+            for _ in 0..8 {
+                talker.step(true, &wire)?;
+            }
+            let mut packet = wire.0.lock().unwrap().pop_back().unwrap();
+            packet.speaker = 1;
+            Ok(packet)
+        }
+
+        #[test]
+        fn an_immediate_large_read_cannot_conceal_a_future_on_time_packet() -> agentengine_core::Result {
+            const COUNT: u16 = 40;
+            let mut packet = generated()?;
+            for (rate, blocks) in
+                [(8000, &[1024usize][..]), (16_000, &[160, 80, 1024, 128]), (48_000, &[480, 1024, 64, 160])]
+            {
+                let (mut controller, mut mixer) = Mixer::new(rate);
+                let mut ear = Output::device();
+                ear.rate(rate);
+                let _playing = controller.play(Player::default(), ear.source(1))?;
+                ear.level(1, 1.);
+                let wire = Queue::default();
+                let mut listener = Listener::new();
+                let mut next = 0i32;
+                let mut calls = 0;
+                let mut heard = 0;
+                for tick in 0..2 * COUNT + 32 {
+                    if tick < 2 * COUNT && tick.is_multiple_of(2) {
+                        packet.number = tick / 2;
+                        packet.last = packet.number + 1 == COUNT;
+                        wire.send(&packet);
+                    }
+                    listener.step(&wire, &mut ear);
+                    let state = listener.state()[1];
+                    assert_eq!(
+                        (state.lost, state.late, state.filled, state.invalid),
+                        (0, 0, 0, 0),
+                        "{rate} {tick} {state:?}"
+                    );
+                    if state.decoded == 0 {
+                        continue;
+                    }
+                    // The very first read lands immediately after decode.
+                    // Later deadlines advance in hardware frames, including
+                    // the fractional worker step left over from the last one.
+                    while next <= 0 {
+                        let size = blocks[calls % blocks.len()];
+                        let mut frames = vec![[0.; 2]; size];
+                        mixer.mix(&mut frames);
+                        heard += frames.iter().filter(|frame| frame[0].abs() > 1e-4).count();
+                        next += size as i32;
+                        calls += 1;
+                    }
+                    next -= (rate / 100) as i32;
+                }
+                assert_eq!(listener.state()[1].decoded, u64::from(COUNT));
+                assert!(heard > (rate / 2) as usize, "{rate}: {heard}");
+                assert_eq!(ear.queued(1), 0);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_final_packet_lights_the_meter_only_after_device_silence() -> agentengine_core::Result {
+            let (mut controller, mut mixer) = Mixer::new(16_000);
+            let mut ear = Output::device();
+            ear.rate(16_000);
+            let _playing = controller.play(Player::default(), ear.source(1))?;
+            ear.level(1, 0.5);
+            let wire = Queue::default();
+            let mut listener = Listener::new();
+            let mut packet = generated()?;
+            packet.last = true;
+            wire.send(&packet);
+            let mut audible = 0;
+            for _ in 0..16 {
+                listener.step(&wire, &mut ear);
+                let mut frames = [[0.; 2]; 160];
+                mixer.mix(&mut frames);
+                let peak = ear.audible(1);
+                if frames.iter().any(|frame| frame[0].abs() > 0.001) {
+                    assert!(peak > 0. && peak <= 0.5);
+                    assert_eq!(listener.state()[1].level, 0.);
+                    audible += 1;
+                } else if audible == 0 {
+                    assert_eq!(peak, 0.);
+                }
+            }
+            assert!(audible >= 2);
+            assert_eq!(ear.audible(1), 0.);
+            for reset in [false, true] {
+                ear.push(1, &[0.5; FRAME]);
+                assert!(ear.queued(1) > ear.waiting(1));
+                if reset {
+                    listener.reset(1);
+                } else {
+                    listener.set(1, 0.);
+                }
+                listener.step(&wire, &mut ear);
+                assert_eq!((ear.queued(1), ear.waiting(1), ear.audible(1)), (0, 0, 0.));
+                let mut frames = [[0.; 2]; 2048];
+                mixer.mix(&mut frames);
+                assert!(frames.iter().all(|&frame| frame == [0.; 2]));
+                listener.set(1, 1.);
+                listener.step(&wire, &mut ear);
+            }
+            Ok(())
+        }
+    }
+
     #[test]
     fn a_cold_stream_covers_an_immediate_large_read_and_mute_clears_the_remainder() -> agentengine_core::Result {
         let (mut controller, mut mixer) = Mixer::new(RATE);
         let mut out = Output::new(RESERVE);
         let _playing = controller.play(Player::default(), out.source(1))?;
         out.push(1, &[0.5; FRAME]);
-        assert_eq!(out.waiting(1), RESERVE);
+        assert_eq!(out.queued(1), RESERVE);
         let mut first = [[0.; 2]; 1024];
         mixer.mix(&mut first);
         assert!(first[..RESERVE - FRAME].iter().all(|s| *s == [0.; 2]));
         assert!(first[1023][0] > 0.25);
-        assert_eq!(out.waiting(1), FRAME / 2);
+        assert_eq!(out.queued(1), FRAME / 2);
         out.push(1, &[0.5; FRAME]);
         mixer.mix(&mut first);
         assert!(first.iter().all(|s| s[0] > 0.25));
         out.clear(1);
-        assert_eq!(out.waiting(1), 0);
+        assert_eq!(out.queued(1), 0);
         mixer.mix(&mut first);
         assert!(first.iter().all(|s| *s == [0.; 2]));
         Ok(())
@@ -195,16 +411,16 @@ mod tests {
             out.clone().rate(rate);
             let _playing = controller.play(Player::default(), out.source(1))?;
             let read = 1024 * (RATE / rate) as usize;
-            assert_eq!(out.read_bound(1), read + FRAME / 2);
+            assert_eq!(out.bound.load(Ordering::Relaxed), read + FRAME / 2);
             out.push(1, &[0.5; FRAME]);
-            assert_eq!(out.waiting(1), read + FRAME / 2);
+            assert_eq!(out.queued(1), read + FRAME / 2);
             let mut first = [[0.; 2]; 1024];
             mixer.mix(&mut first);
             assert!(first[1023][0] > 0.1);
-            assert!(out.waiting(1).abs_diff(FRAME / 2) <= 6);
+            assert!(out.queued(1).abs_diff(FRAME / 2) <= 6);
             out.rate(RATE);
-            assert_eq!(out.waiting(1), 0);
-            assert_eq!(out.read_bound(1), RESERVE);
+            assert_eq!(out.queued(1), 0);
+            assert_eq!(out.bound.load(Ordering::Relaxed), RESERVE);
         }
         Ok(())
     }

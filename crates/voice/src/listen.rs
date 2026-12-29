@@ -132,6 +132,7 @@ impl Listener {
     }
 
     pub(super) fn play(&mut self, ear: &mut dyn Ear) {
+        ear.advance();
         for (index, slot) in self.slots.iter_mut().enumerate() {
             let speaker = index as u8;
             let report = &mut self.speakers[index];

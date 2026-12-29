@@ -82,14 +82,16 @@ impl Chat {
         self.capture.consent
     }
 
-    /// Input diagnostics and per-slot playout, with levels after local attenuation.
+    /// Input diagnostics and per-slot playout. Levels follow samples drained
+    /// by the device after local gain. The decoder's delay excludes any
+    /// extra hardware buffering, including the cold-start silence.
     pub fn state(&self) -> State {
         let mut state = self.worker.as_ref().map(Voice::state).unwrap_or_default();
         for (i, report) in state.speakers.iter_mut().enumerate() {
             if self.current.listen & (1 << i) == 0 {
                 *report = Default::default();
             } else {
-                report.level = (report.level * self.output.gain(i)).clamp(0., 1.);
+                report.level = self.output.audible(i);
             }
         }
         if let Some(problem) = self.fault.as_ref().or(self.capture.fault.as_ref()) {

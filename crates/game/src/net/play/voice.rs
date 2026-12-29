@@ -13,7 +13,7 @@ const READ: usize = FRAME / 2;
 const WINDOW: usize = 20;
 
 /// Safe diagnostics over the last 200 ms of a simulated voice route.
-/// Only a nonzero decoded level after local gain means somebody was audible.
+/// Only a nonzero level drained by this listener's mixer counts as audible.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HeardVoice {
     /// Time observed in the current window, in milliseconds.
@@ -22,7 +22,7 @@ pub struct HeardVoice {
     pub forwarded: u32,
     /// Packets delivered to this listener's decoder.
     pub packets: u32,
-    /// Peak of decoded speech after this player's volume and spatial gain.
+    /// Peak of played speech after this player's volume and spatial gain.
     pub level: f32,
     /// The most recent audible path was checked and unobstructed.
     pub direct: bool,
@@ -55,65 +55,6 @@ impl Line for Queue {
     }
 }
 
-/// One scalar per 10 ms read for each decoder. A single packet can
-/// contribute to several reads, and a read can span two stretched packets.
-/// Never infer an individual's level from the sum of the mixer channels.
-struct Meter {
-    output: Output,
-    peaks: [[f32; WINDOW]; PLAYERS],
-    last: [f32; PLAYERS],
-}
-
-impl VoiceEar for Meter {
-    fn waiting(&self, speaker: u8) -> usize {
-        self.output.waiting(speaker)
-    }
-    fn read_bound(&self, _: u8) -> usize {
-        READ
-    }
-    fn clear(&mut self, speaker: u8) {
-        self.output.clear(speaker);
-        self.peaks[usize::from(speaker)].fill(0.);
-        self.last[usize::from(speaker)] = 0.;
-    }
-    fn push(&mut self, speaker: u8, mono: &[f32]) {
-        self.output.push(speaker, mono);
-        let start = self.waiting(speaker).checked_sub(mono.len());
-        let peaks = &mut self.peaks[usize::from(speaker)];
-        // This sink has no asynchronous consumer. A restart or overrun
-        // leaves only the latest push, and drops any old measurements.
-        if start.unwrap_or(0) == 0 {
-            peaks.fill(0.);
-        }
-        let Some(start) = start else { return };
-        for (n, sample) in mono.iter().enumerate() {
-            let block = (start + n) / READ;
-            if let Some(peak) = peaks.get_mut(block) {
-                *peak = peak.max(sample.abs());
-            }
-        }
-    }
-}
-
-impl Meter {
-    fn mix(&mut self, mixer: &mut Mixer) {
-        let queued: [usize; PLAYERS] = std::array::from_fn(|i| self.waiting(i as u8));
-        mixer.mix(&mut [[0.; 2]; READ]);
-        for (slot, count) in queued.into_iter().enumerate() {
-            self.last[slot] = 0.;
-            if self.waiting(slot as u8) < count {
-                let peaks = &mut self.peaks[slot];
-                let peak = peaks[0] * self.output.gain(slot);
-                if peak > 1e-6 {
-                    self.last[slot] = peak.min(1.);
-                }
-                peaks.rotate_left(1);
-                peaks[WINDOW - 1] = 0.;
-            }
-        }
-    }
-}
-
 struct Player {
     mic: Option<Talker>,
     held: bool,
@@ -122,7 +63,7 @@ struct Player {
     speaker: Speaker,
     mixer: Mixer,
     listener: Listener,
-    meter: Meter,
+    output: Output,
     mix: Mix,
     active: u8,
     since: [u64; PLAYERS],
@@ -140,7 +81,7 @@ impl Player {
             speaker,
             mixer,
             listener: Listener::new(),
-            meter: Meter { output: Output::new(READ), peaks: [[0.; WINDOW]; PLAYERS], last: [0.; PLAYERS] },
+            output: Output::new(READ),
             mix: Mix::default(),
             active: 0,
             since: [0; PLAYERS],
@@ -151,7 +92,7 @@ impl Player {
     fn close(&mut self, slot: usize) {
         self.active &= !(1 << slot);
         self.listener.reset(slot as u8);
-        self.meter.clear(slot as u8);
+        self.output.clear(slot as u8);
         self.history[slot].clear();
     }
 
@@ -197,14 +138,14 @@ impl Player {
                 packets[i] += 1;
             }
         }
-        self.listener.step(&queue, &mut self.meter);
+        self.listener.step(&queue, &mut self.output);
         if let Some(fault) = self.listener.fault() {
             return Err(fault.clone());
         }
-        self.meter.mix(&mut self.mixer);
+        self.mixer.mix(&mut [[0.; 2]; READ]);
         for (slot, history) in self.history.iter_mut().enumerate() {
-            let level = if self.active & (1 << slot) != 0 { self.meter.last[slot] } else { 0. };
-            let (direct, via) = self.meter.output.route(slot);
+            let level = if self.active & (1 << slot) != 0 { self.output.audible(slot) } else { 0. };
+            let (direct, via) = self.output.route(slot);
             if history.len() == WINDOW {
                 history.pop_front();
             }
@@ -297,13 +238,13 @@ impl Room {
             }
             player.route(active, self.step);
             player.speaker.voices(Some(Voices {
-                output: player.meter.output.clone(),
+                output: player.output.clone(),
                 peers: self.peers,
                 active,
                 hearing,
                 gain,
                 duck_db: if settings.duck_db.is_finite() { settings.duck_db.clamp(-90., 0.) } else { 0. },
-                peak: player.meter.last.into_iter().fold(0., f32::max),
+                peak: (0..PLAYERS).map(|slot| player.output.audible(slot)).fold(0., f32::max),
             }));
             local.heard_from(Ear::Nowhere, |around| player.speaker.hear_players(around, &wanted));
         }

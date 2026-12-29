@@ -96,9 +96,15 @@ pub trait Line: Send + Sync {
 
 /// Nonblocking destination for decoded mono samples, one stream per speaker.
 pub trait Ear: Send {
+    /// Start a 10 ms playout step before any queue measurements or pushes.
+    /// An adapter with a separate hardware reserve can retire one logical
+    /// block here. A sink reporting direct device reads needs no action.
+    fn advance(&mut self) {}
     /// Append samples at [`RATE`].
     fn push(&mut self, speaker: u8, mono: &[f32]);
-    /// Samples queued for this speaker.
+    /// Samples queued for this speaker on the clock described by
+    /// [`Self::read_bound`]. If that clock feeds a separate device buffer,
+    /// count its extra delay separately when measuring end to end.
     fn waiting(&self, speaker: u8) -> usize;
     /// Maximum samples at [`RATE`] the sink can drain before the next 10 ms
     /// worker step, summed across all callbacks. The default covers variable
@@ -334,6 +340,10 @@ impl Line for Ports<'_> {
 }
 
 impl Ear for Ports<'_> {
+    fn advance(&mut self) {
+        self.controls.lock().unwrap().ear.advance();
+    }
+
     fn push(&mut self, speaker: u8, mono: &[f32]) {
         let mut controls = self.controls.lock().unwrap();
         if !controls.stop && controls.clear & (1 << speaker) == 0 {
