@@ -300,6 +300,7 @@ impl Speaker {
             {
                 if first.len() < AT_ONCE {
                     first.push(cue);
+                    attempts += 1;
                 }
                 continue;
             }

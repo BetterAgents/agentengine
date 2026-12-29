@@ -192,17 +192,31 @@ mod tests {
 
     #[test]
     fn a_voice_on_the_figure_keeps_the_old_save() {
-        let mut face = Face { says: Some(Saying { line: "word".into(), began: 5 }), ..Face::default() };
-        assert!(face.to_save().get("voice_from_parent").is_none());
-        let before = save(&face);
-        let hash = state_hash(&face);
+        #[derive(Clone, Reflect)]
+        struct Earlier {
+            mood: String,
+            strength: f32,
+            look: Option<Vec3>,
+            blinks: f32,
+            says: Option<Saying>,
+        }
+        let old = Earlier {
+            mood: "glad".into(),
+            strength: 0.75,
+            look: None,
+            blinks: 1.,
+            says: Some(Saying { line: "word".into(), began: 5 }),
+        };
+        let before = save(&old);
+        let hash = state_hash(&old);
+        let (mut face, notes) = load::<Face>(&before).unwrap();
+        assert!(notes.is_empty());
+        assert!(!face.voice_from_parent);
+        assert_eq!(state_hash(&face), hash);
+        assert_eq!(save(&face), before);
         face.voice_from_parent = true;
         assert_ne!(state_hash(&face), hash);
         assert_eq!(load::<Face>(&save(&face)).unwrap().0, face);
-        let restored = load::<Face>(&before).unwrap().0;
-        assert!(!restored.voice_from_parent);
-        assert_eq!(state_hash(&restored), hash);
-        assert_eq!(save(&restored), before);
     }
 
     #[test]

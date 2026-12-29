@@ -7,6 +7,10 @@ use std::fs;
 #[derive(Clone, Default, Reflect, Component)]
 struct Speaker;
 
+#[cfg(feature = "multiplayer")]
+#[derive(Clone, Reflect, Component)]
+struct Target(Option<Entity>);
+
 #[derive(Clone, Reflect)]
 struct Talk {
     world: World,
@@ -27,6 +31,8 @@ impl Game for Talk {
     type Command = String;
     fn types(types: &mut Types) {
         types.add::<Speaker>();
+        #[cfg(feature = "multiplayer")]
+        types.add::<Target>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
@@ -44,6 +50,10 @@ impl Game for Talk {
         let line = step.commands.iter().find(|name| !name.is_empty()).map(String::as_str);
         if let Some(line) = line.or((step.tick == Tick(1)).then_some("hurt")) {
             let actor = self.actor();
+            #[cfg(feature = "multiplayer")]
+            if let Some(target) = self.world.get_mut::<Target>(actor) {
+                target.0 = Some(actor);
+            }
             if line == "together" {
                 step.sound("coin", ()).from = -1.;
                 let separate = step.speech("hurt", ());
@@ -118,6 +128,33 @@ fn a_save_in_a_word_poses_and_resumes_the_same_speaker() -> Result {
     restored.step(19);
     assert_eq!(head(&restored), head(&play));
     assert_eq!(state_hash(restored.game()), state_hash(play.game()));
+    Ok(())
+}
+
+#[test]
+fn a_recording_beginning_mid_word_enters_once_and_preserves_other_cues() -> Result {
+    let folder = folder()?;
+    let mut play = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    play.step(7);
+    let mouth = head(&play);
+    play.host.session.record()?;
+    play.step(3);
+    let recording = play.host.session.finish()?;
+    let hash = state_hash(play.game());
+    let mut viewer = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+    let session = &mut viewer.host.session;
+    let coin = sound::Cue::plain(Sound::new("coin", ()), &session.base().library);
+    session.sounds.push(coin);
+    session.play(recording.clone())?;
+    let earlier = session.sounds[1].clone();
+    session.play(recording)?;
+    assert!(!earlier.current());
+    assert_eq!(session.sounds.len(), 2);
+    assert_eq!(session.sounds[1].sound.from, 6. / 60.);
+    assert_eq!(head(&viewer), mouth);
+    viewer.step(3);
+    assert_eq!(viewer.sounds(), ["coin", "hurt"]);
+    assert_eq!(state_hash(viewer.game()), hash);
     Ok(())
 }
 
@@ -284,6 +321,29 @@ fn a_figure_without_a_face_still_speaks_and_logs_a_note() -> Result {
 }
 
 #[test]
+fn the_speaker_takes_precedence_and_a_detached_body_keeps_its_own_voice() -> Result {
+    let mut world = World::new();
+    let root = world.spawn("speaker");
+    let body = world.spawn("body");
+    world.attach(body, Some(root))?;
+    world.insert(body, Animator::with_graph("mannequin", "talk"));
+    let saying = Some(Saying { line: "hurt".into(), began: 1 });
+    assert_eq!(figure(&world, root), body);
+    assign(&mut world, body, saying.clone(), true);
+    let emitter = |world: &World| source(world, body, world.get::<Face>(body).unwrap());
+    assert_eq!(emitter(&world), root);
+    world.attach(body, None)?;
+    assert_eq!(emitter(&world), body);
+    world.attach(body, Some(root))?;
+    world.insert(root, Animator::with_graph("mannequin", "talk"));
+    assert_eq!(figure(&world, root), root);
+    assert_eq!(emitter(&world), body);
+    assign(&mut world, body, saying, false);
+    assert!(!world.get::<Face>(body).unwrap().voice_from_parent);
+    Ok(())
+}
+
+#[test]
 fn a_game_can_keep_its_own_face_component() {
     #[derive(Clone, Reflect, Component)]
     #[component(name = "face")]
@@ -400,6 +460,12 @@ fn drafts_replace_the_keys_and_cooked_games_need_no_original_audio() -> Result {
     assign(&mut world, actor, Some(Saying { line: "hurt".into(), began: 1 }), false);
     let first = || library.figures_of(&world).mouth("hurt").unwrap().keys[0].1;
     assert_eq!(first(), 1);
+    assert!(library.figures().mouth("word.wav").is_none(), "unused lines stay cold");
+    let audio = library.sound("word.wav")?;
+    let weak = std::sync::Arc::downgrade(&audio);
+    assert_eq!(library.prepare_mouth("word.wav"), Some(12));
+    drop(audio);
+    assert!(weak.upgrade().is_none(), "the mouth cache must not retain the recording");
     library.draft("hurt.mouth.toml", Some("keys = '0 aa, .2 sil'".into()));
     library.refresh();
     assert_eq!(first(), 10);
@@ -425,7 +491,8 @@ mod guests {
         type Input = ();
         type View = ();
         fn network(plan: &mut Plan<Self>) {
-            plan.prefab::<Speaker>("speaker").speech();
+            // In the failed-install test a field after speech deliberately drops its reference.
+            plan.prefab::<Speaker>("speaker").speech().reference::<Target>(|target| target.0, |_| Target(None));
         }
         fn input(&self, _: PeerId, _: &Controls) {}
         fn command(_: PeerId, _: ()) -> String {
@@ -440,6 +507,22 @@ mod guests {
         fn apply(&mut self, _: PeerId, _: ()) -> Result {
             Ok(())
         }
+    }
+
+    #[test]
+    fn a_failed_install_never_requests_a_voice() -> Result {
+        let folder = folder()?;
+        let mut host = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        let actor = host.game().actor();
+        host.game_mut().world.insert(actor, Target(None));
+        let mut room = NetPlay::from_play(host, 2, Network::default())?;
+        let Err(fault) = room.step(1) else { panic!("the target should not survive the round trip") };
+        assert!(fault.cause.contains("field target"), "{fault}");
+        let guest = room.peer(2)?;
+        assert!(guest.game().saying().is_none());
+        assert!(guest.host.session.sounds.is_empty());
+        assert!(guest.host.session.guest_speech.as_ref().is_none_or(|guest| guest.pending.is_empty()));
+        Ok(())
     }
 
     #[test]

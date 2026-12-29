@@ -1248,6 +1248,11 @@ impl Session<dyn AnyGame> {
         self.edited();
         self.trail.begin(self.state.game.world(), self.tick);
         self.now.jump(self.state.game.world());
+        self.resume_speech();
+    }
+
+    /// Both a save and a recording can begin in a word. Use the library of the accepted state.
+    fn resume_speech(&mut self) {
         crate::speak::resume(
             self.state.game.world(),
             &self.state.base.library,
@@ -1471,6 +1476,7 @@ impl Session<dyn AnyGame> {
         self.edited();
         self.trail.begin(self.state.game.world(), self.tick);
         self.now.leave_world();
+        self.resume_speech();
         self.script = Some(Script { replay, next: 0, differs: false });
         Ok(())
     }
