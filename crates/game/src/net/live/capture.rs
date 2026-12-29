@@ -6,7 +6,7 @@ use crate::{
 };
 use agentengine_audio::Tap;
 use agentengine_core::{Fault, Result};
-use agentengine_platform::{Input, KEY_ESCAPE, KEY_N, KEY_Y};
+use agentengine_platform::{Input, KEY_ENTER, KEY_ESCAPE, KEY_KP_ENTER, KEY_N, KEY_Y};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 /// Report an input failure separately from bad incoming packets. A fresh
@@ -45,6 +45,8 @@ pub(super) struct Capture {
     focused: bool,
     held: bool,
     shown: bool,
+    answer_key: Option<u32>,
+    answer_text: bool,
     installed: Option<Receiver<Fault>>,
 }
 
@@ -73,6 +75,8 @@ impl Capture {
             focused: true,
             held: false,
             shown: false,
+            answer_key: None,
+            answer_text: false,
             installed: None,
         }
     }
@@ -80,10 +84,10 @@ impl Capture {
     pub fn notice(&self) -> Option<&'static str> {
         let text = match self.consent {
             Consent::Asking if self.open => {
-                "Allow automatic voice chat? The host can hear everything sent.\nAfter you press talk, speech will be sent automatically until you leave or switch windows.\nY to allow, N to listen only."
+                "Allow automatic voice chat? The host can hear everything sent.\nAfter you press talk, speech will be sent automatically until you leave or switch windows.\nEnter or Y to allow, Esc or N to listen only."
             }
             Consent::Asking => {
-                "Allow voice chat? The host can hear everything sent.\nYour microphone sends while you hold talk and for 0.2 seconds afterwards.\nY to allow, N to listen only."
+                "Allow voice chat? The host can hear everything sent.\nYour microphone sends while you hold talk and for 0.2 seconds afterwards.\nEnter or Y to allow, Esc or N to listen only."
             }
             Consent::Pending => "Waiting for microphone permission. Release the talk key to cancel.",
             Consent::Denied => {
@@ -109,6 +113,8 @@ impl Capture {
     pub fn stop(&mut self, worker: &Voice) {
         self.held = false;
         self.shown = false;
+        self.answer_key = None;
+        self.answer_text = false;
         self.installed = None;
         worker.input(None, None, How::default());
         if matches!(self.consent, Consent::Asking | Consent::Pending) {
@@ -122,15 +128,35 @@ impl Capture {
         self.held = false;
     }
 
-    /// This notice is above the menu. Claim just its displayed shortcuts,
-    /// using the player's keyboard layout. Talk itself remains a physical key.
+    /// Claim the displayed shortcut before the menu and any text editor.
+    /// The window sends a printable key and its text as adjacent events.
     pub fn answer(&mut self, input: &Input) -> bool {
-        let Input::Key { label, down: true, repeat: false, .. } = *input else { return false };
+        if std::mem::take(&mut self.answer_text) && matches!(input, Input::Text(_)) {
+            return true;
+        }
+        let Input::Key { code, label, down, repeat } = *input else { return false };
         if !self.focused {
             return false;
         }
-        match (self.consent, label) {
-            (Consent::Asking, KEY_Y) if self.shown => {
+        if !down {
+            if self.answer_key == Some(code) {
+                self.answer_key = None;
+            }
+            // The talk key's release must reach the worker even when
+            // that same physical key was used to answer a question.
+            return false;
+        }
+        if repeat {
+            let used = self.answer_key == Some(code);
+            self.answer_text = used && matches!(label, KEY_Y | KEY_N);
+            return used;
+        }
+        let action = match code {
+            KEY_ENTER | KEY_KP_ENTER | KEY_ESCAPE => code,
+            _ => label,
+        };
+        match (self.consent, action) {
+            (Consent::Asking, KEY_ENTER | KEY_KP_ENTER | KEY_Y) if self.shown => {
                 self.consent = if self.held { Consent::Pending } else { Consent::Allowed };
                 self.fault = None;
             }
@@ -141,6 +167,8 @@ impl Capture {
             (Consent::Denied, KEY_ESCAPE) => self.consent = Consent::Idle,
             _ => return false,
         }
+        self.answer_key = Some(code);
+        self.answer_text = matches!(action, KEY_Y | KEY_N);
         self.shown = false;
         true
     }
@@ -277,6 +305,46 @@ mod tests {
         assert_eq!(capture.consent, Consent::Pending);
         capture.event(&worker, &key(KEY_V, false), true);
         capture.poll(&worker, || panic!("no tap on release"));
+        Ok(())
+    }
+
+    #[test]
+    fn consent_accepts_enter_on_a_non_latin_layout_and_never_types_the_answer() -> Result {
+        let worker = worker()?;
+        let mut controls = crate::Controls::new(Default::default())?;
+        for (code, label, expected) in [
+            (KEY_ENTER, 0, Consent::Pending),
+            (KEY_KP_ENTER, 0, Consent::Pending),
+            (KEY_ESCAPE, 0, Consent::Denied),
+            (KEY_Y, KEY_Y, Consent::Pending),
+            (KEY_N, KEY_N, Consent::Denied),
+        ] {
+            let mut capture = Capture::new(&crate::Voice {
+                on: true,
+                from: Some(|| panic!("no source until poll")),
+                ..crate::Voice::off()
+            });
+            capture.event(&worker, &key(KEY_V, true), false);
+            let answer = |repeat| Input::Key { code, label, down: true, repeat };
+            assert!(!capture.answer(&answer(false)));
+            capture.presented();
+            assert!(!capture.answer(&Input::Key { code: KEY_Y, label: 'Н' as u32, down: true, repeat: false }));
+            assert!(capture.notice().unwrap().contains("Enter"));
+            assert!(capture.answer(&answer(false)));
+            assert_eq!(capture.consent, expected);
+            if matches!(label, KEY_Y | KEY_N) {
+                let text = Input::Text(if label == KEY_Y { "y" } else { "n" }.into());
+                for event in [text.clone(), answer(true), text] {
+                    if !capture.answer(&event) {
+                        controls.input(&event);
+                    }
+                }
+                assert_eq!(controls.text(), "");
+            }
+            assert!(!capture.answer(&key(code, false)));
+            assert!(!capture.answer(&Input::Text("next".into())));
+            capture.stop(&worker);
+        }
         Ok(())
     }
 
