@@ -86,7 +86,9 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
 
 impl<C> Step<'_, C> {
     /// Let the limbs of a figure take over after a blow. Who lies already stays down, also if it was to
-    /// [`rise`](Self::rise) and has not begun to.
+    /// [`rise`](Self::rise) and has not begun to. To push a figure that stays on its feet, call
+    /// [`Physics::hit`] with the entity of its [`Character`] and the same newton seconds, and set `acceleration` of that
+    /// character to about 6 for this second, or it brakes at once.
     pub fn limp(&mut self, world: &mut World, figure: Entity, blow: Blow) {
         let result = {
             let figures = self.base.library.figures_of(world);
@@ -99,9 +101,6 @@ impl<C> Step<'_, C> {
             }
         }
     }
-
-    /// Push a figure that can still keep its footing.
-    pub fn shove(&mut self, _world: &mut World, _figure: Entity, _blow: Blow) {}
 
     pub(crate) fn step_bodies(&mut self, world: &mut World, physics: &mut Physics) {
         // A save can resume here before animation has loaded a single graph.

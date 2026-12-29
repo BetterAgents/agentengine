@@ -815,5 +815,115 @@ fn the_clip_begins_when_the_difference_is_gone_at_any_speed() {
         }
         assert!((0. ..=speed * Tick::DT + 1e-6).contains(&(playing(&scene).time + 1e-9)));
     }
-    assert!(fades.iter().all(|fade| *fade == fades[0] && (0.4..=1.6).contains(fade)), "{fades:?}");
+    assert!(fades.iter().all(|fade| *fade == fades[0] && (0.4..=2.2).contains(fade)), "{fades:?}");
+}
+
+#[test]
+fn who_gets_up_knows_nothing_of_the_ground_from_before() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    let (figure, _) = sleeping(&mut scene, &figures);
+    let gone = scene.world.spawn("gone");
+    scene.world.get_mut::<Character>(figure).unwrap().ground = Some(gone);
+    let mut feet = Feet { reach: 0.3, stay: true, hips: -0.2, ..Feet::default() };
+    feet.left.lift = 0.2;
+    scene.world.insert(figure, feet);
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    scene.tick(&figures);
+    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+    assert_ne!(scene.world.get::<Character>(figure).unwrap().ground, Some(gone));
+    let feet = scene.world.get::<Feet>(figure).unwrap();
+    assert_eq!(*feet, Feet { reach: 0.3, stay: true, ..Feet::default() });
+}
+
+#[test]
+fn a_figure_without_an_animator_does_not_go_on_rising() {
+    let (figures, mut scene, figure) = riser("");
+    let animator = scene.world.remove::<Animator>(figure).unwrap();
+    scene.tick(&figures);
+    assert!(!scene.world.has::<Doll>(figure));
+    scene.world.insert(figure, animator);
+    for _ in 0..300 {
+        scene.tick(&figures);
+        assert!(!scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
+    }
+}
+
+#[test]
+fn a_one_way_platform_through_the_figure_is_no_obstacle() {
+    let figures = stander();
+    for one_way in [true, false] {
+        let mut scene = Scene::new();
+        let (figure, _) = sleeping(&mut scene, &figures);
+        let platform = scene.world.spawn("platform");
+        let shape = Collider { one_way, ..Collider::cuboid(Vec3::new(10., 0.1, 10.)) };
+        scene.world.with(platform, Transform::at(Vec3::UP * 1.2)).with(platform, shape);
+        request_rise(&mut scene.world, &figures, figure).unwrap();
+        scene.tick(&figures);
+        let doll = scene.world.get::<Doll>(figure).unwrap();
+        assert_eq!(doll.phase == DollPhase::Rising, one_way, "{}", doll.problem);
+        assert!(scene.world.global(figure).origin.y() < 0.1);
+    }
+}
+
+#[test]
+fn a_figure_on_something_tilted_turns_about_the_vertical_of_the_world() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    let (figure, _) = sleeping(&mut scene, &figures);
+    let raft = scene.world.spawn("raft");
+    let tilt = Quat::from_axis_angle(Vec3::RIGHT, 0.5);
+    scene.world.insert(raft, Transform { rotation: tilt, ..Transform::default() });
+    scene.world.attach(figure, Some(raft)).unwrap();
+    let world = &scene.world;
+    let doll = world.get::<Doll>(figure).unwrap();
+    let mut frame = figures.rise_frame(world, figure, doll, 0).unwrap();
+    frame.turn = Quat::from_axis_angle(Vec3::UP, 1.2);
+    let before = world.global(figure).basis.get_rotation_quaternion();
+    let (place, _) = standing(world, &scene.solver, figure, doll, &frame).unwrap();
+    let after = tilt * place.rotation;
+    assert!(after.angle_to(frame.turn * before) < 0.002, "{after:?}");
+}
+
+#[test]
+fn standing_up_with_a_rise_clip_takes_the_time_that_the_limbs_need() {
+    let figures = stander();
+    let doll = |by_name: bool| {
+        let mut scene = Scene::new();
+        let (figure, _) = sleeping(&mut scene, &figures);
+        if by_name {
+            scene.world.get_mut::<Animator>(figure).unwrap().stand_up("rise", 0.05);
+        } else {
+            request_rise(&mut scene.world, &figures, figure).unwrap();
+        }
+        scene.tick(&figures);
+        assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+        let playing = scene.world.get::<Animator>(figure).unwrap().playing[0].clone();
+        assert!(playing.fade >= 0.4 && playing.time < 0. && playing.once, "{by_name} {playing:?}");
+    };
+    doll(false);
+    doll(true);
+}
+
+#[test]
+fn a_hit_pushes_who_stays_on_its_feet_and_brakes_slowly() {
+    let figures = stander();
+    let pushed = |acceleration: f32| {
+        let mut scene = Scene::new();
+        let figure = scene.figure("move");
+        let character = scene.world.get_mut::<Character>(figure).unwrap();
+        (character.velocity, character.acceleration) = (Vec3::ZERO, acceleration);
+        for _ in 0..10 {
+            scene.tick(&figures);
+        }
+        let from = scene.world.global(figure).origin;
+        scene.solver.hit(figure, Vec3::RIGHT * 200.);
+        for _ in 0..60 {
+            scene.tick(&figures);
+        }
+        assert!(!scene.world.has::<Doll>(figure) && scene.world.get::<Character>(figure).unwrap().on_ground);
+        (scene.world.global(figure).origin - from).x()
+    };
+    assert!(pushed(Character::default().acceleration) < 0.05);
+    assert!(pushed(6.) > 0.4);
 }

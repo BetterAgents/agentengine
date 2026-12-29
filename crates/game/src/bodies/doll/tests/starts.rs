@@ -1,34 +1,12 @@
-//! Sixteen falls each of three figures with the clips of the kits, and what getting up adds to the movement of the clip.
+//! Getting up from falls in the middle of the clips of the kits, on even and on rough ground.
 use super::super::rise::request_rise;
 use super::*;
 use agentengine_assets::{Model, read_gltf};
 
 const PERSON: &str = "kits/animation/person/assets/animations/person.glb";
-const MODELS: [(&str, &str, [&str; 16]); 3] = [
-    ("mannequin", "crates/animation/assets/mannequin.glb", MOVES),
-    ("knight", "kits/character/knight/assets/models/knight.glb", MOVES),
-    (
-        "robot",
-        "kits/character/robot/assets/models/robot.glb",
-        [
-            "idle",
-            "walk",
-            "walk_back",
-            "run",
-            "turn_left",
-            "turn_right",
-            "jump",
-            "fall",
-            "land",
-            "strike",
-            "strike_2",
-            "heavy",
-            "hurt",
-            "hurt_hard",
-            "die",
-            "wave",
-        ],
-    ),
+const MODELS: [(&str, &str); 2] = [
+    ("mannequin", "crates/animation/assets/mannequin.glb"),
+    ("knight", "kits/character/knight/assets/models/knight.glb"),
 ];
 const MOVES: [&str; 16] = [
     "run",
@@ -54,16 +32,13 @@ fn model(path: &str) -> Model {
     read_gltf(path, &bytes, |_| None).unwrap().model
 }
 
-fn figures(name: &str, path: &str) -> animation::Library {
+fn figures(path: &str) -> animation::Library {
     let mut figures = animation::Library::new();
     let mesh = model(path);
     figures.add("mannequin", &mesh);
-    let mut graph = "[clips.rise]\nroot = 'keep'\n[doll]\n".to_owned();
-    if name != "robot" {
-        figures.share_clips("person", &model(PERSON));
-        graph = format!("clips_from = 'person'\n[clips.rise_back]\nroot = 'keep'\n{graph}");
-    }
-    figures.add_graph("move", "move.toml", &graph).unwrap();
+    figures.share_clips("person", &model(PERSON));
+    let graph = "clips_from = 'person'\n[clips.rise]\nroot = 'keep'\n[clips.rise_back]\nroot = 'keep'\n[doll]";
+    figures.add_graph("move", "move.toml", graph).unwrap();
     let plan = figures.make_doll_plan("mannequin", "move", &mesh).unwrap();
     figures.add_doll_plan("mannequin", "move", plan);
     figures
@@ -126,11 +101,6 @@ fn points(figures: &animation::Library, world: &World, figure: Entity) -> Vec<Ve
 fn largest(all: impl IntoIterator<Item = f64>) -> f64 {
     all.into_iter().fold(0., f64::max)
 }
-fn middle(all: impl IntoIterator<Item = f64>) -> f64 {
-    let mut all: Vec<_> = all.into_iter().collect();
-    all.sort_by(f64::total_cmp);
-    (all[(all.len() - 1) / 2] + all[all.len() / 2]) * 0.5
-}
 
 /// Metres in a tick for each bone.
 fn moves(from: &[Vec3], to: &[Vec3]) -> Vec<Vec3> {
@@ -140,151 +110,69 @@ fn apart(a: &[Vec3], b: &[Vec3]) -> Vec<f64> {
     a.iter().zip(b).map(|(a, b)| a.distance_to(*b)).collect()
 }
 
-/// The largest change of the velocity of each bone in the whole clip.
-fn changes(figures: &animation::Library, clip: &str) -> Vec<f64> {
-    let mut world = World::new();
-    let figure = world.spawn("figure");
-    let mut animator = Animator::with_graph("mannequin", "move");
-    animator.play_once(clip, 0.);
-    let length = figures.movement(&animator, clip).unwrap().length;
-    world.with(figure, animator).with(figure, Transform::default());
-    let mut all = Vec::new();
-    // A state that has nothing before it shows its first picture without an own fade.
-    for _ in 0..(length / Tick::DT).ceil() as usize + 1 {
-        all.push(points(figures, &world, figure));
-        figures.animate_collect(&mut world, Tick::DT, 0);
-    }
-    let moves: Vec<_> = all.windows(2).map(|two| moves(&two[0], &two[1])).collect();
-    let mut most = vec![0_f64; all[0].len()];
-    for two in moves.windows(2) {
-        for (most, now) in most.iter_mut().zip(apart(&two[0], &two[1])) {
-            *most = most.max(now * 60.);
-        }
-    }
-    most
-}
-
-#[derive(Default)]
-struct Rise {
-    clip: String,
-    ticks: usize,
-    /// Seconds until the clip has the figure alone.
-    fade: f64,
-    /// Degrees of the hips to the clip, once the figure is turned to its heading.
-    turned: f64,
-    /// Metres in a tick: the first picture against its last velocity, and all others against the clip.
-    first: f64,
-    added: f64,
-    /// Where that was: pictures after the handover, and the bone.
-    at: (usize, String),
-    /// Metres between figure and clip once the difference should be gone.
-    left: f64,
-    /// How far the lowest joint came below the floor while the difference faded, against the clip and the fall.
-    below: f64,
-    /// Metres a second: the largest change, and by how much one is above the largest of that bone in the clip.
-    change: f64,
-    over: f64,
-    /// The same as `over`, where the clip starts to move after its first pose has stood still.
-    begins: f64,
-}
-
-/// `show` gets each picture from the request on.
-fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, mut show: impl FnMut(&World)) -> Rise {
-    let mut told = Rise::default();
+/// The figure gets up. No joint sinks further than this below the ground through the origin, or below where it lay and
+/// where the clip has it, and the way to the clip moves none faster than `fast`.
+fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, normal: Vec3, [deep, fast]: [f64; 2]) {
+    let deepest = |all: &[Vec3]| all.iter().map(|p| normal.dot(*p)).fold(0., f64::min);
+    let before = points(figures, &scene.world, figure);
     request_rise(&mut scene.world, figures, figure).unwrap();
-    let mut seen = vec![points(figures, &scene.world, figure)];
-    let phase = |scene: &Scene| scene.world.get::<Doll>(figure).map(|d| d.phase);
-    while phase(&scene) != Some(DollPhase::Rising) {
-        scene.tick(figures);
-        seen.push(points(figures, &scene.world, figure));
-        told.ticks += 1;
-        show(&scene.world);
-        assert!(told.ticks < 60, "{:?}", scene.world.get::<Doll>(figure).unwrap());
-    }
+    scene.tick(figures);
+    assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+    let bytes = save(&scene);
+    scene.solver.apart(figure, &[]);
+    assert_eq!(save(&scene), bytes, "nothing is left of the limbs");
+    let mut shown = points(figures, &scene.world, figure);
+    assert!(largest(apart(&before, &shown)) < 0.002);
     // The same clip at the same place and times without what was kept of the fall.
     let mut plain = scene.world.clone();
     plain.remove::<Doll>(figure);
-    plain.remove::<Feet>(figure);
-    let mut clip = vec![points(figures, &plain, figure)];
-    let rise = scene.world.get::<Animator>(figure).unwrap().playing[0].clone();
-    (told.clip, told.fade) = (rise.state, rise.fade);
-    let hips = |world: &World| {
-        let skeleton = &figures.rig("mannequin").unwrap().skeleton;
-        let bone = figures.doll_plan("mannequin", "move").unwrap().limbs[0].bone;
-        let place = world.global(figure) * figures.pose(world, figure).unwrap().places(skeleton)[bone];
-        place.basis.get_rotation_quaternion()
-    };
-    told.turned = hips(&scene.world).angle_to(hips(&plain)).to_degrees();
+    let mut clip = points(figures, &plain, figure);
+    let floor = deepest(&shown).min(deepest(&clip)) - deep;
     let mut other = scene.reload();
-    let released = seen.len() - 1;
-    let mut rose = 0;
-    while phase(&scene).is_some() {
+    let (mut rose, mut ticks) = (0, 0);
+    while scene.world.has::<Doll>(figure) {
         scene.tick(figures);
         other.tick(figures);
-        assert_eq!(state_hash(&scene), state_hash(&other));
-        rose += usize::from(scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
+        ticks += 1;
+        assert_eq!(state_hash(&scene), state_hash(&other), "{ticks}");
         figures.animate_collect(&mut plain, Tick::DT, 0);
-        seen.push(points(figures, &scene.world, figure));
-        clip.push(points(figures, &plain, figure));
-        show(&scene.world);
-        assert!(seen.len() < 500);
+        let (now, meant) = (points(figures, &scene.world, figure), points(figures, &plain, figure));
+        let playing = &scene.world.get::<Animator>(figure).unwrap().playing[0];
+        if playing.time < 0. {
+            assert!(deepest(&now) > floor, "{ticks}: {} {floor}", deepest(&now));
+        }
+        let added = largest(apart(&moves(&shown, &now), &moves(&clip, &meant)));
+        rose += usize::from(scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
+        // The clip that follows it fades in without the plain one.
+        assert!(rose > 0 || added < fast, "{ticks}: {added}");
+        (shown, clip) = (now, meant);
+        assert!(ticks < 600);
     }
     assert_eq!(rose, 1);
-    let shown: Vec<_> = seen.windows(2).map(|two| moves(&two[0], &two[1])).collect();
-    let meant: Vec<_> = clip.windows(2).map(|two| moves(&two[0], &two[1])).collect();
-    told.first = largest(apart(&shown[released], &shown[released - 1]));
-    let bones = &figures.rig("mannequin").unwrap().skeleton.bones;
-    for (picture, meant) in meant.iter().enumerate().skip(1) {
-        for (bone, added) in apart(&shown[released + picture], meant).into_iter().enumerate() {
-            if added > told.added {
-                (told.added, told.at) = (added, (picture, bones[bone].name.clone()));
-            }
-        }
-    }
-    // Afterwards it should be the clip and nothing else.
-    let fading = (told.fade / Tick::DT).ceil() as usize + 1;
-    told.left = largest((fading..clip.len() - 1).flat_map(|picture| apart(&seen[released + picture], &clip[picture])));
-    let lowest = |all: &[Vec3]| all.iter().map(|p| p.y()).fold(0., f64::min);
-    let floor = lowest(&seen[released]).min(clip.iter().map(|all| lowest(all)).fold(0., f64::min));
-    let during = seen[released..].iter().take(fading).map(|all| lowest(all)).fold(0., f64::min);
-    told.below = floor - during;
-    let most = changes(figures, &told.clip);
-    // Until the clip has begun.
-    for i in released..shown.len().min(released + fading + 2) {
-        for (change, most) in apart(&shown[i], &shown[i - 1]).into_iter().zip(&most) {
-            told.change = told.change.max(change * 60.);
-            let over = if i + 2 < released + fading { &mut told.over } else { &mut told.begins };
-            *over = over.max(change * 60. - most);
-        }
-    }
-    told
 }
 
-const LONGEST: f64 = 1.6 - 1e-9;
-
-fn sum_up(name: &str, rises: &[Rise], clips: f64) {
-    let both = |of: &dyn Fn(&Rise) -> f64| (middle(rises.iter().map(of)), largest(rises.iter().map(of)));
-    let fade = both(&|r| r.fade);
-    let (first, added) = (both(&|r| r.first * 1e3), both(&|r| r.added * 1e3));
-    let (change, over) = (both(&|r| r.change), both(&|r| r.over));
-    let longest: Vec<_> = rises.iter().filter(|r| r.fade >= LONGEST).map(|r| format!("{:.0}", r.added * 1e3)).collect();
-    println!(
-        "{name} middle/worst: fade {:.2}/{:.2} s, first {:.1}/{:.1} mm, added {:.1}/{:.1} mm, change {:.2}/{:.2} m/s where clips have {clips:.2}, over {:.2}/{:.2}",
-        fade.0, fade.1, first.0, first.1, added.0, added.1, change.0, change.1, over.0, over.1,
-    );
-    println!(
-        "{name}: {} of {} add at most 30 mm, {} stay within the changes of the clip, {} take the longest fade: {longest:?} mm",
-        rises.iter().filter(|r| r.added.max(r.first) <= 0.03).count(),
-        rises.len(),
-        rises.iter().filter(|r| r.over <= 0.).count(),
-        longest.len(),
-    );
+#[test]
+fn figures_come_to_the_clip_over_the_ground_and_not_through_it() {
+    for ((_, path), starts) in MODELS.into_iter().zip([[7, 12], [6, 8]]) {
+        let figures = figures(path);
+        for (start, tilt) in starts.into_iter().flat_map(|start| [(start, 0_f64), (start, 20.)]) {
+            let mut scene = Scene::new();
+            let slope = Quat::from_axis_angle(Vec3::RIGHT, tilt.to_radians());
+            let normal = slope * Vec3::UP;
+            let floor = scene.world.find("floor").unwrap();
+            let place = Transform { position: normal * -0.5, rotation: slope, ..Transform::default() };
+            scene.world.insert(floor, place);
+            let above = if tilt == 0. { 0. } else { 0.3 };
+            let (scene, figure) = fallen_in(scene, above, &figures, MOVES[start], start);
+            // On the slope the limbs of one of them have further to go than the longest fade is made for.
+            rise(&figures, scene, figure, normal, [0.06, if tilt == 0. { 0.045 } else { 0.055 }]);
+        }
+    }
 }
 
 #[test]
 fn a_blow_during_the_fade_lets_it_fall_from_the_picture_shown() {
-    let (name, path, _) = MODELS[0];
-    let figures = figures(name, path);
+    let figures = figures(MODELS[0].1);
     let plan = figures.doll_plan("mannequin", "move").unwrap();
     let limbs = |world: &World| -> Vec<Vec3> {
         let all = points(&figures, world, world.first::<Animator>().unwrap().0);
@@ -330,8 +218,7 @@ fn a_blow_during_the_fade_lets_it_fall_from_the_picture_shown() {
 
 #[test]
 fn the_clip_begins_along_the_limbs_that_lie_there() {
-    let (name, path, _) = MODELS[0];
-    let figures = figures(name, path);
+    let figures = figures(MODELS[0].1);
     let plan = figures.doll_plan("mannequin", "move").unwrap();
     for start in [1, 3] {
         let (mut scene, figure) = fallen(&figures, "idle", start);
@@ -404,48 +291,9 @@ fn risen(figures: &animation::Library, place: &str) -> Vec<String> {
 
 #[test]
 fn figures_get_up_on_stairs_between_kerbs_on_tiles_and_near_walls() {
-    let figures = figures(MODELS[0].0, MODELS[0].1);
+    let figures = figures(MODELS[0].1);
     for place in ["stairs", "kerbs", "tiles", "walls"] {
         let faults = risen(&figures, place);
         assert!(faults.len() <= 1, "{place}: {faults:?}");
     }
-}
-
-fn measure(starts: impl Iterator<Item = usize> + Clone) {
-    let mut all = Vec::new();
-    for (name, path, clips) in MODELS {
-        let figures = figures(name, path);
-        let mut rises = Vec::new();
-        for start in starts.clone() {
-            let (scene, figure) = fallen(&figures, clips[start], start);
-            let rise = rise(&figures, scene, figure, |_| {});
-            println!(
-                "{name} {start:2} {:9} in {:2}, hips {:3.0} deg, fade {:.2} s{}, first {:5.1} mm, added {:5.1} mm at {:2} {:12}, change {:.2} m/s, over {:.2} and {:.2} as the clip begins, below {:3.0} mm, left {:.1} mm",
-                rise.clip,
-                rise.ticks,
-                rise.turned,
-                rise.fade,
-                if rise.fade >= LONGEST { " (longest)" } else { "" },
-                rise.first * 1e3,
-                rise.added * 1e3,
-                rise.at.0,
-                rise.at.1,
-                rise.change,
-                rise.over,
-                rise.begins,
-                rise.below * 1e3,
-                rise.left * 1e3,
-            );
-            rises.push(rise);
-        }
-        sum_up(name, &rises, largest(rises.iter().flat_map(|r| changes(&figures, &r.clip))));
-        all.extend(rises);
-    }
-    sum_up("all", &all, 0.);
-}
-
-#[test]
-#[ignore = "it measures"]
-fn all_starts() {
-    measure(0..16);
 }

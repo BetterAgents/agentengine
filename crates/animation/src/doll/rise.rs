@@ -128,7 +128,8 @@ fn distance(limbs: &[LimbPlan], target: &[Transform3D], actual: &[Transform], tu
 
 fn frame_at(machine: &Machine, own: &Own, plan: &DollPlan, actual: &[Transform], name: &str) -> Option<RiseFrame> {
     let mut player = own.above.world.get::<Animator>(own.above.entity)?.clone();
-    let manual = !player.down;
+    // Who names a clip to stand up with wants to get up with it, and that takes its time.
+    let manual = !player.down && !candidates(machine).any(|clip| clip == name);
     // Calling stand_up on the state that was frozen only unlocks it. The
     // original entry's fade was for a different transition.
     let fade = if manual {
@@ -276,7 +277,7 @@ fn rotation(q: Quat) -> Vec3 {
 }
 
 /// Between the pose of the limbs and that of the clip.
-fn differences(last: &Pose, clip: &Pose) -> Option<Vec<[f32; 4]>> {
+pub(super) fn differences(last: &Pose, clip: &Pose) -> Option<Vec<[f32; 4]>> {
     if last.bones.len() != clip.bones.len() {
         return None;
     }
@@ -687,6 +688,7 @@ mod tests {
             bones: vec![Local { position: Vec3::UP, rotation, scale: Vec3::ONE }],
             morphs: Vec::new(),
         };
+        let skeleton = &crate::Rig::of(crate::mannequin()).skeleton;
         for angle in [0., 1e-8, 1.5, std::f64::consts::PI - 1e-6] {
             let q = Quat::from_axis_angle(Vec3::RIGHT, angle);
             let clip = pose(Quat::IDENTITY);
@@ -696,11 +698,11 @@ mod tests {
             let mut animator = Animator::default();
             animator.playing.push(Playing { state: "rise".into(), fade: 0.4, ..Playing::default() });
             let mut result = clip.clone();
-            apply(&skeleton, &DollPlan::default(), &doll, &animator, &mut result);
+            apply(skeleton, &DollPlan::default(), &doll, &animator, &mut result);
             assert!((result.bones[0].rotation * Vec3::UP).distance_to(q * Vec3::UP) < 1e-5);
             animator.playing[0].seconds = 0.4;
             let mut result = clip.clone();
-            apply(&skeleton, &DollPlan::default(), &doll, &animator, &mut result);
+            apply(skeleton, &DollPlan::default(), &doll, &animator, &mut result);
             assert_eq!(result, clip);
         }
     }

@@ -176,3 +176,91 @@ fn middle(points: &Points, places: &[Transform3D]) -> Vec3 {
     let (sum, count) = all.fold((Vec3::ZERO, 0.), |(sum, count), point| (sum + point, count + 1.));
     sum.by(1. / count)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doll::rise::differences;
+    use crate::retarget::part;
+    use crate::space::unit;
+
+    fn pose(skeleton: &Skeleton, lying: Quat, thigh: f64) -> Pose {
+        let mut pose = skeleton.rest.clone();
+        pose.bones[0].rotation = unit(lying * pose.bones[0].rotation);
+        pose.turn_bone(skeleton, part(skeleton, "thigh", Some(0)).unwrap(), lying * bend(thigh) * lying.inverse());
+        pose
+    }
+
+    /// About the line from the left to the right.
+    fn bend(angle: f64) -> Quat {
+        Quat::from_axis_angle(Vec3::RIGHT, angle)
+    }
+
+    fn sized(size: f64) -> Transform3D {
+        agentengine_world::Transform { scale: Vec3::ONE * size, ..Default::default() }.matrix()
+    }
+
+    /// On its back on ground that is tilted by this angle, with one leg that points to the head at first and to the feet
+    /// in the clip. The short way between the two leads down.
+    fn lying(tilt: f64) -> (Rig, [Pose; 2], [f32; 4]) {
+        let rig = Rig::of(crate::mannequin());
+        let skeleton = &rig.skeleton;
+        let back = -f64::from(skeleton.facing().unwrap().z.signum());
+        let down = bend(back * std::f64::consts::FRAC_PI_2);
+        let ground = Quat::from_axis_angle(Vec3::FORWARD, tilt);
+        let poses = [-back * 2.9, 0.].map(|thigh| pose(skeleton, ground * down, thigh));
+        let up = ground * Vec3::UP;
+        let skin = Skin::new(&rig, 0);
+        let low = lowest(&skin.trunk, &poses[1].places(skeleton), [up.x, up.y, up.z, 0.]);
+        (rig, poses, [up.x, up.y, up.z, -low])
+    }
+
+    #[test]
+    fn a_leg_goes_over_the_ground_and_the_trunk_stays_on_it() {
+        for tilt in [0., 0.35] {
+            let (rig, [last, clip], ground) = lying(tilt);
+            let skeleton = &*rig.skeleton;
+            let skin = Skin::new(&rig, part(skeleton, "hips", None).unwrap());
+            let mut kept = differences(&last, &clip).unwrap();
+            let low = |points: &Points, kept: &[[f32; 4]], share: f64| {
+                let mut pose = clip.clone();
+                Way::new(skeleton, &skin, kept, &clip).go(share, &mut pose);
+                lowest(points, &pose.places(skeleton), ground)
+            };
+            let leg = |kept: &[[f32; 4]], share| {
+                skin.limbs.iter().map(|(_, points)| low(points, kept, share)).fold(f32::INFINITY, f32::min)
+            };
+            let shares = || (0..=20).map(|i| f64::from(i) / 20.);
+            let least = leg(&kept, 1.).min(leg(&kept, 0.)).min(0.);
+            assert!(
+                shares().any(|share| leg(&kept, share) < least - 0.3),
+                "the way without the ground leads through it"
+            );
+            kept.push(ground);
+            let speed =
+                |kept: &[[f32; 4]], size: f64| movement(&Way::new(skeleton, &skin, kept, &clip), sized(size), &clip);
+            // In a large figure the whole way around would be too fast.
+            for size in [3., 0.5] {
+                let mut other = kept.clone();
+                mark(skeleton, &skin, &mut other, sized(size), &clip);
+                assert!(speed(&other, size) <= speed(&kept, size).max(FAST), "{tilt} {size}");
+                if size < 1. {
+                    kept = other;
+                }
+            }
+            for share in shares() {
+                assert!(leg(&kept, share) > least - 0.1, "{tilt} {share}: {}", leg(&kept, share));
+                let wanted = between([low(&skin.trunk, &kept, 1.), low(&skin.trunk, &kept, 0.)], share);
+                assert!((low(&skin.trunk, &kept, share) - wanted).abs() < 1e-3, "{tilt} {share}");
+            }
+            // Both ends stay as they are.
+            for (share, end) in [(1., &last), (0., &clip)] {
+                let mut pose = clip.clone();
+                Way::new(skeleton, &skin, &kept, &clip).go(share, &mut pose);
+                for (a, b) in pose.places(skeleton).iter().zip(end.places(skeleton)) {
+                    assert!(a.origin.distance_to(b.origin) < 1e-4, "{tilt} {share}");
+                }
+            }
+        }
+    }
+}

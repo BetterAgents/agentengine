@@ -24,6 +24,10 @@ in the world and `way` an impulse in newton seconds. 40 to 130 at the chest knoc
 fires `limp` when the limbs take over and `lies` when they rest. `doll/phase` of the figure is `falling` and then
 `lying`. A save in the middle of a fall goes on in the same way.
 
+A figure that a blow only pushes, and that stays on its feet, needs no fall:
+`self.physics.hit(figure, way)` with the entity of its `Character` and the same newton seconds. A character brakes at its
+`acceleration`, which is 60, so 200 newton seconds move it only 3 cm. With 6 for that second they move it half a metre.
+
 ## Getting up again
 
 `step.rise(&mut self.world, figure)` once is enough, also while the figure still falls. It needs a clip whose name
@@ -37,8 +41,9 @@ or one with `stays = true`. If it has to stay down, `doll/problem` says why. Wit
 half second, and meanwhile the engine looks at every figure that rests in each tick. Another `step.limp` before it begins
 takes the request back, so whoever dies lying there stays down.
 
-`stand_up` of the animator on a figure that lies there goes the same way, with the state and the fade that you give it:
-the limbs go, and the figure stands where they were.
+`stand_up` of the animator on a figure that lies there removes the limbs too, and the figure stands where they were. With
+the name of a `rise` clip it is the same as `step.rise`, but without a choice. With any other state, such as `idle`, the
+figure takes exactly the seconds that you give, so give 0.6 or more.
 
 ## How to check a fall without looking
 
