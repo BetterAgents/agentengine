@@ -301,6 +301,7 @@ impl Recipe {
             (holds_light(format), "SCENE_LIGHT", 1.),
             (extra.sides, "SKY_SIDES", 1.),
             (extra.smoke, "SMOKE", 1.),
+            (extra.air && look == Look::Surface, "AIR", 1.),
             (extra.rooms, "ROOMS", 1.),
             (extra.cover, "COVER", 1.),
             (extra.probes > 0, "PROBES", f64::from(extra.probes)),
@@ -579,7 +580,7 @@ fn distance(view: &View, depth: f32) -> f32 {
 }
 
 /// A number with 16 bits.
-fn small(bytes: [u8; 2]) -> f32 {
+pub(super) fn small(bytes: [u8; 2]) -> f32 {
     let bits = u16::from_le_bytes(bytes);
     let (exponent, rest) = (i32::from(bits >> 10 & 31), f32::from(bits & 1023));
     let size = match exponent {

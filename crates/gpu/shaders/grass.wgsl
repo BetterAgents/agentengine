@@ -329,7 +329,10 @@ fn grass_surface(shine: f32) -> SurfaceLight {
         }
     }
     var sun: Lit;
-    let daylight = frame.fill_color * sun_here();
+    var daylight = frame.fill_color * sun_here();
+    if AIR != 0u {
+        daylight *= mist_through(VERTEX);
+    }
     add_light(&sun, s, frame.fill, daylight, 0.0);
     // The sky is above, and a little of it is mirrored by everything.
     let up = dot(NORMAL, frame.view[1].xyz);

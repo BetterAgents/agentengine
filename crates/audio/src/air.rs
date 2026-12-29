@@ -12,7 +12,7 @@ pub struct Air {
     pub cutoff_hz: f32,
     /// How much of the sound each room gets, 0 to 1. See [`Controller::room`](crate::Controller::room).
     pub rooms: [f32; ROOMS],
-    /// Pitch multiplier, 0.5 to 2.
+    /// Pitch multiplier, 0.5 to 2. Changes glide over 1024 output frames.
     pub pitch: f32,
     /// Where the sound seems to come from. Without it the player's own position counts.
     pub from: Option<Vec3>,
@@ -23,6 +23,18 @@ impl Default for Air {
         Self { gain: 1., cutoff_hz: f32::INFINITY, rooms: [0.; ROOMS], pitch: 1., from: None }
     }
 }
+
+/// The three parameters of a spatial player that can change with camera scale.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Falloff {
+    pub unit_size: f32,
+    pub max_distance: f32,
+    pub max_db: f32,
+}
+
+// A unit size is positive. Its sign bit is free, and zero means that
+// the player's own falloff still applies.
+const MOVED: u64 = 1 << 31;
 
 /// The original mixer packed the wall and the room sends in 16 bits each.
 fn part(value: f32) -> f32 {
@@ -60,28 +72,38 @@ impl Air {
         Coeff::low(rate, LowPass { cutoff_hz: self.cutoff_hz, ..LowPass::default() })
     }
 
-    fn pack(self) -> [u64; 5] {
+    fn pack(self, falloff: Option<Falloff>) -> [u64; 5] {
         let pair = |a: f32, b: f32| u64::from(a.to_bits()) | u64::from(b.to_bits()) << 32;
         let from = self.from.unwrap_or(Vec3::ZERO);
-        [
-            pair(self.gain, self.cutoff_hz),
-            pair(self.rooms[0], self.rooms[1]),
-            pair(self.pitch, from.x),
-            pair(from.y, from.z),
-            u64::from(self.from.is_some()),
-        ]
+        let mut flags = if self.from.is_some() { MOVED } else { 0 };
+        let rooms = if let Some(falloff) = falloff {
+            flags |= pair(falloff.unit_size, falloff.max_distance);
+            // for_mixer has already rounded both sends to 16-bit levels.
+            let [a, b] = self.rooms.map(|level| (level * 65535.).round() as u64);
+            a | b << 16 | u64::from(falloff.max_db.to_bits()) << 32
+        } else {
+            pair(self.rooms[0], self.rooms[1])
+        };
+        [pair(self.gain, self.cutoff_hz), rooms, pair(self.pitch, from.x), pair(from.y, from.z), flags]
     }
 
-    fn unpack([volume, rooms, pitch, place, moved]: [u64; 5]) -> Self {
+    fn unpack([volume, rooms, pitch, place, flags]: [u64; 5]) -> (Self, Option<Falloff>) {
         let low = |word| f32::from_bits(word as u32);
         let high = |word: u64| f32::from_bits((word >> 32) as u32);
-        Self {
+        let (rooms, falloff) = if flags & !MOVED != 0 {
+            let falloff = Falloff { unit_size: low(flags & !MOVED), max_distance: high(flags), max_db: high(rooms) };
+            ([rooms as u16, (rooms >> 16) as u16].map(|n| f32::from(n) / 65535.), Some(falloff))
+        } else {
+            ([low(rooms), high(rooms)], None)
+        };
+        let air = Self {
             gain: low(volume),
             cutoff_hz: high(volume),
-            rooms: [low(rooms), high(rooms)],
+            rooms,
             pitch: low(pitch),
-            from: (moved != 0).then(|| Vec3::new(high(pitch), low(place), high(place))),
-        }
+            from: (flags & MOVED != 0).then(|| Vec3::new(high(pitch), low(place), high(place))),
+        };
+        (air, falloff)
     }
 }
 
@@ -94,11 +116,11 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub fn new(air: Air) -> Self {
-        Self { version: AtomicU64::new(0), words: air.pack().map(AtomicU64::new) }
+        Self { version: AtomicU64::new(0), words: air.pack(None).map(AtomicU64::new) }
     }
 
-    pub fn store(&self, air: Air) {
-        let words = air.pack();
+    pub fn store(&self, air: Air, falloff: Option<Falloff>) {
+        let words = air.pack(falloff);
         let version = loop {
             let version = self.version.load(Ordering::Relaxed);
             if version & 1 == 0
@@ -119,7 +141,7 @@ impl Shared {
         self.version.store(version.wrapping_add(2), Ordering::Release);
     }
 
-    pub fn changed(&self, last: &mut u64) -> Option<Air> {
+    pub fn changed(&self, last: &mut u64) -> Option<(Air, Option<Falloff>)> {
         let version = self.version.load(Ordering::Acquire);
         if version == *last || version & 1 != 0 {
             return None;
@@ -138,6 +160,64 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_falloff_override_preserves_every_rounded_room_level() {
+        let falloff = Falloff { unit_size: 4.2, max_distance: 9.75, max_db: -8.5 };
+        for level in 0..=u16::MAX {
+            let rooms = [level, u16::MAX - level].map(|n| f32::from(n) / 65535.);
+            let from = level.is_multiple_of(2).then_some(Vec3::new(-1., 2., -3.));
+            let air = Air { rooms, from, ..Air::default() }.for_mixer();
+            let (restored, distance) = Air::unpack(air.pack(Some(falloff)));
+            assert_eq!(restored.rooms.map(f32::to_bits), air.rooms.map(f32::to_bits));
+            assert_eq!((restored, distance), (air, Some(falloff)));
+            assert_eq!(Air::unpack(air.pack(None)), (air, None));
+        }
+    }
+
+    #[test]
+    fn a_change_of_range_affects_only_one_play_of_a_shared_id() {
+        use crate::{Clip, Mixer, Player, Spatial};
+        let (mut controller, mut mixer) = Mixer::new(48000);
+        let clip = Clip::generated(48000, vec![[0.1; 2]; 24000]).unwrap();
+        let player = |position| Player {
+            spatial: Some(Spatial { position, filter_db: 0., ..Spatial::default() }),
+            polyphony: 2,
+            ..Player::default()
+        };
+        let left = controller.play(player(Vec3::LEFT), clip.clone()).unwrap();
+        let right = controller.play(player(Vec3::RIGHT), clip).unwrap();
+        let mut block = [[0.; 2]; 2048];
+        mixer.mix(&mut block);
+        let both = block[2047];
+        assert!((both[0] - both[1]).abs() < 1e-6 && both[0] > 0.01);
+        let close = Spatial { max_distance: 0.5, ..Spatial::default() };
+        left.set_air_with_falloff(Air::default(), close);
+        // Invalid controls must leave the entire last publication intact.
+        for invalid in [
+            Spatial { unit_size: 0., ..close },
+            Spatial { unit_size: -1., ..close },
+            Spatial { max_distance: f32::INFINITY, ..close },
+            Spatial { max_db: f32::NAN, ..close },
+        ] {
+            left.set_air_with_falloff(Air { pitch: 2., ..Air::default() }, invalid);
+        }
+        crate::allocation::no_heap(|| mixer.mix(&mut block));
+        let [l, r] = block[2047];
+        assert!(r > l * 1.5 && l > 0.01, "{l} {r}");
+        right.set_air_with_falloff(Air::default(), close);
+        crate::allocation::no_heap(|| mixer.mix(&mut block));
+        assert_eq!(block[2047], [0.; 2]);
+        left.set_air(Air::default());
+        right.set_air(Air::default());
+        mixer.mix(&mut block);
+        // The two shelves retain their own single-precision history.
+        for (heard, before) in block[2047].into_iter().zip(both) {
+            assert!((heard - before).abs() < 1e-6);
+        }
+        assert_eq!(left.position(), Some(8192. / 48000.));
+        assert_eq!(left.position(), right.position());
+    }
 
     #[test]
     fn the_old_wall_curve_and_room_sends_keep_their_rounding() {
@@ -169,20 +249,23 @@ mod tests {
     #[test]
     fn concurrent_writers_publish_whole_values() {
         let choices = [
-            Air { gain: 0.1, cutoff_hz: 123., rooms: [0.2, 1.], pitch: 1.5, from: Some(Vec3::new(-3., 0., 5.)) },
-            Air { gain: 0.8, cutoff_hz: 432., rooms: [1., 0.6], pitch: 0.5, from: None },
+            (
+                Air { gain: 0.1, cutoff_hz: 123., rooms: [0.2, 1.], pitch: 1.5, from: Some(Vec3::new(-3., 0., 5.)) },
+                Some(Falloff { unit_size: 1., max_distance: 3., max_db: -6. }),
+            ),
+            (Air { gain: 0.8, cutoff_hz: 432., rooms: [1., 0.6], pitch: 0.5, from: None }, None),
         ];
         let shared = Shared::new(Air::default());
         let mut version = 0;
         std::thread::scope(|scope| {
             for choice in &choices {
                 scope.spawn(|| {
-                    for _ in 0..50_000 {
-                        shared.store(*choice);
+                    for _ in 0..500_000 {
+                        shared.store(choice.0, choice.1);
                     }
                 });
             }
-            for _ in 0..100_000 {
+            for _ in 0..1_000_000 {
                 if let Some(air) = shared.changed(&mut version) {
                     assert!(choices.contains(&air));
                 }
@@ -191,6 +274,6 @@ mod tests {
         if let Some(air) = shared.changed(&mut version) {
             assert!(choices.contains(&air));
         }
-        assert_eq!(version, 200_000);
+        assert_eq!(version, 2_000_000);
     }
 }

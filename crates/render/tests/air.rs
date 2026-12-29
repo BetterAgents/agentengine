@@ -1,4 +1,7 @@
 //! Air that one can see is bright where light comes through it, and dark in the shadow of something.
+#[path = "air/shadows.rs"]
+mod shadows;
+
 use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{

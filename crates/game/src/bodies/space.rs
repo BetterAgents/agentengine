@@ -3,7 +3,7 @@ use super::{Solid, Toward, Turns};
 use crate::library::Library;
 use crate::look::Mesh;
 use crate::physics::{Body, BodyKind, Character, Collider, Physics, Shape};
-use agentengine_animation::{Animator, Attached, Parameter};
+use agentengine_animation::{Animator, Attached, Doll, Parameter};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Transform3D, Vec3};
 use agentengine_world::{Entity, Transform, World};
@@ -121,8 +121,20 @@ fn walks(world: &World, entity: Entity) -> Option<&Character> {
 /// Let one step pass. A figure in a state with `walk = 0` stands meanwhile, one that is down lies, and one that stands
 /// frozen after a hit goes on afterwards as if nothing had been, with the push of the blow.
 pub fn step(world: &mut World, physics: &mut Physics, figures: &agentengine_animation::Library) {
+    step_with_suspended(world, physics, figures, &[]);
+}
+
+pub(super) fn step_with_suspended(
+    world: &mut World,
+    physics: &mut Physics,
+    figures: &agentengine_animation::Library,
+    suspended: &[Entity],
+) {
     let mut before = Vec::new();
     for (entity, animator) in world.all::<Animator>() {
+        if !suspended.is_empty() && suspended.binary_search(&entity).is_ok() {
+            continue;
+        }
         let part = figures.walk(animator);
         if part >= 1. {
             continue;
@@ -142,7 +154,7 @@ pub fn step(world: &mut World, physics: &mut Physics, figures: &agentengine_anim
             (character.velocity, character.gravity_scale) = (Vec3::ZERO, 0.);
         }
     }
-    physics.step(world);
+    physics.step_with_suspended(world, suspended);
     for (entity, character, _, frozen) in before {
         match world.get_mut::<Character>(entity) {
             Some(now) if frozen => *now = character,
@@ -193,6 +205,60 @@ fn height(shape: &Shape) -> Option<f64> {
     }
 }
 
+/// Values from the current character, shared by a real animation step and
+/// the private sample taken when physics reaches a handover first.
+pub(super) fn inputs(
+    world: &World,
+    figures: &agentengine_animation::Library,
+    entity: Entity,
+    animator: &Animator,
+    mut tell: impl FnMut(&'static str, Parameter),
+) -> (Option<f64>, Option<f64>) {
+    let Some(character) = walks(world, entity) else { return (None, None) };
+    let Some(graph) = figures.graph(&animator.graph) else { return (None, None) };
+    let up = character.up;
+    let along = character.velocity - up * character.velocity.dot(up);
+    let (mut heading, mut tallest) = (None, None);
+    if graph.parameters.contains_key("speed") {
+        tell("speed", along.length().into());
+    }
+    if graph.parameters.contains_key("grounded") {
+        tell("grounded", (character.on_ground || character.gravity_scale == 0.).into());
+    }
+    let told: Vec<&str> = graph.told().collect();
+    if told.is_empty() {
+        return (None, None);
+    }
+    let asks = |name: &str| told.contains(&name);
+    let looks = world.global(entity).basis;
+    let front = (looks * Vec3::FORWARD).normalized();
+    for (name, way) in [("ahead", front), ("side", (looks * Vec3::RIGHT).normalized()), ("rising", up)] {
+        if asks(name) {
+            tell(name, if name == "rising" { character.velocity } else { along }.dot(way).into());
+        }
+    }
+    if asks("turning") {
+        let next = yaw(front);
+        let turned = around(next - animator.heading.unwrap_or(next));
+        tell("turning", (-turned.to_degrees() / Tick::DT).into());
+        heading = Some(next);
+    }
+    if asks("crouched") {
+        let collider = world.get::<Collider>(entity).or_else(|| world.get(world.parent(entity)?));
+        let now = collider.and_then(|collider| height(&collider.shape)).unwrap_or(0.);
+        let high = animator.tallest.unwrap_or(0.).max(now);
+        tell("crouched", (now < high * 0.85).into());
+        tallest = Some(high);
+    }
+    if asks("aim") {
+        let turns = world.get::<Turns>(entity).or_else(|| world.get(world.parent(entity)?));
+        let way = turns.and_then(|turns| sight(world, entity, turns)).unwrap_or(front);
+        let high = way.dot(up);
+        tell("aim", real::atan2(high, (way - up * high).length()).to_degrees().into());
+    }
+    (heading, tallest)
+}
+
 /// Tell the graphs of figures how they move, if they want to know: `speed` and `grounded` by their names, and the
 /// rest of [`TOLD`](crate::figures::TOLD) if the graph says `"told"`.
 pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
@@ -202,51 +268,18 @@ pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
     let mut news: Vec<(Entity, &str, Parameter)> = Vec::new();
     let mut kept = Vec::new();
     for (entity, animator) in world.all::<Animator>() {
-        let Some(character) = walks(world, entity) else { continue };
-        let Some(graph) = figures.graph(&animator.graph) else { continue };
-        let up = character.up;
-        let along = character.velocity - up * character.velocity.dot(up);
-        let mut tell = |name, value: Parameter| {
+        // A limb may leave a hand or a whole arm to a layer. Keep the input
+        // that gave that layer its weight before the controller was stopped.
+        if animator.paused > 0 && world.get::<Doll>(entity).is_some_and(|d| d.physical() || d.start.is_some()) {
+            continue;
+        }
+        let (heading, tallest) = inputs(world, figures, entity, animator, |name, value| {
             if animator.parameters.get(name) != Some(&value) {
                 news.push((entity, name, value));
             }
-        };
-        if graph.parameters.contains_key("speed") {
-            tell("speed", along.length().into());
-        }
-        if graph.parameters.contains_key("grounded") {
-            tell("grounded", (character.on_ground || character.gravity_scale == 0.).into());
-        }
-        let told: Vec<&str> = graph.told().collect();
-        if told.is_empty() {
-            continue;
-        }
-        let asks = |name: &str| told.contains(&name);
-        let looks = world.global(entity).basis;
-        let front = (looks * Vec3::FORWARD).normalized();
-        for (name, way) in [("ahead", front), ("side", (looks * Vec3::RIGHT).normalized()), ("rising", up)] {
-            if asks(name) {
-                tell(name, if name == "rising" { character.velocity } else { along }.dot(way).into());
-            }
-        }
-        if asks("turning") {
-            let heading = yaw(front);
-            let turned = around(heading - animator.heading.unwrap_or(heading));
-            tell("turning", (-turned.to_degrees() / Tick::DT).into());
-            kept.push((entity, Some(heading), None));
-        }
-        if asks("crouched") {
-            let collider = world.get::<Collider>(entity).or_else(|| world.get(world.parent(entity)?));
-            let now = collider.and_then(|collider| height(&collider.shape)).unwrap_or(0.);
-            let tallest = animator.tallest.unwrap_or(0.).max(now);
-            tell("crouched", (now < tallest * 0.85).into());
-            kept.push((entity, None, Some(tallest)));
-        }
-        if asks("aim") {
-            let turns = world.get::<Turns>(entity).or_else(|| world.get(world.parent(entity)?));
-            let way = turns.and_then(|turns| sight(world, entity, turns)).unwrap_or(front);
-            let high = way.dot(up);
-            tell("aim", real::atan2(high, (way - up * high).length()).to_degrees().into());
+        });
+        if heading.is_some() || tallest.is_some() {
+            kept.push((entity, heading, tallest));
         }
     }
     for (entity, name, value) in news {
@@ -265,6 +298,9 @@ pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
 pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
     let mut news = Vec::new();
     for (entity, turns) in world.all::<Turns>() {
+        if super::doll::controls(world, entity) {
+            continue;
+        }
         let Some(place) = world.get::<Transform>(entity) else { continue };
         let figure = world.get::<Animator>(entity);
         // Neither the dead nor the frozen turn, and in the middle of a blow nobody turns to where he wants to walk.
@@ -328,6 +364,9 @@ pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
 /// falls from rest.
 pub fn hold(world: &mut World) {
     for entity in world.having::<(&Attached, &Body)>() {
+        if super::doll::controls(world, entity) {
+            continue;
+        }
         if let Some(body) = world.get_mut::<Body>(entity)
             && body.kind == BodyKind::Dynamic
         {

@@ -12,13 +12,17 @@ fn image(format: Format, size: [u32; 3], levels: u32, n: usize) -> Result<Image>
 }
 
 // Sample each level through an ordinary view. Material images do not need COPY_SRC.
-fn read(gpu: &Gpu, blit: &util::TextureBlitter, texture: &Texture, level: u32) -> Result<Vec<u8>> {
+fn read(gpu: &Gpu, blit: &util::TextureBlitter, texture: &Texture, layer: u32, level: u32) -> Result<Vec<u8>> {
     let view = texture.create_view(&TextureViewDescriptor {
+        dimension: Some(D2),
+        base_array_layer: layer,
+        array_layer_count: Some(1),
         base_mip_level: level,
         mip_level_count: Some(1),
         ..Default::default()
     });
-    let size = texture.size().mip_level_size(level, TextureDimension::D2);
+    let mut size = texture.size().mip_level_size(level, TextureDimension::D2);
+    size.depth_or_array_layers = 1;
     let target = agentengine_gpu::texture(
         &gpu.device,
         "sample",
@@ -59,14 +63,19 @@ fn compare(gpu: &Gpu, image: Image, total: usize, unit: usize) -> Result<()> {
     assert_eq!(table.advance_image(gpu, &image, usize::MAX)?, (0, true));
     assert_eq!(table.bind(gpu, &shared, D2)?, 0);
     assert_eq!(table.views.len(), 1);
+    let (p, _) = pixels(&image).unwrap();
+    let astc = matches!(p.format, Format::Astc4 | Format::Astc6);
+    assert_eq!(table.astc_bytes, if astc { (p.bytes.len(), total) } else { (0, 0) });
     let streamed = table.views[0].texture();
     let direct = upload(gpu, &image, D2)?;
     assert_eq!(streamed.format(), direct.texture().format());
     assert_eq!(streamed.mip_level_count(), direct.texture().mip_level_count());
     let blit = gpu.blitter(OUTPUT);
     for level in 0..streamed.mip_level_count() {
-        assert_eq!(read(gpu, &blit, streamed, level)?, read(gpu, &blit, direct.texture(), level)?, "mip {level}");
+        assert_eq!(read(gpu, &blit, streamed, 0, level)?, read(gpu, &blit, direct.texture(), 0, level)?, "mip {level}");
     }
+    assert!(table.evict(&image));
+    assert_eq!(table.astc_bytes, (0, 0));
     Ok(())
 }
 
@@ -105,6 +114,112 @@ fn blocks_and_decoded_pixels_keep_their_own_sizes_and_mip_edges() -> Result<()> 
         }
     }
     Ok(())
+}
+
+#[test]
+fn astc_uses_its_own_capability_and_preserves_every_layer_and_mip_edge() -> Result<()> {
+    let mut gpu = Gpu::headless()?;
+    let blit = gpu.blitter(OUTPUT);
+    let features = gpu.features;
+    for native in [true, false] {
+        if native && !features.contains(Features::TEXTURE_COMPRESSION_ASTC) {
+            continue;
+        }
+        gpu.features =
+            features - if native { Features::TEXTURE_COMPRESSION_BC } else { Features::TEXTURE_COMPRESSION_ASTC };
+        for format in [Format::Astc4, Format::Astc6] {
+            assert_eq!(needs_decode(&gpu, format), !native);
+            let b = format.block();
+            let [wide, high] = [b * 3, b * 2];
+            let levels = wide.ilog2() + 1;
+            // Different constant blocks reveal a reordered layer, a clamped UV, or a missing last column.
+            let color = |layer: u32, level: u32, x: u32, y: u32| {
+                [(layer * 200 + level * 5) as u8, (x * 80) as u8, (y * 120) as u8, 255]
+            };
+            let size = |level: u32| [wide, high].map(|n| (n >> level).max(1));
+            let mut bytes = Vec::new();
+            let mut rgba = 0;
+            for layer in 0..2 {
+                for level in 0..levels {
+                    let [w, h] = size(level);
+                    rgba += (w * h * 4) as usize;
+                    for y in 0..h.div_ceil(b) {
+                        for x in 0..w.div_ceil(b) {
+                            bytes.extend([0xfc, 0xfd, 255, 255, 255, 255, 255, 255]);
+                            bytes.extend(color(layer, level, x, y).into_iter().flat_map(|c| [c, c]));
+                        }
+                    }
+                }
+            }
+            let stored = bytes.len();
+            let one =
+                Pixels { size: [wide, high, 1], kind: TextureKind::D2, format, bytes: bytes[..stored / 2].to_vec() };
+            let two = Pixels { size: [wide, high, 2], kind: TextureKind::Array, format, bytes };
+            let image = Image::mipmapped(one, levels)?;
+            let array = Image::mipmapped(two, levels)?;
+            if !native && !cfg!(feature = "models") {
+                assert!(upload(&gpu, &image, D2).unwrap_err().fix.contains("models"));
+                continue;
+            }
+            let resident = if native { stored } else { rgba };
+            compare(&gpu, image.clone(), resident / 2, if native { 16 } else { 4 })?;
+            let mut table = Textures::default();
+            let i = table.bind(&gpu, &array, TextureViewDimension::D2Array)?;
+            assert_eq!(table.astc_bytes, (stored, resident));
+            let texture = table.views[i].texture();
+            assert_eq!(texture.format(), if native { format_of(format) } else { OUTPUT });
+            for layer in 0..2 {
+                for level in 0..levels {
+                    let [w, h] = size(level);
+                    let expected: Vec<_> = (0..w * h).flat_map(|i| color(layer, level, i % w / b, i / w / b)).collect();
+                    assert_eq!(
+                        read(&gpu, &blit, texture, layer, level)?,
+                        expected,
+                        "{format:?} {native} {layer} {level}"
+                    );
+                }
+            }
+            drop(array);
+            table.collect();
+            assert_eq!(table.astc_bytes, (0, 0));
+        }
+    }
+    gpu.check()
+}
+
+#[cfg(feature = "models")]
+#[test]
+fn model_textures_keep_all_levels_of_one_layer_together() -> Result<()> {
+    use agentengine_assets::{Assets, Root, Texture as Cooked, cook};
+    let folder = std::env::temp_dir().join(format!("agentengine-mip-array-{}", std::process::id()));
+    let source = folder.join("source");
+    let out = folder.join("assets");
+    std::fs::create_dir(&folder)?;
+    std::fs::create_dir(&source)?;
+    for color in ["red", "blue"] {
+        std::fs::write(
+            source.join(format!("{color}.svg")),
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="12" height="8"><rect width="12" height="8" fill="{color}"/></svg>"#
+            ),
+        )?;
+    }
+    std::fs::write(source.join("assets.toml"), "array = [{ path = 'pair', layers = ['red.svg', 'blue.svg'] }]")?;
+    let report = cook(&[Root::new("", source)], &out)?;
+    assert!(report.faults.is_empty(), "{:?}", report.faults);
+    let cooked = Assets::open(out)?.get::<Cooked>("pair")?;
+    std::fs::remove_dir_all(folder)?;
+    assert_eq!((cooked.layers, cooked.levels), (2, 4));
+    let image = crate::models::texture(&cooked)?;
+    let gpu = Gpu::headless()?;
+    let blit = gpu.blitter(OUTPUT);
+    let view = upload(&gpu, &image, TextureViewDimension::D2Array)?;
+    for layer in 0..2 {
+        for level in 0..4 {
+            assert_eq!(read(&gpu, &blit, view.texture(), layer, level)?, cooked.rgba(layer, level));
+        }
+    }
+    gpu.check()
 }
 
 #[test]
@@ -154,6 +269,9 @@ fn bad_data_fails_before_allocation_and_other_dimensions_stay_synchronous() -> R
         ([1, 1, 2], 1, Format::Rgba8, 4),
         ([5, 4, 1], 1, Format::Bc5, 32),
         ([4, 4, 1], 2, Format::Bc7, 16),
+        ([8, 12, 1], 1, Format::Astc6, 64),
+        ([12, 12, 1], 2, Format::Astc6, 79),
+        ([8, 4, 1], 1, Format::Astc4, 33),
     ] {
         let image =
             Image::Mipmapped(Arc::new(Pixels { size, kind: TextureKind::D2, format, bytes: vec![0; n] }), levels);
@@ -164,6 +282,12 @@ fn bad_data_fails_before_allocation_and_other_dimensions_stay_synchronous() -> R
         assert!(table.views.is_empty() && table.warming.is_empty());
     }
     let layers = |kind, n| Image::new(Pixels { size: [1, 1, n], kind, format: Format::R8, bytes: vec![1; n as usize] });
+    for (size, n) in [([12, 12, 2], 159), ([12, 12, 2], 161), ([8, 12, 2], 160)] {
+        let bad = || Pixels { size, kind: TextureKind::Array, format: Format::Astc6, bytes: vec![0; n] };
+        assert!(Image::mipmapped(bad(), 2).is_err());
+        let direct = Image::Mipmapped(Arc::new(bad()), 2);
+        assert!(upload(&gpu, &direct, TextureViewDimension::D2Array).is_err());
+    }
     for (image, view) in [
         (layers(TextureKind::Array, 2)?, TextureViewDimension::D2Array),
         (layers(TextureKind::D3, 2)?, TextureViewDimension::D3),

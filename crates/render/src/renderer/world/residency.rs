@@ -258,6 +258,10 @@ impl Queue {
         if self.pin(key) { Some(key) } else { fallback.filter(|&old| self.pin(old)) }
     }
 
+    pub(super) fn pending(&self, key: &Key) -> bool {
+        self.pending.contains(key)
+    }
+
     /// Free space includes evictable allocations, so eviction itself leaves it unchanged.
     fn space(&self, wanted: u128) -> (u64, Vec<(u64, Key)>) {
         let mut available = self.limit - self.allocated;

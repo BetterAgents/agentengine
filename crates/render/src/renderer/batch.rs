@@ -93,7 +93,7 @@ impl Lamp {
 }
 /// Occurrences in a cell need not be adjacent: the order of blended surfaces
 /// still comes from the scene. Their lists are spliced in that same order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Lists {
     cells: HashMap<crate::DrawCell, HashMap<NodeId, std::ops::Range<usize>>>,
     pub reused: HashMap<usize, usize>,
@@ -105,10 +105,11 @@ impl Lists {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Batch {
     pub rooms: Option<Arc<crate::Rooms>>,
     pub blockers: Option<Arc<crate::Blockers>>,
+    pub panels: super::probes::Panels,
     pub lists: Option<Box<Lists>>,
     pub cells: Option<Arc<super::world::cells::Frame>>,
     pub assemblies: super::world::assembly::Assemblies,
@@ -302,7 +303,38 @@ impl Batch {
         result.assemblies = assemblies;
         result.sky = view.environment.behind().map(&mut material);
         result.post = view.environment.post().map(material);
+        result.update_panels(scene, &view.environment);
         result
+    }
+
+    /// Only when adopting a draw list, never while following a pending view.
+    pub fn update_panels(&mut self, scene: &Scene, env: &Environment) {
+        let Some(lists) = &self.lists else { return };
+        self.panels = super::probes::Panels::visible(env, |id| {
+            let Some(cell) = scene.cell(id) else { return scene.get(id).is_some() };
+            lists.cells.get(cell).and_then(|nodes| nodes.get(&id)).is_some_and(|range| !range.is_empty())
+        });
+    }
+
+    /// A visible cell still needs its old mesh and rows while the replacement
+    /// uploads. Only the sky and the lens at the end of the list belong to the view.
+    pub fn with_environment(&self, env: &Environment) -> (Self, usize) {
+        let mut batch = self.clone();
+        batch.environment.clone_from(env);
+        let used = self.instances.iter().flat_map(|o| o.materials.iter().flatten()).max().map_or(0, |&i| i + 1);
+        batch.materials.truncate(used);
+        let mut material = |m: &Material| {
+            if let Some(index) =
+                batch.materials.iter().position(|v| v.same(m) && v.priority == m.priority && v.polish == m.polish)
+            {
+                return index;
+            }
+            batch.materials.push(m.clone());
+            batch.materials.len() - 1
+        };
+        batch.sky = env.behind().map(&mut material);
+        batch.post = env.post().map(material);
+        (batch, used)
     }
 }
 

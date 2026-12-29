@@ -30,9 +30,10 @@ jobs:
             tests: --workspace --exclude agentengine-cli --exclude kits --exclude recipes --no-fail-fast
           - part: kits
             tests: -p kits -p recipes --no-fail-fast
-          # A game from every start. The quick tests run on `main`, because builds beside them make them too slow.
+          # A game from every start, one after another: each builds the whole engine and may take 10 minutes. The quick
+          # tests run on `main`, because builds beside them make them too slow.
           - part: cli
-            tests: -p agentengine-cli --test all -- --ignored
+            tests: -p agentengine-cli --test all -- --ignored --test-threads=1
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:

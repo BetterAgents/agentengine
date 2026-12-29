@@ -68,6 +68,7 @@ pub struct Extra {
     pub polish: bool,
     /// Both drawings need to agree on depth when motion or reflections redraw a surface.
     pub invariant: bool,
+    pub motion: bool,
     /// `PROBES` in `include/around.wgsl`.
     pub probes: u8,
 }
@@ -79,6 +80,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
     let occlusion = env.occlusion.is_some_and(|o| o.is_on());
     let probes = env.probes.as_ref().map_or(0, |probes| if probes.grids.len() == 1 { 1 } else { 2 });
     let mirrors = env.mirrors.as_ref();
+    let motion = env.temporal.is_some() || env.vectors.is_some();
     let extra = Extra {
         occlusion,
         holes,
@@ -88,7 +90,8 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
         cover: env.cover.is_some(),
         polish: false,
-        invariant: env.temporal.is_some() || mirrors.is_some_and(|m| m.screen),
+        motion,
+        invariant: motion || mirrors.is_some_and(|m| m.screen),
         probes,
     };
     (quality.samples, screen(env), extra)
@@ -107,6 +110,7 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.rooms != other.2.rooms, "room mirrors"),
         (extra.cover != other.2.cover, "cloud cover"),
         (extra.polish != other.2.polish, "polish"),
+        (extra.motion != other.2.motion, "pixel motion"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
         (extra.probes != other.2.probes, "count of probe grids (none, one or several)"),
@@ -449,6 +453,15 @@ pub struct Bound {
     pub group: usize,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Previous<'a> {
+    /// Share rows whose revisions are still current.
+    Shared(&'a super::ScenePass, &'a [u64]),
+    /// The front of the list is the last complete picture's surfaces.
+    /// Keep their bindings even when their replacements are being edited.
+    Visible(&'a Materials, usize),
+}
+
 #[derive(Clone)]
 pub struct Materials {
     pub kinds: Vec<Kind>,
@@ -456,6 +469,8 @@ pub struct Materials {
     pub bound: Vec<Option<Bound>>,
     pub groups: Vec<BindGroup>,
     pub color: Vec<Option<RenderPipeline>>,
+    pub motion: Vec<Option<RenderPipeline>>,
+    pub motion_tools: Option<Arc<super::motion::Tools>>,
     /// For objects that only the sun and the fill light reach.
     pub plain: Vec<Option<RenderPipeline>>,
     pub shadow: Vec<Option<RenderPipeline>>,
@@ -865,7 +880,7 @@ impl Materials {
         quality: &super::Quality,
         cache: &mut Programs,
         textures: &mut Textures,
-        previous: Option<(&super::ScenePass, &[u64])>,
+        previous: Option<Previous<'_>>,
     ) -> Result<Self> {
         let device = &gpu.device;
         let mut names = Vec::new();
@@ -878,7 +893,12 @@ impl Materials {
         // part of a table in use, with its rows in a different order.
         let mut reuse = HashMap::new();
         let mut kept = vec![None; scene.materials.len()];
-        if let Some((pass, revisions)) = previous.filter(|_| cache.sealed) {
+        if let Some(Previous::Visible(old, surfaces)) = previous {
+            for (i, row) in kept[..surfaces].iter_mut().enumerate() {
+                let entry = old.bound[i].as_ref().expect("bound material");
+                *row = Some((entry, &old.groups[entry.group]));
+            }
+        } else if let Some(Previous::Shared(pass, revisions)) = previous.filter(|_| cache.sealed) {
             for &name in &names {
                 let mut old = pass.batch.materials.iter().enumerate().filter(|(_, m)| m.shader() == name);
                 let mut rows = Vec::new();
@@ -949,7 +969,15 @@ impl Materials {
             for (i, m) in scene.materials.iter().enumerate().filter(|(_, m)| m.shader() == kind.name) {
                 if let Some((entry, _)) = kept[i] {
                     partial = true;
-                    bound[i] = Some(entry.clone());
+                    let mut entry = entry.clone();
+                    if let Some(Previous::Visible(old, _)) = previous {
+                        // Each target has its own shader order. Keep the choice of
+                        // variant without reading the incoming material's fields.
+                        let base = template.base(name, &old.kinds[entry.base].constants)?;
+                        entry.kind = base + (entry.kind - entry.base);
+                        entry.base = base;
+                    }
+                    bound[i] = Some(entry);
                     continue;
                 }
                 if m.typed() {
@@ -1037,6 +1065,14 @@ impl Materials {
                 immediate_size: 0,
             }),
             groups: groups.iter().map(|g| g.map(entries).unwrap_or_default()).collect(),
+        };
+        let motion_tools = if extra.motion && !extra.polish {
+            match shared.and_then(|s| s.motion_tools.clone()) {
+                Some(known) => Some(known),
+                None => Some(Arc::new(super::motion::Tools::new(gpu, samples)?)),
+            }
+        } else {
+            None
         };
         let mut recipes: Vec<(String, String, Recipe)> = vec![];
         let mut add = |name: String, file: &str, recipe: Recipe| -> Result<()> {
@@ -1159,6 +1195,29 @@ impl Materials {
                     add(kind.label.clone(), name, Recipe { depth, cull: None, ..sky })?;
                 }
                 _ => {
+                    if let Some(tools) = &motion_tools {
+                        let mut groups = used[..3].to_vec();
+                        groups.push(Some(&tools.surface[usize::from(s.reads_scene)]));
+                        // These pairs always take the ordinary shader path, with no bundled stages.
+                        let raw = gpu.device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                            label: Some("motion"),
+                            bind_group_layouts: &groups,
+                            immediate_size: 0,
+                        });
+                        let mut depth = depth_state(DEPTH, false, s.depth != Depth::None);
+                        if s.depth == Depth::Write {
+                            depth.depth_compare = Some(CompareFunction::Equal);
+                        }
+                        let motion = Recipe {
+                            layout: Fixed { raw, groups: Arc::default() },
+                            pixel: "fs",
+                            fragment: &[HALF],
+                            blend: None,
+                            depth: Some(depth),
+                            ..color.clone()
+                        };
+                        add(format!("{} motion", kind.label), &format!("motion/{name}"), motion)?;
+                    }
                     if s.own_shadow {
                         let used = layout(&[Some(&layouts.frame), Some(&kind.layout)]);
                         // Half a thing has half a shadow.
@@ -1298,10 +1357,32 @@ impl Materials {
         let files: HashMap<_, _> = kinds.iter().map(|kind| (kind.name.as_str(), kind)).collect();
         let parts = jobs::map(&Vec::from_iter(files), |(file, kind)| {
             let own = recipes.iter().filter(|(_, of, _)| of == file).map(|(.., recipe)| recipe.constants.as_slice());
-            Part::new(gpu, shaders, kind, &Vec::from_iter(own))
+            let ordinary = Part::new(gpu, shaders, kind, &Vec::from_iter(own), extra.invariant)?;
+            let mut made = vec![ordinary];
+            if motion_tools.is_some() {
+                let name = format!("motion/{file}");
+                let own =
+                    recipes.iter().filter(|(_, of, _)| *of == name).map(|(.., recipe)| recipe.constants.as_slice());
+                let pipelines: Vec<_> = own.collect();
+                if !pipelines.is_empty() {
+                    let mut paired = (*kind).clone();
+                    paired.module = Arc::new(
+                        super::motion::shader::motion(
+                            &kind.text,
+                            kind.state.blend != Blend::None,
+                            kind.state.reads_scene,
+                        )
+                        .map_err(|error| error.at(*file, 0))?,
+                    );
+                    let mut part = Part::new(gpu, shaders, &paired, &pipelines, true)?;
+                    part.file = name;
+                    made.push(part);
+                }
+            }
+            Ok(made)
         });
-        let parts = parts.into_iter().collect::<Result<_>>()?;
-        Ok(Draft { prefix, kinds, parts, recipes })
+        let parts = parts.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect();
+        Ok(Draft { prefix, kinds, parts, recipes, motion_tools })
     }
 }
 /// A shader without what the pipelines of one target leave out.
@@ -1314,12 +1395,15 @@ struct Part {
     functions: Vec<String>,
 }
 impl Part {
-    fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]]) -> Result<Self> {
+    fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]], invariant: bool) -> Result<Self> {
         let path = || shaders.join(&kind.name).with_extension("wgsl").display().to_string();
-        let module = agentengine_gpu::settled(&kind.module, pipelines);
+        let mut module = agentengine_gpu::settled(&kind.module, pipelines);
+        if invariant {
+            super::motion::repeat::positions(&mut module)?;
+        }
         #[cfg(test)]
         let functions = module.functions.iter().filter_map(|(_, f)| f.name.clone()).collect();
-        let (shader, bundle) = if kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS) {
+        let (shader, bundle) = if !invariant && kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS) {
             let info = naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all())
                 .validate(&module)
                 .map_err(|e| Fault::new(e.emit_to_string("")).at(path(), 0))?;
@@ -1339,6 +1423,7 @@ impl Part {
 }
 /// The pipelines of one target before they are compiled.
 struct Draft {
+    motion_tools: Option<Arc<super::motion::Tools>>,
     prefix: String,
     kinds: Vec<Kind>,
     parts: Vec<Part>,
@@ -1391,6 +1476,12 @@ impl Draft {
             Err(e) => Err(e),
         };
         Ok(Materials {
+            motion: if self.motion_tools.is_some() {
+                kinds.iter().map(|k| render(&format!("{} motion", k.label)).ok()).collect()
+            } else {
+                vec![]
+            },
+            motion_tools: self.motion_tools,
             color: kinds.iter().map(|k| render(&k.label).ok()).collect(),
             plain: kinds.iter().map(|k| render(&format!("{} plain", k.label)).ok()).collect(),
             two_sided: kinds.iter().map(|k| render(&format!("{} two-sided", k.label)).ok()).collect(),
@@ -1457,7 +1548,11 @@ mod uploads;
 pub(super) use uploads::Textures;
 
 fn needs_decode(gpu: &Gpu, format: Format) -> bool {
-    format.block() > 1 && !gpu.features.contains(Features::TEXTURE_COMPRESSION_BC)
+    match format {
+        Format::Astc4 | Format::Astc6 => !gpu.supports_astc(),
+        Format::Bc3 | Format::Bc5 | Format::Bc7 => !gpu.supports_bc(),
+        _ => false,
+    }
 }
 fn format_of(format: Format) -> TextureFormat {
     match format {
@@ -1472,31 +1567,19 @@ fn format_of(format: Format) -> TextureFormat {
         Format::Bc3 => TextureFormat::Bc3RgbaUnorm,
         Format::Bc5 => TextureFormat::Bc5RgUnorm,
         Format::Bc7 => TextureFormat::Bc7RgbaUnorm,
+        Format::Astc4 => TextureFormat::Astc { block: AstcBlock::B4x4, channel: AstcChannel::Unorm },
+        Format::Astc6 => TextureFormat::Astc { block: AstcBlock::B6x6, channel: AstcChannel::Unorm },
     }
 }
 /// The texels as RGBA8, for a graphics card that cannot read blocks.
 #[cfg(not(feature = "models"))]
-fn unblocked(_: &Pixels, _: u32) -> Result<Vec<u8>> {
-    Err(Fault::new("This graphics card cannot read textures in blocks").fix("Turn on the feature `models`"))
+fn unblocked(p: &Pixels, _: u32) -> Result<Vec<u8>> {
+    Err(Fault::new(format!("This graphics card cannot read {:?} blocks", p.format))
+        .fix("Export uncompressed pictures for this system or turn on the feature `models`"))
 }
 #[cfg(feature = "models")]
 fn unblocked(p: &Pixels, levels: u32) -> Result<Vec<u8>> {
-    let format = match p.format {
-        Format::Bc3 => agentengine_assets::Format::Bc3,
-        Format::Bc5 => agentengine_assets::Format::Bc5,
-        _ => agentengine_assets::Format::Bc7,
-    };
-    let (mut out, mut rest) = (Vec::new(), p.bytes.as_slice());
-    for _ in 0..p.size[2] {
-        for level in 0..levels {
-            let [w, h] = [p.size[0], p.size[1]].map(|side| (side >> level).max(1));
-            let bytes = (w.div_ceil(4) * h.div_ceil(4)) as usize * p.format.bytes();
-            let (one, next) = rest.split_at_checked(bytes).ok_or_else(|| Fault::new("Too few blocks"))?;
-            out.extend(agentengine_assets::decode(format, w, h, one));
-            rest = next;
-        }
-    }
-    Ok(out)
+    Ok(p.rgba8(levels)?.into_owned())
 }
 fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureView> {
     let layers = if matches!(view, TextureViewDimension::Cube | TextureViewDimension::CubeArray) { 6 } else { 1 };
@@ -1541,6 +1624,19 @@ fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureVie
             }
             if p.kind == TextureKind::D2 {
                 Textures::bytes(gpu, t)?;
+            } else {
+                p.check(levels)?;
+                let limits = gpu.device.limits();
+                let [w, h, d] = p.size;
+                let fits = if p.kind == TextureKind::D3 {
+                    w.max(h).max(d) <= limits.max_texture_dimension_3d
+                } else {
+                    w.max(h) <= limits.max_texture_dimension_2d && d <= limits.max_texture_array_layers
+                };
+                if !fits {
+                    return Err(Fault::new("Texture exceeds the graphics card limits")
+                        .fix("Use a smaller image or fewer layers"));
+                }
             }
             if needs_decode(gpu, p.format) {
                 plain = unblocked(p, levels)?;
@@ -1584,9 +1680,11 @@ pub(super) struct Programs {
     pub occlusion: Option<Arc<super::occlusion::Tools>>,
     /// See `air::variant`.
     pub air: [Option<Arc<super::air::Tools>>; 4],
+    pub cloud_shadow: Option<RenderPipeline>,
     pub smooth: Option<Arc<super::smooth::Tools>>,
     pub enlarge: Option<Arc<super::enlarge::Tools>>,
     pub bloom: Option<Arc<super::bloom::Tools>>,
+    pub mirrors: Option<Box<super::mirrors::Tools>>,
     pub focus: super::focus::Made,
 }
 type Constants = Vec<(String, f64)>;
@@ -1628,9 +1726,11 @@ impl Programs {
             cell_fade: self.cell_fade,
             occlusion: self.occlusion.clone(),
             air: self.air.clone(),
+            cloud_shadow: self.cloud_shadow.clone(),
             smooth: self.smooth.clone(),
             enlarge: self.enlarge.clone(),
             bloom: self.bloom.clone(),
+            mirrors: self.mirrors.clone(),
             focus: self.focus.for_samples(samples),
             sources: self.sources.clone(),
             anticipated: self.anticipated.clone(),
@@ -1667,9 +1767,11 @@ impl Programs {
         for (own, new) in self.air.iter_mut().zip(compiled.air) {
             *own = own.take().or(new);
         }
+        self.cloud_shadow = self.cloud_shadow.take().or(compiled.cloud_shadow);
         self.smooth = self.smooth.take().or(compiled.smooth);
         self.enlarge = self.enlarge.take().or(compiled.enlarge);
         self.bloom = self.bloom.take().or(compiled.bloom);
+        self.mirrors = self.mirrors.take().or(compiled.mirrors);
         self.focus.install(compiled.focus);
     }
     /// Whether a view in the range of the scene has its pipelines.
@@ -1680,15 +1782,19 @@ impl Programs {
         let one = usize::from;
         let tools = 4 * one(self.occlusion.is_some())
             + 2 * self.air.iter().flatten().count()
+            + one(self.cloud_shadow.is_some())
             + 4 * one(self.smooth.is_some())
             + one(self.enlarge.is_some())
             + 3 * one(self.bloom.is_some())
+            + self.mirrors.as_ref().map_or(0, |tools| tools.count())
             + self.focus.count();
         let targets = self.loaded.values().map(|m| {
             9 + 3 * usize::from(m.plain_depth.is_some())
                 + m.depth.iter().flatten().count()
                 + m.two_sided.iter().flatten().count()
                 + m.color.iter().flatten().count()
+                + m.motion.iter().flatten().count()
+                + super::motion::Tools::COUNT * one(m.motion_tools.is_some())
                 + m.plain.iter().flatten().count()
                 + m.shadow.iter().flatten().count()
                 + m.cube.iter().flatten().count()
@@ -1743,6 +1849,8 @@ impl Programs {
             let mut own: Vec<(TextureFormat, Extra, Vec<ShaderRecipe>)> =
                 vec![(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect())];
             for (scene, view) in &set.scenes {
+                self.prepare_clouds(gpu, shaders, view.environment.cloud_shadows)?;
+                let view = &super::mirrors::with_walls(view);
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
                 let scene = Batch::new(scene, view, &Default::default(), assemblies, None);
@@ -1754,7 +1862,11 @@ impl Programs {
                 let (_, format, extra) = target(quality, &view.environment);
                 own.push((format, extra, recipes));
             }
-            for (format, extra, recipes) in own.iter().filter(|(.., recipes)| !recipes.is_empty()) {
+            for (i, (format, extra, recipes)) in own.iter().enumerate() {
+                // Both mist and a moving camera can need a pass even in an empty scene.
+                if recipes.is_empty() && !extra.motion && (i == 0 || !set.scenes[i - 1].1.environment.cloud_shadows) {
+                    continue;
+                }
                 let key = (quality.samples, *format, *extra);
                 match targets.iter_mut().find(|(k, _)| *k == key) {
                     Some((_, all)) => all.extend_from_slice(recipes),
@@ -1795,6 +1907,7 @@ impl Programs {
     }
     pub fn reload(&self, gpu: &Gpu, shaders: &Path, layouts: &Layouts) -> Result<Self> {
         let mut out = Self { cell_fade: self.cell_fade, ..Self::default() };
+        out.prepare_clouds(gpu, shaders, self.cloud_shadow.is_some())?;
         for name in &self.anticipated {
             out.anticipate(gpu, shaders, name)?;
         }
@@ -1846,12 +1959,21 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         let (_, format, extra) = main;
-        for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
-            let key = (samples, format, Extra { holes, ..extra });
-            self.ensure(gpu, shaders, layouts, key, &requested)?;
-            self.shutter(gpu, shaders, key, env)?;
-            if env.focus.is_some() {
-                self.focus(gpu, shaders, layouts, key, None)?;
+        // A motion diagnostic can be followed immediately by an ordinary
+        // picture of the same map. Prepare both keys before sealing it.
+        let ordinary = extra.motion.then(|| Extra {
+            motion: false,
+            invariant: env.mirrors.as_ref().is_some_and(|m| m.screen),
+            ..extra
+        });
+        for target in std::iter::once(extra).chain(ordinary) {
+            for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
+                let key = (samples, format, Extra { holes, ..target });
+                self.ensure(gpu, shaders, layouts, key, &requested)?;
+                self.shutter(gpu, shaders, key, env)?;
+                if env.focus.is_some() {
+                    self.focus(gpu, shaders, layouts, key, None)?;
+                }
             }
         }
         if mirror {
@@ -1932,6 +2054,11 @@ impl Programs {
                 *tools = Some(Arc::new(super::air::Tools::new(gpu, shaders, extra.smoke, extra.cover)?));
             }
         }
+        for ((.., extra), kinds) in &missing {
+            if extra.rooms {
+                super::mirrors::Tools::load(&mut self.mirrors, gpu, shaders, layouts, kinds)?;
+            }
+        }
         let mut list = Pipelines::default();
         let mut drafts = vec![];
         for (key, kinds) in missing {
@@ -1967,6 +2094,7 @@ impl Programs {
         if let Some(old) = self.loaded.get_mut(&key) {
             old.kinds.extend(next.kinds);
             old.color.extend(next.color);
+            old.motion.extend(next.motion);
             old.plain.extend(next.plain);
             old.shadow.extend(next.shadow);
             old.depth.extend(next.depth);

@@ -1311,6 +1311,26 @@ impl Stage {
         self.groups.iter().map(|g| (g.owners.as_slice(), &g.mesh, &g.material))
     }
 
+    /// The textures overlay visits a batch once, even when thousands of copies wear the same material.
+    pub(crate) fn mesh_materials(&self, mut visit: impl FnMut(&[usize], &render::Material)) {
+        for group in &self.groups {
+            if !group.unseen && !group.owners.is_empty() {
+                visit(&group.owners, &group.material);
+            }
+        }
+        for veil in self.veils.values() {
+            visit(&[veil.owner], &veil.material);
+        }
+        for figure in self.figures.values().filter(|f| !f.unseen) {
+            let Some(node) = figure.node.and_then(|id| self.scene.get(id)) else { continue };
+            for i in 0..figure.mesh.surfaces().len() {
+                if let Some(material) = node.surface_material(&figure.mesh, i) {
+                    visit(&[figure.owner], material);
+                }
+            }
+        }
+    }
+
     /// The programs on this entity's nodes after sync. A model can have one per surface, and a
     /// node can replace any of them. Which triangles are in the picture depends on the camera.
     #[cfg(not(feature = "packaged"))]

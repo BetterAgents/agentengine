@@ -13,6 +13,7 @@ pub(super) enum Role {
 pub(super) struct Worker {
     pub route: Route,
     pub identity: Identity,
+    pub chat: Chat,
     pub send: mpsc::Sender<Notice>,
     pub publish: watch::Sender<Option<(EndpointId, String)>>,
 }
@@ -81,12 +82,16 @@ impl Worker {
         let (mut write, mut read) = conn.open_bi().await.map_err(|_| pipe::gone())?;
         let mut hello = proof.to_vec();
         self.identity.write(&mut hello)?;
+        hello.extend(self.chat.capability());
         pipe::write(&mut write, &hello).await?;
-        let answer = pipe::read(&mut read, 1).await?;
+        let answer = pipe::read(&mut read, 1 + VOICE_CHAT.len()).await?;
         if answer[0] != 0 {
             return Err(rejected(answer[0]));
         }
-        Ok(Pipe::open(conn, write, read, false))
+        if &answer[1..] != self.chat.capability() {
+            return Err(rejected(10));
+        }
+        Ok(Pipe::open(conn, write, read, false, self.chat.clone()))
     }
 
     async fn host(&self, endpoint: &Endpoint, book: Book) -> Result {
@@ -99,9 +104,10 @@ impl Worker {
                     continue;
                 };
                 let (book, send, members, identity) = (book.clone(), self.send.clone(), members.clone(), self.identity);
+                let chat = self.chat.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let _ = timeout(HANDSHAKE, admit(incoming, identity, book, members, send)).await;
+                    let _ = timeout(HANDSHAKE, admit(incoming, identity, book, members, send, chat)).await;
                 });
             }
             Ok(())
@@ -150,6 +156,7 @@ async fn admit(
     book: Book,
     members: Arc<Semaphore>,
     send: mpsc::Sender<Notice>,
+    chat: Chat,
 ) -> Result {
     let conn = incoming.await.map_err(|_| pipe::gone())?;
     let (mut write, mut read) = conn.accept_bi().await.map_err(|_| pipe::gone())?;
@@ -157,7 +164,7 @@ async fn admit(
     let mut bytes = hello.as_slice();
     let proof = crate::take(&mut bytes, 48)?;
     let other = Identity::read(&mut bytes)?;
-    if !bytes.is_empty() {
+    if !bytes.is_empty() && bytes != VOICE_CHAT {
         return Err(malformed());
     }
     let member = members.try_acquire_owned();
@@ -165,16 +172,22 @@ async fn admit(
         1
     } else if member.is_err() {
         9
+    } else if bytes != chat.capability() {
+        10
     } else {
         identity.compare(&other)
     };
-    pipe::write(&mut write, &[code]).await?;
+    let mut reply = [code; 1 + VOICE_CHAT.len()];
+    let capability = if code == 0 { chat.capability() } else { &[] };
+    let answer = &mut reply[..1 + capability.len()];
+    answer[1..].copy_from_slice(capability);
+    pipe::write(&mut write, answer).await?;
     if code != 0 {
         let _ = write.finish();
         let _ = write.stopped().await;
         return Ok(());
     }
-    let mut pipe = Pipe::open(conn, write, read, true);
+    let mut pipe = Pipe::open(conn, write, read, true, chat);
     pipe.member = member.ok();
     deliver(&send, pipe)
 }

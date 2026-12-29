@@ -4,10 +4,11 @@ use agentengine_world::World;
 
 mod blockers;
 mod mirrors;
-mod motion;
+pub(crate) mod motion;
 mod polish;
-mod rays;
+pub(crate) mod rays;
 mod soft_shadows;
+mod textures;
 
 pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stage: &Stage, marks: &mut Marks) {
     let draw = match name {
@@ -15,8 +16,7 @@ pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stag
         "mirrors" => mirrors::draw,
         "polish" => polish::draw,
         "blockers" => blockers::draw,
-        "motion" => motion::draw,
-        "rays" => rays::draw,
+        "textures" => textures::draw,
         _ => return,
     };
     draw(world, places, weight, stage, marks);

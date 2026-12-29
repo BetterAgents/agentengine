@@ -116,7 +116,7 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 17] = [
+pub const OVERLAYS: [&str; 18] = [
     "names",
     "bounds",
     "axes",
@@ -134,6 +134,7 @@ pub const OVERLAYS: [&str; 17] = [
     "motion",
     "rays",
     "sound",
+    "textures",
 ];
 /// What a person sees with F3, one after the other.
 pub const STAGES: [&[&str]; 2] = [&["names", "bounds"], &["physics", "nav", "bones", "lights"]];
@@ -202,6 +203,7 @@ pub struct Composed {
     pub overlay: sprite::Overlay,
     /// Whether the probes are drawn over it. Only the renderer knows their light.
     pub shows_probes: bool,
+    pub shows_rays: bool,
     pub weight: f64,
     /// How many commands of the canvas belong to a flat world, which particles are in front of.
     pub split: usize,
@@ -341,6 +343,16 @@ impl Composer {
         shot: &Shot,
         menus: &[(&Menu, [u32; 2])],
     ) -> Result<Composed> {
+        self.compose_for(session, shot, menus, false)
+    }
+
+    pub(crate) fn compose_for(
+        &mut self,
+        session: &Session<dyn AnyGame>,
+        shot: &Shot,
+        menus: &[(&Menu, [u32; 2])],
+        window: bool,
+    ) -> Result<Composed> {
         let size = shot.part.map_or(shot.size, |part| part.whole(shot.size));
         let enlarge = |look: View2| shot.part.map_or(look, |part| look.enlarge(part.zoom, size));
         let (game, wanted) = (&session.state.game, session.preferences());
@@ -448,6 +460,7 @@ impl Composer {
             split: 0,
             fonts: std::cell::RefCell::new(fonts),
         };
+        let original_eye = frame.eye;
         crate::crash::guard(|| session.state.game.draw(&mut frame))
             .map_err(|fault| Fault { cause: format!("{} while it drew", fault.cause), ..fault })?;
         let Frame {
@@ -670,6 +683,16 @@ impl Composer {
                 caption(&mut canvas, fonts, text, at, 13. * unit, *color, Align::Center);
             }
         }
+        let motion_overlay = shot.overlays.iter().any(|name| name == "motion");
+        if motion_overlay && eye.is_none() {
+            return Err(Fault::new("The motion overlay needs a 3D picture")
+                .fix("Use the game view with a camera and a visible mesh, or omit `--overlay motion`"));
+        }
+        if motion_overlay && !shot.bare {
+            crate::overlays::motion::legend(corner, seen.x, unit, |text, at, size, ink| {
+                caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
+            });
+        }
         if !shot.caption.is_empty() {
             let at = corner + Vec2::new(10. * unit, seen.y - 10. * unit);
             // The cells of a sheet are small, and their names have to be read all the same.
@@ -739,6 +762,15 @@ impl Composer {
             }
             self.stage.set_apart(world, &figures);
             probes::outdoors(&mut self.stage, world, &sky, &self.library, &mut lit.environment, &mut faults);
+            probes::blockers::add(
+                &mut lit.environment,
+                world,
+                &session.places,
+                shot.weight,
+                &self.library,
+                &self.stage,
+                &mut faults,
+            );
             if let Some(eye) = &eye {
                 probes::lamps(&mut self.stage, world, &sky, &self.library, eye.place.origin, &lit.environment);
             }
@@ -758,6 +790,12 @@ impl Composer {
                 }
             }
         }
+        let preferences = session.preferences();
+        let render_height = if shot.fine == 1 && shot.part.is_none() {
+            preferences.render_height.unwrap_or(sky.render_height)
+        } else {
+            0
+        };
         if let (Some(lit), Some(eye)) = (&mut lit, &eye) {
             if lit.environment.probes.is_none() && shot.overlays.iter().any(|own| own == "probes") {
                 let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
@@ -769,6 +807,20 @@ impl Composer {
             env.focus = auto.or_else(|| focus(eye, &self.stage.items, &mut faults));
             env.auto_exposure = !far && sky.auto_exposure == Some(true);
             env.motion = focus::motion(session, shot, eye, &self.stage, &self.library, motion, sky.motion_blur);
+            if motion_overlay
+                || (window && sky.upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
+            {
+                env.vectors = Some(crate::stage::lighting::vectors::request(
+                    session,
+                    shot,
+                    &self.stage,
+                    &self.library,
+                    motion,
+                    window,
+                    original_eye,
+                    eye,
+                ));
+            }
         }
         let moving = lit.as_ref().and_then(|lit| lit.environment.motion.as_ref()).is_some_and(|m| m.moving());
         let spreads = lit.as_ref().is_some_and(|Lit { environment, .. }| {
@@ -796,7 +848,6 @@ impl Composer {
                 Arc::make_mut(motion).part = h;
             }
         }
-        let preferences = session.preferences();
         let mut composed = Composed {
             size,
             keep,
@@ -809,11 +860,7 @@ impl Composer {
             upscale: sky.upscale,
             piece_detail: session.settings.piece_detail,
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
-            render_height: if shot.fine == 1 && shot.part.is_none() {
-                preferences.render_height.unwrap_or(sky.render_height)
-            } else {
-                0
-            },
+            render_height,
             lamps: sky.lamps,
             background,
             time: tick,
@@ -824,6 +871,7 @@ impl Composer {
             look,
             overlay: plane::overlay(&shot.overlays),
             shows_probes: shot.overlays.iter().any(|own| own == "probes"),
+            shows_rays: shot.overlays.iter().any(|own| own == "rays"),
             weight: shot.weight,
             split,
             images,
@@ -994,10 +1042,11 @@ pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<(Arc<[String]>, bool)>,
+    map_shaders: Option<(Arc<[String]>, bool, bool)>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
+    warned_astc: bool,
     library: u32,
     /// Of pictures beside the window, by their size.
     targets: Vec<([u32; 2], Texture)>,
@@ -1038,6 +1087,11 @@ fn scene_size([w, h]: [u32; 2], height: u32) -> [u32; 2] {
     [width.max(1) as u32, height]
 }
 
+fn astc_fallback() -> Fault {
+    Fault::new("warning: This card cannot read ASTC. Textures use decoded RGBA8")
+        .fix("Export on this system or remove the small compression rule from assets.toml")
+}
+
 impl Painter {
     pub fn new(gpu: Arc<Gpu>, root: &std::path::Path, fine: bool) -> Result<Self> {
         Ok(Self {
@@ -1047,6 +1101,7 @@ impl Painter {
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
+            warned_astc: false,
             library: 0,
             targets: Vec::new(),
             seconds: HashMap::new(),
@@ -1129,9 +1184,11 @@ impl Painter {
                 let quality = self.quality(scene_size, picture.smoothing);
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
-                if let Some((loaded, pieces)) = &self.map_shaders
+                let motion = view.environment.vectors.is_some() || view.environment.temporal.is_some();
+                if let Some((loaded, pieces, prepared_motion)) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
                         (map.pieces && !pieces)
+                            || (motion && !prepared_motion)
                             || (!Arc::ptr_eq(loaded, &map.names)
                                 && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
                     })
@@ -1143,6 +1200,10 @@ impl Painter {
                     Some(renderer) => renderer,
                     None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
                 };
+                renderer.set_ray_overlay(false);
+                if view.environment.rays.is_some() {
+                    renderer.prepare_rays(&self.gpu);
+                }
                 if picture.prepare_enlargement {
                     renderer.prepare_enlargement(&self.gpu)?;
                 }
@@ -1159,6 +1220,7 @@ impl Painter {
                 let redraws = if window { LampQuality::default().redraws } else { u32::MAX };
                 renderer.set_lamp_quality(LampQuality { lamps: picture.lamps, redraws, ..LampQuality::default() });
                 renderer.wait_for_probes(!window);
+                renderer.inspect_probes(picture.shows_probes);
                 if window {
                     renderer.resize(scene_size[0], scene_size[1]);
                 }
@@ -1178,7 +1240,8 @@ impl Painter {
                     }
                     let capture = waters.reflection(scene, Some((&view, scene_size)))?;
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
-                    renderer.stream_cells(&self.gpu, scene, &views, !window || loading)?;
+                    let exact = !window || loading || !renderer.can_keep_cells(scene, &views);
+                    renderer.stream_cells(&self.gpu, scene, &views, exact)?;
                     if loading {
                         let mirrors = map.names.iter().any(|s| s == "water");
                         for camera in &views {
@@ -1188,7 +1251,7 @@ impl Painter {
                             }
                         }
                         renderer.finish_loading();
-                        self.map_shaders = Some((map.names.clone(), map.pieces));
+                        self.map_shaders = Some((map.names.clone(), map.pieces, motion));
                     }
                 }
                 if !inside.is_empty() {
@@ -1199,6 +1262,7 @@ impl Painter {
                     self.pass.image(&self.gpu, image.clone(), &renderer.texture(&self.gpu, target)?)?;
                 }
                 let particles = self.effects.scene(&self.gpu, renderer, quality.samples, &view.environment)?;
+                renderer.set_ray_overlay(picture.shows_rays);
                 self.drawn = Some(
                     if let Some(capture) = waters.reflection(scene, Some((&view, scene_size)))?
                         && let Target::Texture(image) = &capture.target
@@ -1214,7 +1278,9 @@ impl Painter {
                         renderer.record(&self.gpu, &mut self.graph, scene, &view)?
                     },
                 );
-                if let Some(report) = renderer.probes().filter(|_| picture.shows_probes) {
+                if picture.shows_probes
+                    && let Some(report) = renderer.probes()
+                {
                     let whole = picture.whole.map_or(size, |(whole, _)| whole);
                     probes::show(&report, eye, whole, &mut picture.canvas);
                 }
@@ -1232,6 +1298,12 @@ impl Painter {
                 (Painted::Flat, view, wgpu::LoadOp::Clear(clear))
             }
         };
+        if !self.warned_astc
+            && !self.gpu.supports_astc()
+            && self.renderer.as_ref().and_then(Renderer::astc_bytes).is_some()
+        {
+            self.warn_astc(&composer.library);
+        }
         let art = composer.library.art();
         let shot = picture.plane(live, &art);
         let mut spray = match picture.flat_eye() {
@@ -1366,6 +1438,11 @@ impl Painter {
         Ok(all)
     }
 
+    fn warn_astc(&mut self, library: &Library) {
+        self.warned_astc = true;
+        library.fault(astc_fallback());
+    }
+
     /// Give the canvas its pictures, and the pictures their size.
     fn register(&mut self, picture: &mut Composed, library: &Library) -> Result<()> {
         // Pictures of saved games come and go with their page.
@@ -1389,6 +1466,13 @@ impl Painter {
                     let [width, height] = texture.size();
                     let image = Image::new(file.as_str(), width, height);
                     self.pass.image(&self.gpu, image.clone(), &upload(&self.gpu, &texture)?)?;
+                    if !self.warned_astc
+                        && !self.gpu.supports_astc()
+                        && let Texture::Image(p) | Texture::Mipmapped(p, _) = &texture
+                        && matches!(p.format, agentengine_render::Format::Astc4 | agentengine_render::Format::Astc6)
+                    {
+                        self.warn_astc(library);
+                    }
                     Some(image)
                 }
             };
@@ -1465,6 +1549,7 @@ impl Painter {
     }
 
     /// How the light of the probes was made, if the last scene has any.
+    #[cfg(test)]
     pub fn probes(&self) -> Option<agentengine_render::ProbeReport> {
         self.renderer.as_ref()?.probes()
     }
@@ -1500,6 +1585,10 @@ impl Painter {
         self.drawn.as_ref()?;
         self.renderer.as_ref().map(|r| [r.width, r.height])
     }
+    pub(crate) fn recorded_motion(&self) -> Option<agentengine_render::MotionFrame> {
+        self.drawn.as_ref()?;
+        self.renderer.as_ref()?.recorded_motion()
+    }
     /// The name of the graphics card, how many pipelines were made on it so far, and how much it had to draw for the last
     /// picture. A flat one is not counted.
     pub fn drawn(&self) -> Value {
@@ -1513,25 +1602,70 @@ impl Painter {
             if let Some(renderer) = &self.renderer {
                 value["scene_size"] = json!([renderer.width, renderer.height]);
                 value["mesh_bytes"] = renderer.mesh_bytes().into();
+                if let Some((stored, resident)) = renderer.astc_bytes() {
+                    value["astc"] = json!({"stored_bytes": stored, "resident_bytes": resident});
+                    if !self.gpu.supports_astc() {
+                        value["astc"]["fault"] = json!(astc_fallback());
+                    }
+                }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.ray_report() {
+                    value["rays"] = crate::overlays::rays::report(report);
+                }
+                if let Some(report) = renderer.mirrors() {
+                    value["mirrors"] = json!({
+                        "rooms":report.rooms, "side":report.side, "bytes":report.bytes, "sources":report.sources,
+                        "captured":report.captured, "loaded":report.loaded, "masked":report.masked, "lit":report.lit,
+                    });
+                    if let Some((_, cost)) = self.latest().iter().find(|(name, _)| name == "room mirrors") {
+                        value["mirrors"]["latest_gpu_ms"] = (cost.as_secs_f64() * 1000.).into();
+                    }
+                }
                 if let Some(report) = renderer.streamed() {
                     value["stream"] = streamed(report);
+                }
+                if let Some(report) = renderer.cloud_shadows() {
+                    value["cloud_shadows"] = json!({
+                        "clouds": report.clouds, "sun": report.sun, "lamps": report.lamps, "draws": report.draws,
+                        "upload_bytes": report.uploaded, "shared_map_bytes": report.maps, "mist_sun": report.mist,
+                    });
+                }
+                if let Some(report) = renderer.motion_report() {
+                    value["motion"] = crate::overlays::motion::report(report, self.latest());
                 }
             }
             value["draws"] = stats.draws.into();
             if let Some((reflected, size)) = &self.mirror {
                 value["mirror"] = json!({"size": size, "triangles": reflected.visible, "draws": reflected.draws});
             }
-            if let Some(report) = self.probes() {
+            if let Some(report) = self.renderer.as_ref().and_then(Renderer::probe_stats) {
                 value["probes"] = probes::told(&report).into();
                 value["probe_stats"] = json!({
-                    "ready":report.is_ready, "points":report.probes.len(), "nodes":report.nodes,
+                    "ready":report.is_ready, "points":report.points, "nodes":report.nodes,
                     "bakes":report.bakes, "lit":report.lit, "seconds":report.seconds,
                 });
+                if report.blockers != 0 {
+                    value["blockers"] = json!({
+                        "boxes":report.blockers, "per_grid":report.blockers.min(32), "updates":report.updates,
+                        "changed":report.changed, "rays_per_probe":report.rays,
+                        "bounce_rays_per_probe":report.bounce_rays,
+                        "rays":if report.changed { report.points * report.rays as usize } else { 0 },
+                    });
+                    if let Some(ms) = probes::blockers::cost(self.latest()) {
+                        value["blockers"]["latest_gpu_ms"] = ms.into();
+                    }
+                }
             }
         }
         value
+    }
+    pub(crate) fn counted_at(&self, at: Option<&Value>) -> Result<Value> {
+        let mut value = self.counted()?;
+        if let Some(at) = at {
+            crate::overlays::motion::read(&mut value, at, &self.gpu, self.renderer.as_ref())?;
+        }
+        Ok(value)
     }
     /// For a capture or an explicit request only. Wait until the copies in assemblies
     /// have been culled and the card has picked a level of detail for each of them.
@@ -1656,6 +1790,125 @@ fn cut(canvas: &mut Canvas, at: usize) -> Canvas {
     above
 }
 
+fn canvas_rgba(pixels: &agentengine_render::Pixels, levels: u32, limit: u32) -> Result<std::borrow::Cow<'_, [u8]>> {
+    let [width, height, _] = pixels.size;
+    if pixels.kind != agentengine_render::TextureKind::D2 || width.max(height) > limit {
+        return Err(Fault::new("The canvas needs a single picture that fits the graphics card")
+            .fix(format!("Use one layer no wider or taller than {limit} pixels")));
+    }
+    pixels.rgba8(levels)
+}
+
+#[cfg(test)]
+fn read_level(gpu: &Gpu, blit: &wgpu::util::TextureBlitter, texture: &wgpu::Texture, level: u32) -> Result<Vec<u8>> {
+    let view = texture.create_view(&wgpu::TextureViewDescriptor {
+        base_mip_level: level,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    let size = texture.size().mip_level_size(level, wgpu::TextureDimension::D2);
+    let target = agentengine_gpu::texture(
+        &gpu.device,
+        "canvas",
+        size,
+        OUTPUT,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    blit.copy(&gpu.device, &mut encoder, &view, &target.create_view(&Default::default()));
+    gpu.submit(encoder)?;
+    gpu.arrived(gpu.bring(&target)?)
+}
+
+#[cfg(feature = "remote")]
+#[test]
+fn cooked_cutouts_keep_every_level_on_the_card_and_when_unpacked() -> Result<()> {
+    use agentengine_assets::{Assets, Format, Root, TextureTarget, cook_for};
+    let root = tempfile::tempdir()?;
+    let input = root.path().join("source");
+    let cooked = root.path().join("cooked");
+    std::fs::create_dir(&input)?;
+    std::fs::write(input.join("assets.toml"), "texture = [{ files = ['bars.svg'], compress = 'small' }]")?;
+    std::fs::write(
+        input.join("bars.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+        <path d="M0 0h4v24H0zM8 0h4v24H8zM16 0h4v24h-4z" fill="green"/></svg>"#,
+    )?;
+    let target = TextureTarget { astc: true, bc: false };
+    let report = cook_for(&[Root::new("", input)], &cooked, target)?;
+    assert!(report.faults.is_empty(), "{:?}", report.faults);
+    let bars = Assets::open(cooked)?.get::<agentengine_assets::Texture>("bars.svg")?;
+    assert_eq!((bars.format, bars.levels), (Format::Astc6, 5));
+    let mut gpu = Gpu::headless()?;
+    let blit = gpu.blitter(OUTPUT);
+    let mut renderer =
+        Renderer::new(&gpu, "built in", Quality { size: [32, 32], shadow_size: 64, ..Default::default() })?;
+    for native in [true, false] {
+        if native && !gpu.supports_astc() {
+            continue;
+        }
+        if !native {
+            gpu.features.remove(wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+        }
+        let image = agentengine_render::models::texture(&bars)?;
+        let texture = renderer.texture(&gpu, &image)?;
+        assert_eq!(matches!(texture.format(), wgpu::TextureFormat::Astc { .. }), native);
+        for level in 0..bars.levels {
+            let sampled = read_level(&gpu, &blit, &texture, level)?;
+            let decoded = bars.rgba(0, level);
+            assert_eq!(sampled.len(), decoded.len());
+            for (i, (pixel, expected)) in sampled.chunks_exact(4).zip(decoded.chunks_exact(4)).enumerate() {
+                let x = i % (24 >> level);
+                let alpha = if level >= 3 {
+                    128
+                } else if x & (4 >> level) == 0 {
+                    255
+                } else {
+                    0
+                };
+                assert_eq!((pixel[3], expected[3]), (alpha, alpha), "{native} {level} {i}");
+                assert!(pixel.iter().zip(expected).all(|(a, b)| a.abs_diff(*b) <= u8::from(native)));
+            }
+        }
+    }
+    gpu.check()
+}
+
+#[test]
+fn canvas_checks_and_decodes_every_level_of_bc_and_astc_pictures() -> Result<()> {
+    use agentengine_render::{Format, Pixels, TextureKind};
+    let mut gpu = Gpu::headless()?;
+    gpu.features.remove(wgpu::Features::TEXTURE_COMPRESSION_BC | wgpu::Features::TEXTURE_COMPRESSION_ASTC);
+    let blit = gpu.blitter(OUTPUT);
+    // Solid red. The BC7 mode 6 endpoints share the low bit of all four channels.
+    let bc3 = [255, 0, 0, 0, 0, 0, 0, 0, 0, 0xf8, 0, 0, 0, 0, 0, 0];
+    let bc7 = [0xc0, 255, 31, 0, 0, 0, 0xfe, 255, 1, 0, 0, 0, 0, 0, 0, 0];
+    let astc = [0xfc, 0xfd, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255];
+    for (format, block) in [(Format::Bc3, bc3), (Format::Bc7, bc7), (Format::Astc4, astc), (Format::Astc6, astc)] {
+        let n = format.block();
+        let p = Pixels { size: [n, n, 1], kind: TextureKind::D2, format, bytes: block.repeat(3) };
+        let red = if format == Format::Bc7 { [255, 1, 1, 255] } else { [255, 0, 0, 255] };
+        let expected = red.repeat((n * n + n * n / 4 + 1) as usize);
+        assert_eq!(&*canvas_rgba(&p, 3, n)?, expected);
+        assert!(canvas_rgba(&p, 3, n - 1).is_err());
+        let texture = upload(&gpu, &Texture::mipmapped(p, 3)?)?;
+        for level in 0..3 {
+            let size = texture.size().mip_level_size(level, wgpu::TextureDimension::D2);
+            assert_eq!(read_level(&gpu, &blit, &texture, level)?, red.repeat((size.width * size.height) as usize));
+        }
+        let mut p = Pixels { size: [n, n, 1], kind: TextureKind::D2, format, bytes: block.repeat(3) };
+        p.bytes.pop();
+        assert!(canvas_rgba(&p, 3, n).is_err());
+        p.format = Format::Rgba8;
+        p.bytes = expected;
+        assert!(matches!(canvas_rgba(&p, 3, n)?, std::borrow::Cow::Borrowed(_)));
+        p.bytes.push(0);
+        assert!(upload(&gpu, &Texture::Mipmapped(Arc::new(p), 3)).is_err());
+    }
+    gpu.check()
+}
+
 fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
     let (pixels, levels) = match texture {
         Texture::Image(pixels) => (pixels, 1),
@@ -1663,6 +1916,7 @@ fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
         _ => return Err(Fault::new("this is no picture")),
     };
     let [width, height, _] = pixels.size;
+    let rgba = canvas_rgba(pixels, levels, gpu.device.limits().max_texture_dimension_2d)?;
     let made = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("canvas picture"),
         size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -1677,10 +1931,10 @@ fn upload(gpu: &Gpu, texture: &Texture) -> Result<wgpu::Texture> {
     let mut start = 0;
     for level in 0..levels {
         let (w, h) = ((width >> level).max(1), (height >> level).max(1));
-        let bytes = (w * h * 4) as usize;
+        let bytes = w as usize * h as usize * 4;
         gpu.queue.write_texture(
             wgpu::TexelCopyTextureInfo { mip_level: level, ..made.as_image_copy() },
-            &pixels.bytes[start..start + bytes],
+            &rgba[start..start + bytes],
             wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: None },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );

@@ -69,6 +69,8 @@ pub enum State {
 pub struct Job {
     pub process: u32,
     pub what: String,
+    /// An optional label supplied by the caller. It grants no rights.
+    pub who: String,
     pub folder: PathBuf,
     pub kind: Kind,
     pub state: State,
@@ -77,12 +79,62 @@ pub struct Job {
     pub until: Option<SystemTime>,
     /// How many processors are kept for it. A spare job has none of its own.
     pub places: usize,
+    /// The gate lock this check needs, also while it waits for it.
+    pub gate: Option<PathBuf>,
+    /// Waiting for the gate lock. Such a job has no place in the processor queue yet.
+    pub gate_wait: bool,
     /// A short or spare job that had to wait for quiet precedes later measurements.
     pub(crate) held_back: bool,
     pub(crate) name: String,
 }
 
 impl Job {
+    /// Who holds this job back in a snapshot, in order of arrival.
+    pub fn waits_for<'a>(&self, jobs: &'a [Job]) -> Vec<&'a Job> {
+        if self.state != State::Waits {
+            return Vec::new();
+        }
+        if self.gate_wait {
+            return jobs.iter().filter(|job| !job.gate_wait && job.gate == self.gate).collect();
+        }
+        self.ahead(jobs, false)
+    }
+
+    fn ahead<'a>(&self, jobs: &'a [Job], is_calm: bool) -> Vec<&'a Job> {
+        let jobs = jobs.iter().filter(|job| job.name != self.name && job.state != State::Rests && !job.gate_wait);
+        if let Some(active) = jobs.clone().find(|job| job.kind == Kind::Quiet && job.state == State::Runs) {
+            return vec![active];
+        }
+        let in_line = |job: &Job| matches!(job.kind, Kind::Long | Kind::Quiet);
+        let earlier = |job: &&Job| in_line(job) && job.name < self.name;
+        match self.kind {
+            Kind::Short | Kind::Spare => jobs
+                .filter(earlier)
+                .find(|job| job.state == State::Waits)
+                .filter(|job| job.kind == Kind::Quiet)
+                .into_iter()
+                .collect(),
+            Kind::Long => {
+                let before: Vec<_> = jobs.filter(earlier).collect();
+                let next = is_calm && before.iter().all(|job| job.state == State::Runs);
+                if before.iter().any(|job| job.kind == Kind::Quiet) || before.len() >= if next { MOST } else { LONG } {
+                    before
+                } else {
+                    Vec::new()
+                }
+            }
+            Kind::Quiet => {
+                if let Some(first) = jobs
+                    .clone()
+                    .find(|job| (in_line(job) || job.held_back) && job.name < self.name && job.state == State::Waits)
+                {
+                    return vec![first];
+                }
+                jobs.filter(|job| job.state == State::Runs).collect()
+            }
+        }
+    }
+
     /// What somebody held back by a measurement should know.
     pub(crate) fn notice(&self) -> String {
         let folder = self.folder.file_name().unwrap_or_default().to_string_lossy();
@@ -110,6 +162,9 @@ impl std::fmt::Display for Job {
         let folder = self.folder.file_name().unwrap_or_default().to_string_lossy();
         let seconds = self.since.elapsed().unwrap_or_default().as_secs();
         let since = if seconds < 120 { format!("{seconds} s") } else { format!("{} min", seconds / 60) };
+        if !self.who.is_empty() {
+            write!(f, "{} ", self.who)?;
+        }
         write!(f, "`{}` in {folder} (process {}, since {since})", self.what, self.process)
     }
 }
@@ -124,6 +179,9 @@ pub struct Ticket {
 
 impl Ticket {
     pub fn new(folder: &Path, what: &str, kind: Kind) -> std::io::Result<Self> {
+        Self::start(folder, what, kind, None, false)
+    }
+    pub fn start(folder: &Path, what: &str, kind: Kind, gate: Option<&Path>, gate_wait: bool) -> io::Result<Self> {
         static COUNT: AtomicU32 = AtomicU32::new(0);
         let (since, process) = (SystemTime::now(), std::process::id());
         let stamp = since.duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
@@ -133,12 +191,15 @@ impl Ticket {
         let job = Job {
             process,
             what,
+            who: std::env::var("AGENTENGINE_WHO").unwrap_or_default().replace(char::is_control, " "),
             folder: here,
             kind,
             state: State::Waits,
             since,
             until: None,
             places: 0,
+            gate: gate.map(Path::to_owned),
+            gate_wait,
             held_back: false,
             name: name.clone(),
         };
@@ -158,14 +219,17 @@ impl Ticket {
     pub fn tell(&self) -> std::io::Result<()> {
         let Job { process, what, folder, kind, state, places, until, .. } = &self.job;
         let kind = kind.name();
-        let folder = folder.to_string_lossy().replace(['\n', '\r'], " ");
+        // The old line format cannot name every folder. An unknown folder must never be
+        // mistaken for another job's folder when deciding whether a build can be cleaned.
+        let folder = folder.to_str().filter(|name| !name.contains(['\n', '\r'])).unwrap_or_default();
         let mut text = format!("{process}\n{kind}\n{state:?}\n{places}\n{folder}\n{what}\n");
         if let Some(end) = until.and_then(|end| end.duration_since(UNIX_EPOCH).ok()) {
             text.push_str(&end.as_nanos().to_string());
         }
-        if self.job.held_back {
-            text.push_str("\nheld back");
-        }
+        let held = if self.job.held_back { "held back" } else { "" };
+        let gate = self.job.gate.as_deref().unwrap_or(Path::new("")).to_string_lossy().replace(['\n', '\r'], " ");
+        let waiting = if self.job.gate_wait { "gate wait" } else { "" };
+        text.push_str(&format!("\n{held}\n{}\n{gate}\n{waiting}\n", self.job.who));
         // Nobody may see an empty file between the truncate and the write of a heartbeat.
         let next = self.path("next");
         fs::write(&next, text)?;
@@ -173,34 +237,9 @@ impl Ticket {
     }
     /// Who holds this job back. A quiet job at the head of the queue lets those already running finish.
     pub fn before(&self, is_calm: bool) -> Option<Vec<Job>> {
-        let mut jobs = all(&self.folder);
-        jobs.retain(|job| job.name != self.job.name && job.state != State::Rests);
-        if let Some(active) = jobs.iter().find(|job| job.kind == Kind::Quiet && job.state == State::Runs) {
-            return Some(vec![active.clone()]);
-        }
-        let in_line = |job: &Job| matches!(job.kind, Kind::Long | Kind::Quiet);
-        let earlier = |job: &Job| in_line(job) && job.name < self.job.name;
-        match self.job.kind {
-            Kind::Short | Kind::Spare => {
-                let first = jobs.into_iter().find(|job| earlier(job) && job.state == State::Waits)?;
-                (first.kind == Kind::Quiet).then(|| vec![first])
-            }
-            Kind::Long => {
-                jobs.retain(earlier);
-                let next = is_calm && jobs.iter().all(|job| job.state == State::Runs);
-                (jobs.iter().any(|job| job.kind == Kind::Quiet) || jobs.len() >= if next { MOST } else { LONG })
-                    .then_some(jobs)
-            }
-            Kind::Quiet => {
-                if let Some(first) = jobs.iter().find(|job| {
-                    (in_line(job) || job.held_back) && job.name < self.job.name && job.state == State::Waits
-                }) {
-                    return Some(vec![first.clone()]);
-                }
-                jobs.retain(|job| job.state == State::Runs);
-                (!jobs.is_empty()).then_some(jobs)
-            }
-        }
+        let jobs = all(&self.folder);
+        let before = self.job.ahead(&jobs, is_calm);
+        (!before.is_empty()).then(|| before.into_iter().cloned().collect())
     }
 }
 
@@ -216,44 +255,79 @@ fn forget(folder: &Path, name: &str) {
     }
 }
 
-/// Whether nobody holds this file any more.
-fn is_left(path: &Path) -> bool {
-    // Shared, so that two who look at once do not take each other for the owner.
-    File::options().read(true).open(path).is_ok_and(|file| file.try_lock_shared().is_ok())
+/// All who work or wait, in the order in which they came. Only participants reap abandoned tickets.
+pub fn all(folder: &Path) -> Vec<Job> {
+    scan(folder, true).unwrap_or_default()
 }
 
-/// All who work or wait, in the order in which they came. What the dead have left is removed.
-pub fn all(folder: &Path) -> Vec<Job> {
+pub fn scan(folder: &Path, reap: bool) -> io::Result<Vec<Job>> {
     let mut found = Vec::new();
-    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+    let entries = match fs::read_dir(folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(found),
+        other => other?,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Err(_) if reap => continue,
+            other => other?,
+        };
         let name = entry.file_name().to_string_lossy().into_owned();
-        let (path, age) = (entry.path(), |path: &Path| path.metadata().ok()?.modified().ok()?.elapsed().ok());
+        let path = entry.path();
         if name.contains('.') {
-            // Somebody was killed before it was there at all, or between two files.
-            let owner = name.trim_start_matches('.').split('.').next().unwrap_or_default();
-            let old = age(&path).is_some_and(|age| age > Duration::from_secs(3600));
-            if old && !folder.join(owner).exists() {
-                let _ = fs::remove_file(path);
+            if reap {
+                // Somebody was killed before it was there at all, or between two files.
+                let owner = name.trim_start_matches('.').split('.').next().unwrap_or_default();
+                let age = path.metadata().and_then(|m| m.modified()).ok().and_then(|time| time.elapsed().ok());
+                if age.is_some_and(|age| age > Duration::from_secs(3600)) && !folder.join(owner).exists() {
+                    let _ = fs::remove_file(path);
+                }
             }
             continue;
         }
-        if is_left(&path) {
-            forget(folder, &name);
-            continue;
-        }
-        let file = folder.join(format!("{name}.txt"));
-        let asleep = age(&file).is_some_and(|age| age > ASLEEP);
-        let text = fs::read_to_string(file).unwrap_or_default();
-        if let Some(mut job) = read(&name, &text) {
-            // A stopped holder cannot run its own timer until it wakes up.
-            if asleep || job.until.is_some_and(|end| end <= SystemTime::now()) {
-                job.state = State::Rests;
+        match live(folder, &name, reap) {
+            Ok(Some(job)) => found.push(job),
+            Ok(None) => {}
+            // A job may end between listing and reading it.
+            Err(e) if !reap && !fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => {
+                return Err(e);
             }
-            found.push(job);
+            Err(_) => {}
         }
     }
     found.sort_by(|a, b| a.name.cmp(&b.name));
-    found
+    Ok(found)
+}
+
+fn live(folder: &Path, name: &str, reap: bool) -> io::Result<Option<Job>> {
+    let regular = |path: &Path| {
+        if fs::symlink_metadata(path)?.is_file() {
+            File::open(path)
+        } else {
+            Err(io::Error::new(io::ErrorKind::InvalidData, format!("{} is no job file", path.display())))
+        }
+    };
+    // Shared, so that two readers do not take each other for the owner.
+    let ticket = regular(&folder.join(name))?;
+    match ticket.try_lock_shared() {
+        Ok(()) => {
+            if reap {
+                forget(folder, name);
+            }
+            return Ok(None);
+        }
+        Err(fs::TryLockError::WouldBlock) => {}
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    let file = regular(&folder.join(format!("{name}.txt")))?;
+    let asleep = file.metadata()?.modified()?.elapsed().is_ok_and(|age| age > ASLEEP);
+    let text = io::read_to_string(file)?;
+    let mut job = read(name, &text)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, format!("cannot read job {name}")))?;
+    // A stopped holder cannot run its own timer until it wakes up. Gate waiters own no processors.
+    if !job.gate_wait && (asleep || job.until.is_some_and(|end| end <= SystemTime::now())) {
+        job.state = State::Rests;
+    }
+    Ok(Some(job))
 }
 
 fn read(name: &str, text: &str) -> Option<Job> {
@@ -265,7 +339,8 @@ fn read(name: &str, text: &str) -> Option<Job> {
         state: match lines.next()? {
             "Waits" => State::Waits,
             "Rests" => State::Rests,
-            _ => State::Runs,
+            "Runs" => State::Runs,
+            _ => return None,
         },
         places: lines.next()?.parse().ok()?,
         folder: lines.next()?.into(),
@@ -273,6 +348,9 @@ fn read(name: &str, text: &str) -> Option<Job> {
         since: UNIX_EPOCH + Duration::from_nanos(nanos),
         until: lines.next().and_then(|line| line.parse().ok()).map(|ns| UNIX_EPOCH + Duration::from_nanos(ns)),
         held_back: lines.next() == Some("held back"),
+        who: lines.next().unwrap_or_default().to_owned(),
+        gate: lines.next().filter(|line| !line.is_empty()).map(PathBuf::from),
+        gate_wait: lines.next() == Some("gate wait"),
         name: name.to_owned(),
     })
 }

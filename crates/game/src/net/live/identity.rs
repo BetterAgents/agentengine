@@ -49,7 +49,7 @@ fn assets(folder: &Path) -> Result<Option<Assets>> {
     if !sources.is_dir() {
         return Ok(None);
     }
-    let out = folder.join(".x/assets");
+    let out = folder.join(crate::library::PEER_ASSETS);
     std::fs::create_dir_all(&out)?;
     let report = cook(&[Root::new("", sources)], &out)?;
     if let Some(fault) = report.faults.into_iter().next() {

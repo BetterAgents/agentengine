@@ -641,7 +641,11 @@ impl<G: Game> App for Outer<G> {
 
 impl<G: Game> Screen<G> {
     fn open(&mut self, window: &Arc<Window>) -> Result<()> {
-        let (gpu, surface) = Gpu::for_window(window.clone())?;
+        let (gpu, surface) = if crate::overlays::rays::requested(self.host.session.state.game.world()) {
+            Gpu::for_window_with_rays(window.clone())?
+        } else {
+            Gpu::for_window(window.clone())?
+        };
         self.host.open(gpu)?;
         let gpu = self.host.painter()?.gpu.clone();
         let able = surface.get_capabilities(&gpu.adapter);
@@ -923,6 +927,7 @@ impl<G: Game> Screen<G> {
         shot.size = size;
         let mut timing = None;
         let shown = if next.is_none() {
+            self.host.session.motion_history.missed();
             self.host.prepare(&shot).map(|_| None)
         } else if self.frame_log.is_some() {
             let (shown, cpu) = crate::pace::measure(|| self.host.show(&shot));
@@ -935,11 +940,13 @@ impl<G: Game> Screen<G> {
             Ok(shown) => shown,
             Err(fault) => {
                 // The state can still be looked at with overlays, or be repaired.
+                self.host.session.motion_history.missed();
                 self.host.session.once(&fault);
                 self.host.session.broken.get_or_insert(fault);
                 return Ok(());
             }
         };
+        let motion = if shown.is_some() { self.host.painter()?.recorded_motion() } else { None };
         if std::mem::take(&mut self.photo) {
             self.photograph(&shot);
         }
@@ -951,6 +958,12 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
+        if let Some(motion) = motion {
+            motion.presented();
+            self.host.session.motion_history.presented();
+        } else {
+            self.host.session.motion_history.missed();
+        }
         if let (Some(log), Some(cpu)) = (&mut self.frame_log, timing) {
             log.presented(
                 Instant::now(),

@@ -33,6 +33,10 @@ pub trait Guest {
     /// Its first number is the depth and the second 1, and the alpha says how much of a pixel it covers or outshines, for
     /// [`BlendState::ALPHA_BLENDING`]. What does not draw it is as blurred as what is behind it.
     fn draw_depth(&self, _pass: &mut RenderPass<'_>, _offer: usize) {}
+    /// With [`Sight::motion`], repeat solids (None) or one offer at full size, with the same groups as
+    /// [`Self::draw`]. Write current minus previous UV without jitter, rejection and previous device depth
+    /// into [`Renderer::GUEST_MOTION`](super::Renderer::GUEST_MOTION). Test but do not write depth.
+    fn draw_motion(&self, _pass: &mut RenderPass<'_>, _offer: Option<usize>) {}
 }
 
 #[derive(Clone, Debug, Default)]
@@ -121,6 +125,8 @@ pub struct Sight<'a> {
     /// Whether rooms are reflected in this view. See [`GuestLayouts::light_for`].
     pub rooms: bool,
     pub samples: u32,
+    /// Whether to prepare a motion pass for this view.
+    pub motion: bool,
     /// The distance in front of which nothing is drawn.
     pub near: f64,
     /// The depth of the solid scene without multisampling. Before the picture is drawn it holds the last one that was
@@ -196,6 +202,12 @@ impl GuestLayouts {
     }
 }
 impl super::Renderer {
+    /// After settling the ordinary and motion shaders for a solid guest, before validation.
+    /// Both drawings need the same code generator and invariant vertex positions for equal depth.
+    pub fn invariant_positions(module: &mut naga::Module) -> Result<()> {
+        super::motion::repeat::positions(module)
+    }
+
     pub fn guest_layouts(&self) -> GuestLayouts {
         let l = self.layouts();
         GuestLayouts { frame: l.frame.clone(), light: l.light.clone(), maps: l.maps.clone(), scene: l.scene.clone() }
@@ -209,6 +221,8 @@ impl super::Renderer {
     }
     /// The format of what is drawn at half size.
     pub const GUEST_HALF: TextureFormat = materials::HALF;
+    /// The format for [`Guest::draw_motion`].
+    pub const GUEST_MOTION: TextureFormat = materials::HALF;
     /// The format of what [`Guest::cast`] draws.
     pub const GUEST_SMOKE: TextureFormat = materials::HALF;
     /// The format for [`Guest::draw_depth`].
@@ -239,7 +253,7 @@ impl<'a> Visit<'a> {
         halves: bool,
         lights: Vec<LightView>,
     ) -> Result<Self> {
-        let Some(guest) = guest else { return Ok(Self::default()) };
+        let Some(guest) = guest else { return Ok(Self { lights, ..Self::default() }) };
         let format = materials::screen(&pass.batch.environment);
         let sight = Sight {
             origin: pass.batch.origin,
@@ -253,10 +267,11 @@ impl<'a> Visit<'a> {
             cover: pass.batch.environment.cover.is_some(),
             rooms: pass.batch.environment.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
             samples: pass.quality.samples,
+            motion: pass.motion_active(),
             near: view.near,
             depth: &pass.behind_depth,
             halves,
-            lights: &lights,
+            lights: &lights[..pass.smoke.guest_views],
             focus: pass.focus.is_some(),
             parallel: view.parallel,
             planes: view.frustum(view.near, view.far).planes,
@@ -298,6 +313,9 @@ impl<'a> Visit<'a> {
     /// Whether it needs a copy of the solid scene.
     pub fn apart(&self) -> bool {
         self.offers.keeps_depth || self.offers.list.iter().any(|o| o.reads_scene)
+    }
+    pub fn solid_motion(&self) -> bool {
+        self.offers.solid
     }
     pub fn solid(&self, scene: &ScenePass, pass: &mut RenderPass) {
         if let Some(guest) = self.guest.filter(|_| self.offers.solid) {

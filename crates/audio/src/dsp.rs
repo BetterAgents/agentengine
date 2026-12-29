@@ -138,6 +138,11 @@ pub(crate) struct Filter {
     left: u32,
 }
 impl Filter {
+    /// Seed the delay lines with a constant input and output.
+    pub fn reset_history(&mut self, value: Frame) {
+        self.history = [value; 4];
+    }
+
     pub fn configure(&mut self, coeff: Coeff, ramp: u32) {
         if self.target == coeff {
             return;
@@ -150,7 +155,12 @@ impl Filter {
             self.step = Coeff(std::array::from_fn(|i| (coeff.0[i] - self.coeff.0[i]) / ramp as f64));
         }
     }
-    #[inline]
+    pub fn apply(&mut self, frames: &mut [Frame]) {
+        for frame in frames {
+            *frame = self.process(*frame);
+        }
+    }
+    #[inline(always)]
     pub fn process(&mut self, frame: Frame) -> Frame {
         let [x1, x2, y1, y2] = self.history;
         let [b0, b1, b2, a1, a2] = self.coeff.0;
@@ -158,7 +168,9 @@ impl Filter {
             let sample =
                 (frame[i] as f64 * b0 + x1[i] as f64 * b1 + x2[i] as f64 * b2 + y1[i] as f64 * a1 + y2[i] as f64 * a2)
                     as f32;
-            if sample.is_subnormal() { 0. } else { sample }
+            // A single integer range excludes both signed zeros and keeps
+            // the two channels together in the filter loop.
+            if (1..f32::MIN_POSITIVE.to_bits()).contains(&sample.abs().to_bits()) { 0. } else { sample }
         });
         self.history = [frame, x1, y, y1];
         if self.left > 0 {
