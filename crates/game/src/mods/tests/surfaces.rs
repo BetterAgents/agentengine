@@ -241,7 +241,7 @@ fn surface(at: Point) -> Look {
     while goes_on(taken + refused) {
         let text = change([GREEN, table][draw.next() % 2], &mut draw);
         let start = Instant::now();
-        match surfaces::one("shaders/lava.wgsl", &text) {
+        match crate::mods::surfaces::one("shaders/lava.wgsl", &text) {
             Ok(_) => taken += 1,
             Err(fault) => {
                 assert!(fault.file == "shaders/lava.wgsl" && !fault.cause.is_empty(), "{fault}\n{text}");
