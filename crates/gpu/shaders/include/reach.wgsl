@@ -46,6 +46,8 @@ fn sun_reaches_ball(point: vec3f, radius: f32) -> f32 {
     var lit = textureSampleCompareLevel(shadow_atlas, shadow_compare, place.xy, place.z);
     if SMOKE {
         lit *= sun_through(point + frame.sun * radius);
+    } else if COVER {
+        lit *= sun_through(point + frame.sun * radius);
     }
     lit = mix(lit, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, lit, frame.shadow_opacity);

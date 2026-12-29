@@ -279,7 +279,7 @@ impl Recipe {
         pixel: Option<(ShaderModule, &'static str)>,
     ) -> Self {
         let state = &kind.state;
-        let mut groups = vec![Some(&layouts.frame), Some(&kind.layout), Some(&layouts.light)];
+        let mut groups = vec![Some(&layouts.frame), Some(&kind.layout), Some(layouts.light(extra))];
         if state.early {
             groups.push(Some(&layouts.early));
         } else if state.reads_scene {
@@ -301,6 +301,8 @@ impl Recipe {
             (holds_light(format), "SCENE_LIGHT", 1.),
             (extra.sides, "SKY_SIDES", 1.),
             (extra.smoke, "SMOKE", 1.),
+            (extra.rooms, "ROOMS", 1.),
+            (extra.cover, "COVER", 1.),
             (extra.probes > 0, "PROBES", f64::from(extra.probes)),
             (extra.occlusion, "OCCLUDED", if is_solid { 1. } else { 2. }),
             (true, "SURFACE_PASS", f64::from(bits)),

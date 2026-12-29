@@ -26,7 +26,10 @@ use std::cmp::Reverse;
 use std::{
     collections::HashMap,
     ops::Range,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, OnceLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 pub(super) use stream::Stream;
 pub use stream::Warmup;
@@ -86,6 +89,14 @@ pub struct Frame {
     pub bloom: [f32; 3],
     pub fast_cutouts: u32,
     pub air: super::air::Numbers,
+    pub now_clip: [[f32; 4]; 4],
+    pub before_clip: [[f32; 4]; 4],
+    pub cover_offset: [f32; 4],
+    pub cover: [f32; 4],
+    pub cover_height: f32,
+    pub time_before: f32,
+    pub sharper: f32,
+    pub pad_end: f32,
 }
 
 #[derive(Clone, Copy, Pod, Zeroable, Default)]
@@ -233,9 +244,12 @@ pub struct Item {
     bank: usize,
     commands: Range<u32>,
     instances: u32,
+    /// End of the reserved rows, including every shadow view of an assembly.
+    rows_end: u32,
     /// Index into `Materials::kinds` and `Materials::groups`, then `Bound::row`. None for
     /// surfaces that only cast shadows.
     pub look: Option<(usize, usize, Option<u32>)>,
+    polish: bool,
     priority: i32,
     /// The place among blended objects at the same distance. In one mesh Godot draws the
     /// last surface first, and the next pass of a material before the material itself.
@@ -251,6 +265,10 @@ struct Node {
     pose: Pose,
     plain_normals: bool,
     moved: bool,
+    /// Picture in which this node or its copies last changed place.
+    changed: u64,
+    /// Can move even while the node stands still.
+    animated: bool,
     /// Of a [`MultiMesh`](crate::MultiMesh).
     copies: bool,
     bounds: Bounds,
@@ -281,6 +299,7 @@ pub struct Call {
     pub row: Option<u32>,
     /// Only the sun and the fill light reach it.
     pub plain: bool,
+    pub polish: bool,
     pub indices: Range<u32>,
     pub base_vertex: i32,
     pub instances: Range<u32>,
@@ -331,6 +350,10 @@ pub struct World {
     /// Empties a shadow map of a lamp.
     pub clear: RenderPipeline,
     pub instances: Buffer,
+    row_index: OnceLock<HashMap<crate::NodeId, Range<u32>>>,
+    row_revision: u64,
+    picture: u64,
+    moving: OnceLock<Vec<crate::NodeId>>,
     pub table: Buffer,
     pub items: Vec<Item>,
     nodes: Vec<Node>,
@@ -353,6 +376,42 @@ pub struct World {
     time: Option<f32>,
     /// `Scene::again`.
     pub again: Vec<(crate::NodeId, i32)>,
+}
+
+impl super::rows::Rows for World {
+    fn rows(&self) -> &Buffer {
+        &self.instances
+    }
+    fn row_of(&self, node: crate::NodeId) -> Option<Range<u32>> {
+        let index = self.row_index.get_or_init(|| {
+            let mut index = HashMap::with_capacity(self.nodes.len());
+            // A node's surfaces and passes are consecutive, including the groups of an assembly.
+            // For each assembly surface the camera and shadow views each have their own run.
+            for item in &self.items {
+                let id = self.nodes[item.node].id;
+                let at = item.first_instance;
+                if at < item.rows_end {
+                    index.entry(id).or_insert(at..item.rows_end).end = item.rows_end;
+                }
+            }
+            index
+        });
+        index.get(&node).cloned()
+    }
+    fn moved(&self) -> &[crate::NodeId] {
+        self.moving.get_or_init(|| {
+            let mut ids = Vec::new();
+            for node in &self.nodes {
+                if (node.animated || node.changed == self.picture) && ids.last() != Some(&node.id) {
+                    ids.push(node.id);
+                }
+            }
+            ids
+        })
+    }
+    fn revision(&self) -> u64 {
+        self.row_revision
+    }
 }
 
 /// As many lamps as one picture can have.
@@ -822,6 +881,9 @@ impl World {
                 } else {
                     (bank, 0..0)
                 };
+                let instances = streamed
+                    .map_or_else(|| source.slots.as_ref().map_or(copies.len(), |s| s.len()), |(rows, _)| rows.len())
+                    as u32;
                 items.push(Item {
                     bank,
                     commands,
@@ -829,10 +891,10 @@ impl World {
                     part: surface(source, s),
                     first_instance,
                     baked: !moved && source.multimesh.is_some() && pose != Pose::default(),
-                    instances: streamed
-                        .map_or_else(|| source.slots.as_ref().map_or(copies.len(), |s| s.len()), |(rows, _)| rows.len())
-                        as u32,
+                    instances,
+                    rows_end: if source.assembly { output as u32 } else { first_instance + instances },
                     look: bound.map(|b| (b.kind, b.group, b.row)),
+                    polish: material.is_some_and(|m| scene.materials[m].polish),
                     priority: source.priority.saturating_add(material.map_or(0, |m| scene.materials[m].priority)),
                     order: (mesh, Reverse(s), Reverse(source.pass)),
                 });
@@ -851,7 +913,7 @@ impl World {
                 && node.pose == pose
                 && node.moved == moved
             {
-                nodes.push(Node { items: first_item..items.len(), coverage, ..node.clone() });
+                nodes.push(Node { items: first_item..items.len(), coverage, changed: 0, ..node.clone() });
                 continue;
             }
             let looks = || items[first_item..].iter().map(|i: &Item| i.look.map(|l| &materials.kinds[l.0]));
@@ -860,6 +922,10 @@ impl World {
                     && source.cast_shadow != Shadow::Off
                     && looks().any(|k| k.is_none_or(|k| k.state.pass != Pass::Transparent)),
                 waves: looks().flatten().any(|k| k.waves),
+                animated: source.assembly
+                    || scene.meshes[source.mesh].bent().is_some()
+                    || looks().flatten().any(|k| k.sways),
+                changed: 0,
                 cast: false,
                 key: if tracks { lamps::key(source, &scene.meshes[source.mesh], scene, materials) } else { 0 },
                 items: first_item..items.len(),
@@ -907,7 +973,7 @@ impl World {
                 gpu.device.create_buffer(&BufferDescriptor {
                     label: Some("instances"),
                     size: bytes.next_power_of_two().min(max),
-                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                    usage: BufferUsages::STORAGE | BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
                     mapped_at_creation: false,
                 })
             });
@@ -951,8 +1017,13 @@ impl World {
             }
             runs
         };
+        static REVISION: AtomicU64 = AtomicU64::new(1);
         Ok(Self {
             clear: clear.clone(),
+            row_index: OnceLock::new(),
+            row_revision: REVISION.fetch_add(1, Ordering::Relaxed),
+            picture: 0,
+            moving: OnceLock::new(),
             motion,
             #[cfg(feature = "models")]
             pieces,
@@ -1031,13 +1102,21 @@ impl World {
         pass.set_vertex_buffer(1, part.geometry.slice(part.attributes..part.indices));
         pass.set_index_buffer(part.geometry.slice(part.indices..), IndexFormat::Uint32);
     }
-    pub fn moved(&mut self, gpu: &Gpu, batch: &Batch) {
+    pub(super) fn finish_rows(&mut self) {
+        self.picture += 1;
+        self.moving.take();
+    }
+    pub fn move_nodes(&mut self, gpu: &Gpu, batch: &Batch) {
+        self.moving.take();
         for (n, src) in self.nodes.iter_mut().zip(&batch.instances) {
             if n.range != src.range || n.margins != src.margins {
                 n.in_range &= n.margins != [0.; 2];
                 (n.range, n.margins) = (src.range, src.margins);
             }
             let moves = n.pose != src.pose || !src.changed.is_empty();
+            if moves {
+                n.changed = self.picture;
+            }
             if moves || n.lod_bias != src.lod_bias {
                 (n.pose, n.lod_bias) = (src.pose, src.lod_bias);
                 n.moved |= moves;
@@ -1317,6 +1396,7 @@ impl World {
                 group,
                 row,
                 plain: draw.mode & 6 == 0 && if self.grid { seen[0] && !self.reached(node) } else { draw.lights == 0 },
+                polish: item.polish,
                 indices: triangles.look.clone(),
                 base_vertex: part.base_vertex,
                 instances: item.first_instance..item.first_instance + item.instances,
@@ -1462,6 +1542,7 @@ fn append(list: &mut Vec<Call>, call: Call) {
         && last.group == call.group
         && last.row == call.row
         && last.plain == call.plain
+        && last.polish == call.polish
         && last.commands.is_empty()
         && call.commands.is_empty()
         && last.indices == call.indices

@@ -14,7 +14,7 @@ use crate::{Amount, Blend, Draw, Effect, Form, Sheet, library};
 use agentengine_core::{Fault, Result, Vec2};
 use agentengine_gpu::{Gpu, Graph, wgpu::*};
 use agentengine_reflect::closest;
-use agentengine_render::{Area, Guest, Mesh, Offer, Offers, Pose, Renderer, Sight};
+use agentengine_render::{Area, Environment, Guest, Mesh, Offer, Offers, Pose, Renderer, Sight};
 use agentengine_world::{Entity, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
@@ -166,6 +166,17 @@ impl Particles {
     pub fn for_scene(&mut self, gpu: &Gpu, renderer: &Renderer, samples: u32) -> Result<()> {
         self.scenes(gpu, renderer, samples, Holds::default())
     }
+    /// Prepare the pipelines for a view, including the shadows of clouds in its air and overhead.
+    pub fn for_environment(&mut self, gpu: &Gpu, renderer: &Renderer, samples: u32, env: &Environment) -> Result<()> {
+        let holds = Holds {
+            light: env.range != agentengine_render::Range::Display,
+            air: env.air.is_some(),
+            smoke: env.cloud_shadows,
+            cover: env.cover.is_some(),
+            rooms: env.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
+        };
+        self.scenes(gpu, renderer, samples, holds)
+    }
     /// Whether an effect has a `shadow`. Then a view needs `guest_shadows` in its
     /// [`Environment`](agentengine_render::Environment) to show it, and the pipelines for it are made while loading if the
     /// effect was there before.
@@ -185,9 +196,10 @@ impl Particles {
         self.pipelines.for_depth(gpu)
     }
     fn scenes(&mut self, gpu: &Gpu, renderer: &Renderer, samples: u32, holds: Holds) -> Result<()> {
-        let holds = Holds { smoke: self.casts(), ..holds };
+        let casts = self.casts();
+        let holds = Holds { smoke: holds.smoke || casts, ..holds };
         self.pipelines.for_scene(gpu, renderer.guest_layouts(), samples, holds)?;
-        if holds.smoke {
+        if casts {
             self.pipelines.for_shadows(gpu)?;
         }
         if self.halves {
@@ -933,7 +945,13 @@ impl Run {
 impl Guest for Particles {
     fn prepare(&mut self, gpu: &Gpu, graph: &mut Graph, sight: &Sight) -> Result<Offers> {
         self.update(gpu)?;
-        let holds = Holds { light: sight.light, air: sight.air, smoke: self.casts() };
+        let holds = Holds {
+            light: sight.light,
+            air: sight.air,
+            smoke: sight.cloud_shadows || self.casts(),
+            cover: sight.cover,
+            rooms: sight.rooms,
+        };
         let name = holds.name(sight.format);
         if !self.pipelines.has(&name, sight.samples) {
             let layouts = self.pipelines.layouts().filter(|_| !self.pipelines.sealed);
@@ -941,6 +959,7 @@ impl Guest for Particles {
                 let more = [(holds.light, " and a tone"), (holds.air, " and air")]
                     .map(|(is, name)| if is { name } else { "" });
                 let call = match holds {
+                    _ if sight.cloud_shadows || sight.cover || sight.rooms => "for_environment",
                     Holds { air: true, .. } => "for_air",
                     Holds { light: true, .. } => "for_light",
                     _ => "for_scene",

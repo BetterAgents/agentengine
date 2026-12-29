@@ -13,7 +13,7 @@ use wgpu::naga::{
 /// not if all pipelines agree by chance: a graphics compiler can round the last bit of a color in another way as soon as
 /// code goes that never ran. So the text of a shader must not depend on what else is loaded, and what surfaces had before
 /// these parts stays as it was.
-const PARTS: [&str; 5] = ["AIR", "PROBES", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
+const PARTS: [&str; 8] = ["AIR", "COVER", "POLISH", "PROBES", "ROOMS", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
 
 struct Known<'a> {
     overrides: HashMap<Handle<Override>, f64>,
@@ -240,12 +240,37 @@ mod tests {
             assert!(body.contains("[Kill, Break]") && body.contains("Kill, Emit") && body.contains("Return"), "{body}");
         }
     }
+    #[test]
+    fn smoke_and_clouds_can_each_shade_the_sun_or_share_it() -> Result<()> {
+        let whole = reflect("bank.wgsl")?.module;
+        for smoke in [false, true] {
+            for cover in [false, true] {
+                let flags = [("SMOKE", f64::from(smoke)), ("COVER", f64::from(cover))];
+                let left = settled(&whole, &[&flags]);
+                let [functions, globals] = names(&left);
+                assert_eq!(functions.contains(&"sun_through"), smoke || cover);
+                assert_eq!(functions.contains(&"smoke_through"), smoke);
+                assert_eq!(functions.contains(&"cover_through"), cover);
+                assert_eq!(globals.contains(&"sun_smoke"), smoke);
+                assert!(!globals.contains(&"MIRROR_LEFT"));
+            }
+        }
+        Ok(())
+    }
     /// So a game pays nothing for what it does not use. A new part of all surfaces needs an `if` with its constant alone,
     /// its name in [`PARTS`] and a line here.
     #[test]
     fn a_shader_of_the_engine_has_nothing_that_is_off() -> Result<()> {
-        let parts =
-            [("AIR", "air"), ("PROBES", "probes"), ("SMOKE", "smoke"), ("SMOKE", "smoke_map"), ("SCENE_LIGHT", "tone")];
+        let parts = [
+            ("AIR", "air"),
+            ("PROBES", "probes"),
+            ("SMOKE", "smoke"),
+            ("SMOKE", "smoke_map"),
+            ("SCENE_LIGHT", "tone"),
+            ("COVER", "cover"),
+            ("ROOMS", "rooms"),
+            ("POLISH", "polish"),
+        ];
         // `air.wgsl` is what makes the air.
         for (shader, _) in LIBRARY.iter().filter(|(name, _)| !name.contains('/') && *name != "air.wgsl") {
             let whole = reflect(shader)?.module;

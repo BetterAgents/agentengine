@@ -1888,3 +1888,88 @@ fn distant_cells_share_every_pixel_and_return_to_the_same_picture() -> Result<()
     assert_eq!(from_near, 32);
     Ok(())
 }
+
+#[test]
+fn optional_light_maps_keep_the_texture_budget_of_old_materials() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let limit = gpu.device.limits().max_sampled_textures_per_shader_stage;
+    let folder = std::env::temp_dir().join(format!("agentengine-texture-budget-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let quality = Quality { size: [32, 32], samples: 1, shadow_size: 64, ..Default::default() };
+    for (name, shared) in [("standard_unshaded", 10), ("standard_glass", 12)] {
+        // With a limit of 16 an ordinary material can use six textures. If it also
+        // reads colour and depth behind it, four are left.
+        let mut source = agentengine_gpu::library(&format!("{name}.wgsl")).unwrap().to_owned();
+        let mut scene = Scene::new();
+        let material = if shared == 10 {
+            Material::new(Unshaded::default())
+        } else {
+            source = source.replacen("depth=read", "depth=read reads=scene", 1);
+            Material::new(Glass::default())
+        };
+        let mut fields = material.fields();
+        for slot in 1..=limit - shared {
+            source.push_str(&format!("\n@group(1) @binding({slot}) var image_{slot}: texture_2d<f32>;"));
+            fields.push((format!("image_{slot}"), Texture::White.into()));
+        }
+        std::fs::write(folder.join(format!("{name}.wgsl")), source)?;
+        scene.add(triangle(&Material::imported(name, fields))?);
+        let mut renderer = Renderer::new(&gpu, &folder, quality)?;
+        let mut view = View::default();
+        renderer.load(&gpu, &scene, &view)?;
+        gpu.check()?;
+        view.environment.cover = Some(Cover::default());
+        let fault = renderer.load(&gpu, &scene, &view).unwrap_err();
+        assert!(fault.cause.contains(name) && fault.cause.contains("textures"), "{fault}");
+        assert!(fault.fix.contains("material textures"), "{fault}");
+        gpu.check()?;
+    }
+    std::fs::remove_dir_all(folder)?;
+    Ok(())
+}
+
+#[test]
+fn optional_light_maps_and_air_are_ready_at_the_end_of_loading() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let mut material = Material::new(Soft::default());
+    scene.add(triangle(&material)?);
+    material.polish = true;
+    scene.add(triangle(&material)?);
+    for (rooms, cover) in [(false, true), (true, false), (true, true)] {
+        let mut view = View::default();
+        view.environment.air = Some(Air::default());
+        view.environment.cloud_shadows = rooms;
+        view.environment.cover = cover.then(Cover::default);
+        view.environment.mirrors = Some(Mirrors {
+            rooms: if rooms { vec![RoomMirror::default()] } else { Vec::new() },
+            screen: true,
+            fine: false,
+        });
+        let mut renderer = renderer(&gpu)?;
+        renderer.load(&gpu, &scene, &view)?;
+        renderer.finish_loading();
+        let count = gpu.pipelines_made();
+        renderer.draw(&gpu, &mut graph, &scene, &view)?.0.wait(&gpu)?;
+        assert_eq!(gpu.pipelines_made(), count);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_an_explicit_request_can_enable_ray_queries() -> Result<()> {
+    use agentengine_gpu::wgpu::Features;
+    let ordinary = Gpu::headless()?;
+    assert!(!ordinary.features.contains(Features::EXPERIMENTAL_RAY_QUERY));
+    let fault = ordinary.can_trace().unwrap_err();
+    assert!(!fault.fix.is_empty());
+    let rays = Gpu::with_rays()?;
+    assert_eq!(rays.can_trace().is_ok(), rays.features.contains(Features::EXPERIMENTAL_RAY_QUERY));
+    if rays.can_trace().is_ok() {
+        assert!(rays.device.limits().max_blas_primitive_count > 0);
+    } else {
+        assert!(!rays.can_trace().unwrap_err().fix.is_empty());
+    }
+    Ok(())
+}

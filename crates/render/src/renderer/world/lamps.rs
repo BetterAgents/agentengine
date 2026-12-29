@@ -282,6 +282,7 @@ impl World {
             group,
             row,
             plain: false,
+            polish: false,
             indices: if own { &triangles.look } else { &triangles.shape }.clone(),
             base_vertex: part.base_vertex,
             instances: item.first_instance..item.first_instance + item.instances,

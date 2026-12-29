@@ -88,6 +88,18 @@ struct Frame {
     bloom: vec3f,
     fast_cutouts: u32,
     air: AirNumbers,
+    // From this view to clip space in each picture, without the sampling shift.
+    now_clip: mat4x4f,
+    before_clip: mat4x4f,
+    // Offset of both layers in tiles at the floating origin.
+    cover_offset: vec4f,
+    // Tiles per metre, amount, softness, shade.
+    cover: vec4f,
+    cover_height: f32,
+    time_before: f32,
+    // Added to the level of textures. Negative for temporal reconstruction.
+    sharper: f32,
+    pad_end: f32,
 }
 
 struct Light {

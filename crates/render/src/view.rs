@@ -4,10 +4,20 @@ use std::sync::{Arc, LazyLock};
 
 pub(crate) const PROBE_SUNS: usize = 16;
 
+mod blockers;
+pub use blockers::Blocker;
+mod cover;
+pub use cover::Cover;
 mod mirror;
 pub use mirror::Mirror;
+mod mirrors;
+pub use mirrors::{Mirrors, RoomMirror};
+mod rays;
+pub use rays::Rays;
 mod shutter;
 pub use shutter::{Motion, Mover};
+mod temporal;
+pub use temporal::{Method, Temporal};
 
 /// The shadows of the sun, in two maps or in one.
 #[derive(Clone, Copy, Debug)]
@@ -212,6 +222,8 @@ pub struct Air {
     pub color: Color,
     /// How bright lamps make it, compared to what they do in reality.
     pub lamps: f32,
+    /// How strongly the even mist attenuates sunlight on the way to a surface.
+    pub sun: f32,
     /// Places with more of it. A picture has the nearest 64, up to 160 metres from the eye.
     pub clouds: Vec<Cloud>,
     pub quality: AirQuality,
@@ -225,12 +237,13 @@ impl Default for Air {
             scatter: 0.6,
             color: Color::WHITE,
             lamps: 1.,
+            sun: 0.,
             clouds: Vec::new(),
             quality: AirQuality::Medium,
         }
     }
 }
-/// Thicker air in one place, with soft edges. It casts no shadow, and is not seen from more than 160 metres away.
+/// Thicker air in one place, with soft edges. It is not seen from more than 160 metres away.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cloud {
     /// Of its middle, in the world.
@@ -243,10 +256,20 @@ pub struct Cloud {
     pub color: Color,
     /// Which part of the way from its side to its middle is soft, up to 1.
     pub edge: f32,
+    /// How strongly this cloud casts a shadow, from 0 to 1.
+    pub shadow: f32,
 }
 impl Default for Cloud {
     fn default() -> Self {
-        Self { place: Pose::default(), size: Vec3::ONE, round: true, density: 0.5, color: Color::WHITE, edge: 0.5 }
+        Self {
+            place: Pose::default(),
+            size: Vec3::ONE,
+            round: true,
+            density: 0.5,
+            color: Color::WHITE,
+            edge: 0.5,
+            shadow: 0.,
+        }
     }
 }
 /// Points in space that keep the light which the solid scene throws from wall to wall. It takes the place of `ambient`
@@ -316,6 +339,18 @@ pub struct Environment {
     /// [`Guest::cast`](crate::Guest::cast). They darken the sun, if it has `shadows`, and every lamp with a shadow. The
     /// shaders of all that gets light are others then, so say it from the first picture on.
     pub guest_shadows: bool,
+    /// Prepare the same translucent shadow maps for clouds, even before the first one appears.
+    pub cloud_shadows: bool,
+    /// Two layers of clouds above the scene.
+    pub cover: Option<Cover>,
+    /// Reflections of rooms and of the visible scene.
+    pub mirrors: Option<Mirrors>,
+    /// Moving boxes in the light of the probes. An empty list keeps their pipelines ready.
+    pub blockers: Option<Arc<Vec<Blocker>>>,
+    /// Uses of ray queries on devices that have them.
+    pub rays: Option<Rays>,
+    /// Reconstruction from successive pictures, only in the player's window.
+    pub temporal: Option<Temporal>,
     /// `None` costs nothing.
     pub occlusion: Option<Occlusion>,
     /// `None` costs nothing.
@@ -368,6 +403,12 @@ impl Default for Environment {
             anisotropy: 4,
             fill: None,
             guest_shadows: false,
+            cloud_shadows: false,
+            cover: None,
+            mirrors: None,
+            blockers: None,
+            rays: None,
+            temporal: None,
             occlusion: None,
             air: None,
             probes: None,
@@ -385,6 +426,9 @@ impl Default for Environment {
     }
 }
 impl Environment {
+    pub(crate) fn smoke(&self) -> bool {
+        self.guest_shadows || self.cloud_shadows
+    }
     /// The bloom, if there is any.
     pub(crate) fn spread(&self) -> Option<&Bloom> {
         let is_light = matches!(self.range, Range::Scene { .. });
