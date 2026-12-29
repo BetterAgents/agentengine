@@ -169,6 +169,38 @@ impl<'a> Stage<'a> {
 
 #[cfg(feature = "models")]
 #[test]
+fn both_astc_block_sizes_keep_cutout_holes_and_ignore_the_next_mip() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let view = view();
+    for format in [Format::Astc4, Format::Astc6] {
+        let side = format.block();
+        // Two constant blocks with opposite alpha, then one blue block in the next level.
+        let mut bytes = vec![];
+        for rgba in [[255, 0, 0, 0], [0, 255, 0, 255], [0, 0, 255, 255]] {
+            bytes.extend([0xfc, 0xfd, 255, 255, 255, 255, 255, 255]);
+            bytes.extend(rgba.into_iter().flat_map(|v| [v, v]));
+        }
+        let pixels = Pixels { size: [2 * side, side, 1], kind: TextureKind::D2, format, bytes };
+        let cut = Material::new(models::CutLook {
+            alpha_cut: 0.5,
+            albedo_texture: Texture::mipmapped(pixels, 2)?,
+            ..Default::default()
+        });
+        let mut scene = Scene::new();
+        scene.add(Node::from(Mesh::single(panel())?).material(cut).at(at(0., -2.)));
+        let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+        let hits = stage.ask(&scene, &view, &[forward(-0.5, 4.), forward(0.5, 4.)])?;
+        hits[0].check(4., false);
+        hits[1].check(2., true);
+        let [r, g, b, _] = hits[1].color_metal;
+        assert!((r - 0.21404).abs() < 0.0001 && r == g && b == 0., "{format:?}: {hits:?}");
+        assert_eq!(stage.report().reduced, 0);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "models")]
+#[test]
 fn a_fence_cuts_both_kinds_of_ray_and_a_departed_cell_leaves_no_hit() -> Result<()> {
     let Some(gpu) = device()? else { return Ok(()) };
     let view = view();
@@ -305,6 +337,32 @@ fn two_views_can_share_a_build_and_abandoning_one_never_publishes_it() -> Result
     scene.remove(id);
     stage.ask(&scene, &view, &rays)?[0].check(10., false);
     assert_eq!((stage.report().meshes, stage.report().instances), (0, 0));
+    Ok(())
+}
+
+#[test]
+fn an_unavailable_pose_never_leaves_a_solid_rest_shape_in_the_ray_scene() -> Result<()> {
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut scene = Scene::new();
+    let mesh = Mesh::single(panel())?;
+    let figure = Skin::new(mesh.clone(), vec![Bends::default()], 1)?.figure();
+    let wall = scene.add(Node::from(mesh).at(at(0., -6.)).material(paint()));
+    scene.add(Node::from(figure.mesh()).at(at(0., -2.)).material(paint()));
+    let view = view();
+    let mut stage = Stage::new(&gpu, 1, &scene, &view)?;
+    // The same source mesh is both a rigid wall and a figure. Never trace
+    // the figure's rest shape when its bent positions are unavailable.
+    for x in [0., 3., 0.] {
+        figure.pose(&[at(x, 0.)], &[])?;
+        let hits = stage.ask(&scene, &view, &[forward(0., 8.), forward(3., 8.)])?;
+        hits[0].check(6., true);
+        hits[1].check(8., false);
+        let report = stage.report();
+        assert_eq!((report.figures, report.instances, report.meshes), (1, 1, 1));
+    }
+    scene.remove(wall);
+    stage.ask(&scene, &view, &[forward(0., 8.)])?[0].check(8., false);
+    assert_eq!((stage.report().figures, stage.report().instances), (1, 0));
     Ok(())
 }
 

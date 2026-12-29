@@ -164,17 +164,13 @@ fn texels(p: &Pixels, mut add: impl FnMut([f32; 4])) -> Result<()> {
     let bytes = &p.bytes;
     let unit = |v: u8| f32::from(v) / 255.;
     let rgba = |v: &[u8]| [unit(v[0]), unit(v[1]), unit(v[2]), unit(v[3])];
-    if p.format.block() == 4 {
+    if p.format.block() > 1 {
         #[cfg(feature = "models")]
         {
-            use agentengine_assets::{Format as F, decode};
-            let kind = match p.format {
-                Format::Bc7 => F::Bc7,
-                Format::Bc5 => F::Bc5,
-                _ => F::Bc3,
-            };
-            let size = (w.div_ceil(4) as usize * h.div_ceil(4) as usize).checked_mul(16).ok_or_else(invalid)?;
-            let data = decode(kind, w, h, bytes.get(..size).ok_or_else(invalid)?);
+            let kind = p.format.compressed().ok_or_else(invalid)?;
+            let (row, rows) = kind.rows(w, h);
+            let size = row.checked_mul(rows).ok_or_else(invalid)?;
+            let data = agentengine_assets::decode_checked(kind, w, h, bytes.get(..size).ok_or_else(invalid)?)?;
             data.chunks_exact(4).for_each(|v| add(rgba(v)));
             return Ok(());
         }
