@@ -361,6 +361,34 @@ fn wearing(images: &[(&str, image::RgbaImage)], material: &str) -> Vec<u8> {
 }
 
 #[test]
+fn bc7_bytes_match_across_processors_at_both_efforts() {
+    let studio = Studio::new();
+    // Opaque on the left, low contrast below. With its smaller levels this uses all eight modes at each effort.
+    let mut image = image::RgbaImage::new(40, 40);
+    blake3::Hasher::new().finalize_xof().fill(&mut image);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        if x < 20 {
+            pixel[3] = 255;
+        }
+        if y >= 20 {
+            for channel in &mut pixel.0[..3] {
+                *channel >>= 5;
+            }
+        }
+    }
+    image.save(studio.sources().join("noise.png")).unwrap();
+    studio.write("assets.toml", r#"texture = [{ files = ["noise.png"], compress = "color" }]"#);
+    let hash = |assets: Assets| {
+        let texture = assets.get::<Texture>("noise.png").unwrap();
+        assert_eq!((texture.format, texture.levels), (Format::Bc7, 6));
+        blake3::hash(texture.data()).to_hex()
+    };
+    assert!(cook_for_edit(&studio.roots(), &studio.out()).unwrap().faults.is_empty());
+    assert_eq!(&hash(Assets::open(studio.out()).unwrap())[..16], "7baed8cc269de827");
+    assert_eq!(&hash(studio.assets())[..16], "0f98b4f3998b79be");
+}
+
+#[test]
 fn a_cook_for_players_replaces_fast_blocks_including_those_inside_models() {
     use pnblock::{Effort, Pixels, bc7};
     let studio = Studio::new();
