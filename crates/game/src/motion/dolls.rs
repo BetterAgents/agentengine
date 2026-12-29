@@ -31,6 +31,8 @@ struct WorldStep {
     solved: HashMap<Entity, Solved>,
     // The two ends of each joint that was still held while physics stood still.
     frozen: HashMap<(Entity, Entity), Held>,
+    // Only a refusal of the very same request still applies after a game edit.
+    refused: HashMap<Entity, Joint>,
 }
 
 struct Solved {
@@ -99,6 +101,7 @@ impl DollObservation {
             step.lost.clear();
             step.solved.clear();
             step.frozen.clear();
+            step.refused.clear();
         }
     }
 
@@ -161,11 +164,17 @@ impl DollObservation {
         let token = world.observation_token();
         let step = self.sample(world);
         step.frozen.clear();
+        step.refused.clear();
         for (_, doll) in world.all::<Doll>().filter(|(_, d)| observed(d)) {
             for &entity in &doll.limbs {
                 let Some(joint) = world.get::<Joint>(entity) else { continue };
                 let (Some(parent), JointKind::Limb { axis, .. }) = (joint.to, &joint.kind) else { continue };
-                let Some(offsets) = physics.joint_anchors(entity, joint) else { continue };
+                let Some(offsets) = physics.joint_anchors(entity, joint) else {
+                    if physics.joint_refused(entity, joint) {
+                        step.refused.insert(entity, joint.clone());
+                    }
+                    continue;
+                };
                 let held =
                     Held { world: token, axis: *axis, anchor: joint.anchor, to_anchor: joint.to_anchor, offsets };
                 step.frozen.insert((entity, parent), held);
@@ -368,7 +377,7 @@ impl Falls {
                         if lying {
                             peak(&mut fall.rest_gap, bone, tick, gap);
                         }
-                    } else if solved.is_some() {
+                    } else if solved.is_some() || observation.is_some_and(|step| step.refused.get(&entity) == joint) {
                         own.broken.get_or_insert_with(|| broken(UNFASTENED, Some(part.angles(relative))));
                     }
                     // Waking resets the clock, but the motor still holds the original handover pose.

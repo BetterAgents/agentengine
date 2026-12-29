@@ -300,6 +300,81 @@ fn a_joint_refused_by_the_solver_is_broken_even_when_its_component_remains() {
     assert!(report.check().unwrap_err().cause.contains("tick 7"));
 }
 
+fn refused_before_freeze() -> (tempfile::TempDir, Play<DropTest>) {
+    let (folder, mut play) = start();
+    play.step(6);
+    reject_head(&mut play.game_mut().world);
+    play.step(1);
+    let game = play.game_mut();
+    assert!(game.physics.joint_force(head(&game.world)).is_none());
+    crate::freeze::begin(&mut game.world, 1);
+    (folder, play)
+}
+
+#[test]
+fn a_frozen_watch_reports_a_joint_refused_before_recording() {
+    let (_folder, mut play) = refused_before_freeze();
+    let age = play.game().world.first::<Doll>().unwrap().1.since;
+    let report = play
+        .motion(|p| {
+            p.step(1);
+        })
+        .unwrap();
+    let fall = &report.dolls[0];
+    assert_eq!((fall.ticks, fall.steps), ([8; 2], age));
+    assert!(fall.first.is_none() && fall.initial.is_none() && fall.sank.is_none(), "{report}");
+    let bad = report.find(About::Dolls).unwrap_or_else(|| panic!("{report}"));
+    assert_eq!((bad.fault, bad.ticks), ("broken", [8; 2]));
+    for detail in ["head", UNFASTENED, "swing", "twist"] {
+        assert!(bad.what.contains(detail), "{report}");
+    }
+}
+
+#[test]
+fn a_frozen_watch_cannot_infer_refusal_from_missing_anchors() {
+    for change in ["solver", "anchor", "axis", "limit"] {
+        let (_folder, mut play) = refused_before_freeze();
+        let game = play.game_mut();
+        let child = head(&game.world);
+        let joint = game.world.get_mut::<Joint>(child).unwrap();
+        match change {
+            "solver" => game.physics = Physics::new(),
+            "anchor" => joint.anchor.x += 0.1,
+            _ => {
+                let JointKind::Limb { axis, swing, .. } = &mut joint.kind else { unreachable!() };
+                if change == "axis" {
+                    *axis = Vec3::UP;
+                } else {
+                    *swing += 1.;
+                }
+            }
+        }
+        let report = play
+            .motion(|p| {
+                p.step(1);
+            })
+            .unwrap();
+        assert!(report.find(About::Dolls).is_none(), "{change}: {report}");
+        assert!(report.dolls[0].first.is_none());
+    }
+}
+
+#[test]
+fn a_joint_changed_after_the_frozen_call_does_not_keep_an_old_refusal() {
+    let (_folder, mut play) = refused_before_freeze();
+    let game = play.game_mut();
+    let mut watch = DollObservation::default();
+    watch.frozen(&game.world, &game.physics);
+    let child = head(&game.world);
+    game.world.get_mut::<Joint>(child).unwrap().to_anchor = None;
+    let library = play.host.composer.library.figures();
+    let mut falls = Falls::default();
+    falls.record(&play.game().world, &library, Some(&watch), &Beat { tick: 8, ..Beat::default() });
+    let mut findings = Vec::new();
+    assert_eq!(falls.judge(&mut findings).len(), 1);
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
 #[test]
 fn only_the_world_on_display_can_contribute_a_missing_or_refused_joint() {
     for case in [Case::OtherFirst, Case::OtherLast] {

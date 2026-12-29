@@ -286,6 +286,12 @@ impl Physics {
         Some((outward(joint.data.local_frame2.translation), outward(joint.data.local_frame1.translation)))
     }
 
+    /// Whether the solver tried this exact joint and could not fasten it.
+    /// An unknown entity or a changed request gives no evidence of refusal.
+    pub fn joint_refused(&self, entity: Entity, wanted: &Joint) -> bool {
+        self.link(entity).is_some_and(|link| link.fastened.is_none() && link.joint.as_deref() == Some(wanted))
+    }
+
     /// How hard the joint of an entity was pulled in the last step, in newtons.
     pub fn joint_force(&self, entity: Entity) -> Option<f32> {
         let joint = self.state.joints.get(self.link(entity)?.held()?)?;

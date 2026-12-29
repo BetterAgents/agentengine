@@ -507,15 +507,20 @@ fn a_pull_that_first_reaches_the_floor_at_the_grandchild_moves_the_hips() {
 
 #[test]
 fn a_foot_slides_on_the_floor_when_the_hips_meet_a_wall() {
-    slide_at_corner(false);
+    slide_at_corner(false, false);
 }
 
 #[test]
 fn the_parent_can_slide_on_the_floor_when_the_child_meets_a_wall() {
-    slide_at_corner(true);
+    slide_at_corner(true, false);
 }
 
-fn slide_at_corner(parent_on_floor: bool) {
+#[test]
+fn a_diagonal_pull_can_fit_where_a_slide_meets_a_slope() {
+    slide_at_corner(true, true);
+}
+
+fn slide_at_corner(parent_on_floor: bool, slope: bool) {
     let mut figures = ready("move", "[states.stand]\nclip = 'idle'\n[doll]");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
     plan.limbs.truncate(2);
@@ -537,9 +542,18 @@ fn slide_at_corner(parent_on_floor: bool) {
     for (limb, at) in [(low, Vec3::new(-0.05, 0.05, 0.)), (high, Vec3::new(0., 0.59, 0.))] {
         world.with(limb, Collider::capsule(0.04, 0.10)).with(limb, Transform::at(at));
     }
-    // Both diagonal pulls are blocked immediately. The low end can
-    // still slide 15 cm left and the high end 1 cm up.
-    let down = Vec3::new(-0.20, -0.55, 0.);
+    let down = if slope {
+        // A horizontal correction would run into the slope. The whole
+        // diagonal, up and to the left, fits above it.
+        let floor = world.find("floor").unwrap();
+        let normal = (Vec3::RIGHT + Vec3::UP).normalized();
+        world.insert(floor, Transform::at(Vec3::new(-0.05, 0.04, 0.) - normal * 0.54).turned(Vec3::FORWARD, 45.));
+        Vec3::new(-0.10, -0.48, 0.)
+    } else {
+        // Both diagonal pulls are blocked. The low end can still
+        // slide 15 cm left and the high end 1 cm up.
+        Vec3::new(-0.20, -0.55, 0.)
+    };
     let joint = world.get_mut::<Joint>(child).unwrap();
     joint.anchor = Vec3::ZERO;
     joint.to_anchor = Some(if parent_on_floor { -down } else { down });

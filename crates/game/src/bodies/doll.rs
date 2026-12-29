@@ -452,7 +452,17 @@ fn constrain(world: &mut World, physics: &Physics, figures: &animation::Library,
             let pull = if held[i] { Vec3::ZERO } else { clear(physics, limb, &poses[i], -push) };
             let rest = push + pull;
             if rest.length_squared() > 1e-14 {
-                poses[parent].position += clear(physics, doll.limbs[parent], &up, rest);
+                let mut shift = clear(physics, doll.limbs[parent], &up, rest);
+                let left = (rest - shift).length_squared();
+                if left > 1e-14 && pull.length_squared() > 1e-14 {
+                    // A wall can let the child slide down, leaving a sideways
+                    // pull into a slope. The full diagonal may still fit.
+                    let whole = clear(physics, doll.limbs[parent], &up, push);
+                    if (push - whole).length_squared() < left {
+                        shift = whole;
+                    }
+                }
+                poses[parent].position += shift;
                 held[parent] = true;
             }
         }
