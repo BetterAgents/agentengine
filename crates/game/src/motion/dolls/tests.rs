@@ -7,15 +7,10 @@ enum Case {
     Fall,
     PullHead,
     PinHead,
-    FrozenHead,
-    FrozenOther,
     Implicit,
     RemoveJoint,
     MovedLoss,
     MovedRefusal,
-    RestoreCopy,
-    OtherFirst,
-    OtherLast,
     RemoveFigure,
     FromHeight,
     Replace,
@@ -25,8 +20,6 @@ enum Case {
 #[derive(Clone, Reflect)]
 struct DropTest {
     world: World,
-    // Reflection alone cannot tell which solver has the limbs.
-    unused: Physics,
     physics: Physics,
     case: Case,
 }
@@ -75,7 +68,7 @@ impl Game for DropTest {
         world.with(sky, Sky::new(Mood::Day));
         let figure = world.spawn("figure");
         world.with(figure, Transform::at(Vec3::UP * 0.05)).with(figure, Animator::with_graph("mannequin", "fit"));
-        Ok(Self { world, unused: Physics::new(), physics: Physics::new(), case: Case::Fall })
+        Ok(Self { world, physics: Physics::new(), case: Case::Fall })
     }
 
     fn step(&mut self, step: &mut Step<()>) {
@@ -86,15 +79,6 @@ impl Game for DropTest {
                 (Case::Leap, 3) => world.get_mut::<Transform>(figure).unwrap().position.y += 1.,
                 (Case::FromHeight, 3) => step.limp(world, figure, Blow { at: Vec3::UP, way: Vec3::ZERO }),
                 (Case::Leap | Case::FromHeight, _) => {}
-                (Case::FrozenHead | Case::FrozenOther, 3) => {
-                    let child = head(world);
-                    world.get_mut::<Transform>(child).unwrap().position.x += 0.15;
-                    step.freeze(world, 1);
-                    if self.case == Case::FrozenOther {
-                        step.physics(world, &mut self.unused);
-                        return;
-                    }
-                }
                 (Case::Implicit, 7) => {
                     let child = head(world);
                     world.get_mut::<Joint>(child).unwrap().to_anchor = None;
@@ -115,35 +99,6 @@ impl Game for DropTest {
                     *world = moved;
                     // A subsequent write can change the column version in the same tick.
                     let _ = world.get_mut::<Doll>(figure);
-                    return;
-                }
-                (Case::RestoreCopy, 7) => {
-                    let copy = (world.clone(), self.physics.clone());
-                    let head = turn_head(world);
-                    world.remove::<Joint>(head);
-                    step.physics(world, &mut self.physics);
-                    (*world, self.physics) = copy;
-                    return;
-                }
-                (Case::OtherFirst | Case::OtherLast, 7..=9) => {
-                    // Identical handles in two independent worlds. Only the last fault is on display.
-                    let mut other = world.clone();
-                    let mut solver = self.physics.clone();
-                    match tick {
-                        7 => {
-                            let head = turn_head(&mut other);
-                            other.remove::<Joint>(head);
-                        }
-                        8 => reject_head(&mut other),
-                        _ => reject_head(world),
-                    }
-                    if self.case == Case::OtherFirst {
-                        step.physics(&mut other, &mut solver);
-                    }
-                    step.physics(world, &mut self.physics);
-                    if self.case == Case::OtherLast {
-                        step.physics(&mut other, &mut solver);
-                    }
                     return;
                 }
                 (Case::RemoveFigure, 7) => {
@@ -244,7 +199,7 @@ fn the_solver_can_supply_the_other_anchor_of_a_limb() {
     let child = head(&game.world);
     let joint = game.world.get::<Joint>(child).unwrap();
     assert!(joint.to_anchor.is_none());
-    assert!(game.physics.joint_anchors(child, joint).is_some());
+    assert!(game.physics.joint_anchors(child).is_some());
     assert_eq!(report.dolls[0].ticks, [7; 2]);
     assert!(report.find(About::Dolls).is_none(), "{report}");
 }
@@ -305,119 +260,6 @@ fn a_joint_refused_by_the_solver_is_broken_even_when_its_component_remains() {
     assert!(report.check().unwrap_err().cause.contains("tick 7"));
 }
 
-fn refused_before_freeze(axis: Vec3) -> (tempfile::TempDir, Play<DropTest>) {
-    let (folder, mut play) = start();
-    play.step(6);
-    let world = &mut play.game_mut().world;
-    let child = head(world);
-    let JointKind::Limb { axis: request, .. } = &mut world.get_mut::<Joint>(child).unwrap().kind else {
-        unreachable!()
-    };
-    *request = axis;
-    play.step(1);
-    let game = play.game_mut();
-    assert!(game.physics.joint_force(head(&game.world)).is_none());
-    crate::freeze::begin(&mut game.world, 1);
-    (folder, play)
-}
-
-#[test]
-fn a_frozen_watch_reports_a_joint_refused_before_recording() {
-    frozen_refusal(Vec3::ZERO);
-}
-
-#[test]
-fn a_frozen_watch_remembers_the_non_finite_axis_that_was_refused() {
-    frozen_refusal(Vec3::new(f32::NAN, 0., 0.));
-}
-
-fn frozen_refusal(axis: Vec3) {
-    let (_folder, mut play) = refused_before_freeze(axis);
-    let age = play.game().world.first::<Doll>().unwrap().1.since;
-    let report = play
-        .motion(|p| {
-            p.step(1);
-        })
-        .unwrap();
-    let fall = &report.dolls[0];
-    assert_eq!((fall.ticks, fall.steps), ([8; 2], age));
-    assert!(fall.first.is_none() && fall.initial.is_none() && fall.sank.is_none(), "{report}");
-    let bad = report.find(About::Dolls).unwrap_or_else(|| panic!("{report}"));
-    assert_eq!((bad.fault, bad.ticks), ("broken", [8; 2]));
-    for detail in ["head", UNFASTENED, "swing", "twist"] {
-        assert!(bad.what.contains(detail), "{report}");
-    }
-}
-
-#[test]
-fn a_frozen_watch_cannot_infer_refusal_from_missing_anchors() {
-    for change in ["solver", "anchor", "axis", "limit"] {
-        let (_folder, mut play) = refused_before_freeze(Vec3::ZERO);
-        let game = play.game_mut();
-        let child = head(&game.world);
-        let joint = game.world.get_mut::<Joint>(child).unwrap();
-        match change {
-            "solver" => game.physics = Physics::new(),
-            "anchor" => joint.anchor.x += 0.1,
-            _ => {
-                let JointKind::Limb { axis, swing, .. } = &mut joint.kind else { unreachable!() };
-                if change == "axis" {
-                    *axis = Vec3::UP;
-                } else {
-                    *swing += 1.;
-                }
-            }
-        }
-        let report = play
-            .motion(|p| {
-                p.step(1);
-            })
-            .unwrap();
-        assert!(report.find(About::Dolls).is_none(), "{change}: {report}");
-        assert!(report.dolls[0].first.is_none());
-    }
-}
-
-#[test]
-fn a_joint_changed_after_the_frozen_call_does_not_keep_an_old_refusal() {
-    let (_folder, mut play) = refused_before_freeze(Vec3::ZERO);
-    let game = play.game_mut();
-    let mut watch = DollObservation::default();
-    watch.frozen(&game.world, &game.physics);
-    let child = head(&game.world);
-    game.world.get_mut::<Joint>(child).unwrap().to_anchor = None;
-    let library = play.host.composer.library.figures();
-    let mut falls = Falls::default();
-    falls.record(&play.game().world, &library, Some(&watch), &Beat { tick: 8, ..Beat::default() });
-    let mut findings = Vec::new();
-    assert_eq!(falls.judge(&mut findings).len(), 1);
-    assert!(findings.is_empty(), "{findings:?}");
-}
-
-#[test]
-fn only_the_world_on_display_can_contribute_a_missing_or_refused_joint() {
-    for case in [Case::OtherFirst, Case::OtherLast] {
-        let (_folder, mut play) = start();
-        play.game_mut().case = case;
-        let clean = play
-            .motion(|p| {
-                p.step(8);
-            })
-            .unwrap();
-        clean.check().unwrap();
-        assert_eq!(clean.dolls.len(), 1);
-        assert_eq!(clean.dolls[0].ticks, [2, 8]);
-        let broken = play
-            .motion(|p| {
-                p.step(1);
-            })
-            .unwrap();
-        let bad = broken.find(About::Dolls).unwrap();
-        assert_eq!((bad.fault, bad.ticks), ("broken", [9; 2]));
-        assert!(bad.what.contains("head"), "{broken}");
-    }
-}
-
 #[test]
 fn a_world_moved_out_for_physics_keeps_its_lost_and_refused_joints() {
     for case in [Case::MovedLoss, Case::MovedRefusal] {
@@ -439,51 +281,6 @@ fn a_world_moved_out_for_physics_keeps_its_lost_and_refused_joints() {
             assert!(bad.what.contains("not fastened"), "{report}");
         }
     }
-}
-
-#[test]
-fn replacing_the_stepped_world_by_a_copy_drops_its_joint_failure() {
-    let (_folder, mut play) = start();
-    play.game_mut().case = Case::RestoreCopy;
-    play.step(6);
-    let report = play
-        .motion(|p| {
-            p.step(1);
-        })
-        .unwrap();
-    assert!(report.find(About::Dolls).is_none(), "{report}");
-    assert_eq!(report.dolls.len(), 1);
-    assert_eq!(report.dolls[0].ticks, [7; 2]);
-}
-
-#[test]
-fn a_tick_belongs_to_the_world_that_ran_it_even_when_the_copies_are_still_identical() {
-    use agentengine_reflect::{Reader, load_with, save};
-    use std::sync::Arc;
-
-    let mut world = World::new();
-    let entity = world.spawn("body");
-    world.insert(entity, Transform::default());
-    let mut watch = DollObservation::default();
-    watch.sample(&world);
-    let bytes = save(&world);
-    let reader = Reader::strict().give(Arc::new(world.types().clone()));
-    let restored = load_with::<World>(&bytes, reader).unwrap().0;
-    for mut other in [world.clone(), world.copy_state(&mut Reader::strict()).unwrap(), restored] {
-        assert!(watch.recorded(&other).is_none());
-        std::mem::swap(&mut world, &mut other);
-        assert!(watch.recorded(&world).is_none());
-        assert!(watch.recorded(&other).is_some());
-        std::mem::swap(&mut world, &mut other);
-    }
-    world.get_mut::<Transform>(entity).unwrap().position.x += 1.;
-    assert!(watch.recorded(&world).is_some());
-    watch.clear();
-    assert!(watch.recorded(&world).is_none());
-    let copy = world.clone();
-    watch.sample(&copy);
-    assert!(watch.recorded(&copy).is_some());
-    assert!(watch.recorded(&world).is_none());
 }
 
 #[cfg(not(feature = "packaged"))]
@@ -514,81 +311,6 @@ fn recording_a_moved_world_preserves_the_save_and_hash_across_rollback() {
 }
 
 #[test]
-fn a_frozen_head_gap_is_measured_whether_or_not_the_watch_saw_the_solve() {
-    for skip in [2, 0] {
-        let (_folder, mut play) = start();
-        play.game_mut().case = Case::FrozenHead;
-        play.step(skip);
-        let report = play
-            .motion(|p| {
-                p.step(3 - skip);
-            })
-            .unwrap();
-        let game = play.game();
-        let world = &game.world;
-        let child = head(world);
-        let joint = world.get::<Joint>(child).unwrap();
-        let (here, there) = game.physics.joint_anchors(child, joint).unwrap();
-        let expected = (world.global(child) * here).distance_to(world.global(joint.to.unwrap()) * there) * 1000.;
-        assert!(expected > 100., "{expected}");
-        assert_eq!(report.dolls.len(), 1);
-        let fall = &report.dolls[0];
-        assert_eq!((fall.ticks, fall.steps), ([if skip == 2 { 3 } else { 2 }, 3], 1));
-        let gap = fall.gap.as_ref().unwrap_or_else(|| panic!("{report}"));
-        assert_eq!((&*gap.bone, gap.tick), ("head", 3));
-        assert!((gap.size - expected).abs() < 0.001, "{report}");
-        let bad = report.find(About::Dolls).unwrap();
-        assert_eq!((bad.fault, bad.ticks), ("gap", [3; 2]));
-        assert!(!report.to_string().contains("no joints"));
-        if skip == 2 {
-            assert!(fall.first.is_none() && fall.initial.is_none() && fall.sank.is_none(), "{report}");
-        }
-    }
-}
-
-#[test]
-fn a_frozen_tick_cannot_borrow_the_previous_solvers_anchors() {
-    let (_folder, mut play) = start();
-    play.game_mut().case = Case::FrozenOther;
-    let report = play
-        .motion(|p| {
-            p.step(3);
-        })
-        .unwrap();
-    let fall = &report.dolls[0];
-    assert_eq!(fall.ticks, [2, 3]);
-    assert_eq!(fall.gap.as_ref().unwrap().tick, 2, "{report}");
-    assert!(report.find(About::Dolls).is_none(), "{report}");
-}
-
-#[test]
-fn a_watch_started_frozen_measures_an_implicit_joint_at_its_fastening_scale() {
-    let (_folder, mut play) = start();
-    play.game_mut().case = Case::Implicit;
-    play.step(7);
-    let game = play.game_mut();
-    let world = &mut game.world;
-    let child = head(world);
-    let joint = world.get::<Joint>(child).unwrap();
-    assert!(joint.to_anchor.is_none());
-    let parent = joint.to.unwrap();
-    let (here, there) = game.physics.joint_anchors(child, joint).unwrap();
-    let aligned = world.global(parent) * there - world.global(child) * here;
-    world.get_mut::<Transform>(child).unwrap().position += aligned + Vec3::RIGHT * 0.15;
-    world.get_mut::<Transform>(parent).unwrap().scale = Vec3::ONE * 2.;
-    crate::freeze::begin(world, 1);
-    let report = play
-        .motion(|p| {
-            p.step(1);
-        })
-        .unwrap();
-    let gap = report.dolls[0].gap.as_ref().unwrap_or_else(|| panic!("{report}"));
-    assert_eq!((&*gap.bone, gap.tick), ("head", 8));
-    assert!((gap.size - 150.).abs() < 0.001, "{report}");
-    assert_eq!(report.find(About::Dolls).unwrap().fault, "gap");
-}
-
-#[test]
 fn starting_a_watch_while_frozen_does_not_replay_the_first_solve() {
     let (_folder, mut play) = start();
     play.step(2);
@@ -607,8 +329,7 @@ fn starting_a_watch_while_frozen_does_not_replay_the_first_solve() {
         .unwrap();
     let fall = &report.dolls[0];
     assert_eq!((fall.ticks, fall.steps), ([3; 2], 1));
-    assert!(fall.initial.is_none() && fall.first.is_none(), "{report}");
-    assert!(fall.under_25.is_none() && fall.under_5.is_none());
+    assert!(fall.initial.is_none(), "{report}");
     assert_eq!(fall.angle, fall.added);
     let peak = fall.angle.as_ref().unwrap();
     assert_eq!((&*peak.bone, peak.tick, peak.initial), ("head", 3, None));
@@ -646,36 +367,12 @@ fn a_frozen_watch_reports_structural_damage_before_physics_resumes() {
         assert_eq!(report.dolls.len(), 1);
         let fall = &report.dolls[0];
         assert_eq!((fall.ticks, fall.steps), ([7; 2], age));
-        assert!(fall.first.is_none() && fall.sank.is_none());
+        assert!(fall.initial.is_none() && fall.sank.is_none());
         let bad = report.find(About::Dolls).unwrap_or_else(|| panic!("{problem}: {report}"));
         assert_eq!((bad.fault, bad.ticks), ("broken", [7; 2]));
         assert!(bad.what.contains("head") && bad.what.contains(problem), "{report}");
         assert_eq!(bad.what.contains("twist"), problem != "attached");
     }
-}
-
-#[test]
-fn a_one_way_crossing_does_not_count_as_a_sunken_limb() {
-    let mut world = World::new();
-    let figure = world.spawn("figure");
-    let limb = world.spawn("limb");
-    world.insert(figure, Doll { phase: DollPhase::Falling, limbs: vec![limb], ..Doll::default() });
-    let mut capsule = Collider::capsule(0.1, 0.4);
-    capsule.rotation = Quat::from_vectors(Vec3::UP, Vec3::RIGHT);
-    let body = Body { velocity: Vec3::UP * 1.5, group: Some(figure), ..Body::dynamic() };
-    world.with(limb, Transform::at(Vec3::UP * 0.15)).with(limb, body).with(limb, capsule);
-    let board = world.spawn("board");
-    world.with(board, Transform::at(Vec3::UP * 0.28)).with(board, Collider::cuboid(Vec3::new(1., 0.02, 1.)).one_way());
-    let mut physics = Physics::new();
-    physics.gravity = Vec3::ZERO;
-    for _ in 0..6 {
-        physics.step(&mut world);
-    }
-    assert!((world.global(limb).origin.y - 0.30).abs() < 0.0001);
-    let mut watch = DollObservation::default();
-    watch.after(&world, &physics);
-    let sank = watch.recorded(&world).unwrap().solved[&limb].depth;
-    assert!(sank.is_none(), "{sank:?}");
 }
 
 #[test]
@@ -805,7 +502,6 @@ fn a_real_fall_has_the_same_bits_and_rest_time_with_a_watcher() {
     assert_eq!(plain.hash(), play.hash());
     let game = play.game();
     let (body, _) = game.world.first::<Limb>().unwrap();
-    assert!(!game.unused.is_asleep(body));
     assert!(game.physics.is_asleep(body));
     assert!(play.host.session.state.order.dolls.is_none());
     let after = play
@@ -840,6 +536,19 @@ fn a_settled_overlay_uses_the_baked_colliders_even_if_the_figure_changes_scale()
     assert_ne!(original, doll_overlay(&world, &library));
 }
 
+/// Meet the solids around it in a real step, but look at it where it was put.
+fn put(world: &mut World, physics: &mut Physics, limb: Entity, place: Transform, body: Body) {
+    physics.gravity = Vec3::ZERO;
+    let body = Body { group: world.get::<Body>(limb).and_then(|old| old.group), ..body };
+    // The solver sees another layer only one step later.
+    for _ in 0..2 {
+        world.with(limb, place).with(limb, body.clone());
+        physics.step(world);
+    }
+    world.with(limb, place).with(limb, body);
+    physics.sync(world);
+}
+
 /// A joint with known axes. No step between measurements can put a broken one back together.
 struct Sample {
     world: World,
@@ -866,6 +575,7 @@ impl Sample {
         let limbs = std::array::from_fn(|_| world.spawn_unnamed());
         for (i, (&entity, part)) in limbs.iter().zip(&mut plan.limbs).enumerate() {
             world.with(entity, Transform::default()).with(entity, Limb { of: figure, part: i as u16 });
+            world.with(entity, Body { group: Some(figure), ..Body::dynamic() }).with(entity, Collider::ball(0.02));
             if i == 0 {
                 continue;
             }
@@ -909,10 +619,9 @@ impl Sample {
         // These poses stand in for completed solver steps. A repeated age is a frozen tick.
         let mut observation = DollObservation::default();
         if advanced {
-            let step = observation.sample(&self.world);
             for entity in self.limbs {
                 let anchors = self.world.get::<Joint>(entity).and_then(|j| j.to_anchor.map(|other| (j.anchor, other)));
-                step.solved.insert(entity, Solved { anchors, asleep, depth: None });
+                observation.solved.insert(entity, Solved { anchors, asleep, depth: None });
             }
         }
         let beat = Beat { tick, ..Beat::default() };
@@ -926,96 +635,8 @@ impl Sample {
     }
 }
 
-/// The parent offset was one metre when fastened, even though it reads half that in the joint.
-fn fastened(implicit: bool) -> Sample {
-    let mut sample = Sample::new();
-    let child = sample.limbs[1];
-    sample.world.get_mut::<Joint>(child).unwrap().to_anchor = (!implicit).then_some(Vec3::UP * 0.5);
-    sample.world.insert(child, Transform::at(Vec3::UP));
-    let mut watch = DollObservation::default();
-    let anchors = Some((Vec3::ZERO, Vec3::UP));
-    watch.sample(&sample.world).solved.insert(child, Solved { anchors, asleep: false, depth: None });
-    sample.falls.record(&sample.world, &sample.library, Some(&watch), &Beat { tick: 7, ..Beat::default() });
-    sample
-}
-
 #[test]
-fn a_frozen_gap_uses_the_held_frames_and_the_current_pose() {
-    for implicit in [false, true] {
-        let mut sample = fastened(implicit);
-        let mut world = std::mem::take(&mut sample.world);
-        sample.falls.record(&world, &sample.library, None, &Beat { tick: 8, ..Beat::default() });
-        world.get_mut::<Transform>(sample.limbs[1]).unwrap().position.x += 0.12;
-        sample.falls.record(&world, &sample.library, None, &Beat { tick: 9, ..Beat::default() });
-        let (fall, findings) = sample.finish();
-        let gap = fall.gap.unwrap();
-        assert_eq!(gap.tick, 9);
-        assert!((gap.size - 120.).abs() < 0.001, "{gap:?}");
-        assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(findings[0].fault, "gap");
-    }
-}
-
-#[test]
-fn a_frozen_joint_does_not_borrow_offsets_from_another_world_or_fastening() {
-    use agentengine_reflect::{Reader, load_with, save};
-    use std::sync::Arc;
-
-    for change in ["clone", "restore", "anchor", "axis"] {
-        let mut sample = fastened(false);
-        let child = sample.limbs[1];
-        let world = &mut sample.world;
-        match change {
-            "clone" => *world = world.clone(),
-            "restore" => {
-                let reader = Reader::strict().give(Arc::new(world.types().clone()));
-                *world = load_with::<World>(&save(world), reader).unwrap().0;
-            }
-            "anchor" => world.get_mut::<Joint>(child).unwrap().to_anchor = None,
-            _ => {
-                let JointKind::Limb { axis, .. } = &mut world.get_mut::<Joint>(child).unwrap().kind else {
-                    unreachable!()
-                };
-                *axis = Vec3::RIGHT;
-            }
-        }
-        world.get_mut::<Transform>(child).unwrap().position.y = 0.5;
-        sample.falls.record(world, &sample.library, None, &Beat { tick: 8, ..Beat::default() });
-        let (fall, findings) = sample.finish();
-        assert_eq!(fall.ticks, [7, 8], "{change}");
-        assert_eq!(fall.gap.unwrap().size, 0., "{change}");
-        assert!(findings.is_empty(), "{change}: {findings:?}");
-    }
-}
-
-#[test]
-fn an_implicit_joint_can_be_refused_after_a_good_solve() {
-    let mut sample = fastened(true);
-    let child = sample.limbs[1];
-    let mut watch = DollObservation::default();
-    watch.sample(&sample.world).solved.insert(child, Solved { anchors: None, asleep: false, depth: None });
-    sample.falls.record(&sample.world, &sample.library, Some(&watch), &Beat { tick: 8, ..Beat::default() });
-    sample.world.get_mut::<Transform>(child).unwrap().position.x += 0.12;
-    sample.falls.record(&sample.world, &sample.library, None, &Beat { tick: 9, ..Beat::default() });
-    let (fall, findings) = sample.finish();
-    assert_eq!(fall.gap.unwrap().size, 0.);
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert_eq!((findings[0].fault, findings[0].ticks), ("broken", [8; 2]));
-    assert!(findings[0].what.contains(UNFASTENED));
-}
-
-#[test]
-fn without_a_solver_or_a_previous_sample_the_fastening_scale_is_unknown() {
-    let mut sample = fastened(false);
-    sample.falls = Falls::default();
-    sample.falls.record(&sample.world, &sample.library, None, &Beat { tick: 8, ..Beat::default() });
-    let (fall, findings) = sample.finish();
-    assert!(fall.gap.is_none(), "{fall:?}");
-    assert!(findings.is_empty(), "{findings:?}");
-}
-
-#[test]
-fn the_first_solve_is_checked_even_when_most_of_the_twist_was_inherited() {
+fn what_the_clip_already_had_is_a_note_and_not_a_fault_of_the_fall() {
     let mut sample = Sample::new();
     sample.initial(-55.);
     for (i, degrees) in [-61., -46., -50., -38., -35.5, -26., -21., -18., -13., -10.].into_iter().enumerate() {
@@ -1023,59 +644,37 @@ fn the_first_solve_is_checked_even_when_most_of_the_twist_was_inherited() {
     }
     let (fall, findings) = sample.finish();
     assert_eq!(findings.len(), 1, "{findings:?}");
-    assert_eq!((findings[0].fault, findings[0].ticks), ("angle", [101; 2]));
-    assert!((findings[0].size - 51.).abs() < 0.001);
+    let note = &findings[0];
+    assert_eq!((note.fault, note.bad, note.ticks), ("start", false, [101; 2]));
+    assert!((note.size - 45.).abs() < 0.001 && note.what.contains("twist"), "{note:?}");
     let near = |a: Option<JointAngle>, over: f32, tick: u64| {
         let a = a.unwrap();
         assert_eq!(a.tick, tick);
         assert!((a.over - over).abs() < 0.001, "{a:?}");
     };
     near(fall.initial, 45_f32, 101);
-    near(fall.first, 51., 101);
     near(fall.angle, 51., 101);
     let added = fall.added.unwrap();
     assert!((added.added - 6.).abs() < 0.001);
     assert!((added.initial.unwrap() - 45.).abs() < 0.001);
     near(Some(added), 51., 101);
-    near(fall.after_six, 11., 107);
-    assert_eq!(fall.under_25, Some(Recovery { tick: 106, steps: 6 }));
-    assert_eq!(fall.under_5, Some(Recovery { tick: 109, steps: 9 }));
 }
 
 #[test]
-fn the_whole_first_peak_counts_even_if_the_clip_started_farther_out() {
+fn the_first_solve_may_not_add_more_than_any_other() {
     for (model, bound) in [("model", 25.), ("mannequin", 40.)] {
         for delta in [-0.1, 0.1] {
             let mut sample = Sample::with_model(model);
-            sample.initial(-70.);
-            sample.pose(1, -10. - bound - delta);
+            sample.initial(-20.);
+            sample.pose(1, -20. - bound - delta);
             sample.pose(2, 0.);
             let (fall, findings) = sample.finish();
-            assert!(fall.added.is_none());
             assert_eq!(findings.is_empty(), delta < 0., "{model} {delta}: {fall:?}");
             if let Some(bad) = findings.first() {
-                assert_eq!((bad.fault, bad.ticks), ("angle", [101; 2]));
+                assert_eq!((bad.fault, bad.bad, bad.ticks), ("angle", true, [101; 2]));
             }
         }
     }
-}
-
-#[test]
-fn every_originally_affected_side_must_be_back_at_the_same_time() {
-    let mut sample = Sample::new();
-    sample.initial(-20.);
-    let other = sample.limbs[2];
-    let joint = sample.world.get_mut::<Joint>(other).unwrap();
-    let JointKind::Limb { aim, .. } = &mut joint.kind else { unreachable!() };
-    *aim = Transform::default().turned(Vec3::UP, 30.).rotation;
-    for (i, (a, b)) in [(0., 28.), (-20., 0.), (0., 0.)].into_iter().enumerate() {
-        sample.world.insert(other, Transform::default().turned(Vec3::UP, b));
-        sample.pose(i as u32 + 1, a);
-    }
-    let (fall, findings) = sample.finish();
-    assert!(findings.is_empty());
-    assert_eq!(fall.under_5, Some(Recovery { tick: 103, steps: 3 }));
-    assert_eq!(fall.added.unwrap().tick, 102);
 }
 
 #[test]
@@ -1088,16 +687,10 @@ fn the_initial_pose_and_first_solve_share_a_tick_and_a_freeze_does_not_age_the_f
     sample.pose_at(110, 2, -11.);
     assert_eq!(sample.falls.seen.len(), 1);
     let (fall, findings) = sample.finish();
-    assert!(findings.is_empty(), "{findings:?}");
-    assert_eq!(fall.under_25, Some(Recovery { tick: 101, steps: 1 }));
-    assert_eq!(fall.under_5, Some(Recovery { tick: 110, steps: 2 }));
+    assert!(findings.iter().all(|f| !f.bad), "{findings:?}");
     let value = super::super::text::fall_value(&fall);
     assert_eq!(value["initial"]["tick"], 101);
-    assert_eq!(value["first"]["tick"], 101);
-    assert_eq!(value["under_5_steps"], 2);
-    assert_eq!(value["under_5_tick"], 110);
     assert_eq!(value["steps"], 2);
-    assert!(fall.after_six.is_none());
 }
 
 #[test]
@@ -1122,7 +715,8 @@ fn no_inheritance_for_the_other_side_axis_bone_or_a_second_excursion() {
                 _ => -30.,
             },
         );
-        let (fall, findings) = sample.finish();
+        let (fall, mut findings) = sample.finish();
+        findings.retain(|f| f.bad);
         assert_eq!(findings.len(), 1, "{which}: {fall:?}");
         assert_eq!(findings[0].fault, "angle");
         assert_eq!(findings[0].ticks, [102; 2], "{which}");
@@ -1162,9 +756,6 @@ fn changing_a_live_limb_scale_does_not_refasten_the_anchors_in_the_report() {
         let mut sample = Sample::new();
         let [parent, child, _] = sample.limbs;
         let world = &mut sample.world;
-        for limb in sample.limbs {
-            world.with(limb, Body { group: Some(sample.figure), ..Body::dynamic() }).with(limb, Collider::ball(0.02));
-        }
         let other = Vec3::UP * 0.55;
         let joint = world.get_mut::<Joint>(child).unwrap();
         joint.anchor = own;
@@ -1207,19 +798,15 @@ fn sinking_uses_the_solid_floor_and_not_the_world_origin_or_another_limb() {
         .world
         .with(wall, Transform::at(Vec3::new(0.51, 4., 0.)))
         .with(wall, Collider::cuboid(Vec3::new(1., 4., 10.)));
-    let shape = Collider::capsule(0.15, 0.4);
     let fast = Body { velocity: Vec3::UP * 90., ..Body::dynamic() };
     let root = sample.limbs[0];
-    sample.world.with(root, shape.clone()).with(root, fast);
+    sample.world.insert(root, Collider::capsule(0.15, 0.4));
     for entity in sample.limbs {
         sample.world.insert(entity, Transform::at(Vec3::UP * 4.1));
     }
-    physics.sync(&mut sample.world);
-    sample.world.insert(root, Transform::at(Vec3::UP * 4.3));
-    physics.sync(&mut sample.world);
-    assert!(depth(&physics, root).is_none());
-    sample.world.insert(root, Transform::at(Vec3::UP * 4.1));
-    physics.sync(&mut sample.world);
+    put(&mut sample.world, &mut physics, root, Transform::at(Vec3::UP * 4.3), fast.clone());
+    assert!(depth(&sample.world, &physics, root).is_none());
+    put(&mut sample.world, &mut physics, root, Transform::at(Vec3::UP * 4.1), fast);
     let beat = Beat { tick: 51, ..Beat::default() };
     let mut observation = DollObservation::default();
     observation.after(&sample.world, &physics);
@@ -1253,14 +840,11 @@ fn a_recording_only_counts_the_solid_parts_the_limb_can_hit() {
     shape.layers = "figure".into();
     shape.hits = "floor".into();
     let root = sample.limbs[0];
-    sample.world.with(root, shape).with(root, Transform::at(Vec3::UP * 0.10));
-    let mut watch = DollObservation::default();
+    sample.world.insert(root, shape);
     for (hits, height, expected) in [("floor", 0.1, None), ("figure", 0.1, Some(0.1)), ("figure", 0., Some(0.2))] {
         sample.world.get_mut::<Collider>(floor).unwrap().hits = hits.into();
-        sample.world.insert(root, Transform::at(Vec3::UP * height));
-        physics.sync(&mut sample.world);
-        watch.after(&sample.world, &physics);
-        let got = watch.recorded(&sample.world).unwrap().solved[&root].depth;
+        put(&mut sample.world, &mut physics, root, Transform::at(Vec3::UP * height), Body::dynamic());
+        let got = depth(&sample.world, &physics, root);
         assert_eq!(got.is_some(), expected.is_some(), "{hits} {height} {got:?}");
         if let Some(amount) = expected {
             assert!((got.unwrap() - amount).abs() < 1e-5, "{height} {got:?}");
@@ -1276,12 +860,11 @@ fn the_inside_probe_is_measured_to_the_floor_even_with_a_shelf_over_it() {
     let shelf = world.spawn("shelf");
     world.with(shelf, Transform::at(Vec3::UP * 0.25)).with(shelf, Collider::cuboid(Vec3::new(2., 0.1, 2.)));
     let mut physics = Physics::new();
-    physics.sync(&mut world);
     // The lower cap centre is 50 mm below the floor and the cap reaches 150 mm farther.
     let limb = world.spawn("limb");
-    world.with(limb, Transform::default()).with(limb, Collider::capsule(0.15, 0.4));
-    physics.sync(&mut world);
-    let sank = depth(&physics, limb).unwrap();
+    world.insert(limb, Collider::capsule(0.15, 0.4));
+    put(&mut world, &mut physics, limb, Transform::default(), Body::dynamic());
+    let sank = depth(&world, &physics, limb).unwrap();
     assert!((sank - 0.2).abs() < 1e-5, "{sank}");
 }
 
@@ -1298,9 +881,10 @@ fn sinking_is_perpendicular_to_a_slope_on_both_sides_of_its_surface() {
     for (distance, expected) in [(0.60, 0.10), (0.50, 0.20)] {
         let place = Transform { position: normal * distance, ..slope };
         let limb = world.spawn_unnamed();
-        world.with(limb, place).with(limb, shape.clone()).with(limb, Body::dynamic());
-        physics.sync(&mut world);
-        let sank = depth(&physics, limb).unwrap();
+        world.insert(limb, shape.clone());
+        put(&mut world, &mut physics, limb, place, Body::dynamic());
+        let sank = depth(&world, &physics, limb).unwrap();
+        world.despawn(limb);
         assert!((sank - expected).abs() < 1e-5, "{sank}");
     }
 }
@@ -1319,14 +903,13 @@ fn the_twelfth_tick_is_the_last_one_with_an_allowance() {
     let added = fall.added.unwrap();
     assert_eq!(added.tick, 113);
     assert!((added.over - 20.).abs() < 0.001);
-    assert!(fall.under_5.is_none());
 
     // A watcher that joined halfway through cannot know how far the joint has already returned.
     let mut sample = Sample::new();
     sample.initial(-55.);
     sample.pose(3, -55.);
     let (fall, findings) = sample.finish();
-    assert!(fall.initial.is_none() && fall.first.is_none());
+    assert!(fall.initial.is_none());
     assert_eq!(fall.angle, fall.added);
     assert_eq!(findings[0].ticks, [103; 2]);
 }
@@ -1339,7 +922,7 @@ fn waking_does_not_restore_an_allowance_from_the_original_pose() {
     sample.pose(1, -55.);
     let (fall, findings) = sample.finish();
     assert!(fall.initial.is_none());
-    assert_eq!(fall.first, fall.added);
+    assert_eq!(fall.angle, fall.added);
     assert_eq!(findings[0].fault, "angle");
 }
 
@@ -1391,7 +974,7 @@ fn the_worst_angle_can_be_improving_while_another_joint_gets_worse() {
     sample.pose(1, -34.);
     sample.pose(2, -15.);
     let (fall, findings) = sample.finish();
-    assert!(findings.is_empty());
+    assert!(findings.iter().all(|f| !f.bad));
     let raw = fall.angle.as_ref().unwrap();
     assert_eq!(raw.axis, "twist");
     assert!((raw.initial.unwrap() - 45.).abs() < 0.001);

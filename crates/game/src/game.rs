@@ -1024,9 +1024,6 @@ impl<C> Step<'_, C> {
         self.system(world, "physics");
         self.told.ran.physics = true;
         if self.is_frozen(world) {
-            if let Some(watch) = self.order.dolls.as_deref_mut() {
-                watch.frozen(world, physics);
-            }
             return physics.rest();
         }
         colliders(world, physics, self.base, self.told.active.as_deref(), !self.told.ran.navigate);

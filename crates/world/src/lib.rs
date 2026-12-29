@@ -25,8 +25,7 @@ use column::{AnyColumn, Column};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// A type id is a hash already.
 #[derive(Clone, Copy, Default)]
@@ -58,11 +57,6 @@ struct Slot {
     children: Vec<Entity>,
 }
 
-/// For matching observations of the same live world. Only equality has meaning.
-#[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct ObservationToken(u64);
-
 /// Entities and their components. The order of everything depends only on the entities, never on
 /// memory or threads, so the same steps give the same world on every computer.
 #[derive(Default)]
@@ -83,7 +77,6 @@ pub struct World {
     /// `None` only while [`each`](Self::each) has it.
     columns: Vec<Option<Box<dyn AnyColumn>>>,
     by_type: HashMap<TypeId, usize, BuildHasherDefault<Same>>,
-    observation: OnceLock<ObservationToken>,
 }
 
 impl Clone for World {
@@ -99,7 +92,6 @@ impl Clone for World {
             numbers: self.numbers.clone(),
             columns: self.columns.iter().map(|c| c.as_ref().map(|c| c.copy())).collect(),
             by_type: self.by_type.clone(),
-            observation: OnceLock::new(),
         }
     }
 }
@@ -430,14 +422,6 @@ impl World {
         let (index, item) = self.column::<T>()?.first()?;
         Some((self.at(index)?, item))
     }
-    /// Follow this world across moves and edits. A clone or a restored world gets its own token
-    /// on first observation. Keep it out of simulation, ordering, saves and hashes.
-    #[doc(hidden)]
-    pub fn observation_token(&self) -> ObservationToken {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        *self.observation.get_or_init(|| ObservationToken(NEXT.fetch_add(1, Ordering::Relaxed)))
-    }
-
     /// Another number after every change of a component of this type, so that whoever keeps something knows when it is old.
     /// Two worlds have the same one only if one is a copy of the other and nobody has changed that type since.
     pub fn version<T: Component>(&self) -> u64 {
@@ -484,29 +468,4 @@ impl World {
         }
         place
     }
-}
-
-#[test]
-fn only_an_observer_needs_a_world_token() {
-    use agentengine_reflect::{Reader, Reflect, save, state_hash};
-
-    let mut world = World::new();
-    let body = world.spawn("body");
-    world.with(body, Transform::default());
-    let version = world.version::<Transform>();
-    let bytes = save(&world);
-    let hash = state_hash(&world);
-    assert!(world.observation.get().is_none());
-    let token = world.observation_token();
-    assert_eq!(version, world.version::<Transform>());
-    assert_eq!(hash, state_hash(&world));
-    assert_eq!(bytes, save(&world));
-    for copy in [world.clone(), world.copy_state(&mut Reader::strict()).unwrap()] {
-        assert!(copy.observation.get().is_none());
-        assert_eq!(version, copy.version::<Transform>());
-        assert!(token != copy.observation_token());
-        assert_eq!(hash, state_hash(&copy));
-        assert_eq!(bytes, save(&copy));
-    }
-    assert!(token == world.observation_token());
 }

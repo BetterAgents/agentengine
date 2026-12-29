@@ -123,7 +123,7 @@ pub struct Finding {
     /// `false` for a note: it can be meant like that.
     pub bad: bool,
     /// In a word: `trembles`, `leaps`, `springs`, `snaps`, `quivers`, `slides`, `sinks`, `floats`, `late`, `silent`,
-    /// `unfinished`, `depends on pictures`, `gap`, `angle`, `sank`, `flew`, `broken` or `awake`.
+    /// `unfinished`, `depends on pictures`, `gap`, `angle`, `start`, `sank`, `flew`, `broken` or `awake`.
     pub fault: &'static str,
     /// Whose fault it is.
     pub entity: String,
@@ -223,16 +223,8 @@ pub struct JointAngle {
     pub over: f32,
     /// Degrees already over this same limit at handover, if observed.
     pub initial: Option<f32>,
-    /// Degrees introduced by the fall here. The check judges the full excursion, including the first solve.
+    /// Degrees introduced by the fall here, which is what the check judges. After twelve steps it is all of `over`.
     pub added: f32,
-}
-
-/// When all the sides that started outside their limits first came back below a threshold.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Recovery {
-    pub tick: u64,
-    /// Physics steps since the handover. A frozen tick does not advance the fall.
-    pub steps: u32,
 }
 
 /// One physical fall. Distances are in millimetres and times are simulation ticks or seconds.
@@ -248,15 +240,8 @@ pub struct Fall {
     pub angle: Option<JointAngle>,
     /// What was already outside a limit on the first tick, before the solver ran.
     pub initial: Option<JointAngle>,
-    /// Raw peak on the first physics tick alone, before an excursion has had time to decay.
-    pub first: Option<JointAngle>,
     /// Where the fall added the most, which can be a different joint from the raw peak.
     pub added: Option<JointAngle>,
-    /// Raw peak from the seventh tick of the fall on.
-    pub after_six: Option<JointAngle>,
-    /// First observations below 25 and 5 degrees on all the sides that started outside.
-    pub under_25: Option<Recovery>,
-    pub under_5: Option<Recovery>,
     /// First tick seen lying, and seconds to get there if the transition was seen.
     pub rest_tick: Option<u64>,
     pub rest_s: Option<f64>,

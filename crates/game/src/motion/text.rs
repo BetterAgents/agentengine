@@ -1,5 +1,5 @@
 //! The report for somebody who reads it, and for a program.
-use super::{About, Fall, JointAngle, LimbPeak, Motion, Recovery};
+use super::{About, Fall, JointAngle, LimbPeak, Motion};
 use crate::inspect::round;
 use agentengine_core::Tick;
 use agentengine_reflect::{Value, json};
@@ -353,11 +353,8 @@ pub(super) fn fall_value(fall: &Fall) -> Value {
     json!({
         "entity": fall.name, "ticks": fall.ticks, "steps": fall.steps,
         "gap": fall.gap.as_ref().map(mm), "angle": fall.angle.as_ref().map(angle),
-        "initial": fall.initial.as_ref().map(angle), "first": fall.first.as_ref().map(angle),
+        "initial": fall.initial.as_ref().map(angle),
         "added": fall.added.as_ref().map(angle),
-        "after_six": fall.after_six.as_ref().map(angle),
-        "under_25_tick": fall.under_25.map(|r| r.tick), "under_25_steps": fall.under_25.map(|r| r.steps),
-        "under_5_tick": fall.under_5.map(|r| r.tick), "under_5_steps": fall.under_5.map(|r| r.steps),
         "rest_tick": fall.rest_tick, "rest_s": fall.rest_s.map(|s| round(s, 3)),
         "rest_gap": fall.rest_gap.as_ref().map(mm), "rest_angle": fall.rest_angle.as_ref().map(angle),
         "sank": fall.sank.as_ref().map(mm), "speed": fall.speed.as_ref().map(|p| peak(p, "m_s")),
@@ -396,31 +393,13 @@ fn dolls(falls: &[Fall]) -> Vec<String> {
         worst += &format!(" ({before:.1}° already over, {:.1}° added here)", a.added);
     }
     let mut lines = vec![format!("{what}, worst gap {gap}, worst angle {worst}")];
-    if let Some((f, initial)) = angle(|f| f.initial.as_ref()) {
-        let back = |limit: u32, recovery: Option<Recovery>| match recovery {
-            Some(r) => format!(", below {limit}° on step {} (tick {})", r.steps, r.tick),
-            None => format!(", still waiting to come below {limit}°"),
-        };
-        let first = measured(f.first.as_ref().map(|a| (f, a)));
-        let mut text = format!("handover before solving {}, first step {first}", measured(Some((f, initial))));
-        if initial.over >= 25. {
-            text += &back(25, f.under_25);
-        }
-        if initial.over >= 5. {
-            text += &back(5, f.under_5);
-        }
-        lines.push(text);
-        let added =
-            falls.iter().filter_map(|f| Some((f, f.added.as_ref()?))).max_by(|a, b| a.1.added.total_cmp(&b.1.added));
-        let extra = added.map_or_else(
-            || "0°".into(),
+    if let Some(start) = angle(|f| f.initial.as_ref()) {
+        let added = falls.iter().filter_map(|f| Some((f, f.added.as_ref()?)));
+        let added = added.max_by(|a, b| a.1.added.total_cmp(&b.1.added)).map_or_else(
+            || "nothing".into(),
             |(f, a)| format!("{:.1}° at {} {}, tick {}", a.added, who(f, &a.bone), a.axis, a.tick),
         );
-        let mut text = format!("fall added up to {extra}");
-        if falls.iter().any(|f| f.steps > 6) {
-            text += &format!(", after six steps {}", measured(angle(|f| f.after_six.as_ref())));
-        }
-        lines.push(text);
+        lines.push(format!("the pose at the start {}, the fall added {added}", measured(Some(start))));
     }
     let mut rest = match falls.iter().filter_map(|f| f.rest_s).reduce(f64::max) {
         Some(s) if count == 1 => format!("at rest after {s:.2} s"),

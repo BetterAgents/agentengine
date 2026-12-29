@@ -493,3 +493,126 @@ fn a_joint_that_just_broke_is_unfastened_on_the_next_step() {
     assert_eq!(scene.physics.joint_force(arm), None);
     assert_eq!(save(&scene), save(&other));
 }
+
+/// Two joined limbs that fly at `speed` metres a second.
+fn thrown(speed: Vec3) -> (Scene, Vec<Entity>) {
+    let (mut scene, parts) = chain(2, false);
+    scene.physics.gravity = Vec3::ZERO;
+    for &part in &parts {
+        let body = scene.world.get_mut::<Body>(part).unwrap();
+        (body.velocity, body.damping) = (speed, 0.);
+    }
+    (scene, parts)
+}
+
+fn soft(scene: &Scene, entity: Entity) -> f32 {
+    let state = &scene.physics.state;
+    let handle = scene.physics.link(entity).unwrap().rigid.unwrap();
+    state.bodies[handle].soft_ccd_prediction()
+}
+
+#[test]
+fn only_a_limb_looks_ahead() {
+    let mut scene = Scene::new();
+    let world = &mut scene.world;
+    let mut spawn = |x: f64, fast: Vec3| {
+        let body = world.spawn("body");
+        world.with(body, Transform::at(Vec3::RIGHT * x)).with(body, Collider::ball(0.1));
+        world.insert(body, Body { velocity: fast, ..Body::dynamic() });
+        body
+    };
+    let all = [spawn(0., Vec3::UP * 90.), spawn(2., Vec3::ZERO), spawn(2.5, Vec3::ZERO), spawn(5., Vec3::ZERO)];
+    let hinge = Joint { to: Some(all[1]), kind: JointKind::Ball, ..Joint::default() };
+    world.insert(all[2], hinge);
+    world.with(all[3], Joint::to_world(limb()));
+    scene.step();
+    assert_eq!(all.map(|body| soft(&scene, body) > 0.), [false, false, false, true]);
+}
+
+#[test]
+fn a_blow_cannot_turn_a_limb_far_past_its_twist_in_one_step() {
+    for way in [-1., 1.] {
+        let mut scene = Scene::new();
+        scene.physics.gravity = Vec3::ZERO;
+        let arm = scene.world.spawn("arm");
+        scene.world.with(arm, tuned()).with(arm, Collider::ball(0.1)).with(arm, Joint::to_world(limb()));
+        scene.step();
+        // A free limb would turn half a circle in one step.
+        scene.world.get_mut::<Body>(arm).unwrap().spin = Vec3::UP * (way * 180.);
+        let mut worst = 0f64;
+        for _ in 0..30 {
+            scene.step();
+            let turned = scene.world.get::<Transform>(arm).unwrap().rotation.angle_to(Quat::IDENTITY);
+            worst = worst.max(turned.to_degrees());
+        }
+        assert!(worst < 15., "{worst}° of 10°");
+    }
+}
+
+#[test]
+fn a_fast_limb_hits_the_floor_once_and_in_the_step_that_brings_it_there() {
+    use crate::{Piece, Shape};
+    let half = |x| {
+        let size = Vec3::new(4.5, 1., 9.);
+        Piece { shape: Shape::Box { size }, offset: Vec3::RIGHT * x, rotation: Quat::IDENTITY }
+    };
+    // The solver merges the contacts with a floor of several parts.
+    let parts: Collider = Shape::Compound { parts: vec![half(-2.25), half(2.25)] }.into();
+    for (phase, floors) in
+        (0..16u32).map(|n| (n / 2, if n % 2 == 0 { Collider::cuboid(Vec3::new(9., 1., 9.)) } else { parts.clone() }))
+    {
+        let (mut scene, parts) = thrown(Vec3::DOWN * 20.);
+        let floor = scene.world.spawn("floor");
+        let top = 1. - f64::from(phase) * 0.04;
+        scene.world.with(floor, Transform::at(Vec3::UP * (top - 0.5)));
+        scene.world.insert(floor, floors);
+        let mut hits = Vec::new();
+        for step in 0..30 {
+            scene.step();
+            let place = scene.world.get::<Transform>(parts[1]).unwrap();
+            let gap = place.position.y() - 0.1 * (place.rotation * Vec3::UP).y().abs() - 0.06 - top;
+            let hit: Vec<_> = scene.physics.entered(parts[1]).filter(|touch| touch.b == floor).collect();
+            let touching = scene.physics.touching(parts[1]).iter().any(|touch| touch.b == floor);
+            // The step that would carry it through. It can end a little above the floor again.
+            let due = 2.54 - f64::from(step + 1) / 3. + f64::from(phase) * 0.04 <= 0.;
+            if hits.is_empty() {
+                assert_eq!((hit.len(), touching), (usize::from(due), due), "{phase}: {gap} m on step {step}");
+            }
+            hits.extend(hit);
+        }
+        assert_eq!(hits.len(), 1, "{phase}: {hits:?}");
+        assert!(hits[0].impulse > 5. && hits[0].depth.abs() < 0.05, "{phase}: {hits:?}");
+    }
+}
+
+#[test]
+fn a_limb_that_passes_an_edge_is_neither_heard_nor_turned_aside() {
+    // Up and to the right at 45°, past the upper left edge of a box, with the limbs leaning 30°.
+    // The boxes around them sweep over the edge. The limbs stay 60 mm away from it.
+    let turned = |degrees: f64| Quat::from_axis_angle(-Vec3::FORWARD, degrees.to_radians()) * Vec3::RIGHT;
+    let (way, lean) = (turned(45.), turned(30.));
+    let mut seen = false;
+    for phase in 0..8 {
+        let (mut scene, parts) = thrown(way * 20.);
+        let edge = scene.world.spawn("edge");
+        let at = Transform::at(Vec3::new(0.5, -0.5, 0.));
+        scene.world.with(edge, at).with(edge, Collider::cuboid(Vec3::new(1., 1., 9.)));
+        let middle = turned(135.) * 0.185 - way * (1. + f64::from(phase) * 0.04);
+        for (&part, along) in parts.iter().zip([0.15, -0.15]) {
+            let place = scene.world.get_mut::<Transform>(part).unwrap();
+            (place.position, place.rotation) = (middle + lean * along, Quat::from_vectors(Vec3::UP, lean));
+        }
+        for _ in 0..8 {
+            scene.step();
+            let near = scene.physics.state.narrow.contact_pairs().flat_map(|pair| pair.manifolds());
+            seen |= near.flat_map(|part| &part.points).count() > 0;
+            assert_eq!(scene.physics.events(), []);
+            for &part in &parts {
+                assert!(scene.physics.touching(part).is_empty());
+                let lost = scene.world.get::<Body>(part).unwrap().velocity.distance_to(way * 20.);
+                assert!(lost < 0.01, "{phase}: {lost} m/s");
+            }
+        }
+    }
+    assert!(seen, "the edge was never near, so nothing was tried");
+}

@@ -40,14 +40,6 @@ fn same_place(a: &Joint, b: &Joint) -> bool {
         && axis(&a.kind) == axis(&b.kind)
 }
 
-impl Joint {
-    /// The same request, including a copy of an invalid number. A refused
-    /// joint may contain a NaN, which compares unequal even to itself.
-    pub fn same_request(&self, other: &Self) -> bool {
-        self == other || crate::codec::encode(self) == crate::codec::encode(other)
-    }
-}
-
 impl Physics {
     /// Make, change and remove joints until they are like the components.
     pub(super) fn fasten(&mut self, world: &mut World) -> bool {
@@ -165,7 +157,14 @@ impl Physics {
                 if data.user_data != 0 {
                     data.limits = joint.data.limits;
                 }
-                configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+                configure_limb(
+                    &wanted.kind,
+                    &mut data,
+                    (&mut state.bodies, &mut state.colliders, &mut state.joints),
+                    that,
+                    this,
+                    self.unit,
+                )?;
                 state.joints.get_mut(handle, true).expect("it was just there").data = data;
             }
             return Ok(());
@@ -187,7 +186,14 @@ impl Physics {
         let length = (this_pose * own.translation).distance(that_pose * anchor);
         let mut data = rule(wanted, length)?;
         (data.local_frame1, data.local_frame2) = (far, own);
-        configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+        configure_limb(
+            &wanted.kind,
+            &mut data,
+            (&mut state.bodies, &mut state.colliders, &mut state.joints),
+            that,
+            this,
+            self.unit,
+        )?;
         let previous = link.fastened.take();
         if let Some(old) = previous {
             remove_joint(&mut state.joints, old);
@@ -282,24 +288,11 @@ impl Physics {
         }
     }
 
-    /// Where the solver holds a joint, in the local space of its body and then the other body.
-    /// The offsets include the scale at fastening. For a joint to the world the second point is in world space.
-    /// Return nothing if the solver refused the joint or the requested frames differ.
-    pub fn joint_anchors(&self, entity: Entity, wanted: &Joint) -> Option<(Point, Point)> {
-        let link = self.link(entity)?;
-        if !same_place(link.joint.as_deref()?, wanted) {
-            return None;
-        }
-        let joint = self.state.joints.get(link.held()?)?;
+    /// Where the solver holds a joint: the point on its own body, then that on the other body or in the world.
+    /// The scale at fastening is in them. Nothing if the solver refused the joint.
+    pub fn joint_anchors(&self, entity: Entity) -> Option<(Point, Point)> {
+        let joint = self.state.joints.get(self.link(entity)?.held()?)?;
         Some((outward(joint.data.local_frame2.translation), outward(joint.data.local_frame1.translation)))
-    }
-
-    /// Whether the solver tried this exact joint and could not fasten it.
-    /// An unknown entity or a changed request gives no evidence of refusal.
-    pub fn joint_refused(&self, entity: Entity, wanted: &Joint) -> bool {
-        self.link(entity).is_some_and(|link| {
-            link.fastened.is_none() && link.joint.as_deref().is_some_and(|held| held.same_request(wanted))
-        })
     }
 
     /// How hard the joint of an entity was pulled in the last step, in newtons.

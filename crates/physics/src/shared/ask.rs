@@ -1,9 +1,7 @@
 //! Questions about what is where.
 use super::dim::*;
-use super::events::one_way;
 use super::physics::Physics;
 use super::shape::build;
-use super::walk::{Moving, each_part};
 use super::{Place, Shape};
 use crate::common::Layers;
 use agentengine_reflect::Wall;
@@ -60,8 +58,7 @@ impl Filter {
 pub struct Hit {
     pub entity: Entity,
     pub point: Point,
-    /// Away from what was hit. Rays and casts report zero when starting inside.
-    /// A collider sweep keeps the contact normal even at zero distance.
+    /// Away from what was hit. Zero if it started inside.
     pub normal: Point,
     /// From the start, and 0 inside.
     pub distance: f32,
@@ -272,89 +269,6 @@ impl Physics {
             let normal = if inside { Vector::ZERO } else { hit.normal1 };
             Some(Hit::new(solid, hit.witness1, normal, hit.time_of_impact * motion.length()))
         })
-    }
-
-    // The body may be turned since the solve. Keep the local offset of its collider.
-    fn at_body(&self, entity: Entity, at: Option<&Place>) -> Option<(ColliderHandle, &Solid, Pose)> {
-        let link = self.link(entity)?;
-        let handle = link.collider.as_ref()?.handle?;
-        let source = self.state.colliders.get(handle)?;
-        let from = match at {
-            None => *source.position(),
-            Some(place) if place_is_finite(place) => {
-                let offset =
-                    source.position_wrt_parent().copied().unwrap_or_else(|| link.pose.inv_mul(source.position()));
-                pose_of(place) * offset
-            }
-            Some(_) => return None,
-        };
-        Some((handle, source, from))
-    }
-
-    /// Sweep the collider from a pose of its body in world space. Its shape, scale,
-    /// offset and layers come from the last sync. Skip its own body and let it leave
-    /// a contact or pass up through a one-way platform. The body itself stays put.
-    pub fn sweep(&self, entity: Entity, from: &Place, motion: Point, filter: &Filter) -> Option<Hit> {
-        let (handle, source, from) = self.at_body(entity, Some(from))?;
-        let motion = inward(motion);
-        if !motion.is_finite() || motion == Vector::ZERO {
-            return None;
-        }
-        self.asking(filter, |mut ask| {
-            ask.filter.groups = Some(source.collision_groups());
-            ask.filter.exclude_collider = Some(handle);
-            ask.filter.exclude_rigid_body = source.parent();
-            let moving = Moving { state: &self.state, form: source.shape(), exact_faces: true };
-            let stop =
-                moving.sweep(ask, from, motion, 0.000001 * self.unit, |other, solid, (part, at, form), hit| {
-                    one_way(solid).is_none_or(|up| {
-                        motion.dot(up) <= 0.
-                        && hit.normal.dot(up) > 0.7
-                        // A contact mark can outlive the actual overlap. Only
-                        // waive a surface the body is still passing through.
-                        && (hit.distance >= 0. || !self.passing_through(handle, other, part)
-                            || moving.nearest(at, form, source.position(), 0.).is_none())
-                    })
-                })?;
-            let solid = self.state.colliders.get(stop.solid)?;
-            Some(Hit::new(solid, stop.point, stop.normal, stop.time * motion.length()))
-        })
-    }
-
-    /// Visit the penetrations of a collider at its last step or sync, or at a given body pose
-    /// as in [Self::sweep]. Each overlapping part gives its entity, the direction out and the
-    /// depth. A wall and floor in one compound can both contribute. Use both colliders' layers
-    /// and skip one-way contacts the solver is letting through.
-    pub fn penetrations(
-        &self,
-        entity: Entity,
-        at: Option<&Place>,
-        filter: &Filter,
-        mut visit: impl FnMut(Entity, Point, f32),
-    ) {
-        let Some((handle, source, from)) = self.at_body(entity, at) else { return };
-        let moving = Moving { state: &self.state, form: source.shape(), exact_faces: true };
-        self.asking(filter, |mut ask| {
-            ask.filter.groups = Some(source.collision_groups());
-            ask.filter.exclude_collider = Some(handle);
-            ask.filter.exclude_rigid_body = source.parent();
-            for (other_handle, other) in ask.intersect_aabb_conservative(source.shape().compute_aabb(&from)) {
-                let relative = other.position().inv_mul(&from);
-                let bounds = source.shape().compute_aabb(&relative);
-                each_part(other.position(), other.shape(), &bounds, &mut |index, at, part| {
-                    if let Some(hit) = moving.nearest(at, part, &from, 0.)
-                        && hit.distance < 0.
-                        && one_way(other).is_none_or(|up| {
-                            hit.normal.dot(up) > 0.7
-                                && (!self.passing_through(handle, other_handle, index)
-                                    || moving.nearest(at, part, source.position(), 0.).is_none())
-                        })
-                    {
-                        visit(Entity::from_bits(other.user_data as u64), outward(hit.normal), -hit.distance);
-                    }
-                });
-            }
-        });
     }
 
     /// Everything that a shape is in, sorted by entity.

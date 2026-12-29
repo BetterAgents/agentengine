@@ -26,19 +26,19 @@ pub(super) struct Walker {
 }
 
 /// The place of something that is closest to a character, and in which direction that is away from it.
-pub(super) struct Near {
+struct Near {
     /// Below 0 it is in there.
-    pub distance: f32,
-    pub point: Vector,
-    pub normal: Vector,
+    distance: f32,
+    point: Vector,
+    normal: Vector,
 }
 
 /// What a cast has hit, after which part of the way.
-pub(super) struct Stop {
-    pub time: f32,
-    pub solid: ColliderHandle,
-    pub point: Vector,
-    pub normal: Vector,
+struct Stop {
+    time: f32,
+    solid: ColliderHandle,
+    point: Vector,
+    normal: Vector,
 }
 
 /// One character on its way through one step.
@@ -81,118 +81,13 @@ fn along(motion: Vector, normal: Vector, up: Vector) -> Vector {
 }
 
 /// The simple shapes of a thing that come near the box, which is seen from there.
-pub(super) fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(u32, &Pose, &dyn Form)) {
-    let Some(parts) = form.as_composite_shape() else { return look(0, at, form) };
+fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose, &dyn Form)) {
+    let Some(parts) = form.as_composite_shape() else { return look(at, form) };
     for part in parts.bvh().leaves(|node| node.aabb().intersects(near)) {
         parts.map_part_at(part, &mut |within, form, _| match within {
-            Some(within) => look(part, &(at * *within), form),
-            None => look(part, at, form),
+            Some(within) => look(&(at * *within), form),
+            None => look(at, form),
         });
-    }
-}
-
-/// Queries shared by characters and by corrections to poses after a step.
-pub(super) struct Moving<'a> {
-    pub state: &'a State,
-    pub form: &'a dyn Form,
-    pub exact_faces: bool,
-}
-
-impl Moving<'_> {
-    /// A precise sweep, even beside large things. It only asks how far away each one is: between two convex
-    /// things that do not touch there is a plane. Whoever stays on the own side of it hits nothing, and up to it nobody
-    /// has to look at anything else.
-    pub fn sweep(
-        &self,
-        ask: QueryPipeline,
-        from: Pose,
-        motion: Vector,
-        gap: f32,
-        accepts: impl Fn(ColliderHandle, &Solid, (u32, &Pose, &dyn Form), &Near) -> bool,
-    ) -> Option<Stop> {
-        let reach = motion.length() + 2. * gap;
-        let meets = |at: &Pose, form: &dyn Form| {
-            let mut time = 0.;
-            for turn in 1.. {
-                let there = Pose { translation: from.translation + motion * time, ..from };
-                // Without one it is farther away than all that is left of the way.
-                let near = self.nearest(at, form, &there, reach)?;
-                let into = -motion.dot(near.normal);
-                if into <= 0. || near.distance - into * (1. - time) > 0.75 * gap {
-                    break;
-                }
-                let free = near.distance - gap;
-                if free <= 0.02 * gap || turn == 20 {
-                    return Some((time, near));
-                }
-                time = (time + free / into).min(1.);
-            }
-            None
-        };
-
-        let mut first: Option<Stop> = None;
-        let bounds = self.form.compute_aabb(&from).loosened(reach);
-        for (solid, thing) in ask.intersect_aabb_conservative(bounds) {
-            let bounds = self.form.compute_aabb(&thing.position().inv_mul(&from)).loosened(reach);
-            each_part(thing.position(), thing.shape(), &bounds, &mut |part, at, form| {
-                if let Some((time, near)) = meets(at, form)
-                    && accepts(solid, thing, (part, at, form), &near)
-                    && first.as_ref().is_none_or(|first| time < first.time)
-                {
-                    first = Some(Stop { time, solid, point: near.point, normal: near.normal });
-                }
-            });
-        }
-        first
-    }
-
-    // The closest face gives the exact clearance of a capsule when its
-    // leading cap projects onto that face. At an edge use the ordinary
-    // shape query below. Never count the cut side of a shortened box.
-    fn on_face(&self, at: &Pose, cuboid: &Cuboid, from: &Pose) -> Option<Near> {
-        let capsule = self.form.as_capsule()?;
-        let pose = at.inv_mul(from);
-        let (a, b) = (pose * capsule.segment.a, pose * capsule.segment.b);
-        let half = cuboid.half_extents;
-        let low = a.min(b);
-        let high = a.max(b);
-        let gaps = low.max(-high) - half;
-        let gap = gaps.max_element();
-        let axis = gaps.to_array().iter().position(|&d| d == gap)?;
-        let mut normal = Vector::ZERO;
-        normal[axis] = if low[axis] >= -high[axis] { 1. } else { -1. };
-        let mut point = if (a - b).dot(normal) <= 0. { a } else { b };
-        point[axis] = normal[axis] * half[axis];
-        if (point.abs() - half).max_element() > 0. {
-            return None;
-        }
-        Some(Near { point: *at * point, normal: at.rotation * normal, distance: gap - capsule.radius })
-    }
-
-    /// How far it is from a simple shape, if not farther than this. Of a large box it only looks at the part around it,
-    /// because Rapier is wrong by centimetres beside one of a kilometre.
-    pub fn nearest(&self, at: &Pose, form: &dyn Form, from: &Pose, within: f32) -> Option<Near> {
-        let dispatcher = self.state.narrow.query_dispatcher();
-        let contact = |at: &Pose, form: &dyn Form| {
-            let contact = dispatcher.contact(&at.inv_mul(from), form, self.form, within).ok()??;
-            let normal = at.rotation * contact.normal1;
-            Some(Near { distance: contact.dist, point: *at * contact.point1, normal })
-        };
-        let Some(cuboid) = form.as_cuboid() else { return contact(at, form) };
-        if self.exact_faces
-            && let Some(found) = self.on_face(at, cuboid, from)
-        {
-            return (found.distance <= within).then_some(found);
-        }
-        let room = 2. * (self.form.compute_local_bounding_sphere().radius + within);
-        let (middle, half) = (at.inverse_transform_point(from.translation), cuboid.half_extents);
-        let part = |way: f32| (middle + Vector::splat(way * room)).max(-half).min(half);
-        let (low, high) = (part(-1.), part(1.));
-        let part = Cuboid::new((high - low) / 2.);
-        (part.half_extents.min_element() > 0.).then(|| {
-            let at = Pose { translation: *at * ((low + high) / 2.), ..*at };
-            contact(&at, &part)
-        })?
     }
 }
 
@@ -304,19 +199,74 @@ impl Way<'_> {
         Some(Stop { time: hit.time_of_impact, solid, point: hit.witness1, normal: hit.normal1 })
     }
 
+    /// The same, slower and more exact beside large things. It only asks how far away each one is: between two convex
+    /// things that do not touch there is a plane. Whoever stays on the own side of it hits nothing, and up to it nobody
+    /// has to look at anything else.
     fn look_closely(&self, motion: Vector, fits: &dyn Fn(ColliderHandle, &Solid) -> bool) -> Option<Stop> {
-        let moving = Moving { state: self.state, form: self.form, exact_faces: false };
-        self.ask(fits, |ask| moving.sweep(ask, self.pose * self.offset, motion, self.gap, |_, _, _, _| true))
+        let from = self.pose * self.offset;
+        let reach = motion.length() + 2. * self.gap;
+        let meets = |at: &Pose, form: &dyn Form| {
+            let mut time = 0.;
+            for turn in 1.. {
+                let there = Pose { translation: from.translation + motion * time, ..from };
+                // Without one it is farther away than all that is left of the way.
+                let near = self.nearest(at, form, &there, reach)?;
+                let into = -motion.dot(near.normal);
+                if into <= 0. || near.distance - into * (1. - time) > 0.75 * self.gap {
+                    break;
+                }
+                let free = near.distance - self.gap;
+                if free <= 0.02 * self.gap || turn == 20 {
+                    return Some((time, near));
+                }
+                time = (time + free / into).min(1.);
+            }
+            None
+        };
+        self.ask(fits, |ask| {
+            let mut first: Option<Stop> = None;
+            let bounds = self.form.compute_aabb(&from).loosened(reach);
+            for (solid, thing) in ask.intersect_aabb_conservative(bounds) {
+                let bounds = self.form.compute_aabb(&thing.position().inv_mul(&from)).loosened(reach);
+                each_part(thing.position(), thing.shape(), &bounds, &mut |at, form| {
+                    if let Some((time, Near { point, normal, .. })) = meets(at, form)
+                        && first.as_ref().is_none_or(|first| time < first.time)
+                    {
+                        first = Some(Stop { time, solid, point, normal });
+                    }
+                });
+            }
+            first
+        })
     }
 
+    /// How far it is from a simple shape, if not farther than this. Of a large box it only looks at the part around it,
+    /// because Rapier is wrong by centimetres beside one of a kilometre.
+    fn nearest(&self, at: &Pose, form: &dyn Form, from: &Pose, within: f32) -> Option<Near> {
+        let dispatcher = self.state.narrow.query_dispatcher();
+        let contact = |at: &Pose, form: &dyn Form| {
+            let contact = dispatcher.contact(&at.inv_mul(from), form, self.form, within).ok()??;
+            let normal = at.rotation * contact.normal1;
+            Some(Near { distance: contact.dist, point: *at * contact.point1, normal })
+        };
+        let Some(cuboid) = form.as_cuboid() else { return contact(at, form) };
+        let room = 2. * (self.form.compute_local_bounding_sphere().radius + within);
+        let (middle, half) = (at.inverse_transform_point(from.translation), cuboid.half_extents);
+        let part = |way: f32| (middle + Vector::splat(way * room)).max(-half).min(half);
+        let (low, high) = (part(-1.), part(1.));
+        let part = Cuboid::new((high - low) / 2.);
+        (part.half_extents.min_element() > 0.).then(|| {
+            let at = Pose { translation: *at * ((low + high) / 2.), ..*at };
+            contact(&at, &part)
+        })?
+    }
     /// How far it is from something, and in which direction that is away from it.
     fn distance(&self, solid: ColliderHandle, within: f32) -> Option<(f32, Vector)> {
         let (solid, from) = (self.solid(solid)?, self.pose * self.offset);
         let bounds = self.form.compute_aabb(&solid.position().inv_mul(&from)).loosened(within);
         let mut found: Option<(f32, Vector)> = None;
-        each_part(solid.position(), solid.shape(), &bounds, &mut |_, at, form| {
-            if let Some(near) =
-                (Moving { state: self.state, form: self.form, exact_faces: false }).nearest(at, form, &from, within)
+        each_part(solid.position(), solid.shape(), &bounds, &mut |at, form| {
+            if let Some(near) = self.nearest(at, form, &from, within)
                 && found.is_none_or(|(distance, _)| near.distance < distance)
             {
                 found = Some((near.distance, near.normal));

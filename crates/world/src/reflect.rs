@@ -285,7 +285,6 @@ impl Reflect for World {
             names: self.names.clone(),
             numbers: self.numbers.clone(),
             by_type: self.by_type.clone(),
-            observation: Default::default(),
         })
     }
 

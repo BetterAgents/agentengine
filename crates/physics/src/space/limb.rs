@@ -4,8 +4,9 @@ use super::dim::*;
 use crate::common::{Refusal, refuse};
 use agentengine_core::{Quat, math::real};
 
-// Rapier cannot drive coupled axes. The angular motors have their own
-// joints. Keep their two handles in the main joint's saved user data.
+// Rapier cannot drive coupled axes, and it limits a twist about the axis of the
+// parent alone. So the twist and the tone have their own joints. Keep their two
+// handles in the main joint's saved user data.
 fn pack(handle: ImpulseJointHandle) -> u128 {
     let (index, generation) = handle.into_raw_parts();
     u128::from(index) | u128::from(generation) << 32
@@ -29,9 +30,10 @@ pub(super) fn remove_joint(joints: &mut ImpulseJointSet, handle: ImpulseJointHan
 pub(super) fn configure_limb(
     kind: &JointKind,
     data: &mut GenericJoint,
-    joints: &mut ImpulseJointSet,
+    (bodies, colliders, joints): (&mut RigidBodySet, &mut ColliderSet, &mut ImpulseJointSet),
     parent: RigidBodyHandle,
     child: RigidBodyHandle,
+    metre: f32,
 ) -> Result<(), Refusal> {
     let JointKind::Limb { middle, swing, twist: [low, high], aim, tone: [stiffness, damping], .. } = *kind else {
         return Ok(());
@@ -51,6 +53,19 @@ pub(super) fn configure_limb(
     }
     if ![stiffness, damping].iter().all(|n| n.is_finite() && *n >= 0.) {
         return refuse("the tone of its limb is invalid", "give nonnegative stiffness and damping, or [0, 0]");
+    }
+
+    // Rapier moves a fast body back alone after the solve when it would enter
+    // scenery, which pulls the joints of a limb apart. Contacts that look a step
+    // ahead let the solver stop it together with its neighbours instead.
+    for limb in [parent, child] {
+        if bodies.get(limb).is_some_and(|body| body.is_dynamic() && body.soft_ccd_prediction() != metre) {
+            bodies[limb].set_soft_ccd_prediction(metre);
+            for &solid in bodies[limb].colliders() {
+                let solid = &mut colliders[solid];
+                solid.set_active_hooks(solid.active_hooks() | ActiveHooks::MODIFY_SOLVER_CONTACTS);
+            }
+        }
     }
 
     data.local_frame1.rotation = turn_inward(middle) * data.local_frame2.rotation;
@@ -97,27 +112,28 @@ pub(super) fn steer_limb(
     let b = child.rotation() * joint.data.local_frame2.rotation;
     let rel = a.inverse() * b;
     let rel = if rel.w < 0. { -rel } else { rel };
-    let angle = 2. * real::atan2f(rel.x, rel.w);
-    let over = angle - angle.clamp(low.to_radians(), high.to_radians());
-    let [twist, _] = helpers(&joint.data);
-    if over == 0. {
-        if joints.get(twist).is_some_and(|j| !j.data.motor_axes.is_empty())
-            && let Some(motor) = joints.get_mut(twist, false)
-        {
-            motor.data.motor_axes = JointAxesMask::empty();
-        }
-        return;
-    }
+    let turned = 2. * real::atan2f(rel.x, rel.w);
     // The twist acts halfway between the two axes. The parent axis alone
-    // gives the wrong sign once the limb swings past a right angle.
+    // gives the wrong sign once the limb swings past a right angle. With
+    // both frames on that axis Rapier holds the limit in every substep, so
+    // a blow cannot turn a limb far past it within one step. The motor brings
+    // back one that starts outside, twice as fast as the limit would.
     let (x, y) = (a * Vector::X, b * Vector::X);
-    let axis = (x + y).normalize_or(x);
-    if let Some(motor) = joints.get_mut(twist, false) {
-        let drive = &mut motor.data;
-        drive.local_frame1.rotation = parent.rotation().inverse() * facing(axis);
-        drive.set_motor_model(JointAxis::AngX, MotorModel::AccelerationBased);
-        drive.set_motor_velocity(JointAxis::AngX, -15. * over.clamp(-0.4, 0.4), 1e6);
-        drive.set_motor_max_force(JointAxis::AngX, 200.);
+    let halfway = facing((x + y).normalize_or(x));
+    let [twist, _] = helpers(&joint.data);
+    if let Some(joint) = joints.get_mut(twist, false) {
+        let hold = &mut joint.data;
+        let range = [low.to_radians(), high.to_radians()];
+        hold.local_frame1.rotation = parent.rotation().inverse() * halfway;
+        hold.local_frame2.rotation = child.rotation().inverse() * halfway * Rotation::from_rotation_x(turned);
+        hold.set_limits(JointAxis::AngX, range);
+        hold.motor_axes = JointAxesMask::empty();
+        let over = turned - turned.clamp(range[0], range[1]);
+        if over != 0. {
+            hold.set_motor_model(JointAxis::AngX, MotorModel::AccelerationBased);
+            hold.set_motor_velocity(JointAxis::AngX, -15. * over.clamp(-0.4, 0.4), 1e6);
+            hold.set_motor_max_force(JointAxis::AngX, 200.);
+        }
     }
 }
 
