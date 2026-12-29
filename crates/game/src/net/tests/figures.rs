@@ -1,23 +1,22 @@
 use super::*;
 use agentengine_animation::Animator;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Default, Reflect, Component)]
-struct Walker;
+struct Member;
 message! {
     #[derive(Clone, Default, PartialEq, Reflect, Component)]
     struct Legs { at: [f32; 3], rise: f32, yaw: f32, speed: f32, ground: bool }
 }
 message! { #[derive(Clone, Default, PartialEq, Reflect)] struct Keys { speed: i8, turn: i8, jump: bool, act: u8 } }
 
-/// Up to 4.2 metres per second, with jumps of a second and hops of a third of one.
+/// Up to 4.2 metres per second, and jumps of a second.
 fn stride(legs: &mut Legs, keys: &Keys, _: Tick) {
     let wanted = f32::from(keys.speed) * 1.4;
     legs.speed += (wanted - legs.speed).clamp(-0.2, 0.2);
     legs.yaw += f32::from(keys.turn) * 0.03;
     legs.rise = match keys {
         Keys { jump: true, .. } if legs.ground => 4.9,
-        Keys { act: HOP, .. } if legs.ground => 1.5,
         _ => legs.rise - 9.8 / 60.,
     };
     let way = Quat::from_axis_angle(Vec3::UP, legs.yaw.into()) * Vec3::FORWARD;
@@ -34,7 +33,6 @@ fn place(legs: &Legs) -> Transform {
 const WAVE: u8 = 1;
 const STUMBLE: u8 = 2;
 const BLOCK: u8 = 3;
-const HOP: u8 = 4;
 const BUSY: u8 = 10;
 
 /// A graph that asks for everything: what the engine tells, and `block`, which only the host knows.
@@ -104,14 +102,14 @@ impl Game for Party {
     const NAME: &str = "party";
     type Command = (PeerId, Keys);
     fn types(types: &mut Types) {
-        types.add::<Walker>().add::<Legs>().add::<Owner>();
+        types.add::<Member>().add::<Legs>().add::<Owner>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
         for number in 1..=3 + BUSY {
             let legs = Legs { at: [f32::from(number) * 2., 0., 0.], ground: true, ..Legs::default() };
             let who = start.spawn(&mut world, "walker", &format!("walker-{number}"), ())?;
-            world.with(who, Walker).with(who, place(&legs)).with(who, legs);
+            world.with(who, Member).with(who, place(&legs)).with(who, legs);
             if number <= 3 {
                 world.insert(who, Owner(number.into()));
             }
@@ -126,7 +124,7 @@ impl Game for Party {
     }
     fn step(&mut self, step: &mut Step<Self::Command>) {
         for (peer, keys) in step.commands {
-            let who = self.of(*peer);
+            let Some((who, _)) = self.world.all::<Owner>().find(|(_, owner)| owner.0 == *peer) else { continue };
             stride(self.world.get_mut(who).unwrap(), keys, step.tick);
             let Some(animator) = self.world.get_mut::<Animator>(who) else { continue };
             if animator.graph == "all" {
@@ -157,15 +155,15 @@ impl Multiplayer for Party {
     type Input = Keys;
     type View = ();
     fn network(plan: &mut Plan<Self>) {
-        plan.prefab::<Walker>("walker").sample::<Transform>();
-        plan.predict::<Walker, Legs>(stride, place);
+        plan.prefab::<Member>("walker").sample::<Transform>();
+        plan.predict::<Member, Legs>(stride, place);
     }
     fn replica(start: &mut Start, _: PeerId) -> Result<Self> {
         Ok(Self { world: start.world(), clips: Clips::Leaves, busy: false })
     }
     fn input(&self, _: PeerId, c: &Controls) -> Keys {
         let on = |key| i8::from(c.held(key));
-        let act = [(c.pressed("e"), WAVE), (c.pressed("h"), STUMBLE), (c.held("g"), BLOCK), (c.pressed("k"), HOP)];
+        let act = [(c.pressed("e"), WAVE), (c.pressed("h"), STUMBLE), (c.held("g"), BLOCK)];
         let act = act.iter().find(|(on, _)| *on).map_or(0, |(_, act)| *act);
         Keys { speed: on("w") + 2 * on("shift"), turn: on("a") - on("d"), jump: c.pressed("space"), act }
     }
@@ -253,8 +251,10 @@ fn a_guest_sees_another_player_stand_walk_jump_and_wave() -> Result {
     };
     assert_eq!(current(&room, 1)?.unwrap().0, "ground");
     assert_eq!(current(&room, 3)?.expect("it stands in the rest pose").0, "ground");
-    let mut host = BTreeMap::new();
-    let (mut seen, mut worst) = (BTreeSet::new(), 0_f64);
+    let mut speeds = BTreeMap::new();
+    // What it does, and since which tick, on the host and on the guest.
+    let mut done: [Vec<(String, bool, u64)>; 2] = Default::default();
+    let mut worst = 0_f64;
     for tick in 0..420 {
         match tick {
             0 => room.net.hold(2, "w")?,
@@ -264,34 +264,46 @@ fn a_guest_sees_another_player_stand_walk_jump_and_wave() -> Result {
             _ => &mut room.net,
         };
         room.net.step(1)?;
-        let wave = |animator: &Animator| animator.layers.get("chest").is_some_and(|track| track.state == "wave");
-        let animator = room.animator(1, 2)?;
-        host.insert(room.net.tick().0, (animator.state.clone(), animator.parameters["speed"].number(), wave(animator)));
-        let animator = room.animator(3, 2)?;
-        let Some((state, speed, waves)) = host.get(&room.shown(3)?) else { continue };
-        assert_eq!((&animator.state, wave(animator)), (state, *waves), "at {tick}");
-        seen.insert((state.clone(), *waves));
-        if *speed > 1.39 && (150..190).contains(&tick) || (60..100).contains(&tick) {
-            worst = worst.max((animator.parameters["speed"].number() / speed - 1.).abs());
+        let times = [room.net.tick().0, room.shown(3)?];
+        for (peer, (done, now)) in [1, 3].into_iter().zip(done.iter_mut().zip(times)) {
+            let animator = room.animator(peer, 2)?;
+            let (state, waves) = (&animator.state, animator.does("wave"));
+            if done.last().is_none_or(|last| (&last.0, last.1) != (state, waves)) {
+                done.push((state.clone(), waves, now));
+            }
+        }
+        let speed = |peer| -> Result<_> { Ok(room.animator(peer, 2)?.parameters["speed"].number()) };
+        speeds.insert(times[0], speed(1)?);
+        if (60..115).contains(&tick) || (160..420).contains(&tick) {
+            worst = worst.max((speed(3)? / speeds[&times[1]] - 1.).abs());
         }
     }
-    let all = [("fall", false), ("ground", false), ("ground", true), ("jump", false)];
-    assert_eq!(seen.iter().map(|(state, waves)| (state.as_str(), *waves)).collect::<Vec<_>>(), all);
-    eprintln!("the speed is {:.2} % off at worst", worst * 100.);
+    let seen = |done: &[(String, bool, u64)]| done.iter().map(|(state, waves, _)| (state.clone(), *waves)).collect();
+    let [host, guest]: [Vec<_>; 2] = [seen(&done[0]), seen(&done[1])];
+    let all = [("ground", false), ("jump", false), ("fall", false), ("ground", false), ("ground", true)];
+    assert_eq!(host[..5], all.map(|(state, waves)| (state.to_owned(), waves)));
+    assert_eq!(host, guest);
+    let late = done[0].iter().zip(&done[1]).skip(1).map(|(host, guest)| guest.2.abs_diff(host.2));
+    let late: Vec<_> = late.collect();
+    eprintln!("the speed is {:.2} % off at worst, and the changes come {late:?} ticks late", worst * 100.);
     assert!(worst < 0.05, "{worst}");
+    assert!(late.iter().all(|&late| late <= 6), "{late:?}");
     room.net.check()
 }
 
-/// Metres that the lower foot slides over the ground in each step.
+/// Metres that a foot slides over the ground each time it stands there.
 fn slides(path: &[[Vec3; 2]]) -> f64 {
-    let (mut way, mut steps, mut last) = (0., 0, 2);
-    for pair in path.windows(2) {
-        let low = usize::from(pair[1][1].y < pair[1][0].y);
-        steps += usize::from(low != last);
-        last = low;
-        let step = pair[1][low] - pair[0][low];
-        way += f64::from(step.x.hypot(step.z));
+    let (mut way, mut steps) = (0., 0);
+    for foot in [0, 1] {
+        let least = path.iter().map(|feet| feet[foot].y).fold(f32::MAX, f32::min);
+        let stands = |feet: &[Vec3; 2]| feet[foot].y < least + 0.01;
+        for pair in path.windows(2).filter(|pair| stands(&pair[1])) {
+            steps += usize::from(!stands(&pair[0]));
+            let step = pair[1][foot] - pair[0][foot];
+            way += if stands(&pair[0]) { f64::from(step.x.hypot(step.z)) } else { 0. };
+        }
     }
+    assert!(steps > 10);
     way / steps as f64
 }
 
@@ -321,25 +333,11 @@ fn feet_slide_no_more_than_on_the_host() -> Result {
 }
 
 #[test]
-fn the_own_figure_runs_and_jumps_at_once_and_waves_after_the_host() -> Result {
+fn the_own_figure_runs_at_once_and_waves_after_the_host() -> Result {
     let mut room = Room::new(PERSON, 2, Conditions { delay_ms: 100, ..Default::default() })?;
     room.net.step(60)?.hold(2, "w")?.step(8)?;
     assert!(room.animator(2, 2)?.parameters["speed"].number() > 1.);
     assert_eq!(room.animator(1, 2)?.parameters["speed"].number(), 0.);
-    // Each state once and in its order, though the host shows them all again later.
-    for (key, all) in [("space", &["ground", "jump", "fall", "ground"][..]), ("k", &["ground", "jump", "ground"])] {
-        let mut states = vec![room.animator(2, 2)?.state.clone()];
-        room.net.press(2, key)?;
-        for tick in 0..150 {
-            room.net.step(1)?;
-            let animator = room.animator(2, 2)?;
-            if states.last() != Some(&animator.state) {
-                assert!(states.len() > 1 || tick < 4);
-                states.push(animator.state.clone());
-            }
-        }
-        assert_eq!(states, all);
-    }
     for key in ["e", "h"] {
         let waves = |room: &Room| -> Result<_> {
             let animator = room.animator(2, 2)?;
@@ -398,8 +396,9 @@ fn a_game_that_moves_the_clips_does_so_alone_until_it_stops() -> Result {
         Ok(())
     };
     let told = |room: &mut Room| -> Result<_> {
-        let seen = room.net.player(3)?.inspect()?;
-        let one = seen["figures"].as_array().unwrap().iter().find(|one| one["entity"] == "walker-2").cloned();
+        let guest = room.net.player(3)?;
+        let (seen, label) = (guest.inspect()?, guest.game().world.label(guest.game().of(2)));
+        let one = seen["figures"].as_array().unwrap().iter().find(|one| one["entity"] == label.as_str());
         Ok(one.unwrap()["clips_moved_by"].as_str().unwrap().to_owned())
     };
     room.net.hold(2, "w")?.step(40)?;
@@ -446,4 +445,236 @@ fn figures_that_jump_and_turn_all_the_time_cost_little() -> Result {
     eprintln!("in 10 seconds {busy:?} bytes of datagrams and reliable ones, still {still:?}");
     assert_eq!(busy[0].0, busy[1].0);
     Ok(())
+}
+
+/// A change that has no space waits, counts, and comes as what is true then.
+#[test]
+fn what_a_figure_does_waits_for_space_like_every_other_change() -> Result {
+    let mut room = Room::new(PERSON, 3, Conditions::default())?;
+    room.net.step(30)?.narrow(3, Some((0, 10)))?.press(2, "space")?.step(20)?;
+    assert_eq!(room.animator(1, 2)?.state, "jump");
+    assert_eq!((room.net.stats(3)?.waiting_roots, room.net.stats(2)?.waiting_roots), (1, 0));
+    assert_eq!(room.animator(3, 2)?.state, "ground");
+    room.net.narrow(3, None)?.step(1)?;
+    assert_eq!(room.net.stats(3)?.waiting_roots, 0);
+    room.net.step(8)?;
+    let time = |peer| room.animator(peer, 2).unwrap().current().map(|now| (now.state.clone(), now.time)).unwrap();
+    let [host, guest] = [time(1), time(3)];
+    // As far as on the host at the tick that the guest shows, not from the start.
+    assert!(host.0 == "jump" && guest.0 == "jump" && (0.05..0.15).contains(&(host.1 - guest.1)), "{host:?} {guest:?}");
+    // One that lands in the meantime has nothing to tell.
+    room.net.step(60)?.narrow(3, Some((0, 10)))?.press(2, "space")?.step(90)?;
+    assert_eq!(room.net.stats(3)?.waiting_roots, 0);
+    room.net.check()
+}
+
+/// Characters of the engine with physics, which also tells their graphs.
+#[cfg(feature = "physics")]
+mod hill {
+    use super::*;
+    use crate::physics::{Character, Collider, Physics};
+
+    /// How many run up and down the stairs. No player has them.
+    const RUN: usize = 10;
+
+    #[derive(Clone, Reflect)]
+    struct Hill {
+        world: World,
+        physics: Physics,
+    }
+
+    /// Steps of 18 centimetres up to a height of 3.6 metres, and down again.
+    fn stairs(world: &mut World) {
+        let floor = world.spawn("floor");
+        world.with(floor, Transform::at(Vec3::DOWN * 0.5)).with(floor, Collider::cuboid(Vec3::new(80., 1., 80.)));
+        for step in 0..40 {
+            let high = (20 - (step - 20_i32).abs()) as f32 * 0.18;
+            if high > 0. {
+                let part = world.spawn("step");
+                let place = Vec3::new(20., 0.5 * high, -4. - 0.3 * step as f32);
+                world.with(part, Transform::at(place)).with(part, Collider::cuboid(Vec3::new(40., high, 0.3)));
+            }
+        }
+    }
+    fn drive(character: &mut Character, keys: &Keys, _: Tick) {
+        character.walk = Vec3::FORWARD * (f64::from(keys.speed) * 1.4);
+        character.jump = match keys {
+            Keys { jump: true, .. } => 5.,
+            Keys { act: STUMBLE, .. } => 1.6,
+            _ => 0.,
+        };
+        character.crouch = (keys.act == BLOCK).then_some(1.);
+    }
+
+    impl Game for Hill {
+        const NAME: &str = "hill";
+        type Command = (PeerId, Keys);
+        fn types(types: &mut Types) {
+            types.add::<Member>().add::<Owner>();
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            let mut world = start.world();
+            stairs(&mut world);
+            for number in 0..=RUN {
+                let place = if number == 0 { Vec3::LEFT * 5. } else { Vec3::RIGHT * (2. * number as f64) };
+                let who = start.spawn(&mut world, "walker", "", place + Vec3::UP * 0.02)?;
+                world.with(who, Member).with(who, Character::default());
+                // They walk through each other. Who can be pushed by another is not predicted.
+                let body = Collider { offset: Vec3::UP * 0.9, layers: "member".into(), ..Collider::capsule(0.3, 1.8) };
+                world.with(who, body.hitting("!member"));
+                if number == 0 {
+                    world.insert(who, Owner(2));
+                }
+            }
+            let mut physics = Physics::new();
+            physics.sync(&mut world);
+            Ok(Self { world, physics })
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.world)
+        }
+        fn step(&mut self, step: &mut Step<Self::Command>) {
+            let keys = step.commands.iter().find(|(peer, _)| *peer == 2).map(|(_, keys)| keys.clone());
+            let all: Vec<_> = self
+                .world
+                .all::<Transform>()
+                .filter(|(who, _)| self.world.has::<Member>(*who))
+                .map(|(e, t)| (e, *t))
+                .collect();
+            for (who, place) in all {
+                let owned = self.world.has::<Owner>(who);
+                let character = self.world.get_mut::<Character>(who).unwrap();
+                if owned {
+                    drive(character, &keys.clone().unwrap_or_default(), step.tick);
+                } else if place.position.z < -18. || character.walk.z == 0. && place.position.z < -10. {
+                    character.walk = Vec3::BACK * 4.;
+                } else if place.position.z > -1. {
+                    character.walk = Vec3::FORWARD * 4.;
+                }
+                // A body looks where it walks.
+                let turn = if character.walk.z > 0. { std::f64::consts::PI } else { 0. };
+                self.world.get_mut::<Transform>(who).unwrap().rotation = Quat::from_axis_angle(Vec3::UP, turn);
+            }
+            step.physics(&mut self.world, &mut self.physics);
+        }
+    }
+    impl Multiplayer for Hill {
+        type Input = Keys;
+        type View = ();
+        fn network(plan: &mut Plan<Self>) {
+            plan.prefab::<Member>("walker").sample::<Transform>();
+            plan.character::<Member>(|game| &game.physics, drive);
+        }
+        fn replica(start: &mut Start, _: PeerId) -> Result<Self> {
+            let mut world = start.world();
+            stairs(&mut world);
+            Ok(Self { world, physics: Physics::new() })
+        }
+        fn input(&self, _: PeerId, c: &Controls) -> Keys {
+            let act =
+                [(c.pressed("h"), STUMBLE), (c.held("g"), BLOCK)].iter().find(|(on, _)| *on).map_or(0, |(_, a)| *a);
+            Keys { speed: i8::from(c.held("w")), turn: 0, jump: c.pressed("space"), act }
+        }
+        fn command(peer: PeerId, keys: Keys) -> Self::Command {
+            (peer, keys)
+        }
+        fn view_for(&self, _: PeerId) {}
+        fn apply(&mut self, _: PeerId, _: ()) -> Result {
+            Ok(())
+        }
+    }
+
+    fn room(animator: &str, players: usize, link: Conditions) -> Result<(tempfile::TempDir, NetPlay<Hill>)> {
+        let dir = folder(animator)?;
+        let network = Network { to_host: link, to_guest: link, lead: None };
+        let room = NetPlay::from_play(Play::<Hill>::in_folder(dir.path(), 7, None)?, players, network)?;
+        Ok((dir, room))
+    }
+    fn of(room: &NetPlay<Hill>, peer: PeerId) -> Result<&Animator> {
+        let world = &room.peer(peer)?.game().world;
+        Ok(world.get(world.first::<Owner>().unwrap().0).unwrap())
+    }
+
+    /// Its ground comes from the character that this guest predicts. The host shows the same later, and that is no news.
+    #[test]
+    fn the_own_character_jumps_at_once_and_only_once() -> Result {
+        let (_dir, mut room) = room(PERSON, 3, Conditions { delay_ms: 100, ..Default::default() })?;
+        room.step(60)?.hold(2, "w")?.step(8)?;
+        let (speed, stats) = (of(&room, 2)?.parameters["speed"].number(), room.stats(2)?);
+        assert!(speed > 0.5, "{speed} {} {:?}", stats.unsupported, stats.prediction);
+        for (key, all) in [("space", &["ground", "jump", "fall", "ground"][..]), ("h", &["ground", "jump", "ground"])] {
+            let mut states = vec![of(&room, 2)?.state.clone()];
+            room.press(2, key)?;
+            for tick in 0..150 {
+                room.step(1)?;
+                let now = &of(&room, 2)?.state;
+                if states.last() != Some(now) {
+                    assert!(states.len() > 1 || tick < 4, "{key} after {tick} ticks");
+                    states.push(now.clone());
+                }
+            }
+            assert_eq!(states, all, "{key}");
+        }
+        room.check()
+    }
+
+    #[test]
+    fn a_guest_sees_another_player_crouch() -> Result {
+        let graph = "animator = { model = 'mannequin', graph = 'low' }";
+        let (dir, _) = room(graph, 2, Conditions::default())?;
+        let low = "[parameters]\ncrouched = 'told'\n[states.stand]\nclip = 'idle'\n[states.sneak]\nclip = 'walk'\n\
+            [[transitions]]\nfrom = 'stand'\nto = 'sneak'\nwhen = 'crouched'\n\
+            [[transitions]]\nfrom = 'sneak'\nto = 'stand'\nwhen = 'not crouched'";
+        std::fs::write(dir.path().join("assets/animations/low.toml"), low)?;
+        let mut room = NetPlay::from_play(Play::<Hill>::in_folder(dir.path(), 7, None)?, 3, Network::default())?;
+        for state in ["stand", "sneak", "stand"] {
+            room.step(30)?;
+            assert_eq!([1, 2, 3].map(|peer| of(&room, peer).unwrap().state.clone()), [state; 3]);
+            if state == "stand" {
+                room.hold(2, "g")?
+            } else {
+                room.release(2, "g")?
+            };
+        }
+        Ok(())
+    }
+
+    /// On stairs a character can lose the ground for a moment. Its guests hear nothing of it.
+    #[test]
+    fn figures_that_run_up_and_down_the_stairs_cost_nothing_more() -> Result {
+        let reliable = |animator: &str| -> Result<_> {
+            let (_dir, mut room) = room(animator, 2, Conditions::default())?;
+            room.step(60)?;
+            let before = room.stats(2)?;
+            let mut losses = Vec::new();
+            let mut off = BTreeMap::new();
+            let mut high = 0_f64;
+            for _ in 0..600 {
+                room.step(1)?;
+                for (who, character) in room.peer(1)?.game().world.all::<Character>() {
+                    high = high.max(room.peer(1)?.game().world.get::<Transform>(who).unwrap().position.y());
+                    let ticks = off.entry(who).or_insert(0);
+                    if character.on_ground && *ticks > 0 {
+                        losses.push(*ticks);
+                    }
+                    *ticks = if character.on_ground { 0 } else { *ticks + 1 };
+                }
+            }
+            assert!(high > 3., "nobody went up: {high}");
+            let after = room.stats(2)?;
+            let bytes =
+                (after.to_guest.bytes - before.to_guest.bytes, after.reliable_to_guest - before.reliable_to_guest);
+            Ok((bytes, losses))
+        };
+        let (plain, _) = reliable("")?;
+        let (shown, losses) = reliable(PERSON)?;
+        eprintln!(
+            "in 10 seconds {plain:?} bytes without figures and {shown:?} with ten, off the ground for {losses:?} ticks"
+        );
+        assert_eq!(plain.0, shown.0);
+        Ok(())
+    }
 }

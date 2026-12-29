@@ -287,7 +287,9 @@ impl Presentation {
             && let Some(world) = session.state.game.world_mut()
         {
             let library = &session.state.base.library;
-            figure::show(&mut self.figures, &mut replica.figures, &moves, world, library, self.shown, now.0);
+            let tracks = &mut replica.figures;
+            let faults = figure::show(&mut self.figures, tracks, &moves, world, library, self.shown, now.0);
+            faults.iter().for_each(|fault| session.once(fault));
             display.figures = self.figures.iter().map(|(&figure, follower)| (figure, follower.by_game)).collect();
         }
         if !replica.down.is_empty()

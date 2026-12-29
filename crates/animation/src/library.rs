@@ -777,3 +777,41 @@ mod fitted_faces {
         assert_eq!(poses.pose(entity, 0.5).unwrap().morphs, [0., 1.]);
     }
 }
+
+/// Whoever may leave each state by itself does what it does anyway, only that its clips carry it nowhere.
+#[test]
+fn a_figure_that_is_led_differs_only_in_its_place_and_in_the_ways_that_it_may_not_take() {
+    let graph = "start = 'go'\n[parameters]\ngrounded = true\nblock = false\n[states.go]\nclip = 'walk'\n\
+        [states.guard]\nclip = 'fall'\n[clips.walk]\nroot = 'move'\n[layers.arms]\nmask = 'chest'\n\
+        [states.wave]\nclip = 'wave'\nlayer = 'arms'\nonce = true\n\
+        [[transitions]]\nfrom = 'go'\nto = 'guard'\nwhen = 'block'\n\
+        [[transitions]]\nfrom = 'guard'\nto = 'go'\nwhen = 'not block'\n\
+        [[transitions]]\nto = 'wave'\nwhen = 'not grounded'";
+    let mut library = Library::with_mannequin();
+    library.add_graph("move", "move.toml", graph).unwrap();
+    let mut world = World::new();
+    let [free, led, held, other] = ["free", "led", "held", "other"].map(|name| {
+        let figure = world.spawn(name);
+        world.with(figure, Animator::with_graph("mannequin", "move")).with(figure, Transform::default());
+        figure
+    });
+    let figures = BTreeSet::from([led, held]);
+    let leaves = |figure: Entity, _: &str, _: &str, names: &[&str]| figure == led || names != ["block"];
+    let mut whole = world.clone();
+    for tick in 0..240 {
+        for world in [&mut world, &mut whole] {
+            for figure in [free, led, held, other] {
+                let animator = world.get_mut::<Animator>(figure).unwrap();
+                animator.set("block", (60..120).contains(&tick)).set("grounded", tick != 90);
+            }
+        }
+        animate_at(&mut whole, &library, 1. / 60., tick);
+        animate_led(&mut world, &library, 1. / 60., tick, Led { figures: &figures, leaves: &leaves });
+        assert_eq!(world.get::<Animator>(led), whole.get::<Animator>(led), "at {tick}");
+        assert_eq!(world.get::<Animator>(held).unwrap().state, "go");
+    }
+    assert!(world.get::<Animator>(held).unwrap().problem.is_empty());
+    assert!(world.get::<Animator>(other).unwrap().playing.is_empty());
+    assert!(whole.get::<Transform>(led) != Some(&Transform::default()), "the clip carries nobody");
+    assert_eq!(world.get::<Transform>(led), Some(&Transform::default()));
+}

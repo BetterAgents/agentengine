@@ -7,7 +7,7 @@ use crate::library::Library;
 use crate::speak;
 use agentengine_animation::{Animator, Beginning, FADE, Led, Parameter, Playing, animate_led};
 use agentengine_core::math::real;
-use agentengine_core::{Quat, Result, Tick, Vec3};
+use agentengine_core::{Fault, Quat, Result, Tick, Vec3};
 use agentengine_net::Wire;
 use agentengine_net::stream::{get, malformed, put};
 use agentengine_world::{Entity, World};
@@ -388,7 +388,7 @@ fn tell(library: &Library, animator: &mut Animator, state: Option<&State>, way: 
 }
 
 /// Let the figures of these roots do what the host shows at the tick `shown`, or for the root of the own player, what it
-/// has shown last. `tick` is that of this guest.
+/// has shown last. `tick` is that of this guest. Returns why a figure cannot show it.
 pub(super) fn show(
     followers: &mut BTreeMap<Entity, Follower>,
     tracks: &mut BTreeMap<NetId, Track>,
@@ -397,7 +397,8 @@ pub(super) fn show(
     library: &Library,
     shown: u64,
     tick: u64,
-) {
+) -> Vec<Fault> {
+    let mut faults = Vec::new();
     drop(library.figures_of(world));
     let mut before = std::mem::take(followers);
     let mut states = BTreeMap::new();
@@ -434,6 +435,11 @@ pub(super) fn show(
     animate_led(world, &library.figures(), Tick::DT, tick, Led { figures: &moving, leaves: &leaves });
     for (figure, follower) in followers {
         let Some(animator) = world.get::<Animator>(*figure) else { continue };
+        if !animator.problem.is_empty() {
+            let cause =
+                format!("the figure `{}` cannot do what the host shows: {}", world.label(*figure), animator.problem);
+            faults.push(Fault::new(cause).fix("use the same model, clips and graph on the host and the guest"));
+        }
         follower.left.clear();
         follower.left.extend(times(animator));
         if let Some((_, true, before)) = states.get(figure) {
@@ -443,4 +449,8 @@ pub(super) fn show(
             }
         }
     }
+    faults
 }
+
+#[cfg(all(test, not(feature = "packaged")))]
+mod tests;

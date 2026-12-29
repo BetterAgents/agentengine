@@ -1,0 +1,130 @@
+use super::*;
+use agentengine_animation::{Doll, DollPhase};
+use agentengine_world::Transform;
+use std::time::Instant;
+
+/// A message as a host could send it: a state with its age and whether it ends, and layers.
+fn message(age: u16, body: (&str, bool), layers: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    1u16.write(&mut out).unwrap();
+    // On the ground, and the graph does not ask for more.
+    3u8.write(&mut out).unwrap();
+    let mut slot = |name: Option<&str>, state: &str, once: bool| {
+        name.into_iter().chain([state]).for_each(|text| put(&mut out, text.as_bytes()).unwrap());
+        once.write(&mut out).unwrap();
+        [100, age].iter().for_each(|number| number.write(&mut out).unwrap());
+    };
+    slot(None, body.0, body.1);
+    layers.iter().for_each(|(name, state)| slot(Some(name), state, true));
+    out
+}
+
+/// One figure of another player on a guest without a room.
+struct Alone {
+    world: World,
+    library: Library,
+    figure: Entity,
+    track: BTreeMap<NetId, Track>,
+    followers: BTreeMap<Entity, Follower>,
+    tick: u64,
+}
+impl Alone {
+    fn new() -> Self {
+        let mut world = World::new();
+        let figure = world.spawn("other");
+        world.with(figure, Animator::with_graph("mannequin", "person")).with(figure, Transform::default());
+        let library = Library::new(Default::default());
+        let mut alone =
+            Self { world, library, figure, track: BTreeMap::new(), followers: BTreeMap::new(), tick: 100_000 };
+        assert!(alone.step(Some(message(1, ("ground", false), &[]))).unwrap().is_empty());
+        alone
+    }
+    fn step(&mut self, message: Option<Vec<u8>>) -> Result<Vec<Fault>> {
+        self.tick += 1;
+        if let Some(message) = message {
+            self.track.entry(1).or_default().read(Tick(self.tick), &message)?;
+        }
+        let way = Move { velocity: Vec3::FORWARD * 1.4, ..Move::new(1, Quat::IDENTITY) };
+        let moves = BTreeMap::from([(self.figure, way)]);
+        let Self { world, library, track, followers, tick, .. } = self;
+        Ok(show(followers, track, &moves, world, library, *tick, *tick))
+    }
+    fn animator(&self) -> &Animator {
+        self.world.get(self.figure).unwrap()
+    }
+}
+
+#[test]
+fn a_state_or_a_layer_that_the_guest_does_not_have_is_told_and_the_next_one_comes() -> Result {
+    for (body, layers, name) in [("fly", &[][..], "fly"), ("ground", &[("tail", "wave")], "tail")] {
+        let mut alone = Alone::new();
+        let faults = alone.step(Some(message(1, (body, false), layers)))?;
+        assert!(faults.len() == 1 && faults[0].to_string().contains(name), "{faults:?}");
+        assert!(faults[0].to_string().contains("other") && !faults[0].fix.is_empty(), "{faults:?}");
+        for _ in 0..60 {
+            alone.step(None)?;
+        }
+        alone.step(Some(message(1, ("ground", false), &[("chest", "wave")])))?;
+        for _ in 0..30 {
+            alone.step(None)?;
+        }
+        // The one that nobody knows has faded away.
+        assert!(alone.step(None)?.is_empty());
+        assert!(alone.animator().does("wave") && alone.animator().state == "ground");
+    }
+    Ok(())
+}
+
+/// The oldest age that a message can have. Such a wave is at its end, and nothing between happens here.
+#[test]
+fn a_state_of_eighteen_minutes_is_taken_over_in_one_step() -> Result {
+    let mut alone = Alone::new();
+    let begin = Instant::now();
+    for _ in 0..100 {
+        assert!(alone.step(Some(message(u16::MAX, ("walk", false), &[("chest", "wave")])))?.is_empty());
+        assert!(alone.animator().fired.len() <= 1, "{:?}", alone.animator().fired);
+        assert!(alone.animator().playing.len() <= 6);
+        let wave = alone.animator().layers["chest"].playing.last().unwrap();
+        assert!((wave.seconds - 65535. / 60.).abs() < 0.03, "{wave:?}");
+        alone.step(Some(message(1, ("ground", false), &[])))?;
+    }
+    eprintln!("a change of an age of 65,535 ticks and one of an age of one take {:?}", begin.elapsed() / 100);
+    alone.step(None)?;
+    assert_eq!(alone.animator().state, "ground");
+    Ok(())
+}
+
+#[test]
+fn a_figure_that_lies_there_goes_on_below_its_fall() -> Result {
+    let mut alone = Alone::new();
+    let doll = Doll { phase: DollPhase::Lying, plan: 7, ..Doll::default() };
+    alone.world.insert(alone.figure, doll.clone());
+    alone.step(Some(message(1, ("jump", true), &[("chest", "wave")])))?;
+    for _ in 0..5 {
+        alone.step(None)?;
+    }
+    assert_eq!(alone.world.get::<Doll>(alone.figure), Some(&doll));
+    assert!(alone.animator().does("wave") && alone.animator().state == "jump");
+    assert!(alone.world.get::<Transform>(alone.figure) == Some(&Transform::default()));
+    Ok(())
+}
+
+#[test]
+fn a_broken_message_changes_nothing() -> Result {
+    let whole = message(1, ("ground", false), &[("chest", "wave")]);
+    let mut track = Track::default();
+    for length in 0..whole.len() {
+        // What ends behind the state of the body is a whole message without layers.
+        assert_eq!(track.read(Tick(9), &whole[..length]).is_ok(), length == message(1, ("ground", false), &[]).len());
+    }
+    let twice = message(1, ("ground", false), &[("chest", "wave"), ("chest", "wave")]);
+    let strange = [&whole[..2], &[1], &whole[3..]].concat();
+    for bytes in [twice, strange, message(1, ("ground", false), &[("", "wave")])] {
+        assert!(track.read(Tick(9), &bytes).is_err());
+    }
+    for tick in 0..100 {
+        track.read(Tick(tick), &whole)?;
+    }
+    assert_eq!(track.0.len(), 32);
+    Ok(())
+}
