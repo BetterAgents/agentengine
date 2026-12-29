@@ -661,6 +661,7 @@ impl Cells {
         }
         self.collect(gpu, textures, exact)?;
         let mut failed = None;
+        let upload = super::super::device::timing::Phase::Upload.start();
         let progress = self.queue.copy::<Fault>(exact, |action| {
             let job = match action {
                 r::Action::Upload { job, .. } => Some(job),
@@ -668,6 +669,7 @@ impl Cells {
             };
             self.table.copy(gpu, pages, textures, action, exact).inspect_err(|_| failed = job)
         });
+        drop(upload);
         if let Some(job) = failed {
             self.abandon(job, textures);
         }
