@@ -84,7 +84,6 @@ pub enum DollPhase {
     Held,
     Falling,
     Lying,
-    Gathering,
     Rising,
 }
 
@@ -204,7 +203,7 @@ pub struct DollStart {
 impl Doll {
     /// The limbs now control the whole figure, including its feet.
     pub fn physical(&self) -> bool {
-        !self.limbs.is_empty() && matches!(self.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering)
+        !self.limbs.is_empty() && matches!(self.phase, DollPhase::Falling | DollPhase::Lying)
     }
 
     /// A replaced graph or a streamed-out body must not move a different bone.

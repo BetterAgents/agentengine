@@ -258,13 +258,9 @@ mod tests {
         let figure = world.spawn("figure");
         let hip = world.spawn("hip");
         world.with(figure, Animator::playing("mannequin", "idle")).with(figure, Feet::default());
-        for (phase, plant) in [
-            (DollPhase::Held, true),
-            (DollPhase::Falling, false),
-            (DollPhase::Lying, false),
-            (DollPhase::Gathering, false),
-            (DollPhase::Rising, true),
-        ] {
+        for (phase, plant) in
+            [(DollPhase::Held, true), (DollPhase::Falling, false), (DollPhase::Lying, false), (DollPhase::Rising, true)]
+        {
             world.insert(figure, Doll { phase, limbs: vec![hip], ..Doll::default() });
             let mut asked = false;
             plant_feet(&mut world, &lib, 1. / 60., |_, _, _| {
