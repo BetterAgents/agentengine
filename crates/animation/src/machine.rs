@@ -27,6 +27,7 @@ pub(crate) struct Machine {
     pub clips: Vec<ClipFacts>,
     pub parts: Parts,
     pub face: Option<Box<face::Controls>>,
+    pub correct: Vec<crate::correct::Driver>,
     names: BTreeMap<String, usize>,
 }
 
@@ -103,9 +104,7 @@ pub(crate) struct ClipFacts {
 impl Machine {
     /// The problems are about names that this model does not have. What they belong to is left out.
     pub fn new(library: &Library, mut rig: Arc<Rig>, graph: Arc<Graph>, problems: &mut Problems) -> Self {
-        if graph.figure.twist {
-            crate::twist::prepare(&mut rig, &graph.figure);
-        }
+        crate::twist::prepare(&mut rig, &graph.figure);
         let clip_names = || rig.clips.iter().map(|clip| &*clip.name);
         let no_clip = |problems: &mut Problems, key: String, name: &str| {
             problems.at(key, format!("the model has no clip `{name}`"), closest(name, clip_names()));
@@ -176,6 +175,7 @@ impl Machine {
             layers,
             parts: Parts::of(&rig.skeleton),
             face: graph.face.as_ref().map(|rules| Box::new(face::Controls::new(rules, &rig, &mut Vec::new()))),
+            correct: crate::correct::compile(&rig, &graph),
             start: if graph.start.is_empty() { first.unwrap_or_default() } else { graph.start.clone() },
             graph,
             states,

@@ -386,6 +386,11 @@ pub(crate) fn part(skeleton: &Skeleton, wanted: &str, side: Option<usize>) -> Op
     })
 }
 
+/// The bone for the usual name of a part, such as `forearm.l`.
+pub(crate) fn named(skeleton: &Skeleton, name: &str) -> Option<usize> {
+    role(name).and_then(|(name, side)| part(skeleton, name, side))
+}
+
 /// The upper and the lower bone of the arm or the leg to which a bone belongs: a hand can have a wrist above it.
 pub(crate) fn limb_of(skeleton: &Skeleton, end: usize) -> Option<(usize, usize)> {
     let above = || std::iter::successors(skeleton.bones[end].parent, |bone| skeleton.bones[*bone].parent);
