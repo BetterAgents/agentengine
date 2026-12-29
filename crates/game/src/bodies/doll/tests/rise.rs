@@ -135,47 +135,70 @@ fn two_figures_need_room_for_both_standing_colliders() {
 
 #[test]
 fn a_sleeping_neighbour_falls_when_its_only_support_gets_up() {
-    let figures = stander();
+    // Hips and spine with a joint between them, as each real figure has.
+    let mut figures = stander();
+    let whole = ready("move", "[states.wait]\nclip = 'idle'\n[doll]");
+    let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
+    plan.limbs.push(whole.doll_plan("mannequin", "move").unwrap().limbs[1].clone());
+    assert_eq!(plan.limbs[1].parent, Some(0));
+    plan.limbs[1].mass = 1.;
+    plan.limbs[1].radius = 0.08;
+    (plan.limbs[1].a, plan.limbs[1].b) = (Vec3::DOWN * 0.01, Vec3::UP * 0.01);
+    plan.apart = vec![(0, 1)];
+    figures.add_doll_plan("mannequin", "move", plan);
+    let settle = |scene: &mut Scene, figure: Entity| {
+        for _ in 0..700 {
+            scene.tick(&figures);
+            if scene.world.all::<Doll>().all(|(_, doll)| doll.phase == DollPhase::Lying) {
+                return scene.world.get::<Doll>(figure).unwrap().limbs.clone();
+            }
+        }
+        panic!("the figures did not settle");
+    };
     let mut scene = Scene::new();
-    let (lower, base) = sleeping(&mut scene, &figures);
+    let lower = scene.figure("move");
+    scene.world.get_mut::<Character>(lower).unwrap().velocity = Vec3::ZERO;
+    begin(&mut scene.world, &figures, lower, Blow::default()).unwrap();
+    let below = settle(&mut scene, lower);
     let upper = scene.figure("move");
     let world = &mut scene.world;
     let floor = world.find("floor").unwrap();
     world.get_mut::<Collider>(floor).unwrap().layers = "floor".into();
-    // Use a flat link to support the upper one. The standing actor only
+    // Use a flat link with the spine inside it to support the upper one. The standing actor only
     // hits the floor, so its shape cannot take over from that link.
-    world.insert(base, Collider::cuboid(Vec3::new(1.4, 0.4, 1.4)).on("base"));
-    world.insert(base, Transform::at(Vec3::UP * 0.2));
+    let flat = Transform::at(Vec3::UP * 0.2);
+    let moved = flat.matrix() * world.global(below[0]).affine_inverse();
+    let spine = moved * world.global(below[1]);
+    world.insert(below[0], Collider::cuboid(Vec3::new(1.4, 0.4, 1.4)).on("base"));
+    world.insert(below[0], flat);
+    let rotation = spine.basis.get_rotation_quaternion().normalized();
+    world.insert(below[1], Transform { rotation, ..Transform::at(spine.origin) });
     world.get_mut::<Collider>(lower).unwrap().hits = "floor".into();
     world.get_mut::<Collider>(upper).unwrap().layers = "above".into();
     world.get_mut::<Character>(upper).unwrap().velocity = Vec3::ZERO;
-    world.get_mut::<Animator>(upper).unwrap().pause(1);
     begin(world, &figures, upper, Blow::default()).unwrap();
-    for _ in 0..360 {
-        scene.tick(&figures);
-        if scene.world.all::<Doll>().all(|(_, doll)| doll.phase == DollPhase::Lying) {
-            break;
-        }
-    }
-    let top = scene.world.get::<Doll>(upper).unwrap().limbs[0];
-    assert!(scene.solver.is_asleep(base) && scene.solver.is_asleep(top));
-    let touching = scene.solver.touching(top);
-    let places = [base, top].map(|e| scene.world.global(e).origin);
-    assert!(touching.iter().any(|h| h.b == base && !h.sensor), "{places:?} {touching:?}");
+    let above = settle(&mut scene, upper);
+    assert!(below.iter().chain(&above).all(|&limb| scene.solver.is_asleep(limb)));
+    let touching: Vec<_> = above.iter().flat_map(|&limb| scene.solver.touching(limb)).collect();
+    let places: Vec<_> = below.iter().chain(&above).map(|&limb| scene.world.global(limb).origin).collect();
+    assert!(touching.iter().any(|h| below.contains(&h.b) && !h.sensor), "{places:?} {touching:?}");
+    assert!(touching.iter().all(|h| h.b != floor), "{places:?} {touching:?}");
+    // It did not sink while the other one came to rest on it.
+    assert!((places[0].y() - 0.2).abs() < 0.01, "{places:?}");
     request_rise(&mut scene.world, &figures, lower).unwrap();
     let mut cold = scene.reload();
-    let height = scene.world.global(top).origin.y;
+    let height = scene.world.global(above[0]).origin.y;
     for tick in 0..12 {
         scene.tick(&figures);
         cold.tick(&figures);
         assert_eq!(state_hash(&scene), state_hash(&cold));
         if tick == 0 {
-            assert!(!scene.world.contains(base));
+            assert!(!scene.world.contains(below[0]));
             cold = scene.reload();
         }
     }
     assert_eq!(scene.world.get::<Doll>(upper).unwrap().phase, DollPhase::Falling);
-    assert!(scene.world.global(top).origin.y < height - 0.08);
+    assert!(scene.world.global(above[0]).origin.y < height - 0.08);
     assert!(save(&scene) == save(&cold));
 }
 
