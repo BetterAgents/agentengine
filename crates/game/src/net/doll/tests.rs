@@ -2,7 +2,7 @@ use super::*;
 use crate::net::plan::{Field, When};
 use crate::net::present::Presentation;
 use crate::net::replicate::{Objects, Projection, Replica};
-use crate::net::room::{Authority, Outgoing};
+use crate::net::room::{Authority, Client, Outgoing};
 use crate::net::{Conditions, Multiplayer, NetPlay, Network, Owner, PeerId, Plan, message};
 use crate::{Controls, Game, Play, Start, Step};
 use agentengine_animation::Limb;
@@ -637,6 +637,37 @@ fn delayed_samples_cannot_move_a_replacement_with_the_same_index() -> Result {
     assert!(guest.world.first::<Doll>().is_none());
     assert!(room.stats(2)?.obsolete_snapshots > 0);
     room.check()
+}
+
+/// Together they fill more than one frame, and somebody comes in after all of them have fallen.
+#[test]
+fn a_guest_who_joins_sees_every_one_of_250_lying_bodies() -> Result {
+    const BODIES: usize = 250;
+    let mut crowd = Crowd::new(&[54; 1 + BODIES])?;
+    let dir = crowd._dir.path();
+    let mut guest = Play::<Stage>::in_folder(dir, 7, None)?.still();
+    let local = guest.game().root();
+    guest.game_mut().world.despawn(local);
+    let mut client = Client::new(3);
+    for which in 1..=BODIES {
+        crowd.drop(which);
+        let world = &mut crowd.host.game_mut().world;
+        world.get_mut::<Doll>(crowd.figures[which]).unwrap().phase = DollPhase::Lying;
+    }
+    crowd.send(1, 0)?;
+    crowd.room.admit(3, Tick(2))?;
+    for tick in 1..=30 {
+        let session = &mut crowd.host.host.session;
+        session.tick = Tick(tick);
+        crowd.room.objects.sync(&session.state.game, &crowd.room.plan, &session.state.base.library)?;
+        for bytes in crowd.room.outgoing(session, 3, tick == 1)?.reliable {
+            client.control(&mut guest.host.session, &crowd.room.plan, &bytes)?;
+        }
+    }
+    assert_eq!(client.replica.down.len(), BODIES);
+    // And the roots of the player who was here before and of the thing without a place.
+    assert_eq!(client.replica.local.len(), BODIES + 2);
+    Ok(())
 }
 
 /// One guest whose stream, samples and clock a test moves apart.
