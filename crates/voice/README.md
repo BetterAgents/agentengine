@@ -13,14 +13,17 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
   including with `How { open: true }`. Push to talk keeps a 200 ms tail on release.
   Use `input(None, None, How::default())` to stop without the tail. Installing a
   new input needs another press. Input failures leave the listener running.
-- `set(slot, volume)` uses linear gain from 0 to 2. Zero mutes and clears speech.
-  Call `reset(slot)` when a player leaves. This discards the decoder, packet queue,
-  pending audio and measurements. The slot stays muted until a positive `set`.
+- `set(slot, volume)` uses linear gain from 0 to 2. Zero mutes and clears the
+  decoder, pending speech and measurements. A temporary mute keeps the newest
+  discarded packet number so delayed copies stay silent. Call `reset(slot)`
+  when a player leaves. This also forgets the packet number so the next player
+  can start at zero. The slot stays muted until a positive `set`.
 - Slot 0 is the host. Slots 1 through 7 identify current guests. Resolve them
   against the active roster. A slot alone cannot distinguish a delayed packet
   from a former occupant. Reject stale memberships **before** [`Line::next`].
-  Buffered adapters must implement [`Line::clear`] and [`Ear::clear`]. Discard
-  queued packets and audio for that slot even on a mute followed by a quick unmute.
+  Buffered adapters must implement [`Line::clear`] and [`Ear::clear`]. Detach that
+  slot's bounded packet queue and release any locks before passing the removed
+  packets to `discarded`. Clear queued audio even on a quick mute and unmute.
 - [`Voice::state`] returns local input diagnostics, a fault if one occurred and
   [`Speaker`] measurements per slot. The speaking level comes from decoded samples
   after gain. Keep speech out of simulation, saves, recordings, logs and film.
@@ -40,16 +43,19 @@ that advances through silence. The final audio packet has `last` set.
 
 ## Playout
 
-[`Listener`] takes at most 64 packets per 10 ms step, buffers up to 16 per slot
+[`Listener`] takes at most 64 packets from [`Line::next`] per 10 ms step, buffers up to 16 per slot
 and decodes at most one per slot per step. The target is the 97th percentile
 of transit above the fastest arrival in ten seconds plus one packet for repair,
 bounded to 20–200 ms. Delay excludes network travel on the fastest path.
 
 During speech the listener matches overlapping waves 5–15 ms apart to change
 duration by up to 15% without shifting pitch. It follows [`Ear::waiting`] in
-samples at 48 kHz. An unbuffered sink returns zero. Missing packets use repair
-data from the following frame when present, then up to 100 ms of fading Opus
-concealment. A gap after `last` is silence. A jump over five seconds starts anew.
+samples at 48 kHz. An unbuffered sink returns zero. If a device skips a read
+for a worker step, the listener prepares for a callback of up to 1,024 samples.
+It waits for a missing packet while the queued samples can cover the next read,
+then uses repair data from the following packet when available or up to 100 ms
+of fading Opus concealment. A gap after `last` is silence. A jump over five
+seconds starts anew.
 
 ## Tests
 

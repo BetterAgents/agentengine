@@ -69,8 +69,14 @@ impl Line for Wire {
     fn loss(&self) -> f32 {
         0.
     }
-    fn clear(&self, speaker: u8) {
-        self.packets.lock().unwrap().retain(|p| p.speaker != speaker);
+    fn clear(&self, speaker: u8, discarded: &mut dyn FnMut(Packet)) {
+        let mut packets = self.packets.lock().unwrap();
+        let (old, keep) = packets.drain(..).partition::<VecDeque<_>, _>(|p| p.speaker == speaker);
+        *packets = keep;
+        drop(packets);
+        for packet in old {
+            discarded(packet);
+        }
     }
 }
 
@@ -420,7 +426,12 @@ fn a_quick_mute_flushes_both_adapters_without_marking_a_slot_as_reused() {
         wire.offer(p.clone());
     }
     listener.step(wire.as_ref(), &mut ear);
-    for slot in [2, 3] {
-        assert_eq!(listener.state()[slot].received, 1);
-    }
+    // Only the new occupant may start at the number that was just flushed.
+    assert_eq!(listener.state()[2].received, 0);
+    assert_eq!(listener.state()[3].received, 1);
+    p.speaker = 2;
+    p.number += 1;
+    wire.offer(p);
+    listener.step(wire.as_ref(), &mut ear);
+    assert_eq!(listener.state()[2].received, 1);
 }

@@ -86,9 +86,12 @@ pub trait Line: Send + Sync {
     fn next(&self) -> Option<Packet>;
     /// Estimated fraction of packets lost.
     fn loss(&self) -> f32;
-    /// Discard packets queued for this slot on mute or reuse. Buffered lines
-    /// must implement this and reject stale memberships before `next`.
-    fn clear(&self, _speaker: u8) {}
+    /// On mute or slot reuse, detach this speaker's bounded queue, release
+    /// any locks, then pass each removed packet to `discarded`. This lets
+    /// the listener reject delayed copies without retaining the audio.
+    /// Buffered lines must implement this and reject stale memberships
+    /// before [`Self::next`]. Unbuffered lines have nothing to discard.
+    fn clear(&self, _speaker: u8, _discarded: &mut dyn FnMut(Packet)) {}
 }
 
 /// Nonblocking destination for decoded mono samples, one stream per speaker.
@@ -289,6 +292,9 @@ impl Line for Ports<'_> {
     fn loss(&self) -> f32 {
         self.line.loss()
     }
+    fn clear(&self, speaker: u8, discarded: &mut dyn FnMut(Packet)) {
+        self.line.clear(speaker, discarded);
+    }
 }
 
 impl Ear for Ports<'_> {
@@ -415,7 +421,7 @@ fn run(shared: &Mutex<Controls>, line: &dyn Line) {
         }
     }
     for speaker in 0..8 {
-        line.clear(speaker);
+        line.clear(speaker, &mut drop);
         Ear::clear(&mut ports, speaker);
     }
 }

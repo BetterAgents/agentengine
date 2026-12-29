@@ -49,10 +49,15 @@ fn play(input: &[Packet], omit: Option<usize>) -> (Speaker, Vec<f32>) {
     (listener.state()[0], std::mem::take(&mut ear.audio[0]))
 }
 
-#[test]
-fn repair_uses_the_next_packet_twice_and_concealment_is_counted_separately() {
+fn packets_with_repair() -> (Vec<Packet>, usize) {
     let input = packets(40, true);
     let next = (3..input.len() - 2).find(|&i| redundancy(&input[i].data)).expect("fixture carries in-band FEC");
+    (input, next)
+}
+
+#[test]
+fn repair_uses_the_next_packet_twice_and_concealment_is_counted_separately() {
+    let (input, next) = packets_with_repair();
     let gap = next - 1;
     let (report, audio) = play(&input, Some(gap));
     assert_eq!((report.lost, report.repaired, report.filled), (1, 1, 0));
@@ -190,6 +195,7 @@ fn mute_leave_and_immediate_reuse_flush_the_line_decoder_and_ear_only_for_that_s
         if !leave {
             // Even the unplayed packets discarded on mute are behind the cutoff.
             wire.offer(old[2].clone());
+            wire.offer(old[3].clone()); // still on the line when mute arrived
             steps(&mut listener, &wire, &mut ear, 6);
             assert!(ear.audio[0].is_empty());
             new[0].number = 5;
@@ -234,6 +240,38 @@ fn delayed_copies_after_unmute_do_not_replay_even_after_a_long_pause() {
     steps(&mut listener, &wire, &mut ear, 5);
     assert_eq!(listener.state()[0].decoded, 1);
     assert_eq!(listener.slots[0].played, Some(380));
+}
+
+#[test]
+fn the_unmute_flush_keeps_the_newest_valid_number_across_wrap() {
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Tape::default();
+    let packet = packets(1, false).pop().unwrap();
+    let offer = |number| wire.offer(Packet { number, ..packet.clone() });
+    offer(65535);
+    listener.set(0, 0.);
+    listener.step(&wire, &mut ear);
+    // All four are still queued on the line when the volume comes back.
+    offer(1);
+    offer(0);
+    wire.offer(Packet { number: 2, data: vec![0], ..packet.clone() });
+    wire.offer(Packet { number: 3, level: 16, ..packet.clone() });
+    listener.set(0, 1.);
+    listener.step(&wire, &mut ear);
+    assert_eq!(listener.state()[0], Speaker::default());
+    assert!(listener.fault().is_none());
+
+    for number in [65535, 0, 1] {
+        offer(number);
+    }
+    steps(&mut listener, &wire, &mut ear, 5);
+    assert!(ear.audio[0].is_empty());
+    offer(2);
+    steps(&mut listener, &wire, &mut ear, 5);
+    assert_eq!(listener.state()[0].received, 1);
+    assert_eq!(listener.slots[0].played, Some(2));
+    assert_eq!(ear.audio[0].len(), FRAME);
 }
 
 #[test]
@@ -334,15 +372,11 @@ fn arrivals(input: &[Packet], jitter: bool, loss: u32, bursts: bool) -> Vec<Vec<
     let mut bad = false;
     let mut batches = vec![Vec::new(); input.len() * 2 + 40];
     for (i, packet) in input.iter().enumerate() {
-        if !jitter {
-            batches[i * 2].push(packet.clone());
-            continue;
-        }
-        let at = i * 2 + rng.below(9) as usize; // 0 through 80 ms
+        let at = i * 2 + if jitter { rng.below(9) as usize } else { 0 }; // 0 through 80 ms
         bad = i > 0 && !packet.last && rng.below(100) < if bursts && bad { 50 } else { loss };
         if !bad {
             batches[at].push(packet.clone());
-            if rng.below(10) == 0 {
+            if jitter && rng.below(10) == 0 {
                 batches[at + rng.below(5) as usize].push(packet.clone());
             }
         }
@@ -411,10 +445,60 @@ impl Ear for Clock {
 }
 
 #[test]
+fn a_missing_packet_is_repaired_or_filled_before_the_next_large_read() {
+    let (input, next) = packets_with_repair();
+    for repair in [false, true] {
+        let wire = Wire::default();
+        let mut listener = Listener::new();
+        let mut ear = Clock::default();
+        wire.offer(input[next - 2].clone());
+        steps(&mut listener, &wire, &mut ear, 3);
+        assert_eq!(ear.queued, FRAME);
+        if repair {
+            wire.offer(input[next].clone());
+        }
+        // No read in this step. The upcoming 1024-frame callback needs
+        // part of the missing frame as well as all of the previous one.
+        listener.step(&wire, &mut ear);
+        assert!(ear.queued >= 1024);
+        let report = listener.state()[0];
+        assert_eq!(report.lost, 1);
+        assert_eq!(report.repaired, u64::from(repair));
+        assert_eq!(report.filled, u64::from(!repair));
+    }
+}
+
+#[test]
+fn a_smooth_device_leaves_one_last_step_for_repair() {
+    let (input, next) = packets_with_repair();
+    let wire = Wire::default();
+    let mut listener = Listener::new();
+    let mut ear = Clock::default();
+    wire.offer(input[next - 2].clone());
+    steps(&mut listener, &wire, &mut ear, 2);
+    assert_eq!(ear.queued, 0);
+    listener.step(&wire, &mut ear);
+    assert_eq!(ear.queued, FRAME);
+    ear.queued -= STEP as usize;
+    listener.step(&wire, &mut ear);
+    assert_eq!(listener.state()[0].lost, 0);
+    ear.queued -= STEP as usize;
+    wire.offer(input[next].clone());
+    listener.step(&wire, &mut ear);
+    assert_eq!(listener.state()[0].repaired, 1);
+    assert_eq!(listener.state()[0].delay_ms, 20);
+    assert_eq!(ear.queued, FRAME);
+}
+
+#[test]
 fn burst_callbacks_have_a_reserve_without_adding_a_packet_to_the_jitter_target() {
-    let input = packets(700, false);
+    let plain = packets(700, false);
+    let repair = packets(700, true);
     for blocks in [&[1024usize][..], &[256, 768, 1024, 512, 1024][..]] {
-        for jitter in [false, true] {
+        for (jitter, loss, bursts) in
+            [(false, 0, false), (true, 0, false), (false, 12, false), (true, 12, false), (true, 5, true)]
+        {
+            let input = if loss == 0 { &plain } else { &repair };
             let warmup = if jitter { 15 } else { 1 };
             let wire = Wire::default();
             let mut listener = Listener::new();
@@ -424,7 +508,7 @@ fn burst_callbacks_have_a_reserve_without_adding_a_packet_to_the_jitter_target()
             let mut callback = size;
             let mut shortfall = 0;
             let mut peak = 0;
-            for (tick, batch) in arrivals(&input, jitter, 0, false).into_iter().enumerate() {
+            for (tick, batch) in arrivals(input, jitter, loss, bursts).into_iter().enumerate() {
                 // Only consume whole callbacks, at their exact cumulative
                 // sample times. A 1024-frame callback spans 2 or 3 steps.
                 while callback <= tick * STEP as usize {
@@ -434,7 +518,10 @@ fn burst_callbacks_have_a_reserve_without_adding_a_packet_to_the_jitter_target()
                         // The first packet cannot fill a larger callback by
                         // itself. With jitter, allow the window to learn the line.
                         if slot.played.unwrap() >= warmup {
-                            assert!(ear.queued >= size, "underrun at step {tick}, {blocks:?}, jitter {jitter}");
+                            assert!(
+                                ear.queued >= size,
+                                "underrun at step {tick}, {blocks:?}, jitter {jitter}, loss {loss}"
+                            );
                         }
                     }
                     ear.queued = ear.queued.saturating_sub(size);
@@ -453,8 +540,14 @@ fn burst_callbacks_have_a_reserve_without_adding_a_packet_to_the_jitter_target()
             assert_eq!(report.target_ms, variation + 20);
             assert!(peak <= variation + 40, "{peak} ms with {blocks:?}, jitter {jitter}");
             assert!(shortfall * 100 < input.len() * FRAME, "{shortfall} missing samples");
-            assert!(report.filled * 100 < input.len() as u64);
-            assert_eq!(report.decoded + report.late, input.len() as u64);
+            assert_eq!(report.dropped, 0);
+            assert_eq!(report.lost, report.repaired + report.filled);
+            if loss == 0 {
+                assert!(report.filled * 100 < input.len() as u64);
+                assert_eq!(report.decoded + report.late, input.len() as u64);
+            } else {
+                assert!(report.repaired > 0 && report.filled > 0, "{report:?}");
+            }
         }
     }
 }

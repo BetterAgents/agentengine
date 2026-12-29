@@ -12,7 +12,8 @@ const STEP: i64 = FRAME as i64 / 2;
 const MS: i64 = RATE as i64 / 1000;
 // Between worker steps the device can take a whole 1024-frame callback
 // plus the end of a shorter block. Refill before it can empty the ring.
-const RESERVE: usize = 1024 + STEP as usize;
+const CALLBACK: usize = 1024;
+const RESERVE: usize = CALLBACK + STEP as usize;
 const INPUT: usize = 64;
 const QUEUE: usize = 16;
 const FILL: u8 = 5;
@@ -73,7 +74,18 @@ impl Listener {
     pub fn step(&mut self, line: &dyn Line, ear: &mut dyn Ear) {
         for speaker in 0..8 {
             if self.clear & (1 << speaker) != 0 {
-                line.clear(speaker);
+                let index = usize::from(speaker);
+                let slot = &mut self.slots[index];
+                line.clear(speaker, &mut |packet| {
+                    if !slot.vacant && packet.speaker == speaker && valid(&packet) {
+                        slot.wait.discard(packet.number, self.now);
+                    }
+                });
+                // Finish the old occupant's flush before accepting a new one,
+                // even when reset and set arrived in the same step.
+                if self.volume[index] != 0. {
+                    slot.vacant = false;
+                }
                 ear.clear(speaker);
             }
         }
@@ -93,11 +105,7 @@ impl Listener {
                 continue;
             }
             let report = &mut self.speakers[index];
-            if packet.level > 15
-                || !(1..=250).contains(&packet.data.len())
-                || packet::channels(&packet.data).ok() != Some(1)
-                || packet::samples_48k(&packet.data).ok() != Some(FRAME)
-            {
+            if !valid(&packet) {
                 if self.volume[index] != 0. {
                     report.invalid += 1;
                     rejected = Some((speaker, "sent an invalid packet"));
@@ -144,10 +152,9 @@ impl Listener {
         if old != 0. && volume == 0. {
             let slot = &self.slots[index];
             let wait = slot.wait.muted(slot.played);
-            self.slots[index] = Slot { wait, ..Slot::default() };
+            self.slots[index] = Slot { wait, vacant: slot.vacant, ..Slot::default() };
             self.flush(speaker);
         } else if old == 0. && volume != 0. {
-            self.slots[index].vacant = false;
             self.clear |= 1 << speaker;
         }
         self.volume[index] = volume;
@@ -182,6 +189,13 @@ impl Listener {
     }
 }
 
+fn valid(packet: &Packet) -> bool {
+    packet.level <= 15
+        && (1..=250).contains(&packet.data.len())
+        && packet::channels(&packet.data).ok() == Some(1)
+        && packet::samples_48k(&packet.data).ok() == Some(FRAME)
+}
+
 fn bad(speaker: u8, cause: &str) -> Fault {
     Fault::new(format!("voice slot {speaker} {cause}"))
         .fix("send one 20 ms mono Opus packet of 1 to 250 bytes with level 0 to 15 from an active slot")
@@ -198,6 +212,8 @@ struct Slot {
     // An unbuffered ear (e.g. a file) still needs sample-accurate deadlines.
     due: i64,
     buffered: bool,
+    // Expected queue depth after the previous step, before the next read.
+    queued: usize,
 }
 
 impl Slot {
@@ -211,6 +227,7 @@ impl Slot {
                 self.played = None;
                 self.due = now;
                 self.buffered = false;
+                self.queued = 0;
                 report.level = 0.;
                 report.delay_ms = 0;
                 seq
@@ -254,6 +271,8 @@ impl Slot {
         report.target_ms = (target / MS) as u32;
         let earliest = self.wait.earliest(seq);
         let queued = ear.waiting(speaker);
+        let demand = if queued == self.queued { CALLBACK } else { STEP as usize };
+        self.queued = queued;
         self.buffered |= queued != 0;
         if queued >= RESERVE {
             return Ok(());
@@ -275,8 +294,11 @@ impl Slot {
             return Ok(());
         }
         let present = self.packets.front().is_some_and(|&(n, _)| n == seq);
-        if !present && queued >= STEP as usize {
-            return Ok(()); // extra reserve must not trigger premature concealment
+        // Give a late packet or its repair another step only if the queue
+        // can cover that step. After a step with no read, a whole callback
+        // can land at once. The sample deadline also covers mixed sizes.
+        if !present && queued >= demand && start >= now + STEP {
+            return Ok(());
         }
         self.played = Some(seq);
         let packet = present.then(|| self.packets.pop_front().unwrap().1);
@@ -292,6 +314,7 @@ impl Slot {
             stream.render(speaker, packet.as_ref(), following, delay, target, volume, report, &mut out)?;
         self.due = start + len as i64;
         ear.push(speaker, &out[..len]);
+        self.queued += len;
         // A large callback may drain this entire packet before the next step.
         // Distinguish that case from a file sink with no playback clock.
         if !self.buffered {
