@@ -19,6 +19,8 @@ mod log;
 mod manifest;
 mod package;
 pub(crate) mod record;
+#[cfg_attr(not(test), expect(dead_code, reason = "the runner of the code comes in here"))]
+mod rights;
 mod saves;
 mod tables;
 
@@ -29,7 +31,7 @@ mod tests;
 pub(crate) use author::Watch;
 pub use choose::Listed;
 pub(crate) use choose::{Choosing, Trial};
-pub use manifest::{Choice, Identity, Manifest, Selection};
+pub use manifest::{Choice, Code, Identity, Manifest, Selection};
 pub(crate) use package::any_installed;
 #[cfg(not(feature = "packaged"))]
 pub use package::pack;

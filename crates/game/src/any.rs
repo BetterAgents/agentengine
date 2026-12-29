@@ -24,6 +24,8 @@ pub(crate) struct GameKind {
     pub types: fn(&mut Types),
     pub scenes: fn() -> Vec<String>,
     pub shape: fn(&mut Shapes) -> Shape,
+    #[cfg(feature = "mods")]
+    pub commands: fn(&mut Shapes) -> Shape,
 }
 
 impl GameKind {
@@ -35,6 +37,8 @@ impl GameKind {
             types: G::types,
             scenes: G::scenes,
             shape: G::describe,
+            #[cfg(feature = "mods")]
+            commands: G::Command::describe,
         }
     }
 }

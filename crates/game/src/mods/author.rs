@@ -1,8 +1,10 @@
 //! Only development builds read source folders. Stage just the assets in a fresh directory.
 //! In particular source trees, local settings and private keys never reach the cooker.
 use super::{
-    bad, named,
-    package::{self, LIMIT, MANIFEST, plain, read_file},
+    bad,
+    manifest::Code,
+    named,
+    package::{self, CODE, LIMIT, MANIFEST, Wasm, plain, read_file},
 };
 use agentengine_assets::{Assets, Root};
 use agentengine_core::Result;
@@ -195,6 +197,15 @@ pub(super) fn stamps(folder: &Path) -> Result<Stamps> {
     let mut all = vec![manifest_stamp(folder)?];
     all.extend(scan(folder)?.into_values());
     Ok(all)
+}
+
+/// What a tool has built from the sources of the mod.
+pub(super) fn code(folder: &Path, code: &Code) -> Result<Wasm> {
+    let path = folder.join(&code.file);
+    read_file(&path, CODE).and_then(|bytes| Wasm::new(&bytes)).map_err(|fault| {
+        let fix = "build the mod for `wasm32-unknown-unknown` and put the file beside mod.toml";
+        named(fault.fix(fix), &path)
+    })
 }
 
 /// `kept` is a folder for the cooked files of all mods. Then the next edit only cooks what is new, and pictures with the

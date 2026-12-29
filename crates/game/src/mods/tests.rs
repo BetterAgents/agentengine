@@ -10,6 +10,7 @@ use serde_json::json;
 use std::fs;
 use tempfile::tempdir;
 
+mod code;
 mod edits;
 mod player;
 mod snapshots;

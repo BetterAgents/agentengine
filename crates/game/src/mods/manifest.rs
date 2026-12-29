@@ -3,13 +3,14 @@ use super::{bad, named, package};
 use agentengine_core::{Fault, Result};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 pub(super) const MAX_MODS: usize = 256;
 const PREFERENCES: usize = 1 << 20;
 
-/// A mod's mod.toml. A declaration alone never activates anything.
+/// A mod's mod.toml. A declaration alone never activates files or code.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -31,6 +32,39 @@ pub struct Manifest {
     /// As written by the author. This is no proof of identity.
     #[serde(default)]
     pub author: String,
+    /// What its code can be told, with the values that count when nobody says anything else.
+    #[serde(default)]
+    pub settings: Map<String, Value>,
+    /// The code, and what it wants to do.
+    #[serde(default)]
+    pub code: Option<Code>,
+}
+
+/// The part `[code]` of a mod.toml. It asks, and the game and the player decide.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Code {
+    /// A .wasm file beside mod.toml.
+    pub file: String,
+    /// Paths of the state that it sees, such as `world/*/health`.
+    #[serde(default)]
+    pub reads: Vec<String>,
+    /// Commands of the game that it sends, by their names.
+    #[serde(default)]
+    pub sends: Vec<String>,
+    /// `spawn:PREFAB`, `write:PATH`, `remove:ENTITY`, `play` and `tell`.
+    #[serde(default)]
+    pub does: Vec<String>,
+    /// Questions of the game that it answers.
+    #[serde(default)]
+    pub answers: Vec<String>,
+    /// It is called every so many ticks.
+    #[serde(default = "one")]
+    pub every: u32,
+}
+
+fn one() -> u32 {
+    1
 }
 
 /// One enabled mod.
@@ -90,6 +124,47 @@ fn version(text: &str) -> Result<Version> {
     Version::parse(text).map_err(|_| bad(format!("invalid version `{text}`, expected major.minor.patch")))
 }
 
+fn check_settings(values: &Map<String, Value>) -> Result<()> {
+    fn valid(value: &Value, depth: usize) -> bool {
+        depth <= 16
+            && match value {
+                Value::Object(map) => map.iter().all(|(k, v)| !k.is_empty() && k.len() <= 128 && valid(v, depth + 1)),
+                Value::Array(items) => items.iter().all(|v| valid(v, depth + 1)),
+                Value::Null => false,
+                _ => true,
+            }
+    }
+    if values.iter().any(|(k, v)| k.is_empty() || k.len() > 128 || !valid(v, 0)) {
+        return Err(bad("mod settings need names of at most 128 bytes and finite values at most 16 levels deep"));
+    }
+    Ok(())
+}
+
+impl Code {
+    fn check(&self) -> Result<()> {
+        if !self.file.ends_with(".wasm")
+            || self.file.len() > 256
+            || self.file.contains(['/', '\\'])
+            || self.file.starts_with('.')
+            || agentengine_assets::Assets::check_mod_path(&format!("{}.bin", self.file)).is_err()
+        {
+            return Err(bad("give the name of a .wasm file beside mod.toml in `code.file`"));
+        }
+        if self.every == 0 {
+            return Err(bad("`code.every` must be at least one tick"));
+        }
+        for list in [&self.reads, &self.sends, &self.does, &self.answers] {
+            let mut known = BTreeSet::new();
+            let wrong =
+                |right: &String| right.is_empty() || right.len() > 512 || right.contains(agentengine_assets::hidden);
+            if list.len() > 256 || list.iter().any(|right| wrong(right) || !known.insert(right)) {
+                return Err(bad("a list in `[code]` has at most 256 different texts of 1 to 512 visible bytes"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Manifest {
     /// Parse and check the declaration.
     pub fn parse(text: &str) -> Result<Self> {
@@ -123,7 +198,8 @@ impl Manifest {
         if self.after.len() >= MAX_MODS {
             return Err(bad("too many dependencies in `after`"));
         }
-        Ok(())
+        check_settings(&self.settings)?;
+        self.code.as_ref().map_or(Ok(()), Code::check)
     }
 
     /// Check compatibility against the version supplied by the game itself.
