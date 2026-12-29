@@ -39,8 +39,7 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
         if count == 0 || rows.iter().enumerate().any(|(index, frame)| frame.index as usize != index) {
             return Err(wrong());
         }
-        let mut stances = Vec::new();
-        let mut support = [count, 0];
+        let mut steps = Vec::new();
         for foot in 0..2 {
             let mut at = 0;
             for run in rows.chunk_by(|a, b| a.planted[foot] == b.planted[foot]) {
@@ -50,19 +49,33 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
                 if run[0].planted[foot]
                     && let (Some(first), Some(last)) = (run.iter().position(alone), run.iter().rposition(alone))
                 {
-                    let (a, b) = (at + first, at + last + 1);
-                    support = [support[0].min(a), support[1].max(b)];
-                    stances.push((0.5 * (a + b) as f64 / HZ, foot));
+                    steps.push((at + first, at + last + 1, foot));
                 }
                 at += run.len();
             }
         }
-        stances.sort_by(|a, b| a.0.total_cmp(&b.0));
-        stances.dedup_by(|a, b| a.0 == b.0);
+        steps.sort_unstable();
         // Even half strides land on the left. Two successive landings on one foot span a full cycle.
-        for i in 1..stances.len() {
-            let previous = stances[i - 1].1;
-            stances[i].1 = previous + if previous % 2 == stances[i].1 { 2 } else { 1 };
+        for i in 1..steps.len() {
+            let previous = steps[i - 1].2;
+            steps[i].2 = previous + if previous % 2 == steps[i].2 { 2 } else { 1 };
+        }
+        // Only the shorter stance sets the width of a transfer. Leave the
+        // phase flat over any extra time spent balancing on the same foot.
+        let mut stances = Vec::with_capacity(steps.len());
+        let mut support = [count, 0];
+        if let [(_, _, foot)] = *steps {
+            stances.push((0., foot));
+        }
+        for pair in steps.windows(2) {
+            let [(a, b, from), (c, d, to)] = [pair[0], pair[1]];
+            let width = (b - a).min(d - c);
+            support = [support[0].min(b - width), support[1].max(c + width)];
+            let left = (0.5 * (2 * b - width) as f64 / HZ, from);
+            if stances.last() != Some(&left) {
+                stances.push(left);
+            }
+            stances.push((0.5 * (2 * c + width) as f64 / HZ, to));
         }
         let rest = rows.iter().rposition(|f| !f.last).map(|i| start + i).filter(|&i| set.still(i));
         sequences.push(Sequence { clip, start, count, rest, stances, support: support.map(|i| i as f64 / HZ) });
@@ -93,7 +106,7 @@ impl Sequence {
         if self.stances.len() < 2 {
             return self.stances.first().map_or(0., |&(_, foot)| 0.5 * foot as f64);
         }
-        // A double hold before the first step or after the last one has no cadence of its own.
+        // A hold before the first transfer or after the last one has no cadence of its own.
         let second = second.clamp(self.support[0], self.support[1]);
         let next = self.stances.partition_point(|&(at, _)| at <= second).clamp(1, self.stances.len() - 1);
         let ((a, start), (b, end)) = (self.stances[next - 1], self.stances[next]);

@@ -9,6 +9,7 @@ const UNIT: f32 = 4096.0;
 const SMALL: usize = 16;
 const LARGE: usize = 64;
 pub(super) const EVERY: u64 = 6;
+const ROWS: usize = (EVERY * 30).div_ceil(Tick::RATE as u64) as usize;
 
 // Remaining fraction of a critically damped change starting at rest, and its time integral.
 // (1 + x) exp(-x) = 1/2 at x = 1.67835, so both speed and heading halve their error at 0.2 s.
@@ -100,7 +101,10 @@ impl Motions {
         if (end || stop) && !self.room(best as usize) && !self.still(best as usize) {
             // A short stand can hold through the entire tail. When a step was
             // requested, keep it playable even if it is the only moving row.
-            return self.nearest(query, current, |i| self.room(i) || stop && self.still(i)).or(Some(best));
+            let moving = !stop && self.moves(best as usize);
+            return self
+                .nearest(query, current, |i| self.room(i) && (!moving || self.moves(i)) || stop && self.still(i))
+                .or(Some(best));
         }
         Some(best)
     }
@@ -118,8 +122,18 @@ impl Motions {
     }
 
     pub(super) fn room(&self, i: usize) -> bool {
-        const ROWS: usize = (EVERY * 30).div_ceil(Tick::RATE as u64) as usize;
         self.frames.get(i + ROWS).is_some_and(|later| later.clip == self.frames[i].clip && !later.last)
+    }
+
+    /// Look only as far as playback can get before the next scheduled search.
+    /// A weight transfer in place cannot replace a step or a turn.
+    pub(super) fn moves(&self, i: usize) -> bool {
+        let start = &self.frames[i];
+        self.frames[i + 1..]
+            .iter()
+            .take(ROWS)
+            .take_while(|f| f.clip == start.clip)
+            .any(|f| f.root != start.root || f.yaw != start.yaw)
     }
 
     fn nearest(&self, query: &[i16; 32], current: Option<u32>, allow: impl Fn(usize) -> bool) -> Option<u32> {

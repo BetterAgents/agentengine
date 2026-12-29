@@ -528,19 +528,21 @@ fn a_change_to_just_the_middle_waypoint_wakes_the_search() {
 
 #[test]
 fn a_short_transfer_does_not_keep_the_layer_stepping_in_a_long_hold() {
-    let (mut world, mut lib, who) = stage(&format!("{GRAPH}{SWING}"));
-    let mut set = walks();
-    Arc::make_mut(&mut set.clips[0]).events.clear();
-    for row in &mut set.frames[..121] {
-        row.planted = [row.index != 1, row.index != 0];
-    }
-    lib.add_motions("walks", set);
-    go(&mut world, &lib, who, 1, 0.1, 0.);
-    let phase = current(&world, who).phase;
-    for tick in 2..=120 {
-        go(&mut world, &lib, who, tick, DT, 0.);
-        assert_eq!(current(&world, who).phase, phase);
-        assert!(!world.get::<Animator>(who).unwrap().has_fired("footstep"));
+    for both in [true, false] {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}{SWING}"));
+        let mut set = walks();
+        Arc::make_mut(&mut set.clips[0]).events.clear();
+        for row in &mut set.frames[..121] {
+            row.planted = [row.index == 0 || both && row.index > 1, row.index != 0];
+        }
+        lib.add_motions("walks", set);
+        go(&mut world, &lib, who, 1, 0.1, 0.);
+        let phase = current(&world, who).phase;
+        for tick in 2..=120 {
+            go(&mut world, &lib, who, tick, DT, 0.);
+            assert_eq!(current(&world, who).phase, phase);
+            assert!(!world.get::<Animator>(who).unwrap().has_fired("footstep"));
+        }
     }
 }
 
@@ -590,6 +592,34 @@ fn a_stationary_gesture_can_give_way_to_a_short_step_right_away() {
     assert!(current(&world, who).time > 3.);
     go(&mut world, &lib, who, off, DT, 1.);
     assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+}
+
+#[test]
+fn a_long_stand_cannot_interrupt_the_only_moving_step() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n"));
+    let mut set = short_step();
+    index(&mut set);
+    lib.add_motions("walks", set);
+    for tick in 0..60 {
+        go(&mut world, &lib, who, tick, DT, 1.);
+    }
+    let place = world.get::<Transform>(who).unwrap().position;
+    assert!((place - Vec3::new(0., 0., -1.)).length() < 1e-4, "{place:?}");
+}
+
+#[test]
+fn a_forced_turn_can_repeat_or_yield_to_a_longer_turn() {
+    let mut set = short_step();
+    for row in &mut set.frames[121..] {
+        row.root = Vec3::ZERO;
+        row.yaw = row.index as f32 * 0.01;
+    }
+    index(&mut set);
+    let q = set.features[121];
+    assert_eq!(set.choose(&q, Some(122), false), Some(121));
+    // Several longer choices now lead into a turn. Prefer the first tie.
+    set.frames[6].yaw += 0.1;
+    assert_eq!(set.choose(&q, Some(122), false), Some(3));
 }
 
 #[test]
@@ -801,7 +831,9 @@ fn cuts_fit_a_different_skeleton_once_when_the_graph_is_prepared() {
 #[test]
 fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
     let mut set = walks();
-    set.frames[89].yaw += 0.01;
+    for frame in &mut set.frames[..121] {
+        frame.yaw += frame.index as f32 * 0.01;
+    }
     // Each clip has 89 searchable rows. Both ends are exact matches, nearer than any longer run.
     set.features.fill([0; 32]);
     for row in &mut set.features {
@@ -840,7 +872,9 @@ fn a_forced_exit_cannot_replay_the_last_interval_or_bounce_between_two_ends() {
 fn the_first_forced_cut_leaves_a_search_interval_to_play() {
     let (mut world, mut lib, who) = stage(GRAPH);
     let mut set = walks();
-    set.frames[89].root.x += 0.01;
+    for frame in &mut set.frames[..121] {
+        frame.root.x += frame.index as f32 * 0.01;
+    }
     // Row 88 just outranks 85, which can play back through 88 before entering the tail.
     set.features[88] = set.features[121];
     set.features[85] = set.features[88];
