@@ -30,6 +30,8 @@ pub struct Doors {
     flat: bool,
     physics: bool,
     next: usize,
+    next_chain: usize,
+    priority: Chain,
     probe_turn: bool,
     approach: u32,
     extra: usize,
@@ -409,6 +411,7 @@ impl Doors {
     /// now, and resume the others if a complete way fails its checks.
     pub(super) fn start(&mut self, ear: Vec3, range: f32, echo: bool) {
         self.later.clear();
+        self.priority = Chain::default();
         self.approach = 0;
         self.extra = EXTRA_PER_PICTURE;
         #[cfg(test)]
@@ -477,6 +480,12 @@ impl Doors {
         if !ways.probes.is_empty() {
             return true;
         }
+        // Dijkstra chooses the prefixes to expand by distance. Keep the
+        // resulting turns in mark order, even when two approaches swap
+        // distance rank as they move. All voices share this order.
+        if self.physics && ways.chains.len() > 1 {
+            ways.chains.sort_unstable();
+        }
         let mut pending = Vec::new();
         let mut seen = HashSet::new();
         let mut first = ways.chains.iter().map(|way| (room, way));
@@ -517,6 +526,31 @@ impl Doors {
         self.ways[self.room(sound)].measured == Some(true)
     }
 
+    /// Two separate probe sets may be useless unless they belong to the
+    /// same route. Rotate among the ways that can finish their missing
+    /// sets and still check every leg between the ear and the source.
+    fn probe_chain(&self, left: u32) -> Option<(usize, Chain, u32)> {
+        let ways = self.ways.iter().filter(|ways| !ways.probes.is_empty()).flat_map(|ways| &ways.chains);
+        let mut eligible = ways.enumerate().filter_map(|(index, &way)| {
+            let mut probes = 0;
+            for &i in way.steps() {
+                let door = &self.doors[i];
+                match door.open {
+                    Some(0.) => return None,
+                    Some(_) => {}
+                    None => probes += 5 - u32::from(door.partial),
+                }
+            }
+            let legs = way.count as u32 + 1;
+            (probes > 0 && probes + legs <= left).then_some((index, way, probes))
+        });
+        let first = eligible.next()?;
+        if first.0 >= self.next_chain {
+            return Some(first);
+        }
+        eligible.find(|(index, ..)| *index >= self.next_chain).or(Some(first))
+    }
+
     /// Leave room for the legs leading to and from openings, and for unmarked
     /// gaps. Under a very small allowance finish a first set one ray at a time.
     pub(super) fn allowance(&mut self, left: u32, picture: u64) -> u32 {
@@ -526,6 +560,18 @@ impl Doors {
             return 0;
         }
         let legs = self.approach.max(2);
+        if need + legs <= left {
+            return need;
+        }
+        // Unknown bends may turn out to lie on measured points. Finish
+        // their probes before deciding how many crossings are needed.
+        if legs > 3
+            && let Some((index, way, probes)) = self.probe_chain(left)
+        {
+            self.next_chain = index + 1;
+            self.priority = way;
+            return probes.max((left / 4).min(left.saturating_sub(legs)));
+        }
         if need <= left && left.saturating_sub(legs) >= 5 {
             return need.min(left - legs);
         }
@@ -557,6 +603,18 @@ impl Doors {
         }
         self.legs.picture = picture;
         self.legs.seen.retain(|_, (used, _)| picture.saturating_sub(*used) <= 2);
+        let start = ask.remaining();
+        let priority = std::mem::take(&mut self.priority);
+        if priority.count > 0 {
+            let mut checks = priority.count as u32 + 1;
+            for &index in priority.steps() {
+                if self.doors[index].open.is_none() && !self.probe(index, ask, picture) {
+                    return;
+                }
+                checks += u32::from(self.doors[index].open == Some(1.));
+            }
+            self.approach = checks;
+        }
         let count = self.doors.len();
         let need = self.doors.iter().filter(|door| door.wanted).count() * 5;
         let every_picture = need <= ask.remaining() as usize;
@@ -573,28 +631,41 @@ impl Doors {
             self.next = index;
         }
         for _ in 0..count {
-            let door = &mut self.doors[self.next];
+            let door = &self.doors[self.next];
             if door.wanted && (every_picture || door.open.is_none() || picture.saturating_sub(door.asked) >= 3) {
-                while door.partial < 5 {
-                    let p = door.shape.sample(door.partial);
-                    let across = door.shape.normal * (0.3 * f64::from(ask.metre));
-                    let Ok(wall) = ask.try_wall_between(p - across, p + across) else { return };
-                    door.free |= u8::from(wall.is_none()) << door.partial;
-                    door.partial += 1;
+                // A short tail isn't a turn for another missing aperture.
+                // Leave it first in line even if it moves before next time.
+                if door.open.is_none() && ask.remaining() < start && ask.remaining() < 5 - u32::from(door.partial) {
+                    return;
                 }
-                let open = door.free.count_ones() as f32 / 5.;
-                if door.open != Some(open) || door.clear != door.free {
-                    self.generation = self.generation.wrapping_add(1);
-                    door.audible = None;
+                if !self.probe(self.next, ask, picture) {
+                    return;
                 }
-                door.clear = door.free;
-                door.open = Some(open);
-                door.asked = picture;
-                door.free = 0;
-                door.partial = 0;
             }
             self.next = (self.next + 1) % count;
         }
+    }
+
+    fn probe(&mut self, index: usize, ask: &Rays, picture: u64) -> bool {
+        let door = &mut self.doors[index];
+        while door.partial < 5 {
+            let p = door.shape.sample(door.partial);
+            let across = door.shape.normal * (0.3 * f64::from(ask.metre));
+            let Ok(wall) = ask.try_wall_between(p - across, p + across) else { return false };
+            door.free |= u8::from(wall.is_none()) << door.partial;
+            door.partial += 1;
+        }
+        let open = door.free.count_ones() as f32 / 5.;
+        if door.open != Some(open) || door.clear != door.free {
+            self.generation = self.generation.wrapping_add(1);
+            door.audible = None;
+        }
+        door.clear = door.free;
+        door.open = Some(open);
+        door.asked = picture;
+        door.free = 0;
+        door.partial = 0;
+        true
     }
 
     /// Invalidate just the probes and legs the changed solids could touch.

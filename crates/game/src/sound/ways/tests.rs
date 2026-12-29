@@ -381,6 +381,56 @@ fn eight_rays_leave_room_for_a_new_bend_as_the_ear_moves() {
 }
 
 #[test]
+fn changing_both_apertures_gets_a_complete_measurement_at_every_sufficient_budget() {
+    for partial in 0..=2 {
+        let (mut world, mut physics) = door(true);
+        let front = world.find("door").unwrap();
+        let at = Vec3::new(0., 1.5, -10.);
+        room(&mut world, "back", at, Vec3::new(20., 3., 4.));
+        let back = opening(&mut world, "back door", Vec3::new(0., 0., -8.), &[]);
+        if partial == 2 {
+            box_at(&mut world, Vec3::new(0.6, 1.5, -8.), Vec3::new(1.2, 3., 0.4));
+            physics.sync(&mut world);
+        }
+        let bell = Sound::new("bell", at);
+        // One straight check, ten aperture probes, three legs, plus a
+        // crossing for each bend that can fall between the probes.
+        let fits = 16 - partial;
+        for budget in fits..=20 {
+            let mut paths = Paths::default();
+            for picture in 0..12 {
+                let shift = if picture % 2 == 0 { 0.02 } else { -0.02 };
+                world.get_mut::<Transform>(front).unwrap().position.x =
+                    if partial == 0 { -0.04 + shift } else { 0.3 + shift };
+                world.get_mut::<Transform>(back).unwrap().position.x = shift;
+                let head = ear(3.) + Vec3::UP * (0.01 * f64::from(picture + 1));
+                let probes = Cell::new(0);
+                let walls = |a: Vec3, b: Vec3, flat| {
+                    if (a.z - b.z).abs() < 0.61 {
+                        probes.set(probes.get() + 1);
+                    }
+                    physics.wall_between(a, b, flat)
+                };
+                let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+                around.usual.as_mut().unwrap().rays = budget;
+                let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+                let way = route.unwrap_or_else(|| panic!("{partial} partial, {budget} rays, picture {picture}"));
+                assert_eq!(way.via, [Some(front), Some(back), None, None]);
+                assert_eq!(way.open < 1., partial > 0);
+                assert!((10..=12 - partial).contains(&probes.get()));
+                assert!(rays <= fits);
+                if picture == 0 {
+                    // Later pictures can reuse exact legs between two
+                    // previously measured points when the marks return.
+                    assert_eq!(probes.get(), 12 - partial);
+                    assert_eq!(rays, fits);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn renewing_two_openings_leaves_room_for_both_moving_bends() {
     let (mut world, physics) = door(true);
     let at = Vec3::new(0., 1.5, -10.);
@@ -419,6 +469,71 @@ fn parallel_openings(first: f32, second: f32) -> (World, Physics) {
     let mut physics = Physics::new();
     physics.sync(&mut world);
     (world, physics)
+}
+
+#[test]
+fn changing_competing_openings_get_whole_turns_at_small_budgets() {
+    for (exits, x) in [(0, 0.), (1, 0.), (2, 0.), (2, -5.)] {
+        let (mut world, mut physics) = parallel_openings(x, 5.);
+        let first = world.find("first").unwrap();
+        let clear = world.find("second").unwrap();
+        let mut marks = vec![(first, x), (clear, 5.)];
+        if x < 0. {
+            box_at(&mut world, Vec3::new(-2.5, 1.5, 2.), Vec3::new(2.4, 3., 0.3));
+        }
+        let mut exit = None;
+        let at = if exits == 0 {
+            SOURCE
+        } else {
+            let at = Vec3::new(0., 1.5, -10.);
+            room(&mut world, "back", at, Vec3::new(20., 3., 4.));
+            marks.push((opening(&mut world, "exit", Vec3::new(0., 0., -8.), &[]), 0.));
+            if exits == 1 {
+                // A direct entrance must get a turn even when the other
+                // way needs two completely new sets of probes.
+                world.get_mut::<Opening>(clear).unwrap().rooms.push("back".into());
+            } else {
+                let mark = opening(&mut world, "clear exit", Vec3::new(5., 0., -8.), &[]);
+                marks.push((mark, 5.));
+                exit = Some(mark);
+                box_at(&mut world, Vec3::new(0., 1.5, -9.), Vec3::new(2.4, 3., 0.3));
+                physics.sync(&mut world);
+            }
+            at
+        };
+        let walls = |a, b, flat| physics.wall_between(a, b, flat);
+        let bell = Sound::new("bell", at);
+        // One straight check plus five probes per mark and all changing
+        // approaches. Only the second entrance can reach the source.
+        let fits = if exits == 2 { 16 } else { 9 };
+        for budget in fits..=26 {
+            let mut paths = Paths::default();
+            let mut reached = false;
+            for picture in 0..32 {
+                // With symmetric entrances, the nearer one changes after
+                // each pair of exits. A turn by distance rank would always
+                // select the same blocked entrance.
+                let shifts = if x < 0. { [0.02, 0.01, -0.02, -0.01] } else { [0.02, -0.02, 0.02, -0.02] };
+                let shift = shifts[picture as usize % 4];
+                for &(mark, x) in &marks {
+                    world.get_mut::<Transform>(mark).unwrap().position.x = x + shift;
+                }
+                let head = ear(0.) + Vec3::UP * (0.01 * f64::from(picture + 1));
+                let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+                around.usual.as_mut().unwrap().rays = budget;
+                let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+                assert!(rays <= budget);
+                if let Some(way) = route {
+                    assert_eq!(way.via, [Some(clear), exit, None, None]);
+                    reached = true;
+                }
+                if picture % 8 == 7 {
+                    assert!(reached, "entrance {x}, {exits} exits, no route by picture {picture} at {budget} rays");
+                    reached = false;
+                }
+            }
+        }
+    }
 }
 
 #[test]
