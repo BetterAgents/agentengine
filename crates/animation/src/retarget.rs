@@ -15,33 +15,98 @@ const RATE: f32 = 30.0;
 /// All clips of `from` for the skeleton of `to`.
 pub(crate) fn clips(from: &Rig, to: &Rig) -> Result<Vec<Clip>> {
     let pairs = pairs(&from.skeleton, &to.skeleton);
-    let mapped = pairs.iter().flatten().count();
     let moved = |bone: usize| from.clips.iter().any(|clip| clip.moves(bone));
-    if mapped == 0 || !(0..from.skeleton.len()).any(|bone| moved(bone) && pairs.contains(&Some(bone))) {
+    let any_bone = (0..from.skeleton.len()).any(|bone| moved(bone) && carries(&from.skeleton, &pairs, bone));
+    if !any_bone && from.clips.iter().all(|clip| morphs(clip, from, to).is_empty()) {
+        if let Some(name) = from.clips.iter().flat_map(|c| c.moving_morphs()).find_map(|i| from.morphs.get(i)) {
+            let fix = agentengine_core::closest(name, to.morphs.iter().map(String::as_str));
+            let fix =
+                if fix.is_empty() { format!("add a morph target named `{name}` to the other model") } else { fix };
+            return Err(Fault::new(format!("no moving bones or morph targets match, including `{name}`")).fix(fix));
+        }
         let names: Vec<&str> = from.skeleton.bones.iter().take(8).map(|bone| &*bone.name).collect();
         return Err(Fault::new(format!("none of its moving bones is in the other model: {}, ...", names.join(", ")))
             .fix("rename the bones so that both models use the same names"));
     }
-    if same(&from.skeleton, &to.skeleton, &pairs, moved) {
-        let seat = Arc::new(Seat { bones: turned(&pairs, from.skeleton.len()), rests: Vec::new(), size: 1.0 });
-        return Ok(from.clips.iter().map(|clip| clip.seated(&seat)).collect());
+    if !any_bone || same(&from.skeleton, &to.skeleton, &pairs, moved) {
+        let seat = Arc::new(Seat {
+            bones: turned(&pairs, from.skeleton.len()),
+            rests: Arc::default(),
+            morphs: Box::default(),
+            size: 1.0,
+        });
+        return Ok(from.clips.iter().map(|clip| seated(clip, &seat, from, to)).collect());
     }
     let fit = Fit::new(&from.skeleton, &to.skeleton, pairs);
-    Ok(from.clips.iter().map(|clip| fit.remake(clip)).collect())
+    from.clips
+        .iter()
+        .map(|clip| {
+            let mut made = fit.remake(clip)?;
+            made.copy_morphs(clip, &morphs(clip, from, to));
+            Ok(made)
+        })
+        .collect()
+}
+
+/// All clips share the bone mapping. Each one may move a different mesh with the same target names.
+pub(crate) fn seated(clip: &Clip, seat: &Arc<Seat>, from: &Rig, to: &Rig) -> Clip {
+    let morphs = morphs(clip, from, to);
+    if morphs.is_empty() {
+        return clip.seated(seat);
+    }
+    clip.seated(&Arc::new(Seat { morphs, ..(**seat).clone() }))
+}
+
+/// Reserve exact matches before matching prefixes. One source can drive several surfaces.
+fn morphs(clip: &Clip, from: &Rig, to: &Rig) -> Box<[(usize, usize)]> {
+    if from.morphs.is_empty() || to.morphs.is_empty() {
+        return Box::default();
+    }
+    let mut moving: Vec<_> = clip.moving_morphs().filter(|&i| i < from.morphs.len()).collect();
+    if moving.is_empty() {
+        return Box::default();
+    }
+    moving.sort_unstable();
+    moving.dedup();
+    let mut used = vec![false; from.morphs.len()];
+    let mut pairs = Vec::new();
+    let mut left = Vec::new();
+    for (target, name) in to.morphs.iter().enumerate() {
+        if let Some(&source) = moving.iter().find(|&&i| !used[i] && from.morphs[i] == *name) {
+            pairs.push((source, target));
+            used[source] = true;
+        } else {
+            left.push((target, name));
+        }
+    }
+    if !left.is_empty() {
+        let names: Vec<_> = moving.iter().map(|&i| (i, crate::face::key(&from.morphs[i]))).collect();
+        for (target, name) in left {
+            let key = crate::face::key(name);
+            let best =
+                names.iter().filter(|(_, k)| *k == key).min_by_key(|(i, _)| (used[*i], from.morphs[*i] != *name));
+            if let Some(&(source, _)) = best {
+                pairs.push((source, target));
+                used[source] = true;
+            }
+        }
+    }
+    pairs.into_boxed_slice()
 }
 
 /// For each bone of `from` the one of `to`, from the pairs the other way round.
-fn turned(pairs: &[Option<usize>], bones: usize) -> Vec<Option<usize>> {
+fn turned(pairs: &[Option<usize>], bones: usize) -> Arc<[Option<usize>]> {
     let mut turned = vec![None; bones];
     for (target, source) in pairs.iter().enumerate().rev() {
         source.iter().for_each(|source| turned[*source] = Some(target));
     }
-    turned
+    turned.into()
 }
 
 /// How `to` can use the keys that `from` has: both have the same bones that rest in the same directions, and only
 /// their lengths may differ. `None` if the clips have to be made again.
-pub(crate) fn seat(from: &Rig, to: &Skeleton) -> Option<Seat> {
+pub(crate) fn seat(from: &Rig, target: &Rig) -> Option<Seat> {
+    let to = &*target.skeleton;
     let source = &*from.skeleton;
     let pairs = pairs(source, to);
     let bones = turned(&pairs, source.len());
@@ -49,8 +114,13 @@ pub(crate) fn seat(from: &Rig, to: &Skeleton) -> Option<Seat> {
     let mut same = true;
     let mut any = false;
     for bone in (0..source.len()).filter(|bone| from.clips.iter().any(|clip| clip.moves(*bone))) {
-        // A finger that the other one does not have moves nothing there.
-        let Some(target) = bones[bone] else { continue };
+        let Some(target) = bones[bone] else {
+            // An absent finger can be ignored. A helper above the head has to be folded into its keys.
+            if carries(source, &pairs, bone) {
+                return None;
+            }
+            continue;
+        };
         any = true;
         let above = source.bones[bone].parent.map(|parent| (parent, bones[parent]));
         let fits = match (above, to.bones[target].parent) {
@@ -75,18 +145,18 @@ pub(crate) fn seat(from: &Rig, to: &Skeleton) -> Option<Seat> {
         }
         same &= space::length(own.position - other.position) < 0.01 * space::length(own.position).max(1e-3);
     }
-    if !any {
+    if !any && from.clips.iter().all(|clip| morphs(clip, from, target).is_empty()) {
         return None;
     }
     if same {
-        return Some(Seat { bones, rests: Vec::new(), size: 1.0 });
+        return Some(Seat { bones, rests: Arc::default(), morphs: Box::default(), size: 1.0 });
     }
     let rest = |bone: usize| {
         let there = source.rest.bones[bone].position;
         (there, bones[bone].map_or(there, |target| to.rest.bones[target].position))
     };
     let rests = (0..source.len()).map(rest).collect();
-    Some(Seat { rests, size: hips(source, to, &pairs).map_or(1.0, |(_, size)| size), bones })
+    Some(Seat { rests, size: hips(source, to, &pairs).map_or(1.0, |(_, size)| size), bones, morphs: Box::default() })
 }
 
 /// The same axes with the same size.
@@ -107,6 +177,11 @@ pub(crate) fn missing<'a>(from: &'a Rig, to: &Skeleton) -> Vec<&'a str> {
             && from.clips.iter().any(|clip| clip.moves(*bone))
     });
     lost.map(|(_, own)| &*own.name).collect()
+}
+
+/// A source bone can move a mapped bone either directly or through its children.
+fn carries(source: &Skeleton, pairs: &[Option<usize>], bone: usize) -> bool {
+    pairs.iter().flatten().any(|&mapped| source.is_below(mapped, bone))
 }
 
 /// For each bone of `to` the one of `from` that does the same.
@@ -222,8 +297,21 @@ impl<'a> Fit<'a> {
         Self { from, to, pairs, facing, from_rest, to_rest, hips }
     }
 
-    fn remake(&self, clip: &Clip) -> Clip {
+    fn remake(&self, clip: &Clip) -> Result<Clip> {
+        let mut made = Clip::empty(&clip.name, clip.length);
+        made.events.clone_from(&clip.events);
+        if !(0..self.from.len()).any(|bone| clip.moves(bone) && carries(self.from, &self.pairs, bone)) {
+            return Ok(made);
+        }
+        // Two keys very far apart can otherwise expand to an unbounded number of samples.
+        // At four floats per rotation this limits the new rotation tracks to 64 MiB.
+        const BONE_SAMPLES: usize = 4 * 1024 * 1024;
+        let limit = BONE_SAMPLES / self.from.len().max(self.to.len()).max(1);
         let keys = (clip.length * RATE).ceil().max(1.0) as usize;
+        if !clip.length.is_finite() || keys >= limit {
+            return Err(Fault::new(format!("clip `{}` needs too many samples at {RATE} frames per second", clip.name))
+                .fix(format!("split the clip into parts with at most {limit} frames each or use the same skeleton")));
+        }
         let times: Vec<f32> = (0..=keys).map(|i| clip.length * i as f32 / keys as f32).collect();
         let mut turns = vec![Vec::with_capacity(4 * times.len()); self.to.len()];
         let mut ways = Vec::with_capacity(3 * times.len());
@@ -257,15 +345,13 @@ impl<'a> Fit<'a> {
                 ways.extend([at.x, at.y, at.z]);
             }
         }
-        let mut made = Clip::empty(&clip.name, clip.length);
-        made.events.clone_from(&clip.events);
         for (bone, turns) in turns.iter().enumerate().filter(|(bone, _)| self.pairs[*bone].is_some()) {
             made.push(times.clone(), bone, Path::Rotation, Interpolation::Linear, turns, 4);
         }
         if let Some((bone, _)) = self.hips {
             made.push(times, bone, Path::Translation, Interpolation::Linear, &ways, 3);
         }
-        made
+        Ok(made)
     }
 }
 

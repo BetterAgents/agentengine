@@ -139,6 +139,12 @@ fn body(p: Vec3) -> f32 {
     join(join(join(trunk, neck, 0.04), arm, 0.04), leg, 0.035)
 }
 
+pub(super) fn skull(p: Vec3) -> f32 {
+    let skull = egg(p, Vec3::new(0.0, 1.705, 0.008), [0.08, 0.098, 0.097]);
+    let jaw = egg(p, Vec3::new(0.0, 1.638, -0.022), [0.058, 0.064, 0.064]);
+    join(skull, jaw, 0.045)
+}
+
 /// The light shells with the bone that carries each, for the left side and the middle.
 fn shells() -> Vec<(&'static str, usize, f32, Shape)> {
     let y = |y: f32| Vec3::new(0.0, y, 0.0);
@@ -165,11 +171,6 @@ fn shells() -> Vec<(&'static str, usize, f32, Shape)> {
         let leg = bar(q, at("thigh.l") + Vec3::new(-0.02, -0.01, 0.0), at("shin.l"), 0.094, 0.08);
         meet(meet(whole, -leg, 0.02), p.y - 1.035, 0.02)
     });
-    let skull = |p: Vec3| {
-        let skull = egg(p, Vec3::new(0.0, 1.705, 0.008), [0.08, 0.098, 0.097]);
-        let jaw = egg(p, Vec3::new(0.0, 1.638, -0.022), [0.058, 0.064, 0.064]);
-        join(skull, jaw, 0.045)
-    };
     let head: Shape = Box::new(skull);
     // Lies on the face, a little higher than it.
     let visor: Shape = Box::new(move |p| {
@@ -287,7 +288,7 @@ pub fn parts() -> Vec<Part> {
 }
 
 impl Part {
-    fn empty(material: usize) -> Self {
+    pub(super) fn empty(material: usize) -> Self {
         Self { material, points: Vec::new(), normals: Vec::new(), corners: Vec::new(), weights: Vec::new() }
     }
 

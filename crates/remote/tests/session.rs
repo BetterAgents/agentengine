@@ -214,7 +214,7 @@ fn a_slow_look_does_not_stop_the_steps() {
 #[test]
 fn a_step_is_looked_at_before_the_state_can_change() {
     let folder = tempdir().unwrap();
-    let options = Options { root: folder.path().to_owned(), build: String::new() };
+    let options = Options { root: folder.path().to_owned(), build: String::new(), held: false };
     let (_server, mut port, _) = Server::start(options, "ball").unwrap();
     let mut game = Game::new(RATE);
     // One look takes longer than a call of `serve` should.
@@ -234,9 +234,13 @@ fn a_step_is_looked_at_before_the_state_can_change() {
 #[test]
 fn a_game_can_begin_held() {
     let folder = tempdir().unwrap();
-    let options = Options { root: folder.path().to_owned(), build: String::new() };
+    let options = Options { root: folder.path().to_owned(), build: String::new(), held: true };
     let (_server, mut port, _) = Server::start(options, "ball").unwrap();
+    // The game has not done anything yet, and a client already hears it.
+    assert!(entries(folder.path())[0].connect().unwrap().unwrap().held);
     let mut game = Game::new(RATE);
+    assert_eq!(port.serve(&mut game), Flow::Hold);
+    port.release();
     assert_eq!(port.serve(&mut game), Flow::Run);
     port.hold();
     assert_eq!(port.serve(&mut game), Flow::Hold);

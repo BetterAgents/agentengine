@@ -47,6 +47,8 @@ pub struct Options {
     pub root: PathBuf,
     /// Tells clients what they talk to, for example the commit.
     pub build: String,
+    /// Begin held, as after [`SimPort::hold`]. Whoever connects first is already told so.
+    pub held: bool,
 }
 
 /// Listens until it is dropped, which also removes the file. So the game has to
@@ -106,7 +108,7 @@ impl Server {
         let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_secs());
         let (name, build, token) = (name.to_owned(), options.build, token()?);
         let entry = Entry { name, pid, port: address.port(), started, build, token, path };
-        let status = Arc::new(Status::default());
+        let status = Arc::new(Status { held: options.held.into(), ..Status::default() });
         let (sim, sim_inbox) = Inbox::new();
         let (render, render_inbox) = Inbox::new();
         let shared = Arc::new(Shared {
