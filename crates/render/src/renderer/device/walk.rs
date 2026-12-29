@@ -8,6 +8,20 @@ use crate::{
 };
 use agentengine_core::{Color, Vec3};
 
+mod cases;
+
+impl ScenePass {
+    /// What the camera sees after culling, solid and transparent, in the order in which it is drawn.
+    pub(in crate::renderer) fn order(&self, view: &View) -> [Vec<(crate::NodeId, [usize; 3], u32)>; 2] {
+        let mut camera = view.clone();
+        camera.camera = view.camera.relative(self.batch.origin);
+        let eye = crate::renderer::world::View::new(&camera, self.quality.size);
+        let batch = Some(&self.batch);
+        let plan = self.world.plan_for(&self.materials, &eye, &Default::default(), self.width, batch, [0.; 2]);
+        [&plan.opaque, &plan.transparent].map(|calls| self.world.drawn(calls))
+    }
+}
+
 fn cell(name: &str) -> Option<DrawCell> {
     Some(DrawCell { name: name.into(), door: false })
 }
@@ -27,6 +41,13 @@ fn copy(x: f32, y: f32) -> Instance {
 }
 
 fn same_lists(left: &ScenePass, right: &ScenePass) {
+    same_entries(left, right);
+    let bounds = |pass: &ScenePass| pass.batch.instances.iter().map(|o| o.aabb).collect::<Vec<_>>();
+    assert_eq!(bounds(left), bounds(right));
+}
+
+/// All but the bounds that the list began with. Those of a figure or an assembly can be of an earlier picture.
+fn same_entries(left: &ScenePass, right: &ScenePass) {
     let a = &left.batch;
     let b = &right.batch;
     let lists = |batch: &Batch| {
@@ -38,7 +59,7 @@ fn same_lists(left: &ScenePass, right: &ScenePass) {
     for (x, y) in a.instances.iter().zip(&b.instances) {
         assert_eq!((x.id, x.pass, x.pose), (y.id, y.pass, y.pose));
         assert_eq!(a.meshes[x.mesh].key(), b.meshes[y.mesh].key());
-        assert_eq!((x.aabb, &x.multimesh, &x.slots), (y.aabb, &y.multimesh, &y.slots));
+        assert_eq!((&x.multimesh, &x.slots), (&y.multimesh, &y.slots));
         let materials = |batch: &Batch, indices: &[Option<usize>]| {
             indices.iter().map(|m| m.map(|i| batch.materials[i].key())).collect::<Vec<_>>()
         };

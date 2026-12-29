@@ -154,6 +154,39 @@ impl Cursor {
 }
 
 #[cfg(test)]
+impl super::World {
+    /// The boxes that culling takes, lower and upper corner of each.
+    pub(in crate::renderer) fn boxes(&self) -> impl Iterator<Item = [[f64; 3]; 2]> {
+        self.nodes.iter().map(|n| [n.bounds.min, n.bounds.max])
+    }
+    /// The copies behind these calls in the order in which they are drawn: the node, its group, surface and
+    /// pass, and the copy. Without addresses, so that lists that lie differently can be compared.
+    pub(in crate::renderer) fn drawn(&self, calls: &[super::Call]) -> Vec<(crate::NodeId, [usize; 3], u32)> {
+        let mut all = Vec::new();
+        for call in calls {
+            let mut add = |item: &super::Item, copy| {
+                assert_eq!(item.part, call.page, "a call draws a row of another mesh");
+                let ((_, group), super::Reverse(surface), super::Reverse(pass)) = item.order;
+                all.push((self.nodes[item.node].id, [group, surface, pass], copy));
+            };
+            if !call.commands.is_empty() {
+                let item = self.items.iter().find(|i| i.bank == call.bank && i.commands == call.commands);
+                add(item.expect("the camera's commands of an item"), 0);
+                continue;
+            }
+            for row in call.instances.clone() {
+                let own = |i: &&super::Item| {
+                    i.commands.is_empty() && (i.first_instance..i.first_instance + i.instances).contains(&row)
+                };
+                let item = self.items.iter().find(own).expect("a call draws no row of a hole");
+                add(item, row - item.first_instance);
+            }
+        }
+        all
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -172,6 +205,7 @@ mod tests {
 
     #[test]
     fn the_same_cell_follows_a_figures_bounds_and_its_new_first_vertex() -> Result<()> {
+        use crate::renderer::rows::Rows;
         use crate::{
             Bends, DrawCell, Material, Mesh, Node, Quality, Renderer, Scene, Skin, StreamBudget, Surface, View,
             library::{Glass, Unshaded},
@@ -197,28 +231,38 @@ mod tests {
         scene.set_cell(id, cell("a"));
         // Buffers grow by 1, 1, 2, ... Leave the second place of the
         // third sorted buffer free so the next figure starts above zero.
-        for _ in 0..3 {
+        let others: [_; 3] = std::array::from_fn(|_| {
             let other = scene.add(Node::from(skin.figure().mesh()).material(glass.clone()));
             scene[other].transform.origin.x = 100.;
             scene.set_cell(other, cell("b"));
-        }
+            other
+        });
         let draw = |r: &mut Renderer, graph: &mut Graph, scene: &Scene| -> Result<_> {
             r.stream_cells(&gpu, scene, &[&view], true)?;
             r.draw(&gpu, graph, scene, &view)?.0.wait(&gpu)?;
             let world = &r.last()?.world;
-            Ok((world.parts[world.items[0].part].base_vertex, r.read_back(&gpu)?))
+            let item = world.items.iter().find(|item| world.nodes[item.node].id == id).unwrap();
+            Ok((world.parts[item.part].base_vertex, r.read_back(&gpu)?))
+        };
+        // Only these are bent, so the calls after culling must name the right figures.
+        let shown = |r: &Renderer| -> Result<Vec<_>> {
+            let ids = |calls: Vec<(crate::NodeId, _, _)>| calls.into_iter().map(|c| c.0).collect::<Vec<_>>();
+            Ok(r.last()?.order(&view).map(ids).concat())
         };
         r.load_cells(&gpu, StreamBudget::default())?;
         let (before, near) = draw(&mut r, &mut graph, &scene)?;
+        assert_eq!(shown(&r)?, [id]);
         r.finish_loading();
         let pipelines = gpu.pipelines_made();
         let away = Transform3D { origin: Vec3::RIGHT * 100., ..Transform3D::IDENTITY };
         figure.pose(&[away], &[])?;
         let (_, empty) = draw(&mut r, &mut graph, &scene)?;
+        assert!(shown(&r)?.is_empty());
         assert!(near != empty && empty.chunks_exact(4).all(|p| p == &empty[..4]));
         assert_eq!(r.streamed().unwrap().lists, 0);
         figure.pose(&[Transform3D::IDENTITY], &[])?;
         assert_eq!(draw(&mut r, &mut graph, &scene)?.1, near);
+        assert_eq!(shown(&r)?, [id]);
         assert_eq!(r.streamed().unwrap().lists, 0);
 
         // A transparent use elsewhere moves the same mesh to the sorted
@@ -226,13 +270,34 @@ mod tests {
         let revision = scene.revision(id);
         let extra = scene.add(Node::from(figure.mesh()).material(glass));
         scene[extra].transform.origin.x = 100.;
-        scene.set_cell(extra, cell("c"));
+        // The first cell in list order gets the last row.
+        scene.set_cell(extra, cell("0"));
         let (after, pixels) = draw(&mut r, &mut graph, &scene)?;
         assert_ne!(before, after);
         assert_eq!(scene.revision(id), revision);
         let report = r.streamed().unwrap();
         assert_eq!((report.lists, report.reused, report.rows), (1, 4, 1));
         assert_eq!(pixels, near);
+        assert_eq!(shown(&r)?, [id]);
+
+        // Leave a hole before the transparent use of the same figure.
+        scene[others[2]].visible = false;
+        scene[extra].transform.origin.x = 0.4;
+        draw(&mut r, &mut graph, &scene)?;
+        let world = &r.last()?.world;
+        assert_eq!(
+            [id, others[1], others[2], extra].map(|n| world.row_of(n)),
+            [Some(0..1), Some(2..3), None, Some(4..5)]
+        );
+        assert_eq!(shown(&r)?, [id, extra]);
+        scene[id].transform.origin.x = 100.;
+        draw(&mut r, &mut graph, &scene)?;
+        assert_eq!(shown(&r)?, [extra]);
+        assert_eq!(r.streamed().unwrap().lists, 0);
+        figure.pose(&[away], &[])?;
+        draw(&mut r, &mut graph, &scene)?;
+        assert!(shown(&r)?.is_empty());
+        assert_eq!(r.streamed().unwrap().lists, 0);
         assert_eq!(gpu.pipelines_made(), pipelines);
         Ok(())
     }
