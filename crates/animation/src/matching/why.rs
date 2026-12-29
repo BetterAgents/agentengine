@@ -1,6 +1,6 @@
 //! What a figure wants, what it plays, and why. Nothing here changes the figure.
 use super::search::HZ;
-use super::{Matched, Motions, Wish};
+use super::{Lead, Matched, Motions, Wish};
 use crate::library::Library;
 use crate::machine::Machine;
 use crate::overlay::{BONE, GOAL, Overlay};
@@ -169,7 +169,21 @@ pub(crate) fn planted(machine: &Machine, animator: &Animator) -> Option<[bool; 2
     playing(machine, animator).map(|(_, set, row)| set.frames[row].planted)
 }
 
+/// Whether a recording moves the figure over the ground.
+pub(crate) fn leads(machine: &Machine, animator: &Animator) -> bool {
+    playing(machine, animator).is_some_and(|(matched, ..)| matched.lead == Lead::Clip)
+}
+
 impl Library {
+    /// How fast the last step of a recording that leads this figure went over the ground, in metres per second in
+    /// the world. `None` where the game leads. A body has this speed to stay below its figure.
+    pub fn led(&self, world: &World, entity: Entity) -> Option<Vec3> {
+        let animator = world.get::<Animator>(entity)?;
+        let machine = self.machine(&animator.model, &animator.graph).ok()?;
+        let size = world.get(entity).map_or(1., Build::stride);
+        leads(&machine, animator).then(|| world.global(entity).basis * animator.moved.by((size / Tick::DT) as f32))
+    }
+
     /// Why the next `animate` at this tick, with this wish, chooses what a figure plays. `None` if it is in no
     /// matching state or does not search in this tick, which it does in every sixth and at each new wish.
     pub fn why(&self, world: &World, entity: Entity, wish: Option<&Wish>, tick: u64) -> Option<Why> {

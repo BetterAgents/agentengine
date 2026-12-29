@@ -9,7 +9,7 @@ mod tests;
 
 pub(crate) use cuts::{base, first, left, step};
 pub use why::{Choice, Verdict, Why};
-pub(crate) use why::{overlay, planted};
+pub(crate) use why::{leads, overlay, planted};
 
 use crate::{Clip, Graph, Library, Rig, State, mannequin, retarget};
 use agentengine_assets::Model;

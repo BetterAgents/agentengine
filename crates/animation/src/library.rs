@@ -457,15 +457,17 @@ pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64)
 
 /// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
 pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
-    advance(world, library, seconds, tick, wishes);
+    advance(world, library, seconds, tick, wishes, false);
 }
 
+/// With `bodies` those with a wish have a body that goes where the recording leads, so only their turn is applied.
 pub(crate) fn advance(
     world: &mut World,
     library: &Library,
     seconds: f64,
     tick: u64,
     wishes: &BTreeMap<Entity, Wish>,
+    bodies: bool,
 ) -> Vec<Entity> {
     let mut ready = Vec::new();
     crate::attach::hold(world, library);
@@ -489,9 +491,13 @@ pub(crate) fn advance(
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity));
+        let wish = wishes.get(&entity);
+        let (mut travel, limp) = animator.step(&machine, seconds, size, entity, tick, wish);
         if limp {
             ready.push(entity);
+        }
+        if bodies && wish.is_some() && crate::matching::leads(&machine, animator) {
+            travel.distance = Vec3::ZERO;
         }
         Some((travel, size))
     };

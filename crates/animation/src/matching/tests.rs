@@ -548,17 +548,17 @@ fn a_missing_state_during_a_fade_does_not_hide_a_replaced_match() {
 #[test]
 fn a_matching_state_hands_over_at_the_same_time_as_the_recorded_beat() {
     let (mut world, lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
-    let handovers = lib.animate_collect(&mut world, 0.1, 1);
+    let handovers = lib.animate_collect(&mut world, 0.1, 1, &Default::default());
     assert!(world.get::<Animator>(who).unwrap().has_fired("beat"));
     assert_eq!(handovers, [who]);
-    assert!(lib.animate_collect(&mut world, 0.1, 2).is_empty());
+    assert!(lib.animate_collect(&mut world, 0.1, 2, &Default::default()).is_empty());
 }
 
 #[test]
 fn a_matching_state_on_a_bone_cannot_hand_over_the_whole_figure() {
     let (mut world, lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
     world.get_mut::<Animator>(who).unwrap().play("idle", 0.).play_once_on("chest", "move", 0.);
-    let handovers = lib.animate_collect(&mut world, 0.1, 1);
+    let handovers = lib.animate_collect(&mut world, 0.1, 1, &Default::default());
     assert!(world.get::<Animator>(who).unwrap().has_fired("beat"));
     assert!(handovers.is_empty());
 }
@@ -572,7 +572,7 @@ fn jumping_past_a_handover_keeps_the_figure_on_its_feet() {
     }
     index(&mut set);
     lib.add_motions("walks", set);
-    assert!(lib.animate_collect(&mut world, 0.1, 1).is_empty());
+    assert!(lib.animate_collect(&mut world, 0.1, 1, &Default::default()).is_empty());
     assert!(current(&world, who).cuts[0].time > 0.05);
     assert!(!world.get::<Animator>(who).unwrap().has_fired("beat"));
 }
@@ -1351,4 +1351,27 @@ fn the_overlay_draws_the_wish_and_the_way_of_the_frame_with_its_name() {
     assert!(ends[0].distance_to(Vec3::new(1., 0.03, -1.)) < 1e-4, "{ends:?}");
     assert!(ends[1].distance_to(Vec3::new(0., 0.03, -1.)) < 1e-4, "{ends:?}");
     assert!(drawn.labels[0].1.starts_with("step 0.0"), "{:?}", drawn.labels);
+}
+
+#[test]
+fn a_body_goes_with_the_recording_that_leads_and_the_figure_only_turns() {
+    let speeds = |lead: &str, turn: f32| {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
+        let mut set = walks();
+        set.frames.iter_mut().for_each(|frame| frame.yaw += turn * frame.index as f32 / 30.);
+        lib.add_motions("walks", set);
+        world.with(who, Transform::default().scaled(Vec3::splat(2.)));
+        let path = [1., 2., 3.].map(|k| (Vec3::new(0., 0., -k / 3.), 0.));
+        let wishes = BTreeMap::from([(who, Wish { path: Some(path), ..Wish::default() })]);
+        for tick in 0..3 {
+            lib.animate_collect(&mut world, DT, tick, &wishes);
+        }
+        (lib.led(&world, who), *world.get::<Transform>(who).unwrap())
+    };
+    let (speed, place) = speeds("clip", 0.);
+    assert!(speed.unwrap().distance_to(Vec3::FORWARD * 2.) < 1e-3, "{speed:?}");
+    assert_eq!(place.position, Vec3::ZERO);
+    let (_, place) = speeds("clip", 0.5);
+    assert!(place.position == Vec3::ZERO && place.rotation != Quat::IDENTITY, "{place:?}");
+    assert_eq!(speeds("game", 0.5), (None, Transform::default().scaled(Vec3::splat(2.))));
 }

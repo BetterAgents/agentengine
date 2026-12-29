@@ -2,20 +2,24 @@
 use super::{Doll, DollPlan, DollStart};
 use crate::library::Own;
 use crate::space::{join, unit};
-use crate::{Animator, Library, Pose, Skeleton};
+use crate::{Animator, Library, Pose, Skeleton, Wish};
 use agentengine_assets::Model;
 use agentengine_core::{Basis, Fault, Result, Tick, Transform3D, Vec3};
 use agentengine_world::{Entity, Transform, World};
+use std::collections::BTreeMap;
 
 impl Library {
-    /// As [`crate::animate_at`], returning the figures that crossed a handover time this step.
+    /// As [`crate::animate_with`], returning the figures that crossed a handover time this step. Where a recording
+    /// leads one with a wish, its body has to follow with the speed of [`Library::led`].
     #[doc(hidden)]
-    pub fn animate_collect(&self, world: &mut World, seconds: f64, tick: u64) -> Vec<Entity> {
-        self.with_handovers(
-            world,
-            |_| true,
-            |world| crate::library::advance(world, self, seconds, tick, &Default::default()),
-        )
+    pub fn animate_collect(
+        &self,
+        world: &mut World,
+        seconds: f64,
+        tick: u64,
+        wishes: &BTreeMap<Entity, Wish>,
+    ) -> Vec<Entity> {
+        self.with_handovers(world, |_| true, |world| crate::library::advance(world, self, seconds, tick, wishes, true))
     }
 
     /// Keep adjacent samples only for the figures this animation pass advances.
@@ -440,7 +444,7 @@ mod tests {
             let figure = world.spawn("rod");
             world.with(figure, Animator::with_graph("rod", "go"));
             for tick in 1..=20 {
-                let ready = lib.animate_collect(&mut world, Tick::DT, tick);
+                let ready = lib.animate_collect(&mut world, Tick::DT, tick, &Default::default());
                 assert_eq!(ready.contains(&figure), valid, "speed {speed}, tick {tick}");
             }
         }
@@ -485,11 +489,11 @@ mod tests {
         let (velocity, _) = root.motion(&start.before[0], &predicted[0], Vec3::UP);
         assert!(velocity.distance_to(platform.forward() + Vec3::UP) < 1e-4, "{velocity:?}");
         world.insert(figure, Doll { start: Some(start), ..Doll::default() });
-        lib.animate_collect(&mut world, Tick::DT, 2);
+        lib.animate_collect(&mut world, Tick::DT, 2, &Default::default());
         let pending = |world: &World| world.get::<Doll>(figure).unwrap().start.clone().unwrap();
         assert_eq!(pending(&world).next(&lib, &world, figure, 2).unwrap(), predicted);
         // Physics ran first on the preceding tick and will run last on this one.
-        lib.animate_collect(&mut world, Tick::DT, 3);
+        lib.animate_collect(&mut world, Tick::DT, 3, &Default::default());
         let start = pending(&world);
         assert_eq!(start.before, predicted);
         let now = start.next(&lib, &world, figure, 3).unwrap();
@@ -511,7 +515,7 @@ mod tests {
             world.with(figure, Animator::with_graph("mannequin", "go"));
             let mut times = Vec::new();
             for tick in 1..=70 {
-                let ready = lib.animate_collect(&mut world, Tick::DT, tick);
+                let ready = lib.animate_collect(&mut world, Tick::DT, tick, &Default::default());
                 let animator = world.get::<Animator>(figure).unwrap();
                 assert_eq!(ready.contains(&figure), animator.has_fired("mark"), "tick {tick}");
                 if !ready.is_empty() {
