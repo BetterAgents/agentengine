@@ -4,9 +4,11 @@
 use crate::{Act, Call, Fault, Instance, Limits, Map, Result, Sandbox, Spent, Value, pack};
 use agentengine_core::closest;
 
-const STOP: u8 = 60;
+/// So many failed ticks among the last ones switch a mod off. A good one in between does not hide them.
+const STOP: u32 = 60;
+const LAST: u32 = 120;
 
-// A skipped tick with no questions does not break a run of failures.
+// A skipped tick with no questions is not counted.
 #[derive(PartialEq)]
 enum Outcome {
     Idle,
@@ -37,7 +39,8 @@ pub struct Running {
     numbers: pack::NumericChanges,
     outcome: Outcome,
     recovery: Option<Recovery>,
-    failures: u8,
+    /// One bit for each of the last ticks, the newest in the lowest place.
+    failed: u128,
     last_log: String,
 }
 
@@ -114,7 +117,7 @@ impl Running {
             numbers: pack::NumericChanges::default(),
             outcome: Outcome::Idle,
             recovery: None,
-            failures: 0,
+            failed: 0,
             last_log: String::new(),
         };
         running.begin(previous).map_err(|e| running.trap("begin", e))?;
@@ -133,6 +136,10 @@ impl Running {
 
     fn next(&mut self) -> Result<()> {
         self.recovery = None;
+        let is_idle = matches!(self.outcome, Outcome::Idle | Outcome::RecoveryOnly);
+        if !is_idle || self.failed & 1 == 1 {
+            self.failed = self.failed << 1 & ((1 << LAST) - 1);
+        }
         if let Some(line) = self.guest.log().lines().next_back() {
             self.last_log = line.to_owned();
         }
@@ -142,9 +149,6 @@ impl Running {
             self.receive = pack::Decoder::default();
             let begin = self.begin(saved(&self.kept)?)?;
             self.recovery = Some(Recovery { begin, sent: 0 });
-        } else if matches!(self.outcome, Outcome::Ran | Outcome::NoMoreAnswers) {
-            // At least one call succeeded and none failed inside the guest.
-            self.failures = 0;
         }
         self.outcome = Outcome::Idle;
         Ok(())
@@ -288,7 +292,7 @@ impl Running {
             return named(&self.name, error);
         }
         self.outcome = Outcome::Failed;
-        self.failures += 1;
+        self.failed |= 1;
         let mut cause = format!("{at} failed: {}; functions: {}", error.cause, self.guest.functions());
         if let Some(line) = self.guest.log().lines().next_back() {
             cause.push_str(&format!("; last log: {line}"));
@@ -296,16 +300,29 @@ impl Running {
             cause.push_str(&format!("; last log: {}", self.last_log));
         }
         if self.disabled() {
-            cause.push_str("; disabled after 60 consecutive failed ticks");
+            cause.push_str(&format!("; {}", off()));
             error.fix = format!("{} and reload the mod", error.fix);
         }
         error.cause = cause;
         named(&self.name, error)
     }
 
+    /// Count this tick as a failed one, for a reason that only the game knows. What the guest has done stays done.
+    pub fn fail(&mut self, mut error: Fault) -> Fault {
+        if self.disabled() {
+            return named(&self.name, error);
+        }
+        self.failed |= 1;
+        if self.disabled() {
+            error.cause.push_str(&format!("; {}", off()));
+            error.fix = format!("{} and reload the mod", error.fix);
+        }
+        named(&self.name, error)
+    }
+
     fn stopped(&self) -> Fault {
         let error = if self.disabled() {
-            Fault::new("disabled after 60 consecutive failed ticks").fix("repair and reload the mod")
+            Fault::new(off()).fix("repair and reload the mod")
         } else if self.fallback() {
             Fault::new("no more questions fit in the recovery tick")
                 .fix("use the game's own answer until the next tick")
@@ -348,10 +365,14 @@ impl Running {
         self.guest.log()
     }
 
-    /// Whether 60 consecutive failed ticks have stopped this mod.
+    /// Whether too many failed ticks have stopped this mod: 60 of the last 120.
     pub fn disabled(&self) -> bool {
-        self.failures >= STOP
+        self.failed.count_ones() >= STOP
     }
+}
+
+fn off() -> String {
+    format!("disabled after {STOP} failed ticks among the last {LAST}")
 }
 
 fn pair(value: Value) -> Result<[Value; 2]> {

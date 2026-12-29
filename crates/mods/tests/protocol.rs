@@ -442,17 +442,37 @@ fn skipped_ticks_without_questions_do_not_hide_a_mod_that_always_traps() {
 }
 
 #[test]
-fn a_good_tick_resets_the_failure_streak() {
+fn good_ticks_do_not_hide_the_failed_ones_among_them() {
     let wasm = guest("local.get 0 i32.const 2 i32.eq if unreachable end i64.const 0x4000000005", r"\08\02\08\00\00");
     for engine in engines() {
-        let mut run = open(engine, &wasm, &[]);
-        for _ in 0..2 {
-            for _ in 0..35 {
+        // One bad tick after so many good ones.
+        for (good, stops) in [(1, true), (2, false)] {
+            let mut run = open(engine, &wasm, &[]);
+            let mut bad = 0;
+            while bad < 200 && !run.disabled() {
+                for _ in 0..good {
+                    run.tick(&Map::new()).unwrap();
+                }
                 run.skip_tick().unwrap();
                 assert!(run.answer("ask", Value::Null).is_err());
+                bad += 1;
             }
+            assert_eq!((run.disabled(), bad), (stops, if stops { 60 } else { 200 }));
+        }
+    }
+}
+
+#[test]
+fn a_tick_that_the_game_refuses_counts_as_failed() {
+    let wasm = fixed(&pack::encode(&json!([[], null])).unwrap());
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        for n in 1..=60 {
             run.tick(&Map::new()).unwrap();
-            assert!(!run.disabled());
+            let error = run.fail(agentengine_core::Fault::new("refused").fix("ask for less"));
+            run.fail(agentengine_core::Fault::new("refused again"));
+            assert!(error.cause.contains("test-mod") && error.cause.contains("refused"), "{error}");
+            assert_eq!((run.disabled(), error.cause.contains("disabled after 60")), (n == 60, n == 60));
         }
     }
 }

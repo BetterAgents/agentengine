@@ -31,8 +31,9 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
   `open` starts with empty reads. An empty byte slice means no saved state. Settings are an object.
 - A trap or malformed reply discards the whole call. The rest of that tick is blocked.
   On the next tick a fresh store starts with the last good save and read snapshot. This
-  reuses the compiled module. After 60 consecutive failed ticks, `disabled()` is true.
-  An idle tick with no questions leaves the failure count unchanged.
+  reuses the compiled module. After 60 failed ticks among the last 120, `disabled()` is true.
+  An idle tick with no questions is not counted. `fail` counts a tick for a reason that only the
+  game knows, such as requests that it has refused.
   The fault names the mod, its functions and the last log line of the tick, if available.
   On disable it also reports an earlier line if the final tick logged nothing.
 - If the first valid request after a restart exceeds the input space left by Begin, it
