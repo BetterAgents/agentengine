@@ -291,11 +291,16 @@ every = 1
 
 `*` stands for any characters between two `/`. `**` as the last part stands for what is before it and all below. A mod
 that names something unknown or something that the game does not allow does not run, and the message says what is meant.
+A right has only letters, digits and `-_.*#:/`, so write `old*lamp` for `old lamp`. `*` leaves out `parent` in what a mod
+may write: name it in `world/*/parent` if a mod may hang one thing on another, or move it with what it hangs on.
 Its files work all the same. In a test, `Choice::with_code("dim")` switches on both.
 
 All mods see the state as it was before the tick. Then their requests happen, one mod after the other in the order of the
 player, and then the step of the game with the commands of the player before those of the mods. An answer goes from mod to
 mod, and each gets what the one before has made of it. What does not fit the type or its limits is left out and told.
+
+What a mod adds has the name of the mod in front: `act.spawn("firefly", "fly", ..)` of `dim` makes `dim:fly`, and
+`remove:dim:*` is the right to remove it again. So it never takes a name that the game looks for.
 
 While the game runs, a folder is watched: build the mod again, and the new code goes on with what the old one has kept.
 If the new code cannot start, the old one goes on.
@@ -338,15 +343,24 @@ The yes is for just this code with just these rights. After an update that chang
 the code waits, until the player has seen the new sentences. They mark what is new. A yes for a folder in a development
 build is for all that is built there.
 
+Keep the commands of this page out of `settings.mods.sends`. A mod that sends one would press the button for the player.
+As a second lock, `allow_mod_code` and `choose_mods` do nothing in a tick in which a mod has sent a command, but for
+switching a mod off or taking a yes back.
+
 ### Limits
 
 - A game runs the code of at most 16 mods. All together compute at most 8 million units of fuel in a tick, about 4 ms,
-  and one at most 2 million. The share of each depends on how many are on, not on what the others do.
+  and one at most 2 million. The share of each depends on how many are on, not on what the others do. A mod that is
+  broken takes one of the 16 places too.
+- That is the time of the mods themselves. The game limits what it does for them: one mod looks at no more than 32,768
+  parts of the state in a tick and changes as many, and adds and removes at most 512 entities. All mods together have
+  four times as much. None adds more to a world of 100,000 entities. Name what you read: `world/*/*` looks at everything.
+- After 8 requests in a tick that cannot be done the rest is left out, and the tick counts as failed.
 - One mod has 16 MB of memory, reads at most 10,000 values or 1 MB in a tick, asks for at most 256 things, keeps at most
   64 KiB and has at most 1 MB of requests in 64 ticks. Read what the game has counted already, and write only what has
   changed.
-- A tick that fails counts for nothing, and the next one begins with what was kept before. After 60 failed ticks in a row
-  the code is off until a load or a new start. The page has the reason in `fault`.
+- A tick that fails counts for nothing, and the next one begins with what was kept before. After 60 failed ticks among
+  the last 120 the code is off until a load or a new start. The page has the reason in `fault`.
 - A recording holds what mods did and not their code, so everybody can play it, without the mods and without a yes. So can
   a rewind and a crash report. A copy of the game that looks ahead gets its own values as answers.
 - A save has what each mod has kept. Without the mod, the save asks as it does for files.
