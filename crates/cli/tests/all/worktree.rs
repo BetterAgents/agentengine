@@ -606,7 +606,9 @@ fi
 
 #[test]
 fn clean_releases_the_index_and_profile_guards_on_interrupt_and_termination() {
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
     use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
     let one = Repository::new();
     let root = &one.root;
     let two = finished(root, "two");
@@ -616,8 +618,8 @@ fn clean_releases_the_index_and_profile_guards_on_interrupt_and_termination() {
     fs::remove_file(&missing).unwrap();
     let tools = root.with_file_name("tools");
     // The wrapper is a child of this disposable --clean process. Signal
-    // that process alone, once it owns both transient names. Also simulate
-    // a foreground Git command that was itself stopped by Ctrl-C.
+    // that process alone once it owns both transient names. On TERM, keep
+    // its Git pipes open forever. Nobody opens the FIFO for writing.
     write(
         &tools,
         "git",
@@ -627,9 +629,12 @@ PATH="$REAL_PATH"
 git "$@"
 [ "$4" = ls-files ] && [ -f "$ADMIN/index.lock" ] || exit 0
 test -f "$MISSING"
+if [ "$SIGNAL" = TERM ]; then mkfifo "$POINT.wait"; fi
+echo "$$" > "$POINT.pid"
 echo "$SIGNAL" > "$POINT"
 kill -"$SIGNAL" "$PPID"
 if [ "$SIGNAL" = INT ]; then exit 130; fi
+exec cat "$POINT.wait"
 "#,
     );
     fs::set_permissions(tools.join("git"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -638,15 +643,45 @@ if [ "$SIGNAL" = INT ]; then exit 130; fi
     for signal in ["TERM", "INT"] {
         age(&profile);
         let point = tools.join(signal);
-        let out = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN)
+        let mut child = command(root, env!("CARGO_BIN_EXE_agentengine"), CLEAN)
             .env("PATH", &with_tools)
             .env("REAL_PATH", &path)
             .env("ADMIN", &admin)
             .env("MISSING", &missing)
             .env("SIGNAL", signal)
             .env("POINT", &point)
-            .output()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let wrapper = || {
+            let text = fs::read_to_string(point.with_extension("pid")).ok()?;
+            Pid::from_raw(text.trim().parse().ok()?)
+        };
+        let began = Instant::now();
+        let mut sent = None;
+        while child.try_wait().unwrap().is_none() {
+            if point.exists() {
+                sent.get_or_insert_with(Instant::now);
+            }
+            if began.elapsed() > Duration::from_secs(20) || sent.is_some_and(|at| at.elapsed() > Duration::from_secs(3))
+            {
+                // On a regression, stop only the wrapper still parented by
+                // this test's cleanup command. Never leave a FIFO reader.
+                if let Some(pid) = wrapper() {
+                    let (_, parent) = call(root, "ps", &["-p", &pid.as_raw_pid().to_string(), "-o", "ppid="]);
+                    if parent.trim() == child.id().to_string() {
+                        let _ = kill_process(pid, Signal::KILL);
+                    }
+                }
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("cleanup stalled on SIG{signal}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(test_kill_process(wrapper().unwrap()), Err(rustix::io::Errno::SRCH));
         assert_eq!(fs::read_to_string(point).unwrap().trim(), signal);
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         says(&String::from_utf8(out.stderr).unwrap(), &["kept", &format!("cleanup interrupted by SIG{signal}")]);

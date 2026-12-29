@@ -3,7 +3,7 @@
 mod guard;
 mod inventory;
 
-use super::{Worktree, all, common, git, git_bytes, kept, last, meant, real, resolve, top};
+use super::{GIT, Git, Worktree, all, common, git, kept, last, meant, real, resolve, top};
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use agentengine_turns::{Job, snapshot};
@@ -58,14 +58,14 @@ fn exclusive(place: &Path) -> Result<File> {
 /// The branch is an ancestor, or a single squash on the first-parent history has its *complete*
 /// change. Raw records include both blob IDs, both modes and the exact path. A matching subject,
 /// a patch ID or one of several commits is not proof.
-fn merged(place: &Path, head: &str) -> Result<bool> {
+fn merged(place: &Path, head: &str, git: Git<'_>) -> Result<bool> {
     let remote = "refs/remotes/origin/main";
     let local = "refs/heads/main";
-    let refs = git(place, &["for-each-ref", "--format=%(refname)", remote, local])?;
+    let refs = git.text(place, &["for-each-ref", "--format=%(refname)", remote, local])?;
     let Some(main) = [remote, local].into_iter().find(|name| refs.lines().any(|line| line == *name)) else {
         return Ok(false);
     };
-    let base = git(place, &["--no-replace-objects", "merge-base", "--all", head, main])?;
+    let base = git.text(place, &["--no-replace-objects", "merge-base", "--all", head, main])?;
     if base == head {
         return Ok(true);
     }
@@ -74,13 +74,13 @@ fn merged(place: &Path, head: &str) -> Result<bool> {
     }
     let raw = ["-r", "--raw", "--no-renames", "--no-abbrev", "--ignore-submodules=none", "-z"];
     let diff = [&["--no-replace-objects", "diff-tree", "--no-commit-id", &base, head][..], &raw].concat();
-    let change = git_bytes(place, &diff)?;
+    let change = git.bytes(place, &diff)?;
     if change.is_empty() {
         return Ok(false);
     }
     let since = format!("{base}..{main}");
     let log = ["--no-replace-objects", "log", "--first-parent", "--no-merges", "--format=%x00", &since];
-    let mut history = git_bytes(place, &[&log[..], &raw].concat())?;
+    let mut history = git.bytes(place, &[&log[..], &raw].concat())?;
     // With -z the extra NUL in the format gives two consecutive NULs before each change.
     // No path or raw record can contain that separator. Include both ends to reject partial matches.
     history.push(0);
@@ -331,7 +331,7 @@ fn old_build(target: &Path, mut inventory: Option<&mut Inventory>) -> Result<Bui
     Ok(build)
 }
 
-fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<()> {
+fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job], git: Git<'_>) -> Result<()> {
     let place = &one.place;
     let other = "choose another finished worktree";
     if here.starts_with(place)
@@ -353,18 +353,18 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<()
     idle(place, jobs)?;
     old(&target, &checked(&target)?, SystemTime::now())?;
     let branch = format!("refs/heads/{}", one.branch.as_deref().unwrap_or_default());
-    if top(place)? != *place
-        || common(place).is_none_or(|git| Some(git) != common(here))
-        || git(place, &["symbolic-ref", "--quiet", "HEAD"])? != branch
-        || git(place, &["rev-parse", "HEAD"])? != one.commit
+    if git.top(place)? != *place
+        || git.common(place).is_none_or(|dir| Some(dir) != git.common(here))
+        || git.text(place, &["symbolic-ref", "--quiet", "HEAD"])? != branch
+        || git.text(place, &["rev-parse", "HEAD"])? != one.commit
     {
         return Err(Problem::no("the repository, branch or commit changed").fix("check `git worktree list`"));
     }
     // On a case-insensitive disk Git's tracked Target can be Cargo's target.
-    if !git_bytes(place, &["--icase-pathspecs", "ls-files", "-z", "--", "target"])?.is_empty() {
+    if !git.bytes(place, &["--icase-pathspecs", "ls-files", "-z", "--", "target"])?.is_empty() {
         return Err(Problem::no("git tracks files in target").fix(other));
     }
-    if !merged(place, &one.commit)? {
+    if !merged(place, &one.commit, git)? {
         return Err(Problem::no("cannot confirm the whole branch was merged into main")
             .fix("finish the merge and update main before trying again"));
     }
@@ -378,7 +378,7 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job]) -> Result<()
         "--untracked-files=normal",
         "--ignore-submodules=none",
     ];
-    if !git_bytes(place, &status)?.is_empty() {
+    if !git.bytes(place, &status)?.is_empty() {
         return Err(Problem::no("this worktree has changes that are not committed").fix("check `git status` there"));
     }
     Ok(())
@@ -405,7 +405,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
                     checked(ancestor)?;
                 }
             }
-            finished(&here, main, one, &line(&context.folder)?)?;
+            finished(&here, main, one, &line(&context.folder)?, GIT)?;
             let now = all(&here)?;
             if now[0].place != *main
                 || resolve(context, &here, main, &now[1..], name, true)? != one
@@ -431,15 +431,15 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         unchanged()?;
         // Git ignores build output. Keep Git from staging it or switching
         // branches during the last walk and until the last unlink.
-        entries.interrupt.listen()?;
-        let index = guard::Index::reserve(&here, &one.place);
+        let index = guard::Index::reserve(&here, &one.place, &mut entries.interrupt);
         entries.interrupt.check()?;
         let index = index?;
         entries.verify(&build)?;
         let reserved = entries.reserve_profiles(&build)?;
         // A checkout lock or a plain edit need not write the index. Check
         // Git again here, without another full walk between Git and removal.
-        let status = finished(&here, main, one, &line(&context.folder)?);
+        let run = |command: &mut std::process::Command| entries.interrupt.output(command, context.until);
+        let status = finished(&here, main, one, &line(&context.folder)?, Git(&run));
         // Ctrl-C can also have stopped the Git subprocess. Report the
         // interruption even if it left us with an unsuccessful Git status.
         entries.interrupt.check()?;
@@ -490,7 +490,7 @@ pub fn room(folder: &Path) -> String {
             {
                 continue;
             }
-            if finished(&here, &trees[0].place, one, &jobs).is_ok()
+            if finished(&here, &trees[0].place, one, &jobs, GIT).is_ok()
                 && guard::available(&here, &one.place)
                 && exclusive(&one.place).is_ok()
                 && let Ok(build) = old_build(&one.place.join("target"), None)

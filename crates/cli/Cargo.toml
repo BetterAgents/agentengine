@@ -33,7 +33,7 @@ toml = { version = "1", default-features = false, features = ["std", "parse", "s
 zune-jpeg = "0.5"
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 signal-hook = { version = "0.3", default-features = false }
 
 [target.'cfg(windows)'.dependencies]

@@ -277,8 +277,7 @@ fn all(here: &Path) -> Result<Vec<Worktree>> {
 }
 
 pub(super) fn common(folder: &Path) -> Option<PathBuf> {
-    let path = git(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
-    real(Path::new(&path))
+    GIT.common(folder)
 }
 
 /// How many commits of a submodule go away with it: those of no remote, and not in the same submodule elsewhere.
@@ -302,34 +301,67 @@ fn are(count: &str) -> String {
 }
 /// The output of a command of git.
 fn git(folder: &Path, words: &[&str]) -> Result<String> {
-    let mut text = String::from_utf8(git_bytes(folder, words)?)
-        .map_err(|_| Problem::no("git returned non-UTF-8 text").fix("check the repository and its path names"))?;
-    // Git terminates a path with one newline. Every preceding byte belongs to the name.
-    if text.ends_with('\n') {
-        text.pop();
-    }
-    Ok(text)
+    GIT.text(folder, words)
 }
-
 fn git_bytes(folder: &Path, words: &[&str]) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(folder).args(words);
-    // A hook of git that calls this program is in another repository than the one that is meant.
-    ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]
-        .iter()
-        .for_each(|name| _ = command.env_remove(name));
-    let out = command.output().map_err(|e| Problem::no(format!("git does not start: {e}")).fix("install git"))?;
-    if !out.status.success() {
-        let said = String::from_utf8_lossy(&out.stderr);
-        let said = said.trim().trim_start_matches("fatal: ");
-        return Err(Problem::no(if said.is_empty() { format!("git {} has failed", words[0]) } else { said.into() }));
-    }
-    Ok(out.stdout)
+    GIT.bytes(folder, words)
 }
 fn top(folder: &Path) -> Result<PathBuf> {
-    let top = git(folder, &["rev-parse", "--show-toplevel"])
-        .map_err(|problem| problem.fix("a worktree belongs to a git repository with a commit: git init"))?;
-    real(Path::new(&top)).ok_or_else(|| Problem::no(format!("{top} is gone")))
+    GIT.top(folder)
+}
+
+/// Only the last Git checks under index.lock need an interruptible wait.
+#[derive(Clone, Copy)]
+struct Git<'a>(&'a dyn Fn(&mut Command) -> io::Result<std::process::Output>);
+const GIT: Git<'static> = Git(&Command::output);
+
+impl Git<'_> {
+    fn common(self, folder: &Path) -> Option<PathBuf> {
+        let path = self.text(folder, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).ok()?;
+        real(Path::new(&path))
+    }
+
+    fn text(self, folder: &Path, words: &[&str]) -> Result<String> {
+        let mut text = String::from_utf8(self.bytes(folder, words)?)
+            .map_err(|_| Problem::no("git returned non-UTF-8 text").fix("check the repository and its path names"))?;
+        // Git terminates a path with one newline. Every preceding byte belongs to the name.
+        if text.ends_with('\n') {
+            text.pop();
+        }
+        Ok(text)
+    }
+
+    fn bytes(self, folder: &Path, words: &[&str]) -> Result<Vec<u8>> {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(folder).args(words);
+        // A hook of git that calls this program is in another repository than the one that is meant.
+        ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"]
+            .iter()
+            .for_each(|name| _ = command.env_remove(name));
+        let out = (self.0)(&mut command).map_err(|e| {
+            if e.kind() == io::ErrorKind::TimedOut {
+                Problem::no("Git timed out during cleanup").fix("check Git and try again when the checkout is idle")
+            } else {
+                Problem::no(format!("git does not start: {e}")).fix("install git")
+            }
+        })?;
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            let said = said.trim().trim_start_matches("fatal: ");
+            return Err(Problem::no(if said.is_empty() {
+                format!("git {} has failed", words[0])
+            } else {
+                said.into()
+            }));
+        }
+        Ok(out.stdout)
+    }
+    fn top(self, folder: &Path) -> Result<PathBuf> {
+        let top = self
+            .text(folder, &["rev-parse", "--show-toplevel"])
+            .map_err(|problem| problem.fix("a worktree belongs to a git repository with a commit: git init"))?;
+        real(Path::new(&top)).ok_or_else(|| Problem::no(format!("{top} is gone")))
+    }
 }
 
 /// The submodules of a worktree that are filled, and those in them, from its top.

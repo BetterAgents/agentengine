@@ -4,6 +4,8 @@ use super::{Problem, Result, checked, common, git, inventory, open_entry, real, 
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::Instant;
 
 /// Only the single-command --clean process listens, just before taking
 /// index.lock. The handlers store a number. All I/O stays on the main thread.
@@ -16,7 +18,7 @@ pub(super) struct Interrupt {
 }
 
 impl Interrupt {
-    pub(super) fn listen(&mut self) -> Result<()> {
+    fn listen(&mut self) -> Result<()> {
         #[cfg(unix)]
         for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
             let id = signal_hook::flag::register_usize(signal, self.signal.clone(), signal as usize).map_err(|e| {
@@ -42,6 +44,96 @@ impl Interrupt {
         }
         #[cfg(windows)]
         Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(super) fn output(&self, command: &mut Command, _: Instant) -> io::Result<Output> {
+        command.output()
+    }
+
+    /// Command::output can block indefinitely on either pipe. Read one
+    /// chunk per pipe at a time and check for cancellation between chunks.
+    #[cfg(unix)]
+    pub(super) fn output(&self, command: &mut Command, until: Instant) -> io::Result<Output> {
+        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+        use std::os::fd::AsFd;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        fn nonblocking(pipe: &Option<impl AsFd>) -> io::Result<()> {
+            let fd = pipe.as_ref().ok_or_else(|| io::Error::other("missing Git pipe"))?;
+            Ok(fcntl_setfl(fd, fcntl_getfl(fd)? | OFlags::NONBLOCK)?)
+        }
+
+        fn read(pipe: &mut Option<impl io::Read>, bytes: &mut Vec<u8>) -> io::Result<bool> {
+            let Some(reader) = pipe else { return Ok(false) };
+            let mut block = [0; 16384];
+            match reader.read(&mut block) {
+                Ok(0) => *pipe = None,
+                Ok(n) => bytes.extend_from_slice(&block[..n]),
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(true)
+        }
+
+        let proceed = || {
+            if self.signal.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if Instant::now() >= until {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            Ok(())
+        };
+        proceed()?;
+        let child =
+            command.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        let mut running = Running { child, reaped: false };
+        let child = &mut running.child;
+        nonblocking(&child.stdout)?;
+        nonblocking(&child.stderr)?;
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        loop {
+            proceed()?;
+            let out = read(&mut child.stdout, &mut stdout)?;
+            let err = read(&mut child.stderr, &mut stderr)?;
+            if child.stdout.is_none()
+                && child.stderr.is_none()
+                && let Some(status) = child.try_wait()?
+            {
+                running.reaped = true;
+                return Ok(Output { status, stdout, stderr });
+            }
+            if !out && !err {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+    }
+}
+
+/// Keep the group leader unreaped while any helper can still hold a pipe.
+/// Until wait returns, its PID cannot have been recycled for another group.
+#[cfg(unix)]
+struct Running {
+    child: std::process::Child,
+    reaped: bool,
+}
+
+#[cfg(unix)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if !self.reaped {
+            let group = Pid::from_child(&self.child);
+            if group != Pid::INIT {
+                let _ = kill_process_group(group, Signal::KILL);
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
     }
 }
 
@@ -218,9 +310,10 @@ pub(super) fn available(here: &Path, place: &Path) -> bool {
 }
 
 impl Index {
-    pub(super) fn reserve(here: &Path, place: &Path) -> Result<Self> {
+    pub(super) fn reserve(here: &Path, place: &Path, interrupt: &mut Interrupt) -> Result<Self> {
         let admin = admin(here, place)?;
         let directory = inventory::directory(&admin)?;
+        interrupt.listen()?;
         let guard = Guard::create(&directory, admin.join("index.lock"))?;
         let path = admin.join("index");
         let index = inventory::Entry::new(&path, checked(&path)?)?;
@@ -248,6 +341,23 @@ impl Index {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_guarded_wait_drains_both_pipes_and_observes_its_deadline() {
+        use std::time::Duration;
+        let interrupt = Interrupt::default();
+        let mut command = Command::new("sh");
+        command.args(["-c", "head -c 262144 /dev/zero >&2 && head -c 262144 /dev/zero"]);
+        let out = interrupt.output(&mut command, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(out.status.success());
+        assert_eq!((out.stdout.len(), out.stderr.len()), (262144, 262144));
+
+        let mut command = Command::new("sleep");
+        command.arg("30");
+        let error = interrupt.output(&mut command, Instant::now() + Duration::from_millis(50)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn an_exclusive_guard_leaves_on_unwind_and_allows_a_retry() {
