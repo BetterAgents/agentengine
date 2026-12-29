@@ -35,7 +35,7 @@ fn is_long(command: &str, words: &[Word]) -> bool {
     let asks = has("--help") || has("-h");
     match command {
         "run" | "restart" | "check" | "cook" | "test" | "critic" | "playtest" | "watch" | "replay" | "net"
-        | "sweep" => !asks,
+        | "sweep" | "voice" => !asks,
         "describe" => matches!(words, [one] if one.text=="net"),
         // It waits for a build that runs.
         "worktree" => {

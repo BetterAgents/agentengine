@@ -134,6 +134,16 @@ fn start<G: Game>(
         return Ok(true);
     }
     #[cfg(not(feature = "packaged"))]
+    if let Some(options) = &args.voice {
+        #[cfg(feature = "voice")]
+        println!("{}", crate::net::voice::trial::run(options)?);
+        #[cfg(not(feature = "voice"))]
+        return Err(Fault::new(format!("this game has no voice for {options}"))
+            .fix("add \"voice\" to the features of agentengine-game in Cargo.toml"));
+        #[cfg(feature = "voice")]
+        return Ok(true);
+    }
+    #[cfg(not(feature = "packaged"))]
     if let Some(out) = &args.export {
         println!("{}", crate::export::export::<G>(&args.folder(), &std::path::absolute(out)?)?);
         return Ok(true);

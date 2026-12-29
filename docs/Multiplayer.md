@@ -427,6 +427,17 @@ the buffer of the device. In simulated rooms with 80 ms of delay and 80 ms of ji
 leg, a word usually starts after 210 ms between host and guest, and after 270 ms between two
 guests. There, with 5 % loss, up to 9 of 40 words took longer than 310 ms, at most 360 ms.
 
+To hear what a line makes of speech, send a WAV over a simulated one. It needs no device
+and no second player, and goes the way of a live room from the cleaning to the mixer:
+
+```sh
+agentengine voice --from a.wav --loss 10 --jitter 40 --out heard.wav
+agentengine voice --from a.wav --game b.wav    # b.wav plays in the room of the speaker: how much echo is left?
+```
+
+It prints the delay from mouth to ear, what became of the packets and how far the sound is from the
+original, beside the same line without faults. `agentengine help voice` has the options.
+
 The identity and the blocked players are in the saves folder. During development two copies
 of a game that run from one folder can meet: the second one says so and gets a new identity
 until it ends, so nobody can block it for longer. If the file is damaged, only the voice of that

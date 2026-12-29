@@ -161,6 +161,16 @@ fn cook_checks_its_options_before_building() {
 }
 
 #[test]
+fn voice_checks_its_options_before_building() {
+    let project = Project::empty();
+    says(&project.good(&["help", "voice"]), &["--from A.wav", "--loss 10", "agentengine-game/voice"]);
+    says(&project.bad(2, &["voice"]), &["`voice` needs speech", "--from a.wav"]);
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--loss", "much"]), &["`--loss` needs a number"]);
+    says(&project.bad(2, &["voice", "--from", "a.wav", "--los=3"]), &["no option `--los`", "did you mean `--loss`?"]);
+    says(&project.bad(5, &["voice", "--from", "a.wav"]), &["could not find `Cargo.toml`"]);
+}
+
+#[test]
 fn cook_uses_the_selected_package_and_keeps_its_cache() {
     let project = Project::empty();
     project.write("Cargo.toml", "[workspace]\nmembers = [\"member\"]\nresolver = \"3\"\n");

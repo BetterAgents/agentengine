@@ -39,6 +39,8 @@ pub struct Args {
     pub cook_far: bool,
     /// Make the search table of one set of movements, or all sets for `*`.
     pub cook_motions: Option<String>,
+    /// What `agentengine voice` asks for, as JSON.
+    pub voice: Option<String>,
     /// The folder with the files of the game, if the program knows a better one than that of its `Cargo.toml`.
     pub files: Option<PathBuf>,
     /// Let bots play, with these options as JSON, and print the result as one line of JSON. `agentengine playtest` asks
@@ -70,6 +72,7 @@ impl Default for Args {
             export: None,
             cook_far: false,
             cook_motions: None,
+            voice: None,
             files: None,
             playtest: None,
             proof: None,
@@ -78,7 +81,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 20] = [
+const NAMES: [&str; 21] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -97,6 +100,7 @@ const NAMES: [&str; 20] = [
     "--export",
     "--cook-far",
     "--cook-motions",
+    "--voice",
     "--playtest",
     "--help",
 ];
@@ -126,6 +130,7 @@ pub const HELP: &str = "\
                   the easy way to it
 --cook-far        prepare distant scenery for every map, without a window
 --cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
+--voice JSON      send speech from a file over a simulated line. Use `agentengine voice --from a.wav`
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
                   Cargo.toml becomes its icon";
 
@@ -184,6 +189,7 @@ impl Args {
                     }
                     out.cook_motions = Some(set);
                 }
+                "--voice" if !cfg!(feature = "packaged") => out.voice = Some(value("its options as JSON")?),
                 "--playtest" => out.playtest = Some(value("its options, such as {}")?),
                 "--proof" => out.proof = Some(value("a folder")?.into()),
                 "--root" => out.root = Some(value("a folder")?.into()),
