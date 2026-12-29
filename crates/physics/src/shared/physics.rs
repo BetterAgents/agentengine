@@ -137,25 +137,47 @@ pub(super) struct Workspace {
     team: Option<Arc<Team>>,
 }
 
-/// Take a step of Rapier with as many threads as the moving bodies are worth. The state after it is the same with any
-/// number of threads.
+/// Take a step of Rapier, with several threads if it is a large one. The state after it is the same with any number.
 #[cfg(feature = "threads")]
-fn share(team: Option<Arc<Team>>, moving: usize, step: impl FnOnce() + Send) {
+fn share(team: Option<Arc<Team>>, is_large: bool, step: impl FnOnce() + Send) {
     use agentengine_core::jobs;
 
     match team {
         Some(team) => team.together(step),
-        None if moving < MANY => jobs::alone(step),
-        None => jobs::together(step),
+        None if is_large => jobs::together(step),
+        None => jobs::alone(step),
     }
 }
-/// From so many on several threads take a step. With six of them boxes in a heap are done sooner from about 300 on.
-/// Limbs of figures are from 100 on, and balls that touch nothing are not even with 1,000, but lose only 0.03 ms or so.
-#[cfg(feature = "threads")]
-const MANY: usize = 250;
 #[cfg(not(feature = "threads"))]
-fn share(_: Option<Arc<Team>>, _: usize, step: impl FnOnce()) {
+fn share(_: Option<Arc<Team>>, _: bool, step: impl FnOnce()) {
     step();
+}
+
+impl State {
+    /// Whether the next step is sooner done by several threads. The work is in what the moving bodies touch and what
+    /// joints hold them, and little is in the bodies themselves. What sleeps does not count, however much it is.
+    ///
+    /// The numbers are measured with six threads. Several are faster from some 350 boxes in a heap on, from 100 limbs
+    /// of figures and from 2,000 balls that touch nothing.
+    fn is_large(&self) -> bool {
+        const LEAST: usize = 80;
+        const MUCH: usize = 2200;
+        /// Counting costs time too, so not more bodies than these are asked, evenly from all.
+        const ASKED: usize = 64;
+
+        let moving = self.islands.num_active_bodies();
+        if !cfg!(feature = "threads") || moving < LEAST {
+            return false;
+        }
+        let (mut asked, mut work) = (0, 0);
+        for body in self.islands.active_bodies().step_by(moving.div_ceil(ASKED)) {
+            let solids = self.bodies[body].colliders();
+            let pairs: usize = solids.iter().map(|&solid| self.narrow.contact_pairs_with(solid).count()).sum();
+            asked += 1;
+            work += 1 + pairs + 3 * self.joints.attached_joints(body).count();
+        }
+        work * moving >= MUCH * asked
+    }
 }
 
 impl Clone for Physics {
@@ -279,7 +301,7 @@ impl Physics {
             }
         }
         // Those that are new or that wake in this step count from the next one on.
-        let moving = state.islands.num_active_bodies();
+        let is_large = state.is_large();
         let gravity = inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO });
         let step = || {
             self.work.pipeline.step(
@@ -298,7 +320,7 @@ impl Physics {
                 &listener,
             );
         };
-        share(self.work.team.clone(), moving, step);
+        share(self.work.team.clone(), is_large, step);
         if !pending.is_empty() {
             // An island that has lost a contact or a joint is split before it can rest, which takes a step or two.
             // All of it wants to rest unless one is not ready, so ask again then. The others go on.
@@ -528,14 +550,45 @@ impl Link {
 
 #[cfg(feature = "threads")]
 #[test]
-fn only_a_step_with_many_moving_bodies_is_shared_out() {
-    let threads = |moving| {
+fn a_step_is_shared_out_if_what_moves_touches_or_holds_much() {
+    use super::{Joint, JointKind};
+
+    // Balls beside each other, so far apart, and more of them asleep that touch each other.
+    let is_large = |count: usize, gap: f64, held: bool, asleep: usize| {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        physics.gravity = Point::ZERO;
+        let mut last = None;
+        for i in 0..count + asleep {
+            let (gap, column) = if i < count { (gap, 0) } else { (0.99, 200) };
+            let at = Point::RIGHT * ((i % 20 + column) as f64 * gap) + Point::UP * ((i / 20) as f64 * gap);
+            let ball = world.spawn("");
+            let body = Body { can_sleep: i >= count, ..Body::dynamic() };
+            world.with(ball, Place::at(at)).with(ball, Collider::ball(0.5)).with(ball, body);
+            if let Some(last) = last.replace(ball).filter(|_| held) {
+                world.insert(ball, Joint::new(JointKind::Fixed, last).at(Point::ZERO));
+            }
+        }
+        physics.step(&mut world);
+        for ball in world.entities().skip(count).collect::<Vec<_>>() {
+            physics.sleep(&mut world, ball);
+        }
+        // They rest after the next step.
+        physics.step(&mut world);
+        physics.state.is_large()
+    };
+    // What they touch counts.
+    assert_eq!([200, 400].map(|count| is_large(count, 0.99, false, 0)), [false, true]);
+    assert_eq!([1000, 2500].map(|count| is_large(count, 3., false, 0)), [false, true]);
+    assert_eq!([200, 400].map(|count| is_large(count, 3., true, 0)), [false, true]);
+    // What sleeps does not.
+    assert!(!is_large(100, 3., false, 1000) && !is_large(0, 3., false, 1000));
+
+    let threads = |is_large| {
         let mut threads = 0;
-        share(None, moving, || threads = rayon::current_num_threads());
+        share(None, is_large, || threads = rayon::current_num_threads());
         threads
     };
-    let all = agentengine_core::jobs::together(rayon::current_num_threads);
-    assert_eq!([0, MANY - 1, MANY, 10 * MANY].map(threads), [1, 1, all, all]);
+    assert_eq!([false, true].map(threads), [1, agentengine_core::jobs::together(rayon::current_num_threads)]);
 }
 
 #[test]

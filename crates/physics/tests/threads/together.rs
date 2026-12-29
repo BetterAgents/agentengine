@@ -111,7 +111,9 @@ fn copies_that_step_at_once_end() {
         for (threads, copies) in [(1, 3), (2, 2), (2, 5), (4, 8)] {
             at_once(Some(&Arc::new(Team::new(threads))), STEPS, &vec![one; copies]);
         }
-        at_once(None, STEPS, &[one; 12]);
+        // The physics shares out a step only if much touches.
+        let heap = || Scene::heap(500);
+        at_once(None, 100, &[(heap as fn() -> Scene, heap().on_one_thread(100)); 12]);
     });
 }
 
