@@ -13,6 +13,7 @@ pub(super) mod rooms;
 #[cfg(feature = "models")]
 pub(super) mod segments;
 mod stream;
+mod sun;
 use super::{
     batch::Batch,
     materials::{Attributes, Materials},
@@ -1295,11 +1296,11 @@ impl World {
 
     /// Decide what to draw, after `range`. `casters` bounds the space of each shadow map.
     pub fn plan(&self, materials: &Materials, view: &View, casters: &[Vec<Plane>; 3], width: u32) -> Plan {
-        self.plan_for(materials, view, casters, width, None, [0.; 2])
+        self.plan_for(materials, view, casters, width, None, &[None; 2])
     }
 
-    /// The batch supplies the room graph and optionally the individual copy transforms. `errors`
-    /// are the optional simplification tolerances in metres on the two sun maps.
+    /// The batch supplies the room graph and the individual copy transforms.
+    /// A missing sun map keeps the original camera detail for direct casters.
     pub fn plan_for(
         &self,
         materials: &Materials,
@@ -1307,7 +1308,7 @@ impl World {
         casters: &[Vec<Plane>; 3],
         width: u32,
         batch: Option<&Batch>,
-        errors: [f64; 2],
+        maps: &[Option<super::shadows::Map>; 2],
     ) -> Plan {
         let mut frustum = view.frustum(view.near, view.far);
         let copies = batch.filter(|b| b.environment.cull_instances);
@@ -1416,18 +1417,14 @@ impl World {
                     }
                     if !call.own {
                         call.indices = triangles.shape.clone();
-                        if split < 2 && errors[split] > 0. && call.commands.is_empty() {
-                            for lod in &part.lods {
-                                if lod.edge_length * node.scale > errors[split] {
-                                    break;
-                                }
-                                if lod.triangles.shape.len() < call.indices.len() {
-                                    call.indices = lod.triangles.shape.clone();
-                                }
-                            }
-                        }
                     }
-                    visible(list, call, instances.as_deref(), &casters[split]);
+                    if split < 2
+                        && let (Some(map), Some(scene)) = (&maps[split], batch)
+                    {
+                        map.draw(list, call, scene, item, node, part, instances.as_deref(), &casters[split]);
+                    } else {
+                        visible(list, call, instances.as_deref(), &casters[split]);
+                    }
                 } else if *seen && split < 2 {
                     plan.clear += self::triangles(std::slice::from_ref(&call));
                 }

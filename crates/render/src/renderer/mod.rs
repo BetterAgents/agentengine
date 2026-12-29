@@ -1034,13 +1034,8 @@ impl ScenePass {
         self.shade(gpu, &camera.environment, &frames[0]);
         self.breathe(gpu, view);
         self.halo(gpu, camera.environment.halo && self.bloom.is_none());
-        let error = camera.environment.shadows.map_or(0., |s| f64::from(s.error.clamp(0., 2.)));
-        // The narrower texel is across the atlas, also when two cascades share its height.
-        let limits = [1, 2].map(|i| {
-            let scale = f64::from(frames[i].clip[0][0]);
-            if error > 0. && scale > 0. { 2. * error / (scale * f64::from(self.quality.shadow_size)) } else { 0. }
-        });
-        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, Some(&self.batch), limits);
+        let maps = self.sun_maps(&frames);
+        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, Some(&self.batch), &maps);
         if camera.environment.mirror.is_some() {
             // A mirror cannot look into itself or read another transparent surface.
             plan.transparent.clear();
