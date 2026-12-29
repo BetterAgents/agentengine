@@ -75,7 +75,10 @@ differ in their materials. A shader of the game works on a figure like on any me
 - The shadow maps of lamps are kept between pictures. A new pose draws those again that see the figure.
 - `figure.mesh().points(surface)` has the bent points on the processor, for rays and tests.
 - A figure takes 40 bytes on the card for each vertex.
-- Joints are blended linearly, up to four for a vertex. A vertex without any weight follows joint 0.
+- `models::skin` blends up to four joints linearly. `models::skin_with(&model, &materials, Skinning::Mixed, 8)?` takes
+  up to eight, and dual quaternions along a bone, so that a twisted arm keeps its width. `Skinning::Dual` uses them
+  everywhere. Choose this when loading: a skin cannot change it.
+- A vertex without any weight follows joint 0.
 
 Apple M5 Pro, `cargo run --release -p agentengine-render --example figures -- measure`:
 
