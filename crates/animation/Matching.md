@@ -26,6 +26,19 @@ Set the parameters in each step, or give wishes to `animate_with(&mut world, &li
 in the space of the figure, so work it out again as the figure turns. Transitions, layers, aim, feet and saves work as
 for other states. `pace` can name other parameters: `["side", "ahead"]`, or one for the speed to the front.
 
+**In a game, a figure on a `Character` needs none of this.** Its wish is where the character walks and how far its
+`Turns` still have to go. Along a wall it is the way that is left, and with a `Walker` the corner that comes within a
+second. The parameters then do not count.
+
+## Who moves the figure
+
+- `lead = "game"`: the character starts, turns and stops as with any other graph, and the figure is always where it is.
+  A step plays between half and twice as fast as recorded, to go as far as the character. Give the figure
+  `feet.stay = true`: a foot then stays where it is for as long as the recording has it down, and the hips come down a
+  little to reach it. If that is too far, the foot takes a step.
+- `lead = "clip"`: steps play as recorded, and the character goes as fast as they do and stops at walls. It starts and
+  turns as slowly as whoever was recorded, and pushes no crates. In a corner the figure can step on the spot.
+
 ## What the search does
 
 - Every six ticks, at another tick for each figure, and at once when the wish changes. It compares where the feet are,
@@ -34,18 +47,25 @@ for other states. `pace` can name other parameters: `["side", "ahead"]`, or one 
   more than a tenth of the longer of the two steps, and by at least 1 cm. A radian of turning counts as a metre. So a
   hand that trembles on the stick cannot restart a step again and again.
 - A new wish need not wait while the figure stands. If the best frame would leave it standing, it takes the nearest one
-  that misses the wished second by less than half.
+  that misses the wished second by less than half. Where there is none it looks again every six ticks.
 - Below 0.05 m/s and 0.1 rad a wish is a stop. So **a standing figure leaves up to 6 degrees unturned**. A stop may end
   any step at once. It takes a recorded pause or a step that slows down, or else what goes on least.
 - The old pose fades out with a half-life of 0.1 s. `feel` is how much better another frame must be than going on with
   the present one: 0 answers soonest, 1 changes least. It does not change the rule of the second.
+
+## Why does it do that?
+
+`agentengine motion --why player --at 90 "hold w; step 120"` tells of the last search up to tick 90: the wish, the best
+frame and what it costs in the feet, hips, path and heading, the frame that was played, three others, and whether
+`feel` or the rule of the second kept the old one. `library.why(&world, entity, wish, tick)` is the same in code.
+`shot --overlay matching` draws the wish in green and the way of the frame, with its clip and second, in yellow.
 
 ## Limits
 
 - A figure does only what is in the set. The report of `agentengine motions` shows the speeds in each direction, and
   `--` marks what is missing. A wish for 3 m/s with recordings up to 1.6 m/s gives 1.6 m/s at most.
 - **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. If a figure must
-  follow a line exactly, use `lead = "game"`: then the game moves the entity and the recording only the bones.
+  follow a line exactly, use `lead = "game"`.
 - **A wish much slower than every recording leaves a figure standing.** The report says from which speed one that stands
   sets off in each direction, and `--` where it never does. Record slower steps, or ask for no less than that.
 - Record at least one walk straight ahead, one stop and some seconds of standing. **With no pause and no step that slows
