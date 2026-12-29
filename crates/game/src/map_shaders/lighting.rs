@@ -1,254 +1,261 @@
-//! What a cell can change about the view, even when it adds no material.
-//! Keep this with the loaded map, never in the exported shader index.
-use super::{Base, Map, shown};
+//! What the cells of a map can change about its pictures without a new material: the light, the air, the clouds,
+//! particles and the flat world. A list of shaders does not tell it, so it is never a part of the exported index.
+use crate::base::{Base, shown};
 use crate::{Air, Camera, Mesh, MirrorRoom, Probes, Sky};
-use agentengine_core::Result;
+use agentengine_core::{Result, Vec3};
 use agentengine_land::Terrain;
 use agentengine_particles::Emitter;
 use agentengine_reflect::Component;
-use agentengine_scene::Cell;
+use agentengine_render::{self as render, Environment};
+use agentengine_scene::{Cell, Map};
 use agentengine_sprite::{Ambient2, Camera2, Light2, Shape2, Sprite, Text2, Tilemap};
 use agentengine_world::AnyComponent;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::Arc;
 
-mod load;
-pub(crate) use load::Loaded;
-#[cfg(all(test, not(feature = "packaged")))]
-mod tests;
-
-/// One sky at a time. In particular, a clear sky with shadowed mist and
-/// another with cloud cover do not imply shadowed mist under that cover.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
-struct SkyLight {
-    air: Option<bool>,
-    cover: bool,
-    light: bool,
-    clear: bool,
-    occlusion: bool,
-    sides: bool,
-    screen: bool,
-    bounce: bool,
-    bloom: bool,
-    exposure: bool,
-    autofocus: bool,
-    motion: bool,
+/// Whether something is in a scene that stays, and whether another cell or a prefab can bring it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Comes {
+    stays: bool,
+    comes: bool,
 }
 
-impl SkyLight {
-    fn of(sky: &Sky) -> Self {
-        let sky = sky.resolved();
-        Self {
-            air: sky.air.map(|air| air.shadows),
-            cover: sky.cover.is_some_and(|c| c.size > 0. && c.height > 0. && (c.shade > 0. || c.draw)),
-            light: sky.tone.is_some(),
-            clear: sky.color.is_some_and(|c| c.to_array()[3] < 1.),
-            occlusion: sky.occlusion > 0. && sky.occlusion_radius.is_none_or(|radius| radius > 0.),
-            // Only a picture can supply light or haze that differs by direction.
-            sides: sky.picture.is_some()
-                && sky.strength > 0.
-                && ((sky.ambient_color.is_none() && sky.ambient > 0.) || sky.color.is_none()),
-            screen: sky.reflections.is_some_and(|m| m.screen),
-            bounce: sky.bounce == Some(true),
-            bloom: sky.tone.is_some() && (sky.bloom > 0. || sky.halation > 0.),
-            exposure: sky.auto_exposure == Some(true),
-            autofocus: sky.autofocus == Some(true),
-            motion: sky.shutter() > 0.,
-        }
+impl Comes {
+    fn note(&mut self, always: bool) {
+        self.stays |= always;
+        self.comes |= !always;
+    }
+    fn any(self) -> bool {
+        self.stays || self.comes
     }
 }
 
-/// Keep the cloud writer distinct even if a guest already casts shadows.
-/// `None` is no air, `Some(false)` plain air and `Some(true)` shadowed mist.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
-struct Target {
-    air: Option<bool>,
-    cover: bool,
-    rooms: bool,
-    light: bool,
-    clear: bool,
-    occlusion: bool,
-    sides: bool,
-    screen: bool,
-    grids: u8,
+/// Of all cells of a map, the prefabs that they plant and those with `spawned = true`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reach {
+    /// Different ones, in their style.
+    skies: Vec<Sky>,
+    sky: Comes,
+    rooms: Comes,
+    air: Comes,
+    /// How many grids of probes stay, and how many there can be. More than two are the same to a shader.
+    probes: [usize; 2],
+    /// What the light of a sky with `bounce` looks for.
+    floors: Comes,
+    pub emitters: bool,
+    /// No flat world, one without light or one with it.
+    pub flat: Option<bool>,
 }
 
-/// These can be prepared together without another material layout.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Lens {
-    focus: bool,
-    autofocus: bool,
-    exposure: bool,
-    motion: bool,
-    bloom: bool,
+/// Of a picture that is not taken by the game.
+#[derive(Clone, Copy)]
+pub(crate) struct Own {
+    /// Of the camera of the game, if there is one.
+    pub lens: Option<Camera>,
+    /// From so far away that the air is left out.
+    pub far: bool,
 }
 
-impl Lens {
-    fn include(&mut self, other: Self) {
-        self.focus |= other.focus;
-        self.autofocus |= other.autofocus;
-        self.exposure |= other.exposure;
-        self.motion |= other.motion;
-        self.bloom |= other.bloom;
-    }
-
-    fn covers(mut self, other: Self) -> bool {
-        let before = self;
-        self.include(other);
-        self == before
-    }
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(super) struct Lighting {
-    targets: BTreeMap<Target, Lens>,
-    // With one sky, keep the look set by Game::draw on the actual view.
-    one_sky: bool,
-    fixed_grids: bool,
-    emitters: bool,
-    /// No flat view, an unlit one or a lit one.
-    flat: Option<bool>,
-}
-
-impl Lighting {
-    pub(super) fn covers(&self, next: &Self) -> bool {
-        (self.emitters || !next.emitters)
-            && (!self.one_sky || next.one_sky)
-            && (!self.fixed_grids || next.fixed_grids)
-            && next.targets.iter().all(|(key, &lens)| self.targets.get(key).is_some_and(|had| had.covers(lens)))
-    }
-}
-
-#[derive(Default)]
-pub(super) struct Survey {
-    skies: BTreeSet<SkyLight>,
-    fixed_sky: bool,
-    rooms: bool,
-    local_air: bool,
-    emitters: bool,
-    /// No flat view, an unlit one or a lit one.
-    flat: Option<bool>,
-    fixed_grids: u8,
-    grids: u8,
-    floors: bool,
-    changing_floors: bool,
-    camera: bool,
-    manual: bool,
-    auto: bool,
-    inherit: bool,
-}
-
-fn states(available: bool) -> impl Iterator<Item = bool> {
-    std::iter::once(false).chain(available.then_some(true))
-}
-
-impl Survey {
-    /// Stock packs have already checked the names of all planted and declared
-    /// prefabs. Use that list and the same resolved templates as the map.
-    pub(super) fn read(base: &Base, map: &Map, prefabs: &[String]) -> Result<Lighting> {
-        let mut survey = Self::default();
-        let mut visit = |path: &str, cell: Option<&Cell>| {
-            base.scenes.visit_components(&base.types, path, |own| survey.visit(own, cell)).map_err(shown)
-        };
+impl Reach {
+    pub fn of(base: &Base, map: &Map) -> Result<Self> {
+        let mut found = Self::default();
+        let mut prefabs = BTreeSet::new();
         for cell in map.cells() {
-            if let Some(name) = map.scene(cell) {
-                visit(&format!("scenes/{name}.toml"), Some(cell))?;
+            if let Some(scene) = map.scene(cell) {
+                let always = matches!(cell, Cell::Always(_));
+                let path = format!("scenes/{scene}.toml");
+                let visit = |own: &AnyComponent| found.add(own, always, &mut prefabs);
+                base.scenes.visit_components(&base.types, &path, visit).map_err(shown)?;
             }
         }
-        for name in prefabs {
-            visit(&format!("prefabs/{name}.toml"), None)?;
-        }
-        Ok(survey.finish())
-    }
-
-    /// A separate prefab can be planted or spawned more than once. Ordinary
-    /// instances are already part of their cell, with all overrides applied.
-    pub(super) fn visit(&mut self, own: &AnyComponent, cell: Option<&Cell>) {
-        let always = matches!(cell, Some(Cell::Always(_)));
-        if let Some(sky) = own.get::<Sky>() {
-            self.skies.insert(SkyLight::of(sky));
-            self.fixed_sky |= always;
-        } else if let Some(camera) = own.get::<Camera>() {
-            self.camera = true;
-            if camera.ortho.is_none() {
-                self.manual |= camera.focus.is_some();
-                self.auto |= camera.focus.is_none() && camera.autofocus == Some(true);
-                self.inherit |= camera.focus.is_none() && camera.autofocus.is_none();
+        // Nobody knows how many of these there will be.
+        let mut visited = BTreeSet::new();
+        let mut next = prefabs.clone();
+        let program: BTreeSet<_> = base.scenes.spawned().map(str::to_owned).collect();
+        next.extend(program.iter().cloned());
+        while let Some(name) = next.pop_first() {
+            if !visited.insert(name.clone()) {
+                continue;
             }
-        } else if own.get::<Probes>().is_some() {
-            self.grids = if cell.is_none() { 2 } else { (self.grids + 1).min(2) };
-            if always {
-                self.fixed_grids = (self.fixed_grids + 1).min(2);
-            }
-        } else {
-            if own.get::<Terrain>().is_some() || own.get::<Mesh>().is_some() {
-                self.floors = true;
-                self.changing_floors |= !always;
-            }
-            self.local_air |= own.get::<Air>().is_some();
-            self.rooms |= own.get::<MirrorRoom>().is_some();
-            self.emitters |= own.get::<Emitter>().is_some();
-            // Keep the same visible components as plane::has_plane.
-            match own.name() {
-                Light2::NAME | Ambient2::NAME => self.flat = Some(true),
-                Sprite::NAME | Shape2::NAME | Text2::NAME | Tilemap::NAME | Camera2::NAME => {
-                    self.flat.get_or_insert(false);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    pub(super) fn finish(mut self) -> Lighting {
-        // A streamed sky can leave the map with the ordinary studio light.
-        if !self.fixed_sky {
-            self.skies.insert(SkyLight::of(&Sky::default()));
-        }
-        let one_sky = self.skies.len() == 1;
-        let mut fixed_grids = self.fixed_grids == self.grids;
-        let mut targets = BTreeMap::<Target, Lens>::new();
-        for sky in self.skies {
-            let autofocus = self.auto || (self.inherit && sky.autofocus);
-            let lens = Lens {
-                focus: self.manual || autofocus,
-                autofocus,
-                exposure: sky.exposure,
-                motion: sky.motion && self.camera,
-                bloom: sky.bloom,
+            let mut planted = BTreeSet::new();
+            let mut grids = [0; 2];
+            let visit = |own: &AnyComponent| {
+                found.add(own, false, &mut planted);
+                grids[0] += usize::from(own.get::<Probes>().is_some());
             };
-            // An unchanged automatic bake already has its actual grid count in
-            // the first picture. A new floor or sky may change the whole plan.
-            let automatic = self.fixed_grids == 0
-                && sky.bounce
-                && self.floors
-                && (self.changing_floors || !one_sky || !fixed_grids);
-            fixed_grids &= !automatic;
-            let grids = if automatic { 2 } else { self.grids };
-            // Far views strip all air. Local air fills only an absent setting,
-            // so even a late local caster cannot turn shadowed mist into plain air.
-            let air = sky.air.or(self.local_air.then_some(false));
-            for air in [None].into_iter().chain(air.map(Some)) {
-                for grids in self.fixed_grids..=grids {
-                    for sides in states(sky.sides && !one_sky) {
-                        for rooms in states(self.rooms) {
-                            for cover in states(sky.cover) {
-                                let key = Target {
-                                    air,
-                                    rooms,
-                                    cover,
-                                    grids,
-                                    sides,
-                                    light: sky.light,
-                                    clear: sky.clear,
-                                    occlusion: sky.occlusion,
-                                    screen: sky.screen,
-                                };
-                                targets.entry(key).or_default().include(lens);
-                            }
+            let seen = base.scenes.visit_components(&base.types, &format!("prefabs/{name}.toml"), visit);
+            // What the program spawns gets its fault there, and the map is seen without it.
+            if !program.contains(&name) {
+                seen.map_err(shown)?;
+            }
+            if grids[0] > 0 {
+                found.probes[1] = 2;
+            }
+            next.extend(planted);
+        }
+        Ok(found)
+    }
+
+    fn add(&mut self, own: &AnyComponent, always: bool, prefabs: &mut BTreeSet<String>) {
+        if let Some(sky) = own.get::<Sky>() {
+            self.sky.note(always);
+            let sky = sky.styled();
+            if !self.skies.contains(&sky) {
+                self.skies.push(sky);
+            }
+        }
+        if own.get::<Probes>().is_some() {
+            self.probes[0] += usize::from(always);
+            self.probes[1] += 1;
+        }
+        if own.get::<Air>().is_some() {
+            self.air.note(always);
+        }
+        if own.get::<Mesh>().is_some() || own.get::<Terrain>().is_some() {
+            self.floors.note(always);
+        }
+        if let Some(scatter) = own.get::<agentengine_land::Scatter>() {
+            prefabs.extend(scatter.prefabs.iter().cloned());
+        }
+        if own.get::<MirrorRoom>().is_some() {
+            self.rooms.note(always);
+        }
+        self.emitters |= own.get::<Emitter>().is_some();
+        // The same as in `plane::has_plane`.
+        match own.name() {
+            Light2::NAME | Ambient2::NAME => self.flat = Some(true),
+            Sprite::NAME | Shape2::NAME | Text2::NAME | Tilemap::NAME | Camera2::NAME => {
+                self.flat.get_or_insert(false);
+            }
+            _ => {}
+        }
+    }
+
+    /// All the light that this view can have while cells come and go, first the light that it has now under `sky`.
+    /// `light` makes that of another sky. Nothing is drawn with them: they only tell the renderer what to load.
+    pub fn lights(
+        &self,
+        now: &Environment,
+        sky: &Sky,
+        lens: &Camera,
+        own: Option<Own>,
+        mut light: impl FnMut(&Sky) -> Environment,
+    ) -> Vec<Environment> {
+        let far = own.is_some_and(|own| own.far);
+        let mut all = vec![now.clone()];
+        let mut add = |env: Environment, sky: &Sky, is_now: bool| {
+            let counts = self.grids(sky, is_now.then_some(&env));
+            for rooms in [false, true].into_iter().filter(|on| if *on { self.rooms.any() } else { !self.rooms.stays }) {
+                for air in self.airs(sky, far) {
+                    for cover in covers(&env) {
+                        for &grids in &counts {
+                            let mut env = env.clone();
+                            set_rooms(&mut env, rooms);
+                            env.air = air.then(|| env.air.take().unwrap_or_default());
+                            env.cover = cover;
+                            set_grids(&mut env, grids);
+                            all.push(env);
                         }
                     }
                 }
             }
+        };
+        add(now.clone(), sky, true);
+        let lens = own.map_or(Some(*lens), |own| own.lens);
+        if own.is_some() && !far {
+            let mut env = now.clone();
+            focused(&mut env, sky, lens.as_ref());
+            add(env, sky, true);
         }
-        Lighting { targets, one_sky, fixed_grids, emitters: self.emitters, flat: self.flat }
+        // The world shows its first sky, so one that stays is never replaced by that of a cell. What the game makes of
+        // it in `Game::draw` counts, and not the file.
+        if !self.sky.stays {
+            let studio = Sky::default();
+            for other in self.skies.iter().chain([&studio]).filter(|other| self.sky.comes && *other != sky) {
+                let mut env = light(other);
+                env.guest_shadows = now.guest_shadows;
+                env.temporal = now.temporal;
+                env.vectors.clone_from(&now.vectors);
+                if far {
+                    (env.fog, env.cloud_shadows) = (None, false);
+                } else {
+                    focused(&mut env, other, lens.as_ref());
+                }
+                add(env, other, false);
+            }
+        }
+        all
+    }
+
+    /// With and without air, as far as either can be.
+    fn airs(&self, sky: &Sky, is_far: bool) -> impl Iterator<Item = bool> + use<> {
+        let (own, air) = (sky.air.is_some(), self.air);
+        [false, true].into_iter().filter(move |on| {
+            if is_far {
+                !on
+            } else if *on {
+                own || air.any()
+            } else {
+                !own && !air.stays
+            }
+        })
+    }
+
+    /// The counts of grids that can be there, `now` being what is.
+    fn grids(&self, sky: &Sky, now: Option<&Environment>) -> BTreeSet<usize> {
+        let [stay, most] = self.probes.map(|count| count.min(2));
+        let mut counts = BTreeSet::from_iter(stay..=most);
+        // Without a box of its own a sky with `bounce` puts one around all floors and one more below a roof.
+        if sky.bounce == Some(true) && stay == 0 && self.floors.any() {
+            if self.floors.stays {
+                counts.remove(&0);
+            }
+            counts.extend([1, 2]);
+            if let Some(now) = now.filter(|_| most == 0 && !self.floors.comes) {
+                counts = BTreeSet::from([now.probes.as_ref().map_or(0, |all| all.grids.len().min(2))]);
+            }
+        }
+        counts
+    }
+}
+
+/// A layer of clouds can clear up and come back.
+fn covers(env: &Environment) -> Vec<Option<render::Cover>> {
+    match env.cover {
+        Some(own) if own.size > 0. && own.height > 0. && (own.shade > 0. || own.draw) => {
+            [0., 1.].map(|amount| Some(render::Cover { amount, ..own })).into()
+        }
+        own => vec![own],
+    }
+}
+
+fn set_rooms(env: &mut Environment, on: bool) {
+    if on {
+        env.mirrors.get_or_insert_with(Default::default).rooms = vec![Default::default()];
+    } else if let Some(mirrors) = &mut env.mirrors {
+        mirrors.rooms.clear();
+    }
+}
+
+fn set_grids(env: &mut Environment, count: usize) {
+    let grid = render::ProbeGrid { center: Vec3::ZERO, size: Vec3::ONE, spacing: 1. };
+    env.probes = (count > 0).then(|| {
+        let layers = crate::probes::LAYER;
+        Arc::new(render::Probes { grids: vec![grid; count], layers, above: 0., below: 0. })
+    });
+}
+
+/// What this lens needs under this sky.
+fn focused(env: &mut Environment, sky: &Sky, lens: Option<&Camera>) {
+    env.auto_exposure |= sky.auto_exposure == Some(true);
+    let Some(lens) = lens else { return };
+    if let Some(auto) = crate::focus::autofocus(lens, sky.autofocus) {
+        (env.focus, env.autofocus) = (Some(auto), true);
+    } else if lens.focus.is_some() && lens.ortho.is_none() {
+        env.focus.get_or_insert_with(Default::default);
+    }
+    if let Some(fraction) = sky.motion_blur.filter(|share| *share > 0.) {
+        let still = render::Motion { camera: [Default::default(); 2], movers: Vec::new(), fraction, part: 1. };
+        env.motion.get_or_insert_with(|| Arc::new(still));
     }
 }

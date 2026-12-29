@@ -1,0 +1,364 @@
+//! What a cell brings to the light, the air and the flat world finds its pipelines ready.
+use super::tests::Field;
+use crate::host::Host;
+use crate::picture::{Pixels, Shot};
+use crate::session::Session;
+use crate::view::Sight;
+use crate::{Hidden, Smoothing};
+use agentengine_core::{Result, Vec3};
+use agentengine_scene::Cell;
+use std::path::Path;
+
+const GRID: Cell = Cell::Grid(0, 0);
+const MAP: &str = "cell = 100\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'grid/*'";
+const BASE: &str = r##"[entities.eye]
+at = [8, 1.3, 8]
+camera = {}
+[entities.floor]
+at = [8, -0.5, 4]
+mesh.box.size = [12, 1, 14]
+material.color = "#909090"
+[entities.box]
+at = [8, 0.8, 3]
+mesh.box.size = [1.6, 1.6, 1.6]
+material = { color = "#df7755", metallic = 1, roughness = 0.1 }
+"##;
+const REMOTE: &str = "[entities.remote]\nat = [8, 1.3, 6]\n";
+const ROOM: &str = "mirror_room = { size = [12, 6, 12] }\n";
+const MIST: &str = "air = { size = [10, 3, 10], density = 0.25 }\n";
+const PROBES: &str = "probes = { size = [6, 4, 6], spacing = 2 }\n";
+const COVER: &str =
+    "sky = { mood = 'day', cover = { size = 60, height = 90, amount = 0.6, draw = true, shade = 0.8 } }\n";
+const DAY: &str = "[entities.day]\nsky = { mood = 'day', air = { density = 0.03, shadows = true } }\n";
+const PUFF: &str = "[emitters.puff]\nburst = 16\nspeed = 0\nlifetime = 4\nsize = 0.1\nshadow = 1";
+
+fn write(root: &Path, path: &str, text: &str) {
+    let file = root.join("assets").join(path);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+}
+
+/// A map with one cell that is away at first.
+fn files(base: &str, cell: &str) -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "maps/field.toml", MAP);
+    write(root.path(), "scenes/base.toml", &format!("{BASE}{base}"));
+    write(root.path(), "scenes/grid/0_0.toml", &format!("{REMOTE}{cell}"));
+    root
+}
+
+fn open(root: &Path) -> Result<Host<Field>> {
+    Ok(Host::new(Session::new(1, None, root.into())?))
+}
+
+fn arrive(host: &mut Host<Field>) -> Result<()> {
+    let due = host.session.state.game.map.hold(GRID)?;
+    while host.session.state.game.map.tick() <= due {
+        host.session.step();
+        assert!(host.session.broken.is_none(), "{:?}", host.session.broken);
+    }
+    assert!(host.session.state.game.map.fully_present(&GRID));
+    Ok(())
+}
+
+fn leave(host: &mut Host<Field>) -> Result<()> {
+    host.session.state.game.map.release(&GRID)?;
+    // Smoke and flames that are in the air live on for up to 2.4 s after their cell.
+    for _ in 0..150 {
+        host.session.step();
+    }
+    assert!(!host.session.state.game.map.is_live(&GRID));
+    Ok(())
+}
+
+fn shot() -> Shot {
+    Shot { grain: false, ..Shot::new([160, 96]) }
+}
+
+fn far() -> Shot {
+    Shot { sight: Sight::Map, ..shot() }
+}
+
+fn made(host: &mut Host<Field>) -> Result<usize> {
+    Ok(host.painter()?.gpu.pipelines_made())
+}
+
+/// The game with one and four samples.
+fn game(host: &mut Host<Field>) -> Result<Vec<Pixels>> {
+    let mut see = |mode| {
+        host.session.player.profile.preferences.smoothing = Some(mode);
+        host.take(&shot())
+    };
+    Ok(vec![see(Smoothing::None)?, see(Smoothing::Best)?])
+}
+
+/// The same, and the whole map from above.
+fn look(host: &mut Host<Field>) -> Result<Vec<Pixels>> {
+    let mut seen = game(host)?;
+    seen.push(host.take(&far())?);
+    Ok(seen)
+}
+
+fn same(name: &str, live: &[Pixels], cold: &[Pixels]) {
+    if let Some(folder) = std::env::var_os("PICTURES") {
+        for (kind, all) in [("live", live), ("cold", cold)] {
+            for (view, picture) in ["1-sample", "4-samples", "far"].iter().zip(all) {
+                picture.write_png(Path::new(&folder).join(format!("{name}-{view}-{kind}.png"))).unwrap();
+            }
+        }
+    }
+    assert!(live == cold, "{name}");
+}
+
+/// Let the cell come and go, and see the same as somebody who loads the map at that moment, with nothing compiled.
+fn travel(name: &str, root: &Path) -> Result<()> {
+    let mut host = open(root)?;
+    host.take(&shot())?;
+    let ready = made(&mut host)?;
+    game(&mut host)?;
+    assert_eq!(made(&mut host)?, ready, "{name} away");
+    // A tool that looks from far away loads its own share, once.
+    let away = look(&mut host)?;
+    eprintln!("{name}: {ready} pipelines, {} with a far view", made(&mut host)?);
+    let ready = made(&mut host)?;
+    arrive(&mut host)?;
+    let there = look(&mut host)?;
+    assert_eq!(made(&mut host)?, ready, "{name} arrived");
+    leave(&mut host)?;
+    let gone = look(&mut host)?;
+    assert_eq!(made(&mut host)?, ready, "{name} left");
+    assert!(away == gone, "{name} left something behind");
+    assert!(away != there, "{name} is not seen");
+    let mut cold = open(root)?;
+    arrive(&mut cold)?;
+    look(&mut cold)?;
+    let ready = made(&mut cold)?;
+    same(&format!("{name}-there"), &there, &look(&mut cold)?);
+    leave(&mut cold)?;
+    same(&format!("{name}-gone"), &gone, &look(&mut cold)?);
+    assert_eq!(made(&mut cold)?, ready, "{name} left first");
+    Ok(())
+}
+
+#[test]
+fn a_map_without_any() -> Result<()> {
+    travel("plain", files("", "mesh.ball.radius = 0.4").path())
+}
+
+#[test]
+fn a_room() -> Result<()> {
+    travel("room", files("", ROOM).path())
+}
+
+#[test]
+fn local_air() -> Result<()> {
+    travel("air", files("", MIST).path())
+}
+
+#[test]
+fn a_room_with_air() -> Result<()> {
+    travel("room-air", files("", &format!("{ROOM}{MIST}")).path())
+}
+
+#[test]
+fn a_shadow_caster_in_a_sky_with_shadows() -> Result<()> {
+    travel("caster", files(DAY, "air = { size = [5, 3, 4], density = 0.4, shadow = 1 }").path())
+}
+
+#[test]
+fn probes() -> Result<()> {
+    travel("probes", files("", PROBES).path())
+}
+
+#[test]
+fn a_sky_with_clouds() -> Result<()> {
+    travel("clouds", files("", COVER).path())
+}
+
+#[test]
+fn a_sky_with_a_style() -> Result<()> {
+    travel("style", files("", "sky.style = 'naturalistic'").path())
+}
+
+#[test]
+fn an_effect_of_the_engine() -> Result<()> {
+    travel("fire", files("", "emitter.effect = 'fire'").path())
+}
+
+#[test]
+fn an_effect_with_air() -> Result<()> {
+    travel("fire-air", files("", &format!("{MIST}emitter.effect = 'fire'")).path())
+}
+
+#[test]
+fn a_flat_sprite() -> Result<()> {
+    let flat = "[entities.panel]\nat = [0, 0]\ncamera2.height = 8\nambient2 = {}\n\
+                [entities.dot]\nat = [0, 0]\nshape2.form.circle.radius = 1\nemitter = { effect = 'fire', layer = 0 }";
+    travel("flat", files("", flat).path())
+}
+
+#[test]
+fn a_wall_that_blocks_light() -> Result<()> {
+    let probes = format!("[entities.hall]\nat = [8, 1.3, 6]\n{PROBES}");
+    travel("blocker", files(&probes, "mesh = 'box'\nblocks_light = {}\nmovable = {}").path())
+}
+
+#[test]
+fn light_of_the_sky_on_a_floor_to_come() -> Result<()> {
+    let floor = "mesh.box.size = [6, 0.2, 6]\n[entities.yard]\nat = [20, 0, 20]\nmesh.box.size = [30, 0.2, 30]";
+    travel("bounce", files("[entities.day]\nsky = { mood = 'day', bounce = true }", floor).path())
+}
+
+#[test]
+fn clouds_in_water() -> Result<()> {
+    let pond = "[entities.pond]\nat = [8, 0.2, 5]\nwater = { size = [6, 5], mirror = true }";
+    travel("pond", files("", &format!("{COVER}{pond}")).path())
+}
+
+#[test]
+fn a_prefab_of_the_program() -> Result<()> {
+    let root = files("", "");
+    write(root.path(), "prefabs/late.toml", &format!("spawned = true\n{ROOM}{MIST}"));
+    let mut host = open(root.path())?;
+    let before = look(&mut host)?.remove(0);
+    let ready = made(&mut host)?;
+    let scenes = host.session.base().scenes.clone();
+    scenes.spawn(&mut host.session.state.game.map.world, "late", "guest", Vec3::new(8., 1.3, 6.))?;
+    host.session.edited();
+    assert!(look(&mut host)?[0] != before);
+    assert_eq!(made(&mut host)?, ready);
+    Ok(())
+}
+
+#[test]
+fn a_far_view_first() -> Result<()> {
+    let root = files(DAY, "air = { size = [5, 3, 4], density = 0.4, shadow = 1 }\nemitter.effect = 'puff'");
+    write(root.path(), "effects/puff.toml", PUFF);
+    let mut host = open(root.path())?;
+    host.take(&far())?;
+    look(&mut host)?;
+    let ready = made(&mut host)?;
+    arrive(&mut host)?;
+    look(&mut host)?;
+    assert_eq!(made(&mut host)?, ready);
+    Ok(())
+}
+
+#[test]
+fn a_hidden_room() -> Result<()> {
+    let root = files("", ROOM);
+    let mut host = open(root.path())?;
+    arrive(&mut host)?;
+    look(&mut host)?;
+    let ready = made(&mut host)?;
+    let remote = host.session.world().unwrap().find("remote").unwrap();
+    host.session.state.game.map.world.with(remote, Hidden);
+    look(&mut host)?;
+    assert_eq!(made(&mut host)?, ready);
+    Ok(())
+}
+
+#[test]
+fn a_roof_over_the_light_of_the_sky() -> Result<()> {
+    let house =
+        "mesh.box.size = [7, 0.3, 7]\nat = [8, 4, 5]\n[entities.wall]\nat = [4.5, 2, 5]\nmesh.box.size = [0.3, 4, 7]";
+    let root = files("[entities.day]\nsky = { mood = 'day', bounce = true }", "");
+    write(root.path(), "scenes/grid/0_0.toml", &format!("[entities.remote]\n{house}"));
+    travel("roof", root.path())
+}
+
+/// Ordinary maps for comparison, and one with all of it.
+fn load(name: &str, base: &str, cell: &str) -> Result<()> {
+    let root = files(base, cell);
+    let mut host = open(root.path())?;
+    let began = std::time::Instant::now();
+    host.take(&shot())?;
+    let ready = made(&mut host)?;
+    eprintln!("{name}: {ready} pipelines, first picture after {:?}", began.elapsed());
+    arrive(&mut host)?;
+    game(&mut host)?;
+    leave(&mut host)?;
+    game(&mut host)?;
+    assert_eq!(made(&mut host)?, ready, "{name}");
+    Ok(())
+}
+
+#[test]
+fn an_ordinary_day() -> Result<()> {
+    load("day", "[entities.day]\nsky.mood = 'day'", "mesh.ball.radius = 0.4")
+}
+
+#[test]
+fn an_ordinary_day_with_air() -> Result<()> {
+    load("day with air", DAY, "mesh.ball.radius = 0.4")
+}
+
+#[test]
+fn an_ordinary_day_with_a_style() -> Result<()> {
+    load("style of the sky", "[entities.day]\nsky = { mood = 'day', style = 'naturalistic' }", "mesh.ball.radius = 0.4")
+}
+
+#[test]
+fn a_map_with_everything() -> Result<()> {
+    let base = "[entities.day]\nsky = { mood = 'day', style = 'naturalistic', \
+                cover = { size = 60, height = 90, amount = 0.6, draw = true, shade = 0.8 } }\n";
+    let cell = format!(
+        "{ROOM}{MIST}{PROBES}emitter.effect = 'fire'\n\
+         [entities.pond]\nat = [8, 0.2, 5]\nwater = {{ size = [6, 5], mirror = true }}\n\
+         [entities.dot]\nat = [0, 0]\nshape2.form.circle.radius = 1"
+    );
+    load("everything", base, &cell)
+}
+
+/// An edit loads what is new at once, and not when its cell comes. Nothing else does.
+#[test]
+fn an_edit_of_what_is_still_away() -> Result<()> {
+    let root = files("", "mesh.ball.radius = 0.4");
+    let late = |text: &str| write(root.path(), "prefabs/late.toml", &format!("spawned = true\n{text}"));
+    let cell = |text: &str| write(root.path(), "scenes/grid/0_0.toml", &format!("{REMOTE}{text}"));
+    late("mesh = 'box'");
+    let mut host = open(root.path())?;
+    host.take(&shot())?;
+    let mut ready = made(&mut host)?;
+    let mut edit = |is_new: bool| -> Result<()> {
+        host.session.reload_scenes().map_err(|mut faults| faults.remove(0))?;
+        host.take(&shot())?;
+        assert_eq!(made(&mut host)? > ready, is_new);
+        ready = made(&mut host)?;
+        game(&mut host)?;
+        assert_eq!(made(&mut host)?, ready);
+        Ok(())
+    };
+    cell("mesh.ball.radius = 0.5");
+    edit(false)?;
+    cell(ROOM);
+    edit(true)?;
+    late(MIST);
+    edit(true)?;
+    late("air = { size = [4, 3, 4], density = 0.5 }");
+    edit(false)?;
+    let last = host.take(&shot())?;
+    cell("mesh.ball.radius = 'large'");
+    assert!(host.session.reload_scenes().is_err());
+    assert!(host.take(&shot())? == last);
+    arrive(&mut host)?;
+    game(&mut host)?;
+    assert_eq!(made(&mut host)?, ready);
+    Ok(())
+}
+
+#[test]
+fn what_no_file_tells_says_where_to_write_it() -> Result<()> {
+    let root = files("", "");
+    let mut host = open(root.path())?;
+    host.take(&shot())?;
+    let world = &mut host.session.state.game.map.world;
+    let fog = world.spawn("fog");
+    world.insert(fog, agentengine_world::Transform::at(Vec3::new(8., 1.3, 6.)));
+    world.insert(fog, crate::Air { size: Vec3::new(4., 3., 4.), density: 0.3, ..Default::default() });
+    host.session.edited();
+    let fault = host.take(&shot()).unwrap_err();
+    assert!(fault.cause.contains("Unloaded air"), "{fault}");
+    assert!(fault.fix.contains("spawned = true"), "{fault}");
+    Ok(())
+}

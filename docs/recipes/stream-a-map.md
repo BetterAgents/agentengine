@@ -1,7 +1,7 @@
 # How do I stream a map and bring in a room at its door?
 
 <!-- world: space -->
-<!-- words: open world, level streaming, chunk, grid, cell, anchor, interior, world partition -->
+<!-- words: open world, level streaming, chunk, grid, cell, anchor, interior, world partition, shader stutter, hitch, warm up, Unloaded in play -->
 
 First `agentengine add level/wayside`. Keep the player and camera in the permanent scene. Give the
 player an anchor. Use world coordinates in each square. Here `-1_0` covers X from -32 to 0 and Z
@@ -78,6 +78,15 @@ as you approach a door or window.
 
 ```sh
 agentengine run "send look yaw=90 pitch=3; step 15; expect map/world/house there; expect map/world/inside gone; hold w; step 200; release w; step 12; expect map/world/inside there; shot"
+```
+
+A cell may bring the first `mirror_room`, `air`, `probes`, cloudy `sky`, `emitter` or flat sprite of the
+map. The map loads for all of them before its first picture, so nothing stutters at the door. What only
+your code adds needs a prefab that says so, here in `assets/prefabs/steam.toml`:
+
+```toml
+spawned = true                              # Loaded with the map, though no cell has it.
+air = { size = [4, 2, 4], density = 0.4 }
 ```
 
 For tiled terrain, a second moving anchor and a return using `map.hold` and `map.release`,

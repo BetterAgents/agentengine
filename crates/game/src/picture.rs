@@ -8,6 +8,7 @@ use crate::framing::{self, Framed};
 use crate::game::Mouse;
 use crate::library::Library;
 use crate::look::{Camera, Light, Sky, Smoothing};
+use crate::map_shaders::{Own, Reach};
 use crate::menu::{Menu, append};
 use crate::plane;
 use crate::portrait::{self, Second};
@@ -170,6 +171,8 @@ pub struct Composed {
     pub size: [u32; 2],
     /// Where that begins which somebody wants to have of it, and how large it is, if it is not all.
     pub keep: Option<([u32; 2], [u32; 2])>,
+    /// Of the game, when this picture is not its own.
+    own_view: Option<Own>,
     /// So much further to the right and down, in pixels, is the scene seen.
     pub shift: [f64; 2],
     /// The size of the whole picture and where this one begins in it, if it is only a part.
@@ -276,6 +279,9 @@ type Skins = std::collections::BTreeSet<(agentengine_render::skin::Blend, bool)>
 struct MapShaders {
     name: String,
     files: u64,
+    /// A prefab that comes later is not among the files of the map.
+    scenes: Arc<agentengine_scene::Scenes>,
+    reach: Arc<Reach>,
     version: u32,
     names: Arc<[String]>,
     skins: Skins,
@@ -381,11 +387,16 @@ impl Composer {
         if let Some(map) = map {
             let version = self.library.version();
             if self.map.as_ref().is_none_or(|known| {
-                known.files != map.files_hash() || known.name != map.name() || known.version != version
+                known.files != map.files_hash()
+                    || known.name != map.name()
+                    || known.version != version
+                    || !Arc::ptr_eq(&known.scenes, &session.base().scenes)
             }) {
                 self.map = Some(MapShaders {
                     name: map.name().to_owned(),
                     files: map.files_hash(),
+                    scenes: session.base().scenes.clone(),
+                    reach: Reach::of(session.base(), map)?.into(),
                     version,
                     names: crate::map_shaders::names(session.base(), map)?.into(),
                     skins: figures::skins(&self.library),
@@ -629,6 +640,7 @@ impl Composer {
         }
         // The fog is made for the player, who is not as far away as somebody who sees all.
         let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
+        let own_view = (shot.sight != Sight::Game).then(|| Own { lens: original_eye.map(|eye| eye.lens), far });
         if far {
             (sky.fog, sky.air) = (None, None);
         }
@@ -877,6 +889,7 @@ impl Composer {
             eye,
             framed,
             lit,
+            own_view,
             smoothing: preferences.smoothing.or(sky.smoothing),
             upscale: sky.upscale,
             piece_detail: session.settings.piece_detail,
@@ -903,6 +916,27 @@ impl Composer {
             composed.cut(part);
         }
         Ok(composed)
+    }
+
+    /// See [`Reach::lights`]. `eye` is that of the view with the light `now`.
+    fn lights(
+        &self,
+        reach: &Reach,
+        now: &agentengine_render::Environment,
+        eye: &Eye,
+        own: Option<Own>,
+        fine: bool,
+    ) -> Vec<agentengine_render::Environment> {
+        let Some(sky) = &self.weather.known else { return vec![now.clone()] };
+        // The faults of the other skies are told when they come. Those of the present one are told already.
+        let told = self.library.take_faults();
+        let mut weather = Weather::default();
+        let lights = reach.lights(now, sky, &eye.lens, own, |sky| {
+            weather.light(sky, eye, None, fine, agentengine_core::Tick(0), false, &self.library).environment
+        });
+        self.library.take_faults();
+        told.into_iter().for_each(|fault| self.library.fault(fault));
+        lights
     }
 
     /// Through the camera of an entity, or at it with some of what is around.
@@ -1064,6 +1098,8 @@ pub struct Painter {
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
     map_shaders: Option<(Arc<[String]>, Skins, bool, bool)>,
+    /// What the light of the map was loaded for, for the game and for pictures from far away.
+    reach: Option<(Arc<Reach>, [bool; 2])>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1119,6 +1155,7 @@ impl Painter {
             graph: Graph::new(&gpu, 64)?,
             renderer: None,
             map_shaders: None,
+            reach: None,
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
@@ -1169,7 +1206,12 @@ impl Painter {
     }
 
     /// Draw. For the window the renderer keeps its own target, whatever other pictures are taken.
-    pub fn paint(
+    pub fn paint(&mut self, picture: Composed, composer: &mut Composer, live: Live, window: bool) -> Result<Painted> {
+        let painted = self.paint_all(picture, composer, live, window);
+        painted.map_err(|fault| if composer.map.is_some() { crate::map_shaders::late(fault) } else { fault })
+    }
+
+    fn paint_all(
         &mut self,
         mut picture: Composed,
         composer: &mut Composer,
@@ -1177,6 +1219,7 @@ impl Painter {
         window: bool,
     ) -> Result<Painted> {
         self.register(&mut picture, &composer.library)?;
+        self.effects.expected = composer.map.as_ref().is_some_and(|map| map.reach.emitters);
         self.effects.follow(&self.gpu, live.trail, &composer.library, picture.weight)?;
         if let Some(particles) = &mut self.effects.particles {
             particles.hide(composer.stage.gone.clone());
@@ -1217,6 +1260,25 @@ impl Painter {
                 {
                     self.renderer = None;
                     self.map_shaders = None;
+                }
+                // Once for each state of the files, all the light that the cells can bring to each camera.
+                let far = usize::from(picture.own_view.is_some_and(|own| own.far));
+                let mut lights = Vec::new();
+                let mut reach = None;
+                if let Some(map) = &composer.map {
+                    let known =
+                        self.reach.take().filter(|(of, _)| self.map_shaders.is_some() && Arc::ptr_eq(of, &map.reach));
+                    let (_, loaded) = reach.insert(known.unwrap_or_else(|| (map.reach.clone(), [false; 2])));
+                    if !std::mem::replace(&mut loaded[far], true) {
+                        for (one, (_, _, view)) in picture.seconds.iter().zip(&inside) {
+                            lights.push(match portrait::is_figure(&one.name) {
+                                true => vec![view.environment.clone()],
+                                false => composer.lights(&map.reach, &view.environment, &one.eye, None, self.fine),
+                            });
+                        }
+                        let own = picture.own_view;
+                        lights.push(composer.lights(&map.reach, &view.environment, eye, own, self.fine));
+                    }
                 }
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
@@ -1276,26 +1338,31 @@ impl Painter {
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
                     let exact = !window || loading || !renderer.can_keep_cells(scene, &views);
                     renderer.stream_cells(&self.gpu, scene, &views, exact)?;
-                    if loading {
+                    let more = !loading && !lights.iter().all(|one| renderer.has_cell_lights(one));
+                    if more {
+                        renderer.load_more();
+                    }
+                    if loading || more {
                         let mirrors = map.names.iter().any(|s| s == "water");
-                        for &camera in &views {
-                            let other = cloud_variant(camera);
-                            for request in other.iter().chain([camera]) {
-                                renderer.load(&self.gpu, scene, request)?;
-                                if request.environment.mirror.is_none() {
-                                    renderer.load_cell_targets(&self.gpu, request, mirrors)?;
-                                }
-                            }
+                        let loaded = views.iter().enumerate().try_for_each(|(i, &camera)| {
+                            renderer.load(&self.gpu, scene, camera)?;
+                            // A mirror has what is loaded for the view that shows it.
+                            let Some(lights) = lights.get(i) else { return Ok(()) };
+                            renderer.load_cell_lights(&self.gpu, camera, lights, mirrors)
+                        });
+                        if more || loaded.is_ok() {
+                            renderer.finish_loading();
                         }
-                        if let Some(other) = cloud_variant(&view)
-                            && let Some(particles) = &mut self.effects.particles
-                        {
-                            particles.for_environment(&self.gpu, renderer, quality.samples, &other.environment)?;
-                            particles.for_environment(&self.gpu, renderer, quality.samples, &view.environment)?;
-                        }
-                        renderer.finish_loading();
+                        loaded?;
                         self.map_shaders = Some((map.names.clone(), map.skins.clone(), map.pieces, motion));
                     }
+                    if !lights.is_empty() {
+                        self.effects.load(&self.gpu, renderer, &lights.concat(), map.reach.flat, OUTPUT)?;
+                        if map.reach.flat.is_some() && self.sprites.is_none() {
+                            self.sprites = Some(SpriteRenderer::new(&self.gpu, OUTPUT)?);
+                        }
+                    }
+                    self.reach = reach;
                 }
                 if !inside.is_empty() {
                     waters.reflection(scene, None)?;
@@ -1835,18 +1902,6 @@ fn renderer(gpu: &Gpu, shaders: &std::path::Path, quality: Quality) -> Result<Re
     Ok(made)
 }
 
-// A configured layer can clear completely on a walk. Prepare both layouts while the map loads.
-fn cloud_variant(view: &View) -> Option<View> {
-    let mut cover = view.environment.cover?;
-    if !(cover.size > 0. && cover.height > 0. && (cover.shade > 0. || cover.draw)) {
-        return None;
-    }
-    let mut other = view.clone();
-    cover.amount = if view.environment.has_cover() { 0. } else { 1. };
-    other.environment.cover = Some(cover);
-    Some(other)
-}
-
 fn seen(eye: &Eye, lit: &Lit, time: f64, target: Target) -> View {
     let near = f64::from(eye.lens.near).max(1e-4);
     View {
@@ -2152,20 +2207,6 @@ mod tests {
     fn host(scene: &str) -> Host<Boxes> {
         let root = std::env::temp_dir().join("agentengine no such folder");
         Host::new(Session::new(1, Some(scene), root).unwrap())
-    }
-
-    #[test]
-    fn only_a_configured_cloud_layer_prepares_the_other_layout() {
-        let mut view = View::default();
-        assert!(cloud_variant(&view).is_none());
-        view.environment.cover = Some(crate::Cover::default().into());
-        assert!(cloud_variant(&view).is_none());
-        let layer = crate::Cover { size: 500., height: 800., draw: true, ..Default::default() };
-        view.environment.cover = Some(layer.into());
-        let overcast = cloud_variant(&view).unwrap();
-        assert!(overcast.environment.has_cover());
-        assert!(!view.environment.has_cover());
-        assert_eq!(cloud_variant(&overcast).unwrap().environment.cover, view.environment.cover);
     }
 
     #[test]

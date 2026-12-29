@@ -70,6 +70,13 @@ uploads. `lists` counts changed cell lists and `reused` counts retained objects.
 Export keeps `map-shaders.json` beside `assets.pack`. Keep them together so
 the player can prepare the materials of distant cells before they arrive.
 
+The first picture of a map loads the pipelines for all its cells, the prefabs that
+they scatter and those with `spawned = true`. So a cell can bring the first room with
+mirrors, mist, clouds, probes, effect or flat sprite, and nothing compiles in play.
+If only code adds one of these, write it in such a prefab. Otherwise the picture
+stops with a fault that says so. New materials have to be in a cell. Each of these
+features makes the first load longer, and a map without them loads as before.
+
 ## Distant scenery
 
 Run `agentengine cook --far` to prepare the view beyond the live cells.
