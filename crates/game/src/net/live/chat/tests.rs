@@ -112,6 +112,10 @@ fn host_policy_changes_revoke_queued_speech_even_when_the_listener_still_request
         let mut frames = [[0.; 2]; 1024];
         mixer.mix(&mut frames);
         assert!(frames.iter().all(|frame| *frame == [0.; 2]));
+        // The host reads its counters at the start of a step and revokes near
+        // the end. Read them again, or a packet that it forwarded in between
+        // looks like one that left after the revoke.
+        host.step()?;
         let before = host.connection.stats(3)?.route;
         wait(|| {
             speaker.step()?;

@@ -2639,7 +2639,7 @@ fn inspect_reuses_the_same_answers_and_a_world_cut_forgets_them() {
     let inspect = |now: &Now, world: &World| {
         let around = Around { game: Some(&physics), walls: &walls, now: Some(now), ..scene(world, space(ear(3.))) };
         let list = now.list(&around, Tick(1), &library, [1.; 4], 10);
-        let _ = Now::echo(&around);
+        let _ = Now::echo(&around, &library);
         list
     };
     let first = inspect(&now, &world);

@@ -6,6 +6,7 @@ use super::names::{find, is_own, lasting};
 use super::now::{Cue, Following, source};
 use super::parts::{Change, EchoMode, Hearing};
 use super::rays::Rays;
+use super::response::{Model, Responses};
 use super::score::{Piece, Score, Tune, VOLUME};
 use super::space::{Answer, Around, Box3, Measured, Whose};
 use super::trace::Tracer;
@@ -14,7 +15,7 @@ use crate::game::{Place, Sound};
 use crate::library::Library;
 use crate::player::Preferences;
 use agentengine_audio::{
-    Air, Bus, Clip, Controller, Cpal, Duck, LoopMode, Mixer, Moment, Output, Playback, Player, ROOMS, Reverb, Source,
+    Air, Bus, Clip, Controller, Cpal, Duck, LoopMode, Mixer, Moment, Output, Playback, Player, ROOMS, Source,
     linear_to_db,
 };
 use agentengine_core::{Result, Vec3};
@@ -87,6 +88,8 @@ pub struct Speaker {
     /// Only for a standalone speaker. A session shares its paths with inspection.
     paths: Shared,
     space: Space,
+    /// Last named response accepted by the mixer in each slot.
+    pub(super) responses: [Option<(Whose, Model)>; ROOMS],
     next: u32,
     last: Instant,
     /// What the buses were set to.
@@ -187,6 +190,7 @@ struct Space {
     rays: u32,
     traced: u32,
     tracer: Tracer,
+    responses: Responses,
 }
 
 #[derive(Default)]
@@ -216,6 +220,10 @@ struct Slot {
     answer: Answer,
     /// How much of it is heard. It follows `answer.part`.
     part: f32,
+    /// This owner has requested a response. Only an accepted change clears it.
+    response: bool,
+    /// The mixer has accepted this owner at least once.
+    admitted: bool,
 }
 
 /// Opening the device can take a tenth of a second, so it happens beside the first pictures.
@@ -245,6 +253,7 @@ impl Speaker {
             starting: Vec::new(),
             paths: Shared::default(),
             space: Space::default(),
+            responses: [None; ROOMS],
             next: FIRST,
             last: Instant::now(),
             buses: [Level { volume: 1., under: [0.; 2] }; 4],
@@ -295,7 +304,7 @@ impl Speaker {
                 start.sound.place = place.get();
             }
         }
-        let rooms = self.enter(around, seconds);
+        let rooms = self.enter(around, library, seconds);
         self.go_on(around, &rooms, library, seconds);
         self.walls(around, &rooms, seconds);
     }
@@ -438,7 +447,7 @@ impl Speaker {
     }
 
     /// Find out in which rooms the ear is, and bring them into the two slots of the mixer.
-    fn enter(&mut self, around: &Around, seconds: f32) -> Vec<Box3> {
+    fn enter(&mut self, around: &Around, library: &Library, seconds: f32) -> Vec<Box3> {
         if !self.space.used && !around.matters() {
             return Vec::new();
         }
@@ -458,17 +467,65 @@ impl Speaker {
             // The other slot is free for a place that somebody hears from outside.
             wanted.extend(self.elsewhere(around, &rooms, only.whose));
         }
-        self.space.follow(&wanted, seconds);
-        for (slot, own) in self.space.slots.iter().enumerate() {
-            let level = |own: &Slot| Reverb {
-                early: (own.answer.reverb.early * own.answer.level).min(4.),
-                late: (own.answer.reverb.late * own.answer.level).min(4.),
-                ..own.answer.reverb
-            };
-            // The same again costs nothing, and a full queue takes it with the next picture.
-            let _ = self.controller.room(slot, own.as_ref().map(level).map(agentengine_audio::Place::Network));
-        }
+        let slots = self.space.follow(&wanted, &rooms, seconds);
+        self.install(around, library, self.controller.load(), slots);
         rooms
+    }
+
+    fn install(&mut self, around: &Around, library: &Library, load: f32, mut proposed: [Option<Slot>; ROOMS]) {
+        for candidate in &mut proposed {
+            let Some(slot) = candidate else { continue };
+            let Whose::Room(who) = slot.answer.whose else { continue };
+            match around.world.and_then(|world| world.get::<super::Room>(who)) {
+                Some(room) if room.response.is_some() => {
+                    slot.response = true;
+                    // A retained room may have gained a name while the ear was outside.
+                    slot.answer.level = room.level.clamp(0., 4.);
+                }
+                None if slot.response => *candidate = None,
+                _ => {}
+            }
+        }
+        let answers = proposed.map(|slot| slot.map(|own| own.answer));
+        let places = self.space.responses.places(answers, around.world, library, load, around.now);
+        for (slot, (place, model, keep)) in places.into_iter().enumerate() {
+            // The same again costs nothing, and a full queue takes it with the next picture.
+            if self.controller.room(slot, place).is_ok() {
+                self.space.slots[slot] =
+                    proposed[slot].map(|next| Slot { response: model.is_some(), admitted: true, ..next });
+                self.space.responses.accepted(slot, keep);
+                // The mixer may shorten the first tail it accepts. A wet level change
+                // keeps that tail even when the load has changed since then.
+                let model = match (model, self.controller.response_stats(slot)) {
+                    (Some(Model::Exact { source, .. }), Some((seconds, limited))) => {
+                        Some(Model::Exact { source, seconds, limited })
+                    }
+                    _ => model,
+                };
+                self.responses[slot] = answers[slot].zip(model).map(|(answer, model)| (answer.whose, model));
+                if let Some(now) = around.now {
+                    let named = |(whose, model)| {
+                        let Whose::Room(who) = whose else { return None };
+                        Some((whose, around.world?.get::<super::Room>(who)?.response.as_deref()?, model))
+                    };
+                    now.accepted(slot, self.responses[slot].and_then(named));
+                }
+            } else if let Some(owner) = &mut self.space.slots[slot]
+                && owner.admitted
+                && (owner.response || model.is_some())
+                && answers[slot].is_none_or(|next| next.whose != owner.answer.whose)
+            {
+                // A rejected replacement cannot claim a share of a sounding slot.
+                // Keep its owner available for a return or a retry on the next picture.
+                owner.answer.part = 0.;
+                owner.part = 0.;
+            } else {
+                // The same owner keeps following the listener. A first request
+                // in an empty slot can still be cancelled before admission.
+                self.space.slots[slot] =
+                    proposed[slot].map(|next| Slot { response: next.response || model.is_some(), ..next });
+            }
+        }
     }
 
     /// The room of the loudest sound that is in another one than the ear.
@@ -811,31 +868,52 @@ impl Space {
         };
     }
 
-    /// Bring the wanted rooms into the slots. One that is still heard is not thrown out.
-    fn follow(&mut self, wanted: &[Answer], seconds: f32) {
-        for slot in self.slots.iter_mut().flatten() {
-            slot.answer.part = 0.;
+    /// Propose the two slots. A sounding response keeps its owner until the mixer accepts a change.
+    fn follow(&self, wanted: &[Answer], rooms: &[Box3], seconds: f32) -> [Option<Slot>; ROOMS] {
+        let mut slots = self.slots;
+        for candidate in &mut slots {
+            let Some(slot) = candidate else { continue };
+            if slot.response && !slot.admitted && !wanted.iter().any(|new| new.whose == slot.answer.whose) {
+                *candidate = None;
+            } else {
+                slot.answer.part = 0.;
+            }
         }
         for new in wanted {
             let same = |slot: &Slot| slot.answer.whose == new.whose;
-            let index = self.slots.iter().position(|slot| slot.as_ref().is_some_and(same));
-            let free = || self.slots.iter().position(Option::is_none);
+            let index = slots.iter().position(|slot| slot.as_ref().is_some_and(same));
+            let free = || slots.iter().position(Option::is_none);
             let left = || {
                 let gone = |slot: &Slot| slot.answer.part == 0. && slot.part < 0.02;
                 let isnt_wanted = |slot: &Slot| wanted.iter().all(|other| other.whose != slot.answer.whose);
-                self.slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| gone(slot) && isnt_wanted(slot)))
+                slots.iter().position(|slot| slot.as_ref().is_some_and(|slot| gone(slot) && isnt_wanted(slot)))
             };
             let known = index.is_some();
             let Some(index) = index.or_else(free).or_else(left) else { continue };
             // Whoever begins to hear is in the room already, and does not come in.
-            let first = self.slots.iter().all(Option::is_none);
-            let part = self.slots[index].filter(|_| known).map_or(if first { new.part } else { 0. }, |slot| slot.part);
-            self.slots[index] = Some(Slot { answer: *new, part });
+            let first = slots.iter().all(Option::is_none);
+            let old = slots[index].filter(|_| known);
+            let part = old.map_or(if first { new.part } else { 0. }, |slot| slot.part);
+            slots[index] = Some(Slot {
+                answer: *new,
+                part,
+                response: old.is_some_and(|slot| slot.response),
+                admitted: old.is_some_and(|slot| slot.admitted),
+            });
         }
         let near = 1. - (-seconds / ENTERS).exp();
-        for slot in self.slots.iter_mut().flatten() {
+        for slot in slots.iter_mut().flatten() {
+            // Only named rooms refresh while the ear is outside. Ordinary rooms
+            // keep their original network until the listener returns.
+            if slot.answer.part == 0.
+                && slot.response
+                && let Some(current) = rooms.iter().map(|room| room.answer(0.)).find(|a| a.whose == slot.answer.whose)
+            {
+                slot.answer = current;
+            }
             slot.part += (slot.answer.part - slot.part) * near;
         }
+        slots
     }
 
     /// A route can change both the direction of motion and the way a sound reaches the ear.
@@ -886,6 +964,10 @@ impl Space {
         let mut dull = 0f32;
         for (slot, send) in self.slots.iter().zip(&mut sends) {
             let Some(slot) = slot else { continue };
+            if slot.response && !slot.admitted {
+                *send = 0.;
+                continue;
+            }
             let inside = *send;
             // Everything that reaches the ear sounds in its room. From another one its own echo comes along.
             *send = slot.part.max(inside * 0.7).clamp(0., 1.);

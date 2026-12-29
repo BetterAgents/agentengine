@@ -90,7 +90,8 @@ impl Events {
     }
 }
 
-/// Transport activity is for the remote connection. Input counts come from the authority.
+/// Transport activity is for the remote connection, as it was at the start of the last step.
+/// Input counts come from the authority.
 /// Prediction counters describe only the local player.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveStats {

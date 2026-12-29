@@ -138,6 +138,15 @@ impl Source {
         }
     }
 
+    /// Whether it goes on until somebody stops it.
+    pub(crate) fn endless(&self) -> bool {
+        match &self.data {
+            Data::Samples(clip) => clip.mode != LoopMode::Disabled,
+            Data::Vorbis(stream) => stream.looping,
+            Data::Live(_) => true,
+        }
+    }
+
     /// Length in seconds at the original pitch, before any looping.
     /// A live source has no fixed end and returns infinity.
     pub fn duration(&self) -> f64 {

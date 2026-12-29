@@ -296,28 +296,60 @@ fn a_dry_player_does_not_take_the_cameras_underwater_treatment() {
 
 #[test]
 fn a_voice_answers_in_the_room_that_the_sounds_of_the_game_have() {
+    use crate::sound::response::Model;
+    use crate::sound::wav;
     let folder = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(folder.path().join("assets/echo")).unwrap();
+    // Two echoes, 50 and 100 ms after the sound, and nothing else.
+    let mut recording = vec![0; 4801];
+    (recording[0], recording[2400], recording[4800]) = (20000, 10000, 5000);
+    std::fs::write(folder.path().join("assets/echo/stone.wav"), wav(48_000, &recording)).unwrap();
     let library = Library::new(folder.path().to_owned());
     let mut world = World::new();
     let hall = world.spawn("hall");
+    let room = Room { kind: Echo::Hall, size: Some(Vec3::new(20., 6., 20.)), edge: 0., ..Default::default() };
     world.with(hall, Transform::at(Vec3::ZERO));
-    world.with(hall, Room { kind: Echo::Hall, size: Some(Vec3::new(20., 6., 20.)), edge: 0., ..Default::default() });
-    let tail = |world: Option<&World>| {
-        let (mut speaker, mut mixer) = Speaker::offline();
-        let mut out = Output::new(480);
-        let around = environment(world);
+    let (mut speaker, mut mixer) = Speaker::offline();
+    let mut out = Output::new(480);
+    // The loudest sample of 20 ms of speech, of the second echo of the recording and after it.
+    let mut echo = |speaker: &mut Speaker, world: Option<&World>| {
         speaker.voices(Some(voices(&out, Place::At(Vec3::ZERO), Place::At(Vec3::RIGHT), 20.)));
-        speaker.listen(&around, &Default::default(), &library, 0.02);
-        let mut frames = [[0.; 2]; 4800];
-        mixer.mix(&mut frames);
+        speaker.listen(&environment(world), &Default::default(), &library, 0.02);
+        // Let the echo of the room before this one end.
+        for _ in 0..60 {
+            mixer.mix(&mut [[0.; 2]; 4800]);
+        }
         out.push(1, &[0.5; 960]);
+        let mut frames = [[0.; 2]; 9600];
         mixer.mix(&mut frames);
-        assert!(frames.iter().flatten().any(|s| s.abs() > 0.1));
-        mixer.mix(&mut frames);
-        frames.iter().flatten().fold(0f32, |peak, s| peak.max(s.abs()))
+        [0..2400, 4800..7200, 7200..9600]
+            .map(|part| frames[part].iter().flatten().fold(0f32, |peak, s| peak.max(s.abs())))
     };
-    assert_eq!(tail(None), 0.);
-    assert!(tail(Some(&world)) > 1e-3);
+    let [speech, second, after] = echo(&mut speaker, None);
+    assert!(speech > 0.1 && second == 0. && after == 0.);
+    world.with(hall, room.clone());
+    let network = echo(&mut speaker, Some(&world));
+    assert!(network[2] > 1e-3, "network {network:?}");
+
+    // The fit plays until the recording is ready. Neither has the echo of the kind.
+    world.with(hall, Room { response: Some("stone".into()), ..room.clone() });
+    let fitted = echo(&mut speaker, Some(&world));
+    assert!(matches!(speaker.responses[0].unwrap().1, Model::Fitted { reason: "preparing", .. }));
+    assert!(fitted[2] > 1e-3 && (fitted[2] / network[2] - 1.).abs() > 0.1, "fitted {fitted:?}, network {network:?}");
+    speaker.space.responses.finish();
+    let exact = echo(&mut speaker, Some(&world));
+    assert!(matches!(speaker.responses[0].unwrap().1, Model::Exact { source: "recording", .. }));
+    assert!(exact[1] > 1e-3 && exact[2] < 1e-6, "exact {exact:?}");
+
+    // The mixer takes no other room in this picture, so the voice stays in the accepted one.
+    world.with(hall, room.clone());
+    assert!((0..10000).any(|_| speaker.controller.stop(999).is_err()));
+    let kept = echo(&mut speaker, Some(&world));
+    assert!((kept[1] - exact[1]).abs() < 1e-4 && kept[2] < 1e-6, "kept {kept:?}");
+
+    // A name without a file is silent for the voice as well.
+    world.with(hall, Room { response: Some("stnoe".into()), ..room });
+    assert_eq!(echo(&mut speaker, Some(&world))[1..], [0., 0.]);
 }
 
 #[cfg(feature = "physics")]

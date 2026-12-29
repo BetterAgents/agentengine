@@ -164,6 +164,7 @@ enum Command {
     Stop(u32, Option<When>, f32),
     Turn(usize, Vec3),
     Room(usize, Option<Box<Unit>>),
+    RoomLevel(usize, f32),
     Pause(u32, bool),
     Seek(u32, f64),
     Listen(Listener),
@@ -362,6 +363,17 @@ impl Controller {
         let rate = self.monitor.rate();
         let wanted = room.map(|room| (room, rate));
         if self.rooms[slot] == wanted {
+            return Ok(());
+        }
+        if let (Some((Place::Response(old), before)), Some((Place::Response(new), after))) =
+            (&self.rooms[slot], &wanted)
+            && before == after
+            && old.level != new.level
+            && old.same_filters(new)
+        {
+            // A new unit would forget echoes that have not arrived yet.
+            self.send(Command::RoomLevel(slot, new.level))?;
+            self.rooms[slot] = wanted;
             return Ok(());
         }
         if queue_full || wanted.is_some() && self.outstanding >= COMMANDS {
@@ -884,8 +896,10 @@ impl Mixer {
                     }
                 }
                 if self.voices.len() == VOICES {
-                    let oldest = self.voices.iter().position(|v| v.stopping).unwrap_or(0);
-                    self.retire(oldest);
+                    // Nobody starts music, a hum or a live voice again, so a sound that ends anyway gives way first.
+                    let oldest = |gives: fn(&Voice) -> bool| self.voices.iter().position(|v| gives(v));
+                    let least = oldest(|v| v.stopping).or_else(|| oldest(|v| !v.source.endless()));
+                    self.retire(least.unwrap_or(0));
                 }
                 self.voices.push(voice);
             }
@@ -938,6 +952,7 @@ impl Mixer {
                 let spent = self.rooms[slot].enter(unit);
                 self.give_back(spent);
             }
+            Command::RoomLevel(slot, level) => self.rooms[slot].set_level(level),
             Command::Seek(id, t) => {
                 for v in &mut self.voices {
                     if v.player.id == id && !v.stopping {
