@@ -325,6 +325,31 @@ fn a_blow_during_the_fade_lets_it_fall_from_the_picture_shown() {
     }
 }
 
+#[test]
+fn the_clip_begins_along_the_limbs_that_lie_there() {
+    let (name, path, _) = MODELS[0];
+    let figures = figures(name, path);
+    let plan = figures.doll_plan("mannequin", "move").unwrap();
+    for start in [1, 3] {
+        let (mut scene, figure) = fallen(&figures, "idle", start);
+        let lay = points(&figures, &scene.world, figure);
+        request_rise(&mut scene.world, &figures, figure).unwrap();
+        scene.tick(&figures);
+        assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+        scene.world.get_mut::<Doll>(figure).unwrap().kept.clear();
+        let clip = points(&figures, &scene.world, figure);
+        let hips = plan.limbs[0].bone;
+        // No other turn about the hips would bring them closer.
+        let (mut along, mut across) = (0., 0.);
+        for limb in &plan.limbs {
+            let (a, b) = (lay[limb.bone] - lay[hips], clip[limb.bone] - clip[hips]);
+            along += a.x() * b.x() + a.z() * b.z();
+            across += a.z() * b.x() - a.x() * b.z();
+        }
+        assert!(along > 0. && (across / along).abs() < 0.02, "{start}: {along} {across}");
+    }
+}
+
 fn measure(starts: impl Iterator<Item = usize> + Clone) {
     let mut all = Vec::new();
     for (name, path, clips) in MODELS {

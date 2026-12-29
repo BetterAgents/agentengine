@@ -222,6 +222,40 @@ fn who_loses_the_floor_falls_and_stands_up_where_it_lands() {
 }
 
 #[test]
+fn who_hangs_in_the_air_does_not_stand_on_the_floor_far_below() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    scene.solver.gravity = Vec3::DOWN * 0.0001;
+    let figure = scene.figure("move");
+    scene.world.get_mut::<Transform>(figure).unwrap().position.y = 3.;
+    scene.world.get_mut::<Character>(figure).unwrap().velocity = Vec3::ZERO;
+    scene.world.get_mut::<Animator>(figure).unwrap().pause(1);
+    begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+    // After six seconds it rests even without support.
+    for _ in 0..362 {
+        scene.tick(&figures);
+    }
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    scene.tick(&figures);
+    let doll = scene.world.get::<Doll>(figure).unwrap();
+    assert!(doll.phase == DollPhase::Lying && doll.hips.y > 3., "{doll:?}");
+    assert!(doll.problem.contains("nothing below"), "{}", doll.problem);
+}
+
+#[test]
+fn a_clip_from_the_other_side_is_used_and_the_missing_one_named() {
+    let figures = stander();
+    let mut scene = Scene::new();
+    let (figure, hip) = sleeping(&mut scene, &figures);
+    scene.world.get_mut::<Transform>(hip).unwrap().rotation = Quat::from_axis_angle(Vec3::RIGHT, 3.);
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    scene.tick(&figures);
+    let doll = scene.world.get::<Doll>(figure).unwrap();
+    assert_eq!(doll.phase, DollPhase::Rising, "{}", doll.problem);
+    assert!(doll.problem.contains("other side") && doll.problem.contains("`rise_back`"), "{}", doll.problem);
+}
+
+#[test]
 fn the_clearance_check_uses_the_standing_height_and_ignores_a_sensor() {
     let figures = stander();
     let mut scene = Scene::new();
@@ -627,9 +661,11 @@ fn a_death_that_goes_limp_does_so_over_a_rise_too() {
     let (figures, mut scene, figure) = riser("limp = 0.1");
     scene.world.get_mut::<Animator>(figure).unwrap().play("die", 0.5);
     let mut events = Vec::new();
-    for _ in 0..400 {
+    for tick in 0..400 {
         scene.tick(&figures);
         let animator = scene.world.get::<Animator>(figure).unwrap();
+        // Long before the death covers the rise.
+        assert!(tick != 10 || animator.down && !events.is_empty(), "{events:?}");
         events.extend(animator.fired.iter().filter(|name| matches!(name.as_str(), "limp" | "lies" | "rose")).cloned());
     }
     assert_eq!(events, ["limp", "lies"]);

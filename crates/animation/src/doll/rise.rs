@@ -559,6 +559,11 @@ mod tests {
             }
         }
         assert_eq!(fired, [(6, "first".to_owned()), (12, "second".to_owned())]);
+        // Its root does not go backwards meanwhile either.
+        let machine = lib.machine("mannequin", "move").unwrap();
+        let waits = Playing { time: -0.5, phase: -0.5, ..Playing::default() };
+        assert!(machine.clips.iter().any(|facts| facts.gait) && machine.clips.iter().any(|facts| !facts.gait));
+        assert!(machine.clips.iter().all(|facts| waits.second(facts, true) == 0.));
     }
 
     #[test]

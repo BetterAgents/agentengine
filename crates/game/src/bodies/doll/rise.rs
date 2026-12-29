@@ -3,8 +3,9 @@ use super::*;
 
 impl<C> Step<'_, C> {
     /// Let a fallen figure get up, from its front or its back, as soon as it lies still and has room. It needs a clip
-    /// whose name begins with `rise`. The animator fires `rose` when the figure is under its clips again. While it has
-    /// to stay down, `problem` of its [`Doll`] says why, and it tries again every half second.
+    /// whose name begins with `rise`. The animator fires `rose` when the figure is under its clips again, but not
+    /// if it has begun to die by then, with a state named `die` or one that `stays`. While it has to stay down,
+    /// `problem` of its [`Doll`] says why, and it tries again every half second.
     pub fn rise(&mut self, world: &mut World, figure: Entity) {
         let result = {
             let figures = self.base.library.figures_of(world);
