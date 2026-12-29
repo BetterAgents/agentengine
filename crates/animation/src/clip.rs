@@ -30,12 +30,14 @@ struct Keys {
 }
 
 /// How a skeleton uses the keys of another one with the same bones, perhaps of other lengths.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Seat {
     /// For each bone of the keys the one that it moves here.
-    pub bones: Vec<Option<usize>>,
+    pub bones: Arc<[Option<usize>]>,
     /// For each bone of the keys where it rests there and here. Empty if that is the same.
-    pub rests: Vec<(Vec3, Vec3)>,
+    pub rests: Arc<[(Vec3, Vec3)]>,
+    /// The weights of the keys paired with their namesakes here, even on other meshes.
+    pub morphs: Box<[(usize, usize)]>,
     /// How much larger a way is here.
     pub size: f32,
 }
@@ -142,21 +144,50 @@ impl Clip {
         keys.tracks.push(Track { times, target, path, interpolation, first, width });
     }
 
-    /// The same keys for another skeleton. Morph targets stay behind.
+    /// The same keys for another skeleton and its meshes.
     pub(crate) fn seated(&self, seat: &Arc<Seat>) -> Self {
         Self { seat: Some(seat.clone()), ..self.clone() }
+    }
+
+    /// A seated clip's key indices still belong to its original model.
+    pub(crate) fn is_seated(&self) -> bool {
+        self.seat.is_some()
     }
 
     pub(crate) fn empty(name: &str, length: f32) -> Self {
         Self { name: name.into(), length, events: Vec::new(), keys: Arc::default(), seat: None }
     }
 
-    /// The bone that a track moves here. Morph targets belong to the model of the keys.
+    /// The bone that a track moves here.
     fn bone(&self, track: &Track) -> Option<usize> {
         match &self.seat {
             _ if track.path == Path::Weights => None,
             None => Some(track.target),
             Some(seat) => seat.bones.get(track.target).copied().flatten(),
+        }
+    }
+
+    pub(crate) fn moving_morphs(&self) -> impl Iterator<Item = usize> + '_ {
+        self.keys
+            .tracks
+            .iter()
+            .filter(|track| track.path == Path::Weights)
+            .flat_map(|track| track.target..track.target + track.width)
+    }
+
+    /// When turns have to be made again, the mouth can keep its own times and even its cubic tangents.
+    pub(crate) fn copy_morphs(&mut self, source: &Self, pairs: &[(usize, usize)]) {
+        let keys = &source.keys;
+        for track in keys.tracks.iter().filter(|track| track.path == Path::Weights) {
+            let times = &keys.times[track.times];
+            let rows = times.len() * if track.interpolation == Interpolation::Cubic { 3 } else { 1 };
+            for &(i, target) in pairs {
+                if (track.target..track.target + track.width).contains(&i) {
+                    let at = track.first + (i - track.target);
+                    let values: Vec<_> = keys.values[at..].iter().step_by(track.width).take(rows).copied().collect();
+                    self.push(times.clone(), target, Path::Weights, track.interpolation, &values, 1);
+                }
+            }
         }
     }
 
@@ -186,9 +217,20 @@ impl Clip {
     fn apply(&self, track: &Track, i: usize, part: f32, step: f32, pose: &mut Pose) {
         let width = track.width;
         if track.path == Path::Weights {
-            for k in 0..if self.seat.is_none() { width } else { 0 } {
-                if let Some(weight) = pose.morphs.get_mut(track.target + k) {
+            let mut put = |target: usize, k: usize| {
+                if let Some(weight) = pose.morphs.get_mut(target) {
                     *weight = self.number(track, i, part, step, k);
+                }
+            };
+            if let Some(seat) = &self.seat {
+                for &(source, target) in &seat.morphs {
+                    if (track.target..track.target + width).contains(&source) {
+                        put(target, source - track.target);
+                    }
+                }
+            } else {
+                for k in 0..width {
+                    put(track.target + k, k);
                 }
             }
             return;

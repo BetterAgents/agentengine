@@ -1,5 +1,6 @@
 //! Writes the figure as a `.glb` file.
 use super::body::{BONES, MATERIALS, Part};
+use super::face;
 use super::motion::Movement;
 use agentengine_core::Vec3;
 use serde_json::{Value, json};
@@ -42,7 +43,7 @@ impl Store {
 }
 
 /// `movements` can be empty.
-pub fn write(parts: &[Part], movements: &[Movement]) -> Vec<u8> {
+pub fn write(parts: &[Part], movements: &[Movement], expressive: bool) -> Vec<u8> {
     let mut store = Store::default();
     let primitives: Vec<Value> = parts.iter().map(|part| primitive(&mut store, part)).collect();
     let binds: Vec<f32> = BONES
@@ -65,8 +66,16 @@ pub fn write(parts: &[Part], movements: &[Movement]) -> Vec<u8> {
         })
         .collect();
     nodes.push(json!({"name": "mannequin", "mesh": 0, "skin": 0}));
+    let mut roots = vec![0, BONES.len()];
+    let mut meshes = vec![json!({"name": "mannequin", "primitives": primitives})];
+    if expressive {
+        roots.push(nodes.len());
+        nodes.push(json!({"name": "face", "mesh": 1, "skin": 0}));
+        meshes.push(features(&mut store));
+    }
     let materials: Vec<Value> = MATERIALS
         .iter()
+        .chain(face::MATERIALS.iter().filter(|_| expressive))
         .map(|(name, [r, g, b], roughness, glow)| {
             json!({"name": name, "emissiveFactor": glow, "pbrMetallicRoughness":
                 {"baseColorFactor": [r, g, b, 1.0], "metallicFactor": 0.0, "roughnessFactor": roughness}})
@@ -76,9 +85,9 @@ pub fn write(parts: &[Part], movements: &[Movement]) -> Vec<u8> {
     let mut document = json!({
         "asset": {"version": "2.0", "generator": "Agent Engine"},
         "scene": 0,
-        "scenes": [{"nodes": [0, BONES.len()]}],
+        "scenes": [{"nodes": roots}],
         "nodes": nodes,
-        "meshes": [{"name": "mannequin", "primitives": primitives}],
+        "meshes": meshes,
         "skins": [{"name": "mannequin", "joints": (0..BONES.len()).collect::<Vec<_>>(), "inverseBindMatrices": binds}],
         "materials": materials,
         "accessors": store.accessors,
@@ -94,6 +103,30 @@ pub fn write(parts: &[Part], movements: &[Movement]) -> Vec<u8> {
     let number = |n: usize| (n as u32).to_le_bytes();
     let head = [number(2), number(28 + text.len() + store.data.len()), number(text.len())];
     [b"glTF", head.as_flattened(), b"JSON", &text, &number(store.data.len()), b"BIN\0", &store.data].concat()
+}
+
+fn features(store: &mut Store) -> Value {
+    let names: Vec<_> = face::controls().collect();
+    let shapes: Vec<_> = names.iter().map(|name| face::parts(name)).collect();
+    let mut primitives = Vec::new();
+    for (i, rest) in face::parts("").iter().enumerate() {
+        let mut surface = primitive(store, rest);
+        // A blink, for example, leaves every vertex of the lips in place.
+        let mut still = None;
+        let targets: Vec<_> = shapes
+            .iter()
+            .map(|parts| {
+                let offsets = parts[i].points.iter().zip(&rest.points).map(|(p, base)| *p - *base);
+                let list: Vec<_> = offsets.flat_map(|p| [p.x, p.y, p.z]).collect();
+                let mut add = || store.floats(&list, "VEC3", 3);
+                let position = if list.iter().all(|n| *n == 0.) { *still.get_or_insert_with(add) } else { add() };
+                json!({"POSITION": position})
+            })
+            .collect();
+        surface["targets"] = targets.into();
+        primitives.push(surface);
+    }
+    json!({"name": "face", "primitives": primitives, "extras": {"targetNames": names}})
 }
 
 fn primitive(store: &mut Store, part: &Part) -> Value {

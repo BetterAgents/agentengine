@@ -211,11 +211,12 @@ impl SimPort {
     ];
 
     pub(super) fn new(inbox: Inbox, status: Arc<Status>) -> Self {
-        Self { inbox, status, held: false, jobs: VecDeque::new(), recording: None }
+        let held = status.held.load(Ordering::Acquire);
+        Self { inbox, status, held, jobs: VecDeque::new(), recording: None }
     }
 
-    /// Hold the world from now on, as if a client had asked for it. A game without a window begins like
-    /// this, so that nothing passes before somebody looks.
+    /// Hold the world from now on, as if a client had asked for it. A game that begins like this says so in
+    /// [`Options::held`](super::Options::held), before anybody can connect.
     pub fn hold(&mut self) {
         self.held = true;
         self.status.held.store(true, Ordering::Release);
