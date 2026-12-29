@@ -103,9 +103,7 @@ impl Clips {
     fn short(&mut self, file: &str, library: &Library) -> Option<Clip> {
         let clip = self.get(file, library)?.short()?;
         #[cfg(feature = "mods")]
-        if self.blobs.is_empty() {
-            self.remember(file, &library.sound_blob(file));
-        }
+        self.remember(file, &library.sound_blob(file));
         Some(clip)
     }
 
@@ -819,6 +817,14 @@ impl Speaker {
             }
             let file = lasting(&sound.name, Some(entity), library);
             let Some(source) = going(&file, library, &mut self.clips) else { continue };
+            // Both a routed start and a rejected play can leave shared
+            // samples in the cache before a mixer voice owns them.
+            #[cfg(feature = "mods")]
+            let blob = {
+                let blob = library.sound_blob(&file);
+                self.clips.remember(&file, &blob);
+                blob
+            };
             let id = self.next_id();
             // Quiet at first, so that the beginning of a level is no bang.
             let mut own = Player { bus: apart, ..player(id, &sound, 0., &self.ear) };
@@ -829,7 +835,7 @@ impl Speaker {
                     let looping = Some(Repeat {
                         entity,
                         #[cfg(feature = "mods")]
-                        blob: library.sound_blob(&file),
+                        blob,
                     });
                     self.starting.push(Start { sound, own, source, looping, following: None });
                     queued += 1;
@@ -849,11 +855,7 @@ impl Speaker {
                     id,
                     name,
                     #[cfg(feature = "mods")]
-                    blob: {
-                        let blob = library.sound_blob(&file);
-                        self.clips.remember(&file, &blob);
-                        blob
-                    },
+                    blob,
                     level: 0.,
                     sound,
                     ends: false,

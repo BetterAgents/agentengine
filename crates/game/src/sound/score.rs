@@ -119,12 +119,17 @@ pub enum Score {
     Piece(Box<Piece>),
 }
 
-/// Scores prefer a direct stock recording even if the same folder also
-/// has numbered takes. A higher layer supplying a take still wins.
+/// A stock score uses its own name even if the folder also has takes.
+/// The engine can supply that name itself when there is no direct file.
+fn direct(name: &str, library: &Library) -> bool {
+    library.is_sound(name) || super::names::is_own(name, library)
+}
+
+/// A higher layer supplying a take still wins.
 #[cfg(feature = "mods")]
 fn recording(name: &str, library: &Library) -> String {
     let take = super::names::lasting(name, None, library);
-    if take != name && library.is_sound(name) && !library.sound_source(&take).is_some_and(|(_, supplied)| supplied) {
+    if take != name && direct(name, library) && !library.sound_source(&take).is_some_and(|(_, supplied)| supplied) {
         return name.to_owned();
     }
     take
@@ -222,7 +227,7 @@ pub fn read(path: &str, text: &str, library: &Library) -> Result<Piece, Vec<Faul
             );
         }
         let beside = format!("{folder}/{file}");
-        if library.sound_beside(&beside, file) {
+        if library.sound_beside(&beside, file, || direct(file, library)) {
             *file = beside;
         } else if let Err(fault) = find(file, library) {
             problems.at(key, format!("`{file}`: {}", fault.cause), fault.fix);

@@ -881,7 +881,7 @@ impl Library {
 
     /// Within a score, prefer its own folder on the first layer supplying
     /// either name. A neighbour in a lower layer cannot qualify a higher hit.
-    pub(crate) fn sound_beside(&self, beside: &str, _name: &str) -> bool {
+    pub(crate) fn sound_beside(&self, beside: &str, _name: &str, _direct: impl FnOnce() -> bool) -> bool {
         #[cfg(feature = "mods")]
         if let Some(layers) = self.mods() {
             for assets in layers.assets() {
@@ -901,7 +901,7 @@ impl Library {
                     return false;
                 }
             }
-            if layers.active().next().is_some() && !self.is_sound(_name) && !self.takes(beside).is_empty() {
+            if layers.active().next().is_some() && !_direct() && !self.takes(beside).is_empty() {
                 return true;
             }
         }
