@@ -174,23 +174,45 @@ fn mirrored_openings_do_not_repeat_the_first_part_of_a_step() {
 }
 
 #[test]
-fn a_faster_turn_in_place_can_interrupt_a_slow_turn() {
-    let (bytes, _) = make("motions/steps.toml", "from = ['slow.bvh', 'fast.bvh']", |file| {
-        let rate = if file.ends_with("slow.bvh") { 1. } else { 5. };
-        let text = recording(33, |i| (0., 0., rate * i.saturating_sub(8) as f32));
-        Ok(vec![Input::Bvh { name: file.into(), text }])
-    })
-    .unwrap();
-    let set = Motions::read("steps", &bytes).unwrap();
-    let yaw = |i: usize| f64::from(set.frames[i].yaw);
-    let wishes = [0, 33].map(|start| {
-        let path = [10, 20, 30].map(|i| (Vec3::ZERO, yaw(start + i) - yaw(start)));
-        crate::Wish { path: Some(path), ..Default::default() }
+fn a_mirror_cannot_restart_a_step_one_frame_later() {
+    let text = recording(34, |i| {
+        let x = match i {
+            1 | 4 => 1.,
+            2 | 3 => 4.,
+            _ => 0.,
+        };
+        (x, -4. * i as f32, 0.)
     });
-    let angle = yaw(3) - yaw(0) + (yaw(60) - yaw(33));
-    let expected = space::turn(Quat::from_axis_angle(Vec3::UP, angle), Vec3::FORWARD);
-    let turned = played(set, |tick| wishes[usize::from(tick >= 6)], 60, 1.).basis * Vec3::FORWARD;
-    assert!(turned.distance_to(expected) < 0.001, "{turned:?} vs {expected:?}");
+    let (bytes, _) = bvh(&text, "mirror = true").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let wish = crate::Wish { speed: Vec3::new(0., 0., -1.2), ..Default::default() };
+    let distance = set.frames[30].root.z - set.frames[0].root.z;
+    let travelled = travel(set, |_| wish, 60);
+    assert!((travelled.z - distance).abs() < 0.001, "{travelled:?} vs {distance}");
+}
+
+#[test]
+fn a_faster_turn_can_interrupt_a_slow_turn() {
+    for (move_by, faster) in [(0., 5.), (0.5, 5.), (10., 5.), (0., 9.), (0.5, 9.)] {
+        let (bytes, _) = make("motions/steps.toml", "from = ['slow.bvh', 'fast.bvh']", |file| {
+            let rate = if file.ends_with("slow.bvh") { 1. } else { faster };
+            let text =
+                recording(33, |i| (0., -move_by * i.saturating_sub(8) as f32, rate * i.saturating_sub(8) as f32));
+            Ok(vec![Input::Bvh { name: file.into(), text }])
+        })
+        .unwrap();
+        let set = Motions::read("steps", &bytes).unwrap();
+        let yaw = |i: usize| f64::from(set.frames[i].yaw);
+        let wishes = [0, 33].map(|start| {
+            let path = [10, 20, 30]
+                .map(|i| (set.frames[start + i].root - set.frames[start].root, yaw(start + i) - yaw(start)));
+            crate::Wish { path: Some(path), ..Default::default() }
+        });
+        let angle = yaw(3) - yaw(0) + (yaw(60) - yaw(33));
+        let expected = space::turn(Quat::from_axis_angle(Vec3::UP, angle), Vec3::FORWARD);
+        let turned = played(set, |tick| wishes[usize::from(tick >= 6)], 60, 1.).basis * Vec3::FORWARD;
+        assert!(turned.distance_to(expected) < 0.001, "step {move_by} rate {faster}: {turned:?} vs {expected:?}");
+    }
 }
 
 #[test]

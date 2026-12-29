@@ -19,6 +19,7 @@ const HZ: f64 = 30.;
 pub(super) struct Sequence {
     clip: Arc<Clip>,
     start: usize,
+    take: usize,
     count: usize,
     anchor: Option<usize>,
     resting: bool,
@@ -31,7 +32,7 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
         Fault::new(format!("the frames in motion set `{name}` do not follow its clips"))
             .fix(format!("cook again with `agentengine motions {name}`"))
     };
-    let mut sequences = Vec::with_capacity(clips.len());
+    let mut sequences: Vec<Sequence> = Vec::with_capacity(clips.len());
     let mut start = 0;
     for (i, clip) in clips.into_iter().enumerate() {
         let rest = &set.frames[start..];
@@ -91,7 +92,19 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
                 span[1] = last.0;
             }
         }
-        sequences.push(Sequence { clip, start, count, anchor, resting, stances, support: span });
+        // The cooker writes each mirror right after its take. Compare complete
+        // paths once. The same step can win a row earlier on the opposite foot.
+        let take = sequences
+            .last()
+            .filter(|prior| {
+                prior.count == count
+                    && set.frames[prior.start..start]
+                        .iter()
+                        .zip(rows)
+                        .all(|(a, b)| a.root.x == -b.root.x && a.root.z == b.root.z && a.yaw == -b.yaw)
+            })
+            .map_or(i, |prior| prior.take);
+        sequences.push(Sequence { clip, start, take, count, anchor, resting, stances, support: span });
         start += count;
     }
     if start != set.frames.len() {
@@ -466,11 +479,19 @@ pub(crate) fn step(
                 if stop || set.excursion(i) <= SWAY_SQUARED {
                     return false;
                 }
+                let current_clip = &matched.clips[usize::from(cut.clip)];
+                let candidate = &matched.clips[usize::from(row.clip)];
+                if current_clip.take == candidate.take
+                    && row.index <= set.frames[i].index
+                    && row.index.abs_diff(set.frames[start].index) < 30
+                {
+                    return true;
+                }
                 if set.lead_in(start) && set.lead_in(next) {
                     return true;
                 }
-                let old = matched.clips[usize::from(cut.clip)].directions(set, start);
-                let new = matched.clips[usize::from(row.clip)].directions(set, next);
+                let old = current_clip.directions(set, start);
+                let new = candidate.directions(set, next);
                 return old.into_iter().zip(new).all(|(a, b)| {
                     let d = Vec3::new(a.x.abs() - b.x.abs(), a.y.abs() - b.y.abs(), a.z - b.z);
                     d.dot(d) <= f64::from(SWAY_SQUARED)

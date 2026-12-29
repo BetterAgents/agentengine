@@ -151,22 +151,31 @@ impl Motions {
     pub(super) fn closer_pace(&self, from: usize, next: usize, wish: &Wish) -> bool {
         // A request to turn while moving does not request a faster step.
         let horizontal = |p: Vec3| Vec3::new(p.x, 0., p.z).length();
-        let (offset, heading) = wish.path.map_or((wish.speed, wish.heading), |path| path[2]);
-        // For a turn in place compare angular progress instead. Two turns can
-        // cover exactly the same ground and finish at very different headings.
-        let mut wanted = horizontal(offset);
-        let turning = wanted * wanted <= f64::from(SWAY_SQUARED) && heading != 0.;
-        if turning {
-            wanted = (heading + PI).rem_euclid(TAU) - PI;
-        }
+        // At a metre's reach a turn can cover more than the step itself.
+        // Unwrap successive waypoints so a turn past pi keeps its direction.
+        let (offset, heading) = if let Some(path) = wish.path {
+            let mut angle = 0.;
+            for (_, yaw) in path {
+                angle += (yaw - angle + PI).rem_euclid(TAU) - PI;
+            }
+            (path[2].0, angle)
+        } else {
+            (wish.speed, (wish.heading + PI).rem_euclid(TAU) - PI)
+        };
+        let distance = horizontal(offset);
+        // Count distance and heading errors separately. If a set offers no
+        // turn, the common error cancels and acceleration still works.
         let pace = |i: usize| {
             let start = self.frames.get(i)?;
             let end = self.frames.get(i + 30).filter(|f| f.clip == start.clip)?;
-            Some(if turning { f64::from(end.yaw - start.yaw) } else { horizontal(end.root - start.root) })
+            let walked = horizontal(end.root - start.root);
+            let turned = f64::from(end.yaw - start.yaw);
+            let error = (distance - walked).abs() + (heading - turned).abs();
+            Some((error, walked + turned.abs()))
         };
-        let (Some(old), Some(new)) = (pace(from), pace(next)) else { return false };
+        let (Some((before, old)), Some((after, new))) = (pace(from), pace(next)) else { return false };
         // Save at least one search interval's travel out of a second.
-        (wanted - new).abs() + old.abs().max(new.abs()) * EVERY as f64 * Tick::DT < (wanted - old).abs()
+        after + old.max(new) * EVERY as f64 * Tick::DT < before
     }
 
     pub(super) fn pauses(&self, i: usize) -> bool {
