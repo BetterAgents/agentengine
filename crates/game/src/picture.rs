@@ -116,8 +116,24 @@ impl Shot {
 }
 
 /// The overlays of this crate. A game can have more, see [`Frame::overlay`].
-pub const OVERLAYS: [&str; 10] =
-    ["names", "bounds", "axes", "physics", "nav", "bones", "lights", "probes", "grid", "cells3"];
+pub const OVERLAYS: [&str; 16] = [
+    "names",
+    "bounds",
+    "axes",
+    "physics",
+    "nav",
+    "bones",
+    "lights",
+    "probes",
+    "grid",
+    "cells3",
+    "soft-shadows",
+    "mirrors",
+    "polish",
+    "blockers",
+    "motion",
+    "rays",
+];
 /// What a person sees with F3, one after the other.
 pub const STAGES: [&[&str]; 2] = [&["names", "bounds"], &["physics", "nav", "bones", "lights"]];
 
@@ -164,6 +180,8 @@ pub struct Composed {
     pub piece_detail: crate::PieceDetail,
     /// Upper bound on the 3D view alone, or zero for native.
     pub render_height: u32,
+    /// Reconstruction applies only to the player's window.
+    upscale: crate::Upscale,
     /// Prepare on first load, even if this display is smaller or the player chose Native.
     prepare_enlargement: bool,
     /// See [`Sky::lamps`].
@@ -671,6 +689,7 @@ impl Composer {
                 self.stage.backdrop.haze(&sky, &mut lit.environment, far || eye.lens.ortho.is_some(), eye.lens.far);
             }
             lit.environment.probes = probes::wanted(world, &session.places, shot.weight, &mut faults);
+            crate::stage::lighting::boxes(&mut lit.environment, world, &session.places, shot.weight);
         }
         if let Some(lit) = &lit {
             let [radius, strength] = lit.contact;
@@ -786,6 +805,7 @@ impl Composer {
             framed,
             lit,
             smoothing: preferences.smoothing.or(sky.smoothing),
+            upscale: sky.upscale,
             piece_detail: session.settings.piece_detail,
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
             render_height: if shot.fine == 1 && shot.part.is_none() {
@@ -853,6 +873,7 @@ impl Composer {
         let has = |name: &str| shot.overlays.iter().any(|own| own == name);
         let (names, axes, bounds) = (has("names"), has("axes"), has("bounds"));
         for name in &shot.overlays {
+            crate::overlays::draw(name, world, &session.places, shot.weight, &self.stage, marks);
             // The parts of the state, and theirs: a game can keep its physics with other things.
             let mut line = |from: Vec3, to: Vec3, color: Color| marks.line(from, to, color);
             session.state.game.each_part(&mut |part| {
@@ -1084,6 +1105,9 @@ impl Painter {
             particles.hide(composer.stage.gone.clone());
         }
         if let Some(lit) = &mut picture.lit {
+            if window && scene_size(picture.size, picture.render_height) != picture.size {
+                lit.environment.temporal = picture.upscale.temporal(picture.size);
+            }
             // Also inside of it, where no particles are: otherwise its materials would be compiled once more in play.
             let casts = self.effects.shadows;
             let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([lit]);

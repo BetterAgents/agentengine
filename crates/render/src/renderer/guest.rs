@@ -114,6 +114,12 @@ pub struct Sight<'a> {
     /// Whether there is air to see, see [`Air`](crate::Air). A shader of the guest that includes `include/air.wgsl` says so
     /// with its constant `AIR`.
     pub air: bool,
+    /// Whether clouds use the shadow maps of smoke, even without a guest that casts shadows.
+    pub cloud_shadows: bool,
+    /// Whether the sun passes through cloud cover.
+    pub cover: bool,
+    /// Whether rooms are reflected in this view. See [`GuestLayouts::light_for`].
+    pub rooms: bool,
     pub samples: u32,
     /// The distance in front of which nothing is drawn.
     pub near: f64,
@@ -178,13 +184,21 @@ impl Sight<'_> {
 #[derive(Clone, Debug)]
 pub struct GuestLayouts {
     pub frame: BindGroupLayout,
+    /// For ordinary scenes and for `draw_depth` in every scene.
     pub light: BindGroupLayout,
+    maps: [BindGroupLayout; 3],
     pub scene: BindGroupLayout,
+}
+impl GuestLayouts {
+    /// Match the layout of the view with the same `rooms` and `cover` as [`Sight`].
+    pub fn light_for(&self, rooms: bool, cover: bool) -> &BindGroupLayout {
+        materials::light_layout(&self.light, &self.maps, rooms, cover)
+    }
 }
 impl super::Renderer {
     pub fn guest_layouts(&self) -> GuestLayouts {
         let l = self.layouts();
-        GuestLayouts { frame: l.frame.clone(), light: l.light.clone(), scene: l.scene.clone() }
+        GuestLayouts { frame: l.frame.clone(), light: l.light.clone(), maps: l.maps.clone(), scene: l.scene.clone() }
     }
     /// The formats that a scene can be drawn in: usually, and with a background that is transparent.
     pub const GUEST_FORMATS: [TextureFormat; 2] = [materials::SCREEN, materials::OUTPUT];
@@ -235,6 +249,9 @@ impl<'a> Visit<'a> {
             format,
             light: materials::holds_light(format),
             air: pass.batch.environment.air.is_some(),
+            cloud_shadows: pass.batch.environment.cloud_shadows,
+            cover: pass.batch.environment.cover.is_some(),
+            rooms: pass.batch.environment.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
             samples: pass.quality.samples,
             near: view.near,
             depth: &pass.behind_depth,

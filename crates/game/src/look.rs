@@ -6,6 +6,8 @@ use agentengine_world::{Types, World};
 use std::collections::BTreeMap;
 
 pub(crate) mod far;
+pub(crate) mod lighting;
+pub use lighting::{BlocksLight, Cover, MirrorRoom, Rays, Reflections, Upscale};
 
 /// A shape at the [`Transform`](agentengine_world::Transform) of its entity, in metres. Its middle is at the
 /// position; a plane lies flat and faces up.
@@ -267,6 +269,7 @@ pub enum MaterialField {
     Through,
     Waterline,
     Weather,
+    Polish,
 }
 
 /// The effect of time and exposure on a static surface.
@@ -366,6 +369,9 @@ pub struct Material {
     /// How much sunlight passes through a thin cutout, such as a leaf. Needs `cut` above zero.
     #[reflect(min = 0, max = 1, added)]
     pub through: f32,
+    /// Let this surface reflect what is in the picture when screen reflections are on.
+    #[reflect(added)]
+    pub polish: bool,
 }
 
 impl Default for Material {
@@ -397,6 +403,7 @@ impl Default for Material {
             bend: 0.3,
             cut: 0.,
             through: 0.,
+            polish: false,
         }
     }
 }
@@ -702,7 +709,7 @@ pub enum SkyField {
 /// Put it on one entity. The first one counts. Whatever is `null` comes from the mood, or from the picture if there
 /// is one.
 #[derive(Clone, Debug, PartialEq, Reflect, Component)]
-#[reflect(default)]
+#[reflect(default, check = lighting::read)]
 pub struct Sky {
     /// For an outdoor scene try `sky.style = "naturalistic"`. Inspect the choices with
     /// `call appearance`. `describe surfaces` lists overrides and the critic's checks.
@@ -910,6 +917,18 @@ pub struct Sky {
     /// lamps that reach it. A level with many lamps needs that, such as `lamps = 100`.
     #[reflect(added, min = 1, max = 4096)]
     pub lamps: u32,
+    /// Clouds overhead and how they shade the ground.
+    #[reflect(added)]
+    pub cover: Option<Cover>,
+    /// Reflections in polished surfaces.
+    #[reflect(added)]
+    pub reflections: Option<Reflections>,
+    /// Where to use rays on cards that can trace them.
+    #[reflect(added)]
+    pub rays: Option<Rays>,
+    /// Reconstruct the player's picture at display size with `render_height`.
+    #[reflect(added)]
+    pub upscale: Upscale,
 }
 
 /// Sampling of soft sun shadows. Keep the first three variant indices in the same order as
@@ -941,7 +960,7 @@ pub enum Detail {
 
 /// The air of a [`Sky`], which lamps and the sun make bright. In the shadow of something it stays dark.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
-#[reflect(default)]
+#[reflect(default, check = lighting::read)]
 pub struct SkyAir {
     /// How much light a metre takes away: after 1 / `density` metres a third is left. 0.005 is a hazy day in the open,
     /// 0.02 to 0.05 mist or a dusty room, and 0.2 thick fog. 0 leaves only the entities with [`Air`].
@@ -962,6 +981,12 @@ pub struct SkyAir {
     #[reflect(min = 0)]
     pub lamps: f32,
     pub quality: Detail,
+    /// Prepare shadows for entities with `air.shadow`.
+    #[reflect(added)]
+    pub shadows: bool,
+    /// How much sunlight the mist takes away on the way to a surface.
+    #[reflect(added, min = 0)]
+    pub sun: f32,
 }
 impl Default for SkyAir {
     fn default() -> Self {
@@ -973,6 +998,8 @@ impl Default for SkyAir {
             color: Color::WHITE,
             lamps: 1.,
             quality: Detail::Medium,
+            shadows: false,
+            sun: 0.,
         }
     }
 }
@@ -982,7 +1009,7 @@ impl Default for SkyAir {
 /// nearest 64, up to 160 metres from the eye. The first one makes pipelines, which can stop the game for a second or two.
 /// So if they only come in play, as smoke does, give the sky `air = { density = 0 }` from the start.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect, Component)]
-#[reflect(default)]
+#[reflect(default, check = lighting::read)]
 pub struct Air {
     /// In metres, around the place of the entity.
     pub size: Vec3,
@@ -992,10 +1019,13 @@ pub struct Air {
     #[reflect(min = 0)]
     pub density: f32,
     pub color: Color,
+    /// How much of its shadow to cast when `sky.air.shadows` is on.
+    #[reflect(added, min = 0, max = 1)]
+    pub shadow: f32,
 }
 impl Default for Air {
     fn default() -> Self {
-        Self { size: Vec3::new(6., 2., 6.), round: true, density: 0.1, color: Color::WHITE }
+        Self { size: Vec3::new(6., 2., 6.), round: true, density: 0.1, color: Color::WHITE, shadow: 0. }
     }
 }
 
@@ -1093,6 +1123,10 @@ impl Default for Sky {
             motion_blur: None,
             render_height: 0,
             lamps: 32,
+            cover: None,
+            reflections: None,
+            rays: None,
+            upscale: Upscale::Off,
         }
     }
 }
@@ -1160,4 +1194,5 @@ pub fn types(types: &mut Types) {
     types.offer::<crate::Sway>().offer::<crate::Water>().offer::<crate::WaterOptics>().offer::<crate::WaterFlow>();
     types.offer::<crate::Fades>().offer::<crate::Trail>().offer::<Air>();
     types.offer::<crate::Probes>().offer::<crate::Movable>();
+    types.offer::<MirrorRoom>().offer::<BlocksLight>();
 }

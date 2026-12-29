@@ -119,7 +119,7 @@ impl Slot {
             }
             let Some(patched) = self.pass.batch.assemblies.patch(gpu, scene, uploads) else { return false };
             self.pass.world.patched(&patched, &self.pass.batch, &self.pass.materials);
-            self.pass.world.moved(gpu, &self.pass.batch);
+            self.pass.world.move_nodes(gpu, &self.pass.batch);
             self.pass.batch.instances.iter_mut().for_each(|o| o.changed.clear());
             self.stamp = stamp;
         }

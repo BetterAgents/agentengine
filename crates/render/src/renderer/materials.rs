@@ -62,6 +62,12 @@ pub struct Extra {
     pub air: bool,
     /// See `include/smoke.wgsl`.
     pub smoke: bool,
+    pub rooms: bool,
+    pub cover: bool,
+    /// Only the second drawing of polished solids reads the scene.
+    pub polish: bool,
+    /// Both drawings need to agree on depth when motion or reflections redraw a surface.
+    pub invariant: bool,
     /// `PROBES` in `include/around.wgsl`.
     pub probes: u8,
 }
@@ -72,7 +78,19 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
     let sides = !zero(&env.ambient_along) || env.fog.is_some_and(|fog| !zero(&fog.around));
     let occlusion = env.occlusion.is_some_and(|o| o.is_on());
     let probes = env.probes.as_ref().map_or(0, |probes| if probes.grids.len() == 1 { 1 } else { 2 });
-    let extra = Extra { occlusion, holes, sides, air: env.air.is_some(), smoke: env.guest_shadows, probes };
+    let mirrors = env.mirrors.as_ref();
+    let extra = Extra {
+        occlusion,
+        holes,
+        sides,
+        air: env.air.is_some(),
+        smoke: env.smoke(),
+        rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
+        cover: env.cover.is_some(),
+        polish: false,
+        invariant: env.temporal.is_some() || mirrors.is_some_and(|m| m.screen),
+        probes,
+    };
     (quality.samples, screen(env), extra)
 }
 
@@ -85,7 +103,11 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.holes != other.2.holes, "smoothing"),
         (extra.occlusion != other.2.occlusion, "occlusion"),
         (extra.air != other.2.air, "air"),
-        (extra.smoke != other.2.smoke, "guest shadows"),
+        (extra.smoke != other.2.smoke, "guest shadows or cloud shadows"),
+        (extra.rooms != other.2.rooms, "room mirrors"),
+        (extra.cover != other.2.cover, "cloud cover"),
+        (extra.polish != other.2.polish, "polish"),
+        (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
         (extra.probes != other.2.probes, "count of probe grids (none, one or several)"),
     ]
@@ -113,16 +135,19 @@ struct Slot {
 }
 
 /// The constants that the renderer gives to pipelines. In a material a field with such a name is something else.
-const OWN: [&str; 13] = [
+const OWN: [&str; 16] = [
     "AFTER_CURVE",
     "AIR",
     "AT_CUBEMAP_PASS",
     "CELL_FADE",
+    "COVER",
     "EARLY",
     "EVERY_LIGHT",
     "OCCLUDED",
+    "POLISH",
     "PRESERVE_ALPHA",
     "PROBES",
+    "ROOMS",
     "SCENE_LIGHT",
     "SKY_SIDES",
     "SMOKE",
@@ -155,6 +180,8 @@ pub struct Kind {
     declared: bool,
     /// Its shadow changes with `frame.time`.
     pub waves: bool,
+    /// The position in the camera can change with `frame.time` even without a shadow.
+    pub sways: bool,
     /// Its text with all that it includes, and a number for that as soon as somebody asks.
     text: std::sync::Arc<String>,
     hash: std::sync::OnceLock<u64>,
@@ -235,6 +262,7 @@ impl Kind {
                 count: None,
             });
         }
+        check_textures(&gpu.device, name, slots.len(), 0)?;
         entries.sort_by_key(|e| e.binding);
         static READ: AtomicU64 = AtomicU64::new(0);
         let layout =
@@ -243,6 +271,7 @@ impl Kind {
             text,
             hash: Default::default(),
             waves: state.own_shadow && super::lamps::reads_time(&module),
+            sways: super::lamps::sways(&module),
             name: name.into(),
             label: name.into(),
             constants: Vec::new(),
@@ -458,8 +487,11 @@ pub struct Materials {
 pub struct Layouts {
     pub frame: BindGroupLayout,
     pub light: BindGroupLayout,
+    pub maps: [BindGroupLayout; 3],
     /// A picture and the depth of the solid scene.
     pub scene: BindGroupLayout,
+    /// The scene with blurred levels and the answer of a mirror ray, or a clear texel.
+    pub polish: BindGroupLayout,
     pub early: BindGroupLayout,
     pub blur: BindGroupLayout,
     pub depth: [BindGroupLayout; 2],
@@ -499,7 +531,36 @@ pub(super) const COMPACT: [(&str, &[usize]); 4] = [
     ("scatter", &[0, 1, 2, 4, 5, 6, 7, 8]),
     ("move_nodes", &[6, 7, 8]),
 ];
+/// A layout counts every texture visible to the stage, even when a shader does not sample it.
+fn check_textures(device: &Device, shader: &str, own: usize, shared: usize) -> Result<()> {
+    let limit = device.limits().max_sampled_textures_per_shader_stage as usize;
+    if own + shared > limit {
+        return Err(Fault::new(format!(
+            "Shader `{shader}` needs {own} material textures and {shared} for the scene. This card allows {limit} per stage"
+        ))
+        .fix(format!("Use at most {} material textures for this view", limit.saturating_sub(shared))));
+    }
+    Ok(())
+}
+
+pub(super) fn light_layout<'a>(
+    light: &'a BindGroupLayout,
+    maps: &'a [BindGroupLayout; 3],
+    rooms: bool,
+    cover: bool,
+) -> &'a BindGroupLayout {
+    match (rooms, cover) {
+        (false, false) => light,
+        (true, false) => &maps[0],
+        (false, true) => &maps[1],
+        (true, true) => &maps[2],
+    }
+}
+
 impl Layouts {
+    pub(super) fn light(&self, extra: Extra) -> &BindGroupLayout {
+        light_layout(&self.light, &self.maps, extra.rooms, extra.cover)
+    }
     pub fn new(device: &Device) -> Self {
         let known = std::cell::RefCell::new(vec![]);
         let make = |label, entries: &[BindGroupLayoutEntry]| {
@@ -508,8 +569,6 @@ impl Layouts {
             made
         };
         let storage = BufferBindingType::Storage { read_only: true };
-        let of_pixel =
-            |binding, ty| BindGroupLayoutEntry { visibility: ShaderStages::FRAGMENT, ..buffer_entry(binding, ty) };
         let mut frame = vec![
             buffer_entry(0, BufferBindingType::Uniform),
             buffer_entry(1, storage),
@@ -532,6 +591,7 @@ impl Layouts {
             [14, 15].map(|b| BindGroupLayoutEntry { visibility: ShaderStages::FRAGMENT, ..buffer_entry(b, storage) }),
         );
         let smooth = TextureSampleType::Float { filterable: true };
+        let light = |rooms, cover| make("light", &light_entries(smooth, rooms, cover));
         let sampler = |binding| BindGroupLayoutEntry {
             binding,
             visibility: ShaderStages::FRAGMENT,
@@ -593,33 +653,8 @@ impl Layouts {
                 make(name, &entries)
             }),
             frame: make("frame", &frame),
-            light: make(
-                "light",
-                &[
-                    texture_entry(0, TextureSampleType::Depth, TextureViewDimension::D2),
-                    BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: ShaderStages::FRAGMENT,
-                        ty: BindingType::Sampler(SamplerBindingType::Comparison),
-                        count: None,
-                    },
-                    texture_entry(2, smooth, TextureViewDimension::Cube),
-                    texture_entry(3, TextureSampleType::Depth, TextureViewDimension::D2),
-                    // How much of the light from everywhere arrives, or white.
-                    texture_entry(4, smooth, TextureViewDimension::D2),
-                    // The air up to each place, or nothing.
-                    texture_entry(5, smooth, TextureViewDimension::D3),
-                    // Smoke before the sun and before the lamps, or white.
-                    texture_entry(6, smooth, TextureViewDimension::D2),
-                    texture_entry(7, smooth, TextureViewDimension::D2),
-                    // The probes: how far they see, their light, where they are and who sees what. Or nothing.
-                    of_pixel(8, BufferBindingType::Uniform),
-                    texture_entry(9, smooth, TextureViewDimension::D2),
-                    texture_entry(10, smooth, TextureViewDimension::D3),
-                    of_pixel(11, storage),
-                    texture_entry(12, smooth, TextureViewDimension::D3),
-                ],
-            ),
+            light: light(false, false),
+            maps: [light(true, false), light(false, true), light(true, true)],
             early: make(
                 "early colors",
                 &[
@@ -634,10 +669,58 @@ impl Layouts {
                     texture_entry(1, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
                 ],
             ),
+            polish: make(
+                "polished surfaces",
+                &[
+                    texture_entry(0, smooth, TextureViewDimension::D2),
+                    texture_entry(1, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
+                    texture_entry(2, smooth, TextureViewDimension::D2),
+                ],
+            ),
         };
         all.entries = known.into_inner();
         all
     }
+}
+
+fn light_entries(smooth: TextureSampleType, rooms: bool, cover: bool) -> [BindGroupLayoutEntry; 16] {
+    let storage = BufferBindingType::Storage { read_only: true };
+    let of_pixel =
+        |binding, ty| BindGroupLayoutEntry { visibility: ShaderStages::FRAGMENT, ..buffer_entry(binding, ty) };
+    // Keep the white stand-ins bound. They need no texture slots in a stage that cannot see them.
+    let optional = |mut entry: BindGroupLayoutEntry, visible: bool| {
+        if !visible {
+            entry.visibility = ShaderStages::empty();
+        }
+        entry
+    };
+    [
+        texture_entry(0, TextureSampleType::Depth, TextureViewDimension::D2),
+        BindGroupLayoutEntry {
+            binding: 1,
+            visibility: ShaderStages::FRAGMENT,
+            ty: BindingType::Sampler(SamplerBindingType::Comparison),
+            count: None,
+        },
+        texture_entry(2, smooth, TextureViewDimension::Cube),
+        texture_entry(3, TextureSampleType::Depth, TextureViewDimension::D2),
+        // How much of the light from everywhere arrives, or white.
+        texture_entry(4, smooth, TextureViewDimension::D2),
+        // The air up to each place, or nothing.
+        texture_entry(5, smooth, TextureViewDimension::D3),
+        // Smoke before the sun and before the lamps, or white.
+        texture_entry(6, smooth, TextureViewDimension::D2),
+        texture_entry(7, smooth, TextureViewDimension::D2),
+        // The probes: how far they see, their light, where they are and who sees what. Or nothing.
+        of_pixel(8, BufferBindingType::Uniform),
+        texture_entry(9, smooth, TextureViewDimension::D2),
+        texture_entry(10, smooth, TextureViewDimension::D3),
+        of_pixel(11, storage),
+        texture_entry(12, smooth, TextureViewDimension::D3),
+        optional(texture_entry(13, smooth, TextureViewDimension::CubeArray), rooms),
+        optional(of_pixel(14, BufferBindingType::Uniform), rooms),
+        optional(texture_entry(15, smooth, TextureViewDimension::D2), cover),
+    ]
 }
 
 pub(super) const POSITION: &[VertexAttribute] = &vertex_attr_array![0 => Float32x3];
@@ -990,12 +1073,24 @@ impl Materials {
             if light {
                 super::range::check(kind)?;
             }
-            let mut used = vec![Some(&layouts.frame), Some(&kind.layout), Some(&layouts.light)];
-            if s.early {
+            let mut used = vec![Some(&layouts.frame), Some(&kind.layout), Some(layouts.light(extra))];
+            let polish = extra.polish && s.pass == crate::Pass::Opaque;
+            if polish {
+                used.push(Some(&layouts.polish));
+            } else if s.early {
                 used.push(Some(&layouts.early));
             } else if s.reads_scene {
                 used.push(Some(&layouts.scene));
             }
+            let scene = if polish {
+                3
+            } else if s.early || s.reads_scene {
+                2
+            } else {
+                0
+            };
+            let shared = 10 + usize::from(extra.rooms) + usize::from(extra.cover) + scene;
+            check_textures(&gpu.device, &kind.name, kind.slots.len(), shared)?;
             let mut constants = kind.constants.clone();
             let mut tell = |wanted: bool, name: &str, value| {
                 if wanted && kind.module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some(name)) {
@@ -1006,6 +1101,9 @@ impl Materials {
             tell(light, "SCENE_LIGHT", 1.);
             tell(extra.sides, "SKY_SIDES", 1.);
             tell(extra.smoke, "SMOKE", 1.);
+            tell(extra.rooms, "ROOMS", 1.);
+            tell(extra.cover, "COVER", 1.);
+            tell(polish, "POLISH", 1.);
             tell(extra.probes > 0, "PROBES", f64::from(extra.probes));
             tell(extra.occlusion, "OCCLUDED", if s.pass == crate::Pass::Opaque { 1. } else { 2. });
             tell(extra.air, "AIR", if s.blend == Blend::Add { 2. } else { 1. });
@@ -1051,7 +1149,7 @@ impl Materials {
                     add(kind.label.clone(), name, lens)?;
                 }
                 crate::Pass::Sky => {
-                    let used = layout(&[Some(&layouts.frame), Some(&kind.layout), Some(&layouts.light)]);
+                    let used = layout(&[Some(&layouts.frame), Some(&kind.layout), Some(layouts.light(extra))]);
                     let sky = Recipe { layout: used, buffers: 0, ..color.clone() };
                     let mut constants = kind.constants.clone();
                     constants.push(("AT_CUBEMAP_PASS".into(), 1.0));
@@ -1209,22 +1307,34 @@ impl Materials {
 /// A shader without what the pipelines of one target leave out.
 struct Part {
     file: String,
-    module: naga::Module,
     /// If it can be part of a bundle, see `Kind::declared`. Only a Mac makes those.
-    info: Option<ModuleInfo>,
+    bundle: Option<(naga::Module, ModuleInfo)>,
     shader: ShaderModule,
+    #[cfg(test)]
+    functions: Vec<String>,
 }
 impl Part {
     fn new(gpu: &Gpu, shaders: &Path, kind: &Kind, pipelines: &[&[(String, f64)]]) -> Result<Self> {
         let path = || shaders.join(&kind.name).with_extension("wgsl").display().to_string();
         let module = agentengine_gpu::settled(&kind.module, pipelines);
-        let check =
-            || naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all()).validate(&module);
-        let bundled = kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS);
-        let info = bundled.then(check).transpose().map_err(|e| Fault::new(e.emit_to_string("")).at(path(), 0))?;
-        let shader = gpu.module(&kind.name, module.clone());
+        #[cfg(test)]
+        let functions = module.functions.iter().filter_map(|(_, f)| f.name.clone()).collect();
+        let (shader, bundle) = if kind.declared && gpu.features.contains(Features::PASSTHROUGH_SHADERS) {
+            let info = naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all())
+                .validate(&module)
+                .map_err(|e| Fault::new(e.emit_to_string("")).at(path(), 0))?;
+            (gpu.module(&kind.name, module.clone()), Some((module, info)))
+        } else {
+            (gpu.module(&kind.name, module), None)
+        };
         gpu.check().map_err(|e| e.at(path(), 0))?;
-        Ok(Self { file: kind.name.clone(), module, info, shader })
+        Ok(Self {
+            file: kind.name.clone(),
+            bundle,
+            shader,
+            #[cfg(test)]
+            functions,
+        })
     }
 }
 /// The pipelines of one target before they are compiled.
@@ -1241,8 +1351,8 @@ impl Draft {
     /// Without those of shaders that must not be part of a bundle.
     fn stages(&self) -> impl Iterator<Item = Stage<'_>> {
         let stages = self.recipes.iter().filter_map(|(_, file, recipe)| {
-            let part = self.part(file)?;
-            Some(recipe.stages(&part.module, part.info.as_ref()?))
+            let (module, info) = self.part(file)?.bundle.as_ref()?;
+            Some(recipe.stages(module, info))
         });
         stages.flatten()
     }
@@ -1258,7 +1368,7 @@ impl Draft {
             let recipe = recipe.clone();
             if let Some(part) = self.part(file) {
                 let count = 1 + usize::from(recipe.pixels());
-                let ready = ready.as_mut().filter(|_| part.info.is_some()).map(|all| all.take(count).collect());
+                let ready = ready.as_mut().filter(|_| part.bundle.is_some()).map(|all| all.take(count).collect());
                 list.declare_bundled(name, path, &part.shader, ready, move |d, m, ready, c| {
                     recipe.build(d, m, ready, c)
                 })?;
@@ -1381,7 +1491,7 @@ fn unblocked(p: &Pixels, levels: u32) -> Result<Vec<u8>> {
     Ok(p.rgba8(levels)?.into_owned())
 }
 fn upload(gpu: &Gpu, t: &Image, view: TextureViewDimension) -> Result<TextureView> {
-    let layers = if view == TextureViewDimension::Cube { 6 } else { 1 };
+    let layers = if matches!(view, TextureViewDimension::Cube | TextureViewDimension::CubeArray) { 6 } else { 1 };
     let value = if matches!(t, Image::Black) { 0 } else { 255 };
     let fallback = [value, value, value, 255].repeat(layers);
     let mut levels = 1;
@@ -1477,8 +1587,8 @@ pub(super) struct Programs {
     pub(super) loaded: HashMap<TargetKey, Materials>,
     /// Made with the first target that needs it.
     pub occlusion: Option<Arc<super::occlusion::Tools>>,
-    /// Without the shadows of smoke and with them.
-    pub air: [Option<Arc<super::air::Tools>>; 2],
+    /// See `air::variant`.
+    pub air: [Option<Arc<super::air::Tools>>; 4],
     pub smooth: Option<Arc<super::smooth::Tools>>,
     pub enlarge: Option<Arc<super::enlarge::Tools>>,
     pub bloom: Option<Arc<super::bloom::Tools>>,
@@ -1821,9 +1931,10 @@ impl Programs {
         if self.occlusion.is_none() && missing.iter().any(|((.., extra), _)| extra.occlusion) {
             self.occlusion = Some(Arc::new(super::occlusion::Tools::new(gpu, shaders)?));
         }
-        for (tools, smoke) in self.air.iter_mut().zip([false, true]) {
-            if tools.is_none() && missing.iter().any(|((.., extra), _)| extra.air && extra.smoke == smoke) {
-                *tools = Some(Arc::new(super::air::Tools::new(gpu, shaders, smoke)?));
+        for ((.., extra), _) in &missing {
+            let tools = &mut self.air[super::air::variant(extra.smoke, extra.cover)];
+            if extra.air && tools.is_none() {
+                *tools = Some(Arc::new(super::air::Tools::new(gpu, shaders, extra.smoke, extra.cover)?));
             }
         }
         let mut list = Pipelines::default();
@@ -1893,7 +2004,7 @@ mod tests {
             let before = programs.count();
             programs.ensure(&gpu, &folder, &layouts, (1, SCREEN, Extra { air, smoke, ..Extra::default() }), &[])?;
             let tools = programs.air.each_ref().map(Option::is_some);
-            assert_eq!((tools, programs.loaded.len()), ([air, smoke], 1 + i));
+            assert_eq!((tools, programs.loaded.len()), ([air, smoke, false, false], 1 + i));
             assert_eq!(programs.count() - before, 9 + made);
         }
         assert!(programs.occlusion.is_none() && programs.smooth.is_none() && programs.bloom.is_none());
@@ -1908,6 +2019,33 @@ mod tests {
             let wind = |name: String| (name.to_lowercase(), Uniform::Vec3([5., 0., 2.]));
             assert_eq!(kind.constants(&names.map(wind).collect()), [], "{shader}: OWN has to have these");
         }
+        Ok(())
+    }
+    fn check_standard(programs: &Programs, made: &Draft) {
+        let whole = &programs.sources["standard"].module;
+        let left = &made.part("standard").expect("it draws with that").functions;
+        for off in ["air_and_fog", "scene_alpha", "sun_through"] {
+            assert!(whole.functions.iter().any(|(_, f)| f.name.as_deref() == Some(off)), "{off}");
+            assert!(left.iter().all(|name| name != off), "{off}");
+        }
+    }
+    #[test]
+    fn a_shader_from_a_file_needs_no_copy_for_a_bundle() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let folder = Path::new("");
+        let layouts = Layouts::new(&gpu.device);
+        let mut programs = Programs::default();
+        programs.sources(&gpu, folder, &["standard"], None)?;
+        let key = (1, SCREEN, Extra::default());
+        let kinds = programs.missing(key, &[("standard", vec![])]);
+        let mut list = Pipelines::default();
+        let made = Materials::draft(&gpu, folder, &layouts, key, kinds, None, &mut list)?;
+        check_standard(&programs, &made);
+        assert!(made.parts.iter().all(|part| part.bundle.is_none()));
+        let mut entries = std::iter::from_fn(|| panic!("a file shader must not take a bundle entry"));
+        made.declare(folder, &mut list, Some(&mut entries))?;
+        list.load(&gpu)?;
+        assert!(made.finish(&list, None)?.color[0].is_some());
         Ok(())
     }
     #[test]
@@ -1925,14 +2063,7 @@ mod tests {
         };
         let mut list = Pipelines::default();
         let made = draft(&gpu, &programs, &mut list)?;
-        let functions = |module: &naga::Module| -> Vec<_> {
-            module.functions.iter().filter_map(|(_, function)| function.name.clone()).collect()
-        };
-        let whole = functions(&programs.sources["standard"].module);
-        let left = functions(&made.part("standard").expect("it draws with that").module);
-        for off in ["air_and_fog", "scene_alpha", "sun_through"] {
-            assert!(whole.iter().any(|name| name == off) && left.iter().all(|name| name != off), "{off}");
-        }
+        check_standard(&programs, &made);
         let stages: Vec<_> = made.stages().collect();
         // Windows has no bundles.
         // SAFETY: nothing draws with it.

@@ -322,8 +322,9 @@ impl Set {
         let middle = plan.grids.first().map_or([0.; 3], |grid| grid.first);
         let view = crate::View {
             camera: Pose { origin: middle, ..Pose::default() },
-            // The pipelines depend on it, and these are there already.
-            environment: Environment { sky: None, ..env.clone() },
+            // Keep the loaded sky. Clearing it in air would request the empty sky after loading.
+            // Only the solid surfaces of this batch are drawn below.
+            environment: env.clone(),
             layers: plan.layers,
             ..Default::default()
         };

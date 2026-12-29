@@ -211,11 +211,15 @@ impl Sky {
         self.autofocus = profile.autofocus;
         self.motion_blur = profile.motion_blur;
         self.render_height = profile.render_height;
+        self.upscale = profile.upscale;
+        self.reflections = profile.reflections;
+        self.rays = profile.rays;
         self.lamps = profile.lamps;
         self.anisotropy = profile.anisotropy;
         self.weathering = profile.weathering;
         self.air = air.zip(profile.air).map(|(mut air, selected)| {
             air.quality = selected.quality;
+            air.shadows = selected.shadows;
             air
         });
         if self.air.is_none() {
@@ -382,6 +386,8 @@ impl Sky {
                         color: color(Some(a.color), Some(b.color)).unwrap_or(a.color),
                         lamps: mix(a.lamps, b.lamps),
                         quality: if by < 0.5 { a.quality } else { b.quality },
+                        shadows: if by < 0.5 { a.shadows } else { b.shadows },
+                        sun: mix(a.sun, b.sun),
                     })
                 }
             },
@@ -392,6 +398,10 @@ impl Sky {
             motion_blur: near.motion_blur,
             render_height: near.render_height,
             lamps: near.lamps,
+            cover: near.cover,
+            reflections: near.reflections,
+            rays: near.rays,
+            upscale: near.upscale,
         };
         if sky.saturation == 1. {
             sky.keep_default(SkyField::Saturation);
@@ -433,6 +443,7 @@ fn around(air: SkyAir, fine: bool) -> agentengine_render::Air {
         scatter: air.scatter,
         color: air.color,
         lamps: air.lamps,
+        sun: air.sun,
         clouds: Vec::new(),
         quality: match air.quality {
             _ if !fine => AirQuality::Low,
@@ -453,6 +464,7 @@ pub fn add_air(environment: &mut Environment, world: &World, places: &Places, we
             round: air.round,
             density: air.density,
             color: air.color,
+            shadow: air.shadow,
             ..Cloud::default()
         })
         .collect();
@@ -709,6 +721,10 @@ impl Weather {
                 anisotropy: sky.anisotropy,
                 occlusion,
                 air: sky.air.map(|air| around(air, fine)),
+                cloud_shadows: sky.air.is_some_and(|air| air.shadows),
+                cover: sky.cover.map(Into::into),
+                mirrors: sky.reflections.map(Into::into),
+                rays: sky.rays.map(Into::into),
                 range: match sky.tone {
                     None => Range::Display,
                     Some(tone) => Range::Scene { tone: curve(tone), exposure: sky.exposure },
