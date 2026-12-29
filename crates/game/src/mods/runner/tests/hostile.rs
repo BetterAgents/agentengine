@@ -119,16 +119,22 @@ fn what_a_mod_looks_at_has_an_end() {
     // Nothing fits the second list, which costs the same.
     for reads in ["'world/*/*'".to_owned(), many.join(", ")] {
         let (_root, mut play) = with(&format!("reads = [{reads}]\ndoes = ['write:score']"), &counting());
-        crowd(&mut play, 8000);
+        crowd(&mut play, 2000);
         play.step(100);
         let log = told(&play);
         assert!(log.contains("among more than") && log.contains("disabled after 60 failed ticks"), "{log}");
         assert_eq!(play.game().score, 0);
     }
     let (_root, mut play) = with("reads = ['world/*/lamp/power']\ndoes = ['write:score']", &counting());
-    crowd(&mut play, 5000);
+    // Each lamp is one of many, a part itself, and its power is one more.
+    let most = Share::of(1).parts / 3;
+    crowd(&mut play, most - 5);
     play.step(50);
     assert!(play.game().score > 0 && play.log().is_empty(), "{}", told(&play));
+    let score = play.game().score;
+    crowd(&mut play, 5);
+    play.step(1);
+    assert!(play.game().score == score && told(&play).contains("among more than 8192"), "{}", told(&play));
 }
 
 #[test]
@@ -140,13 +146,13 @@ fn a_mod_adds_and_removes_only_so_many_entities_in_a_tick() {
     install(root.path(), "lamps", "does = ['spawn:*']", &fixed(acts, json!(1)));
     let mut play = play(&root, &["lamps"]);
     play.step(1);
-    assert_eq!(play.game().world.len(), 2 + 500, "{}", told(&play));
-    assert!(told(&play).contains("adds or removes more than 12 entities"), "{}", told(&play));
+    assert_eq!(play.game().world.len(), 2 + 200, "{}", told(&play));
+    assert!(told(&play).contains("adds or removes more than 56 entities"), "{}", told(&play));
 
     let remove = fixed(json!([["remove", "crowd"], ["remove", "few"]]), json!(1));
     let (_root, mut play) = with("does = ['remove:*']", &remove);
     let world = &mut play.game_mut().world;
-    for (name, count) in [("crowd", 600), ("few", 500)] {
+    for (name, count) in [("crowd", 300), ("few", 250)] {
         let parent = world.spawn(name);
         for _ in 0..count {
             let one = world.spawn("");
@@ -154,7 +160,7 @@ fn a_mod_adds_and_removes_only_so_many_entities_in_a_tick() {
         }
     }
     play.step(1);
-    assert_eq!(play.game().world.len(), 2 + 601, "{}", told(&play));
+    assert_eq!(play.game().world.len(), 2 + 301, "{}", told(&play));
 }
 
 #[test]
@@ -179,13 +185,13 @@ fn too_many_acts_values_and_texts_have_an_end() {
     play.check().unwrap();
 
     let (_root, mut play) = with(WANTS, &counting());
-    for at in 0..MAX_READS {
+    for at in 0..2000 {
         let world = &mut play.game_mut().world;
-        let one = world.spawn(&format!("lamp-{at}"));
+        let one = world.spawn(&format!("{}-{at}", "x".repeat(600)));
         world.insert(one, Lamp { power: 1. });
     }
     play.step(2);
-    assert!(told(&play).contains("it reads more than 10000 values"), "{}", told(&play));
+    assert!(told(&play).contains("it reads more than 1024 KB"), "{}", told(&play));
     assert_eq!(play.game().score, 0);
 }
 

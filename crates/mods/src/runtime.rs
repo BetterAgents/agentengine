@@ -9,6 +9,33 @@ use std::sync::Arc;
 
 const LOG_BYTES: usize = 4096;
 
+/// The fuel of operators that can take much longer than others, which cost one. A load may have to wait for the memory.
+/// `the_time_of_fuel` measures them.
+const LOAD: u8 = 50;
+const CALL: u8 = 5;
+const CALL_INDIRECT: u8 = 10;
+/// Beside the bytes.
+const COPY: u8 = 12;
+const ROUND: u8 = 3;
+
+/// The names that Wasmi and Wasmtime have for them.
+macro_rules! each_price {
+    ($set:ident) => {
+        $set! {
+            LOAD: i32_load I32Load, i64_load I64Load, f32_load F32Load, f64_load F64Load, i32_load8_s I32Load8S,
+                i32_load8_u I32Load8U, i32_load16_s I32Load16S, i32_load16_u I32Load16U, i64_load8_s I64Load8S,
+                i64_load8_u I64Load8U, i64_load16_s I64Load16S, i64_load16_u I64Load16U, i64_load32_s I64Load32S,
+                i64_load32_u I64Load32U, table_get TableGet;
+            CALL: call Call;
+            CALL_INDIRECT: call_indirect CallIndirect;
+            COPY: memory_copy MemoryCopy, memory_fill MemoryFill, memory_init MemoryInit, memory_grow MemoryGrow,
+                table_copy TableCopy, table_fill TableFill, table_init TableInit, table_grow TableGrow;
+            ROUND: f32_sqrt F32Sqrt, f64_sqrt F64Sqrt, f32_ceil F32Ceil, f32_floor F32Floor, f32_trunc F32Trunc,
+                f32_nearest F32Nearest, f64_ceil F64Ceil, f64_floor F64Floor, f64_trunc F64Trunc, f64_nearest F64Nearest;
+        }
+    };
+}
+
 fn fault(at: &str, reason: impl std::fmt::Display) -> Fault {
     let mut cause = format!("{at}: {reason:#}");
     cause.truncate(cause.floor_char_boundary(1024));
@@ -122,11 +149,17 @@ impl<M: Machine> Loaded<M> {
         }))
     }
 
+    /// So many bytes in one answer, so that several have place in a tick.
+    fn longest(&self) -> usize {
+        self.limits.answer.min(self.limits.bytes / 4)
+    }
+
     fn invoke(&mut self, what: Call, bytes: &[u8]) -> Result<Vec<u8>> {
+        let longest = if what == Call::Answer { self.longest() } else { self.limits.answer };
         let live = self.live.as_mut().ok_or_else(stopped)?;
         // The last call of a tick has no input, and there is one for each tick.
         if what != Call::Keep {
-            if self.budget.calls >= pack::MAX_CALLS || bytes.len() > pack::MAX_BYTES - self.budget.sent {
+            if self.budget.calls >= self.limits.calls || bytes.len() > pack::MAX_BYTES - self.budget.sent {
                 return Err(fault("mod_call", "too many calls or more than 1 MiB of requests this tick"));
             }
             self.budget.calls += 1;
@@ -141,8 +174,8 @@ impl<M: Machine> Loaded<M> {
 
         let reply = live.call(what, ptr, len)? as u64;
         let count = reply as u32 as usize;
-        let left = if what == Call::Keep { pack::MAX_BYTES } else { pack::MAX_BYTES - self.budget.received };
-        if count > self.limits.answer || count > left {
+        let left = if what == Call::Keep { self.limits.bytes } else { self.limits.bytes - self.budget.received };
+        if count > longest || count > left {
             return Err(fault("mod_call", format!("answer of {count} bytes exceeds the reply budget")));
         }
         if what != Call::Keep {
@@ -183,9 +216,9 @@ impl<M: Machine> Instance for Loaded<M> {
     fn has_room(&self, bytes: usize) -> bool {
         let Budget { calls, sent, received, dearest } = self.budget;
         let left = self.limits.fuel.saturating_sub(self.spent().fuel);
-        calls < pack::MAX_CALLS
-            && bytes <= pack::MAX_BYTES - sent
-            && self.limits.answer.min(pack::MAX_BYTES) <= pack::MAX_BYTES - received
+        calls < self.limits.calls
+            && sent.saturating_add(bytes) <= self.limits.bytes
+            && received.saturating_add(self.longest()) <= self.limits.bytes
             && left >= dearest.saturating_mul(2).saturating_add(self.limits.fuel / LAST)
     }
 
@@ -332,8 +365,14 @@ mod interpreter {
         // The deterministic feature canonicalizes arithmetic NaNs. Eager
         // translation keeps the fuel bill independent of earlier instances.
         let mut config = vm::Config::default();
+        let mut cost = vm::OperatorCost::default();
+        macro_rules! set {
+            ($($price:ident: $($name:ident $_other:ident),*;)*) => { $($(cost.$name = $price;)*)* };
+        }
+        each_price!(set);
         config
             .consume_fuel(true)
+            .operator_cost(cost)
             .compilation_mode(vm::CompilationMode::Eager)
             .wasm_multi_memory(false)
             .wasm_tail_call(false)
@@ -397,8 +436,14 @@ mod compiled {
 
     fn compile(wasm: &[u8], limits: Limits) -> Result<vm::Module> {
         let mut config = vm::Config::new();
+        let mut cost = vm::OperatorCost::new();
+        macro_rules! set {
+            ($($price:ident: $($_other:ident $name:ident),*;)*) => { $($(cost.$name = $price;)*)* };
+        }
+        each_price!(set);
         config
             .consume_fuel(true)
+            .operator_cost(cost)
             .cranelift_nan_canonicalization(true)
             .wasm_relaxed_simd(false)
             .wasm_simd(false)

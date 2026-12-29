@@ -1,5 +1,7 @@
 //! How long a tick of a mod takes. Run it in release on a quiet computer.
 use super::*;
+use agentengine_mods::Limits;
+use agentengine_reflect::Map;
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -128,4 +130,189 @@ fn the_worst_ticks_of_a_hostile_mod() {
         times.sort_by(f64::total_cmp);
         println!("{what}: {:.2} ms, at most {:.2}, off: {is_off}", times[29], times[57]);
     }
+}
+
+/// What mods cost for ever that stay just below one of their limits or below all, in a game in which everything moves.
+/// The same game without them is taken off. Name one kind of work in `ONLY` to measure that alone.
+#[test]
+#[ignore = "a measurement"]
+fn the_lasting_cost_of_mods_below_their_limits() {
+    let only = std::env::var("ONLY").unwrap_or_default();
+    let kinds = ["way", "calls", "loads", "fills", "roots", "reads", "writes", "large", "moves", "sends", "tells"];
+    let kinds = kinds.into_iter().chain(["values", "asks", "starts", "mistakes", "all", "all with calls"]);
+    for what in kinds.filter(|kind| kind.contains(&only)) {
+        for mods in [1, 4, 16] {
+            let with = lasting(what, mods);
+            println!("{what}, {mods} mods: {with}");
+        }
+    }
+}
+
+fn lasting(what: &str, mods: usize) -> String {
+    const LETTERS: usize = 32;
+    let (share, root) = (Share::of(mods), folder());
+    let has = |kind: &str| {
+        what == kind || what.starts_with("all") && ["reads", "large", "moves", "values", "asks"].contains(&kind)
+    };
+    let below = |most: usize| most * 9 / 10;
+    // A lamp is one of many, a part itself, and its power is one more.
+    let lamps = if has("reads") || what == "mistakes" { below(share.parts) / 3 } else { 40 };
+    let asks = if has("asks") { below(share.limits.calls - 2) } else { 0 };
+    let (pages, way, first) = a_way(share.limits.memory);
+    let pages = format!("{pages}) {way}");
+    // How much one write has to copy.
+    let mut each = 1;
+    for n in 0..mods {
+        let name = format!("lamps{n}");
+        let mut acts = Vec::new();
+        for at in 0..if has("moves") { below(share.entities).min(share.acts / 2) / 2 } else { 0 } {
+            acts.push(json!(["spawn", "firefly", format!("f{at}"), [0, 0, 0]]));
+            acts.push(json!(["remove", format!("{name}:f{at}")]));
+        }
+        let left = share.acts - acts.len();
+        let kind = ["writes", "sends", "tells", "large"].into_iter().find(|kind| has(kind));
+        if has("large") {
+            each = (below(share.changed) / left).saturating_sub(4).max(1);
+        }
+        acts.extend((0..left * usize::from(kind.is_some())).map(|at| match kind.unwrap() {
+            "sends" => json!(["send", {"hit": 0.1}]),
+            "tells" => json!(["tell", "ready"]),
+            "writes" => json!(["write", format!("world/lamp-{}/lamp/power", at % LETTERS), at % 5]),
+            _ => json!(["write", format!("world/lamp-{}/notes/all/0", at % LETTERS), at % 5]),
+        }));
+        // A quarter stays for the answers.
+        let kept = if has("values") { below(share.limits.values * 3 / 4).saturating_sub(acts.len() * 9) } else { 0 };
+        let kept: Vec<usize> = (0..kept).map(|at| at % 100).collect();
+        if what == "mistakes" {
+            acts = (0..7).map(|at| json!(["remove", format!("lamps-{at}")])).collect();
+        }
+        // What is done in a round. A way through all the memory is the dearest that is known if there are many mods.
+        let far = "local.get $at i32.const 1664525 i32.mul i32.const 1013904223 i32.add local.tee $at
+            i32.const 1048572 i32.and i32.load offset=65536 local.get $at i32.add local.set $at";
+        let round = match what {
+            "way" | "all" => format!("global.get $n {} global.set $n", "i32.load ".repeat(32)),
+            "calls" | "all with calls" => "call $nothing ".repeat(8),
+            "loads" => far.to_owned(),
+            "fills" => "i32.const 200000 i32.const 0 i32.const 65536 memory.fill".to_owned(),
+            "roots" => "local.get $size f64.convert_i32_s f64.sqrt f64.sqrt f64.sqrt drop".to_owned(),
+            _ => String::new(),
+        };
+        let burn = |rounds: u64| {
+            format!(
+                "i32.const 0 local.set $size loop {round} local.get $size i32.const 1 i32.add local.tee $size
+                i32.const {rounds} i32.lt_u br_if 0 end"
+            )
+        };
+        let wants = "reads = ['world/*/lamp/power']\nanswers = ['price']\nsends = ['Hit']\ndoes = ['spawn:firefly',
+            'remove:lamps*', 'write:world/*/lamp/power', 'write:world/*/notes/**', 'tell']";
+        let replies = [packed(json!([acts, kept])), packed(json!(7)), packed(json!(kept))];
+        let begin = format!("i32.const {first} global.set $n");
+        let wasm = |rounds| {
+            guest_that_keeps(&pages, &begin, &format!("{} REPLY0", burn(rounds)), "REPLY1", "REPLY2", &replies)
+        };
+        // An eighth of the fuel is for the answers and for what is kept.
+        let is_busy = what.starts_with("all") || ["way", "calls", "loads", "fills", "roots"].contains(&what);
+        let one = spent(&wasm(1));
+        let rounds = if is_busy { (share.limits.fuel * 6 / 7 - one) / (spent(&wasm(2)) - one) } else { 1 };
+        install(
+            root.path(),
+            &name,
+            wants,
+            &if what == "starts" { large_module(share.limits.memory) } else { wasm(rounds) },
+        );
+    }
+    let names: Vec<String> = (0..mods).map(|n| format!("lamps{n}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut costs = [0.; 2];
+    let mut said = String::new();
+    for (cost, names) in costs.iter_mut().zip([&[][..], &names]) {
+        let mut play = play(&root, names);
+        let world = &mut play.game_mut().world;
+        let mut all = Vec::new();
+        for at in 0..lamps {
+            let one = world.spawn(&format!("lamp-{at}"));
+            world.insert(one, Lamp { power: 1. });
+            if at < LETTERS {
+                world.insert(one, Notes { all: vec![1.; each] });
+            }
+            all.push(one);
+        }
+        play.step(1);
+        let mut times: Vec<_> = (0..200)
+            .map(|tick| {
+                for one in &all {
+                    play.game_mut().world.get_mut::<Lamp>(*one).unwrap().power = (tick % 40) as f32 / 10.;
+                }
+                play.send(Command::Ask(asks as u32));
+                let began = Instant::now();
+                play.step(1);
+                began.elapsed().as_secs_f64() * 1e3
+            })
+            .collect();
+        let mean = times[100..].iter().sum::<f64>() / 100.;
+        times.sort_by(f64::total_cmp);
+        *cost = times[100].max(mean);
+        said += &format!("{:.2} ms, 95% {:.2}; ", times[100], times[190]);
+        let off = play.host.session.state.mods_broken().map_or(0, |broken| broken.len());
+        if let Some(line) = play.log().iter().find(|line| !line.contains("ready")) {
+            said += &format!("{off} off, {} ", &line[..line.floor_char_boundary(150)]);
+        }
+    }
+    format!("{:.2} ms, {lamps} lamps, each {each} ({said})", costs[1] - costs[0])
+}
+
+/// The pages of a memory, a way through it that is in each line once in an order that nobody can guess, and where it
+/// begins.
+fn a_way(memory: usize) -> (usize, String, usize) {
+    // The replies are before it, and what the engine writes has 200 KB in the middle.
+    let (middle, after) = (1_310_720, 1_507_328);
+    let is_free = |line: &usize| *line >= 200_000 && (*line < middle || *line >= after) && *line < 7 << 20;
+    let mut order: Vec<usize> = (0..memory).step_by(128).filter(is_free).collect();
+    let mut seed = 1_u64;
+    for at in (1..order.len()).rev() {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        order.swap(at, (seed >> 33) as usize % (at + 1));
+    }
+    let mut bytes = vec![0; memory];
+    for (at, line) in order.iter().enumerate() {
+        bytes[*line..][..4].copy_from_slice(&(order[(at + 1) % order.len()] as u32).to_le_bytes());
+    }
+    let mut way = String::new();
+    for part in [200_000..middle, after..memory.min(7 << 20)] {
+        write!(way, "(data (i32.const {}) \"", part.start).unwrap();
+        bytes[part].iter().for_each(|byte| write!(way, "\\{byte:02x}").unwrap());
+        way.push_str("\")\n");
+    }
+    (memory >> 16, way, order[0])
+}
+
+/// The fuel of a tick that reads nothing.
+fn spent(wasm: &[u8]) -> u64 {
+    let limits = Limits { memory: 16 << 20, ..Share::of(1).limits };
+    let module = SANDBOX.compile(wasm, limits).unwrap();
+    let mut running = Running::start(&*module, "lamps", limits, &[], json!({}), &Map::new()).unwrap();
+    running.tick(&Map::new()).unwrap();
+    running.spent().fuel
+}
+
+/// A module about as large as one may be. All of it goes into the memory again at each start, and each third tick fails.
+fn large_module(memory: usize) -> Vec<u8> {
+    let data = format!("(data (i32.const 65536) \"{}\")\n", "x".repeat(memory - (3 << 16)));
+    let functions = "(func)\n".repeat(16_000);
+    let text = format!(
+        r#"(module (memory (export "memory") {}) (global $n (mut i32) (i32.const 0)) {data} {functions}
+        (data (i32.const 1024) "\08\02\08\00\00")
+        (func (export "mod_abi") (result i32) i32.const 1)
+        (func (export "mod_space") (param i32) (result i32) i32.const {})
+        (func (export "mod_call") (param $what i32) (param i32 i32) (result i64)
+            local.get $what i32.eqz if i64.const 4398046511105 return end
+            global.get $n i32.const 1 i32.add global.set $n
+            global.get $n i32.const 3 i32.eq if unreachable end
+            i64.const {}))"#,
+        memory >> 16,
+        memory - (2 << 16),
+        (1024_u64 << 32) + 5
+    );
+    // The answer to the beginning is a null, which is where nothing was written.
+    wat::parse_str(text.replace("4398046511105", &((2048_u64 << 32) + 1).to_string())).unwrap()
 }

@@ -110,6 +110,8 @@ fn a_declaration_of_code_is_checked() {
         (&long, Some("512")),
         (&many, Some("256")),
         (&deep, Some("16 levels")),
+        ("reads = ['a*b*c*d*/a*b*c*d*']", None),
+        ("reads = ['b', 'a/a*b*c*d*e*']", Some("more than 4 `*`")),
     ];
     for (extra, wrong) in cases {
         let text = declaration("lamps", &format!("[code]\nfile = 'mod.wasm'\n{extra}"));

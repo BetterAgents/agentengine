@@ -125,7 +125,7 @@ fn what_exists_and_is_allowed_is_a_right() {
     let more: &[&str] = &["bag/*/weight", "world/*/la*/tint", "world/*/label/flicker", "world/*/*/*", "mood/*/*"];
     let does: &[&str] = &["write:world/*/lamp/tint", "spawn:firefly", "remove:lamp-7", "play", "tell"];
     let rights = rights(&session, [&[reads, more].concat(), &["Say"], does, &["damage", "price-of-bread"]]).unwrap();
-    assert_eq!(world_at(&session.state.game), Some(vec!["world".to_owned()]));
+    assert_eq!(world_at(&session.state.game), Site::At(vec!["world".to_owned()]));
     assert_eq!(rights.reads[2], "world/hall/lamp", "`**` is the whole value");
     assert!(rights.may_answer("damage") && rights.may_answer("price-of-bread") && !rights.may_answer("price-of-tea"));
 }
@@ -181,7 +181,7 @@ fn each_request_is_checked_against_the_rights() {
     let does: &[&str] = &["write:world/lamp-*/lamp/**", "spawn:firefly", "remove:lamp-*", "tell"];
     let own = rights(&session, [&[], &["Say"], does, &[]]).unwrap();
     let world = world_at(&session.state.game);
-    let world = world.as_deref();
+    let world = world.keys();
     let write = |path: &str| Act::Write { path: path.into(), value: json!(1) };
     let spawn = |prefab: &str| Act::Spawn { prefab: prefab.into(), name: "a".into(), at: json!([0, 0, 0]) };
     let remove = |entity: &str| Act::Remove { entity: entity.into() };
@@ -235,7 +235,7 @@ fn the_check_at_the_start_and_each_tick_know_the_same_world() {
     assert!(Game::world(&session.state.game).is_none());
     let mut place = crate::mods::reads::Place::default();
     place.follow(&session.state.game);
-    assert_eq!(place.keys(), world_at(&session.state.game).as_deref());
+    assert_eq!((place.site(), place.keys().is_some()), (&world_at(&session.state.game), true));
     let own = Rights { does: vec!["write:**".into()], ..Rights::default() };
     let write = |path: &str| Act::Write { path: path.into(), value: json!(null) };
     assert!(own.allow(&write("world/hall"), place.keys(), true).is_err());

@@ -566,3 +566,48 @@ fn a_compiled_module_starts_fresh_each_time() {
         }
     }
 }
+
+#[test]
+fn a_mod_says_no_more_than_its_limits() {
+    // It answers with a list of ten, and keeps one of a hundred.
+    let (tick, answer) = (pack::encode(&json!([[], null])).unwrap(), pack::encode(&json!(vec![0; 10])).unwrap());
+    let keep = pack::encode(&json!(vec![0; 100])).unwrap();
+    let all = [&tick[..], &answer, &keep].concat();
+    let place = |from: usize, bytes: &[u8]| format!("i64.const {}", ((64 + from as u64) << 32) | bytes.len() as u64);
+    let code = format!(
+        "local.get 0 i32.const 1 i32.eq if {} return end local.get 0 i32.const 3 i32.eq if {} return end {}",
+        place(0, &tick),
+        place(tick.len() + answer.len(), &keep),
+        place(tick.len(), &answer)
+    );
+    let data: String = all.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let wasm = guest(&code, &data);
+    let small = Limits { calls: 1026, values: 150, bytes: 1000, answer: 1000, ..Limits::default() };
+    // How many answers there are: three values are for the tick, and a quarter stays.
+    let cases = [
+        (Limits { calls: 6, ..small }, 5, true),
+        (small, 11, true),
+        (Limits { values: 110, ..small }, 8, true),
+        (Limits { values: 99, ..small }, 7, false),
+        // The tick has said 5 bytes and each answer 22, and a quarter stays for one more. It keeps 202 bytes.
+        (Limits { bytes: 240, answer: 240, ..small }, 8, true),
+        (Limits { bytes: 200, answer: 200, ..small }, 7, false),
+    ];
+    for engine in engines() {
+        for (limits, count, may_keep) in cases {
+            let mut run = Running::open(engine, "test", &wasm, limits, &[], json!({})).unwrap();
+            for _ in 0..3 {
+                _ = run.tick(&Map::new());
+                let answers = (0..2000).filter(|_| run.answer("ask", Value::Null).is_ok()).count();
+                assert_eq!((answers, run.no_more_answers()), (count, true), "{limits:?}");
+                assert_eq!(run.settle().is_ok(), may_keep, "{limits:?}");
+            }
+        }
+        // One answer that is longer than a quarter is a mistake.
+        let limits = Limits { bytes: 40, answer: 40, ..small };
+        let mut run = Running::open(engine, "test", &wasm, limits, &[], json!({})).unwrap();
+        run.tick(&Map::new()).unwrap();
+        assert!(run.answer("ask", Value::Null).unwrap_err().cause.contains("reply budget") && !run.no_more_answers());
+        assert!(run.starts_anew());
+    }
+}

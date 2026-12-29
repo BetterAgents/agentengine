@@ -81,11 +81,24 @@ pub struct Limits {
     pub fuel: u64,
     /// Largest answer in bytes.
     pub answer: usize,
+    /// Calls per tick: a tick, a new beginning and the questions.
+    pub calls: usize,
+    /// Bytes of all answers in a tick. A question has no room either if there were more bytes of requests.
+    pub bytes: usize,
+    /// Values and keys in all answers of a tick. What a mod keeps after them may have as many once more.
+    pub values: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { memory: 16 * 1024 * 1024, fuel: 2_000_000, answer: pack::DEFAULT_REPLY }
+        Self {
+            memory: 16 * 1024 * 1024,
+            fuel: 8_000_000,
+            answer: pack::DEFAULT_REPLY,
+            calls: pack::MAX_CALLS,
+            bytes: pack::MAX_BYTES,
+            values: pack::MAX_NODES,
+        }
     }
 }
 

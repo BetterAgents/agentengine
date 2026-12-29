@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 pub(super) const MAX_MODS: usize = 256;
 const PREFERENCES: usize = 1 << 20;
+/// So many `*` in one key of a right.
+const STARS: usize = 4;
 
 /// A mod's mod.toml. A declaration alone never activates files or code.
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -224,6 +226,13 @@ impl Code {
                     "`{short}` in `[code]` has other characters than letters, digits and `-_.*#:/`"
                 ))
                 .fix("write `*` for each part of a name with others, such as `old*lamp` for `old lamp`"));
+            }
+            // Each takes its time wherever the right is compared with a name.
+            if let Some(right) = list.iter().find(|right| right.split('/').any(|key| key.matches('*').count() > STARS))
+            {
+                let short = &right[..right.floor_char_boundary(64)];
+                return Err(Fault::new(format!("`{short}` in `[code]` has more than {STARS} `*` between two `/`"))
+                    .fix("write one `*` for several parts of a name"));
             }
             let wrong = |right: &String| right.is_empty() || right.len() > 512 || !right.chars().all(fits);
             if list.len() > 256 || list.iter().any(|right| wrong(right) || !known.insert(right)) {

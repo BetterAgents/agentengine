@@ -32,6 +32,8 @@ pub struct Running {
     snapshot_budget: pack::BeginBudget,
     send: pack::Encoder,
     receive: pack::Decoder,
+    /// So many values and keys it may still say in this tick, and in each tick.
+    values: (usize, usize),
     numbers: pack::NumericChanges,
     outcome: Outcome,
     /// The bytes of the begin that has come before in this tick. Only its overhead can trigger fallback.
@@ -127,6 +129,7 @@ impl Running {
             snapshot_budget,
             send: pack::Encoder::default(),
             receive: pack::Decoder::default(),
+            values: (limits.values, limits.values),
             numbers: pack::NumericChanges::default(),
             outcome: Outcome::Idle,
             recovery: None,
@@ -152,6 +155,7 @@ impl Running {
     fn next(&mut self) -> Result<()> {
         self.recovery = None;
         self.asked = false;
+        self.values.0 = self.values.1;
         let is_idle = matches!(self.outcome, Outcome::Idle | Outcome::RecoveryOnly);
         if !is_idle || self.failed & 1 == 1 {
             self.failed = self.failed << 1 & ((1 << LAST) - 1);
@@ -260,7 +264,8 @@ impl Running {
         let request = Value::Array(vec![question.into(), asked]);
         let guest = &self.guest;
         // A question that is too large is no mistake of the mod either.
-        let Ok(Some(bytes)) = self.send.encode_if(&request, |len| guest.has_room(len)) else {
+        let has_values = self.values.0 >= self.values.1 / 4;
+        let Ok(Some(bytes)) = self.send.encode_if(&request, |len| has_values && guest.has_room(len)) else {
             // Preserve the guest, earlier calls, both dictionaries and all charges for the tick.
             if self.recovery.is_some() && self.outcome == Outcome::Idle {
                 self.outcome = Outcome::RecoveryOnly;
@@ -305,7 +310,9 @@ impl Running {
 
     fn invoke(&mut self, what: Call, bytes: &[u8]) -> Result<Value> {
         let reply = self.guest.call(what, bytes)?;
-        self.receive.decode(&reply).map_err(protocol)
+        // The last call has its own share, as it comes in each tick whatever was asked.
+        let left = if what == Call::Keep { &mut self.values.1.clone() } else { &mut self.values.0 };
+        self.receive.decode_within(&reply, left).map_err(protocol)
     }
 
     fn commit(&mut self, kept: Value, next: Option<(&Map<String, Value>, pack::BeginBudget)>) -> Result<()> {
@@ -358,6 +365,11 @@ impl Running {
             Fault::new("an earlier call failed in this tick").fix("use the game's own answer until the next tick")
         };
         named(&self.name, error)
+    }
+
+    /// Whether the next tick begins with a new instance, because a call has failed. That costs more than other ticks.
+    pub fn starts_anew(&self) -> bool {
+        self.outcome == Outcome::Failed
     }
 
     /// Independent packed bytes for a save, or an empty slice for no state.

@@ -60,11 +60,13 @@ No WASI, filesystem, network, clock, randomness, shared memory, threads or SIMD 
 
 - The module is at most 8 MiB, including at most 4 MiB of code. [Module checks](src/module.rs)
   bound the number and size of functions, locals, tables, initializers and other sections.
-- Default `Limits` allow one 16 MiB memory, 2,000,000 fuel per tick and 256 KiB per reply.
+- Default `Limits` allow one 16 MiB memory, 8,000,000 fuel per tick and 256 KiB per reply. An operator costs one, and a
+  load 50, a call 5 to 10, a copy 12 and rounding 3, the same in both engines. `the_time_of_fuel` measures why.
   Startup, including any start function, ABI check and begin, runs on fuel. Recovery shares
   the new tick's budget. Fuel units are specific to each engine.
   A `memory.grow` beyond the Wasm32 address space or a `table.grow` beyond the 32-bit
   table length returns -1. A representable size above the module or host limit traps.
+  `calls`, `bytes` and `values` of `Limits` lower what a tick allows below, for a host with several mods.
 - Each tick allows 4 KiB of UTF-8 log text in up to 4096 writes, 1,026 calls including recovery, 1 MiB of
   requests and 1 MiB of replies in total. There are at most 10,000 read paths, 256 actions
   and 64 KiB of independent saved state. Before committing a call, the host checks that

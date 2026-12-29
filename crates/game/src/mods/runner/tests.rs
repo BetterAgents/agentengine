@@ -1,10 +1,11 @@
 //! Guests written by hand, so that each does exactly one thing. `crates/game/tests/mods.rs` has a real one.
 use super::*;
 use crate::Play;
+use crate::mods::share::Share;
 use crate::mods::{Choice, Consent, Manifest, Selection};
 use crate::prelude::*;
 use crate::session::Session;
-use agentengine_mods::pack::{MAX_READS, encode};
+use agentengine_mods::pack::encode;
 use agentengine_reflect::json;
 use std::fmt::Write;
 use std::fs;
@@ -17,6 +18,8 @@ mod engines;
 mod hostile;
 mod order;
 mod pace;
+mod places;
+mod shares;
 
 #[derive(Clone, Reflect, Component)]
 struct Lamp {
@@ -27,6 +30,11 @@ struct Lamp {
 #[derive(Clone, Reflect, Component)]
 struct Fog {
     depth: f32,
+}
+/// It can be large.
+#[derive(Clone, Reflect, Component)]
+struct Notes {
+    all: Vec<f32>,
 }
 #[derive(Clone, Reflect)]
 struct Town {
@@ -56,6 +64,7 @@ impl Game for Town {
             does: &[
                 "write:world/*/lamp/**",
                 "write:world/*/fog/**",
+                "write:world/*/notes/**",
                 "write:score",
                 "spawn:*",
                 "remove:*",
@@ -69,6 +78,7 @@ impl Game for Town {
     fn types(types: &mut Types) {
         types.add::<Lamp>();
         types.add::<Fog>();
+        types.add::<Notes>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
@@ -109,9 +119,10 @@ const WANTS: &str = "reads = ['life', 'world/*/lamp/power']\nsends = ['Hit']\nan
 /// `REPLY0` in the code is the first of these replies. `$n` counts what somebody wants to count.
 fn guest(on_begin: &str, on_tick: &str, on_answer: &str, replies: &[Vec<u8>]) -> Vec<u8> {
     // There is a null at the start of the memory.
-    guest_that_keeps(on_begin, on_tick, on_answer, "i64.const 1", replies)
+    guest_that_keeps("24)", on_begin, on_tick, on_answer, "i64.const 1", replies)
 }
-fn guest_that_keeps(begin: &str, tick: &str, answer: &str, keep: &str, replies: &[Vec<u8>]) -> Vec<u8> {
+/// After the pages of its memory and a bracket `pages` may have more parts of a module.
+fn guest_that_keeps(pages: &str, begin: &str, tick: &str, answer: &str, keep: &str, replies: &[Vec<u8>]) -> Vec<u8> {
     let (mut data, mut text, mut at) = (String::new(), [begin, tick, answer, keep].map(str::to_owned), 1024);
     for (number, reply) in replies.iter().enumerate() {
         write!(data, "(data (i32.const {at}) \"").unwrap();
@@ -127,8 +138,9 @@ fn guest_that_keeps(begin: &str, tick: &str, answer: &str, keep: &str, replies: 
     let text = format!(
         r#"(module
         (import "engine" "log" (func $log (param i32 i32)))
-        (memory (export "memory") 40)
+        (memory (export "memory") {pages}
         (global $n (mut i32) (i32.const 0))
+        (func $nothing)
         {data}
         (func (export "mod_abi") (result i32) i32.const 1)
         (func (export "mod_space") (param i32) (result i32) i32.const 1310720)
@@ -157,7 +169,7 @@ fn counting() -> Vec<u8> {
     let on_keep = [&store("PLACE1", 1), "REPLY1"].join("\n");
     let on_begin = "local.get $at i32.load8_u offset=2 i32.const 3 i32.eq
         if local.get $at i32.load8_u offset=3 global.set $n end";
-    guest_that_keeps(on_begin, &on_tick, &on_answer, &on_keep, &[ticks, packed(json!(0))])
+    guest_that_keeps("40)", on_begin, &on_tick, &on_answer, &on_keep, &[ticks, packed(json!(0))])
 }
 
 fn install(root: &Path, name: &str, wants: &str, wasm: &[u8]) {
@@ -489,7 +501,7 @@ fn a_game_may_ask_more_than_a_mod_can_answer() {
     // What it keeps is no smaller with more questions, and counts once.
     let kept = packed(json!("x".repeat(60_000)));
     let large = packed(json!([[], "x".repeat(60_000)]));
-    let wasm = guest_that_keeps("", "REPLY0", "REPLY1", "REPLY2", &[large, packed(json!(7)), kept]);
+    let wasm = guest_that_keeps("40)", "", "REPLY0", "REPLY1", "REPLY2", &[large, packed(json!(7)), kept]);
     let (_root, mut play) = with(WANTS, &wasm);
     for _ in 0..100 {
         play.send(Command::Ask(100)).step(1);

@@ -3,6 +3,7 @@
 //! A right is a text with keys between `/`. `*` stands for any characters within one key. `**` can be the last key: then
 //! the right is for what stands before it and for everything below that.
 use super::manifest::Code;
+use super::share::weight;
 use crate::Mods;
 use crate::any::AnyGame;
 use crate::base::Base;
@@ -10,6 +11,7 @@ use agentengine_core::{Fault, Result, closest};
 use agentengine_mods::Act;
 use agentengine_reflect::{FieldShape, Kind, Reflect, Shape, Shapes, TypeKind, Value, exact, fits, json};
 use agentengine_world::World;
+use std::collections::BTreeSet;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +42,8 @@ impl Rights {
         let commands = variants(&(base.kind.commands)(&mut shapes), &shapes);
         let state = (base.kind.shape)(&mut shapes);
         let world = world_at(game);
+        world.check().map_err(|fault| vec![fault])?;
+        let world = world.keys();
         let named = |name: &String| exact(&commands, name).map_or_else(|| name.clone(), str::to_owned);
         let mut rights = Self {
             reads: asks.reads.clone(),
@@ -49,7 +53,7 @@ impl Rights {
             commands: commands.clone(),
         };
         let mut faults = Vec::new();
-        let mut look = Look { base, state, shapes, world: world.as_deref() };
+        let mut look = Look { base, state, shapes, world };
         for path in &rights.reads {
             let whole = || Fault::new("nobody can read the whole state").fix("name the parts, such as `world/*/NAME`");
             let known = if path == "**" { Err(whole()) } else { look.path(path, false) };
@@ -69,7 +73,7 @@ impl Rights {
         }
         for right in &rights.does {
             let known = look.act(right);
-            let named = allowed.does.iter().copied().filter(|own| names_parent(own, right, world.as_deref()));
+            let named = allowed.does.iter().copied().filter(|own| names_parent(own, right, world));
             let right = known.and_then(|()| allow("do", right, named));
             faults.extend(right.err().map(|fault| about("does", fault)));
         }
@@ -100,11 +104,26 @@ impl Rights {
 
     /// Whether one of its rights stands for this path or for something around it.
     pub fn sees(&self, path: &str) -> bool {
-        let ends = path.match_indices('/').map(|(at, _)| at).chain([path.len()]);
-        ends.into_iter().any(|end| self.may_read(&path[..end]))
+        if path.len() > LONGEST {
+            return false;
+        }
+        let keys: Vec<_> = path.split('/').collect();
+        self.reads.iter().any(|own| {
+            let count = own.split('/').count();
+            count <= keys.len() && fit(own, &keys[..count], false)
+        })
     }
 
-    /// Whether it may do this. The game still says whether it can be done. `world` is where the world of the game is.
+    /// For how many requests this one counts, because each right of its kind is compared with it.
+    pub fn weight(&self, act: &Act) -> usize {
+        let of = |list: &[String]| weight(list.iter().map(String::len).sum());
+        match act {
+            Act::Send(_) => of(&self.sends),
+            _ => of(&self.does),
+        }
+    }
+
+    /// Whether it may do this. The game still says whether it can be done. `world` has the keys to that of the game.
     /// `advise` looks for the name that was meant, which takes its time.
     pub fn allow(&self, act: &Act, world: Option<&[String]>, advise: bool) -> Result<()> {
         let near = |name: &str, own: &mut dyn Iterator<Item = &str>| {
@@ -117,7 +136,8 @@ impl Rights {
                 );
             }
             let own = self.does.iter().filter_map(|right| right.strip_prefix(verb)?.strip_prefix(':'));
-            let fits = |own: &str| holds(own, name) && (verb != "write" || names_parent(own, name, world));
+            let keys: Vec<_> = name.split('/').collect();
+            let fits = |own: &str| fit(own, &keys, false) && (verb != "write" || names_parent(own, name, world));
             if own.clone().any(fits) {
                 return Ok(());
             }
@@ -235,7 +255,8 @@ fn check(right: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whoever writes a whole entity or a whole world could make and remove entities without the right to do that.
+/// Whoever writes a whole entity or a whole world could make and remove entities without the right to do that. Without a
+/// `world` there is none, which only [`Site::Nowhere`] says.
 fn is_part(path: &str, world: Option<&[String]>) -> Result<()> {
     let keys: Vec<_> = path.split('/').collect();
     let Some(world) = world else { return Ok(()) };
@@ -255,11 +276,44 @@ fn names_parent(right: &str, path: &str, world: Option<&[String]>) -> bool {
     !is_parent(path) || is_parent(right)
 }
 
-/// The keys to the world of a game, also if the game does not say that it has one.
-pub(super) fn world_at(game: &dyn AnyGame) -> Option<Vec<String>> {
+/// Where the world of a game is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Site {
+    /// The keys to it, also if the game does not say that it has one.
+    At(Vec<String>),
+    #[default]
+    Nowhere,
+    /// The game has one that was not found, or the search has ended before its end. Nobody can tell then which paths lead
+    /// into it, so no code of a mod may run.
+    Unknown,
+}
+
+impl Site {
+    pub fn keys(&self) -> Option<&[String]> {
+        if let Self::At(keys) = self { Some(keys) } else { None }
+    }
+    /// Why no code may run, if none may.
+    pub fn check(&self) -> Result<()> {
+        if *self != Self::Unknown {
+            return Ok(());
+        }
+        Err(Fault::new("nobody can tell where in the state the world of this game is, so no code of mods runs").fix(
+            format!("keep the world in a field at most {DEEP} keys deep, and large maps farther down than the world"),
+        ))
+    }
+}
+
+/// So many keys lead to a world at most.
+const DEEP: usize = 4;
+/// So many parts of the state are looked at for each of them.
+const WIDE: usize = 4096;
+
+pub(super) fn world_at(game: &dyn AnyGame) -> Site {
+    /// Look at what is just so many keys below `item`.
     fn look(item: &dyn Reflect, own: Option<&World>, at: &mut Vec<String>, depth: usize, left: &mut usize) -> bool {
         if let Some(any) = item.as_any() {
-            return any.downcast_ref::<World>().is_some_and(|world| own.is_none_or(|own| std::ptr::eq(world, own)));
+            let is_own = |world: &World| own.is_none_or(|own| std::ptr::eq(world, own));
+            return depth == 0 && any.downcast_ref::<World>().is_some_and(is_own);
         }
         let mut found = false;
         if depth > 0 && item.part_kind() == Kind::Object {
@@ -274,9 +328,18 @@ pub(super) fn world_at(game: &dyn AnyGame) -> Option<Vec<String>> {
         }
         found
     }
-    let mut at = Vec::new();
-    // Nobody searches a large state in every tick for one that is not there.
-    look(game, game.world(), &mut at, 4, &mut 4096).then_some(at)
+    let own = game.world();
+    // One level after the other. So a world near the top is found behind any map.
+    for depth in 1..=DEEP {
+        let (mut at, mut left) = (Vec::new(), WIDE);
+        if look(game, own, &mut at, depth, &mut left) {
+            return Site::At(at);
+        }
+        if left == 0 {
+            return Site::Unknown;
+        }
+    }
+    if own.is_some() { Site::Unknown } else { Site::Nowhere }
 }
 
 /// The variants of an enum.
@@ -315,6 +378,14 @@ impl Look<'_> {
         let Some(world) = world else {
             if write {
                 is_part(path, self.world)?;
+                let mut wrong = false;
+                ends(&self.state, &self.shapes, &keys, &mut |shape| {
+                    wrong |= may_be_world(shape, &self.shapes, &mut BTreeSet::new());
+                });
+                if wrong {
+                    let fault = Fault::new(format!("`{path}` can have a world in it, and the rights know only one"));
+                    return Err(fault.fix("name the parts beside that world"));
+                }
             }
             return below(&self.state, &self.shapes, &keys, unsaved);
         };
@@ -368,6 +439,67 @@ impl Look<'_> {
             ("remove", name) => check(name),
             _ => Err(Fault::new(format!("there is no action `{verb}`")).fix(closest(verb, VERBS.into_iter()))),
         }
+    }
+}
+
+/// Visit the shapes that such a path can end at.
+fn ends(shape: &Shape, shapes: &Shapes, keys: &[&str], visit: &mut dyn FnMut(&Shape)) {
+    let Some((key, rest)) = keys.split_first() else { return visit(shape) };
+    match shape {
+        Shape::Optional(inner) => ends(inner, shapes, keys, visit),
+        Shape::Map(inner) | Shape::List(inner) | Shape::Array(inner, _) => ends(inner, shapes, rest, visit),
+        Shape::Tuple(all) => {
+            let named = all.iter().enumerate().filter(|(at, _)| fits(key, &at.to_string()));
+            named.for_each(|(_, inner)| ends(inner, shapes, rest, visit));
+        }
+        Shape::Record(_, all) => {
+            all.iter().filter(|(name, _)| fits(key, name)).for_each(|(_, inner)| ends(inner, shapes, rest, visit));
+        }
+        Shape::Either(all) => all.iter().for_each(|inner| ends(inner, shapes, keys, visit)),
+        Shape::Named(name) => match shapes.get(name).map(|shape| &shape.kind) {
+            Some(TypeKind::Struct { fields, .. }) => {
+                let named = fields.iter().filter(|field| fits(key, field.name));
+                named.for_each(|field| ends(&field.shape, shapes, rest, visit));
+            }
+            Some(TypeKind::Enum { variants }) => {
+                for variant in variants.iter().filter(|variant| fits(key, variant.name)) {
+                    match (&variant.fields[..], variant.bare, rest.split_first()) {
+                        ([only], true, _) => ends(&only.shape, shapes, rest, visit),
+                        (fields, _, None) => fields.iter().for_each(|field| visit(&field.shape)),
+                        (fields, _, Some((key, rest))) => {
+                            let named = fields.iter().filter(|field| fits(key, field.name));
+                            named.for_each(|field| ends(&field.shape, shapes, rest, visit));
+                        }
+                    }
+                }
+            }
+            None => visit(shape),
+        },
+        _ => {}
+    }
+}
+
+/// Whether there can be a world in this, also one that is not there yet. It looks like any table without a known type.
+fn may_be_world(shape: &Shape, shapes: &Shapes, seen: &mut BTreeSet<String>) -> bool {
+    let mut any = |shape: &Shape| may_be_world(shape, shapes, seen);
+    match shape {
+        Shape::Map(inner) => **inner == Shape::Any || any(inner),
+        Shape::Optional(inner) | Shape::List(inner) | Shape::Array(inner, _) => any(inner),
+        Shape::Tuple(all) | Shape::Either(all) => all.iter().any(any),
+        Shape::Record(_, all) => all.iter().any(|(_, inner)| any(inner)),
+        Shape::Named(name) if !seen.insert(name.clone()) => false,
+        Shape::Named(name) => match shapes.get(name).map(|shape| &shape.kind) {
+            // Nobody knows what that is.
+            None => true,
+            Some(TypeKind::Struct { fields, .. }) => {
+                fields.iter().any(|field| may_be_world(&field.shape, shapes, seen))
+            }
+            Some(TypeKind::Enum { variants }) => {
+                let mut fields = variants.iter().flat_map(|variant| &variant.fields);
+                fields.any(|field| may_be_world(&field.shape, shapes, seen))
+            }
+        },
+        _ => false,
     }
 }
 

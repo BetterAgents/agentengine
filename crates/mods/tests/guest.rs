@@ -435,6 +435,7 @@ fn an_empty_rust_mod_accepts_a_hundred_changed_values() {
 #[ignore = "measure in a quiet turn in release mode"]
 fn hundred_changes() {
     use std::time::Instant;
+    let guest_code = guest("empty");
     let (mut guest, mut reads) = hundred();
     let mut times = Vec::with_capacity(10_000);
     for n in 0..10_100 {
@@ -451,12 +452,13 @@ fn hundred_changes() {
     }
     times.sort_by(f64::total_cmp);
     println!(
-        "Wasmi, 100 changes, 10000 ticks: mean {:.2} us, median {:.2} us, p95 {:.2} us, {} fuel, {} bytes",
+        "Wasmi, 100 changes, 10000 ticks: mean {:.2} us, median {:.2} us, p95 {:.2} us, {} fuel, {} bytes; a start takes {}",
         times.iter().sum::<f64>() / times.len() as f64,
         times[5000],
         times[9500],
         guest.spent().fuel,
-        guest.spent().memory
+        guest.spent().memory,
+        Running::open(&Wasmi, "empty", &guest_code, Limits::default(), &[], json!({})).unwrap().spent().fuel
     );
 }
 

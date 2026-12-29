@@ -1,33 +1,24 @@
 //! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
-use super::code::{Broken, Keeps, Live, PARTS, REFUSED, Wrong};
+use super::code::{Broken, FOR_AUTHORS, Keeps, Live, REFUSED, Wrong};
 use super::reads::{Place, gather};
-use super::rights::{Rights, digest, world_at};
+use super::rights::{Rights, Site, digest, world_at};
+use super::share::{Share, WINDOW};
 use super::{Choice, Layer, Layers};
 use crate::any::AnyGame;
 use crate::base::Base;
 use agentengine_core::{Fault, Result, Tick};
-use agentengine_mods::{Act, Limits, Module, Running, Sandbox, pack};
+use agentengine_mods::{Act, Module, Running, Sandbox, pack};
 use agentengine_reflect::{Map, Value, serde_json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;
 
 /// So many mods with code at most.
 const MOST: usize = 16;
-/// What all mods together may compute in a tick.
-const FUEL: u64 = 8_000_000;
-/// Of the parts of the state and of the entities that one mod may touch in a tick, all together have so many times as
-/// much.
-const SHARES: usize = 4;
-/// The text of what one mod does in so many ticks, as a recording has it. A thousand small answers in each have place.
-/// After that it rests until the next ones.
-const TEXT: usize = 2 << 20;
-const WINDOW: u64 = 64;
-/// Whoever writes a mod hears more than somebody who plays with it.
-const FOR_AUTHORS: bool = cfg!(not(feature = "packaged"));
 
 #[cfg(not(feature = "mods-fast"))]
 const SANDBOX: &dyn Sandbox = &agentengine_mods::Wasmi;
@@ -36,15 +27,27 @@ const SANDBOX: &dyn Sandbox = &agentengine_mods::Wasmtime;
 
 pub(crate) struct Runner {
     mods: Vec<One>,
+    share: Share,
+    /// Who has the right to answer which question. The rights are long, and a game asks often.
+    answering: BTreeMap<String, Arc<[u8]>>,
     place: Place,
-    /// There was no world at the start, so nobody knows yet whether the paths into it are right.
-    late: bool,
+    /// Where the world was when the rights were checked. If there was none, nobody knows yet whether the paths into it are
+    /// right.
+    checked: Site,
     wrong: Vec<Wrong>,
     /// What they have written into their logs.
     said: Vec<(u8, String)>,
     /// Why the code of a mod does not run, by its name.
     broken: BTreeMap<String, Broken>,
+    /// How long the work for each of them took in so many ticks.
+    took: (u32, Vec<Duration>),
+    /// Of which one it was told that it takes the most time.
+    slow: Option<String>,
 }
+
+/// So long mods may take in a tick as a mean of [`OFTEN`] ticks before somebody hears of it.
+const SLOW: Duration = Duration::from_millis(8);
+const OFTEN: u32 = 256;
 
 /// What makes one run as it does. As long as it is the same, the mod goes on.
 #[derive(PartialEq)]
@@ -65,9 +68,9 @@ struct One {
     module: Option<Arc<dyn Module>>,
     /// Because something is wrong with it, and not because it has no code.
     is_broken: bool,
-    fuel: u64,
-    /// So many parts of the state may be looked at for what it reads.
-    parts: usize,
+    share: Share,
+    /// Its place among those that have a share.
+    turn: usize,
     running: Option<Running>,
     /// What it has to see once more, because nothing but its start had place in the last tick.
     pending: Option<Map<String, Value>>,
@@ -122,6 +125,15 @@ fn program(
 }
 
 impl Runner {
+    fn answering(&mut self, name: &str) -> Arc<[u8]> {
+        if let Some(who) = self.answering.get(name) {
+            return who.clone();
+        }
+        let who = (0..).zip(&self.mods).filter(|(_, one)| one.may_answer(name)).map(|(who, _)| who).collect::<Arc<_>>();
+        self.answering.insert(name.to_owned(), who.clone());
+        who
+    }
+
     /// The mods of a set whose code may run, and what is wrong with the others. `again` reads the code of a folder anew.
     /// Nothing of a mod runs before [`restore`](Live::restore).
     pub fn new(layers: &Layers, again: bool, game: &dyn AnyGame, base: &Base) -> (Self, Vec<Fault>) {
@@ -163,24 +175,42 @@ impl Runner {
         }
         // By the set alone, so that no mod can tell what the others do.
         let on = mods.iter().filter(|one| one.program.is_some()).count();
-        for one in &mut mods {
-            one.fuel = Limits::default().fuel.min(FUEL / on.max(1) as u64);
-            one.parts = share(PARTS, on);
+        let share = Share::of(on);
+        mods.iter_mut().for_each(|one| one.share = share);
+        for (turn, one) in mods.iter_mut().filter(|one| one.program.is_some()).enumerate() {
+            one.turn = turn;
         }
-        let late = world_at(game).is_none();
-        (Self { mods, place: Place::default(), late, wrong: Vec::new(), said: Vec::new(), broken }, faults)
+        let took = (0, vec![Duration::ZERO; mods.len()]);
+        (
+            Self {
+                mods,
+                share,
+                answering: BTreeMap::new(),
+                place: Place::default(),
+                checked: world_at(game),
+                wrong: Vec::new(),
+                said: Vec::new(),
+                broken,
+                took,
+                slow: None,
+            },
+            faults,
+        )
     }
 
     pub fn names(&self) -> Vec<&str> {
         self.mods.iter().map(|one| one.name.as_str()).collect()
     }
 
-    /// Check the rights again when the world is there for the first time.
-    fn check_late(&mut self, game: &dyn AnyGame, base: &Base) {
-        if !self.late || self.place.keys().is_none() {
+    /// Check the rights again when the world is there for the first time, or in another place. Without a world they stay.
+    fn check_again(&mut self, game: &dyn AnyGame, base: &Base) {
+        self.place.follow(game);
+        let site = self.place.site();
+        if *site == Site::Nowhere || *site == self.checked {
             return;
         }
-        self.late = false;
+        self.checked = site.clone();
+        self.answering.clear();
         let Some(layers) = &base.layers else { return };
         for (who, one) in (0..).zip(&mut self.mods) {
             let mut all = layers.with_code().map(|(layer, _)| &layer.active.manifest);
@@ -200,18 +230,24 @@ impl Runner {
 
 impl Live for Runner {
     fn tick(&mut self, tick: Tick, game: &dyn AnyGame, base: &Base) -> Vec<(u8, Act)> {
-        self.place.follow(game);
-        self.check_late(game, base);
+        self.check_again(game, base);
         let mut acts = Vec::new();
         for (who, one) in (0..).zip(&mut self.mods) {
+            let began = Instant::now();
             let wanted = one.tick(tick, &self.place, game).unwrap_or_else(|fault| {
                 self.wrong.push(one.wrong(who, fault));
                 Vec::new()
             });
-            let mut refused = 0;
+            let (mut refused, mut left) = (0, one.share.acts);
             for act in wanted {
                 let Some(program) = &one.program else { break };
-                match program.rights.allow(&act, self.place.keys(), one.advised != tick.0 / WINDOW + 1) {
+                let Some(rest) = left.checked_sub(program.rights.weight(&act)) else {
+                    self.wrong.push(one.wrong(who, many_acts(one.share.acts)));
+                    break;
+                };
+                left = rest;
+                let advise = FOR_AUTHORS && one.advised != tick.0 / WINDOW + 1;
+                match program.rights.allow(&act, self.place.keys(), advise) {
                     Ok(()) if one.spend(tick, text(&(&one.name, act.clone().into_value()))) => acts.push((who, act)),
                     Ok(()) => {
                         self.wrong.push(one.wrong(who, too_much()));
@@ -228,6 +264,7 @@ impl Live for Runner {
                     }
                 }
             }
+            self.took.1[usize::from(who)] += began.elapsed();
         }
         acts
     }
@@ -238,18 +275,48 @@ impl Live for Runner {
         }
     }
 
-    fn answers(&self, name: &str) -> bool {
-        self.mods.iter().any(|one| one.open && one.may_answer(name))
+    fn share(&self) -> Share {
+        self.share
+    }
+
+    fn took(&mut self, who: u8, time: Duration) {
+        self.took.1[usize::from(who)] += time;
+    }
+
+    fn slow(&mut self) -> Option<Fault> {
+        self.took.0 += 1;
+        if self.took.0 < OFTEN {
+            return None;
+        }
+        let all = self.took.1.iter().sum::<Duration>() / OFTEN;
+        let most = self.took.1.iter().zip(&self.mods).max_by_key(|(time, _)| **time).map(|(_, one)| one);
+        let most = most.filter(|_| all > SLOW && self.slow.is_none());
+        let fault = most.map(|one| {
+            let cause = format!("mods take {} ms of each tick, and `{}` takes the most", all.as_millis(), one.name);
+            let fault = Fault::new(cause).fix("switch it off if the game does not run well");
+            let why = Broken { why: agentengine_assets::shown(&fault.to_string()), digest: one.digest.clone() };
+            self.broken.entry(one.name.clone()).or_insert(why);
+            self.slow = Some(one.name.clone());
+            fault
+        });
+        self.took = (0, vec![Duration::ZERO; self.mods.len()]);
+        fault
+    }
+
+    fn answers(&mut self, name: &str) -> bool {
+        self.answering(name).iter().any(|who| self.mods[usize::from(*who)].open)
     }
 
     fn answer(&mut self, tick: Tick, name: &str, asked: &Value, fits: &dyn Fn(&Value) -> Result<()>) -> Value {
         let mut value = asked.clone();
-        for (who, one) in (0..).zip(&mut self.mods) {
-            if !one.open || one.failed || !one.may_answer(name) {
+        for &who in &*self.answering(name) {
+            let one = &mut self.mods[usize::from(who)];
+            if !one.open || one.failed {
                 continue;
             }
             let Some(running) = &mut one.running else { continue };
             one.ran = true;
+            let began = Instant::now();
             let answer = running.answer(name, value.clone());
             // The mod is not to blame, and the value of before stands. The second is told once.
             let mut skipped = running.recovery_only();
@@ -274,6 +341,7 @@ impl Live for Runner {
                     }
                 }
             }
+            self.took.1[usize::from(who)] += began.elapsed();
         }
         value
     }
@@ -282,6 +350,7 @@ impl Live for Runner {
         let mut all = Vec::new();
         for (who, one) in (0..).zip(&mut self.mods) {
             let ran = std::mem::take(&mut one.ran);
+            let began = Instant::now();
             if let Some(running) = one.running.as_mut().filter(|_| ran)
                 && let Err(fault) = running.settle()
             {
@@ -294,6 +363,7 @@ impl Live for Runner {
             if ran && one.keep() {
                 all.push((who, one.kept.clone()));
             }
+            self.took.1[usize::from(who)] += began.elapsed();
         }
         all
     }
@@ -314,12 +384,13 @@ impl Live for Runner {
         for (who, one) in (0..).zip(&mut next.mods) {
             let Some(at) = self.mods.iter().position(|old| old.name == one.name) else { continue };
             let mut old = self.mods.swap_remove(at);
-            let goes_on = one.is_broken || (one.program == old.program && one.fuel == old.fuel);
+            let goes_on = one.is_broken || (one.program == old.program && one.share == old.share);
             if goes_on && old.running.is_some() {
                 // What was wrong with a file is repaired if it says again what runs.
                 if let Some(text) = self.broken.remove(&old.name).filter(|_| old.is_off()) {
                     next.broken.entry(old.name.clone()).or_insert(text);
                 }
+                old.turn = one.turn;
                 *one = old;
                 continue;
             }
@@ -350,6 +421,9 @@ impl Live for Runner {
     fn wrong(&mut self) -> Vec<Wrong> {
         for Wrong { who, fault, .. } in self.wrong.iter().filter(|wrong| wrong.last) {
             let one = &self.mods[usize::from(*who)];
+            if self.slow.take_if(|name| *name == one.name).is_some() {
+                self.broken.remove(&one.name);
+            }
             self.broken.entry(one.name.clone()).or_insert_with(|| Broken {
                 why: agentengine_assets::shown(&fault.to_string()),
                 digest: one.digest.clone(),
@@ -378,9 +452,9 @@ pub(super) fn refused_much() -> Fault {
         .fix("ask only for what is there and what it may do")
 }
 
-/// What one of so many mods has of something. One alone does not get all of it.
-pub(super) fn share(most: usize, mods: usize) -> usize {
-    most.min(SHARES * most / mods.max(1))
+fn many_acts(most: usize) -> Fault {
+    Fault::new(format!("it asks for more than {most} things in this tick, so the others are left out"))
+        .fix("spread them over more ticks, or give it fewer and shorter rights")
 }
 
 /// The hash of a question at most, with what stands around an answer.
@@ -412,8 +486,8 @@ impl One {
             program,
             module: None,
             is_broken,
-            fuel: 0,
-            parts: 0,
+            share: Share::of(1),
+            turn: 0,
             running: None,
             pending: None,
             kept: Vec::new(),
@@ -452,7 +526,9 @@ impl One {
     }
 
     fn tick(&mut self, tick: Tick, place: &Place, game: &dyn AnyGame) -> Result<Vec<Act>> {
-        let rests = self.used.0 == tick.0 / WINDOW && self.used.1 > TEXT;
+        let mut rests = self.used.0 == tick.0 / WINDOW && self.used.1 > self.share.text;
+        let is_new = self.running.as_ref().is_some_and(Running::starts_anew);
+        rests |= is_new && !self.share.may_start(self.turn, tick.0);
         self.open = !self.is_off() && !rests;
         self.failed = false;
         let (Some(program), Some(running), true) = (&self.program, &mut self.running, self.open) else {
@@ -461,7 +537,7 @@ impl One {
         let reads = match self.pending.take() {
             Some(pending) => Ok(Some(pending)),
             None if tick.0.is_multiple_of(program.every.into()) => {
-                gather(&program.rights.reads, place, game, self.parts).map(Some)
+                gather(&program.rights.reads, place, game, &self.share).map(Some)
             }
             None => Ok(None),
         };
@@ -469,7 +545,7 @@ impl One {
             Ok(Some(reads)) => reads,
             Ok(None) => {
                 // It may be asked, and that has a budget for each tick.
-                let ready = if program.rights.answers_any() { running.skip_tick() } else { Ok(()) };
+                let ready = if is_new || program.rights.answers_any() { running.skip_tick() } else { Ok(()) };
                 self.failed = ready.is_err();
                 self.open = !running.disabled();
                 return ready.map(|()| Vec::new());
@@ -501,9 +577,9 @@ impl One {
             self.used = (window, 0);
         }
         self.used.1 = self.used.1.saturating_add(size);
-        let fits = self.used.1 <= TEXT;
+        let fits = self.used.1 <= self.share.text;
         if !fits {
-            (self.used.1, self.failed) = (TEXT + 1, true);
+            (self.used.1, self.failed) = (self.share.text + 1, true);
         }
         fits
     }
@@ -569,7 +645,7 @@ impl One {
         for all in [Some(&mut reads), pending.as_mut()].into_iter().flatten() {
             all.retain(|path, _| program.rights.may_read(path));
         }
-        let limits = Limits { fuel: self.fuel, ..Limits::default() };
+        let limits = self.share.limits;
         let settings = Value::Object(program.settings.clone());
         let module = match &self.module {
             Some(module) => module.clone(),

@@ -24,6 +24,7 @@ pub(crate) mod record;
 mod rights;
 mod runner;
 mod saves;
+mod share;
 mod tables;
 
 #[cfg(all(test, not(feature = "packaged")))]

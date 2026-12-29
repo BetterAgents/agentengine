@@ -74,7 +74,7 @@ impl Live for Helper {
         }
         acts
     }
-    fn answers(&self, name: &str) -> bool {
+    fn answers(&mut self, name: &str) -> bool {
         name == "damage"
     }
     fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
@@ -415,7 +415,7 @@ impl Live for Large {
         self.tick = tick.0.min(self.last);
         Vec::new()
     }
-    fn answers(&self, _: &str) -> bool {
+    fn answers(&mut self, _: &str) -> bool {
         false
     }
     fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
@@ -555,7 +555,7 @@ impl Live for Wrong {
             (7, Act::Tell("nobody has this number".into())),
         ]
     }
-    fn answers(&self, _: &str) -> bool {
+    fn answers(&mut self, _: &str) -> bool {
         true
     }
     fn answer(&mut self, _: Tick, _: &str, _: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
@@ -589,7 +589,7 @@ impl Live for Loud {
         let write = Act::Write { path, value: json!(1) };
         vec![(0, write.clone()), (0, write), (1, Act::Tell(format!("\u{1b}[31mred{}", "é".repeat(5000))))]
     }
-    fn answers(&self, _: &str) -> bool {
+    fn answers(&mut self, _: &str) -> bool {
         false
     }
     fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
@@ -689,7 +689,7 @@ impl Live for Shift {
         self.now = self.on.contains(&tick.0);
         Vec::new()
     }
-    fn answers(&self, name: &str) -> bool {
+    fn answers(&mut self, name: &str) -> bool {
         self.now && name == "damage"
     }
     fn answer(&mut self, _: Tick, _: &str, _: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {
@@ -851,7 +851,7 @@ impl Live for Pair {
         acts.extend(self.sends.iter().map(|command| (1, Act::Send(command.clone()))));
         acts
     }
-    fn answers(&self, name: &str) -> bool {
+    fn answers(&mut self, name: &str) -> bool {
         name == "more"
     }
     fn answer(&mut self, _: Tick, _: &str, asked: &Value, _: &dyn Fn(&Value) -> Result<()>) -> Value {

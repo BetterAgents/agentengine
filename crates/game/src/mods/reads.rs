@@ -1,27 +1,33 @@
 //! What a mod sees of the state: the values at the paths that it may read.
-use super::rights::world_at;
+use super::rights::{Site, world_at};
+use super::share::Share;
 use crate::any::AnyGame;
 use agentengine_core::{Fault, Result};
-use agentengine_mods::pack::MAX_READS;
 use agentengine_reflect::{Map, Reflect, Value, find_within, fits};
 use agentengine_world::World;
 
-/// So many bytes of values at most. More would not reach the mod in one piece.
-const LARGEST: usize = 1 << 20;
+/// A path of so many bytes takes as long as one part of the state, also if there is nothing.
+const PATH: usize = 16;
 
 /// Where the world of a game is. A game can have it in another place later, or not at all for a while.
 #[derive(Default)]
-pub(super) struct Place(Option<Vec<String>>);
+pub(super) struct Place(Site);
 
 impl Place {
     pub fn follow(&mut self, game: &dyn AnyGame) {
-        let is_there = self.0.as_deref().is_some_and(|keys| at(game, keys, &mut |_| ()));
+        let (own, mut is_there) = (game.world(), false);
+        if let Some(keys) = self.0.keys() {
+            at(game, keys, &mut |world| is_there = own.is_none_or(|own| std::ptr::eq(world, own)));
+        }
         if !is_there {
             self.0 = world_at(game);
         }
     }
+    pub fn site(&self) -> &Site {
+        &self.0
+    }
     pub fn keys(&self) -> Option<&[String]> {
-        self.0.as_deref()
+        self.0.keys()
     }
 }
 
@@ -42,6 +48,8 @@ struct Found {
     size: usize,
     /// So many parts of the state may still be looked at.
     left: usize,
+    /// So many bytes have place.
+    room: usize,
 }
 
 impl Found {
@@ -50,7 +58,7 @@ impl Found {
         self.all.insert(path, value);
     }
     fn is_full(&self) -> bool {
-        self.left == 0 || self.all.len() > MAX_READS || self.size > LARGEST
+        self.left == 0 || self.size > self.room
     }
     /// What is at this path below `item`. What a right names can be away for a while, such as an entity.
     fn look(&mut self, item: &dyn Reflect, path: &str, before: &str) {
@@ -71,19 +79,20 @@ fn size(value: &Value) -> usize {
     }
 }
 
-/// Everything at these paths that is there now, each by its own path. It ends after `most` parts of the state.
-pub(super) fn gather(paths: &[String], place: &Place, game: &dyn AnyGame, most: usize) -> Result<Map<String, Value>> {
-    let mut found = Found { left: most, ..Found::default() };
+/// Everything at these paths that is there now, each by its own path, or a fault if that is more than its share.
+pub(super) fn gather(paths: &[String], place: &Place, game: &dyn AnyGame, share: &Share) -> Result<Map<String, Value>> {
+    let mut found = Found { left: share.parts, room: share.bytes, ..Found::default() };
     for path in paths {
+        found.left = found.left.saturating_sub(1 + path.len() / PATH);
         if !of_components(path, place, game, &mut found) {
             found.look(game, path, "");
         }
         if found.is_full() {
             let fix = "narrow `reads` in its mod.toml, or read what the game has counted already";
             let cause = if found.left == 0 {
-                format!("what it reads is among more than {most} parts of the state")
+                format!("what it reads is among more than {} parts of the state", share.parts)
             } else {
-                format!("it reads more than {MAX_READS} values or 1 MB in a tick")
+                format!("it reads more than {} KB in a tick", share.bytes >> 10)
             };
             return Err(Fault::new(cause).fix(fix));
         }

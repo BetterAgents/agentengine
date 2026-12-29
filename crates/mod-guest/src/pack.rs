@@ -19,7 +19,8 @@ pub const MAX_KEEP: usize = 64 * 1024;
 pub const MAX_READS: usize = 10_000;
 /// Total calls in one host tick: 1,024 questions, a Tick and any recovery Begin. The last Keep does not count.
 pub const MAX_CALLS: usize = 1026;
-const MAX_NODES: usize = 65_536;
+/// Maximum values and keys in one packet.
+pub const MAX_NODES: usize = 65_536;
 const MAX_DEPTH: usize = 64;
 const DICTIONARY: usize = 16_384;
 const SHORT: usize = 128;
@@ -51,6 +52,7 @@ impl std::error::Error for Error {}
 
 const TOO_BIG: Error = Error("a packed value or its expanded text exceeds 1 MiB");
 const TOO_MANY: Error = Error("more than 65536 values and keys in a packet");
+const TOO_MANY_LEFT: Error = Error("more values and keys than are left for this tick");
 const SHORT_PACKET: Error = Error("a packed value ends too soon");
 
 /// Pack a self-contained value, for instance a save.
@@ -336,21 +338,29 @@ pub struct Decoder {
 impl Decoder {
     /// Read one message. Reject trailing bytes and leave the dictionary untouched on error.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<Value, Error> {
+        self.decode_within(bytes, &mut MAX_NODES.clone())
+    }
+
+    /// Like [`Self::decode`]. Each value and key takes one from `left`, and a message with more is an error.
+    pub fn decode_within(&mut self, bytes: &[u8], left: &mut usize) -> Result<Value, Error> {
         if bytes.len() > MAX_BYTES {
             return Err(TOO_BIG);
         }
         let before = self.texts.len();
         let mut reader = Reader { bytes, texts: &mut self.texts, budget: Budget::new() };
+        let most = MAX_NODES.min(*left);
+        reader.budget.nodes = most;
         let result = reader.value(0).and_then(|value| {
             if !reader.bytes.is_empty() {
                 return Err(Error("unexpected bytes after a packed value"));
             }
             Ok(value)
         });
+        *left -= most - reader.budget.nodes;
         if result.is_err() {
             self.texts.truncate(before);
         }
-        result
+        result.map_err(|error| if error == TOO_MANY && most < MAX_NODES { TOO_MANY_LEFT } else { error })
     }
 }
 

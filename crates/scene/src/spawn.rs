@@ -5,7 +5,7 @@ use crate::layers::is_copy_of;
 use crate::links::{Link, Target, replace_entities};
 use crate::{Scenes, one};
 use agentengine_core::{Fault, Result, Vec2, Vec3};
-use agentengine_reflect::{Component, Reader, Reflect, Value};
+use agentengine_reflect::{Component, Reader, Reflect, Value, weigh};
 use agentengine_world::{Entity, Transform, Transform2, Types, World};
 use std::borrow::Cow;
 
@@ -112,9 +112,15 @@ impl Scenes {
     }
 
     /// How many entities [`spawn`](Self::spawn) makes of a prefab. `None` if there is none of this name, or if it has a
-    /// mistake.
-    pub fn entities_of(&self, types: &Types, prefab: &str) -> Option<usize> {
-        Some(self.template(types, &Kind::Prefab.path(prefab)).ok()?.pieces.len())
+    /// mistake. Each part of their components takes one from `left`, down to 0.
+    pub fn entities_of(&self, types: &Types, prefab: &str, left: &mut usize) -> Option<usize> {
+        let template = self.template(types, &Kind::Prefab.path(prefab)).ok()?;
+        for component in template.pieces.iter().flat_map(|piece| &piece.components) {
+            if *left > 0 {
+                weigh(component.item(), "", left);
+            }
+        }
+        Some(template.pieces.len())
     }
 
     /// Add one prefab to a world. With an empty name it has none, which is best for bullets and
