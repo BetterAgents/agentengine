@@ -397,6 +397,7 @@ impl Now {
                 let mut batch = Vec::new();
                 visit(&mut |sound, _, _| batch.push(sound.clone()));
                 paths.work(&ask, &rooms, batch.iter(), 1.);
+                paths.remember_loops(world);
                 paths.measured = if hearing.measure && ask.remaining() >= if ask.flat { 8 } else { 13 } {
                     around.measure_with(&ask)
                 } else {

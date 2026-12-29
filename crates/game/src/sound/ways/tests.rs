@@ -363,6 +363,31 @@ fn a_sliding_panel_moves_the_way_into_the_clear_part_of_the_opening() {
 }
 
 #[test]
+fn eight_rays_follow_a_moving_shutter_on_every_picture() {
+    let (mut world, mut physics) = door(true);
+    let panel = box_at(&mut world, Vec3::new(0.3, 1.5, 0.), Vec3::new(1.2, 3., 0.6));
+    let mut paths = Paths::default();
+    for x in [0.3, 0.5, 0.3, 0.5] {
+        world.get_mut::<Transform>(panel).unwrap().position.x = x;
+        physics.sync(&mut world);
+        let calls = Cell::new(0);
+        let walls = |a, b, flat| {
+            calls.set(calls.get() + 1);
+            physics.wall_between(a, b, flat)
+        };
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+        around.usual.as_mut().unwrap().rays = 8;
+        let (route, _, rays) = hear(&mut paths, &around, &Sound::new("bell", SOURCE), 1.);
+        assert_eq!(rays, calls.get());
+        assert!(rays <= 8);
+        let route = route.expect("one straight line, five probes and two approaches fit");
+        assert_eq!(route.via[0], world.find("door"));
+        assert_eq!(route.open, if x < 0.4 { 0.2 } else { 0.4 });
+        assert!(route.points()[1].x < x - 0.6);
+    }
+}
+
+#[test]
 fn a_neighbor_behind_a_second_wall_cannot_send_an_echo() {
     let (mut world, mut physics) = door(true);
     let partition = box_at(&mut world, Vec3::new(0., 1.5, 2.), Vec3::new(40., 15., 0.6));
@@ -394,6 +419,40 @@ fn a_changed_collider_invalidates_a_gap_even_when_the_straight_ray_hits_the_same
     world.despawn(panel);
     physics.sync(&mut world);
     assert!(here(&mut paths, &world, &physics, 3., 1.).0.is_some());
+}
+
+#[test]
+fn moving_a_follower_can_put_a_stationary_post_across_the_last_gap_leg() {
+    let (mut world, mut physics) = door(false);
+    let from = ear(3.);
+    let moved = SOURCE - Vec3::RIGHT * 0.24;
+    let out = here(&mut Paths::default(), &world, &physics, 3., 1.).0.unwrap().points()[2];
+    // The post stays here for the entire walk. Only the endpoint changes.
+    box_at(&mut world, out.lerp(moved, 0.8), Vec3::new(0.04, 3., 0.04));
+    physics.sync(&mut world);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    assert_eq!(walls(from, SOURCE, false).unwrap().entity, walls(from, moved, false).unwrap().entity);
+    let by = Some(world.spawn("bell"));
+    let mut paths = Paths::default();
+    let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(from)) };
+    let sound = |at: Vec3| Sound { by, follows: true, ..Sound::new("bell", at) };
+    let initial = hear(&mut paths, &around, &sound(SOURCE), 1.).0.unwrap();
+    let exit = initial.points()[2];
+    assert!(walls(exit, SOURCE, false).is_none());
+    assert!(walls(exit, moved, false).is_some());
+    let (near, _, rays) = hear(&mut paths, &around, &sound(SOURCE + Vec3::RIGHT * 0.1), 1.);
+    assert_eq!(&near.unwrap().points()[1..3], &initial.points()[1..3]);
+    assert_eq!(rays, 1, "a clear last leg keeps the refined edge and needs only the straight query");
+    for budget in [1, 2, 160, 160] {
+        around.usual.as_mut().unwrap().rays = budget;
+        let (route, _, rays) = hear(&mut paths, &around, &sound(moved), 1.);
+        assert!(rays <= budget);
+        if let Some(route) = route {
+            let line = route.points();
+            assert!(walls(line[line.len() - 2], moved, false).is_none(), "stale clearance, {route:?}");
+        }
+    }
+    assert!(hear(&mut paths, &around, &sound(SOURCE), 1.).0.is_some(), "a step back clears the post");
 }
 
 #[test]
@@ -579,18 +638,27 @@ fn a_closed_middle_door_keeps_its_turn_at_the_probes() {
 }
 
 #[test]
-fn the_third_closed_entrance_is_still_measured_when_the_source_is_two_rooms_away() {
+fn the_third_entrance_stays_reachable_beyond_a_shared_doorway() {
     use agentengine_reflect::Wall;
     let mut world = World::new();
     let sound = Vec3::new(0., 1.5, -6.);
+    let farther = Vec3::new(0., 1.5, -10.);
+    let beyond = Vec3::new(0., 1.5, -14.);
     room(&mut world, "middle", Vec3::new(0., 1.5, -2.), Vec3::new(20., 3., 4.));
     room(&mut world, "end", sound, Vec3::new(20., 3., 4.));
+    room(&mut world, "annex", farther, Vec3::new(20., 3., 4.));
+    room(&mut world, "back", beyond, Vec3::new(20., 3., 4.));
     opening(&mut world, "first", Vec3::ZERO, &[]);
     opening(&mut world, "second", Vec3::new(-2., 0., 0.), &[]);
     let third = opening(&mut world, "third", Vec3::new(5., 0., 0.), &[]);
     let last = opening(&mut world, "last", Vec3::new(0., 0., -4.), &[]);
+    let extra = opening(&mut world, "extra", Vec3::new(0., 0., -8.), &[]);
+    opening(&mut world, "blind", Vec3::new(0., 0., -12.), &[]);
+    let exit = opening(&mut world, "exit", Vec3::new(5., 0., -12.), &[]);
     // This partition blocks just the approaches to the first two entrances.
     box_at(&mut world, Vec3::new(-0.5, 1.5, 2.), Vec3::new(3.5, 3., 0.3));
+    // Beyond the two shared doors only the second exit can reach the source.
+    box_at(&mut world, Vec3::new(0., 1.5, -13.), Vec3::new(2.4, 3., 0.3));
     let mut physics = Physics::new();
     physics.sync(&mut world);
     let shut = Cell::new(true);
@@ -606,7 +674,7 @@ fn the_third_closed_entrance_is_still_measured_when_the_source_is_two_rooms_away
     };
     let around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
     let mut doors = Doors::default();
-    let mut ask = |picture, changed| {
+    let mut ask = |picture, changed, sound| {
         let spent = Cell::new(0);
         let rays = Rays::limited(&around, &spent, 64);
         doors.refresh(&rays, &around.rooms());
@@ -621,18 +689,25 @@ fn the_third_closed_entrance_is_still_measured_when_the_source_is_two_rooms_away
         route
     };
     for picture in 1..=5 {
-        assert!(ask(picture, false).is_none());
+        assert!(ask(picture, false, sound).is_none());
     }
     shut.set(false);
-    let route = (6..=10).find_map(|picture| ask(picture, false)).expect("the far entrance opened");
+    let route = (6..=10).find_map(|picture| ask(picture, false, sound)).expect("the far entrance opened");
     assert_eq!(route.via, [Some(third), Some(last), None, None]);
     middle.set(true);
-    assert!(ask(11, true).is_none(), "a wall between two doors blocks the whole chain");
+    assert!(ask(11, true, sound).is_none(), "a wall between two doors blocks the whole chain");
     partition.set(true);
     for picture in 12..=15 {
-        let route = ask(picture, picture == 12).expect("two open but unreachable entrances do not exclude the third");
+        let route =
+            ask(picture, picture == 12, sound).expect("two open but unreachable entrances do not exclude the third");
         assert_eq!(route.via, [Some(third), Some(last), None, None]);
     }
+    for picture in 16..=19 {
+        let route = ask(picture, picture == 16, farther).expect("the first two approaches are still blocked");
+        assert_eq!(route.via, [Some(third), Some(last), Some(extra), None]);
+    }
+    let route = (20..=24).find_map(|picture| ask(picture, picture == 20, beyond)).expect("third entrance, second exit");
+    assert_eq!(route.via, [Some(third), Some(last), Some(extra), Some(exit)]);
 }
 
 #[test]
@@ -658,6 +733,45 @@ fn faults_name_the_mark_the_closest_room_and_the_orientation() {
     assert!(faults(&world)[0].fix.contains("local X"));
     world.get_mut::<Opening>(mark).unwrap().size.x = f32::NAN;
     assert!(faults(&world)[0].cause.contains("size"));
+}
+
+#[test]
+fn headless_inspect_follows_a_reparented_loop_in_the_same_tick() {
+    let (mut world, physics) = door(true);
+    let bell = world.spawn("bell");
+    world.with(bell, Transform::at(SOURCE)).with(bell, SoundSource::new("click"));
+    let near = world.spawn("near");
+    world.with(near, Transform::at(Vec3::new(0., 0., 7.)));
+    let distant = world.spawn("distant");
+    world.with(distant, Transform::at(Vec3::new(0., 0., -60.)));
+    let folder = tempfile::tempdir().unwrap();
+    let library = crate::library::Library::new(folder.path().to_owned());
+    let calls = Cell::new(0);
+    let walls = |a, b, flat| {
+        calls.set(calls.get() + 1);
+        physics.wall_between(a, b, flat)
+    };
+    let now = Now::default();
+    let inspect = |world: &World| {
+        let around = Around { game: Some(&physics), walls: &walls, ..scene(world, space(ear(3.))) };
+        now.list(&around, Tick(1), &library, [1.; 4], 1).remove(0)
+    };
+    let versions = (world.version::<Transform>(), world.version::<SoundSource>());
+    assert_eq!(inspect(&world)["via"], "door");
+    for parent in [Some(near), Some(distant), None, Some(near), None] {
+        world.attach(bell, parent).unwrap();
+        assert_eq!(versions, (world.version::<Transform>(), world.version::<SoundSource>()));
+        let row = inspect(&world);
+        assert!(row.get("pending").is_none(), "{row}");
+        assert_eq!(row.get("via").is_some(), parent.is_none());
+        assert_eq!(row["loud"].as_f64().unwrap() == 0., parent == Some(distant));
+        if parent == Some(near) {
+            assert_eq!(row["distance"], 3.16);
+        }
+        let spent = calls.get();
+        assert_eq!(row, inspect(&world));
+        assert_eq!(calls.get(), spent, "a second read of the same pose spent more rays");
+    }
 }
 
 #[test]

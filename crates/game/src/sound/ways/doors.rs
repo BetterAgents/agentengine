@@ -8,7 +8,7 @@ use agentengine_core::{Aabb, Fault, Transform3D, Vec3};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 
 /// The room graph and the most recent complete probes of its openings.
 #[derive(Default)]
@@ -17,7 +17,10 @@ pub struct Doors {
     marks: Vec<Mark>,
     doors: Vec<Door>,
     edges: Vec<Vec<usize>>,
-    ways: Vec<Vec<Chain>>,
+    ways: Vec<Ways>,
+    /// Other prefixes reaching the same doorway from the same side. Keep
+    /// them once, without multiplying every later branch of the graph.
+    later: HashMap<(usize, usize), Vec<Chain>>,
     metre: f32,
     flat: bool,
     physics: bool,
@@ -35,6 +38,14 @@ struct Room {
     inverse: Transform3D,
     half: Vec3,
     volume: f32,
+}
+
+#[derive(Clone, Default)]
+struct Ways {
+    chains: Vec<Chain>,
+    /// The apertures for this destination, including deferred approaches.
+    /// All voices in the room share the same list.
+    probes: Vec<usize>,
 }
 
 struct Mark {
@@ -93,6 +104,7 @@ impl Legs {
 }
 
 /// The centre and two half-edges. In the plane a mark is a single segment.
+#[derive(PartialEq)]
 struct Rectangle {
     center: Vec3,
     x: Vec3,
@@ -100,7 +112,7 @@ struct Rectangle {
     normal: Vec3,
 }
 
-#[derive(Clone, Copy, Default, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 struct Chain {
     count: usize,
     doors: [usize; BENDS],
@@ -109,6 +121,23 @@ struct Chain {
 impl Chain {
     fn steps(&self) -> &[usize] {
         &self.doors[..self.count]
+    }
+
+    /// Join to a known continuation only if it still fits and visits no
+    /// room from the new prefix twice.
+    fn then(mut self, doors: &[Door], mut room: usize, rest: &[usize]) -> Option<Self> {
+        if self.count + rest.len() > BENDS {
+            return None;
+        }
+        for &index in rest {
+            room = doors[index].other(room);
+            if self.steps().iter().any(|&i| doors[i].rooms.contains(&room)) {
+                return None;
+            }
+            self.doors[self.count] = index;
+            self.count += 1;
+        }
+        Some(self)
     }
 }
 
@@ -152,15 +181,17 @@ impl Doors {
         std::mem::take(&mut self.faults)
     }
 
+    pub(super) fn same_space(&self, ask: &Rays) -> bool {
+        self.metre == ask.metre && self.flat == ask.flat && self.physics == ask.physics
+    }
+
     /// Compare actual poses, including parents. A moving source can change the
     /// world's transform version every picture without moving any openings.
     pub(super) fn matches(&self, ask: &Rays, rooms: &[Box3]) -> bool {
         let world = ask.around.world;
         let flat = ask.flat;
         let name = |entity| world.and_then(|world| world.name(entity)).unwrap_or("");
-        self.metre == ask.metre
-            && self.flat == flat
-            && self.physics == ask.physics
+        self.same_space(ask)
             && boxes(rooms, flat)
                 .map(|(r, h)| (r.entity, name(r.entity), r.inverse, h))
                 .eq(self.rooms.iter().map(|r| (r.entity, r.name.as_str(), r.inverse, r.half)))
@@ -180,6 +211,16 @@ impl Doors {
         let world = ask.around.world;
         let flat = ask.flat;
         let name = |entity| world.and_then(|world| world.name(entity)).unwrap_or("");
+        // A moving mark changes the graph, but leaves all the other probe
+        // sets (including unfinished ones) and the exact leg checks valid.
+        let next = self.doors.get(self.next).map(|door| door.entity);
+        let mut saved = if ask.physics && self.same_space(ask) {
+            self.doors.drain(..).map(|door| (door.entity, door)).collect::<HashMap<_, _>>()
+        } else {
+            self.doors.clear();
+            self.legs.seen.clear();
+            HashMap::new()
+        };
         self.metre = ask.metre;
         self.flat = flat;
         self.physics = ask.physics;
@@ -199,21 +240,30 @@ impl Doors {
             .map(|(entity, at, opening)| Mark { entity, at, name: name(entity).to_owned(), opening: opening.clone() })
             .collect();
         self.edges = vec![Vec::new(); self.rooms.len() + 1];
-        self.ways = vec![Vec::new(); self.edges.len()];
-        self.doors.clear();
-        self.legs.seen.clear();
+        self.ways = vec![Ways::default(); self.edges.len()];
+        self.later.clear();
         self.faults.clear();
-        self.next = 0;
         for mark in &self.marks {
             match self.door(mark) {
                 Err(fault) => self.faults.push(fault),
-                Ok(door) => {
+                Ok(mut door) => {
+                    if let Some(old) = saved.remove(&door.entity)
+                        && door.shape == old.shape
+                    {
+                        door = Door { rooms: door.rooms, wanted: false, ..old };
+                    }
+                    if Some(door.entity) == next {
+                        self.next = self.doors.len();
+                    }
                     for room in door.rooms {
                         self.edges[room].push(self.doors.len());
                     }
                     self.doors.push(door);
                 }
             }
+        }
+        if self.next >= self.doors.len() {
+            self.next = 0;
         }
         true
     }
@@ -294,12 +344,13 @@ impl Doors {
         area
     }
 
-    /// Dijkstra, with two prefixes per incoming doorway in each direction.
-    /// The two closest entrances to a room may both have blocked approaches.
-    /// Keep the others until the legs have been tested for this source.
+    /// Dijkstra. Expand the first two prefixes through each directed doorway
+    /// now, and resume the others if a complete way fails its checks.
     pub(super) fn start(&mut self, ear: Vec3, range: f32, echo: bool) {
+        self.later.clear();
         for ways in &mut self.ways {
-            ways.clear();
+            ways.chains.clear();
+            ways.probes.clear();
         }
         let origin = self.room(ear);
         for door in &mut self.doors {
@@ -320,6 +371,7 @@ impl Doors {
                 let door = &self.doors[i];
                 let visits = &mut seen[i][usize::from(door.rooms[1] == room)];
                 if *visits >= 2 {
+                    self.later.entry((i, room)).or_default().push(path);
                     continue;
                 }
                 *visits += 1;
@@ -340,7 +392,7 @@ impl Doors {
                 if !door.shape.in_range(ear, range * self.metre) {
                     continue;
                 }
-                self.ways[next].push(chain);
+                self.ways[next].chains.push(chain);
                 // A closed link still needs a turn at the probes, even in the
                 // middle of a longer way. Reach it after the open prefixes.
                 queue.push(Reverse((closed || door.open == Some(0.), length.to_bits(), next, chain)));
@@ -351,17 +403,33 @@ impl Doors {
     /// Mark the entire chain for the shared probes, including a door now closed.
     pub(super) fn want(&mut self, sound: Vec3) -> bool {
         let room = self.room(sound);
-        let ways = &self.ways[room];
-        for chain in ways {
-            for &index in chain.steps() {
-                self.doors[index].wanted = true;
+        let ways = &mut self.ways[room];
+        if !ways.probes.is_empty() {
+            return true;
+        }
+        let mut pending = Vec::new();
+        let mut seen = HashSet::new();
+        let mut first = ways.chains.iter().map(|way| (room, way));
+        while let Some((mut end, way)) = first.next().or_else(|| pending.pop()) {
+            for &index in way.steps().iter().rev() {
+                let door = &mut self.doors[index];
+                door.wanted = true;
+                ways.probes.push(index);
+                // A deferred prefix needs its probes before the approach
+                // checks, just like the first two through this doorway.
+                if let Some(more) = self.later.get(&(index, end))
+                    && seen.insert((index, end))
+                {
+                    pending.extend(more.iter().map(|way| (end, way)));
+                }
+                end = door.other(end);
             }
         }
-        !ways.is_empty()
+        !ways.probes.is_empty()
     }
 
     pub(super) fn measured(&self, sound: Vec3) -> bool {
-        self.ways[self.room(sound)].iter().all(|way| way.steps().iter().all(|&i| self.doors[i].open.is_some()))
+        self.ways[self.room(sound)].probes.iter().all(|&i| self.doors[i].open.is_some())
     }
 
     /// Leave room for the legs leading to and from openings, and for unmarked
@@ -369,14 +437,16 @@ impl Doors {
     pub(super) fn allowance(&self, left: u32, picture: u64) -> u32 {
         let mut wanted = self.doors.iter().filter(|door| door.wanted);
         let need = wanted.clone().count() as u32 * 5;
-        if need + 3 <= left {
+        // A moving shutter can invalidate a partial set on every picture.
+        // A measured point needs only its two approaches after the five probes.
+        if need + 2 <= left {
             return need;
         }
         if left <= 2 {
             let first = wanted.any(|door| door.open.is_none());
             return if first || picture.is_multiple_of(8) { left } else { 0 };
         }
-        (left / 4).max(1).min(need)
+        (left / 4).max(if left >= 7 { 5 } else { 1 }).min(need)
     }
 
     /// A moving shutter or a crate covering the mark takes precedence over
@@ -559,18 +629,61 @@ impl Doors {
         route.via = ideal.via;
         Some(route)
     }
+
+    /// Try the deferred approaches with this continuation. Two ways may
+    /// share several doors before they split, so compare the whole suffix.
+    /// On a retry only the newly attached prefix needs expanding. This
+    /// visits each suffix of each original Dijkstra prefix at most once.
+    fn resume(
+        &self,
+        mut room: usize,
+        way: &Chain,
+        prefix: usize,
+        seen: &mut HashSet<Chain>,
+        pending: &mut VecDeque<(Chain, usize)>,
+    ) {
+        let mut suffix = Chain::default();
+        for (pos, &index) in way.steps().iter().enumerate().rev() {
+            if pos < prefix {
+                suffix.doors[suffix.count] = index;
+                suffix.count += 1;
+                if suffix.count > 1
+                    && let Some(more) = self.later.get(&(index, room))
+                    && seen.insert(suffix)
+                {
+                    let rest = &way.steps()[pos + 1..];
+                    pending.extend(
+                        more.iter().filter_map(|other| Some((other.then(&self.doors, room, rest)?, other.count))),
+                    );
+                }
+            }
+            room = self.doors[index].other(room);
+        }
+    }
 }
 
 impl Finder for Doors {
     fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
         let mut best: [Option<Route>; 2] = [None, None];
-        for chain in self.ways.get(self.room(sound))? {
-            let Some(mut route) = self.tighten(chain, ear, sound).filter(|way| way.length <= range) else { continue };
+        let room = self.room(sound);
+        let mut first = self.ways.get(room)?.chains.iter().map(|way| (*way, way.count));
+        let mut pending = VecDeque::new();
+        let mut seen = HashSet::new();
+        while let Some((chain, prefix)) = first.next().or_else(|| pending.pop_front()) {
+            let ideal = self.tighten(&chain, ear, sound).filter(|way| way.length <= range);
+            let checked = if self.physics {
+                ideal.and_then(|way| Self::checked(&self.doors, &mut self.legs, &chain, ask, way))
+            } else {
+                ideal
+            };
+            let Some(mut route) = checked.filter(|way| way.length <= range) else {
+                if !self.later.is_empty() {
+                    self.resume(room, &chain, prefix, &mut seen, &mut pending);
+                }
+                continue;
+            };
             if self.physics {
-                let checked = Self::checked(&self.doors, &mut self.legs, chain, ask, route);
-                let Some(way) = checked.filter(|way| way.length <= range) else { continue };
                 self.doors[chain.doors[0]].audible = Some(ear);
-                route = way;
             }
             for slot in &mut best {
                 if slot.is_none_or(|old| (route.loss[0], route.length) < (old.loss[0], old.length)) {

@@ -423,6 +423,50 @@ fn a_sound_that_goes_on_follows_its_entity() {
     assert_eq!((listen(&mut stage), stage.speaker.going.len()), ([0.; 2], 0));
 }
 
+#[cfg(feature = "physics-flat")]
+#[test]
+fn zooming_a_flat_camera_changes_the_mixed_range_without_restarting_the_loop() {
+    use agentengine_core::Vec2;
+    use agentengine_physics::{Collider2, Physics2};
+    use agentengine_world::Transform2;
+    let mut stage = Stage::new();
+    stage.file("tone.wav", wav(RATE, &tone(2., 240., 0.5)));
+    let bell = stage.world.spawn("bell");
+    stage.world.with(bell, Transform2::at(Vec2::new(8., 0.))).with(bell, SoundSource::new("tone.wav"));
+    let wall = stage.world.spawn("wall");
+    stage.world.with(wall, Transform2::at(Vec2::new(4., 0.))).with(wall, Collider2::rect(Vec2::new(0.6, 40.)));
+    let mut physics = Physics2::with_unit(1.);
+    physics.sync(&mut stage.world);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let mut position = 0.;
+    for height in [12., 4., 12.] {
+        let around = Around {
+            world: Some(&stage.world),
+            ear: Ear::Flat { center: Vec2::ZERO, height },
+            walls: &walls,
+            hits: &|_, _, _, _| None,
+            motion: None,
+            game: Some(&physics),
+            now: Some(&stage.now),
+            usual: Some(Hearing { doors: true, measure: false, ..Hearing::default() }),
+        };
+        stage.room.frames.clear();
+        for _ in 0..24 {
+            stage.speaker.listen(&around, &stage.wanted, &stage.library, 1. / 60.);
+            stage.room.advance(PICTURE);
+        }
+        let row = &stage.now.list(&around, Tick(1), &stage.library, [1.; 4], 1)[0];
+        let heard = loud(&stage.room.frames[20 * PICTURE..]);
+        assert_eq!(row["loud"].as_f64().unwrap() > 0., height == 12., "{row}");
+        assert_eq!(row.get("muffled").is_some(), height == 12., "{row}");
+        assert_eq!(heard > 1e-5, height == 12., "height {height}, rms {heard}");
+        assert_eq!(stage.speaker.going.len(), 1);
+        let now = stage.speaker.going[0].play.position().unwrap();
+        assert!(now > position + 0.35, "loop restarted or paused at {position} s");
+        position = now;
+    }
+}
+
 /// One file is enough for any sound of the engine, and several take turns.
 #[test]
 fn a_file_takes_the_place_of_a_sound_of_the_engine() {
@@ -566,8 +610,18 @@ fn sixty_four_sounds_share_thirty_doors_from_the_first_picture() {
 
 #[test]
 fn walking_every_picture_leaves_time_for_every_source_and_door() {
+    check_house(false);
+}
+
+#[test]
+fn moving_one_opening_every_picture_keeps_the_other_doors_in_rotation() {
+    check_house(true);
+}
+
+fn check_house(move_door: bool) {
     for budget in [160, 64] {
         let mut stage = house();
+        let door = stage.world.first::<crate::Opening>().unwrap().0;
         let listener = stage.at(0., 1.5, 4.);
         stage.world.with(listener, Collider::ball(0.5).sensor());
         let sky = stage.world.find("courtyard").unwrap();
@@ -577,9 +631,14 @@ fn walking_every_picture_leaves_time_for_every_source_and_door() {
         let mut heard = std::collections::BTreeSet::new();
         let mut doors = std::collections::BTreeSet::new();
         for frame in 0..48 {
-            // Both the camera and an actual entity move, without moving a wall.
-            stage.ear.x = ((frame % 20) as f32 - 10.).abs() * 0.02 - 0.1;
-            stage.world.get_mut::<Transform>(listener).unwrap().position = stage.ear;
+            if move_door {
+                stage.world.get_mut::<Transform>(door).unwrap().position.y = (frame % 2) as f32 * 0.02;
+            }
+            if !move_door || frame >= 24 {
+                // Both the camera and an actual entity move, without moving a wall.
+                stage.ear.x = ((frame % 20) as f32 - 10.).abs() * 0.02 - 0.1;
+                stage.world.get_mut::<Transform>(listener).unwrap().position = stage.ear;
+            }
             stage.physics.sync(&mut stage.world);
             let (rays, straight) = house_picture(&mut stage, vec![]);
             assert!(rays <= budget, "{rays} rays with a budget of {budget}");

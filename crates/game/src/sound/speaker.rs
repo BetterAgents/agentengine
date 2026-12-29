@@ -500,7 +500,15 @@ impl Speaker {
         let going = self.going.iter().map(|one| (&one.play, &one.sound));
         for (play, sound) in short.chain(going) {
             let (air, _) = self.space.arrival(around, rooms, sound, 0., paths.get(sound));
-            play.set_air(air);
+            // A zoom changes the falloff even for a stationary source. Fixed
+            // cues sharing a file also share their player ID, but not this play.
+            if matches!(around.ear, Ear::Flat { .. })
+                && let Some(spatial) = around.ear.spatial(sound)
+            {
+                play.set_air_with_falloff(air, spatial);
+            } else {
+                play.set_air(air);
+            }
         }
         for start in &mut self.starting {
             let track = paths.get(&start.sound);

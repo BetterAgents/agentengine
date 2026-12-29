@@ -5,6 +5,7 @@ use super::{Doors, Finder, Route};
 use crate::game::{Place, Sound};
 use crate::sound::far::Mesh;
 use crate::sound::gaps::Gaps;
+use crate::sound::now::place_of;
 use crate::sound::rays::Rays;
 use crate::sound::space::{ABOVE, ASIDE, Box3, Measured, solid};
 use crate::sound::{Around, Ear, EchoMode, Hearing, SoundSource};
@@ -33,6 +34,7 @@ pub struct Paths {
     pub(in crate::sound) hearing: Option<Hearing>,
     sources: u64,
     poses: u64,
+    preview: Vec<(Entity, Place)>,
     obstacles: Obstacles,
     layout: u64,
     pub current: bool,
@@ -78,10 +80,26 @@ fn poses(around: &Around) -> u64 {
     })
 }
 
+fn loops(world: Option<&World>) -> impl Iterator<Item = (Entity, Place)> {
+    world.into_iter().flat_map(|world| {
+        world
+            .all::<SoundSource>()
+            .filter(|(_, sound)| sound.repeat && sound.plays())
+            .map(move |(entity, _)| (entity, place_of(world, entity)))
+    })
+}
+
 impl Paths {
     /// The answer for this source in the last picture, if it was in range.
     pub fn get(&self, sound: &Sound) -> Option<&Track> {
         self.tracks.iter().find(|track| track.matches(sound))
+    }
+
+    /// Reparenting doesn't write a transform. Include even the loops that
+    /// were out of range, since they have no track to compare against.
+    pub fn remember_loops(&mut self, world: Option<&World>) {
+        self.preview.clear();
+        self.preview.extend(loops(world));
     }
 
     /// Can inspection use the last picture's answers without another ray?
@@ -95,16 +113,19 @@ impl Paths {
             && self.head == around.head()
             && self.sources == around.world.map_or(0, World::version::<SoundSource>)
             && self.poses == poses(around)
+            && loops(around.world).eq(self.preview.iter().copied())
             && self.doors.matches(&ask, &around.rooms())
             && self.obstacles.matches(&ask)
     }
 
     /// Validate the graph even for a game that never plays to a device.
     pub fn prepare(&mut self, ask: &Rays, rooms: &[Box3]) {
-        if self.doors.refresh(ask, rooms) {
-            self.current = false;
+        if !self.doors.same_space(ask) {
             self.obstacles = Obstacles::default();
             self.invalidate();
+        }
+        if self.doors.refresh(ask, rooms) {
+            self.current = false;
         }
     }
 

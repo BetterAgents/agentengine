@@ -1,6 +1,6 @@
 //! A way around the edge of an unmarked wall. Keep the bracket as well as
 //! the result: even a one-ray allowance can eventually finish the search.
-use super::rays::Rays;
+use super::rays::{Exhausted, Rays};
 use super::space::{ABOVE, ASIDE};
 use super::ways::{Finder, Route};
 use agentengine_core::{Aabb, Vec3};
@@ -32,6 +32,10 @@ struct Search {
     halves: u8,
     /// Which of the three legs is still to be tested.
     leg: u8,
+    /// A trial can span several pictures. Remember the actual endpoints of
+    /// the successful upper bound, even if the final midpoint was blocked.
+    first: Vec3,
+    checked: [Vec3; 2],
     status: Status,
 }
 
@@ -56,12 +60,15 @@ impl Gaps {
 
     /// Reuse the straight query and a nearby search in unchanged geometry.
     pub fn behind(&mut self, wall: Wall, ear: Vec3, sound: Vec3, flat: bool) {
-        if let Some(search) = &self.search
+        if let Some(search) = &mut self.search
             && search.wall.entity == wall.entity
             && search.wall.unit == wall.unit
             && ear.distance_to(search.ear) < 0.25 * f64::from(wall.unit)
             && sound.distance_to(search.sound) < 0.25 * f64::from(wall.unit)
+            // Stepping back out from behind a post can reopen the last leg.
+            && (search.status != Status::Failed || (search.ear, search.sound) == (ear, sound))
         {
+            search.wall = wall;
             return;
         }
         self.search = Some(Search::new(wall, ear, sound, flat));
@@ -96,6 +103,8 @@ impl Search {
             clear: false,
             halves: 0,
             leg: 0,
+            first: ear,
+            checked: [ear, sound],
             status: Status::Looking,
         };
         search.next();
@@ -125,6 +134,37 @@ impl Search {
         self.ends.map(|point| point + aside)
     }
 
+    fn clear_leg(&mut self, ask: &Rays, leg: u8, from: Vec3, to: Vec3) -> Result<bool, Exhausted> {
+        let hit = ask.try_wall_between(from, to)?;
+        self.tested = self.tested.expand(from).expand(to);
+        Ok(hit.is_none_or(|wall| match leg {
+            0 => wall.near <= 0. && wall.far > 0.,
+            2 => wall.far <= 0. && wall.near > 0.,
+            _ => false,
+        }))
+    }
+
+    /// A nearby endpoint keeps the edge, but it may have crossed a post.
+    /// Spend a ray only if a wall's bounds touch the changed leg.
+    fn reaches(&mut self, ask: &Rays, ear: Vec3, sound: Vec3) -> Result<bool, Exhausted> {
+        let [into, out] = self.points(self.high);
+        for (i, (at, from, to)) in [(ear, ear, into), (sound, out, sound)].into_iter().enumerate() {
+            if at == self.checked[i] {
+                continue;
+            }
+            let mut check = false;
+            let margin = 0.001 * f64::from(ask.metre);
+            let area = Aabb::new(from, Vec3::ZERO).expand(to).grow(margin);
+            ask.walls_in(area, |_, _, bounds| check |= bounds.grow(margin).intersects_segment(from, to).is_some());
+            if check && !self.clear_leg(ask, 2 * i as u8, from, to)? {
+                return Ok(false);
+            }
+            self.tested = self.tested.expand(at);
+            self.checked[i] = at;
+        }
+        Ok(true)
+    }
+
     /// Test each leg separately. Only the ear and source may start inside
     /// something. In particular, a clear recess with a back wall is no gap.
     fn advance(&mut self, ask: &Rays, ear: Vec3, sound: Vec3) {
@@ -136,16 +176,16 @@ impl Search {
                 1 => (into, out),
                 _ => (out, sound),
             };
-            let Ok(hit) = ask.try_wall_between(from, to) else { break };
-            self.tested = self.tested.expand(from).expand(to);
-            let free = hit.is_none_or(|wall| match self.leg {
-                0 => wall.near <= 0. && wall.far > 0.,
-                2 => wall.far <= 0. && wall.near > 0.,
-                _ => false,
-            });
+            let Ok(free) = self.clear_leg(ask, self.leg, from, to) else { break };
             if free && self.leg < 2 {
+                if self.leg == 0 {
+                    self.first = ear;
+                }
                 self.leg += 1;
                 continue;
+            }
+            if free {
+                self.checked = [self.first, sound];
             }
             self.leg = 0;
             if self.clear {
@@ -171,6 +211,10 @@ impl Finder for Gaps {
     fn routes(&mut self, ask: &Rays, ear: Vec3, sound: Vec3, range: f32) -> Option<Route> {
         let search = self.search.as_mut()?;
         search.advance(ask, ear, sound);
+        if search.status == Status::Found && !search.reaches(ask, ear, sound).ok()? {
+            *search = Search::new(search.wall, ear, sound, ask.flat);
+            search.advance(ask, ear, sound);
+        }
         if search.status != Status::Found {
             return None;
         }
