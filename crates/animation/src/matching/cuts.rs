@@ -1,5 +1,5 @@
 //! A cut starts at a frame of a clip. Its predecessor tells where the bones were at that instant.
-use super::search::{EVERY, SWAY_SQUARED};
+use super::search::{EVERY, ROWS, SWAY_SQUARED};
 use super::{Cut, Frame, Lead, Matched, Motions, Wish};
 use crate::animator::{Passed, Told};
 use crate::clip::Travel;
@@ -9,7 +9,7 @@ use crate::{Clip, Parameter, Playing, Pose};
 use agentengine_core::math::real;
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use std::collections::BTreeMap;
-use std::f64::consts::LN_2;
+use std::f64::consts::{LN_2, PI, TAU};
 use std::sync::Arc;
 
 const HZ: f64 = 30.;
@@ -112,6 +112,24 @@ impl Sequence {
         let i = self.row(from);
         let rows = (to * HZ - f64::from(set.frames[i].index) - 1e-9).ceil() as usize;
         set.quiet(self.row(origin), i, rows)
+    }
+
+    // A changed destination can be behind the current stride even if its
+    // recording overlaps the one we are playing. Compare both paths in
+    // local space, including a turn in place at a metre's reach.
+    fn reverses(&self, set: &Motions, i: usize, wish: &Wish) -> bool {
+        let start = &set.frames[i];
+        let back = Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw));
+        let mut alignment = 0.;
+        let path = wish.search_trajectory(set.velocity(i as u32));
+        let end = self.start + self.count - 1;
+        for (ahead, (offset, heading)) in [10, 20, 30].into_iter().zip(path) {
+            let row = &set.frames[(i + ahead).min(end)];
+            let delta = space::turn(back, row.root - start.root);
+            let turn = (heading + PI).rem_euclid(TAU) - PI;
+            alignment += f64::from(delta.x * offset.x + delta.z * offset.z) + f64::from(row.yaw - start.yaw) * turn;
+        }
+        alignment < -f64::from(SWAY_SQUARED)
     }
 
     fn ground(&self, set: &Motions, second: f64) -> (Vec3, f32) {
@@ -369,8 +387,16 @@ pub(crate) fn step(
         // A new step can start anywhere, even halfway through a recording. A shorter
         // smoothing window over identical samples can also change the last bit.
         // A gentle first input can leave the idle playing, even before the tail.
-        let restart =
-            !stop && new_wish && current.is_some() && (was_stopped || left.is_some_and(|d| d <= SWAY_SQUARED));
+        let restart = !stop
+            && new_wish
+            && current.is_some_and(|i| {
+                was_stopped
+                    || left.is_some_and(|d| d <= SWAY_SQUARED)
+                    || playing.cuts.last().is_some_and(|cut| {
+                        let sequence = &matched.clips[usize::from(cut.clip)];
+                        set.quiet(sequence.row(cut.time), i, 32) || sequence.reverses(set, i, &wish)
+                    })
+            });
         let seed = if restart { current } else { anchor.or(current) }.map(|i| i as u32);
         let next = set.choose(&query, seed, stop);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
@@ -378,8 +404,16 @@ pub(crate) fn step(
         let replay = |next: u32| {
             let Some(i) = current else { return false };
             let next = next as usize;
+            let pause = stop && set.pauses(next);
             if stop && left.is_some_and(|d| set.excursion(next) > d.max(SWAY_SQUARED)) {
-                return true;
+                // Allow the last few frames of a brake to come to rest. A pause
+                // can replace a longer stride even if it leads into another one:
+                // the playhead will stop before it takes that step.
+                let sequence = &matched.clips[usize::from(set.frames[i].clip)];
+                let end = (i + ROWS).min(sequence.start + sequence.count - 1);
+                if !pause || set.quiet(end, end, 32) {
+                    return true;
+                }
             }
             // A new stop can cancel a delayed step. A new step can leave a pause.
             if stop && !was_stopped || restart && set.excursion(next) > SWAY_SQUARED {
@@ -391,7 +425,7 @@ pub(crate) fn step(
             }
             // A held stop can finish a quiet gesture, even past the predicted second.
             // Return to a pause if the recording would move before the next search.
-            if stop && set.pauses(next) {
+            if pause {
                 let sequence = &matched.clips[usize::from(row.clip)];
                 return playing.time < f64::from(sequence.clip.length)
                     && playing.cuts.last().is_some_and(|cut| {

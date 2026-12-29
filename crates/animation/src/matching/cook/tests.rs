@@ -124,7 +124,7 @@ fn stopping_before_a_delayed_step_cancels_it() {
 
 #[test]
 fn stopping_during_a_stride_finds_the_quiet_part_of_the_recording() {
-    for (count, delay) in [(100, 35), (181, 68), (121, 36), (73, 36), (62, 36)] {
+    for (count, delay) in [(100, 35), (181, 68), (121, 36), (73, 36), (62, 36), (38, 10)] {
         let text = recording(count, |i| (0., -4. * i.saturating_sub(delay) as f32, 0.));
         let (bytes, _) = bvh(&text, "").unwrap();
         let set = Motions::read("steps", &bytes).unwrap();
@@ -138,6 +138,24 @@ fn stopping_during_a_stride_finds_the_quiet_part_of_the_recording() {
             assert!(release.distance_to(after) < 0.30, "{count} frames at {end}: {release:?} to {after:?}");
             assert!(after.distance_to(held) < 0.001, "{count} frames at {end}: {after:?} to {held:?}");
         }
+    }
+}
+
+#[test]
+fn a_new_direction_can_reverse_an_unfinished_prediction() {
+    let text = recording(62, |i| {
+        let z = 4. * (i.saturating_sub(10).min(7) as f32 - i.saturating_sub(35).min(7) as f32);
+        (0., z, 0.)
+    });
+    let (bytes, _) = bvh(&text, "").unwrap();
+    let set = Motions::read("steps", &bytes).unwrap();
+    let wish = |row: usize| crate::Wish {
+        path: Some([10, 20, 30].map(|i| (set.frames[row + i].root - set.frames[row].root, 0.))),
+        ..Default::default()
+    };
+    for start in [29, 28, 26, 24] {
+        let travelled = travel(set.clone(), |tick| wish(if tick == 0 { start } else { 0 }), 60);
+        assert!((travelled.z - 0.28).abs() < 0.001, "row {start}: {travelled:?}");
     }
 }
 
@@ -193,7 +211,7 @@ fn a_stop_lets_a_recorded_brake_reach_its_slow_part() {
 
 #[test]
 fn a_step_can_start_from_rest_in_the_middle_of_a_recording() {
-    for sway in [0., 0.1] {
+    for sway in [0., 0.1, 0.9] {
         step_from_rest(sway);
     }
 }
@@ -213,7 +231,7 @@ fn step_from_rest(sway: f32) {
     let moving = crate::Wish { path: Some(path), ..Default::default() };
     // The idle starts at row 22. The overlapping prediction from row 4 must
     // start at once, even when the previous one has not played a full second.
-    for end in [1, 2, 5, 6, 14, 32, 59, 60, 61, 120, 180] {
+    for end in [1, 2, 5, 6, 14, 25, 32, 59, 60, 61, 120, 180] {
         let at = travel(set.clone(), |tick| if tick < end { crate::Wish::default() } else { moving }, end + 20);
         assert!((at - path[0].0).length() < 0.001, "at {end}: {at:?} vs {:?}", path[0].0);
         // The first hint of motion still selects idle. A stronger request one tick
