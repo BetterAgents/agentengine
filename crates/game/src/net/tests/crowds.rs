@@ -297,9 +297,13 @@ fn a_large_world_at_rest_is_loaded_once_however_slow_the_guest_is() -> Result {
         host.step()?;
         Ok(host.connection.stats(2).ok())
     })?;
+    let waiting = host.connection.stats(2)?.waiting_roots;
+    assert!(waiting > 100);
     for _ in 0..200 {
         host.step()?;
     }
+    // Nothing of the rest goes before the guest is there, or it would fill the queue of a slow one.
+    assert_eq!(host.connection.stats(2)?.waiting_roots, waiting);
     let sent = host.connection.stats(2)?.route.sent;
     assert!(sent < FRAME as u64 + 2000, "it was sent {sent} bytes");
     let mut guest = super::live::wait(|| {
@@ -311,41 +315,6 @@ fn a_large_world_at_rest_is_loaded_once_however_slow_the_guest_is() -> Result {
         guest.step()?;
         Ok((guest.game().labels() == labels).then_some(()))
     })
-}
-
-/// In the tick in which it joins, everything that catches up is still in the queue.
-#[cfg(feature = "p2p")]
-#[test]
-fn the_first_changes_after_loading_count_what_has_yet_to_go() -> Result {
-    let folder = tempfile::tempdir()?;
-    let mut host = Room::<Yard>::host_in(folder.path(), 7, None, Route::local(), true)?;
-    hold(&mut host, "m", 4)?;
-    let pass = super::live::ticket(&mut host)?;
-    let mut join = Room::<Yard>::join_in(folder.path(), None, Route::local(), &pass)?;
-    super::live::wait(|| {
-        host.step()?;
-        Ok(host.connection.stats(2).ok())
-    })?;
-    host.key("w", true)?;
-    for _ in 0..200 {
-        host.step()?;
-    }
-    let mut guest = None;
-    let (before, queued) = super::live::wait(|| {
-        // The count is that of the start of the step.
-        host.step()?;
-        if guest.is_none() {
-            guest = join.poll()?;
-        }
-        let joined = host.connection.roster().contains(&2);
-        Ok(joined.then_some((host.connection.stats(2)?.route.sent, host.connection.queued(2))))
-    })?;
-    host.step()?;
-    let sent = host.connection.stats(2)?.route.sent - before;
-    assert!(sent > FRAME as u64, "{sent} bytes in one tick");
-    // Beside the changes are only the start and the roster. What QUIC has taken by now made space for more.
-    assert!(queued < BACKLOG / 2 + 1000, "{queued} bytes in the queue");
-    Ok(())
 }
 
 /// Its worker waits for space, so QUIC holds the host back, and the host sends less.

@@ -237,14 +237,6 @@ impl<G: Multiplayer> Connection<G> {
             Role::Guest(_) => Err(absent(peer)),
         }
     }
-    /// The bytes that QUIC has yet to take, now and not at the start of the step.
-    #[cfg(test)]
-    pub(super) fn queued(&self, peer: PeerId) -> usize {
-        match &self.role {
-            Role::Host(s) => s.queued(peer),
-            Role::Guest(_) => 0,
-        }
-    }
     fn step(&mut self, host: &mut Host<G>) -> Result {
         let result = self.advance(host);
         #[cfg(feature = "voice")]

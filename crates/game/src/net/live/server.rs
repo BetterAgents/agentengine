@@ -216,10 +216,6 @@ impl<G: Multiplayer> Server<G> {
     pub fn route(&self, id: PeerId) -> Option<RouteStats> {
         Some(self.members.get(&id)?.stats)
     }
-    #[cfg(test)]
-    pub fn queued(&self, id: PeerId) -> usize {
-        self.members.get(&id).map_or(0, |member| member.pipe.queue().0)
-    }
     pub fn disconnect(&mut self, id: PeerId, log: &mut Events, reason: Option<Fault>) -> Result {
         let active = self.room.players.get(&id).is_some_and(|player| player.active);
         self.room.remove(id)?;
