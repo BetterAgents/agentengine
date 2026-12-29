@@ -23,6 +23,7 @@ mod occlusion;
 mod packing;
 mod passes;
 mod polish;
+pub use polish::PolishReport;
 mod probes;
 pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
@@ -118,8 +119,8 @@ fn reflection(env: &crate::Environment) -> (u32, u32) {
     (size, if size == REFLECTION { 4 } else { 6 })
 }
 /// What a frame has to share with its targets: another format or another cube needs new ones.
-fn targets(quality: &Quality, env: &crate::Environment) -> ((u32, TextureFormat, materials::Extra), u32) {
-    (materials::target(quality, env), reflection(env).0)
+fn targets(quality: &Quality, env: &crate::Environment) -> (materials::TargetKey, u32, Option<bool>) {
+    (materials::target(quality, env), reflection(env).0, polish::quality(env))
 }
 /// Three colors with a flag that says whether there is anything in them.
 fn along<const N: usize>(axes: [agentengine_core::Vec3; N]) -> [[f32; 4]; N] {
@@ -321,6 +322,7 @@ struct ScenePass {
     cube: TextureView,
     compare: Sampler,
     behind_group: BindGroup,
+    polish: Option<Box<polish::Picture>>,
     screen_group: BindGroup,
     shadow: TextureView,
     spot: Option<TextureView>,
@@ -497,8 +499,10 @@ impl ScenePass {
         revisions: &[u64],
         cache: &mut device::Resources,
     ) -> Result<()> {
-        if !same_materials {
-            self.materials = Materials::new(
+        let updated = if same_materials {
+            None
+        } else {
+            Some(Materials::new(
                 gpu,
                 &batch,
                 &cache.shaders,
@@ -507,10 +511,13 @@ impl ScenePass {
                 &mut cache.programs,
                 &mut cache.textures,
                 Some((self, revisions)),
-            )?;
-        }
+            )?)
+        };
+        // A missing variant must leave the old draw list and its material rows together.
+        let materials = updated.as_ref().unwrap_or(&self.materials);
+        let polish = self.prepare_polish(gpu, cache, &batch, materials)?;
         let previous = Some(&self.world);
-        let mut world = World::new(gpu, &batch, &self.materials, &mut cache.pages, previous, &cache.layouts)?;
+        let mut world = World::new(gpu, &batch, materials, &mut cache.pages, previous, &cache.layouts)?;
         let groups = Self::groups(gpu, &cache.layouts.frame, &self.frames, &self.lamps, &self.samplers, &mut world);
         gpu.check()?;
         if batch.origin == self.batch.origin {
@@ -525,6 +532,10 @@ impl ScenePass {
         }
         self.frame_groups = groups;
         self.world = world;
+        if let Some(materials) = updated {
+            self.materials = materials;
+        }
+        self.polish = polish;
         self.batch = batch;
         Ok(())
     }
@@ -736,7 +747,7 @@ impl ScenePass {
             })
             .transpose()?;
         gpu.check()?;
-        Ok(Self {
+        let mut pass = Self {
             materials,
             world,
             width,
@@ -760,6 +771,7 @@ impl ScenePass {
             compare,
             cube: reflection_cube,
             behind_group,
+            polish: None,
             screen_group,
             shadow,
             spot,
@@ -793,7 +805,9 @@ impl ScenePass {
             nothing,
             smooth,
             output,
-        })
+        };
+        pass.polish = pass.prepare_polish(gpu, cache, &pass.batch, &pass.materials)?;
+        Ok(pass)
     }
 
     pub fn output(&self) -> TextureView {
@@ -1167,6 +1181,7 @@ impl ScenePass {
                 }
             }
         }
+        self.select_polish(&plan);
         if let Some(sent) = lamps.sent.take() {
             graph.encoder.on_submitted_work_done(sent);
         }
@@ -1196,9 +1211,10 @@ impl ScenePass {
         self.world.finish_rows();
         let shadows = || plan.shadow.iter().chain(&lamps.calls);
         let sun_triangles = [0, 1].map(|i| triangles(&plan.shadow[i]));
+        let polish = self.polished().map(|p| p.report).unwrap_or_default();
         let stats = Stats {
-            draws: plan.opaque.len() + plan.transparent.len() + shadows().map(Vec::len).sum::<usize>(),
-            visible: triangles(&plan.opaque) + triangles(&plan.transparent),
+            draws: polish.draws + plan.opaque.len() + plan.transparent.len() + shadows().map(Vec::len).sum::<usize>(),
+            visible: polish.triangles + triangles(&plan.opaque) + triangles(&plan.transparent),
             shadow: sun_triangles.iter().sum::<u64>() + shadows().skip(2).map(|s| triangles(s)).sum::<u64>(),
             sun_draws: [0, 1].map(|i| plan.shadow[i].len()),
             sun_triangles,
@@ -1350,7 +1366,7 @@ impl ScenePass {
             let kind = self.materials.kinds.get(c.kind);
             kind.is_some_and(|k| k.state.reads_scene || k.state.half)
         }) || visit.apart()
-            || plan.opaque.iter().any(|call| call.polish);
+            || self.polished().is_some();
         {
             let env = &self.batch.environment;
             let mut background = env.background.to_array();
@@ -1360,8 +1376,15 @@ impl ScenePass {
             }
             let [r, g, b, a] = background.map(f64::from);
             let clear = Color { r, g, b, a };
-            let (resolved, store) =
-                if apart { (&self.behind, StoreOp::Store) } else { (&self.screen[0], StoreOp::Discard) };
+            // With multiple samples the originals stay in color. Resolve straight into the
+            // pyramid for the second draw, which then resolves into behind for transparency.
+            let (resolved, store) = if !apart {
+                (&self.screen[0], StoreOp::Discard)
+            } else if self.quality.samples > 1 && self.polished().is_some() {
+                (&self.screen[0], StoreOp::Store)
+            } else {
+                (&self.behind, StoreOp::Store)
+            };
             let attachment = if self.quality.samples == 1 {
                 target(resolved, LoadOp::Clear(clear))
             } else {
@@ -1460,7 +1483,7 @@ impl ScenePass {
             pass.set_bind_group(0, &self.depth_group, &[]);
             pass.draw(0..3, 0..1);
         }
-        self.step_polish(graph);
+        self.step_polish(graph, plan);
         if let Some(call) = self.single_half(&plan.transparent)
             && let Some(pipeline) = &self.materials.half[call.kind]
         {
@@ -1517,6 +1540,7 @@ impl ScenePass {
     pub fn costs(&self) -> Vec<String> {
         let passes = ["all", "second pass", "solid", "transparent", "shadow", "reflection", "blur"].map(str::to_owned);
         let own = [
+            ("polish", self.polish.is_some()),
             ("occlusion", self.shade.is_some()),
             ("air", self.air.is_some()),
             ("smoothing", self.smooth.is_some()),

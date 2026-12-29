@@ -1,6 +1,6 @@
 #include "trace.wgsl"
 
-fn water_light(hit: WaterHit) -> vec3f {
+fn water_light(hit: ScreenHit) -> vec3f {
     return scene_to_light(textureSampleLevel(scene_color_texture, linear_clamp, hit.uv, 0.0).rgb);
 }
 

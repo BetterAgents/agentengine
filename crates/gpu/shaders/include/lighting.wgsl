@@ -272,11 +272,13 @@ fn lit_surface() -> SurfaceLight {
         MIRROR_LEFT = 1.0 - a.sure;
     }
     if POLISH {
-        let a = arrive_screen(VERTEX, reflect(-s.view, s.normal), s.roughness);
+        let eye = select(s.view, vec3f(0.0, 0.0, 1.0), frame.clip[2].w == 0.0);
+        let a = arrive_screen(VERTEX, reflect(-eye, s.normal), s.roughness);
         if a.sure <= 0.0 {
             discard;
         }
-        base.specular = mix(base.specular, a.light * frame.reflection, a.sure);
+        // The solid picture already includes the strength of its lights, even without a sky.
+        base.specular = mix(base.specular, a.light, a.sure);
         MIRROR_LEFT *= 1.0 - a.sure;
     }
     ambient *= albedo;

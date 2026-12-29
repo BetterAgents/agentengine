@@ -66,6 +66,8 @@ pub struct Extra {
     pub cover: bool,
     /// Only the second drawing of polished solids reads the scene.
     pub polish: bool,
+    /// Search the solid picture at full resolution, only in that second drawing.
+    pub polish_fine: bool,
     /// Both drawings need to agree on depth when motion or reflections redraw a surface.
     pub invariant: bool,
     /// `PROBES` in `include/around.wgsl`.
@@ -88,6 +90,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
         cover: env.cover.is_some(),
         polish: false,
+        polish_fine: false,
         invariant: env.temporal.is_some() || mirrors.is_some_and(|m| m.screen),
         probes,
     };
@@ -107,6 +110,7 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.rooms != other.2.rooms, "room mirrors"),
         (extra.cover != other.2.cover, "cloud cover"),
         (extra.polish != other.2.polish, "polish"),
+        (extra.polish_fine != other.2.polish_fine, "fine screen reflections"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
         (extra.probes != other.2.probes, "count of probe grids (none, one or several)"),
@@ -135,7 +139,7 @@ struct Slot {
 }
 
 /// The constants that the renderer gives to pipelines. In a material a field with such a name is something else.
-const OWN: [&str; 16] = [
+const OWN: [&str; 17] = [
     "AFTER_CURVE",
     "AIR",
     "AT_CUBEMAP_PASS",
@@ -145,6 +149,7 @@ const OWN: [&str; 16] = [
     "EVERY_LIGHT",
     "OCCLUDED",
     "POLISH",
+    "POLISH_FINE",
     "PRESERVE_ALPHA",
     "PROBES",
     "ROOMS",
@@ -442,7 +447,7 @@ pub struct Bound {
     pub kind: usize,
     /// Where its parameters start in the buffer of its shader, if that has any.
     pub row: Option<u32>,
-    base: usize,
+    pub(super) base: usize,
     table: Arc<Table>,
     textures: Vec<Image>,
     /// Equal for materials that can share one draw call state.
@@ -1104,6 +1109,7 @@ impl Materials {
             tell(extra.rooms, "ROOMS", 1.);
             tell(extra.cover, "COVER", 1.);
             tell(polish, "POLISH", 1.);
+            tell(extra.polish_fine, "POLISH_FINE", 1.);
             tell(extra.probes > 0, "PROBES", f64::from(extra.probes));
             tell(extra.occlusion, "OCCLUDED", if s.pass == crate::Pass::Opaque { 1. } else { 2. });
             tell(extra.air, "AIR", if s.blend == Blend::Add { 2. } else { 1. });
@@ -1130,6 +1136,18 @@ impl Materials {
                 ..screen.clone()
             };
             let name = kind.name.as_str();
+            if polish {
+                let depth = DepthStencilState {
+                    depth_compare: Some(CompareFunction::Equal),
+                    ..depth_state(DEPTH, false, true)
+                };
+                let second = Recipe { depth: Some(depth), ..color };
+                if kind.module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("EVERY_LIGHT")) {
+                    add(format!("{} plain", kind.label), name, plain(second.clone()))?;
+                }
+                add(kind.label.clone(), name, second)?;
+                continue;
+            }
             match s.pass {
                 crate::Pass::Post => {
                     let used = [Some(&layouts.frame), Some(&kind.layout), None, Some(&layouts.early)];
@@ -1654,6 +1672,9 @@ impl Programs {
             let requested = kinds.iter().map(|(name, values)| (name.as_str(), values.clone())).collect::<Vec<_>>();
             let key = (samples, format, extra);
             self.ensure(gpu, shaders, layouts, key, &requested)?;
+            if extra.polish {
+                continue;
+            }
             self.build_shutter(gpu, shaders, key)?;
             if self.focus.has_format(format) {
                 self.focus(gpu, shaders, layouts, key, None)?;
@@ -1684,8 +1705,8 @@ impl Programs {
             + one(self.enlarge.is_some())
             + 3 * one(self.bloom.is_some())
             + self.focus.count();
-        let targets = self.loaded.values().map(|m| {
-            9 + 3 * usize::from(m.plain_depth.is_some())
+        let targets = self.loaded.iter().map(|((.., extra), m)| {
+            usize::from(!extra.polish) * (9 + 3 * usize::from(m.plain_depth.is_some()))
                 + m.depth.iter().flatten().count()
                 + m.two_sided.iter().flatten().count()
                 + m.color.iter().flatten().count()
@@ -1743,6 +1764,7 @@ impl Programs {
             let mut own: Vec<(TextureFormat, Extra, Vec<ShaderRecipe>)> =
                 vec![(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect())];
             for (scene, view) in &set.scenes {
+                let camera_layers = view.layers;
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
                 let scene = Batch::new(scene, view, &Default::default(), assemblies, None);
@@ -1753,6 +1775,14 @@ impl Programs {
                 let recipes = scene.materials.iter().map(|m| (m.shader().to_owned(), constants(m))).collect();
                 let (_, format, extra) = target(quality, &view.environment);
                 own.push((format, extra, recipes));
+                if let Some(fine) = super::polish::quality(&view.environment) {
+                    let marked = super::polish::marked(&scene, camera_layers)
+                        .filter(|m| super::polish::eligible(&self.sources[m.shader()]));
+                    let shaders = marked.map(|m| (m.shader().to_owned(), constants(m))).collect::<Vec<_>>();
+                    if !shaders.is_empty() {
+                        own.push((format, super::polish::extra(extra, fine), shaders));
+                    }
+                }
             }
             for (format, extra, recipes) in own.iter().filter(|(.., recipes)| !recipes.is_empty()) {
                 let key = (quality.samples, *format, *extra);
@@ -1774,7 +1804,8 @@ impl Programs {
             let requested: Vec<_> = recipes.iter().map(|(name, values)| (name.as_str(), values.clone())).collect();
             (*key, self.missing(*key, &requested))
         });
-        let missing = missing.collect();
+        // Compile the second draws after their solids so they share the same copy and blur pipelines.
+        let (second, missing): (Vec<_>, Vec<_>) = missing.partition(|((.., extra), _)| extra.polish);
         if sets.iter().any(|(quality, _)| quality.smoothing != super::Smoothing::Samples) {
             self.smoothing(gpu, shaders)?;
         }
@@ -1782,6 +1813,9 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         self.compile(gpu, shaders, layouts, missing)?;
+        if !second.is_empty() {
+            self.compile(gpu, shaders, layouts, second)?;
+        }
         for (quality, set) in sets {
             for (_, view) in &set.scenes {
                 let key = target(quality, &view.environment);
@@ -1816,6 +1850,9 @@ impl Programs {
                 .collect::<Vec<_>>();
             out.sources(gpu, shaders, &keys.iter().map(|k| k.0).collect::<Vec<_>>(), None)?;
             out.ensure(gpu, shaders, layouts, key, &keys)?;
+            if key.2.polish {
+                continue;
+            }
             self.reload_shutter(gpu, shaders, key, &mut out)?;
             if self.focus.has(key) {
                 out.focus(gpu, shaders, layouts, key, None)?;
@@ -1846,9 +1883,32 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         let (_, format, extra) = main;
+        let polished = super::polish::quality(env).and_then(|fine| {
+            let second = super::polish::extra(extra, fine);
+            // Another cell can be the first one with a polished material. As for ordinary
+            // solids, the index names shader families before their parameters are known.
+            let marked = self
+                .loaded
+                .get(&(main.0, format, second))
+                .into_iter()
+                .flat_map(|m| &m.kinds)
+                .filter(|k| k.base)
+                .map(|k| (k.name.clone(), k.constants.clone()));
+            let later = self
+                .anticipated
+                .iter()
+                .filter(|name| super::polish::eligible(&self.sources[*name]))
+                .map(|name| (name.clone(), Vec::new()));
+            let shaders = marked.chain(later).collect::<Vec<_>>();
+            (!shaders.is_empty()).then_some((second, shaders))
+        });
         for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
             let key = (samples, format, Extra { holes, ..extra });
             self.ensure(gpu, shaders, layouts, key, &requested)?;
+            if let Some((second, used)) = &polished {
+                let requests = used.iter().map(|(name, values)| (name.as_str(), values.clone())).collect::<Vec<_>>();
+                self.ensure(gpu, shaders, layouts, (samples, format, Extra { holes, ..*second }), &requests)?;
+            }
             self.shutter(gpu, shaders, key, env)?;
             if env.focus.is_some() {
                 self.focus(gpu, shaders, layouts, key, None)?;
@@ -1861,7 +1921,7 @@ impl Programs {
         Ok(())
     }
 
-    fn ensure(
+    pub(super) fn ensure(
         &mut self,
         gpu: &Gpu,
         shaders: &Path,
@@ -1892,7 +1952,7 @@ impl Programs {
     fn missing(&self, key: TargetKey, requested: &[(&str, Vec<(String, f64)>)]) -> Vec<Kind> {
         let current = self.loaded.get(&key);
         let mut missing: Vec<Kind> = vec![];
-        let general = self.anticipated.iter().map(|name| (name.as_str(), &[][..]));
+        let general = self.anticipated.iter().filter(|_| !key.2.polish).map(|name| (name.as_str(), &[][..]));
         for (name, values) in requested.iter().map(|(n, v)| (*n, v.as_slice())).chain(general) {
             // A general pipeline is available when travel or quality settings change.
             for constants in [values, &[]] {
@@ -2019,7 +2079,7 @@ mod tests {
     fn check_standard(programs: &Programs, made: &Draft) {
         let whole = &programs.sources["standard"].module;
         let left = &made.part("standard").expect("it draws with that").functions;
-        for off in ["air_and_fog", "scene_alpha", "sun_through"] {
+        for off in ["air_and_fog", "scene_alpha", "sun_through", "water_trace", "screen_crossing", "polished_hit"] {
             assert!(whole.functions.iter().any(|(_, f)| f.name.as_deref() == Some(off)), "{off}");
             assert!(left.iter().all(|name| name != off), "{off}");
         }

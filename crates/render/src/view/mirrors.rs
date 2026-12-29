@@ -4,6 +4,7 @@ pub struct Mirrors {
     pub rooms: Vec<RoomMirror>,
     /// Trace polished surfaces in the solid picture.
     pub screen: bool,
+    /// Search single pixels near the surface. Otherwise take two-pixel steps after the first contact.
     pub fine: bool,
 }
 

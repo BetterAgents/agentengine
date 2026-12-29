@@ -1,19 +1,19 @@
 // All rays, depths and normals in this file are in view space, in metres.
-struct WaterHit {
+struct ScreenHit {
     uv: vec2f,
     point: vec3f,
     confidence: f32,
     found: bool,
 }
 
-fn water_projection(p: vec3f) -> vec3f {
+fn screen_projection(p: vec3f) -> vec3f {
     let clip = frame.clip * vec4f(p, 1.0);
     return clip.xyz / max(clip.w, 1e-6) * vec3f(0.5, -0.5, 1.0) + vec3f(0.5, 0.5, 0.0);
 }
 
 // End just inside the frustum. Otherwise a long final step can skip a visible reflection before its edge fade.
-fn water_reach(ray: vec3f, maximum: f32) -> f32 {
-    let p = frame.clip * vec4f(VERTEX, 1.0);
+fn screen_reach(point: vec3f, ray: vec3f, maximum: f32) -> f32 {
+    let p = frame.clip * vec4f(point, 1.0);
     let d = frame.clip * vec4f(ray, 0.0);
     let sides = vec4f(p.w + p.x, p.w - p.x, p.w + p.y, p.w - p.y);
     let speeds = vec4f(d.w + d.x, d.w - d.x, d.w + d.y, d.w - d.y);
@@ -23,17 +23,71 @@ fn water_reach(ray: vec3f, maximum: f32) -> f32 {
     return clamp(min(end.x, end.y) * 0.9999, 0.0, maximum);
 }
 
+// Both water and polished solids refine a bracket in metres. Keep the UV and depth on the hit side
+// together, even when a binary step lands on the other side of a silhouette.
+fn screen_crossing(point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32, bracket: vec2f,
+                   sample: vec3f) -> ScreenHit {
+    let miss = ScreenHit(SCREEN_UV, point, 0.0, false);
+    var near = bracket.x;
+    var far = bracket.y;
+    var uv = sample.xy;
+    var depth = sample.z;
+    for (var j = 0; j < 5; j++) {
+        let mid = (near + far) * 0.5;
+        let probe = screen_projection(point + ray * mid);
+        let z = scene_depth(probe.xy).r;
+        if z >= probe.z {
+            uv = probe.xy;
+            depth = z;
+            far = mid;
+        } else {
+            near = mid;
+        }
+    }
+    let found = view_position(vec4f(uv / frame.pixel, depth, 1.0));
+    let delta = found - point;
+    // A foreground silhouette crossing the ray is not a submerged hit. A reflection can be closer
+    // than the sheet, but must still be on the right side of it and near the ray.
+    if (!mirror && depth >= FRAGCOORD.z) || dot(delta, into) <= 0.0 || dot(delta, ray) <= 0.0 {
+        return miss;
+    }
+    let pixel = 2.0 * frame.pixel.y * abs((frame.clip[2].w * found.z + frame.clip[3].w) / frame.clip[1].y);
+    let tolerance = 0.012 + 3.0 * pixel + 1.5 * (far - near);
+    let gap = abs(delta.z - ray.z * far);
+    if gap >= tolerance {
+        return miss;
+    }
+    let margin = min(uv, 1.0 - uv);
+    let edge = smoothstep(0.0, select(0.04, 0.095, mirror), min(margin.x, margin.y));
+    let sure = edge * (1.0 - smoothstep(0.35 * tolerance, tolerance, gap)) *
+               (1.0 - smoothstep(0.8 * end, end, far));
+    // Avoid interpolating across a boundary. A resolved texel can contain foreground samples even if
+    // its depth is submerged, so give the foreground one pixel of room on either side.
+    let side = select(vec2f(-1.0), vec2f(1.0), fract(uv * frame.viewport) >= vec2f(0.5)) * frame.pixel;
+    let x = vec2f(side.x, 0.0);
+    let y = vec2f(0.0, side.y);
+    let neighbours = vec3f(scene_depth(uv + x).r, scene_depth(uv + y).r, scene_depth(uv + side).r);
+    if !mirror && (any(neighbours >= vec3f(FRAGCOORD.z)) || scene_depth(uv - x).r >= FRAGCOORD.z ||
+                   scene_depth(uv - y).r >= FRAGCOORD.z) {
+        return miss;
+    }
+    if any(abs(neighbours - depth) > vec3f(depth * 0.012)) {
+        uv = (floor(uv * frame.viewport) + 0.5) * frame.pixel;
+    }
+    return ScreenHit(uv, found, sure, true);
+}
+
 // Find the first crossing of the solid scene. 'into' points to the side of the sheet where the hit must lie.
 // Refraction searches around the estimated bed. If a shallow object hid the bed from the eye
 // but the bent ray has passed it, take up to five longer steps towards the extinction distance.
 // Otherwise the old silhouette of that object can show beside its refracted image.
-fn water_trace(ray: vec3f, into: vec3f, maximum: f32, mirror: bool, limit: f32) -> WaterHit {
-    let miss = WaterHit(SCREEN_UV, VERTEX, 0.0, false);
+fn water_trace(ray: vec3f, into: vec3f, maximum: f32, mirror: bool, limit: f32) -> ScreenHit {
+    let miss = ScreenHit(SCREEN_UV, VERTEX, 0.0, false);
     if dot(ray, into) <= 0.0 {
         return miss;
     }
     let end = max(maximum, limit);
-    let last = water_reach(ray, end);
+    let last = screen_reach(VERTEX, ray, end);
     let reach = min(last, maximum);
     var near = 0.0;
     var stop = last;
@@ -45,13 +99,13 @@ fn water_trace(ray: vec3f, into: vec3f, maximum: f32, mirror: bool, limit: f32) 
             far = min(near * 2.0, last);
         }
         far = min(far, stop);
-        let projected = water_projection(VERTEX + ray * far);
+        let projected = screen_projection(VERTEX + ray * far);
         if any(projected <= vec3f(0.0)) || any(projected >= vec3f(1.0)) {
             break;
         }
         // Depth is greatest at the camera. Keep the UV and depth of the hit side of the interval together.
-        var uv = projected.xy;
-        var depth = scene_depth(uv).r;
+        let uv = projected.xy;
+        let depth = scene_depth(uv).r;
         if depth < projected.z {
             if far >= last {
                 break;
@@ -67,49 +121,7 @@ fn water_trace(ray: vec3f, into: vec3f, maximum: f32, mirror: bool, limit: f32) 
             near = far;
             continue;
         }
-        for (var j = 0; j < 5; j++) {
-            let mid = (near + far) * 0.5;
-            let probe = water_projection(VERTEX + ray * mid);
-            let z = scene_depth(probe.xy).r;
-            if z >= probe.z {
-                uv = probe.xy;
-                depth = z;
-                far = mid;
-            } else {
-                near = mid;
-            }
-        }
-        let found = view_position(vec4f(uv / frame.pixel, depth, 1.0));
-        let delta = found - VERTEX;
-        // A foreground silhouette crossing the ray is not a submerged hit. A reflection can be closer
-        // than the sheet, but must still be on the right side of it and near the ray.
-        if (!mirror && depth >= FRAGCOORD.z) || dot(delta, into) <= 0.0 || dot(delta, ray) <= 0.0 {
-            return miss;
-        }
-        let pixel = 2.0 * frame.pixel.y * abs((frame.clip[2].w * found.z + frame.clip[3].w) / frame.clip[1].y);
-        let tolerance = 0.012 + 3.0 * pixel + 1.5 * (far - near);
-        let gap = abs(delta.z - ray.z * far);
-        if gap >= tolerance {
-            return miss;
-        }
-        let margin = min(uv, 1.0 - uv);
-        let edge = smoothstep(0.0, select(0.04, 0.095, mirror), min(margin.x, margin.y));
-        let sure = edge * (1.0 - smoothstep(0.35 * tolerance, tolerance, gap)) *
-                   (1.0 - smoothstep(0.8 * end, end, far));
-        // Avoid interpolating across a boundary. A resolved texel can contain foreground samples even if
-        // its depth is submerged, so give the foreground one pixel of room on either side.
-        let side = select(vec2f(-1.0), vec2f(1.0), fract(uv * frame.viewport) >= vec2f(0.5)) * frame.pixel;
-        let x = vec2f(side.x, 0.0);
-        let y = vec2f(0.0, side.y);
-        let neighbours = vec3f(scene_depth(uv + x).r, scene_depth(uv + y).r, scene_depth(uv + side).r);
-        if !mirror && (any(neighbours >= vec3f(FRAGCOORD.z)) || scene_depth(uv - x).r >= FRAGCOORD.z ||
-                       scene_depth(uv - y).r >= FRAGCOORD.z) {
-            return miss;
-        }
-        if any(abs(neighbours - depth) > vec3f(depth * 0.012)) {
-            uv = (floor(uv * frame.viewport) + 0.5) * frame.pixel;
-        }
-        return WaterHit(uv, found, sure, true);
+        return screen_crossing(VERTEX, ray, into, mirror, end, vec2f(near, far), vec3f(uv, depth));
     }
     return miss;
 }
