@@ -387,16 +387,25 @@ fn renewing_two_openings_leaves_room_for_both_moving_bends() {
     room(&mut world, "back", at, Vec3::new(20., 3., 4.));
     let back = opening(&mut world, "back door", Vec3::new(0., 0., -8.), &[]);
     let walls = |a, b, flat| physics.wall_between(a, b, flat);
-    let mut paths = Paths::default();
-    for picture in 0..24 {
-        let head = ear(3.) + Vec3::UP * (0.01 * f64::from(picture));
-        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
-        around.usual.as_mut().unwrap().rays = 14;
-        let (route, _, rays) = hear(&mut paths, &around, &Sound::new("bell", at), 1.);
-        assert!(rays <= 14);
-        if picture > 0 {
-            let way = route.unwrap_or_else(|| panic!("both bends need a turn in picture {picture}"));
-            assert_eq!(way.via, [world.find("door"), Some(back), None, None]);
+    for budget in [14, 15] {
+        let mut paths = Paths::default();
+        for picture in 0..24 {
+            if budget == 15 {
+                // The second aperture loses its measurement every picture.
+                // It can still be fully open and need an unsampled crossing.
+                world.get_mut::<Transform>(back).unwrap().position.x = if picture % 2 == 0 { 0.02 } else { -0.02 };
+            }
+            let head = ear(3.) + Vec3::UP * (0.01 * f64::from(picture));
+            let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+            around.usual.as_mut().unwrap().rays = budget;
+            let (route, _, rays) = hear(&mut paths, &around, &Sound::new("bell", at), 1.);
+            assert!(rays <= budget);
+            if picture > 0 {
+                let way =
+                    route.unwrap_or_else(|| panic!("both bends need a turn in picture {picture} with {budget} rays"));
+                assert_eq!(way.via, [world.find("door"), Some(back), None, None]);
+                assert_eq!(paths.doors.approach(), 5);
+            }
         }
     }
 }
@@ -431,6 +440,35 @@ fn a_moving_blocked_approach_cannot_starve_the_other_opening() {
         if picture % 8 == 7 {
             assert!(reached, "the second approach never finished by picture {picture}");
             reached = false;
+        }
+    }
+}
+
+#[test]
+fn a_partial_turn_after_a_costly_approach_keeps_the_next_full_turn() {
+    let (world, physics) = parallel_openings(0., 5.);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let bell = Sound::new("bell", SOURCE);
+    for budget in [20, 21] {
+        let mut paths = Paths::default();
+        let mut reached = false;
+        for picture in 0..=32 {
+            let head = ear(0.) + Vec3::UP * (0.01 * f64::from(picture));
+            let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(head)) };
+            let limit = if picture == 0 { 160 } else { budget };
+            around.usual.as_mut().unwrap().rays = limit;
+            let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+            assert!(rays <= limit);
+            if let Some(way) = route {
+                assert_eq!(way.via[0], world.find("second"));
+                reached = true;
+            }
+            // The blocked approach can use eight checks, leaving only
+            // one or two for the three changed legs of the clear way.
+            if picture % 2 == 0 {
+                assert!(reached, "no complete turn by picture {picture} with {budget} rays");
+                reached = false;
+            }
         }
     }
 }
@@ -984,6 +1022,49 @@ fn successive_blocked_approaches_keep_both_exits_on_nested_retries() {
             }
         }
         assert!(reached, "no way through the third, second and second openings with {budget} rays");
+    }
+}
+
+#[test]
+fn a_long_list_at_the_exit_cannot_starve_an_earlier_join() {
+    let mut world = World::new();
+    for z in [-2., -6., -10., -14., -18.] {
+        room(&mut world, "room", Vec3::new(0., 1.5, z), Vec3::new(20., 3., 4.));
+    }
+    for _ in 0..2 {
+        opening(&mut world, "blocked", Vec3::ZERO, &[]);
+    }
+    let clear = opening(&mut world, "clear", Vec3::new(5., 0., 0.), &[]);
+    let early = opening(&mut world, "early", Vec3::new(0., 0., -4.), &[]);
+    // The first two prefixes through each mark produce 32 deferred
+    // approaches at the late join, enough to fill a whole voice's turn.
+    for _ in 0..17 {
+        opening(&mut world, "middle", Vec3::new(0., 0., -8.), &[]);
+    }
+    let late = opening(&mut world, "late", Vec3::new(0., 0., -12.), &[]);
+    opening(&mut world, "exit", Vec3::new(0., 0., -16.), &[]);
+    box_at(&mut world, Vec3::new(0., 1.5, 2.), Vec3::new(2.4, 3., 0.3));
+    let mut physics = Physics::new();
+    physics.sync(&mut world);
+    let walls = |a, b, flat| physics.wall_between(a, b, flat);
+    let bell = Sound::new("bell", Vec3::new(0., 1.5, -18.));
+    for budget in [160, 64] {
+        let mut around = Around { game: Some(&physics), walls: &walls, ..scene(&world, space(ear(0.))) };
+        around.usual.as_mut().unwrap().rays = budget;
+        let mut paths = Paths::default();
+        let mut reached = false;
+        for picture in 0..24 {
+            let (route, _, rays) = hear(&mut paths, &around, &bell, 1.);
+            assert!(rays <= budget && paths.doors.retries <= 32);
+            if let Some(way) = route {
+                assert_eq!((way.via[0], way.via[1], way.via[3]), (Some(clear), Some(early), Some(late)));
+                assert_eq!(way.points().len(), 7);
+                reached = true;
+            } else {
+                assert!(!reached, "lost a stationary route in picture {picture}");
+            }
+        }
+        assert!(reached, "the early join never got a turn with {budget} rays");
     }
 }
 

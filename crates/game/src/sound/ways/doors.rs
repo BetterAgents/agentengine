@@ -147,7 +147,17 @@ struct Alternatives {
     left: usize,
     sweep: usize,
     seen: HashSet<Chain>,
-    pending: VecDeque<(Chain, usize)>,
+    pending: VecDeque<Deferred>,
+}
+
+/// One list of prefixes reaching the same join. Draw a single prefix at a
+/// time so another join can submit its own approach before this one runs out.
+struct Deferred {
+    way: Chain,
+    join: usize,
+    room: usize,
+    next: usize,
+    left: usize,
 }
 
 impl Chain {
@@ -472,11 +482,12 @@ impl Doors {
         let mut first = ways.chains.iter().map(|way| (room, way));
         while let Some((mut end, way)) = first.next().or_else(|| pending.pop()) {
             // One leg between each pair of bends and one at either end.
-            // An unsampled point in a fully open door also needs a crossing.
+            // A changed aperture can prove fully open in this very picture.
+            // Leave a crossing for it until a partial set says otherwise.
             let mut checks = way.count as u32 + 1;
             for &index in way.steps().iter().rev() {
                 let door = &mut self.doors[index];
-                checks += u32::from(door.open == Some(1.));
+                checks += u32::from(door.open.is_none_or(|open| open == 1.));
                 door.wanted = true;
                 ways.probes.push(index);
                 // A deferred prefix needs its probes before the approach
@@ -515,8 +526,8 @@ impl Doors {
             return 0;
         }
         let legs = self.approach.max(2);
-        if need + legs <= left {
-            return need;
+        if need <= left && left.saturating_sub(legs) >= 5 {
+            return need.min(left - legs);
         }
         let probes = if left <= 2 { left } else { (left / 4).max(if left >= 7 { 5 } else { 1 }).min(need) };
         if probes + legs <= left {
@@ -549,6 +560,18 @@ impl Doors {
         let count = self.doors.len();
         let need = self.doors.iter().filter(|door| door.wanted).count() * 5;
         let every_picture = need <= ask.remaining() as usize;
+        // If a whole new measurement fits, start there. Renewals can use
+        // the spare rays, including a partial set. With less than five keep
+        // the cursor on the set already in progress.
+        if !every_picture
+            && ask.remaining() >= 5
+            && let Some(index) = (0..count).map(|i| (self.next + i) % count).find(|&i| {
+                let door = &self.doors[i];
+                door.wanted && door.open.is_none()
+            })
+        {
+            self.next = index;
+        }
         for _ in 0..count {
             let door = &mut self.doors[self.next];
             if door.wanted && (every_picture || door.open.is_none() || picture.saturating_sub(door.asked) >= 3) {
@@ -757,12 +780,14 @@ impl Doors {
     /// Try other prefixes only when the shared continuation is possible.
     /// The key includes all later exits, even on a nested retry.
     fn resume(&self, mut room: usize, way: &Chain, prefix: usize, first: usize, more: &mut Alternatives) {
+        if more.left == 0 {
+            return;
+        }
+        let mut joins = [(0, 0, 0); BENDS];
+        let mut count = 0;
         let mut suffix = Chain::default();
         for (pos, &index) in way.steps().iter().enumerate().skip(first).rev() {
             let door = &self.doors[index];
-            if more.left == 0 {
-                break;
-            }
             suffix.doors[suffix.count] = index;
             suffix.count += 1;
             // Only expand the newly attached part, excluding the join itself.
@@ -770,24 +795,41 @@ impl Doors {
                 && let Some(others) = self.later.get(&(index, room))
                 && more.seen.insert(suffix)
             {
-                let rest = &way.steps()[pos + 1..];
-                // Charge when scheduling, including rejected joins. A single
-                // failed chain cannot build an unbounded queue of alternatives.
-                let count = others.len().min(more.left);
-                more.left -= count;
-                // Rotate every time this voice works through its main
-                // candidates. Even a list longer than the limit gets turns.
-                let (head, tail) = others.split_at(more.sweep % others.len());
-                for other in tail.iter().chain(head).take(count) {
-                    if other.steps().iter().all(|&i| self.doors[i].open.is_some())
-                        && let Some(chain) = other.then(&self.doors, room, rest)
-                    {
-                        more.pending.push_back((chain, other.count));
-                    }
-                }
+                joins[count] = (pos, room, others.len());
+                count += 1;
             }
             room = door.other(room);
         }
+        // Even if only one more attempt fits, each list gets to go first.
+        // Rotate within a list after a full round of those first turns.
+        for i in 0..count.min(more.left) {
+            let (join, room, left) = joins[(more.sweep % count + i) % count];
+            let next = (more.sweep / count) % left;
+            more.pending.push_back(Deferred { way: *way, join, room, next, left });
+        }
+    }
+
+    fn retry(&self, more: &mut Alternatives) -> Option<(Chain, usize)> {
+        while more.left > 0 {
+            let mut list = more.pending.pop_front()?;
+            more.left -= 1; // Even a rejected join costs one attempt.
+            let index = list.way.doors[list.join];
+            let others = &self.later[&(index, list.room)];
+            let other = others[list.next];
+            let rest = &list.way.steps()[list.join + 1..];
+            let joined = other.then(&self.doors, list.room, rest);
+            if list.left > 1 {
+                list.left -= 1;
+                list.next = (list.next + 1) % others.len();
+                more.pending.push_back(list);
+            }
+            if let Some(chain) = joined
+                && other.steps().iter().all(|&i| self.doors[i].open.is_some())
+            {
+                return Some((chain, other.count));
+            }
+        }
+        None
     }
 
     fn try_chain(
@@ -836,9 +878,14 @@ impl Doors {
         let mut more = Alternatives { left: limit, sweep: choice.sweep, ..Alternatives::default() };
         let mut best = [None; 2];
         let mut tried = 0;
+        let allowance = ask.remaining();
         loop {
-            let (chain, prefix) = if let Some(retry) = more.pending.pop_front() {
-                retry
+            let (chain, prefix, primary) = if let Some((chain, prefix)) = self.retry(&mut more) {
+                #[cfg(test)]
+                {
+                    self.retries += 1;
+                }
+                (chain, prefix, None)
             } else {
                 if tried == count || tried > 0 && more.left == 0 {
                     break;
@@ -849,32 +896,30 @@ impl Doors {
                 tried += 1;
                 let index = choice.next % count;
                 let chain = self.ways[room].chains[index];
-                // A voice with no rays may still share another's proof. It
-                // keeps its place until it gets an actual turn at the rays.
-                if !self.physics || ask.remaining() > 0 {
-                    choice.next = (index + 1) % count;
-                    if choice.next == 0 {
-                        choice.sweep = choice.sweep.wrapping_add(1);
-                    }
-                }
-                (chain, chain.count)
+                (chain, chain.count, Some(index))
             };
             #[cfg(test)]
             {
                 self.attempts += 1;
             }
+            let before = ask.remaining();
             let first = self.first_possible_join(&chain, ear, sound, range);
             let result = if first == 0 { self.try_chain(ask, chain, ear, sound, range) } else { Ok(None) };
+            // Keep a turn cut short by an earlier candidate. An approach
+            // that used the whole allowance must yield, even if unfinished.
+            if let Some(index) = primary
+                && (!self.physics || before > 0)
+                && (result.is_ok() || before == allowance)
+            {
+                choice.next = (index + 1) % count;
+                if choice.next == 0 {
+                    choice.sweep = choice.sweep.wrapping_add(1);
+                }
+            }
             match result {
                 Ok(Some(route)) => keep(&mut best, chain, route),
                 Ok(None) if !self.later.is_empty() && (!self.physics || ask.remaining() > 0) => {
-                    #[cfg(test)]
-                    let before = more.pending.len();
                     self.resume(room, &chain, prefix, first, &mut more);
-                    #[cfg(test)]
-                    {
-                        self.retries += more.pending.len() - before;
-                    }
                 }
                 Ok(None) => {}
                 Err(Exhausted) => break,
