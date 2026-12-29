@@ -35,6 +35,10 @@ select an input lazily. `Cpal::devices()` lists names. An explicit permission de
 needs a new source after the player changes the setting. One second of digital
 zeros can also mean a silent device or a hardware mute.
 
+Buffered inputs implement [`Mic::read_block`] to discard stale samples on a
+missed deadline or overrun. Report an interruption so the worker drops partial
+packets and realigns echo cancellation. [`Mic::close`] also clears pending input.
+
 `File::wav(bytes)` accepts mono and stereo WAV with 8, 16, 24 or 32-bit PCM or
 32-bit float samples. `Tone::new(hz, amplitude)` supplies a generated signal.
 [`Talker`] cleans 10 ms at a time and sends 20 ms mono Opus packets. Each
@@ -55,7 +59,9 @@ for a worker step, the listener prepares for a callback of up to 1,024 samples.
 It waits for a missing packet while the queued samples can cover the next read,
 then uses repair data from the following packet when available or up to 100 ms
 of fading Opus concealment. A gap after `last` is silence. A jump over five
-seconds starts anew.
+seconds starts anew. The first packet supplies 960 samples. A sink that may
+read more before the next worker step should prime its output with enough
+silence to cover the difference and include it in `waiting`.
 
 ## Tests
 

@@ -528,7 +528,6 @@ fn talk_worker_drops_pre_gap_speech_and_only_reopens_on_a_new_press() {
 }
 
 #[test]
-#[ignore = "requires the mixer output tap"]
 fn talk_worker_realigns_the_mixer_after_stalls_overruns_and_mute() {
     use agentengine_audio::{Clip, Mixer, Player};
     for (missed, pending, mute) in [(2, 3, false), (0, 11, false), (24, 3, true)] {
@@ -573,7 +572,6 @@ fn talk_worker_realigns_the_mixer_after_stalls_overruns_and_mute() {
 }
 
 #[test]
-#[ignore = "requires the mixer output tap"]
 fn talk_first_press_has_current_render_after_three_seconds_of_idle_playback() {
     use agentengine_audio::{Clip, Mixer, Player};
     let (mut control, mut mixer) = Mixer::new(RATE);
