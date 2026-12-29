@@ -457,7 +457,11 @@ pub(crate) fn step(
             if row.clip != set.frames[i].clip {
                 // Mirrored starts can win on alternating searches. Finish
                 // the chosen step before trading it for another lead-in.
-                return !stop && prediction.is_some() && set.waits(next) && set.excursion(i) > SWAY_SQUARED;
+                return !stop
+                    && prediction.is_some_and(|cut| {
+                        let start = matched.clips[usize::from(cut.clip)].row(cut.time);
+                        set.waits(start) && set.waits(next) && set.excursion(i) > SWAY_SQUARED
+                    });
             }
             if next > i {
                 return false;
