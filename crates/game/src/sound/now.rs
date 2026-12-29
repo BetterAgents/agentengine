@@ -1,13 +1,13 @@
 //! What can be heard at the moment, for the loudspeaker and for somebody who has none.
-use super::ear::is_everywhere;
-use super::motion::{Flight, Motion};
+use super::ear::{Heard, is_everywhere};
+use super::motion::{Flight, Motion, Moving};
 use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::response::{self, Model};
 use super::score::{Score, Tune, VOLUME};
 use super::space::{Answer, Around, Box3, Whose};
 use super::trace::{Info, Survey, Target, survey};
-use super::ways::{Paths, Shared};
+use super::ways::{Paths, Route, Shared};
 use super::{Ear, EchoMode, Hearing, Music, Room, SoundSource};
 use crate::game::{Place, Sound, Told};
 use crate::inspect::round;
@@ -143,6 +143,106 @@ struct Playing {
     model: Model,
 }
 
+/// A sound as somebody hears it. `inspect` tells it and the overlay draws it, so that both say the same.
+pub(crate) struct Sounding {
+    pub name: String,
+    /// The entity, or nothing.
+    pub by: String,
+    /// Whether it goes on, or how long ago it began.
+    when: Option<(&'static str, Value)>,
+    /// From where it arrives, if that is somewhere else.
+    from: Option<Vec3>,
+    heard: Heard,
+    pub loud: f64,
+    /// Why nobody hears it.
+    pub silent: Option<String>,
+    /// What is left after its volume, the distance, the way with its walls, and what the player has set.
+    parts: [f64; 4],
+    /// How far it is heard, if not everywhere.
+    range: Option<f32>,
+    pub moving: Option<Moving>,
+    /// No ray was left for it yet.
+    pending: bool,
+    pub wall: f32,
+    pub route: Option<Route>,
+    mesh: bool,
+}
+
+impl Sounding {
+    fn told(&self, world: Option<&World>) -> Value {
+        let mut entry = json!({"sound": self.name, "loud": round(self.loud, 3)});
+        if let Some(silent) = &self.silent {
+            entry["silent"] = silent.as_str().into();
+        } else {
+            // A part that is missing is 0. All four of them would be too wide for the table of `agentengine inspect`.
+            for (key, part) in ["volume", "distance", "way", "settings"].into_iter().zip(self.parts) {
+                let db = round(20. * part.log10(), 1);
+                if db != 0. {
+                    entry["db"][key] = json!(db);
+                }
+            }
+        }
+        let place = |at: Vec3| json!(at.to_array().map(|x| round(x.into(), 2)));
+        if let Some(moving) = &self.moving {
+            entry["pitch"] = json!(round(moving.pitch.into(), 3));
+            entry["speed"] = json!(round(moving.speed.into(), 2));
+            entry["late"] = json!(round(moving.late.into(), 3));
+            if let Some(at) = self.from {
+                entry["from"] = place(at);
+            }
+        }
+        if self.pending {
+            entry["pending"] = true.into();
+        }
+        if let Some(route) = &self.route {
+            let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
+            entry["via"] = match via.as_slice() {
+                [] if self.mesh => "mesh".into(),
+                [] => "gap".into(),
+                [one] => one.as_str().into(),
+                _ => json!(via),
+            };
+            entry["from"] = place(route.from);
+            entry["way"] = json!(round(route.length.into(), 2));
+            entry["detour"] = json!(round(route.detour.into(), 2));
+            entry["open"] = json!(round(route.open.into(), 2));
+            entry["loss"] = json!(route.loss.map(|db| round(db.into(), 2)));
+        } else if self.wall > 0.02 {
+            entry["muffled"] = json!(round(self.wall.into(), 2));
+        }
+        if !self.by.is_empty() {
+            entry["by"] = self.by.as_str().into();
+        }
+        if let Some(distance) = self.heard.distance {
+            entry["distance"] = json!(round(distance, 2));
+            entry["side"] = match self.heard.side {
+                side if side < -0.15 => "left".into(),
+                side if side > 0.15 => "right".into(),
+                _ => "middle".into(),
+            };
+        }
+        if let Some(range) = self.range {
+            entry["range"] = json!(round(range.into(), 2));
+        }
+        if let Some((name, value)) = &self.when {
+            entry[*name] = value.clone();
+        }
+        entry
+    }
+}
+
+/// Why nobody hears a file that cannot be played, in a line. The log has all of the advice.
+fn missing(fault: &Fault) -> String {
+    let near = fault.fix.split("; or ").next().filter(|near| near.starts_with("did you mean"));
+    near.map_or_else(|| fault.cause.clone(), |near| format!("{}, {near}", fault.cause))
+}
+
+/// Whether the volume of a kind of sounds is 0. The player sets it, or the game.
+fn turned_off(all_of_it: f64, own: f64, kind: &str) -> Option<String> {
+    let kind = if all_of_it <= 0. { "everything" } else { kind };
+    (all_of_it * own <= 0.).then(|| format!("the settings have the volume of {kind} at 0"))
+}
+
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
@@ -159,6 +259,8 @@ pub struct Now {
     pub(super) echoes: RefCell<Option<[Option<(f32, Info)>; ROOMS]>>,
     /// By how many dB voice chat lowers the music now, and the setting that says so. `None` without a speaker.
     pub(crate) lowered: Cell<Option<(f32, &'static str)>>,
+    /// The loops that found no free voice in the last picture. Those that nobody would hear anyway are among them.
+    pub(super) unvoiced: RefCell<Vec<Entity>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// Every sound on its way holds this weakly. Another world drops it.
@@ -238,6 +340,7 @@ impl Now {
         self.runs = false;
         self.scene = Rc::default();
         self.followers.clear();
+        self.unvoiced.get_mut().clear();
         self.room_world = OnceCell::new();
         *self.responses.get_mut() = None;
         *self.echoes.get_mut() = None;
@@ -561,20 +664,18 @@ impl Now {
 
     /// What somebody at this place hears, the loudest first. The player has chosen how loud everything, the music, the
     /// sounds and the speech are.
-    pub fn list(
-        &self,
-        around: &Around,
-        tick: Tick,
-        library: &Library,
-        [all_of_it, music, sounds, speech]: [f32; 4],
-        most: usize,
-    ) -> Vec<Value> {
-        let (world, all_of_it) = (around.world, f64::from(all_of_it));
+    pub fn list(&self, around: &Around, tick: Tick, library: &Library, loudness: [f32; 4], most: usize) -> Vec<Value> {
+        let ([all_of_it, music, ..], world) = (loudness.map(f64::from), around.world);
         let mut all: Vec<(f64, Value)> = Vec::new();
         if let Some(tune) = &self.tune {
             let lowered = self.lowered.get();
             let chat = lowered.map_or(1., |(db, _)| 10f64.powf(f64::from(db) / 20.));
-            let whole = f64::from(VOLUME * music * tune.volume) * all_of_it * chat;
+            let whole = f64::from(VOLUME * tune.volume) * music * all_of_it * chat;
+            let mut silent = if tune.volume <= 0. {
+                Some("its `volume` is 0".into())
+            } else {
+                turned_off(all_of_it, music, "music")
+            };
             match Score::read(&tune.name, library) {
                 Ok(Score::Piece(piece)) => {
                     let layers: Vec<_> = piece.levels(tune.heat).map(|(name, own)| (name, f64::from(own))).collect();
@@ -582,23 +683,60 @@ impl Now {
                     let layers: serde_json::Map<String, Value> =
                         layers.into_iter().map(|(name, own)| (name.into(), round(own, 2).into())).collect();
                     let heat = round(tune.heat.into(), 2);
+                    if loud <= 0. {
+                        silent.get_or_insert_with(|| "none of its layers plays at this `heat`".into());
+                    }
                     all.push((
                         loud,
                         json!({"music": tune.name, "loud": round(loud, 2), "heat": heat, "layers": layers}),
                     ));
                 }
-                _ => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
+                Ok(Score::File(_)) => all.push((whole, json!({"music": tune.name, "loud": round(whole, 2)}))),
+                Err(faults) => {
+                    silent = faults.first().map(missing);
+                    all.push((0., json!({"music": tune.name, "loud": 0.})));
+                }
+            }
+            if let (Some(silent), Some((_, music))) = (silent, all.last_mut()) {
+                music["silent"] = silent.into();
             }
             if let (Some((db, by)), Some((_, music))) = (lowered, all.last_mut()) {
                 music["lowered"] = json!({"db": round(db.into(), 1), "by": by});
             }
         }
+        all.extend(self.sounds(around, tick, library, loudness).iter().map(|one| (one.loud, one.told(world))));
+        // Equal ones stay in their order.
+        all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        all.into_iter().map(|(_, entry)| entry).take(most).collect()
+    }
+
+    /// The rays of the last picture, if sounds look for a way through doors. Ask after [`Self::list`].
+    pub fn cost(&self, around: &Around) -> Option<Value> {
+        let hearing = around.hearing().filter(|hearing| hearing.routes())?;
+        let (_, paths) = self.picture(around);
+        let mut cost = json!({"rays": paths.as_ref().map_or(0, |p| p.rays), "of": hearing.rays});
+        if hearing.echo == EchoMode::Scene {
+            cost["echo_rays"] = json!(paths.as_ref().map_or(0, |p| p.echo_rays));
+        }
+        Some(cost)
+    }
+
+    /// All sounds of the moment, also those that nobody hears, with the reason. In no order.
+    pub(crate) fn sounds(
+        &self,
+        around: &Around,
+        tick: Tick,
+        library: &Library,
+        [all_of_it, _, sounds, speech]: [f32; 4],
+    ) -> Vec<Sounding> {
+        let world = around.world;
+        let mut all = Vec::new();
         // Flow, width and terrain can move a landing or change its range
         // without writing a transform or SoundSource. Use the same falls
         // for the preview key, the search and the report.
         let falls = world.map(|world| crate::water::Falls::default().sounds(world, library)).unwrap_or_default();
         let landings = || falls.iter().map(|(entity, sound)| (*entity, sound.place, sound.range));
-        let visit = |add: &mut dyn FnMut(&Sound, &str, (&str, Value))| {
+        let visit = |add: &mut dyn FnMut(&Sound, &str, (&'static str, Value))| {
             for (entity, own) in world.into_iter().flat_map(World::all::<SoundSource>) {
                 if let Some(world) = world.filter(|_| own.repeat && own.plays()) {
                     add(&source(world, entity, own), &world.label(entity), ("goes_on", true.into()));
@@ -649,10 +787,11 @@ impl Now {
         let (around, held) = if routed.is_some() { self.picture(around) } else { (*around, None) };
         let paths = held.as_deref();
         let head = around.motion.and_then(|_| paths.and_then(|paths| paths.head).or_else(|| around.head()));
-        let mut add = |sound: &Sound, by: &str, when: (&str, Value)| {
+        let unvoiced = self.unvoiced.borrow();
+        let mut add = |sound: &Sound, by: &str, when: (&'static str, Value)| {
             let track = paths.and_then(|paths| paths.get(sound));
-            let route = track.and_then(|track| track.route.as_ref());
-            let moving = around.motion.and_then(|motion| motion.for_sound(sound, head, route, world));
+            let route = track.and_then(|track| track.route);
+            let moving = around.motion.and_then(|motion| motion.for_sound(sound, head, route.as_ref(), world));
             let earlier = moving.as_ref().filter(|m| m.late > 0.).map(|m| m.place);
             let from = track.and_then(|path| path.air.from).or(earlier);
             let heard = if let Some(at) = from {
@@ -664,7 +803,9 @@ impl Now {
             } else {
                 around.ear.hears(sound)
             };
-            let mut loud = heard.loud * all_of_it * f64::from(if sound.speech { speech } else { sounds });
+            let own = if sound.speech { speech } else { sounds };
+            let settings = f64::from(all_of_it) * f64::from(own);
+            let loud = heard.loud * settings;
             let pending = routed.is_some() && track.is_none() && heard.distance.is_some() && loud > 0.;
             let wall = if pending {
                 1.
@@ -674,60 +815,70 @@ impl Now {
             } else {
                 track.map_or(0., |track| track.wall)
             };
-            loud *=
-                f64::from(track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain));
-            let mut entry = json!({"sound": sound.name, "loud": round(loud, 3)});
-            if let Some(moving) = moving {
-                entry["pitch"] = json!(round(moving.pitch.into(), 3));
-                entry["speed"] = json!(round(moving.speed.into(), 2));
-                entry["late"] = json!(round(moving.late.into(), 3));
-                if let Some(at) = from {
-                    entry["from"] = json!(at.to_array().map(|x| round(x.into(), 2)));
-                }
-            }
-            if let Some(hearing) = routed {
-                entry["rays"] = json!(paths.map_or(0, |p| p.rays));
-                if pending {
-                    entry["pending"] = true.into();
-                }
-                if hearing.echo == super::EchoMode::Scene {
-                    entry["echo_rays"] = json!(paths.map_or(0, |p| p.echo_rays));
-                }
-            }
-            if let Some(route) = route {
-                let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
-                entry["via"] = match via.as_slice() {
-                    [] if track.is_some_and(|track| track.via_mesh) => "mesh".into(),
-                    [] => "gap".into(),
-                    [one] => one.as_str().into(),
-                    _ => json!(via),
-                };
-                entry["from"] = json!(route.from.to_array().map(|x| round(x.into(), 2)));
-                entry["way"] = json!(round(route.length.into(), 2));
-                entry["detour"] = json!(round(route.detour.into(), 2));
-                entry["open"] = json!(round(route.open.into(), 2));
-                entry["loss"] = json!(route.loss.map(|db| round(db.into(), 2)));
-            } else if wall > 0.02 {
-                entry["muffled"] = json!(round(wall.into(), 2));
-            }
-            if !by.is_empty() {
-                entry["by"] = by.into();
-            }
-            if let Some(distance) = heard.distance {
-                entry["distance"] = json!(round(distance, 2));
-                entry["side"] = match heard.side {
-                    side if side < -0.15 => "left".into(),
-                    side if side > 0.15 => "right".into(),
-                    _ => "middle".into(),
-                };
-            }
-            entry[when.0] = when.1;
-            all.push((loud, entry));
+            let way = track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain);
+            let range = around.ear.range(sound);
+            let silent = if let Err(fault) = find(&sound.name, library) {
+                Some(missing(&fault))
+            } else if sound.volume <= 0. {
+                Some("its `volume` is 0".into())
+            } else if let (true, Some(range), Some(distance)) = (heard.loud <= 0., range, heard.distance) {
+                Some(format!(
+                    "it is {} away and heard up to {}, its `range`",
+                    round(distance, 1),
+                    round(range.into(), 1)
+                ))
+            } else if let Some(why) =
+                turned_off(all_of_it.into(), own.into(), if sound.speech { "speech" } else { "sounds" })
+            {
+                Some(why)
+            } else if way <= 0. {
+                Some("nothing comes through the wall".into())
+            } else if when.0 == "goes_on" && sound.by.is_some_and(|by| unvoiced.contains(&by)) {
+                Some("no voice is free, too many loops play already".into())
+            } else {
+                None
+            };
+            let volume = f64::from(sound.volume);
+            all.push(Sounding {
+                name: sound.name.clone(),
+                by: by.to_owned(),
+                when: Some(when),
+                from,
+                heard,
+                loud: if silent.is_some() { 0. } else { loud * f64::from(way) },
+                silent,
+                parts: [volume, heard.loud / volume, way.into(), settings],
+                range,
+                moving,
+                pending,
+                wall,
+                route,
+                mesh: track.is_some_and(|track| track.via_mesh),
+            });
         };
         visit(&mut add);
-        // Equal ones stay in their order.
-        all.sort_by(|a, b| b.0.total_cmp(&a.0));
-        all.into_iter().map(|(_, entry)| entry).take(most).collect()
+        let off = |own: &SoundSource| !own.on && !own.file.is_empty();
+        for (entity, own) in world.into_iter().flat_map(World::all::<SoundSource>).filter(|(_, own)| off(own)) {
+            let Some(world) = world else { break };
+            let sound = source(world, entity, own);
+            all.push(Sounding {
+                heard: Heard { distance: None, ..around.ear.hears(&sound) },
+                name: sound.name,
+                by: world.label(entity),
+                when: None,
+                from: None,
+                loud: 0.,
+                silent: Some("its `on` is false".into()),
+                parts: [0.; 4],
+                range: None,
+                moving: None,
+                pending: false,
+                wall: 0.,
+                route: None,
+                mesh: false,
+            });
+        }
+        all
     }
 
     /// Without a speaker: go on as one does in so many pictures. The sounds, the doors and the room share the
@@ -876,6 +1027,9 @@ impl Now {
                 "size": info.size.map(|side| round(side.into(), 1)),
                 "open": near(info.open),
             });
+            if let Some(because) = info.because {
+                told["because"] = because.into();
+            }
             if info.length > 0. {
                 told["length"] = json!(near(info.length));
             }
@@ -1024,7 +1178,7 @@ fn inspect_tells_why_voice_chat_lowers_the_music() {
         now: None,
         usual: None,
     };
-    let now = Now { tune: Tune::of(&Music { name: "battle".into(), ..Music::default() }), ..Now::default() };
+    let now = Now { tune: Tune::of(&Music { name: "wind".into(), ..Music::default() }), ..Now::default() };
     let music = || now.list(&around, Tick(1), &library, [1.; 4], 1).remove(0);
     let before = music();
     assert!(before.get("lowered").is_none());

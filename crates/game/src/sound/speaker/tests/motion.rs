@@ -1160,7 +1160,7 @@ fn the_speaker_and_inspect_use_the_same_way_around_a_wall() {
         let entry = now.list(&live, tick, library, [1.; 4], 1).remove(0);
         assert_eq!(entry["via"], "hall-door");
         assert_eq!(entry["late"], crate::inspect::round(f64::from(route.length / 343.), 3));
-        assert_eq!(entry["rays"], rays);
+        assert_eq!(now.cost(&live).unwrap()["rays"], rays);
     });
     // Updating the wall controls on a routed play must not drop its pending stop.
     let cues = observe(&mut stage, Told::default());

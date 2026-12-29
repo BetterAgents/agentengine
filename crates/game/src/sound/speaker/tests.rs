@@ -1011,7 +1011,7 @@ fn live_inspection_uses_the_published_camera_even_between_ticks() {
         let published = now.list(&picture, Tick(1), library, [1.; 4], 10);
         let rooms = Now::echo(&picture, library);
         assert_eq!(published[0]["via"], "hall-door");
-        assert_eq!(published[0]["rays"], speaker.space.rays);
+        assert_eq!(now.cost(&picture).unwrap()["rays"], speaker.space.rays);
         assert_eq!(rooms[0]["neighbor"]["via"], "hall-door");
         // The simulation has a different camera pose than the last interpolated picture.
         let exact = Ear::Space(Transform3D { origin: Vec3::new(-2.8, 1.5, 4.), ..Transform3D::IDENTITY });
@@ -1034,6 +1034,40 @@ fn live_inspection_uses_the_published_camera_even_between_ticks() {
     stage.around(|_, around, _, library, now| {
         assert_eq!(Now::echo(&Around { now: Some(now), ..*around }, library), rooms);
     });
+}
+
+#[test]
+fn inspect_names_the_loops_that_found_no_voice() {
+    let mut stage = Stage::new();
+    for i in 0..GOING + 3 {
+        let who = stage.at(i as f32 * 0.05, 0., -3.);
+        stage.world.with(who, SoundSource::new("fire"));
+    }
+    // It would not be heard with a voice either.
+    let far = stage.at(500., 0., 0.);
+    stage.world.with(far, SoundSource::new("fire"));
+    let silent = |stage: &mut Stage| {
+        let rows = stage.around(|speaker, around, wanted, library, now| {
+            let live = Around { now: Some(now), ..*around };
+            speaker.listen(&live, wanted, library, 1. / 60.);
+            now.list(&live, Tick(1), library, [1.; 4], 200)
+        });
+        let why = rows.iter().filter_map(|row| row["silent"].as_str().map(str::to_owned));
+        why.collect::<Vec<_>>()
+    };
+    let why = silent(&mut stage);
+    assert_eq!(stage.speaker.going.len(), GOING);
+    assert_eq!(why.iter().filter(|why| why.contains("no voice is free")).count(), 3, "{why:?}");
+    assert!(why.len() == 4 && why.iter().any(|why| why.contains("heard up to 40")), "{why:?}");
+    // With fewer of them each has a voice again.
+    let going: Vec<_> = stage.speaker.going.iter().take(3).map(|one| one.entity).collect();
+    for who in going {
+        assert!(stage.world.despawn(who));
+    }
+    for _ in 0..30 {
+        silent(&mut stage);
+    }
+    assert_eq!(silent(&mut stage).len(), 1);
 }
 
 #[test]
@@ -1071,7 +1105,7 @@ fn inspection_between_ticks_and_pictures_cannot_change_the_mix_or_spend_another_
                 speaker.listen(&around, wanted, library, 1. / 60.);
                 if inspect {
                     let list = now.list(&around, tick, library, [1.; 4], 20);
-                    assert_eq!(list[0]["rays"], speaker.space.rays);
+                    assert_eq!(now.cost(&around).unwrap()["rays"], speaker.space.rays);
                     let _ = Now::echo(&around, library);
                     assert_eq!(list, now.list(&around, tick, library, [1.; 4], 20));
                 }
