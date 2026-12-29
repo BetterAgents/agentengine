@@ -1,7 +1,7 @@
 //! The vertices of a glTF file as the streams of a [`Model`].
 use super::reader::Reader;
 use super::source::{Mesh as SourceMesh, Primitive};
-use crate::figure::Morph;
+use crate::figure::{JointTies, MAX_INFLUENCES, Morph};
 use crate::model::{Lod, Mesh, Model, Surface, octahedral_encode, tangent_encode};
 use agentengine_core::{Aabb, Fault, Result, Vec3};
 
@@ -20,6 +20,7 @@ pub(crate) struct Streams {
     /// Joints and weights, filled up with zeros where a surface has none.
     influences: Vec<u8>,
     more: Vec<u8>,
+    ties: JointTies,
     bends: bool,
     /// Of morph targets: position and normal.
     offsets: Vec<[f32; 6]>,
@@ -104,6 +105,14 @@ impl Vertices {
             if !influences.more.is_empty() {
                 pick(&mut influences.more, corners);
             }
+            if !influences.ties.is_empty() {
+                let ties = std::mem::take(&mut influences.ties);
+                for (i, corner) in corners.iter().enumerate() {
+                    if let Some(tie) = ties.get(corner) {
+                        influences.ties.insert(i as u32, tie.clone());
+                    }
+                }
+            }
         }
         self.targets.iter_mut().for_each(|list| pick(list, corners));
         let normal = |[a, b, c]: &[Vec3; 3]| {
@@ -120,6 +129,7 @@ impl Vertices {
 struct Influences {
     first: Vec<([u16; 4], [f32; 4])>,
     more: Vec<([u16; 4], [f32; 4])>,
+    ties: JointTies,
 }
 
 /// Keep the four strongest exactly as before. Only a surface that needs them gets four more.
@@ -128,6 +138,12 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
     let sets = fields.count().div_ceil(2);
     if sets == 0 {
         return Ok(None);
+    }
+    // Many attributes can point at the same accessors. Bound the expanded lists as well
+    // as the extra candidates kept for an eighth-place tie.
+    if sets > MAX_INFLUENCES / 4 {
+        return Err(Fault::new(format!("{mesh} has {sets} sets of joint weights"))
+            .fix("Limit each vertex to its strongest eight influences before exporting"));
     }
     let mut all: Vec<Vec<(u16, f32)>> = vec![Vec::new(); count];
     for set in 0..sets {
@@ -154,6 +170,7 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
     }
     let (mut many, mut dropped, mut uneven, mut loose) = (0, 0, 0, 0);
     let mut more = Vec::new();
+    let mut ties = JointTies::new();
     let has_more = all.iter().any(|list| list.len() > 4);
     let reduce = |mut list: Vec<(u16, f32)>| {
         let whole: f32 = list.iter().map(|(_, weight)| weight).sum();
@@ -163,6 +180,14 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
         // The first of equal ones stays first.
         list.sort_by(|a, b| b.1.total_cmp(&a.1));
         if has_more {
+            // The fourth slot is part of the original linear stream, even when nine
+            // weights tie. Keep the alternatives until the skin of this instance is known.
+            if list.len() > 8 && list[7].1 == list[8].1 {
+                let weight = list[7].1;
+                let start = list[..8].partition_point(|&(_, w)| w > weight);
+                let extra = list[8..].iter().take_while(|&&(_, w)| w == weight).map(|&(j, _)| j).collect();
+                ties.insert(more.len() as u32, (start as u8, extra));
+            }
             list.truncate(8);
             let sum = list.iter().map(|(_, weight)| weight).sum::<f32>();
             let (mut joints, mut weights) = ([0; 4], [0.; 4]);
@@ -200,7 +225,7 @@ fn influences(reader: &Reader, primitive: &Primitive, count: usize, mesh: &str) 
     if loose > 0 {
         reader.note(format!("{loose} vertices of {mesh} hang on no joint and follow the first one"));
     }
-    Ok(Some(Influences { first, more }))
+    Ok(Some(Influences { first, more, ties }))
 }
 
 impl Streams {
@@ -311,6 +336,8 @@ impl Streams {
             self.attributes.push(row);
         }
         if let Some(own) = from.influences.as_ref().filter(|own| !own.more.is_empty()) {
+            let first = (self.influences.len() / 16) as u32;
+            self.ties.extend(own.ties.iter().map(|(&i, tie)| (first + i, tie.clone())));
             self.more.resize(self.influences.len(), 0);
             self.more.extend(own.more.iter().flat_map(|row| influence_code(row, false)));
         }
@@ -347,6 +374,7 @@ impl Streams {
             data.extend(self.corners.iter().flat_map(|c| (*c as u16).to_le_bytes()));
         }
         model.eight_joints = !self.more.is_empty();
+        model.joint_ties = self.ties;
         if model.eight_joints {
             let mut more = self.more;
             more.resize(self.influences.len(), 0);
@@ -402,6 +430,68 @@ fn merge(a: Aabb, b: Aabb) -> Aabb {
     let low = Vec3::new(a.position.x.min(b.position.x), a.position.y.min(b.position.y), a.position.z.min(b.position.z));
     let high = Vec3::new(a_end.x.max(b_end.x), a_end.y.max(b_end.y), a_end.z.max(b_end.z));
     Aabb { position: low, size: high - low }
+}
+
+#[test]
+fn skin_keeps_eighth_place_ties_across_sets_for_each_palette() -> Result<()> {
+    use crate::{Asset, read_gltf};
+    let text = r#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{},{},{},{},{},{},{"mesh":0,"skin":1}],
+        "skins":[{"joints":[1,2,3,4,5,6,7,8,9]},{"joints":[1,2,3,4,5,6,7,9,8]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0}},
+            {"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,"JOINTS_1":3,"WEIGHTS_1":4,
+            "JOINTS_2":5,"WEIGHTS_2":6}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":108}],
+        "bufferViews":[{"buffer":0,"byteLength":108,"byteStride":36}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":3,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":24,"count":3,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":28,"count":3},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":32,"count":3,"normalized":true}]
+    }"#;
+    let mut data = Vec::new();
+    for (point, a, b) in [(Vec3::ZERO, 7, 8), (Vec3::RIGHT, 8, 7)] {
+        data.extend(point.to_array().into_iter().flat_map(f32::to_le_bytes));
+        data.extend([0, 1, 2, 3, 31, 31, 31, 31, 4, 5, 6, a, 31, 31, 31, 19, b, 0, 0, 0, 19, 0, 0, 0]);
+    }
+    // A tie across all three sets still leaves the original four untouched.
+    data.extend(Vec3::UP.to_array().into_iter().flat_map(f32::to_le_bytes));
+    data.extend([8, 7, 6, 5, 28, 28, 28, 28, 4, 3, 2, 1, 28, 28, 28, 28, 0, 0, 0, 0, 28, 0, 0, 0]);
+    let read = |source: &str| read_gltf("ties.gltf", source.as_bytes(), |_| Some(data.clone())).map(|g| g.model);
+    let model = read(text)?;
+    let model = Model::decode("", &model.encode()?)?;
+    let surface = &model.meshes[0].surfaces[1];
+    let short = read(&text.replace(",\n            \"JOINTS_2\":5,\"WEIGHTS_2\":6", ""))?;
+    assert!(serde_json::to_value(&short).unwrap().get("joint_ties").is_none());
+    assert_eq!(model.influences(surface), short.influences(surface));
+    assert_eq!(model.influences(surface)[1].0, [8, 7, 6, 5]);
+    let joints = model.joints();
+    let a = model.influences8(surface);
+    let b = model.influences8_for(surface, &joints[9..]);
+    for ((j, w), (k, v)) in a.iter().zip(&b) {
+        assert_eq!(*j, [0, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(*k, [0, 1, 2, 3, 4, 5, 6, 8]);
+        assert_eq!(w, v);
+    }
+    assert_eq!(a[0], a[2]);
+    assert!((a[0].1[7] - 19. / 236.).abs() < 1. / 65535.);
+    let broken = |from, extra| {
+        let mut bad = model.clone();
+        bad.joint_ties.insert(surface.first_vertex, (from, extra));
+        assert!(!bad.checked().unwrap_err().fix.is_empty());
+    };
+    broken(8, vec![0]);
+    broken(7, vec![9]);
+    broken(7, vec![0; MAX_INFLUENCES]);
+    let repeated = (3..=MAX_INFLUENCES / 4).map(|i| format!(r#","JOINTS_{i}":1,"WEIGHTS_{i}":2"#)).collect::<String>();
+    let many = text.replace(r#""WEIGHTS_2":6"#, &format!(r#""WEIGHTS_2":6{repeated}"#));
+    let fault = read(&many).unwrap_err();
+    assert!(fault.cause.contains("sets of joint weights") && !fault.fix.is_empty());
+    Ok(())
 }
 
 #[test]

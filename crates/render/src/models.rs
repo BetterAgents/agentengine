@@ -25,7 +25,7 @@
 use crate::{
     Bends, Declaration, Light, Lod, Material, Mesh, Pixels, Shaders, Skin, Spot, Surface, Texture, params, skin::Blend,
 };
-use agentengine_assets::{Alpha, Finish, LightKind, Model};
+use agentengine_assets::{Alpha, Finish, Joint, LightKind, Model};
 use agentengine_core::{Color, Fault, Result, Transform3D, Vec3, Vec4};
 use std::collections::HashMap;
 use std::path::Path;
@@ -303,7 +303,7 @@ pub fn skin_with(
         if node.visible {
             for (k, source) in model.meshes[mesh as usize].surfaces.iter().enumerate() {
                 let (mut surface, mut own) =
-                    part(model, source, materials, (skin, whole, scale), eight, method != Skinning::Linear)?;
+                    part(model, source, materials, (skin, whole, scale), eight, method != Skinning::Linear, &joints)?;
                 if mirrored {
                     mirror(&mut surface);
                 }
@@ -359,10 +359,10 @@ pub fn skin_with(
 /// A cooked quartet gives its rounding error to the first joint. Equal weights can then
 /// differ by two units, or three after the second quartet has taken its share. Keep the
 /// exact set of weights but ignore the order of the joints within such a tie.
-fn seam_key(own: &Bends, i: usize) -> ([u32; 8], [u16; 8]) {
+fn seam_key(own: &Bends, i: usize, bindings: &[u16]) -> ([u32; 8], [u16; 8]) {
     let mut parts = [(0, 0.); 8];
-    for (part, pair) in parts.iter_mut().zip(own.parts(i)) {
-        *part = pair;
+    for (part, (j, w)) in parts.iter_mut().zip(own.parts(i)) {
+        *part = (bindings[usize::from(j)], w);
     }
     parts.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     let weights = parts.map(|(_, w)| w);
@@ -379,7 +379,12 @@ fn seam_key(own: &Bends, i: usize) -> ([u32; 8], [u16; 8]) {
 
 /// Copies at a normal, UV or material split need identical weights and the same hemisphere
 /// pivot, even with pure dual blending. Only a mixed skin needs the graph of neighbouring vertices.
-fn shares(model: &Model, joints: &[agentengine_assets::Joint], surfaces: &[Surface], bends: &mut [Bends], mixed: bool) {
+fn shares(model: &Model, joints: &[Joint], surfaces: &[Surface], bends: &mut [Bends], mixed: bool) {
+    // Two skins may number the same bindings differently. Keep the seam key small
+    // by naming each distinct binding with its first slot in the model.
+    let mut slots = HashMap::new();
+    let bindings: Vec<_> =
+        joints.iter().enumerate().map(|(i, j)| *slots.entry(j.binding()).or_insert(i as u16)).collect();
     let adjacent = |a: u32, b: u32| {
         a == b || model.nodes[a as usize].parent == Some(b) || model.nodes[b as usize].parent == Some(a)
     };
@@ -393,7 +398,7 @@ fn shares(model: &Model, joints: &[agentengine_assets::Joint], surfaces: &[Surfa
             let own = &bends[s];
             let point = p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
             let next = known.len();
-            let (id, first, k) = *known.entry((point, seam_key(own, i))).or_insert((next, s, i));
+            let (id, first, k) = *known.entry((point, seam_key(own, i, &bindings))).or_insert((next, s, i));
             if (first, k) != (s, i) {
                 // The same blend byte alone would still leave different weights or pivots.
                 bends[s].joints[i] = bends[first].joints[k];
@@ -452,12 +457,12 @@ fn shares(model: &Model, joints: &[agentengine_assets::Joint], surfaces: &[Surfa
 /// Joint order in the file can change across a seam. Break a tie spanning the fourth
 /// and fifth joints before dropping the second quartet. Keep the first quartet's weights
 /// exactly as cooked, including the rounding error assigned to the first joint.
-fn four_joints((mut joints, weights): ([u16; 8], [f32; 8])) -> [u16; 4] {
+fn four_joints((mut joints, weights): ([u16; 8], [f32; 8]), palette: &[Joint]) -> [u16; 4] {
     let tied = |w: f32| w > 0. && (w - weights[3]).abs() <= 3. / 65535. + f32::EPSILON;
     if weights[3] > 0. && tied(weights[4]) {
         let start = weights[..3].iter().rposition(|&w| !tied(w)).map_or(0, |i| i + 1);
         let end = 5 + weights[5..].partition_point(|&w| tied(w));
-        joints[start..end].sort_unstable();
+        joints[start..end].sort_unstable_by_key(|&i| palette[usize::from(i)].binding());
     }
     [joints[0], joints[1], joints[2], joints[3]]
 }
@@ -469,6 +474,7 @@ fn part(
     (skin, whole, scale): (Option<u32>, u32, f32),
     eight: bool,
     canonical: bool,
+    palette: &[Joint],
 ) -> Result<(Surface, Bends)> {
     let count = source.vertices as usize;
     let wide = |joint: u32| u16::try_from(joint).map_err(|_| Fault::new("A model can have at most 65536 joints"));
@@ -477,7 +483,8 @@ fn part(
     if eight {
         bends.more.resize(count, Default::default());
         if let Some(skin) = skin {
-            for (i, (joints, weights)) in model.influences8(source).into_iter().enumerate() {
+            let rows = model.influences8_for(source, &palette[skin as usize..]);
+            for (i, (joints, weights)) in rows.into_iter().enumerate() {
                 if weights.iter().any(|weight| *weight > 0.) {
                     let mut global = [0; 8];
                     for (own, joint) in global.iter_mut().zip(joints) {
@@ -489,10 +496,11 @@ fn part(
             }
         }
     } else if let Some(skin) = skin {
-        let all = (canonical && model.eight_joints).then(|| model.influences8(source));
+        let palette = &palette[skin as usize..];
+        let all = (canonical && model.eight_joints).then(|| model.influences8_for(source, palette));
         for (i, (joints, weights)) in model.influences(source).into_iter().enumerate() {
             if weights.iter().any(|weight| *weight > 0.) {
-                let joints = all.as_ref().map_or(joints, |all| four_joints(all[i]));
+                let joints = all.as_ref().map_or(joints, |all| four_joints(all[i], palette));
                 for (own, joint) in bends.joints[i].iter_mut().zip(joints) {
                     *own = wide(skin + u32::from(joint))?;
                 }
@@ -803,6 +811,90 @@ fn skin_breaks_a_tie_at_the_fourth_joint_only_for_opted_in_blends() -> Result<()
         assert_eq!(a, b);
         assert!((a - 10. / 255.).abs() < 2. / 65535.);
     }
+
+    // A second copy of the mesh has its own palette. Slot three now means the other bone.
+    let mut model = model;
+    let mut other = model.skins[0].clone();
+    other.nodes = vec![model.nodes.len() as u32];
+    other.joints.swap(3, 4);
+    other.inverse_binds.swap(3, 4);
+    other.inverse_binds[0].origin.x = -0.;
+    model.nodes.push(model.nodes[0].clone());
+    model.skins.push(other);
+    let pose: Vec<_> = model
+        .joints()
+        .iter()
+        .map(|joint| {
+            let origin = if joint.node == 4 { Vec3::RIGHT } else { Vec3::ZERO };
+            Transform3D { origin, ..Transform3D::IDENTITY }
+        })
+        .collect();
+    let points = |skin: &Skin| -> Result<_> {
+        let figure = skin.figure();
+        figure.pose(&pose, &[])?;
+        Ok(figure.mesh().points(0).to_vec())
+    };
+    let linear = points(&skin(&model, &[])?)?;
+    assert!(((linear[0].x - linear[6].x).abs() - 10. / 245.).abs() < 1. / 65535.);
+    for method in [Skinning::Dual, Skinning::Mixed] {
+        for limit in [4, 8] {
+            let suit = skin_with(&model, &[], method, limit, None)?;
+            let own = &suit.surfaces()[0];
+            assert_eq!(own.joints[..6], own.joints[6..]);
+            let moved = points(&suit)?;
+            assert_eq!(moved[..6], moved[6..]);
+            assert!((moved[0].x - 10. / if limit == 4 { 245. } else { 255. }).abs() < 2. / 65535.);
+        }
+    }
+    // The same bone with a different inverse bind must keep its own matrix.
+    model.skins[1].inverse_binds[4].origin.x = 0.25;
+    let different = skin_with(&model, &[], Skinning::Dual, 4, None)?;
+    assert_eq!(different.surfaces()[0].joints[6][3], 9);
+    Ok(())
+}
+
+#[test]
+fn skin_uses_the_same_eighth_bone_on_both_sides_of_a_split_and_in_both_skins() -> Result<()> {
+    let text = br#"{
+        "asset":{"version":"2.0"},
+        "nodes":[{"mesh":0,"skin":0},{},{},{},{},{},{},{},{},{},{"mesh":0,"skin":1}],
+        "skins":[{"joints":[1,2,3,4,5,6,7,8,9]},{"joints":[1,2,3,4,5,6,7,9,8]}],
+        "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"WEIGHTS_0":2,
+            "JOINTS_1":3,"WEIGHTS_1":4,"JOINTS_2":5,"WEIGHTS_2":6}}]}],
+        "buffers":[{"uri":"points.bin","byteLength":216}],
+        "bufferViews":[{"buffer":0,"byteLength":216,"byteStride":36}],
+        "accessors":[
+            {"bufferView":0,"componentType":5126,"type":"VEC3","count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":12,"count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":16,"count":6,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":20,"count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":24,"count":6,"normalized":true},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":28,"count":6},
+            {"bufferView":0,"componentType":5121,"type":"VEC4","byteOffset":32,"count":6,"normalized":true}]
+    }"#;
+    let mut data = Vec::new();
+    for (a, b, side) in [(7, 8, Vec3::LEFT), (8, 7, Vec3::RIGHT)] {
+        for point in [Vec3::UP, Vec3::ZERO, side] {
+            data.extend(point.to_array().into_iter().flat_map(f32::to_le_bytes));
+            data.extend([0, 1, 2, 3, 31, 31, 31, 31, 4, 5, 6, a, 31, 31, 31, 19, b, 0, 0, 0, 19, 0, 0, 0]);
+        }
+    }
+    let model = agentengine_assets::read_gltf("split.gltf", text, |_| Some(data.clone()))?.model;
+    let mut pose = vec![Transform3D::IDENTITY; model.joints().len()];
+    for i in [7, 17] {
+        pose[i].origin = Vec3::RIGHT;
+    }
+    for method in [Skinning::Linear, Skinning::Dual, Skinning::Mixed] {
+        let suit = skin_with(&model, &[], method, 8, None)?;
+        let figure = suit.figure();
+        figure.pose(&pose, &[])?;
+        let mesh = figure.mesh();
+        let points = mesh.points(0);
+        assert!((points[0].x - 19. / 236.).abs() < 2. / 65535.);
+        for i in [3, 6, 9] {
+            assert_eq!(points[i], points[0]);
+        }
+    }
     Ok(())
 }
 
@@ -863,12 +955,13 @@ fn skin_seams_recognize_a_tie_across_quartets_but_keep_distinct_weights_apart() 
         more: vec![([4, 5, 6, 7], extra), ([4, 5, 6, 0], extra)],
         ..Default::default()
     };
-    assert_eq!(seam_key(&own, 0), seam_key(&own, 1));
+    let bindings = [0, 1, 2, 3, 4, 5, 6, 7];
+    assert_eq!(seam_key(&own, 0, &bindings), seam_key(&own, 1, &bindings));
     for row in &mut own.weights {
         row[0] += 0.01;
         row[1] -= 0.01;
     }
-    assert_ne!(seam_key(&own, 0), seam_key(&own, 1));
+    assert_ne!(seam_key(&own, 0, &bindings), seam_key(&own, 1, &bindings));
 }
 
 #[test]

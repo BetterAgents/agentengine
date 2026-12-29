@@ -164,6 +164,18 @@ pub struct Joint {
     pub inverse_bind: Transform3D,
 }
 
+impl Joint {
+    /// The same binding can occupy different slots in different skins of a model.
+    pub fn binding(&self) -> (u32, [[u32; 3]; 4]) {
+        let [a, b, c] = self.inverse_bind.basis.rows;
+        let bits = |v: Vec3| v.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() });
+        (self.node, [a, b, c, self.inverse_bind.origin].map(bits))
+    }
+}
+
+pub(crate) type JointTies = std::collections::BTreeMap<u32, (u8, Vec<u16>)>;
+pub(crate) const MAX_INFLUENCES: usize = 256;
+
 fn quartet(row: &[u8; 16]) -> ([u16; 4], [f32; 4]) {
     let [a, b, c, d, w, x, y, z] = bytemuck::pod_read_unaligned::<[u16; 8]>(row).map(u16::from_le);
     ([a, b, c, d], [w, x, y, z].map(|n| f32::from(n) / 65535.0))
@@ -211,8 +223,38 @@ impl Model {
         rows[start..start + surface.vertices as usize * stride].iter().step_by(stride).map(quartet).collect()
     }
 
-    /// As [`Self::influences`], with up to eight joints. Empty for models without a second quartet.
+    /// As [`Self::influences`], with up to eight joints. The first skin of this surface
+    /// breaks a tie for last place. Empty for models without a second quartet.
     pub fn influences8(&self, surface: &Surface) -> Vec<([u16; 8], [f32; 8])> {
+        if self.joint_ties.is_empty() {
+            return self.quartets(surface);
+        }
+        let first = self.nodes.iter().enumerate().find_map(|(i, node)| {
+            let mesh = self.meshes.get(node.mesh? as usize)?;
+            mesh.surfaces.iter().any(|s| s.first_vertex == surface.first_vertex).then(|| self.joints_of(i as u32).0)?
+        });
+        let joints = self.joints();
+        self.influences8_for(surface, first.map_or(&[], |i| &joints[i as usize..]))
+    }
+
+    /// The eight strongest for one skin. Pass the slice of [`Self::joints`] starting at
+    /// its first matrix from [`Self::joints_of`]. Keep the original four-joint stream intact.
+    pub fn influences8_for(&self, surface: &Surface, palette: &[Joint]) -> Vec<([u16; 8], [f32; 8])> {
+        let mut rows = self.quartets(surface);
+        let first = surface.first_vertex;
+        let mut tied = Vec::new();
+        for (&vertex, &(start, ref extra)) in self.joint_ties.range(first..first + surface.vertices) {
+            let slots = &mut rows[(vertex - first) as usize].0[usize::from(start)..];
+            tied.clear();
+            tied.extend_from_slice(slots);
+            tied.extend_from_slice(extra);
+            tied.sort_unstable_by_key(|&i| (palette.get(usize::from(i)).map(Joint::binding), i));
+            slots.copy_from_slice(&tied[..slots.len()]);
+        }
+        rows
+    }
+
+    fn quartets(&self, surface: &Surface) -> Vec<([u16; 8], [f32; 8])> {
         if !self.eight_joints {
             return Vec::new();
         }
@@ -284,6 +326,16 @@ impl Model {
         if self.eight_joints && !self.bends {
             return bad("eight joints per vertex but no stream of joints".into());
         }
+        for (&vertex, (start, extra)) in &self.joint_ties {
+            if !self.eight_joints
+                || vertex >= self.vertices
+                || *start >= 8
+                || extra.is_empty()
+                || extra.len() > MAX_INFLUENCES - 8
+            {
+                return bad(format!("invalid tied joints at vertex {vertex}"));
+            }
+        }
         for skin in &self.skins {
             if skin.joints.len() != skin.inverse_binds.len()
                 || skin.joints.iter().chain(&skin.nodes).any(|node| *node as usize >= nodes)
@@ -296,11 +348,16 @@ impl Model {
             for surface in meshes.flat_map(|mesh: &Mesh| &mesh.surfaces) {
                 let missing = |j: &u16| *j as usize >= skin.joints.len();
                 let invalid = if self.eight_joints {
-                    let rows = self.influences8(surface);
+                    let rows = self.quartets(surface);
                     if rows.iter().any(|(_, w)| w.iter().any(|v| *v < 0.) || w[4..].iter().sum::<f32>() > 1.) {
                         return bad(format!("the extra weights of skin {} add up to more than one", skin.name));
                     }
+                    let first = surface.first_vertex;
                     rows.iter().any(|(j, _)| j.iter().any(missing))
+                        || self
+                            .joint_ties
+                            .range(first..first + surface.vertices)
+                            .any(|(_, (_, j))| j.iter().any(missing))
                 } else {
                     self.influences(surface).iter().any(|(j, _)| j.iter().any(missing))
                 };

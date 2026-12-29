@@ -890,8 +890,9 @@ mod tests {
         let mut graph = Graph::new(&gpu, 0)?;
         let quality = Quality { size: [48; 2], samples: 1, shadow_size: 128, ..Quality::default() };
         let mut renderer = Renderer::new(&gpu, "no folder", quality)?;
-        let main = View { layers: 1, ..View::default() };
-        let other = View { layers: 2, ..View::to(&Texture::target(32, 32)?)? };
+        let mut main = View { layers: 1, ..View::default() };
+        main.camera.origin[2] = 3.;
+        let other = View { layers: 2, camera: main.camera, ..View::to(&Texture::target(32, 32)?)? };
         let mut scene = Scene::new();
         let suit = triangle(false, false)?;
         let a = scene.add(suit.figure().mesh());
@@ -901,8 +902,10 @@ mod tests {
         scene[a].material_override = Some(two);
         let b = scene.add(suit.figure().mesh());
         scene[b].layers = 2;
+        scene[b].material_override = Some(Material::new(Standard::default()));
         let shadow = scene.add(suit.figure().mesh());
         scene[shadow].shadow = Shadow::Only;
+        scene[shadow].material_override = Some(Material::new(Standard::default()));
         let views = [&main, &other];
         renderer.load_cells(&gpu, StreamBudget { per_picture: 16, ..Default::default() })?;
         renderer.stream_cells(&gpu, &scene, &views, true)?;
@@ -926,6 +929,63 @@ mod tests {
         renderer.draw(&gpu, &mut graph, &scene, &main)?.0.wait(&gpu)?;
         assert_eq!(renderer.recorded_figures()?, HashSet::from([a, late]));
         assert_eq!(first, HashSet::from([a]));
+        Ok(())
+    }
+
+    #[test]
+    fn skin_history_follows_final_camera_calls_even_when_nodes_share_a_page() -> Result<()> {
+        use crate::{
+            BlockerBox, Blockers, Material, RoomBox, Rooms,
+            library::{Glass, Standard},
+        };
+        use std::collections::HashSet;
+        let gpu = Gpu::headless()?;
+        let mut graph = Graph::new(&gpu, 0)?;
+        let quality = Quality { size: [48; 2], samples: 1, shadow_size: 128, ..Quality::default() };
+        let mut renderer = Renderer::new(&gpu, "no folder", quality)?;
+        let mut view = View::default();
+        view.camera.origin[2] = 3.;
+        let mut scene = Scene::new();
+        let mesh = triangle(false, false)?.figure().mesh();
+        let solid = Material::new(Standard::default());
+        let [a, b, behind, pane] = std::array::from_fn(|_| scene.add(mesh.clone()));
+        for id in [a, b, behind] {
+            scene[id].material_override = Some(solid.clone());
+        }
+        scene[behind].transform.origin.z = 6.;
+        scene[pane].material_override = Some(Material::new(Glass::default()));
+        let wall = scene.add(crate::library::cuboid(Vec3::new(4., 4., 0.1))?);
+        scene[wall].material_override = Some(solid);
+        scene[wall].transform.origin.z = 6.;
+        renderer.load(&gpu, &scene, &view)?;
+        renderer.finish_loading();
+        let mut shown = |scene: &Scene, skip: Option<&str>| -> Result<_> {
+            renderer.skip = skip.map(str::to_owned);
+            renderer.draw(&gpu, &mut graph, scene, &view)?.0.wait(&gpu)?;
+            renderer.recorded_figures()
+        };
+        assert_eq!(shown(&scene, None)?, HashSet::from([a, b, pane]));
+        scene[behind].transform.origin.z = 0.;
+        scene[b].transform.origin.z = 6.;
+        assert_eq!(shown(&scene, None)?, HashSet::from([a, behind, pane]));
+        assert_eq!(shown(&scene, Some("solid"))?, HashSet::from([pane]));
+        assert_eq!(shown(&scene, Some("transparent"))?, HashSet::from([a, behind]));
+        assert!(shown(&scene, Some("all"))?.is_empty());
+
+        scene.set_rooms(Some(Rooms {
+            boxes: vec![RoomBox { min: [-1.; 3], max: [2.; 3] }],
+            members: [(a, 0)].into(),
+            ..Rooms::default()
+        }));
+        assert_eq!(shown(&scene, None)?, HashSet::from([behind, pane]));
+        scene.set_rooms(None);
+        scene[wall].transform.origin.z = 2.;
+        let cover = BlockerBox { pose: scene[wall].transform.into(), size: [4., 4., 0.1], inset: false };
+        scene.set_blockers(Some(Blockers { boxes: [(wall, vec![cover])].into(), ..Blockers::default() }));
+        assert!(shown(&scene, None)?.is_empty());
+        scene.set_blockers(None);
+        scene[wall].transform.origin.z = 6.;
+        assert_eq!(shown(&scene, None)?, HashSet::from([a, behind, pane]));
         Ok(())
     }
 

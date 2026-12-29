@@ -120,6 +120,10 @@ pub struct Model {
     /// At least one vertex has more than four influences. Each vertex has a second quartet.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub eight_joints: bool,
+    /// Only where a tie crosses slot eight: the first tied slot and the other candidates.
+    /// A mesh can be worn with several palettes, each with a different order of joints.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) joint_ties: crate::figure::JointTies,
     /// How many vertex offsets of morph targets there are.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub offsets: u32,

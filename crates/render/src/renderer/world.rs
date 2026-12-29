@@ -365,6 +365,8 @@ pub struct World {
     masks: [u32; 2],
     /// Nodes that show a figure, each with the pose that its bounds and the shadow maps know.
     figures: Vec<(usize, u64)>,
+    /// Pages and instance rows in the final camera calls of this view, before any shadow calls.
+    figure_calls: Vec<(usize, Range<u32>)>,
     /// How much of the light of each of `lit` this picture has. Empty if it has all.
     strength: Vec<f32>,
     /// The lamps are sorted into cells, so they are no longer chosen per object.
@@ -1054,6 +1056,7 @@ impl World {
             lit: (0..scene.lamps.len().min(LAMPS)).collect(),
             draws,
             figures,
+            figure_calls: Vec::new(),
             strength: vec![],
             grid: false,
             tracks,
@@ -1089,11 +1092,55 @@ impl World {
     }
 
     /// Bend the figures that one of the passes shows. `lamps` has the calls of each shadow map.
-    pub fn bend(&self, gpu: &Gpu, graph: &mut agentengine_gpu::Graph, plan: &Plan, lamps: &[Vec<Call>]) -> Result<()> {
+    pub fn bend(
+        &mut self,
+        gpu: &Gpu,
+        graph: &mut agentengine_gpu::Graph,
+        plan: &Plan,
+        lamps: &[Vec<Call>],
+    ) -> Result<()> {
+        self.figure_calls.clear();
+        let camera = plan.opaque.iter().chain(&plan.transparent).filter_map(|call| {
+            let place = self.parts[call.page].figure.as_ref()?;
+            if !call.indices.is_empty() && !call.instances.is_empty() {
+                self.figure_calls.push((call.page, call.instances.clone()));
+            }
+            Some(place)
+        });
         let shadows = plan.shadow.iter().chain(lamps).flatten();
-        let calls = plan.opaque.iter().chain(&plan.transparent).chain(shadows);
-        let places = calls.filter_map(|call| self.parts[call.page].figure.as_ref());
-        super::skin::bend(gpu, graph, places.collect())
+        let casters = shadows.filter_map(|call| self.parts[call.page].figure.as_ref());
+        super::skin::bend(gpu, graph, camera.chain(casters).collect())
+    }
+
+    pub(super) fn recorded_figures(&self, batch: &Batch) -> std::collections::HashSet<crate::NodeId> {
+        let mut drawn = std::collections::HashSet::new();
+        if self.figure_calls.is_empty() {
+            return drawn;
+        }
+        // Several nodes can share a page and even a single instanced call. A figure's
+        // copies are never split by `separated`, so its first row identifies the whole run.
+        let mut rows = Vec::with_capacity(self.figures.len());
+        for &(i, _) in &self.figures {
+            let source = &batch.instances[i];
+            if !source.waiting {
+                for item in &self.items[self.nodes[i].items.clone()] {
+                    if item.instances != 0 {
+                        rows.push((item.part, item.first_instance, source.id));
+                    }
+                }
+            }
+        }
+        rows.sort_unstable_by_key(|&(part, row, _)| (part, row));
+        for &(page, ref range) in &self.figure_calls {
+            let first = rows.partition_point(|&(part, row, _)| (part, row) < (page, range.start));
+            for &(part, row, id) in &rows[first..] {
+                if part != page || row >= range.end {
+                    break;
+                }
+                drawn.insert(id);
+            }
+        }
+        drawn
     }
 
     pub fn bind(&self, pass: &mut RenderPass, page: usize) {

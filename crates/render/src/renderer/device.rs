@@ -885,18 +885,8 @@ impl Renderer {
     /// Figure nodes selected for the last main view, once each even with several material
     /// passes. A shadow alone or a substitute shown during an upload does not count.
     pub fn recorded_figures(&self) -> Result<HashSet<crate::NodeId>> {
-        let batch = &self.last()?.batch;
-        Ok(batch
-            .instances
-            .iter()
-            .filter(|item| {
-                item.pass == 0
-                    && !item.waiting
-                    && item.cast_shadow != crate::Shadow::Only
-                    && batch.meshes[item.mesh].bent().is_some()
-            })
-            .map(|item| item.id)
-            .collect())
+        let pass = self.last()?;
+        Ok(pass.world.recorded_figures(&pass.batch))
     }
     /// Keep the last complete world on screen during a landing, even when
     /// a page illustration was the last view recorded.
