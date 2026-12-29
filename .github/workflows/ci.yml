@@ -137,8 +137,6 @@ jobs:
     timeout-minutes: 120
     env:
       AGENTENGINE_GPU: software
-      # Mesa compiles each shader for the processor. Kept with the crates, that takes a sixth from the tests.
-      MESA_SHADER_CACHE_DIR: /home/runner/mesa
       PACKAGES: ${{ matrix.packages }}
       ONLY: ${{ matrix.only }}
     steps:
@@ -151,8 +149,8 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Not the shaders of Mesa: they are code for one processor, and the next runner can have an older one.
           key: ${{ matrix.part == 'docs' && 'game' || matrix.part }}
-          cache-directories: /home/runner/mesa
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       # The tests build new games without the network.
