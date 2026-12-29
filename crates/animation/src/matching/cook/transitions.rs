@@ -483,7 +483,7 @@ impl Change {
             });
             samples.push(Sample { root, yaw, pose, local: [Vec3::ZERO; 3] });
         }
-        support::apply(body, &mut samples, &cycles)?;
+        support::apply(body, &bank.idle, &mut samples, &cycles)?;
         body.finish(&mut samples)?;
         Ok(samples)
     }

@@ -1,9 +1,10 @@
 //! Place feet on a changing ground path at cook time. No playback state is needed.
 use super::features::turn;
+use super::path::LOOP_ANGLE;
 use super::{Body, Sample};
-use crate::Skeleton;
 use crate::rig::Foot;
 use crate::space::{self, By, mix};
+use crate::{Clip, Skeleton};
 use agentengine_core::{Fault, Quat, Result, Vec3, math::real};
 use std::f32::consts::PI;
 
@@ -44,6 +45,7 @@ fn ground(p: Vec3) -> Vec3 {
 struct Leg {
     side: usize,
     sign: f32,
+    right: Vec3,
     foot: Foot,
     knee: usize,
     thigh: usize,
@@ -62,7 +64,7 @@ struct Step {
 }
 
 impl Leg {
-    fn new(skeleton: &Skeleton, foot: Foot, side: usize) -> Result<Self> {
+    fn new(skeleton: &Skeleton, foot: Foot, side: usize, right: Vec3) -> Result<Self> {
         let parent = |bone: usize| {
             skeleton.bones[bone]
                 .parent
@@ -72,6 +74,7 @@ impl Leg {
         Ok(Self {
             side,
             sign: if side == 0 { -1.0 } else { 1.0 },
+            right,
             foot,
             knee,
             thigh: parent(knee)?,
@@ -90,7 +93,8 @@ impl Leg {
 
     fn trace(&self, skeleton: &Skeleton, samples: &[Sample], cycles: &[Cycle]) -> Vec<Step> {
         let rest = skeleton.rest.heading(skeleton, Some(self.foot.ankle));
-        let flat = Quat::from_axis_angle(Vec3::UP, -0.12 * f64::from(self.sign)) * rest;
+        let yaw = real::atan2f(-self.right.z, self.right.x);
+        let flat = Quat::from_axis_angle(Vec3::UP, f64::from(yaw) - 0.12 * f64::from(self.sign)) * rest;
         let mut steps: Vec<_> = samples
             .iter()
             .zip(cycles)
@@ -150,9 +154,10 @@ impl Leg {
     fn outward(&self, toe: Vec3, sample: &Sample, step: Step, limit: f32) -> Vec3 {
         let local = turn(toe - sample.root, -sample.yaw);
         let ankle = local + step.ankle - step.toe;
-        let edge = (self.sign * ankle.x).min(self.sign * local.x);
+        let out = self.right.by(self.sign);
+        let edge = space::dot(ankle, out).min(space::dot(local, out));
         let shift = (0.065 - edge).clamp(0.0, limit);
-        toe + turn(Vec3::new(shift * self.sign, 0.0, 0.0), sample.yaw)
+        toe + turn(out.by(shift), sample.yaw)
     }
 
     fn targets(&self, samples: &[Sample], cycles: &[Cycle], steps: &[Step]) -> Vec<Vec3> {
@@ -169,8 +174,9 @@ impl Leg {
                 for j in start..end {
                     let cycle = cycles[j];
                     let w = (1.0 - cycle.distance(self.side) * 2.0).max(0.1);
-                    let width = (cycle.stride.x.abs() * 0.18).min(0.21);
-                    let neutral = Vec3::new(self.sign * (0.127 + width), 0.0, 0.035);
+                    let width = (space::dot(cycle.stride, self.right).abs() * 0.18).min(0.21);
+                    let back = Vec3::new(-self.right.z, 0.0, self.right.x);
+                    let neutral = self.right.by(self.sign * (0.127 + width)) + back.by(0.035);
                     let centered = steps[j].toe + neutral - steps[j].ankle;
                     let foot = mix(steps[j].toe, centered, 0.75 * cycle.moving.clamp(0.0, 1.0));
                     point += (samples[j].root + turn(foot, samples[j].yaw)).by(w);
@@ -222,12 +228,22 @@ impl Leg {
     }
 }
 
-pub(super) fn apply(body: &Body, samples: &mut [Sample], cycles: &[Cycle]) -> Result<()> {
+// Use one horizontal frame for every role and change. Following the hips during
+// the stride would move the anchors under a planted foot. Keep a small idle
+// sway within the same tolerance as a closed loop on the original axes.
+pub(super) fn right(body: &Body, idle: &Clip) -> Vec3 {
+    let hips = body.rig.sample(idle, 0.0).heading(&body.rig.skeleton, Some(body.hips));
+    let side = space::direction(ground(space::turn(hips, Vec3::RIGHT)), Vec3::RIGHT);
+    if side.x > real::cosf(LOOP_ANGLE) { Vec3::RIGHT } else { side }
+}
+
+pub(super) fn apply(body: &Body, idle: &Clip, samples: &mut [Sample], cycles: &[Cycle]) -> Result<()> {
     let skeleton = &body.rig.skeleton;
+    let side = right(body, idle);
     let Some([left, right]) = body.rig.feet else {
         return Err(Fault::new("the mannequin has no feet").fix("restore the built-in mannequin"));
     };
-    let legs = [Leg::new(skeleton, left, 0)?, Leg::new(skeleton, right, 1)?];
+    let legs = [Leg::new(skeleton, left, 0, side)?, Leg::new(skeleton, right, 1, side)?];
     let steps = legs.each_ref().map(|leg| leg.trace(skeleton, samples, cycles));
     let goals = [0, 1].map(|k| legs[k].targets(samples, cycles, &steps[k]));
     let heights: Vec<_> = samples.iter().map(|s| s.pose.position(skeleton, body.hips).y).collect();

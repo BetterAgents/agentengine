@@ -512,3 +512,28 @@ fn stroke_count_ignores_small_reversals_regardless_of_scale_and_start_phase() {
         }
     }
 }
+
+#[test]
+fn feet_stay_on_their_own_side_of_the_pelvis() {
+    let rig = Rig::of(mannequin());
+    let sk = &rig.skeleton;
+    let legs = rig.feet.unwrap().map(|foot| {
+        let knee = sk.bones[foot.ankle].parent.unwrap();
+        [sk.bones[knee].parent.unwrap(), knee, foot.ankle, foot.toe]
+    });
+    for swing in [181., 189.] {
+        let set = turned_loops([179., 181., 180., swing, -179.]);
+        for frame in &set.frames {
+            let clip = &set.clips[frame.clip as usize];
+            let pose = rig.sample(clip, frame.index as f32 / HZ);
+            let [left, right] = legs.map(|leg| leg.map(|joint| pose.position(sk, joint)));
+            // Use the actual line between the hip sockets after solving both legs.
+            // In these clips the figure's right points towards negative model X.
+            let side = (right[0] - left[0]).normalized();
+            for j in 1..4 {
+                let width = space::dot(right[j] - left[j], side);
+                assert!(width > 0.10, "{} frame {} joint {j} width {width}", clip.name, frame.index);
+            }
+        }
+    }
+}

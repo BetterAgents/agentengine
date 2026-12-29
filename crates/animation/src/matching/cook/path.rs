@@ -7,6 +7,8 @@ use crate::space::{self, By};
 use crate::{Clip, Pose, Rig, mannequin, retarget};
 use agentengine_core::{Fault, Quat, Result, Vec3, math::real};
 
+pub(super) const LOOP_ANGLE: f32 = 0.09;
+
 pub(super) struct Body {
     pub rig: Rig,
     pub hips: usize,
@@ -137,8 +139,8 @@ impl Body {
         let forward = |q| space::turn(q, Vec3::FORWARD);
         let (u, v) = (forward(a), forward(b));
         let yaw = real::atan2f(u.z * v.x - u.x * v.z, u.x * v.x + u.z * v.z);
-        let closed = |a: Quat, b: Quat| a.dot(b).abs() > real::cos(0.09 / 2.0);
-        if !yaw.is_finite() || yaw.abs() >= 0.09 || !closed(a, b) {
+        let closed = |a: Quat, b: Quat| a.dot(b).abs() > real::cos(f64::from(LOOP_ANGLE) / 2.0);
+        if !yaw.is_finite() || yaw.abs() >= LOOP_ANGLE || !closed(a, b) {
             return Err(Fault::new(format!("transition clip `{key}` ends facing another direction")).fix(
                 "make the hip heading and tilt match at both ends of the loop or list the turn outside [loops.transitions]",
             ));
@@ -185,9 +187,10 @@ impl Body {
             Self::looped(clip, Some(options), Some(idle.clone()), pace, way, original / pace)?
         };
         // A wide lateral stride crosses the lower legs. Take a shorter step more often.
+        let right = support::right(self, idle);
         for v in &mut take.variants {
             if let Some(velocity) = v.velocity {
-                let lateral = velocity.x.abs() * take.clip.length;
+                let lateral = space::dot(velocity, right).abs() * take.clip.length;
                 let ratio = (0.73 / lateral.max(0.01)).clamp(0.72, 1.0);
                 v.speed /= ratio;
                 v.stride *= ratio;
@@ -321,7 +324,7 @@ impl Body {
                     stride,
                 })
                 .collect();
-            support::apply(self, &mut samples, &phases)?;
+            support::apply(self, idle.unwrap_or(clip), &mut samples, &phases)?;
         } else if idle.is_some() {
             self.support(&mut samples);
         }
