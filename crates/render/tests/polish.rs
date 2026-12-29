@@ -442,3 +442,124 @@ fn a_near_object_that_hides_a_hit_never_paints_its_own_colour_on_the_floor() -> 
     }
     Ok(())
 }
+
+fn room_floor(wall_material: Material) -> Result<(Scene, View, NodeId, NodeId)> {
+    let (mut scene, floor, post) = floor()?;
+    scene[floor].layers = 2;
+    scene[post].layers = 2;
+    let wall = scene.add(Node::from(cuboid(Vec3::new(12., 8., 0.2))?).at(at(0., 2., -5.1)).material(wall_material));
+    scene[wall].layers = 1;
+    let mut view = camera(true);
+    view.layers = 2;
+    view.environment.mirror_layers = Some(1);
+    view.environment.mirrors.as_mut().unwrap().rooms.push(RoomMirror {
+        key: 91,
+        bounds: [[-6., -1., -5.], [6., 6., 5.]],
+        eye: [0., 1.4, -1.3],
+        soft: 0.18,
+    });
+    Ok((scene, view, floor, post))
+}
+
+#[test]
+fn a_room_only_wall_does_not_preload_a_screen_reflection_for_the_camera() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut wall = Material::new(Standard::default());
+    wall.polish = true;
+    let (mut scene, view, floor, _) = room_floor(wall)?;
+    scene[floor].material_override.as_mut().unwrap().polish = false;
+    let shaders = Shaders::default();
+    let quality = quality(1);
+    let mut r = Renderer::new(&gpu, "", quality)?;
+    r.preload_with(&gpu, &[Preload { shaders: &shaders, quality, scenes: vec![(&scene, &view)] }])?;
+    r.finish_loading();
+    let loaded = gpu.pipelines_made();
+    draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+    assert_eq!(r.mirrors().unwrap().captured, 1);
+    assert!(r.polish().is_none());
+    scene[floor].material_override.as_mut().unwrap().polish = true;
+    let fault = r.record(&gpu, &mut graph, &scene, &view).unwrap_err();
+    assert!(fault.cause.contains("Unloaded screen reflection") && fault.cause.contains("standard"), "{fault}");
+    assert_eq!(gpu.pipelines_made(), loaded);
+    Ok(())
+}
+
+#[test]
+fn a_view_of_only_mist_can_follow_a_polished_floor_at_preload() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let (scene, _, _) = floor()?;
+    let view = camera(false);
+    let empty = Scene::new();
+    let mut mist = View::default();
+    // No sky or lens that would add a material to the empty scene.
+    mist.environment.background = Color::TRANSPARENT;
+    mist.environment.air = Some(Air::default());
+    mist.environment.cloud_shadows = true;
+    let shaders = Shaders::default();
+    let quality = quality(1);
+    let mut r = Renderer::new(&gpu, "", quality)?;
+    let scenes = vec![(&scene, &view), (&empty, &mist)];
+    r.preload_with(&gpu, &[Preload { shaders: &shaders, quality, scenes }])?;
+    r.finish_loading();
+    let loaded = gpu.pipelines_made();
+    draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+    assert_eq!(r.polish().unwrap().draws, 1);
+    draw(&gpu, &mut graph, &mut r, &empty, &mist, false)?;
+    assert!(r.polish().is_none());
+    assert!(r.cloud_shadows().is_some());
+    assert_eq!(gpu.pipelines_made(), loaded);
+    Ok(())
+}
+
+#[test]
+fn a_screen_hit_fades_into_the_room_and_a_miss_leaves_the_room_intact() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    for samples in [1, 4] {
+        // Only the room sees blue. Only the camera sees red. There is no sky.
+        let blue = Material::new(Unshaded { albedo: Color::rgb(0., 0., 1.) });
+        let (mut scene, view, floor, post) = room_floor(blue)?;
+        let metal = scene[floor].material_override.clone().unwrap();
+        let shaders = Shaders::default();
+        let quality = quality(samples);
+        let mut r = Renderer::new(&gpu, "", quality)?;
+        r.preload_with(&gpu, &[Preload { shaders: &shaders, quality, scenes: vec![(&scene, &view)] }])?;
+        r.finish_loading();
+        let loaded = gpu.pipelines_made();
+        let pixel = |p: &[u8]| {
+            let i = 4 * (W * 127 + W / 2);
+            [p[i], p[i + 2]]
+        };
+        let room = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+        assert_eq!(r.recorded_samples()?, samples);
+        let report = r.mirrors().unwrap();
+        assert_eq!((report.rooms, report.captured), (1, 1));
+        let [red, blue] = pixel(&room);
+        assert!(red < 10 && blue > 160, "{red} {blue}");
+        let mut colors = vec![];
+        for roughness in [0.1, 0.325, 0.4] {
+            metal.edit(|p: &mut Standard| p.roughness = roughness)?;
+            let image = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+            assert_eq!(r.polish().unwrap().draws, 1);
+            assert_eq!(r.mirrors().unwrap().captured, 0);
+            colors.push(pixel(&image));
+            if roughness == 0.4 {
+                let untouched = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+                assert_eq!(changed(&image, &untouched), 0);
+            }
+        }
+        assert!(colors[0][0] > 160 && colors[0][1] < 10, "{colors:?}");
+        assert!(colors[1].iter().all(|&v| v > 100) && colors[1][0].abs_diff(colors[1][1]) < 30, "{colors:?}");
+        assert!(colors[2][0] < 10 && colors[2][1] > 150, "{colors:?}");
+        metal.edit(|p: &mut Standard| p.roughness = 0.1)?;
+        scene[post].transform.origin.z = 7.;
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+        let miss = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        assert_eq!(changed(&plain, &miss), 0);
+        assert!(pixel(&miss)[1] > 160);
+        assert_eq!(gpu.pipelines_made(), loaded);
+    }
+    Ok(())
+}

@@ -1796,8 +1796,20 @@ impl Programs {
             let registry: Vec<_> = set.shaders.iter().map(|(name, _)| name).collect();
             self.sources(gpu, shaders, &registry, Some(set.shaders))?;
             let (_, format, extra) = target(quality, &Default::default());
-            let mut own: Vec<(TextureFormat, Extra, Vec<ShaderRecipe>)> =
-                vec![(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect())];
+            let mut own = Vec::new();
+            // A view may have two drawings. Decide here whether it needs a target even
+            // without materials, since the air alone can make a picture.
+            let mut add = |format, extra, recipes: Vec<ShaderRecipe>, cloud_shadows| {
+                if !recipes.is_empty() || cloud_shadows {
+                    let key = (quality.samples, format, extra);
+                    match targets.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, all)) => all.extend_from_slice(&recipes),
+                        None => targets.push((key, recipes.clone())),
+                    }
+                }
+                own.push((format, extra, recipes));
+            };
+            add(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect(), false);
             for (scene, view) in &set.scenes {
                 self.prepare_clouds(gpu, shaders, view.environment.cloud_shadows)?;
                 let camera_layers = view.layers;
@@ -1811,25 +1823,14 @@ impl Programs {
                     |m: &crate::Material| self.sources[m.shader()].constants(&m.fields().into_iter().collect());
                 let recipes = scene.materials.iter().map(|m| (m.shader().to_owned(), constants(m))).collect();
                 let (_, format, extra) = target(quality, &view.environment);
-                own.push((format, extra, recipes));
+                add(format, extra, recipes, view.environment.cloud_shadows);
                 if let Some(fine) = super::polish::quality(&view.environment) {
                     let marked = super::polish::marked(&scene, camera_layers)
                         .filter(|m| super::polish::eligible(&self.sources[m.shader()]));
                     let shaders = marked.map(|m| (m.shader().to_owned(), constants(m))).collect::<Vec<_>>();
                     if !shaders.is_empty() {
-                        own.push((format, super::polish::extra(extra, fine), shaders));
+                        add(format, super::polish::extra(extra, fine), shaders, false);
                     }
-                }
-            }
-            for (i, (format, extra, recipes)) in own.iter().enumerate() {
-                // The air alone can make a picture even without a material.
-                if recipes.is_empty() && (i == 0 || !set.scenes[i - 1].1.environment.cloud_shadows) {
-                    continue;
-                }
-                let key = (quality.samples, *format, *extra);
-                match targets.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, all)) => all.extend_from_slice(recipes),
-                    None => targets.push((key, recipes.clone())),
                 }
             }
             first.get_or_insert(Recipes(own));
