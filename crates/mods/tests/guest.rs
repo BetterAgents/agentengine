@@ -67,6 +67,7 @@ fn rust_guest_keeps_its_memory_and_only_saves_its_fields() {
         assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
         assert!(run.spent().fuel > cost.fuel);
         assert_eq!(run.answer("answers", Value::Null).unwrap(), 2);
+        run.settle().unwrap();
         assert_eq!(pack::decode(run.kept()).unwrap(), json!({"made":1, "answers":2, "sample":null}));
         let mut restored =
             Running::open(engine, "counter", &wasm, Limits::default(), run.kept(), settings.clone()).unwrap();
@@ -100,7 +101,7 @@ fn changes_preserve_signed_zero_and_object_order_inside_a_path() {
 fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
     let wasm = guest("counter");
     for engine in engines() {
-        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({})).unwrap();
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({"count":1})).unwrap();
         run.skip_tick().unwrap();
         assert_eq!(run.answer("initial_score", Value::Null).unwrap(), Value::Null);
         assert_eq!(run.answer("score", Value::Null).unwrap(), Value::Null);
@@ -122,7 +123,8 @@ fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
 
         // A save file may store the paths in a different order.
         let mut loaded =
-            Running::restore(engine, "counter", &wasm, Limits::default(), run.kept(), json!({}), &reads).unwrap();
+            Running::restore(engine, "counter", &wasm, Limits::default(), run.kept(), json!({"count":1}), &reads)
+                .unwrap();
         loaded.skip_tick().unwrap();
         assert_eq!(loaded.answer("initial_score", Value::Null).unwrap(), 11);
         assert_eq!(loaded.answer("score", Value::Null).unwrap(), 11);
@@ -144,7 +146,7 @@ fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
 fn a_nonfinite_derived_field_discards_the_call_and_keeps_the_last_good_snapshot() {
     let wasm = guest("counter");
     for engine in engines() {
-        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({})).unwrap();
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({"count":1})).unwrap();
         let mut reads = Map::new();
         reads.insert("sample".into(), 4.into());
         run.tick(&reads).unwrap();
@@ -176,6 +178,8 @@ fn a_custom_integer_save_survives_an_answer_before_the_next_scheduled_tick() {
         for count in [2, 3] {
             assert_eq!(run.answer("increment", Value::Null).unwrap(), count);
             assert_eq!(loaded.answer("increment", Value::Null).unwrap(), count);
+            run.settle().unwrap();
+            loaded.settle().unwrap();
             assert_eq!(pack::decode(run.kept()).unwrap(), count);
             assert_eq!(loaded.kept(), run.kept());
         }
@@ -203,6 +207,7 @@ fn an_explicit_nonfinite_save_cannot_clear_the_last_good_state() {
         run.skip_tick().unwrap();
         assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
         assert_eq!(run.answer("increment", Value::Null).unwrap(), 2);
+        run.settle().unwrap();
         assert_eq!(pack::decode(run.kept()).unwrap(), 2);
     }
 }
@@ -216,6 +221,7 @@ fn a_trap_discards_the_call_and_recreates_the_guest_from_the_last_good_keep() {
         reads.insert("score".into(), 11.into());
         assert_eq!(run.tick(&reads).unwrap().len(), 1);
         assert_eq!(run.answer("answers", Value::Null).unwrap(), 1);
+        run.settle().unwrap();
         let saved = run.kept().to_vec();
         reads.insert("fail".into(), true.into());
         let fault = run.tick(&reads).unwrap_err();
@@ -318,7 +324,7 @@ fn numbered_ticks_use_less_fuel_for_identical_packets_and_replies() {
             let reply = quick.call(Call::Answer, &question).unwrap();
             assert_eq!(reply, general.call(Call::Answer, &question).unwrap());
             let answer = receive.decode(&reply).unwrap();
-            assert!(answer[0].as_object().unwrap().iter().eq(next.iter()));
+            assert!(answer.as_object().unwrap().iter().eq(next.iter()));
         }
     }
 }
@@ -400,7 +406,7 @@ fn an_unsorted_legacy_delta_falls_back_and_a_duplicate_still_traps() {
         let reverse = send.encode(&json!([{"b":20, "a":10}, []])).unwrap();
         guest.call(Call::Tick, &reverse).unwrap();
         let reply = guest.call(Call::Answer, &send.encode(&json!(["snapshot", null])).unwrap()).unwrap();
-        assert_eq!(pack::decode(&reply).unwrap(), json!([{"a":10,"b":20}, null]));
+        assert_eq!(pack::decode(&reply).unwrap(), json!({"a":10,"b":20}));
         let duplicate = [8, 2, 9, 2, 7, 0, 3, 30, 7, 0, 3, 40, 8, 0];
         assert!(guest.call(Call::Tick, &duplicate).is_err());
         assert!(guest.log().contains("duplicate object key"));

@@ -7,11 +7,22 @@ mod runtime;
 use agentengine_core::{Fault, Result};
 pub use agentengine_mod::{ABI, Act, Call, Map, Value, pack};
 pub use running::{Running, action};
+use std::sync::Arc;
 
 /// A runtime that opens a guest module with explicit limits.
 pub trait Sandbox {
-    /// Validate the module and allocate a fresh instance.
-    fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>>;
+    /// Validate and compile a module. Nothing of it runs. Start it with the same limit of memory.
+    fn compile(&self, wasm: &[u8], limits: Limits) -> Result<Arc<dyn Module>>;
+    /// Compile the module and start a fresh instance.
+    fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>> {
+        self.compile(wasm, limits)?.start(limits)
+    }
+}
+
+/// A compiled module, to start as often as needed.
+pub trait Module: Send + Sync {
+    /// Allocate a fresh instance.
+    fn start(&self, limits: Limits) -> Result<Box<dyn Instance>>;
 }
 
 /// Raw ABI 1 calls. Use [`Running`] for checked requests, saves and recovery.
@@ -23,6 +34,11 @@ pub trait Instance: Send {
     /// The current tick's diagnostics, if any.
     fn log(&self) -> &str {
         ""
+    }
+    /// Whether one more question of so many bytes has place in this tick: in the calls, in the bytes and in the fuel,
+    /// as far as the earlier questions of the tick tell what one takes.
+    fn has_room(&self, _bytes: usize) -> bool {
+        true
     }
     /// Start accounting before the host checks a scheduled tick's inputs.
     /// The subsequent [`Call::Tick`] uses this same budget.

@@ -1,12 +1,14 @@
 //! The transactional part of the ABI. Nobody outside this module needs to
 //! synchronize a dictionary, reconstruct a read delta or commit a partial reply.
 
-use crate::{Act, Call, Fault, Instance, Limits, Map, Result, Sandbox, Spent, Value, pack};
+use crate::{Act, Call, Fault, Instance, Limits, Map, Module, Result, Sandbox, Spent, Value, pack};
 use agentengine_core::closest;
 
 /// So many failed ticks among the last ones switch a mod off. A good one in between does not hide them.
 const STOP: u32 = 60;
 const LAST: u32 = 120;
+/// So many paths without a value are taken from one reply.
+const MISSED: usize = 16;
 
 // A skipped tick with no questions is not counted.
 #[derive(PartialEq)]
@@ -16,12 +18,6 @@ enum Outcome {
     Failed,
     RecoveryOnly,
     NoMoreAnswers,
-}
-
-// Track Begin separately so only its overhead can trigger fallback.
-struct Recovery {
-    begin: usize,
-    sent: usize,
 }
 
 /// One named mod, its most recent good save and the snapshot it can currently read.
@@ -38,7 +34,11 @@ pub struct Running {
     receive: pack::Decoder,
     numbers: pack::NumericChanges,
     outcome: Outcome,
-    recovery: Option<Recovery>,
+    /// The bytes of the begin that has come before in this tick. Only its overhead can trigger fallback.
+    recovery: Option<usize>,
+    /// It has answered since it last said what it keeps.
+    asked: bool,
+    missed: Vec<String>,
     /// One bit for each of the last ticks, the newest in the lowest place.
     failed: u128,
     last_log: String,
@@ -94,6 +94,19 @@ impl Running {
         settings: Value,
         reads: &Map<String, Value>,
     ) -> Result<Self> {
+        let module = sandbox.compile(wasm, limits).map_err(|e| named(name, e))?;
+        Self::start(&*module, name, limits, kept, settings, reads)
+    }
+
+    /// Like [`Self::restore`], with a module that is compiled already.
+    pub fn start(
+        module: &dyn Module,
+        name: &str,
+        limits: Limits,
+        kept: &[u8],
+        settings: Value,
+        reads: &Map<String, Value>,
+    ) -> Result<Self> {
         let previous = saved(kept).map_err(|e| named(name, e))?;
         if !settings.is_object() {
             return Err(named(name, protocol("expected an object of settings")));
@@ -103,7 +116,7 @@ impl Running {
         snapshot_budget.with_keep(&previous).map_err(|e| named(name, restore_error(e)))?;
         let mut reads = reads.clone();
         reads.sort_keys();
-        let guest = sandbox.open(wasm, limits).map_err(|e| named(name, e))?;
+        let guest = module.start(limits).map_err(|e| named(name, e))?;
         let mut running = Self {
             name: name.to_owned(),
             guest,
@@ -117,6 +130,8 @@ impl Running {
             numbers: pack::NumericChanges::default(),
             outcome: Outcome::Idle,
             recovery: None,
+            asked: false,
+            missed: Vec::new(),
             failed: 0,
             last_log: String::new(),
         };
@@ -136,6 +151,7 @@ impl Running {
 
     fn next(&mut self) -> Result<()> {
         self.recovery = None;
+        self.asked = false;
         let is_idle = matches!(self.outcome, Outcome::Idle | Outcome::RecoveryOnly);
         if !is_idle || self.failed & 1 == 1 {
             self.failed = self.failed << 1 & ((1 << LAST) - 1);
@@ -147,8 +163,7 @@ impl Running {
             self.guest.restart()?;
             self.send = pack::Encoder::default();
             self.receive = pack::Decoder::default();
-            let begin = self.begin(saved(&self.kept)?)?;
-            self.recovery = Some(Recovery { begin, sent: 0 });
+            self.recovery = Some(self.begin(saved(&self.kept)?)?);
         }
         self.outcome = Outcome::Idle;
         Ok(())
@@ -195,7 +210,7 @@ impl Running {
             .collect();
         let has_removals = !removed.is_empty();
         let request = Value::Array(vec![Value::Object(changes), Value::Array(removed)]);
-        let reply = self.exchange(Call::Tick, &request)?;
+        let reply = self.exchange(&request)?;
         let [Value::Object(changes), _] = pair(request)? else { return Err(protocol("expected changed paths")) };
         let actions = self.finish_tick(reply, reads, budget)?;
         if has_removals {
@@ -210,12 +225,16 @@ impl Running {
     }
 
     fn finish_tick(&mut self, reply: Value, reads: &Map<String, Value>, budget: pack::BeginBudget) -> Result<Vec<Act>> {
-        let [actions, kept] = pair(reply)?;
+        let Value::Array(mut parts) = reply else { return Err(protocol("expected actions and a saved value")) };
+        let missed = if parts.len() == 3 { parts.pop() } else { None };
+        let missed = missed.map(texts).transpose()?;
+        let [actions, kept] = pair(Value::Array(parts))?;
         let Value::Array(actions) = actions else { return Err(protocol("expected a list of actions")) };
         pack::check_action_count(actions.len())
             .map_err(|e| Fault::new(e.to_string()).fix("spread the requests over more ticks"))?;
         let actions = actions.into_iter().map(action).collect::<Result<Vec<_>>>()?;
         self.commit(kept, Some((reads, budget)))?;
+        self.missed.extend(missed.into_iter().flatten().take(MISSED - self.missed.len()));
         Ok(actions)
     }
 
@@ -228,7 +247,8 @@ impl Running {
         self.next().and_then(|()| self.guest.skip_tick()).map_err(|e| self.trap("skip tick", e))
     }
 
-    /// Ask one question using the remainder of the current tick's budget.
+    /// Ask one question using the remainder of the current tick's budget. If there is no room for it, the error counts
+    /// as no failure, and [`Self::no_more_answers`] is true. Call [`Self::settle`] after the last question of a tick.
     pub fn answer(&mut self, question: &str, asked: Value) -> Result<Value> {
         if self.outcome == Outcome::Failed || self.fallback() {
             return Err(self.stopped());
@@ -237,41 +257,50 @@ impl Running {
     }
 
     fn ask(&mut self, question: &str, asked: Value) -> Result<Value> {
-        if question.len() > pack::MAX_BYTES {
-            return Err(protocol("question name is too long"));
-        }
         let request = Value::Array(vec![question.into(), asked]);
-        let [answer, kept] = pair(self.exchange(Call::Answer, &request)?)?;
-        self.commit(kept, None)?;
+        let guest = &self.guest;
+        // A question that is too large is no mistake of the mod either.
+        let Ok(Some(bytes)) = self.send.encode_if(&request, |len| guest.has_room(len)) else {
+            // Preserve the guest, earlier calls, both dictionaries and all charges for the tick.
+            if self.recovery.is_some() && self.outcome == Outcome::Idle {
+                self.outcome = Outcome::RecoveryOnly;
+                return Err(Fault::new("recovery-only tick: begin leaves no room for this question")
+                    .fix("use the game's own answer until the next tick"));
+            }
+            self.outcome = Outcome::NoMoreAnswers;
+            return Err(full());
+        };
+        let answer = self.invoke(Call::Answer, &bytes)?;
+        self.outcome = Outcome::Ran;
+        self.asked = true;
         Ok(answer)
     }
 
-    fn exchange(&mut self, what: Call, request: &Value) -> Result<Value> {
-        let bytes = if let Some(recovery) = &mut self.recovery {
-            let Some(bytes) = self.send.encode_after_begin(request, recovery.begin, recovery.sent).map_err(protocol)?
-            else {
-                // Only this request was withheld. Preserve the guest, earlier
-                // calls, both dictionaries and all charges for the tick.
-                if self.outcome == Outcome::Ran {
-                    self.outcome = Outcome::NoMoreAnswers;
-                    return Err(Fault::new("recovery leaves too little space for another question this tick")
-                        .fix("keep the completed calls and use the game's own answer until the next tick"));
-                }
-                let fix = if what == Call::Tick {
-                    self.guest.skip_tick()?;
-                    "retry the same read snapshot on the next game tick"
-                } else {
-                    "use the game's own answer until the next tick"
-                };
+    /// Learn what the mod keeps after the answers of this tick. Without an answer this does nothing. After a failed
+    /// answer or a failure here the mod goes on from what it has kept at the end of its [`Self::tick`].
+    pub fn settle(&mut self) -> Result<()> {
+        if !std::mem::take(&mut self.asked) || self.outcome == Outcome::Failed {
+            return Ok(());
+        }
+        self.outcome = Outcome::Ran;
+        let kept = self.invoke(Call::Keep, &[]);
+        kept.and_then(|kept| self.commit(kept, None)).map_err(|e| self.trap("keep", e))
+    }
+
+    fn exchange(&mut self, request: &Value) -> Result<Value> {
+        let bytes = if let Some(begin) = self.recovery {
+            let Some(bytes) = self.send.encode_after_begin(request, begin, 0).map_err(protocol)? else {
+                // Only this request was withheld.
+                self.guest.skip_tick()?;
                 self.outcome = Outcome::RecoveryOnly;
-                return Err(Fault::new("recovery-only tick: begin and the next request exceed 1 MiB").fix(fix));
+                return Err(Fault::new("recovery-only tick: begin and the next request exceed 1 MiB")
+                    .fix("retry the same read snapshot on the next game tick"));
             };
-            recovery.sent += bytes.len();
             bytes
         } else {
             self.send.encode(request).map_err(protocol)?
         };
-        self.invoke(what, &bytes)
+        self.invoke(Call::Tick, &bytes)
     }
 
     fn invoke(&mut self, what: Call, bytes: &[u8]) -> Result<Value> {
@@ -324,8 +353,7 @@ impl Running {
         let error = if self.disabled() {
             Fault::new(off()).fix("repair and reload the mod")
         } else if self.fallback() {
-            Fault::new("no more questions fit in the recovery tick")
-                .fix("use the game's own answer until the next tick")
+            full()
         } else {
             Fault::new("an earlier call failed in this tick").fix("use the game's own answer until the next tick")
         };
@@ -341,6 +369,18 @@ impl Running {
     /// Save it alongside [`Self::kept`] and pass it to [`Self::restore`].
     pub fn reads(&self) -> &Map<String, Value> {
         &self.reads
+    }
+
+    /// Whether a question had no more room in this tick. The mod is not to blame, and the game goes on with its own
+    /// value until the next tick.
+    pub fn no_more_answers(&self) -> bool {
+        self.outcome == Outcome::NoMoreAnswers
+    }
+
+    /// Paths that the mod has looked for since somebody asked and that were not among its reads, each once. It can
+    /// have a right that stands for them, or none.
+    pub fn take_missed(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.missed)
     }
 
     /// Whether only recovery ran this tick because the first request would
@@ -373,6 +413,20 @@ impl Running {
 
 fn off() -> String {
     format!("disabled after {STOP} failed ticks among the last {LAST}")
+}
+
+fn full() -> Fault {
+    Fault::new("there are more questions in this tick than it can answer")
+        .fix("ask less often, or do less for each answer. The game goes on with its own value")
+}
+
+fn texts(value: Value) -> Result<Vec<String>> {
+    let Value::Array(items) = value else { return Err(protocol("expected a list of paths")) };
+    let text = |item| match item {
+        Value::String(text) => Ok(text),
+        _ => Err(protocol("expected a path")),
+    };
+    items.into_iter().map(text).collect()
 }
 
 fn pair(value: Value) -> Result<[Value; 2]> {

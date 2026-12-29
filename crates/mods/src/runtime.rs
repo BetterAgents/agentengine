@@ -3,8 +3,9 @@
 
 #[cfg(feature = "mods-fast")]
 use crate::Wasmtime;
-use crate::{ABI, Call, Fault, Instance, Limits, Result, Sandbox, Spent, Wasmi, module, pack};
+use crate::{ABI, Call, Fault, Instance, Limits, Module, Result, Sandbox, Spent, Wasmi, module, pack};
 use std::ops::Range;
+use std::sync::Arc;
 
 const LOG_BYTES: usize = 4096;
 
@@ -55,7 +56,7 @@ impl<L> State<L> {
 }
 
 trait Machine: Send + Sized + 'static {
-    type Module: Send;
+    type Module: Clone + Send + Sync;
     fn start(module: &Self::Module, limits: Limits) -> Result<Self>;
     fn reset(&mut self, fuel: u64) -> Result<()>;
     fn spent(&self, fuel: u64) -> Spent;
@@ -82,10 +83,26 @@ struct Budget {
     calls: usize,
     sent: usize,
     received: usize,
+    /// The fuel of the dearest answer.
+    dearest: u64,
 }
+
+/// So much of the fuel stays for what the mod keeps after its answers.
+const LAST: u64 = 8;
 
 fn stopped() -> Fault {
     Fault::new("the guest store has trapped").fix("restart the mod with its last saved value on the next tick")
+}
+
+struct Compiled<M: Machine> {
+    module: M::Module,
+    names: String,
+}
+
+impl<M: Machine> Module for Compiled<M> {
+    fn start(&self, limits: Limits) -> Result<Box<dyn Instance>> {
+        Loaded::<M>::open(self.module.clone(), limits, self.names.clone())
+    }
 }
 
 impl<M: Machine> Loaded<M> {
@@ -107,11 +124,15 @@ impl<M: Machine> Loaded<M> {
 
     fn invoke(&mut self, what: Call, bytes: &[u8]) -> Result<Vec<u8>> {
         let live = self.live.as_mut().ok_or_else(stopped)?;
-        if self.budget.calls >= pack::MAX_CALLS || bytes.len() > pack::MAX_BYTES - self.budget.sent {
-            return Err(fault("mod_call", "too many calls or more than 1 MiB of requests this tick"));
+        // The last call of a tick has no input, and there is one for each tick.
+        if what != Call::Keep {
+            if self.budget.calls >= pack::MAX_CALLS || bytes.len() > pack::MAX_BYTES - self.budget.sent {
+                return Err(fault("mod_call", "too many calls or more than 1 MiB of requests this tick"));
+            }
+            self.budget.calls += 1;
+            self.budget.sent += bytes.len();
         }
-        self.budget.calls += 1;
-        self.budget.sent += bytes.len();
+        let before = live.spent(self.limits.fuel).fuel;
         let len = bytes.len() as i32;
         let ptr = live.space(len)?;
         let memory = live.memory();
@@ -120,10 +141,17 @@ impl<M: Machine> Loaded<M> {
 
         let reply = live.call(what, ptr, len)? as u64;
         let count = reply as u32 as usize;
-        if count > self.limits.answer || count > pack::MAX_BYTES - self.budget.received {
+        let left = if what == Call::Keep { pack::MAX_BYTES } else { pack::MAX_BYTES - self.budget.received };
+        if count > self.limits.answer || count > left {
             return Err(fault("mod_call", format!("answer of {count} bytes exceeds the reply budget")));
         }
-        self.budget.received += count;
+        if what != Call::Keep {
+            self.budget.received += count;
+        }
+        if what == Call::Answer {
+            let cost = live.spent(self.limits.fuel).fuel.saturating_sub(before);
+            self.budget.dearest = self.budget.dearest.max(cost);
+        }
         // A call may have grown memory, invalidating the previous slice.
         let memory = live.memory();
         let output = range(memory.len(), (reply >> 32) as i32, count).map_err(|error| fault("mod_call", error))?;
@@ -150,6 +178,15 @@ impl<M: Machine> Instance for Loaded<M> {
 
     fn log(&self) -> &str {
         self.live.as_ref().map_or("", Machine::log)
+    }
+
+    fn has_room(&self, bytes: usize) -> bool {
+        let Budget { calls, sent, received, dearest } = self.budget;
+        let left = self.limits.fuel.saturating_sub(self.spent().fuel);
+        calls < pack::MAX_CALLS
+            && bytes <= pack::MAX_BYTES - sent
+            && self.limits.answer.min(pack::MAX_BYTES) <= pack::MAX_BYTES - received
+            && left >= dearest.saturating_mul(2).saturating_add(self.limits.fuel / LAST)
     }
 
     fn functions(&self) -> &str {
@@ -190,9 +227,9 @@ impl<M: Machine> Instance for Loaded<M> {
 macro_rules! adapter {
     ($sandbox:ty, $instantiate:ident, $limiter:expr) => {
         impl Sandbox for $sandbox {
-            fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>> {
+            fn compile(&self, wasm: &[u8], limits: Limits) -> Result<Arc<dyn Module>> {
                 let names = module::check(wasm, limits)?;
-                Loaded::<Live>::open(compile(wasm, limits)?, limits, names)
+                Ok(Arc::new(Compiled::<Live> { module: compile(wasm, limits)?, names }))
             }
         }
 

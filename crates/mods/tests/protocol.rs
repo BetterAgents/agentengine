@@ -154,6 +154,12 @@ fn a_keep_must_fit_in_begin_with_the_settings_and_previous_scheduled_reads() {
     let packed = pack::encode(&large).unwrap();
     assert_eq!(packed.len(), 65_536);
     let wasm = fixed(&pack::encode(&json!([[], large])).unwrap());
+    // Keep the same large value after an answer. It begins behind the two headers and the empty list.
+    let data: String = packed.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let answers = guest(
+        "local.get 0 i32.const 2 i32.eq if i64.const 0x4000000001 return end i64.const 0x4100010000",
+        &format!("\\00{data}"),
+    );
     let old = pack::encode(&json!(42)).unwrap();
     let mut reads = Map::new();
     reads.insert("score".into(), 11.into());
@@ -177,9 +183,12 @@ fn a_keep_must_fit_in_begin_with_the_settings_and_previous_scheduled_reads() {
         run.tick(&Map::new()).unwrap();
         assert_eq!(run.kept(), packed);
 
-        let mut run = Running::restore(engine, "test", &wasm, Limits::default(), &old, json!({}), &reads).unwrap();
+        let mut run = Running::restore(engine, "test", &answers, Limits::default(), &old, json!({}), &reads).unwrap();
         run.skip_tick().unwrap();
-        assert!(run.answer("ask", Value::Null).unwrap_err().cause.contains("65536"));
+        run.answer("ask", Value::Null).unwrap();
+        assert_eq!(run.kept(), old);
+        assert!(run.settle().unwrap_err().cause.contains("65536"));
+        assert!(run.answer("ask", Value::Null).is_err());
         assert_eq!(run.kept(), old);
         assert_eq!(run.reads(), &reads);
         run.skip_tick().unwrap();
@@ -254,7 +263,7 @@ fn a_deferred_tick_retries_once_with_the_same_dictionary_as_a_reload() {
         assert!(!run.recovery_only());
         assert_eq!(run.reads(), &pending);
         assert_eq!(pack::decode(run.kept()).unwrap(), 42);
-        assert_eq!(run.answer("new", "word".into()).unwrap(), json!([["send", 6]]));
+        assert_eq!(run.answer("new", "word".into()).unwrap(), json!([[["send", 6]], 42]));
 
         // A removal that fits exactly runs in the recovery tick itself.
         let mut small = restore();
@@ -268,16 +277,17 @@ fn a_deferred_tick_retries_once_with_the_same_dictionary_as_a_reload() {
 
 #[test]
 fn an_answer_only_recovery_preserves_the_budget_and_does_not_restart_again() {
-    let wasm = guest("i32.const 67 local.get 2 i32.store8 i64.const 0x4000000006", r"\08\02\03\00\03\2a");
+    let wasm = guest("i32.const 67 local.get 2 i32.store8 i64.const 0x4200000002", r"\08\02\03\00\03\2a");
     let settings = json!({"s":"x".repeat(500_000)});
     let saved = pack::encode(&json!(17)).unwrap();
     let reads = near_limit(&json!(17), &settings, 6);
+    let invalid: Map<_, _> = (0..10_001).map(|n| (n.to_string(), Value::Null)).collect();
     for engine in engines() {
         let mut run =
             Running::restore(engine, "test", &wasm, Limits::default(), &saved, settings.clone(), &reads).unwrap();
         let startup = run.spent();
         run.skip_tick().unwrap();
-        assert!(run.answer("bad", "x".repeat(pack::MAX_BYTES).into()).is_err());
+        assert!(run.tick(&invalid).is_err());
         run.skip_tick().unwrap();
         assert!(run.answer("long", Value::Null).unwrap_err().cause.contains("recovery-only"));
         assert!(run.recovery_only());
@@ -295,10 +305,11 @@ fn an_answer_only_recovery_preserves_the_budget_and_does_not_restart_again() {
 
 #[test]
 fn recovery_overhead_cannot_discard_a_successful_tick_or_an_earlier_answer() {
-    // Tick saves 42. An answer returns its request length and saves 43.
+    // Tick saves 42. An answer returns its request length, and the mod keeps 43 after it.
     let wasm = guest(
         "local.get 0 i32.const 1 i32.eq if i64.const 0x4000000006 return end
-         i32.const 73 local.get 2 i32.store8 i64.const 0x4600000006",
+         local.get 0 i32.const 3 i32.eq if i64.const 0x4a00000002 return end
+         i32.const 73 local.get 2 i32.store8 i64.const 0x4800000002",
         r"\08\02\08\00\03\2a\08\02\03\00\03\2b",
     );
     let settings = json!({"s":"x".repeat(500_000)});
@@ -314,12 +325,14 @@ fn recovery_overhead_cannot_discard_a_successful_tick_or_an_earlier_answer() {
             assert_eq!(pack::decode(run.kept()).unwrap(), 42);
             if remaining == 16 {
                 assert_eq!(run.answer("first", Value::Null).unwrap(), 10);
+                run.settle().unwrap();
                 assert_eq!(pack::decode(run.kept()).unwrap(), 43);
             }
             let good = run.kept().to_vec();
             let charged = run.spent();
             let error = run.answer("probe", Value::Null).unwrap_err();
-            assert!(error.cause.contains("recovery") && !run.recovery_only(), "{error}");
+            assert!(error.cause.contains("more questions") && run.no_more_answers(), "{error}");
+            assert!(!run.recovery_only());
             assert!(run.answer("first", Value::Null).is_err());
             assert_eq!(run.kept(), good);
             assert_eq!(run.reads(), &reads);
@@ -329,14 +342,13 @@ fn recovery_overhead_cannot_discard_a_successful_tick_or_an_earlier_answer() {
             assert_eq!(run.answer("probe", Value::Null).unwrap(), 10);
             assert_eq!(run.answer("probe", Value::Null).unwrap(), 5);
 
-            // An answer that would exceed the budget even without Begin is
-            // still a normal failure. The tick's six bytes count either way.
+            // A question that is too large by itself is no failure either.
             assert!(run.tick(&invalid).is_err());
             run.tick(&reads).unwrap();
             let error = run.answer("a", "y".repeat(pack::MAX_BYTES - 10).into()).unwrap_err();
-            assert!(error.cause.contains("1 MiB of requests"), "{error}");
+            assert!(error.cause.contains("more questions"), "{error}");
             run.skip_tick().unwrap();
-            assert!(run.spent().fuel > 0);
+            assert_eq!(run.spent().fuel, 0);
         }
     }
 }
@@ -473,6 +485,84 @@ fn a_tick_that_the_game_refuses_counts_as_failed() {
             run.fail(agentengine_core::Fault::new("refused again"));
             assert!(error.cause.contains("test-mod") && error.cause.contains("refused"), "{error}");
             assert_eq!((run.disabled(), error.cause.contains("disabled after 60")), (n == 60, n == 60));
+        }
+    }
+}
+
+#[test]
+fn more_questions_than_a_mod_can_answer_are_no_failure() {
+    // Answer 7, and keep a text of 60,000 bytes. A long question takes much work.
+    let wasm = guest(
+        "local.get 0 i32.const 1 i32.eq if i64.const 0x4000000005 return end
+         local.get 0 i32.const 3 i32.eq if i64.const 0x500000ea64 return end
+         local.get 2 i32.const 20 i32.gt_u if
+            i32.const 0 local.set 1
+            loop $again local.get 1 i32.const 1 i32.add local.tee 1 i32.const 20000 i32.lt_u br_if $again end
+         end
+         i64.const 0x4500000002",
+        r"\08\02\08\00\00\03\07\00\00\00\00\00\00\00\00\00\06\e0\d4\03",
+    );
+    let long = Value::from("x".repeat(200));
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        for _ in 0..150 {
+            run.tick(&Map::new()).unwrap();
+            let answers = (0..2000).filter(|_| run.answer("ask", Value::Null).is_ok()).count();
+            // The tick itself is one of the calls.
+            assert_eq!(answers, pack::MAX_CALLS - 1);
+            assert!(run.no_more_answers());
+            run.settle().unwrap();
+            assert_eq!(run.kept().len(), 60_004);
+        }
+        // Without a call that is too much, all are answered. The mod says only once what it keeps.
+        run.tick(&Map::new()).unwrap();
+        assert!((0..100).all(|_| run.answer("ask", Value::Null).unwrap() == 7));
+        assert!(!run.no_more_answers());
+        run.settle().unwrap();
+        let spent = run.spent();
+        run.settle().unwrap();
+        assert_eq!(run.spent(), spent);
+        // The fuel ends sooner here, before the guest runs out of it.
+        for _ in 0..150 {
+            run.skip_tick().unwrap();
+            let answers = (0..2000).filter(|_| run.answer("ask", long.clone()).is_ok()).count();
+            assert!((2..100).contains(&answers), "{answers}");
+            assert!(run.spent().fuel < Limits::default().fuel);
+            run.settle().unwrap();
+        }
+        assert!(!run.disabled());
+    }
+}
+
+#[test]
+fn the_game_learns_which_paths_a_mod_looked_for_in_vain() {
+    let wasm = fixed(&pack::encode(&json!([[], null, ["world/hall/lamb"]])).unwrap());
+    let wrong = fixed(&pack::encode(&json!([[], null, [1]])).unwrap());
+    for engine in engines() {
+        let mut run = open(engine, &wasm, &[]);
+        for _ in 0..40 {
+            run.tick(&Map::new()).unwrap();
+        }
+        assert_eq!(run.take_missed(), vec!["world/hall/lamb"; 16]);
+        assert!(run.take_missed().is_empty());
+        assert!(open(engine, &wrong, &[]).tick(&Map::new()).unwrap_err().cause.contains("expected a path"));
+    }
+}
+
+#[test]
+fn a_compiled_module_starts_fresh_each_time() {
+    // Send how often this instance has run.
+    let wasm = guest(
+        "i32.const 77 i32.const 77 i32.load8_u i32.const 1 i32.add i32.store8 i64.const 0x400000000f",
+        r"\08\02\08\01\08\02\06\04send\03\00\00",
+    );
+    for engine in engines() {
+        let module = engine.compile(&wasm, Limits::default()).unwrap();
+        for _ in 0..3 {
+            let mut run = Running::start(&*module, "test", Limits::default(), &[], json!({}), &Map::new()).unwrap();
+            for n in 1..=2 {
+                assert_eq!(run.tick(&Map::new()).unwrap(), [Act::Send(n.into())]);
+            }
         }
     }
 }

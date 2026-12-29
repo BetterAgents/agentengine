@@ -14,7 +14,7 @@ pub(crate) fn log(text: &str) {
     unsafe { write(text.as_ptr(), text.len()) }
 }
 
-fn fail(reason: &str) -> ! {
+pub(crate) fn fail(reason: &str) -> ! {
     log(reason);
     core::arch::wasm32::unreachable()
 }
@@ -50,7 +50,10 @@ impl<T: Mod + Default> Guest<T> {
         if ptr != self.buffer.as_ptr() as i32 || len as usize != self.buffer.len() {
             fail("mod_call did not use the buffer returned by mod_space");
         }
-        let result = if NUMBERS
+        let result = if what == Call::Keep as i32 {
+            let running = self.running.as_mut().unwrap_or_else(|| fail("expected begin before it keeps something"));
+            running.program.keep()
+        } else if NUMBERS
             && what == Call::Tick as i32
             && let Some(running) = &mut self.running
             && self.numbers.try_apply(&mut self.input, &self.buffer, &mut running.game.reads)
@@ -69,7 +72,12 @@ impl<T: Mod + Default> Guest<T> {
     fn tick(running: &mut Try<T>) -> Result<Value, String> {
         let (acts, kept) = running.run_tick()?;
         let actions = Value::Array(acts.items.into_iter().map(Act::into_value).collect());
-        Ok(Value::Array(vec![actions, kept]))
+        let missed = running.game.take_missed();
+        let mut reply = vec![actions, kept];
+        if !missed.is_empty() {
+            reply.push(Value::Array(missed));
+        }
+        Ok(Value::Array(reply))
     }
 
     fn run(&mut self, what: i32, value: Value) -> Result<Value, String> {
@@ -85,7 +93,7 @@ impl<T: Mod + Default> Guest<T> {
             }
             let mut running = Try::new(program);
             reads.sort_keys();
-            running.game = Game { reads, settings };
+            running.game = Game::new(reads, settings);
             running.begin();
             self.running = Some(running);
             return Ok(Value::Null);
@@ -107,8 +115,7 @@ impl<T: Mod + Default> Guest<T> {
             }
             Self::tick(running)
         } else if what == Call::Answer as i32 {
-            let (answer, kept) = running.run_answer(first.as_str().ok_or("expected a question name")?, second)?;
-            Ok(Value::Array(vec![answer, kept]))
+            running.run_answer(first.as_str().ok_or("expected a question name")?, second)
         } else {
             Err("unknown mod_call number".into())
         }

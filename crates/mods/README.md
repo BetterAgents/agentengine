@@ -23,12 +23,13 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
   Fields inside each value keep their original order. When a mod runs every few
   ticks, use `skip_tick` on intervening ticks to start its budget for questions.
 - Call `answer` for each permitted question, passing the previous answer along. On error,
-  use the game's original value or the last successful answer. `spent` reports current linear
+  use the game's original value or the last successful answer. After the last question of a tick call
+  `settle`, which asks once what the mod keeps now. `spent` reports current linear
   memory and total fuel since the tick started, including all questions.
 - Save `kept()` and `reads()` together. On load, rewind or replacement, pass both to
   `Running::restore` after removing any read paths no longer permitted. This lets questions
   see the last scheduled snapshot even before the first tick. Paths iterate in lexical order.
-  `open` starts with empty reads. An empty byte slice means no saved state. Settings are an object.
+  `open` starts with empty reads. `Sandbox::compile` with `Running::start` reuses a compiled module. An empty byte slice means no saved state. Settings are an object.
 - A trap or malformed reply discards the whole call. The rest of that tick is blocked.
   On the next tick a fresh store starts with the last good save and read snapshot. This
   reuses the compiled module. After 60 failed ticks among the last 120, `disabled()` is true.
@@ -40,9 +41,9 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
   returns a fault with `recovery_only() == true`. Only recovery ran. The fresh guest and
   dictionaries remain in sync and the failure count stays unchanged. Use the game's
   answers for the rest of this tick.
-- If recovery leaves too little room for a later question, earlier calls stay committed.
-  Use the game's answer for this and subsequent questions. `recovery_only()` stays false.
-  The guest keeps its state. Requests exceeding the limit even without Begin still fail.
+- If a tick has no room for a further question, in calls, bytes or fuel, `no_more_answers()` is true and
+  earlier calls stay committed. Use the game's answer until the next tick. This is no failure of the mod.
+  The host judges the fuel by the dearest answer of the tick and keeps an eighth of it for the save.
 - After a deferred `tick`, retain the exact pending snapshot, even when empty. Retry it
   with `tick` on the next game tick even if the interval would skip it. A deferred
   `answer` needs no retry. Save the recovery status and any pending snapshot separately
@@ -64,7 +65,7 @@ No WASI, filesystem, network, clock, randomness, shared memory, threads or SIMD 
   the new tick's budget. Fuel units are specific to each engine.
   A `memory.grow` beyond the Wasm32 address space or a `table.grow` beyond the 32-bit
   table length returns -1. A representable size above the module or host limit traps.
-- Each tick allows 4 KiB of UTF-8 log text in up to 4096 writes, 258 calls including recovery, 1 MiB of
+- Each tick allows 4 KiB of UTF-8 log text in up to 4096 writes, 1,026 calls including recovery, 1 MiB of
   requests and 1 MiB of replies in total. There are at most 10,000 read paths, 256 actions
   and 64 KiB of independent saved state. Before committing a call, the host checks that
   the save, settings and reads fit in a fresh Begin packet, leaving six bytes for a tick

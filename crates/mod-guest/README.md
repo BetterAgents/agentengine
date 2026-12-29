@@ -33,9 +33,10 @@ assert_eq!(test.tick().spawned(), ["light-1"]);
 assert_eq!(test.answer("lights", Value::Null), 2);
 ```
 
-- `Game::get` sees only the permitted paths. A missing path differs from a path containing null.
-  `Game::reads()` lists them in lexical order. Objects inside a path retain their field order.
-  `f32` falls back to zero. `setting` reads a count, defaulting to one. Use `settings()` for other types.
+- `Game::get` sees only the permitted paths and the parts of their values. A missing path differs from one
+  containing null. The author is told of a path that no right covers. `Game::reads()` lists the paths in
+  lexical order. Objects inside a path retain their field order. `f32` falls back to zero. `setting` reads
+  a number, yes or no, or a text. One that is missing or has another type is a fault.
 - `Try::set`, `put` and `remove` stage reads for the next tick. A new mod sees no paths in
   `begin`. Questions and `Try::load` see the last scheduled snapshot until the next tick.
   A clean load preserves pending edits. A failed tick or answer discards all pending
@@ -46,13 +47,12 @@ assert_eq!(test.answer("lights", Value::Null), 2);
   tick share a tick budget. Saves must fit in Begin with settings and scheduled reads.
 - The [host](../mods) checks the reply. The game decides which commands, writes, spawns, removals,
   sounds and messages it permits. A question can return a value but cannot issue actions.
-- Memory lasts between ticks. `Keep` saves named fields with Serde after each successful tick or
-  answer. Mark a temporary field `#[keep(skip)]`. On a new instance, missing fields keep their default
-  and removed fields are ignored. Nonfinite floats fail the call. `begin` runs after restoration.
-- For a [custom format](examples/manual.rs), implement `Keep::restore` and `Keep::keep`.
-  `act.keep(value)` overrides only the tick's save. It checks Serde values for nonfinite
-  floats. Each answer saves the current state via `Keep::keep`, including after loading.
-  A second `act.keep` cannot clear a serialization error in the same tick.
+- Memory lasts between ticks. `Keep` saves named fields with Serde after each successful tick and once
+  more after its answers. Mark a temporary field `#[keep(skip)]`. On a new instance, missing fields keep
+  their default and removed fields are ignored. Nonfinite floats fail the call. `begin` runs after restoration.
+- For a [custom format](examples/manual.rs), implement `Keep::restore` and `Keep::keep`. `act.keep(value)`
+  overrides only the tick's save: after answers, the state is saved with `Keep::keep`. It checks Serde values
+  for nonfinite floats. A second `act.keep` cannot clear a serialization error in the same tick.
   A null value clears the save. The independent packet must fit in 64 KiB.
 - `log(text)` writes UTF-8 to the current diagnostic log. Include a newline between messages.
   No file, network, clock or random source is available to the Wasm mod.
@@ -67,8 +67,9 @@ output offset in its high 32 bits and byte length in its low 32 bits. Keep it va
 | Call | Input | Output |
 |---|---|---|
 | 0 Begin | `[keptOrNull, settingsObject, readsObject]` | `null` |
-| 1 Tick | `[changedObject, removedPathStrings]` | `[actions, keptOrNull]` |
-| 2 Answer | `[questionString, asked]` | `[answer, keptOrNull]` |
+| 1 Tick | `[changedObject, removedPathStrings]` | `[actions, keptOrNull]`, and a list of paths read in vain or nothing |
+| 2 Answer | `[questionString, asked]` | `answer` |
+| 3 Keep, once after the answers of a tick | no bytes | `keptOrNull` |
 
 Actions are arrays. Use `["send", value]`, `["write", path, value]`, `["spawn", prefab, name, at]`,
 `["remove", entity]`, `["play", sound, atOrNull]` or `["tell", text]`. A point is `[x,y,z]` with
@@ -91,9 +92,8 @@ Each direction numbers its first 16,384 literals of at most 128 bytes, including
 order. Dictionaries start empty for a new instance and for each independent save. Each packet
 allows 1 MiB on the wire, 1 MiB of expanded text, 65,536 values including keys and depth 64.
 
-Tick sends changed and removed paths in lexical order, including after a restart.
-For numeric changes to known paths, the host can send tag 7 keys with tag 3, 4 or 5 values
-and no removals. The guest checks the entire packet before updating slots in place.
-The ordinary decoder accepts the same bytes.
+Tick sends changed and removed paths in lexical order, including after a restart. For numeric changes
+to known paths, the host can send tag 7 keys with tag 3, 4 or 5 values and no removals. The guest checks
+the entire packet before updating slots in place. The ordinary decoder accepts the same bytes.
 
 Run `cargo test -p agentengine-mod`. The [counter](examples/counter.rs) also runs in both sandboxes.
