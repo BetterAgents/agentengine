@@ -26,7 +26,7 @@ fn an_empty_layer_is_clear_and_a_cloud_needs_dimensions() -> Result<()> {
     ] {
         let mut faults = vec![];
         let sky = Sky { cover: Some(own), ..Default::default() };
-        super::super::lighting::check(&agentengine_world::World::new(), &sky, false, &mut faults);
+        super::super::lighting::check(&agentengine_world::World::new(), &sky, None, &mut faults);
         assert!(faults.iter().any(|f| f.cause.contains("sky.cover") && !f.fix.is_empty()), "{faults:?}");
     }
     Ok(())

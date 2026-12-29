@@ -370,7 +370,8 @@ pub struct Material {
     /// How much sunlight passes through a thin cutout, such as a leaf. Needs `cut` above zero.
     #[reflect(min = 0, max = 1, added)]
     pub through: f32,
-    /// Let this surface reflect what is in the picture when screen reflections are on.
+    /// Let this solid, `lit` surface reflect what is in the picture. It waits for `sky.reflections` with `screen`
+    /// and changes nothing without, so a surface can have it in every scene.
     #[reflect(added)]
     pub polish: bool,
 }

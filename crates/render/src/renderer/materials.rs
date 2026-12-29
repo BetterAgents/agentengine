@@ -66,6 +66,8 @@ pub struct Extra {
     pub cover: bool,
     /// Only the second drawing of polished solids reads the scene.
     pub polish: bool,
+    /// Search the solid picture at full resolution, only in that second drawing.
+    pub polish_fine: bool,
     /// Both drawings need to agree on depth when motion or reflections redraw a surface.
     pub invariant: bool,
     pub motion: bool,
@@ -90,6 +92,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         rooms: mirrors.is_some_and(|m| !m.rooms.is_empty()),
         cover: env.has_cover(),
         polish: false,
+        polish_fine: false,
         motion,
         invariant: motion || mirrors.is_some_and(|m| m.screen),
         probes,
@@ -110,6 +113,7 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.rooms != other.2.rooms, "room mirrors"),
         (extra.cover != other.2.cover, "cloud cover"),
         (extra.polish != other.2.polish, "polish"),
+        (extra.polish_fine != other.2.polish_fine, "fine screen reflections"),
         (extra.motion != other.2.motion, "pixel motion"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
@@ -139,7 +143,7 @@ struct Slot {
 }
 
 /// The constants that the renderer gives to pipelines. In a material a field with such a name is something else.
-const OWN: [&str; 16] = [
+const OWN: [&str; 17] = [
     "AFTER_CURVE",
     "AIR",
     "AT_CUBEMAP_PASS",
@@ -149,6 +153,7 @@ const OWN: [&str; 16] = [
     "EVERY_LIGHT",
     "OCCLUDED",
     "POLISH",
+    "POLISH_FINE",
     "PRESERVE_ALPHA",
     "PROBES",
     "ROOMS",
@@ -446,7 +451,7 @@ pub struct Bound {
     pub kind: usize,
     /// Where its parameters start in the buffer of its shader, if that has any.
     pub row: Option<u32>,
-    base: usize,
+    pub(super) base: usize,
     table: Arc<Table>,
     textures: Vec<Image>,
     /// Equal for materials that can share one draw call state.
@@ -687,9 +692,9 @@ impl Layouts {
             polish: make(
                 "polished surfaces",
                 &[
-                    texture_entry(0, smooth, TextureViewDimension::D2),
-                    texture_entry(1, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
                     texture_entry(2, smooth, TextureViewDimension::D2),
+                    texture_entry(3, smooth, TextureViewDimension::D2),
+                    texture_entry(4, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2),
                 ],
             ),
         };
@@ -1036,7 +1041,7 @@ impl Materials {
         gpu.check()?;
         Ok(Self { bound, groups, ..template.clone() })
     }
-    fn base(&self, name: &str, constants: &[(String, f64)]) -> Result<usize> {
+    pub(super) fn base(&self, name: &str, constants: &[(String, f64)]) -> Result<usize> {
         let find = |values: &[(String, f64)]| {
             self.kinds.iter().position(|k| k.base && k.name == name && k.constants == values)
         };
@@ -1140,6 +1145,7 @@ impl Materials {
             tell(extra.rooms, "ROOMS", 1.);
             tell(extra.cover, "COVER", 1.);
             tell(polish, "POLISH", 1.);
+            tell(extra.polish_fine, "POLISH_FINE", 1.);
             tell(extra.probes > 0, "PROBES", f64::from(extra.probes));
             tell(extra.occlusion, "OCCLUDED", if s.pass == crate::Pass::Opaque { 1. } else { 2. });
             tell(extra.air, "AIR", if s.blend == Blend::Add { 2. } else { 1. });
@@ -1166,6 +1172,18 @@ impl Materials {
                 ..screen.clone()
             };
             let name = kind.name.as_str();
+            if polish {
+                let depth = DepthStencilState {
+                    depth_compare: Some(CompareFunction::Equal),
+                    ..depth_state(DEPTH, false, true)
+                };
+                let second = Recipe { depth: Some(depth), ..color };
+                if kind.module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("EVERY_LIGHT")) {
+                    add(format!("{} plain", kind.label), name, plain(second.clone()))?;
+                }
+                add(kind.label.clone(), name, second)?;
+                continue;
+            }
             match s.pass {
                 crate::Pass::Post => {
                     let used = [Some(&layouts.frame), Some(&kind.layout), None, Some(&layouts.early)];
@@ -1754,6 +1772,9 @@ impl Programs {
             let requested = kinds.iter().map(|(name, values)| (name.as_str(), values.clone())).collect::<Vec<_>>();
             let key = (samples, format, extra);
             self.ensure(gpu, shaders, layouts, key, &requested)?;
+            if extra.polish {
+                continue;
+            }
             self.build_shutter(gpu, shaders, key)?;
             if self.focus.has_format(format) {
                 self.focus(gpu, shaders, layouts, key, None)?;
@@ -1788,8 +1809,8 @@ impl Programs {
             + 3 * one(self.bloom.is_some())
             + self.mirrors.as_ref().map_or(0, |tools| tools.count())
             + self.focus.count();
-        let targets = self.loaded.values().map(|m| {
-            9 + 3 * usize::from(m.plain_depth.is_some())
+        let targets = self.loaded.iter().map(|((.., extra), m)| {
+            usize::from(!extra.polish) * (9 + 3 * usize::from(m.plain_depth.is_some()))
                 + m.depth.iter().flatten().count()
                 + m.two_sided.iter().flatten().count()
                 + m.color.iter().flatten().count()
@@ -1846,10 +1867,23 @@ impl Programs {
             let registry: Vec<_> = set.shaders.iter().map(|(name, _)| name).collect();
             self.sources(gpu, shaders, &registry, Some(set.shaders))?;
             let (_, format, extra) = target(quality, &Default::default());
-            let mut own: Vec<(TextureFormat, Extra, Vec<ShaderRecipe>)> =
-                vec![(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect())];
+            let mut own = Vec::new();
+            // A view may have two drawings. Decide here whether it needs a target even
+            // without materials, since the air alone can make a picture.
+            let mut add = |format, extra: Extra, recipes: Vec<ShaderRecipe>, cloud_shadows| {
+                if !recipes.is_empty() || cloud_shadows || extra.motion {
+                    let key = (quality.samples, format, extra);
+                    match targets.iter_mut().find(|(k, _)| *k == key) {
+                        Some((_, all)) => all.extend_from_slice(&recipes),
+                        None => targets.push((key, recipes.clone())),
+                    }
+                }
+                own.push((format, extra, recipes));
+            };
+            add(format, extra, registry.iter().map(|name| (name.to_string(), vec![])).collect(), false);
             for (scene, view) in &set.scenes {
                 self.prepare_clouds(gpu, shaders, view.environment.cloud_shadows)?;
+                let camera_layers = view.layers;
                 let view = &super::mirrors::with_walls(view);
                 let mut assemblies = super::world::assembly::Assemblies::default();
                 assemblies.sync(gpu, scene, view.layers, &mut 0)?;
@@ -1860,17 +1894,14 @@ impl Programs {
                     |m: &crate::Material| self.sources[m.shader()].constants(&m.fields().into_iter().collect());
                 let recipes = scene.materials.iter().map(|m| (m.shader().to_owned(), constants(m))).collect();
                 let (_, format, extra) = target(quality, &view.environment);
-                own.push((format, extra, recipes));
-            }
-            for (i, (format, extra, recipes)) in own.iter().enumerate() {
-                // Both mist and a moving camera can need a pass even in an empty scene.
-                if recipes.is_empty() && !extra.motion && (i == 0 || !set.scenes[i - 1].1.environment.cloud_shadows) {
-                    continue;
-                }
-                let key = (quality.samples, *format, *extra);
-                match targets.iter_mut().find(|(k, _)| *k == key) {
-                    Some((_, all)) => all.extend_from_slice(recipes),
-                    None => targets.push((key, recipes.clone())),
+                add(format, extra, recipes, view.environment.cloud_shadows);
+                if let Some(fine) = super::polish::quality(&view.environment) {
+                    let marked = super::polish::marked(&scene, camera_layers)
+                        .filter(|m| super::polish::eligible(&self.sources[m.shader()]));
+                    let shaders = marked.map(|m| (m.shader().to_owned(), constants(m))).collect::<Vec<_>>();
+                    if !shaders.is_empty() {
+                        add(format, super::polish::extra(extra, fine), shaders, false);
+                    }
                 }
             }
             first.get_or_insert(Recipes(own));
@@ -1886,7 +1917,8 @@ impl Programs {
             let requested: Vec<_> = recipes.iter().map(|(name, values)| (name.as_str(), values.clone())).collect();
             (*key, self.missing(*key, &requested))
         });
-        let missing = missing.collect();
+        // Compile the second draws after their solids so they share the same copy and blur pipelines.
+        let (second, missing): (Vec<_>, Vec<_>) = missing.partition(|((.., extra), _)| extra.polish);
         if sets.iter().any(|(quality, _)| quality.smoothing != super::Smoothing::Samples) {
             self.smoothing(gpu, shaders)?;
         }
@@ -1894,6 +1926,9 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         self.compile(gpu, shaders, layouts, missing)?;
+        if !second.is_empty() {
+            self.compile(gpu, shaders, layouts, second)?;
+        }
         for (quality, set) in sets {
             for (_, view) in &set.scenes {
                 let key = target(quality, &view.environment);
@@ -1929,6 +1964,9 @@ impl Programs {
                 .collect::<Vec<_>>();
             out.sources(gpu, shaders, &keys.iter().map(|k| k.0).collect::<Vec<_>>(), None)?;
             out.ensure(gpu, shaders, layouts, key, &keys)?;
+            if key.2.polish {
+                continue;
+            }
             self.reload_shutter(gpu, shaders, key, &mut out)?;
             if self.focus.has(key) {
                 out.focus(gpu, shaders, layouts, key, None)?;
@@ -1959,6 +1997,25 @@ impl Programs {
             self.bloom(gpu, shaders, &layouts.blur)?;
         }
         let (_, format, extra) = main;
+        let polished = super::polish::quality(env).and_then(|fine| {
+            let second = super::polish::extra(extra, fine);
+            // Another cell can be the first one with a polished material. As for ordinary
+            // solids, the index names shader families before their parameters are known.
+            let marked = self
+                .loaded
+                .get(&(main.0, format, second))
+                .into_iter()
+                .flat_map(|m| &m.kinds)
+                .filter(|k| k.base)
+                .map(|k| (k.name.clone(), k.constants.clone()));
+            let later = self
+                .anticipated
+                .iter()
+                .filter(|name| super::polish::eligible(&self.sources[*name]))
+                .map(|name| (name.clone(), Vec::new()));
+            let shaders = marked.chain(later).collect::<Vec<_>>();
+            (!shaders.is_empty()).then_some((second, shaders))
+        });
         // A motion diagnostic can be followed immediately by an ordinary
         // picture of the same map. Prepare both keys before sealing it.
         let ordinary = extra.motion.then(|| Extra {
@@ -1966,14 +2023,18 @@ impl Programs {
             invariant: env.mirrors.as_ref().is_some_and(|m| m.screen),
             ..extra
         });
-        for target in std::iter::once(extra).chain(ordinary) {
-            for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
+        for (samples, holes) in [(1, false), (multisample, false), (multisample, multisample == 4)] {
+            for target in std::iter::once(extra).chain(ordinary) {
                 let key = (samples, format, Extra { holes, ..target });
                 self.ensure(gpu, shaders, layouts, key, &requested)?;
                 self.shutter(gpu, shaders, key, env)?;
                 if env.focus.is_some() {
                     self.focus(gpu, shaders, layouts, key, None)?;
                 }
+            }
+            if let Some((second, used)) = &polished {
+                let requests = used.iter().map(|(name, values)| (name.as_str(), values.clone())).collect::<Vec<_>>();
+                self.ensure(gpu, shaders, layouts, (samples, format, Extra { holes, ..*second }), &requests)?;
             }
         }
         if mirror {
@@ -1983,7 +2044,7 @@ impl Programs {
         Ok(())
     }
 
-    fn ensure(
+    pub(super) fn ensure(
         &mut self,
         gpu: &Gpu,
         shaders: &Path,
@@ -2014,7 +2075,7 @@ impl Programs {
     fn missing(&self, key: TargetKey, requested: &[(&str, Vec<(String, f64)>)]) -> Vec<Kind> {
         let current = self.loaded.get(&key);
         let mut missing: Vec<Kind> = vec![];
-        let general = self.anticipated.iter().map(|name| (name.as_str(), &[][..]));
+        let general = self.anticipated.iter().filter(|_| !key.2.polish).map(|name| (name.as_str(), &[][..]));
         for (name, values) in requested.iter().map(|(n, v)| (*n, v.as_slice())).chain(general) {
             // A general pipeline is available when travel or quality settings change.
             for constants in [values, &[]] {
@@ -2144,10 +2205,71 @@ mod tests {
         }
         Ok(())
     }
+    /// Adds what `block` does in this order: whether it ends pixels or compares them with their neighbours.
+    fn ends_and_slopes(module: &naga::Module, of: &naga::Function, block: &naga::Block, out: &mut Vec<bool>) {
+        use naga::{Expression as E, SampleLevel, Statement as S};
+        for statement in block {
+            match statement {
+                S::Kill => out.push(true),
+                S::Emit(range) => out.extend(range.clone().filter_map(|e| {
+                    let slope = matches!(
+                        of.expressions[e],
+                        E::Derivative { .. } | E::ImageSample { level: SampleLevel::Auto | SampleLevel::Bias(_), .. }
+                    );
+                    slope.then_some(false)
+                })),
+                S::Call { function, .. } => {
+                    let called = &module.functions[*function];
+                    // Its sieve is only for cells that come and go, and both drawings have it.
+                    if called.name.as_deref() != Some("load_fragment") {
+                        ends_and_slopes(module, called, &called.body, out);
+                    }
+                }
+                S::Block(inner) => ends_and_slopes(module, of, inner, out),
+                S::If { accept: first, reject: next, .. } | S::Loop { body: first, continuing: next, .. } => {
+                    // A branch that returns is another way out. Nothing after it follows what it did.
+                    for part in [first, next].into_iter().filter(|b| !matches!(b.last(), Some(S::Return { .. }))) {
+                        ends_and_slopes(module, of, part, out);
+                    }
+                }
+                S::Switch { cases, .. } => cases.iter().for_each(|c| ends_and_slopes(module, of, &c.body, out)),
+                _ => {}
+            }
+        }
+    }
+    #[test]
+    fn a_missed_reflection_ends_after_the_last_derivative() -> Result<()> {
+        // Vulkan stops a pixel at once, and what its neighbours compare with it afterwards has no value.
+        let mut programs = Programs::default();
+        let names = ["standard", "soft", "rich", "terrain"];
+        programs.sources(&Gpu::headless()?, Path::new(""), &names, None)?;
+        for name in names {
+            let kind = &programs.sources[name];
+            let constants = ["POLISH", "OCCLUDED", "SMOKE"].map(|name| (name.to_owned(), 1.));
+            let module = agentengine_gpu::settled(&kind.module, &[&constants]);
+            let fs = &module.entry_points.iter().find(|e| e.name == "fs").expect("a pixel shader").function;
+            let mut found = vec![];
+            ends_and_slopes(&module, fs, &fs.body, &mut found);
+            let first = found.iter().position(|ends| *ends).expect("a miss ends the pixel");
+            let slopes = |part: &[bool]| part.iter().filter(|ends| !**ends).count();
+            assert!(slopes(&found[..first]) > 2, "{name}: {found:?}");
+            assert_eq!(slopes(&found[first..]), 0, "{name}: {found:?}");
+        }
+        Ok(())
+    }
     fn check_standard(programs: &Programs, made: &Draft) {
         let whole = &programs.sources["standard"].module;
         let left = &made.part("standard").expect("it draws with that").functions;
-        for off in ["air_and_fog", "scene_alpha", "smoke_through", "cover_through"] {
+        let off = [
+            "air_and_fog",
+            "scene_alpha",
+            "smoke_through",
+            "cover_through",
+            "water_trace",
+            "screen_crossing",
+            "polished_hit",
+        ];
+        for off in off {
             assert!(whole.functions.iter().any(|(_, f)| f.name.as_deref() == Some(off)), "{off}");
             assert!(left.iter().all(|name| name != off), "{off}");
         }

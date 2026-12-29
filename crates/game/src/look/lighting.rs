@@ -1,5 +1,5 @@
 //! Optional lighting and reconstruction settings. Absent settings leave the picture alone.
-use super::{Air, Material, Sky};
+use super::{Air, Sky};
 use agentengine_core::{Color, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_render as render;
@@ -45,9 +45,10 @@ impl From<Cover> for render::Cover {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Reflections {
-    /// Follow a reflection through the solid picture.
+    /// Trace the solid picture on lit materials with `polish`. Roughness below 0.4 counts after wetting.
     pub screen: bool,
-    /// Trace at the full size of that picture.
+    /// Search one pixel at a time near the surface instead of two. Helps with narrow objects. Choose this and
+    /// `screen` before a map is loaded. Each choice has pipelines of its own, and a map in play makes none.
     pub fine: bool,
 }
 

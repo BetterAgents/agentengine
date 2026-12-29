@@ -11,6 +11,7 @@ Cooks, loads and reloads files while the game runs. It knows nothing about the g
 | --- | --- |
 | `.png` `.webp` `.jpg` `.svg` `.dds` | `Texture` |
 | `.wav` `.qoa` `.ogg` | `Sound` |
+| `echo/NAME.wav` | [`Echo`](src/echo.rs), the answer of a place at 48 kHz, without what comes before it and the impulse. No `Sound` |
 | `.glb`, or `.gltf` with its `.bin` | `Model` |
 | `.ttf` `.otf` | `Font` |
 | `.npy`, and `.png` in the folder `heights` | `Numbers` |
@@ -91,8 +92,7 @@ over if nothing is wrong with it. A problem is reported once, and its end too.
   Damaged blobs are made again.
 - Cleaning up removes only files with the names a cook gives, after an hour.
 - A cooked file is checked when it is read. A damaged one is a `Fault`, never a panic.
-- Any change to the code that decides the content of a blob cooks everything again. A new source file with such code
-  must be added to `COOKER` in `cook.rs`.
+- Changing code that makes a blob recooks all assets. Add new files with that code to `COOKER` in `cook.rs`.
 
 ## Tests
 

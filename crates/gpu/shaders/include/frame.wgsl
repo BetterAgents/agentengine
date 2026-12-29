@@ -228,9 +228,12 @@ fn scene_color(uv: vec2f) -> vec4f {
 fn scene_light(uv: vec2f) -> vec3f {
     return scene_to_light(textureSampleLevel(scene_color_texture, nearest_clamp, uv, 0.0).rgb);
 }
-fn scene_depth(uv: vec2f) -> vec4f {
+fn depth_in(depths: texture_2d<f32>, uv: vec2f) -> f32 {
     let at = clamp(vec2i(floor(uv * frame.viewport)), vec2i(0), vec2i(frame.viewport) - 1);
-    return vec4f(textureLoad(scene_depth_texture, at, 0).r, 0.0, 0.0, 1.0);
+    return textureLoad(depths, at, 0).r;
+}
+fn scene_depth(uv: vec2f) -> vec4f {
+    return vec4f(depth_in(scene_depth_texture, uv), 0.0, 0.0, 1.0);
 }
 
 // Fog and ambient light differ between the sides of the sky, as in the picture of one.
