@@ -58,7 +58,7 @@ impl Route {
         let detour = (length - ear.distance_to(sound) as f32 / metre).max(0.);
         let from = ear + first * f64::from(length * metre);
         let (loss, treble) = loss(detour, open, LOSS);
-        from.is_finite().then(|| Self {
+        from.is_finite().then_some(Self {
             from,
             length,
             detour,
