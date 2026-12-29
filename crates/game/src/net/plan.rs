@@ -95,6 +95,24 @@ impl Prefab {
         self.fields.push(component::<T>(When::Change, false));
         self
     }
+    /// Send the line and its starting tick reliably. The guest poses its own face from the same mouth file.
+    pub fn speech(&mut self) -> &mut Self {
+        self.fields.push(Field {
+            name: "speech",
+            format: "optional(tick:u64,length:u16,line:utf8)".into(),
+            when: When::Change,
+            private: false,
+            encode: Box::new(|world, entity, _| crate::speak::encode(world, entity)),
+            decode: Box::new(|bytes| {
+                let saying = crate::speak::decode(bytes)?;
+                Ok(Box::new(move |world, entity, _| {
+                    crate::speak::assign(world, entity, saying);
+                    Ok(())
+                }))
+            }),
+        });
+        self
+    }
     /// Only the owner receives this component. A change of owner clears the old owner's copy.
     pub fn owner_only<T: Component + Wire>(&mut self) -> &mut Self {
         self.fields.push(component::<T>(When::Change, true));

@@ -542,6 +542,23 @@ impl Library {
     pub(crate) fn list(&self, kind: Kind, prefix: &str) -> Vec<String> {
         self.0.stock.assets().map(|assets| assets.list(kind, prefix)).unwrap_or_default()
     }
+    /// Read a text from the same edition and drafts that supply the pictures.
+    pub(crate) fn text(&self, path: &str) -> Result<String> {
+        Sheets(self.0.stock.clone()).text(path)?.ok_or_else(|| self.0.stock.missing(path))
+    }
+    /// Only the author has the original bytes. Never compare a recording with its cooked or packed form.
+    pub(crate) fn source_hash(&self, kind: Kind, path: &str) -> Result<Option<String>> {
+        if !matches!(self.origin()?, Origin::Folder)
+            || self.path(kind, path).as_deref() != Some(path)
+            || Path::new(path).components().any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(self.0.stock.root.join("assets").join(path)).map_err(|e| {
+            Fault::from(e).at(format!("assets/{path}"), 0).fix("restore the file or check its permissions")
+        })?;
+        Ok(Some(agentengine_assets::source_hash(&bytes)))
+    }
     pub(crate) fn origin(&self) -> Result<Origin> {
         self.0.stock.origin()
     }

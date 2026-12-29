@@ -101,6 +101,37 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_line_moves_the_speaker_in_place_of_letter_sounds() -> Result<()> {
+        let folder = std::env::temp_dir().join(format!("dialogue-voice-{}", std::process::id()));
+        std::fs::create_dir(&folder)?;
+        let assets = folder.join("assets");
+        for sub in ["scenes/system", "animations", "dialogues"] {
+            std::fs::create_dir_all(assets.join(sub))?;
+        }
+        std::fs::write(
+            assets.join("scenes/system/dialogue.toml"),
+            "[entities.reader]\ntransform = {}\nspeaker = {}\nanimator = { model = 'mannequin', graph = 'voice' }",
+        )?;
+        std::fs::write(
+            assets.join("animations/voice.toml"),
+            "[face.bones]\njawOpen = { bone = 'head', turn = [18,0,0] }",
+        )?;
+        std::fs::write(assets.join("hurt.mouth.toml"), "keys = '0 PP, .1 aa, .3 sil'")?;
+        std::fs::write(assets.join("dialogues/line.txt"), "reader: [sound hurt][sound coin] Stay here.\n")?;
+        let mut play = Play::<Demo>::in_folder(&folder, 1, None)?;
+        play.send(Command::Talk(Wish::Begin("line".into()))).step(16);
+        let world = &play.game().world;
+        let actor = world.find("reader").unwrap();
+        let saying = world.get::<Face>(actor).and_then(|face| face.says.as_ref());
+        assert_eq!(saying.map(|s| s.line.as_str()), Some("hurt"), "{:?}", play.log());
+        let sounds: Vec<_> = play.heard().iter().map(|(_, voice)| (voice.name.as_str(), voice.speech)).collect();
+        assert_eq!(sounds, [("hurt", true), ("coin", false)]);
+        drop(play);
+        std::fs::remove_dir_all(folder)?;
+        Ok(())
+    }
+
+    #[test]
     fn letters_come_one_after_the_other_with_a_voice_and_wait_after_a_sentence() {
         let mut play = begun();
         let letters = |play: &Play<Demo>| play.game().dialogue.now.as_ref().unwrap().letters;

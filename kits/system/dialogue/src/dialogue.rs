@@ -177,8 +177,9 @@ pub struct Talking {
     pace: f32,
     /// The next of the cues of the line.
     cue: u32,
-    /// Seconds since the last sound of the voice, and since the line was finished.
+    /// Seconds since the last letter sound. Negative for the rest of a recorded line.
     quiet: f32,
+    /// Seconds since the line was finished.
     done: f32,
     /// What the camera shows: who, over whose shoulder, and on which side.
     shot: Option<Shot>,
@@ -545,7 +546,9 @@ impl Dialogue {
                 }
             }
             Doing::Says => {
-                now.quiet += step.seconds as f32;
+                if now.quiet >= 0. {
+                    now.quiet += step.seconds as f32;
+                }
                 self.letters(world, step, now, seconds, told);
                 if now.letters >= count(&now.line.text) && now.hold <= 0. {
                     (now.doing, now.done) = (Doing::Rests, 0.);
@@ -645,7 +648,12 @@ impl Dialogue {
         now.cue += 1;
         let act = cue.and_then(|cue| Act::read(&cue.what).ok());
         let act = act.and_then(|act| self.story.act(world, &now.at.talk, &act));
-        if let Some(act) = act {
+        if let (Some(Act::Sound(name)), Some(who)) = (&act, now.by)
+            && step.has_mouth(name)
+        {
+            step.say(world, who, name);
+            now.quiet = -1.;
+        } else if let Some(act) = act {
             self.act(world, step, now, act, told);
         }
     }

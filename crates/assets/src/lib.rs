@@ -55,3 +55,8 @@ pub use store::write_pack;
 pub use text::Text;
 pub use texture::{Format, Region, Texture, add_levels, picture};
 pub use watch::{Change, Touched, Watcher};
+
+/// The 32 hexadecimal digits used to identify source bytes before cooking.
+pub fn source_hash(bytes: &[u8]) -> String {
+    sources::hash(bytes)
+}
