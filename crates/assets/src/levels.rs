@@ -514,10 +514,15 @@ impl Shape<'_> {
         let own = Rings::new(&self.faces, &self.place, self.at.len());
         let first = Rings::new(whole, &self.place, self.at.len());
         let point = |v: u32| if pose.is_empty() { self.point(v) } else { pose[v as usize] };
-        // The point at the starting place is a known upper bound only in the rest pose.
+        // The starting place is a bound only while it still belongs to a face
+        // and all its vertices coincide in the rest pose.
         let walk = |p: P, start: &[u32], faces: &[[u32; 3]], rings: &Rings| {
-            let direct = sub(p, self.at[start[0] as usize]);
-            let best = if pose.is_empty() { dot(direct, direct) } else { f64::INFINITY };
+            let best = if pose.is_empty() && !rings.of(start[0]).is_empty() {
+                let direct = sub(p, self.at[start[0] as usize]);
+                dot(direct, direct)
+            } else {
+                f64::INFINITY
+            };
             self.nearest(start, faces, rings, best, |face, _| to_face(p, face.map(point)))
         };
         let samples = if pose.is_empty() { &self.at[..] } else { pose };
@@ -635,6 +640,16 @@ impl Shape<'_> {
         while nearer {
             let Some(face) = at else { break };
             nearer = look(&faces[face as usize].map(|v| self.place[v as usize]), &mut best, &mut at);
+        }
+        // Collapsing the last face of a piece can leave no ring to walk.
+        // Only then search the surviving surface in the pose being measured.
+        if !best.is_finite() {
+            for &face in faces {
+                let distance = measure(face, best);
+                if distance < best {
+                    best = distance;
+                }
+            }
         }
         best
     }
@@ -1436,6 +1451,46 @@ mod tests {
             assert!(far <= f64::from(lod.edge) * 1.0001, "{far} and not {}", lod.edge);
         }
         assert!(left.first() > Some(&0) && left.last() == Some(&0), "{left:?}");
+    }
+
+    #[test]
+    fn skin_guard_a_collapsed_triangle_leaves_a_finite_bent_error() {
+        let mut part = hills(8, 0.);
+        part.uvs.clear();
+        part.at.iter_mut().for_each(|p| p[2] = 0.);
+        let first = part.at.len() as u32;
+        let h = 1. / 8192.;
+        part.at.extend([[0.5, 0.5, h], [0.75, 0.5, h], [0.5, 0.5 + h, h]]);
+        part.faces.push([first, first + 1, first + 2]);
+        part.normals.resize(part.at.len(), [0., 0., 1.]);
+        part.follows.resize(part.at.len(), 0.);
+        // First move with the plate, then follow a different joint that
+        // carries the triangle half a metre away from the surviving faces.
+        for follows in [0., 1.] {
+            part.follows[first as usize..].fill(follows);
+            let mut model = file(std::slice::from_ref(&part));
+            make(&mut model, Some(true));
+            let surface = &surfaces(&model)[0];
+            let poses = bent_poses(&model, 0, surface);
+            assert!(!poses.is_empty());
+            eprintln!("{} original triangles, levels {:?}", surface.indices / 3, surface.lods);
+            assert!(!surface.lods.is_empty());
+            let whole = faces(&model, surface.first_index, surface.indices);
+            for lod in &surface.lods {
+                assert!(lod.edge.is_finite() && lod.indices < surface.indices);
+                let level = faces(&model, lod.first_index, lod.indices);
+                for pose in &poses {
+                    let far = gap(pose, &whole, &level);
+                    eprintln!("posed gap {far} m, budget {} m", lod.edge);
+                    assert!(far <= f64::from(lod.edge) * 1.0001, "{far} exceeds {}", lod.edge);
+                    if follows == 0. {
+                        assert!(lod.edge < 0.001);
+                    } else {
+                        assert!(far >= 0.5);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
