@@ -2,6 +2,8 @@
 use super::*;
 use crate::net::crowd::{self, Load, PATIENCE, Watch};
 use crate::net::replicate::{HEAD, Objects, PART, Projection, ROOTS, Replica, Space};
+#[cfg(feature = "p2p")]
+use crate::net::room::Authority;
 use crate::net::room::Line;
 use agentengine_net::stream::{BACKLOG, FRAME, MESSAGES, get};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1352,5 +1354,59 @@ fn the_box_of_a_root_has_its_collider_and_not_the_roots_that_hang_on_it() -> Res
     let library = Play::<Yard>::new(7)?;
     let size = crowd::size(&world, &library.host.session.base().library, root, |e| e == other);
     assert_eq!((size.position, size.end()), (Vec3::new(-1., -1., -1.), Vec3::new(6., 2., 1.)));
+    Ok(())
+}
+
+/// How many ticks a guest on a free link waits for the rest of a world that does not fit into its baseline. It loads for
+/// some ticks before, and in one tick after that a datagram waits.
+#[cfg(feature = "p2p")]
+fn ticks_for_the_rest(loading: u64, held_up: Option<u64>) -> Result<u64> {
+    let mut host = Play::<Yard>::new(7)?;
+    let world = &mut host.game_mut().world;
+    for i in 0..400 {
+        let parcel = world.spawn_unnamed();
+        world.with(parcel, Parcel).with(parcel, Transform::at(Vec3::BACK * f64::from(i)));
+        world.insert(parcel, Label { words: [i; 100] });
+    }
+    let mut authority = Authority::new(&host.host.session)?;
+    authority.step(&mut host.host)?;
+    authority.reserve(2)?;
+    authority.outgoing(&host.host.session, 2, true)?;
+    for _ in 0..loading {
+        authority.step(&mut host.host)?;
+        authority.outgoing_on(&host.host.session, 2, false, Line::loading((0, 0)))?;
+    }
+    authority.activate(2, host.host.session.tick.next())?;
+    for n in 1..=1200 {
+        authority.step(&mut host.host)?;
+        let now = host.host.session.tick.0;
+        let waiting = if held_up == Some(now) { agentengine_net::DATAGRAM } else { 0 };
+        authority.outgoing_on(&host.host.session, 2, false, Line::new(waiting, (0, 0)))?;
+        if authority.players[&2].missing().0 == 0 {
+            return Ok(n);
+        }
+    }
+    Err(Fault::new("the rest of the world never came"))
+}
+
+/// The host says of everybody who loads that a datagram waits, and that is no slow link.
+#[cfg(feature = "p2p")]
+#[test]
+fn who_has_loaded_gets_the_rest_of_a_large_world_at_once() -> Result {
+    let ticks = ticks_for_the_rest(0, None)?;
+    assert!((10..30).contains(&ticks), "{ticks}");
+    assert_eq!(ticks_for_the_rest(92, None)?, ticks);
+    Ok(())
+}
+
+#[cfg(feature = "p2p")]
+#[test]
+fn one_datagram_that_waits_for_a_tick_holds_up_the_rest_of_a_world_for_that_tick_only() -> Result {
+    let ticks = ticks_for_the_rest(0, None)?;
+    // In every third tick there is a sample, and then the host looks at the link.
+    for now in 4..=6 {
+        let held_up = ticks_for_the_rest(0, Some(now))?;
+        assert!((ticks..=ticks + 1).contains(&held_up), "{held_up} ticks in place of {ticks}");
+    }
     Ok(())
 }

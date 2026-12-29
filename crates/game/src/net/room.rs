@@ -186,6 +186,8 @@ impl<G: Multiplayer> Authority<G> {
         }
         player.active = true;
         player.projection.joins();
+        // What the guest took while it was loading says nothing about its link.
+        player.pace = Pace::default();
         player.inputs = Inputs::new(player.grant, first);
         self.joining.push(id);
         Ok(())
@@ -331,18 +333,20 @@ impl<G: Multiplayer> Authority<G> {
         }
         let before = view.revision;
         let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
-        if sample_now {
+        if sample_now && peer.active {
             peer.pace.measure(line.waiting);
         }
-        let busy = line.is_busy() || peer.pace.takes.is_some();
+        let behind = line.is_busy() || peer.pace.takes.is_some();
+        let before_events = if behind { BEFORE.saturating_sub(line.queued) } else { FRAME };
         // A root that needs more goes when nothing is before it.
-        let free = if busy && line.queued > 0 { line.free.min(BEFORE.saturating_sub(line.queued)) } else { line.free };
+        let free = if line.queued > 0 { line.free.min(before_events) } else { line.free };
         let alone = free.min(FRAME).saturating_sub(HEAD);
+        let all = alone.min(before_events.saturating_sub(HEAD));
         // Roots that have waited give way to speech and movement, but not for ever.
         let turn = (session.tick.0 + u64::from(id)).is_multiple_of(SHARE);
-        let mut space = match busy {
-            false => Space { all: alone, alone, late: PART },
-            true => Space { all: alone.min(PART - HEAD), alone, late: if turn { PIECE } else { 0 } },
+        let mut space = match line.is_busy() {
+            false => Space { all, alone, late: PART },
+            true => Space { all: all.min(PART - HEAD), alone, late: if turn { PIECE } else { 0 } },
         };
         if !peer.active {
             // Who loads gets what changes. The rest of a large world would only make it load again.

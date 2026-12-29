@@ -674,7 +674,8 @@ impl Projection {
     /// go in up to half of what is left, or in one packet, and what they own beyond that takes turns
     /// with all others, for which there is one packet at least. Without so many the first packet
     /// always goes. What waits counts twice, so that on a thin link a new sample soon gets its turn
-    /// and speech finds space as well. There are at most `limit` packets, or one more if own roots need it.
+    /// and speech finds space as well. There are at most `limit` packets. Two more are possible: one for others beside
+    /// many own roots, and one that a figure that falls opens.
     pub fn samples<G: Multiplayer>(
         &mut self,
         objects: &Objects,
