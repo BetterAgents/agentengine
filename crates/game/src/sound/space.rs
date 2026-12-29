@@ -4,8 +4,10 @@
 //! smooth, and `inspect` tells the moment itself.
 use super::ear::Ear;
 use super::motion::Motion;
-use super::parts::{Echo, Hearing, Room, Surface};
+use super::parts::{Echo, EchoMode, Hearing, Room, Surface};
 use super::rays::Rays;
+use super::trace::Target;
+use super::ways::Paths;
 use crate::game::Place;
 use agentengine_audio::Reverb;
 use agentengine_core::{Transform3D, Vec3};
@@ -185,7 +187,7 @@ impl<'a> Around<'a> {
     /// All rooms, the smallest first.
     pub fn rooms(&self) -> Vec<Box3> {
         let (Some(world), Some((_, flat))) = (self.world, self.head()) else { return Vec::new() };
-        let metre = if self.hearing().is_some_and(Hearing::routes) {
+        let metre = if self.hearing().is_some_and(|h| h.routes() || h.echo == EchoMode::Scene) {
             self.unit().unwrap_or_else(|| self.metre())
         } else {
             self.metre()
@@ -253,6 +255,54 @@ impl<'a> Around<'a> {
     pub fn answers(&self, rooms: &[Box3], measured: Option<(u32, Measured)>) -> Vec<Answer> {
         let Some((head, _)) = self.head() else { return Vec::new() };
         self.answers_at(head, rooms, measured)
+    }
+
+    /// Use a marked room for ownership and level, and never override a named
+    /// response. The free slot can face the largest reachable room, even in
+    /// the absence of a source there. An unmarked scene needs no room entity.
+    pub(super) fn scene_targets(
+        &self,
+        rooms: &[Box3],
+        wanted: &mut Vec<Answer>,
+        paths: Option<&Paths>,
+        ear: Vec3,
+        metre: f32,
+    ) -> Vec<Target> {
+        let named = |answer: Answer| {
+            let Whose::Room(id) = answer.whose else { return false };
+            self.world.and_then(|w| w.get::<Room>(id)).is_some_and(|r| r.response.is_some())
+        };
+        if wanted.is_empty() {
+            wanted.push(Answer {
+                whose: Whose::Measured(0),
+                part: 1.,
+                reverb: Reverb::SMALL_ROOM,
+                level: 1.,
+                dull: 0.,
+            });
+        }
+        let mut targets = Vec::with_capacity(2);
+        let first = wanted[0];
+        if !named(first) {
+            targets.push(Target { answer: first, at: ear, via: None, turn: Vec3::ZERO });
+        }
+        if wanted.len() == 1
+            && let Some(paths) = paths.filter(|p| p.current)
+            && let Some((last, _)) = paths.head
+            && last.distance_to(ear) < f64::from(metre)
+            && let Some(next) = paths.doors.neighbor(last)
+            && first.whose != Whose::Room(next.room)
+            && let Some(room) = rooms.iter().find(|r| r.entity == next.room)
+        {
+            let distance = ear.distance_to(next.center) as f32 / metre;
+            let answer = room.answer(0.25 * next.open.sqrt() / (1. + distance * 0.25));
+            wanted.push(answer);
+            if !named(answer) {
+                let at = room.inverse.affine_inverse().origin;
+                targets.push(Target { answer, at, via: Some(next.opening), turn: ear.direction_to(next.center) });
+            }
+        }
+        targets
     }
 
     /// Inspection of a live picture uses the same head as its wall and door queries.

@@ -4,6 +4,7 @@ use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::score::{Score, Tune, VOLUME};
 use super::space::{Around, Whose};
+use super::trace::Info;
 use super::ways::{Paths, Shared};
 use super::{Ear, Hearing, Music, SoundSource};
 use crate::game::{Place, Sound};
@@ -12,7 +13,7 @@ use crate::library::Library;
 use agentengine_core::{Fault, Tick, Vec2};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
-use std::cell::{Cell, Ref};
+use std::cell::{Cell, OnceCell, Ref, RefCell};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::{Rc, Weak};
 
@@ -94,6 +95,9 @@ pub struct Asked<'a> {
 /// Not a part of the state: it only looks at that.
 #[derive(Default)]
 pub struct Now {
+    /// Created only for rooms that need to distinguish two worlds with the same entity numbers.
+    room_world: OnceCell<Rc<()>>,
+    echo_picture: RefCell<Option<Box<EchoPicture>>>,
     /// The speaker publishes its picture here. Inspect can only read it.
     pub(super) paths: Shared,
     /// Graph validation and on-demand answers without a speaker. An inspector
@@ -116,7 +120,28 @@ pub struct Now {
     library: u32,
 }
 
+type EchoSlots = [Option<(f32, Info)>; agentengine_audio::ROOMS];
+
+#[derive(Default)]
+struct EchoPicture {
+    rays: u32,
+    slots: EchoSlots,
+}
+
 impl Now {
+    pub(super) fn room_world(&self) -> Weak<()> {
+        Rc::downgrade(self.room_world.get_or_init(Rc::default))
+    }
+
+    pub(super) fn publish_echo(&self, enabled: bool, rays: u32, slots: EchoSlots) {
+        let mut held = self.echo_picture.borrow_mut();
+        if enabled {
+            **held.get_or_insert_with(Box::default) = EchoPicture { rays, slots };
+        } else {
+            *held = None;
+        }
+    }
+
     /// Edits can move entities even while the game is paused.
     pub fn refresh_followers(&self, world: Option<&World>) {
         for (entity, place) in &self.followers {
@@ -127,6 +152,8 @@ impl Now {
     /// The next world can reuse every entity number. Leave old sounds at their last place.
     pub fn leave_world(&mut self) {
         self.followers.clear();
+        self.room_world = OnceCell::new();
+        *self.echo_picture.get_mut() = None;
         self.forget_paths();
     }
 
@@ -405,7 +432,11 @@ impl Now {
                 }
             }
         };
-        let hearing = around.hearing().filter(|hearing| hearing.walls);
+        let hearing = around.hearing();
+        let echo_rays = hearing
+            .filter(|h| h.echo == super::EchoMode::Scene)
+            .map(|_| self.echo_picture.borrow().as_ref().map_or(0, |p| p.rays));
+        let hearing = hearing.filter(|hearing| hearing.walls);
         let routed = hearing.filter(|h| h.routes());
         if let Some(hearing) = routed
             && self.paths.borrow().is_none()
@@ -455,14 +486,14 @@ impl Now {
             loud *=
                 f64::from(track.map_or_else(|| agentengine_audio::db_to_linear(-14. * wall), |track| track.air.gain));
             let mut entry = json!({"sound": sound.name, "loud": round(loud, 3)});
-            if let Some(hearing) = routed {
+            if routed.is_some() {
                 entry["rays"] = json!(paths.map_or(0, |p| p.rays));
                 if pending {
                     entry["pending"] = true.into();
                 }
-                if hearing.echo == super::EchoMode::Scene {
-                    entry["echo_rays"] = json!(paths.map_or(0, |p| p.echo_rays));
-                }
+            }
+            if let Some(rays) = echo_rays {
+                entry["echo_rays"] = json!(paths.map_or(rays, |p| p.echo_rays));
             }
             if let Some(route) = track.and_then(|track| track.route.as_ref()) {
                 let via: Vec<_> = route.via.iter().flatten().filter_map(|id| world.map(|w| w.label(*id))).collect();
@@ -501,6 +532,32 @@ impl Now {
 
     /// The rooms that the ear is in, the one that is heard most first.
     pub fn echo(around: &Around) -> Vec<Value> {
+        if around.hearing().is_some_and(|h| h.echo == super::EchoMode::Scene)
+            && let Some(now) = around.now
+            && let Some(picture) = now.echo_picture.borrow().as_deref()
+            && picture.slots.iter().any(Option::is_some)
+        {
+            let label = |id| around.world.map(|world| world.label(id)).unwrap_or_default();
+            return picture
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| {
+                    let (part, info) = (*entry)?;
+                    let room = match info.whose {
+                        Whose::Room(id) => label(id),
+                        Whose::Measured(_) => "measured".into(),
+                    };
+                    Some(json!({
+                        "room": room, "slot": slot, "part": round(part.into(), 2),
+                        "model": info.model, "seconds": info.seconds, "limited": info.limited,
+                        "size": info.size, "decay": info.decay, "open": info.open,
+                        "rays": picture.rays, "survey_rays": info.rays, "first_rays": info.first_rays,
+                        "age": info.age, "from": info.from.to_array(), "via": info.via.map(label),
+                    }))
+                })
+                .collect();
+        }
         let measures = around.hearing().is_some_and(|hearing| hearing.measure);
         let routes = around.hearing().is_some_and(Hearing::routes);
         let (around, held) = around.now.filter(|_| routes).map_or((*around, None), |now| now.picture(around));

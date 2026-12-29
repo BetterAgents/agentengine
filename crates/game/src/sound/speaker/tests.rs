@@ -1475,3 +1475,6 @@ fn music_of_the_scene_wins_over_that_of_the_code() {
     assert_eq!(ask(&world, None, None), Some(("theme.ogg".into(), 0.9)));
     assert_eq!(ask(&world, Some(&None), None), None);
 }
+
+#[cfg(feature = "physics")]
+mod scene;
