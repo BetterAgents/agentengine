@@ -14,9 +14,21 @@ use agentengine_world::{Entity, World};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 mod baseline;
+#[cfg(feature = "voice")]
+mod capture;
+#[cfg(feature = "voice")]
+mod chat;
+#[cfg(feature = "voice")]
+pub use chat::Chat;
 mod guest;
 mod identity;
+#[cfg(feature = "voice")]
+mod media;
 mod page;
+#[cfg(feature = "voice")]
+mod permissions;
+#[cfg(feature = "voice")]
+mod profile;
 pub(crate) use page::Page;
 pub use page::lobby;
 mod server;
@@ -78,7 +90,8 @@ impl Events {
     }
 }
 
-/// Transport activity is for the remote connection. Input counts come from the authority.
+/// Transport activity is for the remote connection, as it was at the start of the last step.
+/// Input counts come from the authority.
 /// Prediction counters describe only the local player.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveStats {
@@ -158,6 +171,8 @@ impl<G: Multiplayer> Connection<G> {
     }
     /// Close the window or stop the paced loop at this tick.
     pub fn leave(&mut self) {
+        #[cfg(feature = "voice")]
+        self.stop_voice();
         self.leaving = true;
     }
     pub fn request<T: Wire>(&mut self, value: T) -> Result<u64> {
@@ -216,9 +231,21 @@ impl<G: Multiplayer> Connection<G> {
         }
     }
     fn step(&mut self, host: &mut Host<G>) -> Result {
+        let result = self.advance(host);
+        #[cfg(feature = "voice")]
+        if result.is_err() || host.session.quit {
+            self.stop_voice();
+        }
+        result
+    }
+    fn advance(&mut self, host: &mut Host<G>) -> Result {
         let session = &mut host.session;
         if let Some(fault) = &session.broken {
             return Err(fault.clone());
+        }
+        #[cfg(feature = "voice")]
+        if let Some(chat) = self.voice() {
+            chat.sample(&mut session.controls);
         }
         let actions = session.local_actions();
         session.state.game.local(&session.controls, &actions, self)?;
@@ -230,6 +257,15 @@ impl<G: Multiplayer> Connection<G> {
             Role::Host(server) => server.step(host, &mut self.node, &mut self.events),
             Role::Guest(guest) => guest.step(session, &mut self.events),
         }
+    }
+}
+impl<G: Multiplayer> crate::run::LiveStep<G> for Connection<G> {
+    fn step(&mut self, host: &mut Host<G>) -> Result {
+        self.step(host)
+    }
+    #[cfg(feature = "voice")]
+    fn chat(&mut self) -> Option<&mut Chat> {
+        self.chat()
     }
 }
 fn host_only() -> Fault {
@@ -253,16 +289,50 @@ impl<G: Multiplayer> Room<G> {
         route: Route,
         play: bool,
     ) -> Result<Self> {
-        let identity::Setup { base, settings, content } = identity::open::<G>(folder.as_ref())?;
-        let session =
+        Self::host_for(
+            folder.as_ref(),
+            seed,
+            scene,
+            route,
+            play,
+            #[cfg(feature = "voice")]
+            None,
+        )
+    }
+    fn host_for(
+        folder: &std::path::Path,
+        seed: u64,
+        scene: Option<&str>,
+        route: Route,
+        play: bool,
+        #[cfg(feature = "voice")] player: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let identity::Setup { base, settings, content, without_mods } = identity::open::<G>(folder)?;
+        let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
+        identity::tell(&mut session, without_mods);
         let mut room = Authority::new(&session)?;
         if !play {
             room.dedicated();
         }
         let identity = identity::of(scene, &room.plan, content);
+        let server = Server::new(room);
+        #[cfg(not(feature = "voice"))]
         let node = Node::listen(route, identity)?;
-        let connection = Connection::new(node, Role::Host(Box::new(Server::new(room))));
+        #[cfg(feature = "voice")]
+        let (node, server) = if session.settings.voice.on {
+            let profile = play.then(|| profile::Profile::enter(G::NAME, folder, player)).transpose()?;
+            let node = Node::listen_voice(route, identity, profile.as_ref().map(|(_, seed)| *seed), play)?;
+            let switch = node.switch().ok_or_else(malformed)?;
+            let settings = &session.settings.voice;
+            let local = profile.map(|(profile, _)| Chat::new(HOST, settings, profile, switch.voice()));
+            let mut server = server;
+            server.voice = Some(Box::new(server::Hosting::new(switch, local, settings.line.is_some())));
+            (node, server)
+        } else {
+            (Node::listen(route, identity)?, server)
+        };
+        let connection = Connection::new(node, Role::Host(Box::new(server)));
         Ok(Self { host: Host::new(session), connection })
     }
     pub fn join(route: Route, pass: &Invitation) -> Result<Joining<G>> {
@@ -274,7 +344,14 @@ impl<G: Multiplayer> Room<G> {
         route: Route,
         pass: &Invitation,
     ) -> Result<Joining<G>> {
-        Joining::new(folder.as_ref(), scene, route, pass)
+        Joining::new(
+            folder.as_ref(),
+            scene,
+            route,
+            pass,
+            #[cfg(feature = "voice")]
+            None,
+        )
     }
     pub fn game(&self) -> &G {
         &self.host.session.state.game
@@ -312,8 +389,8 @@ impl<G: Multiplayer> Room<G> {
         self.show(&Args::default())
     }
     pub(super) fn show(self, args: &Args) -> Result<bool> {
-        let Self { host, mut connection } = self;
-        crate::run::play_window(host, args, Some(Box::new(move |host| connection.step(host))))
+        let Self { host, connection } = self;
+        crate::run::play_window(host, args, Some(Box::new(connection)))
     }
     /// Run at the simulation rate without a window, GPU or development socket. Stop when
     /// the callback returns false. It can also issue invitations and drain membership events.
@@ -380,6 +457,38 @@ mod tests {
             assert_eq!(library.texts("tuning")?[0].2, "points = 1");
             library.reload();
             assert_eq!(*library.takes("hit"), ["hit-1.wav"]);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "mods")]
+    #[test]
+    fn a_room_is_the_plain_game_and_tells_a_player_whose_mods_are_on() -> Result {
+        use crate::mods::{Choice, Selection};
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("mods/loud/tuning"))?;
+        std::fs::write(dir.path().join("mods/loud/mod.toml"), "name = 'loud'\nversion = '1.0.0'\ngame = 'line'")?;
+        std::fs::write(dir.path().join("mods/loud/tuning/points.toml"), "points = 9")?;
+        for names in [&["loud"][..], &[]] {
+            let choices = Selection { active: names.iter().map(|name| Choice::files(*name)).collect() };
+            let menu = crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)?;
+            assert_eq!(menu.file_mods().len(), names.len());
+            assert_eq!(identity::open::<Line>(dir.path())?.without_mods.is_some(), !names.is_empty());
+            let menu = crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)?;
+            let room = Room::<Line>::host_in(dir.path(), 7, None, Route::local(), true)?;
+            let session = &room.host.session;
+            assert!(session.base().library.texts("tuning")?.is_empty());
+            let log = session.log(Tick(0));
+            assert_eq!(log.iter().filter(|(_, line)| line.to_string().contains("plain game")).count(), names.len());
+            assert_eq!(session.without_mods.is_some(), !names.is_empty());
+            drop(menu);
+            // A guest comes from a page of the game with its mods too.
+            let mut room = room;
+            let menu = crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)?;
+            let guest = crate::net::tests::live::pair(&mut room, dir.path())?;
+            let notice = guest.host.session.notice();
+            assert_eq!(notice.is_some_and(|text| text.contains("plain game")), !names.is_empty());
+            drop(menu);
         }
         Ok(())
     }

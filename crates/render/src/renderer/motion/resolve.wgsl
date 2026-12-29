@@ -62,7 +62,12 @@ fn stationary(uv: vec2f, d: f32) -> vec4f {
     if camera.reset != 0u { return Inputs(color, d, vec2f(0.0), 1.0); }
     let uv = (at.xy - camera.jitter) * camera.pixel;
     let written = m.w >= 0.0;
-    if !written { m = stationary(uv, d); }
+    if !written {
+        // What is painted over a still surface has only left its rejection.
+        let painted = m.z;
+        m = stationary(uv, d);
+        m.z = max(m.z, painted);
+    }
     if !all(abs(m.xy) < vec2f(65504.0)) { return Inputs(color, d, vec2f(0.0), 1.0); }
     let prior = uv - m.xy + camera.last_jitter * camera.pixel;
     if any(prior < vec2f(0.0)) || any(prior >= vec2f(1.0)) {

@@ -290,6 +290,9 @@ impl<T: Reflect> Reflect for Option<T> {
         hash.word(self.is_some().into());
         self.iter().for_each(|item| item.hash_state(hash));
     }
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        self.iter_mut().for_each(|item| item.visit_mut(visit));
+    }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.iter().for_each(|item| item.each_part(visit));
     }
@@ -337,6 +340,9 @@ impl<T: Reflect> Reflect for Box<T> {
     fn hash_state(&self, hash: &mut StateHash) {
         (**self).hash_state(hash)
     }
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        (**self).visit_mut(visit);
+    }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         (**self).each_part(visit)
     }
@@ -376,6 +382,9 @@ macro_rules! sequence {
             fn hash_state(&self, hash: &mut StateHash) {
                 hash.word(self.len() as u64);
                 self.iter().for_each(|item| item.hash_state(hash));
+            }
+            fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+                self.iter_mut().for_each(|item| item.visit_mut(visit));
             }
             fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
                 for (i, item) in self.iter().enumerate() {
@@ -437,6 +446,9 @@ impl<T: Reflect, const N: usize> Reflect for [T; N] {
     fn hash_state(&self, hash: &mut StateHash) {
         self.iter().for_each(|item| item.hash_state(hash));
     }
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        self.iter_mut().for_each(|item| item.visit_mut(visit));
+    }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         for (i, item) in self.iter().enumerate() {
             visit(Part { key: &i.to_string(), item, saved: true });
@@ -488,6 +500,9 @@ impl<K: Key, T: Reflect> Reflect for BTreeMap<K, T> {
             hash.bytes(key.text().as_bytes());
             item.hash_state(hash);
         }
+    }
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        self.values_mut().for_each(|item| item.visit_mut(visit));
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.iter().for_each(|(key, item)| visit(Part { key: &key.text(), item, saved: true }));
@@ -593,6 +608,9 @@ macro_rules! tuples {
     ($(($($t:ident $n:tt),+))*) => {$(
         impl<$($t: Reflect),+> Reflect for ($($t,)+) {
             fn part_kind(&self) -> Kind { Kind::List }
+            fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+                $(self.$n.visit_mut(visit);)+
+            }
             fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
                 $(visit(Part { key: stringify!($n), item: &self.$n, saved: true });)+
             }

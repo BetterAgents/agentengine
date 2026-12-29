@@ -4,7 +4,7 @@ use crate::{Blend, Lighting};
 use agentengine_canvas::{Align, Canvas, Font, Fonts, Tessellator, TextOptions};
 use agentengine_core::{Color, Fault, Result, Transform2D, Vec2};
 use agentengine_reflect::{Component, Reflect, closest};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -113,6 +113,9 @@ impl Text2 {
 const MEASURE: u16 = 64;
 /// More pages than this are not kept for sizes that nobody may see again.
 const PAGES: usize = 8;
+/// Pages of untrusted fonts, beyond one for each of them, go only after so many pictures. Otherwise one of them could have all letters drawn again for
+/// every picture.
+const KEPT: u32 = 600;
 
 /// A letter in the picture of a text, in its pixels from the upper left.
 #[derive(Clone, Copy, Debug)]
@@ -154,6 +157,8 @@ pub(crate) struct Lettering {
     /// Which parts of which pages were written, since `round`.
     log: Vec<(usize, [u32; 4])>,
     round: Round,
+    /// Pictures since then.
+    pictures: u32,
 }
 
 /// A number that no other pages have, so that a renderer sees when it gets those of another `Art`.
@@ -174,15 +179,19 @@ impl Lettering {
             self.names.insert(String::new(), fonts.add(inter.into(), 0)?);
             // Letters are asked for in pixels, so there is only this scale.
             fonts.begin_frame(1., &[]);
+            fonts.next_picture();
             self.fonts = Some(fonts);
         }
         Ok(self.fonts.as_mut().expect("it was just made"))
     }
-    pub fn add(&mut self, name: &str, bytes: Arc<[u8]>) -> Result<()> {
-        let font = self.fonts()?.add(bytes, 0).map_err(|fault| fault.at(name, 0))?;
+    pub fn add(&mut self, name: &str, font: impl FnOnce(&mut Fonts) -> Result<Font>) -> Result<()> {
+        let font = font(self.fonts()?).map_err(|fault| fault.at(name, 0))?;
         self.names.insert(name.to_owned(), font);
         self.known.clear();
         Ok(())
+    }
+    pub fn readers(&self) -> [usize; 2] {
+        self.fonts.as_ref().map_or([0; 2], Fonts::readers)
     }
     /// What is wrong with a font name.
     pub fn problem(&mut self, name: &str) -> Option<String> {
@@ -195,16 +204,19 @@ impl Lettering {
 
     /// Before the texts of a picture. Letters from before may go.
     pub fn begin(&mut self) {
-        let pages = self.fonts.as_ref().map_or(0, |fonts| fonts.atlases.len());
-        if pages > PAGES
-            && let Some(fonts) = &mut self.fonts
-        {
+        self.pictures = self.pictures.saturating_add(1);
+        let Some(fonts) = &mut self.fonts else { return };
+        fonts.next_picture();
+        let owned = fonts.atlases.iter().filter_map(|page| page.owner());
+        let (untrusted, owners) = (owned.clone().count(), owned.collect::<HashSet<_>>().len());
+        if fonts.atlases.len() - untrusted > PAGES || untrusted - owners > PAGES && self.pictures > KEPT {
             // Another scale throws the pages of the first away.
             fonts.begin_frame(2., &[]);
             fonts.begin_frame(1., &[]);
             self.known.clear();
             self.log.clear();
             self.round = Round::default();
+            self.pictures = 0;
         }
         if self.known.len() > 4096 {
             self.known.clear();
@@ -240,7 +252,10 @@ impl Lettering {
             return Ok(known.clone());
         }
         let written = Arc::new(self.draw(text, font, pixels, outline, wrap)?);
-        self.known.insert(key, written.clone());
+        // A box that stands for a letter for a while is not kept.
+        if !self.fonts()?.take_late() {
+            self.known.insert(key, written.clone());
+        }
         Ok(written)
     }
 
@@ -301,6 +316,110 @@ impl Lettering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Range;
+
+    /// The bundled font with the same comb for these glyphs, and a square for all others.
+    fn decorative(points: u16, combs: Range<usize>) -> Vec<u8> {
+        let mut font = include_bytes!("../../canvas/fonts/space-grotesk.ttf").to_vec();
+        let find = |font: &[u8], tag: &[u8; 4]| {
+            let record = (12..).step_by(16).find(|&at| &font[at..at + 4] == tag).unwrap();
+            (record, u32::from_be_bytes(font[record + 8..record + 12].try_into().unwrap()) as usize)
+        };
+        let words = |all: &[i16]| all.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<_>>();
+        let count = usize::from(points);
+        let mut comb = [words(&[1, 0, 0, 1000, 1000, points as i16 - 1, 0]), vec![1; count]].concat();
+        comb.extend((0..count).flat_map(|i| [20i16, 0, -20, 0][i / 100 % 2 * 2 + i % 2].to_be_bytes()));
+        comb.extend((0..count).flat_map(|i| [0i16, 700, 0, -700][i % 4].to_be_bytes()));
+        let square = [words(&[1, 0, 0, 700, 700, 3, 0]), vec![1; 4], words(&[0, 0, 700, 0, 0, 700, 0, -700])].concat();
+        // Glyph 0 is the comb, and the others only point there.
+        let same = words(&[-1, 0, 0, 1000, 1000, 2, 0, 0]);
+        let mut starts = vec![0, comb.len() as u32];
+        let mut glyphs = comb;
+        let count = find(&font, b"maxp").1 + 4;
+        for glyph in 1..u16::from_be_bytes([font[count], font[count + 1]]) {
+            glyphs.extend(if combs.contains(&glyph.into()) { &same } else { &square });
+            starts.push(glyphs.len() as u32);
+        }
+        let format = find(&font, b"head").1 + 50;
+        font[format..format + 2].copy_from_slice(&[0, 1]);
+        for (tag, table) in [(b"glyf", glyphs), (b"loca", starts.iter().flat_map(|at| at.to_be_bytes()).collect())] {
+            let (record, place) = (find(&font, tag).0, [font.len(), table.len()]);
+            font[record + 8..record + 16].copy_from_slice(&place.map(|n| (n as u32).to_be_bytes()).concat());
+            font.extend(table);
+        }
+        font
+    }
+
+    fn boxes(letters: &Lettering, written: &Written) -> usize {
+        let pages = &letters.fonts.as_ref().unwrap().atlases;
+        written.letters.iter().filter(|letter| pages[letter.page as usize].owner().is_none()).count()
+    }
+
+    #[test]
+    fn letters_that_are_never_drawn_do_not_hold_up_the_others() {
+        let mut letters = Lettering::default();
+        // The glyphs of A to F take too long, each for itself.
+        letters.add("combs", |fonts| fonts.add_untrusted(&decorative(18_000, 4..10), 0)).unwrap();
+        let text = Text2 { font: "combs".into(), ..Text2::new("ABCDEFGHI", 1.) };
+        for _ in 0..60 {
+            letters.begin();
+            letters.write(&text, 256.).unwrap();
+        }
+        let written = letters.write(&text, 256.).unwrap();
+        assert_eq!((written.letters.len(), boxes(&letters, &written)), (9, 6));
+        assert!(Arc::ptr_eq(&written, &letters.write(&text, 256.).unwrap()));
+    }
+
+    #[test]
+    fn many_fonts_of_mods_do_not_have_all_letters_drawn_again() {
+        let mut letters = Lettering::default();
+        for i in 0..=PAGES {
+            let font = include_bytes!("../../canvas/fonts/space-grotesk.ttf");
+            letters.add(&i.to_string(), |fonts| fonts.add_untrusted(font, 0)).unwrap();
+            letters.write(&Text2 { font: i.to_string(), ..Text2::new("a", 1.) }, 32.).unwrap();
+        }
+        let round = letters.written().0;
+        (0..=KEPT).for_each(|_| letters.begin());
+        assert_eq!((letters.pages().len(), letters.written().0), (PAGES + 1, round));
+    }
+
+    #[test]
+    fn letters_that_take_long_come_later_and_do_not_push_the_others_out() {
+        let mut letters = Lettering::default();
+        letters.add("combs", |fonts| fonts.add_untrusted(&decorative(2000, 0..usize::MAX), 0)).unwrap();
+        let text = |words: String, size| Text2 { font: "combs".into(), ..Text2::new(words, size) };
+        let all: String = ('A'..='Z').chain('a'..='z').collect();
+        letters.begin();
+        let first = letters.write(&text(all.clone(), 1.), 256.).unwrap();
+        let few = boxes(&letters, &first);
+        assert!((10..52).contains(&few), "{few}");
+        // Many texts in one picture get no more of it than one.
+        for i in 0..200 {
+            letters.write(&text(format!("{i}{all}"), 1.), 256.).unwrap();
+        }
+        let same = letters.write(&text(all.clone(), 1.), 256.).unwrap();
+        assert!(boxes(&letters, &same) + 10 > few);
+        for _ in 0..60 {
+            letters.begin();
+            letters.write(&text(all.clone(), 1.), 256.).unwrap();
+        }
+        let whole = letters.write(&text(all.clone(), 1.), 256.).unwrap();
+        assert_eq!((whole.letters.len(), boxes(&letters, &whole)), (52, 0));
+        assert!(Arc::ptr_eq(&whole, &letters.write(&text(all.clone(), 1.), 256.).unwrap()));
+
+        // The letters of the game stay although the others fill their pages.
+        let round = letters.written().0;
+        letters.pictures = 0;
+        for i in 0..KEPT {
+            letters.begin();
+            letters.write(&text(all.clone(), 1. - (i % 30) as f32 / 32.), 256.).unwrap();
+        }
+        assert!(letters.pages().len() > PAGES + 1);
+        assert_eq!(letters.written().0, round);
+        letters.begin();
+        assert_ne!(letters.written().0, round);
+        assert!(letters.pages().len() <= 1);
+    }
 
     #[test]
     fn lines_do_not_depend_on_the_zoom() {

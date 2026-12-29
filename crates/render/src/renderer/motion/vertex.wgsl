@@ -9,8 +9,11 @@ fn ae_row_mask(row: u32) -> u32 {
 
 // XY is current minus previous UV. Z rejects history, W is the previous
 // device depth, for the test against what actually showed there.
-fn ae_displacement(at: vec4f, earlier: vec4f, mask: u32, opacity: f32, blends: bool, refracts: bool) -> vec4f {
+fn ae_displacement(at: vec4f, earlier: vec4f, mask: u32, opacity: f32, blends: bool, refracts: bool,
+                   paints: bool) -> vec4f {
     if blends && opacity <= 0.0 { discard; }
+    // Only Z is kept of what has no place of its own.
+    if paints { return vec4f(0.0, 0.0, select(0.5, saturate(opacity), blends), 0.0); }
     if (mask & 1u) != 0u || !(earlier.w > 0.0) {
         return vec4f(0.0, 0.0, 1.0, at.z);
     }

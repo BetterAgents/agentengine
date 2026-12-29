@@ -64,7 +64,7 @@ fn ray_solid(hit: RayIntersection, mask: u32, way: vec3f) -> bool {
     if (paint.image.w & (mask << 29u)) != 0u { return false; }
     var image = paint.image;
     // model_surface.wgsl discards a back-facing fragment on a one-sided
-    // card even when hardware culling is off. Only probe batches set this bit.
+    // card even when hardware culling is off. Probes and mirrors set this bit.
     if (image.y & 0x80000000u) != 0u {
         image.y &= 0x7fffffffu;
         let m = hit.world_to_object;
@@ -113,6 +113,8 @@ fn ray_normal(code: u32) -> vec3f {
 
 // The visible side faces the ray origin. A miss keeps the requested distance
 // and has a zero normal. Both colors are linear, without camera exposure.
+// In a loop send as many rays for every invocation, without `break` or `return`.
+// Otherwise Apple cards now and then give wrong hits to a whole group.
 fn trace(at: vec3f, way: vec3f, far: f32) -> RayHit {
     var result: RayHit;
     result.far = far;

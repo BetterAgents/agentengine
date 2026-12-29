@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(not(feature = "packaged"))]
 use std::path::Path;
 
+mod lighting;
+pub(crate) use lighting::{Own, Reach};
+
 const FILE: &str = "map-shaders.json";
 // Change this when the choice of shaders changes, even if the file format stays the same.
 const VERSION: u32 = 2;
@@ -51,11 +54,30 @@ const FAMILIES: &[(&str, &[&str])] = &[
 /// Ask once on loading a map and again after a change to its files. A development
 /// session can use ordinary files or a fixed set of cooked files in a live room.
 pub(crate) fn names(base: &Base, map: &Map) -> Result<Vec<String>> {
+    // The exported list describes stock files. Collect the resolved prefabs while loading.
+    #[cfg(feature = "mods")]
+    if base.layers.is_some() {
+        return collect(base, map).map(|(shaders, _)| shaders);
+    }
     if cfg!(feature = "packaged") {
         return read(base, map);
     }
     let (shaders, _) = collect(base, map)?;
     Ok(shaders)
+}
+
+/// The renderer cannot know where a game writes what its map will show.
+pub(crate) fn late(fault: Fault) -> Fault {
+    let Some(what) = fault.cause.strip_prefix("Unloaded ").and_then(|cause| cause.strip_suffix(" in play")) else {
+        return fault;
+    };
+    let fix = if what.starts_with("shader ") {
+        "A map loads the materials in its cells before its first picture. Put something with this one into a cell"
+    } else {
+        "A map loads the light, air and effects of its cells before its first picture. Write what only the code adds \
+         into a cell, or into a prefab with `spawned = true`"
+    };
+    Fault { fix: fix.into(), ..fault }
 }
 
 fn collect(base: &Base, map: &Map) -> Result<(Vec<String>, Vec<String>)> {
@@ -197,5 +219,7 @@ pub(super) fn read(base: &Base, map: &Map) -> Result<Vec<String>> {
     Ok(entry.shaders)
 }
 
+#[cfg(all(test, not(feature = "packaged")))]
+mod arrivals;
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;

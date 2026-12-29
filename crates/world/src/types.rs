@@ -3,6 +3,7 @@ use crate::{AnyComponent, Component, Entity, Maker, Parts, World};
 use agentengine_reflect::{Reader, Shape, Shapes, TypeKind, Value, closest};
 use std::any::TypeId;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Type {
@@ -18,6 +19,17 @@ pub(crate) struct Type {
     make: Option<fn(&AnyComponent, &mut Parts)>,
 }
 
+/// Stands for what has been added to [`Types`]. Copies share it until one of them learns something new, so somebody who
+/// keeps what follows from the types can ask with one comparison whether it still holds.
+#[derive(Clone, Default)]
+pub struct Registration(Arc<()>);
+
+impl PartialEq for Registration {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The component types that can be used by name: in scene files, in saves and by agents.
 #[derive(Clone, Default)]
 pub struct Types {
@@ -26,6 +38,7 @@ pub struct Types {
     taken: BTreeMap<&'static str, [&'static str; 2]>,
     /// By their folder, see [`files`](Self::files).
     pub(crate) shelves: BTreeMap<&'static str, Shelf>,
+    registration: Registration,
 }
 
 impl Types {
@@ -38,6 +51,9 @@ impl Types {
     pub fn add<T: Component>(&mut self) -> &mut Self {
         let id = TypeId::of::<T>();
         let old = self.parts.insert(T::NAME, Self::kind::<T>());
+        if old.is_none_or(|old| old.id != id) {
+            self.registration = Registration::default();
+        }
         if let Some(old) = old.filter(|old| old.id != id && old.yields) {
             self.taken.insert(T::NAME, [old.path, std::any::type_name::<T>()]);
         }
@@ -58,6 +74,9 @@ impl Types {
     /// Like [`add`](Self::add), but another type with this name takes its place, no matter which of them comes first.
     /// For what a library brings in a later version: a program that had a component of this name goes on with its own.
     pub fn offer<T: Component>(&mut self) -> &mut Self {
+        if !self.parts.contains_key(T::NAME) {
+            self.registration = Registration::default();
+        }
         let kind = self.parts.entry(T::NAME).or_insert(Type { yields: true, ..Self::kind::<T>() });
         if kind.id != TypeId::of::<T>() {
             self.taken.insert(T::NAME, [std::any::type_name::<T>(), kind.path]);
@@ -76,7 +95,11 @@ impl Types {
         let make = |component: &AnyComponent, parts: &mut Parts| {
             component.get::<T>().into_iter().for_each(|maker| maker.make(parts));
         };
-        self.parts.entry(T::NAME).and_modify(|kind| kind.make = Some(make));
+        if let Some(kind) = self.parts.get_mut(T::NAME)
+            && kind.make.replace(make).is_none()
+        {
+            self.registration = Registration::default();
+        }
         self
     }
     /// The parts that a component brings. `None` if its type is no [`Maker`].
@@ -109,6 +132,24 @@ impl Types {
             yields: false,
             make: None,
         }
+    }
+    pub fn registration(&self) -> &Registration {
+        &self.registration
+    }
+    /// Whether both have the same components, and the same of them bring parts.
+    pub fn same(&self, other: &Self) -> bool {
+        self.registration == other.registration
+            || self.parts.len() == other.parts.len()
+                && self.parts.iter().zip(&other.parts).all(|((name, one), (other, two))| {
+                    name == other && one.id == two.id && one.make.is_some() == two.make.is_some()
+                })
+    }
+    /// Whether it knows every component of the other, and the same of them bring parts.
+    pub fn covers(&self, other: &Self) -> bool {
+        self.registration == other.registration
+            || other.parts.iter().all(|(name, kind)| {
+                self.parts.get(name).is_some_and(|own| own.id == kind.id && own.make.is_some() == kind.make.is_some())
+            })
     }
     /// Whether both know the same type by this name.
     pub fn agree(&self, other: &Self, name: &str) -> bool {

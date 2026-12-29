@@ -26,11 +26,18 @@ pub(super) const FACE_LIMIT: usize = 1 << 29;
 const SHADOW_ONLY: u32 = 1 << 29;
 const NO_SHADOW: u32 = 1 << 30;
 const BOTH_SIDES: u32 = 1 << 31;
-// In image.y, above the texture width. Only probe captures need to
-// reproduce the fragment discard of a one-sided model cutout.
+// In image.y, above the texture width. Probes and mirrors reproduce the
+// fragment discard of a one-sided model cutout. The overlay alone does not.
 const FRONT_ONLY: u32 = 1 << 31;
 
 impl Row {
+    /// The same for the same look, wherever the faces of its mesh are in the table. `masks` counts the
+    /// tables of cutouts, because a row only tells where its image begins.
+    pub fn look(mut self, masks: u64) -> [u64; 2] {
+        self.image[3] &= !(FACE_LIMIT as u32 - 1);
+        let masks = if self.image[0] == 0 { 0 } else { masks };
+        [crate::renderer::probes::hash(bytemuck::bytes_of(&self)), masks]
+    }
     pub fn solid(&self) -> bool {
         self.uv_x[3] == 0. && self.image[3] & (SHADOW_ONLY | NO_SHADOW) == 0 && self.image[1] & FRONT_ONLY == 0
     }
@@ -213,8 +220,11 @@ struct Paint {
     material: Material,
     revision: u64,
     row: Row,
+    probes: bool,
     vertex: bool,
     model: bool,
+    /// Whether `model_surface.wgsl` leaves out the back of it.
+    card: bool,
     copy: bool,
     unlit: bool,
     alpha_mean: Option<f32>,
@@ -223,7 +233,8 @@ struct Paint {
 }
 
 impl Paint {
-    fn new(material: &Material, state: &ShaderState, images: &mut Images) -> Result<Self> {
+    fn new(material: &Material, state: &ShaderState, images: &mut Images, probes: bool) -> Result<Self> {
+        let linear = if probes { super::probes::surface_light } else { linear };
         let fields = material.fields();
         let field = |key: &str| fields.iter().find(|(name, _)| name == key).map(|(_, v)| v);
         let number = |key, default| match field(key) {
@@ -244,7 +255,7 @@ impl Paint {
         };
         let name = material.shader();
         let model = name.starts_with("model") || name.starts_with("soft_model");
-        let soft = name == "soft" || name.starts_with("rich");
+        let soft = name == "soft" || name.starts_with("rich") || crate::Function::named(name).is_some();
         let copy = soft && number("alone", 0.) == 0.;
         let pictures = number("pictures", 0.) as u32;
         let orm = (name.starts_with("rich") && pictures & 2 != 0)
@@ -290,13 +301,17 @@ impl Paint {
             -1.
         };
         let [first, w, h] = base.mask.unwrap_or([0, 1, 1]);
+        let card = matches!(name, "model_cut" | "soft_model_cut") && number("double_sided", 0.) == 0.;
+        let w = if probes && card { w | FRONT_ONLY } else { w };
         let flags = if state.no_shadow { NO_SHADOW } else { 0 } | if state.cull == Cull::None { BOTH_SIDES } else { 0 };
         Ok(Self {
             material: material.clone(),
+            probes,
             revision: material.revision(),
             row: Row { color_metal: color, glow_rough: glow, uv_x, uv_y, image: [first, w, h, flags] },
             vertex,
             model,
+            card,
             copy,
             orm,
             light,
@@ -306,6 +321,7 @@ impl Paint {
     }
 
     fn row(&self, copy: &Instance, vertex: [f32; 4]) -> Row {
+        let linear = if self.probes { super::probes::surface_light } else { linear };
         let mut row = self.row;
         let tint = copy.color.to_array();
         if self.vertex {
@@ -345,12 +361,6 @@ impl Paint {
     }
 }
 
-/// Whether `model_surface.wgsl` leaves out the back of it.
-fn card(material: &Material) -> bool {
-    let front = |(name, value): &(String, Uniform)| name == "double_sided" && matches!(value, Uniform::Unsigned(0));
-    matches!(material.shader(), "model_cut" | "soft_model_cut") && material.fields().iter().any(front)
-}
-
 /// One per view. An edited material or a newly resident image replaces this
 /// table. A moving copy updates only its material row and transform.
 pub(super) struct Palette {
@@ -371,6 +381,7 @@ impl Palette {
         gpu: &Gpu,
         batch: &Batch,
         materials: &Materials,
+        probes: bool,
         chosen: &[super::select::Chosen],
         old: Option<&Arc<Self>>,
     ) -> Result<Arc<Self>> {
@@ -401,9 +412,9 @@ impl Palette {
         let mirrors = batch.environment.rays.is_some_and(|r| r.mirrors);
         let mut paints = Vec::with_capacity(batch.materials.len());
         for (i, material) in batch.materials.iter().enumerate() {
-            let mut paint = state(i).map(|s| Paint::new(material, s, &mut images)).transpose()?;
+            let mut paint = state(i).map(|s| Paint::new(material, s, &mut images, probes)).transpose()?;
             // A mirror shows a one-sided card only from its front, as the camera does.
-            if let Some(paint) = paint.as_mut().filter(|_| mirrors && card(material)) {
+            if let Some(paint) = paint.as_mut().filter(|p| mirrors && p.card) {
                 paint.row.image[1] |= FRONT_ONLY;
             }
             paints.push(paint);
@@ -469,11 +480,44 @@ mod tests {
             ..Default::default()
         });
         let mut images = Images::new(0, None);
-        let paint = Paint::new(&material, &state, &mut images)?;
+        let paint = Paint::new(&material, &state, &mut images, false)?;
         let mut copy = Instance::default();
         assert!(paint.row(&copy, [1.; 4]).solid());
         copy.color.a = 0.9;
         assert_eq!(paint.row(&copy, [1.; 4]).uv_x[3], -1.);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "models")]
+    fn only_one_sided_probe_cards_request_a_candidate_even_with_no_alpha_test() -> Result<()> {
+        let state = ShaderState::parse(agentengine_gpu::library("model_cut.wgsl").unwrap())?;
+        for double_sided in [false, true] {
+            let material = Material::new(crate::models::CutLook { double_sided, ..Default::default() });
+            for probes in [false, true] {
+                let paint = Paint::new(&material, &state, &mut Images::new(1, None), probes)?;
+                let row = paint.row(&Instance::default(), [1.; 4]);
+                assert_eq!(row.solid(), !probes || double_sided);
+                assert_eq!(row.image[1] & !FRONT_ONLY, 1);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn probe_energy_precedes_conversion_and_camera_energy_follows_it() -> Result<()> {
+        let state = ShaderState::parse(agentengine_gpu::library("standard.wgsl").unwrap())?;
+        let material = Material::new(crate::library::Standard {
+            emission: agentengine_core::Color::rgb(0.5, 1., 0.),
+            emission_energy: 2.,
+            ..Default::default()
+        });
+        let mut images = Images::new(1, None);
+        let camera = Paint::new(&material, &state, &mut images, false)?;
+        let probe = Paint::new(&material, &state, &mut images, true)?;
+        assert_eq!(camera.row.glow_rough[..3], linear([0.5, 1., 0., 0.], 2.));
+        let [r, g, b, _] = probe.row.glow_rough;
+        assert!((r - 1.).abs() < 1e-6 && (g - 5.196).abs() < 0.001 && b == 0.);
         Ok(())
     }
 

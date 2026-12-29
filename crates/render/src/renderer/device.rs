@@ -5,7 +5,7 @@ use timing::Phase;
 
 use super::world::{
     Part, Stream,
-    cells::{Cells, StreamBudget, StreamReport},
+    cells::{Cells, Frame as CellFrame, StreamBudget, StreamReport},
 };
 use super::{Batch, Gpu, Graph, Layouts, OUTPUT, Quality, ScenePass, Stats, Submitted, materials};
 use crate::{LampQuality, LampReport, Scene, Target, Texture, View};
@@ -26,11 +26,13 @@ pub(super) struct Resources {
     pub rays: super::rays::Cache,
     pub programs: materials::Programs,
     pub textures: materials::Textures,
+    pub covers: super::cover::Tiles,
     pub copy: Arc<TextureBlitter>,
 }
 type Stamp = (u64, u64, u64);
 struct Slot {
     busy: Weak<()>,
+    reported: Weak<CellFrame>,
     /// Views that share buffers have the same number.
     family: u64,
     /// When it was drawn last, 0 for never.
@@ -50,6 +52,27 @@ struct Slot {
     pass: ScenePass,
 }
 impl Slot {
+    /// Loading a view and then recording it in the same picture prepares
+    /// the same lists twice. Count the view once and rows as they are sent.
+    fn report(&mut self, cells: Option<&mut Cells>, built: Option<std::time::Duration>) {
+        let (Some(cells), Some(lists)) = (cells, &self.pass.batch.lists) else { return };
+        let report = &mut cells.report;
+        report.rows += self.pass.world.take_written_rows();
+        let frame = Arc::downgrade(&cells.frame);
+        if !self.reported.ptr_eq(&frame) {
+            report.list_total += lists.cells.len();
+            if built.is_none() {
+                report.reused += lists.links.len();
+            }
+            self.reported = frame;
+        }
+        if let Some(elapsed) = built {
+            report.list_time += elapsed;
+            report.lists += lists.changed;
+            report.reused += lists.reused;
+        }
+    }
+
     /// Whether this is the same scene for the same target. The window has two of them: its live
     /// view, and the still picture behind a page.
     fn shows(&self, scene: &Scene, view: &View) -> bool {
@@ -163,7 +186,7 @@ impl Slot {
         }
         if stream.cells.is_some() {
             self.pass.batch.cells.clone_from(&stream.cells);
-            self.pass.batch.update_panels(scene, &view.environment);
+            self.pass.batch.update_panels(scene, view);
         }
         true
     }
@@ -206,6 +229,8 @@ pub struct Renderer {
     pub general: Option<String>,
     /// What blends pictures of half the size in, for each number of samples, and whether the scene holds light.
     halves: Mutex<BTreeMap<(u32, bool), Arc<super::halves::Merge>>>,
+    /// See `load_cell_lights`.
+    lights: Vec<materials::Needs>,
 }
 impl Renderer {
     pub fn new(gpu: &Gpu, shaders: impl AsRef<Path>, quality: Quality) -> Result<Self> {
@@ -223,6 +248,7 @@ impl Renderer {
             layouts: Layouts::new(&gpu.device),
             programs: Default::default(),
             textures: Default::default(),
+            covers: Default::default(),
             copy: Arc::new(gpu.blitter(OUTPUT)),
         };
         gpu.check()?;
@@ -246,6 +272,7 @@ impl Renderer {
             skip: None,
             general: None,
             halves: Default::default(),
+            lights: Vec::new(),
         })
     }
     /// Let guests draw soft things at half size, in scenes with this number of samples for each pixel. Call it while
@@ -459,10 +486,47 @@ impl Renderer {
     /// After loading a map view, include one and four samples, smoothing and,
     /// when requested, the single-sample target of a planar reflection.
     pub fn load_cell_targets(&mut self, gpu: &Gpu, view: &View, mirrors: bool) -> Result<()> {
-        let key = materials::target(&self.quality, &view.environment);
+        self.load_cell_lights(gpu, view, std::slice::from_ref(&view.environment), mirrors)
+    }
+    /// The same for all the light that cells can bring to this loaded view or take from it, its own included: the first
+    /// room with mirrors, mist, clouds or probes, or another sky. It takes the materials of the view, and draws nothing.
+    /// Only what an environment has counts, so a room needs no size and a grid of probes no place.
+    pub fn load_cell_lights(
+        &mut self,
+        gpu: &Gpu,
+        view: &View,
+        lights: &[crate::Environment],
+        mirrors: bool,
+    ) -> Result<()> {
         let samples = self.supported(4);
-        let r = &mut self.resources;
-        r.programs.cell_targets(gpu, &r.shaders, &r.layouts, (key, &view.environment), samples, mirrors)
+        let mut done = Vec::new();
+        for light in lights {
+            let needs = materials::Needs::of(light);
+            if done.contains(&needs) {
+                continue;
+            }
+            done.push(needs);
+            let r = &mut self.resources;
+            let views = (&self.quality, &view.environment, light);
+            r.programs.cell_targets(gpu, &r.shaders, &r.layouts, views, samples, mirrors)?;
+            if super::rays::mirrors::wanted(light) {
+                r.rays.prepare_mirrors(gpu, &r.shaders, r.programs.sealed);
+            }
+            if light.probes.is_some() {
+                self.baker.prepare_live(gpu, r, light.blockers.is_some())?;
+                if light.rays.is_some_and(|rays| rays.probes) {
+                    r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
+                    self.baker.trace_programs(gpu, r);
+                }
+            }
+        }
+        self.baker.load(gpu, &self.resources).map_err(|e| gpu.failure(e))?;
+        self.lights.extend(done);
+        Ok(())
+    }
+    /// Whether [`Self::load_cell_lights`] had all of these. If not, see [`Self::load_more`].
+    pub fn has_cell_lights(&self, lights: &[crate::Environment]) -> bool {
+        lights.iter().map(materials::Needs::of).all(|needs| self.lights.iter().any(|known| known.covers(&needs)))
     }
     /// Cumulative part slots uploaded, including edits.
     pub fn assembly_uploads(&self) -> u64 {
@@ -558,14 +622,22 @@ impl Renderer {
         })
     }
     fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
+        let i = self.prepare_scene(gpu, scene, view)?;
+        self.slots[i].pass.prepare_cover(gpu, &mut self.resources.covers, &view.environment)?;
+        Ok(i)
+    }
+    fn prepare_scene(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
         view.check()?;
+        if view.environment.rays.is_some_and(|r| r.probes) && view.environment.probes.is_some() {
+            self.baker.trace_programs(gpu, &self.resources);
+        }
         self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
         let quality = self.view_quality(view);
         let window = matches!(view.target, Target::Window);
         let slot = self.available(scene, view, quality.exact, None);
         let cells = self.cells.as_ref().filter(|c| c.frame.stamp.0 == scene.stamp().0);
         if let Some(cells) = cells {
-            if cells.frame.stamp != scene.stamp() {
+            if !cells.valid || cells.frame.stamp != scene.stamp() {
                 return Err(Fault::new("The scene changed after its uploads were selected")
                     .fix("Call stream_cells after preparing the scene and before recording its views"));
             }
@@ -583,6 +655,7 @@ impl Renderer {
                         self.allocations += 1;
                         self.resources.textures.collect();
                     }
+                    self.slots[i].report(self.cells.as_deref_mut(), None);
                     return Ok(i);
                 }
             }
@@ -626,12 +699,23 @@ impl Renderer {
             && self.slots[i].matches(gpu, scene, view, quality, &stream, &mut self.uploads)
         {
             (self.slots[i].pending, self.slots[i].kept) = (pending, kept);
+            self.slots[i].report(self.cells.as_deref_mut(), None);
             return Ok(i);
         }
         self.rebuilds += 1;
+        let replacing = slot.filter(|&i| {
+            !self.slots[i].reload
+                && self.slots[i].pass.quality == quality
+                && super::targets(&quality, &self.slots[i].pass.batch.environment)
+                    == super::targets(&quality, &view.environment)
+                && self.slots[i].pass.batch.sky.is_some() == view.environment.behind().is_some()
+        });
         let mut assemblies = slot
             .map(|i| {
                 let s = &mut self.slots[i];
+                // Assembly sync and replacement can fail midway through.
+                // Only successful preparation makes these bindings live.
+                s.reload = true;
                 s.pending = usize::MAX;
                 std::mem::take(&mut s.pass.batch.assemblies)
             })
@@ -645,31 +729,23 @@ impl Renderer {
             assemblies.sync(gpu, scene, view.layers, &mut self.uploads)?;
         }
         drop(upload);
-        let previous = slot.map(|i| &self.slots[i].pass.batch);
+        let previous = if stream.cells.is_some() { replacing } else { slot }.map(|i| &self.slots[i].pass.batch);
         let lists = Phase::Lists.start();
+        let started = stream.cells.as_ref().map(|_| std::time::Instant::now());
         let batch = Batch::new(scene, view, &stream, assemblies, previous);
+        let built = started.map(|start| start.elapsed());
         drop(lists);
-        if batch.lists.as_ref().is_none_or(|lists| !lists.changed.is_empty()) {
+        if batch.lists.as_ref().is_none_or(|lists| lists.changed != 0) {
             timing::changed();
         }
-        if let Some(lists) = &batch.lists
-            && let Some(cells) = &mut self.cells
-        {
-            cells.report.lists += lists.changed.len();
-            cells.report.reused += lists.reused.len();
-        }
         let material_revisions: Vec<_> = batch.materials.iter().map(|m| m.revision()).collect();
-        if let Some(i) = slot.filter(|&i| {
-            !self.slots[i].reload
-                && self.slots[i].pass.quality == quality
-                && super::targets(&quality, &self.slots[i].pass.batch.environment)
-                    == super::targets(&quality, &view.environment)
-                && self.slots[i].pass.batch.sky.is_some() == batch.sky.is_some()
-        }) {
+        if let Some(i) = replacing {
             let s = &mut self.slots[i];
             let same = s.material_revisions == material_revisions
                 && s.pass.batch.materials.iter().zip(&batch.materials).all(|(a, b)| a.same(b));
             s.pass.replace(gpu, batch, same, &s.material_revisions, &mut self.resources)?;
+            s.reload = false;
+            s.report(self.cells.as_deref_mut(), built);
             (s.pending, s.kept) = (pending, kept);
             s.material_revisions = material_revisions;
             s.stamp = scene.stamp();
@@ -688,7 +764,8 @@ impl Renderer {
             .map(|s| materials::Previous::Shared(&s.pass, &s.material_revisions));
         let pass = ScenePass::new(gpu, batch, &mut self.resources, quality, shared)?;
         self.allocations += 1;
-        let new_slot = Slot {
+        let mut new_slot = Slot {
+            reported: Weak::new(),
             family: slot.or(live).map_or(self.allocations, |i| self.slots[i].family),
             drawn: 0,
             target: view.target.clone(),
@@ -704,6 +781,7 @@ impl Renderer {
             material_revisions,
             pass,
         };
+        new_slot.report(self.cells.as_deref_mut(), built);
         let index = if let Some(i) = slot {
             self.slots[i] = new_slot;
             i
@@ -720,6 +798,26 @@ impl Renderer {
     pub fn anticipate(&mut self, gpu: &Gpu, shader: &str) -> Result<()> {
         let r = &mut self.resources;
         r.programs.anticipate(gpu, &r.shaders, shader)
+    }
+    /// The surface functions of the game, all that there are: each is prepared for every way that a picture is drawn. Call
+    /// before loading, or before [`Self::reload`] after an edit.
+    pub fn set_functions(&mut self, all: Vec<crate::Function>) -> Result<()> {
+        self.resources.programs.set_functions(all)
+    }
+    #[cfg(test)]
+    pub(in crate::renderer) fn probe_words(&self) -> Option<(&wgpu::Texture, &wgpu::Texture)> {
+        self.baker.words()
+    }
+
+    #[cfg(test)]
+    pub(in crate::renderer) fn ray_meshes(&self) -> usize {
+        self.resources.rays.meshes()
+    }
+
+    /// Include a skin layout used by a later scene. Mixed skins use the dual pipeline.
+    /// Call before `finish_loading`, as for [`Self::anticipate`].
+    pub fn anticipate_skin(&mut self, gpu: &Gpu, blend: crate::skin::Blend, eight: bool) -> Result<()> {
+        self.resources.pages.skins.anticipate(gpu, blend, eight)
     }
     /// Prepare ray queries explicitly when no scene is available to load yet.
     /// A device without rays keeps drawing. See [`Self::ray_report`] after recording.
@@ -749,6 +847,7 @@ impl Renderer {
         if view.environment.rays.is_some() {
             r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
             self.slots[i].pass.load_rays(gpu, &mut r.rays, view)?;
+            self.baker.prepare_trace(gpu, r, scene, view, self.slots[i].pass.quality);
         }
         self.slots[i].pass.load_mirrors(gpu, scene, view, r)?;
         self.slots[i].loaded = true;
@@ -765,7 +864,7 @@ impl Renderer {
         let quality = |own: Quality| Quality { samples: self.supported(own.samples), ..own };
         let sets: Vec<_> = sets.iter().map(|set| (quality(set.quality), set)).collect();
         let r = &mut self.resources;
-        let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &sets)?;
+        let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &mut r.pages.skins, &sets)?;
         self.first = (sets.len() > 1).then_some(first);
         let live = sets.iter().flat_map(|(_, set)| &set.scenes).any(|(_, v)| v.environment.blockers.is_some());
         self.baker.prepare_live(gpu, r, live)?;
@@ -775,6 +874,11 @@ impl Renderer {
         }
         if views().any(|env| env.rays.is_some()) {
             self.prepare_rays(gpu);
+            for (quality, set) in &sets {
+                for (scene, view) in &set.scenes {
+                    self.baker.prepare_trace(gpu, &mut self.resources, scene, view, *quality);
+                }
+            }
         }
         // Warm common compute pipelines even if the registry has no nodes yet.
         self.load(gpu, &Scene::new(), &View::default())
@@ -794,9 +898,16 @@ impl Renderer {
             + usize::from(pages.place_copies.is_some())
             + usize::from(self.ray_layout().is_some())
             + self.resources.rays.mirrors.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |tools| tools.count())
+            + self.baker.trace_pipelines()
     }
     pub fn finish_loading(&mut self) {
         self.resources.programs.sealed = true;
+        self.resources.pages.skins.seal();
+    }
+    /// Load more after all, between two pictures and until the next [`Self::finish_loading`]: for an edited file, or a
+    /// tool with a view of its own. Nobody should do so in play. What is there stays as it is.
+    pub fn load_more(&mut self) {
+        self.resources.programs.sealed = false;
     }
     pub fn reload(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<()> {
         let r = &mut self.resources;
@@ -915,7 +1026,7 @@ impl Renderer {
             let pass = &self.slots[index].pass;
             self.baker.follow(gpu, scene, view, wanted, (pass, graph), &mut self.resources)?;
         } else if view.environment.mirror.is_none() {
-            self.baker.rest();
+            self.baker.rest(&mut self.resources);
         }
         self.slots[index].pass.surround(gpu, probes.map(|_| &self.baker));
         self.slots[index].pass.prepare_mirrors(
@@ -1002,7 +1113,8 @@ impl Renderer {
         self.baker.store = store;
     }
     /// Work the light of probes out in small steps, one for each picture. Until it is ready, pictures have the light of
-    /// before. Without this a picture waits for it, and so it is what follows from the scene alone.
+    /// before. Light of rays then keeps each ray that meets no change. Without this a picture waits for it and traces
+    /// every ray again, and so it is what follows from the scene alone.
     pub fn wait_for_probes(&mut self, waits: bool) {
         self.baker.is_patient = !waits;
     }
@@ -1326,3 +1438,6 @@ mod residency {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod walk;

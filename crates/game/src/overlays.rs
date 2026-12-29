@@ -3,11 +3,13 @@ use crate::{Marks, places::Places, stage::Stage};
 use agentengine_world::World;
 
 mod blockers;
+pub(crate) mod cover;
 mod mirrors;
 pub(crate) mod motion;
 mod polish;
 pub(crate) mod rays;
 mod soft_shadows;
+pub(crate) mod sound;
 mod textures;
 
 pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stage: &Stage, marks: &mut Marks) {

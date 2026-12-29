@@ -202,12 +202,15 @@ pub struct Figure {
     pub scale: f64,
     /// Degrees to the left. 180 for a model that faces +Z.
     pub turn: f64,
+    /// How the joints of a vertex are blended. `mixed` keeps the width of an arm that twists,
+    /// but a bent elbow stands out further.
     #[reflect(added)]
     pub skin: twist::Skin,
     /// How many joints can move one vertex, 4 or 8.
     #[reflect(added)]
     pub joints: u8,
-    /// Spread a twist over extra joints when drawing.
+    /// Spread the twist of a hand, a forearm, a foot or a shin over extra joints when drawing, so that the limb
+    /// keeps its width. Only with `skin = "linear"` and `joints = 4`.
     #[reflect(added)]
     pub twist: bool,
 }
@@ -259,6 +262,7 @@ impl Graph {
 
     /// Checks that need the bones and the clips of a particular model.
     pub(crate) fn check_rig(&self, rig: &crate::Rig, problems: &mut Problems) {
+        correct::check(&self.correct, rig, problems);
         let mut report = |key: &str, faults: Vec<Fault>| {
             for fault in faults {
                 problems.at(key, fault.cause, fault.fix);
@@ -270,8 +274,7 @@ impl Graph {
         if let Some(rules) = &self.face {
             report("face", face::check(rules, rig));
         }
-        report("correct", correct::check(&self.correct, rig));
-        report("figure", twist::check(&self.figure, rig));
+        report("figure.twist", twist::check(&self.figure, rig));
         for (name, state) in self.states.iter().filter(|(_, state)| !state.r#match.is_empty()) {
             report(&format!("states.{name}.match"), matching::check(state, rig));
         }
@@ -292,11 +295,52 @@ impl Graph {
         }
     }
 
+    /// Extra joints and shapes are made for a linear blend. One of the two has to go.
+    fn check_skin(&self, problems: &mut Problems) {
+        let figure = &self.figure;
+        let skin = match figure.skin {
+            twist::Skin::Linear => None,
+            twist::Skin::Dual => Some("skin = \"dual\""),
+            twist::Skin::Mixed => Some("skin = \"mixed\""),
+        };
+        if let Some(skin) = skin.filter(|_| figure.twist) {
+            problems.at(
+                "figure.twist",
+                format!("`twist = true` does not go together with `{skin}`"),
+                format!(
+                    "remove `{skin}`, for an arm or a leg that gets thin, or remove `twist`, for a neck or a spine"
+                ),
+            );
+        }
+        if figure.twist && figure.joints == 8 {
+            problems.at(
+                "figure.twist",
+                "`twist = true` needs the places of the joints five to eight for itself",
+                "remove `joints = 8`, for an arm or a leg that gets thin, or remove `twist`, if `check --model` says that the dropped joints move a vertex far",
+            );
+        }
+        for (name, rule) in &self.correct {
+            if let Some(skin) = skin {
+                problems.at(
+                    format!("correct.{name}"),
+                    format!("the shape `{}` is made for a linear blend and not for `{skin}`", rule.shape),
+                    format!("remove `{skin}`, for a joint that gets thin when it bends, or remove [correct.{name}]"),
+                );
+            }
+            let [start, end] = rule.bend;
+            if !(0.0 <= start && start < end && end <= 180.0) {
+                let fix = "write the degrees where it begins and where it is full, such as `bend = [60, 120]`";
+                problems.at(format!("correct.{name}.bend"), "the bend must grow between 0 and 180 degrees", fix);
+            }
+        }
+    }
+
     /// Everything that can be wrong without knowing the model.
     fn check(&self, problems: &mut Problems) {
         if !matches!(self.figure.joints, 4 | 8) {
             problems.at("figure.joints", "a vertex needs 4 or 8 joints", "write `joints = 4` or `joints = 8`");
         }
+        self.check_skin(problems);
         let states = || self.states.keys().map(String::as_str);
         let state = |problems: &mut Problems, key: String, name: &str, layer: Option<&str>| match self.states.get(name)
         {
@@ -440,8 +484,6 @@ jawOpen = { bone = "jaw", turn = [18, 0, 0] }
 [face.moods]
 glad = { mouthSmileLeft = 0.8 }
 [figure]
-skin = "mixed"
-joints = 8
 twist = true
 [correct.elbow_l]
 bone = "forearm.l"
@@ -461,7 +503,7 @@ bend = [30, 120]
     assert_eq!(face.bones["jawOpen"].turn, [18., 0., 0.]);
     assert_eq!(face.moods["glad"]["mouthSmileLeft"], 0.8);
     assert_eq!(graph.correct["elbow_l"].bend, [30., 120.]);
-    assert_eq!((graph.figure.skin, graph.figure.joints, graph.figure.twist), (twist::Skin::Mixed, 8, true));
+    assert_eq!((graph.figure.skin, graph.figure.joints, graph.figure.twist), (twist::Skin::Linear, 4, true));
     let plain = Graph::parse("plain.toml", "[states.move]\nmatch = 'walks'").unwrap();
     assert_eq!(plain.states["move"].lead, matching::Lead::Game);
     assert!(plain.doll.is_none() && plain.face.is_none() && plain.correct.is_empty());
@@ -476,4 +518,23 @@ fn a_state_has_one_source_and_a_figure_has_four_or_eight_joints() {
     assert!(faults.iter().any(|f| f.line == 5 && f.fix.contains("joints = 8")), "{faults:?}");
     let text = "[states.fall]\nclip = 'fall'\nlimp = -1";
     assert_eq!(Graph::parse("person.toml", text).unwrap_err()[0].line, 3);
+}
+
+#[test]
+fn extra_joints_and_shapes_need_a_linear_skin_and_the_fault_names_both_ways_out() {
+    let graph = Graph::parse("person.toml", "[figure]\nskin = 'mixed'\njoints = 8").unwrap();
+    assert_eq!((graph.figure.skin, graph.figure.joints), (twist::Skin::Mixed, 8));
+    let shape = "[correct.elbow]\nbone = 'forearm.l'\nshape = 'elbow'\nbend = [60, 120]";
+    assert!(Graph::parse("person.toml", &format!("[figure]\ntwist = true\n{shape}")).is_ok());
+    for (text, line, ways) in [
+        ("[figure]\nskin = 'mixed'\ntwist = true", 3, ["`skin = \"mixed\"`", "`twist`"]),
+        ("[figure]\ntwist = true\nskin = 'dual'", 2, ["`skin = \"dual\"`", "`twist`"]),
+        ("[figure]\ntwist = true\njoints = 8", 2, ["`joints = 8`", "`twist`"]),
+        (&format!("[figure]\nskin = 'mixed'\n{shape}"), 3, ["`skin = \"mixed\"`", "[correct.elbow]"]),
+        (&shape.replace("[60, 120]", "[120, 60]"), 4, ["degrees", "[60, 120]"]),
+    ] {
+        let faults = Graph::parse("person.toml", text).unwrap_err();
+        assert_eq!((faults.len(), faults[0].line), (1, line), "{faults:?}");
+        assert!(ways.iter().all(|way| faults[0].fix.contains(way)), "{faults:?}");
+    }
 }

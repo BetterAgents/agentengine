@@ -6,6 +6,7 @@ pub(super) struct LightMaps {
     pub room_mirrors: TextureView,
     pub rooms: Buffer,
     pub cover_tile: TextureView,
+    pub cover: Option<super::CoverReport>,
 }
 
 impl LightMaps {
@@ -18,6 +19,6 @@ impl LightMaps {
             usage: BufferUsages::UNIFORM,
             mapped_at_creation: false,
         });
-        Ok(Self { room_mirrors: textures.views[index].clone(), rooms, cover_tile: white.clone() })
+        Ok(Self { room_mirrors: textures.views[index].clone(), rooms, cover_tile: white.clone(), cover: None })
     }
 }

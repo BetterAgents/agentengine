@@ -64,8 +64,7 @@ during = ["ground", "jump"]                   # Only while the whole body is in 
 events = { footstep = [0.04, 0.54] }
 root = "lock"                                 # "move" moves the entity, "keep" shows the way.
 [figure]                                      # For a file in centimetres that faces +Z.
-scale = 0.01
-turn = 180
+scale = 0.01                                  # And `turn = 180`.
 ```
 
 - `Graph::parse` tells all faults with their lines, `library.check(model, graph)` what the model does not have.
@@ -74,8 +73,9 @@ turn = 180
 - `attach_to_bone(&mut world, sword, player, "hand.r")?` lets a figure carry something. Without a dynamic
   `Body`: that would go on falling, faster and faster, while `animate` puts it back.
 - [People that share their clips, walk everywhere and fight](Moving.md): `clips_from` for one file of clips for all,
-  `pace` with two names, `feet.stay`, windows in which a blow hits, pauses, death, aiming, both hands, `build`.
-- [tidy](Tidy.md) makes small files with few keys out of what artists and their tools leave.
+  `pace` with two names, `feet.stay`, windows in which a blow hits, pauses, death, aiming, both hands, `build`,
+  `twist`, `skin` and `[correct]` for limbs that get thin.
+- [Walks from recordings](Matching.md): `match = "walks"`. [Falls](Dolls.md): `[doll]`. [Small files](Tidy.md).
 - `library.add_clips("hero.glb", "run.glb", &model)?` takes clips for one model alone.
 - `describe(&model)` is a model in words, `review` what is wrong with it and a fix. `overlay` draws bones and names.
 - `mannequin()` is the figure of the engine: `idle`, `walk`, `run`, `jump`, `fall`, `wave`. Bones are `hips`,

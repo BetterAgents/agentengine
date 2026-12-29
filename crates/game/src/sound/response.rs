@@ -64,7 +64,7 @@ enum State {
     Failed,
 }
 
-fn network(reverb: Reverb, level: f32) -> Place {
+pub(super) fn network(reverb: Reverb, level: f32) -> Place {
     Place::Network(Reverb { early: (reverb.early * level).min(4.), late: (reverb.late * level).min(4.), ..reverb })
 }
 
@@ -170,6 +170,12 @@ impl Responses {
             let fit = network(Reverb { size, decay, delay, early, late, ..Reverb::HALL }, answer.level);
             (Some(fit), Some(Model::Fitted { source, reason }), None)
         })
+    }
+
+    /// Whether `next` belongs to another room than what plays in the slot, or to the same one after a cut.
+    pub(super) fn another(&self, slot: usize, next: Option<&Rc<Active>>) -> bool {
+        let same = |old: &Active, new: &Active| old.whose == new.whose && old.world.ptr_eq(&new.world);
+        next.is_some_and(|new| self.playing[slot].as_deref().is_none_or(|old| !same(old, new)))
     }
 
     pub(super) fn accepted(&mut self, slot: usize, keep: Option<Rc<Active>>) {

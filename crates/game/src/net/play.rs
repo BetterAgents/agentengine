@@ -12,13 +12,18 @@ use std::collections::BTreeMap;
 use std::path::Path;
 mod trace;
 use trace::Trace;
+#[cfg(feature = "voice")]
+mod voice;
+#[cfg(feature = "voice")]
+pub use voice::HeardVoice;
 
 /// Per-guest link settings. No traffic goes over the development socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Network {
     pub to_host: Conditions,
     pub to_guest: Conditions,
-    /// Ticks ahead to send inputs. The default gives a delayed link two extra ticks for redundant copies.
+    /// Ticks ahead to send inputs. The default is 0 on a perfect link. Any other counts as at least one tick of delay, as
+    /// in a live room, and gets two extra ticks for redundant copies.
     pub lead: Option<u8>,
 }
 
@@ -33,8 +38,10 @@ impl Network {
     fn lead(self) -> Result<u64> {
         self.to_host.validate()?;
         self.to_guest.validate()?;
-        let delay = self.to_host.ticks();
-        let lead = self.lead.map(u64::from).unwrap_or_else(|| if delay == 0 { 0 } else { (delay + 2).min(12) });
+        let Conditions { delay_ms, jitter_ms, loss, .. } = self.to_host;
+        let perfect = delay_ms == 0 && jitter_ms == 0 && loss == 0.;
+        let delay = self.to_host.ticks().max(1);
+        let lead = self.lead.map(u64::from).unwrap_or_else(|| if perfect { 0 } else { (delay + 2).min(12) });
         if lead >= WINDOW {
             return Err(Fault::new(format!("an input lead of {lead} ticks is too large"))
                 .fix(format!("use 0 through {} ticks", WINDOW - 1)));
@@ -112,6 +119,8 @@ pub struct NetPlay<G: Multiplayer> {
     guests: BTreeMap<PeerId, Guest<G>>,
     stopped: Option<Fault>,
     trace: Option<Trace>,
+    #[cfg(feature = "voice")]
+    voice: Option<Box<voice::Room>>,
 }
 
 impl<G: Multiplayer> NetPlay<G> {
@@ -132,7 +141,15 @@ impl<G: Multiplayer> NetPlay<G> {
             return Err(Fault::new("the host has already stepped").fix("start the room before the first step"));
         }
         let authority = Authority::new(&host.host.session)?;
-        let mut room = Self { host: host.still(), authority, guests: BTreeMap::new(), stopped: None, trace: None };
+        let mut room = Self {
+            host: host.still(),
+            authority,
+            guests: BTreeMap::new(),
+            stopped: None,
+            trace: None,
+            #[cfg(feature = "voice")]
+            voice: None,
+        };
         room.host.host.session.record_each_tick();
         for id in 2..=players as PeerId {
             room.connect(id, network)?;
@@ -157,7 +174,7 @@ impl<G: Multiplayer> NetPlay<G> {
             client: Client::new(id),
             lead,
             delay: network.to_guest.ticks(),
-            adjust: network.lead.is_none() && !self.authority.plan.rules.is_empty(),
+            adjust: network.lead.is_none(),
             up: Link::new(stream, network.to_host)?,
             down: Link::new(stream ^ 1, network.to_guest)?,
             requests: Stream::new(!stream, network.to_host)?,
@@ -188,12 +205,18 @@ impl<G: Multiplayer> NetPlay<G> {
     pub fn join(&mut self, network: Network) -> Result<PeerId> {
         let id = self.authority.next();
         self.connect(id, network)?;
+        #[cfg(feature = "voice")]
+        self.meet()?;
         Ok(id)
     }
     /// Discard this connection and all its pending messages. Rejoining gives a new identity.
     pub fn leave(&mut self, id: PeerId) -> Result<&mut Self> {
         self.authority.remove(id)?;
         self.guests.remove(&id);
+        #[cfg(feature = "voice")]
+        if let Some(room) = &mut self.voice {
+            room.leave(id);
+        }
         Ok(self)
     }
     pub fn peers(&self) -> impl Iterator<Item = PeerId> + '_ {
@@ -336,6 +359,12 @@ impl<G: Multiplayer> NetPlay<G> {
     }
     fn once(&mut self) -> Result {
         let now = self.tick().next();
+        #[cfg(feature = "voice")]
+        if let Some(mut voice) = self.voice.take() {
+            let result = voice.tick(self);
+            self.voice = Some(voice);
+            result?;
+        }
         for (&id, guest) in &mut self.guests {
             for _ in 0..super::messages::LIMIT {
                 let Some(packet) = guest.requests.receive(now) else { break };

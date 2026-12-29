@@ -1,7 +1,9 @@
 //! A scene is CPU data. Graphics resources belong to the renderer.
 pub mod canvas;
 mod distance;
+mod function;
 pub use distance::{CellDetail, DistantBlock, DistantLevel};
+pub use function::{FUNCTIONS, Function, NUMBERS, OPERATIONS, Read};
 pub mod instances;
 mod lamps;
 pub mod library;
@@ -23,6 +25,7 @@ pub use shaders::*;
 pub use skin::{Bends, Figure, Skin};
 pub use view::*;
 mod renderer;
+pub use renderer::CoverReport;
 /// How vertices are stored, for tests against other engines.
 #[doc(hidden)]
 pub use renderer::reference;

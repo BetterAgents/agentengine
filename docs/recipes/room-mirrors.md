@@ -60,8 +60,9 @@ this way will both reflect the walls, but neither will reflect the other. A chai
 capture can look as far away as the wall behind it.
 
 Use screen reflections for nearby objects the camera can see, such as a chair and its feet on a
-polished floor. The recipe [wet-floor](wet-floor.md) shows how. Use ray tracing for moving objects outside the picture, such
-as a ball rolling past behind the camera. Keep the room for the walls and ceiling.
+polished floor. The recipe [wet-floor](wet-floor.md) shows how. Keep the room for the walls and ceiling.
+Neither shows a moving object outside the picture, such as a ball that rolls past behind the camera. On a card with ray
+queries, [mirrors with rays](ray-mirrors.md) add it to surfaces with `polish`.
 
 Use `agentengine shot --overlay mirrors` to see the eye, the edges of the box and where the blend
 with the next room begins. Up to 16 of the 32 rooms can be in view. In `call drawn`, look under

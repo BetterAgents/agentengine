@@ -12,16 +12,8 @@ pub(crate) trait Pending {
 impl Pending for Sky {
     fn pending(&self, mut problem: impl FnMut(&'static str, Fault)) {
         let mut tell = |field| problem(field, fault(field));
-        if self.cover.is_some() {
-            tell("sky.cover");
-        }
-        if let Some(rays) = self.rays {
-            if rays.probes {
-                tell("sky.rays.probes");
-            }
-            if rays.sun {
-                tell("sky.rays.sun");
-            }
+        if self.rays.is_some_and(|r| r.sun) {
+            tell("sky.rays.sun");
         }
         if self.upscale != Upscale::Off {
             tell("sky.upscale");
@@ -35,6 +27,10 @@ impl Pending for Sky {
 }
 
 fn fault(field: &str) -> Fault {
+    if field == "sky.rays.sun" {
+        return Fault::new(format!("`{field}` was tried and put aside, because shadow maps are faster and cleaner"))
+            .fix(format!("leave out `{field}`, `shadows = true` in the sky is enough"));
+    }
     Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
 
@@ -51,6 +47,9 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
 
 /// `materials` are given when one of them may have changed.
 pub(crate) fn check(world: &World, sky: &Sky, materials: Option<&Library>, faults: &mut Vec<Fault>) {
+    if let Some(cover) = sky.cover {
+        faults.extend(cover.check().err());
+    }
     sky.pending(|_, fault| faults.push(fault));
     if !sky.air.is_some_and(|air| air.shadows) {
         for (entity, _) in world.all::<Air>().filter(|(_, air)| air.shadow > 0.) {

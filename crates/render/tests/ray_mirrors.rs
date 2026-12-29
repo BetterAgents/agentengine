@@ -359,6 +359,35 @@ fn rays_that_nobody_loaded_are_a_fault_and_the_picture_goes_on() -> Result<()> {
 }
 
 #[test]
+fn a_later_cell_with_the_first_mirror_finds_its_rays_ready() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
+    let (mut scene, floor, _) = scene()?;
+    scene[floor].layers = 2;
+    scene.set_cell(floor, Some(DrawCell { name: "floor".into(), door: false }));
+    let mut view = above();
+    view.layers = 1;
+    let plain = without_rays(&view);
+    s.r.load_cells(&s.gpu, StreamBudget::default())?;
+    s.r.anticipate(&s.gpu, "standard")?;
+    assert!(s.r.stream_cells(&s.gpu, &scene, &[&plain], true)?);
+    s.r.load(&s.gpu, &scene, &plain)?;
+    s.r.load_cell_lights(&s.gpu, &plain, std::slice::from_ref(&plain.environment), false)?;
+    let lights = [plain.environment.clone(), view.environment.clone()];
+    assert!(!s.r.has_cell_lights(&lights));
+    s.r.load_cell_lights(&s.gpu, &plain, &lights, false)?;
+    assert!(s.r.has_cell_lights(&lights));
+    s.r.finish_loading();
+    let made = s.gpu.pipelines_made();
+    scene[floor].layers = 1;
+    assert!(s.r.stream_cells(&s.gpu, &scene, &[&view], true)?);
+    let image = s.draw(&scene, &view)?;
+    s.sent();
+    assert!(is_red(centre(&image)), "{:?}", centre(&image));
+    assert_eq!(s.gpu.pipelines_made(), made);
+    Ok(())
+}
+
+#[test]
 fn the_normal_map_the_origin_and_the_far_plane_guide_the_ray() -> Result<()> {
     let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
     let (scene, floor, _) = scene()?;

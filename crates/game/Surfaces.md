@@ -142,6 +142,22 @@ both. The overviews of a scene have neither, so that one sees something. [Air](.
 The first picture with air makes its pipelines, which can stop a game for a second or two. Where smoke or mist only comes
 in play, give the sky `air = { density = 0 }` from the start. An entity in the scene with a density of 0 does the same.
 
+## Clouds overhead
+
+`sky.cover = { amount = 0.45, size = 3000, height = 1500, wind = [6, 2], shade = 0.7, seed = 3, draw = true }` moves clouds
+over the sky and their shadows over land, water and rooms. Without `draw` there are only the shadows. In a step,
+`sky.cover_at(step.tick, place)` tells how cloudy it is above a place. The recipe
+[cloud-shadows](../../docs/recipes/cloud-shadows.md) says what may change during a game, and [Clouds](../render/Cover.md)
+has the limits.
+
+## Light from wall to wall
+
+`probes = { size = [12.4, 3.4, 6.4], spacing = 1 }` takes the place of `sky.ambient` in a box around a house:
+[light in rooms](../../docs/recipes/light-in-rooms.md). A door with `blocks_light = {}` changes that light
+[as it opens](../../docs/recipes/light-through-doors.md). With `sky.rays = { probes = true }` before the game opens,
+[every mesh that moves](../../docs/recipes/ray-probes.md) does, on a card with ray queries.
+[Probes](../render/Probes.md) has the costs and limits.
+
 ## Materials
 
 ```toml
@@ -174,6 +190,12 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
   sunlight through from behind. Leave it at zero for a fence. `sky.smoothing = "best"` samples the holes four
   times on still and swaying leaves. Use solid leaves, clear gaps and mipmaps.
 - `finish = "tinted"` is colored glass with bumps that bends what is behind it: `color = "#46b8ff66"`, `bend = 0.6`.
+
+### A function of your own
+
+`material = { shader = "lava", numbers = { heat = 2 } }` calls `fn surface(at: Point) -> Look` in `shaders/lava.wgsl` for
+each pixel of a solid surface. The [recipe](../../docs/recipes/own-surface.md) has one to copy, and tells what cannot go
+together with it. With `like` the numbers join by name, as long as the shader stays the same.
 
 ### Screen reflections
 

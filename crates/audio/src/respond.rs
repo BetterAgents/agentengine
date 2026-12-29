@@ -14,7 +14,7 @@ const RATE: u32 = 48000;
 // Give the top octave room above and below its 8 kHz centre, even if the
 // first device cannot reproduce it. A later device may have a higher rate.
 const SCENE_MIN_RATE: u32 = 32000;
-const SECONDS: usize = 6;
+pub(super) const SECONDS: usize = 6;
 const TAPS: usize = 24;
 
 /// What a slot of [`Controller::room`](crate::Controller::room) plays.
@@ -308,8 +308,10 @@ impl Response {
     }
 
     /// Start a different room with the same prepared filters. The mixer
-    /// starts a new history and checks its load again, even at the same
-    /// level. A bake shortened during preparation still has that length.
+    /// fades to it and checks its load again, even at the same level. Sounds
+    /// from before keep their tail if both responses have the same rate and
+    /// the slot was not emptied with `None` in between. A bake shortened
+    /// during preparation still has that length.
     /// Keep the result for that room and adjust it with [`Self::with_level`].
     pub fn for_room(&self) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -317,7 +319,7 @@ impl Response {
     }
 
     /// The same response at a new wet level from 0 to 4. Shares all filters with the original.
-    /// A level change in a playing slot takes 512 frames and preserves echoes still on their way.
+    /// A level change in a playing slot takes 512 response frames and preserves echoes still on their way.
     pub fn with_level(&self, level: f32) -> Result<Self> {
         if !(0. ..=4.).contains(&level) {
             return Err(Fault::new(format!("invalid response level {level}")).fix("use a level from 0 to 4"));
@@ -379,17 +381,66 @@ fn noise(rate: u32) -> Arc<Noise> {
     noise
 }
 
+/// A part of a filter: the sign of the middle sample, the gain and the two of the way back.
+type Pass = [f32; 4];
+
+/// A high or low pass of the second order, 3 dB down at its edge with a `q` of 0.7071.
+fn pass(high: bool, hz: f32, q: f32, rate: u32) -> Pass {
+    let (s, c) = real::sincosf(std::f32::consts::TAU * (hz / rate as f32));
+    let (sign, alpha) = (if high { -1. } else { 1. }, s / (2. * q));
+    let whole = 1. + alpha;
+    [sign, (1. - sign * c) / 2. / whole, 2. * c / whole, (alpha - 1.) / whole]
+}
+
+/// What lies around one of the [`BANDS`]. Two neighbours meet halfway and are steep there (24 dB an octave), or else
+/// the slower one would still be heard in the other after that has died away. Together they are as loud there as in
+/// the middle. The two outer ends have no neighbour and are half as steep.
+fn passes(band: usize, rate: u32) -> Vec<Pass> {
+    let mut all = Vec::with_capacity(4);
+    // Those of a Butterworth filter of the fourth order.
+    let steep = [0.541_196_1, 1.306_563];
+    match band {
+        0 => all.push(pass(true, 62.5, std::f32::consts::FRAC_1_SQRT_2, rate)),
+        _ => all.extend(steep.map(|q| pass(true, BANDS[band] / 2., q, rate))),
+    }
+    match band {
+        // Half an octave up, which stays below half of the lowest rate.
+        3 => all.push(pass(false, 11_314., std::f32::consts::FRAC_1_SQRT_2, rate)),
+        _ => all.extend(steep.map(|q| pass(false, BANDS[band] * 2., q, rate))),
+    }
+    all
+}
+
+/// The last two samples that went into each of up to four passes, and that came out at the end.
+type Past<const C: usize> = [[[f32; C]; 2]; 5];
+
+/// The next sample of each channel.
+fn filter<const C: usize>(passes: &[Pass], past: &mut Past<C>, mut x: [f32; C]) -> [f32; C] {
+    for (i, [sign, g, a, b]) in passes.iter().enumerate() {
+        let ([x1, x2], [y1, y2]) = (past[i], past[i + 1]);
+        let y = std::array::from_fn(|c| g * (x[c] + sign * 2. * x1[c] + x2[c]) + a * y1[c] + b * y2[c]);
+        past[i] = [x, x1];
+        x = y;
+    }
+    past[passes.len()] = [x, past[passes.len()][0]];
+    x
+}
+
 /// Make directions orthogonal in each 10 ms bin, since the next bin can
 /// have a different set of gains. For the stereo tail use a longer window
 /// of five cycles of the lowest tone. Keep filter state across all windows.
 fn carriers<const C: usize>(
     white: &mut impl FnMut() -> f32,
-    [a, b, g]: [f32; 3],
+    passes: &[Pass],
     rate: usize,
     count: usize,
 ) -> Vec<[f32; C]> {
     let mut noise = vec![[0.; C]; count];
-    let (mut x1, mut x2, mut y1, mut y2) = ([0.; C], [0.; C], [0.; C], [0.; C]);
+    // The part of white noise that comes through. The answer to one click has died away after 0.2 s.
+    let mut past = [[[0.; 1]; 2]; 5];
+    let through = |i| filter(passes, &mut past, [f32::from(i == 0)])[0].powi(2);
+    let g: f32 = (0..rate / 5).map(through).sum();
+    let mut past = [[[0.; C]; 2]; 5];
     let per_second = if C == 4 { 100 } else { 25 };
     let mut start = 0;
     for i in 1..=(count * per_second).div_ceil(rate) {
@@ -397,10 +448,7 @@ fn carriers<const C: usize>(
         let window = &mut noise[start..end];
         start = end;
         for sample in &mut *window {
-            let x = std::array::from_fn(|_| white());
-            let y = std::array::from_fn(|i| g * (x[i] - x2[i]) + a * y1[i] + b * y2[i]);
-            (x2, x1, y2, y1) = (x1, x, y1, y);
-            *sample = y;
+            *sample = filter(passes, &mut past, std::array::from_fn(|_| white()));
         }
         let target = g * window.len() as f32 / (0.02 * rate as f32);
         for i in 0..C {
@@ -429,17 +477,13 @@ impl Noise {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as f32 / 8388608. - 1.
         };
-        let bands = BANDS.map(|hz| {
-            // A band pass around the specified centre. The two ears get
-            // independent samples. Amplitudes refer to 10 ms of reflected sound.
-            let turn = std::f32::consts::TAU * (hz / rate as f32);
-            let (s, c) = real::sincosf(turn);
-            let alpha = s * 0.5;
-            let coeff = [2. * c, alpha - 1., alpha].map(|x| x / (1. + alpha));
+        let bands = [0, 1, 2, 3].map(|band| {
+            // The two ears get independent samples. Amplitudes refer to 10 ms of reflected sound.
+            let passes = passes(band, rate);
             let rate = rate as usize;
             Band {
-                early: carriers(&mut white, coeff, rate, rate / 5),
-                late: carriers(&mut white, coeff, rate, rate * SECONDS - rate / 5),
+                early: carriers(&mut white, &passes, rate, rate / 5),
+                late: carriers(&mut white, &passes, rate, rate * SECONDS - rate / 5),
             }
         });
         Self { rate, bands }
@@ -495,6 +539,7 @@ mod tests {
     use super::*;
     use crate::reverb::tests::{band, energy, falls_in};
     use agentengine_core::Basis;
+    use std::f32::consts::TAU;
 
     const SILENT: Energy = Energy { early: [[[0; 4]; 20]; 4], late: [[0; 92]; 4], from: [0; 3] };
     const TAP: Bounce = Bounce { delay: 0.005, gain: [1.; 4], from: Vec3::RIGHT };
@@ -582,6 +627,86 @@ mod tests {
                 eprintln!("played at {source} Hz, seconds for 60 dB at {audible:?} Hz: {found:.4?}");
                 assert!(found.iter().all(|&t| (t - 2.).abs() <= 0.1));
             }
+        }
+    }
+
+    /// Only what lies close to a frequency, where the neighbours of a band count least.
+    fn near(frames: &[Frame], rate: u32, hz: f32) -> Vec<Frame> {
+        (0..3).fold(frames.to_vec(), |out, _| {
+            let turn = f64::from(TAU * hz / rate as f32);
+            let alpha = turn.sin() / 10.;
+            let [g, a, b] = [alpha, 2. * turn.cos(), alpha - 1.].map(|x| x / (1. + alpha));
+            let mut past = [[0f64; 2]; 4];
+            let next = |frame: &Frame| {
+                let x = frame.map(f64::from);
+                let y = [0, 1].map(|i| g * (x[i] - past[1][i]) + a * past[2][i] + b * past[3][i]);
+                past = [x, past[0], y, past[2]];
+                y.map(|y| y as f32)
+            };
+            out.iter().map(next).collect()
+        })
+    }
+
+    #[test]
+    fn each_band_falls_in_its_own_time_beside_a_slower_one() {
+        let cases = [
+            ("a stone chamber", [4.06, 3.2, 2.55, 1.42]),
+            ("a hall", [2.9, 2.5, 1.9, 0.8]),
+            ("a steep one", [3., 2., 1., 0.5]),
+            ("a rising one", [0.6, 1., 1.6, 1.4]),
+        ];
+        for (name, times) in cases {
+            let mut loudness = Vec::new();
+            for source in [48000, 44100, 16000, 8000] {
+                let response = Response::from_energy(&decay(times), &[], source, 6.).unwrap();
+                for rate in if source < SCENE_MIN_RATE { vec![RATE, source] } else { vec![source] } {
+                    let out = click(&response, rate, 6 * rate as usize, 512);
+                    assert!(out.iter().flatten().all(|x| x.is_finite()));
+                    let loud = 10. * (energy(&out) * f64::from(rate) / f64::from(RATE)).log10();
+                    if rate >= SCENE_MIN_RATE {
+                        loudness.push(loud);
+                    }
+                    let off = |only: fn(&[Frame], u32, f32) -> Vec<Frame>| -> Vec<f32> {
+                        let heard = BANDS.iter().zip(times).filter(|(hz, _)| **hz < 0.45 * rate as f32);
+                        heard.map(|(&hz, t)| falls_in(&only(&out, rate, hz), rate) / t * 100. - 100.).collect()
+                    };
+                    let (centre, whole) = (off(near), off(band));
+                    eprintln!(
+                        "{name}, {source} at {rate} Hz: {loud:.2} dB, % longer: {centre:.0?}, all around {whole:.0?}"
+                    );
+                    // So near to a tone the noise itself is uneven: a band alone is up to 11 % off.
+                    assert!(centre.iter().all(|off| off.abs() < 15.), "{name} at {rate} Hz: {centre:?}");
+                    assert!(whole.iter().all(|off| off.abs() < 40.), "{name} at {rate} Hz: {whole:?}");
+                }
+            }
+            assert!(loudness.iter().all(|loud| (loud - loudness[0]).abs() < 0.2), "{name}: {loudness:?}");
+        }
+    }
+
+    #[test]
+    fn the_bands_together_are_even_and_each_filter_dies_away() {
+        for rate in [SCENE_MIN_RATE, 44100, RATE] {
+            let answers = [0, 1, 2, 3].map(|band| {
+                let passes = passes(band, rate);
+                let mut past = [[[0.; 1]; 2]; 5];
+                let out: Vec<f32> = (0..rate / 5).map(|i| filter(&passes, &mut past, [f32::from(i == 0)])[0]).collect();
+                let power = |part: &[f32]| part.iter().map(|x| x * x).sum::<f32>();
+                assert!(power(&out[out.len() / 2..]) < 1e-9 * power(&out), "band {band} at {rate} Hz");
+                out
+            });
+            let loud = [125., 177., 250., 354., 500., 1000., 2000., 4000., 5657., 8000.].map(|hz| {
+                let power = answers.each_ref().map(|out| {
+                    let turned = |(i, x): (usize, &f32)| {
+                        let (s, c) = (std::f64::consts::TAU * hz * i as f64 / f64::from(rate)).sin_cos();
+                        [s * f64::from(*x), c * f64::from(*x)]
+                    };
+                    let [s, c] = out.iter().enumerate().map(turned).fold([0.; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
+                    s * s + c * c
+                });
+                10. * power.iter().sum::<f64>().log10()
+            });
+            eprintln!("the four bands together at {rate} Hz, dB: {loud:.2?}");
+            assert!(loud.iter().all(|db| (-0.8..0.1).contains(db)), "{loud:?}");
         }
     }
 
@@ -993,13 +1118,14 @@ mod tests {
                 last = Some(response);
             }
             report(&format!("{seconds} s recording including spawn and join"), workers);
+            let replaced = scene.clone();
             let cases = [
                 ("four directions + 24 taps", scene),
                 ("four directions", diffuse),
                 ("stereo recording", last.unwrap()),
             ];
-            for (name, response) in cases {
-                let mut unit = Unit::new(&Place::Response(response), RATE);
+            for (name, response) in &cases {
+                let mut unit = Unit::new(&Place::Response(response.clone()), RATE);
                 let mut costs = Vec::with_capacity(1200);
                 // Fill both rings before taking any samples.
                 for _ in 0..640 {
@@ -1013,6 +1139,38 @@ mod tests {
                     costs.push(start.elapsed().as_secs_f64() * 1e6);
                 }
                 report_blocks(&format!("{seconds} s, {name}, 512 frames"), costs);
+            }
+
+            // Replace the response at each phase of the late part, with a
+            // whole fade in between. Small device blocks do the same work in
+            // one of several callbacks, so compare their peaks with their time.
+            for size in [64, 128, 512] {
+                let mut unit = Unit::new(&Place::Response(replaced.clone()), RATE);
+                let mut steady = Vec::new();
+                for _ in 0..4 * RATE as usize / size {
+                    let start = Instant::now();
+                    unit.process(black_box(&input[..size]), black_box(&mut output[..size]));
+                    steady.push(start.elapsed().as_secs_f64() * 1e6);
+                }
+                let (mut c, mut mixer) = crate::Mixer::new(RATE);
+                let (mut calls, mut fades) = (Vec::new(), Vec::new());
+                for i in 0..80 {
+                    let place = Some(Place::Response(replaced.for_room()));
+                    let start = Instant::now();
+                    c.room(0, place).unwrap();
+                    calls.push(start.elapsed().as_secs_f64() * 1e6);
+                    for block in 0..(25 + i % 8) * 512 / size {
+                        let start = Instant::now();
+                        mixer.mix(black_box(&mut output[..size]));
+                        if i > 0 && block < 16 * 512 / size {
+                            fades.push(start.elapsed().as_secs_f64() * 1e6);
+                        }
+                    }
+                }
+                eprintln!("{size} frames last {:.0} us", size as f64 * 1e6 / f64::from(RATE));
+                report(&format!("{seconds} s, steady, {size} frames"), steady);
+                report(&format!("{seconds} s, mixer during a replacement, {size} frames"), fades);
+                report(&format!("{seconds} s, Controller::room before {size} frames"), calls);
             }
         }
     }

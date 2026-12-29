@@ -1,7 +1,7 @@
 //! Reuse rows from the previous cell list without writing to its buffers.
 use super::{Batch, BindGroup, Bound, HashMap, Image};
 use crate::renderer::ScenePass;
-use std::sync::Arc;
+use std::{hash::Hash, sync::Arc};
 
 type Kept<'a> = Option<(&'a Bound, &'a BindGroup)>;
 
@@ -46,7 +46,12 @@ fn identity(image: &Image) -> (std::mem::Discriminant<Image>, usize) {
     (std::mem::discriminant(image), address)
 }
 
-/// Opaque and shadow calls sort by (group, row). Keep the order of a fresh
+/// What two materials need in common to be drawn after each other with the same textures.
+pub(in crate::renderer) fn set<'a>(all: &'a super::Materials, bound: &Bound) -> (&'a str, Vec<impl Hash + Eq + use<>>) {
+    (&all.kinds[bound.base].name, bound.textures.iter().map(identity).collect())
+}
+
+/// Without cells opaque and shadow calls sort by (group, row). Keep the order of a fresh
 /// table: texture sets in order of first use, then rows in scene order.
 pub(super) fn order(
     name: &str,

@@ -53,14 +53,14 @@ impl Cache {
                     .fix("Load a view with rays or call Renderer::prepare_rays before finish_loading")
             })?
             .clone()?;
-        let Source { batch, materials, eye, overlay } = source;
+        let Source { batch, materials, eye, probes, overlay } = source;
         let limits = gpu.device.limits();
-        let limit = select::MAX.min(limits.max_tlas_instance_count as usize);
+        let limit = most_copies(gpu);
         let storage = limits.max_storage_buffer_binding_size.min(limits.max_buffer_size) as usize;
         let chosen = select::near(batch, materials, eye, limit, report);
         let count = chosen.len();
         report.instances = count;
-        let palette = Palette::prepare(gpu, batch, materials, &chosen, old.as_ref().map(|o| &o.palette))?;
+        let palette = Palette::prepare(gpu, batch, materials, probes, &chosen, old.as_ref().map(|o| &o.palette))?;
         report.reduced = palette.reduced;
         let mut inputs = Vec::new();
         let mut pending = Vec::new();
@@ -108,7 +108,7 @@ impl Cache {
                 AccelerationStructureInstanceFlags::empty()
             };
             instances.push(TlasInstance::new(&geometry.blas, entry.transform, base as u32, entry.mask, 0, flags));
-            placements.push(Placement { mesh: id, transform: entry.transform, mask: entry.mask });
+            placements.push(Placement { mesh: id, row: base as u32, transform: entry.transform, mask: entry.mask });
         }
         report.meshes = shapes.len();
         let origin = batch.origin;

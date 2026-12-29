@@ -5,6 +5,7 @@ mod pages;
 mod rooms;
 use crate::dye;
 use crate::figures;
+use crate::functions::{self, Called, Drawn};
 use crate::library::Library;
 use crate::look::{Finish, Flash, Hidden, Light, Look, Material, Mesh, NoReflection};
 use crate::places::Places;
@@ -15,13 +16,13 @@ use crate::surface::{self, Left, Rich, Sway};
 use crate::trail::Trails;
 use crate::veil::{self, Fades, Line};
 use crate::water::{Water, Waters};
-use agentengine_animation::{Animator, Shown};
+use agentengine_animation::{Animator, Rig, Shown, twist};
 use agentengine_core::{Aabb, Basis, Color, Fault, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_land::TerrainLook;
 use agentengine_particles::Emitter;
 use agentengine_render::{
-    self as render, Content, Figure, Instance, LampShadow, MultiMesh, Node, NodeId, Scene, Shadow, Skin as Suit, Spot,
-    Surface, Texture, models, params,
+    self as render, Content, Figure, Function, Instance, LampShadow, MultiMesh, Node, NodeId, Scene, Shadow,
+    Skin as Suit, Spot, Surface, Texture, models, params,
 };
 use agentengine_world::{Entity, World};
 pub use rooms::Opening;
@@ -54,6 +55,29 @@ params! {
     struct Contact("contact") {
         radius: f32 = 0.5,
         strength: f32 = 1.,
+    }
+}
+
+impl Soft {
+    /// The material, or the same with a surface function of the game in it.
+    fn with(self, function: Option<&Called>) -> render::Material {
+        let Some(own) = function else { return render::Material::new(self) };
+        let Self { unshaded, normal_scale, alone, tint, surface, albedo_texture, normal_texture, metal_texture } = self;
+        let numbers = own.numbers();
+        render::Material::with_function(
+            &own.name,
+            Drawn {
+                unshaded,
+                normal_scale,
+                alone,
+                tint,
+                surface,
+                numbers,
+                albedo_texture,
+                normal_texture,
+                metal_texture,
+            },
+        )
     }
 }
 
@@ -122,12 +146,15 @@ struct Skin {
     band: Option<Box<crate::water::Band>>,
     /// What needs another shader, in place of the pictures above.
     rich: Option<Rich>,
+    /// The surface function of the game, beside the pictures above.
+    function: Option<Called>,
     /// All opaque parts of a bank share one editable material per slot in the world.
     bank: Option<usize>,
 }
 
 impl Skin {
-    fn of(look: &Material, wind: Option<(&Sway, Vec4)>) -> Self {
+    fn of(look: &Material, wind: Option<(&Sway, Vec4)>, library: &Library) -> Self {
+        let function = Called::of(look, library).filter(|_| wind.is_none());
         let rich = Rich::new(look, wind);
         let lit = look.finish == Finish::Lit && rich.is_none();
         Self {
@@ -138,24 +165,26 @@ impl Skin {
             file: None,
             band: None,
             rich,
+            function,
             bank: None,
         }
     }
 
     fn plain(&self, library: &Library) -> render::Material {
-        render::Material::new(Soft {
+        let soft = Soft {
             unshaded: self.finish == Finish::Unshaded,
             normal_scale: self.normal.as_ref().map_or(0., |(_, strength)| f32::from_bits(*strength)),
             albedo_texture: self.texture.as_ref().map_or(Texture::White, |file| library.texture(file)),
             normal_texture: self.normal.as_ref().map_or(Texture::White, |(file, _)| library.texture(file)),
             ..Soft::default()
-        })
+        };
+        soft.with(self.function.as_ref())
     }
 }
 
 /// The same opaque finish on an assembly of scattered models as on one mesh.
 pub(crate) fn coating(look: &Material, wind: Option<(&Sway, Vec4)>, library: &Library) -> render::Material {
-    let skin = Skin::of(look, wind);
+    let skin = Skin::of(look, wind, library);
     let mut material = match &skin.rich {
         Some(rich) => rich.material(library),
         None => skin.plain(library),
@@ -253,9 +282,24 @@ struct Seen {
     lamp_mask: Option<u32>,
 }
 
+/// Two graphs can bend the same model in different ways: how, with how many joints for a vertex, and with extra joints
+/// for a twist or not.
+type Bending = (models::Skinning, u8, bool);
+
+fn bending(animator: &Animator, library: &Library) -> Bending {
+    let rules = library.figures().graph(&animator.graph).map(|graph| graph.figure).unwrap_or_default();
+    let method = match rules.skin {
+        twist::Skin::Linear => models::Skinning::Linear,
+        twist::Skin::Dual => models::Skinning::Dual,
+        twist::Skin::Mixed => models::Skinning::Mixed,
+    };
+    (method, rules.joints, rules.twist)
+}
+
 /// An entity with bones.
 struct Dressed {
     model: String,
+    bending: Bending,
     material: Option<Material>,
     /// The same with all that the files of materials bring.
     whole: Option<Material>,
@@ -358,8 +402,8 @@ pub struct Stage {
     seen: Vec<Option<Seen>>,
     versions: [u64; 5],
     library: u32,
-    /// One for each model with bones, with its materials. `None` after a fault.
-    suits: HashMap<String, Option<(Suit, Vec<render::Material>)>>,
+    /// One for each way of bending a model, with its materials. `None` after a fault.
+    suits: HashMap<(String, Bending), Option<(Suit, Vec<render::Material>)>>,
     /// The materials of a model in a [`Look`], by [`crate::dye::key`], and what the renderer has of those of a figure.
     clothes: HashMap<String, Arc<agentengine_assets::Model>>,
     /// The colors of a look for several models that one of them has, and what is wrong with those that nobody has.
@@ -514,6 +558,7 @@ impl Stage {
         let flashes = world.first::<Flash>().is_some();
         let painted = world.first::<agentengine_land::Decal>().is_some();
         let probed = probes::enabled(world, sky);
+        let tracing = probed && sky.rays.is_some_and(|r| r.probes);
         let has_land = world.first::<TerrainLook>().is_some();
         let selective = world.first::<NoReflection>().is_some();
         let channels = world.first::<crate::LightChannels>().is_some();
@@ -638,19 +683,27 @@ impl Stage {
             let flash = if flashes { flash(world, entity) } else { None };
             // The mesh around a lamp stands for its light, which goes on and off.
             let stands = probed && !world.has::<Light>(entity) && !scenery::is_mover(world, entity);
+            // A marked wall already casts and reflects as a box. Its unmarked children do not.
+            let moving = tracing && !stands && !world.has::<Light>(entity) && !world.has::<crate::BlocksLight>(entity);
             for (nth, part) in seen.parts.iter().enumerate() {
                 let group = &mut self.groups[part.group];
                 let (color, custom) = flash.map_or((part.color, part.custom), |flash| lit(part, group.flash, flash));
                 if group.next.is_empty() {
                     group.first = (index, nth);
                 }
-                if stands && !group.glass {
+                if (stands || moving) && !group.glass {
                     let copy = Instance { transform: place * part.place, color: part.color, custom: part.custom };
-                    self.still.add(entity, (part.group, &group.mesh, &group.material, group.shadow), copy);
+                    self.still.add(
+                        entity,
+                        (part.group, &group.mesh, &group.material, group.shadow),
+                        copy,
+                        moving,
+                        tracing && map.is_some(),
+                    );
                 }
                 // A cutout's supporting card is not a solid wall. Use the real material
                 // of each part so a camera fade cannot remove a pier from the water.
-                if contact.is_some() && !group.glass && !group.material.shader().contains("_cut") {
+                if contact.is_some() && !group.glass && !functions::is_cutout(&group.material) {
                     self.waters.obstacle(&group.mesh, place * part.place);
                 }
                 group.owners.push(owner);
@@ -673,7 +726,8 @@ impl Stage {
         self.scene.set_rooms(rooms);
         let mut changed = None;
         if probed {
-            changed = self.still.commit(&mut self.scene).or(self.still.moved(world, places, weight));
+            let meshes = self.still.commit(&mut self.scene, |i| self.groups[i].node);
+            changed = meshes.filter(|_| !tracing).or(self.still.moved(world, places, weight));
         } else {
             self.still.clear(&mut self.scene);
         }
@@ -693,8 +747,8 @@ impl Stage {
         };
         self.waters.sync(&now, &mut self.scene, &mut self.items);
         self.trails.sync(world, places, weight, self.unseen, &mut self.scene);
-        let lamp = self.shine(world, places, weight, hides, probed);
-        self.faults.extend(self.still.watch(world, changed.or(lamp)));
+        let lamp = self.shine(world, places, weight, hides, [probed, tracing]);
+        self.faults.extend(self.still.watch(world, changed.or(lamp.filter(|_| !tracing))));
         let others = if painted { self.movers() } else { Vec::new() };
         let ground = scenery::Now { water: water.map(|_| &self.waters), ..now };
         self.scenery.sync(&ground, &mut self.scene, &mut self.items, &mut self.faults, &others, exact);
@@ -868,10 +922,19 @@ impl Stage {
                 continue;
             }
             let (material, look) = (world.get::<Material>(*entity), world.get::<Look>(*entity));
-            let old = old.remove(entity).filter(|known| {
-                known.model == animator.model && known.material.as_ref() == material && known.look.as_ref() == look
-            });
-            let known = old.or_else(|| self.tailor(&animator.model, material, look, library));
+            let bending = bending(animator, library);
+            let fits = |known: &Dressed| {
+                known.model == animator.model
+                    && known.bending == bending
+                    && known.material.as_ref() == material
+                    && known.look.as_ref() == look
+            };
+            // A discarded suit still owns a node, removed with the other departures below.
+            let known = if old.get(entity).is_some_and(fits) {
+                old.remove(entity)
+            } else {
+                self.tailor(&animator.model, bending, material, look, library)
+            };
             let Some(mut dressed) = known else { continue };
             if let Err(fault) = dressed.figure.pose(&shown.matrices, &shown.morphs) {
                 self.faults.push(fault);
@@ -891,11 +954,13 @@ impl Stage {
     fn tailor(
         &mut self,
         model: &str,
+        bending: Bending,
         material: Option<&Material>,
         look: Option<&Look>,
         library: &Library,
     ) -> Option<Dressed> {
-        if !self.suits.contains_key(model) {
+        let key = (model.to_owned(), bending);
+        if !self.suits.contains_key(&key) {
             let made = figures::with_model(model, library, |file| {
                 // Bones that only move what hangs on them, such as a coin that turns.
                 if file.meshes.is_empty() && !file.animations.is_empty() {
@@ -904,21 +969,30 @@ impl Stage {
                 let mut materials = soft_parts(file, library)?;
                 // For what has none.
                 materials.push(render::Material::new(Soft { alone: true, ..Soft::default() }));
-                Ok(Some((models::skin(file, &materials)?, materials)))
+                let (method, limit, twists) = bending;
+                // A model without arms and legs has none, and neither has its rig.
+                let more = if twists { twist::Palette::of(&Rig::of(file)) } else { None };
+                let suit = match more {
+                    Some(more) => models::skin_spread(file, &materials, more.joints(), &|at, ids, shares| {
+                        more.spread(at, ids, shares);
+                    })?,
+                    None => models::skin_with(file, &materials, method, limit)?,
+                };
+                Ok(Some((suit, materials)))
             });
             let made = made.and_then(|made: Result<_, Fault>| {
                 let named =
                     |fault: Fault| if fault.file.is_empty() { fault.at(format!("assets/{model}"), 0) } else { fault };
                 made.map_err(|fault| self.faults.push(named(fault))).ok()?
             });
-            self.suits.insert(model.to_owned(), made);
+            self.suits.insert(key.clone(), made);
         }
         let worn = look.filter(|_| material.is_none()).and_then(|look| self.wear(model, look, library));
         if let Some((key, worn)) = worn.as_ref().filter(|(key, _)| !self.outfits.contains_key(key)) {
             let made = soft_parts(worn, library).map_err(|fault| self.faults.push(fault)).unwrap_or_default();
             self.outfits.insert(key.clone(), made);
         }
-        let (suit, own) = self.suits.get(model)?.as_ref()?;
+        let (suit, own) = self.suits.get(&key)?.as_ref()?;
         let figure = suit.figure();
         let mesh = figure.mesh();
         let outfit = worn.and_then(|(key, _)| self.outfits.get(&key)).map(|outfit| {
@@ -929,7 +1003,8 @@ impl Stage {
             mesh.surfaces().iter().map(other).collect()
         });
         Some(Dressed {
-            model: model.to_owned(),
+            model: key.0,
+            bending,
             material: material.cloned(),
             whole: material.map(|own| library.materials().whole(own).into_owned()),
             look: look.cloned(),
@@ -943,6 +1018,16 @@ impl Stage {
             place: Transform3D::IDENTITY,
             unseen: false,
         })
+    }
+
+    /// The nodes of all figures in the scene.
+    pub(crate) fn dressed(&self) -> impl Iterator<Item = (Entity, NodeId, &Figure)> {
+        self.figures.iter().filter_map(|(entity, one)| Some((*entity, one.node?, &one.figure)))
+    }
+
+    /// How they stand in this picture.
+    pub(crate) fn poses(&self, shown: Vec<(Entity, Shown)>) -> HashMap<NodeId, Shown> {
+        shown.into_iter().filter_map(|(entity, pose)| Some((self.figures.get(&entity)?.node?, pose))).collect()
     }
 
     /// The materials of a file in a look, and their name.
@@ -1153,7 +1238,14 @@ impl Stage {
     }
 
     /// Gives back a lamp that has gone elsewhere and shines on the probes, although they take it for one that stands still.
-    fn shine(&mut self, world: &World, places: &Places, weight: f64, hides: bool, probed: bool) -> Option<Entity> {
+    fn shine(
+        &mut self,
+        world: &World,
+        places: &Places,
+        weight: f64,
+        hides: bool,
+        [probed, tracing]: [bool; 2],
+    ) -> Option<Entity> {
         let lamps: Vec<_> = world.all::<Light>().filter(|(entity, _)| !(hides && hidden(world, *entity))).collect();
         if !self.lights.iter().map(|(entity, ..)| *entity).eq(lamps.iter().map(|(entity, _)| *entity)) {
             for (_, node, _) in self.lights.drain(..) {
@@ -1174,10 +1266,12 @@ impl Stage {
             let left = self.over.iter().filter(|(whole, _)| whole.has_point(place.origin)).map(|(_, left)| *left);
             let light = Light { energy: light.energy * left.fold(1., f32::min), ..**light };
             let stands = probed && !scenery::is_mover(world, *entity);
+            let moving = tracing && !stands;
             let now = Some((light, stands));
-            if *known == now && self.scene[*node].transform == place {
+            if *known == now && self.scene[*node].transform == place && self.scene.probe_mover(*node) == moving {
                 continue;
             }
+            self.scene.set_probe_mover(*node, moving);
             let node = &mut self.scene[*node];
             if let Some((old, true)) = known
                 && stands
@@ -1188,7 +1282,7 @@ impl Stage {
             }
             *known = now;
             node.transform = place;
-            node.layers = if stands { 1 | probes::LAYER } else { 1 };
+            node.layers = if stands || moving { 1 | probes::LAYER } else { 1 };
             node.casts = light.shadow.then(LampShadow::default);
             node.content = Content::Light(render::Light {
                 color: light.color,
@@ -1481,6 +1575,7 @@ impl Stage {
                 file: None,
                 band: None,
                 rich: None,
+                function: None,
                 bank: Some(entity.index()),
             };
             let material = self.scenery.bank(look, library, self.skins.get(&skin));
@@ -1544,6 +1639,7 @@ impl Stage {
                             file,
                             band: waterline.map(|line| Box::new(crate::water::Band::new(line))),
                             rich: None,
+                            function: None,
                             bank: None,
                         };
                         let group =
@@ -1578,7 +1674,7 @@ impl Stage {
         let textured =
             match Rich::new(own, None) {
                 Some(rich) => rich.needs_uv(),
-                None => own.texture.is_some() || own.normal.is_some(),
+                None => own.texture.is_some() || own.normal.is_some() || own.shader.is_some(),
             } || (self.weather.current.is_some() && own.height.is_some() && own.mapping == crate::look::Mapping::Mesh);
         let repeat = if textured { 1. / own.tile.max(1e-3) } else { 1. };
         let bounds = Aabb::new(-size * 0.5, size);
@@ -1626,6 +1722,7 @@ impl Stage {
         let mut wet;
         let look = if self.waters.wet
             && look.waterline.is_none()
+            && look.shader.is_none()
             && look.finish == Finish::Lit
             && look.cut == 0.
             && let Some(mesh) = self.meshes.get(&form)
@@ -1638,7 +1735,7 @@ impl Stage {
             look
         };
         let glass = look.finish.transparent();
-        let mut skin = Skin::of(look, wind);
+        let mut skin = Skin::of(look, wind, library);
         let weather = self.weather.current.filter(|w| w.applies(self.meshes.get(&form)));
         if let Some(weather) = weather {
             skin.rich = Some(Rich::weathered(look, weather));
@@ -1688,7 +1785,7 @@ impl Stage {
             self.spare.retain(|spare| *spare != group);
             return group;
         }
-        if key.skin.rich.is_some() || key.skin.band.is_some() {
+        if key.skin.rich.is_some() || key.skin.band.is_some() || key.skin.function.is_some() {
             let like = |i: &usize| self.groups[*i].key.is_like(&key);
             if let Some(at) = self.spare.iter().position(like) {
                 let index = self.spare.swap_remove(at);
@@ -1697,6 +1794,10 @@ impl Stage {
                     rich.update(&group.material, library);
                 } else if let Some(band) = &key.skin.band {
                     band.update(&group.material);
+                } else if let Some(own) = &key.skin.function
+                    && let Some(before) = group.material.get::<Drawn>()
+                {
+                    let _ = group.material.set(Drawn { numbers: own.numbers(), ..before });
                 }
                 let old = std::mem::replace(&mut group.key, key.clone());
                 self.keys.remove(&old);
@@ -1754,6 +1855,9 @@ impl Stage {
         // One for each group, because its numbers may change with that.
         if let Some(rich) = &skin.rich {
             return rich.material(library);
+        }
+        if skin.function.is_some() {
+            return skin.plain(library);
         }
         if let Some(band) = &skin.band {
             let mut dry = skin.clone();
@@ -1870,7 +1974,13 @@ impl Key {
     fn is_like(&self, other: &Self) -> bool {
         let rich = match (&self.skin.rich, &other.skin.rich) {
             (Some(a), Some(b)) => a.is_like(b),
-            (None, None) => self.skin.band.is_some() && other.skin.band.is_some() && self.skin.file == other.skin.file,
+            (None, None) => match (&self.skin.function, &other.skin.function) {
+                (Some(a), Some(b)) => {
+                    let pictures = |skin: &Skin| (skin.finish, skin.texture.clone(), skin.normal.clone());
+                    a.name == b.name && pictures(&self.skin) == pictures(&other.skin)
+                }
+                _ => self.skin.band.is_some() && other.skin.band.is_some() && self.skin.file == other.skin.file,
+            },
             _ => false,
         };
         rich && self.cell == other.cell
@@ -2005,14 +2115,15 @@ fn figure_material(own: &Material, library: &Library) -> render::Material {
     }
     let texture = |file: &Option<String>| file.as_ref().map_or(Texture::White, |file| library.texture(file));
     let light = own.emission.srgb_to_linear();
-    render::Material::new(Soft {
+    let soft = Soft {
         unshaded: own.finish == Finish::Unshaded,
         normal_scale: if own.normal.is_some() { 1. } else { 0. },
         alone: true,
         albedo_texture: texture(&own.texture),
         normal_texture: texture(&own.normal),
         ..colors(own.color, [own.metallic, own.roughness], [light.r, light.g, light.b].map(|v| v * own.energy))
-    })
+    };
+    soft.with(Called::of(own, library).as_ref())
 }
 
 fn colors(color: Color, [metallic, roughness]: [f32; 2], light: [f32; 3]) -> Soft {
@@ -2111,13 +2222,25 @@ fn shining(base: &render::Material, known: Option<&render::Material>, flash: [f3
             _ => render::Material::new(params),
         }
     }
-    if let Some(own) = base.get::<Soft>() {
-        if own.unshaded {
-            return Some(put(Soft { tint: Color { a: own.tint.a, ..mixed(own.tint, flash) }, ..own }, known));
+    // The color and the light, which a surface function has too.
+    let shone = |unshaded: bool, tint: Color, surface: Vec4| {
+        if unshaded {
+            return (Color { a: tint.a, ..mixed(tint, flash) }, surface);
         }
-        let [r, g, b] = lighter([own.surface.z, own.surface.w, own.tint.a], flash);
-        let tint = Color { a: b, ..darker(own.tint, flash[3]) };
-        return Some(put(Soft { tint, surface: Vec4::new(own.surface.x, own.surface.y, r, g), ..own }, known));
+        let [r, g, b] = lighter([surface.z, surface.w, tint.a], flash);
+        (Color { a: b, ..darker(tint, flash[3]) }, Vec4::new(surface.x, surface.y, r, g))
+    };
+    if let Some(own) = base.get::<Soft>() {
+        let (tint, surface) = shone(own.unshaded, own.tint, own.surface);
+        return Some(put(Soft { tint, surface, ..own }, known));
+    }
+    if let Some(own) = base.get::<Drawn>() {
+        let (tint, surface) = shone(own.unshaded, own.tint, own.surface);
+        let new = Drawn { tint, surface, ..own };
+        return Some(match known {
+            Some(known) if known.set(new.clone()).is_ok() => known.clone(),
+            _ => render::Material::with_function(Function::named(base.shader())?, new),
+        });
     }
     if let Some(own) = base.get::<SoftGlass>() {
         return Some(put(SoftGlass { tint: mixed(own.tint, flash) }, known));
@@ -2145,7 +2268,18 @@ fn sieved(base: &render::Material, known: Option<&render::Material>, left: f32) 
         }
     }
     let gone = 1. - left;
-    if let Some(own) = base.get::<Soft>() {
+    // Without its surface function.
+    let plain = base.get::<Drawn>().map(|own| Soft {
+        unshaded: own.unshaded,
+        normal_scale: own.normal_scale,
+        alone: own.alone,
+        tint: own.tint,
+        surface: own.surface,
+        albedo_texture: own.albedo_texture,
+        normal_texture: own.normal_texture,
+        metal_texture: own.metal_texture,
+    });
+    if let Some(own) = base.get::<Soft>().or(plain) {
         let light = Color::new(own.surface.z, own.surface.w, own.tint.a, 1.).linear_to_srgb();
         let look = models::SoftLook {
             albedo: Color { a: 1., ..own.tint },
@@ -2479,4 +2613,65 @@ fn the_box_around_a_thing_follows_it() {
     world.with(next, Mesh::cube(1.));
     assert_eq!(next.index(), load.index());
     check(&world, Vec3::ZERO, 1.);
+}
+
+#[cfg(not(feature = "packaged"))]
+#[test]
+fn each_way_of_bending_a_model_has_a_skin_and_a_change_leaves_no_node() -> Result<(), Fault> {
+    use agentengine_animation::Poses;
+    let root = tempfile::tempdir()?;
+    let graphs = root.path().join("assets/animations");
+    std::fs::create_dir_all(&graphs)?;
+    std::fs::write(graphs.join("bend.toml"), "[figure]\nskin = 'mixed'\n[states.run]\nclip = 'run'")?;
+    let library = Library::new(root.path().into());
+    let mut world = World::new();
+    let [one, two] = ["one", "two"].map(|name| world.spawn(name));
+    world.with(one, Animator::playing("mannequin", "run"));
+    world.with(two, Animator::with_graph("mannequin", "bend"));
+    let mut stage = Stage::default();
+    let sync = |stage: &mut Stage, world: &World| {
+        let shown = Poses::current(world, &library.figures_of(world));
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &shown, &library, false);
+        assert!(stage.faults.is_empty(), "{:?}", stage.faults);
+    };
+    sync(&mut stage, &world);
+    assert_eq!(stage.suits.len(), 2);
+    let old = stage.figures[&one].node.unwrap();
+    world.with(one, Animator::with_graph("mannequin", "bend"));
+    sync(&mut stage, &world);
+    assert_eq!(stage.suits.len(), 2);
+    assert!(stage.scene.get(old).is_none());
+    assert_ne!(stage.figures[&one].node, Some(old));
+
+    // A graph that twists has 24 joints more, three for each half of an arm and a leg. A wrong number is a fault.
+    std::fs::write(graphs.join("twist.toml"), "[figure]\ntwist = true\n[states.wave]\nclip = 'wave'")?;
+    let library = Library::new(root.path().into());
+    world.with(one, Animator::with_graph("mannequin", "twist"));
+    let mut stage = Stage::default();
+    let shown = Poses::current(&world, &library.figures_of(&world));
+    stage.sync((&world, &crate::Sky::default()), &Places::default(), 1., &shown, &library, false);
+    assert!(stage.faults.is_empty(), "{:?}", stage.faults);
+    let joints = |twists| {
+        let mut suits = stage.suits.iter().filter(|((_, bending), _)| bending.2 == twists);
+        suits.next().and_then(|(_, suit)| Some(suit.as_ref()?.0.joints())).unwrap()
+    };
+    assert_eq!(joints(true), joints(false) + 24);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_figure_that_fades_leaves_its_surface_function_for_the_plain_color() {
+        let called = Called::named("lava");
+        let soft = Soft { alone: true, surface: Vec4::new(0.2, 0.7, 0., 0.), tint: Color::RED, ..Soft::default() };
+        let plain = soft.clone().with(None);
+        let own = soft.with(Some(&called));
+        assert_eq!((plain.shader(), own.shader()), ("soft", "surface/lava"));
+        let [plain, own] = [plain, own].map(|base| sieved(&base, None, 0.4).unwrap());
+        assert_eq!(own.shader(), "soft_model");
+        assert_eq!(format!("{:?}", own.fields()), format!("{:?}", plain.fields()));
+    }
 }

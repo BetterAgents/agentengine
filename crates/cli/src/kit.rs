@@ -23,7 +23,7 @@ pub struct Style {
 }
 /// Physics in both worlds is on in a new game. A piece can ask for networking separately.
 pub const PHYSICS: [&str; 2] = ["physics", "physics-flat"];
-const FEATURES: [&str; 4] = [PHYSICS[0], PHYSICS[1], "multiplayer", "p2p"];
+const FEATURES: [&str; 5] = [PHYSICS[0], PHYSICS[1], "multiplayer", "p2p", "voice"];
 /// What only `physics` knows, by its name in the files and in the code. What ends with a 2 belongs to `physics-flat`.
 const BODIES: [&str; 5] = ["body", "character", "collider", "joint", "turns"];
 const CODE: [&str; 7] = ["Body", "Character", "Collider", "Joint", "Physics", "Navigation", "Turns"];

@@ -1,8 +1,8 @@
 use super::super::SkyAir;
 use super::*;
 use crate::{Camera, Eye, Hidden, Material, library::Library, places::Places, sky::Weather};
-use agentengine_core::Result;
-use agentengine_reflect::{json, parse};
+use agentengine_core::{Result, Tick};
+use agentengine_reflect::{json, parse, state_hash};
 use agentengine_world::{Transform, Types, World};
 
 #[test]
@@ -21,6 +21,19 @@ fn old_settings_leave_no_new_fields_in_a_save() -> Result<()> {
     assert!(parse::<Air>(&json!({"density": 0.4}))?.to_save().get("shadow").is_none());
     assert!(parse::<Material>(&json!({"roughness": 0.2}))?.to_save().get("polish").is_none());
     assert_eq!(parse::<Sky>(&json!({"upscale":"off"}))?, Sky::default());
+    Ok(())
+}
+
+#[test]
+fn a_sky_saved_without_a_shadow_error_takes_the_default() -> Result<()> {
+    let old: Sky = parse(&json!({"sun_energy": 2.}))?;
+    assert_eq!(old.shadow_error, 0.25);
+    assert!(old.to_save().get("shadow_error").is_none());
+    // Every triangle is a choice, and stays one.
+    let all = Sky { shadow_error: 0., ..old.clone() };
+    assert_eq!(all.to_save()["shadow_error"], 0.);
+    assert_eq!(parse::<Sky>(&all.to_save())?, all);
+    assert_ne!(state_hash(&all), state_hash(&old));
     Ok(())
 }
 
@@ -67,7 +80,7 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    let pending = [(3, "sky.cover"), (5, "sky.rays.probes"), (6, "sky.upscale")];
+    let pending = [(6, "sky.upscale")];
     for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -80,6 +93,14 @@ material = { roughness = 0.12, polish = true }
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
     }
+}
+
+#[test]
+fn the_description_of_the_sky_says_what_is_not_built_yet() {
+    let mut shapes = agentengine_reflect::Shapes::default();
+    <Sky as agentengine_reflect::Reflect>::describe(&mut shapes);
+    let text = shapes.text();
+    assert!(text.contains("`sky.upscale` is not built yet"), "{text}");
 }
 
 #[test]
@@ -102,14 +123,13 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     world.with(mist, Air { shadow: 0.5, ..Air::default() });
     let mut faults = Vec::new();
     check(&world, &sky, None, &mut faults);
-    assert!(faults.iter().any(|f| f.cause.contains("sky.cover")));
-    assert!(faults.iter().all(|f| !f.cause.contains("polish") && !f.cause.contains("reflections")));
-    assert!(faults.iter().any(|f| f.cause.contains("sky.rays.probes")));
+    let built = ["sky.cover", "polish", "reflections", "sky.rays.probes"];
+    assert!(faults.iter().all(|f| built.iter().all(|name| !f.cause.contains(name))));
     assert!(faults.iter().all(|f| f.cause.contains("not built yet") && !f.fix.is_empty()));
 
     let library = Library::from_origin(Default::default(), crate::library::Origin::Cooked(None));
     let eye = Eye::looking(Vec3::BACK, Vec3::ZERO, Camera::default());
-    let mut env = Weather::default().light(&sky, &eye, None, true, None, &library).environment;
+    let mut env = Weather::default().light(&sky, &eye, None, true, Tick(0), false, &library).environment;
     let places = Places::default();
     crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
     let grid = world.spawn("grid");
@@ -180,11 +200,11 @@ fn a_ray_scene_is_explicit_and_each_unavailable_use_has_its_own_fault() -> Resul
     assert_eq!(sky, parse::<Sky>(&json!({"rays":{"mirrors":false,"probes":false,"sun":false}}))?);
     world.with(id, sky);
     assert!(crate::overlays::rays::requested(Some(&world)));
-    for key in ["probes", "sun"] {
-        let fault = parse::<Sky>(&json!({"rays":{(key):true}})).unwrap_err();
-        assert!(fault.cause.contains(&format!("sky.rays.{key}")), "{fault}");
-        assert!(!fault.fix.is_empty());
-    }
+    let active = parse::<Sky>(&json!({"rays":{"probes":true}}))?;
+    assert_eq!(active.rays, Some(Rays { probes: true, ..Default::default() }));
+    let fault = parse::<Sky>(&json!({"rays":{"sun":true}})).unwrap_err();
+    assert!(fault.cause.contains("sky.rays.sun") && !fault.cause.contains("not built yet"), "{fault}");
+    assert!(!fault.fix.is_empty());
     Ok(())
 }
 

@@ -9,7 +9,7 @@ use crate::rig::{Facts, Rig, Shown};
 use crate::skeleton::{Pose, plain};
 use crate::space;
 use crate::space::By;
-use crate::{DollPlan, Motions, Mouth, retarget};
+use crate::{DollPlan, Motions, Mouth, Wish, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3};
@@ -248,6 +248,27 @@ impl Library {
         if faults.is_empty() { Ok(()) } else { Err(faults) }
     }
 
+    /// Inspect the given mesh with its registered model and graph, including the clips fitted for play.
+    pub fn review_model(
+        &self,
+        model: &str,
+        graph: &str,
+        mesh: &Model,
+        pictures: &BTreeMap<String, crate::Picture>,
+    ) -> Result<String> {
+        let source = self.graphs.get(graph).ok_or_else(|| self.no_graph(graph))?;
+        let mut problems = Problems::default();
+        let rig = self.rig_for(model, &source.graph, &mut problems)?;
+        if rig.joints.as_ref() != mesh.joints() || *rig.skeleton != crate::Skeleton::of(mesh) {
+            return Err(Fault::new(format!("the mesh does not match the skeleton registered for `{model}`"))
+                .fix(format!("pass the same model as in `Library::add(\"{model}\", ...)`")));
+        }
+        if let Some(fault) = problems.faults(&source.path, &source.text).into_iter().next() {
+            return Err(fault);
+        }
+        Ok(crate::review::fitted_text(model, mesh, pictures, &rig, Some(&source.graph)))
+    }
+
     pub fn rig(&self, model: &str) -> Option<&Rig> {
         self.rigs.get(model).map(|rig| &**rig)
     }
@@ -384,10 +405,9 @@ impl Shared {
         let mut fitted = self.fitted.lock().unwrap_or_else(PoisonError::into_inner);
         // The same skeleton can wear meshes whose morph targets come in a different order.
         let fits = |f: &Fitted| f.physical == physical && (self.rig.morphs.is_empty() || f.rig.morphs == to.morphs);
-        if let Some(known) = fitted
-            .iter()
-            .find(|f| fits(f) && (Arc::ptr_eq(&f.rig.skeleton, &to.skeleton) || f.rig.skeleton == to.skeleton))
-        {
+        let same = |f: &Fitted| Arc::ptr_eq(&f.rig.skeleton, &to.skeleton) || f.rig.skeleton == to.skeleton;
+        // Bodies of the same bones share keys, but each lies as high as it is thick.
+        if let Some(known) = fitted.iter().find(|f| fits(f) && f.rig.hull == to.hull && same(f)) {
             return Ok(known.rig.clone());
         }
         // A rebake contains only the bones of the model that asked for it. A
@@ -397,17 +417,19 @@ impl Shared {
         // after loading the models in a different order.
         let remade = fitted
             .iter()
-            .filter(|f| !physical && f.remade && fits(f) && f.rig.skeleton.bones == to.skeleton.bones)
+            .filter(|f| f.remade && fits(f) && (same(f) || !physical && f.rig.skeleton.bones == to.skeleton.bones))
             .map(|f| &*f.rig);
         let mut sources = std::iter::once(&self.rig).chain(remade);
         let seated = sources.find_map(|source| Some((source, retarget::seat(source, to)?)));
         let mut rig = Rig { clips: Vec::new(), facts: Vec::new(), ..to.clone() };
         let mut remade = false;
         if let Some((source, seat)) = seated {
+            let ground = retarget::Ground::new(&self.rig, to);
             let same = seat.rests.is_empty() && seat.bones.iter().all(Option::is_some);
             let seat = Arc::new(seat);
-            for (clip, facts) in source.clips.iter().zip(&source.facts) {
+            for (own, (clip, facts)) in self.rig.clips.iter().zip(source.clips.iter().zip(&source.facts)) {
                 let clip = retarget::seated(clip, &seat, source, to);
+                let clip = retarget::Ground::seek(ground.as_ref(), own, clip);
                 // A discarded track may have carried the entire figure along the ground.
                 let facts = if same {
                     Facts { carrier: facts.carrier.and_then(|bone| seat.bones[bone]), ..*facts }
@@ -452,10 +474,21 @@ pub fn animate(world: &mut World, library: &Library, seconds: f64) {
 
 /// As [`animate`], with the simulation tick for decisions staggered between figures.
 pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64) {
-    advance(world, library, seconds, tick);
+    animate_with(world, library, seconds, tick, &BTreeMap::new());
 }
 
-pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: u64) -> Vec<Entity> {
+/// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
+pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
+    advance(world, library, seconds, tick, wishes);
+}
+
+pub(crate) fn advance(
+    world: &mut World,
+    library: &Library,
+    seconds: f64,
+    tick: u64,
+    wishes: &BTreeMap<Entity, Wish>,
+) -> Vec<Entity> {
     let mut ready = Vec::new();
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
@@ -478,7 +511,7 @@ pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: 
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick);
+        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity));
         if limp {
             ready.push(entity);
         }
@@ -558,6 +591,15 @@ impl<'a> Own<'a> {
             place: world.global(entity),
         }
     }
+}
+
+#[test]
+fn a_model_report_checks_that_the_mesh_belongs_to_the_registered_rig() {
+    let mut lib = Library::default();
+    lib.add("prop", &Model::default());
+    lib.add_graph("idle", "idle.toml", "[states.idle]\nclip = 'idle'").unwrap();
+    let fault = lib.review_model("prop", "idle", crate::mannequin(), &BTreeMap::new()).unwrap_err();
+    assert!(fault.to_string().contains("prop"), "{fault}");
 }
 
 #[test]

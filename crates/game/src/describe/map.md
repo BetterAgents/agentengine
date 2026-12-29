@@ -46,6 +46,13 @@ the session log. Compare time blocked (`wait_ms`) and cell data preparation
 (`prepare_ms`) with ticks available since the last request (`lead_ticks`).
 Inspection does not advance the clock or request a cell.
 
+After a shot, `agentengine call drawn` gives the last picture's `stream`.
+Of `list_total` draw lists, `lists` were rebuilt in `list_ms` milliseconds
+on the CPU. Each view counts its own cells and a list for any objects
+outside cells. `reused` counts retained objects including their passes.
+`rows` counts direct instance rows written for the views. Shared resources
+count once in `total.uploaded`, in bytes.
+
 Use `agentengine shot --view map` to see all squares from above, including
 unloaded ones. X increases to the right and Z down the picture. Add
 `--overlay cells3` to any other view for the same marks. Mint means live,

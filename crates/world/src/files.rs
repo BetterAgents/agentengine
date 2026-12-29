@@ -212,9 +212,48 @@ impl Types {
             texts.iter().map(|[name, ..]| name.clone()).collect();
         faults
     }
+
+    /// Publish a separately checked set of files to worlds that share these registrations.
+    /// Only matching folders, types and endings participate. Existing [Files] keep their values.
+    pub fn publish_files(&self, source: &Types) {
+        for (folder, destination) in &self.shelves {
+            let Some(next) = source.shelves.get(folder) else { continue };
+            if next.id != destination.id
+                || next.ending != destination.ending
+                || Arc::ptr_eq(&next.held, &destination.held)
+            {
+                continue;
+            }
+            // As in take_files, hold the values while looking at the names. Never hold
+            // the source and destination at once, even with publication in both directions.
+            let (held, names) = {
+                let held = next.held.read().unwrap_or_else(PoisonError::into_inner);
+                let names = next.names.read().unwrap_or_else(PoisonError::into_inner);
+                (held.clone(), names.clone())
+            };
+            let mut values = destination.held.write().unwrap_or_else(PoisonError::into_inner);
+            *values = held;
+            *destination.names.write().unwrap_or_else(PoisonError::into_inner) = names;
+        }
+    }
 }
 
 impl World {
+    /// Follow another registration's current and future files in this world alone.
+    /// A replay can use its own sources without publishing them to a running game.
+    /// Only matching folders, types and endings participate. Existing [Files] keep their values.
+    pub fn follow_files(&mut self, source: &Types) {
+        for (folder, destination) in &mut self.types.shelves {
+            if let Some(next) = source.shelves.get(folder)
+                && next.id == destination.id
+                && next.ending == destination.ending
+            {
+                destination.held = next.held.clone();
+                destination.names = next.names.clone();
+            }
+        }
+    }
+
     /// The files of a kind that [`Types::files`] has named. Empty if there is no such kind.
     pub fn files<T: Send + Sync + 'static>(&self) -> Files<T> {
         let shelf = self.types().shelves.values().find(|shelf| shelf.id == TypeId::of::<T>());
@@ -261,6 +300,63 @@ mod tests {
         // A file that is gone is gone.
         types.take_files("cakes", &[]);
         assert!(world.files::<Cake>().is_empty());
+    }
+
+    #[test]
+    fn publish_matching_files_preserves_outstanding_handles_and_skips_aliases() {
+        let mut live = Types::new();
+        live.files::<Cake>("cakes");
+        let world = World::with_types(live.clone());
+        assert!(live.take_files("cakes", &[file("old", "slices = 3")]).is_empty());
+        let old = world.files::<Cake>();
+        live.publish_files(&live.clone());
+        let mut other = Types::new();
+        other.files::<String>("cakes");
+        live.publish_files(&other);
+        let mut text = Types::new();
+        text.texts::<Cake>("cakes", "txt", "", |_, _| Ok(Cake::default()));
+        live.publish_files(&text);
+        assert_eq!(world.files::<Cake>()["old"].slices, 3);
+        let mut next = Types::new();
+        next.files::<Cake>("cakes");
+        assert!(next.take_files("cakes", &[file("new", "slices = 7")]).is_empty());
+        live.publish_files(&next);
+        assert_eq!(old["old"].slices, 3);
+        assert_eq!(world.files::<Cake>()["new"].slices, 7);
+        assert_eq!(world.names_of_files("cakes").unwrap(), BTreeSet::from(["new".to_owned()]));
+        next.take_files("cakes", &[]);
+        assert_eq!(world.files::<Cake>()["new"].slices, 7);
+    }
+
+    #[test]
+    fn a_replay_can_follow_other_files_without_publishing_them_to_its_siblings() {
+        let make = |name| {
+            let mut types = Types::new();
+            types.files::<Cake>("cakes");
+            assert!(types.take_files("cakes", &[file(name, "slices = 4")]).is_empty());
+            types
+        };
+        let (live, earlier) = (make("new"), make("old"));
+        let other = World::with_types(live.clone());
+        let mut replay = other.clone();
+        let before = replay.files::<Cake>();
+        replay.follow_files(&earlier);
+        assert_eq!(replay.files::<Cake>()["old"].slices, 4);
+        assert_eq!(before["new"].slices, 4);
+        let mut wrong = Types::new();
+        wrong.files::<String>("cakes");
+        replay.follow_files(&wrong);
+        let mut text = Types::new();
+        text.texts::<Cake>("cakes", "txt", "", |_, _| Ok(Cake::default()));
+        replay.follow_files(&text);
+        assert!(earlier.take_files("cakes", &[file("older", "slices = 6")]).is_empty());
+        assert_eq!(replay.names_of_files("cakes").unwrap(), BTreeSet::from(["older".to_owned()]));
+        assert_eq!(replay.files::<Cake>()["older"].slices, 6);
+        assert_eq!(other.files::<Cake>()["new"].slices, 4);
+        replay.follow_files(&live);
+        live.take_files("cakes", &[]);
+        assert!(replay.files::<Cake>().is_empty());
+        assert!(!World::with_types(earlier).files::<Cake>().is_empty());
     }
 
     /// Lines instead of TOML, and a mistake that shows only between two files.

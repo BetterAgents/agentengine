@@ -4,7 +4,7 @@ mod order;
 #[path = "rays/query.rs"]
 mod query;
 
-use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3};
+use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{library::Standard, *};
 use query::{Queries, Ray};
@@ -671,5 +671,35 @@ fn editable_assembly_rays_follow_paint_pose_and_replacement() -> Result<()> {
     part.instance.transform = at(0., -6.);
     scene[id].content = Content::Assembly(Assembly::new(vec![part])?);
     stage.ask(&scene, &view, &rays)?[0].check(6., true);
+    Ok(())
+}
+
+/// Rays do not run the shader of what they hit, and a function has no other form. The author gives its material a color
+/// and an emission that fit.
+#[test]
+fn a_ray_sees_the_plain_color_of_a_surface_function() -> Result<()> {
+    params! {struct Own("function") {
+        unshaded: bool = false, normal_scale: f32 = 0., alone: bool = true, tint: Color = Color::new(1., 0., 0.5, 0.25),
+        surface: Vec4 = Vec4::new(0.25, 0.75, 0.5, 1.), numbers: Vec4 = Vec4::ZERO, albedo_texture: Texture = white,
+        normal_texture: Texture = white, metal_texture: Texture = white,
+    }}
+    let Some(gpu) = device()? else { return Ok(()) };
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut r = renderer(&gpu, 1)?;
+    let text =
+        "fn surface(at: Point) -> Look { var look = plain(at); look.color = vec3f(0.0, 1.0, 0.0); return look; }";
+    r.set_functions(vec![Function::read("green", "shaders/green.wgsl", text, &|_| Ok(()))?])?;
+    let mut scene = Scene::new();
+    scene.add(
+        Node::from(Mesh::single(panel())?).material(Material::with_function("green", Own::default())).at(at(0., -2.)),
+    );
+    r.load(&gpu, &scene, &view())?;
+    let queries = Queries::new(&gpu, &r)?;
+    r.record(&gpu, &mut graph, &scene, &view())?;
+    let asked = queries.record(&gpu, &mut graph, &r, &[forward(0., 9.)])?;
+    let frame = graph.submit(&gpu)?;
+    let hits = query::read(&gpu, &asked, frame.index)?;
+    assert!(hits[0].color_metal.iter().zip([1., 0., 0.21, 0.25]).all(|(a, b)| (a - b).abs() < 0.02), "{hits:?}");
+    assert!(hits[0].glow_rough.iter().zip([0.5, 1., 0.25, 0.75]).all(|(a, b)| (a - b).abs() < 0.02), "{hits:?}");
     Ok(())
 }

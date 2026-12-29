@@ -11,6 +11,7 @@ mod bank;
 mod fight;
 #[cfg(not(feature = "packaged"))]
 mod footing;
+mod functions;
 mod land;
 mod layers;
 mod leaves;
@@ -755,7 +756,7 @@ fn painted_glb(points: &[[f32; 3]], normals: &[[f32; 3]], corners: &[u32], color
 }
 
 /// A `.glb` file from its two parts.
-fn container(text: &serde_json::Value, data: &[u8]) -> Vec<u8> {
+pub(crate) fn container(text: &serde_json::Value, data: &[u8]) -> Vec<u8> {
     let mut text = text.to_string().into_bytes();
     text.resize(text.len().next_multiple_of(4), b' ');
     let mut file = b"glTF".to_vec();

@@ -410,9 +410,9 @@ fn space_for_voice(
     descriptor: usize,
 ) -> bool {
     let max = limit.unwrap_or(0).min(DATAGRAM);
-    // A host can send one snapshot, one checkpoint and eight samples together.
+    // A host can send one snapshot, one checkpoint and nine samples together.
     // In a voice room keep the entire original game budget as well.
-    let batch = 10 * (max + descriptor);
+    let batch = 11 * (max + descriptor);
     let reserve = if capacity > super::GAME_SEND { batch.max(super::GAME_SEND) } else { batch };
     // noq 1.7 reports capacity minus queued payloads and ONE descriptor. Admission
     // charges every entry. Keep the reported descriptor for the new voice frame and
@@ -1708,7 +1708,7 @@ mod tests {
         let space =
             |limit, free, size, queued| space_for_voice(limit, super::super::GAME_SEND, free, size, queued, descriptor);
         for limit in [400, DATAGRAM, 1400] {
-            let minimum = 10 * (limit.min(DATAGRAM) + descriptor) + 260;
+            let minimum = 11 * (limit.min(DATAGRAM) + descriptor) + 260;
             assert!(space(Some(limit), minimum, 260, 0));
             assert!(!space(Some(limit), minimum - 1, 260, 0));
             assert!(!space(Some(limit), minimum, 260, 1));

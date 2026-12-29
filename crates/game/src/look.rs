@@ -5,6 +5,7 @@ use agentengine_reflect::{Also, Component, Reflect};
 use agentengine_world::{Types, World};
 use std::collections::BTreeMap;
 
+mod cover;
 pub(crate) mod far;
 pub(crate) mod lighting;
 pub use lighting::{BlocksLight, Cover, MirrorRoom, Rays, Reflections, Upscale};
@@ -270,6 +271,8 @@ pub enum MaterialField {
     Waterline,
     Weather,
     Polish,
+    Shader,
+    Numbers,
 }
 
 /// The effect of time and exposure on a static surface.
@@ -373,6 +376,13 @@ pub struct Material {
     /// and changes nothing without, so a surface can have it in every scene.
     #[reflect(added)]
     pub polish: bool,
+    /// A surface function of the game: `lava` is `fn surface(at: Point) -> Look` in `shaders/lava.wgsl`. It changes the
+    /// color, metal, light and normal of a solid surface. See `recipes own-surface`.
+    #[reflect(added)]
+    pub shader: Option<String>,
+    /// Its numbers by name, for example `{ heat = 2 }`. The others are as in the first line of the file.
+    #[reflect(added)]
+    pub numbers: BTreeMap<String, f32>,
 }
 
 impl Default for Material {
@@ -405,6 +415,8 @@ impl Default for Material {
             cut: 0.,
             through: 0.,
             polish: false,
+            shader: None,
+            numbers: BTreeMap::new(),
         }
     }
 }
@@ -810,8 +822,10 @@ pub struct Sky {
     /// Grow detailed crowns on generated trees and bushes. A scatter can override this with `natural`.
     #[reflect(added)]
     pub foliage: Option<bool>,
-    /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. Try 0.5 on
-    /// detailed models. Zero uses the same mesh as the camera. Does not simplify cutout shadows.
+    /// Error in texels allowed when drawing simpler meshes in the sun's shadow map. The default
+    /// 0.25 saves most triangles there of detailed models, each copy by its own size. Shadows of
+    /// wires, railings and twigs can get a little paler where the map is coarse. Zero draws every
+    /// triangle that the camera sees, and 0.5 saves more. Cutouts and moving vertices keep theirs.
     #[reflect(added, min = 0, max = 2)]
     pub shadow_error: f32,
     /// Soft sun shadows. Pick high, medium or low to keep back-facing ridges from leaking
@@ -918,7 +932,8 @@ pub struct Sky {
     /// lamps that reach it. A level with many lamps needs that, such as `lamps = 100`.
     #[reflect(added, min = 1, max = 4096)]
     pub lamps: u32,
-    /// Clouds overhead and how they shade the ground.
+    /// Clouds overhead. For moving shadows try `{ amount = 0.45, size = 3000, height = 1500, wind = [6, 2],
+    /// shade = 0.7, seed = 3, draw = true }`. Inspect the shade on the ground with `shot --overlay soft-shadows`.
     #[reflect(added)]
     pub cover: Option<Cover>,
     /// Reflections in polished surfaces.
@@ -929,6 +944,7 @@ pub struct Sky {
     #[reflect(added)]
     pub rays: Option<Rays>,
     /// Reconstruct the player's picture at display size with `render_height`.
+    /// `sky.upscale` is not built yet: leave it out.
     #[reflect(added)]
     pub upscale: Upscale,
 }
@@ -1099,7 +1115,7 @@ impl Default for Sky {
             cull_instances: false,
             fast_cutouts: false,
             foliage: None,
-            shadow_error: 0.,
+            shadow_error: 0.25,
             shadow_quality: ShadowQuality::Original,
             anisotropy: 4,
             weathering: None,
@@ -1192,6 +1208,7 @@ pub fn types(types: &mut Types) {
     types.offer::<Look>().offer::<Flash>().offer::<crate::Freeze>().offer::<crate::Rig>();
     types.offer::<crate::Room>().offer::<crate::Hearing>().offer::<crate::Surface>().offer::<crate::Music>();
     types.offer::<crate::Opening>();
+    types.offer::<crate::speak::SpokenLine>();
     types.add::<Mesh>().add::<Material>().add::<Light>().add::<Camera>().add::<Sky>().add::<Hidden>();
     types.offer::<NoReflection>().offer::<LightChannels>();
     // Games may have had their own before.

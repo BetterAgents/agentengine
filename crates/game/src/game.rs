@@ -206,6 +206,9 @@ pub enum Mouse {
 /// Which files and actions a game allows mods to supply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
+    /// The game's version for `needs` in mod.toml. Set this to `env!("CARGO_PKG_VERSION")` in the game.
+    /// An empty version accepts only mods with no version requirement.
+    pub version: &'static str,
     /// Load files from enabled mods.
     pub files: bool,
     /// Let enabled mods run code.
@@ -237,12 +240,42 @@ pub struct Voice {
     pub open: bool,
     /// Farthest distance in metres at which a placed voice is heard.
     pub range: f32,
+    /// Linear gain for incoming players, from 0 (listen to nobody) to 2.
+    pub gain: f32,
+    /// Reduce music while a player is audible. From -90 to 0 dB.
+    pub duck_db: f32,
+    /// Reduce music while this player holds the talk key, from -90 to 0 dB. If both apply, the lower one counts. The
+    /// echo of loud music costs words, and without an echo the canceller takes a part of the voice for one. Not with
+    /// `open`, see "Loudspeakers and headsets" in docs/Multiplayer.md.
+    pub talk_duck_db: f32,
+    /// The player wears a headset. No echo is removed then, and `talk_duck_db` does not apply. This is only the value
+    /// each room begins with. Offer the choice in a menu, with `Connection::headset`, as nothing here can tell.
+    pub headset: bool,
+    /// Expose the quantized local microphone level as the axis `mic`.
+    /// The game can send it as ordinary input. No samples enter the recording.
+    pub mic_axis: bool,
+    /// Check platform permission after the player agrees. Return Ok(false)
+    /// while waiting, Ok(true) for permission and a Fault for a refusal.
+    /// Without it the engine asks macOS. Elsewhere only the microphone tells.
+    /// Called only while the current physical talk press is still held.
+    #[cfg(feature = "voice")]
+    pub permission: Option<fn() -> Result<bool>>,
+    /// Localized chat notice. Explain that Enter or Y permits, Esc or N
+    /// declines and the host can hear speech, including in automatic mode.
+    /// `Ready` is for a yes of the system after the key was released: the next
+    /// press talks. `Allowed` is for a microphone that gives only silence.
+    #[cfg(feature = "voice")]
+    pub notice: Option<fn(crate::voice::Consent) -> &'static str>,
     /// A source of the game's own, opened only when voice is requested.
     #[cfg(feature = "voice")]
     pub from: Option<fn() -> Result<Box<dyn agentengine_voice::Mic>>>,
-    /// A transport of the game's own.
+    /// A trusted transport of the game's own. Install it together with
+    /// `on_routes` using [Self::with_line].
     #[cfg(feature = "voice")]
     pub line: Option<std::sync::Arc<dyn agentengine_voice::Line>>,
+    /// Required with a custom line. Apply the host's decisions before delivery.
+    #[cfg(feature = "voice")]
+    pub on_routes: Option<std::sync::Arc<dyn Fn(crate::voice::Routes) -> Result + Send + Sync>>,
 }
 
 impl Voice {
@@ -253,11 +286,31 @@ impl Voice {
             talk: "v",
             open: false,
             range: 20.,
+            gain: 1.,
+            duck_db: 0.,
+            talk_duck_db: -12.,
+            headset: false,
+            mic_axis: false,
+            #[cfg(feature = "voice")]
+            permission: None,
+            #[cfg(feature = "voice")]
+            notice: None,
             #[cfg(feature = "voice")]
             from: None,
             #[cfg(feature = "voice")]
             line: None,
+            #[cfg(feature = "voice")]
+            on_routes: None,
         }
+    }
+
+    /// Send and receive media through the game's authenticated transport.
+    /// The room still negotiates membership and permission on reliable control.
+    #[cfg(feature = "voice")]
+    pub fn with_line<L: crate::voice::RoomLine + 'static>(mut self, line: std::sync::Arc<L>) -> Self {
+        self.line = Some(line.clone());
+        self.on_routes = Some(std::sync::Arc::new(move |routes| line.routes(routes)));
+        self
     }
 }
 
@@ -350,6 +403,10 @@ impl Settings {
             tune_exported: false,
         };
         (kind.settings)(&mut settings);
+        #[cfg(feature = "voice")]
+        if settings.voice.on && settings.voice.mic_axis {
+            settings.bindings.microphone();
+        }
         settings.tables.extend(settings.theme.map(|theme| theme as &dyn Reload));
         settings.tables.extend(settings.cursors.map(|cursors| cursors as &dyn Reload));
         settings
@@ -357,7 +414,7 @@ impl Settings {
 }
 
 #[cfg(feature = "physics")]
-fn colliders(
+pub(crate) fn colliders(
     world: &mut World,
     physics: &mut crate::physics::Physics,
     base: &Base,
@@ -369,6 +426,14 @@ fn colliders(
     crate::ground::fit(world, &base.library);
     let prepared = active.filter(|_| sync).and_then(|cells| cells.install(physics, &base.library));
     crate::bodies::give_models(world, physics, &base.library, None, active);
+    // A replacement can be the first solid of a map with no named models.
+    // Only this caller knows which physics belongs to the map. Always show
+    // navigation the current poses, including a move just after a rewind.
+    // Physics can decide internally how much work the sync needs.
+    #[cfg(feature = "mods")]
+    if prepared.is_none() && sync && active.is_some() && base.layers.is_some() {
+        physics.sync(world);
+    }
     if let Some(prepared) = prepared {
         physics.sync_prepared(world, &prepared);
     }
@@ -480,6 +545,24 @@ impl Start {
     /// A text file in the folder of the game, for a level or a dialogue. Name it `assets/<name>.toml`, or a build for
     /// players will not have it.
     pub fn read(&self, path: &str) -> Result<String> {
+        #[cfg(feature = "mods")]
+        if let Some(key) = path.strip_prefix("assets/")
+            && let Some(layers) = self.base.library.mods()
+        {
+            if let Some(text) = layers.text(key) {
+                return Ok(text.clone());
+            }
+            if let Some(text) = self.base.scenes.text(key) {
+                return Ok(text.to_owned());
+            }
+            // Absence is part of the accepted revision too. A new scene on
+            // disk may belong to an edit rejected by another file.
+            if layers.watched(key) || agentengine_scene::Scenes::owns(key) {
+                return Err(Fault::new("the selected files do not contain this text")
+                    .at(path, 0)
+                    .fix("check its name and correct any errors reported on reload"));
+            }
+        }
         // In the build for players the texts are in the pack.
         if let Some(asset) = path.strip_prefix("assets/")
             && cfg!(feature = "packaged")
@@ -593,9 +676,18 @@ impl Sound {
 /// What the program around the state is asked to do after a tick.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Ask {
-    Save { name: String, about: Value, picture: bool },
+    Save {
+        name: String,
+        about: Value,
+        picture: bool,
+    },
     Delete(String),
-    Load(String),
+    Load {
+        name: String,
+        allow_missing: bool,
+    },
+    #[cfg(feature = "mods")]
+    Mods(Vec<String>),
     Quit,
 }
 
@@ -651,6 +743,8 @@ pub(crate) struct Told {
     #[cfg(feature = "multiplayer")]
     pub effects: Vec<crate::net::Effect>,
     pub sounds: Vec<Sound>,
+    /// The spoken lines, each as a sound for whoever has no record of it.
+    pub said: Vec<(Sound, usize)>,
     /// `Some(None)` stops the music.
     pub music: Option<Option<String>>,
     pub heat: Option<f32>,
@@ -742,6 +836,8 @@ pub struct Step<'a, C> {
     pub(crate) base: &'a Base,
     pub(crate) kept: &'a mut Kept,
     pub(crate) order: &'a mut Order,
+    #[cfg(feature = "mods")]
+    pub(crate) mods: Option<&'a mut crate::mods::code::Code>,
 }
 
 impl<'a> Step<'a, ()> {
@@ -753,17 +849,56 @@ impl<'a> Step<'a, ()> {
         kept: &'a mut Kept,
         order: &'a mut Order,
     ) -> Self {
-        Self { commands: &[], tick, seconds: Tick::DT, time: tick.seconds(), sprite_events, told, base, kept, order }
+        Self {
+            commands: &[],
+            tick,
+            seconds: Tick::DT,
+            time: tick.seconds(),
+            sprite_events,
+            told,
+            base,
+            kept,
+            order,
+            #[cfg(feature = "mods")]
+            mods: None,
+        }
     }
-    pub(crate) fn with<C>(self, commands: &'a [C]) -> Step<'a, C> {
-        let Self { commands: _, tick, seconds, time, sprite_events, told, base, kept, order } = self;
-        Step { commands, tick, seconds, time, sprite_events, told, base, kept, order }
+    fn with<C>(self, commands: &'a [C]) -> Step<'a, C> {
+        Step {
+            commands,
+            tick: self.tick,
+            seconds: self.seconds,
+            time: self.time,
+            sprite_events: self.sprite_events,
+            told: self.told,
+            base: self.base,
+            kept: self.kept,
+            order: self.order,
+            #[cfg(feature = "mods")]
+            mods: self.mods,
+        }
+    }
+    /// Let the game compute this tick, with the commands of the player and those that mods have sent.
+    pub(crate) fn run<G: Game>(self, game: &mut G, commands: &[G::Command]) {
+        #[cfg(feature = "mods")]
+        if self.mods.is_some() {
+            let mut step = self;
+            let mods = step.mods.as_deref_mut();
+            let all = mods.and_then(|code| crate::mods::code::with_sent::<G>(code, commands, step.base, step.told));
+            return Game::step(game, &mut step.with(all.as_deref().unwrap_or(commands)));
+        }
+        Game::step(game, &mut self.with(commands));
     }
 }
 
 impl<C> Step<'_, C> {
     /// Ask enabled mods a question. Without an answer the original value comes back unchanged.
-    pub fn ask<T: Reflect>(&mut self, _name: &str, asked: T) -> T {
+    #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
+    pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
+        #[cfg(feature = "mods")]
+        if let Some(code) = &mut self.mods {
+            return code.ask(name, asked, self.base, self.told);
+        }
         asked
     }
 
@@ -1236,7 +1371,19 @@ impl<C> Step<'_, C> {
     /// Go on from a saved state after this tick. If there is none, nothing happens. One that is damaged or does not fit
     /// changes nothing either: the log tells it, and [`Saved::fault`](crate::Saved::fault).
     pub fn load(&mut self, name: &str) {
-        self.told.asks.push(Ask::Load(name.into()));
+        self.told.asks.push(Ask::Load { name: name.into(), allow_missing: false });
+    }
+    /// After the player's explicit choice, continue without missing file mods. The log lists
+    /// omissions, and so does [`Saved::omitted`](crate::Saved::omitted). A damaged save still fails.
+    #[cfg(feature = "mods")]
+    pub fn load_without_missing_mods(&mut self, name: &str) {
+        self.told.asks.push(Ask::Load { name: name.into(), allow_missing: true });
+    }
+    /// Keep these file mods for the next start, by the names that [`ui.mods()`](crate::Pages::mods) lists. The last one
+    /// has the highest priority, and those that are not here are off. This game goes on as it is.
+    #[cfg(feature = "mods")]
+    pub fn choose_mods(&mut self, names: &[String]) {
+        self.told.asks.push(Ask::Mods(names.to_vec()));
     }
     /// End the program after this tick.
     pub fn quit(&mut self) {

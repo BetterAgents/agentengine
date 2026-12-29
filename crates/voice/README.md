@@ -7,10 +7,12 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
 ## In a room
 
 - [`Voice::start`] takes an optional microphone, the shared line, the ear, an
-  optional [audio](../audio) output tap for echo cancellation, and [`How`].
+  optional [audio](../audio) output tap for echo cancellation, and [`How`]. [`Voice::headset`] leaves that out.
   With no microphone the worker still receives speech. Dropping its handle joins it.
 - Obtain local consent before the first `talk(true)`. That press arms capture,
   including with `How { open: true }`. Push to talk keeps a 200 ms tail on release.
+  Call [`Voice::alive`] with every step or picture. After 1 s without it capture closes
+  and push to talk needs a fresh press.
   Use `input(None, None, How::default())` to stop without the tail. Installing a
   new input needs another press. Input failures leave the listener running.
 - `set(slot, volume)` uses linear gain from 0 to 2. Zero mutes and clears the
@@ -31,15 +33,15 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
   slot's bounded packet queue and release any locks before passing the removed
   packets to `discarded`. Clear queued audio even on a quick mute and unmute.
 - [`Voice::state`] returns local input diagnostics, a fault if one occurred and
-  [`Speaker`] measurements per slot. The speaking level comes from decoded samples
-  after gain. Keep speech out of simulation, saves, recordings, logs and film.
+  [`Speaker`] measurements per slot. Lower the music while [`Capture::talking`].
+  The speaking level comes from decoded samples after gain. Keep speech out of simulation, saves, recordings, logs and film.
 
 ## Capture
 
 [`Mic`] supplies mono samples at 48 kHz. `Cpal::default()` and `Cpal::named(name)`
-select an input lazily. `Cpal::devices()` lists names. An explicit permission denial
-needs a new source after the player changes the setting. One second of digital
-zeros can also mean a silent device or a hardware mute.
+select an input lazily. `Cpal::devices()` lists names. `allowed()` asks macOS for the
+right without waiting, and `Right::now()` only reads it. Elsewhere the device alone tells:
+a refusal needs a new source, and zeros for a second can also be a mute switch.
 
 Buffered inputs implement [`Mic::read_block`] to discard stale samples on a
 missed deadline or overrun. Report an interruption so the worker drops partial
@@ -60,6 +62,10 @@ that advances through silence. The final audio packet has `last` set.
 and decodes at most one per slot per step. The target is the 97th percentile
 of transit above the fastest arrival in ten seconds plus one packet for repair,
 bounded to 20–200 ms. Delay excludes network travel on the fastest path.
+
+In the first second the jitter is unknown. The listener then waits up to 100 ms for a late packet, or to the
+target once later ones are there. If it is lost, what was concealed counts for it. So the first word is nearly
+whole: 94 to 97 % with 80 ms of jitter. After five seconds of silence each steady packet lowers the last target.
 
 During speech the listener matches overlapping waves 5–15 ms apart to change
 duration by up to 15% without shifting pitch. This limit covers the whole

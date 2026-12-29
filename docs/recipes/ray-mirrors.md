@@ -31,7 +31,9 @@ The rays only fill what the screen leaves open, so `reflections = { screen = tru
 what a card without ray queries draws. Both kinds of reflection fade between a roughness of 0.25 and 0.4, after wetting.
 
 A ray sees solid meshes with their holes, the sun with its shadow, and the eight lamps nearest to the eye. It does not
-see figures with bones, glass, water or particles, and each material has one mean color there instead of its image. So a
-character shows in the floor as far as the camera sees it, and ends there. For the walls of a room use `mirror_room` too.
+see figures with bones, glass, water or particles, and each material has one mean color there instead of its image. One
+with a [surface function](own-surface.md) shows its plain `color` and `emission`. Mist and the shade of clouds are
+missing there too. A character shows in the floor as far as the camera sees it, and ends there. For the walls of a room
+use `mirror_room` too.
 
 If nothing changes, read `rays` in `drawn`: it has a `fault` with a fix, and under `mirrors` the draws and their cost.
