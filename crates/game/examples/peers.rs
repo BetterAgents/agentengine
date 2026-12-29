@@ -29,6 +29,13 @@ mod measure {
         Transform::at(m.position)
     }
 
+    fn pawn(world: &mut World, peer: PeerId) -> Entity {
+        let entity = world.spawn_unnamed();
+        let m = Motor { position: vec3(0., 0., f64::from(peer)) };
+        world.with(entity, Pawn).with(entity, Owner(peer)).with(entity, pose(&m)).with(entity, m);
+        entity
+    }
+
     #[derive(Clone, Reflect)]
     struct Room {
         world: World,
@@ -49,15 +56,14 @@ mod measure {
         fn new(start: &mut Start) -> Result<Self> {
             let mut world = start.world();
             for peer in 1..=PLAYERS as PeerId {
-                let entity = world.spawn_unnamed();
-                let m = Motor { position: vec3(0., 0., f64::from(peer)) };
-                world.with(entity, Pawn).with(entity, Owner(peer)).with(entity, pose(&m)).with(entity, m);
+                pawn(&mut world, peer);
             }
             Ok(Self { world, moving: 0 })
         }
         fn step(&mut self, step: &mut Step<Move>) {
             for order in step.commands {
-                let entity = self.world.all::<Owner>().find(|(_, o)| o.0 == order.peer).unwrap().0;
+                let own = self.world.all::<Owner>().find(|(_, o)| o.0 == order.peer).map(|(e, _)| e);
+                let entity = own.unwrap_or_else(|| pawn(&mut self.world, order.peer));
                 let motor = self.world.get_mut::<Motor>(entity).unwrap();
                 walk(motor, &order.dx, step.tick);
                 let t = pose(motor);
