@@ -94,7 +94,9 @@ fn host_policy_changes_revoke_queued_speech_even_when_the_listener_still_request
             speaker.step()?;
             host.step()?;
             listener.step()?;
-            mixer.mix(&mut [[0.; 2]; 720]);
+            if output.queued(slot) > 480 {
+                mixer.mix(&mut [[0.; 2]; 480]);
+            }
             Ok((listener.connection.speaking(2) > 0. && output.queued(slot) > 0).then_some(()))
         })?;
         host.key(key, true)?;
@@ -282,7 +284,7 @@ fn an_unrelated_mute_preserves_playout_but_a_new_roster_requires_a_fresh_grant()
     let mut frames = [[0.; 2]; 1440];
     mixer.mix(&mut frames);
     assert!(frames.iter().any(|s| s[0].abs() > 0.001));
-    assert!(host.connection.speaking(2) > 0.);
+    wait(|| Ok((host.connection.speaking(2) > 0.).then_some(())))?;
     host.connection.remove(3)?;
     other.close();
     assert!(!granted(&host, 2));

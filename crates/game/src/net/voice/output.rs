@@ -36,7 +36,11 @@ struct Channel {
 #[derive(Default)]
 struct Levels {
     bins: VecDeque<(usize, f32)>,
+    /// Not yet read by the device.
     waiting: usize,
+    /// Read into a hardware callback, but not yet due on the playout clock.
+    ready: usize,
+    reported: usize,
     peak: f32,
 }
 
@@ -52,18 +56,33 @@ impl Levels {
         self.waiting += silence + samples.len();
     }
 
-    fn heard(&mut self, waiting: usize) -> f32 {
-        let mut drained = self.waiting.saturating_sub(waiting);
-        self.waiting = waiting;
-        while let Some((count, peak)) = self.bins.front_mut() {
+    fn take(&mut self, mut drained: usize) -> f32 {
+        let mut peak = 0f32;
+        self.ready -= drained;
+        while let Some((count, value)) = self.bins.front_mut() {
             if drained < *count {
                 *count -= drained;
                 break;
             }
             drained -= *count;
-            self.peak = self.peak.max(*peak);
+            peak = peak.max(*value);
             self.bins.pop_front();
         }
+        peak
+    }
+
+    fn heard(&mut self, waiting: usize, bound: usize) -> f32 {
+        self.ready += self.waiting.saturating_sub(waiting);
+        self.waiting = waiting;
+        // After a stall, discard expired readings rather than reporting a
+        // backlog. One callback can still cover many future worker steps.
+        if self.ready > bound {
+            self.take(self.ready - bound);
+        }
+        let due = self.ready.min(STEP - self.reported);
+        self.reported += due;
+        let peak = self.take(due);
+        self.peak = self.peak.max(peak);
         self.peak
     }
 }
@@ -74,6 +93,8 @@ impl Channel {
         self.planned = 0;
         self.levels.bins.clear();
         self.levels.waiting = 0;
+        self.levels.ready = 0;
+        self.levels.reported = 0;
         self.levels.peak = 0.;
     }
 }
@@ -137,12 +158,12 @@ impl Output {
         channels[slot].as_ref().filter(|c| c.input.connected()).map_or(0., |c| c.gain)
     }
 
-    /// Peak drained in this playout step, after the listener's gain. A
-    /// repeated query in the same step sees the same peak.
+    /// Peak due in this playout step after the listener's gain. Neither
+    /// oversized callbacks nor repeated queries can advance the clock.
     pub fn audible(&self, slot: usize) -> f32 {
         let mut channels = self.channels.lock().unwrap();
         let Some(channel) = channels[slot].as_mut().filter(|c| c.input.connected()) else { return 0. };
-        let level = channel.levels.heard(channel.input.waiting()) * channel.gain;
+        let level = channel.levels.heard(channel.input.waiting(), self.bound.load(Ordering::Relaxed)) * channel.gain;
         if level > 1e-6 { level.min(1.) } else { 0. }
     }
 
@@ -192,8 +213,9 @@ impl Ear for Output {
     fn advance(&mut self) {
         for channel in self.channels.lock().unwrap().iter_mut().flatten() {
             channel.planned = channel.planned.saturating_sub(STEP);
+            channel.levels.reported = 0;
             channel.levels.peak = 0.;
-            channel.levels.heard(channel.input.waiting());
+            channel.levels.heard(channel.input.waiting(), self.bound.load(Ordering::Relaxed));
         }
     }
 
@@ -228,7 +250,7 @@ impl Ear for Output {
         let prime = &PRIME[..bound.saturating_sub(FRAME)];
         for _ in 0..2 {
             let queued = channel.input.waiting();
-            channel.levels.heard(queued);
+            channel.levels.heard(queued, bound);
             let silence = if queued == 0 { prime } else { &[] };
             if channel.input.push(silence) == silence.len() && channel.input.push(mono) == mono.len() {
                 if bound > STEP {
@@ -328,6 +350,32 @@ mod tests {
                 assert_eq!(listener.state()[1].decoded, u64::from(COUNT));
                 assert!(heard > (rate / 2) as usize, "{rate}: {heard}");
                 assert_eq!(ear.queued(1), 0);
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn a_wide_callback_releases_its_meter_in_playout_order() -> agentengine_core::Result {
+            let (mut controller, mut mixer) = Mixer::new(8_000);
+            let mut ear = Output::device();
+            ear.rate(8_000);
+            let _playing = controller.play(Player::default(), ear.source(1))?;
+            ear.level(1, 1.);
+            ear.push(1, &[0.5; FRAME]);
+            let mut frames = [[0.; 2]; 1024];
+            mixer.mix(&mut frames);
+            assert!(frames[1023][0] > 0.1);
+            // The block ends in speech, but its first 118 ms are silence.
+            for _ in 0..11 {
+                assert_eq!(ear.audible(1), 0.);
+                assert_eq!(ear.audible(1), 0.);
+                ear.advance();
+            }
+            assert_eq!(ear.audible(1), 0.5);
+            ear.clear(1);
+            for _ in 0..3 {
+                ear.advance();
+                assert_eq!(ear.audible(1), 0.);
             }
             Ok(())
         }
