@@ -103,7 +103,17 @@ impl Leg {
                 // Flatten the sole as it approaches the floor, keeping the roll during swing.
                 let half = cycle.half();
                 let lift = ease((cycle.distance(self.side) - half + 0.08) / (0.58 - half));
-                self.rotate(&mut step, flat, 0.88 * (1.0 - 0.74 * lift * cycle.moving));
+                // For yaw about the vertical, |w/y| falls from one at a quarter turn
+                // to zero at a half turn. Ease out the yaw correction so both arcs
+                // meet at the authored heading while the target stays level.
+                let offset = rotation * space::conjugate(flat);
+                let target = if offset.y.abs() > offset.w.abs() {
+                    let yaw = space::unit(Quat::new(0.0, offset.y, 0.0, offset.w));
+                    space::between(yaw * flat, flat, ease((offset.w / offset.y).abs()))
+                } else {
+                    flat
+                };
+                self.rotate(&mut step, target, 0.88 * (1.0 - 0.74 * lift * cycle.moving));
                 step
             })
             .collect();

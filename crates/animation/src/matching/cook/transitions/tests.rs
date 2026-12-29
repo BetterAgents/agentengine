@@ -381,9 +381,8 @@ fn a_closed_parent_cannot_hide_hip_displacement() {
     assert!(fault.cause.contains("`shift`") && fault.fix.contains("hip"), "{fault:?}");
 }
 
-#[test]
-fn compatible_headings_stay_continuous_across_the_yaw_seam() {
-    let mut model = loops_with(&[0.1], Some([179., 181., 180., 181., -179.]));
+fn turned_loops(yaw: [f64; 5]) -> Motions {
+    let mut model = loops_with(&[0.1], Some(yaw));
     let turn = model.animations[0].channels[0];
     for clip in &mut model.animations[1..] {
         clip.channels.push(turn);
@@ -392,7 +391,12 @@ fn compatible_headings_stay_continuous_across_the_yaw_seam() {
     let recipe = RECIPE
         .replace("\"rig#a\", \"rig#b\", \"rig#c\", \"rig#d\"", "\"rig#c\", \"rig#d\", \"rig#a\", \"rig#b\"")
         .replace("\"rig#e\", \"rig#f\", \"rig#g\", \"rig#h\"", "\"rig#g\", \"rig#h\", \"rig#e\", \"rig#f\"");
-    let set = Motions::read("test", &cook(&recipe, &Arc::new(model)).unwrap()).unwrap();
+    Motions::read("test", &cook(&recipe, &Arc::new(model)).unwrap()).unwrap()
+}
+
+#[test]
+fn compatible_headings_stay_continuous_across_the_yaw_seam() {
+    let set = turned_loops([179., 181., 180., 181., -179.]);
     let rig = Rig::of(mannequin());
     let hips = rig.skeleton.find("hips");
     for frame in &set.frames {
@@ -400,6 +404,27 @@ fn compatible_headings_stay_continuous_across_the_yaw_seam() {
         let pose = rig.sample(clip, frame.index as f32 / HZ);
         let facing = space::turn(pose.heading(&rig.skeleton, hips), Vec3::FORWARD);
         assert!(facing.z > 0.999, "{} frame {} {facing:?}", clip.name, frame.index);
+    }
+}
+
+#[test]
+fn flattening_keeps_the_ankle_continuous_across_the_yaw_seam() {
+    let set = turned_loops([179., 181., 180., 189., -179.]);
+    let rig = Rig::of(mannequin());
+    // Check the cooked ankles after foot placement and the leg solve, including
+    // the swing across the direction opposite the flat foot in the rest pose.
+    let mut previous = [Quat::IDENTITY; 2];
+    for frame in &set.frames {
+        let clip = &set.clips[frame.clip as usize];
+        let pose = rig.sample(clip, frame.index as f32 / HZ);
+        for (i, foot) in rig.feet.unwrap().into_iter().enumerate() {
+            let now = pose.heading(&rig.skeleton, Some(foot.ankle));
+            if frame.index > 0 {
+                let change = previous[i].angle_to(now).to_degrees();
+                assert!(change < 10.0, "{} frame {} ankle {i} turned {change} degrees", clip.name, frame.index);
+            }
+            previous[i] = now;
+        }
     }
 }
 
