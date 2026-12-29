@@ -1,6 +1,7 @@
 #[cfg(feature = "p2p")]
 use super::Room;
 use super::*;
+mod crowds;
 #[cfg(feature = "p2p")]
 pub(super) mod live;
 mod maps;

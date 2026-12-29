@@ -1345,6 +1345,38 @@ mod guests {
         Ok(())
     }
 
+    /// The guest knows the speaker, but for some ticks there is no space for what it says.
+    #[test]
+    fn a_line_that_waits_starts_where_it_is_by_then_and_not_at_all_when_it_is_over() -> Result {
+        let folder = folder()?;
+        let host = Play::<Talk>::in_folder(folder.path(), 1, None)?;
+        let mut room = NetPlay::from_play(host, 2, Network::default())?;
+        let silent = |room: &NetPlay<Talk>| -> Result<bool> { Ok(room.peer(2)?.host.session.sounds.is_empty()) };
+        room.narrow(2, Some((0, 0)))?.step(5)?;
+        assert!(room.peer(1)?.game().saying().is_some() && silent(&room)?);
+        room.narrow(2, None)?.step(1)?;
+        let sounds = &room.peer(2)?.host.session.sounds;
+        assert_eq!(sounds.len(), 1);
+        assert_eq!(sounds[0].sound.from, 5. / 60.);
+        room.step(40)?;
+        assert!(room.peer(1)?.game().saying().is_none() && silent(&room)?);
+
+        room.narrow(2, Some((0, 0)))?.request(1, 0u8)?;
+        room.step(2)?;
+        assert!(room.peer(1)?.game().saying().is_some());
+        for _ in 0..60 {
+            room.step(1)?;
+            assert!(silent(&room)?);
+        }
+        room.narrow(2, None)?;
+        for _ in 0..10 {
+            room.step(1)?;
+            assert!(silent(&room)?);
+        }
+        assert_eq!(room.stats(2)?.waiting_roots, 0);
+        room.check()
+    }
+
     #[test]
     fn speech_without_an_animator_reaches_a_guest_and_a_late_joiner() -> Result {
         let folder = folder()?;

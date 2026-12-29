@@ -1,5 +1,6 @@
 //! cargo run --release -p agentengine-game --example peers
 //! CPU time and application traffic in a local eight-player room. No sockets or drawing.
+//! With `-- --roots 1024 400` it measures instead what a tick costs the host with so many roots, of which 400 move.
 #[cfg(feature = "packaged")]
 fn main() {}
 #[cfg(not(feature = "packaged"))]
@@ -15,6 +16,8 @@ mod measure {
 
     #[derive(Clone, Default, Reflect, Component)]
     struct Pawn;
+    #[derive(Clone, Default, Reflect, Component)]
+    struct Crate;
     net::message! {
         #[derive(Clone,Reflect,Component)]
         struct Motor{position:Vec3}
@@ -26,9 +29,18 @@ mod measure {
         Transform::at(m.position)
     }
 
+    fn pawn(world: &mut World, peer: PeerId) -> Entity {
+        let entity = world.spawn_unnamed();
+        let m = Motor { position: vec3(0., 0., f64::from(peer)) };
+        world.with(entity, Pawn).with(entity, Owner(peer)).with(entity, pose(&m)).with(entity, m);
+        entity
+    }
+
     #[derive(Clone, Reflect)]
     struct Room {
         world: World,
+        /// So many crates move.
+        moving: u32,
     }
     #[derive(Clone, Reflect)]
     struct Move {
@@ -39,24 +51,29 @@ mod measure {
         const NAME: &str = "peers";
         type Command = Move;
         fn types(t: &mut Types) {
-            t.add::<Owner>().add::<Pawn>().add::<Motor>();
+            t.add::<Owner>().add::<Pawn>().add::<Motor>().add::<Crate>();
         }
         fn new(start: &mut Start) -> Result<Self> {
             let mut world = start.world();
             for peer in 1..=PLAYERS as PeerId {
-                let entity = world.spawn_unnamed();
-                let m = Motor { position: vec3(0., 0., f64::from(peer)) };
-                world.with(entity, Pawn).with(entity, Owner(peer)).with(entity, pose(&m)).with(entity, m);
+                pawn(&mut world, peer);
             }
-            Ok(Self { world })
+            Ok(Self { world, moving: 0 })
         }
         fn step(&mut self, step: &mut Step<Move>) {
             for order in step.commands {
-                let entity = self.world.all::<Owner>().find(|(_, o)| o.0 == order.peer).unwrap().0;
+                let own = self.world.all::<Owner>().find(|(_, o)| o.0 == order.peer).map(|(e, _)| e);
+                let entity = own.unwrap_or_else(|| pawn(&mut self.world, order.peer));
                 let motor = self.world.get_mut::<Motor>(entity).unwrap();
                 walk(motor, &order.dx, step.tick);
                 let t = pose(motor);
                 self.world.insert(entity, t);
+            }
+            if self.moving > 0 {
+                let crates: Vec<_> = self.world.all::<Crate>().map(|(e, _)| e).take(self.moving as usize).collect();
+                for entity in crates {
+                    self.world.get_mut::<Transform>(entity).unwrap().position.y = (step.tick.0 % 60) as f32 * 0.1;
+                }
             }
         }
         fn world(&self) -> Option<&World> {
@@ -71,10 +88,11 @@ mod measure {
         type View = ();
         fn network(plan: &mut net::Plan<Self>) {
             plan.entity::<Pawn>().sample::<Transform>();
+            plan.entity::<Crate>().sample::<Transform>();
             plan.predict::<Pawn, Motor>(walk, pose);
         }
         fn replica(start: &mut Start, _: PeerId) -> Result<Self> {
-            Ok(Self { world: start.world() })
+            Ok(Self { world: start.world(), moving: 0 })
         }
         fn input(&self, _: PeerId, c: &Controls) -> i8 {
             i8::from(c.held("right")) - i8::from(c.held("left"))
@@ -144,6 +162,42 @@ mod measure {
         );
         room.check()
     }
+    /// A square of crates around the players, one in every metre.
+    fn crates(roots: usize, moving: u32) -> Result {
+        let mut host = Play::<Room>::new(7)?;
+        let game = host.game_mut();
+        game.moving = moving;
+        let side = (roots as f64).sqrt().ceil();
+        for i in 0..roots.saturating_sub(PLAYERS) {
+            let at = vec3((i as f64 % side) - side / 2., 0., (i as f64 / side).floor() - side / 2.);
+            let entity = game.world.spawn_unnamed();
+            game.world.with(entity, Crate).with(entity, Transform::at(at));
+        }
+        let mut room = NetPlay::<Room>::from_play(host, PLAYERS, Network::default())?;
+        room.step(120)?;
+        let traffic = |room: &NetPlay<Room>| room.stats(2).map(|s| s.to_guest.bytes + s.reliable_to_guest);
+        let before = traffic(&room)?;
+        let mut costs = Vec::new();
+        for _ in 0..1200 {
+            room.step(1)?;
+            costs.push(room.host_time().as_nanos());
+        }
+        let bytes = (traffic(&room)? - before) / 20;
+        report(&format!("the host with {roots} roots, {moving} of them moving, and {} guests", PLAYERS - 1), costs);
+        let stats = room.stats(2)?;
+        println!("{bytes} B/s to each guest, {} roots left out, {} waiting", stats.left_out, stats.waiting_roots);
+        room.leave(PLAYERS as PeerId)?;
+        let start = Instant::now();
+        let late = room.join(Network::default())?;
+        println!("a join takes {:.2} ms", start.elapsed().as_secs_f64() * 1000.);
+        let mut ticks = 0;
+        while ticks == 0 || room.stats(late)?.waiting_roots > 0 {
+            room.step(1)?;
+            ticks += 1;
+        }
+        println!("and {ticks} ticks until it has every root that it may see");
+        Ok(())
+    }
     macro_rules! query {
         ($p:ident,$t:ident,$c:ident,$col:ident,$shape:ident,$floor:expr,$size:expr,$start:expr,$right:expr) => {{
             let mut world = World::new();
@@ -175,6 +229,16 @@ mod measure {
     }
 
     pub fn run() -> Result {
+        let words: Vec<_> = std::env::args().skip(1).collect();
+        if words.first().is_some_and(|word| word == "--roots") {
+            let number = |i: usize, usual: u32| words.get(i).map_or(Some(usual), |word| word.parse().ok());
+            let Some((roots, moving)) = number(1, 1024).zip(number(2, 400)) else {
+                return Err(
+                    Fault::new("cannot read the numbers behind `--roots`").fix("say for example `--roots 1024 400`")
+                );
+            };
+            return crates(roots as usize, moving);
+        }
         room(0.)?;
         room(0.05)?;
         query!(
