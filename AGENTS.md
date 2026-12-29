@@ -49,14 +49,16 @@ descriptive filename. Keep earlier reports for comparison.
 
 ## Before a merge
 
-Push the branch and open the pull request. GitHub checks it joined with `main`, on its own computers and at no cost,
-so run no full check here. Wait with `gh pr checks --watch --fail-fast` in the background. Merge when `passed` is green,
-also if `main` has moved meanwhile. After a failure read `gh run view --log-failed`, run that one test here and push the
-repair. Add no further checks, and write no script around it.
+Push the branch and open the pull request. GitHub checks it on its own computers and at no cost, so run no full check
+here. Wait with `gh pr checks --watch --fail-fast` in the background. When `passed` is green, `gh pr merge` puts it into
+the merge queue. The queue checks it again together with `main` and those before it, and merges it. So you need no
+rebase unless there is a conflict. After a failure read `gh run view --log-failed`, run that one test here, push the
+repair and put it into the queue again. Add no further checks, and write no script around it.
 
-[The checks](.github/workflows/ci.yml) are the format, clippy for Linux and Windows, and the tests on Linux with
-pictures from lavapipe. A merge queue and `main` add the tests on Windows that need no card. The tests of `cli`, `kits`
-and the recipes run when a pull request changes them, and always on `main`.
+[The checks](.github/workflows/ci.yml) run what your files reach, as [the gate](crates/gate) works it out: a report only
+the format, a document its examples, a crate the tests of those that use it and clippy for Linux and Windows. The tests
+run on Linux with pictures from lavapipe. The queue and `main` add those on Windows that need no card. The tests of
+`cli`, `kits` and the recipes run when a pull request changes them, and on `main` after each change of code.
 [Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, a
 game from every start, and what needs no card on a Mac. So a mistake can reach `main` and show later. Then repair it in
 a new pull request, before other work. No Mac there draws, so look at pictures on a real one when you change `gpu` or
@@ -82,7 +84,8 @@ The version of Rust is pinned in `rust-toolchain.toml`. Keep a crate README belo
 - The title becomes the subject of that commit, so write it as a conventional commit: `feat: add water`,
   `fix(audio): stop the click at the end of a loop`. Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`,
   `build`, `chore`. Lower case after the colon, no full stop. The description becomes the body.
-- Merge with `gh pr merge --squash`, and give the noreply address of the account with `--author-email`.
+- Merge with `gh pr merge` and no other option. The queue squashes, with the noreply address if the account keeps its
+  address private in its settings. Do not go around the queue.
 
 ## Change something for a game
 
