@@ -9,12 +9,19 @@ use std::sync::{OnceLock, Weak};
 
 const PER_GRID: usize = 32;
 const TOUCHES: f64 = 0.002;
+const FULL_BOUNCES: usize = 256;
 const FULL: usize = 1000;
 const DIRTY: u32 = u32::from_le_bytes([0, 0, 0, 127]);
 
 pub(in crate::renderer::probes) fn rays(count: usize) -> u32 {
     let side = if count > FULL { SIDE / 2 } else { SIDE };
     6 * side * side
+}
+
+/// Only the three later bounces can take every other ray. Keep all the
+/// rays when there are few points or the primary rays are already sparse.
+pub(in crate::renderer::probes) fn bounce_rays(count: usize) -> u32 {
+    if count > FULL_BOUNCES && count <= FULL { rays(count) / 2 } else { rays(count) }
 }
 
 /// For each grid choose the closest boxes to its center. Stable keys also break ties between coincident faces.
@@ -298,7 +305,12 @@ impl State {
         let plan = &bake.plan;
         let set = bake.set.as_ref().expect("drawn before lighting");
         let [width, height] = plan.size();
-        let mut jobs = [0, 1, 2].map(|kind| Job { kind, ..Default::default() }).to_vec();
+        let mut jobs = [0, 1, 2]
+            .map(|kind| {
+                let first = if kind == 0 { rays(plan.count) } else { bounce_rays(plan.count) };
+                Job { kind, first, ..Default::default() }
+            })
+            .to_vec();
         let (masks, words) = masks(plan, &mut jobs);
         let room = Room { sums: 3 * plan.count, found: ((width * height) as usize).max(words), ..Default::default() };
         let mut run = Run::new(gpu, tools, set, &bake.places, room);
@@ -702,7 +714,8 @@ mod tests {
 
     #[test]
     fn large_grids_use_one_ray_of_four_and_all_sources_are_batched_once() {
-        assert_eq!((rays(1000), rays(1001)), (1536, 384));
+        assert_eq!([256, 257, 1000, 1001].map(rays), [1536, 1536, 1536, 384]);
+        assert_eq!([256, 257, 1000, 1001].map(bounce_rays), [1536, 768, 768, 384]);
         let sources: Vec<_> = [SKY, SUN, SUN].into_iter().chain([LAMP; 64]).map(|kind| vec![kind]).collect();
         let groups: Vec<_> = batches(&sources).map(|(first, group)| (first, group.len())).collect();
         assert_eq!(groups, [(0, 2), (2, 32), (34, 32), (66, 1)]);

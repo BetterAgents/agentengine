@@ -136,8 +136,19 @@ three compute pipelines. A view with no boxes uses the ordinary baked light.
 
 Up to 64 boxes fit. Each must reach a grid. Each grid uses the 32 boxes nearest its center, measured to the
 closest point on the box, with ties broken by key. On a change of boxes, lamp, sky or color the card works
-out the light in that picture. Up to 1000 probes it uses 1536 rays per probe. Beyond that it uses one ray
-of each square of four. A probe covered by a moving box takes no part until the box clears it.
+out the light in that picture. A probe covered by a moving box takes no part until the box clears it.
+
+The total number of probes across all grids in this view sets the work per point.
+
+| Points | Visibility and first light | Each of the three later bounces |
+| --- | --- | --- |
+| 1 to 256 | 1536 rays | 1536 rays |
+| 257 to 1000 | 1536 rays | 768 rays |
+| 1001 to 8192 | 384 rays | 384 rays |
+
+Each face starts with 16 by 16 directions. The 768-ray pattern takes a fixed checkerboard on every face.
+At 384 rays each axis uses positions 0, 2, 4, 6, 9, 11, 13 and 15. The other three depths in a square
+keep the still scene unless a nearer box shortens them. The pattern never changes with the camera or time.
 
 The still scene is drawn once, also when restoring the surfaces from a file. A nearer moving box replaces
 the hit on a ray, including its color, normal and distance. It emits no light. The box also stops light on
@@ -146,8 +157,9 @@ resolution a part can use just one side of the cell when it supplies at least 95
 Cells the box left get their original masks back. The card adds all the sources in their current colors
 and throws that light three more times. The file keeps only the still scene.
 
-Use `shot --overlay blockers` to check the fit. `call drawn` gives the box count, number of updates and rays
-in the last picture. When the latest finished picture has timings for these passes, `blockers.latest_gpu_ms`
+Use `shot --overlay blockers` to check the fit. `call drawn` gives the box count and number of updates.
+`rays_per_probe` counts the direct rays and `bounce_rays_per_probe` counts each later bounce.
+`rays` gives the total direct ray budget for this picture, zero when the light stayed the same. When the latest finished picture has timings for these passes, `blockers.latest_gpu_ms`
 adds up `measure blockers`, `sort blockers`, `light blockers` and `bounce blockers` across its views.
 `Renderer::probe_stats` gives the counts without waiting. `Renderer::probes` reads the individual live
 values after submission. Only an overlay that needs those values before submission should turn on

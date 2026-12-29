@@ -159,7 +159,9 @@ What stands still throws light and stops it: meshes, terrain, lamps, the sun and
   `color`. Keep its path in the grids. `shot --overlay blockers` shows the boxes. See `recipes light-through-doors`.
   The panel and its children stay out of the still bake. With `movable` alone the light goes straight through.
   Each change to a box or lamp updates the light in that picture. Up to 64 boxes fit, the nearest 32 per grid.
-  Above 1000 points the update uses 384 rays per point. Otherwise it uses 1536. See `call drawn` for the counts.
+  Through 256 points each uses 1536 rays. From 257 to 1000 each uses 1536 for visibility and direct light
+  and 768 on each of three later bounces. Above 1000 each uses 384 throughout. Count all grids together.
+  See `call drawn` for the counts.
 - Changing a still wall works the whole bake out again. The next time it comes back the stored one is ready.
 - Outdoor bounce takes account of trunks and leaf cover. Glass, water, grass, figures and moving bodies let light
   through.

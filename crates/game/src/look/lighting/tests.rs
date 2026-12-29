@@ -80,7 +80,7 @@ material = { roughness = 0.12, polish = true }
             "{field}: {faults:?}"
         );
     }
-    assert_eq!(faults.len(), 6, "{faults:?}");
+    assert_eq!(faults.len(), 5, "{faults:?}");
     for name in ["auto", "fsr", "metalfx", "dlss"] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
         assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");

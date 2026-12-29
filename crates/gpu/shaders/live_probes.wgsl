@@ -257,9 +257,14 @@ fn live_light(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_ind
     var sum: ProbeLight;
     var all = 0.0;
     if is_home(number) {
-        for (var i = own; i < lighting.rays; i += GROUP) {
-            let way = ray_direction(direction_of(i));
-            let word = clipped[number * lighting.rays + i];
+        // The first three jobs carry their ray count in first. Only the
+        // later bounces of a medium-sized view use a checkerboard.
+        let count = job.first;
+        let sparse = count < lighting.rays;
+        for (var i = own; i < count; i += GROUP) {
+            let j = select(i, 2u * i + (1u - (i / 8u & 1u)), sparse);
+            let way = ray_direction(direction_of(j));
+            let word = clipped[number * lighting.rays + j];
             let r = Ray(way.xyz, way.w, abs(word.w), word);
             let to = normalize(r.to);
             var light = vec3f(0.0);

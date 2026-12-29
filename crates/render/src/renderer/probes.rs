@@ -585,8 +585,10 @@ pub struct ProbeReport {
     pub inside: usize,
     /// Moving boxes in this view. Each grid uses the nearest 32.
     pub blockers: usize,
-    /// Rays per point on a live update, or zero when no boxes move the light.
+    /// Rays per point for visibility and direct light, or zero without moving boxes.
     pub rays: u32,
+    /// Rays per point on each of the three later bounces.
+    pub bounce_rays: u32,
     /// Live updates since the start, and whether this picture needed one.
     pub updates: u64,
     pub changed: bool,
@@ -869,6 +871,7 @@ impl Baker {
             inside: places.iter().filter(|&&place| place == NOWHERE).count(),
             blockers: live.map_or(0, |live| live.boxes.len()),
             rays: live.map_or(0, |_| live::rays(bake.plan.count)),
+            bounce_rays: live.map_or(0, |_| live::bounce_rays(bake.plan.count)),
             updates: self.live_updates,
             changed: self.live_changed,
             seconds: bake.seconds,

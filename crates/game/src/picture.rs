@@ -1591,6 +1591,7 @@ impl Painter {
                     value["blockers"] = json!({
                         "boxes":report.blockers, "per_grid":report.blockers.min(32), "updates":report.updates,
                         "changed":report.changed, "rays_per_probe":report.rays,
+                        "bounce_rays_per_probe":report.bounce_rays,
                         "rays":if report.changed { report.points * report.rays as usize } else { 0 },
                     });
                     if let Some(ms) = probes::blockers::cost(self.latest()) {
