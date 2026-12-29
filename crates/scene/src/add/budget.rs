@@ -127,6 +127,10 @@ impl Copies {
         Self { left, ..Self::default() }
     }
 
+    pub(crate) fn room(&self, template: &str) -> usize {
+        self.left.saturating_add(self.templates.get(template).copied().unwrap_or_default())
+    }
+
     pub(crate) fn reserve(&mut self, template: &str, total: usize) -> bool {
         let known = self.templates.get_mut(template);
         let old = known.as_deref().copied().unwrap_or_default();
