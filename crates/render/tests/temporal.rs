@@ -1,5 +1,5 @@
 //! Reconstruction in the ordinary render graph, on a headless device.
-use agentengine_core::{Color, Result, Vec3};
+use agentengine_core::{Basis, Color, Result, Transform3D, Vec3};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
     library::{Glass, Grade, Unshaded, cuboid},
@@ -257,5 +257,76 @@ fn motion_overlay_maps_display_pixel_centers_to_scene_texels() -> Result<()> {
         }
     }
     assert_eq!(enlarged.last_chunk::<4>(), Some(&[184, 184, 184, 255]));
+    Ok(())
+}
+
+/// A wall that leans to both sides, so that the depth of a pixel tells which point it shows. Everything else follows
+/// from the camera with a pencil.
+#[test]
+fn every_pixel_tells_where_its_point_is_and_where_it_was() -> Result<()> {
+    const SMALL: [u32; 2] = [96, 54];
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut r = Renderer::new(&gpu, "no folder", Quality { size: SMALL, samples: 1, ..Default::default() })?;
+    let mut v = view([192, 108], Color::BLACK)?;
+    v.projection = Projection::Perspective { fov_y: 50. };
+    let mut scene = Scene::new();
+    let wall = Transform3D::new(Basis::from_euler(Vec3::new(0.5, 0.7, 0.)), Vec3::new(0.3, -0.2, -4.));
+    let id = scene.add(Node::from(cuboid(Vec3::new(60., 60., 0.001))?).material(Material::new(Unshaded::default())));
+    scene[id].transform = wall * Transform3D::new(Basis::IDENTITY, Vec3::new(0., 0., -0.0005));
+    let half = (25f64).to_radians().tan();
+    let slope = [half * 16. / 9., half];
+    let (n, f) = (v.near, v.far);
+    let shown = |camera: Transform3D, point: Vec3| {
+        let seen = camera.affine_inverse() * point;
+        let [x, y, z] = seen.to_array().map(f64::from);
+        ([0.5 - 0.5 * x / (z * slope[0]), 0.5 + 0.5 * y / (z * slope[1])], -z)
+    };
+    // Still first, then to the side, forwards and turning.
+    let way = [[0.; 4], [0.; 4], [0.05, 0., 0., 0.], [0.05, 0.03, -0.2, 0.], [0.02, 0.05, -0.25, 0.02]];
+    let camera = way.map(|[x, y, z, turn]| {
+        Transform3D::new(Basis::from_euler(Vec3::new(0.3 * turn, turn, 0.)), Vec3::new(x, y, z))
+    });
+    let mut farthest = [0f64; 2];
+    let mut other = f64::MAX;
+    for (i, now) in camera.into_iter().enumerate() {
+        v.camera = now.into();
+        r.draw(&gpu, &mut graph, &scene, &v)?;
+        r.recorded_motion().unwrap().presented();
+        let report = r.motion_report().unwrap();
+        assert_eq!((report.index, report.reset), (i as u32, i == 0));
+        assert!(report.jitter.iter().any(|v| *v != 0.));
+        let mut turned = 0f64;
+        for [x, y] in [[9, 7], [48, 27], [85, 11], [20, 45], [77, 40]] {
+            let pixel = r.motion_pixel(&gpu, [x, y])?;
+            // The point that the middle of this pixel shows, and its depth.
+            let point = |sign: f64| {
+                let [u, v] = [(x, 0), (y, 1)].map(|(p, i): (u32, usize)| {
+                    (f64::from(p) + 0.5 - sign * f64::from(report.jitter[i])) / f64::from(SMALL[i])
+                });
+                let ray = Vec3::new(((2. * u - 1.) * slope[0]) as f32, ((1. - 2. * v) * slope[1]) as f32, -1.);
+                let ray = now.basis * ray;
+                let normal = wall.basis * Vec3::BACK;
+                let point = now.origin + ray * (normal.dot(wall.origin - now.origin) / normal.dot(ray));
+                let (_, far) = shown(now, point);
+                (point, (n * f / far - n) / (f - n), [u, v])
+            };
+            let (at, depth, uv) = point(1.);
+            farthest[0] = farthest[0].max((f64::from(pixel.depth) / depth - 1.).abs());
+            turned = turned.max((point(-1.).1 / depth - 1.).abs());
+            if i > 0 {
+                let (before, _) = shown(camera[i - 1], at);
+                for axis in 0..2 {
+                    let moved = (uv[axis] - before[axis]) * f64::from(SMALL[axis]);
+                    farthest[1] = farthest[1].max((f64::from(pixel.pixels[axis]) - moved).abs());
+                }
+            }
+            assert_eq!(pixel.reactive, f32::from(i == 0));
+        }
+        other = other.min(turned);
+    }
+    println!("depth {} and vectors {} from the truth, another jitter {other}", farthest[0], farthest[1]);
+    assert!(farthest[0] < 1e-4 && other > 1e-3, "{farthest:?} {other}");
+    assert!(farthest[1] < 0.02, "{farthest:?} pixels");
     Ok(())
 }
