@@ -46,10 +46,10 @@ fn both_give_the_same_states_and_recordings() {
 fn the_fuel_ends_at_another_tick_and_a_recording_does_not_mind() {
     let work = "local.get $size drop global.get $n i32.const 2000 i32.add global.set $n i32.const 0 local.set $size
         loop local.get $size i32.const 1 i32.add local.tee $size global.get $n i32.lt_u br_if 0 end REPLY0";
-    let wasm = guest("", work, "REPLY0", &[packed(json!([[["write", "score", 5]], null]))]);
+    let wasm = guest("", work, "unreachable", &[packed(json!([[["write", "score", 5]], null]))]);
     let ends = [&Wasmi as &dyn Sandbox, &Wasmtime].map(|sandbox| {
         let root = folder();
-        install(root.path(), "lamps", WANTS, &wasm);
+        install(root.path(), "lamps", "does = ['write:score']", &wasm);
         let mut play = on(&root, sandbox);
         let mut last = 0;
         while play.log().is_empty() && last < 2000 {
@@ -57,7 +57,8 @@ fn the_fuel_ends_at_another_tick_and_a_recording_does_not_mind() {
             play.step(1);
             last += 1;
         }
-        assert!(told(&play).contains("mod `lamps`: "), "{}", told(&play));
+        let log = told(&play);
+        assert!(log.contains("mod `lamps`: ") && log.contains("fuel"), "{log}");
         play.check().unwrap();
         last
     });

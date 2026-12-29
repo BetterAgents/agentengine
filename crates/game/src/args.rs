@@ -420,10 +420,3 @@ fn mods_for_one_run_are_named() {
     assert!(parse("--with-mods").unwrap_err().cause.contains("needs the names of mods"));
     assert!(parse("--with-mods fog --export dist").unwrap_err().cause.contains("`--export`"));
 }
-
-#[test]
-#[cfg(feature = "packaged")]
-fn a_program_for_players_takes_no_mods_from_its_command_line() {
-    let fault = Args::parse(["--with-mods".to_owned(), "fog".to_owned()]).unwrap_err();
-    assert!(fault.cause.contains("only the player") && !fault.fix.is_empty(), "{fault}");
-}

@@ -2,6 +2,7 @@
 #[cfg(all(feature = "mods", feature = "packaged"))]
 mod packaged {
     use agentengine_assets::{Assets, Root, cook};
+    use agentengine_game::Args;
     use agentengine_game::mods::{Choice, Consent, Listed, Selection};
     use agentengine_game::prelude::*;
     use std::cell::RefCell;
@@ -26,6 +27,12 @@ mod packaged {
         fn step(&mut self, _: &mut Step<String>) {
             self.count += 1;
         }
+    }
+
+    #[test]
+    fn a_program_for_players_takes_no_mods_from_its_command_line() {
+        let fault = Args::parse(["--with-mods".to_owned(), "fog".to_owned()]).unwrap_err();
+        assert!(fault.cause.contains("only the player") && !fault.fix.is_empty(), "{fault}");
     }
 
     #[test]

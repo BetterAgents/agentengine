@@ -4,7 +4,7 @@
 //! the right is for what stands before it and for everything below that.
 use super::manifest::Code;
 use crate::Mods;
-use crate::any::{AnyGame, GameKind};
+use crate::any::AnyGame;
 use crate::base::Base;
 use agentengine_core::{Fault, Result, closest};
 use agentengine_mods::Act;
@@ -441,7 +441,7 @@ fn among_fields(fields: &[FieldShape], shapes: &Shapes, keys: &[&str], unsaved: 
 
 /// Whether the game asks this with the type that `answers` in its settings says. Whoever writes a mod knows only that one.
 #[cfg(not(feature = "packaged"))]
-pub(crate) fn check_question<T: Reflect>(name: &str, kind: GameKind) -> Option<Fault> {
+pub(crate) fn check_question<T: Reflect>(name: &str, kind: crate::any::GameKind) -> Option<Fault> {
     use std::any::{TypeId, type_name};
     use std::cell::RefCell;
     use std::collections::{BTreeSet, HashMap};
