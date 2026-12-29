@@ -181,6 +181,11 @@ fn start<G: Game>(
     let mut session = guard(|| Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player))
         .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
     (session.files.prepare, session.files.made) = (prepare, made);
+    #[cfg(not(feature = "packaged"))]
+    if let Some(at) = args.echo_at {
+        println!("{}", crate::sound::echo::measure(&mut session, at, args.bake.as_deref(), args.ticks)?);
+        return Ok(true);
+    }
     session.talk();
     if let Some(root) = root {
         session.write_to(root);
@@ -898,6 +903,8 @@ impl<G: Game> Screen<G> {
     fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
         let host = &mut self.host;
         let waits = host.session.settings.pauses && !host.session.controls.focused();
+        // What spoken lines keep time with.
+        let mut lines = 1.;
         if let Some(live) = &mut self.live {
             for _ in 0..self.clock.advance(elapsed).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
@@ -906,18 +913,21 @@ impl<G: Game> Screen<G> {
                 live.step(host)?;
             }
         } else if self.proof.is_some() {
+            lines = 0.;
             // The same picture all the time, whenever somebody looks.
             while self.end.is_some_and(|end| host.session.tick.0 < end) && host.session.broken.is_none() {
                 host.step();
             }
         } else if held || waits {
             // This time is not caught up, and the picture is the last tick and not one between two.
+            lines = 0.;
             self.clock = Clock::default();
             if std::mem::take(&mut self.once) {
                 host.step();
             }
         } else {
             let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session.state.game);
+            lines = speed as f32;
             for _ in 0..self.clock.advance(elapsed.mul_f64(speed)).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
@@ -936,6 +946,7 @@ impl<G: Game> Screen<G> {
         let (mut sounds, stingers) = (std::mem::take(&mut session.sounds), std::mem::take(&mut session.stingers));
         sounds.extend(self.host.menu.sounds.drain(..).map(|sound| Cue::plain(sound, library)));
         if let Some(speaker) = &mut self.speaker {
+            speaker.pace(if session.broken.is_some() { 0. } else { lines });
             session.heard_from(self.host.ear, |around| speaker.play(sounds, around, library));
             speaker.music(session.now.tune.as_ref(), stingers, library);
         }

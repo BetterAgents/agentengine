@@ -5,14 +5,16 @@ use super::names::{Turns, find, is_own, lasting};
 use super::rays::Rays;
 use super::response::{self, Model};
 use super::score::{Score, Tune, VOLUME};
-use super::space::{Around, Whose};
+use super::space::{Answer, Around, Box3, Whose};
+use super::trace::{Info, Survey, Target, survey};
 use super::ways::{Paths, Shared};
-use super::{Ear, Hearing, Music, Room, SoundSource};
-use crate::game::{Place, Sound};
+use super::{Ear, EchoMode, Hearing, Music, Room, SoundSource};
+use crate::game::{Place, Sound, Told};
 use crate::inspect::round;
 use crate::library::Library;
+use crate::speak::speakers;
 use agentengine_audio::ROOMS;
-use agentengine_core::{Fault, Tick, Vec2};
+use agentengine_core::{Fault, Tick, Vec2, Vec3};
 use agentengine_reflect::{Value, json};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::cell::{Cell, OnceCell, Ref, RefCell};
@@ -63,6 +65,34 @@ pub fn source(world: &World, entity: Entity, source: &SoundSource) -> Sound {
 /// Shared by inspection, queued sounds and the loudspeaker. The mixer only gets the value.
 pub(super) type Following = Rc<Cell<Place>>;
 
+/// The voice of a spoken line. It can wait several ticks for its first picture.
+#[derive(Debug)]
+pub(super) struct Line {
+    file: String,
+    began: u64,
+    /// The end of the recording, as long as nobody cuts it short.
+    until: u64,
+    place: Following,
+    /// In ticks. None once nobody says it any more.
+    age: Cell<Option<u64>>,
+    /// It has ended before its time.
+    cut: Cell<bool>,
+}
+
+impl Line {
+    /// Whether nobody says it any more: it is over, was hushed or replaced, or the state is another one.
+    pub fn ended(&self) -> bool {
+        self.age.get().is_none()
+    }
+    /// Whether the voice has to stop. One that has come to its end finishes the last samples by itself.
+    pub fn cut(&self) -> bool {
+        self.cut.get()
+    }
+    pub fn offset(&self) -> Option<f64> {
+        self.age.get().map(|age| age as f64 / f64::from(Tick::RATE))
+    }
+}
+
 fn follow(world: Option<&World>, entity: Entity, place: &Weak<Cell<Place>>) -> bool {
     let Some(place) = place.upgrade() else { return false };
     let Some(world) = world.filter(|world| world.contains(entity)) else { return false };
@@ -77,13 +107,24 @@ pub struct Cue {
     /// Which of its files it is this time, or its name.
     pub file: String,
     pub(super) following: Option<Following>,
+    /// Not for a line: its voice gets one when it begins, and until then the line itself tells whether it is current.
     pub(super) flight: Option<Flight>,
+    /// Shared with the loudspeaker, never sent to the mixer.
+    pub(super) line: Option<Rc<Line>>,
 }
 impl Cue {
     /// One of the interface.
     pub fn plain(sound: Sound, library: &Library) -> Self {
         let file = lasting(&sound.name, None, library);
-        Self { sound, file, following: None, flight: None }
+        Self { sound, file, following: None, flight: None, line: None }
+    }
+
+    /// Whether it is the voice of a spoken line. Everybody has one at most, and it may wait but never get lost.
+    pub(crate) fn is_line(&self) -> bool {
+        self.line.is_some()
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.line.as_ref().is_none_or(|line| !line.ended())
     }
 }
 
@@ -110,10 +151,12 @@ pub struct Now {
     /// Graph validation and on-demand answers without a speaker. An inspector
     /// must never advance live probes or snap a voice to the end of its glide.
     preview: Shared,
-    /// Created only for rooms that need to distinguish two worlds with the same entity numbers.
+    /// Another one for each world and each cut of the ear. What the rooms have heard before it is gone.
     room_world: OnceCell<Rc<()>>,
     /// The rooms and names of the responses that the mixer has taken into its slots. `None` without a speaker.
     responses: RefCell<Option<[Option<Playing>; ROOMS]>>,
+    /// How much is heard of each slot that has the echo of the scene. `None` without a speaker.
+    pub(super) echoes: RefCell<Option<[Option<(f32, Info)>; ROOMS]>>,
     /// Only while the scene asks for motion or the time sound takes.
     pub motion: Option<Box<Motion>>,
     /// Every sound on its way holds this weakly. Another world drops it.
@@ -129,6 +172,8 @@ pub struct Now {
     recent: VecDeque<(Tick, String, Cue)>,
     /// One place per moving entity, only while somebody can still hear it.
     followers: BTreeMap<Entity, Weak<Cell<Place>>>,
+    /// The spoken line of each entity whose voice has begun, also when nobody listens.
+    lines: BTreeMap<Entity, Rc<Line>>,
     turns: Turns,
     /// What the scene wants to be played, or else the code.
     pub tune: Option<Tune>,
@@ -193,7 +238,69 @@ impl Now {
         self.followers.clear();
         self.room_world = OnceCell::new();
         *self.responses.get_mut() = None;
+        *self.echoes.get_mut() = None;
         self.forget_paths();
+    }
+
+    /// After a tick: a cut of the ear or its camera ends the echo, but no sound that is on its way.
+    pub(crate) fn follow_cuts(&mut self, world: &World, hearing: Option<Hearing>, told: &Told) {
+        if super::motion::cuts_ear(world, hearing.and_then(|hearing| hearing.ear), told) {
+            self.room_world = OnceCell::new();
+        }
+    }
+
+    /// After a jump to another moment the same line begins again at another place in its recording.
+    pub(crate) fn end_lines(&mut self) {
+        for line in std::mem::take(&mut self.lines).into_values() {
+            line.age.set(None);
+            line.cut.set(true);
+        }
+    }
+
+    /// Let the voices follow what the world says is spoken, after a tick, a load, a rewind or a picture of a guest. One
+    /// that nobody says any more ends, and one that does not play yet begins as far in as it is.
+    pub(crate) fn speak(&mut self, world: Option<&World>, tick: Tick, told: &mut Vec<Value>) -> Vec<Cue> {
+        self.pass(world, tick);
+        let Some(world) = world else {
+            self.end_lines();
+            return Vec::new();
+        };
+        let mut new: BTreeMap<_, _> = speakers(world, tick).collect();
+        self.lines.retain(|who, line| {
+            let goes_on = new.get(who).is_some_and(|now| now.began == line.began && now.line == line.file);
+            line.age.set(goes_on.then(|| tick.0 - line.began));
+            if goes_on {
+                new.remove(who);
+                // A cut has forgotten who moves, but here the speaker is still the same.
+                self.followers.entry(*who).or_insert_with(|| Rc::downgrade(&line.place));
+            } else {
+                line.cut.set(tick.0 < line.until);
+            }
+            goes_on
+        });
+        let mut cues = Vec::with_capacity(new.len());
+        for (who, now) in new {
+            let age = tick.0 - now.began;
+            let sound = Sound {
+                by: Some(who),
+                speech: true,
+                follows: true,
+                // Multiplication by a rounded tick length can seek one sample early, even at exactly the end.
+                from: age as f64 / f64::from(Tick::RATE),
+                ..Sound::new(&now.line, Place::Everywhere)
+            };
+            let line = Rc::new(Line {
+                file: now.line.clone(),
+                began: now.began,
+                until: now.until,
+                place: self.following(world, who),
+                age: Cell::new(Some(age)),
+                cut: Cell::new(false),
+            });
+            self.lines.insert(who, line.clone());
+            cues.push(self.cue(Some(world), tick, (sound, now.line.clone()), Some(line), told));
+        }
+        cues
     }
 
     pub(crate) fn forget_paths(&mut self) {
@@ -210,8 +317,11 @@ impl Now {
                 .filter(|(_, sound)| sound.repeat && sound.plays())
                 .map(move |(entity, _)| (entity, place_of(world, entity)))
         });
-        let following =
-            self.recent.iter().filter_map(|(_, _, cue)| Some((cue.sound.by?, cue.following.as_ref()?.get())));
+        let following = self
+            .recent
+            .iter()
+            .filter(|(_, _, cue)| cue.current())
+            .filter_map(|(_, _, cue)| Some((cue.sound.by?, cue.following.as_ref()?.get())));
         loops.chain(following)
     }
 
@@ -263,7 +373,8 @@ impl Now {
         self.playing = world.map(playing).unwrap_or_default();
     }
 
-    /// After each tick. Returns what begins, with the sounds of entities that are new, and what the log should tell.
+    /// After each tick. Returns what begins, spoken lines first, with the sounds of entities that are new, and what the log
+    /// should tell.
     pub fn hear(
         &mut self,
         world: Option<&World>,
@@ -317,6 +428,19 @@ impl Now {
             self.playing = now;
         }
         self.runs = true;
+        let mut cues = self.speak(world, tick, &mut told);
+        for sound in sounds {
+            let file = self.turns.next(&sound.name, library);
+            if sound.from > 0. && duration(&file, library).is_some_and(|end| sound.from >= end) {
+                continue;
+            }
+            cues.push(self.cue(world, tick, (sound, file), None, &mut told));
+        }
+        (cues, told)
+    }
+
+    /// Forget what has long begun, and move what follows somebody.
+    fn pass(&mut self, world: Option<&World>, tick: Tick) {
         if let Some(motion) = self.motion.as_deref() {
             // One that is late is still to come when its time in the list would be over.
             self.recent.retain(|(at, _, cue)| {
@@ -332,38 +456,41 @@ impl Now {
         if !self.followers.is_empty() {
             self.followers.retain(|entity, place| follow(world, *entity, place));
         }
-        let mut cues = Vec::with_capacity(sounds.len());
-        for mut sound in sounds {
-            let file = self.turns.next(&sound.name, library);
-            if sound.from > 0. && duration(&file, library).is_some_and(|end| sound.from >= end) {
-                continue;
-            }
-            let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
-            let following = if sound.follows
-                && let Some((entity, world)) = by
-            {
-                let place = self.followers.get(&entity).and_then(Weak::upgrade).unwrap_or_else(|| {
-                    let place = Rc::new(Cell::new(place_of(world, entity)));
-                    self.followers.insert(entity, Rc::downgrade(&place));
-                    place
-                });
-                sound.place = place.get();
-                Some(place)
-            } else {
-                None
-            };
-            let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
-            let flight = self.motion.as_deref().filter(|m| m.delayed(&sound)).map(|_| self.flight());
-            let cue = Cue { file, sound, following, flight };
-            let mut event = event(&cue.sound, &by);
-            if cue.file != cue.sound.name {
-                event["file"] = cue.file.as_str().into();
-            }
-            told.push(event);
-            self.recent.push_back((tick, by, cue.clone()));
-            cues.push(cue);
+    }
+
+    /// The place that all sounds of an entity share while they follow it.
+    fn following(&mut self, world: &World, entity: Entity) -> Following {
+        self.followers.get(&entity).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let place = Rc::new(Cell::new(place_of(world, entity)));
+            self.followers.insert(entity, Rc::downgrade(&place));
+            place
+        })
+    }
+
+    fn cue(
+        &mut self,
+        world: Option<&World>,
+        tick: Tick,
+        (mut sound, file): (Sound, String),
+        line: Option<Rc<Line>>,
+        told: &mut Vec<Value>,
+    ) -> Cue {
+        let by = sound.by.zip(world).filter(|(entity, world)| world.contains(*entity));
+        let following = by.filter(|_| sound.follows).map(|(entity, world)| self.following(world, entity));
+        if let Some(place) = &following {
+            sound.place = place.get();
         }
-        (cues, told)
+        let by = by.map(|(entity, world)| world.label(entity)).unwrap_or_default();
+        let delayed = line.is_none() && self.motion.as_deref().is_some_and(|motion| motion.delayed(&sound));
+        let flight = delayed.then(|| self.flight());
+        let cue = Cue { file, sound, following, flight, line };
+        let mut event = event(&cue.sound, &by);
+        if cue.file != cue.sound.name {
+            event["file"] = cue.file.as_str().into();
+        }
+        told.push(event);
+        self.recent.push_back((tick, by, cue.clone()));
+        cue
     }
 
     /// Whether nothing has begun or ended, as in most ticks.
@@ -476,7 +603,7 @@ impl Now {
                 }
             }
             for (at, by, cue) in &self.recent {
-                if cue.flight.as_ref().is_some_and(Flight::cancelled) {
+                if !cue.current() || cue.flight.as_ref().is_some_and(Flight::cancelled) {
                     continue;
                 }
                 let when = ("ticks_ago", tick.0.saturating_sub(at.0).into());
@@ -596,6 +723,24 @@ impl Now {
         all.into_iter().map(|(_, entry)| entry).take(most).collect()
     }
 
+    /// Without a speaker: go on as one does in so many pictures. The sounds, the doors and the room share the
+    /// rays of a picture, so the first one does not know everything.
+    #[cfg(not(feature = "packaged"))]
+    pub(super) fn settle(&self, pictures: u32, around: &Around, tick: Tick, library: &Library) {
+        let mut measured = None;
+        for _ in 0..pictures {
+            if let Some(paths) = self.preview.borrow_mut().as_deref_mut() {
+                paths.current = false;
+            }
+            drop(self.list(around, tick, library, [1.; 4], 1));
+            if let Some(paths) = self.preview.borrow_mut().as_deref_mut() {
+                // As the speaker, which keeps the room in a picture that has no rays left for it.
+                measured = paths.measured.or(measured);
+                paths.measured = measured;
+            }
+        }
+    }
+
     /// Which response a room has, and what is heard of it. Without a speaker, what one would play.
     fn response(around: &Around, whose: Whose, library: &Library, told: &mut Value) {
         let Whose::Room(entity) = whose else { return };
@@ -654,7 +799,13 @@ impl Now {
             None
         };
         let Some((ear, _)) = paths.and_then(|p| p.head).or_else(|| around.head()) else { return Vec::new() };
-        let answers = around.answers_at(ear, &around.rooms(), measured.map(|measured| (0, measured)));
+        let rooms = around.rooms();
+        let mut answers = around.answers_at(ear, &rooms, measured.map(|measured| (0, measured)));
+        let mut scene = Vec::new();
+        if around.hearing().is_some_and(|hearing| hearing.echo == EchoMode::Scene) {
+            scene = Self::scene(&around, library, ear, &rooms, &mut answers, paths);
+            answers.retain(|answer| around.names_response(answer.whose));
+        }
         let told = answers.into_iter().map(|answer| {
             let name = match answer.whose {
                 Whose::Room(entity) => around.world.map(|world| world.label(entity)).unwrap_or_default(),
@@ -675,12 +826,66 @@ impl Now {
             }
             room
         });
+        told.chain(scene).collect()
+    }
+
+    /// What is heard of the scene itself. Without a speaker, what one would play after a moment.
+    fn scene(
+        around: &Around,
+        library: &Library,
+        ear: Vec3,
+        rooms: &[Box3],
+        answers: &mut Vec<Answer>,
+        paths: Option<&Paths>,
+    ) -> Vec<Value> {
+        let held = around.now.and_then(|now| *now.echoes.borrow());
+        let slots: Vec<_> = if let Some(slots) = held {
+            slots.into_iter().flatten().collect()
+        } else {
+            let metre = around.unit().unwrap_or_else(|| around.metre());
+            let targets = around.scene_targets(rooms, answers, paths, ear, metre);
+            let heard = |target: &Target| {
+                let heard = survey(around, library, target.at, false).ok();
+                let mut info = Info::new(target, heard.as_ref());
+                if let Some(heard) = heard.filter(Survey::audible) {
+                    (info.plays, info.length) = ("scene", heard.seconds);
+                }
+                (target.answer.part, info)
+            };
+            targets.iter().map(heard).collect()
+        };
+        let label = |id| around.world.map(|world| world.label(id)).unwrap_or_default();
+        let near = |x: f32| round(x.into(), 2);
+        let told = slots.into_iter().map(|(part, info)| {
+            let mut told = json!({
+                "room": match info.whose {
+                    Whose::Room(id) => label(id),
+                    Whose::Measured(_) => "measured".into(),
+                },
+                "part": near(part),
+                "plays": info.plays,
+                "seconds": near(info.decay[1]),
+                "decay": info.decay.map(near),
+                "size": info.size.map(|side| round(side.into(), 1)),
+                "open": near(info.open),
+            });
+            if info.length > 0. {
+                told["length"] = json!(near(info.length));
+            }
+            if info.limited {
+                told["limited"] = true.into();
+            }
+            if let Some(door) = info.via {
+                told["via"] = label(door).into();
+            }
+            told
+        });
         told.collect()
     }
 }
 
 /// Read the length of the selected take without making or decoding its samples.
-fn duration(file: &str, library: &Library) -> Option<f64> {
+pub(crate) fn duration(file: &str, library: &Library) -> Option<f64> {
     if is_own(file, library) {
         super::made::duration(file)
     } else {

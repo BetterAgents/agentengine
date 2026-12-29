@@ -22,6 +22,9 @@ pub const TOLD: [&str; 8] = ["speed", "grounded", "ahead", "side", "turning", "r
 
 pub struct Figures {
     pub library: animation::Library,
+    /// The first silent tick after each recording, also for a speaker without keys. Cleared on edits.
+    pub(crate) ends: BTreeMap<String, Option<u64>>,
+    faces: u64,
     models: BTreeSet<String>,
     graphs: BTreeSet<String>,
     pairs: BTreeSet<(String, String)>,
@@ -33,6 +36,8 @@ impl Default for Figures {
     fn default() -> Self {
         Self {
             library: animation::Library::with_mannequin(),
+            ends: BTreeMap::new(),
+            faces: 0,
             models: BTreeSet::from(["mannequin".into()]),
             graphs: BTreeSet::new(),
             pairs: BTreeSet::new(),
@@ -53,6 +58,16 @@ impl Figures {
             self.load(&animator.model, &animator.graph, library);
             self.pairs.insert((animator.model.clone(), animator.graph.clone()));
         }
+        // A saved line can outlive the graph that started it.
+        let version = world.version::<animation::Face>();
+        if self.faces != version {
+            self.faces = version;
+            for (_, face) in world.all::<animation::Face>() {
+                if let Some(saying) = &face.says {
+                    crate::speak::load(library, self, &saying.line);
+                }
+            }
+        }
     }
 
     /// Around the head of a model as it rests, with hair, horns and jaw. It does not change when somebody lifts an arm.
@@ -72,7 +87,9 @@ impl Figures {
             match library.find::<Model>(model) {
                 Ok((path, file)) => {
                     self.library.add(model, &file);
-                    self.clips(model, &path, library);
+                    for fault in self.clips(model, &path, library) {
+                        library.fault(fault);
+                    }
                 }
                 Err(fault) => library.fault(fault),
             }
@@ -89,11 +106,12 @@ impl Figures {
                     if let Err(faults) = self.library.add_graph(graph, &path, &text) {
                         faults.into_iter().for_each(|fault| library.fault(fault));
                     }
-                    self.shared(graph, &path, &text, library);
+                    for fault in self.shared(graph, &path, &text, library) {
+                        library.fault(fault);
+                    }
                     self.told(graph, &path, &text, library);
                     if self.library.graph(graph).is_some() {
                         crate::matching::load(library, &mut self.library, graph);
-                        crate::speak::load(library, &mut self.library, graph);
                     }
                 }
                 None => library.fault(
@@ -115,7 +133,7 @@ impl Figures {
     }
 
     /// The files that a graph names in `clips_from`. Each is read once, whoever plays its clips.
-    fn shared(&mut self, graph: &str, path: &str, text: &str, library: &Library) {
+    pub(crate) fn shared(&mut self, graph: &str, path: &str, text: &str, library: &Library) -> Vec<Fault> {
         let files = self.library.graph(graph).map(|graph| graph.clips_from.0.clone()).unwrap_or_default();
         let mut problems = Problems::default();
         for file in files.iter().filter(|file| !self.library.has_clips(file)).collect::<BTreeSet<_>>() {
@@ -128,7 +146,7 @@ impl Figures {
                 Err(fault) => problems.at("clips_from", format!("`{file}`: {}", fault.cause), fault.fix),
             }
         }
-        problems.faults(path, text).into_iter().for_each(|fault| library.fault(fault));
+        problems.faults(path, text)
     }
 
     /// A name with `"told"` that nobody tells would stay 0 for ever.
@@ -146,15 +164,17 @@ impl Figures {
     }
 
     /// `hero@run.glb` beside `hero.glb` has nothing but a movement for it.
-    fn clips(&mut self, model: &str, path: &str, library: &Library) {
+    pub(crate) fn clips(&mut self, model: &str, path: &str, library: &Library) -> Vec<Fault> {
+        let mut faults = Vec::new();
         let stem = path.rsplit_once('.').map_or(path, |(stem, _)| stem);
         for file in library.list(Kind::Model, &format!("{stem}@")) {
             let name = file[stem.len() + 1..].to_owned();
             let added = library.find::<Model>(&file).and_then(|(_, from)| self.library.add_clips(model, &name, &from));
             if let Err(fault) = added {
-                library.fault(if fault.file.is_empty() { fault.at(format!("assets/{file}"), 0) } else { fault });
+                faults.push(if fault.file.is_empty() { fault.at(format!("assets/{file}"), 0) } else { fault });
             }
         }
+        faults
     }
 }
 
