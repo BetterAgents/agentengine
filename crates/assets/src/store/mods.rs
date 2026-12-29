@@ -2,7 +2,7 @@
 //! Check the index, extents and total expanded size before decompressing even the first asset.
 use super::{MAGIC, Place, Store, hash, lock, manifest_text};
 use crate::figure::{Interpolation, Path as Property};
-use crate::{Asset, Assets, Codec, Entry, Kind, Manifest, Model, Numbers, Sound, Texture, blob};
+use crate::{Asset, Assets, Codec, Echo, Entry, Kind, Manifest, Model, Numbers, Sound, Texture, blob};
 use agentengine_core::{Fault, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -154,6 +154,7 @@ impl Assets {
             let frame = data.strip_prefix(b"ACB1").ok_or_else(|| bad("missing ACB1 header").at(path, 0))?;
             let size = zstd::bulk::Decompressor::upper_bound(frame)
                 .filter(|&n| (4..=LIMIT).contains(&n) && (entry.kind != Kind::Text || n <= TEXT + 8))
+                .filter(|&n| entry.kind != Kind::Echo || n <= Echo::MAX_BYTES)
                 .filter(|_| zstd::zstd_safe::find_frame_compressed_size(frame) == Ok(frame.len()))
                 .ok_or_else(|| bad("invalid or oversized compressed asset").at(path, 0))?;
             // An alias may be read as another scene or uploaded as another image.
@@ -257,7 +258,8 @@ fn validate_path(path: &str, kind: Kind) -> Result<()> {
         Kind::Text => matches!(ext, "toml" | "json" | "tmj" | "tsj" | "csv" | "txt"),
         Kind::Model => matches!(ext, "glb" | "gltf"),
         Kind::Numbers => matches!(ext, "npy" | "cube") || path.starts_with("heights/") && ext == "png",
-        Kind::Sound => matches!(ext, "wav" | "qoa" | "ogg"),
+        Kind::Echo => ext == "wav" && path.starts_with("echo/"),
+        Kind::Sound => matches!(ext, "qoa" | "ogg") || ext == "wav" && !path.starts_with("echo/"),
         Kind::Texture => {
             matches!(ext, "png" | "jpeg" | "jpg" | "webp" | "dds" | "atlas" | "array")
                 || path.split_once('#').is_some_and(|(model, image)| {
@@ -312,6 +314,13 @@ fn check_asset(
     size: usize,
     charge: &mut dyn FnMut(usize) -> Result<()>,
 ) -> Result<()> {
+    if entry.kind == Kind::Echo {
+        // Its decoder is strict for the files of a game too: one frame, at most six seconds and no value out of range.
+        return match Echo::decode(path, bytes)?.source {
+            crate::echo::Source::Recording(_) => Ok(()),
+            crate::echo::Source::Baked(_) => Err(bad("the echo of a room in a mod has to be a recording")),
+        };
+    }
     let mut frame = zstd::stream::read::Decoder::with_buffer(&bytes[4..])?;
     frame.window_log_max(27)?;
     let mut raw = Vec::new();
@@ -549,6 +558,12 @@ impl Assets {
                         .ok_or_else(|| bad("short DDS header"))
                 };
                 picture(word(16)?, word(12)?)
+            }
+            "wav" if path.starts_with("echo/") => {
+                if bytes.len() > crate::echo::MAX_WAV {
+                    return Err(bad("the recording of a room exceeds 16 MiB"));
+                }
+                Ok(Echo::MAX_BYTES)
             }
             "wav" | "qoa" | "ogg" => crate::sound::mod_size(ext, bytes),
             "glb" | "gltf" => crate::gltf::mod_size(path, bytes, &companion, size),
@@ -940,6 +955,37 @@ mod tests {
             Assets::from_mod_pack(bytes, &mut exact)?;
             assert_eq!(exact, 0);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn the_echo_of_a_room_is_a_short_recording_in_its_folder() -> Result<()> {
+        let wave = crate::echo::tests::mono(48_000, &[0, 16384, -8192, 4096]);
+        let data = crate::echo::cook("echo/hall.wav", &wave)?;
+        let layer = read(one("echo/hall.wav", Kind::Echo, &data))?;
+        assert_eq!(*layer.get::<Echo>("echo/hall.wav")?, Echo::decode("", &data)?);
+        for path in ["hall.wav", "echo/hall.echo", "echo/hall.ogg", "more/echo/hall.wav"] {
+            problem(one(path, Kind::Echo, &data));
+        }
+        let pcm = json!({"codec":"pcm16","rate":48000,"channels":1,"frames":2});
+        let pcm = blob::pack(&pcm, vec![0; 4])?;
+        read(one("hall.wav", Kind::Sound, &pcm))?;
+        problem(one("echo/hall.wav", Kind::Sound, &pcm));
+        problem(one("echo/hall.wav", Kind::Echo, &pcm));
+        let table = crate::echo::Table {
+            seconds: 0.25,
+            early: [[[0; 4]; 20]; 4],
+            late: [[0; 92]; 4],
+            from: [0; 3],
+            reflections: vec![crate::echo::Reflection { delay: 0.04, gain: [0.3; 4], from: [1., 0., 0.] }],
+        };
+        let baked = crate::echo::cook("echo/hall.echo", &table.encode()?)?;
+        assert!(problem(one("echo/hall.wav", Kind::Echo, &baked)).cause.contains("a recording"));
+        let long = blob::pack(&"Baked", vec![0; Echo::MAX_BYTES + 1])?;
+        assert!(problem(one("echo/hall.wav", Kind::Echo, &long)).cause.contains("oversized"));
+        let size = |n: usize| Assets::mod_source_size("echo/hall.wav", &vec![0; n], |_| None);
+        assert_eq!(size(16 << 20)?, Echo::MAX_BYTES);
+        assert!(size((16 << 20) + 1).unwrap_err().cause.contains("16 MiB"));
         Ok(())
     }
 

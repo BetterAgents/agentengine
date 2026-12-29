@@ -872,6 +872,43 @@ fn repairing_only_the_missing_stock_document_retries_a_rejected_edit() -> Result
 }
 
 #[test]
+fn a_mod_can_carry_the_echo_of_a_room() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let recording = |at: usize| {
+        let mut samples = vec![0; 4800];
+        (samples[0], samples[at]) = (16384, 8192);
+        crate::sound::wav(48_000, &samples)
+    };
+    write(root.path(), "assets/echo/stone.wav", recording(2400));
+    let plain = Play::<Sample>::in_folder(root.path(), 1, None)?.host.session.base().library.echo("stone")?;
+    let layer = install(root.path(), "hall", "");
+    write(&layer, "echo/stone.wav", recording(3000));
+    let dest = root.path().join("hall.mod");
+    pack(&layer, &dest)?;
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["hall"]))?;
+    let library = play.host.session.base().library.clone();
+    let first = library.echo("stone")?;
+    assert_ne!(first, plain);
+    let mut left = package::LIMIT;
+    let packed = package::from_bytes(fs::read(dest)?, &mut left)?;
+    assert_eq!(packed.assets.get::<agentengine_assets::Echo>("echo/stone.wav")?, first);
+    // The speaker asks again whenever the version is another one.
+    let version = library.version();
+    write(&layer, "echo/stone.wav", "partial");
+    assert!(play.host.session.reload_scenes().is_err());
+    assert_eq!((library.echo("stone")?, library.version()), (first.clone(), version));
+    write(&layer, "echo/stone.wav", recording(3600));
+    play.host.session.reload_scenes().unwrap();
+    assert_ne!(library.echo("stone")?, first);
+    assert_ne!(library.version(), version);
+    fs::remove_file(layer.join("echo/stone.wav"))?;
+    play.host.session.reload_scenes().unwrap();
+    assert_eq!(library.echo("stone")?, plain);
+    Ok(())
+}
+
+#[test]
 fn checking_a_layer_can_find_its_sound_and_still_reports_a_missing_one() -> Result<()> {
     let root = tempdir()?;
     stock(root.path());
@@ -2511,6 +2548,9 @@ fn open_bytes(bytes: Vec<u8>, mut limit: usize) -> Result<()> {
     for path in layer.assets.list(Kind::Sound, "") {
         layer.assets.get::<agentengine_assets::Sound>(&path)?.samples()?;
     }
+    for path in layer.assets.list(Kind::Echo, "") {
+        layer.assets.get::<agentengine_assets::Echo>(&path)?;
+    }
     for path in layer.assets.list(Kind::Texture, "") {
         let image = layer.assets.get::<Texture>(&path)?;
         (0..image.layers).for_each(|layer| (0..image.levels).for_each(|level| drop(image.rgba(layer, level))));
@@ -2685,6 +2725,7 @@ fn singles() -> Result<Vec<Single>> {
     let mut all = vec![
         Single::new("scenes/main.toml", "[entities.thing]\nink.amount = 14")?,
         Single::new("sounds/test.wav", crate::sound::wav(8000, &[5; 80]))?,
+        Single::new("echo/hall.wav", crate::sound::wav(48_000, &[0, 16384, -8192, 4096]))?,
         Single::new("curve.npy", npy(&[2, 3], &[1., 2., 3., 4., 5., 6.]))?,
         Single::new("doll.glb", agentengine_animation::MANNEQUIN)?,
     ];

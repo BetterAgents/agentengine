@@ -88,11 +88,11 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 
-The complete set has a 512 MiB limit. A picture can be at most 8,192 pixels on either side,
-a sound ten minutes, a scene 100,000 entities and a model two million triangles. A model has at most 8,192
-nodes and 8,192 surfaces, its nodes show at most 65,536 surfaces together, and with a skin or an animation
-it has at most 1,024 nodes. Leave shaders, fonts and SVG files out of file mods. File names have no control
-characters and none that a reader cannot see.
+The complete set has a 512 MiB limit. A picture can be at most 8,192 pixels on either side, a sound ten
+minutes, the recording of a room in `echo` six seconds and 16 MiB, a scene 100,000 entities and a model two
+million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show at most 65,536 surfaces
+together, and with a skin or an animation it has at most 1,024 nodes. Leave shaders, fonts and SVG files out
+of file mods. File names have no control characters and none that a reader cannot see.
 
 The engine checks a whole pack before the game gets any of it. A library in C, zstd, unpacks its data: one frame
 for each file, with a limited window and never more than the 512 MiB.
