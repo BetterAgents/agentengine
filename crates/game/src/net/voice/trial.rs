@@ -7,8 +7,8 @@ use agentengine_voice::{FRAME, File, How, Line, Listener, Mic, Packet, RATE, Spe
 use serde_json::{Value, json};
 use std::{collections::VecDeque, f32::consts::TAU, path::Path, sync::Mutex};
 
-const BLOCK: usize = FRAME / 2;
-const SECOND: usize = RATE as usize;
+pub(super) const BLOCK: usize = FRAME / 2;
+pub(super) const SECOND: usize = RATE as usize;
 const LONGEST: usize = 60 * SECOND;
 /// What a device usually asks for at once.
 const DEVICE: usize = 512;
@@ -131,7 +131,7 @@ fn carry(mic: Vec<f32>, game: Option<&[f32]>, mut way: Way) -> Result<Carried> {
     Ok(Carried { heard, sent, lost, report: listener.state()[1] })
 }
 
-fn db(samples: &[f32]) -> f32 {
+pub(super) fn db(samples: &[f32]) -> f32 {
     10. * (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32 + 1e-12).log10()
 }
 
@@ -271,10 +271,14 @@ fn wav(path: &Path) -> Result<Vec<f32>> {
     }
 }
 
-/// `options` is JSON with `from`, and maybe `game`, `loss` in percent, `jitter` in ms, `seed` and `out`.
+/// `options` is JSON with `from`, and maybe `game`, `loss` in percent, `jitter` in ms, `seed` and `out`. Only with
+/// `test` and nothing else it opens the microphone.
 pub(crate) fn run(options: &str) -> Result<Value> {
     let options: Value = serde_json::from_str(options)
         .map_err(|e| Fault::new(format!("`--voice` needs JSON: {e}")).fix("use `agentengine voice --from a.wav`"))?;
+    if options == json!({"test": true}) {
+        return super::check::run();
+    }
     let number = |key: &str, most: f64| match &options[key] {
         Value::Null => Ok(0.),
         value => value.as_f64().filter(|n| (0. ..=most).contains(n)).ok_or_else(|| {
@@ -301,7 +305,7 @@ pub(crate) fn run(options: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// Words of 400 ms with a pause of 200 ms. The voice has 18 harmonics below two moving formants.

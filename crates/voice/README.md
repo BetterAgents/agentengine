@@ -39,9 +39,9 @@ The game supplies a nonblocking [`Line`] for packets and an [`Ear`] that takes
 ## Capture
 
 [`Mic`] supplies mono samples at 48 kHz. `Cpal::default()` and `Cpal::named(name)`
-select an input lazily. `Cpal::devices()` lists names. An explicit permission denial
-needs a new source after the player changes the setting. One second of digital
-zeros can also mean a silent device or a hardware mute.
+select an input lazily. `Cpal::devices()` lists names. `allowed()` asks macOS for the
+right without waiting, and `Right::now()` only reads it. Elsewhere the device alone tells:
+a refusal needs a new source, and zeros for a second can also be a mute switch.
 
 Buffered inputs implement [`Mic::read_block`] to discard stale samples on a
 missed deadline or overrun. Report an interruption so the worker drops partial

@@ -164,7 +164,8 @@ fn cook_checks_its_options_before_building() {
 fn voice_checks_its_options_before_building() {
     let project = Project::empty();
     says(&project.good(&["help", "voice"]), &["--from A.wav", "--loss 10", "agentengine-game/voice"]);
-    says(&project.bad(2, &["voice"]), &["`voice` needs speech", "--from a.wav"]);
+    says(&project.bad(2, &["voice"]), &["`voice` needs speech", "--from a.wav", "voice --test"]);
+    says(&project.bad(2, &["voice", "--test", "--from", "a.wav"]), &["`--test` listens to the microphone"]);
     says(&project.bad(2, &["voice", "--from", "a.wav", "--loss", "much"]), &["`--loss` needs a number"]);
     says(&project.bad(2, &["voice", "--from", "a.wav", "--los=3"]), &["no option `--los`", "did you mean `--loss`?"]);
     says(&project.bad(5, &["voice", "--from", "a.wav"]), &["could not find `Cargo.toml`"]);

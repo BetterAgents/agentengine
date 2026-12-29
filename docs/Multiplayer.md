@@ -438,6 +438,10 @@ agentengine voice --from a.wav --game b.wav    # b.wav plays in the room of the 
 It prints the delay from mouth to ear, what became of the packets and how far the sound is from the
 original, beside the same line without faults. `agentengine help voice` has the options.
 
+To check your own devices, `agentengine voice --test` records three seconds after a tone, plays them and prints the
+device, the level and the noise. It is the only command that opens a microphone, and it keeps nothing. macOS asks
+first whether it may, in the name of the terminal or editor in which the command runs.
+
 The identity and the blocked players are in the saves folder. During development two copies
 of a game that run from one folder can meet: the second one says so and gets a new identity
 until it ends, so nobody can block it for longer. If the file is damaged, only the voice of that

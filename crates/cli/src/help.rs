@@ -22,7 +22,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   critic [SCRIPT | FILE]       before you call it finished: play it and tell what players would criticise, with
                                places and fixes. Then `motion` for what moves, playtest, and `tune` with a person
   net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
-  voice --from A.wav           what a lossy line makes of speech, without a device. echo, mod: not built yet
+  voice --from A.wav           what a lossy line makes of speech. --test: your devices. echo, mod: not built
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
@@ -192,6 +192,7 @@ cook --far [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,
   Reports maps, cells, groups and bytes. Use --json for the counts as one object."),
     ("voice", "\
 voice --from A.wav [--game B.wav] [--loss PERCENT] [--jitter MS] [--seed N] [--out HEARD.wav]
+voice --test
       [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
   Sends the speech in A.wav, at most a minute, the way of a live room: cleaned, encoded, in packets, through the
   buffer and the mixer. It takes simulated time and needs no microphone, no loudspeaker and no second player.
@@ -201,6 +202,8 @@ voice --from A.wav [--game B.wav] [--loss PERCENT] [--jitter MS] [--seed N] [--o
   Prints the delay from mouth to ear (add the way of a packet and the devices), the packets, how far the sound is
   from the original in dB (less is better, and the same line without faults for comparison), echo and clipping.
   A lost packet is repaired from the next one, or filled with what the decoder makes up, also after the last word.
+  --test opens the microphone, and nothing else here does. After a tone it records three seconds, plays them and
+  forgets them. It prints the device, level and noise. macOS asks first, in the name of the terminal it runs in.
   The game needs the feature \"voice\" of agentengine-game: --features agentengine-game/voice builds it with it."),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]

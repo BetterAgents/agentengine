@@ -20,3 +20,10 @@ rtrb.workspace = true
 sonora.workspace = true
 sonora-agc2 = "=0.3.0"
 sonora-simd = "=0.3.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-av-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std", "block2", "AVCaptureDevice", "AVMediaFormat",
+] }
