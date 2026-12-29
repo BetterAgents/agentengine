@@ -1,4 +1,5 @@
 //! Thirty figures fall towards each other. Run with `cargo run -p agentengine-game --example dolls`.
+//! No test runs it, so look at it by hand after a change of the solver or the limbs.
 //! Add `-- --check` for a report without a window or graphics card, or `-- --check FOLDER` to keep pictures too.
 use agentengine_game::animation::{DollPhase, Limb};
 use agentengine_game::prelude::*;

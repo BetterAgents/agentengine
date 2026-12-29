@@ -362,9 +362,10 @@ impl Physics {
             let group = body.as_ref().and_then(group_of);
             if group != link.body.as_ref().and_then(group_of) {
                 rigid.user_data = u128::from(link.entity) | u128::from(group.map_or(0, Entity::to_bits)) << 64;
+                let limb = is_limb(rigid);
                 for &handle in rigid.colliders() {
                     if let Some(solid) = state.colliders.get_mut(handle) {
-                        filter_pairs(solid, group.is_some());
+                        set_hooks(solid, group.is_some(), limb);
                         // Changing hooks alone does not invalidate an existing contact.
                         solid.set_shape(solid.shared_shape().clone());
                     }
@@ -601,11 +602,9 @@ impl Physics {
             let made = made.unwrap_or_else(|| solid.shared_shape().clone());
             solid.set_shape(made);
             dress_solid(solid, collider, link, (on, hits));
-            if grouped {
-                filter_pairs(solid, true);
-            }
-            if rigid.is_some_and(|rigid| is_limb(&state.bodies[rigid])) {
-                solid.set_active_hooks(solid.active_hooks() | ActiveHooks::MODIFY_SOLVER_CONTACTS);
+            let limb = rigid.is_some_and(|rigid| is_limb(&state.bodies[rigid]));
+            if grouped || limb {
+                set_hooks(solid, grouped, limb);
             }
         }
         if changed || moved {
@@ -663,9 +662,13 @@ impl Physics {
     }
 }
 
-fn filter_pairs(solid: &mut Solid, grouped: bool) {
+/// The parts of a group can pass through each other. A limb looks ahead, and goes through one-way platforms whole.
+pub(super) fn set_hooks(solid: &mut Solid, grouped: bool, limb: bool) {
     let mut hooks = solid.active_hooks();
-    hooks.set(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR, grouped);
+    hooks.set(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR, grouped || limb);
+    if limb {
+        hooks |= ActiveHooks::MODIFY_SOLVER_CONTACTS;
+    }
     solid.set_active_hooks(hooks);
 }
 
@@ -702,6 +705,9 @@ impl State {
         for solid in self.bodies.get(handle).map(|body| body.colliders().to_vec()).unwrap_or_default() {
             self.wake_around(solid);
             self.colliders.remove(solid, &mut self.islands, &mut self.bodies, soft, true);
+        }
+        if self.bodies.get(handle).is_some_and(is_limb) {
+            self.limbs = None;
         }
         self.gone.push(handle);
     }

@@ -148,11 +148,13 @@ fn a_limb_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
             aim: Quat::IDENTITY,
             tone: [0., 0.],
         };
-        game.world.insert(ball, Joint::new(kind, other).at(Vec3::new(0.5, 0., 0.)));
+        let upper = game.add("upper", at(0., 2.2, 0.), Some(Body::dynamic()), Collider::ball(0.5));
+        game.world.insert(ball, Joint::new(kind, upper).at(Vec3::UP * 0.6));
         game.world.get_mut::<Body>(other).unwrap().can_sleep = false;
         game.physics.step(&mut game.world);
         let mut replaced = game.clone();
         game.physics.sleep(&mut game.world, ball);
+        game.physics.sleep(&mut game.world, upper);
         if both {
             game.physics.sleep(&mut game.world, other);
         }

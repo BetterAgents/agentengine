@@ -7,7 +7,7 @@ use rapier::geometry::{Collider as Solid, ContactData, ContactPair, TrackedConta
 use rapier::parry::query::{ShapeCastOptions, cast_shapes};
 use rapier::pipeline::{ContactModificationContext, EventHandler, ModifiableContacts, PairFilterContext, PhysicsHooks};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, PoisonError};
 
 /// Two colliders that touch. The entities are those with the colliders, which can be below the
@@ -111,7 +111,19 @@ impl EventHandler for Listener {
 }
 
 /// One-way platforms, limbs that look ahead, and pairs that pass through each other.
-pub(super) struct Rules<'a>(pub IntegrationParameters, pub &'a Groups);
+pub(super) struct Rules<'a> {
+    pub step: IntegrationParameters,
+    pub groups: &'a Groups,
+    /// Limbs that go through a one-way platform in this step. Rapier's sweep for fast bodies comes last and knows
+    /// only the filter of pairs. It would hold such a limb back while its neighbours go on.
+    pub through: Mutex<BTreeSet<(u64, u64)>>,
+}
+
+impl Rules<'_> {
+    fn through(&self) -> std::sync::MutexGuard<'_, BTreeSet<(u64, u64)>> {
+        self.through.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
 
 /// Whether a collider is a one-way platform, and where it is solid.
 pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
@@ -120,11 +132,13 @@ pub(super) fn one_way(solid: &Solid) -> Option<Vector> {
 
 impl PhysicsHooks for Rules<'_> {
     fn filter_contact_pair(&self, context: &PairFilterContext) -> Option<SolverFlags> {
-        (!passes(self.1, context) && !rises_through(context, self.0.dt)).then(SolverFlags::default)
+        let goes_through = has_limb(context.bodies, [context.rigid_body1, context.rigid_body2])
+            && self.through().contains(&key(context.collider1, context.collider2));
+        (!passes(self.groups, context) && !goes_through).then(SolverFlags::default)
     }
 
     fn filter_intersection_pair(&self, context: &PairFilterContext) -> bool {
-        !passes(self.1, context)
+        !passes(self.groups, context)
     }
 
     fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
@@ -132,7 +146,9 @@ impl PhysicsHooks for Rules<'_> {
         const SOLID: u32 = 1;
         /// It came from somewhere else, and goes through until it is out again.
         const THROUGH: u32 = 2;
-        if passes_by(context, &self.0)
+        let limb = has_limb(context.bodies, [context.rigid_body1, context.rigid_body2]);
+        if limb
+            && passes_by(context, &self.step)
             && let Some(contact) = context.rigid_mut()
         {
             contact.solver_contacts.clear();
@@ -146,7 +162,7 @@ impl PhysicsHooks for Rules<'_> {
         };
         let Some(contact) = context.rigid_mut() else { return };
         let above = contact.normal.dot(up) > 0.7;
-        let out = contact.solver_contacts.iter().all(|contact| contact.dist > -0.01 * self.0.length_unit);
+        let out = contact.solver_contacts.iter().all(|contact| contact.dist > -0.01 * self.step.length_unit);
         if contact.solver_contacts.is_empty() {
             *contact.user_data = 0;
         } else if *contact.user_data == SOLID || (above && (out || *contact.user_data == 0)) {
@@ -154,6 +170,9 @@ impl PhysicsHooks for Rules<'_> {
         } else {
             *contact.user_data = THROUGH;
             contact.solver_contacts.clear();
+            if limb {
+                self.through().insert(key(context.collider1, context.collider2));
+            }
         }
     }
 }
@@ -163,14 +182,17 @@ pub(super) fn is_limb(body: &RigidBody) -> bool {
     body.soft_ccd_prediction() > 0.
 }
 
+fn has_limb(bodies: &RigidBodySet, pair: [Option<RigidBodyHandle>; 2]) -> bool {
+    pair.into_iter().flatten().filter_map(|handle| bodies.get(handle)).any(is_limb)
+}
+
 /// Whether contacts of a limb lie ahead of it, but not on its way. Rapier makes one with anything that the box
 /// around the limb sweeps over, which would stop it in the air as it passes an edge.
+/// Rapier has merged the contacts with the parts of one collider here. So a limb that passes one part and hits
+/// another in the same step keeps both, and can be turned a few centimetres aside in that step.
 fn passes_by(context: &ContactModificationContext, step: &IntegrationParameters) -> bool {
     let body = |handle: Option<RigidBodyHandle>| handle.and_then(|handle| context.bodies.get(handle));
     let (one, other) = (body(context.rigid_body1), body(context.rigid_body2));
-    if ![one, other].iter().flatten().any(|body| is_limb(body)) {
-        return false;
-    }
     let ModifiableContacts::Rigid(part) = &context.contacts else { return false };
     let Some(next) = part.solver_contacts.iter().min_by(|a, b| a.dist.total_cmp(&b.dist)) else { return false };
     if next.dist <= step.prediction_distance() {
@@ -184,22 +206,6 @@ fn passes_by(context: &ContactModificationContext, step: &IntegrationParameters)
     let options = ShapeCastOptions { max_time_of_impact: step.dt, ..Default::default() };
     let (v, w) = (speed(one, next.anchor1), speed(other, next.anchor2));
     matches!(cast_shapes(a.position(), v, a.shape(), b.position(), w, b.shape(), options), Ok(None))
-}
-
-/// Whether a fast limb comes through a one-way platform from below. Rapier's sweep for fast bodies knows only the
-/// filter of pairs. It would hold this limb back for a step while its neighbours go on.
-fn rises_through(context: &PairFilterContext, step: f32) -> bool {
-    let rises = |platform: ColliderHandle, limb: ColliderHandle| {
-        let (platform, limb) = (context.colliders.get(platform)?, context.colliders.get(limb)?);
-        let up = one_way(platform)?;
-        let body = context.bodies.get(limb.parent()?).filter(|body| is_limb(body))?;
-        let ground =
-            platform.parent().and_then(|body| context.bodies.get(body)).map_or(Vector::ZERO, RigidBody::linvel);
-        // Rapier sweeps what moves more than half its thickness in a step.
-        Some((body.linvel() - ground).dot(up) * step > 0.5 * limb.shape().ccd_thickness())
-    };
-    let (a, b) = (context.collider1, context.collider2);
-    rises(a, b).or_else(|| rises(b, a)).unwrap_or(false)
 }
 
 impl Physics {
@@ -224,7 +230,10 @@ impl Physics {
             let touch = pair.and_then(|pair| state.contact(pair));
             events.push(Event::Enter(touch.unwrap_or_else(|| Touch::of(owner(one), owner(other), sensor)).sorted()));
         }
-        state.limb_events(near, &mut events);
+        let State { limbs, bodies, .. } = state;
+        if *limbs.get_or_insert_with(|| bodies.iter().any(|(_, body)| is_limb(body))) {
+            state.limb_events(near, &mut events);
+        }
         events.sort_by_key(|event| match event {
             Event::Leave(touch) => (0, touch.a, touch.b),
             Event::Enter(touch) => (1, touch.a, touch.b),

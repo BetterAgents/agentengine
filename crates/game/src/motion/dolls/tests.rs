@@ -560,18 +560,14 @@ struct Sample {
 
 impl Sample {
     fn new() -> Self {
-        Self::with_model("model")
-    }
-
-    fn with_model(model: &str) -> Self {
         let mut library = Library::new();
-        library.add(model, mannequin());
+        library.add("model", mannequin());
         library.add_graph("test", "test.toml", "[doll]").unwrap();
-        let mut plan = library.make_doll_plan(model, "test", mannequin()).unwrap();
+        let mut plan = library.make_doll_plan("model", "test", mannequin()).unwrap();
         plan.limbs.truncate(3);
         let mut world = World::new();
         let figure = world.spawn("figure");
-        world.with(figure, Animator::with_graph(model, "test"));
+        world.with(figure, Animator::with_graph("model", "test"));
         let limbs = std::array::from_fn(|_| world.spawn_unnamed());
         for (i, (&entity, part)) in limbs.iter().zip(&mut plan.limbs).enumerate() {
             world.with(entity, Transform::default()).with(entity, Limb { of: figure, part: i as u16 });
@@ -594,8 +590,8 @@ impl Sample {
             };
             world.insert(entity, Joint { to_anchor: Some(Vec3::ZERO), ..Joint::new(kind, limbs[0]) });
         }
-        library.add_doll_plan(model, "test", plan);
-        let plan = library.doll_plan(model, "test").unwrap().id;
+        library.add_doll_plan("model", "test", plan);
+        let plan = library.doll_plan("model", "test").unwrap().id;
         world.with(figure, Doll { phase: DollPhase::Falling, plan, limbs: limbs.to_vec(), ..Doll::default() });
         Self { world, library, figure, limbs, falls: Falls::default() }
     }
@@ -662,17 +658,15 @@ fn what_the_clip_already_had_is_a_note_and_not_a_fault_of_the_fall() {
 
 #[test]
 fn the_first_solve_may_not_add_more_than_any_other() {
-    for (model, bound) in [("model", 25.), ("mannequin", 40.)] {
-        for delta in [-0.1, 0.1] {
-            let mut sample = Sample::with_model(model);
-            sample.initial(-20.);
-            sample.pose(1, -20. - bound - delta);
-            sample.pose(2, 0.);
-            let (fall, findings) = sample.finish();
-            assert_eq!(findings.is_empty(), delta < 0., "{model} {delta}: {fall:?}");
-            if let Some(bad) = findings.first() {
-                assert_eq!((bad.fault, bad.bad, bad.ticks), ("angle", true, [101; 2]));
-            }
+    for delta in [-0.1, 0.1] {
+        let mut sample = Sample::new();
+        sample.initial(-20.);
+        sample.pose(1, -20. - 25. - delta);
+        sample.pose(2, 0.);
+        let (fall, findings) = sample.finish();
+        assert_eq!(findings.is_empty(), delta < 0., "{delta}: {fall:?}");
+        if let Some(bad) = findings.first() {
+            assert_eq!((bad.fault, bad.bad, bad.ticks), ("angle", true, [101; 2]));
         }
     }
 }

@@ -157,7 +157,7 @@ impl Physics {
                 if data.user_data != 0 {
                     data.limits = joint.data.limits;
                 }
-                configure_limb(
+                let new = configure_limb(
                     &wanted.kind,
                     &mut data,
                     (&mut state.bodies, &mut state.colliders, &mut state.joints),
@@ -165,6 +165,9 @@ impl Physics {
                     this,
                     self.unit,
                 )?;
+                if new {
+                    (state.limbs, state.sleep_checked) = (None, false);
+                }
                 state.joints.get_mut(handle, true).expect("it was just there").data = data;
             }
             return Ok(());
@@ -186,7 +189,7 @@ impl Physics {
         let length = (this_pose * own.translation).distance(that_pose * anchor);
         let mut data = rule(wanted, length)?;
         (data.local_frame1, data.local_frame2) = (far, own);
-        configure_limb(
+        let new = configure_limb(
             &wanted.kind,
             &mut data,
             (&mut state.bodies, &mut state.colliders, &mut state.joints),
@@ -194,6 +197,9 @@ impl Physics {
             this,
             self.unit,
         )?;
+        if new {
+            (state.limbs, state.sleep_checked) = (None, false);
+        }
         let previous = link.fastened.take();
         if let Some(old) = previous {
             remove_joint(&mut state.joints, old);

@@ -1,6 +1,7 @@
 //! A cone joint whose twist stays limited even at a large swing.
 use super::JointKind;
 use super::dim::*;
+use super::sync::set_hooks;
 use crate::common::{Refusal, refuse};
 use agentengine_core::{Quat, math::real};
 
@@ -27,6 +28,7 @@ pub(super) fn remove_joint(joints: &mut ImpulseJointSet, handle: ImpulseJointHan
     }
 }
 
+/// Whether one of the two bodies is a limb from now on and was none before.
 pub(super) fn configure_limb(
     kind: &JointKind,
     data: &mut GenericJoint,
@@ -34,9 +36,9 @@ pub(super) fn configure_limb(
     parent: RigidBodyHandle,
     child: RigidBodyHandle,
     metre: f32,
-) -> Result<(), Refusal> {
+) -> Result<bool, Refusal> {
     let JointKind::Limb { middle, swing, twist: [low, high], aim, tone: [stiffness, damping], .. } = *kind else {
-        return Ok(());
+        return Ok(false);
     };
     let valid = |q: Quat| {
         let n = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
@@ -53,19 +55,6 @@ pub(super) fn configure_limb(
     }
     if ![stiffness, damping].iter().all(|n| n.is_finite() && *n >= 0.) {
         return refuse("the tone of its limb is invalid", "give nonnegative stiffness and damping, or [0, 0]");
-    }
-
-    // Rapier moves a fast body back alone after the solve when it would enter
-    // scenery, which pulls the joints of a limb apart. Contacts that look a step
-    // ahead let the solver stop it together with its neighbours instead.
-    for limb in [parent, child] {
-        if bodies.get(limb).is_some_and(|body| body.is_dynamic() && body.soft_ccd_prediction() != metre) {
-            bodies[limb].set_soft_ccd_prediction(metre);
-            for &solid in bodies[limb].colliders() {
-                let solid = &mut colliders[solid];
-                solid.set_active_hooks(solid.active_hooks() | ActiveHooks::MODIFY_SOLVER_CONTACTS);
-            }
-        }
     }
 
     data.local_frame1.rotation = turn_inward(middle) * data.local_frame2.rotation;
@@ -89,7 +78,22 @@ pub(super) fn configure_limb(
             pull.set_motor_position(axis, 0., stiffness, damping);
         }
     }
-    Ok(())
+
+    // Rapier moves a fast body back alone after the solve when it would enter
+    // scenery, which pulls the joints of a limb apart. Contacts that look a step
+    // ahead let the solver stop it together with its neighbours instead. A body
+    // keeps this when its joint is gone: a torn-off limb falls on as before.
+    let mut new = false;
+    for limb in [parent, child] {
+        if bodies.get(limb).is_some_and(|body| body.is_dynamic() && body.soft_ccd_prediction() != metre) {
+            new = true;
+            bodies[limb].set_soft_ccd_prediction(metre);
+            for &solid in bodies[limb].colliders() {
+                set_hooks(&mut colliders[solid], false, true);
+            }
+        }
+    }
+    Ok(new)
 }
 
 pub(super) fn steer_limb(

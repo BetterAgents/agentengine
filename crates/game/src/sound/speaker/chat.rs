@@ -200,10 +200,10 @@ impl Players {
             let mut asks = Rays::limited(&here, spent, scene.rays);
             asks.metre = mix.hearing.metre;
             let spatial = sounds.iter().flatten().filter(|s| s.place != Place::Everywhere);
-            self.paths.get_or_insert_with(Box::default).work_at(
+            self.paths.get_or_insert_with(Box::default).work_plays(
                 &asks,
                 &rooms,
-                spatial,
+                spatial.map(|sound| (sound, None, None)),
                 glide,
                 Listener::Player(at(anchor), flat),
             );

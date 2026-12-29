@@ -528,6 +528,74 @@ fn music_outlives_a_crowd_of_short_sounds() {
 }
 
 #[test]
+fn a_line_outlives_the_footsteps_after_it() {
+    let (mut c, mut m) = Mixer::new(48000);
+    let sound = |seconds: f32| Clip::generated(48000, vec![[0.; 2]; (seconds * 48000.) as usize]).unwrap();
+    let (step, long) = (sound(0.4), sound(20.));
+    let line = c.play(Player { id: 1, ..Player::default() }, sound(5.)).unwrap();
+    mixed(&mut m, 96000);
+    let mut others = Vec::new();
+    for id in 2..=256 {
+        let clip = if id % 5 == 0 { &step } else { &long };
+        others.push(c.play(Player { id, ..Player::default() }, clip.clone()).unwrap());
+    }
+    mixed(&mut m, 4800);
+    let last = c.play(Player { id: 257, ..Player::default() }, step.clone()).unwrap();
+    crate::allocation::no_heap(|| m.mix(&mut [[0.; 2]; 512]));
+    // Among equals the oldest gives way.
+    let gone: Vec<_> = (2..).zip(&others).filter(|(_, other)| !other.playing()).map(|(id, _)| id).collect();
+    assert_eq!(gone, [5]);
+    // Many more go for each other, and never for the line.
+    for id in 258..=600 {
+        c.play(Player { id, ..Player::default() }, step.clone()).unwrap();
+    }
+    mixed(&mut m, 512);
+    assert!(line.playing() && !last.playing());
+    assert!((2..).zip(&others).all(|(id, other)| other.playing() == (id % 5 != 0)));
+}
+
+#[test]
+fn the_voice_with_the_least_left_to_play_gives_way() {
+    let sound = |seconds: f32| Clip::generated(48000, vec![[0.; 2]; (seconds * 48000.) as usize]).unwrap();
+    let player = |id| Player { id, ..Player::default() };
+    // Both play beside 254 loops, and `change` comes before the new sound. The first one has to go, whichever is older.
+    let gives_way = |name: &str, goes: (Player, Clip), stays: (Player, Clip), change: fn(&mut Controller)| {
+        for swap in [false, true] {
+            let (mut c, mut m) = Mixer::new(48000);
+            for id in 10..264 {
+                c.play(player(id), constant()).unwrap();
+            }
+            let mut pair = [goes.clone(), stays.clone()];
+            pair.rotate_left(usize::from(swap));
+            let mut plays = pair.map(|(player, clip)| c.play(player, clip).unwrap());
+            plays.rotate_left(usize::from(swap));
+            mixed(&mut m, 4800);
+            change(&mut c);
+            mixed(&mut m, 512);
+            c.play(player(3), sound(0.1)).unwrap();
+            mixed(&mut m, 64);
+            assert_eq!(plays.map(|play| play.playing()), [false, true], "{name}, swapped: {swap}");
+        }
+    };
+    let (goes, stays) = (player(1), player(2));
+    let line = || (stays, sound(3.));
+    gives_way("fast", (Player { pitch: 4., ..goes }, sound(8.)), line(), |_| ());
+    let air = Air { pitch: 2., ..Air::default() };
+    gives_way("fast through the air", (Player { air, ..goes }, sound(5.)), line(), |_| ());
+    gives_way("slow", (goes, sound(3.)), (Player { pitch: 0.25, ..stays }, sound(1.)), |_| ());
+    gives_way("sought", (goes, sound(9.)), line(), |c| c.seek(1, 8.).unwrap());
+    gives_way("paused", (goes, sound(1.)), line(), |c| c.pause(2, true).unwrap());
+    gives_way("late", (goes, sound(3.)), (Player { after: 5., ..stays }, sound(0.2)), |_| ());
+    // Nobody knows how long it waits for a moment.
+    let at = Some(Moment { id: 1, seconds: 2.9 });
+    gives_way("waiting", (goes, sound(3.)), (Player { at, ..stays }, sound(0.2)), |_| ());
+    gives_way("fading", (goes, sound(9.)), line(), |c| c.stop_at(&[1], None, 8.).unwrap());
+    gives_way("a loop that ends", (goes, constant()), line(), |c| c.stop_after(1, 0.5, 0.5).unwrap());
+    gives_way("a loop that ends late", (goes, sound(3.)), (stays, constant()), |c| c.stop_after(2, 5., 0.).unwrap());
+    gives_way("a loop", (goes, sound(60.)), (stays, constant()), |_| ());
+}
+
+#[test]
 fn a_moment_is_met_to_the_sample() {
     // The leader goes round every 1000 frames. Whoever waits for its frame 300 begins with a needle.
     let quiet = Clip::generated(48000, vec![[0.; 2]; 1000]).unwrap().looping(LoopMode::Forward, 0, 1000).unwrap();

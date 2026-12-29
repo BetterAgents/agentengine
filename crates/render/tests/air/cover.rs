@@ -297,31 +297,64 @@ fn clouds_reach_the_horizon_and_turn_into_even_haze_there() -> Result<()> {
 }
 
 #[test]
-fn mist_below_an_overcast_sky_has_its_colour() -> Result<()> {
+fn mist_meets_drawn_clouds_at_the_horizon_as_softly_as_a_clear_sky() -> Result<()> {
     // Level over a dark sea. The air at the horizon is all mist, and three degrees higher there is hardly any.
     let mut stage = Stage::large([32, 160], 1)?;
     let mut picture = view(Some(Air { density: 0.0025, height: 40., ..Default::default() }));
     picture.camera.origin = [0., 34., 0.];
     picture.projection = Projection::Perspective { fov_y: 16. };
-    let env = &mut picture.environment;
-    (env.ambient, env.ambient_energy) = (Color::rgb(0.66, 0.78, 0.98), 0.5);
-    env.sun = sun_from(Vec3::new(0.6, 0.7, 0.5));
-    env.sun.as_mut().unwrap().energy = 1.6;
-    let mut colors = |draw| -> Result<[[f64; 3]; 2]> {
-        picture.environment.cover = Some(Cover { amount: 1., size: 600., height: 300., shade: 0.75, draw, ..layer() });
-        stage.draw(&Scene::new(), &picture)?;
-        let rgba = stage.renderer.read_back(&stage.gpu)?;
-        let mean = |row: usize| {
-            std::array::from_fn(|c| (0..32).map(|x| f64::from(rgba[(row * 32 + x) * 4 + c])).sum::<f64>() / 32.)
-        };
-        Ok([mean(50), mean(84)])
-    };
-    let [[_, before], [sky, mist]] = [colors(false)?, colors(true)?];
-    let blue = |c: [f64; 3]| c[2] - c[0];
-    assert!((blue(sky) - blue(mist)).abs() < 8., "the sky is {sky:?} and the mist below it {mist:?}");
-    assert!(blue(before) > 20., "without drawn clouds it stays blue: {before:?}");
+    picture.environment.sky = Some(Material::new(GradientSky::default()));
     let bright = |c: [f64; 3]| c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722;
-    assert!((bright(before) - bright(mist)).abs() < 6., "{mist:?} is not as bright as {before:?}");
+    // The colour and strength of the ambient light, the height of the sun and its colour and strength.
+    let (white, red) = (Color::WHITE, Color::rgb(1., 0.5, 0.3));
+    for (sky, ambient, rise, sun, energy) in [
+        (Color::rgb(0.66, 0.78, 0.98), 0.5, 0.7, white, 1.6),
+        (Color::rgb(0.9, 0.4, 0.7), 0.4, 0.5, red, 1.2),
+        (Color::rgb(0.7, 0.6, 0.75), 0.25, 0.07, red, 0.6),
+        (Color::rgb(0.7, 0.55, 0.7), 0.15, 0.01, red, 0.2),
+        (Color::rgb(0.5, 0.6, 0.9), 0.07, 0.6, white, 0.05),
+    ] {
+        let env = &mut picture.environment;
+        (env.ambient, env.ambient_energy) = (sky, ambient);
+        // By day the clouds are brighter than the white of a display.
+        env.range = if energy > 1. { AGX } else { Range::Display };
+        env.sun = sun_from(Vec3::new(0.6, rise, 0.5));
+        let light = env.sun.as_mut().unwrap();
+        (light.color, light.energy) = (sun, energy);
+        let mut rows = |cover: Option<Cover>| -> Result<[[f64; 3]; 2]> {
+            picture.environment.cover = cover;
+            stage.draw(&Scene::new(), &picture)?;
+            let rgba = stage.renderer.read_back(&stage.gpu)?;
+            let mean = |row: usize| {
+                std::array::from_fn(|c| (0..32).map(|x| f64::from(rgba[(row * 32 + x) * 4 + c])).sum::<f64>() / 32.)
+            };
+            Ok([mean(50), mean(84)])
+        };
+        let layer = |amount| Cover { amount, size: 600., height: 300., shade: 0.75, draw: true, ..layer() };
+        let [open, clear] = rows(None)?;
+        assert_eq!(rows(Some(layer(0.)))?[1], clear);
+        let [clouds, mist] = rows(Some(layer(1.)))?;
+        let (above, below) = (bright(clouds), bright(mist));
+        if energy == 1.6 {
+            let [step, usual] = [above - below, bright(open) - bright(clear)].map(f64::abs);
+            assert!(step < usual + 3., "a step of {step} below clouds and of {usual} below a clear sky");
+        }
+        assert!((above - below).abs() < 8., "the clouds are {clouds:?} and the mist below them {mist:?}");
+        assert!(below < above + 2., "{mist:?} glows below {clouds:?}");
+        assert!((0..3).all(|i| (clouds[i] - mist[i]).abs() < 10.), "{mist:?} has not the colour of {clouds:?}");
+        // The clouds come over the sky by and by, and so does their light.
+        let steps = (0..=20).map(|i| Ok(rows(Some(layer(i as f32 / 20.)))?[1])).collect::<Result<Vec<_>>>()?;
+        for (i, pair) in steps.windows(2).enumerate() {
+            let step = (0..3).map(|c| (pair[0][c] - pair[1][c]).abs()).fold(0., f64::max);
+            assert!(step < 8., "from {:?} to {:?} after amount {}", pair[0], pair[1], i as f32 / 20.);
+        }
+        // Clouds that only shade take sun from the mist and give it nothing.
+        let shade = rows(Some(Cover { draw: false, ..layer(1.) }))?[1];
+        assert!((0..3).all(|i| shade[i] <= clear[i] + 0.5), "{shade:?} below hidden clouds and {clear:?} without");
+        // From above no cloud is drawn, and none lights the mist.
+        let low = Cover { height: 30., shade: 0., ..layer(1.) };
+        assert_eq!(rows(Some(low))?[1], clear);
+    }
     Ok(())
 }
 

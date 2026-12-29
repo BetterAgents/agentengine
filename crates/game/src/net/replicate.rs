@@ -179,6 +179,10 @@ impl Projection {
 
     /// Pack complete objects. Reserve the first bytes for the owner's roots and rotate the rest
     /// by the last tick on which they fit. No delta depends on a lost packet.
+    /// A link that still has `waiting` bytes to send gets fewer packets, or its full queue would push
+    /// out the oldest, which are always the view, the motor and the owner's roots. The packets with
+    /// the owner's roots, or else the first one, always go. What waits counts twice, so that on a
+    /// thin link a new sample soon gets its turn and speech finds space as well.
     pub fn samples<G: Multiplayer>(
         &mut self,
         objects: &Objects,
@@ -186,9 +190,11 @@ impl Projection {
         plan: &Plan<G>,
         peer: PeerId,
         tick: Tick,
+        waiting: usize,
     ) -> Result<Vec<Vec<u8>>> {
         const BYTES: usize = agentengine_net::DATAGRAM - 18; // version, kind, tick, revision
         const PACKETS: usize = 8;
+        let most = PACKETS.saturating_sub(2 * waiting / agentengine_net::DATAGRAM);
         let mut result = Vec::new();
         let Some(world) = game.world() else { return Ok(result) };
         let mut order: Vec<_> = self
@@ -201,7 +207,7 @@ impl Projection {
             .collect();
         order.sort_unstable();
         let mut packet = Vec::new();
-        for (_, _, id, entity) in order {
+        for (other, _, id, entity) in order {
             let kind = &plan.kinds[objects.roots[&entity].kind as usize];
             let mut bytes = Vec::new();
             for (index, field) in kind.fields.iter().enumerate() {
@@ -221,7 +227,7 @@ impl Projection {
             }
             if packet.len() + size > BYTES {
                 result.push(std::mem::take(&mut packet));
-                if result.len() >= PACKETS {
+                if result.len() >= PACKETS || other && result.len() >= most {
                     return Ok(result);
                 }
             }
