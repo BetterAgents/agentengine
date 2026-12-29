@@ -67,20 +67,45 @@ impl Scenes {
     /// This changes the state without a command, as `set` does. So a recording that runs meanwhile
     /// is only true up to here, unless the list of changes is empty: then the state is untouched.
     pub fn reload(&mut self, world: &mut World, edits: &Edits) -> Result<Vec<Change>, Vec<Fault>> {
-        let new = self.with(edits.0.clone());
+        let new = self.edited(edits)?;
         let mut faults = new.check(world.types());
         faults.retain(|fault| !is_warning(fault));
         if !faults.is_empty() {
             return Err(faults);
         }
         let mut changes = Vec::new();
+        // A child can have been attached to a parent from a different load.
+        // Determine ownership across all groups before removing the first one.
+        let has_layers = self.sources.is_some() || new.sources.is_some();
+        let protected = crate::add::protected(world, self, &new, &mut changes);
         for group in groups(world) {
+            let scenes = &new;
             let templates =
                 (self.template_in(world.types(), &group.file, &[]), new.template_in(world.types(), &group.file, &[]));
             // Without a file there is nothing to compare with, so what lives goes on.
             let (Some(old), Some(new)) = templates else { continue };
+            if has_layers {
+                // An adopted entity can share a name with a new declaration.
+                // Transfer ownership only for instances of both templates.
+                let kept = group.living.iter().filter_map(|(name, &entity)| {
+                    (old.find(name).is_some() && new.find(name).is_some()).then_some(entity)
+                });
+                let marker = (Kind::of(&group.file) == Some(Kind::Scene)).then_some(group.id);
+                for entity in kept.chain(marker).filter(|id| !protected.contains(id)) {
+                    changes.extend(crate::add::transfer(world, entity, self, scenes));
+                }
+            }
             if !Arc::ptr_eq(&old, &new) {
-                Update { world, group, old: &old, new: &new, freed: BTreeSet::new(), changes: &mut changes }.run();
+                let update = Update {
+                    world,
+                    scenes,
+                    group,
+                    old: &old,
+                    new: &new,
+                    freed: BTreeSet::new(),
+                    changes: &mut changes,
+                };
+                update.run(&protected);
             }
         }
         *self = new;
@@ -90,6 +115,7 @@ impl Scenes {
 
 struct Update<'a> {
     world: &'a mut World,
+    scenes: &'a Scenes,
     group: Group,
     old: &'a Template,
     new: &'a Template,
@@ -103,9 +129,17 @@ impl Update<'_> {
         self.group.living.get(name).copied().filter(|entity| self.world.contains(*entity))
     }
 
-    fn run(mut self) {
-        let gone: Vec<_> = self.old.pieces.iter().filter(|piece| self.new.find(&piece.name).is_none()).collect();
-        self.free(&gone);
+    fn run(mut self, protected: &BTreeSet<Entity>) {
+        let gone: Vec<_> = self
+            .old
+            .pieces
+            .iter()
+            .filter(|piece| {
+                self.new.find(&piece.name).is_none()
+                    && !self.alive(&piece.name).is_some_and(|id| protected.contains(&id))
+            })
+            .collect();
+        self.free(&gone, protected);
         for piece in gone {
             if let Some(entity) = self.alive(&piece.name) {
                 let path = self.world.label(entity);
@@ -133,6 +167,9 @@ impl Update<'_> {
             self.changes.push(Change { path: self.world.label(entity), before: Value::Null, after: describe(piece) });
             born.push((piece, entity));
         }
+        if !born.is_empty() {
+            self.scenes.mark_instances(self.world, born.iter().map(|(_, id)| *id));
+        }
         // Every entity exists now, so the names lead somewhere.
         let living: Vec<Option<Entity>> = self.new.pieces.iter().map(|piece| self.alive(&piece.name)).collect();
         for (piece, entity) in born {
@@ -140,21 +177,27 @@ impl Update<'_> {
             debug_assert!(done.is_ok(), "{done:?}");
         }
         for piece in &self.new.pieces {
-            if let (Some(old), Some(entity)) = (self.old.find(&piece.name), self.alive(&piece.name)) {
+            if let (Some(old), Some(entity)) = (self.old.find(&piece.name), self.alive(&piece.name))
+                && !protected.contains(&entity)
+            {
                 self.update(entity, old, piece);
             }
         }
     }
 
-    /// An entity goes with its parent, so take off those that the new file still has. `update` attaches them.
-    fn free(&mut self, gone: &[&Piece]) {
+    /// Detach the roots of surviving subtrees before removing their ancestors.
+    /// `update` can then attach the ones that still follow the file.
+    fn free(&mut self, gone: &[&Piece], protected: &BTreeSet<Entity>) {
         let gone: BTreeSet<Entity> = gone.iter().filter_map(|piece| self.alive(&piece.name)).collect();
         if gone.is_empty() {
             return;
         }
-        let kept: Vec<Entity> = self.new.pieces.iter().filter_map(|piece| self.alive(&piece.name)).collect();
-        for entity in kept {
-            let mut above = std::iter::successors(self.world.parent(entity), |parent| self.world.parent(*parent));
+        let kept: BTreeSet<Entity> = self.new.pieces.iter().filter_map(|piece| self.alive(&piece.name)).collect();
+        for &entity in kept.union(protected) {
+            // A surviving ancestor takes the whole subtree with it, even if
+            // we encounter a child first or the game put other entities between.
+            let mut above = std::iter::successors(self.world.parent(entity), |parent| self.world.parent(*parent))
+                .take_while(|parent| !kept.contains(parent) && !protected.contains(parent));
             if above.any(|parent| gone.contains(&parent)) && self.world.attach(entity, None).is_ok() {
                 self.freed.insert(entity);
             }

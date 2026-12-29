@@ -1,6 +1,6 @@
 //! A world as state: entities by name, and below them their components by name.
 use crate::column::AnyColumn;
-use crate::{Entity, Slot, Types, World};
+use crate::{Entity, Slot, Source, Types, World};
 use agentengine_reflect::{Key, Kind, Map, Part, Reader, Reflect, Shape, Shapes, StateHash, Value, json};
 use std::sync::Arc;
 
@@ -49,6 +49,13 @@ impl World {
             .map(|entity| {
                 let mut one = Map::new();
                 one.insert("id".into(), entity.to_value());
+                if let Some(source) = self.source(entity) {
+                    let (key, value) = match source {
+                        Source::Stamp(stamp) => ("source_stamp", stamp.into()),
+                        Source::Protected => ("source_protected", true.into()),
+                    };
+                    one.insert(key.into(), value);
+                }
                 if let Some(name) = self.name(entity) {
                     one.insert("name".into(), name.into());
                 }
@@ -118,6 +125,19 @@ impl World {
         world.free = free.iter().map(|e| e.index).collect();
         for (entity, one) in ids.iter().zip(entities) {
             reader.within(&entity.to_string(), |reader| {
+                if let Some(protected) = one.get("source_protected") {
+                    if protected != true || one.get("source_stamp").is_some() {
+                        reader.problem("invalid source protection", "use an intact save");
+                        return;
+                    }
+                    world.protect_source(*entity);
+                } else if let Some(stamp) = one.get("source_stamp") {
+                    let Some(stamp) = stamp.as_u64() else {
+                        reader.problem("invalid source stamp", "use an intact save");
+                        return;
+                    };
+                    world.set_source_stamp(*entity, Some(stamp));
+                }
                 if let Some(name) = one["name"].as_str() {
                     world.rename(*entity, name);
                 }
@@ -193,6 +213,9 @@ impl World {
 }
 
 impl Reflect for World {
+    fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
+        visit(self);
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         Some(self)
     }
@@ -212,6 +235,18 @@ impl Reflect for World {
             if slot.alive {
                 hash.bytes(slot.name.as_deref().unwrap_or_default().as_bytes());
                 hash.word(slot.parent.map_or(u64::MAX, Entity::to_bits));
+            }
+        }
+        // Leave the fingerprint of a world without provenance unchanged.
+        if let Some(sources) = self.sources.as_deref() {
+            hash.bytes(b"source_stamps");
+            hash.word(sources.len() as u64);
+            for (entity, source) in sources {
+                hash.word(entity.to_bits());
+                match source {
+                    Source::Stamp(stamp) => hash.word(*stamp),
+                    Source::Protected => hash.bytes(b"protected"),
+                }
             }
         }
         // A type without components counts as one that was never used.
@@ -279,6 +314,7 @@ impl Reflect for World {
             types: self.types.clone(),
             margin: self.margin.clone(),
             slots: self.slots.clone(),
+            sources: self.sources.clone(),
             free: self.free.clone(),
             reserved: self.reserved,
             sparse: self.sparse,
@@ -295,4 +331,98 @@ impl Reflect for World {
     fn describe(_: &mut Shapes) -> Shape {
         Shape::Map(Box::new(Shape::Any))
     }
+}
+
+#[test]
+fn source_stamps_follow_the_saved_instance_and_never_follow_a_reused_slot() {
+    let mut world = World::new();
+    let root = world.spawn("root");
+    let child = world.spawn("child");
+    world.attach(child, Some(root)).unwrap();
+    let hash = |world: &World| {
+        let mut hash = StateHash::new();
+        world.hash_state(&mut hash);
+        hash.finish()
+    };
+    let stock = world.clone();
+    assert!(world.to_save()["entities"][0].get("source_stamp").is_none());
+    assert!(world.sources.is_none());
+    world.set_source_stamp(root, Some(u64::MAX));
+    world.set_source_stamp(child, Some(6));
+    // Recordings made before source protection used these fingerprints.
+    assert_eq!(hash(&stock), 12_941_080_763_351_034_072);
+    assert_eq!(hash(&world), 4_373_539_469_621_820_974);
+    let mut reader = Reader::strict();
+    for mut copy in [
+        world.clone(),
+        world.copy_state(&mut reader).unwrap(),
+        World::from_value(&world.to_save(), &mut reader).unwrap(),
+    ] {
+        assert_eq!(hash(&copy), hash(&world));
+        assert_eq!(copy.source_stamp(root), Some(u64::MAX));
+        copy.despawn(root);
+        let fresh = copy.spawn("root");
+        assert_eq!(fresh.index(), root.index());
+        assert_ne!(fresh, root);
+        copy.set_source_stamp(root, Some(1));
+        assert_eq!(copy.source_stamp(fresh), None);
+        assert_eq!(copy.source_stamp(child), None);
+        assert!(copy.sources.is_none());
+    }
+    world.set_source_stamp(child, None);
+    world.set_source_stamp(root, None);
+    assert!(world.sources.is_none());
+    assert_eq!(world.to_save(), stock.to_save());
+    assert_eq!(hash(&world), hash(&stock));
+    world.set_source_stamp(root, Some(7));
+    assert!(world.suspend(root) && world.resume(root));
+    assert_eq!(world.source_stamp(root), None);
+    assert!(reader.take_problems().is_empty());
+}
+
+#[test]
+fn stock_and_stamped_worlds_keep_their_saved_bytes() {
+    for (stamp, saved) in [
+        (None, r#"{"entities":[{"id":"0v0","name":"pen","with":{}}],"free":[]}"#),
+        (Some(0), r#"{"entities":[{"id":"0v0","source_stamp":0,"name":"pen","with":{}}],"free":[]}"#),
+    ] {
+        let (world, _) = agentengine_reflect::load::<World>(saved.as_bytes()).unwrap();
+        assert_eq!(world.source_stamp(world.find("pen").unwrap()), stamp);
+        assert!(world.protected_sources().next().is_none());
+        assert_eq!(agentengine_reflect::save(&world), saved.as_bytes());
+    }
+}
+
+#[test]
+fn source_protection_follows_only_the_saved_instance() {
+    let mut stock = World::new();
+    let entity = stock.spawn("pen");
+    let mut saved = stock.to_save();
+    saved["entities"][0]["source_protected"] = true.into();
+    let mut reader = Reader::strict();
+    let kept = World::from_value(&saved, &mut reader).unwrap();
+    assert_eq!(kept.to_save(), saved);
+    assert_eq!(kept.source_stamp(entity), None);
+    assert!(kept.protected_sources().eq([entity]));
+    assert_ne!(agentengine_reflect::state_hash(&stock), agentengine_reflect::state_hash(&kept));
+    for mut copy in [kept.clone(), kept.copy_state(&mut reader).unwrap()] {
+        assert_eq!(copy.to_save(), saved);
+        assert!(copy.suspend(entity) && copy.resume(entity));
+        assert!(copy.sources.is_none());
+    }
+    let mut reused = kept.clone();
+    assert!(reused.despawn(entity));
+    let next = reused.spawn("pen");
+    assert_eq!(entity.index(), next.index());
+    reused.protect_source(entity);
+    assert!(reused.sources.is_none());
+    let mut cleared = kept;
+    cleared.set_source_stamp(entity, None);
+    assert_eq!(stock.to_save(), cleared.to_save());
+    assert!(reader.take_problems().is_empty());
+    let mut bad = saved.clone();
+    bad["entities"][0]["source_stamp"] = 0.into();
+    assert!(agentengine_reflect::parse::<World>(&bad).is_err());
+    saved["entities"][0]["source_protected"] = 1.into();
+    assert!(agentengine_reflect::parse::<World>(&saved).is_err());
 }
