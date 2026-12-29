@@ -1062,8 +1062,8 @@ impl ScenePass {
         self.shade(gpu, &camera.environment, &frames[0]);
         self.breathe(gpu, view);
         self.halo(gpu, camera.environment.halo && self.bloom.is_none());
-        let maps = self.sun_maps(&frames);
-        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, Some(&self.batch), &maps);
+        let errors = self.sun_errors(&frames);
+        let mut plan = self.world.plan_for(&self.materials, view, &casters, self.width, Some(&self.batch), errors);
         if camera.environment.mirror.is_some() {
             // A mirror cannot look into itself or read another transparent surface.
             plan.transparent.clear();
