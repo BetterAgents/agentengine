@@ -117,7 +117,13 @@ impl Motions {
                 return Some(brake);
             }
             if !self.can_stop(best as usize) {
-                return self.nearest(query, current, fits).or(Some(best));
+                // With nothing that fits, an idle too short to search again still beats
+                // going on. Take what covers less than half the ground of the best row.
+                let calmer = |i| self.drift(i) < 0.25 * limit;
+                return self
+                    .nearest(query, current, fits)
+                    .or_else(|| self.nearest(query, current, calmer))
+                    .or(Some(best));
             }
         }
         Some(best)

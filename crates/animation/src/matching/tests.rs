@@ -789,23 +789,28 @@ fn a_stop_discounts_only_a_current_frame_that_can_keep_playing() {
 
 #[test]
 fn an_explicit_stop_does_not_repeat_a_short_step_forever() {
-    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n"));
-    let mut set = short_step();
-    set.frames.drain(33..121);
-    set.features.drain(33..121);
-    Arc::make_mut(&mut set.clips[0]).length = 32. / 30.;
-    for (row, features) in set.frames[..33].iter_mut().zip(&mut set.features) {
-        row.last = row.index != 0;
-        row.planted = [true; 2];
-        features[0] = 6000;
-    }
-    index(&mut set);
-    lib.add_motions("walks", set);
-    go(&mut world, &lib, who, 0, 2. * DT, 1.);
-    let stopped = world.global(who);
-    for tick in 1..=240 {
-        go(&mut world, &lib, who, tick, DT, 0.);
-        assert_eq!(world.global(who), stopped);
+    // An idle that is exactly still, and idles that sway by less and by more than a millimetre.
+    for sway in [0., 0.0001, 0.0009, 0.002] {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'\n"));
+        let mut set = short_step();
+        set.frames.drain(33..121);
+        set.features.drain(33..121);
+        Arc::make_mut(&mut set.clips[0]).length = 32. / 30.;
+        for (row, features) in set.frames[..33].iter_mut().zip(&mut set.features) {
+            row.last = row.index != 0;
+            row.planted = [true; 2];
+            features[0] = 6000;
+        }
+        set.frames[15].root.x = sway;
+        index(&mut set);
+        lib.add_motions("walks", set);
+        go(&mut world, &lib, who, 0, 2. * DT, 1.);
+        let stopped = world.global(who).origin;
+        for tick in 1..=240 {
+            go(&mut world, &lib, who, tick, DT, 0.);
+            let moved = world.global(who).origin.distance_to(stopped);
+            assert!(moved <= 1.001 * f64::from(sway), "a sway of {sway} m moved the figure {moved} m by tick {tick}");
+        }
     }
 }
 
