@@ -1,7 +1,7 @@
 //! Compare a walk with a fresh set of lists after every step, even when
 //! two different layer masks are recorded in one submission.
 use super::*;
-use crate::renderer::rows::Rows;
+use crate::renderer::{rows::Rows, world::Plan};
 use crate::{
     Assembly, Content, DrawCell, Instance, Material, Mesh, MultiMesh, Node, Part, Surface,
     library::{Glass, Unshaded},
@@ -11,14 +11,22 @@ use agentengine_core::{Color, Vec3};
 mod cases;
 
 impl ScenePass {
-    /// What the camera sees after culling, solid and transparent, in the order in which it is drawn.
-    pub(in crate::renderer) fn order(&self, view: &View) -> [Vec<(crate::NodeId, [usize; 3], u32)>; 2] {
+    fn plan(&self, view: &View) -> Plan {
         let mut camera = view.clone();
         camera.camera = view.camera.relative(self.batch.origin);
         let eye = crate::renderer::world::View::new(&camera, self.quality.size);
-        let batch = Some(&self.batch);
-        let plan = self.world.plan_for(&self.materials, &eye, &Default::default(), self.width, batch, [0.; 2]);
+        // The sun looks along with the camera, so that it sees the same nodes.
+        let casters = [eye.frustum(eye.near, eye.far).planes.to_vec(), vec![], vec![]];
+        self.world.plan_for(&self.materials, &eye, &casters, self.width, Some(&self.batch), [0.; 2])
+    }
+    /// What the camera sees after culling, solid and transparent, in the order in which it is drawn.
+    pub(in crate::renderer) fn order(&self, view: &View) -> [Vec<(crate::NodeId, [usize; 3], u32)>; 2] {
+        let plan = self.plan(view);
         [&plan.opaque, &plan.transparent].map(|calls| self.world.drawn(calls))
+    }
+    /// The same for what is drawn into a shadow map.
+    fn casters(&self, view: &View) -> Vec<(crate::NodeId, [usize; 3], u32)> {
+        self.world.drawn(&self.plan(view).shadow[0])
     }
 }
 

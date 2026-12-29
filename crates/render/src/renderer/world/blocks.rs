@@ -170,8 +170,10 @@ impl super::World {
                 all.push((self.nodes[item.node].id, [group, surface, pass], copy));
             };
             if !call.commands.is_empty() {
-                let item = self.items.iter().find(|i| i.bank == call.bank && i.commands == call.commands);
-                add(item.expect("the camera's commands of an item"), 0);
+                // The shadow maps have the same commands, each in a block of its own.
+                let start = call.commands.start % self.bank(call.bank).1;
+                let item = self.items.iter().find(|i| i.bank == call.bank && i.commands.start == start);
+                add(item.expect("the commands of an item"), 0);
                 continue;
             }
             for row in call.instances.clone() {

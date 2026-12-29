@@ -23,10 +23,24 @@ pub(in crate::renderer) struct Link {
     pub order: (usize, usize),
 }
 
+/// Where a mesh or a material is used first: `Link::order`, the pass and the surface.
+pub(in crate::renderer) type Use = ((usize, usize), usize, usize);
+pub(in crate::renderer) const NEVER: Use = ((usize::MAX, 0), 0, 0);
+
+fn first(uses: &mut Vec<Use>, index: usize, next: Use) {
+    if index >= uses.len() {
+        uses.resize(index + 1, NEVER);
+    }
+    uses[index] = uses[index].min(next);
+}
+
 #[derive(Clone, Default)]
 pub(in crate::renderer) struct Lists {
     pub cells: Vec<CellDraws>,
     pub links: Vec<Link>,
+    /// By the index of a mesh and of a material. What no node uses can be missing.
+    pub meshes: Vec<Use>,
+    pub materials: Vec<Use>,
     pub reused: usize,
     pub changed: usize,
 }
@@ -104,7 +118,14 @@ impl<'a> Builder<'a> {
         for (offset, o) in objects[start..].iter().enumerate() {
             group += usize::from(o.pass == 0);
             let old = previous.as_ref().map(|r| r.start + offset);
-            lists.links.push(Link { old, order: (visit, group) });
+            let order = (visit, group);
+            lists.links.push(Link { old, order });
+            first(&mut lists.meshes, o.mesh, (order, 0, 0));
+            for (surface, material) in o.materials.iter().enumerate() {
+                if let Some(material) = *material {
+                    first(&mut lists.materials, material, (order, o.pass, surface));
+                }
+            }
         }
         lists.reused += usize::from(previous.is_some()) * (objects.len() - start);
         cell.nodes.end = objects.len();

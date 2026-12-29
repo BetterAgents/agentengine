@@ -15,7 +15,7 @@ pub(super) mod rooms;
 pub(super) mod segments;
 mod stream;
 use super::{
-    batch::Batch,
+    batch::{Batch, NEVER, Use},
     materials::{Attributes, Materials},
     packing, weld,
 };
@@ -235,6 +235,88 @@ impl Part {
     }
 }
 
+/// The shaders, texture sets, materials and meshes by their first use in the scene. Their numbers follow the cells, whose
+/// names say nothing about where things are, so what is solid is drawn in this order instead.
+struct Ranks {
+    /// For each of `Materials::kinds`.
+    kinds: Vec<u32>,
+    /// For each of `Materials::groups`. A set can have several.
+    sets: Vec<u32>,
+    materials: Vec<u32>,
+    surfaces: Vec<u32>,
+}
+
+impl Ranks {
+    fn new(scene: &Batch, materials: &Materials) -> Self {
+        let Some(lists) = &scene.lists else {
+            // Without cells the numbers follow the scene already.
+            let all = |count: usize| (0..count as u32).collect();
+            let surfaces = scene.meshes.iter().scan(0, |next, mesh| {
+                let first = *next;
+                *next += mesh.surfaces().len() as u32;
+                Some(first)
+            });
+            return Self {
+                kinds: all(materials.kinds.len()),
+                sets: all(materials.groups.len()),
+                materials: materials.bound.iter().map(|b| b.as_ref().and_then(|b| b.row).unwrap_or(0)).collect(),
+                surfaces: surfaces.collect(),
+            };
+        };
+        // The sky and what replaces a view come after all nodes.
+        let used = |uses: &[Use], count| (0..count).map(|i| uses.get(i).copied().unwrap_or(NEVER)).collect::<Vec<_>>();
+        let looks = used(&lists.materials, scene.materials.len());
+        let meshes = used(&lists.meshes, scene.meshes.len());
+        let mut sets = HashMap::new();
+        let mut uses = Vec::new();
+        let mut set = vec![None; materials.groups.len()];
+        // The variants of a shader stay together, as in `Materials::kinds`.
+        let mut kinds: Vec<_> = (0..materials.kinds.len()).map(|kind| (NEVER, kind)).collect();
+        for (first, bound) in looks.iter().zip(&materials.bound) {
+            let Some(bound) = bound else { continue };
+            kinds[bound.base].0 = kinds[bound.base].0.min(*first);
+            let i = *set[bound.group].get_or_insert_with(|| {
+                let next = sets.len();
+                *sets.entry(super::materials::rows::set(materials, bound)).or_insert(next)
+            });
+            if i == uses.len() {
+                uses.push(NEVER);
+            }
+            uses[i] = uses[i].min(*first);
+        }
+        // The next number is so much higher.
+        fn number<T: Ord>(first: &[T], step: impl Fn(usize) -> u32) -> Vec<u32> {
+            let mut sorted: Vec<_> = (0..first.len()).collect();
+            sorted.sort_unstable_by_key(|&i| (&first[i], i));
+            let mut ranks = vec![0; first.len()];
+            let mut next = 0;
+            for i in sorted {
+                ranks[i] = next;
+                next += step(i);
+            }
+            ranks
+        }
+        for bound in materials.bound.iter().flatten() {
+            kinds[bound.kind] = (kinds[bound.base].0, bound.kind);
+        }
+        let sets = number(&uses, |_| 1);
+        Self {
+            kinds: number(&kinds, |_| 1),
+            sets: set.into_iter().map(|i| i.map_or(0, |i| sets[i])).collect(),
+            materials: number(&looks, |_| 1),
+            surfaces: number(&meshes, |i| scene.meshes[i].surfaces().len() as u32),
+        }
+    }
+
+    /// `part` is the surface of the mesh that is drawn with this material.
+    fn of(&self, source: &super::batch::Object, surface: usize, part: usize, materials: &Materials) -> [u32; 4] {
+        let material = source.materials[surface];
+        let bound = material.and_then(|m| materials.bound[m].as_ref());
+        let [kind, set] = bound.map_or([0; 2], |b| [self.kinds[b.kind], self.sets[b.group]]);
+        [kind, set, material.map_or(0, |m| self.materials[m]), self.surfaces[source.mesh] + part as u32]
+    }
+}
+
 /// One surface of one object.
 #[derive(Clone)]
 pub struct Item {
@@ -253,6 +335,8 @@ pub struct Item {
     /// Index into `Materials::kinds` and `Materials::groups`, then `Bound::row`. None for
     /// surfaces that only cast shadows.
     pub look: Option<(usize, usize, Option<u32>)>,
+    /// Places of the shader, the texture set, the material and the surface in the order of drawing, see [`Ranks`].
+    ranks: [u32; 4],
     polish: bool,
     priority: i32,
     /// The place among blended objects at the same distance. In one mesh Godot draws the
@@ -301,6 +385,9 @@ pub struct Call {
     pub kind: usize,
     pub group: usize,
     pub row: Option<u32>,
+    /// What sorts it: the ranks of its item, and its place in the scene.
+    pub ranks: [u32; 4],
+    pub place: (usize, usize),
     /// Only the sun and the fill light reach it.
     pub plain: bool,
     pub polish: bool,
@@ -683,6 +770,7 @@ impl World {
         previous: Option<&World>,
         layouts: &super::Layouts,
     ) -> Result<Self> {
+        let ranks = Ranks::new(scene, materials);
         let mut first_part = Vec::new();
         let mut jobs = Vec::new();
         for mesh in &scene.meshes {
@@ -830,6 +918,7 @@ impl World {
                         part: surface(source, s),
                         bank,
                         look,
+                        ranks: ranks.of(source, s, surface(source, s) - first_part[source.mesh], materials),
                         order: (link.unwrap().order, item.order.1, item.order.2),
                         ..item.clone()
                     });
@@ -951,6 +1040,7 @@ impl World {
                     instances,
                     rows_end: first_instance + instances * if source.assembly { views as u32 } else { 1 },
                     look: bound.map(|b| (b.kind, b.group, b.row)),
+                    ranks: ranks.of(source, s, surface(source, s) - first_part[source.mesh], materials),
                     polish: material.is_some_and(|m| scene.materials[m].polish),
                     priority: source.priority.saturating_add(material.map_or(0, |m| scene.materials[m].priority)),
                     order: (link.map_or((mesh, 0), |l| l.order), Reverse(s), Reverse(source.pass)),
@@ -1485,6 +1575,8 @@ impl World {
                 kind,
                 group,
                 row,
+                ranks: item.ranks,
+                place: item.order.0,
                 plain: draw.mode & 6 == 0 && if self.grid { seen[0] && !self.reached(node) } else { draw.lights == 0 },
                 polish: item.polish,
                 indices: triangles.look.clone(),
@@ -1549,7 +1641,7 @@ impl World {
         // holes or move their vertices. The solid depth then hides some of the
         // costly leaves. Keep the material order within each group.
         let fine = copies.is_some();
-        plan.opaque.sort_by_key(|c| (fine && c.own, c.kind, c.plain, c.group, c.row, c.page, c.indices.start));
+        plan.opaque.sort_by_key(|c| (fine && c.own, c.ranks[0], c.plain, c.ranks, c.indices.start, c.place));
         plan.shadow.iter_mut().for_each(|list| sort_shadow(list));
         transparent.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.order.cmp(&b.2.order)));
         plan.transparent = transparent.into_iter().map(|t| t.3).collect();
@@ -1570,7 +1662,8 @@ fn shadow_cull(node: &Node, state: Option<&crate::ShaderState>) -> usize {
 }
 fn sort_shadow(list: &mut [Call]) {
     list.sort_by_key(|c| {
-        (c.own, c.shadow_cull, if c.own { (c.kind, c.group, c.row) } else { (0, 0, None) }, c.page, c.indices.start)
+        let [kind, set, material, surface] = c.ranks;
+        (c.own, c.shadow_cull, if c.own { (kind, set, material) } else { (0, 0, 0) }, surface, c.indices.start, c.place)
     });
 }
 

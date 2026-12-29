@@ -1,6 +1,6 @@
 //! Shaders with their fixed pipeline state, and the parameters of all materials
 //! packed into storage buffers by shader.
-mod rows;
+pub(super) mod rows;
 
 use super::batch::Batch;
 use crate::{Blend, Cull, Depth, Format, Pixels, Range, ShaderState, Texture as Image, TextureKind, Uniform};

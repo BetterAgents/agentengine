@@ -50,9 +50,11 @@ fn same(kept: &ScenePass, full: &ScenePass, view: &View) {
         }
     }
     let order = |pass: &ScenePass| {
-        let mut order = pass.order(view);
-        order.iter_mut().for_each(|calls| calls.retain(|(id, ..)| !wide.contains(id)));
-        order
+        let [solid, clear] = pass.order(view);
+        [solid, clear, pass.casters(view)].map(|mut calls| {
+            calls.retain(|(id, ..)| !wide.contains(id));
+            calls
+        })
     };
     assert_eq!(order(kept), order(full));
 }
@@ -572,6 +574,97 @@ fn the_way_back_past_the_same_cells_draws_the_same() -> Result<()> {
             }
         }
         assert!(there.iter().any(|(_, rows)| rows.is_none()), "no row lies elsewhere on the way back");
+    }
+    Ok(())
+}
+
+/// Shaders, textures, materials and meshes get their numbers from cell to cell. The names of the cells must not decide
+/// what hides what: solids and casters are drawn in the order of the scene, as without cells.
+#[test]
+fn the_names_of_cells_do_not_change_the_order_of_drawing() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let view = View::default();
+    let mut scene = Scene::new();
+    let textures = [Texture::rgba8(1, 1, vec![200; 4])?, Texture::rgba8(1, 1, vec![255; 4])?];
+    let materials: Vec<_> = (0..8)
+        .map(|i| {
+            let albedo_texture = textures[i / 2 % 2].clone();
+            if i < 4 {
+                let albedo = Color::hex([0xea533bff, 0xffb429ff, 0x28c2a6ff, 0x5183ffff][i]);
+                Material::new(Standard { albedo, albedo_texture, ..Default::default() })
+            } else {
+                Material::new(Leaf { albedo_texture, through: i as f32 * 0.1, ..Default::default() })
+            }
+        })
+        .collect();
+    let meshes = (0..3).map(|_| mesh(&paint(Color::WHITE))).collect::<Result<Vec<_>>>()?;
+    let nodes: Vec<_> = (0..30)
+        .map(|i| {
+            let node = Node::from(meshes[i * 2 % 3].clone()).material(materials[(i * 3 + 5) % 8].clone());
+            scene.add(node.at(at(i as f32 * 0.04 - 0.6, 0., 0.)))
+        })
+        .collect();
+    let mut drawn = |names: Option<&dyn Fn(usize) -> usize>| -> Result<_> {
+        let mut renderer = Renderer::new(&gpu, "", small(1))?;
+        if let Some(name) = names {
+            for (i, &id) in nodes.iter().enumerate() {
+                scene.set_cell(id, cell(&format!("{:02}", name(i))));
+            }
+            renderer.load_cells(&gpu, StreamBudget::default())?;
+            renderer.stream_cells(&gpu, &scene, &[&view], true)?;
+        }
+        renderer.load(&gpu, &scene, &view)?;
+        renderer.finish_loading();
+        renderer.draw(&gpu, &mut Graph::new(&gpu, 0)?, &scene, &view)?.0.wait(&gpu)?;
+        let pass = renderer.last()?;
+        let [solid, clear] = pass.order(&view);
+        Ok([solid, clear, pass.casters(&view)].map(|calls| calls.into_iter().map(|(id, ..)| id).collect::<Vec<_>>()))
+    };
+    let whole = drawn(None)?;
+    assert_eq!(whole.each_ref().map(Vec::len), [30, 0, 30]);
+    let names: [&dyn Fn(usize) -> usize; 4] = [&|i| i, &|i| 29 - i, &|i| i * 7 % 30, &|i| i * 5 % 6];
+    for (i, name) in names.into_iter().enumerate() {
+        assert_eq!(drawn(Some(name))?, whole, "names {i}");
+    }
+    Ok(())
+}
+
+/// A cell that was kept has the ranks of an older list, and then something in front of it in the scene uses its last
+/// material, texture and mesh first.
+#[test]
+fn kept_cells_follow_a_new_order_of_first_use() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let view = View::default();
+    let mut scene = Scene::new();
+    let looks: Vec<_> = [100, 150, 200, 250]
+        .into_iter()
+        .map(|grey| {
+            let albedo_texture = Texture::rgba8(1, 1, vec![grey, grey, grey, 255])?;
+            let look = Material::new(Standard { albedo_texture, ..Default::default() });
+            Ok((mesh(&paint(Color::WHITE))?, look))
+        })
+        .collect::<Result<_>>()?;
+    let add = |scene: &mut Scene, look: usize, name: &str| {
+        let (mesh, material) = &looks[look];
+        let place = at(look as f32 * 0.3 - 0.5, name.len() as f32 * 0.1, 0.);
+        let id = scene.add(Node::from(mesh.clone()).material(material.clone()).at(place));
+        scene.set_cell(id, cell(name));
+        id
+    };
+    let first = [3, 2, 1].map(|look| add(&mut scene, look, "first"));
+    for (look, name) in ["d", "c", "b", "a"].into_iter().enumerate() {
+        add(&mut scene, look, name);
+    }
+    first.iter().for_each(|&id| scene[id].visible = false);
+    let mut pair = Pair::new(&gpu, &scene, &view, small(1))?;
+    pair.agrees(&gpu, &scene, &view, "start")?;
+    for id in first {
+        scene[id].visible = true;
+        pair.agrees(&gpu, &scene, &view, "one more in front")?;
+    }
+    for id in first {
+        scene[id].visible = false;
+        pair.agrees(&gpu, &scene, &view, "one less in front")?;
     }
     Ok(())
 }

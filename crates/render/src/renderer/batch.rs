@@ -2,7 +2,7 @@
 mod lists;
 use super::world::Stream;
 use crate::{Content, Environment, Instance, LampShadow, Light, Material, Mesh, NodeId, Pose, Scene, Shadow, View};
-pub(super) use lists::Lists;
+pub(super) use lists::{Lists, NEVER, Use};
 use std::{
     collections::HashMap,
     sync::{Arc, OnceLock},
