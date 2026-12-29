@@ -1302,13 +1302,35 @@ fn a_loop_through_a_door_restarts_only_when_its_recording_changes() -> Result<()
 
 #[cfg(all(feature = "mods", not(feature = "packaged")))]
 #[test]
+fn restoring_a_loop_before_the_next_picture_preserves_its_voice() -> Result<()> {
+    let (mut stage, _, _) = passage(true);
+    stage.listen(12);
+    let id = stage.speaker.going[0].id;
+    let position = stage.speaker.going[0].play.position().unwrap();
+    let layer = stage.folder.path().join("mods/score");
+    std::fs::create_dir_all(&layer)?;
+    std::fs::write(layer.join("notes.wav"), wav(RATE, &tone(0.5, 330., 0.2)))?;
+    mount_music(&stage, "replacement")?;
+    stage.speaker.refresh(&stage.library);
+    assert!(!stage.speaker.going[0].ends);
+    std::fs::remove_file(layer.join("notes.wav"))?;
+    mount_music(&stage, "restored")?;
+    stage.speaker.refresh(&stage.library);
+    stage.listen(1);
+    assert_eq!(stage.speaker.going.len(), 1);
+    assert_eq!(stage.speaker.going[0].id, id);
+    assert!(stage.speaker.going[0].play.position().unwrap() > position);
+    Ok(())
+}
+
+#[cfg(all(feature = "mods", not(feature = "packaged")))]
+#[test]
 fn a_routed_loop_and_a_cue_share_their_frames_across_a_layer_switch() -> Result<()> {
     let (mut stage, _, _) = passage(true);
     assert!(loud(&stage.listen(24)) > 0.001);
     let id = stage.speaker.going[0].id;
-    let frames = |stage: &Stage| {
-        stage.speaker.clips.names["notes.wav"].as_ref().unwrap().short().unwrap().frames().as_ptr()
-    };
+    let frames =
+        |stage: &Stage| stage.speaker.clips.names["notes.wav"].as_ref().unwrap().short().unwrap().frames().as_ptr();
     let first = frames(&stage);
     stage.library = Library::new(stage.folder.path().to_owned());
     mount_music(&stage, "words only")?;

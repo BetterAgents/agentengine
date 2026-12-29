@@ -286,6 +286,10 @@ struct Going {
     name: String,
     #[cfg(feature = "mods")]
     blob: Option<String>,
+    /// The latest selection disagrees with the playing voice. The loop
+    /// still has a final emission to make when the picture is heard.
+    #[cfg(feature = "mods")]
+    replaced: bool,
     /// From 0 to 1, and then back to 0 before it ends.
     level: f32,
     sound: Sound,
@@ -457,12 +461,16 @@ impl Speaker {
             self.library = library.version();
             self.clips.refresh(library);
             #[cfg(feature = "mods")]
-            if switched || library.has_file_mods() {
-                self.band.switch_library(library);
-                for one in self.going.iter_mut().filter(|one| !one.ends) {
+            {
+                let selected = switched || library.has_file_mods();
+                if selected {
+                    self.band.switch_library(library);
+                }
+                // Several edits can precede a single picture. Compare each
+                // with the original voice until go_on starts its fade.
+                for one in self.going.iter_mut().filter(|one| !one.ends && (selected || one.replaced)) {
                     let file = lasting(&one.name, Some(one.entity), library);
-                    // The existing fade will retire just the changed voice.
-                    one.ends = one.blob != library.sound_blob(&file);
+                    one.replaced = one.blob != library.sound_blob(&file);
                 }
             }
         }
@@ -742,6 +750,8 @@ impl Speaker {
                     name,
                     #[cfg(feature = "mods")]
                     blob: repeat.blob,
+                    #[cfg(feature = "mods")]
+                    replaced: false,
                     level: 0.,
                     sound,
                     ends: false,
@@ -779,7 +789,10 @@ impl Speaker {
             if !one.play.playing() {
                 return false;
             }
-            if !one.ends
+            let current = !one.ends;
+            #[cfg(feature = "mods")]
+            let current = current && !std::mem::take(&mut one.replaced);
+            if current
                 && let std::collections::btree_map::Entry::Occupied(wanted) = wanted.entry(one.entity)
                 && wanted.get().name == one.name
             {
@@ -856,6 +869,8 @@ impl Speaker {
                     name,
                     #[cfg(feature = "mods")]
                     blob,
+                    #[cfg(feature = "mods")]
+                    replaced: false,
                     level: 0.,
                     sound,
                     ends: false,
