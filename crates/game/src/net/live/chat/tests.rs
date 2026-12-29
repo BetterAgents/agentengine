@@ -443,83 +443,6 @@ fn an_unrelated_mute_preserves_playout_but_a_new_roster_requires_a_fresh_grant()
     })
 }
 
-/// Measure the actual silent blocks heard by a playing authority and
-/// another guest while the room confirms its new membership.
-#[test]
-#[ignore = "measure regrant on an idle loopback connection"]
-fn continuing_speech_after_a_guest_departs() -> Result {
-    use crate::sound::{Ear, Speaker};
-    use std::time::{Duration, Instant};
-    let (home, a, b, c) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
-    let mut host = Endpoint::host_in(home.path(), 71, None, Route::local(), true)?;
-    let mut talker = pair(&mut host, a.path())?;
-    let mut listener = pair(&mut host, b.path())?;
-    let mut leaving = pair(&mut host, c.path())?;
-    wait(|| {
-        host.step()?;
-        talker.step()?;
-        listener.step()?;
-        leaving.step()?;
-        Ok((granted(&host, 2) && granted(&listener, 2) && granted(&listener, 4)).then_some(()))
-    })?;
-    let mut ears = [Speaker::offline(), Speaker::offline()];
-    start(&mut talker);
-    let mut warm = [0; 2];
-    let mut pending = [0; 2];
-    let mut missing = [0; 2];
-    let mut resumed = [None; 2];
-    let mut tail = [0; 2];
-    let first = Instant::now();
-    for step in 0..90 {
-        let due = first + Duration::from_millis(step * 10);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        if step == 30 {
-            host.connection.remove(4)?;
-            leaving.connection.leave();
-            assert!(!granted(&host, 2));
-        }
-        // Tick both replicas and the host at the engine rate.
-        if step * 60 / 100 != (step + 1) * 60 / 100 {
-            host.step()?;
-            talker.step()?;
-            listener.step()?;
-            if step < 30 {
-                leaving.step()?;
-            }
-        }
-        for (i, room) in [&host, &listener].into_iter().enumerate() {
-            let (speaker, mixer) = &mut ears[i];
-            let session = &room.host.session;
-            speaker.voices(Some(room.connection.voice().unwrap().voices()));
-            session.heard_from(Ear::Nowhere, |around| speaker.hear_players(around, &session.preferences()));
-            let mut samples = [[0.; 2]; 480];
-            mixer.mix(&mut samples);
-            let heard = samples.iter().flatten().any(|s| s.abs() > 1e-4);
-            if !granted(room, 2) {
-                assert!(!heard, "voice while waiting for a grant at block {step}");
-                pending[i] += 1;
-            }
-            if (20..30).contains(&step) {
-                warm[i] += usize::from(heard);
-            } else if step >= 30 {
-                missing[i] += usize::from(!heard);
-                if heard && pending[i] > 0 {
-                    resumed[i].get_or_insert(step - 30);
-                }
-                if step >= 80 {
-                    tail[i] += usize::from(heard);
-                }
-            }
-        }
-    }
-    println!(
-        "10 ms blocks for host and guest, warm {warm:?}, unconfirmed {pending:?}, silent in 60 {missing:?}, first regranted sound {resumed:?}, final ten {tail:?}"
-    );
-    assert!(warm.iter().chain(&tail).all(|&n| n >= 8));
-    assert!(granted(&host, 2) && granted(&listener, 2));
-    Ok(())
-}
-
 #[test]
 fn a_dedicated_host_forwards_only_after_both_guests_confirm_the_current_roster() -> Result {
     let (home, a, b, c) = (tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?, tempfile::tempdir()?);
@@ -655,8 +578,46 @@ fn a_custom_line_has_no_media_before_the_grant_or_after_a_route_failure() -> Res
     Ok(())
 }
 
-/// The same path as below in simulated time: the steps of both workers, the
-/// routes and the PCM queues, without a thread, a socket or a clock.
+#[test]
+fn a_guest_that_stands_still_is_silent_after_a_second_and_until_a_fresh_press() -> Result {
+    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let mut host = Endpoint::host_in(home.path(), 53, None, Route::local(), true)?;
+    let mut guest = pair(&mut host, away.path())?;
+    connected(&mut host, &mut guest)?;
+    let (_output, _, _controller, mut mixer) = hear(&host, 2)?;
+    let mut both = |host: &mut Endpoint, guest: &mut Endpoint| -> Result<f32> {
+        host.step()?;
+        guest.step()?;
+        mixer.mix(&mut [[0.; 2]; 480]);
+        Ok(host.connection.speaking(2))
+    };
+    start(&mut guest);
+    wait(|| Ok((both(&mut host, &mut guest)? > 0.).then_some(())))?;
+    let level = |guest: &Endpoint| guest.connection.voice().unwrap().state().level;
+    // Speech goes on for as long as the game does.
+    let since = std::time::Instant::now();
+    while since.elapsed().as_millis() < 1300 {
+        both(&mut host, &mut guest)?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(level(&guest) > 0.);
+    std::thread::sleep(std::time::Duration::from_millis(1300));
+    assert_eq!(level(&guest), 0.);
+    let key = |down| Input::Key { code: KEY_V, down, label: KEY_V, repeat: false };
+    // The key is still down when the game goes on.
+    for _ in 0..20 {
+        both(&mut host, &mut guest)?;
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(level(&guest), 0.);
+    }
+    let chat = guest.connection.chat().unwrap();
+    chat.event(&key(false), false);
+    chat.event(&key(true), false);
+    wait(|| Ok((both(&mut host, &mut guest)? > 0.).then_some(())))
+}
+
+/// The steps of both workers, the routes and the PCM queues in simulated time,
+/// without a thread, a socket or a clock.
 #[test]
 fn speech_goes_on_through_a_300_ms_hitch_of_both_games() -> Result {
     use crate::net::voice::tests::wav;
@@ -696,7 +657,7 @@ fn speech_goes_on_through_a_300_ms_hitch_of_both_games() -> Result {
         let mut chat = Chat::new(roster.peers[slot], &settings, Ok(profile), Switch::default().voice());
         chat.install(roster);
         let other = 1 - slot;
-        chat.hearing = Hearing::for_player(&Meter::default(), &roster.peers, roster.peers[slot], settings.range);
+        chat.hearing = Hearing::for_player(&Meter::default(), &roster.peers, roster.peers[slot], settings.range, 0);
         chat.grant(1 << other, 1 << other);
         assert_eq!(chat.current.listen, 1 << other);
         // The test takes the steps of the worker from here on.
@@ -722,73 +683,6 @@ fn speech_goes_on_through_a_300_ms_hitch_of_both_games() -> Result {
         let first = heard.iter().position(|&heard| heard).unwrap();
         assert!(first < 14, "{heard:?}");
         assert!(heard[first..].iter().all(|&heard| heard), "{heard:?}");
-    }
-    Ok(())
-}
-
-/// Quiet-turn measurement. The reader below takes the place of the audio
-/// callback. Neither the host nor the guest advances a single game tick.
-#[test]
-#[ignore = "measure generated speech on an idle loopback connection"]
-fn two_live_workers_keep_speaking_through_a_300_ms_game_hitch() -> Result {
-    use crate::net::voice::tests::wav;
-    use crate::voice::Mic;
-    use std::{
-        sync::OnceLock,
-        time::{Duration, Instant},
-    };
-    struct Marked {
-        source: Box<dyn Mic>,
-        first: Arc<OnceLock<Instant>>,
-    }
-    impl Mic for Marked {
-        fn read(&mut self, mono: &mut [f32]) -> Result<usize> {
-            self.first.get_or_init(Instant::now);
-            self.source.read(mono)
-        }
-    }
-    let (home, away) = (tempfile::tempdir()?, tempfile::tempdir()?);
-    let mut host = Endpoint::host_in(home.path(), 99, None, Route::local(), true)?;
-    let mut guest = pair(&mut host, away.path())?;
-    connected(&mut host, &mut guest)?;
-    let (_local, _a, _first, mut ears_a) = hear(&host, 2)?;
-    let (_remote, _b, _second, mut ears_b) = hear(&guest, HOST)?;
-    let ticks = (host.tick(), guest.tick());
-    let rtt = host.connection.stats(2)?.route.rtt.as_secs_f64() * 1000.;
-    let speaking = |room: &Endpoint, source| {
-        let worker = room.connection.voice().unwrap().worker.as_ref().unwrap();
-        let first = Arc::new(OnceLock::new());
-        worker.input(Some(Box::new(Marked { source, first: first.clone() })), None, How::default());
-        worker.talk(true);
-        first
-    };
-    let (a, b) = (wav(266.)?, wav(397.)?);
-    let sent = [speaking(&guest, b), speaking(&host, a)];
-    let mut delay = [None; 2];
-    let mut tail = [0; 2];
-    let start = Instant::now();
-    for step in 0..30 {
-        let due = start + Duration::from_millis(step * 10);
-        std::thread::sleep(due.saturating_duration_since(Instant::now()));
-        for (index, mixer) in [&mut ears_a, &mut ears_b].into_iter().enumerate() {
-            let mut frames = [[0.; 2]; 480];
-            let at = Instant::now();
-            mixer.mix(&mut frames);
-            if let Some(i) = frames.iter().position(|s| s[0].abs() > 0.0001) {
-                let elapsed = at.saturating_duration_since(*sent[index].get().unwrap());
-                delay[index].get_or_insert(elapsed.as_secs_f64() * 1000. + i as f64 / 48.);
-                tail[index] += usize::from(step >= 20);
-            }
-        }
-    }
-    std::thread::sleep((start + Duration::from_millis(300)).saturating_duration_since(Instant::now()));
-    assert_eq!(ticks, (host.tick(), guest.tick()));
-    println!(
-        "First generated sample to mixed output in ms {delay:?}, loopback RTT {rtt:.2} ms, final 10 blocks with sound {tail:?}"
-    );
-    for i in 0..2 {
-        assert!(delay[i].is_some_and(|ms| ms < 150. + rtt / 2.));
-        assert!(tail[i] >= 8);
     }
     Ok(())
 }

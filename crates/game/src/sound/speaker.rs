@@ -205,6 +205,13 @@ struct Budget {
 }
 
 impl Budget {
+    fn is_shared(&self) -> bool {
+        #[cfg(feature = "voice")]
+        return self.shared;
+        #[cfg(not(feature = "voice"))]
+        false
+    }
+
     fn wall(&self, around: &Around, place: Place) -> f32 {
         #[cfg(feature = "voice")]
         if self.shared {
@@ -591,7 +598,9 @@ impl Speaker {
             self.space.rays = 0;
             *self.paths.get_mut() = None;
             if !self.starting.is_empty() {
-                self.start(around, rooms, false, &budget);
+                // The first walls of new sounds are only counted next to a voice.
+                let own = Budget::default();
+                self.start(around, rooms, false, if budget.is_shared() { &budget } else { &own });
             }
             if self.space.used {
                 self.old_walls(around, rooms, seconds, hearing, &budget);

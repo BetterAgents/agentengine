@@ -249,6 +249,8 @@ impl Ear for Output {
                 channel.input.reserve(0);
             }
             channel.planned = channel.planned.saturating_sub(STEP);
+            // The device has read everything again.
+            channel.overrun &= channel.levels.waiting != 0;
             channel.levels.reported = 0;
             channel.levels.peak = 0.;
             channel.levels.heard(&mut channel.input, bound);
@@ -454,14 +456,6 @@ mod tests {
                         let handed = handed.unwrap();
                         let read = phase + handed.saturating_sub(phase).div_ceil(size) * size;
                         let onset = mixed.iter().position(|s| s.abs() > 0.0001).unwrap();
-                        let ms = |n: usize| 1000. * n as f64 / f64::from(rate);
-                        eprintln!(
-                            "{rate} Hz, {size} frames, phase {phase}, {count} packets: handoff {:.2} ms, device wait {:.2} ms, in block {:.2} ms, first audible {:.2} ms",
-                            ms(handed),
-                            ms(read - handed),
-                            ms(onset - read),
-                            ms(onset)
-                        );
                         assert_eq!(handed, 2 * step);
                         let state = listener.state()[1];
                         assert_eq!((state.decoded, state.lost, state.late, state.filled), (count as u64, 0, 0, 0));
@@ -730,6 +724,32 @@ mod tests {
             assert_eq!(out.queued(1), 0);
             assert_eq!(out.bound.load(Ordering::Relaxed), RESERVE);
         }
+        Ok(())
+    }
+
+    /// The clocks of the worker and the device differ by 1 %, a hundred times
+    /// more than those of real devices.
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn a_slower_device_overflows_in_long_speech_and_the_report_ends_with_it() -> agentengine_core::Result {
+        let (mut controller, mut mixer) = Mixer::new(RATE);
+        let mut out = Output::device();
+        let _playing = controller.play(Player::default(), out.source(2))?;
+        let mut steps = 0;
+        while !out.reading(2).1 {
+            out.advance();
+            out.push(2, &[0.5; STEP]);
+            mixer.mix(&mut [[0.; 2]; STEP - 5]);
+            steps += 1;
+            assert!(steps < 3000);
+        }
+        assert!(steps > 1000, "{steps}");
+        out.push_last(2, &[0.5; STEP]);
+        for _ in 0..30 {
+            out.advance();
+            mixer.mix(&mut [[0.; 2]; STEP]);
+        }
+        assert_eq!(out.reading(2), (0., false));
         Ok(())
     }
 

@@ -120,7 +120,15 @@ impl Hearing {
         mask
     }
 
-    pub fn for_player<G: Multiplayer>(game: &G, peers: &[PeerId; PLAYERS], listener: PeerId, range: f32) -> Self {
+    /// The routes in `open` close at the range. Another one opens a little
+    /// inside, so that a player on the line does not switch it all the time.
+    pub fn for_player<G: Multiplayer>(
+        game: &G,
+        peers: &[PeerId; PLAYERS],
+        listener: PeerId,
+        range: f32,
+        open: u8,
+    ) -> Self {
         if listener == 0 || !peers.contains(&listener) {
             return Self::default();
         }
@@ -146,7 +154,7 @@ impl Hearing {
                         (Place::Flat(a), Place::Flat(b)) => (a - b).length(),
                         _ => return None,
                     };
-                    let reach = range * metre;
+                    let reach = range * metre * if open & (1 << slot) != 0 { 1. } else { 0.95 };
                     (metre > 0. && reach.is_finite() && distance < f64::from(reach)).then(|| {
                         by[slot] = Some(entity);
                         at

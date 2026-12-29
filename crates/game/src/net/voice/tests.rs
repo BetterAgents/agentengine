@@ -359,11 +359,14 @@ fn distance_uses_the_flat_world_scale_and_missing_or_ambiguous_anchors_fail_clos
     world.with(source, Transform2::at(Vec2::new(350., 0.)));
     let mut game = Map { world, physics: Physics2::new(), source };
     game.physics.unit = 100.;
-    let mask = |game: &Map, range| Hearing::for_player(game, &[1, 300, 0, 0, 0, 0, 0, 0], 1, range).mask();
+    let near = |game: &Map, range, open| Hearing::for_player(game, &[1, 300, 0, 0, 0, 0, 0, 0], 1, range, open).mask();
+    let mask = |game: &Map, range| near(game, range, 0);
     assert_eq!(mask(&game, 4.), 0);
     game.world.with(ear, Transform2::at(Vec2::ZERO));
     assert_eq!(mask(&game, 4.), 2);
-    assert_eq!(mask(&game, 3.5), 0);
+    assert_eq!((mask(&game, 3.5), near(&game, 3.5, 2)), (0, 0));
+    // On the line an open route stays open and a closed one stays closed.
+    assert_eq!((mask(&game, 3.6), near(&game, 3.6, 2)), (0, 2));
     assert_eq!(mask(&game, f32::NAN), 0);
     let other = game.world.spawn("other");
     game.world.with(other, Owner(1));

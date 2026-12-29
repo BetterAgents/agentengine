@@ -151,6 +151,7 @@ impl Chat {
 
     pub(crate) fn poll(&mut self, tap: impl FnOnce() -> Option<Tap>) {
         if let Some(worker) = &self.worker {
+            worker.alive();
             self.capture.poll(worker, tap);
         }
     }
@@ -164,6 +165,9 @@ impl Chat {
     }
 
     pub(super) fn sample(&self, controls: &mut crate::Controls) {
+        if let Some(worker) = &self.worker {
+            worker.alive();
+        }
         if self.mic_axis {
             let level = self.worker.as_ref().map_or(0., |worker| worker.state().level);
             controls.microphone(level);
@@ -172,7 +176,8 @@ impl Chat {
 
     pub(super) fn update<G: Multiplayer>(&mut self, session: &Session<G>) {
         self.audible = session.preferences().volume > 0.;
-        self.hearing = Hearing::for_player(&session.state.game, &self.roster.peers, self.id, self.range);
+        self.hearing =
+            Hearing::for_player(&session.state.game, &self.roster.peers, self.id, self.range, self.hearing.mask());
     }
 
     pub(super) fn listen(&self) -> u8 {

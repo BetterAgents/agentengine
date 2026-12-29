@@ -98,6 +98,8 @@ fn a_bundle_has_a_name_that_a_file_can_have() {
     let list = list(&plan, "cats");
     assert!(list.contains("<string>Cats &amp; Dogs</string>") && list.contains("<string>1.2.0</string>"));
     // The system ends a program that opens the microphone without saying why.
-    let why = "<key>NSMicrophoneUsageDescription</key>\n\t<string>";
-    assert_eq!(list.contains(why), cfg!(all(feature = "voice", feature = "p2p")));
+    #[cfg(all(feature = "voice", feature = "p2p"))]
+    assert!(list.contains(
+        "<key>NSMicrophoneUsageDescription</key>\n\t<string>Talk to the other players in your room.</string>"
+    ));
 }

@@ -378,16 +378,19 @@ The listening game uses its own world to place
 the speaker. Return `At` for `(listener, listener)` to place the ear too. Otherwise
 it follows the map anchor or the listener's single owned root. A missing place,
 incompatible dimensions or a distance at or beyond `settings.voice.range` (20 metres
-by default) closes a placed route. Walls and doors shape the sound. Use `No` for
+by default) closes a placed route. It opens again at 95 % of that distance. Packets that
+the network already has can still arrive after a route closes, and the listener drops them. Walls and doors shape the sound. Use `No` for
 privacy, since a sound behind a wall can still be heard.
 
 ### Let the player decide
 
 Joining a room opens no microphone. Press **V** to request it. After the notice
 appears, **Enter** or **Y** allows capture, **Esc** or **N** keeps the player listening
-only. Hold the talk key through permission, or press it again after accepting. Releasing
-it while the system is deciding cancels that request. Speech can continue for 200 ms
-after a talk release. With `settings.voice.open = true`, the same deliberate start
+only. Hold the talk key through the notice, or press it again after accepting. The system
+can ask as well, when the microphone opens for the first time. A game that asks the system
+itself does so in `settings.voice.permission`, and a release cancels the request while that
+returns `false`. Speech can continue for 200 ms after a talk release. If the game stands
+still for 1 s, the microphone closes, and push to talk needs a fresh press. With `settings.voice.open = true`, the same deliberate start
 enables automatic speech detection until the player leaves or switches windows.
 Localize the notice with `settings.voice.notice`. Keep the host warning, the mode
 and the answer keys visible.
@@ -412,9 +415,14 @@ supply a `settings.voice.from` factory. To carry audio through a game's own serv
 Enforce the host's latest `Routes` before
 forwarding and clear queued packets on revocation, replacement or departure.
 
-The identity and the blocked players are in the saves folder. Two copies of a game that
-run from one folder can meet: the second one says so and gets a new identity until it ends,
-so nobody can block it for longer. If the file is damaged, only the voice of that
+Speech takes 40 ms on top of the network, plus a waiting buffer that follows the jitter and
+the buffer of the device. In simulated rooms with 80 ms of delay and 80 ms of jitter for each
+leg, a word usually starts after 210 ms between host and guest, and after 270 ms between two
+guests. There, with 5 % loss, up to 9 of 40 words took longer than 310 ms, at most 360 ms.
+
+The identity and the blocked players are in the saves folder. During development two copies
+of a game that run from one folder can meet: the second one says so and gets a new identity
+until it ends, so nobody can block it for longer. If the file is damaged, only the voice of that
 player is off, and `chat.state().fault` says how to repair it.
 
 An exported Mac app with `voice` and `p2p` tells the system why it asks for the microphone.

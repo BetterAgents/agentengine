@@ -25,6 +25,8 @@ pub const FRAME: usize = 960;
 
 const STEP: Duration = Duration::from_millis(10);
 const TAIL: Duration = Duration::from_millis(200);
+/// A game that stands still this long cannot report a release or a lost focus.
+const ALIVE: Duration = Duration::from_secs(1);
 
 fn gain(volume: f32) -> f32 {
     if volume.is_finite() { volume.clamp(0., 2.) } else { 0. }
@@ -153,6 +155,8 @@ struct Controls {
     held: bool,
     open: bool,
     until: Option<Instant>,
+    /// The last sign of life from the game.
+    seen: Instant,
     discard: bool,
     clear: u8,
     stop: bool,
@@ -167,6 +171,7 @@ impl Controls {
             input: Some(input),
             held: false,
             until: None,
+            seen: Instant::now(),
             discard: false,
             clear: 0,
             stop: false,
@@ -175,7 +180,17 @@ impl Controls {
         }
     }
 
+    fn alive(&mut self, now: Instant) {
+        if self.held && now.saturating_duration_since(self.seen) >= ALIVE {
+            // The key may have been released meanwhile.
+            self.held = self.open;
+            self.discard = true;
+        }
+        self.seen = now;
+    }
+
     fn talk(&mut self, on: bool, now: Instant) {
+        self.alive(now);
         if on {
             // A stall may hide the entire interval between a release and
             // another press. Discard audio recorded during the closed gate.
@@ -189,7 +204,11 @@ impl Controls {
     }
 
     fn authorized(&self, now: Instant) -> bool {
-        !self.stop && self.input.is_none() && !self.discard && (self.held || self.until.is_some_and(|end| now < end))
+        !self.stop
+            && self.input.is_none()
+            && !self.discard
+            && now.saturating_duration_since(self.seen) < ALIVE
+            && (self.held || self.until.is_some_and(|end| now < end))
     }
 
     fn clear(&mut self, speaker: u8) {
@@ -261,11 +280,20 @@ impl Voice {
         self.controls.lock().unwrap().talk(on, now);
     }
 
+    /// Call this with every step or picture of the game. After a second without
+    /// it the microphone closes, since nobody can report a release or a lost
+    /// focus. Push to talk then needs a fresh press.
+    pub fn alive(&self) {
+        let now = Instant::now();
+        self.controls.lock().unwrap().alive(now);
+    }
+
     /// Replace or disable capture, discarding its gate and pending speech
     /// without interrupting listening. A new source needs a fresh talk press.
     pub fn input(&self, mic: Option<Box<dyn Mic>>, tap: Option<Tap>, how: How) {
         let mut controls = self.controls.lock().unwrap();
         controls.held = false;
+        controls.seen = Instant::now();
         controls.open = how.open;
         controls.until = None;
         controls.discard = false;

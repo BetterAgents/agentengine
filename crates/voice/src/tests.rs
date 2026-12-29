@@ -195,6 +195,42 @@ fn refused_input_does_not_stop_listening_and_replacement_needs_a_new_press() -> 
 }
 
 #[test]
+fn a_game_that_stands_still_closes_the_gate_after_a_second() {
+    for open in [false, true] {
+        let ear = Box::new(Output(mpsc::channel().0));
+        let mut gate = Controls::new(Input { mic: None, tap: None, how: How { open } }, ear);
+        gate.input = None;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        gate.talk(true, at(0));
+        assert!(gate.authorized(at(300)) && gate.authorized(at(999)) && !gate.authorized(at(1000)));
+        gate.alive(at(300));
+        assert!(gate.authorized(at(1299)));
+        // What the device has recorded meanwhile is thrown away first.
+        gate.alive(at(1300));
+        assert!(std::mem::take(&mut gate.discard));
+        assert_eq!(gate.authorized(at(1300)), open);
+        gate.talk(false, at(1400));
+        gate.talk(true, at(1500));
+        assert!(gate.authorized(at(1500)));
+    }
+}
+
+/// The game thread stands still with the key down.
+#[test]
+fn a_game_that_stands_still_does_not_keep_the_microphone_open() -> Result {
+    let (wire, _ticks, ear, _samples) = devices();
+    let (mic, read, _gone) = source(false);
+    let voice = Voice::start(Some(mic), wire, ear, None, How::default())?;
+    voice.talk(true);
+    read.recv_timeout(TIMEOUT).unwrap();
+    thread::sleep(ALIVE + Duration::from_millis(50));
+    while read.try_recv().is_ok() {}
+    assert!(read.recv_timeout(Duration::from_millis(100)).is_err());
+    Ok(())
+}
+
+#[test]
 fn mute_and_leave_stay_silent_as_packets_keep_arriving() -> Result {
     let (wire, _, ear, samples) = devices();
     let voice = Voice::start(None, wire.clone(), ear, None, How::default())?;

@@ -58,6 +58,16 @@ fn create(path: &Path, data: &[u8]) -> Result {
     Ok(())
 }
 
+/// The old file or the new one, never a part of it.
+fn replace(path: &Path, data: &[u8]) -> Result {
+    let temp = path.with_extension(blake3::hash(&random()?).to_hex().as_str());
+    create(&temp, data)?;
+    fs::rename(&temp, path).map_err(|_| {
+        let _ = fs::remove_file(&temp);
+        problem()
+    })
+}
+
 fn blocks(file: &Path) -> Result<BTreeSet<Key>> {
     let bytes = read(file, LIMIT * 32)?.unwrap_or_default();
     let (keys, partial) = bytes.as_chunks::<32>();
@@ -138,7 +148,7 @@ impl Profile {
             bytes.try_into().map_err(|_| problem())?
         } else {
             let key = random()?;
-            create(&seed, &key)?;
+            replace(&seed, &key)?;
             key
         };
         Ok((Self { file, blocked, _owner: owner, _lock: lock }, key))
@@ -154,12 +164,13 @@ impl Profile {
     }
 
     pub fn block(&mut self, public: &Key, on: bool) -> Result {
-        if self.contains(public) == on {
-            return Ok(());
-        }
         let key = *blake3::hash(public).as_bytes();
         // Another copy may have written since. Keep its blocks.
         let mut next = blocks(&self.file)?;
+        if next.contains(&key) == on {
+            self.blocked = next;
+            return Ok(());
+        }
         if on && next.len() >= LIMIT {
             return Err(Fault::new("the voice block list is full").fix("unblock another player before adding a block"));
         }
@@ -168,12 +179,7 @@ impl Profile {
         } else {
             next.remove(&key);
         }
-        let temp = self.file.with_extension(blake3::hash(&random()?).to_hex().as_str());
-        create(&temp, &next.iter().flatten().copied().collect::<Vec<_>>())?;
-        if fs::rename(&temp, &self.file).is_err() {
-            let _ = fs::remove_file(&temp);
-            return Err(problem());
-        }
+        replace(&self.file, &next.iter().flatten().copied().collect::<Vec<_>>())?;
         self.blocked = next;
         Ok(())
     }

@@ -98,6 +98,7 @@ impl Hosting {
                         &self.roster.peers,
                         listener,
                         session.settings.voice.range,
+                        self.ceiling[i],
                     )
                     .mask();
                 }

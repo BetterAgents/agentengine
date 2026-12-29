@@ -66,6 +66,8 @@ struct Player {
     output: Output,
     mix: Mix,
     active: u8,
+    /// Who was near enough in the world of this player and in that of the host.
+    near: [u8; 2],
     since: [u64; PLAYERS],
     history: [VecDeque<HeardVoice>; PLAYERS],
 }
@@ -84,6 +86,7 @@ impl Player {
             output: Output::new(READ),
             mix: Mix::default(),
             active: 0,
+            near: [0; 2],
             since: [0; PLAYERS],
             history: Default::default(),
         })
@@ -223,8 +226,11 @@ impl Room {
             let local = &game.peer(id)?.host.session;
             let settings = &local.settings.voice;
             player.held = !settings.talk.is_empty() && local.controls.held(settings.talk);
-            let hearing = Hearing::for_player(&local.state.game, &self.peers, id, settings.range);
-            let host_mask = Hearing::for_player(&host.state.game, &self.peers, id, host.settings.voice.range).mask();
+            let hearing = Hearing::for_player(&local.state.game, &self.peers, id, settings.range, player.near[0]);
+            let host_mask =
+                Hearing::for_player(&host.state.game, &self.peers, id, host.settings.voice.range, player.near[1])
+                    .mask();
+            player.near = [hearing.mask(), host_mask];
             let wanted = local.preferences();
             let mut active = player.mix.listen(&self.peers, id) & hearing.mask() & host_mask;
             for (j, blocked) in blocks.iter().enumerate() {
