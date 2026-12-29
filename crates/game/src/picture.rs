@@ -1610,6 +1610,16 @@ impl Painter {
                 }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.polish() {
+                    value["polish"] = json!({
+                        "draws": report.draws, "direct_triangles": report.triangles,
+                        "levels": report.levels, "fine": report.fine,
+                    });
+                    let spent = self.latest().iter().filter(|(name, _)| name == "polish" || name == "polish blur");
+                    if let Some(time) = spent.map(|(_, time)| *time).reduce(|a, b| a + b) {
+                        value["polish"]["last_gpu_ms"] = (time.as_secs_f64() * 1000.).into();
+                    }
+                }
                 if let Some(report) = renderer.ray_report() {
                     value["rays"] = crate::overlays::rays::report(report);
                 }

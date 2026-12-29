@@ -25,6 +25,11 @@ struct SurfaceLight {
     emission: vec3f,
 }
 
+// Set in the second drawing of a polished solid, which only adds a reflection to the first one.
+override POLISH: bool = false;
+// It found none here. Go on to the end all the same: the neighbours of this pixel need its derivatives.
+var<private> KEEP_FIRST: bool = false;
+
 // Not 0 in the pipelines of `passes.rs`, which ask for what is known of a surface and not for its color. They add 2 for
 // one that is seen from both sides, 4 for one that lets something through, and 8 for one that only adds light. With 16
 // they are those of `probes.rs`, with 32 those of room mirrors.
@@ -87,6 +92,11 @@ fn surface_held(s: SurfaceLight) -> vec4f {
 }
 // The end of `fs`.
 fn surface_exit(s: SurfaceLight) -> vec4f {
+    if POLISH {
+        if KEEP_FIRST {
+            discard;
+        }
+    }
     if SURFACE_PASS >= 16u {
         return surface_packed(s);
     }
