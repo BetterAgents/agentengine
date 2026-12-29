@@ -99,6 +99,8 @@ struct Door {
     open: Option<f32>,
     /// Bit i is set when the ith probe passed all the way through the aperture.
     clear: u8,
+    /// A solid may cover an edge even when all five probes passed.
+    panel: bool,
     /// Ear for which the approach to a clear point on this mark was proved.
     audible: Option<Vec3>,
     partial: u8,
@@ -396,6 +398,7 @@ impl Doors {
             shape,
             open: (!self.physics).then_some(if opening.open { 1. } else { 0. }),
             clear: 0,
+            panel: false,
             audible: None,
             partial: 0,
             free: 0,
@@ -773,6 +776,13 @@ impl Doors {
             door.audible = None;
         }
         door.clear = door.free;
+        door.panel = door.clear != 0b11111;
+        if !door.panel {
+            // Check once per set, just inside the frame as in the leg proof.
+            let shape = &door.shape;
+            let half = (shape.x.abs() + shape.y.abs()) * 0.999 + shape.normal.abs() * (0.3 * f64::from(ask.metre));
+            ask.walls_in(Aabb::new(shape.center - half, half * 2.), |_, _, _| door.panel = true);
+        }
         door.open = Some(open);
         door.asked = picture;
         door.free = 0;
@@ -965,6 +975,9 @@ impl Doors {
         let door = &self.doors[index];
         let shape = &door.shape;
         let ideal = shape.between(ear, sound);
+        if !door.panel && path.as_ref().is_some_and(|way| way.line[1] == ideal) {
+            return;
+        }
         if let Ok(Some((point, open))) = shape.slit(ask, &mut self.legs, ear, ideal)
             && let Some(mut way) = Route::through(ear, &[point], sound, self.metre, open)
             && way.length <= range
