@@ -192,6 +192,11 @@ pub(crate) type JointTies = std::collections::BTreeMap<u32, JointTie>;
 pub(crate) const MAX_INFLUENCES: usize = 256;
 
 impl JointTie {
+    fn quartet_ranges(&self) -> [std::ops::Range<u8>; 2] {
+        let start = self.four.map(|[start, _]| start).or_else(|| self.eight.as_ref().map(|(start, _)| *start));
+        [0..self.strongest.unwrap_or(0), start.unwrap_or(4).min(4)..4]
+    }
+
     fn cutoffs(&self, joints: &mut [u16; 8], palette: &[Joint], tied: &mut Vec<u16>) {
         let binding = |&i: &u16| (palette.get(usize::from(i)).map(Joint::binding), i);
         if let Some([start, end]) = self.four {
@@ -206,6 +211,18 @@ impl JointTie {
             slots.copy_from_slice(&tied[..slots.len()]);
         }
     }
+}
+
+#[test]
+fn skin_keeps_independent_source_ties_in_the_first_four_slots() {
+    let groups = |strongest, four, eight: Option<u8>| {
+        JointTie { strongest, four, eight: eight.map(|start| (start, vec![8])) }.quartet_ranges()
+    };
+    assert_eq!(groups(Some(2), Some([3, 5]), None), [0..2, 3..4]);
+    assert_eq!(groups(Some(3), None, Some(3)), [0..3, 3..4]);
+    assert_eq!(groups(None, Some([1, 7]), Some(7)), [0..0, 1..4]);
+    assert_eq!(groups(None, None, Some(0)), [0..0, 0..4]);
+    assert_eq!(groups(None, None, Some(7)), [0..0, 4..4]);
 }
 
 fn quartet(row: &[u8; 16]) -> ([u16; 4], [f32; 4]) {
@@ -261,6 +278,17 @@ impl Model {
         surface: &Surface,
         palette: &'a [Joint],
     ) -> impl Iterator<Item = (usize, [u16; 4])> + 'a {
+        self.tied_quartet_groups(surface, palette).map(|(i, ids, _)| (i, ids))
+    }
+
+    /// As [`Self::tied_quartets`], with the exact source ties inside the quartet.
+    /// The first range ties for strongest, the second extends beyond fourth
+    /// place. Either range can be empty. A single tie spanning both uses the second.
+    pub fn tied_quartet_groups<'a>(
+        &'a self,
+        surface: &Surface,
+        palette: &'a [Joint],
+    ) -> impl Iterator<Item = (usize, [u16; 4], [std::ops::Range<u8>; 2])> + 'a {
         let first = surface.first_vertex;
         let rows = self.influence_data().as_chunks::<16>().0;
         let extra_rows = self.extra_influence_data().as_chunks::<16>().0;
@@ -279,7 +307,7 @@ impl Model {
                 joints[..usize::from(n)]
                     .sort_unstable_by_key(|&j| (palette.get(usize::from(j)).map(Joint::binding), j));
             }
-            Some(((vertex - first) as usize, std::array::from_fn(|k| joints[k])))
+            Some(((vertex - first) as usize, std::array::from_fn(|k| joints[k]), tie.quartet_ranges()))
         })
     }
 
