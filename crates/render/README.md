@@ -52,7 +52,7 @@ appends at len, `set(i, None)?` leaves a vacant slot. Reuse vacant slots.
 world-space camera Pose and an Environment with sky, fog, ambient, sun,
 optional shadows, fill and lens. +Z points to the sun. Use Light nodes for omni
 and spot lights, and `Node::casts` for their shadows. [Lamps](Lamps.md) says how
-many a picture can have. The default target is the window.
+many a picture can have. The default target is the window. [Pixel motion](Motion.md) follows each view.
 
 ## Places
 

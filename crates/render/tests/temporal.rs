@@ -151,3 +151,45 @@ fn reject_a_mismatched_target_or_a_late_request_before_recording() -> Result<()>
     assert!(r.upscale().is_none());
     Ok(())
 }
+
+#[test]
+fn motion_overlay_maps_display_pixel_centers_to_scene_texels() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut r = renderer(&gpu)?;
+    let input = [99, 55];
+    let display = [171, 95];
+    r.resize(input[0], input[1]);
+    let mut scene = Scene::new();
+    // At ten pixels per unit the white box covers the lower right from (50, 28).
+    let slab = Node::from(cuboid(Vec3::new(5., 3., 0.2))?).material(Material::new(Unshaded { albedo: Color::WHITE }));
+    let id = scene.add(slab);
+    scene[id].transform.origin = Vec3::new(2.55, -1.55, -3.);
+    let mut full = view(display, Color::BLACK)?;
+    full.projection = Projection::Orthographic { height: 5.5 };
+    full.environment.vectors = Some(Arc::new(MotionVectors { overlay: true, ..Default::default() }));
+    r.draw(&gpu, &mut graph, &scene, &full)?;
+    let enlarged = r.read_back(&gpu)?;
+    let jitter = r.motion_report().unwrap().jitter;
+    let mut native = view(input, Color::BLACK)?;
+    native.environment.temporal = None;
+    native.projection = full.projection;
+    native.environment.vectors = Some(Arc::new(MotionVectors { overlay: true, jitter, ..Default::default() }));
+    r.draw(&gpu, &mut graph, &scene, &native)?;
+    let reference = r.read_back(&gpu)?;
+    // On reset the overlay mixes the grey scene with 55% white, with no direction ink.
+    for (i, pixel) in reference.chunks_exact(4).enumerate() {
+        let grey = if i % 99 >= 50 && i / 99 >= 28 { 184 } else { 144 };
+        assert_eq!(pixel, [grey, grey, grey, 255], "1:1 pixel {i}");
+    }
+    let center = |i, axis: usize| ((2 * i + 1) * input[axis]) / (2 * display[axis]);
+    for y in 0..display[1] {
+        for x in 0..display[0] {
+            let dst = (4 * (x + y * display[0])) as usize;
+            let src = (4 * (center(x, 0) + center(y, 1) * input[0])) as usize;
+            assert_eq!(enlarged[dst..dst + 4], reference[src..src + 4], "display pixel {x}, {y}");
+        }
+    }
+    assert_eq!(enlarged.last_chunk::<4>(), Some(&[184, 184, 184, 255]));
+    Ok(())
+}

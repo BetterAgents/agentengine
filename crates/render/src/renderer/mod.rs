@@ -20,6 +20,7 @@ mod materials;
 mod mirrors;
 pub use mirrors::MirrorReport;
 mod motion;
+pub use motion::{MotionFrame, MotionPixel, MotionReport};
 mod occlusion;
 mod packing;
 mod passes;
@@ -353,6 +354,7 @@ struct ScenePass {
     bloom: Option<bloom::Levels>,
     focus: Option<focus::Blur>,
     shutter: Option<Box<focus::Shutter>>,
+    motion: Option<Box<motion::Motion>>,
     reflection: Option<Reflection>,
     occlusion: Option<Arc<occlusion::Tools>>,
     shade: Option<occlusion::Shade>,
@@ -817,6 +819,7 @@ impl ScenePass {
             bloom: None,
             focus: None,
             shutter: None,
+            motion: None,
             occlusion: cache.programs.occlusion.clone(),
             shade: None,
             white,
@@ -1096,6 +1099,7 @@ impl ScenePass {
         let mut lamps = self.light(gpu, view, &mut frames[0], &boxes)?;
         lights.append(&mut lamps.smoke);
         self.smoke_maps(gpu, &mut lights, &boxes, &mut frames[0]);
+        self.prepare_motion(gpu, graph, view, &mut frames[0])?;
         {
             let post = self.temporal.as_ref().map(|_| {
                 let viewport = self.display_size().map(|s| s as f32);
@@ -1422,7 +1426,7 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.lens_depth() { StoreOp::Store } else { store };
+            let kept = if self.lens_depth() || self.motion_active() { StoreOp::Store } else { store };
             let depth = depth(&self.depth, LoadOp::Clear(0.0), kept);
             let label = if env.mirror.is_some() { "mirror" } else { "solid" };
             let mut pass = graph.render(label, &[Some(attachment)], Some(depth));
@@ -1444,7 +1448,7 @@ impl ScenePass {
             self.lens(graph, &self.output());
             return Ok(());
         }
-        self.step_motion(graph);
+        self.step_motion(graph, plan, visit);
         self.step_temporal(gpu, graph, view)?;
         self.take_picture(graph);
         self.blur_by_distance(graph, plan, visit);
@@ -1466,6 +1470,7 @@ impl ScenePass {
         if let Some(smooth) = self.smooth.as_ref().filter(|_| !self.skips("smoothing")) {
             smooth.draw(graph, &finished);
         }
+        self.show_motion(graph, &finished);
         self.show_rays(graph);
         Ok(())
     }
@@ -1544,7 +1549,7 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.lens_depth() { StoreOp::Store } else { StoreOp::Discard };
+            let kept = if self.lens_depth() || self.motion_active() { StoreOp::Store } else { StoreOp::Discard };
             let depth = depth(&self.depth, LoadOp::Load, kept);
             let mut pass = graph.render("transparent", &[Some(attachment)], Some(depth));
             self.shared(&mut pass);
@@ -1581,6 +1586,7 @@ impl ScenePass {
             ("auto exposure", self.batch.environment.auto_exposure),
             ("autofocus", self.batch.environment.autofocus && self.focus.is_some()),
             ("motion blur", self.blurs_motion()),
+            ("motion", self.materials.motion_tools.is_some()),
         ];
         let own = own.into_iter().filter(|(_, is_used)| *is_used).map(|(name, _)| name.to_owned());
         let kinds = self.materials.kinds.iter().map(|k| k.name.clone());

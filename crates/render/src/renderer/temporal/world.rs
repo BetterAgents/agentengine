@@ -39,7 +39,7 @@ fn world_level(t: texture_2d<f32>, s: sampler, uv: vec2f, lod: f32) -> vec4f {
 }
 ";
 
-pub(in crate::renderer) fn maps(name: &str, text: &str) -> Result<Option<naga::Module>> {
+pub(in crate::renderer) fn maps(name: &str, text: &str) -> Result<Option<(String, naga::Module)>> {
     let file = format!("{name}.wgsl");
     let mut rest = text;
     if !original(&file, &mut HashSet::new(), &mut rest) || !rest.is_empty() {
@@ -81,7 +81,7 @@ pub(in crate::renderer) fn maps(name: &str, text: &str) -> Result<Option<naga::M
     let shader = naga::front::wgsl::parse_str(&source).map_err(|e| {
         Fault::new(e.emit_to_string(&source)).at(file, 0).fix("Check the world texture calls in the built-in shader")
     })?;
-    Ok(Some(shader))
+    Ok(Some((source, shader)))
 }
 
 #[cfg(test)]
@@ -107,7 +107,7 @@ mod tests {
             "water",
         ] {
             let source = agentengine_gpu::unchecked(format!("{name}.wgsl"))?;
-            let module = maps(name, &source)?.unwrap_or_else(|| panic!("No temporal sampling for {name}"));
+            let (_, module) = maps(name, &source)?.unwrap_or_else(|| panic!("No temporal sampling for {name}"));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all())
                 .validate(&module)
                 .unwrap_or_else(|e| panic!("{name} {e:?}"));

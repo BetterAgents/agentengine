@@ -350,6 +350,16 @@ impl Composer {
         shot: &Shot,
         menus: &[(&Menu, [u32; 2])],
     ) -> Result<Composed> {
+        self.compose_for(session, shot, menus, false)
+    }
+
+    pub(crate) fn compose_for(
+        &mut self,
+        session: &Session<dyn AnyGame>,
+        shot: &Shot,
+        menus: &[(&Menu, [u32; 2])],
+        window: bool,
+    ) -> Result<Composed> {
         shot.check_settled()?;
         let size = shot.part.map_or(shot.size, |part| part.whole(shot.size));
         if shot.settled.is_some() && shot.part.is_some() && size.into_iter().any(|n| n > WIDEST) {
@@ -462,6 +472,7 @@ impl Composer {
             split: 0,
             fonts: std::cell::RefCell::new(fonts),
         };
+        let original_eye = frame.eye;
         crate::crash::guard(|| session.state.game.draw(&mut frame))
             .map_err(|fault| Fault { cause: format!("{} while it drew", fault.cause), ..fault })?;
         let Frame {
@@ -684,6 +695,16 @@ impl Composer {
                 caption(&mut canvas, fonts, text, at, 13. * unit, *color, Align::Center);
             }
         }
+        let motion_overlay = shot.overlays.iter().any(|name| name == "motion");
+        if motion_overlay && eye.is_none() {
+            return Err(Fault::new("The motion overlay needs a 3D picture")
+                .fix("Use the game view with a camera and a visible mesh, or omit `--overlay motion`"));
+        }
+        if motion_overlay && !shot.bare {
+            crate::overlays::motion::legend(corner, seen.x, unit, |text, at, size, ink| {
+                caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
+            });
+        }
         if !shot.caption.is_empty() {
             let at = corner + Vec2::new(10. * unit, seen.y - 10. * unit);
             // The cells of a sheet are small, and their names have to be read all the same.
@@ -772,6 +793,17 @@ impl Composer {
                 }
             }
         }
+        let preferences = session.preferences();
+        let upscale = if session.is_played() && shot.settled.is_none() {
+            crate::Upscale::Off
+        } else {
+            preferences.upscale.unwrap_or(sky.upscale)
+        };
+        let render_height = if shot.fine == 1 && (shot.part.is_none() || shot.settled.is_some()) {
+            preferences.render_height.unwrap_or(sky.render_height)
+        } else {
+            0
+        };
         if let (Some(lit), Some(eye)) = (&mut lit, &eye) {
             if lit.environment.probes.is_none() && shot.overlays.iter().any(|own| own == "probes") {
                 let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
@@ -783,6 +815,24 @@ impl Composer {
             env.focus = auto.or_else(|| focus(eye, &self.stage.items, &mut faults));
             env.auto_exposure = !far && sky.auto_exposure == Some(true);
             env.motion = focus::motion(session, shot, eye, &self.stage, &self.library, motion, sky.motion_blur);
+            if shot.settled.is_some() {
+                // Every sample sees this same instant, independent of the window and the previous tick.
+                env.vectors = motion_overlay
+                    .then(|| Arc::new(agentengine_render::MotionVectors { overlay: true, ..Default::default() }));
+            } else if motion_overlay
+                || (window && upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
+            {
+                env.vectors = Some(crate::stage::lighting::vectors::request(
+                    session,
+                    shot,
+                    &self.stage,
+                    &self.library,
+                    motion,
+                    window,
+                    original_eye,
+                    eye,
+                ));
+            }
         }
         let moving = lit.as_ref().and_then(|lit| lit.environment.motion.as_ref()).is_some_and(|m| m.moving());
         let spreads = lit.as_ref().is_some_and(|Lit { environment, .. }| {
@@ -810,7 +860,6 @@ impl Composer {
                 Arc::make_mut(motion).part = h;
             }
         }
-        let preferences = session.preferences();
         let mut composed = Composed {
             size,
             keep,
@@ -820,20 +869,12 @@ impl Composer {
             framed,
             lit,
             smoothing: preferences.smoothing.or(sky.smoothing),
-            upscale: if session.is_played() && shot.settled.is_none() {
-                crate::Upscale::Off
-            } else {
-                preferences.upscale.unwrap_or(sky.upscale)
-            },
+            upscale,
             settled: shot.settled,
             shows_upscale: shot.overlays.iter().any(|name| name == "upscale"),
             piece_detail: session.settings.piece_detail,
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
-            render_height: if shot.fine == 1 && (shot.part.is_none() || shot.settled.is_some()) {
-                preferences.render_height.unwrap_or(sky.render_height)
-            } else {
-                0
-            },
+            render_height,
             lamps: sky.lamps,
             background,
             time: tick,
@@ -1010,12 +1051,19 @@ fn notice(canvas: &mut Canvas, text: &str, pixels: Vec2, unit: f32) {
 /// A finished picture in main memory.
 pub use agentengine_testkit::Image as Pixels;
 
+struct PreparedMap {
+    names: Arc<[String]>,
+    pieces: bool,
+    motion: bool,
+    temporal: bool,
+}
+
 /// The half of the pictures that needs a graphics card.
 pub struct Painter {
     pub gpu: Arc<Gpu>,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
-    map_shaders: Option<(Arc<[String]>, bool, bool)>,
+    map_shaders: Option<PreparedMap>,
     upscaling: temporal::Upscaling,
     pass: CanvasPass,
     tessellator: Tessellator,
@@ -1169,12 +1217,14 @@ impl Painter {
                     self.quality(scene_size, if temporal { Some(Smoothing::None) } else { picture.smoothing });
                 // Returning to an ordinary scene, or adding a shader by editing a file, begins
                 // a fresh loading phase. A cell coming into range never changes this index.
-                if let Some((loaded, pieces, prepared)) = &self.map_shaders
+                let motion = view.environment.vectors.is_some() || view.environment.temporal.is_some();
+                if let Some(loaded) = &self.map_shaders
                     && composer.map.as_ref().is_none_or(|map| {
-                        (temporal && !prepared)
-                            || (map.pieces && !pieces)
-                            || (!Arc::ptr_eq(loaded, &map.names)
-                                && map.names.iter().any(|name| loaded.binary_search(name).is_err()))
+                        (map.pieces && !loaded.pieces)
+                            || (motion && !loaded.motion)
+                            || (temporal && !loaded.temporal)
+                            || (!Arc::ptr_eq(&loaded.names, &map.names)
+                                && map.names.iter().any(|name| loaded.names.binary_search(name).is_err()))
                     })
                 {
                     self.renderer = None;
@@ -1223,7 +1273,8 @@ impl Painter {
                     }
                     let capture = waters.reflection(scene, Some((&view, scene_size)))?;
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
-                    renderer.stream_cells(&self.gpu, scene, &views, !window || loading)?;
+                    let exact = !window || loading || !renderer.can_keep_cells(scene, &views);
+                    renderer.stream_cells(&self.gpu, scene, &views, exact)?;
                     if loading {
                         let mirrors = map.names.iter().any(|s| s == "water");
                         for camera in &views {
@@ -1240,7 +1291,8 @@ impl Painter {
                             }
                         }
                         renderer.finish_loading();
-                        self.map_shaders = Some((map.names.clone(), map.pieces, temporal));
+                        self.map_shaders =
+                            Some(PreparedMap { names: map.names.clone(), pieces: map.pieces, motion, temporal });
                     }
                 }
                 if !inside.is_empty() {
@@ -1610,6 +1662,10 @@ impl Painter {
         self.drawn.as_ref()?;
         self.renderer.as_ref().map(|r| [r.width, r.height])
     }
+    pub(crate) fn recorded_motion(&self) -> Option<agentengine_render::MotionFrame> {
+        self.drawn.as_ref()?;
+        self.renderer.as_ref()?.recorded_motion()
+    }
     /// The name of the graphics card, how many pipelines were made on it so far, and how much it had to draw for the last
     /// picture. A flat one is not counted.
     pub fn drawn(&self) -> Value {
@@ -1655,6 +1711,9 @@ impl Painter {
                         "upload_bytes": report.uploaded, "shared_map_bytes": report.maps, "mist_sun": report.mist,
                     });
                 }
+                if let Some(report) = renderer.motion_report() {
+                    value["motion"] = crate::overlays::motion::report(report, self.latest());
+                }
             }
             value["draws"] = stats.draws.into();
             if let Some((reflected, size)) = &self.mirror {
@@ -1669,6 +1728,13 @@ impl Painter {
             }
         }
         value
+    }
+    pub(crate) fn counted_at(&self, at: Option<&Value>) -> Result<Value> {
+        let mut value = self.counted()?;
+        if let Some(at) = at {
+            crate::overlays::motion::read(&mut value, at, &self.gpu, self.renderer.as_ref())?;
+        }
+        Ok(value)
     }
     /// For a capture or an explicit request only. Wait until the copies in assemblies
     /// have been culled and the card has picked a level of detail for each of them.

@@ -67,6 +67,9 @@ impl Slot {
     fn busy(&self) -> bool {
         self.busy.strong_count() != 0
     }
+    fn can_keep(&self, quality: Quality) -> bool {
+        !self.reload && self.pass.quality == quality
+    }
     fn same_view(&self, view: &View, quality: Quality) -> bool {
         let b = &self.pass.batch;
         let same = |slot: Option<usize>, m: Option<&crate::Material>| match (slot, m) {
@@ -404,6 +407,15 @@ impl Renderer {
         self.cells = Some(Box::new(cells));
         Ok(())
     }
+    /// Whether every camera can draw while cell uploads are pending. Opening a
+    /// new target or changing its quality needs one exact [`Self::stream_cells`]
+    /// request first. Check after setting the quality and size for this picture.
+    pub fn can_keep_cells(&self, scene: &Scene, views: &[&View]) -> bool {
+        views.iter().all(|view| {
+            let quality = self.view_quality(view);
+            self.available(scene, view, quality.exact, None).is_some_and(|i| self.slots[i].can_keep(quality))
+        })
+    }
     /// Make one decision for all cameras in a picture. An exact request waits
     /// for completion. A live one keeps the last complete draw until the new
     /// resources can replace it, or reports false if it is still loading.
@@ -519,22 +531,14 @@ impl Renderer {
         let i = table.bind(gpu, image, wgpu::TextureViewDimension::D2)?;
         Ok(table.views[i].texture().clone())
     }
-    fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
-        view.check()?;
-        self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
+    fn view_quality(&self, view: &View) -> Quality {
         let mut quality = self.quality;
         if view.environment.mirror.is_some() {
             quality.samples = 1;
             quality.smoothing = super::Smoothing::Samples;
         }
         if let Target::Texture(t) = &view.target {
-            if let Some(temporal) = view.environment.temporal {
-                if t.size() != temporal.output {
-                    return Err(Fault::new("The temporal display and its target differ in size").fix(
-                        "Use a texture target at the full display size and resize the renderer to the scene size",
-                    ));
-                }
-            } else {
+            if view.environment.temporal.is_none() {
                 quality.size = t.size();
             }
             // The directional shadow binding is still required by the shaders.
@@ -543,22 +547,35 @@ impl Renderer {
                 quality.shadow_size = 2;
             }
         }
-        if let Some(request) = view.environment.temporal {
-            request.check(gpu, &quality, &view.environment)?;
-            self.prepare_temporal(gpu, &view.environment)?;
-        }
+        quality
+    }
+    fn available(&self, scene: &Scene, view: &View, still: bool, family: Option<u64>) -> Option<usize> {
         // The two views of the window share buffers, and writes come before all draws of a
         // submission. So of each family only one can wait to be submitted.
         let window = matches!(view.target, Target::Window);
-        let find = |still: bool, family: Option<u64>| {
-            self.slots.iter().position(|s| {
-                s.shows(scene, view)
-                    && (!window || s.pass.quality.exact == still)
-                    && family.is_none_or(|f| s.family == f)
-                    && !self.slots.iter().any(|o| o.family == s.family && o.busy())
-            })
-        };
-        let slot = find(quality.exact, None);
+        self.slots.iter().position(|s| {
+            s.shows(scene, view)
+                && (!window || s.pass.quality.exact == still)
+                && family.is_none_or(|f| s.family == f)
+                && !self.slots.iter().any(|o| o.family == s.family && o.busy())
+        })
+    }
+    fn prepare(&mut self, gpu: &Gpu, scene: &Scene, view: &View) -> Result<usize> {
+        view.check()?;
+        self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
+        let quality = self.view_quality(view);
+        if let Some(request) = view.environment.temporal {
+            if let Target::Texture(t) = &view.target
+                && t.size() != request.output
+            {
+                return Err(Fault::new("The temporal display and its target differ in size")
+                    .fix("Use a texture target at the full display size and resize the renderer to the scene size"));
+            }
+            request.check(gpu, &quality, &view.environment)?;
+            self.prepare_temporal(gpu, &view.environment)?;
+        }
+        let window = matches!(view.target, Target::Window);
+        let slot = self.available(scene, view, quality.exact, None);
         let cells = self.cells.as_ref().filter(|c| c.frame.stamp.0 == scene.stamp().0);
         if let Some(cells) = cells {
             if cells.frame.stamp != scene.stamp() {
@@ -570,13 +587,7 @@ impl Renderer {
                     .fix("Include every camera in the same call to stream_cells"));
             }
             if cells.frame.pending != 0 {
-                let Some(i) = slot.filter(|&i| {
-                    let slot = &self.slots[i];
-                    !slot.reload
-                        && slot.pass.quality == quality
-                        && super::targets(&quality, &slot.pass.batch.environment)
-                            == super::targets(&quality, &view.environment)
-                }) else {
+                let Some(i) = slot.filter(|&i| self.slots[i].can_keep(quality)) else {
                     return Err(Fault::new("The new camera has no complete cell list")
                         .fix("Wait for an exact stream_cells request when opening a view"));
                 };
@@ -589,7 +600,9 @@ impl Renderer {
                 }
             }
         }
-        let live = (window && quality.exact).then(|| find(false, slot.map(|i| self.slots[i].family))).flatten();
+        let live = (window && quality.exact)
+            .then(|| self.available(scene, view, false, slot.map(|i| self.slots[i].family)))
+            .flatten();
         if let Some(i) = slot
             && !self.slots[i].reload
             && scene.standby.is_none()

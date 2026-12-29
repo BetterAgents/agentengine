@@ -4,7 +4,7 @@ use agentengine_world::World;
 
 mod blockers;
 mod mirrors;
-mod motion;
+pub(crate) mod motion;
 mod polish;
 pub(crate) mod rays;
 mod soft_shadows;
@@ -16,7 +16,6 @@ pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stag
         "mirrors" => mirrors::draw,
         "polish" => polish::draw,
         "blockers" => blockers::draw,
-        "motion" => motion::draw,
         "textures" => textures::draw,
         _ => return,
     };
