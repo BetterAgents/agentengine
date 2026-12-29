@@ -1,0 +1,29 @@
+# Six stone faces. The clear space inside measures 8 by 4 by 10 metres.
+[entities.camera]
+at = [0, 1.5, 3]
+camera = { fov = 65 }
+hearing = { echo = "scene" }
+light = { energy = 7, range = 10 }
+
+[entities.slabs]
+at = [[0, -0.1, 0], [0, 4.1, 0]]
+mesh.box.size = [8.4, 0.2, 10.4]
+solid = {}
+surface = "stone"
+
+[entities.sides]
+at = [[-4.1, 2, 0], [4.1, 2, 0]]
+mesh.box.size = [0.2, 4, 10]
+solid = {}
+surface = "stone"
+
+[entities.ends]
+at = [[0, 2, -5.1], [0, 2, 5.1]]
+mesh.box.size = [8.4, 4, 0.2]
+solid = {}
+surface = "stone"
+
+[entities.knocker]
+at = [0, 0.75, 0]
+mesh.box.size = [0.7, 1.5, 0.7]
+material.color = "#b67641"

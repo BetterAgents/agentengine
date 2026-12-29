@@ -217,3 +217,62 @@ fn a_folder_without_a_game_says_so() {
         &["the game ended before it answered", "Its last output:\n  hello", "has to serve the socket"],
     );
 }
+
+#[test]
+fn echo_asks_the_selected_game_and_tells_its_answer_in_words() {
+    let project = Project::empty();
+    says(&project.good(&["help", "echo"]), &["echo --at X,Y,Z", "--bake NAME", "response = \"hall\""]);
+    for words in [&["echo"][..], &["echo", "--at", "1,2"], &["echo", "--at", "1,x,2"], &["echo", "--at=1,2,inf"]] {
+        says(&project.bad(2, words), &["`--at X,Y,Z`", "agentengine echo --at 0,1.6,3"]);
+    }
+    says(
+        &project.bad(2, &["echo", "--at", "1,2,3", "--window"]),
+        &["no option `--window`", "fix: use one of", "--at, --bake, --scene, --seed, --ticks"],
+    );
+    project.write("Cargo.toml", "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n");
+    std::fs::create_dir(project.root.join("src")).unwrap();
+    project.write(
+        "src/main.rs",
+        r#"
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).take(6).collect();
+    assert_eq!(args, ["--echo-at", "-1,1.5,3", "--bake", "hall", "--scene", "yard"]);
+    let answer = std::fs::read_to_string("answer").unwrap();
+    if answer.starts_with('{') {
+        return println!("{answer}");
+    }
+    eprintln!("{answer}");
+    std::process::exit(if answer.starts_with("there is no argument") { 2 } else { 1 });
+}
+"#,
+    );
+    let mut words = vec!["echo", "--at", "-1,1.5,3", "--scene", "yard", "--bake", "hall"];
+    for (code, answer, parts) in [
+        (1, "this point is inside `wall` (fix: choose another)", ["inside `wall`", "fix: choose another"]),
+        (1, "there is no argument `--echo-at`", ["does not know `--echo-at`", "`packaged`"]),
+        (4, r#"{"at":[-1,1.5,3]}"#, ["no whole answer", "same version"]),
+    ] {
+        project.write("answer", answer);
+        says(&project.bad(code, &words), &parts);
+    }
+    let answer = concat!(
+        r#"{"at":[-1.0,1.5,3.0],"bands":[125.0,500.0],"bytes":732,"decay":[2.5,1.25],"#,
+        r#""early":[{"by":"floor","db":-9.8,"from":"below","ms":8.7}],"file":"assets/echo/hall.echo","#,
+        r#""hears":[{"part":1.0,"plays":"scene","why":"it says so"}],"missing":["1_0","1_1"],"#,
+        r#""open":0.25,"rays":4000,"response":"hall","#,
+        r#""size":[8.0,4.0,10.0],"tail":"all around"}"#
+    );
+    project.write("answer", answer);
+    says(
+        &project.good(&words),
+        &[
+            "at -1,1.5,3\nsize    8 x 4 x 10 m along X, Y and Z, 25 % open\ndecay   2.5 s at 125 Hz, 1.25 s at 500 Hz,",
+            "tail    from all around\nrays    4000\nmissing 1_0, 1_1: cells of the map",
+            "\nhears   scene, 100 %: it says so\n",
+            "baked   assets/echo/hall.echo, 732 bytes. Play it with room = { response = \"hall\" }\n",
+            "first echoes: 1, in dB against the sound from one metre away\n     8.7 ms   -9.8 dB  below  floor",
+        ],
+    );
+    words.push("--json");
+    assert_eq!(project.good(&words), format!("{answer}\n"));
+}
