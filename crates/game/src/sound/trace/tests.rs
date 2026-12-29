@@ -121,7 +121,7 @@ fn eyring([x, y, z]: [f32; 3], absorption: f32, band: usize) -> f32 {
 }
 
 // Estimate RT60 independently from the actual late bytes sent to the convolver.
-pub(in crate::sound) fn measured(table: &[u8; 92]) -> f32 {
+fn measured(table: &[u8; 92]) -> f32 {
     let mut points = Vec::new();
     let mut start = 0.2;
     for &byte in table {

@@ -192,11 +192,11 @@ cook --far [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,
   Reports maps, cells, groups and bytes. Use --json for the counts as one object."),
     ("echo", "\
 echo --at X,Y,Z [--bake NAME] [--scene NAME] [--seed N] [-p PACKAGE] [--bin NAME | --example NAME] [--release]
-  Builds the game, takes one step without a window, and sends rays from that point of the world. Tells its size, the
-  seconds in which each band falls by 60 dB, how open it is, where the tail and the first echoes come from, and what a
-  player there hears now and why: the scene, a room, the response that a room names, or nothing.
-  --bake NAME   25 times as many rays, and the echo as assets/echo/NAME.echo. An old bake of that name is replaced,
-                a recording NAME.wav never. After --bake hall a room plays it: room = { response = \"hall\" }
+  Builds the game, takes one step without a window, and sends rays from that point of the world. Tells its size,
+  the seconds in which each band falls by 60 dB, how open it is, where the tail and the first echoes come from, and
+  what a player there hears now and why: the scene, a room, the response that a room names, or nothing.
+  --bake NAME   25 times as many rays, and the echo as assets/echo/NAME.echo. It replaces an old bake of that name,
+                never a recording NAME.wav. After --bake hall a room plays it: room = { response = \"hall\" }
   A decay of 0 s means that nothing comes back in that band after the first echoes. describe hearing, room"),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]

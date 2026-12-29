@@ -6,7 +6,7 @@ use crate::sound::Surface;
 use crate::sound::echo::table;
 #[cfg(not(feature = "packaged"))]
 use crate::sound::trace::survey;
-use crate::sound::trace::tests::{BOXES, enclosure, hall, measured};
+use crate::sound::trace::tests::{BOXES, enclosure, hall};
 use crate::sound::trace::{MOST, allowance};
 use agentengine_core::Vec2;
 
@@ -793,24 +793,28 @@ fn a_baked_room_decays_as_it_was_told_and_as_the_scene_does() {
     let told = stage.around(|_, around, _, library, _| survey(around, library, at, true)).unwrap();
     let whole = table(&told);
     stage.file("echo/hall.echo", whole.encode().unwrap());
-    let mut top = whole;
-    (top.early[..3].fill([[0; 4]; 20]), top.late[..3].fill([0; 92]));
-    top.reflections.iter_mut().for_each(|tap| tap.gain[..3].fill(0.));
-    stage.file("echo/top.echo", top.encode().unwrap());
+    for band in 0..4 {
+        let mut one = whole.clone();
+        for other in (0..4).filter(|other| *other != band) {
+            (one.early[other], one.late[other]) = ([[0; 4]; 20], [0; 92]);
+            one.reflections.iter_mut().for_each(|tap| tap.gain[other] = 0.);
+        }
+        stage.file(&format!("echo/band{band}.echo"), one.encode().unwrap());
+    }
     let sky = stage.world.find("sky").unwrap();
     stage.world.get_mut::<Hearing>(sky).unwrap().echo = EchoMode::Kinds;
-    let [baked, top] = ["hall", "top"].map(|name| {
-        stage.world.with(sky, Room { response: Some(name.into()), ..Room::default() });
+    let mut room = |name: String| {
+        stage.world.with(sky, Room { response: Some(name), ..Room::default() });
         pictures(&mut stage, 1);
         stage.speaker.space.responses.finish();
         pictures(&mut stage, 30);
         assert!(matches!(stage.speaker.responses[0], Some((_, Model::Exact { source: "baked", .. }))));
         TONES.map(|hertz| falls(&mut stage, hertz))
-    });
-    eprintln!("in the file {:.2?}", told.energy.late.each_ref().map(measured));
-    eprintln!("told {:.2?}, baked {baked:.2?}, scene {scene:.2?}, top alone {:.2}", told.decay, top[3]);
-    // The filters of the mixer overlap, so at 8000 Hz the slower band below is heard too. Alone it falls as told.
-    let alone = [baked[0], baked[1], baked[2], top[3]];
+    };
+    let baked = room("hall".into());
+    // The filters of the mixer overlap, so in the whole echo a slower band is heard in the one above it too.
+    let alone = [0, 1, 2, 3].map(|band| room(format!("band{band}"))[band]);
+    eprintln!("told {:.2?}, each band {alone:.2?}, together {baked:.2?}, scene {scene:.2?}", told.decay);
     for band in 0..4 {
         assert!((alone[band] / told.decay[band] - 1.).abs() < 0.1, "{alone:?} against {:?}", told.decay);
         assert!((baked[band] / scene[band] - 1.).abs() < 0.15, "{baked:?} against {scene:?}");

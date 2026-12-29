@@ -9,7 +9,7 @@ use agentengine_assets::echo::{Reflection, Table};
 use agentengine_audio::{BANDS, Bounce, linear_to_db};
 use agentengine_core::{Fault, Result, Tick, Transform3D, Vec2, Vec3};
 use agentengine_reflect::{Value, json};
-use agentengine_world::{Entity, World};
+use agentengine_world::Entity;
 
 /// Measure at this point after the first step, and with a name write the answer to `assets/echo/NAME.echo`.
 pub(crate) fn measure(session: &mut Session<dyn AnyGame>, at: Vec3, bake: Option<&str>) -> Result<Value> {
@@ -70,10 +70,9 @@ fn tell(around: &Around, library: &Library, tick: Tick, at: Vec3, bake: bool) ->
     let flat = matches!(around.ear, Ear::Flat { .. });
     let metre = around.unit().unwrap_or(1.);
     let label = |id| around.world.map(|world| world.label(Entity::from_bits(id))).unwrap_or_default();
-    // Something that moves, such as a car, is left out by the rays when the ear is in it.
+    // The rays leave out what they begin in, so this would be the echo of both sides of a wall.
     if let Some(wall) = (around.walls)(at, at + Vec3::UP * f64::from(0.01 * metre), flat)
         && wall.near <= 0.
-        && !around.world.is_some_and(|world| moves(world, Entity::from_bits(wall.entity)))
     {
         return Err(Fault::new(format!("this point is inside `{}`", label(wall.entity)))
             .fix("choose a point in the open, such as 1.6 m above the floor"));
@@ -111,22 +110,6 @@ fn tell(around: &Around, library: &Library, tick: Tick, at: Vec3, bake: bool) ->
         "hears": hears(around, library, tick),
     });
     Ok((told, heard))
-}
-
-fn moves(world: &World, entity: Entity) -> bool {
-    #[allow(unused_variables)]
-    let own = |entity: Entity| {
-        #[cfg(feature = "physics")]
-        if world.get::<agentengine_physics::Body>(entity).is_some() {
-            return true;
-        }
-        #[cfg(feature = "physics-flat")]
-        if world.get::<agentengine_physics::Body2>(entity).is_some() {
-            return true;
-        }
-        false
-    };
-    std::iter::successors(Some(entity), |one| world.parent(*one)).any(own)
 }
 
 /// The axes of the world that a direction goes along, the longest first.

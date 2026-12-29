@@ -175,9 +175,9 @@ room = { response = "stone-room" }
 ```
 
 Ask with `--scene listen` in that example, and `hears` says `baked`. The same scene gives the same bytes. Bake again
-after you have changed the place: that replaces the file, but never a recording `NAME.wav`. Played, 8000 Hz falls
-slower than `decay` says, in a hall 1.0 instead of 0.8 s, because the band below it is heard there too. The echo of the
-scene does the same.
+after you have changed the place: that replaces the file, but never a recording `NAME.wav`. The bands of
+the mixer overlap, so high tones fall slower than `decay` says, in a hall at 8000 Hz 1.1 instead of 0.8 s. The echo of
+the scene does the same.
 
 ## The echo of a real place
 
