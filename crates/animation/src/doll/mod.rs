@@ -228,18 +228,14 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
     }
     let (world, entity) = (own.above.world, own.above.entity);
     let Some(doll) = world.get::<Doll>(entity) else { return };
-    let rising = doll.phase == DollPhase::Rising || (doll.start.is_some() && !doll.kept.is_empty());
-    if !doll.physical() && !rising {
-        return;
-    }
     let Some(animator) = world.get::<crate::Animator>(entity) else {
         return;
     };
     if let Some(plan) = own.library.doll_plan(&animator.model, &animator.graph)
         && plan.id == doll.plan
     {
-        if rising {
-            rise::apply(doll, animator, pose);
+        if !doll.physical() {
+            rise::apply(&machine.rig.skeleton, doll, animator, pose);
         } else if doll.intact(world, entity, plan) {
             fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
         }

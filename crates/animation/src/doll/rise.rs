@@ -1,5 +1,6 @@
 //! Give the limbs back to the animator without losing the last physical pose.
 use super::{Doll, DollPhase, DollPlan, fall};
+use crate::animator::cover;
 use crate::library::Own;
 use crate::machine::Machine;
 use crate::space::unit;
@@ -7,10 +8,14 @@ use crate::{Animator, Library, Playing, Pose, Skeleton};
 use agentengine_core::{Fault, Quat, Result, Tick, Transform3D, Vec3, math::real};
 use agentengine_world::{Entity, Transform, World};
 
-/// One physical pose before moving the wearer to the start of the clip.
+/// Whether the clip begins where it is closest to the gathered limbs, within its first third, and the seconds
+/// in which the rest of the difference fades. Both follow from the middle distance after gathering.
+const NEAREST: bool = true;
+const FADE: f64 = 0.8;
+
+/// A physical pose, and where the wearer was meanwhile.
 #[doc(hidden)]
 pub struct Fallen {
-    tick: u64,
     frame: Transform3D,
     pose: Pose,
 }
@@ -19,11 +24,19 @@ pub struct Fallen {
 #[doc(hidden)]
 pub struct RiseFrame {
     entity: Entity,
+    tick: u64,
     pub clip: String,
+    /// About the vertical axis, for the whole wearer.
     pub turn: Quat,
+    /// Where the clip has the hips before that turn.
     pub hip: Vec3,
+    /// How high the hips stand.
+    pub height: f64,
+    /// Between the limbs and the clip, in heights of the hips.
     pub distance: f64,
     pub aims: Vec<Quat>,
+    /// How well the side it lies on agrees, from -1 to 1.
+    side: f64,
     player: Animator,
     fade: f64,
 }
@@ -35,8 +48,14 @@ fn candidates(machine: &Machine) -> impl Iterator<Item = &str> {
             return None;
         }
         let state = machine.states.get(machine.find(name)?)?;
-        (state.layer.is_empty() && state.speed > 0. && matches!(&*state.clips, [(i, _)] if *i == index)).then_some(name)
+        (state.layer.is_empty() && matches!(&*state.clips, [(i, _)] if *i == index)).then_some(name)
     })
+}
+
+fn duration(machine: &Machine, name: &str) -> Option<f64> {
+    let state = machine.states.get(machine.find(name)?)?;
+    let length = machine.clips.get(state.clips.first()?.0)?.length;
+    (state.speed > 0. && length > 0. && length.is_finite()).then_some(length)
 }
 
 impl Library {
@@ -49,8 +68,8 @@ impl Library {
             return Ok(name.to_owned());
         }
         let names = machine.rig.clips.iter().map(|clip| clip.name.as_str()).collect::<Vec<_>>();
-        let list = if names.is_empty() { "no clips".into() } else { names.join(", ") };
-        Err(Fault::new(format!("{} has no clip to stand up with. Available clips: {list}", animator.model))
+        let list = if names.is_empty() { "none".into() } else { names.join(", ") };
+        Err(Fault::new(format!("{} has no clip to stand up with. Its clips are: {list}", animator.model))
             .fix("add a clip named `rise`, or call `stand_up(\"idle\", 0.6)` with a standing state"))
     }
 
@@ -63,11 +82,11 @@ impl Library {
         let own = Own::of(world, figure, self, tick);
         let mut pose = m.body_pose(a, &own);
         fall::apply(&m.rig.skeleton, &own, &mut pose, doll, plan);
-        Some(Fallen { tick, frame: own.place, pose })
+        Some(Fallen { frame: own.place, pose })
     }
 
-    /// During gathering keep the original choice. Only when handing over
-    /// can the nearest frame in the first third be a better starting point.
+    /// Who lies gets the clip for that side. While gathering, the clip stays, and `release` asks for
+    /// the time at which to begin it.
     #[doc(hidden)]
     pub fn rise_frame(
         &self,
@@ -75,7 +94,7 @@ impl Library {
         figure: Entity,
         doll: &Doll,
         tick: u64,
-        nearest: bool,
+        release: bool,
     ) -> Option<RiseFrame> {
         let a = world.get::<Animator>(figure)?;
         let m = self.machine(&a.model, &a.graph).ok()?;
@@ -84,34 +103,20 @@ impl Library {
             return None;
         }
         let own = Own { feet: None, ..Own::of(world, figure, self, tick) };
-        if !own.place.is_finite() || own.place.basis.determinant() == 0. {
-            return None;
-        }
         let actual = doll.limbs.iter().map(|&e| world.get::<Transform>(e).copied()).collect::<Option<Vec<_>>>()?;
-        let skeleton = &m.rig.skeleton;
-        let root = plan.limbs.first()?.bone;
-        let height =
-            f64::from(skeleton.rest.places(skeleton).get(root)?.origin.y.abs() * own.place.basis.get_scale().y.abs())
-                * m.graph.figure.scale
-                * own.build.map_or(1., |b| b.height);
-        let height = height.max(1e-4);
         if a.down && doll.phase == DollPhase::Lying {
-            return closest_start(&m, &own, plan, &actual, height);
+            return closest_start(&m, &own, plan, &actual);
         }
-        let (mut best, _) = frame_at(&m, &own, plan, &actual, height, &doll.clip, 0.)?;
-        if a.down && nearest && best.distance > 0.15 {
-            let third = duration(&m, &doll.clip)? / 3.;
-            // A long recording can have an arbitrary duration. Bound the
-            // number of samples and include both endpoints.
-            let steps = (third / Tick::DT).ceil().clamp(1., 120.) as u32;
+        let mut best = frame_at(&m, &own, plan, &actual, &doll.clip, 0.)?;
+        if release && NEAREST && a.down {
+            // However long the clip is, look at no more than two seconds.
+            let steps = (duration(&m, &doll.clip)? / 3. / Tick::DT).min(120.) as u32;
             for i in 1..=steps {
-                let time = (third / f64::from(steps)).max(Tick::DT) * f64::from(i);
-                let (frame, _) = frame_at(&m, &own, plan, &actual, height, &doll.clip, time.min(third))?;
+                let frame = frame_at(&m, &own, plan, &actual, &doll.clip, f64::from(i) * Tick::DT)?;
                 if frame.distance < best.distance {
                     best = frame;
                 }
             }
-            best.fade = 0.8;
         }
         Some(best)
     }
@@ -119,23 +124,10 @@ impl Library {
 
 // Compare up in the two hip frames. Turning the actor around world up
 // cannot change which side it is lying on. Break ties by clip name.
-fn closest_start(
-    machine: &Machine,
-    own: &Own,
-    plan: &DollPlan,
-    actual: &[Transform],
-    height: f64,
-) -> Option<RiseFrame> {
+fn closest_start(machine: &Machine, own: &Own, plan: &DollPlan, actual: &[Transform]) -> Option<RiseFrame> {
     candidates(machine)
-        .filter_map(|name| frame_at(machine, own, plan, actual, height, name, 0.))
-        .min_by(|(a, u), (b, v)| v.total_cmp(u).then_with(|| a.clip.cmp(&b.clip)))
-        .map(|(frame, _)| frame)
-}
-
-fn duration(machine: &Machine, name: &str) -> Option<f64> {
-    let state = machine.states.get(machine.find(name)?)?;
-    let length = machine.clips.get(state.clips.first()?.0)?.length;
-    (state.speed > 0. && length > 0. && length.is_finite()).then_some(length)
+        .filter_map(|name| frame_at(machine, own, plan, actual, name, 0.))
+        .min_by(|a, b| b.side.total_cmp(&a.side).then_with(|| a.clip.cmp(&b.clip)))
 }
 
 fn frame_at(
@@ -143,10 +135,9 @@ fn frame_at(
     own: &Own,
     plan: &DollPlan,
     actual: &[Transform],
-    height: f64,
     name: &str,
     time: f64,
-) -> Option<(RiseFrame, f64)> {
+) -> Option<RiseFrame> {
     let mut player = own.above.world.get::<Animator>(own.above.entity)?.clone();
     let manual = !player.down;
     // Calling stand_up on the state that was frozen only unlocks it. The
@@ -154,19 +145,19 @@ fn frame_at(
     let fade = if manual {
         player.current().filter(|p| p.state == name && p.seconds == 0. && p.fade > 0.).map_or(0.6, |p| p.fade)
     } else {
-        0.4
+        FADE
     };
     let phase = time / duration(machine, name)?;
     player.down = false;
     player.state = name.to_owned();
     player.playing =
         vec![Playing { state: name.to_owned(), time, phase, weight: 1., once: !manual, ..Playing::default() }];
-    let pose = machine.body_pose(&player, own);
-    let places = pose.places(&machine.rig.skeleton);
+    let skeleton = &machine.rig.skeleton;
+    let places = machine.body_pose(&player, own).places(skeleton);
     let target = plan.limbs.iter().map(|p| places.get(p.bone).map(|&t| own.place * t)).collect::<Option<Vec<_>>>()?;
     let hip = *target.first()?;
-    let towards = unit(hip.basis.get_rotation_quaternion()).inverse() * Vec3::UP;
-    let score = towards.dot(actual.first()?.rotation.inverse() * Vec3::UP);
+    let side = (unit(hip.basis.get_rotation_quaternion()).inverse() * Vec3::UP)
+        .dot(actual.first()?.rotation.inverse() * Vec3::UP);
     let aims = plan
         .limbs
         .iter()
@@ -177,20 +168,13 @@ fn frame_at(
             Some(unit(up.inverse() * place.basis.get_rotation_quaternion()))
         })
         .collect::<Option<Vec<_>>>()?;
+    let rest = skeleton.rest.places(skeleton).get(plan.limbs.first()?.bone)?.origin.y.abs();
+    let height = f64::from(rest * own.place.basis.get_scale().y.abs())
+        * machine.graph.figure.scale
+        * own.build.map_or(1., |b| b.height);
     let (turn, distance) = align(&target, actual, height)?;
-    Some((
-        RiseFrame {
-            entity: own.above.entity,
-            clip: name.to_owned(),
-            hip: hip.origin,
-            aims,
-            turn,
-            distance,
-            player,
-            fade,
-        },
-        score,
-    ))
+    let (entity, tick, clip) = (own.above.entity, own.above.tick, name.to_owned());
+    Some(RiseFrame { entity, tick, clip, turn, hip: hip.origin, height, distance, aims, side, player, fade })
 }
 
 // Fit yaw in the horizontal plane. The vertical differences still count in
@@ -211,9 +195,6 @@ fn align(target: &[Transform3D], actual: &[Transform], height: f64) -> Option<(Q
 }
 
 impl Fallen {
-    pub fn tick(&self) -> u64 {
-        self.tick
-    }
     // Moving the wearer only affects the roots of the local pose.
     fn in_frame(mut self, skeleton: &Skeleton, frame: Transform3D) -> Pose {
         let into = frame.affine_inverse() * self.frame;
@@ -230,48 +211,9 @@ impl Fallen {
 }
 
 impl RiseFrame {
-    /// Figures without a character collider still need room to stand.
-    /// Fit an upright capsule to the trunk in the scaled rest pose. Only
-    /// follow links that meet the column above the hips, so an outstretched
-    /// limb or a distant ornament cannot enlarge the standing space.
-    #[doc(hidden)]
-    pub fn standing_capsule(&self, library: &Library, world: &World, floor: f32) -> Option<(Vec3, f32, f32)> {
-        let machine = library.machine(&self.player.model, &self.player.graph).ok()?;
-        let plan = library.doll_plan(&self.player.model, &self.player.graph)?;
-        let own = Own { feet: None, ..Own::of(world, self.entity, library, 0) };
-        let rest = machine.body_pose(&Animator::default(), &own).places(&machine.rig.skeleton);
-        let hip = (own.place * *rest.get(plan.limbs.first()?.bone)?).origin;
-        let mut radius = 0_f32;
-        let mut top = hip.y;
-        let mut joined = vec![false; plan.limbs.len()];
-        for (i, part) in plan.limbs.iter().enumerate() {
-            let at = own.place * *rest.get(part.bone)?;
-            let (a, b) = (at * part.a, at * part.b);
-            let scale = at.basis.get_scale().abs();
-            let r = part.radius * scale.x.max(scale.y).max(scale.z);
-            let within = |end: Vec3| {
-                let d = end - hip;
-                d.x * d.x + d.z * d.z <= (radius + r) * (radius + r)
-            };
-            if i > 0
-                && (!part.parent.is_some_and(|p| joined.get(usize::from(p)) == Some(&true))
-                    || !within(a)
-                    || !within(b)
-                    || a.y.min(b.y) - r > top + radius
-                    || a.y.max(b.y) + r < hip.y)
-            {
-                continue;
-            }
-            joined[i] = true;
-            radius = radius.max(r);
-            top = top.max(a.y.max(b.y) + r);
-        }
-        let height = (top - floor).max(2. * radius);
-        (hip.is_finite() && radius > 0. && height.is_finite()).then_some((hip, radius, height))
-    }
-
     /// The wearer is in its new place. Keep the difference from the clip
     /// locally, so a turn or a moving floor carries the entire transition.
+    /// `before` and `last` are the physical poses of two ticks in a row.
     #[doc(hidden)]
     pub fn hand_over(
         mut self,
@@ -282,34 +224,34 @@ impl RiseFrame {
         animated: bool,
     ) -> Option<()> {
         let figure = self.entity;
-        let tick = before.tick;
         let m = library.machine(&self.player.model, &self.player.graph).ok()?;
         let skeleton = &m.rig.skeleton;
-        let own = Own { feet: None, ..Own::of(world, figure, library, tick) };
+        let own = Own { feet: None, ..Own::of(world, figure, library, self.tick) };
         let before = before.in_frame(skeleton, own.place);
         let last = last.in_frame(skeleton, own.place);
         let clip = m.body_pose(&self.player, &own);
-        let mut later = self.player.clone();
-        let playing = self.player.current()?;
-        let state = m.states.get(m.find(&self.clip)?)?;
-        let length = duration(&m, &self.clip)?;
-        let speed = self.player.speed * state.speed;
-        let left = (length - playing.time) / speed.max(1e-6);
-        let fade = if playing.once { self.fade.min(left) } else { self.fade }.max(Tick::DT);
+        let playing = self.player.playing.first_mut()?;
+        if playing.once {
+            // The difference is gone before the clip ends. Slow playback
+            // does not make the fade longer.
+            let speed = self.player.speed.max(1.) * m.states.get(m.find(&self.clip)?)?.speed;
+            self.fade = self.fade.min((duration(&m, &self.clip)? - playing.time) / speed);
+        }
+        playing.fade = self.fade.max(Tick::DT);
         // Use the real next blend, including layers, changing grip weights
         // and movement parameters. Only the live pass may publish its events.
+        let mut later = self.player.clone();
         later.paused = 0;
         crate::attach::hold_for(world, library, figure, &mut later);
         let size = own.build.map_or(1., crate::Build::stride);
-        let _ = later.step(&m, Tick::DT, size, figure, tick.saturating_add(1));
+        let _ = later.step(&m, Tick::DT, size, figure, self.tick.saturating_add(1));
         let next = m.body_pose(&later, &own);
-        let kept = differences(&before, &last, &clip, &next)?;
+        let kept = differences(skeleton, [&before, &last, &clip, &next])?;
         // A zero-duration pose still needs one displayed sample whether
         // animation ran before or after the solver on this step.
         if self.player.paused <= 1 {
             self.player.paused = u32::from(!animated);
         }
-        self.player.playing.first_mut()?.fade = fade;
         self.player.moved = Vec3::ZERO;
         self.player.problem.clear();
         self.player.open.clear();
@@ -329,8 +271,17 @@ impl RiseFrame {
 }
 
 // Each bone keeps its position and rotation differences, their changes
-// per step, and any change of scale. Rotations use the shorter arc.
+// per step, and any change of scale. Rotations use the shorter arc, and are those in the space of the wearer: from
+// joint to joint they would add up along the spine, and a hand would swing far around while it comes to its place.
 const ROWS: usize = 5;
+
+fn headings(skeleton: &Skeleton, pose: &Pose) -> Vec<Quat> {
+    let mut all: Vec<Quat> = Vec::with_capacity(pose.bones.len());
+    for (bone, local) in skeleton.bones.iter().zip(&pose.bones) {
+        all.push(unit(bone.parent.map_or(local.rotation, |up| all[up] * local.rotation)));
+    }
+    all
+}
 
 fn rotation(q: Quat) -> Vec3 {
     let q = unit(q);
@@ -343,22 +294,25 @@ fn rotation(q: Quat) -> Vec3 {
     v * (angle.copysign(f64::from(q.w)) / size)
 }
 
-fn differences(previous: &Pose, actual: &Pose, reference: &Pose, next: &Pose) -> Option<Vec<[f32; 4]>> {
-    let n = actual.bones.len();
-    if [previous, reference, next].iter().any(|p| p.bones.len() != n) {
+/// Between the last two poses and the first two of the clip.
+fn differences(skeleton: &Skeleton, poses: [&Pose; 4]) -> Option<Vec<[f32; 4]>> {
+    let n = skeleton.bones.len();
+    if poses.iter().any(|p| p.bones.len() != n) {
         return None;
     }
+    let turns = poses.map(|pose| headings(skeleton, pose));
     let mut kept = Vec::with_capacity(n * ROWS);
     for i in 0..n {
-        let (p, a, b, c) = (previous.bones[i], actual.bones[i], reference.bones[i], next.bones[i]);
+        let [p, a, b, c] = poses.map(|pose| pose.bones[i]);
+        let [before, last, first, next] = [0, 1, 2, 3].map(|k| turns[k][i]);
         let position = a.position - b.position;
         let velocity = a.position - p.position - (c.position - b.position);
-        let angle = rotation(a.rotation * b.rotation.inverse());
+        let angle = rotation(last * first.inverse());
         // Extrapolate the last turn before subtracting the next pose.
         // The turns need not share an axis. Near half a turn, keep the
         // equivalent angle closest to the preceding difference.
-        let predicted = a.rotation * p.rotation.inverse() * a.rotation;
-        let mut then = rotation(predicted * c.rotation.inverse());
+        let predicted = last * before.inverse() * last;
+        let mut then = rotation(predicted * next.inverse());
         let size = then.length();
         if size > 1e-8 {
             let other = then * (1. - std::f64::consts::TAU / size);
@@ -385,25 +339,28 @@ fn weights(seconds: f64, duration: f64) -> (f64, f64) {
     (left * (1. + 3. * t + 6. * t * t), left * t * (1. + 3. * t) * duration / Tick::DT)
 }
 
-// The solver takes the pending start out of the component before asking
-// for its second sample. Only local handovers reach this function.
-pub(super) fn at_blow(world: &World, figure: Entity, plan: &DollPlan, animator: &Animator, pose: &mut Pose) {
-    if let Some(doll) = world.get::<Doll>(figure)
-        && doll.plan == plan.id
-        && doll.limbs.is_empty()
-        && !doll.kept.is_empty()
-        && matches!(doll.phase, DollPhase::Rising | DollPhase::Falling)
-        && world.get::<Animator>(figure).is_some_and(|a| a.state == animator.state)
-    {
-        apply(doll, animator, pose);
+// A new blow begins on the picture of an unfinished rise. The solver takes the pending start out of the
+// component before it asks for the second sample.
+pub(super) fn at_blow(
+    skeleton: &Skeleton,
+    world: &World,
+    figure: Entity,
+    plan: &DollPlan,
+    animator: &Animator,
+    pose: &mut Pose,
+) {
+    if let Some(doll) = world.get::<Doll>(figure).filter(|d| d.plan == plan.id && !d.physical()) {
+        apply(skeleton, doll, animator, pose);
     }
 }
 
-pub(super) fn apply(doll: &Doll, animator: &Animator, pose: &mut Pose) {
-    let Some(player) = animator.current().filter(|p| doll.phase == DollPhase::Falling || p.state == doll.clip) else {
-        return;
-    };
-    if player.seconds >= player.fade || doll.kept.len() != pose.bones.len() * ROWS {
+pub(super) fn apply(skeleton: &Skeleton, doll: &Doll, animator: &Animator, pose: &mut Pose) {
+    // The rise was alone when it began, so it is at the bottom until something covers it completely.
+    let Some((player, above)) = animator.playing.split_first() else { return };
+    if player.seconds >= player.fade
+        || doll.kept.len() != pose.bones.len() * ROWS
+        || (doll.phase == DollPhase::Rising && player.state != doll.clip)
+    {
         return;
     }
     // The measured velocity spans a full tick. Match both the first
@@ -414,14 +371,21 @@ pub(super) fn apply(doll: &Doll, animator: &Animator, pose: &mut Pose) {
         speed /= step;
         offset += (1. - first) * speed;
     }
+    // What the game plays over an unfinished rise covers the difference as well.
+    let share: f64 = above.iter().map(|playing| 1. - cover(playing)).product();
+    (offset, speed) = (offset * share, speed * share);
     let vector = |[x, y, z, _]: [f32; 4]| Vec3::new(x, y, z);
-    for (bone, saved) in pose.bones.iter_mut().zip(doll.kept.chunks_exact(ROWS)) {
-        bone.position += vector(saved[0]) * offset + vector(saved[1]) * speed;
+    let meant = headings(skeleton, pose);
+    let mut turned: Vec<Quat> = Vec::with_capacity(meant.len());
+    for (i, (local, saved)) in pose.bones.iter_mut().zip(doll.kept.chunks_exact(ROWS)).enumerate() {
         let angle = vector(saved[2]) * offset + vector(saved[3]) * speed;
-        if angle.length_squared() > 1e-16 {
-            bone.rotation = unit(Quat::from_axis_angle(angle.normalized(), angle.length()) * bone.rotation);
-        }
-        bone.scale += vector(saved[4]) * offset;
+        let size = angle.length();
+        let by = if size > 1e-8 { Quat::from_axis_angle(angle / size, size) } else { Quat::IDENTITY };
+        turned.push(unit(by * meant[i]));
+        let above = skeleton.bones[i].parent.map_or(Quat::IDENTITY, |up| turned[up]);
+        local.rotation = unit(above.inverse() * turned[i]);
+        local.position += vector(saved[0]) * offset + vector(saved[1]) * speed;
+        local.scale += vector(saved[4]) * offset;
     }
 }
 
@@ -434,61 +398,30 @@ impl Library {
         crate::attach::span_for(world, self, |_, owner| owner == Some(figure));
     }
 
-    /// End a completed recovery once. A clip interrupted by the game must
-    /// release its offsets without firing the completion event.
+    /// Once the clip is over, or nothing of it can be seen any more because the game plays something else,
+    /// tell that the figure `rose` and forget the fall.
     #[doc(hidden)]
     pub fn finish_rise(&self, world: &mut World, figure: Entity) {
-        let Some(doll) = world.get::<Doll>(figure).filter(|d| d.phase == DollPhase::Rising) else { return };
-        let done = || {
-            let animator = world.get::<Animator>(figure)?;
-            let m = self.machine(&animator.model, &animator.graph).ok()?;
-            let plan = self.doll_plan(&animator.model, &animator.graph)?;
-            if plan.id != doll.plan {
-                return None;
+        let Some((doll, animator)) = world.get::<Doll>(figure).zip(world.get::<Animator>(figure)) else { return };
+        let Ok(m) = self.machine(&animator.model, &animator.graph) else { return };
+        let mut back = None;
+        if let Some(rise) = animator.playing.first().filter(|p| p.state == doll.clip) {
+            let over = !rise.once || duration(&m, &doll.clip).is_none_or(|length| rise.time + 1e-7 >= length);
+            if animator.state != doll.clip || !over || rise.seconds + 1e-9 < rise.fade {
+                return;
             }
-            let state = m.states.get(m.find(&doll.clip)?)?;
-            let leaving = animator.state != doll.clip;
-            // The graph can blend to its explicit next state before the
-            // clip ends. A game overriding the clip is an interruption.
-            if leaving && state.then.as_deref() != Some(animator.state.as_str()) {
-                return None;
+            // A graph can say where to go. Otherwise the last pose would stay.
+            back = [m.start.as_str(), "idle"].into_iter().find(|&name| {
+                let state = m.find(name).map(|i| &m.states[i]);
+                rise.once && name != doll.clip && state.is_some_and(|s| !s.stays && s.layer.is_empty())
+            });
+        }
+        let back = back.map(str::to_owned);
+        if let Some(animator) = world.get_mut::<Animator>(figure) {
+            animator.fired.push("rose".to_owned());
+            if let Some(state) = back {
+                animator.stand_up(&state, 0.15);
             }
-            let Some(player) = animator.playing.iter().rev().find(|p| p.state == doll.clip) else {
-                return leaving.then_some((true, None));
-            };
-            let manual = !player.once;
-            let ready = if manual {
-                player.seconds + 1e-9 >= player.fade
-            } else {
-                player.time + 1e-7 >= duration(&m, &doll.clip)?
-            };
-            let back = (!manual && !leaving)
-                .then(|| {
-                    [m.start.as_str(), "idle"]
-                        .into_iter()
-                        .find(|&name| {
-                            name != doll.clip
-                                && m.find(name).is_some_and(|i| {
-                                    let state = &m.states[i];
-                                    !state.stays && state.layer.is_empty()
-                                })
-                        })
-                        .map(str::to_owned)
-                })
-                .flatten();
-            Some((ready, back))
-        };
-        match done() {
-            Some((false, _)) => return,
-            Some((true, back)) => {
-                if let Some(animator) = world.get_mut::<Animator>(figure) {
-                    animator.fired.push("rose".to_owned());
-                    if let Some(state) = back {
-                        animator.stand_up(&state, 0.15);
-                    }
-                }
-            }
-            None => {}
         }
         world.remove::<Doll>(figure);
     }
@@ -498,6 +431,12 @@ impl Library {
 mod tests {
     use super::*;
     use crate::Local;
+
+    fn one_bone() -> Skeleton {
+        let mut skeleton = crate::Rig::of(crate::mannequin()).skeleton.clone();
+        skeleton.bones.truncate(1);
+        skeleton
+    }
 
     #[test]
     fn front_and_back_depend_on_the_hips_independently_of_heading_and_clip_order() {
@@ -530,7 +469,7 @@ mod tests {
                 for (name, sign) in [("rise", 1.), ("rise_back", -1.)] {
                     let rotation = Quat::from_axis_angle(Vec3::UP, yaw) * turn(sign);
                     let actual = [Transform { rotation, ..Default::default() }];
-                    let frame = closest_start(&machine, &own, &plan, &actual, 1.).unwrap();
+                    let frame = closest_start(&machine, &own, &plan, &actual).unwrap();
                     assert_eq!(frame.clip, name);
                 }
             }
@@ -641,13 +580,13 @@ mod tests {
         let last = one(q, Vec3::RIGHT * 0.06);
         let clip = one(Quat::IDENTITY, Vec3::ZERO);
         let next = one(Quat::from_axis_angle(Vec3::FORWARD, 0.03), Vec3::BACK * 0.01);
-        let kept = differences(&previous, &last, &clip, &next).unwrap();
+        let kept = differences(&one_bone(), [&previous, &last, &clip, &next]).unwrap();
         assert!(kept[3].iter().all(|n| n.abs() < 0.1));
         let doll = Doll { phase: DollPhase::Rising, clip: "rise".into(), kept, ..Doll::default() };
         let mut animator = Animator::default();
         animator.playing.push(Playing { state: "rise".into(), seconds: Tick::DT, fade: 0.4, ..Playing::default() });
         let mut result = next;
-        apply(&doll, &animator, &mut result);
+        apply(&one_bone(), &doll, &animator, &mut result);
         let got = result.bones[0];
         assert!(got.position.distance_to(Vec3::RIGHT * 0.07) < 1e-6);
         assert!((got.rotation * Vec3::FORWARD).distance_to(advance * q * Vec3::FORWARD) < 1e-5);
@@ -664,17 +603,17 @@ mod tests {
             let was = pose(-q);
             let now = pose(q);
             let clip = pose(Quat::IDENTITY);
-            let kept = differences(&was, &now, &clip, &clip).unwrap();
+            let kept = differences(&one_bone(), [&was, &now, &clip, &clip]).unwrap();
             assert!(kept[3].iter().all(|n| n.abs() < 1e-6));
             let doll = Doll { clip: "rise".into(), kept, phase: DollPhase::Rising, ..Doll::default() };
             let mut animator = Animator::default();
             animator.playing.push(Playing { state: "rise".into(), fade: 0.4, ..Playing::default() });
             let mut result = clip.clone();
-            apply(&doll, &animator, &mut result);
+            apply(&one_bone(), &doll, &animator, &mut result);
             assert!((result.bones[0].rotation * Vec3::UP).distance_to(q * Vec3::UP) < 1e-5);
             animator.playing[0].seconds = 0.4;
             let mut result = clip.clone();
-            apply(&doll, &animator, &mut result);
+            apply(&one_bone(), &doll, &animator, &mut result);
             assert_eq!(result, clip);
         }
     }
