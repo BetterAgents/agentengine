@@ -20,6 +20,8 @@ struct Search {
     tested: Aabb,
     /// Just before and behind the obstruction on the original line.
     ends: [Vec3; 2],
+    /// One candidate between two solids, checked like any other trial.
+    slit: Option<[Vec3; 2]>,
     side: Vec3,
     /// Next offset to try, in ascending order of distance.
     aside: usize,
@@ -49,6 +51,7 @@ struct Search {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Status {
+    Starting,
     Looking,
     Found,
     Failed,
@@ -90,7 +93,7 @@ impl Gaps {
     /// After `behind`, an unchanged result needs no share of this picture.
     pub fn needs_checks(&self, ear: Vec3, sound: Vec3) -> bool {
         self.search.as_ref().is_some_and(|search| match search.status {
-            Status::Looking => true,
+            Status::Starting | Status::Looking => true,
             Status::Found => search.checked != [ear, sound],
             Status::Failed => false,
         })
@@ -112,6 +115,7 @@ impl Search {
             tested: Aabb::new(ear, Vec3::ZERO).expand(sound),
             ends: [before, behind].map(|d| ear + ahead * f64::from(d)),
             side,
+            slit: None,
             aside: 0,
             above: if flat { ABOVE.len() } else { 0 },
             axis: 0,
@@ -126,7 +130,7 @@ impl Search {
             leg: 0,
             first: ear,
             checked: [ear, sound],
-            status: Status::Looking,
+            status: Status::Starting,
         };
         search.next();
         search
@@ -150,7 +154,59 @@ impl Search {
         }
     }
 
+    /// A slanted trial can miss a narrow opening between adjacent panels.
+    /// Try crossing the wall squarely first, on the nearer side of the gap.
+    fn between_panels(&self, ask: &Rays) -> Option<[Vec3; 2]> {
+        let unit = f64::from(ask.metre);
+        let hit = self.ear + self.ear.direction_to(self.sound) * f64::from(self.wall.near);
+        let mut solid = None;
+        ask.walls_in(Aabb::new(hit, Vec3::ZERO).grow(0.001 * unit), |(_, entity), _, bounds| {
+            if entity.to_bits() == self.wall.entity {
+                solid = Some(bounds);
+            }
+        });
+        let bounds = solid?;
+        let other = if ask.flat { Vec3::UP } else { Vec3::BACK };
+        let (along, normal) = if bounds.size.dot(Vec3::RIGHT) < bounds.size.dot(other) {
+            (other, Vec3::RIGHT)
+        } else {
+            (Vec3::RIGHT, other)
+        };
+        let depth = (self.sound - self.ear).dot(normal);
+        let t = (bounds.get_center() - self.ear).dot(normal) / depth;
+        if !(0.0..1.).contains(&t) {
+            return None;
+        }
+        let middle = self.ear.lerp(self.sound, t);
+        let reach = ASIDE[ASIDE.len() - 1] * unit;
+        let across = normal * (0.5 * bounds.size.dot(normal) + 0.001 * unit);
+        let half = along * reach;
+        let area = Aabb::new(middle - half - across, (half + across) * 2.);
+        // Only the trial belongs in the invalidation box. A moving panel
+        // at the far end of this scan must not restart an unrelated search.
+        let mut best = None;
+        super::ways::gaps_between(ask, area, middle, half, across, |lo, hi| {
+            // Only a gap between two actual solids can be skipped by a
+            // coarse step. Leave free ends to the normal edge search.
+            let width = (hi - lo) * reach / unit;
+            if lo <= -1. || hi >= 1. || !(0.001..ASIDE[0]).contains(&width) {
+                return;
+            }
+            let pad = 0.00025 * unit / reach;
+            let at = 0f64.clamp(lo + pad, hi - pad);
+            if best.is_none_or(|old: f64| at.abs() < old.abs()) {
+                best = Some(at);
+            }
+        });
+        let bend = middle + half * best?;
+        let step = across * depth.signum();
+        Some([bend - step, bend + step])
+    }
+
     fn points(&self, offset: f64) -> [Vec3; 2] {
+        if let Some(points) = self.slit {
+            return points;
+        }
         let axis = [self.side, -self.side, Vec3::UP][self.axis];
         let aside = axis * (offset * f64::from(self.wall.unit));
         self.ends.map(|point| point + aside)
@@ -203,6 +259,13 @@ impl Search {
     /// Test each leg separately. Only the ear and source may start inside
     /// something. In particular, a clear recess with a back wall is no gap.
     fn advance(&mut self, ask: &Rays, ear: Vec3, sound: Vec3) {
+        if self.status == Status::Starting && ask.remaining() > 0 {
+            self.slit = self.between_panels(ask);
+            if let Some([into, out]) = self.slit {
+                self.tested = self.tested.expand(into).expand(out);
+            }
+            self.status = Status::Looking;
+        }
         while ask.remaining() > 0 && self.status == Status::Looking {
             let offset = if self.clear || self.split > 0 { (self.low + self.high) * 0.5 } else { self.high };
             let [into, out] = self.points(offset);
@@ -223,6 +286,16 @@ impl Search {
                 self.checked = [self.first, sound];
             }
             self.leg = 0;
+            if self.slit.is_some() {
+                if free {
+                    self.edge[self.axis] = Some((1, 0.5));
+                    self.status = Status::Found;
+                } else {
+                    self.slit = None;
+                    self.edge[self.axis] = None;
+                }
+                continue;
+            }
             if self.clear {
                 if free {
                     self.high = offset;

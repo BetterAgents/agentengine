@@ -5,7 +5,7 @@ mod paths;
 
 use super::rays::Rays;
 use agentengine_audio::Air;
-use agentengine_core::Vec3;
+use agentengine_core::{Aabb, Vec3};
 use agentengine_world::Entity;
 pub use doors::Doors;
 pub(super) use paths::Paths;
@@ -14,6 +14,47 @@ pub use paths::{Shared, Track};
 /// At most this many turns on a marked path.
 const BENDS: usize = 8;
 const LOSS: f32 = 0.6;
+
+/// Visit the gaps along a line at the desired height. Bounds guide rays,
+/// never replace them. With many overlapping solids use ordinary probes.
+pub(super) fn gaps_between(
+    ask: &Rays,
+    area: Aabb,
+    middle: Vec3,
+    half: Vec3,
+    across: Vec3,
+    mut gap: impl FnMut(f64, f64),
+) -> bool {
+    let (a, b) = (middle - half, middle + half);
+    let along = |p: Vec3| (p - middle).dot(half) / half.length_squared();
+    let mut panel = false;
+    let mut intervals = [[0.; 2]; 16];
+    let mut count = 0;
+    ask.walls_in(area, |_, _, bounds| {
+        panel = true;
+        let slab = Aabb::new(bounds.position - across, bounds.size + across * 2.);
+        if let Some(lo) = slab.intersects_segment(a, b)
+            && let Some(hi) = slab.intersects_segment(b, a)
+        {
+            if let Some(interval) = intervals.get_mut(count) {
+                *interval = [along(lo).max(-1.), along(hi).min(1.)];
+            }
+            count += 1;
+        }
+    });
+    if count == 0 || count > intervals.len() {
+        return panel;
+    }
+    intervals[..count].sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+    let mut left = -1f64;
+    for [start, end] in intervals[..count].iter().copied().chain([[1., 1.]]) {
+        if start > left {
+            gap(left, start);
+        }
+        left = left.max(end);
+    }
+    panel
+}
 
 /// Where a sound seems to be and how it got there. Distances in metres.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -106,10 +147,13 @@ impl Route {
         // At the ear the wall has already filtered the 500 Hz cue too.
         // Keep its broadband gain for the mixer, which applies that filter.
         let low = through / (1. + (500. / air.cutoff_hz).powi(4));
-        // A thin wall passes bass even when the treble comes through a
-        // slit. Compare both ways at 8 kHz for direction alone.
+        // The wall can pass bass while the opening still sets the
+        // direction. Limit the wall's pull to under a degree until the
+        // opening falls 40 dB below it, then fade back to the wall.
         let treble = through / (1. + (8000. / air.cutoff_hz).powi(4));
-        let bearing = if a <= through * f32::EPSILON { 1. } else { treble / (self.treble + treble) };
+        let pull = (treble / (self.treble + treble)).min(1. / 64.);
+        let audible = ((a / through - f32::EPSILON) * 10_000.).clamp(0., 1.);
+        let bearing = 1. - audible * (1. - pull);
         let distance = (low + high) / (a + high_a + low + high);
         self.mix(self, direct, [bearing, distance], [a + through, high_a + high], metre);
         self.loss = self.loss.map(|db| db.max(0.));

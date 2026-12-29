@@ -26,6 +26,7 @@ pub struct Doors {
     /// Other prefixes reaching the same doorway from the same side. Keep
     /// them once, without multiplying every later branch of the graph.
     later: HashMap<(usize, usize), Vec<Chain>>,
+    ear: Vec3,
     metre: f32,
     flat: bool,
     physics: bool,
@@ -101,9 +102,11 @@ struct Door {
     clear: u8,
     /// A solid may cover an edge even when all five probes passed.
     panel: bool,
-    /// Aiming hints only. A crossing still needs a clear ray.
-    span: Option<[f64; 2]>,
-    fifth: Vec3,
+    /// Aim the final two probes along the first listener-to-source crossing.
+    target: Option<Vec3>,
+    /// Keep the old points until their replacements have both been tested.
+    pair: Option<[Vec3; 2]>,
+    pending: Option<[Vec3; 2]>,
     /// A moving mark or solid discarded a complete or partial measurement.
     interrupted: bool,
     /// Ear for which the approach to a clear point on this mark was proved.
@@ -406,8 +409,9 @@ impl Doors {
             open: (!self.physics).then_some(if opening.open { 1. } else { 0. }),
             clear: 0,
             panel: false,
-            span: None,
-            fifth: Vec3::ZERO,
+            target: None,
+            pair: None,
+            pending: None,
             interrupted: false,
             audible: None,
             partial: 0,
@@ -443,6 +447,7 @@ impl Doors {
     /// Dijkstra. Expand the first two prefixes through each directed doorway
     /// now, and resume the others if a complete way fails its checks.
     pub(super) fn start(&mut self, ear: Vec3, range: f32, echo: bool) {
+        self.ear = ear;
         self.later.clear();
         self.priority = None;
         self.approach = 0;
@@ -463,6 +468,7 @@ impl Doors {
         }
         let origin = self.room(ear);
         for door in &mut self.doors {
+            door.target = None;
             door.wanted = echo && door.rooms.contains(&origin);
         }
         if self.doors.is_empty() {
@@ -542,6 +548,9 @@ impl Doors {
                 open &= door.open != Some(0.);
                 checks += u32::from(door.open.is_none_or(|open| open == 1.));
                 door.wanted = true;
+                if way.count == 1 && door.target.is_none() {
+                    door.target = Some(sound);
+                }
                 ways.probes.push(index);
                 // A deferred prefix needs its probes before the approach
                 // checks, just like the first two through this doorway.
@@ -795,26 +804,30 @@ impl Doors {
     fn probe(&mut self, index: usize, ask: &Rays, picture: u64) -> bool {
         let door = &mut self.doors[index];
         while door.partial < 5 {
-            if door.partial == 4 && ask.remaining() > 0 {
-                (door.panel, door.span) = door.shape.cover(ask);
-                // Four misses can still leave a narrow slit between the
-                // frame and a shutter. Aim the last probe through it.
-                door.fifth = match door.span {
-                    Some([left, right]) if door.free == 0 => door.shape.center + door.shape.x * ((left + right) * 0.5),
-                    _ => door.shape.sample(4),
-                };
+            if door.partial == 3 && ask.remaining() > 0 {
+                let ideal = door.target.map(|to| door.shape.between(self.ear, to));
+                (door.panel, door.pending) = door.shape.cover(ask, ideal, door.free);
             }
-            let p = door.sample(door.partial);
+            let p = door.shape.probe(door.partial, door.pending);
             let across = door.shape.normal * (0.3 * f64::from(ask.metre));
             let Ok(wall) = ask.try_wall_between(p - across, p + across) else { return false };
             door.free |= u8::from(wall.is_none()) << door.partial;
             door.partial += 1;
         }
-        let open = door.free.count_ones() as f32 / 5.;
-        if door.open != Some(open) || door.clear != door.free {
+        // A box only tells us where to look. Count the distance between
+        // two clear crossings, never a blocked or untested candidate.
+        let open = if let Some([a, b]) = door.pending
+            && door.free & 0b11000 == 0b11000
+        {
+            (a.distance_to(b) / (2. * door.shape.x.length())).clamp(0., 1.) as f32
+        } else {
+            door.free.count_ones() as f32 / 5.
+        };
+        if door.open != Some(open) || door.clear != door.free || door.pair != door.pending {
             self.generation = self.generation.wrapping_add(1);
             door.audible = None;
         }
+        door.pair = door.pending.take();
         door.clear = door.free;
         door.panel |= door.clear != 0b11111;
         door.open = Some(open);
@@ -941,16 +954,9 @@ impl Doors {
         let mut tried = [0u8; BENDS];
         for (i, &index) in chain.steps().iter().enumerate() {
             let door = &doors[index];
-            if door.clear != 0b11111 {
+            if door.clear != 0b11111 || door.pair.is_some() {
                 let Some(point) = door.next_point(ideal.line[i + 1], &mut tried[i]) else { return Ok(None) };
                 line[i + 1] = point;
-            } else if let Some([left, right]) = door.span
-                && left <= -0.8
-                && right >= 0.8
-            {
-                // Aim the crossing just inside a possible panel edge.
-                let x = door.shape.width_at(line[i + 1]);
-                line[i + 1] += door.shape.x * (x.clamp(left, right) - x);
             }
         }
         loop {
@@ -1018,7 +1024,11 @@ impl Doors {
         let door = &self.doors[index];
         let shape = &door.shape;
         let ideal = shape.between(ear, sound);
-        if !door.panel && path.as_ref().is_some_and(|way| way.line[1] == ideal) {
+        // Keep a proven crossing on the chosen opening. Another slit on
+        // the opposite side of a post is not a continuation of this one.
+        if door.pair.is_some() && door.clear & 0b11000 == 0b11000 && path.is_some()
+            || !door.panel && path.as_ref().is_some_and(|way| way.line[1] == ideal)
+        {
             return;
         }
         let sampled = path.as_ref().map(|way| way.line[1]);
@@ -1322,14 +1332,16 @@ fn keep(best: &mut [Option<(Chain, Route)>; 2], mut chain: Chain, mut route: Rou
 
 impl Door {
     fn sample(&self, index: u8) -> Vec3 {
-        if index == 4 { self.fifth } else { self.shape.sample(index) }
+        self.shape.probe(index, self.pair)
     }
 
     fn next_point(&self, ideal: Vec3, tried: &mut u8) -> Option<Vec3> {
         let mut nearest = None;
         let mut distance = f64::INFINITY;
-        for i in 0..5 {
-            if self.clear & !*tried & (1 << i) != 0 {
+        let remaining = self.clear & !*tried;
+        let first = if self.pair.is_some() && remaining & 0b11000 != 0 { 3 } else { 0 };
+        for i in first..5 {
+            if remaining & (1 << i) != 0 {
                 let point = self.sample(i);
                 let cost = point.distance_to(ideal);
                 if cost < distance {
@@ -1366,28 +1378,41 @@ impl Rectangle {
         (point - self.center).dot(axis) / self.x.dot(axis)
     }
 
-    /// Estimate where to aim between a frame and a sliding panel. Bounds
-    /// can overlap even when a shape has a gap. Only rays decide what is
-    /// open, including when the two bounds leave no candidate at all.
-    fn cover(&self, ask: &Rays) -> (bool, Option<[f64; 2]>) {
-        let half = (self.x.abs() + self.y.abs()) * 0.999 + self.normal.abs() * (0.3 * f64::from(ask.metre));
-        let axis = if self.y == Vec3::ZERO { self.x } else { self.y.cross(self.normal) };
-        let (mut left, mut right) = (-1f64, 1f64);
-        let mut panel = false;
-        ask.walls_in(Aabb::new(self.center - half, half * 2.), |_, _, bounds| {
-            panel = true;
-            let center = self.width_at(bounds.get_center());
-            let radius = 0.5 * bounds.size.dot(axis.abs()) / self.x.dot(axis).abs();
-            if center < 0. {
-                left = left.max(center + radius);
-            } else {
-                right = right.min(center - radius);
-            }
-        });
-        // Abutting box faces can differ by a few ulps. Do not aim a
-        // probe into their rounding gap, inside the frame margin.
-        let width = (right - left) * self.x.length();
-        (panel, (panel && width > 0.001 * f64::from(ask.metre)).then_some([left, right]))
+    fn probe(&self, index: u8, pair: Option<[Vec3; 2]>) -> Vec3 {
+        if let Some(points) = pair
+            && index >= 3
+        {
+            return points[usize::from(index - 3)];
+        }
+        self.sample(index)
+    }
+
+    /// Clip the boxes to a line at the desired height. A lintel can overlap
+    /// the mark without covering any of that line. Aim just inside the two
+    /// ends of the widest interval, even if a corner probe already passed.
+    fn cover(&self, ask: &Rays, ideal: Option<Vec3>, free: u8) -> (bool, Option<[Vec3; 2]>) {
+        let across = self.normal.abs() * (0.3 * f64::from(ask.metre));
+        let half = (self.x.abs() + self.y.abs()) * 0.999 + across;
+        let point = ideal.unwrap_or(self.center);
+        let middle = point - self.x * self.width_at(point);
+        // A chain through multiple rooms has no single ideal approach yet.
+        if ideal.is_none() && free == 0b111 {
+            return (false, None);
+        }
+        let mut best = [-1., -1.];
+        let panel =
+            super::gaps_between(ask, Aabb::new(self.center - half, half * 2.), middle, self.x, across, |lo, hi| {
+                if hi - lo > best[1] - best[0] {
+                    best = [lo, hi];
+                }
+            });
+        let [low, high] = best;
+        let unit = f64::from(ask.metre) / self.x.length();
+        // Adjacent box faces may differ by a few ulps. Do not shoot through
+        // their rounding seam. Stay a fraction of a millimetre off each face.
+        let pad = 0.00025 * unit;
+        let pair = (high - low > 0.001 * unit).then(|| [low + pad, high - pad].map(|u| middle + self.x * u));
+        (panel, pair)
     }
 
     /// Bracket each blocked edge from a clear point. The mark can include
