@@ -1,6 +1,5 @@
-//! Choosing a standing clip, gathering the limbs and giving the figure back to its clips.
+//! Choosing a clip to stand up with, finding room and giving the figure back to its clips.
 use super::*;
-use std::collections::BTreeMap;
 
 impl<C> Step<'_, C> {
     /// Let a fallen figure get up, from its front or its back, as soon as it lies still and has room. It needs a clip
@@ -130,25 +129,8 @@ pub(super) fn standing(
     Ok(place)
 }
 
-/// Pull the joints towards the first pose of the clip, or let go of them.
-fn pull(world: &mut World, doll: &Doll, aims: Option<&[Quat]>) {
-    for (part, &entity) in doll.limbs.iter().enumerate() {
-        if let Some(body) = world.get_mut::<Body>(entity) {
-            body.can_sleep = aims.is_none();
-        }
-        if let Some(joint) = world.get_mut::<Joint>(entity)
-            && let JointKind::Limb { aim, tone, .. } = &mut joint.kind
-        {
-            *tone = [0., 2.4];
-            if let Some(&wanted) = aims.and_then(|aims| aims.get(part)) {
-                *aim = wanted;
-                *tone = [200., 2. * 200_f32.sqrt()];
-            }
-        }
-    }
-}
-
-fn gather(
+/// Returns whether it is under its clips again and the limbs are gone.
+fn stand(
     world: &mut World,
     physics: &Physics,
     figures: &animation::Library,
@@ -172,63 +154,24 @@ fn gather(
         }
     }
     doll.since = 0;
-    let frame = figures.rise_frame(world, entity, doll, tick).ok_or_else(|| {
-        Fault::new(format!("{} cannot stand up with {}", world.label(entity), doll.clip))
-            .fix("choose a state of its graph with a single clip")
-    })?;
-    if !env("GATHER") {
-        doll.clip.clone_from(&frame.clip);
-        // It lies still, so there is no velocity to carry on.
-        let still = figures.fallen(world, entity, doll, tick);
-        return hand_back(world, physics, figures, entity, doll, still, (animated, tick));
-    }
-    standing(world, physics, root(world, entity), doll, &frame)?;
-    doll.clip = frame.clip;
-    doll.phase = DollPhase::Gathering;
-    doll.problem.clear();
-    doll.quiet = 0;
-    drag(world, physics, doll);
-    pull(world, doll, Some(&frame.aims));
-    Ok(false)
-}
-
-/// The most ticks in which the limbs come to the first pose, and how near is near enough in heights of the hips.
-const GATHER: u32 = 42;
-const NEAR: f64 = 0.15;
-
-/// Returns whether the limbs are gone.
-fn hand_back(
-    world: &mut World,
-    physics: &Physics,
-    figures: &animation::Library,
-    entity: Entity,
-    doll: &mut Doll,
-    before: Option<animation::doll::Fallen>,
-    (animated, tick): (bool, u64),
-) -> Result<bool> {
-    let changed = || {
-        Fault::new(format!("{} changed while getting up", world.label(entity)))
-            .fix("keep its model, graph and standing clip until it `rose`")
+    let unfit = Fault::new(format!("{} cannot stand up with {}", world.label(entity), doll.clip))
+        .fix("choose a state of its graph with a single clip");
+    let Some((frame, last)) =
+        figures.rise_frame(world, entity, doll, tick).zip(figures.fallen(world, entity, doll, tick))
+    else {
+        return Err(unfit);
     };
-    doll.since += 1;
-    let frame = figures.rise_frame(world, entity, doll, tick).ok_or_else(changed)?;
-    if doll.phase == DollPhase::Gathering && doll.since < GATHER && (frame.distance > NEAR || !slow(world, doll, SLOW))
-    {
-        return Ok(false);
-    }
     let carrier = root(world, entity);
     if !supported(physics, doll) {
-        return Err(Fault::new(format!("{} lost its footing while getting up", world.label(carrier)))
+        return Err(Fault::new(format!("{} has nothing below it to stand on", world.label(carrier)))
             .fix("it tries again when it has landed"));
     }
     let next = standing(world, physics, carrier, doll, &frame)?;
-    let poses = before.zip(figures.fallen(world, entity, doll, tick)).ok_or_else(changed)?;
-    let changed = changed();
     let old = world.get::<Transform>(carrier).copied().unwrap_or_default();
     world.insert(carrier, next);
-    if frame.hand_over(figures, world, doll, poses, animated).is_none() {
+    if frame.hand_over(figures, world, doll, last, animated).is_none() {
         world.insert(carrier, old);
-        return Err(changed);
+        return Err(unfit);
     }
     if let Some(character) = world.get_mut::<Character>(carrier) {
         // Physics gives a crouched one its height back. The floor of before the fall is not that of now.
@@ -261,67 +204,32 @@ fn sync(world: &mut World, physics: &mut Physics) {
     }
 }
 
-/// Those who want to get up in this tick, with the pose of the limbs before the solver.
-#[derive(Default)]
-pub(super) struct Pass(BTreeMap<Entity, Option<animation::doll::Fallen>>);
-
-impl Pass {
-    pub(super) fn prepare(
-        &mut self,
-        world: &World,
-        figures: &animation::Library,
-        entity: Entity,
-        doll: &Doll,
-        tick: u64,
-    ) {
-        let stands = || world.get::<Animator>(entity).is_some_and(|a| !a.down);
-        if doll.phase == DollPhase::Gathering {
-            self.0.insert(entity, figures.fallen(world, entity, doll, tick));
-        } else if doll.phase == DollPhase::Lying && (!doll.clip.is_empty() || stands()) {
-            self.0.insert(entity, None);
-        }
-    }
-
-    /// Two may each have room to stand, but not both. So each sees those before it already standing.
-    pub(super) fn finish(
-        self,
-        world: &mut World,
-        physics: &mut Physics,
-        figures: &animation::Library,
-        animated: bool,
-        tick: u64,
-    ) {
-        for (entity, before) in self.0 {
-            let Some(doll) = world.get_mut::<Doll>(entity) else { continue };
-            let mut doll = std::mem::take(doll);
-            let result = match doll.phase {
-                DollPhase::Lying => gather(world, physics, figures, entity, &mut doll, (animated, tick)),
-                DollPhase::Gathering => {
-                    let rises = hand_back(world, physics, figures, entity, &mut doll, before, (animated, tick));
-                    if rises.is_err() {
-                        // Let go. It comes to rest again like after any other fall.
-                        pull(world, &doll, None);
-                        doll.phase = DollPhase::Falling;
-                        doll.resumed = true;
-                        (doll.since, doll.quiet) = (0, 0);
-                    }
-                    rises
-                }
-                _ => Ok(false),
-            };
-            if let Err(fault) = &result {
-                doll.problem = fault.to_string();
-            }
-            world.insert(entity, doll);
-            if result.is_ok_and(|risen| risen) {
-                physics.apart(entity, &[]);
-                figures.follow_rise(world, entity);
-                sync(world, physics);
-            }
-        }
-    }
+/// Whether a figure that lies wants to get up.
+pub(super) fn wants(world: &World, entity: Entity, doll: &Doll) -> bool {
+    doll.phase == DollPhase::Lying
+        && (!doll.clip.is_empty() || world.get::<Animator>(entity).is_some_and(|animator| !animator.down))
 }
 
-fn env(name: &str) -> bool {
-    std::env::var(name).map_or(true, |value| value != "0")
+/// Two may each have room to stand, but not both. So each sees those before it already standing.
+pub(super) fn stand_all(
+    world: &mut World,
+    physics: &mut Physics,
+    figures: &animation::Library,
+    all: Vec<Entity>,
+    (animated, tick): (bool, u64),
+) {
+    for entity in all {
+        let Some(doll) = world.get_mut::<Doll>(entity).filter(|doll| doll.phase == DollPhase::Lying) else { continue };
+        let mut doll = std::mem::take(doll);
+        let result = stand(world, physics, figures, entity, &mut doll, (animated, tick));
+        if let Err(fault) = &result {
+            doll.problem = fault.to_string();
+        }
+        world.insert(entity, doll);
+        if result.is_ok_and(|stands| stands) {
+            physics.apart(entity, &[]);
+            figures.follow_rise(world, entity);
+            sync(world, physics);
+        }
+    }
 }

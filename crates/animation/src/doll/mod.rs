@@ -235,7 +235,7 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
         && plan.id == doll.plan
     {
         if !doll.physical() {
-            rise::apply(&machine.rig.skeleton, doll, animator, pose);
+            rise::apply(doll, animator, pose);
         } else if doll.intact(world, entity, plan) {
             fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
         }

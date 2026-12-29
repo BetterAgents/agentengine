@@ -25,7 +25,6 @@ fn asking_to_rise_with_a_blow_waits_until_the_fall_is_over() {
         begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
         request_rise(&mut scene.world, &figures, figure).unwrap();
         let mut events = Vec::new();
-        let mut gathered = false;
         let mut rising = false;
         for tick in 1..=900 {
             if early {
@@ -39,19 +38,16 @@ fn asking_to_rise_with_a_blow_waits_until_the_fall_is_over() {
                 animator.fired.iter().filter(|name| matches!(name.as_str(), "limp" | "lies" | "rose")).cloned(),
             );
             let Some(doll) = scene.world.get::<Doll>(figure) else { break };
-            if doll.phase == DollPhase::Gathering {
-                gathered = true;
-                assert_eq!(doll.clip, "rise");
-            }
             if doll.phase == DollPhase::Rising {
                 rising = true;
+                assert_eq!(doll.clip, "rise");
                 assert!(doll.limbs.is_empty() && !doll.kept.is_empty());
                 assert!(scene.world.first::<Limb>().is_none());
                 assert!(!scene.world.get::<Collider>(figure).unwrap().sensor);
             }
             request_rise(&mut scene.world, &figures, figure).unwrap();
         }
-        assert!(gathered && rising, "{:?}", scene.world.get::<Doll>(figure));
+        assert!(rising, "{:?}", scene.world.get::<Doll>(figure));
         assert_eq!(events, ["limp", "lies", "rose"]);
         assert!(!scene.world.has::<Doll>(figure));
         scene.tick(&figures);
@@ -92,7 +88,7 @@ fn a_ceiling_keeps_the_figure_down_and_tries_again_after_thirty_steps() {
             cold = scene.reload();
         }
     }
-    assert_eq!(stages, [DollPhase::Gathering, DollPhase::Rising]);
+    assert_eq!(stages, [DollPhase::Rising]);
     assert!(!scene.world.contains(hip));
     assert!(scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
     assert!(save(&scene) == save(&cold));
@@ -123,8 +119,6 @@ fn two_figures_need_room_for_both_standing_colliders() {
         assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Lying);
         request_rise(&mut scene.world, &figures, figure).unwrap();
     }
-    scene.tick(&figures);
-    assert!(scene.world.all::<Doll>().all(|(_, d)| d.phase == DollPhase::Gathering));
     let mut cold = scene.reload();
     scene.tick(&figures);
     cold.tick(&stander());
@@ -133,7 +127,7 @@ fn two_figures_need_room_for_both_standing_colliders() {
     let other = first.max(second);
     assert_eq!(scene.world.get::<Doll>(winner).unwrap().phase, DollPhase::Rising);
     let waiting = scene.world.get::<Doll>(other).unwrap();
-    assert_eq!(waiting.phase, DollPhase::Falling);
+    assert_eq!(waiting.phase, DollPhase::Lying);
     assert!(waiting.problem.contains(&scene.world.label(winner)), "{}", waiting.problem);
     assert_eq!(waiting.limbs.len(), 1);
     assert!(save(&scene) == save(&cold));
@@ -169,8 +163,6 @@ fn a_sleeping_neighbour_falls_when_its_only_support_gets_up() {
     let places = [base, top].map(|e| scene.world.global(e).origin);
     assert!(touching.iter().any(|h| h.b == base && !h.sensor), "{places:?} {touching:?}");
     request_rise(&mut scene.world, &figures, lower).unwrap();
-    scene.tick(&figures);
-    assert_eq!(scene.world.get::<Doll>(lower).unwrap().phase, DollPhase::Gathering);
     let mut cold = scene.reload();
     let height = scene.world.global(top).origin.y;
     for tick in 0..12 {
@@ -208,53 +200,25 @@ fn a_missing_clip_leaves_the_limbs_and_an_explicit_way_to_stand() {
 }
 
 #[test]
-fn standing_room_and_support_are_checked_again_before_the_limbs_leave() {
+fn who_loses_the_floor_falls_and_stands_up_where_it_lands() {
     let figures = stander();
-    for (loses_floor, basement) in [(false, false), (true, false), (true, true)] {
-        let mut scene = Scene::new();
-        if basement {
-            let lower = scene.world.spawn("lower floor");
-            scene
-                .world
-                .with(lower, Transform::at(Vec3::DOWN * 4.5))
-                .with(lower, Collider::cuboid(Vec3::new(8., 1., 8.)));
+    let mut scene = Scene::new();
+    let lower = scene.world.spawn("lower floor");
+    scene.world.with(lower, Transform::at(Vec3::DOWN * 4.5)).with(lower, Collider::cuboid(Vec3::new(8., 1., 8.)));
+    let (figure, hip) = sleeping(&mut scene, &figures);
+    request_rise(&mut scene.world, &figures, figure).unwrap();
+    scene.world.despawn(scene.world.find("floor").unwrap());
+    scene.tick(&figures);
+    assert!(scene.world.contains(hip));
+    assert_ne!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
+    for _ in 0..500 {
+        if scene.world.get::<Doll>(figure).unwrap().phase != DollPhase::Rising {
+            scene.tick(&figures);
         }
-        let (figure, hip) = sleeping(&mut scene, &figures);
-        request_rise(&mut scene.world, &figures, figure).unwrap();
-        scene.tick(&figures);
-        assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Gathering);
-        if loses_floor {
-            scene.world.despawn(scene.world.find("floor").unwrap());
-        } else {
-            let ceiling = scene.world.spawn("moving beam");
-            scene
-                .world
-                .with(ceiling, Transform::at(Vec3::UP * 1.5))
-                .with(ceiling, Collider::cuboid(Vec3::new(10., 0.25, 10.)));
-        }
-        let mut cold = scene.reload();
-        scene.tick(&figures);
-        cold.tick(&stander());
-        assert_eq!(state_hash(&scene), state_hash(&cold));
-        let doll = scene.world.get::<Doll>(figure).unwrap();
-        assert!(scene.world.contains(hip) && doll.kept.is_empty());
-        assert_eq!(doll.phase, DollPhase::Falling);
-        assert!(scene.world.global(hip).origin.y > -0.5);
-        assert!(doll.problem.contains(if loses_floor { "footing" } else { "moving beam" }), "{}", doll.problem);
-        if !loses_floor {
-            // It comes to rest again and still wants to get up, so it does as soon as there is room.
-            for _ in 0..90 {
-                scene.tick(&figures);
-            }
-            assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Lying);
-            scene.world.despawn(scene.world.find("moving beam").unwrap());
-            for _ in 0..33 {
-                scene.tick(&figures);
-            }
-            assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
-        }
-        assert!(!scene.world.get::<Animator>(figure).unwrap().has_fired("rose"));
     }
+    let doll = scene.world.get::<Doll>(figure).unwrap();
+    assert_eq!(doll.phase, DollPhase::Rising, "{}", doll.problem);
+    assert!((scene.world.global(figure).origin.y() + 4.).abs() < 0.05);
 }
 
 #[test]
@@ -314,15 +278,18 @@ fn only_an_obstacle_that_meets_the_actor_can_prevent_a_rise() {
             break;
         }
     }
+    scene.world.get_mut::<Collider>(beam).unwrap().hits = "actor".into();
     request_rise(&mut scene.world, &figures, figure).unwrap();
     scene.tick(&figures);
     let doll = scene.world.get::<Doll>(figure).unwrap();
-    assert_eq!(doll.phase, DollPhase::Gathering, "{}", doll.problem);
-    scene.world.get_mut::<Collider>(beam).unwrap().hits = "actor".into();
-    scene.tick(&figures);
+    assert_eq!(doll.phase, DollPhase::Lying);
+    assert!(doll.problem.contains("beam") && !doll.problem.contains("trim"), "{}", doll.problem);
+    scene.world.get_mut::<Collider>(beam).unwrap().hits = "!actor".into();
+    for _ in 0..30 {
+        scene.tick(&figures);
+    }
     let doll = scene.world.get::<Doll>(figure).unwrap();
-    assert_eq!(doll.phase, DollPhase::Falling);
-    assert!(doll.problem.contains("beam") && !doll.problem.contains("trim"));
+    assert_eq!(doll.phase, DollPhase::Rising, "{}", doll.problem);
 }
 
 #[test]
@@ -431,7 +398,6 @@ fn returning_to_the_frozen_state_does_not_reuse_its_old_instant_fade() {
         }
     }
     scene.world.get_mut::<Animator>(figure).unwrap().stand_up("wait", 0.6);
-    scene.tick(&figures);
     scene.tick(&figures);
     let doll = scene.world.get::<Doll>(figure).unwrap();
     assert_eq!(doll.phase, DollPhase::Rising, "{}", doll.problem);

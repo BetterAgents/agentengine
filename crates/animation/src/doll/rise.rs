@@ -13,10 +13,6 @@ use agentengine_world::{Entity, Transform, World};
 const FADE: [f64; 2] = [0.4, 1.6];
 const STEP: f64 = 0.025;
 
-fn env(name: &str) -> bool {
-    std::env::var(name).map_or(true, |value| value != "0")
-}
-
 /// A physical pose, and where the wearer was meanwhile.
 #[doc(hidden)]
 pub struct Fallen {
@@ -24,7 +20,7 @@ pub struct Fallen {
     pose: Pose,
 }
 
-/// How to place the wearer, and where to aim each joint while gathering.
+/// How to place the wearer over its limbs, and the clip that it gets.
 #[doc(hidden)]
 pub struct RiseFrame {
     entity: Entity,
@@ -36,9 +32,6 @@ pub struct RiseFrame {
     pub hip: Vec3,
     /// How high the hips stand.
     pub height: f64,
-    /// Between the limbs and the clip, in heights of the hips.
-    pub distance: f64,
-    pub aims: Vec<Quat>,
     /// How well the side it lies on agrees, from -1 to 1.
     side: f64,
     player: Animator,
@@ -89,7 +82,7 @@ impl Library {
         Some(Fallen { frame: own.place, pose })
     }
 
-    /// Who lies gets the clip for that side. While gathering, the clip stays.
+    /// Who lies gets the clip for that side, or the state that the game has named itself.
     #[doc(hidden)]
     pub fn rise_frame(&self, world: &World, figure: Entity, doll: &Doll, tick: u64) -> Option<RiseFrame> {
         let a = world.get::<Animator>(figure)?;
@@ -100,10 +93,7 @@ impl Library {
         }
         let own = Own { feet: None, ..Own::of(world, figure, self, tick) };
         let actual = doll.limbs.iter().map(|&e| world.get::<Transform>(e).copied()).collect::<Option<Vec<_>>>()?;
-        if a.down && doll.phase == DollPhase::Lying {
-            return closest_start(&m, &own, plan, &actual);
-        }
-        frame_at(&m, &own, plan, &actual, &doll.clip)
+        if a.down { closest_start(&m, &own, plan, &actual) } else { frame_at(&m, &own, plan, &actual, &doll.clip) }
     }
 }
 
@@ -125,56 +115,36 @@ fn frame_at(machine: &Machine, own: &Own, plan: &DollPlan, actual: &[Transform],
     } else {
         FADE[1]
     };
-    let length = duration(machine, name)?;
-    // The clip waits on its first pose while the limbs come to it. If it moved on under them, all that is still
-    // turned would swing its whole movement to another side, however long the fade is.
-    let time = if manual || !env("HOLD") { 0. } else { -FADE[1] };
-    let phase = time / length;
+    duration(machine, name)?;
     player.down = false;
     player.state = name.to_owned();
-    player.playing =
-        vec![Playing { state: name.to_owned(), time, phase, weight: 1., once: !manual, ..Playing::default() }];
+    player.playing = vec![Playing { state: name.to_owned(), weight: 1., once: !manual, ..Playing::default() }];
     let skeleton = &machine.rig.skeleton;
     let places = machine.body_pose(&player, own).places(skeleton);
     let target = plan.limbs.iter().map(|p| places.get(p.bone).map(|&t| own.place * t)).collect::<Option<Vec<_>>>()?;
     let hip = *target.first()?;
     let side = (unit(hip.basis.get_rotation_quaternion()).inverse() * Vec3::UP)
         .dot(actual.first()?.rotation.inverse() * Vec3::UP);
-    let aims = plan
-        .limbs
-        .iter()
-        .zip(&target)
-        .map(|(part, place)| {
-            let Some(parent) = part.parent else { return Some(Quat::IDENTITY) };
-            let up = unit(target.get(usize::from(parent))?.basis.get_rotation_quaternion());
-            Some(unit(up.inverse() * place.basis.get_rotation_quaternion()))
-        })
-        .collect::<Option<Vec<_>>>()?;
     let rest = skeleton.rest.places(skeleton).get(plan.limbs.first()?.bone)?.origin.y.abs();
     let height = f64::from(rest * own.place.basis.get_scale().y.abs())
         * machine.graph.figure.scale
         * own.build.map_or(1., |b| b.height);
-    let (turn, distance) = align(&target, actual, own.place.origin.y, height)?;
+    let turn = heading(&target, actual)?;
     let (entity, tick, clip) = (own.above.entity, own.above.tick, name.to_owned());
-    Some(RiseFrame { entity, tick, clip, turn, hip: hip.origin, height, distance, aims, side, player, fade })
+    Some(RiseFrame { entity, tick, clip, turn, hip: hip.origin, height, side, player, fade })
 }
 
-// Fit yaw in the horizontal plane. The vertical differences still count in
-// the distance. The root is aligned separately when the wearer stands up.
-fn align(target: &[Transform3D], actual: &[Transform], floor: f32, height: f64) -> Option<(Quat, f64)> {
-    let on_floor = |v: Vec3| Vec3::new(v.x, floor, v.z);
-    let (a, b) = (on_floor(target.first()?.origin), on_floor(actual.first()?.position));
-    let offsets = || target.iter().zip(actual).map(|(t, p)| (t.origin - a, p.position - b));
+// The yaw that brings the limbs of the clip closest to those that lie there, seen from the hips.
+fn heading(target: &[Transform3D], actual: &[Transform]) -> Option<Quat> {
+    let (a, b) = (target.first()?.origin, actual.first()?.position);
     let (mut along, mut across) = (0., 0.);
-    for (u, v) in offsets() {
+    for (t, p) in target.iter().zip(actual) {
+        let (u, v) = (t.origin - a, p.position - b);
         along += f64::from(u.x * v.x + u.z * v.z);
         across += f64::from(u.z * v.x - u.x * v.z);
     }
     let yaw = if along == 0. && across == 0. { 0. } else { real::atan2(across, along) };
-    let turn = Quat::from_axis_angle(Vec3::UP, yaw);
-    let squared: f64 = offsets().map(|(u, v)| (turn * u - v).length_squared()).sum();
-    let distance = (squared / target.len() as f64).sqrt() / height;
-    distance.is_finite().then_some((turn, distance))
+    yaw.is_finite().then(|| Quat::from_axis_angle(Vec3::UP, yaw))
 }
 
 impl Fallen {
@@ -195,44 +165,34 @@ impl Fallen {
 
 impl RiseFrame {
     /// The wearer is in its new place. Keep the difference from the clip
-    /// locally, so a turn or a moving floor carries the entire transition.
-    /// `before` and `last` are the physical poses of two ticks in a row.
+    /// locally, so a turn or a moving floor carries the entire transition. The limbs lay still, so there is no
+    /// velocity to carry on.
     #[doc(hidden)]
     pub fn hand_over(
         mut self,
         library: &Library,
         world: &mut World,
         doll: &mut Doll,
-        (before, last): (Fallen, Fallen),
+        last: Fallen,
         animated: bool,
     ) -> Option<()> {
         let figure = self.entity;
         let m = library.machine(&self.player.model, &self.player.graph).ok()?;
         let skeleton = &m.rig.skeleton;
         let own = Own { feet: None, ..Own::of(world, figure, library, self.tick) };
-        let before = before.in_frame(skeleton, own.place);
         let last = last.in_frame(skeleton, own.place);
         let clip = m.body_pose(&self.player, &own);
-        let waits = self.player.playing.first()?.once;
-        self.player.playing.first_mut()?.fade = self.fade.max(Tick::DT);
-        // Use the real next blend, including layers, changing grip weights
-        // and movement parameters. Only the live pass may publish its events.
-        let mut later = self.player.clone();
-        later.paused = 0;
-        crate::attach::hold_for(world, library, figure, &mut later);
-        let size = own.build.map_or(1., crate::Build::stride);
-        let _ = later.step(&m, Tick::DT, size, figure, self.tick.saturating_add(1));
-        let next = m.body_pose(&later, &own);
-        let kept = differences(skeleton, [&before, &last, &clip, &next])?;
+        let kept = differences(&last, &clip)?;
+        let playing = self.player.playing.first_mut()?;
+        let waits = playing.once;
+        playing.fade = self.fade.max(Tick::DT);
         if waits {
-            let fade = (movement(skeleton, own.place, &clip, &kept) / STEP).clamp(FADE[0], FADE[1]);
-            let length = duration(&m, &self.clip)?;
+            // The clip waits on its first pose while the limbs come to it. If it moved on under them, all that is
+            // still turned would swing its whole movement to another side, however long the fade is.
+            playing.fade = (movement(skeleton, own.place, &clip, &kept) / STEP).clamp(FADE[0], FADE[1]);
             let speed = self.player.speed.max(0.) * m.states.get(m.find(&self.clip)?)?.speed;
-            let playing = self.player.playing.first_mut()?;
-            playing.fade = if env("HOLD") { fade } else { fade.min(length / speed.max(1.)) };
-            if env("HOLD") {
-                (playing.time, playing.phase) = (-fade * speed, -fade * speed / length);
-            }
+            playing.time = -playing.fade * speed;
+            playing.phase = playing.time / duration(&m, &self.clip)?;
         }
         // A zero-duration pose still needs one displayed sample whether
         // animation ran before or after the solver on this step.
@@ -262,20 +222,9 @@ impl RiseFrame {
     }
 }
 
-// Each bone keeps its position and rotation differences, their changes
-// per step, and any change of scale. Rotations use the shorter arc in the space of the bone, so a twist stays one.
-const ROWS: usize = 5;
-
-fn headings(skeleton: &Skeleton, pose: &Pose) -> Vec<Quat> {
-    if env("JOINTS") {
-        return pose.bones.iter().map(|local| unit(local.rotation)).collect();
-    }
-    let mut all: Vec<Quat> = Vec::with_capacity(pose.bones.len());
-    for (bone, local) in skeleton.bones.iter().zip(&pose.bones) {
-        all.push(unit(bone.parent.map_or(local.rotation, |up| all[up] * local.rotation)));
-    }
-    all
-}
+// Each bone keeps its difference in position, rotation and scale. Rotations use the shorter arc in the space of the
+// bone. From joint to joint the body turns as one, and no joint leaves the range between its two poses.
+const ROWS: usize = 3;
 
 fn rotation(q: Quat) -> Vec3 {
     let q = unit(q);
@@ -288,34 +237,14 @@ fn rotation(q: Quat) -> Vec3 {
     v * (angle.copysign(f64::from(q.w)) / size)
 }
 
-/// Between the last two poses and the first two of the clip.
-fn differences(skeleton: &Skeleton, poses: [&Pose; 4]) -> Option<Vec<[f32; 4]>> {
-    let n = skeleton.bones.len();
-    if poses.iter().any(|p| p.bones.len() != n) {
+/// Between the pose of the limbs and that of the clip.
+fn differences(last: &Pose, clip: &Pose) -> Option<Vec<[f32; 4]>> {
+    if last.bones.len() != clip.bones.len() {
         return None;
     }
-    let turns = poses.map(|pose| headings(skeleton, pose));
-    let mut kept = Vec::with_capacity(n * ROWS);
-    for i in 0..n {
-        let [p, a, b, c] = poses.map(|pose| pose.bones[i]);
-        let [before, last, first, next] = [0, 1, 2, 3].map(|k| turns[k][i]);
-        let position = a.position - b.position;
-        let velocity = a.position - p.position - (c.position - b.position);
-        let angle = rotation(first.inverse() * last);
-        // Extrapolate the last turn before subtracting the next pose.
-        // The turns need not share an axis. Near half a turn, keep the
-        // equivalent angle closest to the preceding difference.
-        let predicted = last * before.inverse() * last;
-        let mut then = rotation(next.inverse() * predicted);
-        let size = then.length();
-        if size > 1e-8 {
-            let other = then * (1. - std::f64::consts::TAU / size);
-            if (other - angle).length_squared() < (then - angle).length_squared() {
-                then = other;
-            }
-        }
-        let spin = then - angle;
-        for v in [position, velocity, angle, spin, a.scale - b.scale] {
+    let mut kept = Vec::with_capacity(clip.bones.len() * ROWS);
+    for (a, b) in last.bones.iter().zip(&clip.bones) {
+        for v in [a.position - b.position, rotation(b.rotation.inverse() * a.rotation), a.scale - b.scale] {
             if !v.is_finite() {
                 return None;
             }
@@ -325,30 +254,22 @@ fn differences(skeleton: &Skeleton, poses: [&Pose; 4]) -> Option<Vec<[f32; 4]>> 
     Some(kept)
 }
 
-// A fifth-degree curve that starts at the given difference and velocity
-// and ends with no difference, velocity or acceleration.
-fn weights(seconds: f64, duration: f64) -> (f64, f64) {
+// A fifth-degree curve from 1 to 0 that begins and ends without velocity or acceleration.
+fn weight(seconds: f64, duration: f64) -> f64 {
     let t = (seconds / duration.max(Tick::DT)).clamp(0., 1.);
     let left = (1. - t) * (1. - t) * (1. - t);
-    (left * (1. + 3. * t + 6. * t * t), left * t * (1. + 3. * t) * duration / Tick::DT)
+    left * (1. + 3. * t + 6. * t * t)
 }
 
 // A new blow begins on the picture of an unfinished rise. The solver takes the pending start out of the
 // component before it asks for the second sample.
-pub(super) fn at_blow(
-    skeleton: &Skeleton,
-    world: &World,
-    figure: Entity,
-    plan: &DollPlan,
-    animator: &Animator,
-    pose: &mut Pose,
-) {
+pub(super) fn at_blow(world: &World, figure: Entity, plan: &DollPlan, animator: &Animator, pose: &mut Pose) {
     if let Some(doll) = world.get::<Doll>(figure).filter(|d| d.plan == plan.id && !d.physical()) {
-        apply(skeleton, doll, animator, pose);
+        apply(doll, animator, pose);
     }
 }
 
-pub(super) fn apply(skeleton: &Skeleton, doll: &Doll, animator: &Animator, pose: &mut Pose) {
+pub(super) fn apply(doll: &Doll, animator: &Animator, pose: &mut Pose) {
     // The rise was alone when it began, so it is at the bottom until something covers it completely.
     let Some((player, above)) = animator.playing.split_first() else { return };
     if player.seconds >= player.fade
@@ -357,34 +278,22 @@ pub(super) fn apply(skeleton: &Skeleton, doll: &Doll, animator: &Animator, pose:
     {
         return;
     }
-    // The measured velocity spans a full tick. Match both the first
-    // and the second discrete pictures of the transition.
-    let (mut offset, mut speed) = weights(player.seconds, player.fade);
-    let (first, step) = weights(Tick::DT, player.fade);
-    if step > 1e-7 {
-        speed /= step;
-        offset += (1. - first) * speed;
-    }
     // What the game plays over an unfinished rise covers the difference as well.
     let share: f64 = above.iter().map(|playing| 1. - cover(playing)).product();
-    (offset, speed) = (offset * share, speed * share);
-    add(skeleton, &doll.kept, (offset, speed), pose);
+    add(&doll.kept, weight(player.seconds, player.fade) * share, pose);
 }
 
-/// So much of the difference, and so many ticks of its change.
-fn add(skeleton: &Skeleton, kept: &[[f32; 4]], (offset, speed): (f64, f64), pose: &mut Pose) {
+/// So much of the difference.
+fn add(kept: &[[f32; 4]], share: f64, pose: &mut Pose) {
     let vector = |[x, y, z, _]: [f32; 4]| Vec3::new(x, y, z);
-    let meant = headings(skeleton, pose);
-    let mut turned: Vec<Quat> = Vec::with_capacity(meant.len());
-    for (i, (local, saved)) in pose.bones.iter_mut().zip(kept.chunks_exact(ROWS)).enumerate() {
-        let angle = vector(saved[2]) * offset + vector(saved[3]) * speed;
+    for (local, saved) in pose.bones.iter_mut().zip(kept.chunks_exact(ROWS)) {
+        let angle = vector(saved[1]) * share;
         let size = angle.length();
-        let by = if size > 1e-8 { Quat::from_axis_angle(angle / size, size) } else { Quat::IDENTITY };
-        turned.push(unit(meant[i] * by));
-        let above = skeleton.bones[i].parent.filter(|_| !env("JOINTS")).map_or(Quat::IDENTITY, |up| turned[up]);
-        local.rotation = unit(above.inverse() * turned[i]);
-        local.position += vector(saved[0]) * offset + vector(saved[1]) * speed;
-        local.scale += vector(saved[4]) * offset;
+        if size > 1e-8 {
+            local.rotation = unit(local.rotation * Quat::from_axis_angle(angle / size, size));
+        }
+        local.position += vector(saved[0]) * share;
+        local.scale += vector(saved[2]) * share;
     }
 }
 
@@ -393,7 +302,7 @@ fn add(skeleton: &Skeleton, kept: &[[f32; 4]], (offset, speed): (f64, f64), pose
 fn movement(skeleton: &Skeleton, place: Transform3D, clip: &Pose, kept: &[[f32; 4]]) -> f64 {
     let at = |tick: f64| {
         let mut pose = clip.clone();
-        add(skeleton, kept, (weights(tick * Tick::DT, 1.).0, 0.), &mut pose);
+        add(kept, weight(tick * Tick::DT, 1.), &mut pose);
         pose.places(skeleton).into_iter().map(|joint| (place * joint).origin).collect::<Vec<_>>()
     };
     let ticks = (1. / Tick::DT).round() as u32;
@@ -450,12 +359,6 @@ mod tests {
     use super::*;
     use crate::Local;
 
-    fn one_bone() -> Skeleton {
-        let mut skeleton = crate::Rig::of(crate::mannequin()).skeleton.clone();
-        skeleton.bones.truncate(1);
-        skeleton
-    }
-
     #[test]
     fn front_and_back_depend_on_the_hips_independently_of_heading_and_clip_order() {
         use agentengine_assets::{Interpolation, Path};
@@ -509,12 +412,11 @@ mod tests {
         world.with(figure, Transform::at(Vec3::RIGHT)).with(figure, Animator::playing("mannequin", "idle"));
         lib.animate_collect(&mut world, Tick::DT, 1);
         let player = &mut world.get_mut::<Animator>(figure).unwrap().playing[0];
-        player.fade = 0.8;
+        (player.seconds, player.fade) = (0.3, 0.8);
         let wanted = lib.limb_places(&world, figure).unwrap();
         let mut kept = vec![[0.; 4]; skel.bones.len() * ROWS];
         kept[hip * ROWS] = [0.1, -0.2, 0.3, 0.];
-        kept[hip * ROWS + 1] = [0.01, 0., 0., 0.];
-        kept[hip * ROWS + 2] = [0., 0.4, 0., 0.];
+        kept[hip * ROWS + 1] = [0., 0.4, 0., 0.];
         world.insert(
             figure,
             Doll {
@@ -560,29 +462,22 @@ mod tests {
     }
 
     #[test]
-    fn the_horizontal_fit_ignores_the_origin_but_not_vertical_error() {
+    fn the_heading_follows_the_limbs_wherever_they_lie() {
         let turn = Quat::from_axis_angle(Vec3::UP, 1.1);
         let target = [Vec3::UP, Vec3::FORWARD, Vec3::LEFT].map(|p| Transform::at(p).matrix());
         let mut actual = target.map(|p| Transform::at(Vec3::RIGHT * 6. + turn * p.origin));
-        let (got, distance) = align(&target, &actual, 0., 1.).unwrap();
-        assert!(distance < 1e-5 && (got * Vec3::FORWARD).distance_to(turn * Vec3::FORWARD) < 1e-5);
         actual[1].position += Vec3::UP * 0.3;
-        let (_, distance) = align(&target, &actual, 0., 2.).unwrap();
-        assert!((distance - 0.15 / 3_f64.sqrt()).abs() < 1e-5);
+        let got = heading(&target, &actual).unwrap();
+        assert!((got * Vec3::FORWARD).distance_to(turn * Vec3::FORWARD) < 1e-5);
     }
 
     #[test]
-    fn the_quintic_starts_at_the_given_velocity_and_stops_smoothly() {
-        for duration in [0.4, 0.8] {
-            let dt = 1e-6;
-            let (a, b) = weights(0., duration);
-            assert_eq!((a, b), (1., 0.));
-            let (p, q) = weights(dt, duration);
-            assert!(((p - a) / dt).abs() < 1e-5);
-            assert!(((q - b) / dt - 1. / Tick::DT).abs() < 1e-5);
-            let (p, q) = weights(duration - dt, duration);
-            assert!(p.abs() < 1e-12 && q.abs() < 1e-12);
-            assert_eq!(weights(duration, duration), (0., 0.));
+    fn the_fade_begins_and_ends_at_rest() {
+        for duration in [0.4, 1.6] {
+            assert_eq!((weight(0., duration), weight(duration, duration)), (1., 0.));
+            assert!(1. - weight(1e-4 * duration, duration) < 1e-10);
+            assert!(weight((1. - 1e-4) * duration, duration) < 1e-10);
+            assert!((weight(duration / 2., duration) - 0.5).abs() < 1e-12);
         }
     }
 
@@ -618,7 +513,7 @@ mod tests {
             bone.rotation = unit(bone.rotation * Quat::from_axis_angle(Vec3::RIGHT, 0.2 + 0.01 * i as f64));
         }
         lying.bones[0].position += Vec3::UP * -0.4;
-        let kept = differences(skeleton, [&lying, &lying, clip, clip]).unwrap();
+        let kept = differences(&lying, clip).unwrap();
         let place = Transform3D::IDENTITY;
         let most = movement(skeleton, place, clip, &kept);
         for seconds in [0.4, 1.6] {
@@ -626,7 +521,7 @@ mod tests {
             let mut last = lying.places(skeleton);
             for tick in 1..=(seconds * 60.) as u32 {
                 let mut pose = clip.clone();
-                add(skeleton, &kept, (weights(f64::from(tick) * Tick::DT, seconds).0, 0.), &mut pose);
+                add(&kept, weight(f64::from(tick) * Tick::DT, seconds), &mut pose);
                 let now = pose.places(skeleton);
                 worst = last.iter().zip(&now).map(|(a, b)| a.origin.distance_to(b.origin)).fold(worst, f64::max);
                 last = now;
@@ -639,30 +534,6 @@ mod tests {
     }
 
     #[test]
-    fn the_second_picture_continues_a_turn_across_half_a_revolution() {
-        let one = |rotation, position| Pose {
-            bones: vec![Local { rotation, position, scale: Vec3::ONE }],
-            morphs: Vec::new(),
-        };
-        let q = Quat::from_axis_angle(Vec3::UP, 179_f64.to_radians());
-        let advance = Quat::from_axis_angle(Vec3::UP, 3_f64.to_radians());
-        let previous = one(advance.inverse() * q, Vec3::RIGHT * 0.05);
-        let last = one(q, Vec3::RIGHT * 0.06);
-        let clip = one(Quat::IDENTITY, Vec3::ZERO);
-        let next = one(Quat::from_axis_angle(Vec3::FORWARD, 0.03), Vec3::BACK * 0.01);
-        let kept = differences(&one_bone(), [&previous, &last, &clip, &next]).unwrap();
-        assert!(kept[3].iter().all(|n| n.abs() < 0.1));
-        let doll = Doll { phase: DollPhase::Rising, clip: "rise".into(), kept, ..Doll::default() };
-        let mut animator = Animator::default();
-        animator.playing.push(Playing { state: "rise".into(), seconds: Tick::DT, fade: 0.4, ..Playing::default() });
-        let mut result = next;
-        apply(&one_bone(), &doll, &animator, &mut result);
-        let got = result.bones[0];
-        assert!(got.position.distance_to(Vec3::RIGHT * 0.07) < 1e-6);
-        assert!((got.rotation * Vec3::FORWARD).distance_to(advance * q * Vec3::FORWARD) < 1e-5);
-    }
-
-    #[test]
     fn an_opposite_quaternion_sign_does_not_add_a_turn() {
         let pose = |rotation: Quat| Pose {
             bones: vec![Local { position: Vec3::UP, rotation, scale: Vec3::ONE }],
@@ -670,20 +541,18 @@ mod tests {
         };
         for angle in [0., 1e-8, 1.5, std::f64::consts::PI - 1e-6] {
             let q = Quat::from_axis_angle(Vec3::RIGHT, angle);
-            let was = pose(-q);
-            let now = pose(q);
             let clip = pose(Quat::IDENTITY);
-            let kept = differences(&one_bone(), [&was, &now, &clip, &clip]).unwrap();
-            assert!(kept[3].iter().all(|n| n.abs() < 1e-6));
+            let kept = differences(&pose(-q), &clip).unwrap();
+            assert!(kept[1].iter().all(|n| n.abs() <= std::f32::consts::PI));
             let doll = Doll { clip: "rise".into(), kept, phase: DollPhase::Rising, ..Doll::default() };
             let mut animator = Animator::default();
             animator.playing.push(Playing { state: "rise".into(), fade: 0.4, ..Playing::default() });
             let mut result = clip.clone();
-            apply(&one_bone(), &doll, &animator, &mut result);
+            apply(&doll, &animator, &mut result);
             assert!((result.bones[0].rotation * Vec3::UP).distance_to(q * Vec3::UP) < 1e-5);
             animator.playing[0].seconds = 0.4;
             let mut result = clip.clone();
-            apply(&one_bone(), &doll, &animator, &mut result);
+            apply(&doll, &animator, &mut result);
             assert_eq!(result, clip);
         }
     }

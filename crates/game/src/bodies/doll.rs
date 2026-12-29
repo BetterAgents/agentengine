@@ -696,7 +696,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         return super::step(world, physics, figures);
     }
     let mut moving = Vec::new();
-    let mut recovery = rise::Pass::default();
+    let mut rising = Vec::new();
     let mut changed = Vec::new();
     let mut carries_collider = false;
     for entity in world.having::<&Doll>() {
@@ -734,7 +734,9 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
             let rules = world.get::<Animator>(entity).and_then(|a| rules(figures, a));
             fade(world, &doll, rules.map_or(20., |r| r.tone));
         }
-        recovery.prepare(world, figures, entity, &doll, tick);
+        if rise::wants(world, entity, &doll) {
+            rising.push(entity);
+        }
         carries_collider |= sense(world, carrier, &mut changed);
         // A sensor does not stop a character from casting its shape and
         // pushing another body. Set its controller aside during the solver.
@@ -771,7 +773,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
                 drag(world, physics, doll);
             }
         }
-        if matches!(doll.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering) {
+        if matches!(doll.phase, DollPhase::Falling | DollPhase::Lying) {
             edited |= constrain(world, figures, *entity, doll);
             // Move the carrier while its colliders are still sensors and the
             // character is set aside, so the same sync catches both edits.
@@ -817,7 +819,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         }
         world.insert(entity, doll);
     }
-    recovery.finish(world, physics, figures, animated, tick);
+    rise::stand_all(world, physics, figures, rising, (animated, tick));
 }
 
 pub(super) fn controls(world: &World, entity: Entity) -> bool {
