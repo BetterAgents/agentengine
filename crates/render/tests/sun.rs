@@ -106,9 +106,18 @@ fn a_copy_gets_the_detail_that_its_own_size_needs() -> Result<()> {
     let mut graph = Graph::new(&gpu, 0)?;
     let mut view = close();
     view.environment.shadows.as_mut().unwrap().error = 0.5;
-    let copies = |large: f32| vec![copy(-1.5, 0.1), copy(-1., 0.1), copy(0., large), copy(1.5, 0.1)];
-    // With few triangles all take the detail of the largest.
-    for (times, apart, draws) in [(1024, 1027, 3), (4, 16, 1)] {
+    // With 1024 triangles one small neighbour before or after the large copy costs less than a draw of its own, and two
+    // cost more. With few triangles all take the detail of the largest.
+    for ((times, apart, draws), turned) in
+        [(4096, 4099, 3), (1024, 2050, 2), (4, 16, 1)].into_iter().flat_map(|case| [(case, false), (case, true)])
+    {
+        let copies = |large: f32| {
+            let mut copies = vec![copy(-1.5, 0.1), copy(-1., 0.1), copy(0., large), copy(1.5, 0.1)];
+            if turned {
+                copies.reverse();
+            }
+            copies
+        };
         let mut scene = Scene::new();
         let id = scene.add(MultiMesh::new(heavy(times)?, copies(4.)));
         let mut renderer = renderer(&gpu, 1)?;
@@ -119,7 +128,11 @@ fn a_copy_gets_the_detail_that_its_own_size_needs() -> Result<()> {
             group.instances = copies(large);
             let (frame, stats) = renderer.draw(&gpu, &mut graph, &scene, &view)?;
             frame.wait(&gpu)?;
-            assert_eq!((stats.sun_triangles, stats.sun_draws), ([triangles; 2], [draws; 2]), "{times} at {large}");
+            assert_eq!(
+                (stats.sun_triangles, stats.sun_draws),
+                ([triangles; 2], [draws; 2]),
+                "{times} at {large}, {turned}"
+            );
         }
         // The node counts as well, and so does the detail that it asks for.
         let Content::MultiMesh(group) = &mut scene[id].content else { unreachable!() };

@@ -2,8 +2,11 @@
 use super::*;
 use crate::renderer::batch::Object;
 
-/// Indices that are worth a draw of their own, as in [`separated`].
-const WORTH: usize = 3 * 256;
+/// A mesh with fewer indices has one version for all copies, as in [`separated`].
+const SMALL: usize = 3 * 256;
+/// Indices that are worth another draw. With fewer, the processor lost more in a scene of a thousand mixed stones, and
+/// with more the card did.
+const WORTH: usize = 3 * 1024;
 
 /// The most that a pose makes a mesh longer in any direction, or a little more. A turned child of a parent that is
 /// stretched along one axis has no axis of its own as long as that. No eigenvalue of the products of the axes is larger
@@ -51,7 +54,7 @@ pub fn levels(
     };
     let known = source.stretches.get_or_init(|| Arc::new(Stretches::new(copies)));
     // All as the largest needs it, where a draw for some costs more than their triangles.
-    if known.each.len() > 4096 || call.indices.len() < WORTH {
+    if known.each.len() > 4096 || call.indices.len() < SMALL {
         let indices = best(part, &call.indices, limit / known.most);
         return visible(list, Call { indices, ..call }, bounds, planes);
     }
@@ -61,12 +64,15 @@ pub fn levels(
     };
     let mut held: Option<(Range<u32>, Range<u32>)> = None;
     let mut settle = |run: (Range<u32>, Range<u32>)| {
-        // Some triangles too many cost less than another draw.
+        // Some triangles too many cost less than another draw, so both take the finer version.
         if let Some((indices, rows)) = &mut held
             && rows.end == run.1.start
-            && indices.len() >= run.0.len()
-            && count(indices, &run.1) < count(&run.0, &run.1) + WORTH
+            && indices.len().max(run.0.len()) * (rows.len() + run.1.len())
+                < count(indices, rows) + count(&run.0, &run.1) + WORTH
         {
+            if run.0.len() > indices.len() {
+                *indices = run.0;
+            }
             rows.end = run.1.end;
         } else if let Some(before) = held.replace(run) {
             draw(before);
