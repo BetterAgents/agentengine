@@ -2,9 +2,13 @@
 //! authenticated pipes at tick boundaries. Neither a clock nor an endpoint enters game state.
 mod invite;
 mod pipe;
+#[cfg(feature = "voice")]
+mod voice;
 mod worker;
 pub use invite::Invitation;
 pub use pipe::{Path, Pipe, RouteStats};
+#[cfg(feature = "voice")]
+pub use voice::{Switch, VoiceEnd, VoiceGrant, VoiceRoster};
 
 use crate::{Wire, stream::malformed};
 use agentengine_core::{Fault, Result};
@@ -19,6 +23,28 @@ use tokio::sync::{mpsc, oneshot, watch};
 
 const PROTOCOL: &[u8] = b"agentengine/play/1";
 const HANDSHAKE: Duration = Duration::from_secs(10);
+const VOICE_CHAT: &[u8] = &[crate::VOICE, 1];
+const GAME_SEND: usize = 16 * crate::DATAGRAM;
+
+// A plain room keeps the original hello and reply, including in a build with voice.
+#[derive(Clone)]
+enum Chat {
+    Off,
+    #[cfg(feature = "voice")]
+    Host(Switch),
+    #[cfg(feature = "voice")]
+    Guest([u8; 32]),
+}
+impl Chat {
+    fn capability(&self) -> &'static [u8] {
+        if matches!(self, Self::Off) { &[] } else { VOICE_CHAT }
+    }
+
+    fn send_capacity(&self) -> usize {
+        if matches!(self, Self::Off) { GAME_SEND } else { GAME_SEND + 8 * crate::DATAGRAM }
+    }
+}
+
 /// One initial admission snapshot and at most two replacements for a slow join.
 pub const BASELINES: u32 = 3;
 fn problem(what: &str) -> Fault {
@@ -129,6 +155,8 @@ fn rejected(code: u8) -> Fault {
     match code {
         1 => problem("the invitation expired, was revoked or was already used"),
         9 => Fault::new("the multiplayer room is full").fix("wait for a place and request another invitation"),
+        10 => Fault::new("voice chat differs between the host and guest")
+            .fix("use the same voice setting and a compatible build on both sides"),
         2..=8 => {
             let which =
                 ["game", "protocol version", "tick rate", "scene", "message schema", "content", "prediction rules"]
@@ -151,6 +179,8 @@ pub struct Node {
     address: watch::Receiver<Option<(EndpointId, String)>>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+    #[cfg(feature = "voice")]
+    switch: Option<Switch>,
 }
 impl Node {
     pub fn listen(route: Route, identity: Identity) -> Result<Self> {
@@ -165,6 +195,15 @@ impl Node {
         invite: Option<&Invitation>,
         configure: impl FnOnce(Builder) -> Builder,
     ) -> Result<Self> {
+        Self::open(route, identity, invite, Chat::Off, configure)
+    }
+    fn open(
+        route: Route,
+        identity: Identity,
+        invite: Option<&Invitation>,
+        chat: Chat,
+        configure: impl FnOnce(Builder) -> Builder,
+    ) -> Result<Self> {
         let target = invite.map(|i| i.connect(&route)).transpose()?;
         // Only the guest opens the control stream. Only the host may start a baseline stream.
         // Bound QUIC buffering as well as the channels feeding the game.
@@ -177,7 +216,7 @@ impl Node {
             .receive_window((2 * budget).into())
             .send_window(2 * u64::from(budget))
             .datagram_receive_buffer_size(Some(64 * crate::DATAGRAM))
-            .datagram_send_buffer_size(16 * crate::DATAGRAM)
+            .datagram_send_buffer_size(chat.send_capacity())
             .build();
         let builder = configure(route.builder()?.transport_config(transport));
         let (role, book) = if let Some((address, proof)) = target {
@@ -189,9 +228,19 @@ impl Node {
         let (send, notices) = mpsc::channel(16);
         let (publish, address) = watch::channel(None);
         let (stop, stopped) = oneshot::channel();
-        let worker = worker::Worker { route, identity, send, publish };
+        #[cfg(feature = "voice")]
+        let switch = if let Chat::Host(switch) = &chat { Some(switch.clone()) } else { None };
+        let worker = worker::Worker { route, identity, send, publish, chat };
         let thread = worker.spawn(builder, role, stopped)?;
-        Ok(Self { notices, book, address, stop: Some(stop), thread: Some(thread) })
+        Ok(Self {
+            notices,
+            book,
+            address,
+            stop: Some(stop),
+            thread: Some(thread),
+            #[cfg(feature = "voice")]
+            switch,
+        })
     }
     /// The host has an address for new guests. An internet host also needs its relay,
     /// even when all existing guests have direct paths.

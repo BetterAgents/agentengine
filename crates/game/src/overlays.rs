@@ -8,6 +8,7 @@ mod motion;
 mod polish;
 pub(crate) mod rays;
 mod soft_shadows;
+mod textures;
 
 pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stage: &Stage, marks: &mut Marks) {
     let draw = match name {
@@ -16,6 +17,7 @@ pub(crate) fn draw(name: &str, world: &World, places: &Places, weight: f64, stag
         "polish" => polish::draw,
         "blockers" => blockers::draw,
         "motion" => motion::draw,
+        "textures" => textures::draw,
         _ => return,
     };
     draw(world, places, weight, stage, marks);

@@ -18,4 +18,5 @@ unused_dependencies = "allow"
 agentengine-core.workspace = true
 cpal.workspace = true
 lewton.workspace = true
+realfft.workspace = true
 rtrb.workspace = true

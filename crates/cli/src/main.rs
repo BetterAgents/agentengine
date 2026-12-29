@@ -77,7 +77,7 @@ impl From<agentengine_core::Fault> for Problem {
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "hook", "help",
+    "hook", "help", "echo", "voice", "mod",
 ];
 
 fn main() -> ExitCode {
@@ -339,11 +339,22 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
             compare::run(context, &a, &b, out.as_deref())
         }
         "net" => net::run(context, &mut args),
+        "echo" | "voice" | "mod" => Err(Problem::no(format!("`{command}` is not built yet"))
+            .fix("see `agentengine help` for the commands available in this build")),
         "describe" if describes_net => net::run(context, &mut Args::new("net", vec!["describe".into()])),
         "playtest" => playtest::run(context, &mut args),
         "watch" => watch::run(context, &mut args),
         "worktree" => {
             let (gone, branch) = (args.flag("--remove"), args.text("--branch")?);
+            if let Some(name) = args.text("--clean")? {
+                if gone || branch.is_some() || name.is_empty() {
+                    return Err(
+                        Problem::usage("`--clean` takes only a name").fix("use `agentengine worktree --clean NAME`")
+                    );
+                }
+                args.end()?;
+                return worktree::clean(context, &name);
+            }
             let name = args.need("a name")?.text;
             args.end()?;
             match branch {
@@ -529,4 +540,15 @@ fn help(context: &mut Context, name: &str) -> Result<()> {
     }
     context.say(&lines.join("\n"));
     Ok(())
+}
+
+#[test]
+fn reserved_commands_explain_that_they_are_unavailable() {
+    let mut context = Context::new(PathBuf::new(), None, out::PATIENCE);
+    for command in ["echo", "voice", "mod"] {
+        let problem = execute(&mut context, command, Vec::new()).unwrap_err();
+        assert_eq!(problem.kind, Kind::No);
+        assert!(problem.cause.contains(command) && problem.cause.contains("not built yet"));
+        assert!(!problem.fix.is_empty());
+    }
 }

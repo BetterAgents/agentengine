@@ -16,7 +16,10 @@ target/debug/agentengine-gate jobs HEAD^1    # what GitHub has to run for the la
   really reaches, because nothing there stays built. Those that use `game` are a job of their own.
 - **The commit, not the folder, is checked.** It lies in a worktree beside the main one, `NAME-check` or `NAME-full`, which
   the program makes and keeps. One check at a time uses it. What it has built stays warm for the next one.
-- **A small check takes a short turn** and begins at once. A full one takes a long turn.
+- **Run a check directly.** It remembers the requested commit and registers a [turn](../turns)
+  before waiting for its worktree lock. A waiter uses no processors. A small check needs 15 GB free
+  and takes a short turn, which can wait for quiet.
+  A full check takes a long turn. `agentengine turn --json` lists gate locks, holders and waiters.
 - **Format, build with tests, and each other system run at the same time.** Each goes on until its first failure. The logs
   are in `target/check` of your worktree.
 - **A full check** needs 50 GB free, starts from nothing and deletes what it has built. `refs/agentengine/full` keeps the last

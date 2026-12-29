@@ -96,3 +96,146 @@ fn leaves() {
     assert!(said.contains("both sides changed one/src/lib.rs"), "{said}");
     assert_eq!(check(&repo, &["--ful"]).0, 2);
 }
+
+#[test]
+fn a_standalone_gate_protects_the_checkout_while_waiting_and_running_tests() {
+    use agentengine_turns::Line;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let repo = root.path().join("repo");
+    let linked = root.path().join("linked");
+    git(root.path(), "init --quiet --initial-branch=main repo");
+    git(&repo, "commit --quiet --allow-empty -m first");
+    git(&repo, "worktree add -q -b topic ../linked");
+    fs::write(linked.join("Cargo.toml"), "[package]\nname='sample'\nversion='0.1.0'\nedition='2024'\n").unwrap();
+    fs::create_dir(linked.join("src")).unwrap();
+    fs::write(
+        linked.join("src/lib.rs"),
+        r#"#[test]
+fn held_after_cargo_exits() {
+    let marker = std::fs::File::open(".git").unwrap();
+    assert!(matches!(marker.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
+}
+"#,
+    )
+    .unwrap();
+    let marker = fs::File::open(linked.join(".git")).unwrap();
+    let line = Line::at(&root.path().join("line"), 4).unwrap();
+    let quiet = line.quiet("measure", Duration::from_secs(30), |_| false).unwrap().unwrap();
+    let mut gate = Command::new(env!("CARGO_BIN_EXE_agentengine-gate"))
+        .current_dir(&linked)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("AGENTENGINE_TURNS", line.folder())
+        .env_remove("AGENTENGINE_TURN")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(gate.stderr.take().unwrap()).lines();
+    let waiting = said.next().unwrap().unwrap();
+    let held = matches!(marker.try_lock(), Err(fs::TryLockError::WouldBlock));
+    drop(quiet);
+    let output = gate.wait_with_output().unwrap();
+    let error = said.collect::<std::io::Result<Vec<_>>>().unwrap().join("\n");
+    assert!(waiting.contains("measures") && held, "{waiting}, {error}");
+    assert!(output.status.success(), "{output:?}, {error}");
+    assert!(String::from_utf8(output.stdout).unwrap().contains("held_after_cargo_exits ... ok"));
+    marker.try_lock().unwrap();
+}
+
+#[test]
+fn a_check_waiting_for_the_lock_does_not_hold_back_a_measurement() {
+    use agentengine_turns::{Kind, Line, State};
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let repo = root.path().join("repo");
+    git(root.path(), "init --quiet --initial-branch=main repo");
+    git(&repo, "commit --quiet --allow-empty -m first");
+    git(&repo, "remote add origin ../absent");
+    let line = Line::at(&root.path().join("line"), 4).unwrap();
+    for full in [false, true] {
+        let file = if full { "agentengine-full.lock" } else { "agentengine-check.lock" };
+        let path = repo.join(".git").join(file);
+        let lock = fs::File::create(&path).unwrap();
+        lock.lock().unwrap();
+        let mut check = Command::new(env!("CARGO_BIN_EXE_agentengine-gate"))
+            .current_dir(&repo)
+            .arg("check")
+            .args(full.then_some("--full"))
+            .env("AGENTENGINE_TURNS", line.folder())
+            .env_remove("AGENTENGINE_TURN")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said = BufReader::new(check.stderr.take().unwrap()).lines();
+        assert!(said.next().unwrap().unwrap().contains("Waiting for another"));
+        let jobs = line.jobs();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        assert_eq!((job.process, job.state, job.places), (check.id(), State::Waits, 0));
+        assert!(job.gate_wait && job.gate.as_ref().unwrap().ends_with(file));
+        assert_eq!(job.kind, if full { Kind::Long } else { Kind::Short });
+        let quiet = line.quiet("measure", Duration::from_secs(10), |_| false).unwrap().unwrap();
+        lock.unlock().unwrap();
+        // It now holds the gate lock, but still has to wait for the running measurement.
+        assert!(said.next().unwrap().unwrap().contains("measures"));
+        let jobs = line.jobs();
+        let job = jobs.iter().find(|job| job.process == check.id()).unwrap();
+        assert!(!job.gate_wait && job.state == State::Waits && job.places == 0);
+        assert_eq!(job.waits_for(&jobs)[0].what, "measure");
+        drop(quiet);
+        // The intentionally absent local origin stops it before it builds anything.
+        assert!(!check.wait().unwrap().success());
+        assert!(line.jobs().is_empty());
+        lock.try_lock().unwrap();
+    }
+}
+
+#[test]
+fn a_switch_during_quiet_does_not_change_the_commit_being_checked() {
+    use agentengine_turns::Line;
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let root = tempdir().unwrap();
+    let repo = root.path().join("repo");
+    git(root.path(), "init --quiet --initial-branch=main repo");
+    git(&repo, "remote add origin .");
+    let change = |what: &str| {
+        fs::write(repo.join("notes"), what).unwrap();
+        git(&repo, "add notes");
+        git(&repo, "commit --quiet -m change");
+    };
+    change("base");
+    git(&repo, "branch topic");
+    change("main");
+    git(&repo, "switch --quiet topic");
+    change("topic");
+    let line = Line::at(&root.path().join("line"), 4).unwrap();
+    let quiet = line.quiet("measure", Duration::from_secs(30), |_| false).unwrap().unwrap();
+    let mut check = Command::new(env!("CARGO_BIN_EXE_agentengine-gate"))
+        .current_dir(&repo)
+        .arg("check")
+        .env("AGENTENGINE_TURNS", line.folder())
+        .env_remove("AGENTENGINE_TURN")
+        .stderr(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(check.stderr.take().unwrap()).lines();
+    assert!(said.next().unwrap().unwrap().contains("measures"));
+    git(&repo, "switch --quiet main");
+    drop(quiet);
+    // The requested topic conflicts with main. Checking the new HEAD would report success.
+    let result = check.wait_with_output().unwrap();
+    let error = said.collect::<std::io::Result<Vec<_>>>().unwrap().join("\n");
+    assert_eq!(result.status.code(), Some(2), "{result:?}, {error}");
+    assert!(error.contains("both sides changed notes"), "{error}");
+}

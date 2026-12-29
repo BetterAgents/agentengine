@@ -307,6 +307,7 @@ fn hear(world: &mut World, entity: Entity, motor: &Motor, voices: &[(String, f32
             range: motor.range,
             repeat: true,
             on,
+            doppler: None,
         };
         if world.get::<SoundSource>(found[i]) != Some(&source) {
             world.insert(found[i], source);

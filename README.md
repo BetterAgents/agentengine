@@ -73,7 +73,8 @@ what is missing.
 
 [docs/Design.md](docs/Design.md) tells how it is made, and lists the crates. Pages for later:
 [calls in one program](docs/Interface.md), [sound](docs/Sound.md), [settings, keys and progress](docs/Player.md),
-[sliders](docs/Tuning.md), [bots](docs/Playtest.md), [what makes it faster](docs/Faster.md).
+[sliders](docs/Tuning.md), [bots](docs/Playtest.md), [what makes it faster](docs/Faster.md),
+[sharing a build machine and timing a program alone](crates/turns).
 
 ## Look around
 

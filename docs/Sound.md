@@ -32,6 +32,21 @@ surface = "wood"                                   # Whoever has `sounds` walks 
 **Several files for one name.** `bark` is `bark.ogg`, or `bark-1.ogg`, `bark-2.ogg` and so on. They take turns by
 chance, none comes twice in a row, and the order is the same in each run.
 
+## Start partway through a sound
+
+`from` is the number of seconds to skip in the recording. Past its end there is silence. To move a short sound
+with an entity, set both `by` and `follows`. If the entity disappears, the rest plays at its last position.
+
+```rust,no_run
+# use agentengine_game::prelude::*;
+# fn play(step: &mut Step<()>, bell: Entity, at: Vec3) {
+let sound = step.sound("bell.wav", at);
+sound.from = 0.15;
+sound.by = Some(bell);
+sound.follows = true;
+# }
+```
+
 ## Music in layers
 
 `assets/music/forest.toml` lies beside its files. They have the same length and run on the same sample.
