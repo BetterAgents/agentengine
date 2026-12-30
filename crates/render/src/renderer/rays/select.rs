@@ -1,6 +1,10 @@
 //! Choose whole instances from the resident batch, before room, frustum,
 //! occlusion, assembly and LOD selection. Mirrors need things behind the eye.
-use super::{Batch, Materials, RayReport, paint::Palette};
+use super::{
+    super::batch::{Object, mesh_bounds},
+    Batch, Materials, RayReport,
+    paint::Palette,
+};
 use crate::{
     Instance, Pose, Shadow,
     pose::{Bounds, V3, cross, dot, length, sub},
@@ -8,9 +12,28 @@ use crate::{
 
 pub(super) const MAX: usize = 20_000;
 
+/// What one copy adds to the materials of its mesh.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Look {
+    pub color: [f32; 4],
+    pub custom: [f32; 4],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        (&Instance::default()).into()
+    }
+}
+
+impl From<&Instance> for Look {
+    fn from(copy: &Instance) -> Self {
+        Self { color: copy.color.to_array(), custom: copy.custom }
+    }
+}
+
 pub(super) struct Chosen {
     pub object: usize,
-    pub copy: Instance,
+    pub look: Look,
     pub transform: [f32; 12],
     pub mask: u8,
     distance: f64,
@@ -31,7 +54,23 @@ pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, 
     // and mesh group, then break ties by copy without sorting the whole batch.
     let grouped = batch.lists.as_ref().filter(|lists| !lists.links.is_sorted_by_key(|link| link.order));
     let order = |c: &Chosen| (grouped.map(|lists| lists.links[c.object].order), c.ordinal);
-    let mut list = Vec::new();
+    // An upper bound. Below the limit all of them stay, so no distance matters.
+    let copies = |source: &Object| match (&source.slots, &source.multimesh) {
+        (Some(slots), _) => slots.len(),
+        (None, Some(copies)) => copies.len(),
+        (None, None) => 1,
+    };
+    let most: usize = batch.instances.iter().filter(|s| s.pass == 0).map(copies).sum();
+    // Whether a ray of the eye sees a material, and whether one to a light does.
+    let known: Vec<_> = (0..materials.bound.len())
+        .map(|i| {
+            let ready = Palette::ready(materials, i);
+            let open = materials.bound[i].as_ref().is_some_and(|b| materials.kinds[b.kind].state.no_shadow);
+            (ready, ready && !open)
+        })
+        .collect();
+    let whole = Instance::default();
+    let mut list = Vec::with_capacity(most.min(2 * limit));
     let mut count = 0;
     for (object, source) in batch.instances.iter().enumerate() {
         if source.pass != 0 {
@@ -42,15 +81,13 @@ pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, 
             report.figures += 1;
             continue;
         }
-        let visible = source.materials.iter().flatten().any(|&m| Palette::ready(materials, m));
-        let casts = source.cast_shadow != Shadow::Off
-            && source.materials.iter().any(|m| match m {
-                Some(i) => {
-                    Palette::ready(materials, *i)
-                        && materials.bound[*i].as_ref().is_some_and(|b| !materials.kinds[b.kind].state.no_shadow)
-                }
-                None => true,
-            });
+        let (mut visible, mut casts) = (false, false);
+        for material in &source.materials {
+            let (ready, shadow) = material.map_or((false, true), |i| known[i]);
+            visible |= ready;
+            casts |= shadow;
+        }
+        casts &= source.cast_shadow != Shadow::Off;
         let mask = u8::from(visible && source.cast_shadow != Shadow::Only) | (u8::from(casts) << 1);
         if mask == 0 {
             continue;
@@ -62,8 +99,8 @@ pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, 
                 continue;
             }
         }
-        let local = super::super::batch::mesh_bounds(mesh);
-        let mut visit = |copy: Instance, pose: Pose| {
+        let local = (most > limit).then(|| mesh_bounds(mesh));
+        let mut visit = |copy: &Instance, pose: Pose| {
             // A flat transform has no inverse for intersection or normals.
             let [x, y, z] = pose.axes;
             let determinant = dot(cross(x, y), z);
@@ -74,8 +111,8 @@ pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, 
             if !transform.iter().all(|v| v.is_finite()) {
                 return;
             }
-            let distance = Bounds::new(&pose, &local, 0.).distance(eye);
-            list.push(Chosen { object, copy, transform, mask, distance, ordinal: count });
+            let distance = local.map_or(0., |local| Bounds::new(&pose, &local, 0.).distance(eye));
+            list.push(Chosen { object, look: copy.into(), transform, mask, distance, ordinal: count });
             count += 1;
             if list.len() == 2 * limit {
                 trim(&mut list, limit, order);
@@ -86,15 +123,15 @@ pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, 
             let Some(copies) = batch.assemblies.ray_copies(source.id) else { continue };
             for &slot in slots.iter() {
                 if let Some(copy) = copies.get(slot as usize) {
-                    visit(copy, source.pose.mul(&copy.transform.into()));
+                    visit(&copy, source.pose.mul(&copy.transform.into()));
                 }
             }
         } else if let Some(copies) = &source.multimesh {
             for copy in copies.iter() {
-                visit(*copy, source.pose.mul(&copy.transform.into()));
+                visit(copy, source.pose.mul(&copy.transform.into()));
             }
         } else {
-            visit(Instance::default(), source.pose);
+            visit(&whole, source.pose);
         }
     }
     trim(&mut list, limit, order);
@@ -111,7 +148,7 @@ pub(super) fn near(batch: &Batch, materials: &Materials, eye: V3, limit: usize, 
 fn nearest_survives_chunking_and_ties_keep_scene_order() {
     let one = |ordinal, distance| Chosen {
         object: ordinal,
-        copy: Instance::default(),
+        look: Look::default(),
         transform: [0.; 12],
         mask: 3,
         ordinal,
@@ -177,7 +214,7 @@ fn cells_keep_scene_order_for_tied_groups_and_copies() -> agentengine_core::Resu
         for limit in [1, 2, 4, 6] {
             let mut report = RayReport::default();
             let chosen = near(batch, &pass.materials, [0.; 3], limit, &mut report);
-            let kept: Vec<_> = chosen.iter().map(|c| (batch.instances[c.object].id, c.copy.custom[0])).collect();
+            let kept: Vec<_> = chosen.iter().map(|c| (batch.instances[c.object].id, c.look.custom[0])).collect();
             assert_eq!(kept, expected[..limit.min(expected.len())]);
             assert_eq!(report.omitted, expected.len().saturating_sub(limit));
         }

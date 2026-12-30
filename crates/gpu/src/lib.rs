@@ -513,6 +513,8 @@ mod settled;
 pub use settled::settled;
 mod graph;
 pub use graph::*;
+#[cfg(target_os = "macos")]
+pub mod metalfx;
 
 /// Geometrically growing GPU storage. Rebuild bindings whenever write returns true.
 #[derive(Clone)]

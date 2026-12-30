@@ -64,7 +64,7 @@ fn ray_solid(hit: RayIntersection, mask: u32, way: vec3f) -> bool {
     if (paint.image.w & (mask << 29u)) != 0u { return false; }
     var image = paint.image;
     // model_surface.wgsl discards a back-facing fragment on a one-sided
-    // card even when hardware culling is off. Only probe batches set this bit.
+    // card even when hardware culling is off. Probes and mirrors set this bit.
     if (image.y & 0x80000000u) != 0u {
         image.y &= 0x7fffffffu;
         let m = hit.world_to_object;

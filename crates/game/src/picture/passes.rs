@@ -428,6 +428,11 @@ impl<G: Game> Host<G> {
     /// Writes one picture with all passes of all views, and tells what is wrong in them.
     pub(crate) fn passes_verb(&mut self, args: &Value) -> Result<Value> {
         const NAMES: [&str; 9] = ["file", "views", "view", "passes", "overlays", "around", "crop", "zoom", "size"];
+        if !args["settled"].is_null() {
+            return Err(
+                Fault::new("Only the final picture can be settled").fix("Use `shot --settled 16` without `--pass`")
+            );
+        }
         if !args["fine"].is_null() {
             return Err(Fault::new("only a `shot` of the picture itself has `--fine`").fix("take that one alone"));
         }

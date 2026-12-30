@@ -309,10 +309,10 @@ impl Blur {
             })
         };
         let all = |texture: &Texture| texture.create_view(&Default::default());
-        let veils = all(&make("depth of veils", pass.half_size(), DEPTHS, 1));
+        let veils = all(&make("depth of veils", pass.display_size().map(|n| n.div_ceil(2)), DEPTHS, 1));
         // Every level and the tiles end with a whole pixel, or the discs would not be round what they come from.
         let even = TILE.max(1 << (levels - 1));
-        let half = [pass.width, pass.height].map(|size| size.div_ceil(2).next_multiple_of(even));
+        let half = pass.display_size().map(|size| size.div_ceil(2).next_multiple_of(even));
         let textures =
             [("far", HALF), ("near", HALF), ("sizes", SIZES)].map(|(label, format)| make(label, half, format, levels));
         let layers: Vec<_> = (0..levels)
@@ -351,13 +351,13 @@ impl Blur {
         let [far, near, sizes] = &textures.each_ref().map(all);
         let smaller = layers[..layers.len() - 1].iter().map(|[a, b, c]| group(&tools.smaller, &[a, b, c])).collect();
         Self {
-            solid: group(&tools.solid, &[&pass.depth]),
-            split: group(&tools.split, &[&pass.depth, &pass.screen[0], &veils]),
+            solid: group(&tools.solid, &[pass.post_depth()]),
+            split: group(&tools.split, &[pass.post_depth(), &pass.display()[0], &veils]),
             smaller,
             tiles: group(&tools.tiles, &[&layers[2][1], &layers[2][2]]),
             carry: group(&tools.carry, &[&reach[0]]),
             blur: group(&tools.blur, &[far, near, sizes, &reach[1]]),
-            join: group(&tools.join, &[&pass.depth, far, &blurred[0], &blurred[1], &veils]),
+            join: group(&tools.join, &[pass.post_depth(), far, &blurred[0], &blurred[1], &veils]),
             tools,
             depths,
             levels,
@@ -379,7 +379,7 @@ impl ScenePass {
             self.focus = None;
             return;
         };
-        let numbers = numbers(focus, view, self.height);
+        let numbers = numbers(focus, view, self.display_size()[1]);
         let levels = (f64::from(numbers[2]) / (RINGS + 0.5)).log2().ceil().max(2.) as u32 + 1;
         match &mut self.focus {
             Some(blur) if blur.levels == levels && Arc::ptr_eq(&blur.tools, &wanted.0) => blur.depths = wanted.1,
@@ -402,9 +402,10 @@ impl ScenePass {
         let tools = &blur.tools;
         let new = LoadOp::Clear(Color::TRANSPARENT);
         if blur.numbers[3] > 0. {
-            let solid = depth(&self.early[1], LoadOp::Clear(0.), StoreOp::Discard);
+            let solid = depth(self.post_veils(), LoadOp::Clear(0.), StoreOp::Discard);
             let mut pass = graph.render("focus depth", &[Some(target(&blur.veils, new))], Some(solid));
-            pass.set_viewport(0., 0., self.width as f32 * 0.5, self.height as f32 * 0.5, 0., 1.);
+            let [w, h] = self.display_size();
+            pass.set_viewport(0., 0., w as f32 * 0.5, h as f32 * 0.5, 0., 1.);
             pass.set_pipeline(&tools.solid.pipeline);
             pass.set_bind_group(0, &blur.solid, &[]);
             pass.draw(0..3, 0..1);
@@ -425,13 +426,13 @@ impl ScenePass {
         draw(&tools.tiles, &blur.tiles, &[&blur.reach[0]], new);
         draw(&tools.carry, &blur.carry, &[&blur.reach[1]], new);
         draw(&tools.blur, &blur.blur, &blur.blurred.each_ref(), new);
-        draw(&tools.join, &blur.join, &[&self.screen[0]], LoadOp::Load);
+        draw(&tools.join, &blur.join, &[&self.display()[0]], LoadOp::Load);
     }
     /// Once more what blends, from far to near, but only its depth.
     fn veils(&self, pass: &mut RenderPass, blur: &Blur, plan: &Plan, visit: &Visit) {
         let begin = |pass: &mut RenderPass| {
             self.shared(pass);
-            pass.set_bind_group(0, &self.frame_groups[4], &[]);
+            pass.set_bind_group(0, self.frame_groups.get(super::CAMERAS + 1).unwrap_or(&self.frame_groups[4]), &[]);
         };
         let calls = |pass: &mut RenderPass, calls: &[super::Call]| {
             for call in calls {

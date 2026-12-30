@@ -212,6 +212,12 @@ material can keep it for every scene. On glass, tinted, film or unshaded materia
 `shot --overlay polish` outlines marked surfaces. `drawn` reports the extra draws, direct triangles, blur levels
 and the latest measured GPU cost. The passes are `polish blur` and `polish`. See [wet floors](../../docs/recipes/wet-floor.md).
 
+On a card with ray queries `screen = true` also shows what the camera cannot see, such as a lamp behind it. Rays fill
+only what the search leaves open, and only pictures with a polished surface pay for them. Other cards keep the picture of
+the search alone. A ray does not see figures with bones, glass, water or particles, and shows one mean color for each
+material. `rays = { mirrors = false }` beside `reflections` switches them off. Choose it before the game opens its first
+picture. `drawn` has the draws, bytes and cost under `rays.mirrors`. See [mirrors with rays](../../docs/recipes/ray-mirrors.md).
+
 ### Weathering a static mesh
 
 ```toml

@@ -936,15 +936,17 @@ pub struct Sky {
     /// shade = 0.7, seed = 3, draw = true }`. Inspect the shade on the ground with `shot --overlay soft-shadows`.
     #[reflect(added)]
     pub cover: Option<Cover>,
-    /// Reflections in polished surfaces.
+    /// Reflections in polished surfaces. On a card with ray queries `screen` also shows what the camera cannot see.
     #[reflect(added)]
     pub reflections: Option<Reflections>,
-    /// Set `rays = {}` before opening the game to request experimental ray queries.
-    /// Use `shot --overlay rays` to see the scene. A card without them keeps the ordinary picture.
+    /// Ray queries, on a card that has them. `reflections = { screen = true }` uses them by itself, and
+    /// `rays = { mirrors = false }` switches that off. Choose them before opening the game.
+    /// Use `shot --overlay rays` with `rays = {}` to see the scene. A card without them keeps the ordinary picture.
     #[reflect(added)]
     pub rays: Option<Rays>,
-    /// Reconstruct the player's picture at display size with `render_height`.
-    /// `sky.upscale` is not built yet: leave it out.
+    /// How the player's picture is enlarged when `render_height` is below the height of the window: `off`, the default,
+    /// from one picture, `fsr` or `metalfx` from several. Those cost more than drawing at full size in the scenes
+    /// measured, and are not a way to make a game faster.
     #[reflect(added)]
     pub upscale: Upscale,
 }

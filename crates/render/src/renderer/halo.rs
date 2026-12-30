@@ -26,7 +26,7 @@ impl ScenePass {
             return;
         }
         self.halo = wanted.then(|| {
-            let [width, height] = [self.width, self.height].map(|size| size.div_ceil(2).next_multiple_of(EVEN));
+            let [width, height] = self.display_size().map(|size| size.div_ceil(2).next_multiple_of(EVEN));
             let texture = gpu.device.create_texture(&TextureDescriptor {
                 label: Some("halo"),
                 size: Extent3d { width, height, depth_or_array_layers: 1 },
@@ -57,12 +57,12 @@ impl ScenePass {
                 gpu.device.create_bind_group(&BindGroupDescriptor { label: Some("halo"), layout, entries: &entries })
             };
             use BindingResource::{Sampler, TextureView as View};
-            let groups = [&self.screen[0]]
+            let groups = [&self.display()[0]]
                 .into_iter()
                 .chain(&levels[..levels.len() - 1])
                 .map(|source| bind(&self.blur_layouts[0], [View(source), Sampler(&self.samplers[2])]))
                 .collect();
-            let picture = self.screen[0].texture().create_view(&Default::default());
+            let picture = self.display()[0].texture().create_view(&Default::default());
             let all = texture.create_view(&Default::default());
             Halo { lens: bind(&self.blur_layouts[1], [View(&picture), View(&all)]), levels, groups }
         });

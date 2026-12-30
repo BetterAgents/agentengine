@@ -1107,6 +1107,7 @@ impl<G: Game> Screen<G> {
         output.gpu.queue.present(frame);
         if let Some(motion) = motion {
             motion.presented();
+            self.host.painter()?.presented_at(Instant::now());
             self.host.session.motion_history.presented();
         } else {
             self.host.session.motion_history.missed();

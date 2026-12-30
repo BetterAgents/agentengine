@@ -23,6 +23,8 @@ agentengine-core.workspace = true
 agentengine-gpu.workspace = true
 wgpu.workspace = true
 bytemuck.workspace = true
+# Use the WGSL and dispatch constants with the engine's own wgpu device.
+sp-fidelity = { version = "=0.3.8", default-features = false }
 
 [dev-dependencies]
 agentengine-animation.workspace = true
