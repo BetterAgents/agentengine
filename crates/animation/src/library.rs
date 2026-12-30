@@ -1,5 +1,5 @@
 //! The models and graphs that animators name, and the systems that use them.
-use crate::animator::Animator;
+use crate::animator::{Animator, Passed};
 use crate::body::Build;
 use crate::feet::Feet;
 use crate::graph::Graph;
@@ -526,7 +526,8 @@ pub(crate) fn advance(
         };
         let size = build.map_or(1.0, Build::stride);
         let wish = wishes.get(&entity);
-        let (mut travel, limp) = animator.step(&machine, seconds, size, entity, tick, wish);
+        let time = Passed::new(&animator, seconds, size, entity, tick, wish);
+        let (mut travel, limp) = animator.step(&machine, time, None);
         if limp {
             ready.push(entity);
         }

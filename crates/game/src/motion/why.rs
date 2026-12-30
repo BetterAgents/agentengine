@@ -53,7 +53,6 @@ impl Asked {
                 "path": why.wish.path.map(|path| path.map(place))},
             "best": row(&why.best),
             "played": why.playing.as_ref().map(row),
-            "others": why.others.iter().map(row).collect::<Vec<_>>(),
             "verdict": verdict,
             "decided": why.decided(),
             "text": format!("{name} at tick {tick}\n{why}"),

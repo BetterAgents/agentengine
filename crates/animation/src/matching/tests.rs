@@ -250,6 +250,76 @@ fn boxes_agree_with_plain_search_where_steps_play_as_fast_as_the_wish() {
     }
 }
 
+/// Clips of 173 rows, each with a speed in m/s and a turn to the left in radians a second from its first row on.
+fn rounds(clips: &[(f64, f64)]) -> Motions {
+    let mut set = Motions { scale: [[0., 1.]; 27], ..Motions::default() };
+    for (clip, &(speed, turn)) in clips.iter().enumerate() {
+        for index in 0..173 {
+            let angle = turn * f64::from(index) / 30.;
+            let way = speed * f64::from(index) / 30.;
+            // A circle through the origin, or the straight line that it becomes.
+            let (x, z) = match turn {
+                0. => (0., way),
+                _ => ((1. - real::cos(angle)) * speed / turn, real::sin(angle) * speed / turn),
+            };
+            let root = Vec3::new(-x as f32, 0., -z as f32);
+            let (clip, last) = (clip as u16, index >= 141);
+            set.frames.push(Frame { clip, index, last, root, yaw: angle as f32, planted: [true; 2] });
+            set.features.push([0; 32]);
+        }
+    }
+    set
+}
+
+#[test]
+fn a_row_costs_what_a_pencil_says() {
+    // A walk, a run and a stand straight ahead, and a walk that turns.
+    let mut set = rounds(&[(1., 0.), (4., 0.), (0., 0.), (1., 1.)]);
+    let ones = |x: f64| (4096. * x).round() as i16;
+    for (clip, back) in [-1., -4., 0., -1.].into_iter().enumerate() {
+        // A foot half a metre away, and the hips as fast as the figure.
+        (set.features[clip * 173][0], set.features[clip * 173][14]) = (ones(0.5), ones(back));
+        // Straight ahead, for the stand, which plays as recorded.
+        [22, 24, 26].into_iter().for_each(|lane| set.features[clip * 173][lane] = ones(-1.));
+    }
+    index(&mut set);
+    let speeds = Speeds::of(&set);
+    let cost =
+        |query: [i16; 32], clip: usize| set.cost(&query, clip * 173, (2., &speeds), i64::MAX) as f64 / (4096. * 4096.);
+    // Straight ahead at 2 m/s, with hips that go at 2.5 m/s now.
+    let mut ahead = [0; 32];
+    ahead[14] = ones(-2.5);
+    for third in 0..3 {
+        (ahead[16 + 2 * third], ahead[22 + 2 * third]) = (ones(-2. / 3. * (third + 1) as f64), ones(-1.));
+    }
+    // Twice or half as fast costs a half, and then both go at 2 m/s: 0.5² for the foot and 0.5² for the hips.
+    // The stand counts as a slow walk at 0.2 m/s, ten times too slow: ((10 - 0.1) / 1.5)⁴ / 2. Its hips miss 2.5 m/s,
+    // and its path 2/3 m, 4/3 m and 2 m.
+    let stand = 0.25 + 6.25 + 6.6f64.powi(4) / 2. + (4. + 16. + 36.) / 9.;
+    for (clip, expected) in [(0, 1.), (1, 1.), (2, stand)] {
+        assert!((cost(ahead, clip) - expected).abs() < 2e-3 * expected, "{clip}: {} for {expected}", cost(ahead, clip));
+    }
+    // Of a circle with a radius of 1 m the turning walk has gone 2/3, 4/3 and 2 rad after each third, so the squares of
+    // its ways from the origin are 2 - 2 cos of that, and each heading is one long. Its quickest third is a chord of
+    // 0.995 m/s, 2.01 times too slow, and it is played twice as fast.
+    let round = 0.25 + 4. + 1.0084f64.powi(4) / 2. + (2. - 2. * 0.7859) + (2. - 2. * 0.2352) + (2. + 2. * 0.4161) + 3.;
+    assert!((cost([0; 32], 3) - round).abs() < 2e-3 * round, "{} for {round}", cost([0; 32], 3));
+}
+
+#[test]
+fn a_file_with_absurd_scales_does_not_end_the_search() {
+    let mut set = winding();
+    set.scale.fill([1e30, 1e-6]);
+    let speeds = Speeds::of(&set);
+    let bare = Motions { small: vec![], large: vec![], ..set.clone() };
+    for speed in [0.3, 1., 5.] {
+        let wish = Wish { speed: Vec3::FORWARD * speed, ..Wish::default() };
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
+        let query = set.query_at(Some(40), aim, 1.5);
+        assert_eq!(set.answer(&query, Some(40), aim, true), bare.answer(&query, Some(40), aim, true));
+    }
+}
+
 #[test]
 fn no_row_costs_less_than_its_box_where_steps_stop_and_turn_within_a_second() {
     let set = winding();
@@ -1617,7 +1687,7 @@ fn why_tells_what_the_next_tick_does_and_which_group_decides() {
 
         let why = lib.why(&world, who, Some(&ahead(speed)), 2).unwrap();
         assert_eq!((why.verdict, why.best.clip.as_str()), (verdict, clip), "{speed}: {why}");
-        assert!(why.others.len() == 3 && why.to_string().lines().count() <= 8, "{why}");
+        assert!(why.to_string().lines().count() <= 5, "{why}");
         if clip == "hurry" {
             assert_eq!(why.decided(), Some("path"));
         }

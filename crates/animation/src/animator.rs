@@ -498,22 +498,9 @@ struct Slot<'a> {
 }
 
 impl Animator {
-    /// Let `seconds` pass. Returns how far root motion moves the entity, in its own space. The steps of the figure are
-    /// `size` times longer than those of its model. The flag is a timed handover on the base track.
+    /// Let some time pass. Returns how far root motion moves the entity, in its own space. The flag is a timed handover
+    /// on the base track. The place for `why` is filled if the base searches among recordings.
     pub(crate) fn step(
-        &mut self,
-        machine: &Machine,
-        seconds: f64,
-        size: f64,
-        entity: Entity,
-        tick: u64,
-        wish: Option<&Wish>,
-    ) -> (Travel, bool) {
-        self.pass(machine, Passed::new(self, seconds, size, entity, tick, wish), None)
-    }
-
-    /// As [`Self::step`]. The place for `why` is filled if the base searches among recordings.
-    pub(crate) fn pass(
         &mut self,
         machine: &Machine,
         mut time: Passed<'_>,

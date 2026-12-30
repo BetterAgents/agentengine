@@ -144,7 +144,8 @@ impl DollStart {
         // its target before step decides whether the weight and time advance.
         crate::attach::hold_for(world, library, figure, &mut next);
         let size = own.build.map_or(1., crate::Build::stride);
-        let (mut travel, _) = next.step(&machine, Tick::DT, size, figure, tick, wish);
+        let time = crate::animator::Passed::new(&next, Tick::DT, size, figure, tick, wish);
+        let (mut travel, _) = next.step(&machine, time, None);
         if wish.is_some() && crate::matching::leads(&machine, &next) {
             travel.distance = Vec3::ZERO;
         }

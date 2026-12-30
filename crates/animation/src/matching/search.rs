@@ -171,17 +171,9 @@ impl Motions {
         quicker(x, self.zero(lane), haste)
     }
 
-    /// Where a row that is played so much quicker leads in one, two or three thirds of a second, and its heading there,
-    /// for the lanes 15, 16, 21 and 22 plus twice the `third` from 0. It then comes further along its recording in the
-    /// same time, on the same bends. Longer steps instead would make a brake look like a walk.
-    fn way(&self, i: usize, third: usize, haste: f64) -> [i64; 4] {
-        let turned = real::sincosf(-self.frames[i].yaw);
-        let ([x, z], yaw) = self.place(i, third, haste, turned);
-        let [s, c] = self.facing(i, third, yaw);
-        [x, z, s, c]
-    }
-
-    /// The first half of [`Self::way`], which takes less time, and the yaw for the second unless that is recorded.
+    /// Where a row that is played so much quicker leads in one, two or three thirds of a second, for the lanes 15 and 16
+    /// plus twice the `third` from 0, and its yaw there unless that is recorded. It then comes further along its
+    /// recording in the same time, on the same bends. Longer steps instead would make a brake look like a walk.
     fn place(&self, i: usize, third: usize, haste: f64, turned: (f32, f32)) -> ([i64; 2], Option<f32>) {
         let lanes = [15, 16].map(|lane| lane + 2 * third);
         if haste == 1. {
@@ -192,6 +184,7 @@ impl Motions {
         ([self.lane(lanes[0], x).into(), self.lane(lanes[1], z).into()], Some(yaw))
     }
 
+    /// Its heading there, for the lanes 21 and 22.
     fn facing(&self, i: usize, third: usize, yaw: Option<f32>) -> [i64; 2] {
         let lanes = [21, 22].map(|lane| lane + 2 * third);
         let Some(yaw) = yaw else { return lanes.map(|lane| self.features[i][lane].into()) };
@@ -207,7 +200,12 @@ impl Motions {
 
     /// A row as it looks when it is played so much quicker.
     pub(super) fn seen(&self, i: usize, haste: f64) -> [i64; 27] {
-        let (row, way) = (&self.features[i], [0, 1, 2].map(|third| self.way(i, third, haste)));
+        let (row, turned) = (&self.features[i], real::sincosf(-self.frames[i].yaw));
+        let way = [0, 1, 2].map(|third| {
+            let ([x, z], yaw) = self.place(i, third, haste, turned);
+            let [s, c] = self.facing(i, third, yaw);
+            [x, z, s, c]
+        });
         std::array::from_fn(|k| match k {
             0..6 => row[k].into(),
             6..15 => self.quicker(k, row[k], haste),
@@ -462,7 +460,7 @@ impl Motions {
             let from = from * if from < 0. { quick } else { slow } - zero;
             let to = to * if to > 0. { quick } else { slow } - zero;
             // A little more on both sides makes up for rounding.
-            sum += miss(k, from.floor() as i64 - 1, to.ceil() as i64 + 1);
+            sum += miss(k, limited(from.floor() - 1.), limited(to.ceil() + 1.));
         }
         sum
     }
@@ -591,10 +589,15 @@ fn distance(query: &[i16; 32], row: &[i16; 32]) -> i64 {
     sum
 }
 
+/// Far beyond every number of a lane, and so little that the sum of all squares fits.
+fn limited(x: f64) -> i64 {
+    x.clamp(-268_435_456., 268_435_456.) as i64
+}
+
 /// A recorded speed played so much quicker, where `zero` is as in [`Motions::zero`].
 #[inline]
 fn quicker(x: i16, zero: f64, haste: f64) -> i64 {
-    (haste * (f64::from(x) + zero) - zero).round() as i64
+    limited((haste * (f64::from(x) + zero) - zero).round())
 }
 
 /// The same from where the feet are to the nearest point between two rows.

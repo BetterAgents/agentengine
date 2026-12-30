@@ -37,7 +37,7 @@ pub enum Verdict {
     Stopping,
 }
 
-/// One search: the best frame, some others and what was done.
+/// One search: the best frame and what was done.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Why {
     /// In the size of the recordings.
@@ -45,9 +45,6 @@ pub struct Why {
     /// What was played until then.
     pub playing: Option<Choice>,
     pub best: Choice,
-    /// The next three, at least half a second apart. One that is cheaper than the best goes on where the figure
-    /// should stop, or stands where it should go.
-    pub others: Vec<Choice>,
     pub verdict: Verdict,
 }
 
@@ -60,10 +57,9 @@ impl Choice {
 }
 
 impl Why {
-    /// The group that speaks most for the best frame, compared with what was played or else with the next one.
+    /// The group that speaks most for the best frame, compared with what was played.
     pub fn decided(&self) -> Option<&'static str> {
-        let same = |other: &&Choice| (&other.clip, other.second) == (&self.best.clip, self.best.second);
-        let rival = self.playing.as_ref().filter(|other| !same(other)).or(self.others.first())?;
+        let rival = self.playing.as_ref().filter(|other| **other != self.best)?;
         let lead = |k: usize| rival.parts[k] - self.best.parts[k];
         // The first of equals.
         Some(GROUPS[(1..4).fold(0, |most, k| if lead(k) > lead(most) { k } else { most })])
@@ -85,7 +81,6 @@ impl Display for Why {
         };
         line("best", &self.best)?;
         self.playing.iter().try_for_each(|choice| line("played", choice))?;
-        self.others.iter().try_for_each(|choice| line("other", choice))?;
         let group = self.decided().map_or(String::new(), |group| format!(", most of all for the {group}"));
         match self.verdict {
             Verdict::Taken => write!(f, "took the best{group}"),
@@ -132,23 +127,8 @@ impl Motions {
         } else if kept {
             verdict = if stop { Verdict::Stopping } else { Verdict::Second };
         }
-        let mut rows: Vec<_> = (0..self.frames.len()).filter(|&i| !self.frames[i].last).collect();
-        let cost = |i: &usize| {
-            let miss = |(x, &wanted): (i64, &i16)| (i64::from(wanted) - x).pow(2);
-            aim.price(*i) + self.seen(*i, aim.haste(*i)).into_iter().zip(query).map(miss).sum::<i64>()
-        };
-        rows.sort_by_cached_key(cost);
-        let mut shown: Vec<_> = current.into_iter().chain([best]).collect();
-        let mut others = Vec::new();
-        for i in rows {
-            let near = |&j: &usize| self.frames[i].clip == self.frames[j].clip && i.abs_diff(j) < 15;
-            if others.len() < 3 && !shown.iter().any(near) {
-                shown.push(i);
-                others.push(self.choice(query, i, aim));
-            }
-        }
         let played = current.map(|i| self.choice(query, i, aim));
-        Why { wish: *aim.wish, playing: played, best: self.choice(query, best, aim), others, verdict }
+        Why { wish: *aim.wish, playing: played, best: self.choice(query, best, aim), verdict }
     }
 }
 
@@ -193,7 +173,7 @@ impl Library {
         let size = world.get(entity).map_or(1., Build::stride);
         let mut why = None;
         let time = animator::Passed::new(&animator, Tick::DT, size, entity, tick, wish);
-        animator.pass(&machine, time, Some(&mut why));
+        animator.step(&machine, time, Some(&mut why));
         why
     }
 }
