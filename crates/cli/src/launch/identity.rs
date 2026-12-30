@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// The program for players has the same identifier without it, so its shaders lie elsewhere.
 const ENDING: &str = ".development";
-/// Some hundred versions of all shaders of a game. One more first picture that compiles them costs seconds, once.
+/// Some hundred edits of a shader. One more first picture that compiles all of them costs seconds, once.
 const LARGEST: u64 = 256 * MB;
 const MB: u64 = 1_000_000;
 /// Where Metal writes in the folder of an identifier. All else there is not ours.
