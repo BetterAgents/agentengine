@@ -76,10 +76,10 @@ physics.step(&mut world);
 ## What goes wrong
 
 - **Units.** In pixels use `Physics2::with_unit` and `Character2::with_unit`, or everything floats and sinks.
-  `Vec2::UP` is up on a screen: here up is `Vec2::new(0., 1.)`. Sizes and places go up to 10,000,000.
+  `Vec2::UP` is up on a screen: here up is `Vec2::new(0., 1.)`. Sizes and places go up to 10,000,000, and what moves and is thin up to 100 km.
 - **Mass** is 1 kg unless given. Something 100 times heavier on top of something light sinks in a little, 1,000 times heavier squeezes it out.
 - **Moving scenery** by its transform carries nobody. Give it `Body::kinematic()` and a velocity or a place in each step.
-- **Hollow shapes** (mesh, heights, line) are for scenery, bodies need a hull. Cut up triangles as long as a kilometre.
+- **Hollow shapes** (mesh, heights, line) are for scenery, bodies need a hull. Cut up triangles as long as a kilometre. A moving body that covers 40,000 triangles costs 10 to 100 ms a step.
 - **Speed.** Scenery stops fast bodies. Other bodies only do with `continuous`, and 400 metres per second is the most: use `ray` for bullets. Characters never go through.
 - **A ray** hits what it starts in: leave out who asks. A layer has to be wanted by both sides.
 - **A pile on steep ground** can creep for a long time, and one body that moves keeps awake all that it touches.
