@@ -3,7 +3,7 @@
 mod common;
 use agentengine_core::{Quat, Vec3};
 use agentengine_physics::{Body, BodyKind, Character, Collider, Physics, Piece, Shape, types};
-use agentengine_reflect::{Reader, Reflect, find, load_with, save, state_hash};
+use agentengine_reflect::{Reader, Reflect, Shapes, TypeKind, find, load_with, save, state_hash};
 use agentengine_world::{Entity, Transform, Types, World};
 use common::{Scene, at, near};
 use std::sync::Arc;
@@ -621,6 +621,11 @@ fn the_limit_can_be_changed_and_is_saved() {
     let save_of = |physics: &Physics| load_with::<Physics>(&save(physics), Reader::tolerant()).unwrap().0;
     assert!(usual.to_save().get("crowd_limit").is_none());
     assert_eq!(save_of(&usual).crowd_limit, usual.crowd_limit);
+    let mut shapes = Shapes::default();
+    Physics::describe(&mut shapes);
+    let kind = &shapes.types().find(|shape| shape.name == "Physics").unwrap().kind;
+    let TypeKind::Struct { fields, .. } = kind else { panic!("{kind:?}") };
+    assert!(fields.iter().all(|field| field.added == (field.name == "crowd_limit")));
     for limit in [0, 7, 24].into_iter().filter(|limit| *limit != usual.crowd_limit) {
         let mut changed = Physics::new();
         changed.set_at(&["crowd_limit"], &limit.into(), &mut Reader::tolerant());
