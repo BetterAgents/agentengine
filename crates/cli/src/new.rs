@@ -536,9 +536,15 @@ fn one_file(text: &str) -> String {
 pub const MAIN: &str = include_str!("../templates/common/src/main.rs");
 
 fn entry(code: String) -> String {
-    const SIMPLE: &str = "fn main() {\n    agentengine_game::run::<state::State>();\n}\n";
-    match (code.strip_suffix(SIMPLE), MAIN.split_once("\n\n")) {
-        (Some(modules), Some((_, main))) if modules.is_empty() || modules.ends_with('\n') => format!("{modules}{main}"),
+    const USUAL: &str = "agentengine_game::run::<state::State>();";
+    // A room for several players has `net::lobby` in its place. Nothing else may be there.
+    let parts = code.split_once("fn main() {\n    ").and_then(|(modules, rest)| {
+        let call = rest.strip_suffix("\n}\n").filter(|call| !call.contains('\n') && call.ends_with(';'))?;
+        let ours = [USUAL, "agentengine_game::net::"].iter().any(|start| call.starts_with(start));
+        (ours && (modules.is_empty() || modules.ends_with('\n'))).then_some((modules, call))
+    });
+    match (parts, MAIN.split_once("\n\n")) {
+        (Some((modules, call)), Some((_, main))) => format!("{modules}{}", main.replace(USUAL, call)),
         _ => code,
     }
 }
@@ -679,6 +685,16 @@ mod tests {
         assert_eq!(entry(game.clone()), game);
         let custom = simple.replace("agentengine_game::", "custom();\n    agentengine_game::");
         assert_eq!(entry(custom.clone()), custom);
+        // The rooms for several players.
+        for start in ["beacons", "beacons-flat"] {
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kits/start").join(start);
+            let room = entry(fs::read_to_string(file.join("game/src/main.rs")).unwrap());
+            assert!(
+                room.contains(shared::LINES[1]) && room.contains("\n    agentengine_game::net::lobby::<"),
+                "{room}"
+            );
+            assert!(!room.contains("agentengine_game::run::<"), "{room}");
+        }
     }
 
     #[test]

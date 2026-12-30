@@ -235,7 +235,8 @@ pub fn lacks(root: &Path, manifest: &toml::Table) -> Option<String> {
     }
     for (name, file) in programs(root, manifest).into_iter().flatten() {
         let code = fs::read_to_string(root.join(&file)).unwrap_or_default();
-        if code.contains("agentengine_game::run") && !LINES.iter().all(|line| code.contains(line)) {
+        let starts = ["agentengine_game::run", "agentengine_game::net::run", "agentengine_game::net::lobby"];
+        if starts.iter().any(|start| code.contains(start)) && !LINES.iter().all(|line| code.contains(line)) {
             let [guard, call] = LINES;
             let place = file.display();
             lines.push(format!("{guard} {call}    in two lines, as the first of `main` in {place} of {name}"));
@@ -378,6 +379,8 @@ mod tests {
         assert!(said.contains("shared = [\"dep:agentengine-shared\"]") && said.contains("src/main.rs"), "{said}");
         let said = lacks("git = \"https://a/b\", rev = \"12\"", main).unwrap();
         assert!(said.contains("{ git = \"https://a/b\", rev = \"12\", optional = true }"), "{said}");
+        let said = lacks("path = \"engine/crates/game\"", &main.replace("::run", "::net::lobby")).unwrap();
+        assert!(said.contains("src/main.rs"), "{said}");
         assert_eq!(lacks("path = \"older/crates/game\"", main), None);
         assert_eq!(lacks("workspace = true", main), None);
         let whole = game(
