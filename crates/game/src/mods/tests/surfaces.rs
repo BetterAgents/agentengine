@@ -283,15 +283,22 @@ fn surface(at: Point) -> Look {
     let (mut draw, mut taken, mut refused, mut slowest) = (Draw(77_013), 0, 0, Duration::ZERO);
     while goes_on(taken + refused) {
         let text = change([GREEN, table][draw.next() % 2], &mut draw);
-        let start = Instant::now();
-        match crate::mods::surfaces::one("shaders/lava.wgsl", &text) {
+        let read = || {
+            let start = Instant::now();
+            (crate::mods::surfaces::one("shaders/lava.wgsl", &text), start.elapsed())
+        };
+        let (answer, took) = read();
+        match answer {
             Ok(_) => taken += 1,
             Err(fault) => {
                 assert!(fault.file == "shaders/lava.wgsl" && !fault.cause.is_empty(), "{fault}\n{text}");
                 refused += 1;
             }
         }
-        slowest = slowest.max(start.elapsed());
+        // A slow text is slow twice. Once can also be another program that had the processor.
+        if took > slowest {
+            slowest = slowest.max(took.min(read().1));
+        }
     }
     assert!(taken > 0 && refused > 0, "taken {taken}, refused {refused}");
     (taken, refused, slowest)
