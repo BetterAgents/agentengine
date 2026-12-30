@@ -56,9 +56,14 @@ pub fn ground_edge(field: &HeightField, ray: &Ray, length: f32) -> Option<RayInt
     hit.normal = span.normal()?;
     Some(hit)
 }
+pub type Sides = [Vector; 2];
 /// Half of the box around a shape, by its sides.
-pub fn sides(half: Vector) -> [Vector; 2] {
+pub fn sides(half: Vector) -> Sides {
     [Vector::X * half.x, Vector::Y * half.y]
+}
+/// Where two boxes can pass each other beside the directions of their sides: nowhere in the plane.
+pub fn between(_: &Sides, _: &Sides) -> impl Iterator<Item = Vector> {
+    std::iter::empty()
 }
 /// Newton metres have no degrees.
 pub fn torque_inward(torque: Spin) -> AngVector {

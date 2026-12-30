@@ -23,6 +23,11 @@ pub struct Physics {
     pub unit: f32,
     /// More make tall stacks and long chains stiffer, and cost time.
     pub iterations: u32,
+    /// How many others of about its size may be in one place with a body, as deep as half of its size. With more it is
+    /// crowded, and all that are crowded pass through each other until they are apart. Else a few hundred in one place
+    /// take seconds for each step. If so many bodies touch there that it is still slow, fewer are enough. The ground
+    /// holds all of them. 24 to begin with, and 0 lets all push each other, whatever it costs.
+    pub crowd_limit: u32,
     pub(super) state: Box<State>,
     pub(super) work: Workspace,
     /// The version of the colliders that the state has seen. Only saves time.
@@ -66,6 +71,9 @@ pub(super) struct State {
     /// Whether there is any limb. `None` after a load and when one came or went: look again.
     #[serde(skip)]
     pub limbs: Option<bool>,
+    /// Whether anybody is crowded. `None` after a load: look again.
+    #[serde(skip)]
+    pub crowds: Option<bool>,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -191,6 +199,7 @@ impl Clone for Physics {
             gravity: self.gravity,
             unit: self.unit,
             iterations: self.iterations,
+            crowd_limit: self.crowd_limit,
             state: self.state.clone(),
             work: Workspace { shapes: self.work.shapes.clone(), ..Workspace::default() },
             colliders_seen: None,
@@ -222,6 +231,7 @@ impl Physics {
             gravity: UP * (-9.81 * f64::from(unit)),
             unit,
             iterations: 4,
+            crowd_limit: super::crowd::LIMIT,
             state: Box::default(),
             work: Workspace::default(),
             colliders_seen: None,
@@ -274,6 +284,7 @@ impl Physics {
         let fastened = self.fasten(world);
         self.apply_pushes(world);
         self.drive(world);
+        self.part_crowds();
         self.walk(world);
         self.steer();
         let listener = self.solve();

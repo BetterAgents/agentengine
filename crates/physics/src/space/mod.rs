@@ -2,6 +2,8 @@
 #[path = "../shared/ask.rs"]
 mod ask;
 mod crouch;
+#[path = "../shared/crowd.rs"]
+mod crowd;
 mod dim;
 #[path = "../shared/events.rs"]
 mod events;

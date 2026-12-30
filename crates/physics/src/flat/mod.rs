@@ -1,6 +1,8 @@
 //! Physics in the plane: the same sources with other names.
 #[path = "../shared/ask.rs"]
 mod ask;
+#[path = "../shared/crowd.rs"]
+mod crowd;
 mod dim;
 #[path = "../shared/events.rs"]
 mod events;
