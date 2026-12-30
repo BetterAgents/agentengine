@@ -1,11 +1,16 @@
-//! Whether the next large step gets several threads.
+//! Whether the large steps of the next tick get several threads.
 //!
 //! Which is faster depends on what other programs do. With free cores several threads need less than half as long as
 //! one, and with none free up to ten times as long. No system tells that in advance, so this measures it. It
 //! begins with one thread and tries several. A single slow step ends the trial, and the next trial has to wait.
 //! The state is the same with any number of threads, so a clock may decide here.
 use agentengine_core::jobs;
-use std::{cell::RefCell, rc::Rc, time::Instant};
+use std::{
+    cell::RefCell,
+    mem::{replace, take},
+    rc::Rc,
+    time::Instant,
+};
 
 /// So many steps with one thread tell how long it takes. The one in the middle counts, because any step can be held up.
 const KNOWN: usize = 3;
@@ -16,8 +21,10 @@ const FAULT: f64 = 1.2;
 /// After so many steps several threads must have saved a tenth of the time.
 const TRIAL: usize = 20;
 const SAVED: f64 = 0.9;
-/// Seconds before the next trial. They double with each that fails.
+/// Seconds before the next trial. They double with each that fails at once.
 const WAIT: (f64, f64) = (1., 30.);
+/// A trial that did well for so many seconds was worth it, even if it ends with a slow step. The next one waits short.
+const WELL: f64 = 0.5;
 /// Seconds after which one step tells again how long one thread takes. The clock of a processor changes with its load.
 const AGAIN: f64 = 3.;
 
@@ -32,6 +39,8 @@ enum Mode {
     /// Otherwise more has become to do, or the whole computer was held up.
     Compare {
         less: f64,
+        /// This was the second slow step in a second. That is enough, whoever is at fault.
+        again: bool,
     },
 }
 
@@ -43,7 +52,9 @@ struct Choice {
     one: Vec<f64>,
     /// When the last of them was.
     known: f64,
-    /// Since when several threads do well, and for how many steps they took how long together.
+    /// When several threads were slow the last time.
+    slow: f64,
+    /// Since when this trial runs, and for how many steps several threads took how long together.
     since: f64,
     steps: usize,
     sum: f64,
@@ -54,7 +65,8 @@ struct Choice {
 impl Default for Choice {
     fn default() -> Self {
         let mode = Mode::One { until: f64::NEG_INFINITY };
-        Self { mode, one: Vec::new(), known: 0., since: 0., steps: 0, sum: 0., wait: WAIT.0 }
+        let slow = f64::NEG_INFINITY;
+        Self { mode, one: Vec::new(), known: 0., slow, since: 0., steps: 0, sum: 0., wait: WAIT.0 }
     }
 }
 
@@ -81,11 +93,13 @@ impl Choice {
             }
             self.one.push(took);
             self.known = now;
-            if let Mode::Compare { less } = self.mode {
+            if let Mode::Compare { less, again } = self.mode {
                 self.mode = Mode::Several;
                 if took < less {
                     self.mode = Mode::One { until: now + self.wait };
                     self.wait = (self.wait * 2.).min(WAIT.1);
+                } else if again {
+                    self.mode = Mode::One { until: now + WAIT.0 };
                 }
             }
             return;
@@ -95,51 +109,96 @@ impl Choice {
         let one = one[one.len() / 2];
         (self.steps, self.sum) = (self.steps + 1, self.sum + took);
         if took > SLOW * one {
-            self.mode = Mode::Compare { less: took / FAULT };
-        } else if self.steps == TRIAL {
-            let less = self.sum / TRIAL as f64 / SAVED;
+            let again = now - replace(&mut self.slow, now) < WAIT.0;
+            self.mode = Mode::Compare { less: took / FAULT, again };
+        } else if self.steps >= TRIAL {
+            let less = self.sum / self.steps as f64 / SAVED;
             if one < less {
-                self.mode = Mode::Compare { less };
+                self.mode = Mode::Compare { less, again: false };
+            } else if now - self.since > WELL {
+                self.wait = WAIT.0;
             }
             (self.steps, self.sum) = (0, 0.);
-        } else if now - self.since > self.wait {
-            (self.since, self.wait) = (now, (self.wait / 2.).max(WAIT.0));
         }
     }
 }
 
-/// Chooses for the steps of a game in a window. See [`jobs::choosing`].
+/// Chooses once for all large steps of a tick, and judges them together. A unit of size can cost many times as much in
+/// one world of a game as in another, so a step tells nothing about the next one, but a tick does.
+#[derive(Debug, Default)]
+struct Ticks {
+    choice: Choice,
+    /// What it said for this tick. `None` before the first large step.
+    several: Option<bool>,
+    /// Whether another session had the team in one of the steps. Such a tick tells nothing.
+    refused: bool,
+    /// The size and the beginning of the step that runs.
+    step: (usize, f64),
+    /// The size of all steps that have ended, their seconds, and when the last one did.
+    done: (usize, f64, f64),
+}
+
+impl Ticks {
+    fn next(&mut self) {
+        let (size, seconds, now) = self.done;
+        if let (Some(several), false, 1..) = (self.several, self.refused, size) {
+            self.choice.took(size, seconds, several, now);
+        }
+        *self = Self { choice: take(&mut self.choice), ..Self::default() };
+    }
+    fn begins(&mut self, size: usize, now: f64) -> bool {
+        self.step = (size, now);
+        *self.several.get_or_insert_with(|| self.choice.several(now))
+    }
+    fn ended(&mut self, shared: bool, now: f64) {
+        self.refused |= self.several != Some(shared);
+        let (size, began) = self.step;
+        self.done = (self.done.0 + size, self.done.1 + now - began, now);
+    }
+}
+
+/// Chooses for the ticks of a session.
+pub(crate) trait Chooser: jobs::Chooser {
+    /// The next tick begins.
+    fn tick(&self) {}
+    /// One for a copy of the session. It learns nothing from this one and teaches it nothing.
+    fn anew(&self) -> Rc<dyn Chooser>;
+}
+
+/// Chooses for a game in a window. See [`jobs::choosing`].
 pub(crate) struct Threads {
     start: Instant,
-    /// The choice, and the size and the beginning of the step that runs.
-    now: RefCell<(Choice, usize, f64)>,
+    ticks: RefCell<Ticks>,
 }
 
 impl Threads {
     pub fn new() -> Rc<Self> {
-        Rc::new(Self { start: Instant::now(), now: RefCell::default() })
+        Rc::new(Self { start: Instant::now(), ticks: RefCell::default() })
     }
 }
 
-/// Let `threads` choose for all large steps in `work`. `None` stands for a game without a window: they have one thread.
-pub(crate) fn chosen<R>(threads: Option<Rc<dyn jobs::Chooser>>, work: impl FnOnce() -> R) -> R {
-    match threads {
-        Some(threads) => jobs::choosing(threads, work),
-        None => work(),
-    }
+/// Let `threads` choose for all large steps in the tick `work`. `None` stands for a game without a window: they have one
+/// thread.
+pub(crate) fn chosen<R>(threads: Option<Rc<dyn Chooser>>, work: impl FnOnce() -> R) -> R {
+    let Some(threads) = threads else { return work() };
+    threads.tick();
+    jobs::choosing(threads, work)
 }
 
 impl jobs::Chooser for Threads {
     fn begins(&self, size: usize) -> bool {
-        let now = self.start.elapsed().as_secs_f64();
-        let mut own = self.now.borrow_mut();
-        (own.1, own.2) = (size, now);
-        own.0.several(now)
+        self.ticks.borrow_mut().begins(size, self.start.elapsed().as_secs_f64())
     }
     fn ended(&self, shared: bool) {
-        let now = self.start.elapsed().as_secs_f64();
-        let (choice, size, began) = &mut *self.now.borrow_mut();
-        choice.took(*size, now - *began, shared, now);
+        self.ticks.borrow_mut().ended(shared, self.start.elapsed().as_secs_f64());
+    }
+}
+impl Chooser for Threads {
+    fn tick(&self) {
+        self.ticks.borrow_mut().next();
+    }
+    fn anew(&self) -> Rc<dyn Chooser> {
+        Self::new()
     }
 }
 
@@ -169,6 +228,13 @@ pub(crate) mod tests {
         (shared as f64 / steps as f64, trials)
     }
     const ONE: f64 = 0.001;
+
+    /// The same answer each time.
+    impl Chooser for bool {
+        fn anew(&self) -> Rc<dyn Chooser> {
+            Rc::new(*self)
+        }
+    }
 
     #[test]
     fn free_cores_are_used_at_once_and_one_thread_is_measured_again() {
@@ -220,30 +286,107 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_step_that_got_no_team_tells_of_one_thread() {
+    fn a_slow_step_that_ends_the_first_steps_does_not_end_the_check_of_the_average() {
+        // The slow one is step `TRIAL`, and the one with one thread after it is as slow. Later several threads take longer.
         let mut choice = Choice::default();
-        for step in 0..100 {
-            let now = step as f64 / 60.;
-            choice.several(now);
-            // Another session has the team each time.
-            choice.took(1000, ONE, false, now + ONE);
+        let (mut shared, mut later) = (0, 0);
+        for step in 0..60 * 60 {
+            let (now, after) = (step as f64 / 60., shared == TRIAL);
+            let several = choice.several(now);
+            shared += usize::from(several);
+            let took = match several {
+                true if shared == TRIAL => 2.,
+                true if shared > 2 * TRIAL => 1.3,
+                true => 0.45,
+                false if after => 2.,
+                false => 1.,
+            };
+            later += usize::from(took == 1.3);
+            choice.took(1000, took * ONE, several, now);
         }
-        assert_eq!((choice.mode, choice.one.len(), choice.steps), (Mode::Several, KNOWN, 0));
+        assert!(shared > 2 * TRIAL && later < 10 * TRIAL, "{shared} {later} {choice:?}");
     }
 
     #[test]
-    fn a_step_is_timed_and_a_panic_in_it_is_forgotten() {
-        use jobs::Chooser;
-        let threads = Threads::new();
-        for _ in 0..KNOWN {
-            assert!(!threads.begins(5000));
-            threads.ended(false);
+    fn a_rare_slow_step_costs_one_second() {
+        let mut choice = Choice::default();
+        // One in five seconds. In between several threads do well.
+        let rare = |now: f64, several| match several {
+            true if (now * 60.).round() % 300. == 299. => 8. * ONE,
+            true => 0.45 * ONE,
+            false => ONE,
+        };
+        let (shared, trials) = play(&mut choice, 0., 120., rare);
+        assert!(shared > 0.75 && choice.wait <= 2., "{shared} {trials:?} {choice:?}");
+    }
+
+    #[test]
+    fn two_slow_steps_in_a_second_are_enough_whoever_is_at_fault() {
+        let mut choice = Choice::default();
+        play(&mut choice, 0., 1., |_, several| if several { 0.4 * ONE } else { ONE });
+        // Now everything is slow at random, and one thread always more than several.
+        let mut slow = Vec::new();
+        for step in 60..120 {
+            let now = step as f64 / 60.;
+            let several = choice.several(now);
+            if several {
+                slow.push(now);
+            }
+            let known = choice.one.iter().copied().fold(0., f64::max) * 1000.;
+            choice.took(1000, if several { 2. * known } else { 4. * known }, several, now);
         }
-        // This one never ends.
-        assert!(threads.begins(5000));
-        threads.begins(3000);
-        threads.ended(false);
-        assert_eq!(threads.now.borrow().0.one.len(), KNOWN);
+        assert_eq!((slow.len(), choice.wait), (2, 1.), "{slow:?} {choice:?}");
+    }
+
+    /// Two worlds in each tick, where a unit costs so many times as much in the second.
+    fn two_worlds(ticks: &mut Ticks, costs: f64, several: f64) -> f64 {
+        let mut shared = 0;
+        for tick in 0..60 * 60 {
+            let mut now = tick as f64 / 60.;
+            ticks.next();
+            let answers = [(1000, 1.), (500, costs)].map(|(size, cost)| {
+                let yes = ticks.begins(size, now);
+                now += size as f64 * 1e-6 * cost * if yes { several } else { 1. };
+                ticks.ended(yes, now);
+                yes
+            });
+            assert_eq!(answers[0], answers[1], "one choice for a tick");
+            shared += usize::from(answers[0]);
+        }
+        shared as f64 / 3600.
+    }
+
+    #[test]
+    fn worlds_whose_units_cost_more_are_judged_together() {
+        for costs in [1., 4., 30.] {
+            let shared = two_worlds(&mut Ticks::default(), costs, 0.45);
+            assert!(shared > 0.98, "{costs}: {shared}");
+            let shared = two_worlds(&mut Ticks::default(), costs, 8.);
+            assert!(shared < 0.01, "{costs}: {shared}");
+        }
+    }
+
+    #[test]
+    fn a_tick_without_the_team_and_one_that_panics_tell_nothing() {
+        let mut ticks = Ticks::default();
+        let mut play = |begun: usize, ended: &[bool]| {
+            ticks.next();
+            let yes = (0..begun).map(|_| ticks.begins(1000, 0.)).last();
+            ended.iter().for_each(|shared| ticks.ended(*shared, 9.));
+            (yes, ticks.choice.one.len(), ticks.choice.steps)
+        };
+        for known in 0..KNOWN {
+            assert_eq!(play(1, &[false]), (Some(false), known, 0));
+        }
+        // Another session has the team for one step of two, and then for all.
+        assert_eq!(play(2, &[true, false]), (Some(true), KNOWN, 0));
+        assert_eq!(play(1, &[false]), (Some(true), KNOWN, 0));
+        // The step of this one never ends.
+        assert_eq!(play(1, &[]), (Some(true), KNOWN, 0));
+        // A tick with nothing large.
+        assert_eq!(play(0, &[]), (None, KNOWN, 0));
+        play(0, &[]);
+        assert_eq!((ticks.choice.mode, ticks.choice.steps), (Mode::Several, 0));
     }
 
     /// Boxes that fall on each other, enough for several threads.
@@ -292,6 +435,11 @@ pub(crate) mod tests {
                 yes
             }
             fn ended(&self, _: bool) {}
+        }
+        impl Chooser for Turns {
+            fn anew(&self) -> Rc<dyn Chooser> {
+                unreachable!("only `hot` asks for it")
+            }
         }
         let folder = tempfile::tempdir().unwrap();
         let turns = [true, false].map(|first| Rc::new(Turns(first.into(), 0.into())));

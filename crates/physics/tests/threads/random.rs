@@ -244,6 +244,28 @@ mod space {
         all_the_same(1..25, STEPS, heap, act);
     }
 
+    /// Small stacks that come to rest and fall asleep, many in the same step. Rapier collects them from several threads.
+    fn stacks(random: &mut Random) -> Space {
+        let (mut world, mut all) = (World::new(), Vec::new());
+        let ground = world.spawn("ground");
+        world.with(ground, Transform::at(Vec3::DOWN * 0.5));
+        world.with(ground, Collider::cuboid(Vec3::new(90., 1., 90.)));
+        for i in 0..1400 {
+            let place = Vec3::new((i / 4 % 20) as f32 * 2., (i % 4) as f32 + 0.5, (i / 80) as f32 * 2.);
+            let one = world.spawn("");
+            world.with(one, Transform::at(place - Vec3::new(20., 0., 18.)));
+            let velocity = if random.chance(0.1) { near(random, 1.) } else { Vec3::ZERO };
+            world.with(one, Collider::cuboid(Vec3::ONE)).with(one, Body { velocity, ..Body::dynamic() });
+            all.push(one);
+        }
+        Space { world, physics: Physics::new(), all }
+    }
+
+    #[test]
+    fn a_crowd_that_falls_asleep_is_the_same_with_any_number_of_threads() {
+        was_shared(all_the_same(1..3, STEPS, stacks, act));
+    }
+
     /// Rapier shares out its work in pieces of up to 1,024 bodies, pairs or joints, and small scenes fill only one. These
     /// seeds have found the most mistakes that were put into it for a trial.
     #[test]

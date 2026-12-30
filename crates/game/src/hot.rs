@@ -45,11 +45,11 @@ impl<G: Game> Host<G> {
         }
         let size = size(args)?.unwrap_or(self.size);
         let long = Duration::from_secs_f64(seconds);
-        // What a window does. Without one there are no helpers.
-        let threads = self.session.threads.clone();
+        // What a window does, but the copy has its own choice. Without a window there are no helpers.
+        let threads = self.session.threads.as_ref().map(|threads| threads.anew());
         let helpers = threads.iter().flat_map(|_| jobs::each_of_team(Helper::here)).flatten().collect::<Vec<_>>();
         let (count, samples) = self.as_played(|host, live| {
-            host.session.threads.clone_from(&live.threads);
+            host.session.threads.clone_from(&threads);
             if is_picture {
                 // The first ones compile shaders, which can take longer than all looks.
                 for _ in 0..WARM {
@@ -62,7 +62,7 @@ impl<G: Game> Host<G> {
                 let (began, mut count) = (Instant::now(), 0);
                 while count == 0 || began.elapsed() < long {
                     host.again(live)?;
-                    host.session.threads.clone_from(&live.threads);
+                    host.session.threads.clone_from(&threads);
                     // The first ones make what the later ones use.
                     for i in 0..if is_picture { PICTURES } else { TICKS } {
                         switch.set(!is_picture && i >= WARM);

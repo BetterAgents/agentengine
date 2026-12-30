@@ -26,13 +26,13 @@ use crate::rig;
 use crate::rumble::{Rumble, RumbleCurve};
 use crate::saves::{self, Make, Saved, Saves, shared};
 use crate::sound::{self, Around, Asked, Cue, Ear, Now};
-use crate::threads::chosen;
+use crate::threads::{Chooser, chosen};
 #[cfg(not(feature = "packaged"))]
 use crate::trace::Heeded;
 use crate::trail;
 use crate::view::{Eye, View};
 use agentengine_animation::{Animator, Poses};
-use agentengine_core::{Fault, Result, Tick, Vec2, Vec3, jobs};
+use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
 use agentengine_reflect::{Reader, Reflect, Shape, Shapes, TypeKind, Value, closest, json, state_hash};
 use agentengine_sim::{Recorder, Replay, Simulation};
 use agentengine_sprite::{self as sprite, AnimationEvent, Camera2, Past, SpriteAnimation, View2};
@@ -441,7 +441,7 @@ pub(crate) struct Session<G: ?Sized> {
     /// Panics leave the step, for a test.
     pub loud: bool,
     /// Chooses for the large steps of a game in a window. Without a window, and in a copy, they have one thread.
-    pub threads: Option<Rc<dyn jobs::Chooser>>,
+    pub threads: Option<Rc<dyn Chooser>>,
     /// Tell faults on the error output too.
     pub talks: bool,
     queue: Commands,
