@@ -264,6 +264,7 @@ impl<G: Multiplayer> Authority<G> {
                 }
             }
         }
+        self.objects.faults.drain(..).for_each(|fault| host.session.once(&fault));
         // What the guests got after the last tick.
         let load = |(&peer, player): (&PeerId, &Player<G>)| {
             let load = player.projection.load;

@@ -285,19 +285,24 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 - In each update a guest works out from the places that it shows how fast the figure goes and turns. It sets `speed`, and
   `ahead`, `side`, `rising` and `turning` if the graph says `"told"`. Then it lets the clips go on. Root motion moves
   nobody on a guest, because the place comes from the host.
+- `speed` is in metres per second, whatever the game sets on the host. So use that there too. With a measure such as 0 to
+  1 a guest shows the wrong clip.
 - The host sends the rest reliably and only when it changes: `grounded` and `crouched` if the graph has them, the state
-  and the layers. Standing and walking at any speed cost nothing. The changes count and wait like those of the
-  registered fields.
+  and the layers, up to 32 at once. Standing and walking at any speed cost nothing if one state blends them. With a
+  state for each, every change between them is sent. The changes count and wait like those of the registered fields.
 - A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
-  after a bump, costs nothing.
+  after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
 - The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
   Which foot is in front can differ.
 - The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and
   jumps at once. Its layers, and states that depend on what only the host knows, come after a round trip. To show a wave
-  at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it.
+  at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it, unless the
+  game begins three within one round trip.
 - A game can begin a clip in `Multiplayer::present`, and the walk goes on below it. If the game itself writes the times
   of the clips, the engine leaves that figure alone in this update, and takes it back in the first one without a change.
   `inspect` lists under `figures` who moves the clips of each, `engine` or `game`.
+- Remove code that moves the clips on a guest by the way that a figure goes. The engine does it now. When such a figure
+  stands, that code changes nothing, so the engine takes over and the clip runs on in place.
 - A fall goes before all this while it lasts.
 
 These stay on the host: sounds and events of the clips, `aim` and the parameters of the game, pauses, the sway after a

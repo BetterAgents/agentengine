@@ -128,3 +128,23 @@ fn a_broken_message_changes_nothing() -> Result {
     assert_eq!(track.0.len(), 32);
     Ok(())
 }
+
+/// The time that a figure takes grows with the square of its layers.
+#[test]
+fn a_message_with_too_many_layers_is_refused() {
+    let names: Vec<_> = (0..33).map(|number| number.to_string()).collect();
+    let layers: Vec<_> = names.iter().map(|name| (name.as_str(), "wave")).collect();
+    for (count, right) in [(32, true), (33, false)] {
+        let bytes = message(1, ("ground", false), &layers[..count]);
+        assert_eq!(Track::default().read(Tick(9), &bytes).is_ok(), right, "{count}");
+    }
+}
+
+#[test]
+fn a_way_without_a_finite_length_has_no_speed() {
+    let at = |far: f32| (Vec3::new(far, 0., far), Quat::IDENTITY);
+    for (far, speed) in [(1., true), (1e20, false), (3e38, false)] {
+        let velocity = Move::new(1, Quat::IDENTITY).between(at(-far), at(far), 3).velocity;
+        assert!(velocity.is_finite() && (velocity != Vec3::ZERO) == speed, "{far}: {velocity:?}");
+    }
+}

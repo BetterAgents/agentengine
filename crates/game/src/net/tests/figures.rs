@@ -38,6 +38,8 @@ const BLOCK: u8 = 3;
 /// Off the ground for 7 ticks and for 13.
 const BUMP: u8 = 4;
 const HOP: u8 = 5;
+/// A wave that its own player shows at once.
+const CHEER: u8 = 6;
 const BUSY: u8 = 10;
 
 /// A graph that asks for everything: what the engine tells, and `block`, which only the host knows.
@@ -132,11 +134,11 @@ impl Game for Party {
             let Some((who, _)) = self.world.all::<Owner>().find(|(_, owner)| owner.0 == *peer) else { continue };
             stride(self.world.get_mut(who).unwrap(), keys, step.tick);
             let Some(animator) = self.world.get_mut::<Animator>(who) else { continue };
-            if animator.graph == "all" {
+            if ["all", "other"].contains(&animator.graph.as_str()) {
                 animator.set("block", keys.act == BLOCK);
             }
             match keys.act {
-                WAVE => animator.play_once_on("chest", "wave", 0.1),
+                WAVE | CHEER => animator.play_once_on("chest", "wave", 0.1),
                 STUMBLE => animator.play_once("wave", 0.1),
                 _ => animator,
             };
@@ -162,13 +164,22 @@ impl Multiplayer for Party {
     fn network(plan: &mut Plan<Self>) {
         plan.prefab::<Member>("walker").sample::<Transform>();
         plan.predict::<Member, Legs>(stride, place);
+        // Only the second player does it.
+        plan.cue::<u8>(
+            |keys| (keys.act == CHEER).then_some(2),
+            |game, peer| {
+                let figure = game.of(peer.into());
+                game.world.get_mut::<Animator>(figure).unwrap().play_once_on("chest", "wave", 0.1);
+            },
+        );
     }
     fn replica(start: &mut Start, _: PeerId) -> Result<Self> {
         Ok(Self { world: start.world(), clips: Clips::Leaves, busy: false })
     }
     fn input(&self, _: PeerId, c: &Controls) -> Keys {
         let on = |key| i8::from(c.held(key));
-        let act = [("e", WAVE), ("h", STUMBLE), ("b", BUMP), ("n", HOP)].map(|(key, act)| (c.pressed(key), act));
+        let act = [("e", WAVE), ("h", STUMBLE), ("b", BUMP), ("n", HOP), ("c", CHEER)]
+            .map(|(key, act)| (c.pressed(key), act));
         let act = [(c.held("g"), BLOCK)].iter().chain(&act).find(|(on, _)| *on).map_or(0, |(_, act)| *act);
         Keys { speed: on("w") + 2 * on("shift"), turn: on("a") - on("d"), jump: c.pressed("space"), act }
     }
@@ -204,6 +215,11 @@ fn folder(animator: &str) -> Result<tempfile::TempDir> {
     std::fs::create_dir_all(assets.join("animations"))?;
     std::fs::write(assets.join("prefabs/walker.toml"), format!("transform = {{}}\n{animator}"))?;
     std::fs::write(assets.join("animations/all.toml"), GRAPH)?;
+    std::fs::write(assets.join("animations/other.toml"), GRAPH)?;
+    let layers: String = (10..43).map(|number| format!("[layers.{number}]\nmask = 'chest'\n")).collect();
+    std::fs::write(assets.join("animations/many.toml"), format!("[states.go]\nclip = 'idle'\n{layers}"))?;
+    let model = concat!(env!("CARGO_MANIFEST_DIR"), "/../animation/assets/mannequin.glb");
+    std::fs::copy(model, assets.join("person.glb"))?;
     Ok(dir)
 }
 const PERSON: &str = "animator = { model = 'mannequin', graph = 'person' }";
@@ -390,6 +406,79 @@ fn the_own_figure_runs_at_once_and_waves_after_the_host() -> Result {
         assert_eq!(room.animator(2, 2)?.state, "ground");
     }
     room.net.check()
+}
+
+/// Two waves, the second before the first is over. The host does not begin again what the own player sees already.
+#[test]
+fn the_own_figure_begins_each_wave_once() -> Result {
+    for (key, wanted) in [("c", [0..3, 30..33]), ("e", [10..20, 40..50])] {
+        let mut room = Room::new(PERSON, 2, Conditions { delay_ms: 100, ..Default::default() })?;
+        room.net.step(60)?;
+        let (mut starts, mut before) = (Vec::new(), f64::INFINITY);
+        for tick in 0..120 {
+            if tick == 0 || tick == 30 {
+                room.net.press(2, key)?;
+            }
+            room.net.step(1)?;
+            let layer = room.animator(2, 2)?.layers.get("chest").and_then(|track| track.playing.last());
+            if let Some(now) = layer.filter(|now| now.state == "wave").map(|now| now.seconds) {
+                starts.extend((now < before).then_some(tick));
+                before = now;
+            }
+        }
+        let right = starts.len() == 2 && starts.iter().zip(&wanted).all(|(tick, wanted)| wanted.contains(tick));
+        assert!(right, "{key} at 0 and 30 begins at {starts:?}");
+    }
+    Ok(())
+}
+
+/// The game gives everybody a new figure while the host keeps its state. No message comes with it.
+#[test]
+fn a_new_animator_shows_what_the_host_shows() -> Result {
+    let mut room = Room::new(ALL, 3, Conditions::default())?;
+    room.net.step(30)?.hold(2, "g")?.step(30)?;
+    for (model, graph) in [("mannequin", "all"), ("mannequin", "other"), ("person.glb", "other")] {
+        for peer in [1, 2, 3] {
+            let game = room.net.player(peer)?.game_mut();
+            let who = game.of(2);
+            game.world.insert(who, Animator::with_graph(model, graph));
+        }
+        room.net.step(30)?;
+        for peer in [1, 2, 3] {
+            let shows = room.animator(peer, 2)?;
+            let all = [&shows.model, &shows.graph, &shows.state].map(|name| name.as_str());
+            assert_eq!(all, [model, graph, "guard"], "player {peer}");
+        }
+    }
+    room.net.check()
+}
+
+/// What the guests cannot get is told to the host, once, and nobody loses the room.
+#[test]
+fn a_figure_with_more_than_thirty_two_layers_shows_the_first_of_them() -> Result {
+    for count in [32, 33] {
+        let mut room = Room::new("animator = { model = 'mannequin', graph = 'many' }", 3, Conditions::default())?;
+        room.net.step(30)?;
+        let game = room.net.player(1)?.game_mut();
+        let who = game.of(2);
+        for number in 10..10 + count {
+            game.world.get_mut::<Animator>(who).unwrap().play_on(&number.to_string(), "go", 0.1);
+        }
+        room.net.step(60)?;
+        for peer in [2, 3] {
+            let all = &room.animator(peer, 2)?.layers;
+            let layers: Vec<_> = all.iter().filter(|(_, track)| track.state == "go").map(|(name, _)| name).collect();
+            assert!(
+                layers.into_iter().eq(&(10..42).map(|number| number.to_string()).collect::<Vec<_>>()),
+                "player {peer}"
+            );
+        }
+        let log = room.net.peer(1)?.host.session.log(Tick(0));
+        let told = log.iter().filter(|(_, event)| event.to_string().contains("more than 32 layers")).count();
+        assert_eq!(told, usize::from(count == 33), "{log:?}");
+        room.net.check()?;
+    }
+    Ok(())
 }
 
 /// A state that depends on what only the host knows stays as long as there, for everybody.

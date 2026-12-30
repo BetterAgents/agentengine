@@ -54,6 +54,8 @@ pub(super) struct Objects {
     owned: BTreeMap<PeerId, Vec<Entity>>,
     down: BTreeMap<Entity, Body>,
     figures: BTreeMap<Entity, Source>,
+    /// What the figures cannot show to guests.
+    pub faults: Vec<Fault>,
     /// Calls of `sync`, one a tick.
     ticks: u64,
 }
@@ -120,7 +122,7 @@ impl Objects {
         if let Some(world) = game.world() {
             let is_root = |e| self.roots.contains_key(&e);
             self.down = doll::bodies(world, library, before, is_root);
-            self.figures = figure::sources(world, library, figures, self.ticks, is_root);
+            self.figures = figure::sources(world, library, figures, self.ticks, is_root, &mut self.faults);
         }
         Ok(changed)
     }

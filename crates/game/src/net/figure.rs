@@ -19,6 +19,8 @@ use std::sync::Arc;
 const HOLD: u64 = 8;
 /// So long, in ticks, a guest remembers which states the figure of its own player has reached without the host.
 const OWN: u64 = 60;
+/// So many layers of a figure its guests get. The time that a figure takes grows with their square.
+const LAYERS: usize = 32;
 
 /// What the whole body or one layer shows.
 #[derive(Clone, Default)]
@@ -129,12 +131,19 @@ pub(super) fn sources(
     mut before: BTreeMap<Entity, Source>,
     tick: u64,
     is_root: impl Fn(Entity) -> bool,
+    faults: &mut Vec<Fault>,
 ) -> BTreeMap<Entity, Source> {
     let mut now = BTreeMap::new();
     for (figure, animator) in world.all::<Animator>() {
         let Some(root) = root(world, figure, &is_root) else { continue };
         let known = before.remove(&root).filter(|known| known.figure == figure);
-        let Some(state) = State::of(library, animator, known.as_ref().map(|known| &known.now), tick) else { continue };
+        let before = known.as_ref().map(|known| &known.now);
+        let Some(mut state) = State::of(library, animator, before, tick) else { continue };
+        if let Some(name) = state.layers.keys().nth(LAYERS).cloned() {
+            state.layers.split_off(&name);
+            let cause = format!("the figure `{}` shows more than {LAYERS} layers at once", world.label(figure));
+            faults.push(Fault::new(cause).fix("use fewer at a time, because guests see only the first by their names"));
+        }
         let source = match known {
             Some(known) => known.follows(state, tick),
             None => Source { figure, told: state.clone(), now: state, waits: None, since: tick, version: tick },
@@ -215,7 +224,8 @@ impl Track {
         };
         while !bytes.is_empty() {
             let name = text(bytes)?;
-            if name.is_empty() || state.layers.insert(name, Slot::read(bytes, sent)?).is_some() {
+            let full = state.layers.len() == LAYERS;
+            if full || name.is_empty() || state.layers.insert(name, Slot::read(bytes, sent)?).is_some() {
                 return Err(malformed());
             }
         }
@@ -253,7 +263,8 @@ impl Move {
     /// How it gets from one place to another in some ticks.
     pub fn between(mut self, from: (Vec3, Quat), to: (Vec3, Quat), ticks: u64) -> Self {
         let seconds = ticks.max(1) as f64 * Tick::DT;
-        self.velocity = (to.0 - from.0) / seconds;
+        let velocity = (to.0 - from.0) / seconds;
+        self.velocity = if velocity.length().is_finite() { velocity } else { Vec3::ZERO };
         let [before, after] = [from.1, to.1].map(|turn| {
             let front = turn * Vec3::FORWARD;
             real::atan2(front.x(), -front.z())
@@ -275,6 +286,8 @@ pub(super) struct Follower {
     stale: bool,
     /// The states that the figure of the own player has reached by its graph, and when.
     alone: VecDeque<(String, u64)>,
+    /// When the host has last told of something new on each layer, or on the whole body.
+    heard: BTreeMap<String, u64>,
     /// The game itself moves the times of its clips.
     pub by_game: bool,
 }
@@ -290,30 +303,37 @@ impl Follower {
         times(animator).any(|now| now != [0.; 3] && !self.left.contains(&now))
     }
 
-    /// Show what the host shows now, as long as this guest does not show it yet.
-    fn take(&mut self, library: &Library, animator: &mut Animator, frame: &Frame, shown: u64, own: bool) {
+    /// Show what the host shows now, as long as this guest does not show it yet. `own` is the tick of its own player.
+    fn take(&mut self, library: &Library, animator: &mut Animator, frame: &Frame, shown: u64, own: Option<u64>) {
         let known = self.applied.as_ref().is_some_and(|applied| Arc::ptr_eq(applied, &frame.state));
         if !std::mem::take(&mut self.stale) && known {
             return;
         }
         let before = self.applied.replace(frame.state.clone());
-        let begins = |slot: &Slot, layer: &str, shows: &str| {
+        let mut begins = |slot: &Slot, layer: &str, (shows, clip): (&str, Option<&Playing>)| {
             let known = before
                 .as_ref()
                 .map(|before| if layer.is_empty() { Some(&before.body) } else { before.layers.get(layer) });
-            let again = known.flatten().is_some_and(|known| known.state == slot.state && !slot.is(known));
+            let known = known.flatten();
+            let news = known.is_none_or(|known| !slot.is(known));
+            let heard = own.filter(|_| news).and_then(|tick| self.heard.insert(layer.to_owned(), tick));
+            // The own player has begun it after the last news, so it is what the host tells of now.
+            let ahead = own.zip(heard).zip(clip).is_some_and(|((tick, heard), clip)| {
+                clip.seconds < (tick.saturating_sub(heard) as f64 - 0.5) * Tick::DT
+            });
+            let again = news && !ahead && known.is_some_and(|known| known.state == slot.state);
             again || shows != slot.state
         };
         let body = &frame.state.body;
         // The graph of the own player's figure is ahead of the host. What it has shown already is not shown once more.
         let reached = self.alone.back().is_some_and(|(state, _)| *state == animator.state);
         let given = !reached && before.as_ref().is_some_and(|before| before.body.state == animator.state);
-        let seen = own && !given && self.alone.iter().any(|(state, _)| *state == body.state);
-        if !seen && begins(body, "", &animator.state) {
+        let seen = own.is_some() && !given && self.alone.iter().any(|(state, _)| *state == body.state);
+        if !seen && begins(body, "", top(animator, "")) {
             begin(library, animator, "", body, shown);
         }
         for (name, slot) in &frame.state.layers {
-            if begins(slot, name, animator.layers.get(name).map_or("", |track| &track.state)) {
+            if begins(slot, name, top(animator, name)) {
                 begin(library, animator, name, slot, shown);
             }
         }
@@ -326,7 +346,15 @@ impl Follower {
     }
 }
 
-/// What the whole body or a layer shows on top.
+/// The state of the whole body or a layer, and the clip on top.
+fn top<'a>(animator: &'a Animator, layer: &str) -> (&'a str, Option<&'a Playing>) {
+    if layer.is_empty() {
+        return (&animator.state, animator.playing.last());
+    }
+    animator.layers.get(layer).map_or(("", None), |track| (&track.state, track.playing.last()))
+}
+
+/// The same clip, to change it.
 fn last<'a>(animator: &'a mut Animator, layer: &str) -> Option<&'a mut Playing> {
     if layer.is_empty() { animator.playing.last_mut() } else { animator.layers.get_mut(layer)?.playing.last_mut() }
 }
@@ -416,8 +444,10 @@ pub(super) fn show(
         if follower.by_game {
             follower.stale = true;
         } else {
+            // A new animator shows nothing yet.
+            follower.stale |= animator.playing.is_empty();
             if let Some(frame) = frame {
-                follower.take(library, animator, frame, if own { frame.sent } else { shown }, own);
+                follower.take(library, animator, frame, if own { frame.sent } else { shown }, own.then_some(tick));
             }
             tell(library, animator, follower.applied.as_deref(), way, turn);
             states.insert(figure, (follower.applied.clone(), own, animator.state.clone()));
