@@ -132,6 +132,15 @@ impl GameFolders {
         let Some(old) = self.old else { return Ok(None) };
         Ok(Some(OldFolder(data_dir()?.join(old))))
     }
+    /// Where the shipped game has its files, without making that folder or taking it from a game that runs. `None` for a
+    /// folder that would disappear.
+    pub fn place(&self) -> Result<Option<PathBuf>> {
+        match env::var_os(self.var("PROFILE")) {
+            Some(path) => self.override_folder(Path::new(&path), &protected_bases()?).map(Some),
+            None if self.testing() => Ok(None),
+            None => self.real_folder().map(Some),
+        }
+    }
     /// The safe choice for headless runs: the folder in `<NAME>_PROFILE`, or one that disappears.
     pub fn open(&self) -> Result<Profile> {
         let name = self.var("PROFILE");

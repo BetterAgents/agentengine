@@ -144,6 +144,7 @@ impl<G: Game> Host<G> {
         std::mem::swap(&mut next.graphics, &mut self.graphics);
         next.size = self.size;
         next.session.smooth = self.session.smooth;
+        next.session.threads = self.session.threads.take();
         next.session.controls.resize(next.size, next.session.settings.canvas.into());
         next.session.controls.input(&agentengine_platform::Input::Focus(false));
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
@@ -603,6 +604,16 @@ impl Host<dyn AnyGame> {
                     seen[key] = list.into();
                 }
             }
+        }
+        #[cfg(feature = "multiplayer")]
+        if let Some((display, world)) = session.places.display.as_ref().zip(session.live().world)
+            && !display.figures.is_empty()
+        {
+            let told = display.figures.iter().map(|&(figure, by_game)| {
+                let who = if by_game { "game" } else { "engine" };
+                json!({"entity": world.label(figure), "clips_moved_by": who})
+            });
+            seen["figures"] = told.collect::<Vec<_>>().into();
         }
         if let Some(framed) = picture.framed {
             seen["frame"] = framed.told;

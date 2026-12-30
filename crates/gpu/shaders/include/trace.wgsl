@@ -23,9 +23,20 @@ fn screen_reach(point: vec3f, ray: vec3f, maximum: f32) -> f32 {
     return clamp(min(end.x, end.y) * 0.9999, 0.0, maximum);
 }
 
+// The size of a pixel in metres at a depth.
+fn screen_pixel(z: f32) -> f32 {
+    return 2.0 * frame.pixel.y * abs((frame.clip[2].w * z + frame.clip[3].w) / frame.clip[1].y);
+}
+// How far a solid lies from the ray, across the reflection cone. Bound the axial gap as well so an almost
+// head-on ray cannot reach through an unrelated foreground surface.
+fn solid_gap(delta: vec3f, ray: vec3f, along: f32) -> f32 {
+    return max(0.25 * abs(delta.z - ray.z * along), length(cross(delta, ray)));
+}
+
 // Both water and polished solids refine a bracket in metres. The sample holds UV, scene depth
 // and ray depth. Water always takes the hit side. For a solid, a silhouette may cut across the
 // ray during refinement. Keep the closest agreement in depth, independently of the bracket.
+// If that one is doubtful, the surface where the ray passes it may still be a good hit.
 fn screen_crossing(depths: texture_2d<f32>, point: vec3f, ray: vec3f, into: vec3f, mirror: bool, end: f32,
                    bracket: vec2f, sample: vec4f, solid: bool, spread: f32) -> ScreenHit {
     let miss = ScreenHit(SCREEN_UV, point, 0.0, false);
@@ -35,6 +46,8 @@ fn screen_crossing(depths: texture_2d<f32>, point: vec3f, ray: vec3f, into: vec3
     var depth = sample.z;
     var error = abs(depth - sample.w);
     var chosen = far;
+    // The sample at `far`, where the ray is behind the surface.
+    var passed = sample.xyz;
     for (var j = 0; j < 5; j++) {
         let mid = (near + far) * 0.5;
         let probe = screen_projection(point + ray * mid);
@@ -48,31 +61,46 @@ fn screen_crossing(depths: texture_2d<f32>, point: vec3f, ray: vec3f, into: vec3
         }
         if z >= probe.z {
             far = mid;
+            passed = vec3f(probe.xy, z);
         } else {
             near = mid;
         }
     }
-    let found = view_position(vec4f(uv / frame.pixel, depth, 1.0));
-    let delta = found - point;
+    var found = view_position(vec4f(uv / frame.pixel, depth, 1.0));
+    var delta = found - point;
+    let slack = 1.5 * (far - near);
+    if solid && chosen < far {
+        // A match before the crossing can sit behind a foreground edge, so its limit is narrow, see below. On an
+        // even surface that the ray meets at a slant it can miss that limit too. There the crossing lies on the
+        // same surface and is a hit.
+        let doubt = solid_gap(delta, ray, chosen) / max(3.0 * screen_pixel(found.z), min(spread, 0.035) * chosen);
+        let other = view_position(vec4f(passed.xy / frame.pixel, passed.z, 1.0));
+        let limit = 0.012 + 3.0 * screen_pixel(other.z) + max(min(spread, 0.035) * far, slack);
+        if doubt > 0.35 && solid_gap(other - point, ray, far) < doubt * limit {
+            uv = passed.xy;
+            depth = passed.z;
+            chosen = far;
+            found = other;
+            delta = other - point;
+        }
+    }
     // A foreground silhouette crossing the ray is not a submerged hit. A reflection can be closer
     // than the sheet, but must still be on the right side of it and near the ray.
     if (!mirror && depth >= FRAGCOORD.z) || dot(delta, into) <= 0.0 || dot(delta, ray) <= 0.0 {
         return miss;
     }
-    let pixel = 2.0 * frame.pixel.y * abs((frame.clip[2].w * found.z + frame.clip[3].w) / frame.clip[1].y);
-    var tolerance = 0.012 + 3.0 * pixel + 1.5 * (far - near);
+    let pixel = screen_pixel(found.z);
+    var tolerance = 0.012 + 3.0 * pixel + slack;
     var gap = abs(delta.z - ray.z * chosen);
     if solid {
-        // Compare across the reflection cone. Bound the axial gap as well so an almost
-        // head-on ray cannot reach through an unrelated foreground surface.
         let radius = min(spread, 0.035) * chosen;
-        tolerance = 0.012 + 3.0 * pixel + max(radius, 1.5 * (far - near));
+        tolerance = 0.012 + 3.0 * pixel + max(radius, slack);
         if chosen < far {
             // A match before the crossing can sit behind a foreground edge. Never pull
             // that surface out from behind it by more than the filtered footprint.
             tolerance = max(3.0 * pixel, radius);
         }
-        gap = max(0.25 * gap, length(cross(delta, ray)));
+        gap = solid_gap(delta, ray, chosen);
     }
     if gap >= tolerance {
         return miss;

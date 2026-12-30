@@ -28,6 +28,7 @@ mod kit;
 mod kits;
 mod launch;
 mod mcp;
+mod mods;
 mod motions;
 mod mouths;
 mod names;
@@ -349,8 +350,7 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
         }
         "net" => net::run(context, &mut args),
         "voice" => voice::run(context, &mut args),
-        "mod" => Err(Problem::no(format!("`{command}` is not built yet"))
-            .fix("see `agentengine help` for the commands available in this build")),
+        "mod" => mods::run(context, &mut args),
         "describe" if describes_net => net::run(context, &mut Args::new("net", vec!["describe".into()])),
         "playtest" => playtest::run(context, &mut args),
         "watch" => watch::run(context, &mut args),
@@ -571,10 +571,10 @@ fn a_graph_check_needs_the_model_it_will_fit() {
 }
 
 #[test]
-fn a_reserved_command_explains_that_it_is_unavailable() {
+fn mod_says_what_it_can_do() {
     let mut context = Context::new(PathBuf::new(), None, out::PATIENCE);
-    let problem = execute(&mut context, "mod", Vec::new()).unwrap_err();
-    assert_eq!(problem.kind, Kind::No);
-    assert!(problem.cause.contains("mod") && problem.cause.contains("not built yet"));
-    assert!(!problem.fix.is_empty());
+    for (words, fix) in [(&[][..], "use one of: new, list, check, pack"), (&["nwe"][..], "did you mean `new`?")] {
+        let problem = execute(&mut context, "mod", words.iter().map(|word| Word::from(*word)).collect()).unwrap_err();
+        assert_eq!((problem.kind, problem.fix.as_str()), (Kind::Usage, fix));
+    }
 }

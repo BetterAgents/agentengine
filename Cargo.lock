@@ -196,11 +196,13 @@ dependencies = [
  "agentengine-core",
  "agentengine-testkit",
  "bytemuck",
+ "libc",
  "libm",
  "rayon",
  "serde",
  "serde_json",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

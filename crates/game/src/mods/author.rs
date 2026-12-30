@@ -1,5 +1,6 @@
-//! Only development builds read source folders. Stage just the assets in a fresh directory.
-//! In particular source trees, local settings and private keys never reach the cooker.
+//! Only development builds start with source folders. A program for players reads one when it is asked to pack it.
+//! Stage just the assets in a fresh directory. In particular source trees, local settings and private keys never
+//! reach the cooker.
 use super::{
     bad, named,
     package::{self, LIMIT, MANIFEST, plain, read_file},
@@ -26,13 +27,34 @@ fn instead(ending: &str) -> Option<&'static [&'static str]> {
     }
 }
 
-/// A warning for a file that is left out, unless the one made from it is there too.
-pub(super) fn unread(folder: &Path, path: &Path) -> Option<Fault> {
-    let other = instead(&path.extension()?.to_str()?.to_ascii_lowercase())?;
-    let there = other.iter().any(|ending| path.with_extension(ending).exists());
-    let name = path.strip_prefix(folder).unwrap_or(path).display().to_string();
-    let fault = Fault::new("warning: the engine does not read this format, so the mod goes on without the file");
-    (!there).then(|| fault.at(name, 0).fix(format!("convert it to .{}", other.join(" or ."))))
+/// A warning for each format of files that are left out, but for those that have the one made from them beside them.
+pub(super) fn unread<'a>(folder: &Path, files: impl Iterator<Item = &'a PathBuf>) -> Vec<Fault> {
+    let mut all = BTreeMap::<String, (Vec<&Path>, &[&str])>::new();
+    for path in files {
+        let ending = path.extension().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let Some(other) = instead(&ending) else { continue };
+        if !other.iter().any(|ending| path.with_extension(ending).exists()) {
+            all.entry(ending).or_insert((Vec::new(), other)).0.push(path);
+        }
+    }
+    let told = |(files, other): (Vec<&Path>, &[&str])| {
+        let name = files[0].strip_prefix(folder).unwrap_or(files[0]).display().to_string();
+        let without =
+            if files.len() == 1 { "the file".into() } else { format!("this file and {} more", files.len() - 1) };
+        let cause = format!("warning: the engine does not read this format, so the mod goes on without {without}");
+        Fault::new(cause).at(name, 0).fix(format!("convert it to .{}", other.join(" or .")))
+    };
+    all.into_values().map(told).collect()
+}
+
+/// Whether the engine reads a file of this name, and does not only know what to use instead.
+fn is_read(name: &str) -> bool {
+    instead(&name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()).is_none()
+}
+
+/// The files that a pack of this folder has, but for mod.toml.
+pub(super) fn names(folder: &Path) -> Result<Vec<String>> {
+    Ok(scan(folder)?.into_keys().filter(|name| is_read(name)).collect())
 }
 
 fn scan(folder: &Path) -> Result<Sources> {
@@ -139,12 +161,14 @@ fn scan(folder: &Path) -> Result<Sources> {
 }
 
 /// Poll at the same cadence as the game's own text files. A failed scan is a change too.
+#[cfg(not(feature = "packaged"))]
 pub(crate) struct Watch {
     folders: Vec<PathBuf>,
     bases: Vec<PathBuf>,
     last: Result<Stamps>,
 }
 
+#[cfg(not(feature = "packaged"))]
 impl Watch {
     /// The folders were already cooked. Use the stamps taken before each read, including
     /// when an edit lands while a large layer is cooking or the candidate is being checked.
@@ -248,7 +272,7 @@ pub(super) fn cook(folder: &Path, kept: Option<&Path>) -> Result<(Vec<u8>, Vec<u
     fs::create_dir(&input)?;
     let mut names = std::collections::BTreeSet::new();
     for (name, (file, _)) in &sources {
-        if instead(&name.rsplit('.').next().unwrap_or("").to_ascii_lowercase()).is_some() {
+        if !is_read(name) {
             continue;
         }
         if !names.insert(name.to_lowercase()) {

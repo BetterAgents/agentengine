@@ -16,7 +16,7 @@ const PLAIN: char = '\0';
 
 /// A text of a layer. What the game itself has goes through [`own`], because it has no limits.
 pub(super) fn parse(path: &str, text: &str) -> Result<Value> {
-    let wrong = |why: &str| Fault::new(why).at(path, 0).fix("correct the file before applying this layer");
+    let wrong = |why: &str| Fault::new(why).at(path, 0).fix("take something out of the file");
     if text.len() > TEXT {
         return Err(wrong("a layered text exceeds 16 MiB"));
     }
@@ -41,14 +41,15 @@ pub(super) fn parse(path: &str, text: &str) -> Result<Value> {
 /// A text without limits.
 pub(super) fn own(path: &str, text: &str) -> Result<Value> {
     budget::step(1);
-    let wrong = |why: &str, line| Fault::new(why).at(path, line).fix("correct the file before applying this layer");
+    let wrong = |why: &str, line, fix| Fault::new(why).at(path, line).fix(fix);
     if path.ends_with(".json") {
-        return serde_json::from_str(text).map_err(|e| wrong(&e.to_string(), e.line() as u32));
+        let fix = "repair this line, so that the file is JSON again";
+        return serde_json::from_str(text).map_err(|e| wrong(&e.to_string(), e.line() as u32, fix));
     }
     let table = DeTable::parse(text).map_err(|e| {
         let at = e.span().map_or(0, |span| span.start.min(text.len()));
         let line = text.as_bytes()[..at].iter().filter(|&&b| b == b'\n').count() as u32 + 1;
-        wrong(e.message(), line)
+        wrong(e.message(), line, "repair this line, so that the file is TOML again, with lines such as `radius = 0.5`")
     })?;
     Ok(read_table(table.get_ref()))
 }

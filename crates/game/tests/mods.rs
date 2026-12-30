@@ -3,7 +3,7 @@
 mod packaged {
     use agentengine_assets::{Assets, cook_mod};
     use agentengine_core::Result;
-    use agentengine_game::mods::{Choice, Selection};
+    use agentengine_game::mods::{Choice, Selection, told};
     use agentengine_game::prelude::{Text2, World};
     use agentengine_game::{Game, Play, Settings, Start, Step};
     use agentengine_reflect::Reflect;
@@ -93,6 +93,36 @@ mod packaged {
     }
 
     #[test]
+    fn a_folder_is_only_packed_when_somebody_asks_and_no_start_takes_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("mods/sample");
+        fs::create_dir_all(folder.join("scenes"))?;
+        fs::write(folder.join("mod.toml"), "name='sample'\nversion='1.0.0'\ngame='test'")?;
+        fs::write(folder.join("sample.txt"), "ready")?;
+        fs::write(folder.join("scenes/menu.toml"), "entities.entry.at = [0, 0]")?;
+        let choice = Selection { active: vec![Choice::files("sample")] };
+        let ask = |asked: serde_json::Value| told::<Sample>(&asked.to_string(), root.path(), || Ok(None));
+        let refused = || -> Result<()> {
+            let fault = Play::<Sample>::with_mods(root.path(), 1, None, &choice).err().unwrap();
+            assert!(fault.cause.contains("not installed"), "{fault}");
+            assert_eq!(ask(serde_json::json!({"do": "list"}))?["mods"], serde_json::json!([]));
+            Ok(())
+        };
+        refused()?;
+        let file = root.path().join("sample.mod");
+        let says = ask(serde_json::json!({"do": "pack", "folder": folder, "file": file}))?;
+        assert_eq!(says["files"], serde_json::json!(["mod.toml", "sample.txt", "scenes/menu.toml"]));
+        refused()?;
+        let check = ask(serde_json::json!({"do": "check", "name": "sample"}));
+        assert!(check.is_err_and(|fault| fault.cause.contains("does not know `check`")));
+        // The folder is still there, and only the pack counts.
+        fs::rename(&file, root.path().join("mods/sample.mod"))?;
+        let play = Play::<Sample>::with_mods(root.path(), 1, None, &choice)?;
+        assert_eq!((play.game().greeting.as_str(), play.game().count), ("ready", 1));
+        Ok(())
+    }
+
+    #[test]
     fn a_player_sees_the_surface_of_a_mod_and_a_bad_one_never_opens() -> Result<()> {
         const GREEN: &str = "fn surface(at: Point) -> Look {
     var look = plain(at);
@@ -126,6 +156,78 @@ mod packaged {
             assert!(fault.file.ends_with("shaders/lava.wgsl") && fault.line == 4, "{fault}");
             assert!(fault.cause.contains(cause), "{fault}");
         }
+        Ok(())
+    }
+}
+
+/// What `agentengine mod` asks the program of a game, also one for players.
+#[cfg(feature = "mods")]
+mod tool {
+    use agentengine_game::mods::told;
+    use agentengine_game::prelude::*;
+
+    #[derive(Clone, Reflect)]
+    struct Mill {}
+
+    impl Game for Mill {
+        const NAME: &str = "mill";
+        type Command = u32;
+        fn settings(settings: &mut Settings) {
+            settings.mods.files = true;
+        }
+        fn new(_: &mut Start) -> Result<Self> {
+            Ok(Self {})
+        }
+        fn step(&mut self, _: &mut Step<u32>) {}
+    }
+
+    #[test]
+    fn each_build_of_a_game_packs_a_mod_that_it_would_take_and_the_same_each_time() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (folder, file) = (root.path().join("up"), root.path().join("up.mod"));
+        std::fs::create_dir_all(folder.join("src"))?;
+        std::fs::write(folder.join("src/plan.txt"), "the drafts stay here")?;
+        let pack = |name: &str, more: &str| {
+            let text = format!("name = '{name}'\nversion = '1.0.0'\ngame = 'mill'\n{more}");
+            std::fs::write(folder.join("mod.toml"), text)?;
+            let asked = json!({"do": "pack", "folder": folder, "file": file}).to_string();
+            told::<Mill>(&asked, root.path(), || Ok(None))
+        };
+        for (name, more, wrong, right) in [
+            ("up", "abuot = 'x'", "abuot", "about"),
+            ("up", "needs = '9'", "needs", "settings.mods.version"),
+            ("down", "", "the folder `up` calls itself `down`", "the same name"),
+            ("../up", "", "invalid mod name", "ASCII letters"),
+        ] {
+            let faults = pack(name, more)?["faults"].take();
+            let said = faults[0].to_string();
+            assert!(said.contains(wrong) && said.contains(right) && said.contains("mod.toml"), "{more}: {said}");
+            assert!(!file.exists(), "{more}");
+        }
+        for name in ["own.txt", "notes.md", "hum.mp3", "hem.mp3"] {
+            std::fs::write(folder.join(name), "mine")?;
+        }
+        let says = pack("up", "")?;
+        // Whoever has put it there by mistake sees it.
+        assert_eq!(says["files"], json!(["mod.toml", "own.txt"]));
+        assert_eq!(says["notes"].as_array().map(Vec::len), Some(1), "{says}");
+        let first = std::fs::read(&file)?;
+        assert_eq!((says["bytes"].as_u64(), says["version"].as_str()), (Some(first.len() as u64), Some("1.0.0")));
+        assert!(!first.windows(6).any(|part| part == b"drafts"), "nobody gets the drafts with it");
+        std::fs::remove_file(&file)?;
+        assert_eq!(pack("up", "")?["digest"], says["digest"]);
+        assert_eq!(std::fs::read(&file)?, first);
+        // Never over something of somebody else.
+        for (name, wrong) in [("up.txt", "ends in .mod"), ("mine.mod", "something else than a pack")] {
+            let other = root.path().join(name);
+            std::fs::write(&other, "mine")?;
+            let asked = json!({"do": "pack", "folder": folder, "file": other}).to_string();
+            let refused = told::<Mill>(&asked, root.path(), || Ok(None)).unwrap_err();
+            assert!(refused.cause.contains(wrong), "{refused}");
+            assert_eq!(std::fs::read(&other)?, b"mine");
+        }
+        let near = told::<Mill>(r#"{"do": "pack", "folder": "up", "file": "up.mod"}"#, root.path(), || Ok(None));
+        assert!(near.is_err_and(|fault| fault.fix.contains("whole path")));
         Ok(())
     }
 }

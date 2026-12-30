@@ -549,7 +549,7 @@ fn titled(table: &str, title: &str) -> String {
 }
 
 /// The way from one folder to another, as every system reads it.
-fn relative(from: &Path, to: &Path) -> String {
+pub fn relative(from: &Path, to: &Path) -> String {
     let real = |path: &Path| real(path).unwrap_or_else(|| path.to_owned());
     let (from, to) = (real(from), real(to));
     let (a, b): (Vec<Component>, Vec<Component>) = (from.components().collect(), to.components().collect());
