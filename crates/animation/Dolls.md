@@ -93,4 +93,6 @@ figures on one heap: `cargo run -p agentengine-game --example dolls -- --check` 
   stands, by up to 75 mm in one tick.
 - **On stairs of 30 degrees it lies stretched out level across the steps for about half a second.** Where people often
   fall on stairs or slopes, leave them lying, or use `stand_up("crouch", 0.8)` as above: it begins on its feet.
+- **A `Walker` waits while its own figure is down.** One on a parent without a `Character` walks on and pulls the
+  figure along as it gets up: put both on one entity, or give the parent a `Character`.
 - 10 falling figures cost about 1.4 ms a step, 30 about 5 ms, and 30 that lie still 0.05 ms, on an Apple M5 Pro.
