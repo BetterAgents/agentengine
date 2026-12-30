@@ -152,6 +152,9 @@ impl<G: Game> Host<G> {
         // The one that is shown tells whether the game lives with its mods.
         #[cfg(feature = "mods")]
         std::mem::swap(&mut next.session.trial, &mut self.session.trial);
+        if let Graphics::Open(painter) = &mut next.graphics {
+            painter.enter(&next.composer.library);
+        }
         std::mem::replace(self, next)
     }
 }

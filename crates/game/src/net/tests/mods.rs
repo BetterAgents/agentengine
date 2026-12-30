@@ -1,8 +1,9 @@
 //! Rooms whose host has mods. Both sides are real sessions with their own files.
 use super::live::{pair, ticket, wait};
 use super::*;
+use crate::host::Host;
 use crate::mods::{Choice, Selection, pack};
-use crate::picture::Pixels;
+use crate::picture::{Pixels, Shot};
 use crate::session::Session;
 use agentengine_core::Table;
 use std::cell::Cell;
@@ -25,6 +26,10 @@ struct Pawn;
 message! { #[derive(Clone, Reflect, Component)] struct Cart { x: i32 } }
 message! { #[derive(Clone, Default, Reflect, PartialEq)] struct Push { dx: i8, choose: bool } }
 
+/// One test has something to see.
+fn scenery(start: &Start) -> World {
+    start.load("main").unwrap_or_else(|_| start.world())
+}
 fn roll(cart: &mut Cart, input: &Push, _: Tick) {
     cart.x += i32::from(input.dx) * pace();
 }
@@ -57,7 +62,7 @@ impl Game for Yard {
         types.add::<Pawn>().add::<Cart>().add::<Owner>();
     }
     fn new(start: &mut Start) -> Result<Self> {
-        let mut world = start.world();
+        let mut world = scenery(start);
         let pawn = world.spawn("pawn");
         world.with(pawn, Pawn).with(pawn, Owner(2)).with(pawn, Transform::default()).with(pawn, Cart { x: 0 });
         Ok(Self { world, chosen: 0 })
@@ -107,7 +112,7 @@ impl Multiplayer for Yard {
     }
     fn replica(start: &mut Start, _: PeerId) -> Result<Self> {
         REPLICAS.set(REPLICAS.get() + 1);
-        Ok(Self { world: start.world(), chosen: 0 })
+        Ok(Self { world: scenery(start), chosen: 0 })
     }
 }
 
@@ -237,6 +242,47 @@ fn a_guest_without_a_surface_function_of_the_host_stays_out() -> Result {
         let fault = refused(&mut host, there.path(), &["lava"])?;
         assert_eq!(fault.cause, "the host plays with other mods: `lava` 1.0.0 has other files");
     }
+    Ok(())
+}
+
+/// The renderer goes along from the menu into the room and back.
+#[test]
+fn the_look_of_a_mod_stays_outside_with_it() -> Result {
+    const SCENE: &str = "\
+[entities.sky]
+sky = { mood = 'studio', glow = 0, shadows = false }
+[entities.eye]
+at = [0, 10, 0]
+transform.rotation = [-90, 0, 0]
+camera.ortho = 4
+[entities.box]
+mesh.box.size = [3, 1, 3]
+material = { color = '#c02020', shader = 'lava' }
+";
+    let colored = |color: &str| {
+        format!("fn surface(at: Point) -> Look {{ var look = plain(at); look.color = vec3f({color}); return look; }}")
+    };
+    let [here, there] = [tempdir()?, tempdir()?];
+    for home in [&here, &there] {
+        fs::create_dir_all(home.path().join("assets/scenes"))?;
+        fs::write(home.path().join("assets/scenes/main.toml"), SCENE)?;
+        fs::create_dir(home.path().join("shaders"))?;
+        fs::write(home.path().join("shaders/lava.wgsl"), colored("0.0, 1.0, 0.0"))?;
+    }
+    install(there.path(), "blue", "1.0.0", &[("shaders/lava.wgsl", colored("0.0, 0.0, 1.0").as_str())])?;
+    // Without the words over it, which tell the guest about its mods.
+    let look = |host: &mut Host<Yard>| host.take(&Shot { bare: true, grain: false, ..Shot::new([64, 64]) });
+    let plain = look(&mut menu(there.path(), &[])?.step(1).host)?;
+
+    let mut host = host(here.path(), &[])?;
+    let mut play = menu(there.path(), &files(&["blue"]))?;
+    let own = look(&mut play.step(1).host)?;
+    assert!(own.mismatches(&plain)? > 0);
+    let Room { host: room, connection: _connection } = pair(&mut host, there.path())?;
+    let before = play.host.exchange(room);
+    assert_eq!(look(&mut play.host)?.mismatches(&plain)?, 0);
+    play.host.exchange(before);
+    assert_eq!(look(&mut play.host)?.mismatches(&own)?, 0);
     Ok(())
 }
 
