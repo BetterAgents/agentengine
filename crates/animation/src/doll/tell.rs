@@ -85,7 +85,7 @@ fn no_way_up(rig: &Rig, hip: usize) -> Option<String> {
     if let (true, Some(clip)) = (lying.is_empty(), others.first()) {
         return Some(format!(
             "no clip to stand up with begins lying. `{}` begins with the trunk {:.0} degrees from upright, so whoever \
-             fell hangs in the air on the way there. fix: add one whose first pose lies on the ground, named \
+             fell is pulled up to there before it plays. fix: add one whose first pose lies on the ground, named \
              `rise_front` or `rise_back`",
             clip.name,
             leans(clip)

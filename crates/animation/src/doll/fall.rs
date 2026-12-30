@@ -256,15 +256,18 @@ mod tests {
     }
 
     #[test]
-    fn only_physical_feet_skip_planting() {
+    fn feet_are_not_planted_from_the_fall_until_it_has_risen() {
         let mut world = World::new();
         let lib = Library::with_mannequin();
         let figure = world.spawn("figure");
         let hip = world.spawn("hip");
         world.with(figure, Animator::playing("mannequin", "idle")).with(figure, Feet::default());
-        for (phase, plant) in
-            [(DollPhase::Held, true), (DollPhase::Falling, false), (DollPhase::Lying, false), (DollPhase::Rising, true)]
-        {
+        for (phase, plant) in [
+            (DollPhase::Held, true),
+            (DollPhase::Falling, false),
+            (DollPhase::Lying, false),
+            (DollPhase::Rising, false),
+        ] {
             world.insert(figure, Doll { phase, limbs: vec![hip], ..Doll::default() });
             let mut asked = false;
             plant_feet(&mut world, &lib, 1. / 60., |_, _, _| {

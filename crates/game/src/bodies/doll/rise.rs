@@ -291,7 +291,6 @@ pub(super) fn stand_all(
         }
         world.insert(entity, doll);
         if result.is_ok_and(|stands| stands) {
-            physics.apart(entity, &[]);
             figures.follow_rise(world, entity);
             sync(world, physics);
         }

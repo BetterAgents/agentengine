@@ -229,6 +229,11 @@ impl Doll {
     }
 }
 
+/// Whether the clip that it stands up with has not ended yet.
+pub(crate) fn rises(world: &World, entity: Entity) -> bool {
+    world.get::<Doll>(entity).is_some_and(|doll| doll.phase == DollPhase::Rising)
+}
+
 pub(crate) fn on_ground(world: &World, entity: Entity) -> bool {
     world.get::<Doll>(entity).is_some_and(|doll| doll.sampled() || doll.physical())
 }

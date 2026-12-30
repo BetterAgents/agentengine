@@ -220,15 +220,14 @@ impl RiseFrame {
             let up = (own.place.basis.transposed() * up).normalized();
             [up.x, up.y, up.z, -space::dot(up, own.place.affine_inverse() * point)]
         }));
-        super::floor::mark(skeleton, &plan.skin, &mut kept, own.place, &clip);
+        let movement = super::floor::mark(skeleton, &plan.skin, &mut kept, own.place, &clip)?;
         let playing = self.player.playing.first_mut()?;
         let waits = playing.once;
         playing.fade = self.fade.max(Tick::DT);
         if waits {
             // The clip waits on its first pose while the limbs come to it. If it moved on under them, all that is
             // still turned would swing its whole movement to another side, however long the fade is.
-            playing.fade = (movement(&Way::new(skeleton, &plan.skin, &kept, &clip), own.place, &clip) / STEP)
-                .clamp(FADE[0], FADE[1]);
+            playing.fade = (movement / STEP).clamp(FADE[0], FADE[1]);
             let speed = self.player.speed.max(0.) * m.states.get(m.find(&self.clip)?)?.speed;
             playing.time = -playing.fade * speed;
             playing.phase = playing.time / duration(&m, &self.clip)?;
@@ -342,23 +341,32 @@ pub(super) fn add(kept: &[[f32; 4]], share: f64, pose: &mut Pose) {
     }
 }
 
-/// The most metres that a fade of one second moves a joint in a tick. A fade of `n` seconds moves it an `n`th of that,
-/// because the pose below it waits.
-pub(super) fn movement(way: &Way, place: Transform3D, clip: &Pose) -> f64 {
-    let at = |tick: f64| {
+/// The most metres that a fade of one second moves a joint in a tick, or `None` if that is more than `limit`. A fade of
+/// `n` seconds moves it an `n`th of that, because the pose below it waits.
+pub(super) fn movement(way: &Way, place: Transform3D, clip: &Pose, limit: f64) -> Option<f64> {
+    let at = |tick: u32| {
         let mut pose = clip.clone();
-        way.go(weight(tick * Tick::DT, 1.), &mut pose);
+        way.go(weight(f64::from(tick) * Tick::DT, 1.), &mut pose);
         pose.places(way.skeleton).into_iter().map(|joint| (place * joint).origin).collect::<Vec<_>>()
     };
     let ticks = (1. / Tick::DT).round() as u32;
+    let middle = ticks / 2;
+    let start = at(middle);
     let mut most = 0_f64;
-    let mut last = at(0.);
-    for tick in 1..=ticks {
-        let now = at(f64::from(tick));
-        most = last.iter().zip(&now).map(|(a, b)| a.distance_to(*b)).fold(most, f64::max);
-        last = now;
+    // From the middle to both ends, because it is fastest there.
+    let halves: [&mut dyn Iterator<Item = u32>; 2] = [&mut (middle + 1..=ticks), &mut (0..middle).rev()];
+    for half in halves {
+        let mut last = start.clone();
+        for tick in half {
+            let now = at(tick);
+            most = last.iter().zip(&now).map(|(a, b)| a.distance_to(*b)).fold(most, f64::max);
+            if most > limit {
+                return None;
+            }
+            last = now;
+        }
     }
-    most
+    Some(most)
 }
 
 impl Library {
@@ -664,7 +672,7 @@ mod tests {
         let kept = differences(&lying, clip).unwrap();
         let place = Transform3D::IDENTITY;
         let skin = Default::default();
-        let most = movement(&Way::new(skeleton, &skin, &kept, clip), place, clip);
+        let most = movement(&Way::new(skeleton, &skin, &kept, clip), place, clip, f64::INFINITY).unwrap();
         for seconds in [0.4, 1.6] {
             let mut worst = 0_f64;
             let mut last = lying.places(skeleton);

@@ -125,29 +125,44 @@ fn detour(kept: &[[f32; 4]], joint: usize) -> f32 {
 
 /// Write down in what is kept how far each part of the limbs goes around, from the body outwards. A detour that would move
 /// a joint faster than the way without it is shorter, or none: rather a hand in the ground for a moment than one that
-/// jumps.
-pub(super) fn mark(skeleton: &Skeleton, skin: &Skin, kept: &mut [[f32; 4]], place: Transform3D, clip: &Pose) {
-    let Some(&ground) = kept.get(clip.bones.len() * ROWS) else { return };
-    let fastest = movement(&Way::new(skeleton, skin, kept, clip), place, clip).max(FAST);
-    for (joint, points) in &skin.limbs {
+/// jumps. Returns the [`movement`] of the whole way.
+pub(super) fn mark(
+    skeleton: &Skeleton,
+    skin: &Skin,
+    kept: &mut [[f32; 4]],
+    place: Transform3D,
+    clip: &Pose,
+) -> Option<f64> {
+    let mut most = movement(&Way::new(skeleton, skin, kept, clip), place, clip, f64::INFINITY)?;
+    let Some(&ground) = kept.get(clip.bones.len() * ROWS) else { return Some(most) };
+    let fastest = most.max(FAST);
+    let shown = |kept: &[[f32; 4]]| {
         let way = Way::new(skeleton, skin, kept, clip);
-        let low = |share| {
+        let at = |i: u32| {
             let mut pose = clip.clone();
-            way.go(share, &mut pose);
-            lowest(points, &pose.places(skeleton), ground)
+            way.go(f64::from(i) / 8., &mut pose);
+            pose.places(skeleton)
         };
-        let ends = [low(1.).min(0.), low(0.).min(0.)];
-        let sinks = (1..8).map(|i| f64::from(i) / 8.).any(|share| low(share) < between(ends, share) - DEEP);
-        if !sinks {
+        (0..=8).map(at).collect::<Vec<_>>()
+    };
+    let mut all = shown(kept);
+    for (joint, points) in &skin.limbs {
+        let low = |i: usize| lowest(points, &all[i], ground);
+        let ends = [low(8).min(0.), low(0).min(0.)];
+        if !(1..8).any(|i| low(i) < between(ends, i as f64 / 8.) - DEEP) {
             continue;
         }
-        for part in [1., 0.75, 0.5, 0.25, 0.] {
+        for part in [1., 0.75, 0.5, 0.25] {
             kept[joint * ROWS][3] = part;
-            if movement(&Way::new(skeleton, skin, kept, clip), place, clip) <= fastest {
+            if let Some(now) = movement(&Way::new(skeleton, skin, kept, clip), place, clip, fastest) {
+                most = now;
+                all = shown(kept);
                 break;
             }
+            kept[joint * ROWS][3] = 0.;
         }
     }
+    Some(most)
 }
 
 fn between([last, clip]: [f32; 2], share: f64) -> f32 {
@@ -237,8 +252,9 @@ mod tests {
                 "the way without the ground leads through it"
             );
             kept.push(ground);
-            let speed =
-                |kept: &[[f32; 4]], size: f64| movement(&Way::new(skeleton, &skin, kept, &clip), sized(size), &clip);
+            let speed = |kept: &[[f32; 4]], size: f64| {
+                movement(&Way::new(skeleton, &skin, kept, &clip), sized(size), &clip, f64::INFINITY).unwrap()
+            };
             // In a large figure the whole way around would be too fast.
             for size in [3., 0.5] {
                 let mut other = kept.clone();

@@ -115,13 +115,24 @@ fn apart(a: &[Vec3], b: &[Vec3]) -> Vec<f64> {
     a.iter().zip(b).map(|(a, b)| a.distance_to(*b)).collect()
 }
 
-/// The figure gets up. No joint sinks further than this below the ground through the origin, or below where it lay and
+/// As the game does it after each step.
+fn plant_feet(scene: &mut Scene, figures: &animation::Library) {
+    let Scene { world, solver, .. } = scene;
+    animation::plant_feet_on(world, figures, Tick::DT, |entity, from, depth| {
+        let hit = solver.ray(from, Vec3::DOWN, depth as f32, &Filter::all().without(entity))?;
+        Some(animation::Floor { point: hit.point, normal: hit.normal, moved: Vec3::ZERO })
+    });
+}
+
+/// The figure gets up, and it has [`Feet`](animation::Feet). No joint sinks further than this below the ground through the origin, or below where it lay and
 /// where the clip has it, and the way to the clip moves none faster than `fast`.
 fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, normal: Vec3, [deep, fast]: [f64; 2]) {
     let deepest = |all: &[Vec3]| all.iter().map(|p| normal.dot(*p)).fold(0., f64::min);
     let before = points(figures, &scene.world, figure);
+    scene.world.insert(figure, animation::Feet::default());
     request_rise(&mut scene.world, figures, figure).unwrap();
     scene.tick(figures);
+    plant_feet(&mut scene, figures);
     assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising);
     let bytes = save(&scene);
     scene.solver.apart(figure, &[]);
@@ -136,8 +147,10 @@ fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, normal: 
     let mut other = scene.reload();
     let (mut rose, mut ticks) = (0, 0);
     while scene.world.has::<Doll>(figure) {
-        scene.tick(figures);
-        other.tick(figures);
+        for scene in [&mut scene, &mut other] {
+            scene.tick(figures);
+            plant_feet(scene, figures);
+        }
         ticks += 1;
         assert_eq!(state_hash(&scene), state_hash(&other), "{ticks}");
         figures.animate_collect(&mut plain, Tick::DT, 0);
@@ -177,9 +190,18 @@ fn figures_come_to_the_clip_over_the_ground_and_not_through_it() {
 
 #[test]
 fn a_clip_that_has_no_floor_lets_a_figure_stand_up() {
-    let figures = figures_with(MODELS[1].1, "floor = false");
-    let (scene, figure) = fallen(&figures, "strike", 2);
-    rise(&figures, scene, figure, Vec3::UP, [0.06, 0.045]);
+    let hips = ["", "floor = false"].map(|more| {
+        let figures = figures_with(MODELS[0].1, more);
+        let (scene, figure) = fallen(&figures, "strike", 2);
+        let mut world = scene.world.clone();
+        world.remove::<Doll>(figure);
+        world.get_mut::<Animator>(figure).unwrap().stand_up("rise_back", 0.);
+        let hips = figures.doll_plan("mannequin", "move").unwrap().limbs[0].bone;
+        let high = points(&figures, &world, figure)[hips].y() - world.global(figure).origin.y();
+        rise(&figures, scene, figure, Vec3::UP, [0.06, 0.045]);
+        high
+    });
+    assert!((hips[0] - hips[1]).abs() > 0.01, "the floor makes no difference: {hips:?}");
 }
 
 #[test]
