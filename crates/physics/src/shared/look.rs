@@ -356,7 +356,7 @@ fn settings(shapes: &mut Shapes) -> Shape {
         unit: f32,
         #[reflect(default)]
         iterations: u32,
-        #[reflect(default)]
+        #[reflect(added)]
         crowd_limit: u32,
     }
     <Physics as Reflect>::describe(shapes)
