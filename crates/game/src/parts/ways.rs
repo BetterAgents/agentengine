@@ -220,6 +220,26 @@ fn a_flat_walker_goes_around_what_stands_between_the_tiles() {
     assert!(way.last().unwrap().distance_to(Vec2::new(2.5, 1.5)) < 0.2, "{:?}", way.last());
 }
 
+#[test]
+fn tile_maps_too_far_from_each_other_leave_a_flat_walker_without_a_way() {
+    let far = "[entities.far]\nat = [9000, 9000]\n[entities.far.tilemap]\nsets = [\"blocks\"]\n\
+               [[entities.far.tilemap.layers]]\ncells.rows = [\"0\"]\n";
+    let (_folder, mut host) = game(&format!("{ROOMS}{far}"));
+    step(&mut host, 100);
+    let told = faults(&host);
+    let about: Vec<_> = told.iter().filter(|text| text.contains("nobody can walk on the tile maps")).collect();
+    assert!(about.len() == 1 && about[0].contains("of `level`, `far` there are 9001 x 9001 cells"), "{told:?}");
+    assert!(place(&mut host, "walker").distance_to(Vec2::new(2.5, 1.5)) < 0.1);
+    let world = world(&mut host);
+    let (walker, far) = (world.find("walker").unwrap(), world.find("far").unwrap());
+    let state = &world.get::<Walker>(walker).unwrap().state;
+    assert!(matches!(state, WalkerState::Stuck(crate::nav::Stuck::NoPath(_))), "{state:?}");
+    // Nearer to each other there is a way again.
+    world.get_mut::<Transform2>(far).unwrap().position = Vec2::new(30., 0.);
+    let (way, _) = walk(&mut host, 600);
+    assert!(way.last().unwrap().distance_to(Vec2::new(9.5, 1.5)) < 0.2, "{:?}", way.last());
+}
+
 /// The nearest that the walker gets to an entity while both move.
 fn nearest(host: &mut Host<Parts>, other: &str, ticks: u32) -> f64 {
     let mut near = f64::INFINITY;

@@ -165,7 +165,9 @@ impl Tilemap {
     /// All cells with a tag in any layer, row by row from the lowest.
     pub fn cells_with(&self, art: &Art, tag: &str) -> Vec<[i32; 2]> {
         let rows = self.runs(art, tag);
-        rows.iter().flat_map(|(y, runs)| runs.iter().flat_map(|(from, to)| (*from..*to).map(|x| [x, *y]))).collect()
+        rows.iter()
+            .flat_map(|(y, runs)| runs.iter().flat_map(|(from, last)| (*from..=*last).map(|x| [x, *y])))
+            .collect()
     }
     /// As few upright rectangles as possible around all tiles with a tag, in units from the entity. For
     /// physics. The same map always gives the same list.
@@ -178,10 +180,10 @@ impl Tilemap {
         // Those that may still grow upwards, from left to right.
         let mut open: Vec<[i32; 4]> = Vec::new();
         for (y, runs) in self.runs(art, tag) {
-            let grows = |b: &[i32; 4]| b[1] + b[3] == y && runs.contains(&(b[0], b[0] + b[2]));
-            let next = runs.iter().map(|(from, to)| {
+            let grows = |b: &[i32; 4]| b[1] + b[3] == y && runs.contains(&(b[0], b[0] + (b[2] - 1)));
+            let next = runs.iter().map(|(from, last)| {
                 let below = open.iter().find(|b| grows(b) && b[0] == *from);
-                below.map_or([*from, y, to - from, 1], |b| [b[0], b[1], b[2], b[3] + 1])
+                below.map_or([*from, y, last - from + 1, 1], |b| [b[0], b[1], b[2], b[3] + 1])
             });
             let next: Vec<_> = next.collect();
             done.extend(open.iter().filter(|b| !grows(b)));
@@ -223,22 +225,24 @@ impl Tilemap {
             let (mut last, mut end) = (first, right);
             // Tiles that go on in one line are one shape, so nobody stumbles where they meet.
             loop {
-                let next = [1, 0, -1].into_iter().map(|up| (last.0 + 1, last.1 + up)).find(|cell| {
+                let beside = |up: i32| Some((last.0.checked_add(1)?, last.1.checked_add(up)?));
+                let next = [1, 0, -1].into_iter().filter_map(beside).find(|cell| {
                     let begins = last.1 as f32 + end - cell.1 as f32;
                     cells.get(cell).is_some_and(|[a, b]| (a - begins).abs() < 1e-3 && (b - a - rise).abs() < 1e-3)
                 });
                 let Some(cell) = next else { break };
                 (last, end) = (cell, cells.remove(&cell).expect("it was found")[1]);
             }
-            let at = |x: i32, y: f32| Vec2::new(x as f32, y) * self.tile_size;
-            let mut corners = vec![at(first.0, first.1 as f32), at(last.0 + 1, last.1 as f32)];
-            corners.extend((end > 0.).then(|| at(last.0 + 1, last.1 as f32 + end)));
-            corners.extend((left > 0.).then(|| at(first.0, first.1 as f32 + left)));
+            let at = |x: i64, y: f32| Vec2::new(x as f32, y) * self.tile_size;
+            let (from, to) = (i64::from(first.0), i64::from(last.0) + 1);
+            let mut corners = vec![at(from, first.1 as f32), at(to, last.1 as f32)];
+            corners.extend((end > 0.).then(|| at(to, last.1 as f32 + end)));
+            corners.extend((left > 0.).then(|| at(from, first.1 as f32 + left)));
             found.push(corners);
         }
         found
     }
-    /// From and to in each row, sorted and apart from each other.
+    /// The first and the last cell of each run in each row, sorted and apart from each other.
     fn runs(&self, art: &Art, tag: &str) -> BTreeMap<i32, Vec<(i32, i32)>> {
         let tagged = Tagged::new(self, art, tag);
         let mut rows: BTreeMap<i32, Vec<(i32, i32)>> = BTreeMap::new();
@@ -254,8 +258,8 @@ impl Tilemap {
                     let (from, count) = (cx * SIDE + from as i32, count as i32);
                     let runs = rows.entry(cy * SIDE + row).or_default();
                     match runs.last_mut() {
-                        Some((_, to)) if *to == from => *to += count,
-                        _ => runs.push((from, from + count)),
+                        Some((_, last)) if *last == from - 1 => *last += count,
+                        _ => runs.push((from, from + (count - 1))),
                     }
                 }
             }
@@ -352,7 +356,9 @@ impl<'a> Tiles<'a> {
         }
     }
     pub fn at(&self, x: i32, y: i32) -> Code {
-        self.resolve(self.cells.code(x, y), [x, y], |dx, dy| self.cells.code(x + dx, y + dy))
+        // Behind the last number is nothing.
+        let near = |dx: i32, dy: i32| Some(self.cells.code(x.checked_add(dx)?, y.checked_add(dy)?));
+        self.resolve(self.cells.code(x, y), [x, y], |dx, dy| near(dx, dy).unwrap_or(0))
     }
     /// All cells of a chunk.
     pub fn chunk(&self, (cy, cx): ChunkPlace) -> Vec<Code> {
@@ -430,6 +436,8 @@ impl<'a> Tagged<'a> {
         let across = |bit: usize| (0..COUNT).fold(0_u32, |bits, row| bits | (own[row] >> bit & 1) << row);
         let (left, right) = (column(cx - 1, COUNT - 1), column(cx + 1, 0));
         let (x0, y0) = (cx * SIDE, cy * SIDE);
+        // The far side of the last cell of all has no number.
+        let far = |low: i32, count: i32| low.saturating_add(count);
         let mut edges = Vec::new();
         let mut runs = |mut bits: u32, edge: &dyn Fn(i32, i32) -> [[i32; 2]; 2]| {
             while bits != 0 {
@@ -443,13 +451,13 @@ impl<'a> Tagged<'a> {
             let at = i as i32;
             let up = if i + 1 < COUNT { own[i + 1] } else { above };
             let down = if i > 0 { own[i - 1] } else { below };
-            runs(own[i] & !up, &|a, b| [[x0 + b, y0 + at + 1], [x0 + a, y0 + at + 1]]);
-            runs(own[i] & !down, &|a, b| [[x0 + a, y0 + at], [x0 + b, y0 + at]]);
+            runs(own[i] & !up, &|a, b| [[far(x0, b), far(y0, at + 1)], [x0 + a, far(y0, at + 1)]]);
+            runs(own[i] & !down, &|a, b| [[x0 + a, y0 + at], [far(x0, b), y0 + at]]);
             let here = across(i);
             let before = if i > 0 { across(i - 1) } else { left };
             let after = if i + 1 < COUNT { across(i + 1) } else { right };
-            runs(here & !before, &|a, b| [[x0 + at, y0 + b], [x0 + at, y0 + a]]);
-            runs(here & !after, &|a, b| [[x0 + at + 1, y0 + a], [x0 + at + 1, y0 + b]]);
+            runs(here & !before, &|a, b| [[x0 + at, far(y0, b)], [x0 + at, y0 + a]]);
+            runs(here & !after, &|a, b| [[far(x0, at + 1), y0 + a], [far(x0, at + 1), far(y0, b)]]);
         }
         edges
     }
@@ -540,6 +548,12 @@ mod tests {
         let long = slopes("ab\nba");
         assert_eq!(long.len(), 3);
         assert!(long.contains(&vec![point(0., 1.), point(2., 1.), point(2., 2.)]), "{long:?}");
+        // Behind the last number is no next one.
+        let mut far = Tilemap::new("ground.png");
+        for at in [i32::MIN, i32::MAX] {
+            far.set(0, [at, at], 1);
+        }
+        assert_eq!(far.slopes(&art).len(), 2);
     }
 
     #[test]
@@ -565,6 +579,30 @@ mod tests {
         };
         let map = Tilemap { layers: vec![layer(-2_000_000_000), layer(2_000_000_000)], ..Tilemap::default() };
         assert_eq!(map.bounds(), Some([-2_000_000_000, 0, i32::MAX, 1]));
+    }
+
+    #[test]
+    fn tiles_at_both_ends_of_the_numbers_are_solid() {
+        const LAST: i32 = i32::MAX;
+        let art = art();
+        let mut map = Tilemap::new("ground.png");
+        for at in [i32::MIN, LAST - 1] {
+            map.fill(0, [at, at, 2, 2], "grass");
+        }
+        let low = i32::MIN;
+        assert_eq!(map.blocks(&art, "solid"), [[low, low, 2, 2], [LAST - 1, LAST - 1, 2, 2]]);
+        assert_eq!(map.rects(&art, "solid").len(), 2);
+        let corners = [[LAST - 1, LAST - 1], [LAST, LAST - 1], [LAST - 1, LAST], [LAST, LAST]];
+        assert_eq!(map.cells_with(&art, "solid")[4..], corners);
+        assert!(corners.iter().all(|cell| map.is_tagged(&art, *cell, "solid")));
+        // One by one a tile is the same as with its chunk, and nothing is beside the last one.
+        let tiles = Tiles::new(&map, &map.layers[0], &art);
+        for [x, y] in corners.into_iter().chain([[low, low]]) {
+            let (chunk, within) = place_of(x, y);
+            assert_eq!(tiles.at(x, y), tiles.chunk(chunk)[within]);
+        }
+        let tagged = Tagged::new(&map, &art, "solid");
+        assert_eq!(tagged.border(place_of(LAST, LAST).0).len(), 4);
     }
     #[test]
     fn tiles_that_do_not_exist() {

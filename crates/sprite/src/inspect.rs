@@ -252,7 +252,9 @@ impl<'a> Lookup<'a> {
                     if let (Some([x, y, w, h]), Some(extra)) = (own.cells.bounds(), self.found.extra(place)) {
                         let [left, top] = [extra.colors[0], extra.colors[1]].map(i32::from_le_bytes);
                         let (cell_x, cell_y) = (item.x / f64::from(extra.a[0]), item.y / f64::from(extra.a[1]));
-                        let corner = item.corner + cell_x * f64::from(x - left) + cell_y * f64::from(top - y - h);
+                        // Far cells are farther from each other than an `i32` can say.
+                        let down = f64::from(top) - f64::from(y) - f64::from(h);
+                        let corner = item.corner + cell_x * f64::from(x - left) + cell_y * down;
                         rect = around(corner, cell_x * f64::from(w), cell_y * f64::from(h));
                     }
                 }
@@ -312,7 +314,9 @@ impl<'a> Lookup<'a> {
         let extra = self.found.extra(place)?;
         let (x, y) = (at.x * extra.a[0], at.y * extra.a[1]);
         let [left, top] = [extra.colors[0], extra.colors[1]].map(i32::from_le_bytes);
-        Some(([left + x as i32, top - 1 - y as i32], Vec2::new(x.fract(), y.fract())))
+        let whole = |cell: i64| cell.clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        let cell = [whole(i64::from(left) + x as i64), whole(i64::from(top) - 1 - y as i64)];
+        Some((cell, Vec2::new(x.fract(), y.fract())))
     }
 
     /// How much an item covers at a pixel, from 0 to 1.
@@ -498,6 +502,26 @@ mod tests {
         assert_eq!(picked[1].to_string(), "ground: tilemap layer 0, cell 2,-2 is 1");
         assert_eq!((picked.len(), picked[0].name.as_str()), (2, "bird"));
         assert!(pick(&shot, Vec2::new(135., 65.)).is_empty());
+    }
+
+    #[test]
+    fn rows_without_tiles_are_not_gone_through() {
+        let (mut world, art) = stage();
+        let ground = world.spawn("ground");
+        let mut map = Tilemap::new("ground.png");
+        map.layers[0].by_y = true;
+        map.set(0, [0, 0], 1);
+        map.set(0, [0, 1_000_000_000], 1);
+        world.with(ground, at(0., 0.)).with(ground, map);
+        world.get_mut::<Camera2>(world.find("eye").unwrap()).unwrap().height = 4e9;
+        let shot = Shot::new(&world, &art, [200, 100]);
+        let found = gather(&shot, shot.look(), false, &Pool::default());
+        assert_eq!(found.order.len(), 2 * crate::cells::SIDE as usize);
+        // A map from the first to the last number is one thing.
+        let map = world.get_mut::<Tilemap>(ground).unwrap();
+        map.set(0, [0, i32::MIN], 1);
+        map.set(0, [0, i32::MAX], 1);
+        assert_eq!(inspect(&Shot::new(&world, &art, [200, 100])).len(), 1);
     }
 
     #[test]

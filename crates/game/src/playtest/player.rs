@@ -249,7 +249,8 @@ pub fn bounds(world: &World) -> Option<Aabb> {
         }
         if let Some(map) = world.get::<Tilemap>(entity) {
             let place = agentengine_sprite::global2(world, entity);
-            let cells = map.bounds().into_iter().flat_map(|[x, y, w, h]| [[x, y], [x + w, y + h]]);
+            let cells =
+                map.bounds().into_iter().flat_map(|[x, y, w, h]| [[x, y], [x.saturating_add(w), y.saturating_add(h)]]);
             for at in cells.map(|cell| place * map.cell_rect(cell).get_center()) {
                 take(Vec3::new(at.x, at.y, 0.));
             }
