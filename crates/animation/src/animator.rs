@@ -715,7 +715,10 @@ impl Slot<'_> {
             let Some(state) = machine.find(&playing.state).map(|state| &machine.states[state]) else { continue };
             if let Some(matched) = &state.matching {
                 let events = (i + 1 == count).then_some(&mut *told);
-                matching::step(machine, matched, playing, given, time, events, recorded.get_or_insert_default());
+                // What fades out no longer moves the body that carries the figure.
+                let mut left = Travel::default();
+                let travel = if time.body && i + 1 != count { &mut left } else { recorded.get_or_insert_default() };
+                matching::step(machine, matched, playing, given, time, events, travel);
                 continue;
             }
             let target = playing.target(machine, state, given);

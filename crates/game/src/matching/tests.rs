@@ -1,6 +1,7 @@
 //! Figures on real characters that walk from recordings made of the clips of the mannequin.
 use crate::prelude::*;
 use agentengine_animation::{Feet, Wish};
+use agentengine_core::math::real;
 use std::path::Path;
 
 /// Somebody who walks as the last command says, in metres per second.
@@ -469,6 +470,44 @@ fn a_recording_that_leads_turns_the_character_above_its_figure() {
         play.game_mut().world.get_mut::<Animator>(figure).unwrap().play("going", 0.2);
         play.step(120);
         assert!(off(&play, Vec3::RIGHT).into_iter().all(|off| off < 2.), "{body}: {:?}", off(&play, Vec3::RIGHT));
+    }
+}
+
+#[test]
+fn a_recording_that_fades_out_moves_and_turns_nobody() {
+    let graph = "start = 'move'\n[states.move]\nmatch = 'steps'\nlead = 'clip'\n\
+                 [states.other]\nmatch = 'steps'\nlead = 'clip'\n[states.going]\nclip = 'run'\n";
+    let [plain, placed] = children();
+    for body in [plain, placed, HERO.to_owned()] {
+        let (_folder, mut play) = with_graph(graph, &[GROUND, &body]);
+        let figure = figure(&play);
+        // Where the figure is on its character, and the angle between both in degrees.
+        let off = |play: &Play<Street>| {
+            let world = &play.game().world;
+            let own = world.global(hero(play).0).affine_inverse() * world.global(figure);
+            let front = own.basis * Vec3::FORWARD;
+            (own.origin.length(), real::atan2(front.x(), -front.z()).to_degrees().abs())
+        };
+        play.send(Vec3::RIGHT * 1.3).step(120);
+        // The fastest tick in a fade and outside of one, in metres per second.
+        let mut fastest = [0_f64, 1.3];
+        for change in 0..10 {
+            if change == 4 {
+                play.send(Vec3::BACK * 1.3).step(10);
+            }
+            let state = ["going", "move", "other", "move"][change % 4];
+            play.game_mut().world.get_mut::<Animator>(figure).unwrap().play(state, 0.2);
+            for _ in 0..40 {
+                let from = hero(&play).1;
+                play.step(1);
+                let fades = play.game().world.get::<Animator>(figure).unwrap().playing.len() > 1;
+                let speed = &mut fastest[usize::from(!fades)];
+                *speed = speed.max(level(from, hero(&play).1) * 60.);
+                let (place, turn) = off(&play);
+                assert!(place < 0.001 && turn < 0.1, "{body}: {place} m and {turn} degrees off after change {change}");
+            }
+        }
+        assert!(fastest[0] < fastest[1] * 1.05, "{body}: {fastest:?} m/s");
     }
 }
 
