@@ -300,7 +300,8 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 - A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
   after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
 - The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
-  Which foot is in front can differ.
+  Which foot is in front can differ. If a change comes late, the figure fades from now on into the state where it is by
+  then.
 - The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and
   jumps at once. Its layers, and states that depend on what only the host knows, come after a round trip. To show a wave
   at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it, unless the

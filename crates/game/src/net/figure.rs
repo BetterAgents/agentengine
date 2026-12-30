@@ -329,12 +329,14 @@ impl Follower {
         let reached = self.alone.back().is_some_and(|(state, _)| *state == animator.state);
         let given = !reached && before.as_ref().is_some_and(|before| before.body.state == animator.state);
         let seen = own.is_some() && !given && self.alone.iter().any(|(state, _)| *state == body.state);
+        // Who sees the figure for the first time has no pose from which it could go over.
+        let fades = before.is_some() && !animator.playing.is_empty();
         if !seen && begins(body, "", top(animator, "")) {
-            begin(library, animator, "", body, shown);
+            begin(library, animator, "", body, shown, fades);
         }
         for (name, slot) in &frame.state.layers {
             if begins(slot, name, top(animator, name)) {
-                begin(library, animator, name, slot, shown);
+                begin(library, animator, name, slot, shown, fades);
             }
         }
         for (name, slot) in before.iter().flat_map(|before| &before.layers) {
@@ -359,8 +361,8 @@ fn last<'a>(animator: &'a mut Animator, layer: &str) -> Option<&'a mut Playing> 
     if layer.is_empty() { animator.playing.last_mut() } else { animator.layers.get_mut(layer)?.playing.last_mut() }
 }
 
-/// Begin a state as the host did, in the middle if that was some time ago.
-fn begin(library: &Library, animator: &mut Animator, layer: &str, slot: &Slot, shown: u64) {
+/// Begin a state as the host did, in the middle if that was some time ago. If it `fades`, it does so from now on.
+fn begin(library: &Library, animator: &mut Animator, layer: &str, slot: &Slot, shown: u64, fades: bool) {
     // The host knows who lies on the ground.
     animator.down = false;
     if layer.is_empty() {
@@ -374,16 +376,30 @@ fn begin(library: &Library, animator: &mut Animator, layer: &str, slot: &Slot, s
     }
     // This update adds one tick.
     let late = shown.saturating_sub(slot.began + 1);
-    if late > 0 {
-        let mut world = World::new();
-        let copy = world.spawn_unnamed();
-        world.insert(copy, animator.clone());
-        let led = Led { figures: &BTreeSet::from([copy]), leaves: &|_, _, _, _| false, wishes: &BTreeMap::new() };
-        animate_led(&mut world, &library.figures(), late as f64 * Tick::DT, 0, led);
-        let caught = world.get_mut::<Animator>(copy).and_then(|copy| last(copy, layer).cloned());
-        if let Some((playing, caught)) = last(animator, layer).zip(caught.filter(|caught| caught.state == slot.state)) {
-            *playing = caught;
-        }
+    if late == 0 {
+        return;
+    }
+    let mut world = World::new();
+    let copy = world.spawn_unnamed();
+    world.insert(copy, animator.clone());
+    let figures = BTreeSet::from([copy]);
+    let mut after = |ticks: u64| {
+        let led = Led { figures: &figures, leaves: &|_, _, _, _| false, wishes: &BTreeMap::new() };
+        animate_led(&mut world, &library.figures(), ticks as f64 * Tick::DT, 0, led);
+        let caught = world.get::<Animator>(copy).and_then(|copy| top(copy, layer).1.cloned());
+        caught.filter(|caught| caught.state == slot.state)
+    };
+    // From a walk to a run the feet go on from where they are seen, and a recording is chosen by the pose. The delay is
+    // in what is seen already, so these have nothing to catch up with.
+    let goes_on = fades && after(0).is_some_and(|first| first.phase != 0. || !first.cuts.is_empty());
+    let caught = if goes_on { None } else { after(late) };
+    let Some(playing) = last(animator, layer) else { return };
+    let fade = if playing.fade > 0. { playing.fade } else { FADE };
+    if let Some(caught) = caught {
+        *playing = caught;
+    }
+    if fades {
+        (playing.seconds, playing.weight, playing.fade) = (0., 0., fade);
     }
 }
 
