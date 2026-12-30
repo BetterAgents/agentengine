@@ -85,6 +85,7 @@ fn beside(left: &[f32], thing: Transform3D, half: f32, behind: f32) -> f32 {
 
 #[test]
 fn a_lit_plane_has_one_brightness() -> Result<()> {
+    agentengine_testkit::at_night!();
     for (soft, size) in [(false, 2048), (true, 1024), (true, 4096)] {
         let mut stage = Stage::new(soft, size)?;
         for slope in [0., 3.] {

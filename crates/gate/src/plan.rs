@@ -12,6 +12,9 @@ const HEAVY: [&str; 3] = ["agentengine-cli", "kits", "recipes"];
 /// each other set of packages with other features.
 const HUB: &str = "agentengine-game";
 
+/// Their tests take minutes on a software card, below the crate `game`.
+const DRAW: [&str; 4] = ["agentengine-gpu", "agentengine-particles", "agentengine-render", "agentengine-sprite"];
+
 /// What GitHub runs. A change of it tries everything.
 const CHECKS: &str = ".github/workflows/ci.yml";
 
@@ -208,12 +211,24 @@ impl Plan {
         }
         let tests = || self.tests.iter().map(String::as_str).filter(|_| again);
         let light = |above| tests().filter(move |n| !HEAVY.contains(n) && self.above.contains(*n) == above);
+        // One selection of packages for all parts of `game`, or cargo builds the engine with other features. `uses` has
+        // what is not in the one large program of `game`.
+        let above = packages(light(true));
+        let part = |targets: &str| if above.is_empty() { String::new() } else { format!("{above} {targets}") };
+        let uses = [part("--bins --examples --test *"), part("--doc")].join("\n").trim().to_owned();
+        let (mut draw, low): (BTreeSet<_>, BTreeSet<_>) = light(false).partition(|name| DRAW.contains(name));
+        if draw.contains("agentengine-render") {
+            // Without it the libraries of others get other features, and the kept ones are of no use.
+            draw.insert("agentengine-gpu");
+        }
         // The tests of `cli` read the sources of the engine, so any code can break them, and they take 3 minutes.
         let cli = if self.code && again { "-p agentengine-cli" } else { "" };
         let heavy = |name: &&str| main && self.everything || self.tests.contains(*name);
         let mut jobs = vec![
-            ("game", packages(light(true)), String::new()),
-            ("crates", packages(light(false)), String::new()),
+            ("game", part("--lib"), String::new()),
+            ("uses", uses, String::new()),
+            ("draw", packages(draw.into_iter()), String::new()),
+            ("crates", packages(low.into_iter()), String::new()),
             (
                 "docs",
                 if self.docs.is_empty() || !again {
@@ -226,9 +241,10 @@ impl Plan {
             ("cli", cli.to_owned(), String::new()),
             ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
         ];
-        if jobs[4].1.is_empty() && !self.pieces.is_empty() && again {
+        let kits = jobs.len() - 1;
+        if jobs[kits].1.is_empty() && !self.pieces.is_empty() && again {
             let pieces: String = self.pieces.iter().map(|piece| format!(" pieces::{piece}")).collect();
-            jobs[4] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
+            jobs[kits] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
         }
         jobs.retain(|(_, packages, _)| !packages.is_empty());
         let linux: Vec<Value> = jobs
@@ -292,7 +308,8 @@ mod tests {
             ("agentengine-turns", "crates/turns", &[]),
             ("agentengine-video", "crates/video", &[]),
             ("agentengine-physics", "crates/physics", &["agentengine-core"]),
-            ("agentengine-game", "crates/game", &["agentengine-core", "agentengine-physics"]),
+            ("agentengine-render", "crates/render", &["agentengine-core"]),
+            ("agentengine-game", "crates/game", &["agentengine-core", "agentengine-physics", "agentengine-render"]),
             ("agentengine-cli", "crates/cli", &["agentengine-core", "agentengine-turns"]),
             ("agentengine-gate", "crates/gate", &["agentengine-core", "agentengine-turns"]),
             ("kits", "kits", &["agentengine-game"]),
@@ -371,11 +388,12 @@ mod tests {
             ("docs/Interface.md", "docs", ""),
             ("crates/cli/src/main.rs", "cli", ""),
             ("kits/move/car/src/car.rs", "cli kits", ""),
-            ("crates/physics/src/lib.rs", "game crates cli", ""),
-            ("crates/game/src/lib.rs", "game cli", ""),
-            ("crates/video/Cargo.toml", "game crates cli", "game crates cli kits"),
-            ("Cargo.lock", "game crates cli", "game crates cli kits"),
-            (CHECKS, "game crates cli kits", "game crates cli kits"),
+            ("crates/physics/src/lib.rs", "game uses crates cli", ""),
+            ("crates/game/src/lib.rs", "game uses cli", ""),
+            ("crates/render/src/lib.rs", "game uses draw cli", ""),
+            ("crates/video/Cargo.toml", "game uses draw crates cli", "game uses draw crates cli kits"),
+            ("Cargo.lock", "game uses draw crates cli", "game uses draw crates cli kits"),
+            (CHECKS, "game uses draw crates cli kits", "game uses draw crates cli kits"),
         ] {
             assert_eq!((&*parts(&jobs(file, false)), &*parts(&jobs(file, true))), (branch, main), "{file}");
         }

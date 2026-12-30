@@ -65,6 +65,7 @@ fn none_missed(missed: &[usize], of: usize) {
 
 #[test]
 fn a_mesh_stays_visible_while_its_compact_copy_replaces_it() -> Result<()> {
+    agentengine_testkit::at_night!();
     let Some(gpu) = device()? else { return Ok(()) };
     let view = view();
     let mut scene = Scene::new();
@@ -89,6 +90,7 @@ fn a_mesh_stays_visible_while_its_compact_copy_replaces_it() -> Result<()> {
 
 #[test]
 fn a_second_view_in_the_recording_sees_the_mesh_that_the_first_builds() -> Result<()> {
+    agentengine_testkit::at_night!();
     let Some(gpu) = device()? else { return Ok(()) };
     let view = view();
     let mut scene = Scene::new();
@@ -125,6 +127,7 @@ fn crowd(z: f32) -> Result<(Scene, Mesh)> {
 
 #[test]
 fn the_next_picture_sees_meshes_that_the_card_still_builds() -> Result<()> {
+    agentengine_testkit::at_night!();
     let Some(gpu) = device()? else { return Ok(()) };
     let view = view();
     let mut stage = stage(&gpu, &crowd(0.)?.0, &view)?;
@@ -157,6 +160,7 @@ fn the_next_picture_sees_meshes_that_the_card_still_builds() -> Result<()> {
 // One pause for all cases. Each has its own meshes, because rays bring back those that they use.
 #[test]
 fn rays_still_hit_every_mesh_after_a_pause_without_pictures() -> Result<()> {
+    agentengine_testkit::at_night!();
     let Some(gpu) = device()? else { return Ok(()) };
     let view = view();
     // The smallest meshes stay within reach on their own.

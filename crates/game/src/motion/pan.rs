@@ -191,6 +191,7 @@ fn measure(tile: u32, pictures: &[Pixels], reference: &[Pixels]) -> Error {
 
 #[test]
 fn fast_cutouts_only_change_the_subpixel_mask() -> Result<()> {
+    agentengine_testkit::at_night!();
     let (_root, mut host) = board()?;
     let world = &mut host.session.state.game.world;
     let sky = world.find("sky").unwrap();
@@ -229,6 +230,7 @@ fn fast_cutouts_only_change_the_subpixel_mask() -> Result<()> {
 
 #[test]
 fn the_edges_of_leaves_crawl_less_during_a_slow_pan() -> Result<()> {
+    agentengine_testkit::at_night!();
     let (_root, mut host) = board()?;
     let mut pan = |how, scale| (0..STEPS).map(|i| frame(&mut host, how, scale, i)).collect::<Result<Vec<_>>>();
     let reference = pan(Smoothing::None, 4)?;

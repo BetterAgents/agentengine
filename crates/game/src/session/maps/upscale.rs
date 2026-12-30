@@ -11,6 +11,7 @@ fn base(height: u32) -> String {
 
 #[test]
 fn a_window_can_grow_and_shrink_without_compiling_the_map_again() -> Result {
+    agentengine_testkit::at_night!();
     let root = files();
     write(root.path(), "scenes/base.toml", &base(90));
     // The cell also brings the first mist.
@@ -35,6 +36,7 @@ fn a_window_can_grow_and_shrink_without_compiling_the_map_again() -> Result {
 
 #[test]
 fn a_method_that_is_not_there_gives_the_window_its_samples_back() -> Result {
+    agentengine_testkit::at_night!();
     let root = files();
     // More than four times as large is too much where MetalFX runs, and elsewhere it is not there.
     write(root.path(), "scenes/base.toml", &base(40));

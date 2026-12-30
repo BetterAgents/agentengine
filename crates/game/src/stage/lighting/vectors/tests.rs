@@ -202,6 +202,7 @@ impl Game for Field {
 
 #[test]
 fn a_streamed_cell_can_switch_between_motion_and_play_after_loading() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir().unwrap();
     let put = |file: &str, data: &str| {
         let path = root.path().join("assets").join(file);

@@ -622,6 +622,7 @@ fn afresh(gpu: &Gpu, scene: &Scene, view: &View) -> Result<ProbeReport> {
 
 #[test]
 fn a_window_traces_only_what_can_see_a_moving_mesh_and_all_else_starts_afresh() -> Result<()> {
+    agentengine_testkit::at_night!();
     let Some(gpu) = hardware()? else { return Ok(()) };
     for window in [false, true] {
         let Room { mut scene, mut view, door, paint, .. } = room()?;
@@ -769,6 +770,7 @@ fn one_light_serves_every_view_until_the_map_or_the_setting_changes() -> Result<
 
 #[test]
 fn bounces_of_many_points_take_every_other_ray_and_stay_near_the_drawn_bake() -> Result<()> {
+    agentengine_testkit::at_night!();
     let Some(gpu) = hardware()? else { return Ok(()) };
     let Room { mut scene, mut view, door, .. } = room()?;
     // 432 points. The fewer rays start at 257.

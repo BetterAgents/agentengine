@@ -2587,6 +2587,7 @@ mod tests {
 
     #[test]
     fn settled_and_live_views_are_separate_and_keep_native_text() -> Result<()> {
+        agentengine_testkit::at_night!();
         use crate::Upscale;
         let mut game = host("boxes");
         game.session.state.game.page = "ruler".into();

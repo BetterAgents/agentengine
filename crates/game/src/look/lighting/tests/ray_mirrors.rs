@@ -96,6 +96,7 @@ impl Game for Plate {
 
 #[test]
 fn wet_pixels_can_ask_for_a_ray_and_a_missing_device_keeps_the_picture() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("assets"))?;
     let mut host = Host::<Plate>::new(Session::new(1, None, root.path().into())?);

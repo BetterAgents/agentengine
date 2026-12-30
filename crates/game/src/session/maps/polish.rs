@@ -31,6 +31,7 @@ material = { color = "#596374", roughness = 0.53, mapping = "world", wet = 0.94,
 
 #[test]
 fn a_wet_polished_floor_can_arrive_in_a_loaded_map() -> Result {
+    agentengine_testkit::at_night!();
     let root = files();
     write(root.path(), "scenes/base.toml", HALL);
     write(root.path(), ROW, FLOOR);

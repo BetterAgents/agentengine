@@ -69,6 +69,7 @@ fn pond(text: &str) -> Play<Pond> {
 
 #[test]
 fn a_dry_post_and_a_weak_lamp_get_notes_and_edits_in_their_own_tables() {
+    agentengine_testkit::at_night!();
     let mut play = pond(POND);
     let judge = |play: &mut Play<Pond>| {
         let report = play
@@ -135,6 +136,7 @@ movable = {}
 
 #[test]
 fn a_style_explains_itself_without_changing_the_state() {
+    agentengine_testkit::at_night!();
     let mut play = pond(&POND.replace("sky.mood", "sky.style = \"naturalistic\"\nsky.mood"));
     let before = play.host.session.hash();
     let settings = play.host.appearance_verb(&json!({})).unwrap();
@@ -162,6 +164,7 @@ fn a_style_explains_itself_without_changing_the_state() {
 
 #[test]
 fn appearance_follows_a_lone_camera_and_a_sky_supplied_by_the_game() {
+    agentengine_testkit::at_night!();
     let bare =
         POND.replace("[entities.morning]\nsky.mood = \"day\"", "").replace("camera = {}", "camera.autofocus = true");
     let lens = pond(&bare).host.appearance_verb(&json!({})).unwrap();

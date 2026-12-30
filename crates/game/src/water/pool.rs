@@ -733,6 +733,7 @@ fn a_water_sheet_follows_the_channel_on_it_or_its_parent_after_loading() {
 
 #[test]
 fn a_scatter_and_its_parent_can_leave_the_mirror_without_losing_their_main_view() {
+    agentengine_testkit::at_night!();
     use agentengine_land::{Landform, Plant, Scatter, Terrain};
     let folder = tempfile::tempdir().unwrap();
     let (mut host, sheet) = pool(folder.path());
