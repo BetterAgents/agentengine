@@ -116,8 +116,15 @@ impl Way<'_> {
     fn ask<R>(&self, fits: &dyn Fn(ColliderHandle, &Solid) -> bool, ask: impl FnOnce(QueryPipeline) -> R) -> R {
         let State { bodies, colliders, broad, narrow, .. } = self.state;
         let query = QueryFilter::new().exclude_sensors().exclude_rigid_body(self.body).groups(self.groups);
-        // Somebody in a crowd goes through all others in it.
-        let fits = &|handle: ColliderHandle, solid: &Solid| !(self.crowded && is_crowded(solid)) && fits(handle, solid);
+        // Somebody in a crowd goes through all others in it. No other character sees that one either: a cast that begins
+        // deep in something takes long.
+        let passes = |solid: &Solid| {
+            let crowded = (self.crowded, is_crowded(solid));
+            crowded == (true, true)
+                || (crowded != (false, false) && self.state.walks(solid))
+                || self.state.is_spare(solid)
+        };
+        let fits = &|handle: ColliderHandle, solid: &Solid| !passes(solid) && fits(handle, solid);
         ask(broad.as_query_pipeline(narrow.query_dispatcher(), bodies, colliders, query.predicate(&fits)))
     }
 

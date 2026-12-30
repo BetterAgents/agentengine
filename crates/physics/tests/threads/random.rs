@@ -244,6 +244,39 @@ mod space {
         all_the_same(1..25, STEPS, heap, act);
     }
 
+    /// Now and then many come to one point, among fixed ones that are there already, and some things change as always.
+    fn gather(scene: &mut Space, random: &mut Random, step: usize) {
+        act(scene, random, step);
+        if step % 8 == 1 {
+            let place = near(random, 4.) + Vec3::UP * 6.;
+            let spread = random.unit() * 0.6;
+            for number in 0..70 {
+                let one = *random.pick(&scene.all).unwrap();
+                if !scene.world.contains(one) {
+                    continue;
+                }
+                scene.world.get_mut::<Transform>(one).unwrap().position = place + near(random, spread);
+                if number < 25 {
+                    scene.world.get_mut::<Collider>(one).unwrap().shape = Shape::Box { size: Vec3::ONE };
+                    scene.world.get_mut::<Body>(one).unwrap().kind = kind(random);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn those_who_come_to_one_place_in_space_are_the_same_with_any_number_of_threads() {
+        all_the_same(1..13, STEPS, heap, gather);
+        let mut scene = heap(&mut Random::new(1));
+        let mut most = 0;
+        for step in 0..20 {
+            gather(&mut scene, &mut Random::new(step as u64), step);
+            scene.step();
+            most = most.max(scene.physics.crowded());
+        }
+        assert!(most > 20, "only {most} were crowded");
+    }
+
     /// Small stacks that come to rest and fall asleep, many in the same step. Rapier collects them from several threads.
     fn stacks(random: &mut Random) -> Space {
         let (mut world, mut all) = (World::new(), Vec::new());
@@ -457,6 +490,38 @@ mod flat {
     #[test]
     fn random_scenes_in_the_plane_are_the_same_with_any_number_of_threads() {
         all_the_same(1..25, STEPS, wall, act);
+    }
+
+    /// Now and then many come to one point.
+    fn gather(scene: &mut Flat, random: &mut Random, step: usize) {
+        act(scene, random, step);
+        if step % 8 == 1 {
+            let place = near(random, 4.) + Vec2::new(0., 6.);
+            let spread = random.unit() * 0.6;
+            for number in 0..70 {
+                let one = *random.pick(&scene.all).unwrap();
+                if scene.world.contains(one) {
+                    scene.world.get_mut::<Transform2>(one).unwrap().position = place + near(random, spread);
+                    if number < 25 {
+                        scene.world.get_mut::<Collider2>(one).unwrap().shape = Shape2::Box { size: Vec2::new(1., 1.) };
+                        scene.world.get_mut::<Body2>(one).unwrap().kind = kind(random);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn those_who_come_to_one_place_in_the_plane_are_the_same_with_any_number_of_threads() {
+        all_the_same(1..13, STEPS, wall, gather);
+        let mut scene = wall(&mut Random::new(1));
+        let mut most = 0;
+        for step in 0..20 {
+            gather(&mut scene, &mut Random::new(step as u64), step);
+            scene.step();
+            most = most.max(scene.physics.crowded());
+        }
+        assert!(most > 20, "only {most} were crowded");
     }
 
     #[test]

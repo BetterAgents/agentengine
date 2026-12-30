@@ -1,10 +1,11 @@
 //! Takes over what the game has changed in the world: compares each entity with how it was last
 //! seen. Nothing here may depend on more than the two, so that a loaded save goes on in the same way.
-use super::crowd::notices;
+use super::crowd::{is_crowded, notices, renew};
 use super::dim::*;
 use super::events::is_limb;
 use super::physics::{Link, Outfit, Physics, State};
 use super::shape::{build, is_near, scaled};
+use super::spare::leaves_ground;
 use super::{Body, Character, Collider, Joint, PreparedColliders, Shape};
 use crate::common::BodyKind;
 use agentengine_reflect::{Reflect, StateHash};
@@ -123,6 +124,10 @@ struct Later {
     /// What questions have to see at its new place before the next step.
     bodies: Vec<RigidBodyHandle>,
     colliders: Vec<ColliderHandle>,
+    /// Colliders whose body is now of another kind.
+    kinds: Vec<ColliderHandle>,
+    /// Whether any collider is gone, or its body is of another kind.
+    gone: bool,
     iterations_changed: bool,
 }
 
@@ -154,8 +159,8 @@ impl Physics {
         if !gone.is_empty() {
             forget_pairs(&mut self.state.groups, world);
         }
+        let mut later = Later { gone: !gone.is_empty(), ..Later::default() };
         gone.into_iter().for_each(|index| self.forget(index));
-        let mut later = Later::default();
         todo.iter().for_each(|entity| self.adopt(world, *entity, &mut later));
         if !FLAT && (recount || later.iterations_changed) {
             self.most_extra = self.largest_extra();
@@ -177,7 +182,7 @@ impl Physics {
         for body in later.bodies {
             later.colliders.extend(bodies.get(body).into_iter().flat_map(|body| body.colliders()));
         }
-        for handle in later.colliders {
+        for &handle in &later.colliders {
             let Some(solid) = colliders.get_mut(handle) else { continue };
             if let (Some(body), Some(offset)) = (solid.parent(), solid.position_wrt_parent().copied()) {
                 solid.set_position(*bodies[body].position() * offset);
@@ -185,6 +190,19 @@ impl Physics {
             let bounds = solid.compute_broad_phase_aabb(&parameters, bodies);
             broad.set_aabb(&parameters, handle, bounds);
         }
+        for handle in later.kinds {
+            let state = &mut *self.state;
+            let Some(solid) = state.colliders.get(handle) else { continue };
+            // As one of the other kind it could be crowded or spare.
+            if is_crowded(solid) || leaves_ground(solid) {
+                let types = state.notices(solid);
+                renew(state.colliders.get_mut(handle).expect("it was just there"), types);
+            }
+            // Others may have counted on it.
+            later.gone = true;
+            later.colliders.push(handle);
+        }
+        self.spare(&later.colliders, later.gone);
         unchanged
     }
 
@@ -363,6 +381,7 @@ impl Physics {
             };
             if rigid.body_type() != kind {
                 rigid.set_body_type(kind, true);
+                later.kinds.extend(rigid.colliders());
                 later.heavy.insert(index);
                 link.awake = true;
             }
@@ -500,6 +519,7 @@ impl Physics {
         if let Some(handle) = outfit.handle {
             state.wake_around(handle);
             state.colliders.remove(handle, &mut state.islands, &mut state.bodies, soft, true);
+            later.gone = true;
         }
     }
 

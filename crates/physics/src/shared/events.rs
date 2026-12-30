@@ -87,7 +87,7 @@ fn number(handle: ColliderHandle) -> u64 {
 fn key(a: ColliderHandle, b: ColliderHandle) -> (u64, u64) {
     (number(a).min(number(b)), number(a).max(number(b)))
 }
-fn owner(solid: &Solid) -> u64 {
+pub(super) fn owner(solid: &Solid) -> u64 {
     solid.user_data as u64
 }
 

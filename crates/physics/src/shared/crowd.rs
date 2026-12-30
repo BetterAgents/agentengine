@@ -12,7 +12,11 @@
 //!
 //! All of it follows from where things are, and not from who was crowded before: a crowd does not flicker.
 use super::dim::*;
+use super::events::owner;
 use super::physics::{Physics, State};
+use super::spare::GROUND;
+use crate::common::Problem;
+use agentengine_world::Entity;
 use rapier::geometry::{Aabb, Collider as Solid};
 use rapier::parry::partitioning::{Bvh, BvhBuildStrategy, BvhWorkspace};
 use rapier::pipeline::PairFilterContext;
@@ -52,50 +56,44 @@ pub(super) fn is_crowded(solid: &Solid) -> bool {
 struct One {
     solid: ColliderHandle,
     body: RigidBodyHandle,
-    groups: InteractionGroups,
-    walks: bool,
+    awake: bool,
     /// Simple shapes in it.
     parts: u32,
-    /// The box around it, from its middle.
+    /// Of the box around it, and half of its longest side.
     middle: Vector,
-    turn: Rotation,
-    half: Vector,
     long: f32,
 }
 /// Its box in the world: half of each side, and of the upright box around it.
 struct Turned {
     sides: Sides,
     around: Vector,
+    groups: InteractionGroups,
 }
 
 impl One {
-    fn new(state: &State, solid: ColliderHandle, walks: bool) -> Option<Self> {
+    fn new(state: &State, solid: ColliderHandle, awake: bool) -> Option<Self> {
         let seen = state.colliders.get(solid)?;
         let bounds = seen.shape().compute_local_aabb();
-        let (middle, half) = (*seen.position() * bounds.center(), bounds.half_extents());
-        let long = half.max_element();
-        (middle.is_finite() && long.is_finite() && long > 0.).then_some(Self {
-            solid,
-            body: seen.parent()?,
-            groups: seen.collision_groups(),
-            walks,
-            parts: seen.shape().as_compound().map_or(1, |all| all.shapes().len() as u32),
-            middle,
-            turn: seen.position().rotation,
-            half,
-            long,
-        })
+        let (middle, long) = (*seen.position() * bounds.center(), bounds.half_extents().max_element());
+        let parts = seen.shape().as_compound().map_or(1, |all| all.shapes().len() as u32);
+        let fits = middle.is_finite() && long.is_finite() && long > 0.;
+        fits.then_some(Self { solid, body: seen.parent()?, awake, parts, middle, long })
     }
-    fn turned(&self) -> Turned {
-        let mut sides = sides(self.half).map(|side| self.turn * side);
+    fn turned(&self, state: &State) -> Turned {
+        let solid = &state.colliders[self.solid];
+        let turn = solid.position().rotation;
+        let mut sides = sides(solid.shape().compute_local_aabb().half_extents()).map(|side| turn * side);
         // Two rods mostly pass each other between their long sides, so ask there first.
         sides.sort_by(|a, b| b.length_squared().total_cmp(&a.length_squared()));
-        Turned { around: sides.iter().map(|side| side.abs()).sum(), sides }
+        Turned { around: sides.iter().map(|side| side.abs()).sum(), sides, groups: solid.collision_groups() }
     }
 }
 
 /// Whether two boxes meet that are so far apart.
 fn meet(way: Vector, a: &Turned, b: &Turned) -> bool {
+    if (way.abs() - a.around - b.around).max_element() > 0. {
+        return false;
+    }
     let (a, b) = (&a.sides, &b.sides);
     let apart = |axis: Vector| way.dot(axis).abs() > a.iter().chain(b).map(|side| side.dot(axis).abs()).sum();
     !(between(a, b).any(apart) || a.iter().chain(b).any(|side| apart(*side)))
@@ -136,20 +134,21 @@ fn is_full(all: &[One], sensors: bool, limit: u32) -> bool {
     };
     let is_full = |count: u32, parts: u32| count > full || (count > 1 && costly(count.into(), parts.into()));
     let first = level(&all[0]);
-    let mut mixed = false;
+    let (mut mixed, mut asleep) = (false, false);
     for one in all {
         let level = level(one);
         mixed |= level != first;
+        asleep |= !one.awake;
         let key = key(one, level);
         let at = find(&table, key);
         table[at] = (key, table[at].1 + 1, table[at].2 + one.parts);
-        if is_full(table[at].1, table[at].2) {
+        if !asleep && is_full(table[at].1, table[at].2) {
             return true;
         }
     }
-    // Also with those that are up to twice as large.
-    mixed
-        && all.iter().any(|one| {
+    // Also with those that are up to twice as large. A crowd that sleeps costs nothing as long as nobody comes to it.
+    (mixed || asleep)
+        && all.iter().filter(|one| one.awake).any(|one| {
             let level = level(one);
             let near = (level..level + 3).map(|level| table[find(&table, key(one, level))]);
             let (count, parts) = near.fold((0, 0), |sum, cell| (sum.0 + cell.1, sum.1 + cell.2));
@@ -163,31 +162,31 @@ fn most_pairs(deep: u32, sensors: bool, limit: u32) -> u64 {
     u64::from(most) * u64::from(limit) / u64::from(LIMIT)
 }
 
-/// Who is crowded.
-fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> Vec<bool> {
-    let boxes: Vec<_> = all.iter().map(One::turned).collect();
-    let around = |(one, shape): (&One, &Turned)| Aabb::from_half_extents(one.middle, shape.around);
-    let around: Vec<_> = all.iter().zip(&boxes).map(around).collect();
-    let mut pairs = Vec::new();
-    // Each pair once. What cannot touch, or is of quite another size, does not count: a tub is not full of its own kind.
-    Bvh::from_leaves(BvhBuildStrategy::Binned, &around).traverse_bvtt_single_tree::<false>(
-        &mut BvhWorkspace::default(),
-        &mut |a, b| {
-            let (i, j) = (a.min(b), a.max(b));
-            let (one, other) = (&all[i as usize], &all[j as usize]);
+/// Who is crowded, and what the pairs cost that are left.
+fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> (Vec<bool>, u64) {
+    let boxes: Vec<_> = all.iter().map(|one| one.turned(state)).collect();
+    // Each pair of `some` once whose upright boxes meet at this size, and no list of them: that would grow with the
+    // square. What cannot touch, or is of quite another size, does not count: a tub is not full of its own kind.
+    let each_pair = |some: &[usize], size: f32, visit: &mut dyn FnMut(usize, usize)| {
+        let around = |&i: &usize| Aabb::from_half_extents(all[i].middle, boxes[i].around * size);
+        let around: Vec<_> = some.iter().map(around).collect();
+        let tree = Bvh::from_leaves(BvhBuildStrategy::Binned, &around);
+        tree.traverse_bvtt_single_tree::<false>(&mut BvhWorkspace::default(), &mut |a, b| {
+            let (i, j) = (some[a.min(b) as usize], some[a.max(b) as usize]);
+            let (one, other) = (&all[i], &all[j]);
             let alike = one.long <= 2. * other.long && other.long <= 2. * one.long;
-            if alike && one.body != other.body && one.groups.test(other.groups) && !state.apart(one, other) {
-                pairs.push((i, j));
+            if alike && one.body != other.body && boxes[i].groups.test(boxes[j].groups) && !state.apart(one, other) {
+                visit(i, j);
             }
-        },
-    );
+        });
+    };
 
     // Nobody has more than all.
     let last = limit.min(all.len() as u32);
     // The cores of others in each, and how many of those come first.
     let mut cores = vec![(0, 0); all.len()];
     let is_last = |(near, before): (u32, u32)| near > last && before >= FIRST;
-    for (i, j) in pairs.iter().map(|&(i, j)| (i as usize, j as usize)) {
+    each_pair(&(0..all.len()).collect::<Vec<_>>(), 0.5, &mut |i, j| {
         // Cores that are half as large meet where whole ones would that are twice as far apart.
         if !(is_last(cores[i]) && is_last(cores[j])) && meet((all[j].middle - all[i].middle) * 2., &boxes[i], &boxes[j])
         {
@@ -195,20 +194,20 @@ fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> Vec<bool> {
             cores[j].0 += 1;
             cores[j].1 += 1;
         }
-    }
+    });
     // The higher, the sooner it is crowded: first the last ones of a crowd, then the first ones, then who has fewer cores.
     let rank = |cores: &(u32, u32)| if is_last(*cores) { last + 2 } else { cores.0.min(last + 1) };
     let ranks: Vec<u32> = cores.iter().map(rank).collect();
 
     // A pair goes if both are crowded, so it goes with the lower rank of the two. Find the highest rank that is enough.
-    let deep = ranks.iter().filter(|rank| **rank > 0).count() as u32;
-    let most = most_pairs(deep, sensors, limit);
+    let deep: Vec<_> = (0..all.len()).filter(|i| ranks[*i] > 0).collect();
+    let most = most_pairs(deep.len() as u32, sensors, limit);
     let mut least = last + if sensors { 3 } else { 2 };
     let mut costs = vec![0_u64; least as usize];
     let mut sum = 0;
-    for (i, j) in pairs.into_iter().map(|(i, j)| (i as usize, j as usize)) {
+    each_pair(&deep, 1., &mut |i, j| {
         let rank = ranks[i].min(ranks[j]);
-        if rank > 0 && rank < least && meet(all[j].middle - all[i].middle, &boxes[i], &boxes[j]) {
+        if rank < least && meet(all[j].middle - all[i].middle, &boxes[i], &boxes[j]) {
             let cost = 1 + u64::from(all[i].parts) * u64::from(all[j].parts) / u64::from(PARTS);
             costs[rank as usize] += cost;
             sum += cost;
@@ -217,11 +216,48 @@ fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> Vec<bool> {
                 sum -= costs[least as usize];
             }
         }
-    }
-    ranks.into_iter().map(|rank| rank >= least).collect()
+    });
+    (ranks.into_iter().map(|rank| rank >= least).collect(), sum)
+}
+
+/// Rapier only looks for the pairs of a collider again when its groups change.
+pub(super) fn renew(solid: &mut Solid, types: ActiveCollisionTypes) {
+    solid.set_active_collision_types(types);
+    let groups = solid.collision_groups();
+    solid.set_collision_groups(InteractionGroups::none());
+    solid.set_collision_groups(groups);
 }
 
 impl State {
+    /// What it does while it is neither crowded nor spare, and nobody is.
+    pub(super) fn notices(&self, solid: &Solid) -> ActiveCollisionTypes {
+        notices(solid.is_sensor(), self.walks(solid))
+    }
+    /// Whether it is the collider of a character.
+    pub(super) fn walks(&self, solid: &Solid) -> bool {
+        let link = self.links.get(Entity::from_bits(owner(solid)).index()).and_then(Option::as_ref);
+        link.is_some_and(|link| link.walks)
+    }
+
+    /// The colliders of all bodies that can move, by entity: solid ones and sensors.
+    fn moving(&self, asleep: bool) -> [Vec<One>; 2] {
+        let mut all = [Vec::new(), Vec::new()];
+        for link in self.links.iter().flatten() {
+            let Some(body) = link.rigid.and_then(|body| self.bodies.get(body)).filter(|body| !body.is_fixed()) else {
+                continue;
+            };
+            // One that was made and put to sleep before its first step still has to find its pairs.
+            let awake = !body.is_sleeping() || link.awake;
+            if awake || asleep {
+                for &solid in body.colliders() {
+                    let list = &mut all[usize::from(self.colliders[solid].is_sensor())];
+                    list.extend(One::new(self, solid, awake));
+                }
+            }
+        }
+        all
+    }
+
     /// Whether the game lets the two pass through each other: see [`Physics::apart`].
     fn apart(&self, one: &One, other: &One) -> bool {
         let pair = PairFilterContext {
@@ -243,46 +279,62 @@ impl Physics {
         self.state.colliders.iter().filter(|(_, solid)| is_crowded(solid)).count()
     }
 
-    /// Look who is crowded, before anything moves in this step.
-    pub(super) fn part_crowds(&mut self) {
+    /// One for all of them, and the same in each step.
+    pub(super) fn crowd_problem(&self) -> Option<Problem> {
+        if self.state.crowds == Some(false) {
+            return None;
+        }
+        let crowded = self.state.colliders.iter().filter(|(_, solid)| is_crowded(solid));
+        let first = crowded.map(|(_, solid)| Entity::from_bits(owner(solid))).min_by_key(|one| one.index())?;
+        let cause = "too many others are in the same place, so they pass through each other until they are apart";
+        let fix = "spawn or put them apart: `counts/crowded` tells how many there are. A higher `crowd_limit` lets more \
+                   of them push each other and takes longer, and 0 all";
+        self.link(first).map(|link| link.problem(cause, fix))
+    }
+
+    /// Look who is crowded, before anything moves in this step. Tells what the pairs of solid ones can cost if any is.
+    pub(super) fn part_crowds(&mut self) -> u64 {
         // All that is multiplied with it still fits.
         let limit = self.crowd_limit.min(10_000);
         let state = &mut *self.state;
         // Loaded or never looked at.
         let known = state.crowds.unwrap_or_else(|| state.colliders.iter().any(|(_, solid)| is_crowded(solid)));
-        let (mut solids, mut sensors, mut others) = (Vec::new(), Vec::new(), false);
-        for link in state.links.iter().flatten() {
-            let Some(body) = link.rigid.and_then(|body| state.bodies.get(body)) else { continue };
-            if body.is_fixed() || body.is_sleeping() {
-                // They stay as they are until they move again.
-                others |= known && body.colliders().iter().any(|&solid| is_crowded(&state.colliders[solid]));
+        let spares = state.spares == Some(true);
+        state.crowds = Some(false);
+        let mut asleep = known || spares;
+        let mut all = state.moving(asleep);
+        let mut pairs = 0;
+        for sensors in [false, true] {
+            let full = limit > 0 && is_full(&all[usize::from(sensors)], sensors, limit);
+            if full && !asleep {
+                // Whoever sleeps in the same place is in the crowd too.
+                (asleep, all) = (true, state.moving(true));
+            }
+            if !(full || known || spares) {
                 continue;
             }
-            for &solid in body.colliders() {
-                let list = if state.colliders[solid].is_sensor() { &mut sensors } else { &mut solids };
-                list.extend(One::new(state, solid, link.walks));
+            let all = &all[usize::from(sensors)];
+            let (crowded, cost) = if full { crowded(state, all, sensors, limit) } else { Default::default() };
+            if !sensors && crowded.contains(&true) {
+                pairs = cost;
             }
-        }
-        state.crowds = Some(others);
-        for (all, sensor) in [(solids, false), (sensors, true)] {
-            let full = limit > 0 && is_full(&all, sensor, limit);
-            if !(full || known) {
-                continue;
-            }
-            let crowded = if full { crowded(state, &all, sensor, limit) } else { vec![false; all.len()] };
-            for (one, crowded) in all.iter().zip(crowded) {
+            for (i, one) in all.iter().enumerate() {
+                let solid = &state.colliders[one.solid];
+                // Without a look at them the sleeping ones stay as they are.
+                let crowded = crowded.get(i).copied().unwrap_or(!one.awake && is_crowded(solid));
                 state.crowds = Some(state.crowds == Some(true) || crowded);
-                if crowded == is_crowded(&state.colliders[one.solid]) {
-                    continue;
+                let mut types = state.notices(solid);
+                if crowded {
+                    types &= !AMONG;
                 }
-                let solid = state.colliders.get_mut(one.solid).expect("it was just there");
-                let notices = notices(sensor, one.walks);
-                solid.set_active_collision_types(if crowded { notices & !AMONG } else { notices });
-                // Rapier only looks for new pairs when the groups change.
-                let groups = solid.collision_groups();
-                solid.set_collision_groups(InteractionGroups::none());
-                solid.set_collision_groups(groups);
+                if spares && !sensors {
+                    types &= !GROUND;
+                }
+                if types != solid.active_collision_types() {
+                    renew(state.colliders.get_mut(one.solid).expect("it was just there"), types);
+                }
             }
         }
+        pairs
     }
 }

@@ -6,6 +6,8 @@ mod crowd;
 mod dim;
 #[path = "../shared/events.rs"]
 mod events;
+#[path = "../shared/extra.rs"]
+mod extra;
 #[path = "../shared/joints.rs"]
 mod joints;
 #[path = "../shared/look.rs"]
@@ -24,6 +26,8 @@ mod push;
 mod scenery;
 #[path = "../shared/shape.rs"]
 mod shape;
+#[path = "../shared/spare.rs"]
+mod spare;
 #[path = "../shared/stride.rs"]
 mod stride;
 #[path = "../shared/sync.rs"]

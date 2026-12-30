@@ -23,10 +23,11 @@ pub struct Physics {
     pub unit: f32,
     /// More make tall stacks and long chains stiffer, and cost time.
     pub iterations: u32,
-    /// How many others of about its size may be in one place with a body, as deep as half of its size. With more it is
-    /// crowded, and all that are crowded pass through each other until they are apart. Else a few hundred in one place
-    /// take seconds for each step. If so many bodies touch there that it is still slow, fewer are enough. The ground
-    /// holds all of them. 24 to begin with, and 0 lets all push each other, whatever it costs.
+    /// How many others of about its size may be in one place with a body, as deep in it as half of its size. With more it
+    /// is crowded: all that are crowded pass through each other until they are apart, because else a few hundred in one
+    /// place take seconds for each step. If far too many still touch there, fewer are enough. The ground, the walls and
+    /// whoever is not crowded hold them as always. 24 to begin with. 0 turns this off, and with it the limit of what
+    /// extra iterations may cost in a step. Set it before the first step: scenery is only looked at when it changes.
     pub crowd_limit: u32,
     pub(super) state: Box<State>,
     pub(super) work: Workspace,
@@ -74,6 +75,9 @@ pub(super) struct State {
     /// Whether anybody is crowded. `None` after a load: look again.
     #[serde(skip)]
     pub crowds: Option<bool>,
+    /// Whether any fixed collider is spare. `None` after a load: look again.
+    #[serde(skip)]
+    pub spares: Option<bool>,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -284,7 +288,8 @@ impl Physics {
         let fastened = self.fasten(world);
         self.apply_pushes(world);
         self.drive(world);
-        self.part_crowds();
+        let crowd = self.part_crowds();
+        self.limit_extra(crowd);
         self.walk(world);
         self.steer();
         let listener = self.solve();
@@ -488,13 +493,14 @@ impl Physics {
         if link.entity != entity.to_bits() {
             return;
         }
-        let Some(rigid) = link.rigid.and_then(|h| state.bodies.get_mut(h)).filter(|body| body.is_dynamic()) else {
+        let Some(handle) = link.rigid.filter(|&h| state.bodies.get(h).is_some_and(RigidBody::is_dynamic)) else {
             return;
         };
         let (Some(seen), Some(body)) = (&mut link.body, world.get_mut::<Body>(entity)) else { return };
-        rigid.sleep();
+        // Before its first step it is still new.
+        link.awake = state.islands.persistent_island_of(&state.bodies, handle).is_none();
+        state.bodies[handle].sleep();
         state.sleep_checked = false;
-        link.awake = false;
         (body.velocity, body.spin) = (Point::ZERO, Spin::default());
         (seen.velocity, seen.spin) = (body.velocity, body.spin);
     }
@@ -516,6 +522,8 @@ impl Physics {
         let state = &self.state;
         let mut all: Vec<_> = state.links.iter().flatten().flat_map(|link| link.problems.iter().cloned()).collect();
         all.extend(state.problems.iter().cloned());
+        all.extend(self.crowd_problem());
+        all.extend(self.extra_problem());
         for name in state.layers.unused() {
             let others = state.layers.names.iter().map(String::as_str).filter(|other| *other != name);
             all.push(Problem {

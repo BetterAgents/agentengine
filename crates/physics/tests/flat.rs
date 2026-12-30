@@ -561,3 +561,39 @@ fn a_body_put_to_sleep_beside_an_awake_one_does_not_sink() {
     }
     assert!(wrong.is_empty(), "sunk:\n{}", wrong.join("\n"));
 }
+
+#[test]
+fn a_crowd_in_the_plane_keeps_its_ground_and_comes_apart() {
+    for unit in [1., 100.] {
+        let mut game = Game::new(unit);
+        let square = Collider2::rect(Vec2::new(unit, unit));
+        let all: Vec<_> =
+            (0..100).map(|_| game.add("one", at(0., 4. * unit), Some(Body2::dynamic()), square.clone())).collect();
+        // All of these but eight are spare.
+        for _ in 0..60 {
+            game.add("block", at(0., 0.5 * unit), None, Collider2::rect(Vec2::new(4. * unit, unit)));
+        }
+        let mut all_types = Types::new();
+        types(all_types.add::<Transform2>());
+        let all_types = Arc::new(all_types);
+        let again = |game: &Game| load_with::<Game>(&save(game), Reader::tolerant().give(all_types.clone())).unwrap().0;
+        let mut loaded = again(&game);
+        for step in 0..500 {
+            game.physics.step(&mut game.world);
+            if step == 40 {
+                loaded = again(&loaded);
+            }
+            if step < 80 {
+                loaded.physics.step(&mut loaded.world);
+                assert_eq!(state_hash(&loaded), state_hash(&game), "after step {step}");
+            }
+            assert!(step > 0 || game.physics.crowded() == 96);
+            assert!(game.physics.contacts().len() < 2000, "{} touch", game.physics.contacts().len());
+            for &one in &all {
+                let place = game.world.get::<Transform2>(one).unwrap().position / f64::from(unit);
+                assert!(place.y > 0.3 || place.x.abs() > 29.5, "it is at {place:?}");
+            }
+        }
+        assert_eq!(game.physics.crowded(), 0);
+    }
+}
