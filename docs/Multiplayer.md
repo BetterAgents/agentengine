@@ -283,6 +283,40 @@ belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
 
 QUIC sends datagrams before the reliable stream, so what waits hardly delays [voice](#voice-chat).
 
+### Figures of others
+
+Animate a figure on the host as in a game for one, and do nothing else. Every guest sees the others stand, walk,
+turn, jump and wave. This works for the `Animator` on a replicated root, or on the first of its children that has one.
+Give the guest the same prefab, with the same model, clips and graph, and sample the `Transform` of the root.
+
+- In each update a guest works out from the places that it shows how fast the figure goes and turns. It sets `speed`, and
+  `ahead`, `side`, `rising` and `turning` if the graph says `"told"`. Then it lets the clips go on. Root motion moves
+  nobody on a guest, because the place comes from the host.
+- `speed` is in metres per second, whatever the game sets on the host. So use that there too. With a measure such as 0 to
+  1 a guest shows the wrong clip.
+- The host sends the rest reliably and only when it changes: `grounded` and `crouched` if the graph has them, the state
+  and the layers, up to 32 at once. Standing and walking at any speed cost nothing if one state blends them. With a
+  state for each, every change between them is sent. The changes count and wait like those of the registered fields.
+- A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
+  after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
+- The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
+  Which foot is in front can differ.
+- The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and
+  jumps at once. Its layers, and states that depend on what only the host knows, come after a round trip. To show a wave
+  at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it, unless the
+  game begins three within one round trip.
+- A game can begin a clip in `Multiplayer::present`, and the walk goes on below it. If the game itself writes the times
+  of the clips, the engine leaves that figure alone in this update, and takes it back in the first one without a change.
+  `inspect` lists under `figures` who moves the clips of each, `engine` or `game`.
+- Remove code that moves the clips on a guest by the way that a figure goes. The engine does it now. When such a figure
+  stands, that code changes nothing, so the engine takes over and the clip runs on in place.
+- A fall goes before all this until the figure has risen.
+
+These stay on the host: sounds and events of the clips, `aim` and the parameters of the game, pauses, the sway after a
+blow, and hands that reach or hold. To let guests hear steps, send an event. A figure that stands on a moving platform
+walks on a guest, because its place moves. Further figures below one root get its speed, and their graph does the rest. A
+figure that only the guest has, such as one of the scenery, stands still.
+
 ### Figures that go limp
 
 Call `step.limp(...)` on the host and do nothing else. Every guest sees the same body fall, and somebody who
@@ -299,8 +333,8 @@ its prefab, one figure for each root.
   and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
 - The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
   does. Prediction stays paused until the figure stands again.
-- Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to
-  what its own animator shows, within 0.15 seconds. The engine advances no clips on a guest.
+- Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to its
+  own clips within 0.15 seconds. They have gone on below the fall.
 - Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
 - Without a character on the root, a part stands up where it fell. Somebody who joins after that sees it where the
   prefab has it, because only the root has a place on the network. So does a guest whose connection stalls through the
