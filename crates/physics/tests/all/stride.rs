@@ -1,5 +1,4 @@
 //! Compare the independent movement query with the full authoritative step.
-#![cfg(all(feature = "flat", feature = "space"))]
 use agentengine_core::{Result, Vec2, Vec3};
 use agentengine_physics::{Body, Character, Character2, Collider, Collider2, Physics, Physics2};
 use agentengine_world::{Transform, Transform2, World};

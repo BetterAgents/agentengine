@@ -1,5 +1,4 @@
 //! The physics is a part of the state: the same steps give the same hashes, also after a save.
-#![cfg(feature = "space")]
 use agentengine_core::{Quat, Vec3};
 use agentengine_physics::{Body, Character, Collider, Event, Filter, Joint, JointKind, Motor, Physics, Shape, types};
 use agentengine_reflect::{Reader, Reflect, find, load_with, parse, save, state_hash};

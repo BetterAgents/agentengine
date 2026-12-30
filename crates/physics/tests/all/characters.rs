@@ -1,10 +1,8 @@
 //! Characters in space.
-#![cfg(feature = "space")]
-mod common;
+use crate::common::{Scene, at, near};
 use agentengine_core::{Quat, Vec3};
 use agentengine_physics::{Body, Character, Collider, Shape};
 use agentengine_world::{Entity, Transform};
-use common::{Scene, at, near};
 
 fn character(scene: &mut Scene, x: f32, y: f32, z: f32) -> Entity {
     let hero = scene.world.spawn("hero");

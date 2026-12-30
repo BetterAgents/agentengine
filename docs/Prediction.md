@@ -193,7 +193,7 @@ A local check on `bbbfa7b` reproduced this in both dimensions. Stand a default c
 character component with the host's. The world hashes now match. Request a 5 m/s jump on both at tick 122.
 The host's upward speed was **4.8365 m/s**. A guest with stale physics or freshly constructed physics stayed
 grounded at **0 m/s**. A copy of both the world and matching physics agreed with the host for all 60 checked
-steps. The [regression tests](../crates/physics/tests/stride.rs) now compare each result directly. A matching world hash alone would have missed the error.
+steps. The [regression tests](../crates/physics/tests/all/stride.rs) now compare each result directly. A matching world hash alone would have missed the error.
 
 1. Prove prediction with an explicit motor and static bounds. Keep a full `World + Physics` clone as a small
    test oracle. Whole-game copies per tick are expensive even before sending anything. The [physics measurements](../crates/physics)

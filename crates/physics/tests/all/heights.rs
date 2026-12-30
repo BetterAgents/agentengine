@@ -1,10 +1,8 @@
 //! Ground that is a list of heights.
-#![cfg(feature = "space")]
-mod common;
+use crate::common::{Scene, at, near};
 use agentengine_core::{Vec2, Vec3};
 use agentengine_physics::{Body, BodyKind, Character, Collider, Filter, Shape};
 use agentengine_world::{Entity, Transform};
-use common::{Scene, at, near};
 
 const SIDE: u32 = 33;
 

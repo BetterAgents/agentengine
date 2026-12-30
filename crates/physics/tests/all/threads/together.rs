@@ -16,7 +16,7 @@ fn ends(name: &str, work: impl FnOnce()) {
     if std::env::var_os(CHILD).is_some() {
         return work();
     }
-    let name = format!("together::{name}");
+    let name = format!("threads::together::{name}");
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([&name, "--exact", "--nocapture"])
         .env(CHILD, "1")
