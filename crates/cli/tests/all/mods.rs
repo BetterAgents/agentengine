@@ -314,11 +314,13 @@ fn a_mod_goes_all_the_way_to_a_player() {
     let home = place.root.join("home");
     game.more = vec![("HOP_PROFILE", home.to_string_lossy().into_owned())];
     let is_told = |words: &str| assert!(GUIDE.contains(words), "the guide has no {words}");
-    let call = |words: &str| {
+    // Without a time, as the guide has it. A build takes longer than one call waits, and `wait` brings the answer.
+    is_told("`agentengine wait`");
+    let call = |words: &'static str| {
         is_told(&format!("agentengine {words}"));
-        words.split(' ').chain(["--timeout", "600"]).map(str::to_owned).collect::<Vec<_>>()
+        words.split(' ').collect::<Vec<_>>()
     };
-    let good = |words: &str| game.good(&call(words).iter().map(String::as_str).collect::<Vec<_>>());
+    let good = |words: &'static str| game.good(&call(words));
 
     // The game takes mods, and has a page for them.
     game.edit(
@@ -326,7 +328,7 @@ fn a_mod_goes_all_the_way_to_a_player() {
         "default-features = false, features = [",
         "default-features = false, features = [\"mods\", ",
     );
-    says(&game.bad(1, &["mod", "new", "glow", "--timeout", "600"]), &["settings.mods.files = true", "docs/Mods.md"]);
+    says(&game.bad(1, &["mod", "new", "glow"]), &["settings.mods.files = true", "docs/Mods.md"]);
     let state = "src/state.rs";
     let title = "        settings.title = ";
     game.edit(state, title, &format!("{}{title}", of_the_guide("settings.mods.files = true;", "```")));
@@ -352,7 +354,7 @@ fn a_mod_goes_all_the_way_to_a_player() {
     says(&said, &["played with glow for 600 ticks in the scene `main`", "prefabs/coin.add.toml adds to the one of"]);
     says(&said, &["scenes/main.add.toml adds to the one of the game", "agentengine mod pack glow"]);
     let script = "send menu true; step 1; act menu/glow click; step 1; ui";
-    let page = game.good(&["run", script, "--timeout", "600"]);
+    let page = game.good(&["run", script]);
     says(&page, &["toggle \"glow\" = true"]);
     assert!(!page.contains("problem: "), "{page}");
     let said = good("mod pack glow");

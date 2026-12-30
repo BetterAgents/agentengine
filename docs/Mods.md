@@ -117,6 +117,9 @@ fn mods(ui: &mut Ui, send: &mut Vec<Command>) {
 agentengine mod new glow
 ```
 
+The first such command builds the game, which takes some minutes. If it says that it is not done yet, the build goes on:
+`agentengine wait` waits for its end and prints the answer.
+
 This makes the folder `mods/glow` beside `assets`. Its `mod.toml` says what it is: `game` is the name of the game, and
 `needs` restricts which versions of the game can load the mod. Leave it out to accept any version. Write a sentence for
 the player into `about`. The other file, `scenes/main.add.toml`, gives the first thing in the start scene that has a
