@@ -507,7 +507,7 @@ motion --why ENTITY [--at TICK] { STEPS }
   curves into a PNG, --json has all numbers, and with --check it fails when something is bad, late pictures aside:
   a line for tests/NAME.play. In a test of cargo: `play.motion(|play| ..)?.check()?`, see `describe Motion`.
   --why is for a figure whose graph has `match`: what it wanted at its last search in these steps, or up to
-  --at, the best frame and three others with the cost of feet, hips, path and heading, and why it was taken or
+  --at, the best frame and the one it played with the cost of feet, hips, path and heading, and why it was taken or
   not. `shot --overlay matching` draws the wish green and the way of the frame yellow."),
     ("trace", "\
 trace { STEPS }                alone: agentengine trace \"press jump; step 30\"
