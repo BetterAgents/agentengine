@@ -13,12 +13,19 @@ use agentengine_reflect::closest;
 use agentengine_scene::Origin;
 use agentengine_sprite::{Camera2, SpriteAnimation};
 use agentengine_world::{Component, Entity, Transform, Transform2, World};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How many ticks pass from one look to the next.
 const OFTEN: u64 = 120;
 
 /// Called after each tick. `ran` is what this and the ticks before have called: a pause is no mistake.
 pub fn look(game: &mut dyn AnyGame, ran: Ran, tick: u64, library: &Library, warnings: &mut Vec<Fault>) {
+    if !cfg!(feature = "packaged")
+        && tick.is_multiple_of(30)
+        && let Some(world) = game.world()
+    {
+        lacks(world, library, tick, warnings);
+    }
     // Not after the first tick, which can be about a button of the title alone.
     if cfg!(feature = "packaged") || tick % OFTEN != 2 {
         return;
@@ -69,6 +76,42 @@ fn again(world: &World, warnings: &mut Vec<Fault>) {
         let cause = format!("figure `{name}` changes between `{a}` and `{b}` in every tick, so neither can be seen");
         let fix = "the graph leaves a state that the game plays in each step. Call `play` once, when it begins";
         warnings.push(Fault::new(cause).fix(fix));
+    }
+}
+
+/// What figures are asked for and their recordings do not have. It is no part of any state.
+#[derive(Default)]
+pub(crate) struct Lacks {
+    /// The direction, whether the wish is too slow for it, and since which tick.
+    since: BTreeMap<Entity, ((&'static str, bool), u64)>,
+    /// The graphs that have heard of it.
+    told: BTreeSet<(String, (&'static str, bool))>,
+}
+
+/// Figures that for a second are asked for what their recordings do not have. Each graph hears it once for a direction.
+pub(crate) fn lacks(world: &World, library: &Library, tick: u64, warnings: &mut Vec<Fault>) {
+    let figures = library.figures();
+    if figures.motion_sets().next().is_none() {
+        return;
+    }
+    let wishes = crate::matching::wishes(world, &figures);
+    let mut known = library.lacks();
+    let before = std::mem::take(&mut known.since);
+    for (entity, animator) in world.all::<Animator>() {
+        let Some(lack) = figures.lacks(world, entity, wishes.get(&entity).map(|(wish, _)| wish)) else { continue };
+        // What is left of a way along a wall nobody asked for.
+        if lack.slow && crate::matching::touches(world, entity) {
+            continue;
+        }
+        let now = (lack.way, lack.slow);
+        // A tick can run again, so the looks do not count.
+        let since = before.get(&entity).filter(|(way, _)| *way == now).map_or(tick, |(_, since)| tick.min(*since));
+        known.since.insert(entity, (now, since));
+        // Before that it can be on its way to another speed.
+        if tick - since >= 60 && known.told.insert((animator.graph.clone(), now)) {
+            let cause = format!("figure `{}`: {}", world.label(entity), lack.fault.cause);
+            warnings.push(Fault::new(cause).fix(lack.fault.fix));
+        }
     }
 }
 

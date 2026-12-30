@@ -1,5 +1,6 @@
 //! A cut starts at a frame of a clip. Its predecessor tells where the bones were at that instant.
-use super::search::{EVERY, ROWS, SWAY_SQUARED};
+use super::search::{EVERY, HZ, ROWS, SWAY_SQUARED};
+use super::speeds::Aim;
 use super::{Cut, Frame, Lead, Matched, Motions, Wish};
 use crate::animator::{Passed, Told};
 use crate::clip::Travel;
@@ -9,10 +10,8 @@ use crate::{Clip, Parameter, Playing, Pose};
 use agentengine_core::math::real;
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use std::collections::BTreeMap;
-use std::f64::consts::LN_2;
+use std::f64::consts::{LN_2, PI, TAU};
 use std::sync::Arc;
-
-const HZ: f64 = 30.;
 
 /// Clip and table rows for this skeleton. Each stance is a time and a number of half strides.
 #[derive(Debug)]
@@ -101,9 +100,17 @@ pub(super) fn sequences(name: &str, set: &Motions, clips: Vec<Arc<Clip>>) -> Res
 }
 
 impl Sequence {
-    fn row(&self, second: f64) -> usize {
+    pub(super) fn row(&self, second: f64) -> usize {
         // A sum of sixtieths can fall just short of an exact frame.
         self.start + (((second * HZ + 1e-9) as usize).min(self.count - 1))
+    }
+
+    /// The row whose speed a step has at this second: the one where it began, and a new one after each second of the
+    /// recording. A start would else stay as quick as it was from the stand. The last rows of a clip know no speed.
+    pub(super) fn pace(&self, set: &Motions, began: f64, second: f64) -> usize {
+        let whole = (second - began + 1e-9).max(0.) as usize;
+        let row = |after: usize| self.row(began + after as f64);
+        (1..=whole).rev().map(row).find(|&i| !set.frames[i].last).unwrap_or(row(0))
     }
 
     // Include the far side of the last interpolation, even when only half
@@ -136,7 +143,7 @@ impl Sequence {
 }
 
 impl Matched {
-    fn wish(&self, machine: &Machine, given: &BTreeMap<String, Parameter>) -> Wish {
+    pub(super) fn wish(&self, machine: &Machine, given: &BTreeMap<String, Parameter>) -> Wish {
         let value = |name: &str| machine.parameter(name, given);
         let (side, ahead) = match self.pace.as_slice() {
             [side, ahead] => (value(side), value(ahead)),
@@ -157,8 +164,22 @@ fn path_key(path: &[(Vec3, f64); 3]) -> [f64; 2] {
 
 /// Only the input is compared, never the prediction, which changes as the clip advances.
 /// Distinguish a new start after a stop from a small change to a moving wish.
-fn changed(playing: &mut Playing, wish: &Wish) -> (bool, bool) {
+/// The wish of a body is new if it leads elsewhere by more than a tenth, as less is no reason to leave a step. What is
+/// less it hears in its `turn`.
+fn changed(playing: &mut Playing, wish: &Wish, body: bool, turn: bool) -> (bool, bool) {
     static STOP: std::sync::LazyLock<[f64; 2]> = std::sync::LazyLock::new(|| path_key(&[(Vec3::ZERO, 0.); 3]));
+    if body {
+        let (end, heading) = wish.path.map_or((wish.speed, wish.heading), |path| path[2]);
+        let at = [end.x(), end.z()];
+        let stopped = playing.at == [0.; 2] && playing.warp == 0.;
+        let angle = (heading - playing.warp + PI).rem_euclid(TAU) - PI;
+        let off = real::hypot(at[0] - playing.at[0], at[1] - playing.at[1]);
+        let changed = stopped != wish.stops() || off > (0.1 * real::hypot(at[0], at[1])).max(0.05) || angle.abs() > 0.1;
+        if changed || turn {
+            (playing.at, playing.warp) = (at, heading);
+        }
+        return (changed, stopped);
+    }
     let at = match &wish.path {
         None => [wish.speed.x(), wish.speed.z()],
         Some(_) if wish.stops() => *STOP,
@@ -305,7 +326,7 @@ pub(crate) fn step(
     playing: &mut Playing,
     given: &BTreeMap<String, Parameter>,
     time: Passed<'_>,
-    told: Option<&mut Told>,
+    mut told: Option<&mut Told>,
     travel: &mut Travel,
 ) {
     let Some(set) = matched.motions.as_deref().filter(|_| matched.problem.is_empty()) else {
@@ -329,14 +350,7 @@ pub(crate) fn step(
         }
         return;
     }
-    let mut wish = time.wish.copied().unwrap_or_else(|| matched.wish(machine, given));
-    if time.size != 1. {
-        let scale = (1. / time.size) as f32;
-        wish.speed = wish.speed.by(scale);
-        if let Some(path) = &mut wish.path {
-            path.iter_mut().for_each(|(offset, _)| *offset = offset.by(scale));
-        }
-    }
+    let mut wish = time.wish.copied().unwrap_or_else(|| matched.wish(machine, given)).of_size(time.size);
     wish.settle();
     // animate() has no clock argument. Its fixed steps still share the work between figures.
     let tick = if time.tick == 0 && time.seconds > 0. {
@@ -344,14 +358,21 @@ pub(crate) fn step(
     } else {
         time.tick
     };
-    let (new_wish, was_stopped) = changed(playing, &wish);
-    let due = new_wish || tick % EVERY == time.entity.index() as u64 % EVERY;
+    let turn = tick % EVERY == time.entity.index() as u64 % EVERY;
+    let (new_wish, was_stopped) = changed(playing, &wish, time.body, turn);
+    let due = new_wish || turn;
     let once = playing.once || matched.once;
+    // Where the game moves the figure its steps are played quicker or slower, as those of a gait are.
+    let aim = Aim { wish: &wish, speeds: matched.speeds.as_ref() };
+    let haste = |cut: &Cut, second: f64| aim.haste(matched.clips[usize::from(cut.clip)].pace(set, cut.time, second));
+    let running = playing.cuts.last().map_or(1., |cut| haste(cut, playing.time));
     // Never select a tail row. While its anchor is still playing, use the
     // actual pose for the query and discount the anchor for continuity.
+    // A step in a hurry has shown its second sooner. What the recording does after
+    // that second nobody asked for, and it can be a stop.
     let prediction = playing.cuts.last().filter(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
-        playing.time - cut.time + 1e-9 < 1. && playing.time < f64::from(sequence.clip.length)
+        playing.time - cut.time + 1e-9 < running.min(1.) && playing.time < f64::from(sequence.clip.length)
     });
     let anchor = playing.cuts.last().and_then(|cut| {
         let sequence = &matched.clips[usize::from(cut.clip)];
@@ -365,7 +386,7 @@ pub(crate) fn step(
     // wakes the search, so there is no need to retry it on every tick.
     let stop = wish.stops();
     if current.is_none_or(|i| !once && (due || (!stop && set.frames[i].last && anchor.is_none()))) {
-        let query = set.query(current.map(|i| i as u32), &wish);
+        let query = set.query_at(current.map(|i| i as u32), aim, running);
         // Nothing is running after a stop, in an idle, or once a step has come to rest.
         let resting = !stop
             && new_wish
@@ -378,7 +399,8 @@ pub(crate) fn step(
                         .is_some_and(|cut| set.quiet(matched.clips[usize::from(cut.clip)].row(cut.time), i, 32))
             });
         let seed = if !stop && new_wish { current } else { anchor.or(current) }.map(|i| i as u32);
-        let next = set.answer(&query, seed, &wish);
+        // Where the recording leads the figure sets off as soon as it can.
+        let next = set.answer(&query, seed, aim, matched.lead == Lead::Clip || turn || was_stopped);
         // Respect the predicted second wherever it starts. Rewinding every search can keep
         // a brake at full speed or play only the first beat of a stationary gesture.
         let replay = |next: u32| {
@@ -423,7 +445,12 @@ pub(crate) fn step(
         };
         // The anchor only discounts the search. Repeating it can still rewind
         // the playhead, including when it is the only searchable row.
-        if let Some(next) = next.filter(|&next| Some(next as usize) != current && !replay(next)) {
+        let other = next.filter(|&next| Some(next as usize) != current);
+        let kept = other.is_some_and(replay);
+        if let Some(why) = told.as_mut().and_then(|told| told.why.as_mut()) {
+            **why = next.map(|next| set.explain(&query, current, aim, next as usize, kept));
+        }
+        if let Some(next) = other.filter(|_| !kept) {
             push(&mut playing.cuts, playing.time, &set.frames[next as usize], |cut| {
                 let mut pose = machine.rig.skeleton.rest.clone();
                 matched.clips[usize::from(cut.clip)].clip.sample(cut.time as f32, &mut pose);
@@ -437,6 +464,7 @@ pub(crate) fn step(
     let length = f64::from(sequence.clip.length);
     // The playhead is independent of how much of this pose was already visible.
     let from = if switched { cut.time } else { playing.time }.min(length);
+    let elapsed = elapsed * haste(cut, from);
     let mut to = (from + elapsed).min(length);
     // Measure the whole pause from one point. Comparing consecutive frames
     // can admit one side of a sway and discard the return journey.

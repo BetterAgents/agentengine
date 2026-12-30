@@ -1,5 +1,5 @@
 //! The models and graphs that animators name, and the systems that use them.
-use crate::animator::Animator;
+use crate::animator::{Animator, Passed};
 use crate::body::Build;
 use crate::feet::Feet;
 use crate::graph::Graph;
@@ -491,7 +491,7 @@ pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64)
 
 /// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
 pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
-    advance(world, library, seconds, tick, wishes, None);
+    advance(world, library, seconds, tick, |entity| Some((wishes.get(&entity)?, None)), None);
 }
 
 /// Figures that follow those of another computer. See [`animate_led`].
@@ -502,22 +502,27 @@ pub struct Led<'a> {
     /// Whether a figure may take a way of its graph by itself. It gets the figure, the layer, the state in which that is,
     /// and the parameters of the graph on which the way depends.
     pub leaves: &'a dyn Fn(Entity, &str, &str, &[&str]) -> bool,
+    /// How each figure is seen to go, for states with recordings. One without a wish uses its graph parameters.
+    pub wishes: &'a BTreeMap<Entity, Wish>,
 }
 
 /// As [`animate_at`], for figures whose place and states come from another computer. Root motion moves nobody.
 pub fn animate_led(world: &mut World, library: &Library, seconds: f64, tick: u64, led: Led<'_>) {
-    advance(world, library, seconds, tick, &BTreeMap::new(), Some(led));
+    advance(world, library, seconds, tick, |entity| Some((led.wishes.get(&entity)?, None)), Some(led));
 }
 
-pub(crate) fn advance(
+/// A wish can come with the body that carries it out. That goes where a recording leads by itself, and here it only turns.
+pub(crate) fn advance<'a>(
     world: &mut World,
     library: &Library,
     seconds: f64,
     tick: u64,
-    wishes: &BTreeMap<Entity, Wish>,
+    wish: impl Fn(Entity) -> Option<(&'a Wish, Option<Entity>)>,
     led: Option<Led<'_>>,
 ) -> Vec<Entity> {
     let mut ready = Vec::new();
+    // Of bodies above their figure.
+    let mut turns = BTreeMap::new();
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
     let mut last: Option<(String, String, Arc<Machine>)> = None;
@@ -542,9 +547,21 @@ pub(crate) fn advance(
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick, wishes.get(&entity), led);
+        let (wish, body) = wish(entity).unzip();
+        let body = body.flatten();
+        // Neither a body nor what is seen of a figure says the same twice.
+        let time =
+            Passed { led, ..Passed::new(animator, seconds, size, entity, tick, wish, body.is_some() || led.is_some()) };
+        let (mut travel, limp) = animator.step(&machine, time, None);
         if limp {
             ready.push(entity);
+        }
+        if let Some(body) = body.filter(|_| crate::matching::leads(&machine, animator)) {
+            travel.distance = Vec3::ZERO;
+            if body != entity {
+                turns
+                    .insert(body, crate::clip::Travel { turn: std::mem::take(&mut travel.turn), ..Default::default() });
+            }
         }
         Some((travel, size))
     };
@@ -571,6 +588,9 @@ pub(crate) fn advance(
         for (entity, travel, size) in moving {
             travel.apply(world.get_mut::<Transform>(entity), size);
         }
+    }
+    for (body, travel) in turns {
+        travel.apply(world.get_mut::<Transform>(body), 1.);
     }
     crate::attach::follow(world, library);
     crate::attach::span(world, library);
@@ -851,7 +871,13 @@ fn a_figure_that_is_led_differs_only_in_its_place_and_in_the_ways_that_it_may_no
             }
         }
         animate_at(&mut whole, &library, 1. / 60., tick);
-        animate_led(&mut world, &library, 1. / 60., tick, Led { figures: &figures, leaves: &leaves });
+        animate_led(
+            &mut world,
+            &library,
+            1. / 60.,
+            tick,
+            Led { figures: &figures, leaves: &leaves, wishes: &BTreeMap::new() },
+        );
         assert_eq!(world.get::<Animator>(led), whole.get::<Animator>(led), "at {tick}");
         assert_eq!(world.get::<Animator>(held).unwrap().state, "go");
     }

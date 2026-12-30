@@ -564,7 +564,7 @@ mod tests {
         let mut world = World::new();
         let figure = world.spawn("actor");
         world.with(figure, Transform::at(Vec3::RIGHT)).with(figure, Animator::playing("mannequin", "idle"));
-        lib.animate_collect(&mut world, Tick::DT, 1);
+        lib.animate_collect(&mut world, Tick::DT, 1, &Default::default());
         let player = &mut world.get_mut::<Animator>(figure).unwrap().playing[0];
         (player.seconds, player.fade) = (0.3, 0.8);
         let wanted = lib.limb_places(&world, figure).unwrap();
@@ -588,7 +588,7 @@ mod tests {
         assert!(start.before[0].position.distance_to(first.origin) < 1e-5);
         assert!(first.origin.distance_to(world.global(figure) * wanted[0].position) > 0.2);
         let mut reference = world.clone();
-        lib.animate_collect(&mut reference, Tick::DT, 2);
+        lib.animate_collect(&mut reference, Tick::DT, 2, &Default::default());
         let next = visible(&reference);
         assert!(first.origin.distance_to(next.origin) > 0.001);
         for early in [false, true] {
@@ -604,7 +604,7 @@ mod tests {
                 },
             );
             if early {
-                lib.animate_collect(&mut pending, Tick::DT, 2);
+                lib.animate_collect(&mut pending, Tick::DT, 2, &Default::default());
                 assert!(visible(&pending).origin.distance_to(next.origin) < 1e-5);
             }
             let start = pending.get_mut::<Doll>(figure).unwrap().start.take().unwrap();
@@ -684,7 +684,7 @@ mod tests {
         world.get_mut::<Animator>(figure).unwrap().playing[0].time = -5.5 * Tick::DT;
         let mut fired = Vec::new();
         for tick in 1..=20 {
-            lib.animate_collect(&mut world, Tick::DT, tick);
+            lib.animate_collect(&mut world, Tick::DT, tick, &Default::default());
             let animator = world.get::<Animator>(figure).unwrap();
             fired.extend(animator.fired.iter().filter(|name| *name != "wave").map(|name| (tick, name.clone())));
             if tick <= 5 {

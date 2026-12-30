@@ -555,6 +555,61 @@ fn a_session_can_get_up_with_its_feet_and_events_in_both_step_orders() {
 }
 
 #[test]
+#[cfg(not(feature = "packaged"))]
+fn who_walked_from_recordings_looks_for_a_new_step_once_it_stands() {
+    let folder = tempfile::tempdir().unwrap();
+    let assets = folder.path().join("assets");
+    for name in ["animations", "motions"] {
+        std::fs::create_dir_all(assets.join(name)).unwrap();
+    }
+    let mut source = animation::MANNEQUIN.to_vec();
+    let at = source.windows(6).position(|w| w == br#""wave""#).unwrap();
+    source[at + 1..at + 5].copy_from_slice(b"rise");
+    std::fs::write(assets.join("animations/extras.glb"), source).unwrap();
+    std::fs::write(assets.join("motions/steps.toml"), "from = ['mannequin#idle', 'mannequin#walk']\n").unwrap();
+    crate::matching::cook_motions(folder.path(), "steps").unwrap();
+    for lead in ["game", "clip"] {
+        let graph = format!(
+            "clips_from = 'animations/extras.glb'\nstart = 'go'\n[states.go]\nmatch = 'steps'\nlead = '{lead}'\n[doll]"
+        );
+        std::fs::write(assets.join("animations/move.toml"), graph).unwrap();
+        let mut session = crate::session::Session::<Scene>::new(1, None, folder.path().into()).unwrap();
+        let world = &mut session.state.game.world;
+        let figure = world.first::<Animator>().unwrap().0;
+        world.get_mut::<Character>(figure).unwrap().walk = Vec3::FORWARD * 1.4;
+        let playing = |session: &crate::session::Session<Scene>| {
+            session.state.game.world.get::<Animator>(figure).unwrap().playing.last().unwrap().clone()
+        };
+        session.step();
+        let walks = playing(&session);
+        assert!(!walks.cuts.is_empty());
+        session.send(false);
+        session.step();
+        let (mut rises, mut ticks) = (false, 0);
+        while !(rises && playing(&session).state == "go" && playing(&session).seconds > 0.) {
+            if !rises {
+                session.send(false);
+            }
+            session.step();
+            let doll = session.state.game.world.get::<Doll>(figure);
+            rises |= doll.is_some_and(|doll| doll.phase == DollPhase::Rising);
+            ticks += 1;
+            assert!(ticks < 900, "{lead}: {:?}", playing(&session));
+        }
+        // As somebody who has just come.
+        let stands = playing(&session);
+        let new = session.state.game.world.spawn("new");
+        let world = &mut session.state.game.world;
+        let place = *world.get::<Transform>(figure).unwrap();
+        world.with(new, place).with(new, Animator::with_graph("mannequin", "move")).with(new, Character::default());
+        session.step();
+        let fresh = session.state.game.world.get::<Animator>(new).unwrap().playing[0].clone();
+        assert!(stands.seconds < 0.02 && stands.cuts.len() == 1, "{lead}: {stands:?}");
+        assert_eq!((stands.cuts[0].clip, stands.cuts[0].time), (fresh.cuts[0].clip, fresh.cuts[0].time), "{lead}");
+    }
+}
+
+#[test]
 fn returning_to_the_frozen_state_does_not_reuse_its_old_instant_fade() {
     let figures = single();
     let mut scene = Scene::new();

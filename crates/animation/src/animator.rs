@@ -5,7 +5,7 @@ use crate::condition::Situation;
 use crate::graph::{FADE, Root};
 use crate::library::Led;
 use crate::machine::{ClipFacts, Machine, Pace, Ready, Way, weights};
-use crate::matching::{self, Cut, Wish};
+use crate::matching::{self, Cut, Why, Wish};
 use crate::space::By;
 use crate::value::{Beginning, Parameter};
 use agentengine_core::math::real;
@@ -499,17 +499,13 @@ struct Slot<'a> {
 }
 
 impl Animator {
-    /// Let `seconds` pass. Returns how far root motion moves the entity, in its own space. The steps of the figure are
-    /// `size` times longer than those of its model. The flag is a timed handover on the base track.
+    /// Let some time pass. Returns how far root motion moves the entity, in its own space. The flag is a timed handover
+    /// on the base track. The place for `why` is filled if the base searches among recordings.
     pub(crate) fn step(
         &mut self,
         machine: &Machine,
-        seconds: f64,
-        size: f64,
-        entity: Entity,
-        tick: u64,
-        wish: Option<&Wish>,
-        led: Option<Led<'_>>,
+        mut time: Passed<'_>,
+        why: Option<&mut Option<Why>>,
     ) -> (Travel, bool) {
         self.fired.clear();
         self.problem.clear();
@@ -544,7 +540,7 @@ impl Animator {
             }
         }
 
-        let (fade, passed) = (self.fade, seconds * self.speed);
+        let (fade, seconds) = (self.fade, time.seconds);
         let before = std::mem::take(&mut self.open);
         let mut told = Told {
             fired: &mut self.fired,
@@ -553,14 +549,15 @@ impl Animator {
             problem: &mut problem,
             limp: false,
             phase: None,
+            why,
         };
-        let mut time = Passed { seconds, clip: passed, size, entity, tick, wish, led, phase: None };
         let given = &self.parameters;
         let mut slot = Slot { layer: "", state: &mut self.state, playing: &mut self.playing };
         let travel = slot.step(machine, given, fade, time, &mut told);
         self.down = machine.find(&self.state).is_some_and(|state| machine.states[state].stays);
         // A gait on a layer follows the feet of the matched base, including a change of clip.
         time.phase = told.phase;
+        told.why = None;
         // Only the base can hand the figure over, even when a bone plays a base state.
         let limp = told.limp;
         for (name, track) in &mut self.layers {
@@ -615,9 +612,25 @@ pub(crate) struct Passed<'a> {
     pub entity: Entity,
     pub tick: u64,
     pub wish: Option<&'a Wish>,
+    /// The wish comes from a body or from another computer, which say it anew in each tick and never quite the same.
+    pub body: bool,
     pub led: Option<Led<'a>>,
     /// Stride interval of a matched base, for the layers above it.
     pub phase: Option<[f64; 2]>,
+}
+
+impl<'a> Passed<'a> {
+    pub fn new(
+        animator: &Animator,
+        seconds: f64,
+        size: f64,
+        entity: Entity,
+        tick: u64,
+        wish: Option<&'a Wish>,
+        body: bool,
+    ) -> Self {
+        Self { seconds, clip: seconds * animator.speed, size, entity, tick, wish, body, led: None, phase: None }
+    }
 }
 
 /// What a step has to say.
@@ -630,6 +643,8 @@ pub(crate) struct Told<'a> {
     pub limp: bool,
     /// A cut skips to the first of these phases without playing the intervening events.
     pub phase: Option<[f64; 2]>,
+    /// For somebody who asks why the base plays this frame of a recording.
+    pub why: Option<&'a mut Option<Why>>,
 }
 
 impl Slot<'_> {
@@ -700,7 +715,10 @@ impl Slot<'_> {
             let Some(state) = machine.find(&playing.state).map(|state| &machine.states[state]) else { continue };
             if let Some(matched) = &state.matching {
                 let events = (i + 1 == count).then_some(&mut *told);
-                matching::step(machine, matched, playing, given, time, events, recorded.get_or_insert_default());
+                // What fades out no longer moves the body that carries the figure.
+                let mut left = Travel::default();
+                let travel = if time.body && i + 1 != count { &mut left } else { recorded.get_or_insert_default() };
+                matching::step(machine, matched, playing, given, time, events, travel);
                 continue;
             }
             let target = playing.target(machine, state, given);

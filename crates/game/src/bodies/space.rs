@@ -3,11 +3,12 @@ use super::{Solid, Toward, Turns};
 use crate::library::Library;
 use crate::look::Mesh;
 use crate::physics::{Body, BodyKind, Character, Collider, Physics, Shape};
-use agentengine_animation::{Animator, Attached, Doll, Parameter};
+use agentengine_animation::{Animator, Attached, Doll, Feet, Parameter, Wish};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Tick, Transform3D, Vec3};
+use agentengine_nav::Walker;
 use agentengine_world::{Entity, Transform, World};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Give everything the collider that it asks for with `solid`. A character with a figure gets one that begins at its
 /// feet, because that is where a figure begins.
@@ -116,12 +117,29 @@ pub fn triangles(name: &str, library: &Library) -> Option<(Vec<Vec3>, Vec<[u32; 
     Some((points, triangles))
 }
 
-fn walks(world: &World, entity: Entity) -> Option<&Character> {
+pub fn walks(world: &World, entity: Entity) -> Option<&Character> {
     world.get(entity).or_else(|| world.get(world.parent(entity)?))
 }
 
+/// The character of each figure that is a child of one and goes by recordings: it stands inside of the collider, which
+/// is no ground for its feet.
+pub fn carriers(world: &World, figures: &agentengine_animation::Library) -> BTreeMap<Entity, Entity> {
+    let mut all = BTreeMap::new();
+    if figures.motion_sets().next().is_some() {
+        let own = world.all::<Feet>().filter(|(figure, _)| {
+            world.get::<Animator>(*figure).is_some_and(|animator| crate::matching::matches(figures, animator))
+        });
+        all.extend(own.filter_map(|(figure, _)| {
+            let carrier = world.parent(figure).filter(|above| world.has::<Character>(*above))?;
+            Some((figure, carrier))
+        }));
+    }
+    all
+}
+
 /// Let one step pass. A figure in a state with `walk = 0` stands meanwhile, one that is down lies, and one that stands
-/// frozen after a hit goes on afterwards as if nothing had been, with the push of the blow.
+/// frozen after a hit goes on afterwards as if nothing had been, with the push of the blow. Below a figure that a
+/// recording leads, the character goes as fast as the last step of the recording and not as it is asked to.
 pub fn step(world: &mut World, physics: &mut Physics, figures: &agentengine_animation::Library) {
     step_with_suspended(world, physics, figures, &[]);
 }
@@ -133,21 +151,31 @@ pub(super) fn step_with_suspended(
     suspended: &[Entity],
 ) {
     let mut before = Vec::new();
+    let recorded = figures.motion_sets().next().is_some();
     for (entity, animator) in world.all::<Animator>() {
         if !suspended.is_empty() && suspended.binary_search(&entity).is_ok() {
             continue;
         }
         let part = figures.walk(animator);
-        if part >= 1. {
+        let led = if recorded { figures.led(world, entity) } else { None };
+        if part >= 1. && led.is_none() {
             continue;
         }
         let entity = if world.has::<Character>(entity) { Some(entity) } else { world.parent(entity) };
         if let Some((entity, character)) = entity.and_then(|entity| Some((entity, world.get::<Character>(entity)?))) {
-            before.push((entity, character.clone(), part, animator.paused > 0));
+            // What still fades out below the recording goes as it is asked to.
+            let fades = 1. - animator.current().map_or(1., |playing| playing.weight);
+            let led = led.map(|led| led + character.walk * fades);
+            before.push((entity, character.clone(), part, led, animator.paused > 0));
         }
     }
-    for (entity, _, part, frozen) in &before {
+    for (entity, _, part, led, frozen) in &before {
         let Some(character) = world.get_mut::<Character>(*entity) else { continue };
+        if let Some(led) = led {
+            // It leans on the wall that stops it, or nobody would know of the wall any more.
+            let lean = character.wall.map(|wall| wall * character.walk.dot(wall).clamp(-0.1, 0.));
+            character.walk = *led + lean.unwrap_or_default();
+        }
         character.walk *= *part;
         if *part == 0. {
             character.jump = 0.;
@@ -157,7 +185,7 @@ pub(super) fn step_with_suspended(
         }
     }
     physics.step_with_suspended(world, suspended);
-    for (entity, character, _, frozen) in before {
+    for (entity, character, _, _, frozen) in before {
         match world.get_mut::<Character>(entity) {
             Some(now) if frozen => *now = character,
             Some(now) => now.walk = character.walk,
@@ -297,9 +325,91 @@ pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
     }
 }
 
+/// What each figure on a character wants, for the states that go by recordings: the way it is asked to walk, and how
+/// far it still has to turn. Where a wall stops the character, only what is left of its way counts. Who follows a
+/// path also looks a second ahead around its corners. With each wish comes the character.
+pub fn wishes(world: &World, figures: &agentengine_animation::Library) -> BTreeMap<Entity, (Wish, Entity)> {
+    if figures.motion_sets().next().is_none() {
+        return BTreeMap::new();
+    }
+    world.all::<Animator>().filter_map(|(entity, _)| Some((entity, wish(world, figures, entity)?))).collect()
+}
+
+/// What one of them wants.
+pub fn wish(world: &World, figures: &agentengine_animation::Library, entity: Entity) -> Option<(Wish, Entity)> {
+    let animator = world.get::<Animator>(entity).filter(|animator| crate::matching::matches(figures, animator))?;
+    let character = walks(world, entity)?;
+    let flat = |way: Vec3| way - character.up * way.dot(character.up);
+    let asked = flat(character.walk) * figures.walk(animator);
+    let wall = character.wall.filter(|wall| asked.dot(*wall) < 0.);
+    let goes = match wall {
+        None => asked,
+        // Its body has the speed of the recording, which has to begin somewhere.
+        Some(wall) if figures.led(world, entity).is_some() => asked - wall * asked.dot(wall),
+        Some(_) => flat(character.velocity),
+    };
+    let looks = world.global(entity).basis;
+    let (front, right) = (looks * Vec3::FORWARD, looks * Vec3::RIGHT);
+    // In the size of the figure.
+    let own = |way: Vec3| {
+        let part = |axis: Vec3| way.dot(axis) / axis.length_squared().max(1e-12);
+        Vec3::new(part(right) as f32, 0., -part(front) as f32)
+    };
+    let turns = world.get::<Turns>(entity).or_else(|| world.get(world.parent(entity)?));
+    let left = |way: Vec3| if way.length() < 0.05 { 0. } else { around(yaw(way) - yaw(front)) };
+    let follows = turns.is_some_and(|turns| turns.at == Toward::Walk);
+    let heading = match turns {
+        Some(turns) => left(flat(if follows { asked } else { sight(world, entity, turns).unwrap_or(front) })),
+        None => 0.,
+    };
+    let walker = world.get::<Walker>(entity).or_else(|| world.get(world.parent(entity)?)).filter(|_| wall.is_none());
+    let from = world.global(entity).origin;
+    let path = walker
+        .and_then(|walker| ahead(walker.path(), from, goes.length()))
+        .map(|path| path.map(|(way, angle)| (own(way), if follows { around(angle - yaw(front)) } else { heading })));
+    let body = if world.has::<Character>(entity) { entity } else { world.parent(entity)? };
+    Some((Wish { speed: own(goes), heading, path }, body))
+}
+
+/// Where a walker with this speed is after each third of a second on the way to these stops, seen from where it is
+/// now, and how it looks there, in radians to the left of -Z. `None` if all of that is straight: the speed says it.
+fn ahead(mut stops: impl Iterator<Item = Vec3>, from: Vec3, speed: f64) -> Option<[(Vec3, f64); 3]> {
+    let level = |at: Vec3| Vec3::new(at.x, 0., at.z);
+    let from = level(from);
+    let (mut at, mut to) = (from, level(stops.next()?));
+    if speed < 0.05 || (to - at).length() > speed {
+        return None;
+    }
+    let mut way = to - at;
+    Some([(); 3].map(|()| {
+        let mut left = speed / 3.;
+        loop {
+            let rest = to - at;
+            let far = rest.length();
+            if far > 1e-4 {
+                way = rest;
+            }
+            if far > left {
+                at += rest * (left / far);
+                break;
+            }
+            (at, left) = (to, left - far);
+            let Some(next) = stops.next() else { break };
+            to = level(next);
+        }
+        (at - from, yaw(way))
+    }))
+}
+
 pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
     let mut news = Vec::new();
+    let recorded = figures.motion_sets().next().is_some();
+    let led = |entity: Entity| recorded && figures.led(world, entity).is_some();
     for (entity, turns) in world.all::<Turns>() {
+        // The recording turns it too.
+        if led(entity) || world.children(entity).iter().any(|child| led(*child)) {
+            continue;
+        }
         if super::doll::controls(world, entity) {
             continue;
         }
@@ -382,4 +492,21 @@ pub fn hold(world: &mut World) {
             (body.velocity, body.spin) = (Vec3::ZERO, Vec3::ZERO);
         }
     }
+}
+
+#[test]
+fn only_a_corner_within_a_second_makes_a_path() {
+    let from = Vec3::new(1., 0.5, 1.);
+    let route = [Vec3::new(1., 0., 0.), Vec3::new(3., 0., 0.)];
+    assert_eq!(ahead(route.into_iter(), from, 0.9), None);
+    assert_eq!(ahead([].into_iter(), from, 2.), None);
+    // A metre ahead, then to the right.
+    let path = ahead(route.into_iter(), from, 1.8).unwrap();
+    for ((way, angle), (x, z, wanted)) in path.into_iter().zip([(0., -0.6, 0.), (0.2, -1., -90.), (0.8, -1., -90f64)]) {
+        assert!(way.distance_to(Vec3::new(x, 0., z)) < 1e-5, "{way:?}");
+        assert!((angle.to_degrees() - wanted).abs() < 1e-3, "{angle}");
+    }
+    // It stays at its goal.
+    let path = ahead([route[0]].into_iter(), from, 6.).unwrap();
+    assert!(path.iter().all(|(way, angle)| way.distance_to(Vec3::FORWARD) < 1e-5 && *angle == 0.), "{path:?}");
 }

@@ -319,7 +319,8 @@ mod tests {
         let mut world = World::new();
         let figure = world.spawn("figure");
         world.with(figure, Animator::with_graph("mannequin", "move"));
-        let draw = |world: &World, library: &Library| overlay_named(world, library, "dolls").unwrap();
+        let draw =
+            |world: &World, library: &Library| overlay_named(world, library, &Default::default(), "dolls").unwrap();
         assert!(draw(&world, &library).lines.is_empty());
         library.add_graph("move", "move.toml", "[states.rest]\nclip = 'idle'\n[doll]").unwrap();
         let mut plan = library.make_doll_plan("mannequin", "move", mannequin()).unwrap();

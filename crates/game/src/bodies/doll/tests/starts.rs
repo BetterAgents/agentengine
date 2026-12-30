@@ -153,7 +153,7 @@ fn rise(figures: &animation::Library, mut scene: Scene, figure: Entity, normal: 
         }
         ticks += 1;
         assert_eq!(state_hash(&scene), state_hash(&other), "{ticks}");
-        figures.animate_collect(&mut plain, Tick::DT, 0);
+        figures.animate_collect(&mut plain, Tick::DT, 0, &Default::default());
         let (now, meant) = (points(figures, &scene.world, figure), points(figures, &plain, figure));
         let playing = &scene.world.get::<Animator>(figure).unwrap().playing[0];
         if playing.time < 0. {

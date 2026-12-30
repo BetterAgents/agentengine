@@ -36,7 +36,7 @@ pub use face::{Face, Mouth, MouthHead, Saying};
 pub use feet::{Feet, Floor, Footing, Sole, footing, plant_feet, plant_feet_on};
 pub use graph::{ClipRules, FADE, Figure, Graph, Layer, Root, State, Transition};
 pub use library::{Led, Library, Movement, animate, animate_at, animate_led, animate_with, events, play};
-pub use matching::{Cut, Frame, Lead, Motions, Why, Wish};
+pub use matching::{Choice, Cut, Frame, Lead, Motions, Verdict, Why, Wish};
 pub use overlay::{OVERLAYS, Overlay, overlay, overlay_at, overlay_named};
 pub use poses::Poses;
 pub use review::{Finding, Picture, Remedy, Review, review, review_text, solid};

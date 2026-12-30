@@ -59,6 +59,16 @@ How far low feet slide, in millimetres for each metre of the way, in 12 directio
 | half a turn on the spot in a second, in all | 1170 mm | 151 mm |
 | start, 1.5 m/s for a second, stop, in all | 295 mm | 45 mm |
 
+These numbers count toes that are less than 12 mm above their place at rest. **A figure that is dragged along in its idle
+gets 0 there**, because its feet hang in the air. So the example now counts the feet that stand and have their sole on the
+ground, and says beside it how much of the time a sole is there, how far one goes into the ground, and the old number.
+Both counts for the graph `adventurer` of the [kit](../../kits), which has a clip for each direction, 0.5 to 4.5 m/s:
+
+| | clips alone | with `feet.stay` |
+|---|---|---|
+| feet that stand with their sole on the ground | 12 to 1086 | 0 to 6 |
+| low toes, as above, the worst direction of each speed | 23 to 806 | 6 to 21 |
+
 ### On four legs
 
 An animal has two more feet if their bones are called like the others with `fore` or `front`: `foot.l`, `foot.r`,

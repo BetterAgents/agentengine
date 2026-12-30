@@ -289,17 +289,22 @@ impl<C> crate::Step<'_, C> {
         self.base.library.prepare(world);
         #[cfg(feature = "physics")]
         crate::bodies::tell(world, &self.base.library.figures());
-        self.match_motions(world);
+        let wishes = self.match_motions(world);
         self.animate_speech(world);
-        let _ready = animate(world, &self.base.library, self.tick);
+        let _ready = animate(world, &self.base.library, self.tick, &wishes);
         #[cfg(feature = "physics")]
         self.animate_dolls(world, _ready);
     }
 }
 
 /// Let one tick pass and return the figures that crossed a handover time.
-pub fn animate(world: &mut World, library: &Library, tick: Tick) -> Vec<Entity> {
-    let ready = library.figures().animate_collect(world, Tick::DT, tick.0);
+pub fn animate(
+    world: &mut World,
+    library: &Library,
+    tick: Tick,
+    wishes: &BTreeMap<Entity, (animation::Wish, Entity)>,
+) -> Vec<Entity> {
+    let ready = library.figures().animate_collect(world, Tick::DT, tick.0, wishes);
     // An arrow is only there while the hand holds it.
     for thing in world.having::<&Spans>() {
         let Some(own) = world.get::<Spans>(thing).filter(|own| own.rest.is_none()) else { continue };

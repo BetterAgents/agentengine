@@ -5,7 +5,7 @@ use super::plan::NetId;
 use crate::figures::TOLD;
 use crate::library::Library;
 use crate::speak;
-use agentengine_animation::{Animator, Beginning, FADE, Led, Parameter, Playing, animate_led};
+use agentengine_animation::{Animator, Beginning, FADE, Led, Parameter, Playing, Wish, animate_led};
 use agentengine_core::math::real;
 use agentengine_core::{Fault, Quat, Result, Tick, Vec3};
 use agentengine_net::Wire;
@@ -378,7 +378,7 @@ fn begin(library: &Library, animator: &mut Animator, layer: &str, slot: &Slot, s
         let mut world = World::new();
         let copy = world.spawn_unnamed();
         world.insert(copy, animator.clone());
-        let led = Led { figures: &BTreeSet::from([copy]), leaves: &|_, _, _, _| false };
+        let led = Led { figures: &BTreeSet::from([copy]), leaves: &|_, _, _, _| false, wishes: &BTreeMap::new() };
         animate_led(&mut world, &library.figures(), late as f64 * Tick::DT, 0, led);
         let caught = world.get_mut::<Animator>(copy).and_then(|copy| last(copy, layer).cloned());
         if let Some((playing, caught)) = last(animator, layer).zip(caught.filter(|caught| caught.state == slot.state)) {
@@ -429,12 +429,13 @@ pub(super) fn show(
     let mut faults = Vec::new();
     drop(library.figures_of(world));
     let mut before = std::mem::take(followers);
-    let mut states = BTreeMap::new();
+    let (mut states, mut wishes) = (BTreeMap::new(), BTreeMap::new());
     let figures: Vec<Entity> = world.all::<Animator>().map(|(figure, _)| figure).collect();
     for figure in figures {
         let above = std::iter::successors(Some(figure), |&e| world.parent(e)).find_map(|e| Some((e, moves.get(&e)?)));
         let Some((root, way)) = above else { continue };
         let (own, first) = (way.own.is_some(), speak::figure(world, root) == figure);
+        let size = world.global(figure).basis.get_scale();
         let within = world.global(root).basis.get_rotation_quaternion().inverse();
         let turn = way.rotation * within * world.global(figure).basis.get_rotation_quaternion();
         let frame = tracks.get_mut(&way.id).filter(|_| first).and_then(|t| t.at(if own { u64::MAX } else { shown }));
@@ -450,6 +451,15 @@ pub(super) fn show(
                 follower.take(library, animator, frame, if own { frame.sent } else { shown }, own.then_some(tick));
             }
             tell(library, animator, follower.applied.as_deref(), way, turn);
+            if crate::matching::matches(&library.figures(), animator) {
+                // It goes on as it is seen to.
+                let goes = turn.inverse() * way.velocity;
+                let speed = Vec3::new(goes.x / size.x, 0., goes.z / size.z);
+                let heading = -way.turning.to_radians();
+                if speed.is_finite() && heading.is_finite() {
+                    wishes.insert(figure, Wish { speed, heading, path: None });
+                }
+            }
             states.insert(figure, (follower.applied.clone(), own, animator.state.clone()));
         }
         followers.insert(figure, follower);
@@ -462,7 +472,7 @@ pub(super) fn show(
         });
         !held && names.iter().all(|name| TOLD.contains(name) && *name != "aim")
     };
-    animate_led(world, &library.figures(), Tick::DT, tick, Led { figures: &moving, leaves: &leaves });
+    animate_led(world, &library.figures(), Tick::DT, tick, Led { figures: &moving, leaves: &leaves, wishes: &wishes });
     for (figure, follower) in followers {
         let Some(animator) = world.get::<Animator>(*figure) else { continue };
         if !animator.problem.is_empty() {
