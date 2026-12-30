@@ -778,6 +778,38 @@ mod fitted_faces {
     }
 }
 
+#[cfg(test)]
+/// Two bones. The walk goes a metre forward in a second, the others turn the upper bone.
+fn walker() -> Model {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let keys = [0., 1., 0., 0., 0., 0., 0., -1., 0., 0., 0., 1., 0., half, 0., half];
+    let keys: Vec<u8> = keys.into_iter().flat_map(f32::to_le_bytes).collect();
+    let clip = |name: &str, node: u8, path: &str, keys: u8| {
+        serde_json::json!({
+            "name": name, "samplers": [{"input": 0, "output": keys, "interpolation": "LINEAR"}],
+            "channels": [{"sampler": 0, "target": {"node": node, "path": path}}]
+        })
+    };
+    let file = serde_json::json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "root", "children": [1]}, {"name": "chest"}],
+        "buffers": [{"uri": "keys.bin", "byteLength": 64}],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 8}, {"buffer": 0, "byteOffset": 8, "byteLength": 24},
+            {"buffer": 0, "byteOffset": 32, "byteLength": 32}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 2},
+            {"bufferView": 1, "componentType": 5126, "type": "VEC3", "count": 2},
+            {"bufferView": 2, "componentType": 5126, "type": "VEC4", "count": 2}
+        ],
+        "animations": [
+            clip("walk", 0, "translation", 1), clip("fall", 1, "rotation", 2), clip("wave", 1, "rotation", 2)
+        ]
+    });
+    agentengine_assets::read_gltf("walker.gltf", file.to_string().as_bytes(), |_| Some(keys.clone())).unwrap().model
+}
+
 /// Whoever may leave each state by itself does what it does anyway, only that its clips carry it nowhere.
 #[test]
 fn a_figure_that_is_led_differs_only_in_its_place_and_in_the_ways_that_it_may_not_take() {
@@ -787,12 +819,13 @@ fn a_figure_that_is_led_differs_only_in_its_place_and_in_the_ways_that_it_may_no
         [[transitions]]\nfrom = 'go'\nto = 'guard'\nwhen = 'block'\n\
         [[transitions]]\nfrom = 'guard'\nto = 'go'\nwhen = 'not block'\n\
         [[transitions]]\nto = 'wave'\nwhen = 'not grounded'";
-    let mut library = Library::with_mannequin();
+    let mut library = Library::new();
+    library.add("walker", &walker());
     library.add_graph("move", "move.toml", graph).unwrap();
     let mut world = World::new();
     let [free, led, held, other] = ["free", "led", "held", "other"].map(|name| {
         let figure = world.spawn(name);
-        world.with(figure, Animator::with_graph("mannequin", "move")).with(figure, Transform::default());
+        world.with(figure, Animator::with_graph("walker", "move")).with(figure, Transform::default());
         figure
     });
     let figures = BTreeSet::from([led, held]);
