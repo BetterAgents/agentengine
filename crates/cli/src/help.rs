@@ -38,7 +38,7 @@ Steps, alone as commands or in a SCRIPT:
   expect PATH [OP VALUE] [--within X]     fail unless every match is so. let NAME PATH; ... $NAME keeps a value
   repeat N { STEPS }, if PATH [OP VALUE] { STEPS } [else { STEPS }], while PATH [OP VALUE] [--max N] { STEPS }
   shot [FILE] [--view NAME | --eye X,Y,Z --target X,Y,Z] [--size WxH] [--overlay NAME,..] [--full]
-       [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N | --settled N]  a part, large. --frame NAME finds a good place
+       [--around PATH | --crop X,Y,W,H] [--zoom N] [--fine N]  a part, large. --frame NAME finds a good place
   passes [FILE] ..                   what a picture is made of, normals, light, overdraw, and what is wrong with it
   sheet VIEW,VIEW | A.png B.png ..   views, orbit: four sides, pictures that exist; effect:, prefab:NAME alone
   film { STEPS } [FILE] [--around PATH | --whole] [--frames N | --every K | --at TICK,..]     play them: one strip
