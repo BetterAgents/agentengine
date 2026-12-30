@@ -451,7 +451,7 @@ fn two_processes_see_the_same_wall() -> Result<()> {
     }
     if child.is_none() {
         let run = process::Command::new(env::current_exe()?)
-            .args(["--exact", "two_processes_see_the_same_wall", "--test-threads=2"])
+            .args(["--exact", "mirrors::two_processes_see_the_same_wall", "--test-threads=2"])
             .env(FOLDER, &folder)
             .output()?;
         fs::remove_dir_all(folder)?;
@@ -761,5 +761,4 @@ fn the_last_bit_of_the_mask_reaches_the_mark() -> Result<()> {
     Ok(())
 }
 
-#[path = "mirrors/cover.rs"]
 mod cover;

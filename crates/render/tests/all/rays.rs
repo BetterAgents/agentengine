@@ -1,7 +1,5 @@
 //! The ordinary path always runs. Only the tests asking a real ray query need hardware.
-#[path = "rays/order.rs"]
 mod order;
-#[path = "rays/query.rs"]
 mod query;
 
 use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3, Vec4};

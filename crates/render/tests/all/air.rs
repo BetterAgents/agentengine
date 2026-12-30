@@ -1,5 +1,4 @@
 //! Air that one can see is bright where light comes through it, and dark in the shadow of something.
-#[path = "air/shadows.rs"]
 mod shadows;
 
 use agentengine_core::{Color, Result, Transform3D, Vec2, Vec3, Vec4};
@@ -436,5 +435,4 @@ fn view_with(view: &View, air: Air) -> View {
     View { environment: Environment { air: Some(air), ..view.environment.clone() }, ..view.clone() }
 }
 
-#[path = "air/cover.rs"]
 mod cover;

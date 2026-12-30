@@ -257,7 +257,7 @@ fn the_same_pose_has_the_same_pixels_in_another_process() -> Result<()> {
         return Ok(());
     }
     let mut child = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "blockers::the_same_pose_has_the_same_pixels_in_another_process", "--test-threads=2"])
+        .args(["--exact", "probes::blockers::the_same_pose_has_the_same_pixels_in_another_process", "--test-threads=2"])
         .env(CHILD, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

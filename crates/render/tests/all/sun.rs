@@ -1,6 +1,5 @@
 //! Sun maps have their own pixel sizes. These fixtures use one directly
 //! visible triangle so the camera, either cascade and the spot cost are exact.
-#[path = "sun/ground.rs"]
 mod ground;
 
 use agentengine_core::{Basis, Color, Result, Vec3};
