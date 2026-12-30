@@ -1,8 +1,10 @@
 //! Bones as lines and names, to see what an animation does.
+use crate::Wish;
 use crate::animator::Animator;
 use crate::library::Library;
 use agentengine_core::{Color, Vec3};
 use agentengine_world::{Entity, World};
+use std::collections::BTreeMap;
 
 /// Lines and labels in the world, for whoever draws overlays.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -11,19 +13,20 @@ pub struct Overlay {
     pub labels: Vec<(Vec3, String, Color)>,
 }
 
-const BONE: Color = Color::rgb(1.0, 0.85, 0.2);
+pub(crate) const BONE: Color = Color::rgb(1.0, 0.85, 0.2);
 const LEFT: Color = Color::rgb(0.3, 0.7, 1.0);
 const RIGHT: Color = Color::rgb(1.0, 0.4, 0.4);
-const GOAL: Color = Color::rgb(0.4, 1.0, 0.5);
+pub(crate) const GOAL: Color = Color::rgb(0.4, 1.0, 0.5);
 
 /// Overlays that see all the figures of a world. Each runs only when asked for by name.
 pub const OVERLAYS: [&str; 4] = ["dolls", "matching", "faces", "correctives"];
 
-pub fn overlay_named(world: &World, library: &Library, name: &str) -> Option<Overlay> {
+/// `wishes` are those that the figures are animated with.
+pub fn overlay_named(world: &World, library: &Library, wishes: &BTreeMap<Entity, Wish>, name: &str) -> Option<Overlay> {
     let mut out = Overlay::default();
     match name {
         "dolls" => crate::doll::overlay(world, library, &mut out),
-        "matching" => crate::matching::overlay(world, library, &mut out),
+        "matching" => crate::matching::overlay(world, library, wishes, &mut out),
         "faces" => crate::face::overlay(world, library, &mut out),
         "correctives" => crate::correct::overlay(world, library, &mut out),
         _ => return None,

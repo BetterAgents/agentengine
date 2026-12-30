@@ -32,7 +32,7 @@ impl Scene {
         entity
     }
     fn animate(&mut self, figures: &animation::Library) {
-        let ready = figures.animate_collect(&mut self.world, Tick::DT, 0);
+        let ready = figures.animate_collect(&mut self.world, Tick::DT, 0, &Default::default());
         after_animation(&mut self.world, figures, ready);
     }
     fn tick(&mut self, figures: &animation::Library) {
@@ -159,6 +159,42 @@ fn walking_and_a_changed_second_grip_reach_both_orders_of_the_handover() {
             assert_ne!(animated, plain);
         }
         assert!(animated == sample(false, Some(holding)), "second grip enabled: {holding}");
+    }
+}
+
+#[test]
+#[cfg(not(feature = "packaged"))]
+fn a_figure_that_walks_from_recordings_falls_out_of_the_same_step_in_both_orders() {
+    let folder = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = folder.path().join("assets").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("motions/steps.toml", "from = ['mannequin#idle', 'mannequin#walk', 'mannequin#run']\n");
+    crate::matching::cook_motions(folder.path(), "steps").unwrap();
+    for lead in ["game", "clip"] {
+        write("animations/move.toml", &format!("[states.go]\nmatch = 'steps'\nlead = '{lead}'\n[doll]"));
+        let sample = |early, walk| {
+            let mut session = crate::session::Session::<Scene>::new(1, None, folder.path().into()).unwrap();
+            let world = &mut session.state.game.world;
+            let figure = world.first::<Animator>().unwrap().0;
+            world.get_mut::<Character>(figure).unwrap().walk = walk;
+            session.step();
+            session.send(early);
+            session.step();
+            let world = &session.state.game.world;
+            let doll = world.get::<Doll>(figure).unwrap();
+            assert!(doll.physical());
+            let limb = |&e: &Entity| {
+                let body = world.get::<Body>(e).unwrap();
+                (*world.get::<Transform>(e).unwrap(), body.velocity, body.spin)
+            };
+            doll.limbs.iter().map(limb).collect::<Vec<_>>()
+        };
+        let walks = sample(true, Vec3::FORWARD * 1.4);
+        assert!(walks == sample(false, Vec3::FORWARD * 1.4), "lead = {lead}");
+        assert_ne!(walks, sample(true, Vec3::ZERO), "lead = {lead}");
     }
 }
 

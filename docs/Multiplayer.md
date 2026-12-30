@@ -300,7 +300,11 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 - A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
   after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
 - The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
-  Which foot is in front can differ.
+  Which foot is in front can differ. If a change comes late, the figure fades from now on into the state where it is by
+  then, within 0.2 seconds if the change has no fade. An arm that is up by then rises faster than on the host.
+- **After a break in the line a figure jumps to its new place.** It stays where it was last seen, and with the next
+  packet it is where the host has it. After one second without a packet somebody who walks jumped 1.3 m, and a body that
+  falls or gets up 1.0 to 1.6 m. After 0.3 seconds it was 0.2 to 0.5 m.
 - The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and
   jumps at once. Its layers, and states that depend on what only the host knows, come after a round trip. To show a wave
   at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it, unless the
@@ -315,7 +319,14 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 These stay on the host: sounds and events of the clips, `aim` and the parameters of the game, pauses, the sway after a
 blow, and hands that reach or hold. To let guests hear steps, send an event. A figure that stands on a moving platform
 walks on a guest, because its place moves. Further figures below one root get its speed, and their graph does the rest. A
-figure that only the guest has, such as one of the scenery, stands still.
+figure that only the guest has, such as one of the scenery, stands still. In a state with
+[`match`](../crates/animation/Matching.md#limits) a guest chooses the frame of the recording itself, by how it sees the
+figure go and turn. So a foot can be at another point of the step than on the host.
+
+**A guest plants no feet.** `feet = {}` puts them onto slopes and stairs only on the host, in `step.physics`. A guest runs
+no step, and its physics does not hold the ground. On level ground nobody sees it. On a slope of 15 degrees the soles are
+2.5 to 3.1 cm in or above the ground, and the hips 3 cm higher than on the host. With `feet.stay` no foot is held either,
+and a figure from recordings shows its head and hips up to 13 cm higher for 0.4 seconds after it sets off.
 
 ### Figures that go limp
 

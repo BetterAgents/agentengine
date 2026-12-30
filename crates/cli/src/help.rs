@@ -513,6 +513,7 @@ sheet A.png B.png .. [--out FILE]     as a command: pictures that exist, each wi
   All are views of `shot` too. `describe assets` lists the names."),
     ("motion", "\
 motion { STEPS } [--plot [FILE]] [--check] [--rate 144] [--every-frame]
+motion --why ENTITY [--at TICK] { STEPS }
   Alone, agentengine motion \"hold right; step 90\"
   Single pictures hide a stutter. This plays the steps and looks at every picture that screens of 60 and of 144
   (--rate) pictures a second would show, also between two ticks. Use it after a change of the camera, of how
@@ -532,7 +533,10 @@ motion { STEPS } [--plot [FILE]] [--check] [--rate 144] [--every-frame]
   ticks. The count at 120 remains an estimate. In --json look for pictures.consecutive_ms.
   Pixels are those of the size of the game. A shaking that fades, cuts and stairs are no faults. --plot draws the
   curves into a PNG, --json has all numbers, and with --check it fails when something is bad, late pictures aside:
-  a line for tests/NAME.play. In a test of cargo: `play.motion(|play| ..)?.check()?`, see `describe Motion`."),
+  a line for tests/NAME.play. In a test of cargo: `play.motion(|play| ..)?.check()?`, see `describe Motion`.
+  --why is for a figure whose graph has `match`: what it wanted at its last search in these steps, or up to
+  --at, the best frame and the one it played with the cost of feet, hips, path and heading, and why it was taken or
+  not. `shot --overlay matching` draws the wish green and the way of the frame yellow."),
     ("trace", "\
 trace { STEPS }                alone: agentengine trace \"press jump; step 30\"
 trace --ticks 120..180         the same for ticks that have passed already, also when a person has played them

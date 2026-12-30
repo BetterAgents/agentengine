@@ -406,6 +406,93 @@ fn a_slow_wish_starts_a_figure_that_stands() {
     assert!(travel(set, stands, 300).length() < 0.001);
 }
 
+/// Recordings of somebody who goes straight ahead with these speeds in metres per second, row by row.
+fn straight(recordings: &[(usize, &dyn Fn(usize) -> f32)]) -> Motions {
+    let names: Vec<_> = (0..recordings.len()).map(|i| format!("'{i}.bvh'")).collect();
+    let (bytes, _) = make("motions/steps.toml", &format!("from = [{}]", names.join(", ")), |file| {
+        let (frames, speed) = recordings[file.trim_end_matches(".bvh").parse::<usize>().unwrap()];
+        let mut places = vec![0.];
+        (1..frames).for_each(|i| places.push(places[i - 1] - 100. * speed(i - 1) / HZ));
+        Ok(vec![Input::Bvh { name: file.into(), text: recording(frames, |i| (0., places[i], 0.)) }])
+    })
+    .unwrap();
+    Motions::read("steps", &bytes).unwrap()
+}
+
+#[test]
+fn a_slow_wish_slows_a_walk_down_instead_of_stopping_and_starting_in_turns() {
+    use crate::{Animator, Library, animate_with};
+    use agentengine_world::{Transform, World};
+    let ramp = |i: usize| 0.95 * ((i as f32 - 45.) / 20.).clamp(0., 1.);
+    let set = straight(&[(300, &|_| 0.95), (150, &|i| 0.95 - ramp(i)), (150, &ramp)]);
+    for speed in [0.5, 0.7, 0.95] {
+        let mut lib = Library::with_mannequin();
+        lib.add_motions("steps", set.clone());
+        lib.add_graph("person", "person.toml", "[states.move]\nmatch = 'steps'\nlead = 'game'").unwrap();
+        let mut world = World::new();
+        let who = world.spawn("walker");
+        world.with(who, Transform::default()).with(who, Animator::with_graph("mannequin", "person"));
+        let mut stands = 0;
+        for tick in 0..390 {
+            let ahead = if tick < 30 { 0. } else { speed };
+            let wish = crate::Wish { speed: Vec3::new(0., 0., -ahead), ..Default::default() };
+            animate_with(&mut world, &lib, 1. / 60., tick, &[(who, wish)].into());
+            // One second to set off.
+            if tick >= 90 {
+                let playing = world.get::<Animator>(who).unwrap().current().unwrap();
+                let clip = playing.cuts.last().unwrap().clip;
+                let rows: Vec<_> = set.frames.iter().filter(|row| row.clip == clip).collect();
+                let i = ((playing.time * f64::from(HZ)) as usize).min(rows.len() - 2);
+                stands += usize::from((rows[i + 1].root - rows[i].root).length() * f64::from(HZ) < 0.1);
+            }
+        }
+        assert_eq!(stands, 0, "of 300 ticks at {speed} m/s the recording stands in so many");
+    }
+}
+
+#[test]
+fn a_recording_that_goes_as_fast_as_the_wish_comes_before_one_that_is_hurried_or_slowed() {
+    use crate::matching::speeds::{Aim, Speeds};
+    let set = straight(&[(90, &|_| 1.), (90, &|_| 2.)]);
+    let speeds = Speeds::of(&set);
+    for (speed, clip) in [(1., 0), (1.2, 0), (1.6, 1), (2., 1)] {
+        let wish = crate::Wish { speed: Vec3::new(0., 0., -speed), ..Default::default() };
+        // Somebody who goes so fast already. Else a step that ends early fits a start best.
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
+        let best = set.best(&set.query_at(Some(40), aim, aim.haste(40)), None, aim).unwrap();
+        assert_eq!(set.frames[best as usize].clip, clip, "{speed} m/s");
+    }
+}
+
+#[test]
+fn the_report_tells_from_which_speed_a_figure_sets_off_with_each_lead() {
+    let (_, report) = bvh(&recording(90, |i| (0., -100. * i as f32 / HZ, 0.)), "").unwrap();
+    assert!(report.contains("answers wishes from 0.8 forward -- back"), "{report}");
+    assert!(report.contains("at half their speed, from 0.4 forward -- back"), "{report}");
+}
+
+#[test]
+fn a_slower_step_keeps_to_the_bend_of_its_recording() {
+    // Three metres around, at 1.5 m/s.
+    let text = recording(121, |i| {
+        let angle = 0.5 * i as f32 / HZ;
+        let (sin, cos) = real::sincosf(angle);
+        (300. * (cos - 1.), -300. * sin, angle.to_degrees())
+    });
+    let set = Motions::read("steps", &bvh(&text, "").unwrap().0).unwrap();
+    let metres = |lane: usize, x: i64| set.scale[lane][0] + x as f32 * set.scale[lane][1] / 4096.;
+    let row = set.features[40].map(i64::from);
+    let slow = set.seen(40, 0.5);
+    // After 20 rows at half the speed it is where the recording is after 10.
+    for (at, recorded) in [(17, 15), (18, 16), (23, 21), (24, 22)] {
+        let (a, b) = (metres(at, slow[at]), metres(recorded, row[recorded]));
+        assert!((a - b).abs() < 2e-3, "lane {at} is {a} and not {b}");
+    }
+    assert_eq!(set.seen(40, 1.), std::array::from_fn(|k| row[k]));
+    let (whole, half) = (set.leads(40, 30.), set.leads(40, 15.));
+    assert!((whole.1 - 0.5).abs() < 1e-3 && (half.1 - 0.25).abs() < 1e-3, "{whole:?} {half:?}");
+}
+
 #[test]
 fn an_about_turn_does_not_trade_left_for_right() {
     let (bytes, _) = make("motions/steps.toml", "from = ['left.bvh', 'right.bvh', 'idle.bvh']", |file| {
@@ -824,6 +911,7 @@ fn recording_is_in_place_and_the_file_repeats() {
     assert_eq!((db.clips.len(), db.frames.len(), db.feel), (2, 162, 0.5));
     assert!(report.contains("wishes from 0.5 forward -- back -- left -- right (m/s)"), "{report}");
     assert!(report.contains("1.6 m/s") && report.contains("100.0%  walk.bvh") && report.contains("--"), "{report}");
+    assert!(report.contains("searches take up to 22 us") && report.contains("100 figures up to 0.2 ms"), "{report}");
     let rig = Rig::of(mannequin());
     let hips = rig.skeleton.find("hips").unwrap();
     for (id, clip) in db.clips.iter().enumerate() {
@@ -969,6 +1057,68 @@ fn bad_recipes_and_missing_clips_offer_repairs() {
 }
 
 #[test]
+fn a_cut_keeps_only_those_seconds_of_a_recording() {
+    // Two seconds with the arms spread, three of walking, and a second of standing.
+    let text = recording(181, |i| (0., -160. * (i.clamp(60, 150) - 60) as f32 / HZ, 0.));
+    let cut = |range: &str| bvh(&text, &format!("[cut]\n'walk.bvh' = {range}"));
+    let set = Motions::read("steps", &cut("[2.5, 4.5]").unwrap().0).unwrap();
+    assert_eq!((set.clips[0].length, set.frames.len()), (2., 61));
+    for i in 0..60 {
+        let step = (set.frames[i + 1].root - set.frames[i].root).length() * f64::from(HZ);
+        // The path is an average over a third of a second, which is shorter at both ends.
+        assert!((step - 1.6).abs() < 0.01 || !(5..55).contains(&i), "{step} m/s at row {i}");
+        assert!(step > 0.7, "stands at row {i}");
+    }
+
+    // A wildcard stands for all that it finds, and a clip of a model is cut in the same way.
+    let two = make("motions/steps.toml", "from = ['*.bvh']\n[cut]\n'*.bvh' = [2, 4]", |_| {
+        Ok(["a.bvh", "b.bvh"].map(|name| Input::Bvh { name: name.into(), text: text.clone() }).into())
+    });
+    let set = Motions::read("steps", &two.unwrap().0).unwrap();
+    assert_eq!(set.clips.iter().map(|clip| clip.length).collect::<Vec<_>>(), [2., 2.]);
+}
+
+#[test]
+fn a_cut_outside_of_the_recording_names_its_length() {
+    let wrong = |line: &str| {
+        let fault = bvh(&walk(), &format!("[cut]\n{line}")).unwrap_err();
+        assert_eq!(fault.file, "motions/steps.toml");
+        (fault.cause, fault.fix)
+    };
+    let (cause, fix) = wrong("'walk.bvh' = [1, 3]");
+    assert!(cause.contains("`walk.bvh` lasts 2.66 s") && cause.contains("1 to 3") && fix.contains("2.66"), "{cause}");
+    assert!(bvh(&walk(), "[cut]\n'walk.bvh' = [1, 2.66]").is_ok());
+    for range in ["[nan, 1]", "[0, inf]", "[1]"] {
+        assert!(!wrong(&format!("'walk.bvh' = {range}")).0.is_empty(), "{range}");
+    }
+    for range in ["[2, 1]", "[1, 1]", "[-1, 1]"] {
+        let (cause, fix) = wrong(&format!("'walk.bvh' = {range}"));
+        assert!(cause.contains("walk.bvh") && fix.contains("[1.5, 9.0]"), "{range} {cause}");
+    }
+    let (cause, fix) = wrong("'wlak.bvh' = [0, 2]");
+    assert!(cause.contains("`wlak.bvh`") && fix.contains("`walk.bvh`"), "{cause} {fix}");
+    let (cause, fix) = wrong("'walk.bvh' = [1, 2]");
+    assert!(cause.contains("`cut` keeps only 1.00 s of `walk.bvh`") && fix.contains("1.1 s"), "{cause} {fix}");
+    let fault = figure("from = ['mannequin#walk']\n[cut]\n'mannequin#walk' = [0, 0.5]").unwrap_err();
+    assert!(fault.cause.contains("loop in place") && fault.fix.contains("tidy"), "{fault:?}");
+}
+
+#[test]
+fn a_cut_moves_the_events_with_the_recording() {
+    let mut cook = Cook::new().unwrap();
+    let mut clip = cook.body.rig.clip("walk").unwrap().clone();
+    clip.length = 4.;
+    clip.events = [(0.5, "early"), (1., "first"), (2.5, "hit"), (3.5, "late")]
+        .map(|(time, name)| crate::Event { time, name: name.into() })
+        .into();
+    let mut take = Body::recorded(clip, 1.);
+    take.keep("walk", [1., 3.]).unwrap();
+    cook.add("walk", "walk", &take, false).unwrap();
+    let events = &take.clip.events;
+    assert_eq!(events.iter().map(|e| (e.time, &*e.name)).collect::<Vec<_>>(), [(0., "first"), (1.5, "hit")]);
+}
+
+#[test]
 fn groups_keep_one_scale_and_both_sizes_of_box_cover_their_rows() {
     let mut set = Motions::default();
     let mut rows = vec![[0.0; 27]; 130];
@@ -1046,6 +1196,27 @@ fn ground_distance_is_independent_of_the_height_of_the_skeleton() {
     let text = walk().replacen("OFFSET 0 0 0", "OFFSET 0 90 0", 1).replace(" 90 -", " 0 -");
     let set = Motions::read("steps", &bvh(&text, "").unwrap().0).unwrap();
     assert!((set.frames[30].root.z + 1.6).abs() < 0.001);
+}
+
+#[test]
+fn soles_of_another_shape_stand_on_the_floor() {
+    let body = Body::new().unwrap();
+    let skeleton = &body.rig.skeleton;
+    let height = skeleton.rest.position(skeleton, body.hips).y;
+    let toes = body.rig.feet.as_ref().unwrap().each_ref().map(|foot| foot.toe);
+    let low = |pose: &crate::Pose| {
+        let high = |bone: usize| pose.position(skeleton, bone).y;
+        toes.iter().map(|toe| high(*toe)).fold(f32::INFINITY, f32::min)
+    };
+    // The same walk with ankles that are high above the toes or low.
+    for toe in ["0 -10 -12", "0 -5 -12"] {
+        let text = walk().replacen("OFFSET 0 0 0", "OFFSET 0 90 0", 1).replace(" 90 -", " 0 -");
+        let text = text.replace("OFFSET 0 -5 -12", &format!("OFFSET {toe}"));
+        let take = body.recording(&bvh::read(&text, height).unwrap(), "recording").unwrap();
+        let samples = body.sample(&take, take.variants[0], LIMIT).unwrap();
+        let above = low(&samples[30].pose) - low(&skeleton.rest);
+        assert!(above.abs() < 0.01, "{toe}: {above}");
+    }
 }
 
 #[test]

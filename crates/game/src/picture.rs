@@ -1074,7 +1074,11 @@ impl Composer {
             let overlay = match name {
                 #[cfg(feature = "physics")]
                 "dolls" => Some(crate::motion::doll_overlay(world, &library)),
-                _ => agentengine_animation::overlay_named(world, &library, name),
+                _ => {
+                    let wishes = crate::matching::wishes(world, &library).into_iter();
+                    let wishes = wishes.map(|(entity, (wish, _))| (entity, wish)).collect();
+                    agentengine_animation::overlay_named(world, &library, &wishes, name)
+                }
             };
             if let Some(overlay) = overlay {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));

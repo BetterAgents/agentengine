@@ -1067,7 +1067,7 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
     pair.host.world.get_mut::<Animator>(figure).unwrap().stand_up("rise", 0.);
     let limbs = |world: &World, figure| library.figures_of(world).limbs_shown(world, figure).unwrap();
     for tick in 3..=33 {
-        library.figures_of(&pair.host.world).animate_collect(&mut pair.host.world, Tick::DT, tick);
+        library.figures_of(&pair.host.world).animate_collect(&mut pair.host.world, Tick::DT, tick, &Default::default());
         pair.send(tick, &[])?;
         pair.show(tick);
         if tick % 3 == 0 {

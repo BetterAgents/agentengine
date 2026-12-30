@@ -131,7 +131,7 @@ fn an_elbow_with_its_shape_keeps_eight_tenths_at_140_degrees_and_never_swells() 
         if degrees == 140 {
             println!("width at 140 degrees: linear {linear:.3}, with a shape {least:.3}, at most {most:.3}");
             assert!((linear - 0.342).abs() < 0.001 && least >= 0.8, "{linear} to {least}");
-            let overlay = overlay_named(&world, &library, "correctives").unwrap();
+            let overlay = overlay_named(&world, &library, &Default::default(), "correctives").unwrap();
             assert_eq!(overlay.labels[0].1, "forearm_l_140 140° 100 %");
         }
     }
