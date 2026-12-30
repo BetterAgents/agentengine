@@ -1,7 +1,7 @@
 //! An application for the Mac: a folder that looks like one file, and opens by a double click.
 use super::{Plan, fresh, icon};
 use agentengine_core::{Fault, Result};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -37,6 +37,7 @@ impl Bundle {
 
     /// Everything but the files of the game.
     pub fn finish(&self, plan: &Plan, program: &Path) -> Result<()> {
+        whole(program)?;
         let name = program.file_name().unwrap_or_default();
         fresh(program, &self.contents.join("MacOS").join(name))?;
         std::fs::write(self.files().join("icon.icns"), icon::icns(&plan.icon)?)?;
@@ -60,6 +61,22 @@ impl Bundle {
         }
         Ok(())
     }
+}
+
+/// Refuse a program that looks for the engine in a library, see `crates/shared`. Players would not have it.
+fn whole(program: &Path) -> Result<()> {
+    let file = std::fs::File::open(program)?;
+    // The head tells its own length after 20 bytes, and names all libraries.
+    let mut head = Vec::new();
+    (&file).take(32).read_to_end(&mut head)?;
+    let length = head.get(20..24).map_or(0, |size| u32::from_le_bytes(size.try_into().unwrap_or_default()));
+    (&file).take(length.into()).read_to_end(&mut head)?;
+    let name = b"@rpath/libagentengine_shared.dylib";
+    if head.windows(name.len()).any(|part| part == name) {
+        return Err(Fault::new("the program for players has the engine in a library, and nobody but you has that one")
+            .fix("take `shared` out of what `packaged` switches on, under [features] in Cargo.toml"));
+    }
+    Ok(())
 }
 
 /// What the seal shall allow, for codesign to read. The file has a name of its own, away from those of the user, and
@@ -149,6 +166,20 @@ fn a_bundle_has_a_name_that_a_file_can_have() {
     assert!(list.contains(
         "<key>NSMicrophoneUsageDescription</key>\n\t<string>Talk to the other players in your room.</string>"
     ));
+}
+
+#[test]
+fn a_program_without_its_engine_goes_to_nobody() {
+    let folder = tempfile::tempdir().unwrap();
+    let program = folder.path().join("ship");
+    let name = b"@rpath/libagentengine_shared.dylib";
+    let file = |length: u32| [&[0; 20][..], &length.to_le_bytes(), &[0; 8], name].concat();
+    std::fs::write(&program, file(name.len() as u32)).unwrap();
+    let fault = whole(&program).unwrap_err();
+    assert!(fault.fix.contains("`shared` out of what `packaged`"), "{fault}");
+    // The same words after the head are only text.
+    std::fs::write(&program, file(0)).unwrap();
+    whole(&program).unwrap();
 }
 
 #[cfg(target_os = "macos")]

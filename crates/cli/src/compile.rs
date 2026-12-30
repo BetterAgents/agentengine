@@ -8,6 +8,7 @@ use crate::games::prune_older;
 use crate::kept::{self, Kept};
 use crate::out::Context;
 use crate::problem::{Kind, Problem, Result};
+use crate::shared;
 use crate::turn;
 use serde_json::Value;
 use std::fs::{self, File};
@@ -66,6 +67,12 @@ pub fn target(args: &mut Args) -> Result<Vec<String>> {
 pub fn build(context: &Context, target: &[String]) -> Result<Built> {
     let args: Vec<&str> = ["build"].into_iter().chain(target.iter().map(String::as_str)).collect();
     let output = cargo(context, &args)?;
+    #[cfg(target_os = "macos")]
+    let output = if output.success && shared::must_be_one_file(&programs(&output.messages))? {
+        cargo(context, &args)?
+    } else {
+        output
+    };
     let found = diagnostics(&output.messages);
     if !output.success {
         return Err(failed(&output, &found));
@@ -74,6 +81,11 @@ pub fn build(context: &Context, target: &[String]) -> Result<Built> {
         kept.keep(&context.folder, &args, &output.messages);
     }
     let programs = programs(&output.messages);
+    // Whoever starts it by hand finds all of it too.
+    #[cfg(target_os = "macos")]
+    for program in &programs {
+        shared::patient(|| shared::needs(&program.exe, &program.root)).map_err(|e| Problem::file(&program.exe, &e))?;
+    }
     let names: Vec<String> = programs.iter().map(|program| program.name.clone()).collect();
     let warnings = found.iter().filter(|d| !d.is_error).count();
     match (programs.len(), programs.into_iter().next()) {
@@ -182,10 +194,15 @@ pub fn run(context: &Context, args: &[&str], spare: Option<&dyn Fn() -> bool>) -
     let open = |path: &PathBuf| File::create(path).map_err(|e| Problem::file(path, &e));
     let mut command = Command::new(program_of("cargo"));
     caller::forget(&mut command);
-    let at = args.iter().position(|arg| *arg == "--").unwrap_or(args.len());
+    let other = shared::words(&context.folder, args);
+    let words: Vec<&str> = match &other {
+        Some(words) => words.iter().map(String::as_str).collect(),
+        None => args.to_vec(),
+    };
+    let at = words.iter().position(|word| *word == "--").unwrap_or(words.len());
     // `metadata` says all that it has to say in JSON anyway.
     let form = args.first().filter(|what| **what != "metadata").map(|_| "--message-format=json");
-    command.args(&args[..at]).args(form).args(&args[at..]);
+    command.args(&words[..at]).args(form).args(&words[at..]);
     command.current_dir(&context.folder).stdin(Stdio::null()).stdout(open(&files[0])?).stderr(open(&files[1])?);
     // The numbers of the progress bar tell how far a long build is.
     let settings = [("COLOR", "never"), ("PROGRESS_WHEN", "always"), ("PROGRESS_WIDTH", "100")];

@@ -25,6 +25,16 @@ pub fn key(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     expand_key(&input).unwrap_or_else(Error::into_compile_error).into()
 }
 
+/// A number that no other compilation gets, for `agentengine-shared`. Only a macro runs at each of them.
+#[doc(hidden)]
+#[proc_macro]
+pub fn nonce(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    // The clock of a Mac counts microseconds, and two builds can go on at the same time.
+    let time = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_nanos());
+    let nonce = proc_macro::Literal::u128_suffixed(time << 32 | u128::from(std::process::id()));
+    proc_macro::TokenTree::from(nonce).into()
+}
+
 /// The crate as the caller can reach it: directly, or through `agentengine` or `agentengine-game`.
 fn root() -> TokenStream {
     let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();

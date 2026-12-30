@@ -5,7 +5,7 @@ use crate::kept::Kept;
 use crate::out::Context;
 use crate::problem::Result;
 use crate::process::ask;
-use crate::{setup, show, turn};
+use crate::{setup, shared, show, turn};
 use serde_json::{Value, json};
 
 #[cfg(target_os = "linux")]
@@ -82,6 +82,7 @@ pub fn doctor(context: &mut Context) -> Result<()> {
     });
     let mut checks: Vec<Check> = [rust, tools, graphics, space].concat();
     checks.push(project(context));
+    checks.extend(library(context));
     #[cfg(target_os = "macos")]
     {
         let shaders = games::roots(&context.folder).into_iter().filter_map(|root| crate::launch::identity::told(&root));
@@ -201,6 +202,20 @@ fn project(context: &Context) -> Check {
         }
         Ok(_) => check("project", place, ""),
     }
+}
+
+/// How a game that was made before gets its edits built sooner. It works as well without, so this is no problem.
+fn library(context: &Context) -> Option<Check> {
+    let root = context.folder.ancestors().find(|folder| folder.join("Cargo.toml").is_file())?;
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?.parse().ok()?;
+    let lines = shared::lacks(root, &manifest).filter(|_| cfg!(target_os = "macos"))?;
+    // Only cargo knows the engine behind an address.
+    let (engine, _) = crate::engine::find(context).ok()?;
+    if !shared::is_in(&engine.folder) {
+        return None;
+    }
+    let found = format!("an edit is built sooner with the engine in a library of its own. Add\n  {lines}");
+    Some(check("faster edits", found, ""))
 }
 
 /// Whether this file is the top of a game that uses the whole engine, but not its build of FreeType.

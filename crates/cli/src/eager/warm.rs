@@ -3,31 +3,11 @@
 use super::{compile, launch, process};
 use crate::compile::Output;
 use crate::new::MAIN;
+use crate::shared::{self, diagnostic};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-
-/// A literal diagnostic may include the time or the process number, but no calls to game code,
-/// even inside an argument to eprintln!. Unknown expressions make us skip the launch.
-fn diagnostic(line: &str) -> bool {
-    let Some(body) = line.strip_prefix("eprintln!(\"").and_then(|line| line.strip_suffix(");")) else {
-        return false;
-    };
-    let Some((text, args)) = body.split_once('"') else { return false };
-    if text.replace("{}", "").contains(['{', '}', '\\']) {
-        return false;
-    }
-    let Some(args) = args.strip_prefix(',') else { return args.is_empty() };
-    args.split(',').map(str::trim).all(|arg| {
-        arg == "std::process::id()"
-            || arg.parse::<u64>().is_ok()
-            || matches!(
-                arg.strip_prefix("std::time::UNIX_EPOCH.elapsed().unwrap()."),
-                Some("as_secs()" | "as_secs_f64()" | "as_millis()" | "as_micros()" | "as_nanos()")
-            )
-    })
-}
 
 fn declaration(line: &str) -> bool {
     let line = line.split("//").next().unwrap_or("").trim();
@@ -44,7 +24,8 @@ fn declaration(line: &str) -> bool {
 pub fn entry(root: &Path) -> Option<PathBuf> {
     let main = root.join("src/main.rs");
     let source = fs::read_to_string(&main).ok()?;
-    let code = |line: &&str| !line.is_empty() && !line.starts_with("//");
+    // An older game does not have the lines for the library of the engine, and may start all the same.
+    let code = |line: &&str| !line.is_empty() && !line.starts_with("//") && !shared::LINES.contains(line);
     let mut lines = source.lines().map(str::trim).filter(code);
     if lines.by_ref().find(|line| !declaration(line)) != Some("fn main() {") {
         return None;

@@ -5,10 +5,11 @@
 //! ever waits for it, and what it has finished by then is there.
 use crate::kept;
 use crate::process::{behind, end_behind};
+use crate::shared;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const WORDS: [&str; 6] = ["turn", "--spare", "--", "cargo", "build", "--all-targets"];
+const WORDS: [&str; 5] = ["turn", "--spare", "--", "cargo", "build"];
 
 /// Empty while nothing is built ahead yet, and then the number of the process.
 fn note(folder: &Path) -> Option<PathBuf> {
@@ -28,7 +29,9 @@ pub fn begin(folder: &Path) {
     if fs::read(&note).ok().is_none_or(|text| !text.is_empty()) {
         return;
     }
-    let child = std::env::current_exe().ok().and_then(|own| behind(&own, &WORDS, folder));
+    // The `run` before it has built the program.
+    let words = [&WORDS[..], shared::others(folder, &[])].concat();
+    let child = std::env::current_exe().ok().and_then(|own| behind(&own, &words, folder));
     let _ = match child {
         Some(child) => fs::write(&note, child.id().to_string()),
         None => fs::remove_file(&note),

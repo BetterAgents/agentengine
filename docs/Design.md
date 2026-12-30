@@ -22,7 +22,7 @@ make that loop short, and to make its answers few and exact.
 | State | `core`, `sim`, `reflect`, `world`, `physics`, `nav`, `land`, `animation`, `scene` | No graphics card, window or clock. Deterministic |
 | Picture and sound | `gpu`, `render`, `canvas`, `ui`, `sprite`, `particles`, `audio` | Reads the state and never changes it |
 | Program | `platform`, `assets`, `remote`, `net`, `game`, `voice`, `mods` | The loop, input, files and connections |
-| Tools | `cli`, `turns`, `testkit` | Work with every game that is built on `game` |
+| Tools | `cli`, `turns`, `testkit`, `shared` | Work with every game that is built on `game` |
 
 `animation` computes poses in the state layer, because a hit can depend on them. `ui` and `particles` are
 picture: a click becomes a command, and only the command changes the state.
@@ -65,6 +65,7 @@ picture: a click becomes a command, and only the command changes the state.
 | [`agentengine-mods`](../crates/mods) | Runs a WebAssembly module within limits, by itself. No game uses it |
 | [`agentengine-mod`](../crates/mod-guest) | The other side, for a module written in Rust. No game uses it |
 | [`agentengine-video`](../crates/video) | Makes an mp4 of pictures with the encoder that the system has |
+| [`agentengine-shared`](../crates/shared) | The whole engine as one shared library, for faster builds while developing on a Mac |
 | [`agentengine-testkit`](../crates/testkit) | Picture comparison, contact sheets, tests in a process of their own |
 
 ## State

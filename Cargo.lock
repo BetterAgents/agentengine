@@ -459,6 +459,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentengine-shared"
+version = "0.1.0"
+dependencies = [
+ "agentengine-game",
+ "agentengine-reflect-derive",
+]
+
+[[package]]
 name = "agentengine-sim"
 version = "0.1.0"
 dependencies = [

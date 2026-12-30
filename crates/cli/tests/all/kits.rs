@@ -395,6 +395,10 @@ fn the_pieces_are_those_of_the_engine_at_an_address() {
     let mut game = Project::empty();
     game.root = place.root.join("yard");
     game.more.clone_from(&place.more);
+    // This engine has no library of its own. `doctor` can find something missing on this computer, such as a driver.
+    let told = game.call(&["doctor"], "").1;
+    says(&told, &["ok   project: "]);
+    assert!(!read(&game, "Cargo.toml").contains("shared") && !told.contains("faster edits"), "{told}");
     let checkout = home.join("git").join("checkouts").to_string_lossy().into_owned();
     says(&game.good(&["kits", "prop/barrel"]), &["picture: ", &checkout, "picture.jpg"]);
     says(&read(&game, "kits.toml"), &["[\"prop/barrel\"]\nengine = \"0.7.0 ", &first[..12]]);

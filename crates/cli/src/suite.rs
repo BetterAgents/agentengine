@@ -5,6 +5,7 @@ use crate::launch::{self, Start};
 use crate::out::{Context, LONG};
 use crate::play;
 use crate::problem::{Kind, Problem, Result};
+use crate::shared;
 use crate::step::{self, Step};
 use crate::turn;
 use crate::words::{self, Word};
@@ -434,7 +435,11 @@ pub fn alone(
         None => Ok(String::new()),
     };
     let [out, errors] = pipes;
-    Ok((status, read(out)?, read(errors)?))
+    let (out, errors) = (read(out)?, read(errors)?);
+    match shared::unloadable(&errors).filter(|_| !status.success()) {
+        Some(problem) => Err(problem),
+        None => Ok((status, out, errors)),
+    }
 }
 
 fn reader(pipe: impl std::io::Read + Send + 'static, most: u64) -> Receiver<String> {
