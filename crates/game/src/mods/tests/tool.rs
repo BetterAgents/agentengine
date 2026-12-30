@@ -237,6 +237,47 @@ fn check_hears_what_only_a_played_game_tells_and_whether_it_was_played_to_the_en
 }
 
 #[test]
+fn a_game_that_breaks_only_with_the_mod_is_never_good() -> Result<()> {
+    /// Says `words.txt` as a fault, and breaks under a rate of 13.
+    #[derive(Clone, Reflect)]
+    struct Bridge {
+        words: String,
+    }
+    impl Game for Bridge {
+        const NAME: &str = "sample";
+        type Command = ();
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+            settings.tables.push(&RULES);
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { words: start.read("assets/words.txt")? })
+        }
+        fn step(&mut self, step: &mut Step<()>) {
+            step.log(json!({"level": "error", "text": self.words}));
+            assert!(RULES.rate != 13 || step.tick.0 < 10, "too heavy");
+        }
+    }
+
+    let root = tempdir()?;
+    let root = root.path();
+    stock(root);
+    let folder = install(root, "one", "");
+    let check = || try_check::<Bridge>(root, json!(null));
+    write(&folder, "tune.add.toml", "rate = 12");
+    assert_eq!(check()?["good"], true);
+    write(&folder, "tune.add.toml", "rate = 13");
+    let says = check()?;
+    let broken = texts(&says["faults"]);
+    assert!(broken.len() == 1 && broken[0].contains("too heavy"), "{says}");
+    // Also if the game says the very same without the mod, and does not break.
+    write(root, "assets/words.txt", broken[0]);
+    let again = check()?;
+    assert_eq!((&again["good"], texts(&again["faults"])), (&false.into(), broken), "{again}");
+    Ok(())
+}
+
+#[test]
 fn check_tells_of_a_surface_without_room() -> Result<()> {
     let root = tempdir()?;
     let root = root.path();

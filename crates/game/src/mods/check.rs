@@ -126,7 +126,10 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
         );
     }
     let end = session.tick.0;
-    if end < ticks && session.broken.is_none() {
+    if let Some(fault) = &session.broken {
+        // It breaks only with the mod, whatever was heard before in the same words.
+        heard.add(end, true, fault.to_string());
+    } else if end < ticks {
         let cause = format!("the game has ended by itself in tick {end} of {ticks}, and nobody saw what comes later");
         unsure.push(Fault::new(cause).fix(format!("if it should end there, play only so long: `--ticks {end}`")));
     }
