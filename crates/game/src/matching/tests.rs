@@ -275,7 +275,10 @@ fn motion_tells_why_a_figure_plays_what_it_plays() {
     let fault = play.host.motion_verb(&ask("ground")).unwrap_err();
     assert!(fault.fix.contains("hero"), "{fault}");
     assert!(play.host.motion_verb(&json!({"start": true, "why": "hero", "at": 3})).is_err());
+    let save = play.save_bytes();
     play.host.motion_verb(&ask("hero")).unwrap();
+    // Who loads a game to see the same again still gets the answer.
+    play.load_bytes(&save).unwrap();
     assert_eq!(play.hash(), before);
     play.send(Vec3::BACK * 1.4).step(60);
     let told = play.host.motion_verb(&json!({})).unwrap();
@@ -315,7 +318,8 @@ fn a_figure_walks_from_recordings_and_runs_with_a_clip() {
 #[test]
 fn a_figure_hears_once_what_its_recordings_do_not_have() {
     let (_folder, mut play) = street("game");
-    for walk in [1.3, 0., 3., 0.] {
+    // The last but one is a little more than they have.
+    for walk in [1.3, 0., 3., 0., 4.6, 0.] {
         play.send(Vec3::BACK * walk).step(150);
     }
     assert_eq!(warned(&play), [""; 0]);
@@ -326,7 +330,7 @@ fn a_figure_hears_once_what_its_recordings_do_not_have() {
     // A tick that runs again tells nothing sooner.
     let (library, mut again) = (play.host.session.state.base.library.clone(), Vec::new());
     for _ in 0..5 {
-        crate::hints::lacks(&play.game().world, &library, 750, &mut again);
+        crate::hints::lacks(&play.game().world, &library, 1050, &mut again);
     }
     assert_eq!(again, []);
     play.step(240);
@@ -337,6 +341,9 @@ fn a_figure_hears_once_what_its_recordings_do_not_have() {
             && told[0].contains("9.0 m/s forward, and the recordings of `steps` go up to 3.9 m/s"),
         "{told:?}"
     );
+    // Another speed that they do not have is no news.
+    play.send(Vec3::FORWARD * 8.).step(150);
+    assert_eq!(warned(&play), told);
     let (_folder, mut play) = street("game");
     play.send(Vec3::BACK * 0.06).step(240);
     let told = warned(&play);
@@ -363,6 +370,53 @@ fn a_figure_hears_nothing_of_slow_steps_along_a_wall_and_the_speeds_of_its_own_s
         let has = format!("20.0 m/s forward, and the recordings of `steps` go up to {fastest} m/s");
         assert!(told.len() == 1 && told[0].contains(&has), "{told:?}, not {has}");
     }
+}
+
+#[test]
+fn a_figure_that_a_recording_leads_falls_from_where_its_next_step_would_be() {
+    use agentengine_animation::doll::{Blow, DollStart};
+    let (_folder, mut play) = with_graph("[states.move]\nmatch = 'steps'\nlead = 'clip'\n[doll]\n", &[GROUND, HERO]);
+    play.send(Vec3::RIGHT * 1.3).step(60);
+    let hero = figure(&play);
+    let mut world = play.game().world.clone();
+    let library = play.host.session.state.base.library.clone();
+    let figures = library.figures_of(&world);
+    let wish = super::wishes(&world, &figures)[&hero];
+    assert!(figures.led(&world, hero).unwrap().length() > 0.8);
+    let mut start = DollStart::capture(&figures, &world, hero, Blow::default()).unwrap();
+    let (falls, _) = start.handover(&figures, &world, hero, 100, Some(&wish), |_| {}).unwrap();
+    figures.animate_collect(&mut world, Tick::DT, 100, &[(hero, wish)].into());
+    start.advanced = true;
+    let (goes, _) = start.handover(&figures, &world, hero, 100, None, |_| {}).unwrap();
+    for (falls, goes) in falls.iter().zip(&goes) {
+        assert!(falls.position.distance_to(goes.position) < 1e-5, "{falls:?} instead of {goes:?}");
+    }
+}
+
+#[test]
+fn a_state_that_slows_its_body_asks_the_recordings_for_slower_steps() {
+    let (_folder, mut play) = with_graph("[states.move]\nmatch = 'steps'\nwalk = 0.5\n", &[GROUND, HERO]);
+    play.send(Vec3::BACK * 2.4).step(60);
+    let (_, _, velocity) = hero(&play);
+    let own = wish(&play).speed.length();
+    assert!((velocity.length() - 1.2).abs() < 0.05 && (own - 1.2).abs() < 0.05, "{velocity:?} {own}");
+}
+
+#[test]
+fn a_walker_that_meets_a_wall_wants_only_what_its_body_does() {
+    let walker = HERO.replace("[entities.hero]", "[entities.hero]\nwalker = { goal.point = [0, 0, -4], speed = 1.4 }");
+    let (_folder, mut play) = scene("game", &[GROUND, &walker, CORNER]);
+    let mut ticks = 0;
+    while wish(&play).path.is_none() {
+        play.step(1);
+        ticks += 1;
+        assert!(ticks < 300, "no corner in sight");
+    }
+    let (hero, _, velocity) = hero(&play);
+    let body = play.game_mut().world.get_mut::<Character>(hero).unwrap();
+    body.wall = Some(-body.walk.normalized());
+    let own = wish(&play);
+    assert!(own.path.is_none() && (own.speed.length() - velocity.length()).abs() < 0.05, "{own:?} {velocity:?}");
 }
 
 const CORNER: &str = r#"

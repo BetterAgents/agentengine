@@ -1551,6 +1551,36 @@ fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn
     }
 }
 
+#[test]
+fn a_figure_that_sets_off_from_a_stop_looks_through_the_whole_set_at_once() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'game'"));
+    let mut set = walks();
+    set.clips.truncate(1);
+    set.frames.truncate(121);
+    set.features.truncate(121);
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let insists = &super::search::INSISTS;
+    // One after its turn.
+    let after = who.index() as u64 % 6 + 1;
+    let mut looks = |tick, speed| {
+        insists.set(0);
+        go(&mut world, &lib, who, tick, DT, speed);
+        insists.get()
+    };
+    assert_eq!((looks(after, 0.), looks(after + 1, 1.), looks(after + 2, 1.5)), (0, 1, 0));
+}
+
+#[test]
+fn a_jump_in_a_recording_is_no_speed_that_it_keeps_up() {
+    let mut set = walks();
+    let fastest = set.fastest();
+    for frame in &mut set.frames[40..121] {
+        frame.root += Vec3::new(-3., 0., 0.);
+    }
+    assert_eq!(set.fastest(), fastest);
+}
+
 /// Walk ahead at 1 m/s with the legs of the rest pose, so that only the contacts of the recording tell the feet apart.
 /// `back` turns both legs back at the hip, in radians. After each tick `see` gets whether each foot is down, and where
 /// its toes are.
