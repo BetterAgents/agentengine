@@ -5,7 +5,7 @@ use crate::game::Game;
 use crate::host::{Host, known, size};
 use crate::work::WARM;
 use agentengine_core::{Fault, Result, jobs};
-use agentengine_platform::{Helper, Sample, Samples, sample};
+use agentengine_platform::{Helper, Origin, Sample, Samples, sample};
 use agentengine_reflect::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{ErrorKind, Read, Write};
@@ -112,11 +112,11 @@ fn addresses(one: &Sample) -> impl Iterator<Item = u64> {
 fn names(samples: &Samples, game: &str) -> Result<HashMap<u64, Place>> {
     let all: BTreeSet<u64> = samples.all.iter().chain(&samples.helpers).flat_map(addresses).collect();
     let mut found = HashMap::new();
-    let (mut own, mut system) = (Vec::new(), Vec::new());
+    let (mut own, mut system) = (vec![Vec::new(); samples.files.len()], Vec::new());
     for address in all {
-        match samples.of_system(address) {
-            Some(name) => system.push((address, name)),
-            None => own.push(address),
+        match samples.origin(address) {
+            Origin::System(name) => system.push((address, name)),
+            Origin::File(i) => own.get_mut(i).into_iter().for_each(|own| own.push(address)),
         }
     }
     let list: String = system.iter().map(|(_, name)| format!("{name}\n")).collect();
@@ -125,19 +125,15 @@ fn names(samples: &Samples, game: &str) -> Result<HashMap<u64, Place>> {
         let name = name.split('(').next().unwrap_or_default().chars().take(50).collect();
         (*address, Place { name, is_system: true, ..Place::default() })
     }));
-    let list: String = own.iter().map(|address| format!("{address:#x}\n")).collect();
-    let program = std::env::current_exe()?;
-    let text = tool(
-        Command::new("atos")
-            .arg("-o")
-            .arg(program)
-            .args(["-arch", "arm64", "-i", "-fullPath", "-l"])
-            .arg(format!("{:#x}", samples.base)),
-        &list,
-    )?;
-    let text = tool(&mut Command::new("c++filt"), &text)?;
-    // An empty line follows each address.
-    found.extend(own.into_iter().zip(text.split("\n\n").map(|text| of_code(text, game))));
+    for (own, (file, base)) in own.into_iter().zip(&samples.files).filter(|(own, _)| !own.is_empty()) {
+        let list: String = own.iter().map(|address| format!("{address:#x}\n")).collect();
+        let mut atos = Command::new("atos");
+        atos.arg("-o").arg(file).args(["-arch", "arm64", "-i", "-fullPath", "-l"]).arg(format!("{base:#x}"));
+        let text = tool(&mut atos, &list)?;
+        let text = tool(&mut Command::new("c++filt"), &text)?;
+        // An empty line follows each address.
+        found.extend(own.into_iter().zip(text.split("\n\n").map(|text| of_code(text, game))));
+    }
     Ok(found)
 }
 

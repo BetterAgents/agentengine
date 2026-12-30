@@ -5,6 +5,7 @@
 //! locked, so [`mac::look`] neither allocates nor waits for anything, and cannot panic.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use mac::Helper;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -37,20 +38,29 @@ pub struct Samples {
     /// By its own clocks and counters, for all of the work that counts: how long that took, how long it ran, and how many
     /// instructions. Where it did not run and did not wait either, others had the processor.
     pub own: Own,
-    /// Where the program lies in the memory.
-    pub base: u64,
+    /// The program and where it lies in the memory. While developing, the engine and the library of Rust can be files
+    /// beside it, which follow.
+    pub files: Vec<(PathBuf, u64)>,
+}
+
+/// Where a function is from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Origin {
+    /// One of [`Samples::files`].
+    File(usize),
+    /// The system, with the name of the function.
+    System(String),
 }
 impl Samples {
     /// There are no more than these, so that a long look does not fill the memory.
     pub const MOST: usize = 50_000;
-    /// The name of a function that belongs to the system. `None` if it is one of the program.
-    pub fn of_system(&self, address: u64) -> Option<String> {
+    pub fn origin(&self, address: u64) -> Origin {
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        return mac::of_system(self.base, address);
+        return mac::origin(&self.files, address);
         #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         {
             let _ = address;
-            None
+            Origin::File(0)
         }
     }
 }
@@ -178,7 +188,8 @@ pub fn sample<T>(most: Duration, helpers: &[Helper], work: impl FnOnce(&Switch) 
 mod mac {
     use super::*;
     use nix::libc;
-    use std::ffi::{CStr, c_void};
+    use std::ffi::{CStr, c_char, c_void};
+    use std::path::Path;
     use std::sync::Arc;
 
     const PAUSE: Duration = Duration::from_micros(200);
@@ -224,6 +235,7 @@ mod mac {
         fn thread_get_state(thread: u32, kind: i32, into: *mut Registers, words: *mut u32) -> i32;
         fn _dyld_image_count() -> u32;
         fn _dyld_get_image_header(index: u32) -> *const Header;
+        fn _dyld_get_image_name(index: u32) -> *const c_char;
     }
 
     /// How long this thread has run.
@@ -361,7 +373,7 @@ mod mac {
         // Once while it runs, so that nothing is prepared for the first time while it stands still.
         thread.registers()?;
         thread.instructions()?;
-        let mut samples = Samples { base: base()?, ..Samples::default() };
+        let mut samples = Samples { files: files()?, ..Samples::default() };
         let mut frames = [0; DEPTH];
         let mut shares = Shares::default();
         let mut others: Vec<_> = helpers.iter().map(|helper| (helper, Shares::default())).collect();
@@ -412,27 +424,50 @@ mod mac {
         Some(samples)
     }
 
-    /// Where the program lies. It is not always the first image.
-    fn base() -> Option<u64> {
-        // SAFETY: the system answers with null for an image that is not there, and the program itself never goes.
-        let header = |i| unsafe { _dyld_get_image_header(i).as_ref() };
-        let count = unsafe { _dyld_image_count() };
-        (0..count).filter_map(header).find(|image| image.kind == MH_EXECUTE).map(|image| (&raw const *image) as u64)
+    /// The program, which is not always the first image, and then what Rust has built beside it.
+    fn files() -> Option<Vec<(PathBuf, u64)>> {
+        let (mut program, mut libraries) = (None, Vec::new());
+        // SAFETY: the system answers with null for an image that is not there, and neither the program nor what it was
+        // linked with ever goes.
+        for i in 0..unsafe { _dyld_image_count() } {
+            let (Some(image), name) =
+                (unsafe { _dyld_get_image_header(i).as_ref() }, unsafe { _dyld_get_image_name(i) })
+            else {
+                continue;
+            };
+            if name.is_null() {
+                continue;
+            }
+            let path = PathBuf::from(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned());
+            let file = (path, (&raw const *image) as u64);
+            if image.kind == MH_EXECUTE {
+                program = program.or(Some(file));
+            } else if is_of_rust(&file.0) {
+                libraries.push(file);
+            }
+        }
+        Some(program.into_iter().chain(libraries).collect()).filter(|files: &Vec<_>| !files.is_empty())
     }
 
-    pub fn of_system(base: u64, address: u64) -> Option<String> {
+    /// `crates/shared` and the library of Rust that belongs to it.
+    pub fn is_of_rust(file: &Path) -> bool {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        name == "libagentengine_shared.dylib" || name.starts_with("libstd-")
+    }
+
+    pub fn origin(files: &[(PathBuf, u64)], address: u64) -> Origin {
         // SAFETY: all fields may be zero, it only reads the address as a number, and the names stay for as long as the
         // libraries do.
         unsafe {
             let mut found = std::mem::zeroed::<libc::Dl_info>();
             if libc::dladdr(std::ptr::without_provenance(address as usize), &raw mut found) == 0 {
-                return Some("nowhere".into());
+                return Origin::System("nowhere".into());
             }
-            if found.dli_fbase as u64 == base {
-                return None;
+            if let Some(i) = files.iter().position(|(_, base)| found.dli_fbase as u64 == *base) {
+                return Origin::File(i);
             }
-            let name = [found.dli_sname, found.dli_fname].into_iter().find(|name| !name.is_null())?;
-            Some(CStr::from_ptr(name).to_string_lossy().into_owned())
+            let name = [found.dli_sname, found.dli_fname].into_iter().find(|name| !name.is_null());
+            Origin::System(name.map_or("nowhere".into(), |name| CStr::from_ptr(name).to_string_lossy().into_owned()))
         }
     }
 }
@@ -477,8 +512,16 @@ mod tests {
         let found = samples.all.iter().filter(|one| [one.at, one.link].iter().chain(&one.frames).any(within));
         let found = found.count();
         assert!(found * 10 > samples.all.len() * 8, "{found} of {}", samples.all.len());
-        assert_eq!(samples.of_system(begin), None);
+        assert_eq!(samples.origin(begin), Origin::File(0));
         assert!(samples.all.iter().all(|one| one.instructions > 0 && one.frames.len() > 3));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn the_engine_in_a_library_is_no_part_of_the_system() {
+        let is = |file: &str| mac::is_of_rust(std::path::Path::new(file));
+        assert!(is("/a/ship/.x/bin/library/1-2/libagentengine_shared.dylib") && is("/a/libstd-3bb7ccccee13ac74.dylib"));
+        assert!(!is("/usr/lib/libSystem.B.dylib") && !is("/a/libsteam_api.dylib") && !is("/usr/lib/libstdc++.6.dylib"));
     }
 
     #[test]
