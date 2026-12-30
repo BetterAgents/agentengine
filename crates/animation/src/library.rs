@@ -491,19 +491,20 @@ pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64)
 
 /// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
 pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
-    advance(world, library, seconds, tick, wishes, false);
+    advance(world, library, seconds, tick, |entity| Some((wishes.get(&entity)?, None)));
 }
 
-/// With `bodies` those with a wish have a body that goes where the recording leads, so only their turn is applied.
-pub(crate) fn advance(
+/// A wish can come with the body that carries it out. That goes where a recording leads by itself, and here it only turns.
+pub(crate) fn advance<'a>(
     world: &mut World,
     library: &Library,
     seconds: f64,
     tick: u64,
-    wishes: &BTreeMap<Entity, Wish>,
-    bodies: bool,
+    wish: impl Fn(Entity) -> Option<(&'a Wish, Option<Entity>)>,
 ) -> Vec<Entity> {
     let mut ready = Vec::new();
+    // Of bodies above their figure.
+    let mut turns = BTreeMap::new();
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
     let mut last: Option<(String, String, Arc<Machine>)> = None;
@@ -525,14 +526,19 @@ pub(crate) fn advance(
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let wish = wishes.get(&entity);
-        let time = Passed::new(animator, seconds, size, entity, tick, wish);
+        let (wish, body) = wish(entity).unzip();
+        let body = body.flatten();
+        let time = Passed::new(animator, seconds, size, entity, tick, wish, body.is_some());
         let (mut travel, limp) = animator.step(&machine, time, None);
         if limp {
             ready.push(entity);
         }
-        if bodies && wish.is_some() && crate::matching::leads(&machine, animator) {
+        if let Some(body) = body.filter(|_| crate::matching::leads(&machine, animator)) {
             travel.distance = Vec3::ZERO;
+            if body != entity {
+                turns
+                    .insert(body, crate::clip::Travel { turn: std::mem::take(&mut travel.turn), ..Default::default() });
+            }
         }
         Some((travel, size))
     };
@@ -558,6 +564,9 @@ pub(crate) fn advance(
         for (entity, travel, size) in moving {
             travel.apply(world.get_mut::<Transform>(entity), size);
         }
+    }
+    for (body, travel) in turns {
+        travel.apply(world.get_mut::<Transform>(body), 1.);
     }
     crate::attach::follow(world, library);
     crate::attach::span(world, library);

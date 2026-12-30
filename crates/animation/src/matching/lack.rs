@@ -1,7 +1,7 @@
 //! What a figure is asked for and its recordings do not have.
 use super::why::playing;
 use super::{Motions, Wish};
-use crate::{Animator, Build, Library};
+use crate::{Animator, Build, Library, space};
 use agentengine_core::{Fault, Vec3};
 use agentengine_world::{Entity, World};
 
@@ -54,6 +54,8 @@ impl Library {
             return None;
         }
         let name = &self.graph(&animator.graph)?.states.get(&animator.current()?.state)?.r#match;
+        // As the game says it, which knows nothing of the size of the figure.
+        let size = size * f64::from(space::length(world.global(entity).basis * WAYS[k].1));
         let shown = |speed: f64, places: usize| format!("{:.places$} m/s", speed * size);
         let (have, steps) = match slowest.filter(|_| slow) {
             Some(Some(least)) => (format!("set off from {} on", shown(least.into(), 2)), "slower steps"),

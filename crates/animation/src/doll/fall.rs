@@ -17,9 +17,10 @@ impl Library {
         world: &mut World,
         seconds: f64,
         tick: u64,
-        wishes: &BTreeMap<Entity, Wish>,
+        wishes: &BTreeMap<Entity, (Wish, Entity)>,
     ) -> Vec<Entity> {
-        self.with_handovers(world, |_| true, |world| crate::library::advance(world, self, seconds, tick, wishes, true))
+        let wish = |entity| wishes.get(&entity).map(|(wish, body)| (wish, Some(*body)));
+        self.with_handovers(world, |_| true, |world| crate::library::advance(world, self, seconds, tick, wish))
     }
 
     /// Keep adjacent samples only for the figures this animation pass advances.
@@ -127,7 +128,7 @@ impl DollStart {
         world: &World,
         figure: Entity,
         tick: u64,
-        wish: Option<&Wish>,
+        wish: Option<&(Wish, Entity)>,
         inputs: impl FnOnce(&mut Animator),
     ) -> Option<(Vec<Transform>, Option<Animator>)> {
         if self.advanced {
@@ -144,22 +145,34 @@ impl DollStart {
         // its target before step decides whether the weight and time advance.
         crate::attach::hold_for(world, library, figure, &mut next);
         let size = own.build.map_or(1., crate::Build::stride);
-        let time = crate::animator::Passed::new(&next, Tick::DT, size, figure, tick, wish);
+        let time = crate::animator::Passed::new(
+            &next,
+            Tick::DT,
+            size,
+            figure,
+            tick,
+            wish.map(|(wish, _)| wish),
+            wish.is_some(),
+        );
         let (mut travel, _) = next.step(&machine, time, None);
-        if wish.is_some() && crate::matching::leads(&machine, &next) {
+        let body = wish.filter(|_| crate::matching::leads(&machine, &next)).map(|(_, body)| *body);
+        if body.is_some() {
             travel.distance = Vec3::ZERO;
         }
-        if let Some(mut transform) = world.get::<Transform>(figure).copied() {
-            travel.apply(Some(&mut transform), size);
-            // Keep the same order of multiplication as World::global.
-            own.place = transform.matrix();
-            let mut parent = world.parent(figure);
-            while let Some(up) = parent {
-                if let Some(transform) = world.get::<Transform>(up) {
-                    own.place = transform.matrix() * own.place;
+        if travel.distance != Vec3::ZERO || travel.turn != 0. {
+            let (mut place, mut up) = (None, Some(figure));
+            while let Some(one) = up {
+                if let Some(mut transform) = world.get::<Transform>(one).copied() {
+                    if one == body.unwrap_or(figure) {
+                        travel.apply(Some(&mut transform), size);
+                    }
+                    // Keep the same order of multiplication as World::global.
+                    let above = transform.matrix();
+                    place = Some(place.map_or(above, |below| above * below));
                 }
-                parent = world.parent(up);
+                up = world.parent(one);
             }
+            own.place = place.unwrap_or(own.place);
         }
         let plan = library.doll_plan(&animator.model, &animator.graph)?;
         let places = plan.places(&machine.body_pose(&next, &own), &machine.rig.skeleton, own.place)?;

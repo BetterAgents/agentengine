@@ -53,8 +53,8 @@ pub(crate) fn matches(figures: &animation::Library, animator: &animation::Animat
     figures.graph(&animator.graph).is_some_and(|graph| graph.states.values().any(|state| !state.r#match.is_empty()))
 }
 
-/// What the figures on characters want. Without physics there are none, and the parameters say it.
-pub(crate) fn wishes(world: &World, figures: &animation::Library) -> BTreeMap<Entity, animation::Wish> {
+/// What the figures on characters want, and which character it is. Without physics there are none, and the parameters say it.
+pub(crate) fn wishes(world: &World, figures: &animation::Library) -> BTreeMap<Entity, (animation::Wish, Entity)> {
     #[cfg(feature = "physics")]
     return crate::bodies::wishes(world, figures);
     #[cfg(not(feature = "physics"))]
@@ -64,9 +64,20 @@ pub(crate) fn wishes(world: &World, figures: &animation::Library) -> BTreeMap<En
     }
 }
 
+/// Whether a wall stops the character of a figure.
+pub(crate) fn touches(world: &World, entity: Entity) -> bool {
+    #[cfg(feature = "physics")]
+    return crate::bodies::walks(world, entity).is_some_and(|character| character.wall.is_some());
+    #[cfg(not(feature = "physics"))]
+    {
+        _ = (world, entity);
+        false
+    }
+}
+
 impl<C> Step<'_, C> {
     /// The wishes for this tick, after the characters have moved and turned.
-    pub(crate) fn match_motions(&mut self, world: &World) -> BTreeMap<Entity, animation::Wish> {
+    pub(crate) fn match_motions(&mut self, world: &World) -> BTreeMap<Entity, (animation::Wish, Entity)> {
         let figures = self.base.library.figures();
         let wishes = wishes(world, &figures);
         if let Some(asked) = &mut self.order.why {

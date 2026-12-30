@@ -83,7 +83,8 @@ against 197 at the sharpest place of the ordinary graph. Look at these two in a 
 
 ## What the search does
 
-- Every six ticks, at another tick for each figure, and at once when the wish changes. It compares where the feet are,
+- Every six ticks, at another tick for each figure, and at once when the wish changes. That of a character has changed
+  when it leads elsewhere by more than a tenth, by 5 cm or by 0.1 rad in a second. It compares where the feet are,
   how feet and hips move, and where the path leads in a second. It is exact: the same choice on every computer.
 - With `lead = "game"` it compares each frame as fast as it would be played, with the path that it then takes. A
   tenth quicker or slower is almost free, twice or half its speed costs half a squared spread, and four times or a
@@ -104,7 +105,7 @@ against 197 at the sharpest place of the ordinary graph. Look at these two in a 
 
 `agentengine motion --why player --at 90 "hold w; step 120"` tells of the last search up to tick 90: the wish, the best
 frame and what it costs in the feet, hips, path and heading, the frame that was played, and whether `feel` or the rule
-of the second kept the old one. `library.why(&world, entity, wish, tick)` is the same in code.
+of the second kept the old one. `library.why(&world, entity, wish, false, tick)` is the same in code.
 `shot --overlay matching` draws the wish in green and the way of the frame, with its clip and second, in yellow.
 
 If a character asks for a second for what the recordings do not have, the log says so once for each direction: "figure
@@ -136,8 +137,9 @@ take longer: up to 0.7 ms with 5 minutes, and 1.7 ms with 32.
   when it stands. A foot that stands flat there is askew by as much as the slope of yours differs. This is so for every
   figure with borrowed clips, matched or not. No command reports it: look at a picture of the standing figure from the
   side. After steps to the side a foot can also hang up to 6 cm high for moments.
-- **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. If a figure must
-  follow a line exactly, use `lead = "game"`.
+- **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. With
+  `lead = "clip"` it stays for good if the set has no gentle bend: one figure walked 10 degrees beside its way until
+  the end. Record long curves, or use `lead = "game"`, where a figure follows its line exactly.
 - **A wish much slower than every recording leaves a figure standing**: with `lead = "clip"` below about four fifths of
   the slowest walk, with `lead = "game"` below about two fifths. The report says for both from which speed one that
   stands sets off in each direction, and `--` where it never does. Record slower steps, or ask for no less than that.

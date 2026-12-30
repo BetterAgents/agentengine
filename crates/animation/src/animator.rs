@@ -611,6 +611,8 @@ pub(crate) struct Passed<'a> {
     pub entity: Entity,
     pub tick: u64,
     pub wish: Option<&'a Wish>,
+    /// The wish comes from a body, which says it anew in each tick and never quite the same.
+    pub body: bool,
     /// Stride interval of a matched base, for the layers above it.
     pub phase: Option<[f64; 2]>,
 }
@@ -623,8 +625,9 @@ impl<'a> Passed<'a> {
         entity: Entity,
         tick: u64,
         wish: Option<&'a Wish>,
+        body: bool,
     ) -> Self {
-        Self { seconds, clip: seconds * animator.speed, size, entity, tick, wish, phase: None }
+        Self { seconds, clip: seconds * animator.speed, size, entity, tick, wish, body, phase: None }
     }
 }
 

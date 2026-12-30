@@ -10,7 +10,7 @@ use crate::{Clip, Parameter, Playing, Pose};
 use agentengine_core::math::real;
 use agentengine_core::{Fault, Quat, Result, Vec3};
 use std::collections::BTreeMap;
-use std::f64::consts::LN_2;
+use std::f64::consts::{LN_2, PI, TAU};
 use std::sync::Arc;
 
 /// Clip and table rows for this skeleton. Each stance is a time and a number of half strides.
@@ -164,8 +164,22 @@ fn path_key(path: &[(Vec3, f64); 3]) -> [f64; 2] {
 
 /// Only the input is compared, never the prediction, which changes as the clip advances.
 /// Distinguish a new start after a stop from a small change to a moving wish.
-fn changed(playing: &mut Playing, wish: &Wish) -> (bool, bool) {
+/// The wish of a body is new if it leads elsewhere by more than a tenth, as less is no reason to leave a step. What is
+/// less it hears in its `turn`.
+fn changed(playing: &mut Playing, wish: &Wish, body: bool, turn: bool) -> (bool, bool) {
     static STOP: std::sync::LazyLock<[f64; 2]> = std::sync::LazyLock::new(|| path_key(&[(Vec3::ZERO, 0.); 3]));
+    if body {
+        let (end, heading) = wish.path.map_or((wish.speed, wish.heading), |path| path[2]);
+        let at = [end.x(), end.z()];
+        let stopped = playing.at == [0.; 2] && playing.warp == 0.;
+        let angle = (heading - playing.warp + PI).rem_euclid(TAU) - PI;
+        let off = real::hypot(at[0] - playing.at[0], at[1] - playing.at[1]);
+        let changed = stopped != wish.stops() || off > (0.1 * real::hypot(at[0], at[1])).max(0.05) || angle.abs() > 0.1;
+        if changed || turn {
+            (playing.at, playing.warp) = (at, heading);
+        }
+        return (changed, stopped);
+    }
     let at = match &wish.path {
         None => [wish.speed.x(), wish.speed.z()],
         Some(_) if wish.stops() => *STOP,
@@ -344,8 +358,8 @@ pub(crate) fn step(
     } else {
         time.tick
     };
-    let (new_wish, was_stopped) = changed(playing, &wish);
     let turn = tick % EVERY == time.entity.index() as u64 % EVERY;
+    let (new_wish, was_stopped) = changed(playing, &wish, time.body, turn);
     let due = new_wish || turn;
     let once = playing.once || matched.once;
     // Where the game moves the figure its steps are played quicker or slower, as those of a gait are.

@@ -117,7 +117,7 @@ pub fn triangles(name: &str, library: &Library) -> Option<(Vec<Vec3>, Vec<[u32; 
     Some((points, triangles))
 }
 
-fn walks(world: &World, entity: Entity) -> Option<&Character> {
+pub fn walks(world: &World, entity: Entity) -> Option<&Character> {
     world.get(entity).or_else(|| world.get(world.parent(entity)?))
 }
 
@@ -327,8 +327,8 @@ pub fn tell(world: &mut World, figures: &agentengine_animation::Library) {
 
 /// What each figure on a character wants, for the states that go by recordings: the way it is asked to walk, and how
 /// far it still has to turn. Where a wall stops the character, only what is left of its way counts. Who follows a
-/// path also looks a second ahead around its corners.
-pub fn wishes(world: &World, figures: &agentengine_animation::Library) -> BTreeMap<Entity, Wish> {
+/// path also looks a second ahead around its corners. With each wish comes the character.
+pub fn wishes(world: &World, figures: &agentengine_animation::Library) -> BTreeMap<Entity, (Wish, Entity)> {
     if figures.motion_sets().next().is_none() {
         return BTreeMap::new();
     }
@@ -336,7 +336,7 @@ pub fn wishes(world: &World, figures: &agentengine_animation::Library) -> BTreeM
 }
 
 /// What one of them wants.
-pub fn wish(world: &World, figures: &agentengine_animation::Library, entity: Entity) -> Option<Wish> {
+pub fn wish(world: &World, figures: &agentengine_animation::Library, entity: Entity) -> Option<(Wish, Entity)> {
     let animator = world.get::<Animator>(entity).filter(|animator| crate::matching::matches(figures, animator))?;
     let character = walks(world, entity)?;
     let flat = |way: Vec3| way - character.up * way.dot(character.up);
@@ -367,7 +367,8 @@ pub fn wish(world: &World, figures: &agentengine_animation::Library, entity: Ent
     let path = walker
         .and_then(|walker| ahead(walker.path(), from, goes.length()))
         .map(|path| path.map(|(way, angle)| (own(way), if follows { around(angle - yaw(front)) } else { heading })));
-    Some(Wish { speed: own(goes), heading, path })
+    let body = if world.has::<Character>(entity) { entity } else { world.parent(entity)? };
+    Some((Wish { speed: own(goes), heading, path }, body))
 }
 
 /// Where a walker with this speed is after each third of a second on the way to these stops, seen from where it is

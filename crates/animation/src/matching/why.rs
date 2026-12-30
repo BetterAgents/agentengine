@@ -166,13 +166,14 @@ impl Library {
     }
 
     /// Why the next `animate` at this tick, with this wish, chooses what a figure plays. `None` if it is in no
-    /// matching state or does not search in this tick, which it does in every sixth and at each new wish.
-    pub fn why(&self, world: &World, entity: Entity, wish: Option<&Wish>, tick: u64) -> Option<Why> {
+    /// matching state or does not search in this tick, which it does in every sixth and at each new wish. `body` is
+    /// whether [`Self::animate_collect`] gets the wish with a body, whose small changes are not new.
+    pub fn why(&self, world: &World, entity: Entity, wish: Option<&Wish>, body: bool, tick: u64) -> Option<Why> {
         let mut animator = world.get::<Animator>(entity)?.clone();
         let machine = self.machine(&animator.model, &animator.graph).ok()?;
         let size = world.get(entity).map_or(1., Build::stride);
         let mut why = None;
-        let time = animator::Passed::new(&animator, Tick::DT, size, entity, tick, wish);
+        let time = animator::Passed::new(&animator, Tick::DT, size, entity, tick, wish, body);
         animator.step(&machine, time, Some(&mut why));
         why
     }

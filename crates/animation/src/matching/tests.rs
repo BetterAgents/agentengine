@@ -1670,7 +1670,7 @@ fn why_tells_what_the_next_tick_does_and_which_group_decides() {
         lib.add_motions("walks", Motions { feel, ..walks() });
         go(&mut world, &lib, who, 0, DT, 0.);
         let before = world.get::<Animator>(who).unwrap().clone();
-        let why = lib.why(&world, who, Some(&ahead(1.)), 1).unwrap();
+        let why = lib.why(&world, who, Some(&ahead(1.)), false, 1).unwrap();
         assert_eq!((why.best.clip.as_str(), why.best.second, why.verdict), ("step", 0., Verdict::Taken));
         assert_eq!((why.playing.as_ref().unwrap().clip.as_str(), why.decided()), ("stand", Some("path")));
         // It misses the path, and to play a stand as fast as a walk costs even more.
@@ -1682,10 +1682,10 @@ fn why_tells_what_the_next_tick_does_and_which_group_decides() {
 
         // The same wish waits for the turn of this figure.
         let turn = who.index() as u64 % 6;
-        assert!(lib.why(&world, who, Some(&ahead(1.)), 12 + turn).is_some());
-        assert_eq!(lib.why(&world, who, Some(&ahead(1.)), 13 + turn), None);
+        assert!(lib.why(&world, who, Some(&ahead(1.)), false, 12 + turn).is_some());
+        assert_eq!(lib.why(&world, who, Some(&ahead(1.)), false, 13 + turn), None);
 
-        let why = lib.why(&world, who, Some(&ahead(speed)), 2).unwrap();
+        let why = lib.why(&world, who, Some(&ahead(speed)), false, 2).unwrap();
         assert_eq!((why.verdict, why.best.clip.as_str()), (verdict, clip), "{speed}: {why}");
         assert!(why.to_string().lines().count() <= 5, "{why}");
         if clip == "hurry" {
@@ -1720,7 +1720,7 @@ fn a_body_goes_with_the_recording_that_leads_and_the_figure_only_turns() {
         lib.add_motions("walks", set);
         world.with(who, Transform::default().scaled(Vec3::splat(2.)));
         let path = [1., 2., 3.].map(|k| (Vec3::new(0., 0., -k / 3.), 0.));
-        let wishes = BTreeMap::from([(who, Wish { path: Some(path), ..Wish::default() })]);
+        let wishes = BTreeMap::from([(who, (Wish { path: Some(path), ..Wish::default() }, who))]);
         for tick in 0..3 {
             lib.animate_collect(&mut world, DT, tick, &wishes);
         }

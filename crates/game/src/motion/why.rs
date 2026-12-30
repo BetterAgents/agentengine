@@ -19,9 +19,10 @@ pub(crate) struct Asked {
 
 impl Asked {
     /// Just before the figures go on.
-    pub fn look(&mut self, world: &World, figures: &Library, wishes: &BTreeMap<Entity, Wish>, tick: u64) {
+    pub fn look(&mut self, world: &World, figures: &Library, wishes: &BTreeMap<Entity, (Wish, Entity)>, tick: u64) {
+        let wish = wishes.get(&self.figure).map(|(wish, _)| wish);
         if tick <= self.until
-            && let Some(why) = figures.why(world, self.figure, wishes.get(&self.figure), tick)
+            && let Some(why) = figures.why(world, self.figure, wish, wish.is_some(), tick)
         {
             self.last = Some((tick, why));
         }

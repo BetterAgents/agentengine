@@ -302,7 +302,7 @@ pub fn animate(
     world: &mut World,
     library: &Library,
     tick: Tick,
-    wishes: &BTreeMap<Entity, animation::Wish>,
+    wishes: &BTreeMap<Entity, (animation::Wish, Entity)>,
 ) -> Vec<Entity> {
     let ready = library.figures().animate_collect(world, Tick::DT, tick.0, wishes);
     // An arrow is only there while the hand holds it.

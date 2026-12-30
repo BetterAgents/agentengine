@@ -98,7 +98,11 @@ pub(crate) fn lacks(world: &World, library: &Library, tick: u64, warnings: &mut 
     let mut known = library.lacks();
     let before = std::mem::take(&mut known.since);
     for (entity, animator) in world.all::<Animator>() {
-        let Some(lack) = figures.lacks(world, entity, wishes.get(&entity)) else { continue };
+        let Some(lack) = figures.lacks(world, entity, wishes.get(&entity).map(|(wish, _)| wish)) else { continue };
+        // What is left of a way along a wall nobody asked for.
+        if lack.slow && crate::matching::touches(world, entity) {
+            continue;
+        }
         let now = (lack.way, lack.slow);
         // A tick can run again, so the looks do not count.
         let since = before.get(&entity).filter(|(way, _)| *way == now).map_or(tick, |(_, since)| tick.min(*since));

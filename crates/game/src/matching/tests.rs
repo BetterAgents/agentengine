@@ -95,7 +95,7 @@ fn figure(play: &Play<Street>) -> Entity {
 
 fn wish(play: &Play<Street>) -> Wish {
     let library = &play.host.session.state.base.library;
-    super::wishes(&play.game().world, &library.figures())[&figure(play)]
+    super::wishes(&play.game().world, &library.figures())[&figure(play)].0
 }
 
 /// The toes, and whether each foot stands and stays there.
@@ -344,6 +344,124 @@ fn a_figure_hears_once_what_its_recordings_do_not_have() {
         told.len() == 1 && told[0].contains("0.06 m/s") && told[0].contains("set off from 0.10 m/s on"),
         "{told:?}"
     );
+}
+
+#[test]
+fn a_figure_hears_nothing_of_slow_steps_along_a_wall_and_the_speeds_of_its_own_size() {
+    for lead in ["game", "clip"] {
+        let (_folder, mut play) = street(lead);
+        play.send(Vec3::new(0.06, 0., -1.4)).step(500);
+        assert!(play.game().world.get::<Character>(hero(&play).0).unwrap().wall.is_some());
+        assert_eq!(warned(&play), [""; 0], "{lead}");
+    }
+    for (scale, fastest) in [(1., 3.9), (2., 7.9)] {
+        let (_folder, mut play) = street("game");
+        let hero = hero(&play).0;
+        play.game_mut().world.get_mut::<Transform>(hero).unwrap().scale = Vec3::splat(scale);
+        play.send(Vec3::BACK * 20.).step(150);
+        let told = warned(&play);
+        let has = format!("20.0 m/s forward, and the recordings of `steps` go up to {fastest} m/s");
+        assert!(told.len() == 1 && told[0].contains(&has), "{told:?}, not {has}");
+    }
+}
+
+const CORNER: &str = r#"
+[entities.wall]
+at = [-10, 1, -2]
+mesh.box.size = [24, 2, 0.2]
+solid = {}
+"#;
+
+/// A figure below its character, without a place of its own and with one.
+fn children() -> [String; 2] {
+    ["", "at = [0, 0, 0]\n"].map(|at| {
+        format!(
+            "[entities.hero]\nat = [0, 0, 0]\ncharacter = {{}}\nturns = {{}}\n\
+             collider = {{ shape.capsule = {{ radius = 0.3, height = 1.8 }}, offset = [0, 0.9, 0] }}\n\
+             [entities.figure]\nparent = 'hero'\n{at}animator = {{ model = 'mannequin', graph = 'going' }}\n\
+             feet = {{ stay = true }}\n"
+        )
+    })
+}
+
+/// Another graph from the first tick on.
+fn with_graph(graph: &str, parts: &[&str]) -> (tempfile::TempDir, Play<Street>) {
+    let (folder, _) = scene("game", parts);
+    std::fs::write(folder.path().join("assets/animations/going.toml"), graph).unwrap();
+    let mut play = Play::<Street>::in_folder(folder.path(), 1, None).unwrap();
+    play.step(30);
+    (folder, play)
+}
+
+#[test]
+fn a_recording_that_leads_turns_the_character_above_its_figure() {
+    let graph = "start = 'move'\n[states.move]\nmatch = 'steps'\nlead = 'clip'\n[states.going]\nclip = 'run'\n";
+    for body in children() {
+        let (_folder, mut play) = with_graph(graph, &[GROUND, &body]);
+        let (hero, figure) = (hero(&play).0, figure(&play));
+        // In degrees, for the character and for the figure.
+        let off = |play: &Play<Street>, way: Vec3| {
+            [hero, figure].map(|one| {
+                let front = play.game().world.global(one).basis * Vec3::FORWARD;
+                front.dot(way).clamp(-1., 1.).acos().to_degrees()
+            })
+        };
+        play.send(Vec3::RIGHT * 1.3).step(300);
+        let at = play.game().world.global(hero).origin;
+        assert!(at.x() > 3., "{body}: only at {at:?}");
+        let [above, own] = off(&play, Vec3::RIGHT);
+        assert!((above - own).abs() < 0.1 && own < 15., "{body}: {above} and {own} degrees off");
+        play.game_mut().world.get_mut::<Animator>(figure).unwrap().play("going", 0.2);
+        play.step(120);
+        assert!(off(&play, Vec3::RIGHT).into_iter().all(|off| off < 2.), "{body}: {:?}", off(&play, Vec3::RIGHT));
+    }
+}
+
+#[test]
+fn a_save_goes_on_the_same_in_a_process_that_has_loaded_nothing() {
+    let led = "[states.move]\nmatch = 'steps'\nlead = 'clip'\n";
+    for graph in [led, "[states.move]\nclip = 'walk'\nwalk = 0.3\n"] {
+        let (folder, mut play) = with_graph(graph, &[GROUND, HERO]);
+        play.send(Vec3::RIGHT * 1.3).step(45);
+        let mut fresh = Play::<Street>::in_folder(folder.path(), 1, None).unwrap();
+        fresh.load_bytes(&play.save_bytes()).unwrap();
+        for tick in 0..60 {
+            assert_eq!(play.step(1).hash(), fresh.step(1).hash(), "{graph}: tick {tick}");
+        }
+    }
+}
+
+#[test]
+fn a_body_that_hardly_changes_its_way_looks_for_a_step_only_in_its_turn() {
+    let walker = |goal: &str| {
+        HERO.replace("[entities.hero]", &format!("[entities.hero]\nwalker = {{ goal.point = {goal}, speed = 1.4 }}"))
+    };
+    let looks = HERO.replace("turns = {}", "turns.at.point = [3, 1, -3]");
+    // How often it may look between its turns.
+    for (body, walk, more) in [
+        (walker("[0, 0, 20]"), Vec3::ZERO, 0),
+        (walker("[13, 0, 17]"), Vec3::ZERO, 0),
+        (looks, Vec3::RIGHT * 1.3, 0),
+        (walker("[0, 0, -4]") + CORNER, Vec3::ZERO, 40),
+    ] {
+        for lead in ["game", "clip"] {
+            let (_folder, mut play) = scene(lead, &[GROUND, &body]);
+            play.send(walk).step(40);
+            let sought = |play: &Play<Street>| {
+                let playing = play.game().world.get::<Animator>(figure(play)).unwrap().current().unwrap().clone();
+                (playing.at, playing.warp)
+            };
+            // A figure remembers the last wish that it looked for.
+            let (mut last, mut looked) = (sought(&play), 0);
+            for _ in 0..240 {
+                play.step(1);
+                let now = sought(&play);
+                looked += usize::from(now != last);
+                last = now;
+            }
+            assert!(looked <= 40 + more, "{lead}: {looked} times in 240 ticks\n{body}");
+        }
+    }
 }
 
 #[test]
