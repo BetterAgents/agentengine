@@ -1,10 +1,9 @@
 //! Compile real Rust guests with the workspace lock. Never skip this test if
 //! the toolchain is missing its wasm32-unknown-unknown target.
-mod common;
 
+use crate::common::engines;
 use agentengine_mod::{json, vec3};
 use agentengine_mods::{Act, Call, Limits, Map, Running, Value, Wasmi, pack};
-use common::engines;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;

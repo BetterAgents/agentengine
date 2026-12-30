@@ -1,10 +1,8 @@
 //! Every verb, through the real client, against the small game on its threads.
-mod game;
-
+use crate::game::{BURST, Game, Running, World, wait_until};
 use agentengine_core::{Fault, Tick};
 use agentengine_remote::{Client, Failure, Flow, Lost, Options, Server, SimSide, crashes, entries};
 use agentengine_sim::{Replay, check};
-use game::{BURST, Game, Running, World, wait_until};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
@@ -456,13 +454,13 @@ fn a_simulation_that_breaks_answers() {
         (&*crash.message, crash.tick, &*crash.name),
         ("the ball burst", client.call("frame", Value::Null).unwrap().tick, "ball")
     );
-    assert!(crash.place.contains("tests/game/mod.rs:"), "{crash:?}");
+    assert!(crash.place.contains("tests/all/game/mod.rs:"), "{crash:?}");
     let told = crash.to_string();
     let last = format!("last requests: set {{\"path\":\"name\",\"text\":\"{BURST}\"}}; step {{\"count\":3}}");
     assert!(told.starts_with("ball panicked after tick ") && told.ends_with(&last), "{told}");
-    assert!(crash.frames[0].starts_with("tests/game/mod.rs:") && crash.frames[0].ends_with("step"), "{told}");
+    assert!(crash.frames[0].starts_with("tests/all/game/mod.rs:") && crash.frames[0].ends_with("step"), "{told}");
     // This has the test built again in each worktree. The lines come from the objects of its own build.
-    assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/game/mod.rs").is_file());
+    assert!(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/all/game/mod.rs").is_file());
     // It is also in a file, for whoever comes after the end of the process.
     assert_eq!(crashes(&running.root), std::slice::from_ref(&crash));
     assert_eq!(running.entry().crash(), Some(crash));

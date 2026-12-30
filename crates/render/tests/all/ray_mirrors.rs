@@ -1,5 +1,4 @@
 //! Rays in polished surfaces. The way without them runs on any card, the rest needs one with ray queries.
-#[path = "ray_mirrors/fixture.rs"]
 mod fixture;
 
 use agentengine_core::{Color, Result, Vec3};

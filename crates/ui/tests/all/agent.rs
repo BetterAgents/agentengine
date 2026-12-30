@@ -1,9 +1,8 @@
 //! What an agent reads and does, and what it is told is wrong.
-mod common;
+use crate::common::*;
 use agentengine_core::{Color, Vec2};
 use agentengine_reflect::{Reflect, Value, json, parse};
 use agentengine_ui::*;
-use common::*;
 
 fn kinds(stage: &Stage) -> Vec<(ProblemKind, String)> {
     stage.ui.problems().into_iter().map(|problem| (problem.kind, problem.path)).collect()

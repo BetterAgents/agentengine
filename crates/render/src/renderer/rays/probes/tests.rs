@@ -344,7 +344,7 @@ fn the_meshes_of_the_probes_go_when_their_rays_do() -> Result<()> {
     Ok(())
 }
 
-/// The closed room of `tests/ray_probes.rs`, as boxes with a middle and half a size.
+/// The closed room of `tests/all/ray_probes.rs`, as boxes with a middle and half a size.
 type Block = [[f32; 3]; 2];
 
 fn put(scene: &mut Scene, [at, half]: Block, paint: &Material) -> Result<crate::NodeId> {

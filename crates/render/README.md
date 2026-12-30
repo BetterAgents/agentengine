@@ -1,7 +1,7 @@
 # agentengine-render
 
 A view on the render thread edits a CPU-only `Scene`. Keep the node handles between ticks. The renderer
-owns all device resources. See the executable [examples in the tests](tests/scene.rs) for the public API.
+owns all device resources. See the executable [examples in the tests](tests/all/scene.rs) for the public API.
 
 ```rust
 use agentengine_core::{Color, Result, Vec3};
@@ -93,7 +93,7 @@ of `Material`. They read as zero without requiring another pipeline. Supplied va
 
 Pass position, normal, UV and a flat part id between shader stages. Read everything else in the
 fragment shader. Measure again after adding interpolated values. See [assembly passes](Instances.md).
-Run `cargo test -p agentengine-render` or just `cargo test -p agentengine-render --test scene` without a graphics card.
+Run `cargo test -p agentengine-render` or just `cargo test -p agentengine-render --test all scene::` without a graphics card.
 
 See [Drawing](Drawing.md) for Renderer, targets, views, reflections and readback, [Models and figures](Figures.md), [Edges](Edges.md) and enlargement,
 [Tone](Tone.md) for light above white, [Bloom](Bloom.md), [Focus](Focus.md) and motion blur, [Air](Air.md), [Clouds](Cover.md), [Probes](Probes.md) and their rays.

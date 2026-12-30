@@ -1,9 +1,8 @@
 //! What a player does with mouse, keys and gamepad.
-mod common;
+use crate::common::*;
 use agentengine_core::Vec2;
 use agentengine_reflect::json;
 use agentengine_ui::*;
-use common::*;
 
 #[test]
 fn a_click_is_told_once_and_shows_in_the_same_frame() {
@@ -684,7 +683,7 @@ fn things_are_dragged_with_the_pointer_and_with_the_gamepad() {
     stage.ui.act("bag/slot-2", Act::DragTo("bag/slot-0".into())).unwrap();
     stage.frame(|ui| page(ui, &mut slots));
     assert_eq!(slots[0], Some(Icon::Key));
-    let why = refused(stage.ui.act("bag/slot-1", Act::DragTo("bag/slot-0".into())));
+    let why = crate::common::refused(stage.ui.act("bag/slot-1", Act::DragTo("bag/slot-0".into())));
     assert!(why.contains("cannot be dragged"), "{why}");
 }
 
@@ -791,7 +790,7 @@ fn a_long_list_describes_only_what_is_visible() {
     let refused = stage.ui.take_refused();
     assert_eq!(refused.len(), 1);
     assert!(refused[0].cause.contains("items/12/sell"), "{}", refused[0].cause);
-    let why = common::refused(stage.ui.act("items/10000", Act::Click));
+    let why = crate::common::refused(stage.ui.act("items/10000", Act::Click));
     assert!(why.contains("no row 10000") && why.contains("0 to 9999"), "{why}");
 }
 

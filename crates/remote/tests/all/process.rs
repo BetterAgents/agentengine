@@ -1,8 +1,6 @@
 //! What only shows when the game is a process of its own: its end.
-mod game;
-
+use crate::game::{Game, Running, wait_until};
 use agentengine_remote::{Client, KEEP, Lost, entries};
-use game::{Game, Running, wait_until};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -21,7 +19,7 @@ fn the_game() {
 
 fn start(root: &Path, keep: &str) -> (Child, Client) {
     let mut command = Command::new(std::env::current_exe().unwrap());
-    command.args(["the_game", "--exact"]).env(ROOT, root).env(KEEP, keep);
+    command.args(["process::the_game", "--exact"]).env(ROOT, root).env(KEEP, keep);
     let child = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     wait_until("the game has a file", || !entries(root).is_empty());
     (child, entries(root)[0].connect().unwrap().unwrap())

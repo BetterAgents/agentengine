@@ -1,6 +1,5 @@
 //! What the tests share: the pages of the example, and a player.
-#![allow(dead_code, unused_imports)]
-#[path = "../../examples/gallery/scenes.rs"]
+#[path = "../../../examples/gallery/scenes.rs"]
 pub mod scenes;
 
 use agentengine_core::Vec2;

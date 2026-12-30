@@ -1,9 +1,7 @@
 //! Clients and games that misbehave.
-mod game;
-
+use crate::game::{BUILD, Game, Running, wait_until};
 use agentengine_remote::{Client, REQUEST_LIMIT, SimSide, entries};
 use agentengine_sim::first_difference;
-use game::{BUILD, Game, Running, wait_until};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;

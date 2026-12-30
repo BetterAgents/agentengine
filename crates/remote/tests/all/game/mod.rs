@@ -1,6 +1,5 @@
 //! A small complete game without a window: a ball on a spring that commands
 //! push. A client can also start it as a process of its own.
-#![allow(dead_code, reason = "each test program uses a part of it")]
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_remote::*;
 use agentengine_sim::{Clock, Driver, Simulation};

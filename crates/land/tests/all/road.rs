@@ -98,7 +98,7 @@ fn the_grade_changes_the_collision_triangles_at_the_same_width_even_after_turnin
 
 #[test]
 fn the_boardwalk_in_the_guide_uses_one_line_for_texels_contact_and_placement() {
-    let text = include_str!("../Road.md").split("```toml").nth(1).unwrap().split("```").next().unwrap();
+    let text = include_str!("../../Road.md").split("```toml").nth(1).unwrap().split("```").next().unwrap();
     let scene: Value = agentengine_core::table::parse("road.toml", text).unwrap();
     let land: Terrain = parse(&scene["entities"]["land"]["terrain"]).unwrap();
     let Stamp::Road(road) = &land.stamps[0] else { unreachable!() };
