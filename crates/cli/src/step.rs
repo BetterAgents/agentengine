@@ -284,6 +284,8 @@ impl Step {
 /// Whether one of the steps takes a picture, or measures how long one takes.
 pub fn draw(steps: &[Step]) -> bool {
     steps.iter().any(|step| match &step.action {
+        // It only tells.
+        Action::Motion { steps, why: Some(_), .. } => draw(steps),
         Action::Shot { .. } | Action::Sheet { .. } | Action::Film { .. } => true,
         Action::Motion { .. } | Action::Stats { .. } => true,
         Action::Call { verb, .. } => {
@@ -904,6 +906,8 @@ mod tests {
     fn a_script_without_pictures_is_known() {
         let draws = |text: &str| draw(&script(text, 1).unwrap());
         assert!(!draws("step 60; press jump; repeat 3 { inspect; step 2 }; expect a/b > 5; save a; quit"));
+        // It only tells why.
+        assert!(!draws("motion --why hero { step 60 }") && draws("motion --why hero { step; shot }"));
         for text in
             ["shot", "sheet front,top", "repeat 2 { step; shot }", "motion { step 60 }", "call particles", "stats"]
         {
