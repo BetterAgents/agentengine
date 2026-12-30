@@ -77,8 +77,10 @@ jobs:
             head=$(gh api "$here/pulls/${number%%-*}" --jq .head.sha) &&
               run=$(gh api "$here/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" \
                 --jq '.workflow_runs[0].id // empty') &&
+              [ -n "$run" ] &&
               tested=$(gh api "$here/actions/runs/$run/jobs?per_page=100" \
                 --jq '.jobs[].name | select(startswith("changes ")) | ltrimstr("changes ")') &&
+              [ -n "$tested" ] &&
               git fetch -q --depth=1 origin "$tested" &&
               set -- HEAD^1 --tested "$tested" ||
               echo "The check of the pull request was not found, so everything runs" >&2 ;;
