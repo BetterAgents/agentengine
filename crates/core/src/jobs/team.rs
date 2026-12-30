@@ -11,7 +11,7 @@
 //! So whoever finds the team taken does not queue, but works [`alone`].
 use super::{
     ATTEMPTS, STACK, attempting, cores,
-    watch::{Slot, clear, slot as slot_here, watch_for},
+    watch::{Here, Slot, clear, slot as slot_here},
 };
 use rayon::{ThreadPool, ThreadPoolBuilder, current_thread_index};
 use std::{
@@ -247,7 +247,7 @@ fn apart<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     let result = thread::scope(|scope| {
         let helper = thread::Builder::new().name("alone".into()).stack_size(STACK).spawn_scoped(scope, || {
             ATTEMPTS.set(caught.into());
-            watch_for(slot);
+            let _here = Here::enter(slot);
             here(work.take().expect("it runs once"))
         });
         helper.ok().map(thread::ScopedJoinHandle::join)
