@@ -11,7 +11,7 @@
 //! So whoever finds the team taken does not queue, but works [`alone`].
 use super::{
     ATTEMPTS, STACK, attempting, cores,
-    watch::{Here, Slot, clear, slot as slot_here},
+    watch::{Here, Slot, begin, slot as slot_here},
 };
 use rayon::{ThreadPool, ThreadPoolBuilder, current_thread_index};
 use std::{
@@ -193,9 +193,7 @@ impl Team {
             Err(TryLockError::WouldBlock) => return (alone(work), false),
         };
         self.caller.caught.store(attempting(), Relaxed);
-        let slot = slot_here();
-        slot.as_ref().inspect(|slot| clear(slot));
-        *self.caller.slot.lock().unwrap_or_else(PoisonError::into_inner) = slot;
+        *self.caller.slot.lock().unwrap_or_else(PoisonError::into_inner) = begin();
         (pool.install(work), true)
     }
 }

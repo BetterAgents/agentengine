@@ -19,7 +19,7 @@ pub use watch::{tell, watched, watching};
 /// Run `work` for each item on the pool. Results come back in item order.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     // Also a panic on another thread is told to who watches this one.
-    let slot = watch::slot();
+    let slot = watch::begin();
     let here = || watch::Here::enter(slot.clone());
     #[cfg(feature = "table-scopes")]
     {
