@@ -67,6 +67,27 @@ Load a view with `screen` and a visible polished material before `finish_loading
 `load_cell_targets` prepare those that come later. `fine` needs a load of its own. `Mirrors::rooms` are pictures of
 whole rooms, which fill in where the screen has no answer.
 
+### Reflections of what the screen does not show
+
+Add `rays: Some(Rays { mirrors: true, .. })` to a view with `screen`. On a card opened with `Gpu::with_rays` that has ray
+queries, each polished pixel sends one ray to the scene, and its light fills the share that the screen leaves open.
+Rooms, probes and the sky come after it. Every other card draws the same bytes as without the setting.
+
+A ray finds the meshes on the layers of the view, with holes and both sides as the camera sees them. What it hits gets
+the sun with its shadow, the fill, the eight lamps nearest to the eye, probes, `ambient`, and the fog on the way. Metal
+there shows the sky or the probes, but no mirror in a mirror. A ray does not find figures with bones, blended surfaces,
+particles or water. A material has one mean color there instead of its picture, a `Function` its plain color. Lamps
+throw no shadow there, and mist and the shade of clouds are missing. So a figure in a floor ends where the search of the
+screen ends.
+
+A picture without a polished surface builds no ray scene and has none of the textures. A scene that has one keeps the
+meshes for when the camera turns back. While nothing moves, the scene of the picture before is used again.
+
+`Renderer::ray_mirror_report()` has the draws, the bytes and a fault when a view sends no rays, and `ray_report()` tells
+why there is no ray scene. Load such a view before `finish_loading`. Without that the screen alone answers. A shader that
+changes what `lit()` returns also keeps the screen alone. The passes are `ray mirror surface` and `ray mirror`. The
+textures take 8 bytes a pixel for each sample and 8 more, so 83 MB at 1920x1080 with four samples.
+
 ## Changing a live view
 
 Use `scene[id]` or `get_mut` to change a node. Motion uploads the rows

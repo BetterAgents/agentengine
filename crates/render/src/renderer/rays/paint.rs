@@ -1,7 +1,10 @@
 //! The small, view-independent part of a material that a secondary ray needs.
 //! Keep the full alpha of a cutout, even when its other channels are averaged.
-use super::super::{Batch, Materials, linear};
-use crate::{Cull, Format, Instance, Material, Pass, Pixels, ShaderState, Texture, Uniform};
+use super::{
+    super::{Batch, Materials, linear},
+    select::Look,
+};
+use crate::{Cull, Format, Material, Pass, Pixels, ShaderState, Texture, Uniform};
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::{Gpu, wgpu};
 use bytemuck::{Pod, Zeroable};
@@ -26,8 +29,8 @@ pub(super) const FACE_LIMIT: usize = 1 << 29;
 const SHADOW_ONLY: u32 = 1 << 29;
 const NO_SHADOW: u32 = 1 << 30;
 const BOTH_SIDES: u32 = 1 << 31;
-// In image.y, above the texture width. Only probe captures need to
-// reproduce the fragment discard of a one-sided model cutout.
+// In image.y, above the texture width. Probes and mirrors reproduce the
+// fragment discard of a one-sided model cutout. The overlay alone does not.
 const FRONT_ONLY: u32 = 1 << 31;
 
 impl Row {
@@ -223,6 +226,8 @@ struct Paint {
     probes: bool,
     vertex: bool,
     model: bool,
+    /// Whether `model_surface.wgsl` leaves out the back of it.
+    card: bool,
     copy: bool,
     unlit: bool,
     alpha_mean: Option<f32>,
@@ -299,8 +304,8 @@ impl Paint {
             -1.
         };
         let [first, w, h] = base.mask.unwrap_or([0, 1, 1]);
-        let one_side = probes && matches!(name, "model_cut" | "soft_model_cut") && number("double_sided", 0.) == 0.;
-        let w = if one_side { w | FRONT_ONLY } else { w };
+        let card = matches!(name, "model_cut" | "soft_model_cut") && number("double_sided", 0.) == 0.;
+        let w = if probes && card { w | FRONT_ONLY } else { w };
         let flags = if state.no_shadow { NO_SHADOW } else { 0 } | if state.cull == Cull::None { BOTH_SIDES } else { 0 };
         Ok(Self {
             material: material.clone(),
@@ -309,6 +314,7 @@ impl Paint {
             row: Row { color_metal: color, glow_rough: glow, uv_x, uv_y, image: [first, w, h, flags] },
             vertex,
             model,
+            card,
             copy,
             orm,
             light,
@@ -317,10 +323,10 @@ impl Paint {
         })
     }
 
-    fn row(&self, copy: &Instance, vertex: [f32; 4]) -> Row {
+    fn row(&self, copy: &Look, vertex: [f32; 4]) -> Row {
         let linear = if self.probes { super::probes::surface_light } else { linear };
         let mut row = self.row;
-        let tint = copy.color.to_array();
+        let tint = copy.color;
         if self.vertex {
             for i in 0..3 {
                 row.color_metal[i] *= tint[i] * vertex[i];
@@ -406,9 +412,15 @@ impl Palette {
             return Ok(old.clone());
         }
         let mut images = Images::new(gpu.device.limits().max_texture_array_layers, old.map(Arc::as_ref));
+        let mirrors = batch.environment.rays.is_some_and(|r| r.mirrors);
         let mut paints = Vec::with_capacity(batch.materials.len());
         for (i, material) in batch.materials.iter().enumerate() {
-            paints.push(state(i).map(|s| Paint::new(material, s, &mut images, probes)).transpose()?);
+            let mut paint = state(i).map(|s| Paint::new(material, s, &mut images, probes)).transpose()?;
+            // A mirror shows a one-sided card only from its front, as the camera does.
+            if let Some(paint) = paint.as_mut().filter(|p| mirrors && p.card) {
+                paint.row.image[1] |= FRONT_ONLY;
+            }
+            paints.push(paint);
         }
         let (masks, bytes) = images.upload(gpu)?;
         Ok(Arc::new(Self {
@@ -421,9 +433,27 @@ impl Palette {
         }))
     }
 
-    pub fn row(&self, material: Option<usize>, copy: &Instance, color: [f32; 4], first: u32) -> Row {
-        let mut row = match material.and_then(|i| self.paints[i].as_ref()) {
-            Some(paint) => paint.row(copy, color),
+    pub fn painter(&self) -> Painter<'_> {
+        Painter { palette: self, last: vec![None; self.paints.len()] }
+    }
+}
+
+/// Copies of one material mostly look the same, and a colour takes several powers. So keep its last row.
+pub(super) struct Painter<'a> {
+    palette: &'a Palette,
+    last: Vec<Option<(Look, [f32; 4], Row)>>,
+}
+
+impl Painter<'_> {
+    pub fn row(&mut self, material: Option<usize>, copy: &Look, color: [f32; 4], first: u32) -> Row {
+        let paint = material.and_then(|i| Some((self.palette.paints[i].as_ref()?, &mut self.last[i])));
+        let mut row = match paint {
+            Some((_, Some((look, vertex, row)))) if look == copy && *vertex == color => *row,
+            Some((paint, last)) => {
+                let row = paint.row(copy, color);
+                *last = Some((*copy, color, row));
+                row
+            }
             None => {
                 let mut absent = Row::zeroed();
                 if material.is_none() {
@@ -472,9 +502,9 @@ mod tests {
         });
         let mut images = Images::new(0, None);
         let paint = Paint::new(&material, &state, &mut images, false)?;
-        let mut copy = Instance::default();
+        let mut copy = Look::default();
         assert!(paint.row(&copy, [1.; 4]).solid());
-        copy.color.a = 0.9;
+        copy.color[3] = 0.9;
         assert_eq!(paint.row(&copy, [1.; 4]).uv_x[3], -1.);
         Ok(())
     }
@@ -487,7 +517,7 @@ mod tests {
             let material = Material::new(crate::models::CutLook { double_sided, ..Default::default() });
             for probes in [false, true] {
                 let paint = Paint::new(&material, &state, &mut Images::new(1, None), probes)?;
-                let row = paint.row(&Instance::default(), [1.; 4]);
+                let row = paint.row(&Look::default(), [1.; 4]);
                 assert_eq!(row.solid(), !probes || double_sided);
                 assert_eq!(row.image[1] & !FRONT_ONLY, 1);
             }

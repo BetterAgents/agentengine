@@ -29,6 +29,9 @@ struct SurfaceLight {
 override POLISH: bool = false;
 // It found none here. Go on to the end all the same: the neighbours of this pixel need its derivatives.
 var<private> KEEP_FIRST: bool = false;
+// 1 in the drawing that asks for rays, see `ray_polish.wgsl`, and 2 in the one that uses their light.
+override RAYS: u32 = 0u;
+var<private> RAY_REQUEST: vec4f;
 
 // Not 0 in the pipelines of `passes.rs`, which ask for what is known of a surface and not for its color. They add 2 for
 // one that is seen from both sides, 4 for one that lets something through, and 8 for one that only adds light. With 16
@@ -92,6 +95,9 @@ fn surface_held(s: SurfaceLight) -> vec4f {
 }
 // The end of `fs`.
 fn surface_exit(s: SurfaceLight) -> vec4f {
+    if RAYS == 1u {
+        return RAY_REQUEST;
+    }
     if POLISH {
         if KEEP_FIRST {
             discard;

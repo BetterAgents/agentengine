@@ -35,6 +35,6 @@ The reflection starts to fade at a roughness of 0.25 and disappears at 0.4. Both
 For dry polished metal, try `metallic = 1` and `roughness = 0.12`. Add `fine = true` beside `screen` to
 search more closely near a narrow post.
 
-The search sees only opaque surfaces visible to the camera. Where it misses, the floor keeps its room or sky
-reflection and any light from probes.
+The search sees only opaque surfaces visible to the camera. Where it misses, a card with ray queries sends
+[rays](ray-mirrors.md). Elsewhere the floor keeps its room or sky reflection and any light from probes.
 `shot --overlay polish` marks the surfaces. `drawn` reports the extra draws.

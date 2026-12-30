@@ -33,7 +33,7 @@ pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
 mod range;
 mod rays;
-pub use rays::RayReport;
+pub use rays::{RayReport, mirrors::RayMirrorReport};
 mod rows;
 mod shadows;
 mod skin;
@@ -128,10 +128,10 @@ fn reflection(env: &crate::Environment) -> (u32, u32) {
     (size, if size == REFLECTION { 4 } else { 6 })
 }
 /// What a frame has to share with its targets: another format or another cube needs new ones.
-type Targets = (materials::TargetKey, u32, Option<bool>, Option<(crate::Method, [u32; 2])>);
+type Targets = (materials::TargetKey, u32, Option<bool>, bool, Option<(crate::Method, [u32; 2])>);
 fn targets(quality: &Quality, env: &crate::Environment) -> Targets {
     let temporal = env.temporal.map(|t| (t.method, t.output));
-    (materials::target(quality, env), reflection(env).0, polish::quality(env), temporal)
+    (materials::target(quality, env), reflection(env).0, polish::quality(env), rays::mirrors::wanted(env), temporal)
 }
 /// Three colors with a flag that says whether there is anything in them.
 fn along<const N: usize>(axes: [agentengine_core::Vec3; N]) -> [[f32; 4]; N] {
@@ -1044,6 +1044,7 @@ impl ScenePass {
         bloom: Option<&Arc<bloom::Tools>>,
         focus: Option<focus::Wanted>,
         reflection: Option<MirrorPass<'_>>,
+        rays: Option<&mut rays::Cache>,
     ) -> Result<Stats> {
         camera.check()?;
         self.world.directional(gpu, &camera.environment);
@@ -1220,6 +1221,10 @@ impl ScenePass {
             }
         }
         self.select_polish(&plan);
+        if let Some(rays) = rays {
+            self.step_mirror_rays(gpu, graph, rays, camera)?;
+        }
+        self.select_ray_mirrors(gpu, view, &frames[0]);
         if let Some(sent) = lamps.sent.take() {
             graph.encoder.on_submitted_work_done(sent);
         }
@@ -1242,7 +1247,7 @@ impl ScenePass {
             let light = MirrorPass::Lit { source: &frames[0], to_source };
             let mut reflected = camera.clone();
             reflected.camera = reflected.camera.relative(pass.batch.origin);
-            *stats = pass.encode(gpu, graph, &reflected, None, None, None, None, Some(light))?;
+            *stats = pass.encode(gpu, graph, &reflected, None, None, None, None, Some(light), None)?;
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), image.as_image_copy(), image.size());
         }
         self.record(gpu, graph, view, &plan, &lamps, &visit, merge)?;
@@ -1622,6 +1627,7 @@ impl ScenePass {
             ("air", self.air.is_some()),
             ("smoothing", self.smooth.is_some()),
             ("rays", self.rays().is_some()),
+            ("ray mirror", self.polish.as_ref().is_some_and(|p| matches!(p.mirrors, Some(Ok(_))))),
             ("halo", self.halo.is_some()),
             ("bloom", self.bloom.is_some()),
             ("smoke", self.smoke.sun.is_some() || self.smoke.lamps.is_some()),

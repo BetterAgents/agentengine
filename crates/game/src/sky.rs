@@ -725,7 +725,7 @@ impl Weather {
                 cloud_shadows: sky.air.is_some_and(|air| air.shadows),
                 cover: sky.cover.map(|cover| cover.at_tick(tick)),
                 mirrors: sky.reflections.map(Into::into),
-                rays: sky.rays.map(Into::into),
+                rays: crate::look::lighting::rays(sky.rays, sky.reflections),
                 range: match sky.tone {
                     None => Range::Display,
                     Some(tone) => Range::Scene { tone: curve(tone), exposure: sky.exposure },

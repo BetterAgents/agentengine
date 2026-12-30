@@ -58,12 +58,14 @@ impl From<Reflections> for render::Mirrors {
     }
 }
 
-/// The scene for experimental ray queries. An empty table enables inspection alone.
+/// What ray queries do on a card that has them. An empty table also builds the scene for `shot --overlay rays`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Rays {
-    /// Ray reflections are not built yet. Leave this off.
-    pub mirrors: bool,
+    /// Show in polished surfaces what the screen cannot, such as things behind the camera. `null` does so wherever
+    /// `reflections = { screen = true }` is set and the card has ray queries, `false` never. `true` is the same as
+    /// `null`, and `drawn` also says why if the card cannot. Choose it before a map is loaded.
+    pub mirrors: Option<bool>,
     /// Refresh indirect light from current meshes at each probe. Enable before opening the game.
     /// Without ray queries the drawn bake and moving light blockers still work.
     /// Inspect the light with `shot --overlay probes` and the query count in `drawn` under `probe_stats.rays`.
@@ -73,10 +75,13 @@ pub struct Rays {
     pub sun: bool,
 }
 
-impl From<Rays> for render::Rays {
-    fn from(own: Rays) -> Self {
-        Self { mirrors: own.mirrors, probes: own.probes, sun: own.sun }
-    }
+/// What a view asks of the card. Screen reflections alone are enough for rays.
+pub(crate) fn rays(own: Option<Rays>, reflections: Option<Reflections>) -> Option<render::Rays> {
+    let Rays { mirrors, probes, sun } = own.unwrap_or_default();
+    let on = reflections.is_some_and(|r| r.screen) && mirrors != Some(false);
+    // Whoever only switches them off wants no ray scene either.
+    let named = own.is_some_and(|own| own != Rays { mirrors: Some(false), ..Default::default() });
+    (on || named).then_some(render::Rays { mirrors: on, probes, sun })
 }
 
 /// How to enlarge the player's picture when `render_height` draws the scene smaller than the window.

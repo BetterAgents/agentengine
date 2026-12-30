@@ -37,7 +37,7 @@ use agentengine_gpu::{Coming, Gpu, Graph};
 use agentengine_particles::FlatEye;
 use agentengine_reflect::{Value, json};
 use agentengine_render::canvas::{CanvasPass, Layer};
-use agentengine_render::{LampQuality, Quality, Renderer, Scene, Target, Texture, View};
+use agentengine_render::{LampQuality, Quality, RayReport, Renderer, Scene, Target, Texture, View};
 use agentengine_sprite::{self as sprite, SpriteRenderer, View2};
 use agentengine_world::{Entity, Transform2, World};
 use std::collections::{BTreeSet, HashMap};
@@ -198,6 +198,8 @@ pub struct Composed {
     shows_upscale: bool,
     /// Prepare on first load, even if this display is smaller or the player chose Native.
     prepare_enlargement: bool,
+    /// The sky asks for rays by name, so `drawn` says when the card has none.
+    names_rays: bool,
     /// See [`Sky::lamps`].
     pub lamps: u32,
     pub background: Color,
@@ -956,6 +958,7 @@ impl Composer {
             settled: shot.settled,
             shows_upscale: shot.overlays.iter().any(|name| name == "upscale"),
             piece_detail: session.settings.piece_detail,
+            names_rays: crate::overlays::rays::named(&sky),
             prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
             render_height,
             lamps: sky.lamps,
@@ -1180,6 +1183,8 @@ pub struct Painter {
     renderer: Option<Renderer>,
     map_shaders: Option<PreparedMap>,
     upscaling: temporal::Upscaling,
+    /// See [`Picture::names_rays`].
+    names_rays: bool,
     /// What the light of the map was loaded for, for the game and for pictures from far away.
     reach: Option<(Arc<Reach>, [bool; 2])>,
     pass: CanvasPass,
@@ -1242,6 +1247,7 @@ impl Painter {
             renderer: None,
             map_shaders: None,
             upscaling: Default::default(),
+            names_rays: false,
             reach: None,
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
@@ -1356,6 +1362,7 @@ impl Painter {
             (Some(eye), Some(lit)) => {
                 let scene_size = scene_size(size, picture.render_height);
                 let temporal = request.is_some();
+                self.names_rays = picture.names_rays;
                 let overlay = if scene_size != size && !temporal {
                     Some(self.flat(size)?.create_view(&Default::default()))
                 } else {
@@ -1433,7 +1440,8 @@ impl Painter {
                     self.functions = Some(functions);
                 }
                 renderer.set_ray_overlay(false);
-                if view.environment.rays.is_some() {
+                // For the overlay. What draws with rays prepares them by itself.
+                if picture.names_rays && view.environment.rays.is_some() {
                     renderer.prepare_rays(&self.gpu);
                 }
                 if picture.prepare_enlargement {
@@ -1952,8 +1960,13 @@ impl Painter {
                         value["polish"]["last_gpu_ms"] = (time.as_secs_f64() * 1000.).into();
                     }
                 }
-                if let Some(report) = renderer.ray_report() {
+                // Nobody wants to read about the missing rays of a setting that nobody wrote.
+                let told = |r: &&RayReport| self.names_rays || r.fault.is_none() || self.gpu.can_trace().is_ok();
+                if let Some(report) = renderer.ray_report().filter(told) {
                     value["rays"] = crate::overlays::rays::report(report);
+                    if let Some(mirrors) = renderer.ray_mirror_report() {
+                        value["rays"]["mirrors"] = crate::overlays::rays::mirrors(&mirrors, self.latest());
+                    }
                 }
                 if let Some(report) = renderer.mirrors() {
                     value["mirrors"] = json!({

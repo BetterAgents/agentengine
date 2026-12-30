@@ -42,11 +42,11 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
 - [Multiplayer](docs/Multiplayer.md) across separate networks and operating systems. Verify real router changes,
   blocked UDP and relay outages. [Prediction](docs/Prediction.md) on moving supports needs support history.
 - Light from wall to wall in the air and on particles. They still take the light from everywhere.
-- Rays for mirrors. They serve [the probes](docs/recipes/ray-probes.md) and [an overlay](docs/recipes/ray-scene.md)
-  today, and do not see bent figures. For the shadows of the sun they were tried and put aside. In scenes with 2,300
-  and 19,000 things a picture took 1.2 to 4.0 ms more on an Apple M5 Pro than with shadow maps, measured beside other
-  work. Contact with the ground was better, but edges had stairs, specks and grain. Reconsider when a card has the maps
-  as its largest cost.
+- Rays that see bent figures. They serve [mirrors](docs/recipes/ray-mirrors.md), [the probes](docs/recipes/ray-probes.md)
+  and [an overlay](docs/recipes/ray-scene.md) today, all without figures that bend. For the shadows of the sun
+  they were tried and put aside. In scenes with 2,300 and 19,000 things a picture took 1.2 to 4.0 ms more on an Apple M5
+  Pro than with shadow maps, measured beside other work. Contact with the ground was better, but edges had stairs, specks
+  and grain. Reconsider when a card has the maps as its largest cost.
 - [Enlargement from several pictures](docs/recipes/temporal-upscaling.md) that costs less than the full size. FSR 2 and
   MetalFX took two to three times as long in the scenes measured, give lamps a coloured rim and are off unless asked for.
 - **Depth pyramid.** Reconsider only when hidden objects still cost more than 15% of GPU time.

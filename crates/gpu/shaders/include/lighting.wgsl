@@ -4,6 +4,7 @@
 #include "smoke.wgsl"
 #include "around.wgsl"
 #include "exit.wgsl"
+#include "ray_polish.wgsl"
 
 const DIFFUSE_BURLEY = 0;
 const DIFFUSE_WRAP = 1;
@@ -320,6 +321,10 @@ var<private> MIRROR_LEFT: f32 = 1.0;
 
 // All that `lit()` finds out about this pixel.
 fn lit_surface() -> SurfaceLight {
+    if RAYS == 1u {
+        RAY_REQUEST = mirror_request();
+        return SurfaceLight();
+    }
     let geometry_normal = normalize(NORMAL);
     // First of all, as asking the probes needs many registers.
     let around = ambient_around(VERTEX, geometry_normal, VIEW);
@@ -369,7 +374,10 @@ fn lit_surface() -> SurfaceLight {
     var shown = vec3f(0.0);
     if POLISH {
         let eye = select(s.view, vec3f(0.0, 0.0, 1.0), frame.clip[2].w == 0.0);
-        let a = arrive_screen(VERTEX, reflect(-eye, s.normal), s.roughness);
+        var a = arrive_screen(VERTEX, reflect(-eye, s.normal), s.roughness);
+        if RAYS == 2u {
+            a = with_ray(a, s.roughness);
+        }
         KEEP_FIRST = a.sure <= 0.0;
         // The solid picture already includes the strength of its lights, even without a sky.
         base.specular *= 1.0 - a.sure;

@@ -511,6 +511,9 @@ impl Renderer {
             let r = &mut self.resources;
             let views = (&self.quality, &view.environment, light);
             r.programs.cell_targets(gpu, &r.shaders, &r.layouts, views, samples, mirrors)?;
+            if super::rays::mirrors::wanted(light) {
+                r.rays.prepare_mirrors(gpu, &r.shaders, r.programs.sealed);
+            }
             if light.probes.is_some() {
                 self.baker.prepare_live(gpu, r, light.blockers.is_some())?;
                 if light.rays.is_some_and(|rays| rays.probes) {
@@ -859,7 +862,9 @@ impl Renderer {
         }
         self.baker.prepare_live(gpu, r, view.environment.blockers.is_some())?;
         if view.environment.rays.is_some() {
-            r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
+            if super::rays::mirrors::scene_first(&view.environment) {
+                r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
+            }
             self.slots[i].pass.load_rays(gpu, &mut r.rays, view)?;
             self.baker.prepare_trace(gpu, r, scene, view, self.slots[i].pass.quality);
         }
@@ -890,7 +895,11 @@ impl Renderer {
         self.first = (sets.len() > 1).then_some(first);
         let live = sets.iter().flat_map(|(_, set)| &set.scenes).any(|(_, v)| v.environment.blockers.is_some());
         self.baker.prepare_live(gpu, r, live)?;
-        if sets.iter().any(|(_, set)| set.scenes.iter().any(|(_, view)| view.environment.rays.is_some())) {
+        let views = || sets.iter().flat_map(|(_, set)| &set.scenes).map(|(_, view)| &view.environment);
+        if views().any(super::rays::mirrors::wanted) {
+            r.rays.prepare_mirrors(gpu, &r.shaders, r.programs.sealed);
+        }
+        if views().any(super::rays::mirrors::scene_first) {
             self.prepare_rays(gpu);
             for (quality, set) in &sets {
                 for (scene, view) in &set.scenes {
@@ -916,6 +925,7 @@ impl Renderer {
             + pages.skins.pipelines()
             + usize::from(pages.place_copies.is_some())
             + usize::from(self.ray_layout().is_some())
+            + self.resources.rays.mirrors.as_ref().and_then(|r| r.as_ref().ok()).map_or(0, |tools| tools.count())
             + self.baker.trace_pipelines()
     }
     pub fn finish_loading(&mut self) {
@@ -1095,7 +1105,9 @@ impl Renderer {
         let mut camera = view.clone();
         camera.camera = camera.camera.relative(pass.batch.origin);
         let record = Phase::Record.start();
-        let stats = pass.encode(gpu, graph, &camera, guest, merge.as_deref(), bloom.as_ref(), focus, reflection)?;
+        let rays = Some(&mut r.rays);
+        let stats =
+            pass.encode(gpu, graph, &camera, guest, merge.as_deref(), bloom.as_ref(), focus, reflection, rays)?;
         if let Some(t) = dest {
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), t.as_image_copy(), t.size());
         }
