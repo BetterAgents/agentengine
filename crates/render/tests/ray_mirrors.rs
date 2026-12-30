@@ -5,7 +5,7 @@ mod fixture;
 use agentengine_core::{Color, Result, Vec3};
 use agentengine_gpu::Gpu;
 use agentengine_render::{
-    library::{GradientSky, Standard, Unshaded},
+    library::{GradientSky, Standard, Unshaded, cuboid},
     *,
 };
 use fixture::*;
@@ -118,6 +118,42 @@ fn only_a_picture_with_a_polished_surface_pays_for_rays() -> Result<()> {
     scene.remove(floor);
     s.draw(&scene, &view)?;
     assert!(s.r.ray_report().is_none() && s.r.ray_mirror_report().is_none());
+    Ok(())
+}
+
+#[test]
+fn an_edited_ray_scene_shows_what_one_built_from_nothing_shows() -> Result<()> {
+    let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
+    let (mut scene, _, lamp) = scene()?;
+    scene.remove(lamp);
+    let view = above();
+    // The copies share two meshes, and stand beside each other over the floor.
+    let shapes = [cuboid(Vec3::new(0.5, 0.4, 0.5))?, cuboid(Vec3::new(0.3, 0.4, 0.9))?];
+    let color = |i: usize| paint(1. / (i % 4 + 1) as f64, (i % 3) as f64 / 2., (i % 5) as f64 / 4.);
+    let place = |i: usize| at((i % 4) as f32 - 1.5, 5., (i / 4) as f32 - 1.);
+    let mut boxes: Vec<_> =
+        (0..12).map(|i| scene.add(Node::from(shapes[i % 2].clone()).material(color(i)).at(place(i)))).collect();
+    s.load(&scene, &[&view])?;
+    let mut last = s.draw(&scene, &view)?;
+    for step in 0..7 {
+        match step {
+            0 => scene[boxes[5]].transform.origin.x += 0.3,
+            1 => scene[boxes[2]].material_override = Some(color(11)),
+            // All behind it get another slot and another row.
+            2 => drop(scene.remove(boxes.remove(3))),
+            3 => boxes.push(scene.add(Node::from(shapes[0].clone()).material(color(7)).at(place(3)))),
+            // Its triangles do not hide what is behind them any more.
+            4 => scene[boxes[6]].shadow = Shadow::Only,
+            5 => drop(scene.remove(boxes.remove(0))),
+            _ => boxes.iter().for_each(|&id| scene[id].transform.origin.z += 0.2),
+        }
+        let edited = s.draw(&scene, &view)?;
+        assert!(edited != last, "step {step} shows");
+        s.skipping("rays", &scene, &view)?;
+        same(&edited, &s.draw(&scene, &view)?);
+        assert_eq!(s.r.ray_report().unwrap().built, 3, "the floor and both shapes");
+        last = edited;
+    }
     Ok(())
 }
 

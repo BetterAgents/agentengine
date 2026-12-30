@@ -129,14 +129,16 @@ struct Placement {
     row: u32,
     transform: [f32; 12],
     mask: u8,
+    // Rays need no look at its cutouts.
+    solid: bool,
 }
 
 pub(super) struct Traced {
     pub group: BindGroup,
     pub revision: u64,
     recording: std::sync::Weak<()>,
-    /// Whether the card got the build of `tlas`, and how many of its meshes were compact then.
-    built: (agentengine_gpu::Submission, usize),
+    /// Whether the card got the build of `tlas`, and which of its meshes were compact then.
+    built: (agentengine_gpu::Submission, Vec<bool>),
     tools: Arc<Tools>,
     overlay: Option<Overlay>,
     tlas: Tlas,

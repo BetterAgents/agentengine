@@ -1,7 +1,10 @@
 //! The small, view-independent part of a material that a secondary ray needs.
 //! Keep the full alpha of a cutout, even when its other channels are averaged.
-use super::super::{Batch, Materials, linear};
-use crate::{Cull, Format, Instance, Material, Pass, Pixels, ShaderState, Texture, Uniform};
+use super::{
+    super::{Batch, Materials, linear},
+    select::Look,
+};
+use crate::{Cull, Format, Material, Pass, Pixels, ShaderState, Texture, Uniform};
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::{Gpu, wgpu};
 use bytemuck::{Pod, Zeroable};
@@ -320,10 +323,10 @@ impl Paint {
         })
     }
 
-    fn row(&self, copy: &Instance, vertex: [f32; 4]) -> Row {
+    fn row(&self, copy: &Look, vertex: [f32; 4]) -> Row {
         let linear = if self.probes { super::probes::surface_light } else { linear };
         let mut row = self.row;
-        let tint = copy.color.to_array();
+        let tint = copy.color;
         if self.vertex {
             for i in 0..3 {
                 row.color_metal[i] *= tint[i] * vertex[i];
@@ -430,9 +433,27 @@ impl Palette {
         }))
     }
 
-    pub fn row(&self, material: Option<usize>, copy: &Instance, color: [f32; 4], first: u32) -> Row {
-        let mut row = match material.and_then(|i| self.paints[i].as_ref()) {
-            Some(paint) => paint.row(copy, color),
+    pub fn painter(&self) -> Painter<'_> {
+        Painter { palette: self, last: vec![None; self.paints.len()] }
+    }
+}
+
+/// Copies of one material mostly look the same, and a colour takes several powers. So keep its last row.
+pub(super) struct Painter<'a> {
+    palette: &'a Palette,
+    last: Vec<Option<(Look, [f32; 4], Row)>>,
+}
+
+impl Painter<'_> {
+    pub fn row(&mut self, material: Option<usize>, copy: &Look, color: [f32; 4], first: u32) -> Row {
+        let paint = material.and_then(|i| Some((self.palette.paints[i].as_ref()?, &mut self.last[i])));
+        let mut row = match paint {
+            Some((_, Some((look, vertex, row)))) if look == copy && *vertex == color => *row,
+            Some((paint, last)) => {
+                let row = paint.row(copy, color);
+                *last = Some((*copy, color, row));
+                row
+            }
             None => {
                 let mut absent = Row::zeroed();
                 if material.is_none() {
@@ -481,9 +502,9 @@ mod tests {
         });
         let mut images = Images::new(0, None);
         let paint = Paint::new(&material, &state, &mut images, false)?;
-        let mut copy = Instance::default();
+        let mut copy = Look::default();
         assert!(paint.row(&copy, [1.; 4]).solid());
-        copy.color.a = 0.9;
+        copy.color[3] = 0.9;
         assert_eq!(paint.row(&copy, [1.; 4]).uv_x[3], -1.);
         Ok(())
     }
@@ -496,7 +517,7 @@ mod tests {
             let material = Material::new(crate::models::CutLook { double_sided, ..Default::default() });
             for probes in [false, true] {
                 let paint = Paint::new(&material, &state, &mut Images::new(1, None), probes)?;
-                let row = paint.row(&Instance::default(), [1.; 4]);
+                let row = paint.row(&Look::default(), [1.; 4]);
                 assert_eq!(row.solid(), !probes || double_sided);
                 assert_eq!(row.image[1] & !FRONT_ONLY, 1);
             }
