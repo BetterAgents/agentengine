@@ -13,6 +13,8 @@ one-pixel rasterization shifts and the threshold allows low-amplitude dither.
 Smaller colour errors and changes with a matching neighbour can go undetected.
 
 `skipped(reason)` reports a test that cannot run on this computer. Return right after it.
+`at_night!()` as the first line of a test that takes more than about 5 seconds on GitHub's software card: there it
+runs only with `AGENTENGINE_TESTS=all`, as every night. With a graphics card it always runs.
 `own_process!()` starts the test that calls it once more, alone in a process.
 `software_world()` keeps tests that draw a whole scene in software from filling the memory.
 

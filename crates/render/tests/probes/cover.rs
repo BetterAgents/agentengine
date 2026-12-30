@@ -2,6 +2,7 @@ use super::*;
 
 #[test]
 fn overlapping_grids_keep_their_own_share_of_sunlight() -> Result<()> {
+    agentengine_testkit::at_night!();
     for soft in [false, true] {
         changing_cover(false, soft)?;
     }
@@ -10,6 +11,7 @@ fn overlapping_grids_keep_their_own_share_of_sunlight() -> Result<()> {
 
 #[test]
 fn a_stationary_blocker_keeps_its_grids_while_cover_changes() -> Result<()> {
+    agentengine_testkit::at_night!();
     for soft in [false, true] {
         changing_cover(true, soft)?;
     }

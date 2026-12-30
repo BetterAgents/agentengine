@@ -1341,6 +1341,7 @@ fn lost_tile(stream: bool) -> Result<()> {
 /// What has only empty slots draws nothing, and that is no reason to make the draw list again in every picture.
 #[test]
 fn an_assembly_without_parts_keeps_the_draw_list() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
     let mut r = renderer(&gpu)?;
@@ -1435,6 +1436,7 @@ fn an_assembly_without_parts_keeps_the_draw_list() -> Result<()> {
 /// A page shows one still picture of the world. The live view is there again when it closes.
 #[test]
 fn a_still_picture_leaves_the_live_view_alone() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
     let mut r = renderer(&gpu)?;
@@ -2077,6 +2079,7 @@ fn optional_light_maps_keep_the_texture_budget_of_old_materials() -> Result<()> 
 
 #[test]
 fn optional_light_maps_and_air_are_ready_at_the_end_of_loading() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
     let mut scene = Scene::new();

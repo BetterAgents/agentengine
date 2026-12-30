@@ -224,6 +224,7 @@ fn a_figure_that_a_cell_brings_compiles_nothing() -> Result<()> {
 
 #[test]
 fn a_figure_without_a_graph_file_is_refused_until_somebody_writes_it() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir()?;
     let mut host = field(root.path(), PLAIN)?;
     let [ready, _] = arrive(&mut host)?;
@@ -249,6 +250,7 @@ fn a_figure_without_a_graph_file_is_refused_until_somebody_writes_it() -> Result
 
 #[test]
 fn an_edit_during_a_recording_does_not_change_the_skin_of_a_cell_to_come() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir()?;
     let mut host = field(root.path(), PLAIN)?;
     host.take(&Shot::new(SHOT))?;

@@ -261,6 +261,7 @@ fn apart(a: &Image, b: &Image, slack: u8) -> (usize, u8) {
 
 #[test]
 fn what_is_kept_is_never_seen() -> Result<()> {
+    agentengine_testkit::at_night!();
     let quality = Quality { size: SIZE, samples: 4, shadow_size: 1024, ..Default::default() };
     let mut painter = Painter::new(quality)?;
     let mut show = Show::new(Vec3::ZERO)?;
@@ -420,6 +421,7 @@ fn pixels(gpu: &Gpu, texture: &wgpu::Texture) -> Result<Image> {
 
 #[test]
 fn pictures_of_one_submission_do_not_touch_each_other() -> Result<()> {
+    agentengine_testkit::at_night!();
     let quality = Quality { size: SIZE, samples: 4, shadow_size: 1024, ..Default::default() };
     let targets = [target(SIZE)?, target(SIZE)?, target(SIZE)?];
     let mut all = Vec::new();
@@ -474,6 +476,7 @@ fn pictures_of_one_submission_do_not_touch_each_other() -> Result<()> {
 
 #[test]
 fn it_looks_the_same_far_away() -> Result<()> {
+    agentengine_testkit::at_night!();
     let quality = Quality { size: SIZE, samples: 4, shadow_size: 1024, ..Default::default() };
     let mut made = Vec::new();
     for home in [Vec3::ZERO, Vec3::new(51_200., 0., -51_200.)] {

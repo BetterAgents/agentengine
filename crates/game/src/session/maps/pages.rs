@@ -14,6 +14,7 @@ fn wall(root: &Path) -> Result {
 
 #[test]
 fn the_first_live_view_uses_the_cooked_pieces_and_the_next_reuses_them() -> Result {
+    agentengine_testkit::at_night!();
     let root = files();
     wall(root.path())?;
     let mut host = Host::new(Session::<Walk>::new(7, None, root.path().to_owned())?);

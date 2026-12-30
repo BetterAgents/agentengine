@@ -329,6 +329,7 @@ fn a_flat_game_has_only_the_picture() {
 /// What the command line asks for: four sides of one thing, each in two passes.
 #[test]
 fn a_sheet_goes_around_a_thing() {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("sheet.png");
     let mut host = hall(root.path());

@@ -126,6 +126,7 @@ fn a_function_sees_metres_on_a_box_of_any_size() {
 
 #[test]
 fn what_cannot_go_together_is_told_and_drawn_without_the_function() {
+    agentengine_testkit::at_night!();
     let (_folder, mut host) = boxed(&[("lava", GREEN)], "{ color = '#c02020', shader = 'lava' }");
     assert_eq!(told(&mut host), []);
     let other = [

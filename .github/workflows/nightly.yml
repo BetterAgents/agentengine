@@ -16,6 +16,8 @@ permissions:
 
 env:
   AGENTENGINE_TURNS: "off"
+  # What each pull request leaves out with `at_night!`.
+  AGENTENGINE_TESTS: all
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
 

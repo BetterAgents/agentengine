@@ -455,6 +455,7 @@ fn a_lamp_segment_parallel_to_a_box_face_stays_inside_its_slab() -> Result<()> {
 
 #[test]
 fn a_blocker_stays_with_a_door_during_replacement() -> Result<()> {
+    agentengine_testkit::at_night!();
     for samples in [1, 4] {
         let mut stage = Stage::with(samples)?;
         let Rooms { mut scene, lamp, .. } = two_rooms()?;

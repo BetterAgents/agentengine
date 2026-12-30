@@ -103,6 +103,7 @@ fn a_lens_is_an_angle() {
 
 #[test]
 fn each_size_shows_as_much_as_it_says_and_the_thirds_are_kept() {
+    agentengine_testkit::at_night!();
     let mut host = host("");
     let near = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 0.04, "{what}: {a} and not {b}");
     for thirds in [None, Some("left"), Some("right")] {
@@ -149,6 +150,7 @@ fn close_shows_less_than_medium_also_of_a_large_head() {
 /// taken through them too.
 #[test]
 fn the_lines_give_the_same_picture_bit_for_bit() {
+    agentengine_testkit::at_night!();
     let shot = |sight| Shot { sight, ..Shot::new(SIZE) };
     let wishes = [
         json!({"frame": "hero", "size": "close", "thirds": "right"}),
@@ -310,6 +312,7 @@ fn a_rig_stands_still_while_its_target_moves_in_itself() {
 /// `rig.hide` is for a wall that brings the eye into a head, and not for a picture of one.
 #[test]
 fn a_rig_shows_whom_it_comes_near_to() {
+    agentengine_testkit::at_night!();
     let mut tried = 0;
     for camera in ["camera = {}", "camera.fov = 60", "camera.lens = 24", "camera.lens = 35"] {
         for (target, size) in [("hero", "close"), ("hero", "medium"), ("coin", "full"), ("sword", "close")] {
@@ -367,6 +370,7 @@ fn a_rig_stays_where_it_is_when_its_target_is_gone() {
 /// The search looks at what is around its subject, wherever the last picture was taken from.
 #[test]
 fn a_wood_counts_from_wherever_somebody_has_looked_before() {
+    agentengine_testkit::at_night!();
     let wood = "[entities.land]\nat = [0, -0.2, 0]\nterrain = { size = [600, 600], height = 0 }\n\
                 [entities.wood]\nparent = \"land\"\nscatter = { plant = \"pine\", density = 6, spacing = 2 }\n\
                 [entities.ranger]\nat = [220, 0, 210]\nanimator = { model = \"mannequin\", graph = \"person\" }\n";

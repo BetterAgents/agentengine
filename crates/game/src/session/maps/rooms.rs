@@ -28,6 +28,7 @@ parts.jar = { mesh.ball.radius = 0.75, material.color = "#ee250c" }
 
 #[test]
 fn opening_a_place_changes_camera_visibility_and_keeps_its_shadows() -> Result {
+    agentengine_testkit::at_night!();
     let root = files();
     write(root.path(), "scenes/base.toml", SHELL);
     write(root.path(), "scenes/inside.toml", INTERIOR);
@@ -70,6 +71,7 @@ fn opening_a_place_changes_camera_visibility_and_keeps_its_shadows() -> Result {
 
 #[test]
 fn a_named_room_needs_its_opening_and_all_its_references() -> Result {
+    agentengine_testkit::at_night!();
     let root = files();
     let outside = SHELL.replace("open = false", "open = false, rooms = ['chamber']");
     write(root.path(), "scenes/base.toml", &format!("{outside}{INTERIOR}"));

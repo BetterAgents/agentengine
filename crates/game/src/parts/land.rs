@@ -115,6 +115,7 @@ fn bodies_and_walkers_meet_the_land_that_is_drawn() {
 
 #[test]
 fn a_landscape_does_not_depend_on_earlier_pictures() {
+    agentengine_testkit::at_night!();
     let (_folder, mut host) = vale("");
     step(&mut host, 5);
     let picture = host.take(&with(&[])).unwrap();
@@ -203,6 +204,7 @@ fn the_first_mark_and_puff_use_the_pipelines_of_the_opening_view() {
 
 #[test]
 fn a_decal_paints_the_ground_and_not_the_figure_on_it() {
+    agentengine_testkit::at_night!();
     let red = |picture: &Pixels| picture.rgba.chunks(4).filter(|p| p[0] > 180 && p[1] < 60 && p[2] < 60).count();
     let take = |scene: &str, name: &str| {
         let (_folder, mut host) = game(scene);
