@@ -504,3 +504,14 @@ fn a_mod_can_always_empty_what_it_has_written() {
         assert_eq!(log(&play).contains(FULL), !goes, "{act:.60}: {}", log(&play));
     }
 }
+
+/// To look through all types takes long, so in some ticks that is done only for the first mistake of a mod.
+#[test]
+fn only_the_first_wrong_name_is_looked_for_everywhere() {
+    let act = |name: &str| json!(["write", format!("world/hall/{name}"), 1]);
+    let acts = json!([act("sign/power"), act("sign/heat"), act("glow/frames")]);
+    let (_root, mut play) = yard("does = ['write:world/*/glow/**', 'write:world/*/sign/**']", acts, MUCH);
+    play.step(5);
+    let log = log(&play);
+    assert_eq!((log.matches(" has no `").count(), log.matches("it is a field of").count()), (3, 1), "{log}");
+}

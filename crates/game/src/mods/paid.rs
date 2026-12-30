@@ -12,16 +12,18 @@ pub(super) const PART: usize = 64;
 pub(super) struct Room {
     pub make: usize,
     pub place: usize,
+    /// Whether a wrong name is looked for in all types.
+    pub advise: bool,
 }
 impl Room {
     /// For what a recording has: it was paid when it came there.
-    pub const ALL: Self = Self { make: usize::MAX, place: usize::MAX };
+    pub const ALL: Self = Self { make: usize::MAX, place: usize::MAX, advise: false };
 }
 
 /// What `read` makes with its reader goes from `left`, also after a mistake. The reader comes back to say how much it was.
 pub(super) fn paid<T>(base: &Base, left: &mut usize, room: Room, read: impl FnOnce(&mut Reader) -> T) -> (T, Reader) {
     let bytes = |parts: usize| parts.saturating_mul(PART);
-    let reader = Reader::strict().finite().give(base.types.clone());
+    let reader = Reader::strict().finite().brief(!room.advise).give(base.types.clone());
     let mut reader = reader.room(bytes(room.make.min(*left))).place(bytes(room.place));
     let read = read(&mut reader);
     *left = left.saturating_sub(reader.made().div_ceil(PART));

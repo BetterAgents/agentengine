@@ -245,6 +245,9 @@ impl World {
         match self.types.parts.get(name).copied() {
             Some(kind) => reader.within(name, |reader| {
                 (kind.set)(self, entity, path, value, reader);
+                if reader.is_brief() {
+                    return;
+                }
                 let here = reader.path();
                 for problem in reader.problems_mut().iter_mut().skip(before).filter(|one| one.path == here) {
                     let Some(key) = &problem.key else { continue };
@@ -254,7 +257,9 @@ impl World {
                 }
             }),
             None if reader.is_strict() => {
-                let fix = self.types.elsewhere("", name, &value.to_string(), self.types.advice(name));
+                let own = self.types.advice(name);
+                let whole = |own| self.types.elsewhere("", name, &value.to_string(), own);
+                let fix = if reader.is_brief() { own } else { whole(own) };
                 reader.problem(format!("there is no component `{name}`"), fix);
             }
             None => {

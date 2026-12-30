@@ -420,7 +420,7 @@ impl Code {
         let value = match live {
             Some((names, live)) => {
                 let most = live.share().limits.answer / PART;
-                let room = Room { make: most, place: most };
+                let room = Room { make: most, place: most, advise: false };
                 let fits = |value: &Value, left: &mut usize| paid::value::<T>(value, base, left, room).map(drop);
                 let answer = live.answer(Tick(work.tick), name, &own, &fits);
                 self.heard.wrong(work.tick, names, live.wrong(), told);
@@ -583,7 +583,7 @@ impl Spent {
                     return Err(full());
                 }
                 let store = usize::try_from(store).unwrap_or(0);
-                (self.room, self.is_short) = (Room { make: store, place: store }, store < self.parts);
+                (self.room, self.is_short) = (Room { make: store, place: store, advise }, store < self.parts);
                 return Ok(Some(written));
             }
             Act::Spawn { prefab, .. } => {

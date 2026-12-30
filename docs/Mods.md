@@ -397,10 +397,11 @@ switching a mod off or taking a yes back.
 
 ### Limits
 
-A game runs the code of at most 16 mods. All of them together have a fixed total of everything that costs time, and each
-has the same part of it: the total divided by the number of mods with code that are on. So what one may do gets smaller
-with more mods, and never depends on what the others do. A mod that is broken takes one of the 16 places too. Everything
-is counted and nothing is timed, so every computer decides the same.
+A game runs the code of at most 16 mods. All of them together have a fixed total for what their code does and for what
+the engine reads, copies and makes for them. Each has the same part of it: the total divided by the number of mods with
+code that are on. So what one may do gets smaller with more mods, and never depends on what the others do. A mod that is
+broken takes one of the 16 places too. This is counted and not timed, so every computer decides the same. What the engine
+does later with a value is not counted, as said below.
 
 | In a tick | All together | Each of 4 | Each of 16 |
 | --- | --- | --- | --- |
@@ -461,8 +462,9 @@ What happens when the share is over:
   goes off for that. One above it on a slow computer can, although it keeps all limits. One that stalls the game now and
   then stays on, because that could be the computer. The net sees only what the mods and their acts take. It does not see
   what the engine does later because of them, such as drawing what they have added.
-- Some rights let a mod give the engine much work with one number, and nobody counts that: to write or spawn `terrain`,
-  `scatter` or particles, or to write a navigation grid or the links of a mesh. Give them only if the game needs it.
+- Nobody counts what the engine does later with what a mod has written or added: to draw it, to move its bodies, to save
+  it. Some rights give much such work with one number: to write or spawn `terrain`, `scatter` or particles, or to write a
+  navigation grid or the links of a mesh. Give them only if the game needs it.
 - With the feature `mods-fast` the fuel ends at another place. Whoever compares two runs that both run mods needs the same
   build for both. A recording is the same everywhere.
 - A load forgets the memory of a mod but for what it keeps, how many of its ticks have failed, and how much it has written

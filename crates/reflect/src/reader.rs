@@ -37,6 +37,7 @@ pub struct Reader {
     strict: bool,
     quiet: bool,
     finite: bool,
+    brief: bool,
     path: Vec<String>,
     problems: Vec<Problem>,
     notes: Vec<String>,
@@ -54,6 +55,7 @@ impl Reader {
             strict,
             quiet,
             finite: false,
+            brief: false,
             path: Vec::new(),
             problems: Vec::new(),
             notes: Vec::new(),
@@ -90,6 +92,15 @@ impl Reader {
     /// Whether a type that reads a number from a text has to refuse one that is not [`finite`](Self::finite).
     pub fn is_finite(&self) -> bool {
         self.finite
+    }
+    /// To look for a name in all the types that a program knows takes much longer than to read a value. Whoever hears of one
+    /// mistake after the other can do without. The closest name of the same type is there all the same.
+    pub fn brief(mut self, brief: bool) -> Self {
+        self.brief = brief;
+        self
+    }
+    pub fn is_brief(&self) -> bool {
+        self.brief
     }
     /// Nobody will hear of another problem.
     fn is_full(&self) -> bool {
