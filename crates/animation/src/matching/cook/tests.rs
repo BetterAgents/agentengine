@@ -911,6 +911,7 @@ fn recording_is_in_place_and_the_file_repeats() {
     assert_eq!((db.clips.len(), db.frames.len(), db.feel), (2, 162, 0.5));
     assert!(report.contains("wishes from 0.5 forward -- back -- left -- right (m/s)"), "{report}");
     assert!(report.contains("1.6 m/s") && report.contains("100.0%  walk.bvh") && report.contains("--"), "{report}");
+    assert!(report.contains("searches take up to 22 us") && report.contains("100 figures up to 0.2 ms"), "{report}");
     let rig = Rig::of(mannequin());
     let hips = rig.skeleton.find("hips").unwrap();
     for (id, clip) in db.clips.iter().enumerate() {

@@ -3,6 +3,21 @@
 A state with `match` has no clip of its own. It looks through a set of recordings for the frame that fits the pose of
 the figure and its wished path best, plays on from there and looks again. Nobody draws transitions between clips.
 
+## Is it for your figure?
+
+1. **Yes, for a human body with recordings at the speeds that the game uses.** Setting off, half a turn, walking
+   backwards and sideways, corners and the way to a goal then look better than with clips that are mixed. Straight
+   ahead it is not better: the feet slide more, and the arms can swing less.
+2. **Not for a stocky figure with a few clips.** With nine clips of a character that is not built like a person, the
+   steps got no better, and the feet stood askew (see Limits). Use [an ordinary graph](Moving.md).
+3. **Not beyond the recorded speeds.** At 3 m/s with recordings up to 1.9 m/s a figure makes short, hurried steps.
+   Record a run, or play a clip for it, as below.
+4. **Turning on the spot is more abrupt.** At its sharpest the movement of the bones changed 2.4 times as suddenly as in
+   the ordinary graph (137 against 57 mm per tick³).
+5. **Cut the pose with spread arms at both ends.** Many recordings begin and end with it to measure the body, and a
+   figure can come to rest in it. Look at the first and the last seconds of each file, and use `cut`.
+6. **Five minutes of recordings serve 200 figures** in less than 1 ms, see [the table](#how-many-figures).
+
 ## What to write
 
 ```toml
@@ -30,6 +45,32 @@ for other states. `pace` can name other parameters: `["side", "ahead"]`, or one 
 **In a game, a figure on a `Character` needs none of this.** Its wish is where the character walks and how far its
 `Turns` still have to go. Along a wall it is the way that is left, and with a `Walker` the corner that comes within a
 second. The parameters then do not count.
+
+### Walk from recordings, run with a clip
+
+```toml
+[parameters]
+speed = 0.0
+[states.move]                                 # Up to the fastest recording.
+match = "walks"
+[states.run]                                  # Beyond it an ordinary clip.
+blend = "speed"
+pace = "speed"
+clips = { run = 3.4 }
+[[transitions]]
+from = "move"
+to = "run"
+when = "speed > 2.2"
+fade = 0.2
+[[transitions]]
+from = "run"
+to = "move"
+when = "speed < 2"
+fade = 0.2
+```
+
+The most abrupt places are from the run to a stop and from standing to the run: 354 and 314 mm per tick³ in our trial,
+against 197 at the sharpest place of the ordinary graph. Look at these two in a film before you keep it.
 
 ## Who moves the figure
 
@@ -62,14 +103,39 @@ second. The parameters then do not count.
 ## Why does it do that?
 
 `agentengine motion --why player --at 90 "hold w; step 120"` tells of the last search up to tick 90: the wish, the best
-frame and what it costs in the feet, hips, path and heading, the frame that was played, three others, and whether
-`feel` or the rule of the second kept the old one. `library.why(&world, entity, wish, tick)` is the same in code.
+frame and what it costs in the feet, hips, path and heading, the frame that was played, and whether `feel` or the rule
+of the second kept the old one. `library.why(&world, entity, wish, tick)` is the same in code.
 `shot --overlay matching` draws the wish in green and the way of the frame, with its clip and second, in yellow.
+
+If a character asks for a second for what the recordings do not have, the log says so once for each direction: "figure
+`hero`: it is asked to go 9.0 m/s forward, and the recordings of `walks` go up to 3.9 m/s". It names the ways out too.
+
+## How many figures
+
+Each figure looks for a frame ten times a second and keeps no list of its own. This is the time of `animate` for 100
+figures that get a new speed and direction every two seconds, and how many of them stay below 1 ms in 95 of 100 ticks.
+It was measured on one core of an Apple M5 Pro, with parts of six sets. What is mirrored counts twice in the minutes.
+
+| recordings | frames | 100 figures, middle | 95 of 100 ticks | figures below 1 ms |
+|---|---|---|---|---|
+| 1 to 2 minutes | 2,000 to 4,000 | 0.12 to 0.21 ms | 0.17 to 0.27 ms | 400 |
+| 4 to 5 minutes | 7,200 to 8,800 | 0.12 to 0.35 ms | 0.22 to 0.50 ms | 200 to 400 |
+| 8 to 10 minutes | 14,500 to 17,700 | 0.19 to 0.60 ms | 0.33 to 0.87 ms | 100 to 300 |
+| 15 to 17 minutes | 26,800 to 30,700 | 0.39 to 0.72 ms | 0.61 to 1.04 ms | 90 to 170 |
+| 21 to 32 minutes | 38,700 to 57,800 | 0.55 to 0.90 ms | 0.89 to 1.30 ms | 70 to 110 |
+
+`agentengine motions` prints the upper end for your set, worked out from its frames and not measured. Single ticks can
+take longer: up to 0.7 ms with 5 minutes, and 1.7 ms with 32.
 
 ## Limits
 
 - A figure does only what is in the set. The report of `agentengine motions` shows the speeds in each direction, and
-  `--` marks what is missing. A wish for 3 m/s with recordings up to 1.6 m/s gives 1.6 m/s at most.
+  `--` marks what is missing. With `lead = "clip"` a wish for 3 m/s with recordings up to 1.6 m/s gives 1.6 m/s at most.
+- **On a body with other proportions the feet can stand askew, with the toes or the heels in the air.** A foot is turned
+  until the line from its ankle to its toes slopes as in the recording. That line falls by 27 degrees on the mannequin
+  when it stands. A foot that stands flat there is askew by as much as the slope of yours differs. This is so for every
+  figure with borrowed clips, matched or not. No command reports it: look at a picture of the standing figure from the
+  side. After steps to the side a foot can also hang up to 6 cm high for moments.
 - **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. If a figure must
   follow a line exactly, use `lead = "game"`.
 - **A wish much slower than every recording leaves a figure standing**: with `lead = "clip"` below about four fifths of
