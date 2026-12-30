@@ -26,6 +26,8 @@ env:
   # A runner promises 14 GB of disk, and nothing here builds twice.
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
+  # What the tests on Linux need of Ubuntu: sound, gamepads and a graphics card in software.
+  DEBS: libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
 
 jobs:
   # The gate knows which tests a file reaches, and every other job follows what it says. The queue has tested the commit
@@ -88,6 +90,24 @@ jobs:
           esac
           echo "$@" >&2
           ./gate jobs "$@" | tee -a "$GITHUB_OUTPUT"
+      # Only what `main` keeps can be used by all.
+      - if: github.event_name == 'push'
+        id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - if: github.event_name == 'push'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: debs
+        with:
+          path: debs
+          key: debs-${{ steps.image.outputs.version }}-${{ env.DEBS }}
+          lookup-only: true
+      - if: github.event_name == 'push' && steps.debs.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p debs/partial
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends --download-only -o Dir::Cache::archives="$PWD/debs" $DEBS
+          sudo rm -rf debs/partial debs/lock
+          sudo chown -R "$USER" debs
 
   format:
     runs-on: ubuntu-24.04
@@ -155,10 +175,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      # The servers of Ubuntu sometimes need minutes for these. `changes` keeps them for each image of the runners.
+      - id: image
+        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: debs
+          key: debs-${{ steps.image.outputs.version }}-${{ env.DEBS }}
       - run: |
-          packages="libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers"
-          sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends $packages
+          mkdir -p debs/partial
+          if ! sudo apt-get install -qy --no-install-recommends -o Dir::Cache::archives="$PWD/debs" ./debs/*.deb; then
+            sudo apt-get update -q
+            sudo apt-get install -qy --no-install-recommends $DEBS
+          fi
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
