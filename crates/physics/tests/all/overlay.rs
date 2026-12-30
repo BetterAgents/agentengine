@@ -1,5 +1,4 @@
 //! What the overlay shows, drawn without a renderer. `PICTURES=<folder>` keeps the pictures.
-#![cfg(all(feature = "space", feature = "flat"))]
 use agentengine_core::{Color, Vec2, Vec3};
 use agentengine_physics::*;
 use agentengine_testkit::Image;

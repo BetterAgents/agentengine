@@ -1,11 +1,9 @@
 //! Many things in one place: the pairs of a step stay few, and whatever holds a body goes on to hold it.
-#![cfg(feature = "space")]
-mod common;
+use crate::common::{Scene, at, near};
 use agentengine_core::{Quat, Vec3};
 use agentengine_physics::{Body, BodyKind, Character, Collider, Physics, Piece, Shape, types};
 use agentengine_reflect::{Reader, Reflect, Shapes, TypeKind, find, load_with, save, state_hash};
 use agentengine_world::{Entity, Transform, Types, World};
-use common::{Scene, at, near};
 use std::sync::Arc;
 
 #[derive(Clone, Reflect)]

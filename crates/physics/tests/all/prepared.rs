@@ -1,5 +1,4 @@
 //! Work can finish in any order. Only sync assigns handles, layers and bodies.
-#![cfg(feature = "space")]
 use agentengine_core::{Vec2, Vec3, jobs::Pending};
 use agentengine_physics::{Body, Collider, Filter, Physics, Piece, Shape};
 use agentengine_reflect::{load, save, state_hash};

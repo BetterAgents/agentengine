@@ -1,6 +1,5 @@
 //! Physics in the plane. Most of its source is that of space, so this looks at what is different
 //! and once at everything together.
-#![cfg(feature = "flat")]
 use agentengine_core::Vec2;
 use agentengine_physics::{
     Axis2, Body2, Character2, Collider2, Event2, Filter2, Joint2, JointKind2, Motor, Physics2, Piece2, Shape2, types,

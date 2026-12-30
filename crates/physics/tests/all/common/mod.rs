@@ -1,5 +1,4 @@
 //! A small scene in space for the tests.
-#![allow(dead_code)]
 use agentengine_core::Vec3;
 use agentengine_physics::{Body, Collider, Physics};
 use agentengine_world::{Entity, Transform, World};

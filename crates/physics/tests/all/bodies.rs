@@ -1,10 +1,8 @@
 //! Bodies and colliders in space, and how they follow the world.
-#![cfg(feature = "space")]
-mod common;
+use crate::common::{Scene, at, near};
 use agentengine_core::{Quat, Vec3};
 use agentengine_physics::{Axis, Body, BodyKind, Collider, Event, Filter, Joint, JointKind, Piece, Shape};
 use agentengine_world::{Entity, Transform, World};
-use common::{Scene, at, near};
 
 #[test]
 fn a_box_falls_and_comes_to_rest() {

@@ -1,11 +1,9 @@
 //! Joints in space.
-#![cfg(feature = "space")]
-mod common;
+use crate::common::{Scene, at, near};
 use agentengine_core::Vec3;
 use agentengine_physics::{Body, Collider, Event, Joint, JointKind, Motor, Physics, types};
 use agentengine_reflect::{Reader, load_with, save};
 use agentengine_world::{Entity, Transform, Types, World};
-use common::{Scene, at, near};
 use std::sync::Arc;
 
 const Z: Vec3 = Vec3::new(0., 0., 1.);

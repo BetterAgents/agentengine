@@ -4,7 +4,6 @@
 //! **A build without `threads` moves everything the same way in the pinned scenes and in all others that were tried, but
 //! the bytes of its [`Physics`](agentengine_physics::Physics) can differ.** Rapier then puts bodies that have changed
 //! into its tree in another order. So a hash of the whole state is only good for one of the two builds.
-#![cfg(any(feature = "space", feature = "flat"))]
 use agentengine_core::jobs::{Chooser, Team, choosing};
 use agentengine_reflect::state_hash;
 use agentengine_world::World;
@@ -113,10 +112,7 @@ fn any_number_of_threads_gives_the_same_in_the_plane() {
 }
 
 #[cfg(feature = "space")]
-#[path = "threads/figures.rs"]
 mod figures;
-#[path = "threads/random.rs"]
 mod random;
 #[cfg(all(feature = "space", feature = "threads"))]
-#[path = "threads/together.rs"]
 mod together;
