@@ -284,7 +284,7 @@ impl Selection {
             let own = own.ok_or_else(|| {
                 let help = agentengine_core::closest(&choice.name, found.values().map(|one| one.name.as_str()));
                 let missing = Fault::new(format!("enabled mod `{}` is not installed", choice.name))
-                    .fix(format!("install it in mods/ or disable it. {help}"));
+                    .fix(format!("put its pack `{0}.mod` into `mods`, or switch it off. {help}", choice.name).trim());
                 // It may lie in a directory that cannot be read.
                 faults.first().cloned().unwrap_or(missing)
             })?;

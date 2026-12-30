@@ -352,7 +352,9 @@ fn a_mod_goes_all_the_way_to_a_player() {
     says(&said, &["played with glow for 600 ticks in the scene `main`", "prefabs/coin.add.toml adds to the one of"]);
     says(&said, &["scenes/main.add.toml adds to the one of the game", "agentengine mod pack glow"]);
     let script = "send menu true; step 1; act menu/glow click; step 1; ui";
-    says(&game.good(&["run", script, "--timeout", "600"]), &["toggle \"glow\" = true"]);
+    let page = game.good(&["run", script, "--timeout", "600"]);
+    says(&page, &["toggle \"glow\" = true"]);
+    assert!(!page.contains("problem: "), "{page}");
     let said = good("mod pack glow");
     let install = home.join("mods");
     says(&said, &["packed glow 0.1.0 into .x/mods/glow.mod", "puts it into", &install.to_string_lossy()]);
@@ -415,5 +417,5 @@ fn a_mod_goes_all_the_way_to_a_player() {
         copy(&game.root.join("mods"), place);
     }
     assert_eq!(play(), plain);
-    says(&other.bad(1, &["mod", "list", "--program", &given]), &["1. glow", "fault: "]);
+    says(&other.bad(1, &["mod", "list", "--program", &given]), &["1. glow", "put its pack `glow.mod` into `mods`"]);
 }

@@ -274,7 +274,8 @@ fn list(context: &mut Context, args: &mut Args) -> Result<()> {
         let state = if is_on { format!("{place}. ") } else { "off ".into() };
         let about = text(&one["about"]);
         let about = if about.is_empty() { about } else { format!(": {about}") };
-        lines.push(format!("{state}{} {}{about}", text(&one["name"]), text(&one["version"])));
+        let line = format!("{state}{} {}{about}", text(&one["name"]), text(&one["version"]));
+        lines.push(line.trim_end().to_owned());
         if one["fault"].is_string() {
             lines.push(format!("   fault: {}", text(&one["fault"])));
         }

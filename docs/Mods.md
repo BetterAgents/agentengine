@@ -92,7 +92,10 @@ fn mods(ui: &mut Ui, send: &mut Vec<Command>) {
         }
         // One that is broken or gone stays in the list, and says why.
         let about = one.manifest.as_ref().map_or("", |manifest| &manifest.about);
-        ui.label(if one.fault.is_empty() { about } else { &one.fault });
+        let note = if one.fault.is_empty() { about } else { &one.fault };
+        if !note.is_empty() {
+            ui.label(note);
+        }
     }
 }
 #
