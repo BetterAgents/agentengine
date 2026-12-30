@@ -1,10 +1,8 @@
 //! Pictures of a theme in place of surfaces that are drawn, and texts that move.
-mod common;
-
+use crate::common::stage;
 use agentengine_canvas::Draw;
 use agentengine_core::{Color, Rect2, Vec2};
 use agentengine_ui::*;
-use common::stage;
 
 fn theme(image: &str) -> Theme {
     let plate = Plate { at: [10., 20., 64., 60.], edge: [20., 20., 20., 24.], ..Plate::default() };

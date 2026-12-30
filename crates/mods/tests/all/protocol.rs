@@ -1,8 +1,6 @@
-mod common;
-
+use crate::common::engines;
 use agentengine_mod::json;
 use agentengine_mods::{Act, Limits, Map, Running, Sandbox, Value, pack};
-use common::engines;
 use std::fmt::Write;
 
 fn guest(code: &str, data: &str) -> Vec<u8> {

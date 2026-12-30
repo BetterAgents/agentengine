@@ -1,8 +1,7 @@
 //! Every case is run through the public trait, under both engines when enabled.
-mod common;
 
+use crate::common::engines;
 use agentengine_mods::{Call, Limits, Sandbox, pack};
-use common::engines;
 
 const MODULE: &str = r#"(module
     (memory (export "memory") 1)

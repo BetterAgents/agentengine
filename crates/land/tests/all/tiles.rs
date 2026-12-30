@@ -411,7 +411,7 @@ fn hard_pads_cross_the_seam_even_when_anonymous_stamps_have_different_slots() {
 fn the_guide_reads_as_components_and_a_bad_path_names_its_owner() {
     use agentengine_world::Component;
     assert_eq!(TerrainTile::NAME, "terrain_tile");
-    let guide = include_str!("../Tiles.md").split("```toml").nth(1).unwrap().split("```").next().unwrap();
+    let guide = include_str!("../../Tiles.md").split("```toml").nth(1).unwrap().split("```").next().unwrap();
     let scene: agentengine_reflect::Value = agentengine_core::table::parse("tiles.toml", guide).unwrap();
     let mut w = world();
     let mut add = |name: &str| {

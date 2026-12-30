@@ -1,9 +1,8 @@
 //! Nothing that a player, a window or a program does may stop the game.
-mod common;
+use crate::common::*;
 use agentengine_canvas::Image;
 use agentengine_core::Vec2;
 use agentengine_ui::*;
-use common::*;
 
 /// Every widget with nothing in it, or with values that make no sense.
 fn odd(ui: &mut Ui, text: &mut String) {
