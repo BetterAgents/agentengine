@@ -339,7 +339,7 @@ macro_rules! static_ground {
             const NAME: &str = "platform";
             type Command = Order;
             fn types(t: &mut Types) {
-                t.add::<Pawn>().add::<Owner>();
+                t.add::<Pawn>().add::<Owner>().add::<Cargo>();
             }
             fn new(start: &mut Start) -> Result<Self> {
                 let mut game = Self::replica(start, 1)?;
@@ -369,6 +369,7 @@ macro_rules! static_ground {
             type View = ();
             fn network(plan: &mut Plan<Self>) {
                 plan.entity::<Pawn>().sample::<$t>();
+                plan.entity::<Cargo>().sample::<$t>();
                 plan.$method::<Pawn>(|game| &game.physics, drive);
             }
             fn input(&self, _: PeerId, c: &Controls) -> Move {
@@ -430,6 +431,80 @@ macro_rules! static_ground {
             room.step(30)?;
             assert!(!room.stats(2)?.unsupported);
             room.check()
+        }
+        /// The guest cannot predict, and says so once. It stays, and its figure goes where the host has it.
+        fn goes_without(room: &mut NetPlay<Platform>, why: &str) -> Result {
+            // Time to land, and for the news of it.
+            room.step(30)?;
+            let x = |room: &NetPlay<Platform>, peer| -> Result<f32> {
+                let world = &room.peer(peer)?.game().world;
+                let (walker, _) = world.all::<Pawn>().next().unwrap();
+                Ok(world.get::<$t>(walker).unwrap().position.x)
+            };
+            let from = x(room, HOST)?;
+            room.hold(2, "right")?;
+            // Longer than the pause between two tries.
+            for _ in 0..70 {
+                room.step(1)?;
+                assert!(room.stats(2)?.unsupported);
+            }
+            room.release(2, "right")?.step(60)?;
+            assert!(x(room, HOST)? > from + 1.);
+            assert_eq!(x(room, 2)?, x(room, HOST)?);
+            let log = room.peer(2)?.log();
+            let told: Vec<_> = log.iter().filter(|line| line.contains("not predicted for now")).collect();
+            assert!(told.len() == 1 && told[0].contains(why), "{log:?}");
+            Ok(())
+        }
+        /// It moves in the tick of the key.
+        fn predicts_again(room: &mut NetPlay<Platform>) -> Result {
+            room.step(60)?;
+            assert!(!room.stats(2)?.unsupported);
+            room.hold(2, "right")?.step(1)?;
+            let world = &room.peer(2)?.game().world;
+            let (walker, _) = world.all::<Pawn>().next().unwrap();
+            assert!(world.get::<$c>(walker).unwrap().velocity.x > 0.);
+            room.release(2, "right")?.step(60)?;
+            room.check()
+        }
+        #[test]
+        fn on_a_floor_that_only_the_host_has_a_guest_stays_and_predicts_later() -> Result {
+            let mut room = NetPlay::<Platform>::with(7, 2, Network::rtt(60))?;
+            room.step(12)?;
+            assert!(!room.stats(2)?.unsupported);
+            // Its marker brings it to the guest, but without its name and its shape.
+            let world = &mut room.player(HOST)?.game_mut().world;
+            let slab = world.spawn("slab");
+            let mut at = $t::at($floor);
+            at.position.y += 1.;
+            world.with(slab, Cargo).with(slab, at).with(slab, $col::$shape($size));
+            let walker = world.find("walker").unwrap();
+            world.get_mut::<$t>(walker).unwrap().position.y += 1.1;
+            goes_without(&mut room, "static collider named `slab`")?;
+            let id = room.id(slab).unwrap();
+            assert!(room.entity(2, id).is_some());
+            // Somebody else comes while it is so.
+            let late = room.join(Network::rtt(60))?;
+            room.step(30)?;
+            assert!(room.entity(late, id).is_some());
+            room.player(HOST)?.game_mut().world.despawn(slab);
+            predicts_again(&mut room)
+        }
+        #[test]
+        fn with_other_layers_at_the_host_a_guest_stays_and_predicts_later() -> Result {
+            let mut room = NetPlay::<Platform>::with(7, 2, Network::rtt(60))?;
+            room.step(12)?;
+            assert!(!room.stats(2)?.unsupported);
+            let set = |room: &mut NetPlay<Platform>, layers: crate::physics::Layers| -> Result<_> {
+                let world = &mut room.player(HOST)?.game_mut().world;
+                let walker = world.find("walker").unwrap();
+                let collider = world.get_mut::<$col>(walker).unwrap();
+                Ok(std::mem::replace(&mut collider.layers, layers))
+            };
+            let before = set(&mut room, crate::physics::Layers::Bits(1))?;
+            goes_without(&mut room, "different collision layers")?;
+            set(&mut room, before)?;
+            predicts_again(&mut room)
         }
     };
 }

@@ -47,6 +47,8 @@ fn pose(m: &Motor) -> Transform {
   Use a complete baseline, identical static geometry, units, gravity and collision layers. Give every
   support collider a stable name, including a part attached to a larger object. The movement query
   builds a local copy of the scenery once and reuses it. Make a cut when changing that scenery.
+  A guest that lacks the named support or has other layers stays in the room. Its log says so once, it sees its own
+  root like those of others, and it tries again every half second.
 - Characters use a capsule, box or ball. The host selects interpolation when a character could hit
   another moving body, has a parent, uses a different shape or stands on an unnamed collider. Use
   separate collision layers for independent players. Moving platforms, body pushing, root motion,
