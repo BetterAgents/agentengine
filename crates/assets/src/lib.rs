@@ -40,7 +40,7 @@ pub use assets::{Asset, Assets, Handle};
 pub use astc::TextureTarget;
 pub use blockers::blocker_boxes;
 pub use blocks::{block_alpha, decode, decode_checked};
-pub use cook::{Report, Root, Rules, cook, cook_for, cook_for_edit};
+pub use cook::{Report, Root, Rules, cook, cook_for, cook_for_edit, cook_mod};
 pub use echo::Echo;
 pub use far::{FarModel, Stationary, far_model};
 pub use figure::{

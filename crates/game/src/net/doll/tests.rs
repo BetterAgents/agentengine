@@ -739,7 +739,7 @@ impl Pair {
     fn send(&mut self, tick: u64, cuts: &[Entity]) -> Result {
         self.control(tick, cuts)?;
         if tick.is_multiple_of(3) {
-            for bytes in self.view.samples(&self.objects, &self.host, &self.plan, 2, Tick(tick), 0)? {
+            for bytes in self.view.samples(&self.objects, &self.host, &self.plan, 2, Tick(tick), (0, usize::MAX))? {
                 let world = &mut self.guest.host.session.state.game.world;
                 assert!(self.replica.sample(world, &self.plan, Tick(tick), &bytes)?);
             }
@@ -783,7 +783,7 @@ fn a_fall_that_finds_no_space_waits_and_is_forgotten_when_it_is_over() -> Result
     pair.fall();
     assert_eq!(pair.starve()?.late, 1);
     assert!(pair.view.is_behind_a_cut(id));
-    assert!(pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(6), 0)?.is_empty());
+    assert!(pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(6), (0, usize::MAX))?.is_empty());
     pair.control(7, &[])?;
     assert!(!pair.view.is_behind_a_cut(id) && pair.replica.down.len() == 1);
     Ok(())
@@ -1081,7 +1081,7 @@ fn a_broken_packet_changes_nothing() -> Result {
     pair.host.set(2.);
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
     assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[], Space::WHOLE)?.is_none());
-    let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), 0)?.remove(0);
+    let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), (0, usize::MAX))?.remove(0);
     let before = state(&pair);
     let read = |pair: &mut Pair, bytes: &[u8]| {
         pair.replica.sample(&mut pair.guest.host.session.state.game.world, &pair.plan, Tick(3), bytes)

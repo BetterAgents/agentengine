@@ -6,7 +6,7 @@ use super::{
     named,
     package::{self, CODE, LIMIT, MANIFEST, Wasm, plain, read_file},
 };
-use agentengine_assets::{Assets, Root};
+use agentengine_assets::Assets;
 use agentengine_core::{Fault, Result};
 use std::collections::BTreeMap;
 use std::fs;
@@ -103,6 +103,7 @@ fn scan(folder: &Path) -> Result<Sources> {
                         | "cube"
                         | "ttf"
                         | "otf"
+                        | "wgsl"
                 ) {
                     if instead(ending).is_some() {
                         files.insert(relative, (path, (meta.modified().ok(), meta.len())));
@@ -299,8 +300,7 @@ pub(super) fn cook(folder: &Path, kept: Option<&Path>) -> Result<(Vec<u8>, Vec<u
         }
         fs::write(to, bytes)?;
     }
-    let cook = if kept.is_some() { agentengine_assets::cook_for_edit } else { agentengine_assets::cook };
-    let report = cook(&[Root::new("", &input)], &output)?;
+    let report = agentengine_assets::cook_mod(&input, &output, kept.is_some())?;
     if let Some(mut fault) = report.faults.into_iter().next() {
         if let Ok(relative) = Path::new(&fault.file).strip_prefix(&input) {
             fault.file = relative.display().to_string();

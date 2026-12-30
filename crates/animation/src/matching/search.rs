@@ -128,7 +128,7 @@ impl Motions {
     /// The best eligible row. With a current row, `feel` discounts its cost by up to one squared spread.
     /// Ties go to the lower row, including ties with the discounted cost.
     pub fn search(&self, query: &[i16; 32], current: Option<u32>) -> Option<u32> {
-        self.nearest(query, current, |_| true)
+        self.nearest(query, current, None, |_| true)
     }
 
     /// On a stop, prefer a recorded pause or a stride that slows down. Leave
@@ -142,16 +142,18 @@ impl Motions {
             // the path at least as close to rest. Ignore the current pose and momentum.
             let limit = self.drift(best as usize);
             let fits = |i| self.can_stop(i) && self.drift(i) <= limit;
-            if let Some(brake) = self.nearest(query, current, |i| self.slows(i) && fits(i)) {
+            // Where the second ends is a part of the drift.
+            let within = |limit: f32| Some((Vec3::ZERO, f64::from(limit).sqrt()));
+            if let Some(brake) = self.nearest(query, current, within(limit), |i| self.slows(i) && fits(i)) {
                 return Some(brake);
             }
             // Even an idle too short to search again beats going on, also while the best
             // row still has room. Take what covers less than half the ground of that row.
-            if let Some(calmer) = self.nearest(query, current, |i| self.drift(i) < 0.25 * limit) {
+            if let Some(calmer) = self.nearest(query, current, within(0.25 * limit), |i| self.drift(i) < 0.25 * limit) {
                 return Some(calmer);
             }
             if !self.can_stop(best as usize) {
-                return self.nearest(query, current, fits).or(Some(best));
+                return self.nearest(query, current, within(limit), fits).or(Some(best));
             }
         }
         Some(best)
@@ -165,7 +167,8 @@ impl Motions {
         let (wanted, path) = (wish.second(), wish.path.is_some());
         let (asked, end) = (wanted.length(), self.second(best as usize));
         if !stop && end.length() < 0.25 * asked && miss(end, wanted, path) > 0.75 * asked {
-            return self.nearest(query, current, |i| miss(self.second(i), wanted, path) < 0.5 * asked).or(Some(best));
+            let near = |i: usize| miss(self.second(i), wanted, path) < 0.5 * asked;
+            return self.nearest(query, current, Some((wanted, 0.5 * asked)), near).or(Some(best));
         }
         Some(best)
     }
@@ -180,7 +183,7 @@ impl Motions {
     }
 
     // Where a row leads in a second, in its own space: to the side, the turn at a metre's reach, back.
-    fn second(&self, i: usize) -> Vec3 {
+    pub(super) fn second(&self, i: usize) -> Vec3 {
         let start = &self.frames[i];
         let end = self.frames[i..].iter().take(31).take_while(|row| row.clip == start.clip).last().unwrap_or(start);
         let step = space::turn(Quat::from_axis_angle(Vec3::UP, -f64::from(start.yaw)), end.root - start.root);
@@ -267,7 +270,30 @@ impl Motions {
                 .all(|b| a.root == b.root && a.yaw == b.yaw && a.planted == b.planted)
     }
 
-    fn nearest(&self, query: &[i16; 32], current: Option<u32>, allow: impl Fn(usize) -> bool) -> Option<u32> {
+    /// Whether every row of a box ends its second farther than `reach` from a place on the ground.
+    pub(super) fn misses(&self, [low, high]: &[[i16; 32]; 2], (place, reach): (Vec3, f64)) -> bool {
+        let off = |lane: usize, x: f64| {
+            let [mean, scale] = self.scale[lane].map(f64::from);
+            let unit = scale / f64::from(UNIT);
+            // A little more on both sides makes up for rounding. What lies beyond the largest number has no limit.
+            let more = unit + 0.001;
+            let from = if low[lane] > i16::MIN { f64::from(low[lane]) * unit + mean - more } else { f64::MIN };
+            let to = if high[lane] < i16::MAX { f64::from(high[lane]) * unit + mean + more } else { f64::MAX };
+            x - x.max(from).min(to)
+        };
+        real::hypot(off(19, place.x()), off(20, place.z())) > reach
+    }
+
+    /// The nearest row that `allow` takes. None that it takes may end its second farther from a place than `within`
+    /// says, so that the boxes without such a row need no look.
+    fn nearest(
+        &self,
+        query: &[i16; 32],
+        current: Option<u32>,
+        within: Option<(Vec3, f64)>,
+        allow: impl Fn(usize) -> bool,
+    ) -> Option<u32> {
+        let misses = |lanes| within.is_some_and(|within| self.misses(lanes, within));
         let n = self.frames.len().min(self.features.len());
         let mut best = (i64::MAX, usize::MAX);
         if let Some(i) = current.map(|i| i as usize).filter(|&i| i < n && !self.frames[i].last && allow(i)) {
@@ -280,13 +306,15 @@ impl Motions {
             if (0, start) >= best {
                 break;
             }
-            if self.large.get(start / LARGE).is_some_and(|b| (bound(query, b), start) >= best) {
+            if self.large.get(start / LARGE).is_some_and(|b| (bound(query, b), start) >= best || misses(b)) {
                 continue;
             }
             for first in (start..(start + LARGE).min(n)).step_by(SMALL) {
-                if self.small.get(first / SMALL).is_some_and(|b| (bound(query, b), first) >= best) {
+                if self.small.get(first / SMALL).is_some_and(|b| (bound(query, b), first) >= best || misses(b)) {
                     continue;
                 }
+                #[cfg(test)]
+                BOXES.set(BOXES.get() + 1);
                 for i in first..(first + SMALL).min(n) {
                     // Ask last, and only for a row that would win. It costs more than the distance.
                     let row = (distance(query, &self.features[i]), i);
@@ -334,4 +362,6 @@ fn the_spring_halves_the_error_at_a_fifth_of_a_second() {
 #[cfg(test)]
 thread_local! {
     pub(super) static SEARCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The small boxes whose rows were compared.
+    pub(super) static BOXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

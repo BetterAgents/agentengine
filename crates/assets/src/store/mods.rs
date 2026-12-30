@@ -130,6 +130,11 @@ impl Assets {
         })
     }
 
+    /// The name in `shaders/NAME.wgsl`, the only form in which a mod brings a surface function.
+    pub fn surface_name(path: &str) -> Option<&str> {
+        path.strip_prefix("shaders/")?.strip_suffix(".wgsl").filter(|name| !name.contains('/'))
+    }
+
     /// Check an asset-relative name before staging authoring files or reading a packed index.
     pub fn check_mod_path(path: &str) -> Result<()> {
         visible(path)?;
@@ -142,6 +147,9 @@ impl Assets {
                     .fix("rename this file or folder, and what refers to it")
                     .at(path, 0));
             }
+        }
+        if Self::surface_name(path).is_some() {
+            return Ok(());
         }
         let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
         if matches!(
@@ -158,6 +166,8 @@ impl Assets {
             let fault = match file.rsplit_once('.') {
                 Some((_, "echo")) => bad(cause).fix("bring the recording as echo/NAME.wav"),
                 Some((_, "motion")) => bad(cause).fix("remove it, a mod cannot bring one"),
+                Some((_, "wgsl")) => Fault::new("a mod has surface functions only as shaders/NAME.wgsl")
+                    .fix("move it there, or remove it"),
                 _ => bad(cause),
             };
             return Err(fault.at(path, 0));
@@ -324,7 +334,7 @@ fn validate_path(path: &str, kind: Kind) -> Result<()> {
     }
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
     let allowed = match kind {
-        Kind::Text => matches!(ext, "toml" | "json" | "tmj" | "tsj" | "csv" | "txt"),
+        Kind::Text => matches!(ext, "toml" | "json" | "tmj" | "tsj" | "csv" | "txt" | "wgsl"),
         Kind::Model => matches!(ext, "glb" | "gltf"),
         Kind::Numbers => matches!(ext, "npy" | "cube") || path.starts_with("heights/") && ext == "png",
         Kind::Echo => ext == "wav" && path.starts_with("echo/"),
@@ -686,7 +696,7 @@ impl Assets {
             }
             "wav" | "qoa" | "ogg" => crate::sound::mod_size(ext, bytes),
             "glb" | "gltf" => crate::gltf::mod_size(path, bytes, &companion, size),
-            "toml" | "json" | "tmj" | "tsj" | "csv" | "txt" if bytes.len() > TEXT => {
+            "toml" | "json" | "tmj" | "tsj" | "csv" | "txt" | "wgsl" if bytes.len() > TEXT => {
                 Err(bad("a mod text exceeds 16 MiB"))
             }
             _ => Ok(bytes.len()),
@@ -1153,6 +1163,9 @@ mod tests {
             "font.ttf",
             "font.OTF",
             "draw.wgsl",
+            "shaders/a/draw.wgsl",
+            "shaders/draw.WGSL",
+            "Shaders/draw.wgsl",
             "program.wasm",
             "pic.svg",
             "shader.spv",
@@ -1161,7 +1174,9 @@ mod tests {
         ] {
             assert!(read(one(path, Kind::Text, &text)).is_err(), "{path}");
         }
-        for path in ["models/keys/a.txt", "build.txt", "my/src/target/build/a.txt", "command/com10.txt"] {
+        for path in
+            ["shaders/lava.wgsl", "models/keys/a.txt", "build.txt", "my/src/target/build/a.txt", "command/com10.txt"]
+        {
             read(one(path, Kind::Text, &text))?;
         }
         for (path, why) in [

@@ -4,6 +4,7 @@
 use super::{Code, Identity, Manifest, bad, manifest::check_name, named};
 use agentengine_assets::{Assets, Font, Kind};
 use agentengine_core::{Fault, Result};
+use agentengine_render::Function;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -245,6 +246,7 @@ pub(super) struct Opened {
     pub stamps: Option<super::author::Stamps>,
     pub manifest: Manifest,
     pub assets: Assets,
+    pub functions: Vec<Function>,
     pub identity: Identity,
     /// Whether it has any files, and they are wanted.
     pub files: bool,
@@ -328,12 +330,14 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened>
         let font = assets.get::<Font>(&path)?;
         agentengine_canvas::FontBook::default().add_untrusted(&font.data, 0).map_err(|fault| fault.at(&path, 0))?;
     }
+    let functions = super::surfaces::read(&assets)?;
     Ok(Opened {
         #[cfg(not(feature = "packaged"))]
         stamps: None,
         manifest,
         files: !assets.is_empty(),
         assets,
+        functions,
         identity,
         code: None,
         bytes: LIMIT - allowance,

@@ -193,6 +193,7 @@ impl Base {
         let stock = self.library.assets().map(|assets| assets.snapshot());
         let library = Library::from_origin(self.folder.clone(), library::Origin::Cooked(stock));
         library.mount(layers.clone());
+        library.share_functions(&self.library);
         Some(library)
     }
 

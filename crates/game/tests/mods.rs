@@ -1,12 +1,13 @@
 //! The installed game uses its ordinary library build, without the tools of an author.
 #[cfg(all(feature = "mods", feature = "packaged"))]
 mod packaged {
-    use agentengine_assets::{Assets, Root, cook};
+    use agentengine_assets::{Assets, cook_mod};
     use agentengine_game::Args;
     use agentengine_game::mods::{Choice, Consent, Listed, Selection};
     use agentengine_game::prelude::*;
     use std::cell::RefCell;
     use std::fs;
+    use std::path::Path;
 
     #[derive(Clone, Reflect)]
     struct Sample {
@@ -34,6 +35,21 @@ mod packaged {
         }
     }
 
+    /// The mod `sample` with these files. `mods::pack` is one of the tools that are missing here, and it checks more.
+    fn pack(input: &Path) -> Result<Vec<u8>> {
+        let cooked = input.with_extension("cooked");
+        cook_mod(input, &cooked, false)?;
+        let assets = Assets::pack_mod(&cooked)?;
+        let declaration = b"name='sample'\nversion='1.0.0'\ngame='test'";
+        let mut pack = b"AMOD1".to_vec();
+        for n in [declaration.len(), assets.len()] {
+            pack.extend((n as u32).to_le_bytes());
+        }
+        pack.extend(declaration);
+        pack.extend(assets);
+        Ok(pack)
+    }
+
     #[test]
     fn a_program_for_players_takes_no_mods_from_its_command_line() {
         let fault = Args::parse(["--with-mods".to_owned(), "fog".to_owned()]).unwrap_err();
@@ -52,7 +68,6 @@ mod packaged {
 
         // Make the test input separately from the installed files.
         let input = root.path().join("input");
-        let cooked = root.path().join("cooked");
         fs::create_dir(&input)?;
         fs::write(input.join("sample.txt"), "ready")?;
         fs::create_dir(input.join("scenes"))?;
@@ -60,15 +75,7 @@ mod packaged {
             [entities.eye]\nat = [0, 0]\ncamera2 = { height = 6 }";
         fs::write(input.join("scenes/menu.toml"), menu)?;
         fs::write(input.join("title.ttf"), include_bytes!("../../canvas/fonts/space-grotesk.ttf"))?;
-        cook(&[Root::new("", &input)], &cooked)?;
-        let assets = Assets::pack_mod(&cooked)?;
-        let declaration = b"name='sample'\nversion='1.0.0'\ngame='test'";
-        let mut pack = b"AMOD1".to_vec();
-        for n in [declaration.len(), assets.len()] {
-            pack.extend((n as u32).to_le_bytes());
-        }
-        pack.extend(declaration);
-        pack.extend(assets);
+        let mut pack = pack(&input)?;
         fs::write(mods.join("sample.mod"), &pack)?;
         let choice = Selection { active: vec![Choice::files("sample")] };
         let mut play = Play::<Sample>::with_mods(root.path(), 3, None, &choice)?;
@@ -87,6 +94,43 @@ mod packaged {
         fs::write(mods.join("sample.mod"), pack)?;
         assert!(Play::<Sample>::with_mods(root.path(), 3, None, &choice).is_err());
         assert_eq!(play.step(1).game().count, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_player_sees_the_surface_of_a_mod_and_a_bad_one_never_opens() -> Result<()> {
+        const GREEN: &str = "fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.color = vec3f(0.0, 1.0, 0.0);
+    return look;
+}";
+        let menu = "[entities.sky]\nsky = { mood = 'studio', shadows = false }\n\
+            [entities.eye]\nat = [0, 10, 0]\ntransform.rotation = [-90, 0, 0]\ncamera.ortho = 4\n\
+            [entities.box]\nmesh.box.size = [3, 1, 3]\nmaterial = { color = '#c02020', shader = 'lava' }";
+        let choice = Selection { active: vec![Choice::files("sample")] };
+        let open = |text: &str| -> Result<(tempfile::TempDir, Play<Sample>)> {
+            let root = tempfile::tempdir()?;
+            let input = root.path().join("input");
+            for folder in ["input/scenes", "input/shaders", "mods"] {
+                fs::create_dir_all(root.path().join(folder))?;
+            }
+            fs::write(input.join("sample.txt"), "ready")?;
+            fs::write(input.join("scenes/menu.toml"), menu)?;
+            fs::write(input.join("shaders/lava.wgsl"), text)?;
+            fs::write(root.path().join("mods/sample.mod"), pack(&input)?)?;
+            let play = Play::with_mods(root.path(), 3, None, &choice)?;
+            Ok((root, play))
+        };
+        let plain = open("fn surface(at: Point) -> Look { return plain(at); }")?.1.pixels()?;
+        assert!(open(GREEN)?.1.pixels()?.mismatches(&plain)? > 0);
+
+        // Somebody can write a pack without our tools, so the game checks it again before a card sees it.
+        for (bad, cause) in [("    loop { break; }", "loop"), ("    look.color = nothing;", "nothing")] {
+            let text = GREEN.replace("    return look;", &format!("{bad}\n    return look;"));
+            let fault = open(&text).err().unwrap();
+            assert!(fault.file.ends_with("shaders/lava.wgsl") && fault.line == 4, "{fault}");
+            assert!(fault.cause.contains(cause), "{fault}");
+        }
         Ok(())
     }
 
@@ -142,7 +186,7 @@ mod packaged {
     }
 
     /// A mod that writes 7 into `score` and answers 5.
-    fn pack(score: u8, wants: &str) -> Vec<u8> {
+    fn pack_with_code(score: u8, wants: &str) -> Vec<u8> {
         let wasm = wat::parse_str(format!(
             r#"(module (memory (export "memory") 1)
             (data (i32.const 8) "\08\02\08\01\08\03\06\05write\06\05score\03\{score:02x}\00")
@@ -172,7 +216,7 @@ mod packaged {
         fs::create_dir_all(root.path().join("mods/loose"))?;
         fs::write(root.path().join("mods/loose/mod.toml"), "name='loose'\nversion='1.0.0'\ngame='shop'")?;
         let wants = "does=['write:score']\nanswers=['price']";
-        fs::write(&file, pack(7, wants))?;
+        fs::write(&file, pack_with_code(7, wants))?;
         let listed = |play: &mut Play<Shop>| {
             play.ui().unwrap();
             LISTED.with_borrow(|all| (all.len(), all[0].clone()))
@@ -208,7 +252,7 @@ mod packaged {
             let (score, price, _) = start(Consent::Folder(folder), true)?;
             assert_eq!((score, price), (0, 3));
         }
-        for other in [pack(8, wants), pack(7, "does=['write:score']")] {
+        for other in [pack_with_code(8, wants), pack_with_code(7, "does=['write:score']")] {
             fs::write(&file, other)?;
             let (score, price, log) = start(yes.clone(), true)?;
             assert!((score, price) == (0, 3) && log.contains("its code or what it asks for is new"), "{log}");

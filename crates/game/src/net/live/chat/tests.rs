@@ -10,6 +10,8 @@ use crate::voice::{Consent, RATE};
 use agentengine_audio::{Controller, Mixer, Player};
 use agentengine_platform::{KEY_V, KEY_Y};
 
+mod thin;
+
 type Endpoint = Room<Meter>;
 
 fn granted<G: Multiplayer>(room: &Room<G>, peer: PeerId) -> bool {

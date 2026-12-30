@@ -20,7 +20,7 @@ pub struct Listed {
     pub on: bool,
     /// What it says of itself. `None` if that cannot be read.
     pub manifest: Option<Manifest>,
-    /// Why it or its code cannot be used. Empty if nothing is known to be wrong.
+    /// Why it or its code cannot be used, or which of its surfaces are off. Empty if nothing is known to be wrong.
     pub fault: String,
     /// What its code can do if the player allows it, in sentences to read before that. Empty if it has none, or if the
     /// game lets mods run no code.
@@ -46,6 +46,8 @@ pub(crate) struct Choosing {
     broken: BTreeMap<String, Broken>,
     /// The code that was read, for as long as its file and what it asks for stay the same.
     read: BTreeMap<PathBuf, Known>,
+    /// Whose surfaces have no room in the game that runs, and the mods of that game.
+    full: (BTreeMap<String, Fault>, Vec<String>),
 }
 
 #[derive(Clone)]
@@ -60,6 +62,16 @@ impl Choosing {
     pub fn new(root: &Path, home: Option<&Path>, game: &'static str, permissions: Mods, now: Selection) -> Self {
         let home = home.map(Path::to_owned);
         Self { root: root.to_owned(), home, game, permissions, choice: now, ..Self::default() }
+    }
+
+    /// The same with [`Layers::full`](super::Layers) of this game.
+    pub fn with_full(mut self, full: BTreeMap<String, Fault>) -> Self {
+        self.full = (full, self.names());
+        self
+    }
+
+    fn names(&self) -> Vec<String> {
+        self.choice.active.iter().map(|choice| choice.name.clone()).collect()
     }
 
     /// For a copy of the game that looks into the future: it shows the same page, and writes nothing.
@@ -112,6 +124,9 @@ impl Choosing {
             }
             Err(fault) => (None, Some(super::named(fault, &one.path))),
         };
+        // With other mods there may be room at the next start.
+        let full = self.full.0.get(&one.name).filter(|_| on && self.full.1 == self.names());
+        let full = full.map(|full| Fault::new(full.cause.trim_start_matches("warning: ")).fix(full.fix.as_str()));
         let mut listed = Listed { name: one.name, on, ..Listed::default() };
         let code = manifest.as_ref().and_then(|manifest| manifest.code.as_ref()).filter(|_| self.permissions.code);
         if let Some(code) = code {
@@ -139,7 +154,7 @@ impl Choosing {
             {
                 why.clone()
             }
-            _ => String::new(),
+            _ => full.map_or_else(String::new, |full| full.to_string()),
         };
         listed
     }
