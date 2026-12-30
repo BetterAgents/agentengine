@@ -1,8 +1,7 @@
 # agentengine-shared
 
 The whole engine as one shared library, only for builds while developing on a Mac. After an edit cargo links the
-game and not the engine. The new program is small, but macOS still checks the library again at each new build, so an
-edit is not faster than with one file yet.
+game and not the engine, and macOS checks a small new program instead of a large one.
 
 `agentengine new` writes what a game needs for it, and `agentengine doctor` names the lines for an older game:
 
@@ -33,11 +32,10 @@ know this crate.
   any change of the engine, its features, the profile, the flags or the compiler, also for one private field.
 - `same` comes before anything else of the engine. For a game without that line `agentengine` builds one file.
 - `same` is compiled into the program at every level of optimization, and the name of what it asks for never changes.
-- `.x/bin/TIME-SIZE` of a game holds one library (150 MB, a clone at first). Each build that uses it has it beside its
-  program as another name of the same file (a hard link), which saves disk space. It goes with the last of them, so
-  there are at most three beside those in use. A program is never put beside another library.
-- macOS checks the library again under each new path, so also behind each new hard link: about 0.67 s a start. The first
-  start of a new program took 0.149 s with a symbolic link in its place, which is not built.
+- `.x/bin/library/TIME-SIZE` of a game holds one library (150 MB, a clone at first), which never changes. Each build
+  that uses it has a symbolic link beside its program. It goes with the last of them, so there are at most three beside those
+  in use. A program is never put beside another library.
+- The library stays at one path. Under a new one, also that of a hard link, macOS checks it all again: 0.67 s a start.
 - No file holds the path of the library. The program looks beside itself, so a copied folder uses its own.
 - The features come from the game: cargo builds `agentengine-game` once, for the game and for this crate.
 - On Linux and Windows the crate is empty. Windows allows 65,535 exported names, and the engine has 170,000.

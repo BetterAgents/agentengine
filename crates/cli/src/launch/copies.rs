@@ -6,7 +6,7 @@ use crate::shared::{self, LIBRARY};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -54,8 +54,8 @@ fn keep(built: &Built, bin: &Path) -> io::Result<Program> {
         bin.join(format!("{}-{time}-{size}", built.name))
     } else {
         let place = Identity::of(&built.root, &built.name).place(bin, &format!("{time}-{size}"))?;
-        if let Some((from, _)) = &library {
-            names.iter().try_for_each(|name| link(&from.join(name), &place.join(name), bin))?;
+        if let Some((key, _)) = &library {
+            names.iter().try_for_each(|name| link(&way(key, name), &place.join(name), bin))?;
         }
         place.join(&built.name)
     };
@@ -95,10 +95,13 @@ fn changed(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::ResourceBusy, what)
 }
 
-/// A folder of its own for each library of the engine. It appears whole or not at all. Every build that uses it has it
-/// beside its program as another name of the same file. That saves the space of a copy, and no time: macOS checks the
-/// library again under each new path, about 0.67 s for each start of a new build.
-fn library(built: &Built, bin: &Path, names: &[String], program: u128) -> io::Result<(PathBuf, (u128, u64))> {
+/// Where the libraries of the engine are, each in a folder with its time and size for a name.
+const LIBRARIES: &str = "library";
+
+/// Keep the library of this build and tell the name of its folder. It appears whole or not at all and never changes, so
+/// a game goes on with its own after another build or `cargo clean`. Every build that uses it has a link beside its
+/// program. A copy or a hard link there would be another path, under which macOS checks it all again: 0.67 s a start.
+fn library(built: &Built, bin: &Path, names: &[String], program: u128) -> io::Result<(String, (u128, u64))> {
     let from = built.exe.with_file_name(LIBRARY);
     let now = key(&from).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", from.display())))?;
     let (time, size) = now;
@@ -106,8 +109,20 @@ fn library(built: &Built, bin: &Path, names: &[String], program: u128) -> io::Re
     if time > program {
         return Err(changed("the library of the engine is newer than the program"));
     }
-    let place = bin.join(format!("{time}-{size}"));
-    if !place.try_exists()? {
+    let (all, name) = (bin.join(LIBRARIES), format!("{time}-{size}"));
+    match fs::create_dir(&all) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ if identity::is_real(&all) => {}
+        _ => {
+            let cause = format!("{} is a link or a file", all.display());
+            return Err(io::Error::new(io::ErrorKind::NotADirectory, cause));
+        }
+    }
+    let place = all.join(&name);
+    if let Err(e) = place.symlink_metadata() {
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
+        }
         let next = bin.join(".next-library");
         clear(&next)?;
         let publish = || {
@@ -122,12 +137,15 @@ fn library(built: &Built, bin: &Path, names: &[String], program: u128) -> io::Re
         };
         publish().inspect_err(|_| drop(clear(&next)))?;
     }
-    let whole = |name: &String| place.join(name).metadata().is_ok_and(|data| name != LIBRARY || data.len() == size);
-    if !names.iter().all(whole) {
+    let whole = |name: &String| {
+        let data = place.join(name).symlink_metadata();
+        data.is_ok_and(|data| data.is_file() && (name != LIBRARY || data.len() == size))
+    };
+    if !identity::is_real(&place) || !names.iter().all(whole) {
         let cause = format!("{} is not a complete copy", place.display());
         return Err(io::Error::new(io::ErrorKind::InvalidData, cause));
     }
-    Ok((place, now))
+    Ok((name, now))
 }
 
 fn clear(folder: &Path) -> io::Result<()> {
@@ -137,9 +155,14 @@ fn clear(folder: &Path) -> io::Result<()> {
     }
 }
 
-/// Another name for this file, in place of whatever has that name. A program that runs keeps what it has loaded.
-fn link(from: &Path, to: &Path, bin: &Path) -> io::Result<()> {
-    if to.symlink_metadata().is_ok_and(|data| from.metadata().is_ok_and(|own| own.ino() == data.ino())) {
+/// From the folder of a program to a file of a library. A game that is moved with its `.x` keeps its own.
+fn way(library: &str, name: &str) -> PathBuf {
+    ["../../../..", LIBRARIES, library, name].iter().collect()
+}
+
+/// Put a link there, in place of whatever has that name. A program that runs keeps what it has loaded.
+fn link(way: &Path, to: &Path, bin: &Path) -> io::Result<()> {
+    if fs::read_link(to).is_ok_and(|old| old == way) {
         return Ok(());
     }
     let next = bin.join(".next-link");
@@ -147,7 +170,7 @@ fn link(from: &Path, to: &Path, bin: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    fs::hard_link(from, &next).and_then(|()| fs::rename(&next, to))
+    symlink(way, &next).and_then(|()| fs::rename(&next, to))
 }
 
 /// Whether this is the name of a folder with a library: its time and its size.
@@ -211,7 +234,7 @@ fn prune(root: &Path, bin: &Path, directory: File) -> io::Result<()> {
         }
     }
     if files.len() <= 3 {
-        return unused(bin);
+        return unused(root, bin);
     }
     files.sort_unstable_by(|a, b| b.cmp(a));
     let old = &files[3..];
@@ -246,7 +269,7 @@ fn prune(root: &Path, bin: &Path, directory: File) -> io::Result<()> {
             path.parent().filter(|place| *place != bin).into_iter().for_each(leave);
         }
     }
-    unused(bin)
+    unused(root, bin)
 }
 
 /// The folder of a build goes after its program, with what we have put beside it.
@@ -260,21 +283,28 @@ fn leave(place: &Path) {
     identity::leave(place);
 }
 
-/// A library goes when no build has it any more: then its file has one name left. Nobody can take it now, because that
-/// needs the lock of `bin`.
-fn unused(bin: &Path) -> io::Result<()> {
+/// A library goes when no build that is kept leads to it. The builds of all games that run are kept, and nobody can add
+/// one now, because that needs the lock of `bin`.
+fn unused(root: &Path, bin: &Path) -> io::Result<()> {
     // What a launch that was interrupted has left.
     clear(&bin.join(".next-library"))?;
     // Under another name first. Half of one would look like a library to the next launch.
     let old = bin.join(".old-library");
     clear(&old)?;
-    for name in identity::folders(bin).iter().filter(|name| is_library(OsStr::new(name))) {
-        let folder = bin.join(name);
-        if folder.join(LIBRARY).symlink_metadata().map_or(true, |data| data.nlink() < 2) {
-            fs::rename(&folder, &old)?;
+    let all = bin.join(LIBRARIES);
+    if !identity::is_real(&all) {
+        return Ok(());
+    }
+    let links: Vec<PathBuf> =
+        places(root, bin).iter().filter_map(|place| fs::read_link(place.join(LIBRARY)).ok()).collect();
+    for name in identity::folders(&all) {
+        if is_library(OsStr::new(&name)) && !links.contains(&way(&name, LIBRARY)) {
+            fs::rename(all.join(name), &old)?;
             clear(&old)?;
         }
     }
+    // Only when it is empty.
+    let _ = fs::remove_dir(all);
     Ok(())
 }
 
@@ -306,7 +336,7 @@ fn records(root: &Path) -> io::Result<Vec<Record>> {
 mod tests {
     use super::*;
     use crate::launch::program_name;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::Command;
     use std::sync::Barrier;
 
@@ -383,13 +413,27 @@ mod tests {
         assert_eq!((beside(&first), beside(&second)), ("one".into(), "three".into()));
         // Whatever lies there under its name gives way to the right one, also if it is a link to something else.
         fs::remove_file(second.with_file_name(LIBRARY)).unwrap();
-        std::os::unix::fs::symlink(first.with_file_name(LIBRARY), second.with_file_name(LIBRARY)).unwrap();
+        symlink(first.with_file_name(LIBRARY), second.with_file_name(LIBRARY)).unwrap();
         program(&built).unwrap();
         assert_eq!((beside(&first), beside(&second)), ("one".into(), "three".into()));
 
-        fs::write(bin.join("9-5").join(LIBRARY), "half").unwrap();
+        // The build has gone, as after `cargo clean`.
+        fs::remove_file(root.path().join(LIBRARY)).unwrap();
+        assert_eq!((beside(&first), beside(&second)), ("one".into(), "three".into()));
+        library_at(root.path(), "three", 9);
+
+        fs::write(bin.join("library/9-5").join(LIBRARY), "half").unwrap();
         let said = refused(14);
-        assert!(said.contains(".x/bin/9-5 is not a complete copy") && said.contains("delete it"), "{said}");
+        assert!(said.contains(".x/bin/library/9-5 is not a complete copy") && said.contains("delete it"), "{said}");
+        // Nothing is written or removed behind a link.
+        let theirs = tempfile::tempdir().unwrap();
+        fs::create_dir(theirs.path().join("1-1")).unwrap();
+        fs::remove_dir_all(bin.join("library")).unwrap();
+        symlink(theirs.path(), bin.join("library")).unwrap();
+        let said = refused(15);
+        assert!(said.contains("library is a link or a file") && said.contains("an ordinary folder"), "{said}");
+        unused(root.path(), &bin).unwrap();
+        assert_eq!(identity::folders(theirs.path()), ["1-1"]);
     }
 
     #[test]
@@ -399,15 +443,15 @@ mod tests {
         fs::write(&built.exe, head()).unwrap();
         library_at(root.path(), "one", 1);
         let bin = root.path().join(".x/bin");
-        let file = |path: &Path| path.with_file_name(LIBRARY).metadata().unwrap();
+        let file = |path: &Path| path.with_file_name(LIBRARY).metadata().unwrap().ino();
+        let libraries = || identity::folders(&bin.join("library"));
         let three = [2, 3, 4].map(|time| built_at(&built, time).path);
-        let one = file(&three[0]).ino();
-        assert!(three.iter().all(|path| file(path).ino() == one) && file(&three[0]).nlink() == 4);
+        let one = file(&three[0]);
+        assert!(three.iter().all(|path| file(path) == one && path.with_file_name(LIBRARY).is_symlink()));
         // The first goes, and the others keep the library.
         let fourth = built_at(&built, 5).path;
         assert!(!three[0].exists() && !three[0].ancestors().nth(3).unwrap().exists());
-        assert!([&three[1], &three[2], &fourth].iter().all(|path| file(path).ino() == one));
-        assert_eq!(file(&fourth).nlink(), 4);
+        assert!([&three[1], &three[2], &fourth].iter().all(|path| file(path) == one));
 
         // The next library, while the oldest program of the first is in use.
         let held = File::open(&three[1]).unwrap();
@@ -416,19 +460,19 @@ mod tests {
         for time in [7, 8, 9] {
             built_at(&built, time);
         }
-        assert!(three[1].is_file() && file(&three[1]).ino() == one && file(&three[1]).nlink() == 2);
-        assert!(!three[2].exists() && !fourth.exists() && bin.join("1-3").is_dir());
+        assert!(three[1].is_file() && file(&three[1]) == one);
+        assert!(!three[2].exists() && !fourth.exists());
+        assert_eq!(libraries(), ["1-3", "6-3"]);
         drop(held);
-        // An interrupted launch had only put the library there.
+        // An interrupted launch had only put the library there, or a part of the next one.
         let half = three[1].ancestors().nth(4).unwrap().join("77-88/Contents/MacOS");
         fs::create_dir_all(&half).unwrap();
-        fs::hard_link(bin.join("1-3").join(LIBRARY), half.join(LIBRARY)).unwrap();
+        symlink(way("1-3", LIBRARY), half.join(LIBRARY)).unwrap();
         fs::create_dir(bin.join(".next-library")).unwrap();
+        fs::create_dir(bin.join("library/notes")).unwrap();
         program(&built).unwrap();
-        assert!(
-            !three[1].exists() && !half.exists() && !bin.join("1-3").exists() && !bin.join(".next-library").exists()
-        );
-        assert_eq!(identity::folders(&bin), ["6-3", "local.ship-room-1-2.development"]);
+        assert!(!three[1].exists() && !half.exists() && !bin.join(".next-library").exists());
+        assert_eq!(libraries(), ["6-3", "notes"]);
     }
 
     #[test]

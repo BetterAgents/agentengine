@@ -1,6 +1,6 @@
 //! A program and the library of the engine beside it. A small library stands for the engine, with the real code of
-//! `crates/shared` around it. The numbers that the game prints lie in a struct of the engine, so the program shows wrong
-//! ones with the library of another build.
+//! `crates/shared` around it. The numbers that the game prints lie in a struct of the engine, so the program shows
+//! wrong ones with the library of another build.
 use crate::helper::{CRATES, Project, copy, real, says, wait_until};
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -85,9 +85,7 @@ fn programs(game: &Project) -> Vec<PathBuf> {
 }
 
 fn libraries(game: &Project) -> Vec<PathBuf> {
-    let mut all = folders(&game.root.join(".x/bin"));
-    all.retain(|path| path.join(LIBRARY).is_file() || path.ends_with("5-6"));
-    all
+    folders(&game.root.join(".x/bin/library"))
 }
 
 #[test]
@@ -116,14 +114,14 @@ fn an_edit_keeps_the_library_and_a_change_of_the_engine_brings_another() {
     assert!(Command::new(program).output().unwrap().status.success());
 
     // Three programs stay, and a library goes with its last one. What an interrupted call has left goes too.
-    fs::create_dir(game.root.join(".x/bin/5-6")).unwrap();
+    fs::create_dir(game.root.join(".x/bin/library/5-6")).unwrap();
     fs::create_dir(game.root.join(".x/bin/.next-library")).unwrap();
     for i in 0..2 {
         game.edit("src/main.rs", "let now", &format!("let _hull{i} = 1;\n    let now"));
         assert_eq!(game.good(&["cook", "--far"]), RIGHT);
     }
     assert_eq!((libraries(&game).len(), programs(&game).len()), (1, 3));
-    assert!(!first[0].exists() && !game.root.join(".x/bin/5-6").exists());
+    assert!(!first[0].exists() && !game.root.join(".x/bin/library/5-6").exists());
 
     // One file, as others and older games have it.
     game.more.push(("AGENTENGINE_SHARED", "off".into()));

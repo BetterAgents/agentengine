@@ -1,5 +1,5 @@
 //! While developing on a Mac, the engine of a game is a library beside its program, see `crates/shared`. An edit then
-//! links the game alone. macOS still checks the library again at each new build, see `crates/shared/README.md`.
+//! links the game alone, and macOS checks a small new program instead of a large one.
 //!
 //! Only cargo gets other words. What somebody has asked for stays as it was in records, errors and builds on save.
 #[cfg(target_os = "macos")]
