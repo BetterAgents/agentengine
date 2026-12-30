@@ -24,7 +24,7 @@ pub fn look(game: &mut dyn AnyGame, ran: Ran, tick: u64, library: &Library, warn
         && tick.is_multiple_of(30)
         && let Some(world) = game.world()
     {
-        lacks(world, library, warnings);
+        lacks(world, library, tick, warnings);
     }
     // Not after the first tick, which can be about a button of the title alone.
     if cfg!(feature = "packaged") || tick % OFTEN != 2 {
@@ -79,31 +79,32 @@ fn again(world: &World, warnings: &mut Vec<Fault>) {
     }
 }
 
-/// What figures are asked for and their recordings do not have.
+/// What figures are asked for and their recordings do not have. It is no part of any state.
 #[derive(Default)]
 pub(crate) struct Lacks {
-    /// The direction, whether the wish is too slow for it, and in how many looks in a row.
-    looks: BTreeMap<Entity, ((&'static str, bool), u32)>,
+    /// The direction, whether the wish is too slow for it, and since which tick.
+    since: BTreeMap<Entity, ((&'static str, bool), u64)>,
     /// The graphs that have heard of it.
     told: BTreeSet<(String, (&'static str, bool))>,
 }
 
 /// Figures that for a second are asked for what their recordings do not have. Each graph hears it once for a direction.
-fn lacks(world: &World, library: &Library, warnings: &mut Vec<Fault>) {
+pub(crate) fn lacks(world: &World, library: &Library, tick: u64, warnings: &mut Vec<Fault>) {
     let figures = library.figures();
     if figures.motion_sets().next().is_none() {
         return;
     }
     let wishes = crate::matching::wishes(world, &figures);
     let mut known = library.lacks();
-    let before = std::mem::take(&mut known.looks);
+    let before = std::mem::take(&mut known.since);
     for (entity, animator) in world.all::<Animator>() {
         let Some(lack) = figures.lacks(world, entity, wishes.get(&entity)) else { continue };
         let now = (lack.way, lack.slow);
-        let looks = before.get(&entity).filter(|(way, _)| *way == now).map_or(1, |(_, looks)| looks + 1);
-        known.looks.insert(entity, (now, looks));
+        // A tick can run again, so the looks do not count.
+        let since = before.get(&entity).filter(|(way, _)| *way == now).map_or(tick, |(_, since)| tick.min(*since));
+        known.since.insert(entity, (now, since));
         // Before that it can be on its way to another speed.
-        if looks == 3 && known.told.insert((animator.graph.clone(), now)) {
+        if tick - since >= 60 && known.told.insert((animator.graph.clone(), now)) {
             let cause = format!("figure `{}`: {}", world.label(entity), lack.fault.cause);
             warnings.push(Fault::new(cause).fix(lack.fault.fix));
         }

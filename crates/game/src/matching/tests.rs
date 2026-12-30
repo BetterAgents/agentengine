@@ -322,7 +322,14 @@ fn a_figure_hears_once_what_its_recordings_do_not_have() {
     // It passes 6 m/s for a moment, then goes on.
     play.send(Vec3::BACK * 9.).step(20).send(Vec3::ZERO).step(100);
     assert_eq!(warned(&play), [""; 0]);
-    play.send(Vec3::FORWARD * 9.).step(240);
+    play.send(Vec3::FORWARD * 9.).step(5);
+    // A tick that runs again tells nothing sooner.
+    let (library, mut again) = (play.host.session.state.base.library.clone(), Vec::new());
+    for _ in 0..5 {
+        crate::hints::lacks(&play.game().world, &library, 750, &mut again);
+    }
+    assert_eq!(again, []);
+    play.step(240);
     let told = warned(&play);
     assert!(
         told.len() == 1
