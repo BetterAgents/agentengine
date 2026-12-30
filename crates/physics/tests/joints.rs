@@ -2,9 +2,11 @@
 #![cfg(feature = "space")]
 mod common;
 use agentengine_core::Vec3;
-use agentengine_physics::{Body, Collider, Event, Joint, JointKind, Motor};
-use agentengine_world::{Entity, Transform};
+use agentengine_physics::{Body, Collider, Event, Joint, JointKind, Motor, Physics, types};
+use agentengine_reflect::{Reader, load_with, save};
+use agentengine_world::{Entity, Transform, Types, World};
 use common::{Scene, at, near};
+use std::sync::Arc;
 
 const Z: Vec3 = Vec3::new(0., 0., 1.);
 
@@ -203,5 +205,102 @@ fn joints_that_cannot_be() {
         scene.problem(text);
         scene.world.remove::<Joint>(entity);
         scene.run(1);
+    }
+}
+
+#[test]
+fn a_motor_without_a_number_does_not_end_the_game() {
+    let mut scene = Scene::with_floor();
+    let crates = [0., 1.05, 2.1].map(|x| scene.crate_at(x, 0.5, 0.));
+    scene.run(20);
+    let motor = Some(Motor::speed(f32::NAN));
+    scene.world.insert(crates[2], Joint::to_world(JointKind::Hinge { axis: Vec3::UP, limits: None, motor }));
+    (0..40).for_each(|_| scene.problem("the speed of its motor is not a number"));
+    for (crate_, x) in crates.into_iter().zip([0., 1.05, 2.1]) {
+        assert!(scene.place(crate_).distance_to(Vec3::new(x, 0.5, 0.)) < 0.02, "{:?}", scene.place(crate_));
+    }
+}
+
+type Kind = fn(Motor) -> JointKind;
+const KINDS: [Kind; 4] = [
+    |motor| hinge(None, Some(motor)),
+    |motor| hinge(Some([-30., 30.]), Some(motor)),
+    |motor| JointKind::Slider { axis: Vec3::UP, limits: None, motor: Some(motor) },
+    |motor| JointKind::Slider { axis: Vec3::UP, limits: Some([-30., 30.]), motor: Some(motor) },
+];
+const END: f32 = f32::INFINITY;
+
+/// Refused at the start and while the joint holds, and well again when the number is.
+fn refused(kind: Kind, motor: Motor, cause: &str) {
+    for before in [0, 10] {
+        let (mut scene, bar_) = bar(kind(Motor::to(1.)));
+        scene.run(before);
+        scene.world.get_mut::<Joint>(bar_).unwrap().kind = kind(motor);
+        (0..30).for_each(|_| scene.problem(cause));
+        let problems = scene.physics.problems();
+        assert!(problems.len() == 1 && !problems[0].fix.is_empty(), "{problems:?}");
+        assert_eq!(scene.physics.joint_position(bar_), None, "{motor:?}");
+        scene.world.get_mut::<Joint>(bar_).unwrap().kind = kind(Motor::to(1.));
+        scene.run(120);
+        near(scene.physics.joint_position(bar_).unwrap(), 1., 0.1);
+    }
+}
+
+#[test]
+fn each_number_of_a_motor_is_checked_at_the_start_and_while_it_holds() {
+    let nan = f32::NAN;
+    for kind in KINDS {
+        refused(kind, Motor::speed(nan), "the speed of its motor is not a number");
+        refused(kind, Motor { speed: nan, ..Motor::to(1.) }, "the speed of its motor is not a number");
+        refused(kind, Motor::to(nan), "the target of its motor is not a number");
+        refused(kind, Motor { strength: nan, ..Motor::to(1.) }, "the strength of its motor is not a number");
+    }
+}
+
+#[test]
+fn a_motor_without_end_needs_something_that_holds_it_back() {
+    let [turning, turning_between, sliding, sliding_between] = KINDS;
+    let strong = |motor| Motor { strength: END, ..motor };
+    for way in [END, -END] {
+        refused(turning, Motor::to(way), "a target without end");
+        for kind in [turning, turning_between, sliding] {
+            refused(kind, strong(Motor::speed(way)), "both without end");
+        }
+        for kind in [turning_between, sliding] {
+            refused(kind, strong(Motor::to(way)), "both without end");
+        }
+        // The rest goes on as it can: with all its strength, until the limit or for ever.
+        let run = |kind: Kind, motor| {
+            let (mut scene, bar_) = bar(kind(motor));
+            scene.run(120);
+            let at = scene.physics.joint_position(bar_).unwrap();
+            assert!(scene.place(bar_).is_finite() && scene.physics.joint_force(bar_).unwrap().is_finite());
+            at * way.signum()
+        };
+        for motor in [Motor::speed(way), Motor::to(way), strong(Motor::speed(way)), strong(Motor::to(way))] {
+            near(run(sliding_between, motor), 30., 0.1);
+        }
+        assert!(run(sliding, Motor::speed(way)) > 100. && run(sliding, Motor::to(way)) > 100.);
+        assert!(run(sliding, strong(Motor { speed: 2., ..Motor::to(way) })) > 3.);
+        run(turning, Motor::speed(way));
+        run(turning_between, Motor::speed(way));
+        run(turning_between, Motor::to(way));
+        near(run(turning, strong(Motor::to(90.))) * way.signum(), 90., 1.);
+        near(run(turning, Motor { speed: way, ..Motor::to(90.) }) * way.signum(), 90., 1.);
+    }
+}
+
+#[test]
+fn a_file_with_a_wrong_motor_is_told_of() {
+    let wrong = [("speed of its motor", Motor::speed(f32::NAN)), ("target of its motor", Motor::to(f32::NAN))];
+    for (text, motor) in wrong {
+        let (mut scene, _) = bar(hinge(None, Some(motor)));
+        let mut all = Types::new();
+        types(all.add::<Transform>());
+        let file = save(&scene.world);
+        let (world, notes) = load_with::<World>(&file, Reader::tolerant().give(Arc::new(all))).unwrap();
+        assert_eq!(notes, [""; 0]);
+        (scene.world, scene.physics) = (world, Physics::new());
+        (0..5).for_each(|_| scene.problem(text));
     }
 }

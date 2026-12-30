@@ -11,6 +11,12 @@ use agentengine_world::{AnyOf, Entity, World};
 use rapier::geometry::Collider as Solid;
 use std::collections::BTreeSet;
 
+/// Metres. Above it, the numbers are too coarse to find when something `THIN` that moves meets a triangle. Rapier then
+/// looks for seconds on a mesh with many of them.
+const LONGEST: f32 = 1e5;
+/// So many times longer than thick. A planet may be larger.
+const THIN: f32 = 1e3;
+
 fn own(world: &World, entity: Entity) -> Place {
     world.get::<Place>(entity).copied().unwrap_or_default()
 }
@@ -551,6 +557,17 @@ impl Physics {
             }
         };
         let kind = rigid.map_or(RigidBodyType::Fixed, |rigid| self.state.bodies[rigid].body_type());
+        if kind == RigidBodyType::Dynamic && !is_hollow(&collider.shape) {
+            let shape = made.as_ref().or_else(|| Some(self.state.colliders.get(handle?)?.shared_shape()));
+            let size = shape.map_or(Vector::ZERO, |shape| shape.compute_local_aabb().extents());
+            let (long, thick) = (size.max_element(), size.min_element());
+            let most = LONGEST * self.parameters().length_unit;
+            if long > most && long > THIN * thick {
+                let fix = format!("make it shorter than {most}, or give it a fixed or kinematic body");
+                refuse(self, link, format!("its body moves, but is {long} long and only {thick} thick"), fix, later);
+                return outfit;
+            }
+        }
         if is_hollow(&collider.shape) && !collider.sensor {
             if link.walks {
                 let fix = "give it a capsule, a box or a hull";
