@@ -39,6 +39,9 @@ fn luminance(c: vec3f) -> f32 {
 // leaves them the blue of the sky and takes their red. Such a pixel is a mixture of the sky and of the dark thing beside
 // it, so take only the share from MetalFX. Things that are not much darker, such as leaves, keep their colour.
 fn before_sky(c: vec3f, p: vec2i) -> vec3f {
+    // Most of the sky is open. There the picture is what was drawn.
+    let here = textureLoad(scene, p, 0).rgb;
+    if textureLoad(z, p, 0).r == 0.0 && all(abs(c - here) <= 0.02 * here) { return c; }
     let last = vec2i(textureDimensions(scene)) - 1;
     var sky = vec4f(0.0);
     for (var i = 0; i < 9; i++) {
