@@ -2,6 +2,7 @@
 //! time, instance rows and private scratch differ. Working on the parsed shader
 //! also covers helpers, variants and shaders that name their inputs differently.
 use super::super::lamps;
+use crate::Blend;
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::wgpu::naga::{
     self, Binding, Block, BuiltIn, Expression as E, Function, FunctionArgument, FunctionResult, Handle, Module, Span,
@@ -164,7 +165,8 @@ fn before_bend(module: &Module, f: &mut Function, args: &[Value]) -> Vec<Value> 
 }
 
 /// `paints` is for what covers the picture and not a place in the scene.
-pub(in crate::renderer) fn motion(source: &str, blend: bool, refracts: bool, paints: bool) -> Result<Module> {
+pub(in crate::renderer) fn motion(source: &str, blend: Blend, refracts: bool, paints: bool) -> Result<Module> {
+    let (mixes, blend) = (blend, blend != Blend::None);
     let wrong = || {
         Fault::new("Cannot repeat the surface shader for motion")
             .fix("Return @builtin(position) from vs and @location(0) vec4f from a blending fs")
@@ -262,9 +264,11 @@ pub(in crate::renderer) fn motion(source: &str, blend: bool, refracts: bool, pai
     let at = builtin(&module, fs, &args, "ae_position", vector, BuiltIn::Position { invariant: false });
     let previous = argument(fs, "ae_prior", vector, prior);
     let mask = argument(fs, "ae_mask", uint, bits);
-    let [blend, refracts, paints] =
-        [blend, refracts, paints].map(|b| fs.expressions.append(E::Literal(naga::Literal::Bool(b)), HERE));
-    let value = call(fs, result, vec![at, previous, mask, opacity, blend, refracts, paints]);
+    // A glow can outshine what lies behind it, and what refracts moves that too.
+    let clear = mixes == Blend::Mix && !refracts;
+    let [blend, clear, refracts, paints] =
+        [blend, clear, refracts, paints].map(|b| fs.expressions.append(E::Literal(naga::Literal::Bool(b)), HERE));
+    let value = call(fs, result, vec![at, previous, mask, opacity, blend, clear, refracts, paints]);
     fs.result = Some(FunctionResult { ty: vector, binding: Some(location(0, false)) });
     fs.body.push(S::Return { value: Some(value) }, HERE);
     module.entry_points.extend([vertex, pixel]);
@@ -278,7 +282,7 @@ mod tests {
 
     #[test]
     fn repeat_direct_and_structured_vertices_and_keep_the_shaders_own_opacity() -> Result<()> {
-        for blend in [true, false] {
+        for blend in [Blend::Mix, Blend::Add, Blend::None] {
             for source in [
                 "
                 @vertex fn vs() -> @builtin(position) vec4f { return vec4f(1.); }
@@ -307,7 +311,7 @@ mod tests {
 
 #[test]
 fn every_engine_surface_can_be_drawn_a_second_time() -> Result<()> {
-    use crate::{Blend, ShaderState};
+    use crate::ShaderState;
     let folder = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../gpu/shaders"));
     let mut count = 0;
     for entry in std::fs::read_dir(folder)? {
@@ -321,7 +325,7 @@ fn every_engine_surface_can_be_drawn_a_second_time() -> Result<()> {
         }
         let source = agentengine_gpu::unchecked(&file)?;
         let state = ShaderState::parse(&source)?;
-        let own = motion(&source, state.blend != Blend::None, state.reads_scene, state.paints())?;
+        let own = motion(&source, state.blend, state.reads_scene, state.paints())?;
         let mut result = agentengine_gpu::settled::<String>(&own, &[&[]]);
         super::repeat::positions(&mut result)?;
         naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all())

@@ -25,6 +25,7 @@ pub(super) struct Resources {
     pub pages: super::world::Pages,
     pub rays: super::rays::Cache,
     pub programs: materials::Programs,
+    pub temporal: super::temporal::Pool,
     pub textures: materials::Textures,
     pub covers: super::cover::Tiles,
     pub copy: Arc<TextureBlitter>,
@@ -247,6 +248,7 @@ impl Renderer {
             rays: Default::default(),
             layouts: Layouts::new(&gpu.device),
             programs: Default::default(),
+            temporal: Default::default(),
             textures: Default::default(),
             covers: Default::default(),
             copy: Arc::new(gpu.blitter(OUTPUT)),
@@ -598,7 +600,9 @@ impl Renderer {
             quality.smoothing = super::Smoothing::Samples;
         }
         if let Target::Texture(t) = &view.target {
-            quality.size = t.size();
+            if view.environment.temporal.is_none() {
+                quality.size = t.size();
+            }
             // The directional shadow binding is still required by the shaders.
             // Spotlights have their own map.
             if view.environment.shadows.is_none() {
@@ -630,6 +634,16 @@ impl Renderer {
         }
         self.resources.programs.prepare_clouds(gpu, &self.resources.shaders, view.environment.cloud_shadows)?;
         let quality = self.view_quality(view);
+        if let Some(request) = view.environment.temporal {
+            if let Target::Texture(t) = &view.target
+                && t.size() != request.output
+            {
+                return Err(Fault::new("The temporal display and its target differ in size")
+                    .fix("Use a texture target at the full display size and resize the renderer to the scene size"));
+            }
+            request.check(gpu, &quality, &view.environment)?;
+            self.prepare_temporal(gpu, &view.environment)?;
+        }
         let window = matches!(view.target, Target::Window);
         let slot = self.available(scene, view, quality.exact, None);
         let cells = self.cells.as_ref().filter(|c| c.frame.stamp.0 == scene.stamp().0);
@@ -840,6 +854,9 @@ impl Renderer {
         if view.environment.focus.is_some() {
             r.programs.focus(gpu, &r.shaders, &r.layouts, key, Some(&self.slots[i].pass.materials))?;
         }
+        if view.environment.temporal.is_some() && view.environment.spread().is_some() {
+            r.programs.bloom(gpu, &r.shaders, &r.layouts.blur)?;
+        }
         self.baker.prepare_live(gpu, r, view.environment.blockers.is_some())?;
         if view.environment.rays.is_some() {
             r.rays.prepare(gpu, &r.shaders, r.programs.sealed);
@@ -861,6 +878,14 @@ impl Renderer {
         let quality = |own: Quality| Quality { samples: self.supported(own.samples), ..own };
         let sets: Vec<_> = sets.iter().map(|set| (quality(set.quality), set)).collect();
         let r = &mut self.resources;
+        for (_, set) in &sets {
+            for (_, view) in &set.scenes {
+                if let Some(request) = view.environment.temporal {
+                    let format = materials::screen(&view.environment);
+                    r.temporal.prepare(gpu, request.method, format, r.programs.sealed)?;
+                }
+            }
+        }
         let first = r.programs.preload(gpu, &r.shaders, &r.layouts, &mut r.pages.skins, &sets)?;
         self.first = (sets.len() > 1).then_some(first);
         let live = sets.iter().flat_map(|(_, set)| &set.scenes).any(|(_, v)| v.environment.blockers.is_some());
@@ -885,6 +910,7 @@ impl Renderer {
         #[cfg(not(feature = "models"))]
         let selection = 0usize;
         self.resources.programs.count()
+            + self.resources.temporal.count()
             + selection
             + 5 * usize::from(pages.compute.is_some())
             + pages.skins.pipelines()
@@ -1126,6 +1152,26 @@ impl Renderer {
     pub fn output(&self) -> Result<wgpu::TextureView> {
         Ok(self.last()?.output())
     }
+    /// Prepare the temporal resolver for this colour format, and FSR 2 if the view asks for it or for
+    /// no method. Loading a temporal view also does this. Call before `finish_loading`. MetalFX is
+    /// made for one size of the scene and the display, so load each view that uses it.
+    pub fn prepare_temporal(&mut self, gpu: &Gpu, environment: &crate::Environment) -> Result<()> {
+        let r = &mut self.resources;
+        let method = environment.temporal.map_or(crate::Method::Fsr, |t| t.method);
+        r.temporal.prepare(gpu, method, materials::screen(environment), r.programs.sealed)
+    }
+
+    /// The reconstruction actually recorded, including any fallback.
+    pub fn upscale(&self) -> Option<super::UpscaleReport> {
+        self.last().ok()?.temporal.as_ref()?.report
+    }
+
+    /// Why the requested method cannot run, once. The last view was only enlarged, from one sample
+    /// per pixel. Leave out `Environment::temporal` for the better spatial way.
+    pub fn take_upscale_warning(&mut self) -> Option<Fault> {
+        self.slots.get_mut(self.last?)?.pass.temporal.as_mut()?.warning()
+    }
+
     /// Before `finish_loading`, for views whose 3D picture may be smaller than the window.
     pub fn prepare_enlargement(&mut self, gpu: &Gpu) -> Result<()> {
         self.resources.programs.enlargement(gpu, &self.resources.shaders)

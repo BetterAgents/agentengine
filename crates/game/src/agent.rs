@@ -157,7 +157,8 @@ impl<G: Game> RenderSide for Host<G> {
         let sight = Sight::parse_optional(picture.view.as_ref().unwrap_or(&Value::Null), self.session.world())?;
         let size = picture.size.unwrap_or(self.size);
         let fine = picture.fine.unwrap_or(1);
-        let shot = Shot { sight, overlays: picture.overlays.clone(), fine, ..Shot::new(size) };
+        let shot =
+            Shot { sight, overlays: picture.overlays.clone(), fine, settled: picture.settled, ..Shot::new(size) };
         let closeup = Closeup { around: picture.around.clone(), crop: picture.crop, zoom: picture.zoom };
         let shot = self.close_up(shot, &closeup)?;
         self.framed = None;

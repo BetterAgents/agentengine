@@ -34,6 +34,6 @@ pub use renderer::{Area, CloudReport, Guest, GuestLayouts, LightView, Offer, Off
 pub use renderer::{Asked, Passes, Values, look};
 pub use renderer::{MirrorReport, Opening, RoomBox};
 pub use renderer::{MotionFrame, MotionPixel, MotionReport};
-pub use renderer::{PieceDetail, PolishReport, Preload, Quality, Renderer, Smoothing, Stats, Warmup};
+pub use renderer::{PieceDetail, PolishReport, Preload, Quality, Renderer, Smoothing, Stats, UpscaleReport, Warmup};
 pub use renderer::{ProbeReport, ProbeSeen, ProbeStore};
 pub use renderer::{StreamBudget, StreamBytes, StreamKind, StreamReport};

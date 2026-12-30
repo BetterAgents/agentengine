@@ -79,27 +79,27 @@ impl From<Rays> for render::Rays {
     }
 }
 
-/// How to reconstruct the player's picture when the scene is drawn smaller than the window.
-/// `sky.upscale` is not built yet: any value but `off` is an error.
+/// How to enlarge the player's picture when `render_height` draws the scene smaller than the window.
+/// `fsr` and `metalfx` cost more on the card than drawing at full size did in the scenes measured.
+/// See the recipe `temporal-upscaling`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 pub enum Upscale {
+    /// Enlarge one picture, with four samples per pixel unless `smoothing` says otherwise.
     #[default]
     Off,
-    Auto,
+    /// Build it from several pictures with FSR 2, on every card that has the limits for it.
     Fsr,
+    /// Build it from several pictures with MetalFX, on a Mac with macOS 14 or later.
     Metalfx,
-    Dlss,
 }
 
 impl Upscale {
     pub(crate) fn temporal(self, output: [u32; 2]) -> Option<render::Temporal> {
         let method = match self {
             Self::Off => return None,
-            Self::Auto | Self::Fsr => render::Method::Fsr,
+            Self::Fsr => render::Method::Fsr,
             Self::Metalfx => render::Method::MetalFx,
-            Self::Dlss => render::Method::Dlss,
         };
-        // Until a window keeps its previous picture every picture starts anew.
         Some(render::Temporal { method, output, cut: true, seconds: 0. })
     }
 }

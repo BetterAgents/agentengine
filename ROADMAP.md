@@ -47,7 +47,8 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   and 19,000 things a picture took 1.2 to 4.0 ms more on an Apple M5 Pro than with shadow maps, measured beside other
   work. Contact with the ground was better, but edges had stairs, specks and grain. Reconsider when a card has the maps
   as its largest cost.
-- Enlargement from several pictures. [Today's](crates/render/Edges.md#a-smaller-scene-on-a-large-display) reads one.
+- [Enlargement from several pictures](docs/recipes/temporal-upscaling.md) that costs less than the full size. FSR 2 and
+  MetalFX took two to three times as long in the scenes measured, give lamps a coloured rim and are off unless asked for.
 - **Depth pyramid.** Reconsider only when hidden objects still cost more than 15% of GPU time.
   [On the town walk](docs/benchmarks/2026-12-28-map-visibility.md), room clipping and a small
   depth grid together removed 91% of the camera triangles in direct draws and 79%
@@ -62,4 +63,5 @@ Nothing here is promised or dated. What a crate leaves out is also in its own RE
   keeps a walk within the memory budget.
 - A visual editor.
 
-Left out on purpose: smoothing over time. [Edges](crates/render/Edges.md) says why, and what is there instead.
+Left out on purpose: smoothing over time at full size. [Edges](crates/render/Edges.md) says why, and what is there
+instead.

@@ -67,7 +67,7 @@ air = { density = 0.02, shadows = true, sun = 1 }
 cover = { amount = 0.45, size = 600, height = 1500, wind = [6, 2], shade = 0.7, seed = 3, draw = true }
 reflections = { screen = true, fine = false }
 rays = { mirrors = true, probes = true, sun = false }
-upscale = "auto"
+upscale = "fsr"
 [entities.mist]
 air = { size = [8, 2, 8], density = 0.4, shadow = 1 }
 [entities.hall]
@@ -80,7 +80,7 @@ material = { roughness = 0.12, polish = true }
 "#;
     let files = agentengine_scene::Scenes::from_texts([("scenes/light.toml", example)]);
     let faults = files.check(&types);
-    let pending = [(5, "sky.rays.mirrors"), (6, "sky.upscale")];
+    let pending = [(5, "sky.rays.mirrors")];
     for (line, field) in pending {
         let cause = format!("`{field}` is not built yet");
         assert!(
@@ -89,10 +89,23 @@ material = { roughness = 0.12, polish = true }
         );
     }
     assert_eq!(faults.len(), pending.len(), "{faults:?}");
-    for name in ["auto", "fsr", "metalfx", "dlss"] {
-        let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
-        assert!(fault.cause.contains("`sky.upscale` is not built yet"), "{name}: {fault}");
+}
+
+#[test]
+fn a_way_to_enlarge_is_one_of_three() -> Result<()> {
+    for (name, method) in [("fsr", render::Method::Fsr), ("metalfx", render::Method::MetalFx)] {
+        let sky = parse::<Sky>(&json!({"upscale": name}))?;
+        assert_eq!(sky.upscale.temporal([800, 600]).unwrap().method, method);
+        assert_eq!(parse::<Sky>(&sky.to_save())?, sky);
     }
+    assert_eq!(parse::<Sky>(&json!({"upscale": "off"}))?.upscale, Upscale::Off);
+    // A save with one of the names that were only planned is refused like any other wrong word.
+    let known = &["off", "fsr", "metalfx"][..];
+    for (name, told) in [("auto", known), ("dlss", known), ("fsr2", &["fsr"]), ("metalfs", &["metalfx"])] {
+        let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
+        assert!(fault.cause.contains(name) && told.iter().all(|known| fault.fix.contains(known)), "{fault}");
+    }
+    Ok(())
 }
 
 #[test]
@@ -100,7 +113,7 @@ fn the_description_of_the_sky_says_what_is_not_built_yet() {
     let mut shapes = agentengine_reflect::Shapes::default();
     <Sky as agentengine_reflect::Reflect>::describe(&mut shapes);
     let text = shapes.text();
-    assert!(text.contains("`sky.upscale` is not built yet"), "{text}");
+    assert!(text.contains("Ray reflections are not built yet"), "{text}");
 }
 
 #[test]
@@ -164,7 +177,7 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
 fn the_new_overlays_leave_a_picture_alone() {
     let mut marks = crate::Marks::default();
     let (world, places, stage) = (World::new(), Places::default(), crate::stage::Stage::default());
-    for name in ["soft-shadows", "mirrors", "polish", "blockers", "motion", "rays"] {
+    for name in ["soft-shadows", "mirrors", "polish", "blockers", "motion", "upscale", "rays"] {
         assert!(crate::picture::OVERLAYS.contains(&name));
         crate::overlays::draw(name, &world, &places, 1., &stage, &mut marks);
     }

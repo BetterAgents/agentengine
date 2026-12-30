@@ -1,5 +1,5 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
-use super::{Air, MirrorRoom, Sky, Upscale};
+use super::{Air, MirrorRoom, Sky};
 use crate::{Finish, Material, library::Library};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
@@ -18,9 +18,6 @@ impl Pending for Sky {
             if rays.sun {
                 tell("sky.rays.sun");
             }
-        }
-        if self.upscale != Upscale::Off {
-            tell("sky.upscale");
         }
     }
 }
