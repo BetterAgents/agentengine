@@ -275,10 +275,7 @@ fn motion_tells_why_a_figure_plays_what_it_plays() {
     let fault = play.host.motion_verb(&ask("ground")).unwrap_err();
     assert!(fault.fix.contains("hero"), "{fault}");
     assert!(play.host.motion_verb(&json!({"start": true, "why": "hero", "at": 3})).is_err());
-    let save = play.save_bytes();
     play.host.motion_verb(&ask("hero")).unwrap();
-    // Who loads a game to see the same again still gets the answer.
-    play.load_bytes(&save).unwrap();
     assert_eq!(play.hash(), before);
     play.send(Vec3::BACK * 1.4).step(60);
     let told = play.host.motion_verb(&json!({})).unwrap();
@@ -290,6 +287,10 @@ fn motion_tells_why_a_figure_plays_what_it_plays() {
     let (_folder, mut other) = street("game");
     other.send(Vec3::BACK * 1.4).step(60);
     assert_eq!(play.hash(), other.hash());
+    // Who asks and then begins again, as with a recording, still gets the answer.
+    play.host.motion_verb(&json!({"start": true, "why": "hero", "at": 95})).unwrap();
+    play.restart().unwrap().step(100);
+    assert!(play.host.motion_verb(&json!({})).unwrap()["text"].is_string());
 }
 
 fn warned(play: &Play<Street>) -> Vec<String> {
@@ -342,7 +343,7 @@ fn a_figure_hears_once_what_its_recordings_do_not_have() {
         "{told:?}"
     );
     // Another speed that they do not have is no news.
-    play.send(Vec3::FORWARD * 8.).step(150);
+    play.send(Vec3::BACK * 8.).step(150);
     assert_eq!(warned(&play), told);
     let (_folder, mut play) = street("game");
     play.send(Vec3::BACK * 0.06).step(240);

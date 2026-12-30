@@ -5,15 +5,15 @@ the figure and its wished path best, plays on from there and looks again. Nobody
 
 ## Is it for your figure?
 
-1. **Yes, for a human body with recordings at the speeds that the game uses.** Setting off, half a turn, walking
-   backwards and sideways, corners and the way to a goal then look better than with clips that are mixed. Straight
-   ahead it is not better: the feet slide more, and the arms can swing less.
+1. **Yes, for a human body with recordings at the speeds that the game uses.** Walking straight ahead, setting
+   off, half a turn, walking backwards and sideways, corners and the way to a goal then look better than with clips that
+   are mixed. The arms can swing less.
 2. **Not for a stocky figure with a few clips.** With nine clips of a character that is not built like a person, the
    steps got no better, and the feet stood askew (see Limits). Use [an ordinary graph](Moving.md).
 3. **Not beyond the recorded speeds.** At 3 m/s with recordings up to 1.9 m/s a figure makes short, hurried steps.
    Record a run, or play a clip for it, as below.
 4. **Turning on the spot is more abrupt.** At its sharpest the movement of the bones changed 2.4 times as suddenly as in
-   the ordinary graph (137 against 57 mm per tick³).
+   the ordinary graph (136 against 57 mm per tick³).
 5. **Cut the pose with spread arms at both ends.** Many recordings begin and end with it to measure the body, and a
    figure can come to rest in it. Look at the first and the last seconds of each file, and use `cut`.
 6. **Five minutes of recordings serve 200 figures** in less than 1 ms, see [the table](#how-many-figures).
@@ -137,6 +137,9 @@ take longer: up to 0.7 ms with 5 minutes, and 1.7 ms with 32.
   when it stands. A foot that stands flat there is askew by as much as the slope of yours differs. This is so for every
   figure with borrowed clips, matched or not. No command reports it: look at a picture of the standing figure from the
   side. After steps to the side a foot can also hang up to 6 cm high for moments.
+- **A foot skids a little while its heel lands.** Only a foot that lies flat is held. In the tenth of a second before
+  that it goes on by 0.5 to 2 cm at 1 to 1.4 m/s and by 1 to 3 cm at 1.8 m/s. Up to 1 cm of it is the round heel that
+  rolls. At a slow walk at an angle the toes of the other foot swing close above the ground, which can look like sliding.
 - **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. With
   `lead = "clip"` it stays for good if the set has no gentle bend: one figure walked 10 degrees beside its way until
   the end. Record long curves, or use `lead = "game"`, where a figure follows its line exactly.
