@@ -130,6 +130,19 @@ fn strongest<const N: usize>(list: &[(u32, f32)]) -> Option<Strongest<N>> {
     (kept > 0.0 && kept.is_finite()).then_some((joints, weights))
 }
 
+/// The strongest four and the strongest eight of the joints of one vertex.
+fn ranked(list: &mut [(u32, f32)], bones: &[usize]) -> (Option<Strongest<4>>, Option<Strongest<8>>) {
+    // The first of equal ones stays first.
+    list.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let four = strongest(list);
+    // Two copies of a vertex can name equal joints in another order. Both must drop the same ones.
+    if list.windows(2).any(|two| two[0].1 == two[1].1) {
+        let bone = |joint: u32| (bones.get(joint as usize), joint);
+        list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| bone(a.0).cmp(&bone(b.0))));
+    }
+    (four, strongest(list))
+}
+
 /// The strongest joints of each vertex. `bones` has the node of each joint.
 fn influences(
     reader: &Reader,
@@ -158,17 +171,12 @@ fn influences(
         many += usize::from(list.len() > 4);
         dropped += usize::from(list.len() > 8);
         uneven += usize::from(!list.is_empty() && (whole - 1.0).abs() > 0.02);
-        // The first of equal ones stays first.
-        list.sort_by(|a, b| b.1.total_cmp(&a.1));
-        let four = strongest(&list);
+        let (four, eight) = ranked(&mut list, bones);
         loose += usize::from(four.is_none());
-        // Two copies of a vertex can name equal joints in another order. Both must drop the same ones.
-        let bone = |joint: u32| (bones.get(joint as usize), joint);
-        list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| bone(a.0).cmp(&bone(b.0))));
         let first = |i| f32::from(i == 0);
         (
             four.unwrap_or(([0; 4], std::array::from_fn(first))),
-            strongest(&list).unwrap_or(([0; 8], std::array::from_fn(first))),
+            eight.unwrap_or(([0; 8], std::array::from_fn(first))),
             list.len() > 4,
         )
     };
@@ -309,8 +317,10 @@ impl Streams {
         }
         match &from.influences {
             Some(list) => {
-                self.influences.extend(list.iter().flat_map(|(four, ..)| influence_code(four)));
-                self.influences8.extend(list.iter().flat_map(|(_, eight, _)| influence_code(eight)));
+                for (four, eight, _) in list {
+                    self.influences.extend_from_slice(influence_code(four).as_flattened().as_flattened());
+                    self.influences8.extend_from_slice(influence_code(eight).as_flattened().as_flattened());
+                }
                 self.eight |= list.iter().any(|(.., more)| *more);
             }
             None => {
@@ -366,11 +376,11 @@ pub(super) fn compressed(name: &str) -> Fault {
 }
 
 /// The weights add up to exactly one after rounding too, or a figure would shrink a little.
-fn influence_code<const N: usize>((joints, weights): &Strongest<N>) -> impl Iterator<Item = u8> + use<N> {
+fn influence_code<const N: usize>((joints, weights): &Strongest<N>) -> [[[u8; 2]; N]; 2] {
     let mut code = weights.map(|w| (w * 65535.0).round() as u16);
     // The first is the strongest.
     code[0] = 65535 - code[1..].iter().fold(0u16, |sum, w| sum.saturating_add(*w));
-    (*joints).into_iter().chain(code).flat_map(u16::to_le_bytes)
+    [*joints, code].map(|row| row.map(u16::to_le_bytes))
 }
 
 /// The size of a flat surface across it, as in Godot, so that its box is never
@@ -556,4 +566,50 @@ fn skin_keeps_eight_weights_through_flattening_and_cooking() -> Result<()> {
     let fault = read(source, &data).unwrap_err();
     assert!(fault.cause.contains("joint") && !fault.fix.is_empty());
     Ok(())
+}
+
+#[test]
+fn joints_are_ranked_and_packed_as_with_two_sorts() {
+    let bones = [5, 3, 9, 1, 8, 2, 7, 4, 6, 0];
+    let ranked_twice = |list: &mut [(u32, f32)]| {
+        list.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let four: Option<Strongest<4>> = strongest(list);
+        let bone = |joint: u32| (bones.get(joint as usize), joint);
+        list.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| bone(a.0).cmp(&bone(b.0))));
+        (four, strongest::<8>(list))
+    };
+    let packed = |joints: &[u16], weights: &[f32]| -> Vec<u8> {
+        let mut code: Vec<u16> = weights.iter().map(|w| (w * 65535.0).round() as u16).collect();
+        code[0] = 65535 - code[1..].iter().fold(0u16, |sum, w| sum.saturating_add(*w));
+        joints.iter().chain(&code).flat_map(|n| n.to_le_bytes()).collect()
+    };
+    // No weight, one joint, four, five and nine, with and without ties. Joint 12 has no bone.
+    let weights: [&[f32]; 11] = [
+        &[],
+        &[0.7],
+        &[0.4, 0.3, 0.2, 0.1],
+        &[0.25; 4],
+        &[0.1, 0.4, 0.4, 0.1],
+        &[f32::INFINITY, 0.5, f32::INFINITY],
+        &[0.3, 0.1, 0.2, 0.15, 0.25],
+        &[0.1, 0.3, 0.1, 0.2, 0.3],
+        &[0.05, 0.2, 0.1, 0.15, 0.12, 0.08, 0.14, 0.09, 0.07],
+        &[0.1, 0.2, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1],
+        &[1.0 / 9.0; 9],
+    ];
+    for weights in weights {
+        for joints in [[0, 1, 2, 3, 4, 5, 6, 7, 8], [8, 12, 6, 5, 4, 3, 2, 1, 0], [3, 3, 9, 9, 12, 1, 0, 7, 5]] {
+            let list: Vec<(u32, f32)> = joints.into_iter().zip(weights.iter().copied()).collect();
+            let (mut new, mut old) = (list.clone(), list);
+            let (four, eight) = ranked(&mut new, &bones);
+            assert_eq!((four, eight), ranked_twice(&mut old), "{old:?}");
+            assert_eq!(new, old);
+            if let Some(row) = four {
+                assert_eq!(influence_code(&row).as_flattened().as_flattened(), packed(&row.0, &row.1));
+            }
+            if let Some(row) = eight {
+                assert_eq!(influence_code(&row).as_flattened().as_flattened(), packed(&row.0, &row.1));
+            }
+        }
+    }
 }

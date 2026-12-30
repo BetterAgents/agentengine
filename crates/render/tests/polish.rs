@@ -2,7 +2,7 @@
 use agentengine_core::{Basis, Color, Result, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
-    library::{Glass, Grade, GradientSky, Standard, Unshaded, cuboid},
+    library::{Glass, Grade, GradientSky, Standard, Unshaded, cuboid, sphere},
     *,
 };
 
@@ -439,6 +439,48 @@ fn a_near_object_that_hides_a_hit_never_paints_its_own_colour_on_the_floor() -> 
             let back = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
             assert_eq!(changed(&open, &back), 0);
         }
+    }
+    Ok(())
+}
+
+/// The lamp hangs far in front of the wall, and its own mirror image lies below the picture. So the floor shows only the
+/// wall. The blurred levels of the picture have the light of the lamp all around it.
+#[test]
+fn a_lamp_does_not_glow_in_the_reflection_of_the_wall_behind_it() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let mut stone = Material::new(Standard { metallic: 0.3, roughness: 0.16, ..Default::default() });
+    stone.polish = true;
+    scene.add(Node::from(cuboid(Vec3::new(10., 0.2, 14.))?).material(stone).at(at(0., -0.1, 0.)));
+    let shine = |light, emission_energy| {
+        let emission = Color::rgb(light, light, light);
+        Material::new(Standard { albedo: Color::BLACK, emission, emission_energy, ..Default::default() })
+    };
+    scene.add(Node::from(cuboid(Vec3::new(10., 4., 0.2))?).material(shine(0.5, 1.)).at(at(0., 2., -6.5)));
+    let lamp = at(0.6, 1.95, -4.4);
+    let ball = scene.add(Node::from(sphere(0.12, 16)?).material(shine(1., 9.)).at(lamp));
+    for (samples, fine) in [(1, false), (4, false), (1, true)] {
+        let mut view = camera(fine);
+        view.camera = at(0.46, 1.47, 1.2).looking_at(Vec3::new(0.1, 1.2, -2.9), Vec3::UP).into();
+        view.projection = Projection::Perspective { fov_y: 51. };
+        let mut r = Renderer::new(&gpu, "", quality(samples))?;
+        r.load(&gpu, &scene, &view)?;
+        r.finish_loading();
+        scene[ball].transform = lamp;
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+        let lit = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        scene[ball].transform = at(0.6, 1.95, 4.);
+        let wall = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        // The foot of the wall is above row 105. All below it is floor.
+        let floor = (4 * W * 110..4 * W * H).step_by(4);
+        let reflected = floor.clone().filter(|&p| wall[p] > plain[p] + 4).count();
+        assert!(reflected > 5000, "{samples}x: the wall is in {reflected} pixels");
+        let glows = floor.clone().map(|p| lit[p].saturating_sub(wall[p])).max().unwrap();
+        assert!(glows <= 2, "{samples}x, fine={fine}: the floor is brighter by {glows} around the hidden wall");
+        // Only what the lamp hides falls back to the first drawing.
+        let hidden = floor.filter(|&p| lit[p] + 2 < wall[p]).count();
+        assert!((4..150).contains(&hidden), "{samples}x, fine={fine}: {hidden} pixels are hidden");
     }
     Ok(())
 }

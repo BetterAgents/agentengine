@@ -157,7 +157,47 @@ second, because the game stopped, hung or could not show its picture. A game tha
 lasted after ten seconds. If it stops later, the message names the mods that are on and the file with the choice.
 A mod that was broken at the start is not watched: start again after the repair.
 
-A room of a [multiplayer game](Multiplayer.md) has the plain game for everybody, and says so to a player whose mods are on.
+### In a room
+
+A room of a [multiplayer game](Multiplayer.md) has the mods that are on in the game of its host.
+
+- Each guest needs the same mods with the same files, in the same order. Surface functions count too. Otherwise it does
+  not join, and the room menu names each difference and the order to choose. No file is sent between the players.
+- Use the same `.mod` pack on all computers. A folder can differ from its pack, because compressed pictures are cooked
+  quickly for edits there.
+- If the host has no mods, a guest plays without its own and is told so.
+- Choose mods in a solo game before you open a room. An open room refuses each choice with a fault, also one that the
+  command of a guest asks for.
+- A program that opens a room itself takes the mods of its last game on the same thread. A dedicated host has none.
+
+## Surfaces
+
+A mod can bring the look of a surface, such as lava or snow. Write a function in `mods/lamps/shaders/lava.wgsl`, and name
+it in a scene, prefab or material file of the mod, or replace the one of the game with the same name.
+[The recipe](recipes/own-surface.md) shows how to write one, and here it is the same.
+
+```toml
+[entities.pool]
+at = [2, 0.05, 0]
+mesh.box.size = [4, 0.1, 4]
+material = { shader = "lava", numbers = { heat = 2 }, color = "#3a2420" }
+```
+
+- It lies in `shaders` and not deeper. Its name has 1 to 64 small letters, digits and `_`, and begins with a letter.
+- A mod has at most 8, each with at most 16 KiB. The other limits are those of the recipe. A mod brings no whole shader.
+- One that replaces another, of the game or of an earlier mod, needs all of its numbers, because scenes and materials
+  set them. If two mods bring the same name, the last one wins, and a hint names both.
+- A mistake refuses the mod with the file and the line, also in `mods::pack`. After an edit, `reload` shows the new one.
+- A game has room for 16 with its mods. Its own come first, then those of the mods in their order. What finds no room
+  shows its plain `color`, and the rest of the mod works. The log and `fault` on the page name the mods that take room.
+
+**A game that sets `settings.mods.files` also lets mods bring surface functions.** There is no switch for them alone,
+and the player is not asked. Such a function gets one point of a surface and gives back its color, metal, light and
+normal. It cannot read a file, the state of the game or the rest of the picture, and it can change or send nothing. It
+can look bad or hide something in the picture, and it takes time on the graphics card: about a millisecond for each
+layer that fills the picture. The engine checks it before the graphics card gets it, and a program of its maker
+compiles it then. A mistake in that program is the risk that is left. If the game stops in its first second because of
+it, the next start is without mods.
 
 ## Which file wins
 
@@ -191,7 +231,7 @@ that they change together at most 512 MiB. A short text such as `1000*7` in a ti
 100,000 entities and a model two million triangles. A model has at most 8,192 nodes and 8,192 surfaces, its nodes show
 at most 65,536 surfaces together, and if it moves it has at most 1,024 nodes. Its animations last 20 minutes together,
 and a clip has one channel for each node and path. A `.mouth.toml` has at most 1 MiB and 65,536 keys. A font
-has at most 32 MiB, and a mod has room for about a hundred small ones or seven of that size. Shaders, SVG, `.motion` and `.echo` files
+has at most 32 MiB, and a mod has room for about a hundred small ones or seven of that size. Whole shaders, SVG, `.motion` and `.echo` files
 are refused: bring a room as a `.wav` in `echo`. Files with an ending that the engine does not know, such as notes, stay
 out of the pack. For sounds, models and pictures, such as `.mp3` or `.fbx`, a warning says what to use instead. The folders
 `src`, `target`, `build` and `keys` stay out of the pack beside `mod.toml`, and deeper down they are folders like any

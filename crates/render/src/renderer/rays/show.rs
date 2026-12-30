@@ -9,6 +9,8 @@ pub(super) struct Tools {
     pub layout: BindGroupLayout,
     camera: BindGroupLayout,
     show: ComputePipeline,
+    /// Does nothing. Only on Metal, see the end of the ray build.
+    pub reach: Option<ComputePipeline>,
 }
 
 impl Tools {
@@ -54,26 +56,41 @@ impl Tools {
                 },
             ],
         );
-        let pipeline = device.create_pipeline_layout(&PipelineLayoutDescriptor {
-            label: Some("ray inspection"),
-            bind_group_layouts: &[Some(&scene), Some(&camera)],
-            immediate_size: 0,
-        });
-        gpu.check()?;
         let mut list = Pipelines::default();
-        list.declare("ray inspection", shaders.join("ray_scene.wgsl"), move |device, module, cache| {
-            Pipeline::Compute(device.create_compute_pipeline(&ComputePipelineDescriptor {
-                label: Some("ray inspection"),
-                layout: Some(&pipeline),
-                module,
-                entry_point: Some("show_rays"),
-                compilation_options: Default::default(),
-                cache,
-            }))
-        })?;
+        let file = shaders.join("ray_scene.wgsl");
+        let mut declare = |name, entry, groups: &[Option<&BindGroupLayout>]| {
+            let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+                label: Some(name),
+                bind_group_layouts: groups,
+                immediate_size: 0,
+            });
+            list.declare(name, &file, move |device, module, cache| {
+                Pipeline::Compute(device.create_compute_pipeline(&ComputePipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&layout),
+                    module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    cache,
+                }))
+            })
+        };
+        declare("ray inspection", "show_rays", &[Some(&scene), Some(&camera)])?;
+        let metal = gpu.adapter.get_info().backend == Backend::Metal;
+        if metal {
+            declare("ray reach", "reach", &[Some(&scene)])?;
+        }
+        gpu.check()?;
         list.load(gpu)?;
-        let Pipeline::Compute(show) = list.get("ray inspection")? else { unreachable!() };
-        Ok(Self { layout: scene, camera, show: show.clone() })
+        let get = |name| -> Result<_> {
+            match list.get(name)? {
+                Pipeline::Compute(p) => Ok(p.clone()),
+                Pipeline::Render(_) => unreachable!(),
+            }
+        };
+        let show = get("ray inspection")?;
+        let reach = if metal { Some(get("ray reach")?) } else { None };
+        Ok(Self { layout: scene, camera, show, reach })
     }
 }
 

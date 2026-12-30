@@ -13,7 +13,7 @@ pub(in crate::net) fn wait<T>(mut test: impl FnMut() -> Result<Option<T>>) -> Re
     }
     Err(Fault::new("the local test session did not advance").fix("inspect the peer events and the first skipped tick"))
 }
-pub(super) fn ticket<G: Multiplayer>(host: &mut Room<G>) -> Result<Invitation> {
+pub(in crate::net) fn ticket<G: Multiplayer>(host: &mut Room<G>) -> Result<Invitation> {
     wait(|| {
         host.step()?;
         if host.connection.can_invite() {

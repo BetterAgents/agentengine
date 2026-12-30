@@ -35,7 +35,7 @@ fn soft_tap(p: SunPlane, place: vec2f) -> vec2f {
 }
 
 // How much of the sun is seen. `place` leads into one of the two maps, `first` and `last` are its rows.
-fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
+fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec3f) -> f32 {
     // Lengths of a metre in the map. Depth is 1 next to the sun.
     let metre = shadow_metre(place);
     let size = vec2f(textureDimensions(shadow_atlas));
@@ -54,7 +54,7 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
     var gap = 0.0;
     // Zero keeps the exact sample locations of skies authored before sampling was adjustable.
     let original = frame.shadow_tests == 0u;
-    let tests = i32(select(frame.shadow_tests, 10u, original));
+    let tests = i32(select(min(frame.shadow_tests, 10u), 10u, original));
     for (var i = 0; i < tests; i++) {
         let spot = p.at + quad_disc(i, tests) * reach * across;
         let texel = floor(vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
@@ -72,15 +72,32 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
         let blur = clamp(gap / blocked * WIDE, 1.2 * texel, reach);
         // Where things touch. In a wide edge the ground on both sides counts.
         let touch = vec2f(1.0, saturate(2.0 - blur / (1.2 * texel)));
+        let taps = 2 * tests;
+        // Rooms and the far side of houses lie in full shadow, where the search has met nothing else. One compare then
+        // stands for a whole look. It takes the highest of its four texels of the surface, so it lets through all that
+        // the look would: if none of them is lit, neither is any of the looks below.
+        var dark = blocked == f32(tests);
+        if dark {
+            let steep = 0.5 * (abs(p.rise.x) + abs(p.rise.y));
+            var lit = 0.0;
+            for (var i = 0; i < taps; i++) {
+                let spot = p.at + quad_disc(i, taps) * blur * across;
+                let corner = round(vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
+                let highest = p.depth + max(dot(corner - p.at, p.rise) + steep, 0.0);
+                lit += textureSampleCompareLevel(shadow_atlas, shadow_compare, corner * frame.shadow_pixel, highest);
+            }
+            dark = lit == 0.0;
+        }
         var sum = vec2f(0.0);
-        if original {
+        if dark {
+            light = 0.0;
+        } else if original {
             for (var i = 0; i < 20; i++) {
                 let spot = p.at + quad_disc(i, 20) * blur * across;
                 sum += soft_tap(p, vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
             }
-            light = sun_sum(sum * touch, 20.0);
+            light = sun_sum(p, sum * touch, 20.0);
         } else {
-            let taps = 2 * tests;
             // The next sample of this pixel is four places further around the spiral.
             // Rotate the ray for the filtered taps. Keep the direct angle in the
             // blocker search above, where a small error can change the nearest texel.
@@ -93,7 +110,7 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
                 ray = ray * STEP.x + vec2f(-ray.y, ray.x) * STEP.y;
                 sum += soft_tap(p, vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
             }
-            light = sun_sum(sum * touch, f32(taps));
+            light = sun_sum(p, sum * touch, f32(taps));
         }
     }
     return light;

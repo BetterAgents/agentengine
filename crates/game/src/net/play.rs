@@ -379,7 +379,7 @@ impl<G: Multiplayer> NetPlay<G> {
     /// What the host believes about the link until the next call: the bytes that wait and the space for changes.
     #[cfg(test)]
     pub(crate) fn narrow(&mut self, id: PeerId, line: Option<(usize, usize)>) -> Result<&mut Self> {
-        let line = line.map(|(waiting, free)| Line { waiting, free });
+        let line = line.map(|(waiting, free)| Line { waiting, free, queued: 0 });
         self.guests.get_mut(&id).ok_or_else(|| absent(id))?.line = line;
         Ok(self)
     }

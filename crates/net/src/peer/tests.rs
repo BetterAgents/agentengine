@@ -2,6 +2,12 @@ use super::*;
 use crate::{DATAGRAM, stream::FRAME};
 use tokio::time::timeout;
 
+#[cfg(feature = "voice")]
+mod relay;
+mod slow;
+#[cfg(feature = "voice")]
+mod thin;
+
 fn identity() -> Identity {
     Identity { game: [1; 32], protocol: 1, rate: 60, scene: [2; 32], schema: [3; 32], content: [4; 32], rules: [5; 32] }
 }

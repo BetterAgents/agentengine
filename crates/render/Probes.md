@@ -192,7 +192,11 @@ without rays. A marked wall keeps its box, and should not be on these layers as 
   picture and `ProbeReport::ray_fault` tells the cause and what to do.
 - **After a fault** the drawn bake stays until a mesh, a material or a place changes, even if the cause is gone before.
 - **An unchanged scene costs no rays.** After a change a picture traces all 1536 directions of each point again, and so
-  never depends on the ones before it.
+  does not depend on the ones before it, if all that moves is marked with `set_probe_mover`.
+- **Mark what moves**, in a game with `movable`. The points start where the drawn bake put them, and that bake is made
+  once, from the scene of the first picture. A thing without the mark that stood over a point then has pushed it aside for
+  good, wherever the thing goes later. A game from a save starts with another bake, so its light differs: at one point of a
+  small room by a fifth.
 - **In a window**, that is after `renderer.wait_for_probes(false)`, it keeps what it can. Each direction is compared with
   the bounds of what changed, old and new, up to the depth it had, and only one that meets them is traced again. So a
   mesh behind a wall costs no rays, however it moves. Up to 8 boxes hold the changes, and more changes share them. The

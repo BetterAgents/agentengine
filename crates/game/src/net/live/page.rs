@@ -152,6 +152,11 @@ impl<G: Multiplayer> Driver<G> {
             self.leave(host)?;
             info.notice = fault.to_string();
         }
+        if let Mode::Online { connection, .. } = &mut self.mode
+            && let Some(note) = connection.note.take()
+        {
+            info.notice = note;
+        }
         self.status(info);
         host.menu.lobby = Some(page);
         Ok(())
@@ -196,25 +201,27 @@ impl<G: Multiplayer> Driver<G> {
             }
             (Mode::Menu, Action::Solo) => self.mode = Mode::Solo,
             (Mode::Menu, Action::Host) => {
+                // A room takes over the mods of the last game, which can be that of the room before.
+                host.session.base().keep();
                 let room = Room::host_for(
                     &self.folder,
                     self.seed,
                     self.scene.as_deref(),
                     route.clone(),
                     true,
-                    #[cfg(feature = "voice")]
+                    #[cfg(any(feature = "voice", feature = "mods"))]
                     host.session.player.file().map(PathBuf::as_path),
                 )?;
                 self.begin(host, room);
             }
             (Mode::Menu, Action::Join) => {
                 let pass = exchange.paste()?;
+                host.session.base().keep();
                 self.mode = Mode::Joining(Box::new(Joining::new(
                     &self.folder,
                     self.scene.as_deref(),
                     route.clone(),
                     &pass,
-                    #[cfg(feature = "voice")]
                     host.session.player.file().map(PathBuf::as_path),
                 )?));
             }
