@@ -16,7 +16,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   sweep KEY=VALUES SCRIPT      try each value in a copy. --measure PATH,.. for a table, --find for a threshold
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   cook --far                   build the game's cache of distant map geometry without opening a window
-  echo --at X,Y,Z, voice --from A.wav   how a place sounds and why; what a bad line does to speech. mod: not built
+  echo --at X,Y,Z, voice --from A.wav   how a place sounds and why; what a bad line does to speech. mod: make mods
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
@@ -208,6 +208,27 @@ voice --test
   forgets them. It prints the device, level and noise. macOS asks first, in the name of the terminal it runs in.
   It runs only while you wait for it, and ends with code 1 if it heard only zeros or could not play.
   The game needs the feature \"voice\" of agentengine-game: --features agentengine-game/voice builds it with it."),
+    ("mod", "\
+mod new NAME              begin a mod for this game in mods/NAME, with a small file that changes something
+mod list                  which mods there are, which are on and in which order, and what their files do
+mod check NAME [--scene NAME] [--ticks 600]    play the game with it, and tell what it does and what is wrong
+mod pack NAME [--out FOLDER]    make the one file that players get: .x/mods/NAME.mod
+      [--program FILE | -p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
+  A mod is a folder with a mod.toml and files that go over those of the game: scenes, prefabs, tables, pictures,
+  models, sounds, fonts and the look of surfaces. A file has the path that it has below assets in the game and
+  replaces that one. NAME.add.toml only changes what it names. The game has to allow mods first, and shows a page
+  on which the player switches them on. The guide for all of it is docs/Mods.md of the engine.
+  All ask the game itself. In its folder they build it first. --program names the program of an installed game (or
+  its .app), and then mods/NAME is in the present folder. check needs the folder of the game.
+  new gives the first thing in the start scene that has a color another one, so that the mod can be seen at once.
+  check plays without a window, once with the mod and once without it, and tells only the faults that come with
+  the mod, each with its file and fix. On are NAME and the mods in its `after`. It also tells what each file does,
+  which ones change nothing or are named nowhere, and which surfaces have no room in the game. Exit code 0 only if
+  a file does something and nothing is wrong.
+  list is about the player of a window of `cargo run`, and with --program about the one of the installed game. It
+  has exit code 1 for a broken mod that is on, and not for one that is off.
+  pack makes the same bytes each time, and refuses a mod that is not for this game. It names the files in it, and
+  says where players put it. A game for players takes no folder, only such a file."),
     ("echo", "\
 echo --at X,Y,Z [--bake NAME] [--scene NAME] [--seed N] [--ticks N] [-p PACKAGE] [--bin NAME | --example NAME]
   Builds the game, starts it without a window, and sends rays from that point of the world. Tells its size, the

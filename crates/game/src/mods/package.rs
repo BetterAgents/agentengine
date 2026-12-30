@@ -1,8 +1,8 @@
 //! AMOD1, then two little-endian u32 lengths, then mod.toml and an ACP1 file layer.
 //! Discovery reads the declaration alone. Only selection opens the complete file layer.
-use super::{Identity, Manifest, bad, manifest::check_name, named};
+use super::{Identity, Manifest, bad, named};
 use agentengine_assets::{Assets, Font, Kind};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, portable::mod_name};
 use agentengine_render::Function;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -180,7 +180,7 @@ fn installation(path: &Path, name: &str, file: &str) -> Result<bool> {
     } else if !kind.is_file() || file == name {
         return Ok(false);
     }
-    check_name(name)?;
+    mod_name(name)?;
     Ok(true)
 }
 
@@ -266,7 +266,6 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened>
 
 /// Cook a mod folder into an installed pack at the explicit output path. Keep the destination
 /// outside both discovery roots while developing, to avoid installing a name twice.
-#[cfg(not(feature = "packaged"))]
 pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
     let (text, files, _) = super::author::cook(folder, None)?;
     let manifest = declaration(&text)?;

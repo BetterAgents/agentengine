@@ -11,10 +11,12 @@
 //! A session and its copies have one accepted set of files and tables, which nothing changes. An edit of a file makes
 //! another set, and only one that is right as a whole takes its place. A reference to a value of a table that somebody
 //! still has keeps its value. Rules between several tables belong in `Table::checked`, which sees all of them.
-#[cfg(not(feature = "packaged"))]
 mod author;
+#[cfg(not(feature = "packaged"))]
+mod check;
 mod choose;
 pub(crate) mod code;
+mod list;
 mod log;
 mod manifest;
 mod package;
@@ -22,6 +24,7 @@ pub(crate) mod record;
 mod saves;
 mod surfaces;
 mod tables;
+mod tool;
 
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;
@@ -32,11 +35,12 @@ pub use choose::Listed;
 pub(crate) use choose::{Choosing, Trial};
 pub use manifest::{Choice, Identity, Manifest, Selection};
 pub(crate) use package::any_installed;
-#[cfg(not(feature = "packaged"))]
 pub use package::pack;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub(crate) use saves::start_physics_over;
 pub(crate) use saves::{omit_models, omit_unknown, requirements};
+#[doc(hidden)]
+pub use tool::run as told;
 
 use crate::library::{Library, Origin};
 use crate::{Game, Mods, Play};
@@ -414,7 +418,7 @@ impl Layers {
         let mut hints = overrides(&layers);
         #[cfg(not(feature = "packaged"))]
         for layer in &layers {
-            hints.extend(layer.stamps.iter().flatten().filter_map(|(path, _)| author::unread(&layer.path, path)));
+            hints.extend(author::unread(&layer.path, layer.stamps.iter().flatten().map(|(path, _)| path)));
         }
         Ok(Self {
             layers,

@@ -3,7 +3,7 @@
 use super::{MAGIC, Place, Store, hash, lock, manifest_text};
 use crate::figure::{Interpolation, Path as Property};
 use crate::{Asset, Assets, Codec, Echo, Entry, Kind, Manifest, Model, Numbers, Sound, Texture, blob};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, portable};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
@@ -173,24 +173,11 @@ impl Assets {
 
 /// What is wrong with a file or folder in the path of an asset, if anything.
 fn wrong(part: &str, top: bool) -> Option<&'static str> {
-    let lower = part.to_ascii_lowercase();
-    let device = lower.split('.').next().unwrap_or("");
-    let port = device.strip_prefix("com").or(device.strip_prefix("lpt"));
-    Some(match part {
-        "" => "is empty",
-        _ if part.starts_with('.') => "begins with a dot",
-        _ if part.ends_with([' ', '.']) => "ends with a space or a dot",
-        _ if part.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) => r#"has one of \ : * ? " < > |"#,
-        _ if top && matches!(&*lower, "src" | "target" | "build" | "keys" | "assets") => {
-            "is no folder for assets at the top of a mod"
-        }
-        _ if matches!(device, "con" | "prn" | "aux" | "nul")
-            || matches!(port.map(str::as_bytes), Some([b'1'..=b'9'])) =>
-        {
-            "is a name that Windows keeps for devices"
-        }
-        _ => return None,
-    })
+    let is_kept = |lower: String| matches!(&*lower, "src" | "target" | "build" | "keys" | "assets");
+    if top && is_kept(part.to_ascii_lowercase()) {
+        return Some("is no folder for assets at the top of a mod");
+    }
+    portable::unfit(part)
 }
 
 fn visible(path: &str) -> Result<()> {

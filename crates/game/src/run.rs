@@ -77,7 +77,9 @@ pub(crate) fn program<G: Game>(
         Err(fault) => {
             eprintln!("{fault}");
             #[cfg(all(feature = "packaged", any(windows, target_os = "macos")))]
-            agentengine_platform::error_dialog(G::NAME, &fault.to_string());
+            if args.mods.is_none() {
+                agentengine_platform::error_dialog(G::NAME, &fault.to_string());
+            }
             std::process::exit(1);
         }
     }
@@ -143,6 +145,26 @@ fn start<G: Game>(
         return Err(
             Fault::new("this game has no voice").fix("add \"voice\" to the features of agentengine-game in Cargo.toml")
         );
+    }
+    #[cfg(feature = "mods")]
+    if let Some(asked) = &args.mods {
+        // Of the installed game it is the folder of the player, and of this one that of a window of `cargo run`.
+        let home = || match &args.player {
+            Some(file) => Ok(std::path::absolute(file)?.parent().map(Path::to_owned)),
+            None if cfg!(feature = "packaged") => GameFolders { name: G::NAME, old: None }.place(),
+            None => Ok(Some(args.folder().join(".x/saves"))),
+        };
+        println!("{}", crate::mods::told::<G>(asked, &args.folder(), home)?);
+        return Ok(true);
+    }
+    #[cfg(not(feature = "mods"))]
+    if args.mods.is_some() {
+        let fix = if cfg!(feature = "packaged") {
+            "only whoever makes the game can allow them"
+        } else {
+            "add \"mods\" to the features of agentengine-game in Cargo.toml, and allow them as docs/Mods.md says"
+        };
+        return Err(Fault::new("this game takes no mods").fix(fix));
     }
     #[cfg(not(feature = "packaged"))]
     if let Some(out) = &args.export {
