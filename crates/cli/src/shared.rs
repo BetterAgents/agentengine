@@ -4,8 +4,10 @@
 //! Only cargo gets other words. What somebody has asked for stays as it was in records, errors and builds on save.
 #[cfg(target_os = "macos")]
 mod beside;
+#[cfg(all(test, target_os = "macos"))]
+pub use beside::small;
 #[cfg(target_os = "macos")]
-pub use beside::{LIBRARY, needs};
+pub use beside::{LIBRARY, is_ours, needs, patient, stamp};
 
 #[cfg(target_os = "macos")]
 use crate::compile::Built;
@@ -66,7 +68,7 @@ pub fn must_be_one_file(programs: &[Built]) -> Result<bool> {
         if !built.voice {
             // Without it the next build only takes longer, and with it that one looks again.
             let _ = fs::remove_file(note);
-        } else if !needs(&built.exe, &built.root).map_err(|e| Problem::file(&built.exe, &e))?.is_empty() {
+        } else if !patient(|| needs(&built.exe, &built.root)).map_err(|e| Problem::file(&built.exe, &e))?.is_empty() {
             crate::games::folder(&built.root, "tool")?;
             fs::write(&note, "").map_err(|e| Problem::file(&note, &e))?;
             again = true;
@@ -205,7 +207,10 @@ pub fn unloadable(said: &str) -> Option<Problem> {
         format!("macOS cannot load the program: {what}")
     };
     let ours = said.contains("libagentengine_shared.dylib") || said.contains("libstd-");
-    let fix = if ours {
+    let fix = if ours && said.contains("no LC_RPATH") {
+        "`agentengine` switches the feature `shared` on by itself, and only then the program finds its library. Leave it \
+         out of `--features` and of `default` in Cargo.toml, and name the features instead of `--all-features`"
+    } else if ours {
         "call the same again, which builds and copies both. With `AGENTENGINE_SHARED=off` the engine is in the program"
     } else {
         "install it, or leave out the crate that needs it"
@@ -358,6 +363,11 @@ mod tests {
         let problem = unloadable(gone).unwrap();
         assert_eq!(problem.cause, "macOS does not find libagentengine_shared.dylib, a library of the program");
         assert!(problem.fix.contains("AGENTENGINE_SHARED=off"));
+        // Somebody else has switched the feature on, and the same call would do that again.
+        let problem =
+            unloadable(&gone.replace("tried: '/a/libagentengine_shared.dylib' (no such file)", "no LC_RPATH's found"));
+        let fix = problem.unwrap().fix;
+        assert!(fix.contains("--all-features") && !fix.contains("the same again"), "{fix}");
         let other = "dyld[41]: Symbol not found: __RNv4ship3run\n  Referenced from: <0> /a/ship\n  \
             Expected in:     <1> /a/libagentengine_shared.dylib\n";
         let problem = unloadable(other).unwrap();

@@ -84,7 +84,7 @@ pub fn build(context: &Context, target: &[String]) -> Result<Built> {
     // Whoever starts it by hand finds all of it too.
     #[cfg(target_os = "macos")]
     for program in &programs {
-        shared::needs(&program.exe, &program.root).map_err(|e| Problem::file(&program.exe, &e))?;
+        shared::patient(|| shared::needs(&program.exe, &program.root)).map_err(|e| Problem::file(&program.exe, &e))?;
     }
     let names: Vec<String> = programs.iter().map(|program| program.name.clone()).collect();
     let warnings = found.iter().filter(|d| !d.is_error).count();

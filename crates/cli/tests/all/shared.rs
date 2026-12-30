@@ -3,7 +3,7 @@
 //! wrong ones with the library of another build.
 use crate::helper::{CRATES, Project, copy, real, says, wait_until};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -167,7 +167,7 @@ fn a_game_with_a_voice_is_one_file_however_it_is_turned_on() {
 
 #[test]
 fn a_mistake_is_told_with_the_words_of_the_user() {
-    let game = game("shared-mistake");
+    let mut game = game("shared-mistake");
     game.edit("src/main.rs", "#[cfg(test)]\nmod", "fn unused() {}\n\n#[cfg(test)]\nmod");
     // `unused` is only a mistake in the program, and `counts` only one in the tests.
     game.edit("src/main.rs", "fn counts() {", "fn counts() {\n        let counted = 1;");
@@ -179,6 +179,91 @@ fn a_mistake_is_told_with_the_words_of_the_user() {
     says(&said, &["1 error in the build", "error[E0425] src/main.rs:", "`counted`"]);
     assert!(!said.contains("rustc") && !said.contains("link-arg"), "{said}");
     assert_eq!(game.bad(5, &["check", "--types"]).matches("error[E0425]").count(), 1);
+    // Whoever switches the feature on by hand has a program that does not know where its library is.
+    game.edit("src/main.rs", "engine::counted();", "engine::count();");
+    // Cargo names more places to its tests, and macOS would tell those instead.
+    game.more.push(("DYLD_FALLBACK_LIBRARY_PATH", String::new()));
+    let said = game.bad(4, &["cook", "--far", "--all-features"]);
+    says(&said, &["macOS does not find libagentengine_shared.dylib", "name the features instead of `--all-features`"]);
+}
+
+/// Other games of a workspace and other features use the same build folder. There cargo puts back what is ready, also
+/// a library that is older than the program.
+#[test]
+fn a_program_with_other_features_never_takes_the_older_library_in_the_build() {
+    let mut game = game("shared-features");
+    let (debug, older) = (game.root.join("target/debug"), game.root.join("older"));
+    assert_eq!(game.good(&["cook", "--far"]), RIGHT);
+    fs::copy(debug.join(LIBRARY), game.root.join("plain")).unwrap();
+    assert_eq!(game.good(&["cook", "--far", "--features", "fast"]), RIGHT);
+    assert_eq!((libraries(&game).len(), programs(&game).len()), (2, 2));
+
+    // A cargo after which another one has already put its library there.
+    let tools = game.root.join("tools");
+    let cargo = tools.join("cargo");
+    fs::create_dir(&tools).unwrap();
+    let script = format!(
+        "#!/bin/sh\n{:?} \"$@\" || exit\n[ -f {older:?} ] || exit 0\nrm -f {to:?}\ncp {older:?} {to:?}\n\
+         touch -t 202001010000 {to:?}\n",
+        std::env::var("CARGO").unwrap(),
+        to = debug.join(LIBRARY),
+    );
+    fs::write(&cargo, script).unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let own = Path::new(env!("CARGO_BIN_EXE_agentengine")).parent().unwrap();
+    let path = format!("{}:{}:{}", own.display(), tools.display(), std::env::var("PATH").unwrap());
+    game.more.push(("PATH", path));
+    fs::rename(game.root.join("plain"), &older).unwrap();
+    for i in 0..2 {
+        assert_eq!(game.good(&["cook", "--far", "--features", "fast"]), RIGHT);
+        // Another program with the same features too.
+        game.edit("src/main.rs", "let now", &format!("let _hull{i} = 1;\n    let now"));
+    }
+    assert_eq!(game.good(&["cook", "--far"]), RIGHT);
+    for program in programs(&game) {
+        let (good, said) = start(program.parent().unwrap());
+        assert!(good, "{}: {said}", program.display());
+    }
+    // The features with a new engine, of which nothing is kept, and the older one lies there: no program starts.
+    private_field(&game);
+    let said = game.bad(1, &["cook", "--far", "--features", "fast"]);
+    says(&said, &["the library of the engine in the build is that of another one", "call the same again"]);
+    fs::remove_file(&older).unwrap();
+    assert_eq!(game.good(&["cook", "--far", "--features", "fast"]), RIGHT);
+}
+
+/// Each game finds the libraries of others by what its `build.rs` tells the linker, and always the present one.
+#[test]
+fn a_library_of_somebody_else_stays_where_the_game_has_put_it() {
+    for (builds, place) in [("shared-foreign", "hull"), ("shared-foreign-beside", "target/debug")] {
+        let game = game(builds);
+        fs::create_dir_all(game.root.join(place)).unwrap();
+        let hull = |groups: u32| {
+            let code = format!("#[unsafe(no_mangle)]\npub extern \"C\" fn hull() -> u64 {{\n    {groups}\n}}\n");
+            game.write("hull.rs", &code);
+        };
+        hull(3);
+        let script = "fn main() {
+    println!(\"cargo::rerun-if-changed=hull.rs\");
+    let place = std::env::var(\"CARGO_MANIFEST_DIR\").unwrap() + \"/PLACE\";
+    let file = format!(\"{place}/libhull.dylib\");
+    let _ = std::fs::remove_file(&file);
+    let mut rustc = std::process::Command::new(std::env::var(\"RUSTC\").unwrap());
+    rustc.args([\"--crate-type\", \"cdylib\", \"--edition\", \"2024\", \"hull.rs\", \"-o\", &file]);
+    rustc.args([\"-C\", \"link-arg=-Wl,-install_name,@rpath/libhull.dylib\"]);
+    assert!(rustc.status().unwrap().success());
+    println!(\"cargo::rustc-link-search=native={place}\\ncargo::rustc-link-lib=dylib=hull\");
+    println!(\"cargo::rustc-link-arg=-Wl,-rpath,{place}\");
+}
+";
+        game.write("build.rs", &script.replace("PLACE", place));
+        game.edit("src/main.rs", "now.groups", "unsafe { hull() }");
+        game.edit("src/main.rs", "fn main() {", "unsafe extern \"C\" {\n    fn hull() -> u64;\n}\n\nfn main() {");
+        assert_eq!(game.good(&["cook", "--far"]), RIGHT, "{place}");
+        assert!(programs(&game)[0].with_file_name(LIBRARY).exists());
+        hull(5);
+        assert_eq!(game.good(&["cook", "--far"]), RIGHT.replace("3 groups", "5 groups"), "{place}");
+    }
 }
 
 /// Cargo with the words that `agentengine` uses.
