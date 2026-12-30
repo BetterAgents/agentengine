@@ -121,14 +121,16 @@ impl Layers {
             }
             for kind in FILES {
                 for file in layer.assets.list(kind, "") {
-                    let mut below = self.layers[..at].iter().rev().map(|layer| &layer.assets).chain(&stock);
+                    let mods = self.layers[..at].iter().rev().map(|layer| (&*layer.path, &layer.assets));
+                    let mut below = mods.chain(stock.as_ref().map(|stock| (&*self.root, stock)));
+                    let own = (&*layer.path, &layer.assets);
                     // The engine makes some sounds itself, until there is a file.
                     let is_made = || {
                         let mut made = crate::sound::SOUNDS.iter().chain(&crate::sound::LOOPS);
                         kind == Kind::Sound
                             && made.any(|(name, _)| names_of(&without_take(&file)).any(|own| own == *name))
                     };
-                    let how = match below.find_map(|assets| is_same(assets, &layer.assets, kind, &file)) {
+                    let how = match below.find_map(|below| is_same(below, own, kind, &file)) {
                         Some(true) => SAME,
                         Some(false) => REPLACES,
                         None if is_made() => REPLACES,
@@ -184,16 +186,21 @@ fn any(value: &toml::Value, is_so: &dyn Fn(&str) -> bool) -> bool {
 }
 
 /// Whether the file of a mod is the same as the one that it hides, if there is one: its path is the end of the new path,
-/// so that nobody can ask for it any more. Of a sound all takes go together.
-fn is_same(below: &Assets, own: &Assets, kind: Kind, file: &str) -> Option<bool> {
+/// so that nobody can ask for it any more. Of a sound all takes go together. Each comes with the folder of its sources,
+/// because a mod is cooked in another way than the game.
+fn is_same(below: (&Path, &Assets), own: (&Path, &Assets), kind: Kind, file: &str) -> Option<bool> {
     let group = |path: &str| if kind == Kind::Sound { without_take(path) } else { path.to_owned() };
-    let blobs = |assets: &Assets, name: &str| -> Vec<_> {
-        let all = assets.list(kind, "").into_iter().filter(|path| group(path) == name);
-        all.map(|path| assets.blob(&path)).collect()
+    let all = |(folder, assets): (&Path, &Assets), name: &str| -> Vec<_> {
+        let paths = assets.list(kind, "").into_iter().filter(|path| group(path) == name);
+        let source = |path: &str| {
+            let files = [folder.join("assets").join(path), folder.join(path)];
+            files.iter().find_map(|file| std::fs::read(file).ok())
+        };
+        paths.map(|path| source(&path).or_else(|| assets.blob(&path).map(String::into_bytes))).collect()
     };
     let name = group(file);
-    let old = names_of(&name).map(|name| blobs(below, name)).find(|old| !old.is_empty())?;
-    Some(old == blobs(own, &name))
+    let old = names_of(&name).map(|name| all(below, name)).find(|old| !old.is_empty())?;
+    Some(old == all(own, &name))
 }
 
 /// `sounds/tap.wav` for `sounds/tap-2.wav`, and any other path as it is.

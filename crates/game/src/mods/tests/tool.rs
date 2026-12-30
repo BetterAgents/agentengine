@@ -156,10 +156,8 @@ fn check_does_not_call_good_what_nobody_has_seen() -> Result<()> {
     write(&folder, "scenes/cave.add.toml", "entities.bat.ink.amount = 2");
     let says = check(root);
     assert!(unsure(&says).contains("so nobody saw how it does: scenes/cave.toml"), "{says}");
-    // This game always begins in the same scene.
     let says = try_check::<Sample>(root, json!("cave"))?;
-    assert_eq!(says["scene"], json!(null));
-    assert!(unsure(&says).contains("so nobody saw how it does: scenes/cave.toml"), "{says}");
+    assert_eq!((&says["scene"], &says["good"]), (&"cave".into(), &true.into()), "{says}");
     let none = ask(root, None, json!({"do": "check", "name": "one"})).unwrap_err();
     assert!(none.fix.contains("--ticks 600"), "{none}");
     Ok(())
@@ -261,11 +259,16 @@ fn a_game_that_breaks_only_with_the_mod_is_never_good() -> Result<()> {
 
     let root = tempdir()?;
     let root = root.path();
-    stock(root);
+    write(root, "tune.toml", "rate = 2\nextra = 5");
+    write(root, "assets/words.txt", "ready");
     let folder = install(root, "one", "");
     let check = || try_check::<Bridge>(root, json!(null));
     write(&folder, "tune.add.toml", "rate = 12");
     assert_eq!(check()?["good"], true);
+    // This game does not begin where it is asked to.
+    write(root, "assets/scenes/cave.toml", "entities.bat.at = [0, 0]");
+    let elsewhere = try_check::<Bridge>(root, json!("cave")).unwrap_err().to_string();
+    assert!(elsewhere.contains("did not load the scene file `cave`"), "{elsewhere}");
     write(&folder, "tune.add.toml", "rate = 13");
     let says = check()?;
     let broken = texts(&says["faults"]);
