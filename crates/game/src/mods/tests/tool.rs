@@ -8,7 +8,18 @@ fn ask(root: &Path, home: Option<&Path>, asked: Value) -> Result<Value> {
 
 /// What the game finds out about the mod `one`, after 60 ticks.
 fn check(root: &Path) -> Value {
-    ask(root, None, json!({"do": "check", "name": "one", "ticks": 60})).unwrap()
+    try_check::<Sample>(root, json!(null)).unwrap()
+}
+
+fn try_check<G: Game>(root: &Path, scene: Value) -> Result<Value> {
+    let asked = json!({"do": "check", "name": "one", "ticks": 60, "scene": scene});
+    told::<G>(&asked.to_string(), root, || Ok(None))
+}
+
+/// Why it does not know whether the mod is good.
+fn unsure(says: &Value) -> String {
+    assert_eq!((&says["good"], &says["faults"]), (&false.into(), &json!([])), "{says}");
+    says["unsure"].to_string()
 }
 
 /// The files of a mod with what they do.
@@ -54,10 +65,15 @@ fn check_tells_what_each_file_does_and_what_goes_wrong_only_with_the_mod() -> Re
     let root = tempdir()?;
     let root = root.path();
     stock(root);
-    // A mistake of the game itself is nothing that the mod can repair.
-    write(root, "assets/prefabs/own.toml", "inq.amount = 1");
     let folder = install(root, "one", "");
+    // A mistake of the game itself is nothing that the mod can repair, also if it keeps each mod out.
+    write(root, "assets/prefabs/own.toml", "inq.amount = 1");
+    let fault = try_check::<Sample>(root, json!(null)).unwrap_err();
+    assert!(fault.cause.contains("also without `one`, and starts with no mod until"), "{fault}");
+    assert!(fault.file.contains("own.toml"), "{fault}");
+    write(root, "assets/prefabs/own.toml", "ink.amount = 1\nsound = { file = 'nohting' }");
     let says = check(root);
+    assert!(unsure(&says).contains("it changes nothing in the game"), "{says}");
     assert_eq!((&says["good"], files(&says).len(), texts(&says["faults"]).len()), (&false.into(), 0, 0), "{says}");
 
     write(&folder, "words.txt", "stock");
@@ -67,7 +83,8 @@ fn check_tells_what_each_file_does_and_what_goes_wrong_only_with_the_mod() -> Re
     let same = "changes nothing, because all of it was so before";
     let unused = "is named in no file, so maybe nobody uses it";
     let all = [("prefabs/flea.toml", unused), ("values.add.toml", same), ("words.txt", same)];
-    assert_eq!((files(&says), &says["good"]), (all.into(), &false.into()));
+    assert_eq!(files(&says), all);
+    assert!(unsure(&says).contains("it has only new files"), "{says}");
 
     write(&folder, "values.add.toml", "power = 2");
     write(&folder, "words.txt", "mine");
@@ -101,11 +118,121 @@ fn check_tells_what_each_file_does_and_what_goes_wrong_only_with_the_mod() -> Re
     // What it needs is on too, and then only what the mod itself adds is told.
     fs::remove_file(folder.join("scenes/main.add.toml"))?;
     write(&folder, "mod.toml", declaration("one", "after = ['two']"));
-    let missing = ask(root, None, json!({"do": "check", "name": "one"})).unwrap_err();
+    let missing = try_check::<Sample>(root, json!(null)).unwrap_err();
     assert!(missing.cause.contains("`two`") && missing.fix.contains("`after`"), "{missing}");
     write(&install(root, "two", ""), "words.txt", "mine");
     let says = check(root);
     assert!(files(&says).contains(&("words.txt", same)), "{says}");
+    Ok(())
+}
+
+#[test]
+fn check_does_not_call_good_what_nobody_has_seen() -> Result<()> {
+    let root = tempdir()?;
+    let root = root.path();
+    stock(root);
+    write(root, "assets/scenes/cave.toml", "entities.bat.ink.amount = 1");
+    // The text of a comment or a part of a word is no name.
+    write(root, "assets/scenes/hall.toml", "[entities.multiple]    # tap\nink.amount = 1");
+    let noise = |level| crate::sound::wav(8000, &[level; 64]);
+    write(root, "assets/sounds/hit.wav", noise(1));
+    let folder = install(root, "one", "");
+    write(&folder, "sounds/hit.wav", noise(1));
+    write(&folder, "sounds/tap.wav", noise(2));
+    let same = "changes nothing, because all of it was so before";
+    let says = check(root);
+    let sounds = [("sounds/hit.wav", same), ("sounds/tap.wav", "is named in no file, so maybe nobody uses it")];
+    assert_eq!(files(&says), sounds);
+    assert!(unsure(&says).contains("only new files"), "{says}");
+    // Whoever asks for `hit` gets the one that lies deeper too.
+    fs::remove_dir_all(folder.join("sounds"))?;
+    write(&folder, "more/sounds/hit.wav", noise(3));
+    let says = check(root);
+    assert_eq!(
+        (files(&says), &says["good"]),
+        (vec![("more/sounds/hit.wav", "replaces the one of the game")], &true.into())
+    );
+
+    write(&folder, "scenes/cave.add.toml", "entities.bat.ink.amount = 2");
+    let says = check(root);
+    assert!(unsure(&says).contains("so nobody saw how it does: scenes/cave.toml"), "{says}");
+    // This game always begins in the same scene.
+    let says = try_check::<Sample>(root, json!("cave"))?;
+    assert_eq!(says["scene"], json!(null));
+    assert!(unsure(&says).contains("so nobody saw how it does: scenes/cave.toml"), "{says}");
+    let none = ask(root, None, json!({"do": "check", "name": "one"})).unwrap_err();
+    assert!(none.fix.contains("--ticks 600"), "{none}");
+    Ok(())
+}
+
+#[cfg(feature = "physics-flat")]
+#[test]
+fn check_hears_what_only_a_played_game_tells_and_whether_it_was_played_to_the_end() -> Result<()> {
+    use crate::physics::Physics2;
+
+    /// In tick 10 it does what `words.txt` says.
+    #[derive(Clone, Reflect)]
+    struct Room {
+        world: World,
+        physics: Physics2,
+        words: String,
+    }
+    impl Game for Room {
+        const NAME: &str = "sample";
+        type Command = ();
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            let world = start.load(start.scene.clone().as_deref().unwrap_or("main"))?;
+            Ok(Self { world, physics: Physics2::new(), words: start.read("assets/words.txt")? })
+        }
+        fn step(&mut self, step: &mut Step<()>) {
+            step.physics2(&mut self.world, &mut self.physics);
+            match self.words.as_str() {
+                "panic" if step.tick.0 == 10 => panic!("the roof falls"),
+                "quit" if step.tick.0 == 10 => step.quit(),
+                _ => {}
+            }
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.world)
+        }
+    }
+
+    let root = tempdir()?;
+    let root = root.path();
+    let hero = "[entities.hero]\nat = [0, 0]\ncharacter2 = {}\ncollider2.shape.box.size = [1, 1]";
+    write(root, "assets/scenes/main.toml", hero);
+    write(root, "assets/scenes/cave.toml", hero);
+    write(root, "assets/words.txt", "stay");
+    let folder = install(root, "one", "");
+    let check = |scene: Value| try_check::<Room>(root, scene);
+    write(&folder, "scenes/cave.add.toml", "entities.hero.body2 = {}");
+    let says = check(json!(null))?;
+    assert!(unsure(&says).contains("scenes/cave.toml") && says["unsure"].to_string().contains("--scene"), "{says}");
+    let says = check(json!("cave"))?;
+    assert!(texts(&says["faults"]).iter().any(|text| text.contains("it has a character and a body")), "{says}");
+    assert_eq!((&says["good"], &says["ticks"]), (&false.into(), &60.into()), "{says}");
+    write(&folder, "scenes/cave.add.toml", "entities.hero.at = [1, 0]");
+    assert_eq!(check(json!("cave"))?["good"], true);
+
+    // Only the mod ends it, and then the game does so itself.
+    write(&folder, "words.txt", "panic");
+    let says = check(json!("cave"))?;
+    assert!(texts(&says["faults"])[0].contains("the roof falls"), "{says}");
+    assert_eq!(says["good"], false);
+    write(&folder, "words.txt", "quit");
+    assert!(unsure(&check(json!("cave"))?).contains("in tick 10 of 60"));
+    write(root, "assets/words.txt", "quit");
+    fs::remove_file(folder.join("words.txt"))?;
+    assert!(unsure(&check(json!("cave"))?).contains("--ticks 10"));
+    write(root, "assets/words.txt", "panic");
+    let fault = check(json!("cave")).unwrap_err();
+    assert!(fault.cause.contains("also without `one`") && fault.cause.contains("the roof falls"), "{fault}");
     Ok(())
 }
 

@@ -3,6 +3,7 @@
 use super::{MAGIC, Place, Store, hash, lock, manifest_text};
 use crate::figure::{Interpolation, Path as Property};
 use crate::{Asset, Assets, Codec, Echo, Entry, Kind, Manifest, Model, Numbers, Sound, Texture, blob};
+pub use agentengine_core::portable::hidden;
 use agentengine_core::{Fault, Result, portable};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -283,17 +284,6 @@ fn read_pack(bytes: Vec<u8>, allowance: &mut usize) -> Result<Assets> {
     }
     *allowance -= budget - left;
     Ok(Assets::new(Path::new(""), Store::new(manifest, Place::Mod(bytes, ranges))))
-}
-
-/// Whether a reader cannot see this character, or it changes how those around it are shown: control characters, marks
-/// without a width or for the direction, and letters that are drawn as nothing.
-pub fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Words of a stranger without their [`hidden`] characters, for a page or a fault. Lines stay lines.

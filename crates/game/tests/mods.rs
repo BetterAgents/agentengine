@@ -217,6 +217,15 @@ mod tool {
         std::fs::remove_file(&file)?;
         assert_eq!(pack("up", "")?["digest"], says["digest"]);
         assert_eq!(std::fs::read(&file)?, first);
+        // Never over something of somebody else.
+        for (name, wrong) in [("up.txt", "ends in .mod"), ("mine.mod", "something else than a pack")] {
+            let other = root.path().join(name);
+            std::fs::write(&other, "mine")?;
+            let asked = json!({"do": "pack", "folder": folder, "file": other}).to_string();
+            let refused = told::<Mill>(&asked, root.path(), || Ok(None)).unwrap_err();
+            assert!(refused.cause.contains(wrong), "{refused}");
+            assert_eq!(std::fs::read(&other)?, b"mine");
+        }
         let near = told::<Mill>(r#"{"do": "pack", "folder": "up", "file": "up.mod"}"#, root.path(), || Ok(None));
         assert!(near.is_err_and(|fault| fault.fix.contains("whole path")));
         Ok(())

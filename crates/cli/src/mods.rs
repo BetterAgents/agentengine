@@ -96,7 +96,8 @@ impl Game {
             Runs::Installed(program) => program,
             Runs::Built(built) => {
                 let (status, out, errors) = suite::program(context, built, &args, what)?;
-                return heard(status.code(), &out, errors.trim())?.ok_or_else(|| suite::ended(status, errors.trim()));
+                let reason = said(errors.trim());
+                return heard(status.code(), &out, &reason)?.ok_or_else(|| suite::ended(status, &reason));
             }
         };
         // This can be any program at all.
@@ -144,11 +145,7 @@ fn heard(code: Option<i32>, out: &str, reason: &str) -> Result<Option<Value>> {
 
 /// A text of somebody else in one line, without characters that nobody sees or that turn the others round.
 fn plain(text: &str) -> String {
-    let odd = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
-    };
-    text.replace(odd, " ")
+    text.replace(portable::hidden, " ")
 }
 
 fn said(text: &str) -> String {
@@ -293,6 +290,7 @@ fn list(context: &mut Context, args: &mut Args) -> Result<()> {
     let is_broken = |one: &Value| one["on"] == true && !one["fault"].is_null();
     let is_good = all(&says, "faults").next().is_none() && !all(&says, "mods").any(is_broken);
     if !is_good {
+        lines.push("the game starts without any mod until this is repaired".into());
         lines.push("next: repair that or switch the mod off in the game, and then again: agentengine mod list".into());
     }
     context.answer(lines, &says, "`--all` shows all");
@@ -329,6 +327,10 @@ fn check(context: &mut Context, args: &mut Args) -> Result<()> {
         }
     }
     lines.extend(all(&says, "files").map(changed));
+    for one in all(&says, "unsure") {
+        lines.push(format!("not known: {}", text(&one["cause"])));
+        lines.push(format!("  fix: {}", text(&one["fix"])));
+    }
     let is_good = says["good"] == true;
     lines.push(if is_good {
         format!("next: switch {name} on in the game to see it, or: agentengine mod pack {name}    (for players)")
@@ -336,8 +338,8 @@ fn check(context: &mut Context, args: &mut Args) -> Result<()> {
         format!("next: repair that, and then again: agentengine mod check {name}")
     } else {
         format!(
-            "next: it changes nothing in the game. Give a file in mods/{name} the path that it has below assets in the \
-             game, or name it in another file of the mod"
+            "next: nobody knows yet whether {name} is good. Do what stands there, and then again: agentengine mod check \
+             {name}"
         )
     });
     context.answer(lines, &says, "`--all` shows all");

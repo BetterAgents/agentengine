@@ -136,8 +136,11 @@ agentengine mod check glow
 ```
 
 The game is built and plays 600 ticks without a window, once with the mod and once without it. You hear what each file
-does, and each fault that comes with the mod, with the file, the line and what to do. The exit code is 0 only if a file
-does something and nothing is wrong. After an edit, check again.
+does, and each fault that comes with the mod, with the file, the line and what to do. After an edit, check again.
+
+The exit code is 0 only if nothing is wrong and `check` has seen it: a file of the game is another one now, the game was
+played to the end, and each scene and prefab of the mod was in it. Otherwise it says what it does not know. For a mod
+with another scene, `agentengine mod check glow --scene cave` begins there.
 
 **6. Look at it.** Start the game with `cargo run`, open the menu with Escape, switch `glow` on, quit and start again.
 Now the figure has another color and the coins are large. While the game runs, edit a file of the mod: the game checks

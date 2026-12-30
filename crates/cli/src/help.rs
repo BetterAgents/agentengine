@@ -224,7 +224,8 @@ mod pack NAME [--out FOLDER]    make the one file that players get: .x/mods/NAME
   check plays without a window, once with the mod and once without it, and tells only the faults that come with
   the mod, each with its file and fix. On are NAME and the mods in its `after`. It also tells what each file does,
   which ones change nothing or are named nowhere, and which surfaces have no room in the game. Exit code 0 only if
-  a file does something and nothing is wrong.
+  nothing is wrong and it has seen that: the mod changes the game, which was played to the end, and each scene and
+  prefab of the mod was in it. Otherwise it says what it does not know. --scene begins in another scene.
   list is about the player of a window of `cargo run`, and with --program about the one of the installed game. It
   has exit code 1 for a broken mod that is on, and not for one that is off.
   pack makes the same bytes each time, and refuses a mod that is not for this game. It names the files in it, and

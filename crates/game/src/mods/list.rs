@@ -6,7 +6,7 @@ use crate::crash::guard;
 use crate::library::Library;
 use crate::session::Session;
 use crate::{Game, Settings};
-use agentengine_assets::{Assets, Kind, Text};
+use agentengine_assets::{Assets, Kind, Text, names_of};
 use agentengine_core::{Fault, Reload, Result};
 use agentengine_reflect::{Value, json};
 use agentengine_scene::Overlay;
@@ -73,11 +73,11 @@ pub(super) fn note(fault: &Fault) -> Value {
 }
 
 /// What a file of a mod does to the game, in the words that go behind its name.
-const REPLACES: &str = "replaces the one of the game";
-const ADDS: &str = "adds to the one of the game";
+pub(super) const REPLACES: &str = "replaces the one of the game";
+pub(super) const ADDS: &str = "adds to the one of the game";
 const NAMED: &str = "is new, and another file names it";
 pub(super) const SAME: &str = "changes nothing, because all of it was so before";
-pub(super) const UNUSED: &str = "is named in no file, so maybe nobody uses it";
+const UNUSED: &str = "is named in no file, so maybe nobody uses it";
 
 pub(super) fn told(files: &[(String, &str)]) -> Value {
     files.iter().map(|(file, how)| json!({"file": file, "how": how})).collect()
@@ -99,28 +99,41 @@ impl Layers {
             for (at, (_, source, _)) in texts.iter().enumerate().filter(|(_, (own, ..))| own == name) {
                 let how = match base {
                     _ if merged(at) == merged(at + 1) => SAME,
+                    // Only mods have it, so nobody knows whether it is used.
+                    None => self.named(key),
                     _ if source != key => ADDS,
                     Some(_) => REPLACES,
-                    None => self.named(key),
                 };
                 all.push((source.clone(), how));
             }
         }
         let functions = library.stock_functions();
-        for layer in self.layers.iter().filter(|layer| layer.active.manifest.name == name) {
+        for (at, layer) in self.layers.iter().enumerate().filter(|(_, layer)| layer.active.manifest.name == name) {
             for path in layer.assets.list(Kind::Text, "").into_iter().filter(|path| is_surface(path)) {
-                let is_stock = Assets::surface_name(&path).is_some_and(|name| functions.get(name).is_some());
-                all.push((path.clone(), if is_stock { REPLACES } else { self.named(&path) }));
+                let function = Assets::surface_name(&path);
+                let own = layer.functions.iter().find(|own| Some(own.name()) == function);
+                let how = match function.and_then(|name| functions.get(name)) {
+                    Some(old) if own.is_some_and(|own| own.text() == old.text()) => SAME,
+                    Some(_) => REPLACES,
+                    None => self.named(&path),
+                };
+                all.push((path, how));
             }
             for kind in FILES {
                 for file in layer.assets.list(kind, "") {
-                    let is_stock = stock.as_ref().is_some_and(|stock| !stock.named(kind, &file).is_empty());
+                    let mut below = self.layers[..at].iter().rev().map(|layer| &layer.assets).chain(&stock);
                     // The engine makes some sounds itself, until there is a file.
                     let is_made = || {
-                        let made = crate::sound::SOUNDS.iter().chain(&crate::sound::LOOPS);
-                        kind == Kind::Sound && made.into_iter().any(|(name, _)| *name == stem(&file))
+                        let mut made = crate::sound::SOUNDS.iter().chain(&crate::sound::LOOPS);
+                        kind == Kind::Sound
+                            && made.any(|(name, _)| names_of(&without_take(&file)).any(|own| own == *name))
                     };
-                    let how = if is_stock || is_made() { REPLACES } else { self.named(&file) };
+                    let how = match below.find_map(|assets| is_same(assets, &layer.assets, kind, &file)) {
+                        Some(true) => SAME,
+                        Some(false) => REPLACES,
+                        None if is_made() => REPLACES,
+                        None => self.named(&file),
+                    };
                     all.push((file, how));
                 }
             }
@@ -148,17 +161,47 @@ impl Layers {
         Some(if key.ends_with(".toml") { text.parse().map_err(|_| text) } else { Err(text) })
     }
 
+    /// Whether a value in another text is the name of this file, as scenes and materials name one.
     fn named(&self, file: &str) -> &'static str {
-        let name = stem(file);
+        let path = without_take(file);
         let own = self.documents.iter().flat_map(|(key, texts)| texts.iter().map(move |(_, _, text)| (key, &text.0)));
-        let mut others = self.all_texts().chain(own).filter(|(path, _)| *path != file);
-        if others.any(|(_, text)| text.contains(name)) { NAMED } else { UNUSED }
+        let mut others = self.all_texts().chain(own).filter(|(other, _)| *other != file);
+        let is_name = |value: &str| names_of(&path).any(|name| name == value);
+        let names_it =
+            |text: &str| text.parse::<toml::Table>().is_ok_and(|text| text.values().any(|one| any(one, &is_name)));
+        if others.any(|(_, text)| names_it(text)) { NAMED } else { UNUSED }
     }
 }
 
-/// A file goes by its name without folder, ending and the number of a variant.
-fn stem(file: &str) -> &str {
-    let name = file.rsplit('/').next().unwrap_or(file);
-    let name = name.split_once('.').map_or(name, |(name, _)| name);
-    name.rsplit_once('-').filter(|(_, take)| take.parse::<u32>().is_ok()).map_or(name, |(name, _)| name)
+/// Whether one of the texts in it is so. A part behind `#` is no part of a name.
+fn any(value: &toml::Value, is_so: &dyn Fn(&str) -> bool) -> bool {
+    match value {
+        toml::Value::String(text) => is_so(text.split('#').next().unwrap_or_default()),
+        toml::Value::Array(all) => all.iter().any(|one| any(one, is_so)),
+        toml::Value::Table(all) => all.values().any(|one| any(one, is_so)),
+        _ => false,
+    }
+}
+
+/// Whether the file of a mod is the same as the one that it hides, if there is one: its path is the end of the new path,
+/// so that nobody can ask for it any more. Of a sound all takes go together.
+fn is_same(below: &Assets, own: &Assets, kind: Kind, file: &str) -> Option<bool> {
+    let group = |path: &str| if kind == Kind::Sound { without_take(path) } else { path.to_owned() };
+    let blobs = |assets: &Assets, name: &str| -> Vec<_> {
+        let all = assets.list(kind, "").into_iter().filter(|path| group(path) == name);
+        all.map(|path| assets.blob(&path)).collect()
+    };
+    let name = group(file);
+    let old = names_of(&name).map(|name| blobs(below, name)).find(|old| !old.is_empty())?;
+    Some(old == blobs(own, &name))
+}
+
+/// `sounds/tap.wav` for `sounds/tap-2.wav`, and any other path as it is.
+fn without_take(path: &str) -> String {
+    let short = || {
+        let (stem, ending) = path.rsplit_once('.')?;
+        let (name, take) = stem.rsplit_once('-')?;
+        take.parse::<u32>().ok().map(|_| format!("{name}.{ending}"))
+    };
+    short().unwrap_or_else(|| path.to_owned())
 }

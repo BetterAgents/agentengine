@@ -59,6 +59,23 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     done.map_err(|e| named(e.into(), path))
 }
 
+/// Whether a pack may be written there: over nothing but another pack.
+pub(super) fn has_room(path: &Path) -> Result<()> {
+    if path.extension() != Some("mod".as_ref()) {
+        return Err(named(bad("the file of a pack ends in .mod"), path));
+    }
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let mut head = [0; MAGIC.len()];
+    if plain(path)?.is_file() && File::open(path)?.read_exact(&mut head).is_ok() && head == *MAGIC {
+        return Ok(());
+    }
+    Err(Fault::new("something else than a pack is there already")
+        .at(path.display().to_string(), 0)
+        .fix("name another file"))
+}
+
 fn lengths(head: &[u8], total: u64) -> Result<[usize; 2]> {
     let wrong = || bad("invalid AMOD1 header or section lengths");
     let fields = head.strip_prefix(MAGIC).and_then(|rest| rest.first_chunk::<8>()).ok_or_else(wrong)?;

@@ -1,4 +1,5 @@
-//! Names of files that every system can have, so that what somebody packs here also opens elsewhere.
+//! Names of files that every system can have, so that what somebody packs here also opens elsewhere, and that a reader
+//! can see.
 use crate::{Fault, Result};
 
 /// What is wrong with the name of a file or folder, if anything.
@@ -31,6 +32,17 @@ pub fn mod_name(name: &str) -> Result<()> {
     let why = unfit(name).map(|why| format!(": it {why}")).unwrap_or_default();
     Err(Fault::new(format!("invalid mod name `{}`{why}", short.escape_debug()))
         .fix("use 1 to 64 ASCII letters, digits, '-' and '_', starting with a letter or digit"))
+}
+
+/// Whether a reader cannot see this character, or it changes how those around it are shown: control characters, marks
+/// without a width or for the direction, and letters that are drawn as nothing.
+pub fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+            | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 #[test]

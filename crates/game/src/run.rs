@@ -149,10 +149,9 @@ fn start<G: Game>(
     #[cfg(feature = "mods")]
     if let Some(asked) = &args.mods {
         // Of the installed game it is the folder of the player, and of this one that of a window of `cargo run`.
-        let home = || match &args.player {
-            Some(file) => Ok(std::path::absolute(file)?.parent().map(Path::to_owned)),
-            None if cfg!(feature = "packaged") => GameFolders { name: G::NAME, old: None }.place(),
-            None => Ok(Some(args.folder().join(".x/saves"))),
+        let home = || match cfg!(feature = "packaged") {
+            true => GameFolders { name: G::NAME, old: None }.place(),
+            false => Ok(Some(args.folder().join(".x/saves"))),
         };
         println!("{}", crate::mods::told::<G>(asked, &args.folder(), home)?);
         return Ok(true);

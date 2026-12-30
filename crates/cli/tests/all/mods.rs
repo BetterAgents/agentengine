@@ -100,6 +100,10 @@ fn a_new_mod_has_a_file_that_changes_something_and_says_what_is_next() {
 
     project.write("answer", "this game takes no mods (fix: set it)");
     says(&project.bad(1, &["mod", "new", "more"]), &["this game takes no mods", "fix: set it"]);
+    project.write("answer", "a \u{1b}[2Jfault\nand more");
+    let said = project.bad(1, &["mod", "list"]);
+    says(&said, &["fault", "and more"]);
+    assert!(!said.contains('\u{1b}'), "{said}");
     project.write("answer", "{\"format\": 2}");
     says(&project.bad(1, &["mod", "list"]), &["does not know", "same version as the game"]);
 }
@@ -217,9 +221,11 @@ fn check_tells_what_the_game_found_and_what_is_next() {
     let said = project.bad(1, &["mod", "check", "dim"]);
     says(&said, &["fault in tick 7: mods/dim/prefabs/fly.toml:3: ", "there is no `helth`", "next: repair that"]);
     assert!(!said.contains('\u{1b}'), "{said}");
-    (bad["faults"], bad["files"]) = (json!([]), json!([]));
+    bad["faults"] = json!([]);
+    bad["unsure"] = json!([{"cause": "nobody saw scenes/cave.toml", "fix": "`--scene NAME` begins there"}]);
     answer(&project, bad);
-    says(&project.bad(1, &["mod", "check", "dim"]), &["it changes nothing in the game", "below assets in the game"]);
+    let said = project.bad(1, &["mod", "check", "dim"]);
+    says(&said, &["not known: nobody saw scenes/cave.toml", "fix: `--scene NAME`", "next: nobody knows yet whether"]);
     says(&project.bad(1, &["mod", "check", "dmi"]), &["there is no mod `dmi`", "did you mean `dim`?"]);
 }
 
@@ -245,7 +251,10 @@ fn list_tells_the_order_and_who_wins() {
     says(&project.good(&["mod", "list"]), &["none is on. The player switches them on"]);
     bad["on"] = true.into();
     answer(&project, json!({"mods": [bad]}));
-    says(&project.bad(1, &["mod", "list"]), &["1. bad", "versoin", "next: repair that or switch"]);
+    says(
+        &project.bad(1, &["mod", "list"]),
+        &["1. bad", "versoin", "the game starts without any mod until", "next: repair that or switch"],
+    );
     answer(&project, json!({"mods": []}));
     says(&project.good(&["mod", "list"]), &["there are no mods here", "`agentengine mod new NAME` begins one"]);
 }

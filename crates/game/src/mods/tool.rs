@@ -64,6 +64,7 @@ fn packed(asked: &Value, game: &str, allowed: Mods, home: Option<PathBuf>) -> Re
         path.ok_or_else(|| Fault::new(format!("`pack` needs `{key}`")).fix("give the whole path"))
     };
     let (folder, file) = (path("folder")?, path("file")?);
+    package::has_room(&file)?;
     let text = package::read_file(&folder.join("mod.toml"), package::MANIFEST)?;
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
     if let Err(fault) = taken(&name, &String::from_utf8_lossy(&text), game, allowed) {
