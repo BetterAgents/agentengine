@@ -83,6 +83,11 @@ pub fn doctor(context: &mut Context) -> Result<()> {
     let mut checks: Vec<Check> = [rust, tools, graphics, space].concat();
     checks.push(project(context));
     checks.extend(library(context));
+    #[cfg(target_os = "macos")]
+    {
+        let shaders = games::roots(&context.folder).into_iter().filter_map(|root| crate::launch::identity::told(&root));
+        checks.extend(shaders.map(|found| check("shaders", found, "")));
+    }
     if let Some((found, fix)) = setup::state(&context.folder) {
         checks.push(check("mcp", found, fix));
     }

@@ -67,14 +67,20 @@ fn looks_like_one(text: &str) -> bool {
     !is_whole && text.split("fn surface").skip(1).any(|rest| !longer(rest))
 }
 
-/// All that are in the folder.
-#[derive(Default)]
+/// All that are in the folder, and those of the mods.
+#[derive(Clone, Default)]
 pub(crate) struct Functions {
     /// Those that the renderer gets. After a mistake in its file one is as it was before.
     all: Vec<Function>,
     /// By the name of the file, and whether it looks like a function. What a shader of the project includes does not, and
     /// only a material that names it makes that a mistake.
     faults: BTreeMap<String, (Fault, bool)>,
+    /// What a mod brings and this game cannot use.
+    #[cfg(feature = "mods")]
+    pub refused: Vec<Fault>,
+    /// What is off because there is no room, by the mod.
+    #[cfg(feature = "mods")]
+    pub full: BTreeMap<String, Fault>,
 }
 impl Functions {
     pub fn read(root: &Path, before: Option<&Self>) -> Self {
@@ -87,7 +93,6 @@ impl Functions {
         let lines = files.iter().filter_map(|(text, _)| text.as_ref().ok()).flat_map(|text| text.lines());
         let included: BTreeSet<_> =
             lines.filter_map(|line| Path::new(agentengine_gpu::included_shader(line)?).file_name()).collect();
-        // Those of mods come behind these, in the order of the mods.
         for (text, path) in &files {
             let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
             let file = format!("{FOLDER}/{name}.wgsl");
@@ -107,6 +112,79 @@ impl Functions {
             }
         }
         found
+    }
+    /// With those of the mods, in the order of the mods. One takes the place of another with its name, and all others come
+    /// behind. What finds no room there is off alone: how many there are is no mistake of its mod.
+    #[cfg(feature = "mods")]
+    pub fn with<'a>(&self, root: &Path, mods: impl Iterator<Item = (&'a str, &'a [Function])>) -> Self {
+        let (mut new, of_the_game) = (self.clone(), self.all.len());
+        // Whose each one is.
+        let mut owners = vec![""; of_the_game];
+        for (owner, function) in mods.flat_map(|(owner, all)| all.iter().map(move |one| (owner, one))) {
+            let name = function.name();
+            let at = new.all.iter().position(|known| known.name() == name);
+            let before = at.map(|at| (owners[at], &new.all[at]));
+            if let Err(fault) = self.accepts(root, function, before) {
+                // A clash can be found in the file of the game.
+                let line = if ["", function.file()].contains(&&*fault.file) { fault.line } else { 0 };
+                let cause = agentengine_assets::shown(&fault.cause);
+                let fault = Fault { cause, ..fault }.at(format!("mods/{owner}/{}", function.file()), line);
+                new.refused.push(fault.clone());
+                new.faults.insert(name.into(), (fault, true));
+                continue;
+            }
+            new.faults.remove(name);
+            if let Some(at) = at {
+                (new.all[at], owners[at]) = (function.clone(), owner);
+            } else {
+                new.all.push(function.clone());
+                owners.push(owner);
+            }
+        }
+        let room = new.all.len().min(render::FUNCTIONS);
+        let late = new.all.split_off(room);
+        let mut off = BTreeMap::<&str, Vec<&Function>>::new();
+        for (owner, function) in owners.split_off(room).into_iter().zip(&late) {
+            off.entry(owner).or_default().push(function);
+        }
+        let mut taken = BTreeMap::<&str, usize>::new();
+        for &owner in &owners[of_the_game..] {
+            *taken.entry(owner).or_default() += 1;
+        }
+        for (owner, own) in off {
+            let fault = no_room(owner, &own, &taken);
+            for function in own {
+                new.faults.insert(function.name().into(), (fault.clone(), false));
+            }
+            new.full.insert(owner.into(), fault);
+        }
+        new
+    }
+    /// Whether one of a mod can stand beside the shaders of the game, and for the one `before` it, if there is one. That
+    /// comes with its mod, or with an empty name if it is of the game.
+    #[cfg(feature = "mods")]
+    fn accepts(&self, root: &Path, new: &Function, before: Option<(&str, &Function)>) -> Result<(), Fault> {
+        let name = new.name();
+        if self.faults.get(name).is_some_and(|(_, is_function)| !is_function) {
+            return Err(Fault::new(format!("the game has another kind of shader in {FOLDER}/{name}.wgsl"))
+                .fix("give the file another name, and change what names it"));
+        }
+        let has = |number: &str| new.numbers().iter().any(|(own, _)| own == number);
+        // Whatever names the one before can set them.
+        if let Some((owner, before)) = before
+            && let Some((number, usual)) = before.numbers().iter().find(|(number, _)| !has(number))
+        {
+            let (whose, or) = match owner {
+                "" => ("the game".to_owned(), ""),
+                _ => (format!("`{owner}`"), ", or switch off one of the two mods"),
+            };
+            return Err(Fault::new(format!("`{name}` of {whose} has the number `{number}`, this one has not"))
+                .at("", 1)
+                .fix(format!("add `{number}={usual}` to its first line, `//! numbers ..`{or}")));
+        }
+        let folder = root.join(FOLDER);
+        // Otherwise it goes together with those of the engine, as it did when it was read.
+        if folder.join("include").is_dir() { new.fits(&folder) } else { Ok(()) }
     }
     pub fn all(&self) -> &[Function] {
         &self.all
@@ -133,6 +211,29 @@ impl Functions {
         };
         Some(Fault::new(format!("there is no shader `{name}`")).fix(fix))
     }
+}
+
+/// For the player too, who cannot change the mod. `taken` says how many places each mod has.
+#[cfg(feature = "mods")]
+fn no_room(owner: &str, off: &[&Function], taken: &BTreeMap<&str, usize>) -> Fault {
+    let names: Vec<_> = off.iter().map(|function| format!("`{}`", function.name())).collect();
+    let (surfaces, show) = if off.len() == 1 { ("surface", "it shows") } else { ("surfaces", "they show") };
+    let others: Vec<_> = taken
+        .iter()
+        .filter(|(other, _)| **other != owner)
+        .map(|(other, count)| format!("`{other}` has {count}"))
+        .collect();
+    let fix = match others.is_empty() {
+        true => "nothing has to be done, the rest of the mod works".to_owned(),
+        false => format!("switch off a mod with surfaces: {}", others.join(", ")),
+    };
+    Fault::new(format!(
+        "warning: `{owner}` has no room for its {surfaces} {}, so {show} a plain color. A game has {} with its mods",
+        names.join(", "),
+        render::FUNCTIONS
+    ))
+    .at(format!("mods/{owner}/{}", off[0].file()), 0)
+    .fix(fix)
 }
 
 /// The first field that a surface function cannot go together with.

@@ -32,8 +32,9 @@ know this crate.
   any change of the engine, its features, the profile, the flags or the compiler, also for one private field.
 - `same` comes before anything else of the engine. For a game without that line `agentengine` builds one file.
 - `same` is compiled into the program at every level of optimization, and the name of what it asks for never changes.
-- `.x/bin/TIME-SIZE` of a game holds one library (150 MB, a clone at first) and the programs built with it. It goes with
-  the last of them, so there are at most three beside those in use. A program is never put beside another library.
+- `.x/bin/TIME-SIZE` of a game holds one library (150 MB, a clone at first). Each build that uses it has it beside its
+  program as another name of the same file, because macOS checks a copy again. It goes with the last of them, so there
+  are at most three beside those in use. A program is never put beside another library.
 - No file holds the path of the library. The program looks beside itself, so a copied folder uses its own.
 - The features come from the game: cargo builds `agentengine-game` once, for the game and for this crate.
 - On Linux and Windows the crate is empty. Windows allows 65,535 exported names, and the engine has 170,000.

@@ -118,6 +118,8 @@ pub(super) struct Set {
 }
 
 impl Set {
+    /// What the room can see. The name of a capture leaves out what moves, so the capture must too, or it would keep the
+    /// place that this had in the first picture. With `Rays::probes` the layers hold such things.
     pub fn batch(scene: &Scene, view: &crate::View, eye: V3) -> Batch {
         let shot = crate::View {
             camera: Pose { origin: eye, ..Default::default() },
@@ -125,7 +127,9 @@ impl Set {
             environment: view.environment.clone(),
             ..Default::default()
         };
-        Batch::new(scene, &shot, &Default::default(), Default::default(), None)
+        let mut batch = Batch::new(scene, &shot, &Default::default(), Default::default(), None);
+        batch.instances.retain(|one| !scene.probe_mover(one.id));
+        batch
     }
 
     pub fn new(

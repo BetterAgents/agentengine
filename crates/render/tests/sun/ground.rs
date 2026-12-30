@@ -154,6 +154,46 @@ fn no_light_comes_under_a_wall() -> Result<()> {
 }
 
 #[test]
+fn a_lit_wall_stays_lit_down_to_its_foot() -> Result<()> {
+    for soft in [false, true] {
+        let mut stage = Stage::new(soft, 2048)?;
+        for (high, from, skew) in [5., 10., 20.].into_iter().flat_map(|high| {
+            [6., 30.].into_iter().flat_map(move |from| [0., 0.35, 0.78].map(|skew| (high, from, skew)))
+        }) {
+            let turn = 1.15;
+            let basis = Basis::from_axis_angle(Vec3::UP, turn + skew);
+            let mut scene = stage.ground(0.)?;
+            let place = Transform3D { basis, origin: Vec3::new(0., 4., 0.) };
+            scene.add(Node::from(cuboid(Vec3::new(8., 8., 0.1))?).material(stage.grey()).at(place));
+            // The view looks level at the wall, and the lowest row of the picture stands on the ground.
+            let mut view = stage.view(high, turn, 0.);
+            view.camera = Transform3D { basis, ..Transform3D::IDENTITY }.into();
+            let eye = basis * Vec3::new(0., 0., from);
+            view.camera.origin = [f64::from(eye.x), f64::from(WIDE) / 2., f64::from(eye.z)];
+            let energy = (2.5 / high.to_radians().cos() / f64::cos(skew)) as f32;
+            let environment = &mut view.environment;
+            for sun in environment.sun.iter_mut().chain(&mut environment.fill).filter(|sun| sun.energy > 0.) {
+                sun.energy = energy;
+            }
+            let left = stage.left(&scene, view, shadows())?;
+            // Lavapipe darkens single pixels on the diagonal of a picture. Near the foot that is only at its sides.
+            let rows: Vec<_> = left.rchunks(SIZE as usize).map(|row| &row[32..224]).collect();
+            let least = |row: &[f32]| row.iter().copied().fold(1., f32::min);
+            let step = |row: &[f32]| row.windows(2).map(|two| (two[0] - two[1]).abs()).fold(0., f32::max);
+            let case = format!("soft {soft}, sun {high}, from {from}, skew {skew}");
+            let higher = least(rows[50]);
+            assert!(higher > 0.98, "{case}: {higher} of the light is left 0.8 m above the foot");
+            // The filter also sees the ground before the wall. That may take a part of the light, but not nearly all of it.
+            let foot = rows[..8].iter().map(|row| least(row)).fold(1., f32::min);
+            assert!(foot > if soft { 0.45 } else { 0.22 } * higher, "{case}: {foot} of the light reaches the foot");
+            let dash = rows[..8].iter().map(|row| step(row)).fold(0., f32::max);
+            assert!(dash < if soft { 0.4 } else { 0.5 }, "{case}: neighbours along the foot differ by {dash}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_thin_wire_keeps_its_shadow() -> Result<()> {
     for soft in [false, true] {
         let mut stage = Stage::new(soft, 2048)?;
@@ -171,6 +211,32 @@ fn a_thin_wire_keeps_its_shadow() -> Result<()> {
             let whole = 0.012 / high.to_radians().sin() as f32;
             assert!(dark > 0.6 * whole, "soft {soft}, sun {high}, turn {turn}: {dark} of {whole} m");
         }
+    }
+    Ok(())
+}
+
+/// Nearly full shadow is not full shadow: the narrow gaps in a roof of boards light the floor below, blurred together.
+#[test]
+fn light_through_narrow_gaps_reaches_the_floor() -> Result<()> {
+    let mut stage = Stage::new(true, 2048)?;
+    let (apart, gap) = (0.4, 0.03);
+    for (high, tests) in [40., 60.].into_iter().flat_map(|high| [None, Some(4), Some(6)].map(|tests| (high, tests))) {
+        let turn = 0.3;
+        // The boards run the way the light falls, so that it meets the gaps in their full width.
+        let basis = Basis::from_axis_angle(Vec3::UP, turn);
+        let mut scene = stage.ground(0.)?;
+        let board = cuboid(Vec3::new(apart - gap, 0.02, 24.))?;
+        for i in -30..=30 {
+            let origin = basis * Vec3::new(apart * i as f32, 3., 0.);
+            scene.add(Node::from(board.clone()).material(stage.grey()).at(Transform3D { basis, origin }));
+        }
+        let left = stage.left(&scene, stage.view(high, turn, 2.5), Shadows { tests, ..shadows() })?;
+        let mean = left.iter().sum::<f32>() / left.len() as f32;
+        let open = gap / apart;
+        assert!(
+            (mean - open).abs() < 0.2 * open,
+            "sun {high}, tests {tests:?}: {mean} of the light reaches the floor through gaps of {open}"
+        );
     }
     Ok(())
 }

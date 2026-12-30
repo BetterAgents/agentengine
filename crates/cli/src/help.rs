@@ -135,7 +135,10 @@ run [SCRIPT] [OPTIONS]
   The output of the game is in .x/log, and `log` shows its end.
   On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks.
   There a game with the feature `shared` (see `doctor`) has the engine in a library while developing, which makes
-  an edit faster. AGENTENGINE_SHARED=off builds one program as before."),
+  an edit faster. AGENTENGINE_SHARED=off builds one program as before.
+  A copy has the identifier of the game with `.development`, so macOS keeps its compiled shaders for later builds.
+  A program in `target`, also with `cargo run`, has none, and may compile them all before the first picture.
+  So may the first two starts after an edit of a shader, and the first of a game whose path has another length."),
     ("restart", "\
 restart [SCRIPT] [--no-effect | --effect]
   For a change in the code without losing the situation: builds, saves the state of the running game,

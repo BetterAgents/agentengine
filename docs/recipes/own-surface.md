@@ -55,8 +55,11 @@ first line names up to four numbers with their usual values. Change one in play 
   1, `pow` 2, `sin` 8, `acos` and a `/` or `%` of whole numbers 16, and for a `vec3f` three times that.
 - Read a table that never changes from a `const` outside of the function. An array in a variable counts at least four
   times its length.
+- A file has at most 64 KiB, 256 functions, constants, structs and aliases, and 4096 numbers in its tables. The length of
+  an array is a number, or a `const` that is one.
 - A game has room for 16 functions with its mods. Each one is compiled while the game loads, so use numbers instead of a
   second file.
+- A mod brings one in its own `shaders`, see [Mods.md](../Mods.md#surfaces).
 - It is for solid things. Glass, `cut`, `wet`, `weather`, `sway` and the like beside `shader` are a mistake.
 - Give the material the `color` and `emission` that the surface has on the whole. Ray probes, `blocks_light`, the far
   tiles of a map and a thing that fades before the camera show those, and not the function.

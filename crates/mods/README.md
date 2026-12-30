@@ -1,8 +1,8 @@
 # agentengine-mods
 
-The host for [agentengine-mod](../mod-guest). A mod runs beside the game. Only the game knows
-the permissions on paths, commands, actions and questions. It checks the requests before applying
-them and can record the accepted actions, answers and saved values together in `Did`.
+The host for [agentengine-mod](../mod-guest). It runs a module by itself, and no game uses it.
+Only the caller knows the permissions on paths, commands, actions and questions. It checks the requests
+before applying them and can record the accepted actions, answers and saved values together in `Did`.
 
 ```rust
 use agentengine_mods::{Act, Limits, Map, Running, Value, Wasmi};

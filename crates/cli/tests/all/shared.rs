@@ -71,21 +71,22 @@ fn private_field(game: &Project) {
     game.edit("engine/src/lib.rs", "Counts { maps: 1", "Counts { own: [77; 2], maps: 1");
 }
 
+fn folders(folder: &Path) -> Vec<PathBuf> {
+    let all = fs::read_dir(folder).into_iter().flatten().map(|entry| entry.unwrap().path());
+    let mut all: Vec<_> = all.filter(|path| path.is_dir()).collect();
+    all.sort();
+    all
+}
+
+/// One in each folder of a build.
 fn programs(game: &Project) -> Vec<PathBuf> {
-    let list = |folder: &Path| fs::read_dir(folder).unwrap().map(|entry| entry.unwrap().path()).collect::<Vec<_>>();
-    let mut found = Vec::new();
-    for path in list(&game.root.join(".x/bin")) {
-        found.extend(if path.is_dir() { list(&path) } else { vec![path] });
-    }
-    found.retain(|path| path.file_name().unwrap().to_str().unwrap().starts_with("ship-"));
-    found.sort();
-    found
+    let builds = folders(&game.root.join(".x/bin/local.ship.development"));
+    builds.iter().map(|build| build.join("Contents/MacOS/ship")).filter(|path| path.is_file()).collect()
 }
 
 fn libraries(game: &Project) -> Vec<PathBuf> {
-    let all = fs::read_dir(game.root.join(".x/bin")).unwrap().map(|entry| entry.unwrap().path());
-    let mut all: Vec<_> = all.filter(|path| path.is_dir()).collect();
-    all.sort();
+    let mut all = folders(&game.root.join(".x/bin"));
+    all.retain(|path| path.join(LIBRARY).is_file() || path.ends_with("5-6"));
     all
 }
 
@@ -95,7 +96,6 @@ fn an_edit_keeps_the_library_and_a_change_of_the_engine_brings_another() {
     assert_eq!(game.good(&["cook", "--far"]), RIGHT);
     let first = libraries(&game);
     let ([folder], [program]) = (&first[..], &programs(&game)[..]) else { panic!("{first:?}") };
-    assert_eq!(program.parent().unwrap(), folder);
     let inode = |folder: &Path| folder.join(LIBRARY).metadata().unwrap().ino();
     let before = inode(folder);
     // The program in the build starts by hand too.
@@ -106,7 +106,7 @@ fn an_edit_keeps_the_library_and_a_change_of_the_engine_brings_another() {
     game.edit("src/main.rs", "let now", "let _hull = 1;\n    let now");
     assert_eq!(game.good(&["cook", "--far"]), RIGHT);
     assert_eq!((libraries(&game), programs(&game).len()), (first.clone(), 2));
-    assert_eq!(inode(folder), before);
+    assert!(programs(&game).iter().all(|program| inode(program.parent().unwrap()) == before));
 
     // The old programs keep theirs.
     private_field(&game);
@@ -128,8 +128,7 @@ fn an_edit_keeps_the_library_and_a_change_of_the_engine_brings_another() {
     // One file, as others and older games have it.
     game.more.push(("AGENTENGINE_SHARED", "off".into()));
     assert_eq!(game.good(&["cook", "--far"]), RIGHT);
-    let whole = game.root.join(".x/bin");
-    assert_eq!(programs(&game).iter().filter(|path| path.parent().unwrap() == whole).count(), 1);
+    assert_eq!(programs(&game).iter().filter(|path| !path.with_file_name(LIBRARY).exists()).count(), 1);
     game.more.clear();
     assert_eq!(game.good(&["cook", "--far", "--release"]), RIGHT);
     assert!(!game.root.join("target/release").join(LIBRARY).exists());

@@ -65,10 +65,18 @@ struct Second {
     plain: Option<RenderPipeline>,
 }
 
+/// The nearest depth in blocks of 2, 4, 8 and more pixels, to tell what a blurred level of the picture has in it.
+#[derive(Clone)]
+struct Nearest {
+    group: BindGroup,
+    /// Each level with what it is made from.
+    levels: Vec<(TextureView, BindGroup)>,
+}
+
 pub(super) struct Picture {
     /// Indexed like the first drawing. The second target has fewer shaders, in a different order.
     pipelines: Vec<Option<Second>>,
-    group: BindGroup,
+    nearest: Nearest,
     calls: Vec<usize>,
     pub(super) report: PolishReport,
 }
@@ -137,12 +145,42 @@ impl ScenePass {
                 *slot = Some(Second { color, plain: loaded.plain[j].clone() });
             }
         }
-        let group =
-            if let Some(previous) = &self.polish { previous.group.clone() } else { self.polish_group(gpu, cache)? };
-        Ok(Some(Box::new(Picture { pipelines, group, calls: Vec::new(), report: PolishReport::default() })))
+        let nearest = match &self.polish {
+            Some(previous) => previous.nearest.clone(),
+            None => self.nearest(gpu, cache)?,
+        };
+        Ok(Some(Box::new(Picture { pipelines, nearest, calls: Vec::new(), report: PolishReport::default() })))
     }
 
-    fn polish_group(&self, gpu: &Gpu, cache: &Resources) -> Result<BindGroup> {
+    fn nearest(&self, gpu: &Gpu, cache: &Resources) -> Result<Nearest> {
+        let size = self.behind_depth.texture().size();
+        let half = Extent3d { width: (size.width / 2).max(1), height: (size.height / 2).max(1), ..size };
+        // The shader asks two levels above the one of the picture.
+        let count = half.max_mips(TextureDimension::D2).min(self.screen.len() as u32 + 1);
+        let blocks = gpu.device.create_texture(&TextureDescriptor {
+            label: Some("nearest depth"),
+            size: half,
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let mut source = self.behind_depth.clone();
+        let mut levels = Vec::new();
+        for base_mip_level in 0..count {
+            let one = TextureViewDescriptor { base_mip_level, mip_level_count: Some(1), ..Default::default() };
+            let view = blocks.create_view(&one);
+            let group = gpu.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("nearest depth"),
+                layout: &cache.layouts.nearest,
+                entries: &[at(0, &source)],
+            });
+            levels.push((view.clone(), group));
+            source = view;
+        }
         // The screen pyramid is free until transparency is resolved. While we read it we write
         // only to the multisampled colour and its separate resolve, or directly to that resolve.
         let pyramid = self.screen[0].texture().create_view(&Default::default());
@@ -150,10 +188,15 @@ impl ScenePass {
         let group = gpu.device.create_bind_group(&BindGroupDescriptor {
             label: Some("solid picture for polished surfaces"),
             layout: &cache.layouts.polish,
-            entries: &[at(2, &self.white), at(3, &pyramid), at(4, &self.behind_depth)],
+            entries: &[
+                at(2, &self.white),
+                at(3, &pyramid),
+                at(4, &self.behind_depth),
+                at(5, &blocks.create_view(&Default::default())),
+            ],
         });
         gpu.check()?;
-        Ok(group)
+        Ok(Nearest { group, levels })
     }
 
     pub(super) fn select_polish(&mut self, plan: &Plan) {
@@ -200,6 +243,12 @@ impl ScenePass {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
+        for (view, group) in &picture.nearest.levels {
+            let mut pass = graph.render("polish blur", &[Some(target(view, LoadOp::Clear(Color::BLACK)))], None);
+            pass.set_pipeline(&self.materials.nearest);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
         let attachment = if self.quality.samples == 1 {
             target(&self.behind, LoadOp::Load)
         } else {
@@ -208,7 +257,7 @@ impl ScenePass {
         let depth = depth(&self.depth, LoadOp::Load, StoreOp::Store);
         let mut pass = graph.render("polish", &[Some(attachment)], Some(depth));
         self.shared(&mut pass);
-        pass.set_bind_group(3, &picture.group, &[]);
+        pass.set_bind_group(3, &picture.nearest.group, &[]);
         for &i in &picture.calls {
             let call = &plan.opaque[i];
             let Some(pipeline) = picture.pipeline(call) else { continue };

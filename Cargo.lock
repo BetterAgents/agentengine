@@ -481,6 +481,7 @@ dependencies = [
  "agentengine-core",
  "agentengine-gpu",
  "agentengine-reflect",
+ "agentengine-scene",
  "agentengine-testkit",
  "agentengine-world",
  "bytemuck",

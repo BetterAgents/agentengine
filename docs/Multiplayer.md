@@ -19,7 +19,7 @@ Open two copies with `cargo run`. On **This computer**, choose **Host a room** i
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
-A room has the plain game for everybody: [file mods](Mods.md) stay outside, and a player who has any on is told so.
+A room has the [file mods](Mods.md#in-a-room) of its host, and each guest needs the same ones.
 
 For LAN play each player chooses their private interface. Cycling from **This computer** checks the
 current interfaces, so you can connect to a LAN with the menu already open. For internet play set
@@ -221,19 +221,67 @@ net::message! { struct Used { times: u16 } }
   first, then roots waiting longest. `step.cut(entity)` sends a discontinuity reliably.
 - `speech()` sends what the root says with `step.say`. Its guests hear the voice and see the mouth move, also when they
   join in the middle of a word. The root of a guest needs no figure for the voice.
-- Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. Hidden targets
-  become `None`. Cycles work because all visible roots are created before any references are resolved.
+- Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. A hidden target
+  becomes `None`, and so does one that [comes later](#when-there-is-much-to-see). Never `unwrap` it on a guest.
+  Cycles work because all visible roots are created before any references are resolved.
   Use `room.id(host_entity)` for the network number and `room.entity(peer, number)` for a local handle.
 - `room.request(2, Use { target })?` gives the request number. `room.receipt(2, number)` reports pending,
   admitted as a command, or refused. `sender.entity` requires visibility. `sender.owned` also checks control.
   Check gameplay rules again in the step, after earlier commands. Use `step.event(net::Audience::Seeing(e),
   Used { times: 1 })` for a confirmed effect on guests. `One(peer)` and `All` are also available.
-- A reliable frame holds at most 64 KiB, including a complete baseline of up to 256 visible roots. Requests
-  and events each carry up to 4 KiB, with 32 per tick. A simulated stream queues up to 256 frames or
-  256 KiB. Inspect the pending bytes with `room.stats(2)?` and the schema with `room.describe()`.
+- A reliable frame holds at most 64 KiB, and a guest sees at most 1,024 roots. Requests and events each carry
+  up to 4 KiB, with 32 per tick. A simulated stream queues up to 256 frames or 256 KiB. Inspect the pending
+  bytes with `room.stats(2)?` and the schema with `room.describe()`.
 - `room.join(net::Network::default())?` returns a fresh player number and applies a baseline immediately.
   The host steps the join next. `room.leave(peer)?` clears that connection. A leave before the first step
   produces no membership commands. Run `room.check()?` after exercising either case.
+
+### When there is much to see
+
+No size of the world sends a guest away. What does not fit comes later or is left out, and the log of the host says so.
+A guest whose game stands still for a moment holds the host back. A guest that takes nothing for ten seconds is gone.
+A thin link alone sends nobody away: [this was measured](#voice-chat) down to 300 kbit/s. But when a root appears and
+another one goes in every tick, as with many shots or drops, a guest at 600 kbit/s never has the state that a view
+belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
+
+- A guest sees up to 1,024 roots. Of more it sees its own, those they name with a `reference`, are joined or attached to
+  or stand on, the roots of other players, kinds with `always()`, those without a place, and then the nearest. Of too
+  many players the nearest count as well. If its own roots alone are too many, the one with the motor comes first. A
+  root that only names one of the player goes by its distance. The host chooses again four times a second. A root that
+  the guest sees counts as a fifth nearer, so nothing flickers at the edge.
+- The distance goes to the edge of the box around the colliders and models of a root and of the parts that hang on it.
+  The box is made once and does not follow later changes of the parts. A root with neither, or with a collider from a
+  named model alone, counts as a point at its origin. So does every root in a room with at most 1,024 of them, where
+  the distance only orders what waits.
+- Somebody who joins has no figure yet. Until then the distance goes to `map_anchor`, or the oldest roots come first.
+  Who loses the figure still sees what was around it.
+- `visible` still decides what a guest may see. Use it for secrets and for what nobody needs from afar.
+- One tick sends up to 64 KiB of changes. The rest waits, and the nearest go first. What has waited gets 8 KiB a tick.
+  While the link is busy, with a datagram or more that waits, a tick sends up to 8 KiB, and what has waited gets 2 KiB
+  of it four times a second. Then at most 16 KiB of changes stand before the next event, and while any stand there,
+  the samples take about half of what the link has taken lately. The own roots go first, then what has waited longest.
+  There a root of another player counts as a minute older, so it goes before nearly everything and yet keeps nobody
+  waiting for ever. A larger root goes alone. A guest gets the newest state, not each step to it.
+- What the link carries in two round trips may be on its way to a guest, from 32 to 256 KiB. An event stands behind no
+  more. The guest measures this and starts with 32 KiB, so the first large changes can come two round trips later. After
+  that an event needs no longer than its way, measured with up to 20 kB in every tick at 150 ms. When a link fell to
+  600 kbit/s in the middle of a game, an event took up to 1.5 s with 5 kB of changes in every tick, and up to 8 s with 84 kB.
+  About 3 and 9 seconds after the change it was 1 s again, and the guest stayed.
+- Each root arrives whole. But two that change in the same tick can arrive in different ticks when that tick is too
+  large. If a thing goes from one chest into another, a guest can see it in both or in neither for a while, and then in
+  exactly one. Keep what must agree in one root.
+- A reference is `None` until its target has come. When a target goes and the change of the reference has to wait, the
+  handle names an entity that the world no longer contains.
+- When not all roots fit into the samples, the own roots go first, but in at most half of the space. What a player owns
+  beyond that takes turns with all others. Then come the roots of other players and then what has moved. The last place
+  of what stops goes twice more, and a part of each sample is for the roots that have waited longest. In a test with
+  1,024 roots of which 400 move, each that stands is confirmed again within 1.2 seconds.
+- The host logs a warning at four fifths of a limit, when roots are left out, and when something has waited for more
+  than five seconds. It names the kind that takes the most, and says it again only after a calm time.
+  `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.
+- One root with more than 64 KiB of fields never arrives. The host names its kind.
+
+QUIC sends datagrams before the reliable stream, so what waits hardly delays [voice](#voice-chat).
 
 ### Figures that go limp
 
@@ -250,15 +298,15 @@ its prefab, one figure for each root.
   its pose less often. On a thin link their poses and the places of other roots become rarer in turn. The own figure
   and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
 - The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
-  does. Prediction stays paused until the game removes the `Doll` from the figure. Until then the body lies there.
-- After that a guest goes over to what its own animator shows, within 0.15 seconds. The engine advances no clips on
-  a guest.
+  does. Prediction stays paused until the figure stands again.
+- Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to
+  what its own animator shows, within 0.15 seconds. The engine advances no clips on a guest.
 - Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
-- Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
-  sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection
-  stalls through the whole fall.
-- Somebody who joins gets every lying body in the first frame of 64 KiB. About 200 of them with 24 limbs fill it, and
-  then nobody can join.
+- Without a character on the root, a part stands up where it fell. Somebody who joins after that sees it where the
+  prefab has it, because only the root has a place on the network. So does a guest whose connection stalls through the
+  whole fall.
+- Somebody who joins gets the lying bodies in the first frame of 64 KiB, in a test 219 of them with 24 limbs. More come
+  in the ticks after it.
 - A root with more than 888 bytes of sampled fields has no room for a pose. Its figure goes from the start of the fall
   to the pose at rest at once.
 
@@ -341,11 +389,13 @@ fn guest<G: Multiplayer>(private_text: &str) -> Result<net::Joining<G>> {
 
 ### What must match
 
-Use `Multiplayer::PROTOCOL` to version incompatible changes. Change `Multiplayer::RULES` when a
+Use `Multiplayer::PROTOCOL` to version incompatible changes. The engine adds a number of its own, so a build with an
+older engine is refused with a different protocol version. Change `Multiplayer::RULES` when a
 movement function, permission check or other simulation rule changes. The engine also compares game
 name, tick rate, scene, registered wire schemas, movement settings, table contents and the names and
 content hashes of cooked assets. That includes models, collision data, animation and cosmetic files.
 The development build cooks into `.x/assets` once when opening a room. The player build reads its pack.
+Mods are compared apart from this, by name, version, content and order. The room menu names each difference.
 Both peers keep the asset index they compared, including scenes, prefabs and sounds first used later.
 Playing a sound cannot start a file watcher during a tick. To use an asset edit, leave and open a new
 room with matching content. Ordinary development play keeps live reload.
@@ -467,6 +517,20 @@ leg, a word usually starts after 200 ms between host and guest, and after 270 to
 two guests. There, with 5 % loss, 20 of 240 words took longer than 310 ms, at most 380 ms. The first word on such
 a line is nearly whole: 94 to 97 % of it is heard.
 
+On a link that is too thin the packets wait before they are sent, and speech waits with them. This was measured for
+60 seconds with a relay on one computer that delays by 30 ms, holds 100 ms of packets and drops the rest. The host
+spoke, moved 200 roots and sent an event each second. In the last column it also wrote 84 kB of changes in every tick,
+which is more than any of these links takes. The age of a view stands for that of speech, which goes the same way:
+
+| Link to the guest | Speech lost | A view arrives after, middle and 99 % | An event, middle and most | An event beside the changes |
+| --- | --- | --- | --- | --- |
+| 300 kbit/s | 5 to 8 % | 250 and 320 ms | 0.2 and 0.3 s | 3.5 and 4.0 s |
+| 600 kbit/s | 2 to 3 % | 170 and 220 ms | 0.15 and 0.3 s | 0.9 and 1.3 s |
+| 1,300 kbit/s | 1 to 2 % | 150 and 170 ms | 0.13 and 0.2 s | 0.4 and 0.7 s |
+| Free | below 1 % | 50 and 70 ms | 0.07 and 0.07 s | 0.07 and 0.09 s |
+
+Nobody lost the connection.
+
 To hear what a line makes of speech, send a WAV over a simulated one. It needs no device
 and no second player, and goes the way of a live room from the cleaning to the mixer:
 
@@ -565,6 +629,9 @@ This much speech was lost in simulated rooms with 20 pieces of music:
 talk or the headset setting is better there. The music would have to fall when somebody speaks, but what is left of its
 echo can count as speech too: a melody without other instruments kept itself low for most of a minute with nobody speaking.
 Such a melody is hardly removed at all, so the others hear it from loudspeakers.
+
+**One piece of music can be much worse than these means.** In another trial over loud loudspeakers 24 of 41 pieces of
+speech arrived, and 31 with the music 12 dB lower. Without music all 41 did.
 
 All voices were made by the computer, and no real device or headset was measured.
 
