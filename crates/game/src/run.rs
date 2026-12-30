@@ -611,6 +611,7 @@ pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Box<
         failed: false,
     };
     screen.host.session.smooth = true;
+    screen.host.session.threads = Some(crate::threads::Threads::new());
     // A tick comes with every picture, and an agent waits longer than one.
     screen.host.session.files.pause = Duration::from_millis(25);
     if let Some(ticks) = screen.end {
