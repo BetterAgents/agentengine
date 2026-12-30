@@ -133,7 +133,11 @@ run [SCRIPT] [OPTIONS]
   While the game runs, saving source files starts a quiet build after 200 ms. AGENTENGINE_EAGER=off disables it.
   The next matching build waits for it. Cargo checks the files again and reports any errors.
   The output of the game is in .x/log, and `log` shows its end.
-  On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks."),
+  On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks.
+  A copy has the identifier of the game with `.development`, so macOS keeps its compiled shaders for later builds.
+  A program in `target`, also with `cargo run`, has none, and may compile them all before the first picture.
+  So may the first two starts after an edit of a shader, and the first of a game whose path has another length.
+  A game with the feature `voice` has none either, because nobody has tried the microphone with one yet."),
     ("restart", "\
 restart [SCRIPT] [--no-effect | --effect]
   For a change in the code without losing the situation: builds, saves the state of the running game,

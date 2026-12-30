@@ -50,11 +50,11 @@ Other optional verbs include `ui`, `act`, `scenes`, `scene`, `reload_scenes`, `i
   `--timeout`. Long calls go on by themselves (`src/calls.rs`), builds in a [turn](../turns). `wait` brings the answer.
 - What an answer leaves out is said in its last line, with the option that shows it. `--json` leaves out nothing.
 - Scripts are read in full before running. They stop at the first failure and continue if a reader leaves (`| head`).
-- `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` leave it alone.
-  They use `.x/aside`. On macOS, `.x/bin` keeps the newest three builds and those in use for faster launches.
+- `run` and `restart` replace a game only after the new one answers. `test`, `check` and `critic` use `.x/aside`. On
+  macOS, `.x/bin` keeps three builds and those in use, with their shaders unless a game has `voice` (microphone untried).
 - `restart` compares the last 5 s. `--effect` waits longer, `--no-effect` skips it. Only `record --again` accepts changes.
 - Writes stay in `.x` (ignored by Git), the build, named files, temporary files, the line of `turns` and the caches
-  below, apart from what Cargo and calls write. `worktree --clean` briefly holds the linked worktree's `index.lock`.
+  below, apart from what Cargo, Metal and calls write. `worktree --clean` briefly holds the worktree's `index.lock`.
 - `try` puts the state back also after a failed step, and after Ctrl-C with the next call. While a recording runs,
   `try`, `restart` and `call effect` ask for `record stop` first to keep the recording intact.
 - `mcp` writes nothing but messages to stdout, and refuses an argument that a tool does not know. The protocol, with
