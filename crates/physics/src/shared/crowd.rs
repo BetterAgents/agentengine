@@ -67,6 +67,8 @@ struct One {
 struct Turned {
     sides: Sides,
     around: Vector,
+    /// Half of its longest and its shortest side.
+    ends: [f32; 2],
     groups: InteractionGroups,
 }
 
@@ -82,10 +84,12 @@ impl One {
     fn turned(&self, state: &State) -> Turned {
         let solid = &state.colliders[self.solid];
         let turn = solid.position().rotation;
-        let mut sides = sides(solid.shape().compute_local_aabb().half_extents()).map(|side| turn * side);
+        let half = solid.shape().compute_local_aabb().half_extents();
+        let mut sides = sides(half).map(|side| turn * side);
         // Two rods mostly pass each other between their long sides, so ask there first.
         sides.sort_by(|a, b| b.length_squared().total_cmp(&a.length_squared()));
-        Turned { around: sides.iter().map(|side| side.abs()).sum(), sides, groups: solid.collision_groups() }
+        let around = sides.iter().map(|side| side.abs()).sum();
+        Turned { around, sides, ends: [half.max_element(), half.min_element()], groups: solid.collision_groups() }
     }
 }
 
@@ -171,26 +175,69 @@ fn most_pairs(deep: u32, sensors: bool, limit: u32) -> u64 {
     u64::from(most) * u64::from(limit) / u64::from(LIMIT)
 }
 
+/// Those of a crowd that need no look at each pair of them, which would grow with the square: they are in the last place,
+/// see [`crowded`]. In cells so small that the cores of all in one surely meet, that is whoever comes after the first ones
+/// if there are more than `last` others. Also how many pairs these are at least.
+fn sunk(state: &State, all: &[One], boxes: &[Turned], last: u32) -> (Vec<bool>, u64) {
+    let mut cells: Vec<_> = (0..all.len())
+        .filter_map(|i| {
+            let (one, Turned { ends, groups, .. }) = (&all[i], &boxes[i]);
+            let apart = state.colliders[one.solid].active_hooks().contains(ActiveHooks::FILTER_CONTACT_PAIRS);
+            let alone = state.bodies[one.body].colliders().len() == 1;
+            // Between these powers of two the sizes are alike.
+            let [long, short] = ends.map(|end| end.to_bits() >> 23);
+            // Half of the power of two below the shorter side, so no rounding.
+            let edge = f32::from_bits(short.saturating_sub(1) << 23);
+            let cell = (one.middle / edge).to_array().map(|x| x.floor().to_bits());
+            let groups_key = (groups.memberships.bits(), groups.filter.bits());
+            (alone && !apart && edge > 0. && groups.test(*groups)).then_some((long, short, cell, groups_key, i))
+        })
+        .collect();
+    cells.sort_unstable();
+    let (mut sunk, mut pairs) = (vec![false; all.len()], 0);
+    for cell in cells.chunk_by(|a, b| (a.0, a.1, a.2, a.3) == (b.0, b.1, b.2, b.3)) {
+        if cell.len() as u32 > last + 1 {
+            let after = &cell[FIRST as usize..];
+            after.iter().for_each(|one| sunk[one.4] = true);
+            pairs += (after.len() * (after.len() - 1) / 2) as u64;
+        }
+    }
+    (sunk, pairs)
+}
+
 /// Who is crowded, and what the pairs cost that are left.
 fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> (Vec<bool>, u64) {
     let boxes: Vec<_> = all.iter().map(|one| one.turned(state)).collect();
-    // Each pair of `some` once whose upright boxes meet at this size, and no list of them: that would grow with the
-    // square. What cannot touch does not count.
+    // Nobody has more than all.
+    let last = limit.min(all.len() as u32);
+    let (mut sunk, pairs) = sunk(state, all, &boxes, last);
+    // So many sensors pass through each other in any case, or else all their pairs count.
+    let certain = !sensors || pairs > most_pairs(all.len() as u32, sensors, limit);
+    if !certain {
+        sunk.fill(false);
+    }
+    // Each pair of `some` once whose upright boxes meet at this size, but for those of two sunk ones, and no list of them.
+    // What cannot touch does not count.
     let each_pair = |some: &[usize], size: f32, visit: &mut dyn FnMut(usize, usize)| {
         let around = |&i: &usize| Aabb::from_half_extents(all[i].middle, boxes[i].around * size);
-        let around: Vec<_> = some.iter().map(around).collect();
-        let tree = Bvh::from_leaves(BvhBuildStrategy::Binned, &around);
-        tree.traverse_bvtt_single_tree::<false>(&mut BvhWorkspace::default(), &mut |a, b| {
-            let (i, j) = (some[a.min(b) as usize], some[a.max(b) as usize]);
+        let (below, some): (Vec<_>, Vec<_>) = some.iter().partition(|i| sunk[**i]);
+        let leaves: Vec<_> = some.iter().map(around).collect();
+        let tree = Bvh::from_leaves(BvhBuildStrategy::Binned, &leaves);
+        let mut see = |i: usize, j: usize| {
+            let (i, j) = (i.min(j), i.max(j));
             let (one, other) = (&all[i], &all[j]);
             if one.body != other.body && boxes[i].groups.test(boxes[j].groups) && !state.apart(one, other) {
                 visit(i, j);
             }
+        };
+        tree.traverse_bvtt_single_tree::<false>(&mut BvhWorkspace::default(), &mut |a, b| {
+            see(some[a as usize], some[b as usize]);
         });
+        for i in &below {
+            tree.intersect_aabb(&around(i)).for_each(|a| see(*i, some[a as usize]));
+        }
     };
 
-    // Nobody has more than all.
-    let last = limit.min(all.len() as u32);
     // The cores of others in each, and how many of those come first.
     let mut cores = vec![(0, 0); all.len()];
     let is_last = |(near, before): (u32, u32)| near > last && before >= FIRST;
@@ -209,13 +256,14 @@ fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> (Vec<bool>,
         }
     });
     // The higher, the sooner it is crowded: first the last ones of a crowd, then the first ones, then who has fewer cores.
-    let rank = |cores: &(u32, u32)| if is_last(*cores) { last + 2 } else { cores.0.min(last + 1) };
-    let ranks: Vec<u32> = cores.iter().map(rank).collect();
+    let rank = |cores: (u32, u32)| if is_last(cores) { last + 2 } else { cores.0.min(last + 1) };
+    let ranks: Vec<u32> =
+        cores.iter().zip(&sunk).map(|(cores, sunk)| if *sunk { last + 2 } else { rank(*cores) }).collect();
 
     // A pair goes if both are crowded, so it goes with the lower rank of the two. Find the highest rank that is enough.
     let deep: Vec<_> = (0..all.len()).filter(|i| ranks[*i] > 0).collect();
     let most = most_pairs(deep.len() as u32, sensors, limit);
-    let mut least = last + if sensors { 3 } else { 2 };
+    let mut least = last + if certain { 2 } else { 3 };
     let mut costs = vec![0_u64; least as usize];
     let mut sum = 0;
     each_pair(&deep, 1., &mut |i, j| {
