@@ -209,6 +209,8 @@ fn start(folder: &Path) -> (bool, String) {
 
 fn put(from: &Path, name: &str, to: &Path) {
     fs::create_dir_all(to).unwrap();
+    // macOS remembers the signature of a file, and often ends a program at once that was written over another one.
+    let _ = fs::remove_file(to.join(name));
     fs::copy(from.join(name), to.join(name)).unwrap();
 }
 
