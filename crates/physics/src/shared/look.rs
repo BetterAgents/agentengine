@@ -1,5 +1,5 @@
 //! How agents see the physics, and how it is saved.
-use super::crowd::LIMIT;
+use super::crowd::DEFAULT;
 use super::dim::*;
 use super::events::{Event, Touch};
 use super::overlay::Show;
@@ -227,7 +227,7 @@ impl Reflect for Physics {
             "state": state,
         });
         // Only what a game has changed, so that all others keep their saves and hashes.
-        if self.crowd_limit != LIMIT {
+        if self.crowd_limit != DEFAULT {
             save["crowd_limit"] = self.crowd_limit.into();
         }
         save
@@ -236,7 +236,7 @@ impl Reflect for Physics {
         self.gravity.hash_state(hash);
         self.unit.hash_state(hash);
         self.iterations.hash_state(hash);
-        if self.crowd_limit != LIMIT {
+        if self.crowd_limit != DEFAULT {
             self.crowd_limit.hash_state(hash);
         }
         codec::hash(&*self.state, hash);

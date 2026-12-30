@@ -266,8 +266,13 @@ mod space {
 
     #[test]
     fn those_who_come_to_one_place_in_space_are_the_same_with_any_number_of_threads() {
-        all_the_same(1..13, STEPS, heap, gather);
-        let mut scene = heap(&mut Random::new(1));
+        let limited = |random: &mut Random| {
+            let mut scene = heap(random);
+            scene.physics.crowd_limit = 24;
+            scene
+        };
+        all_the_same(1..13, STEPS, limited, gather);
+        let mut scene = limited(&mut Random::new(1));
         let mut most = 0;
         for step in 0..20 {
             gather(&mut scene, &mut Random::new(step as u64), step);
@@ -513,8 +518,13 @@ mod flat {
 
     #[test]
     fn those_who_come_to_one_place_in_the_plane_are_the_same_with_any_number_of_threads() {
-        all_the_same(1..13, STEPS, wall, gather);
-        let mut scene = wall(&mut Random::new(1));
+        let limited = |random: &mut Random| {
+            let mut scene = wall(random);
+            scene.physics.crowd_limit = 24;
+            scene
+        };
+        all_the_same(1..13, STEPS, limited, gather);
+        let mut scene = limited(&mut Random::new(1));
         let mut most = 0;
         for step in 0..20 {
             gather(&mut scene, &mut Random::new(step as u64), step);

@@ -2,7 +2,7 @@
 //! `cargo run --release -p agentengine-physics --example physics_times`
 //! Repeat with `--no-default-features --features space`, which leaves out the threads, and compare the hashes as well as
 //! the times. Several threads share the large steps, and `RAYON_NUM_THREADS=1` in the environment takes one.
-//! With `-- crowd 500` it only puts so many boxes in one place, and with `-- crowd 100 0` with that `crowd_limit`.
+//! With `-- crowd 500` it only puts so many boxes in one place, and with `-- crowd 100 0` with that `crowd_limit` in place of 24.
 use agentengine_core::{Vec2, Vec3, jobs};
 use agentengine_physics::{Body, Character, Collider, Filter, Physics, Shape};
 use agentengine_reflect::{Reflect, StateHash};
@@ -124,7 +124,7 @@ fn main() {
         && what == "crowd"
     {
         let number = |at: usize, usual| numbers.get(at).map_or(usual, |word| word.parse().expect("a whole number"));
-        return crowd(number(0, 500) as usize, number(1, Physics::new().crowd_limit));
+        return crowd(number(0, 500) as usize, number(1, 24));
     }
     jobs::choosing(std::rc::Rc::new(true), times);
 }

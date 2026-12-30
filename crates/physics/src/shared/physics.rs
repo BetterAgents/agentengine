@@ -232,7 +232,7 @@ impl Physics {
             gravity: UP * (-9.81 * f64::from(unit)),
             unit,
             iterations: 4,
-            crowd_limit: super::crowd::LIMIT,
+            crowd_limit: super::crowd::DEFAULT,
             state: Box::default(),
             work: Workspace::default(),
             colliders_seen: None,

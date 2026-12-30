@@ -1,10 +1,11 @@
 //! Many bodies in one place. Each touches all others there, so their pairs grow with the square of their number and one
 //! step takes seconds. Here each step limits them before Rapier makes any of them.
 //!
-//! The **core** of a collider is the box around its shape, turned with it and half as large. Solid things do not get so
-//! deep into each other that their cores meet, except for a few in a pile of thin things. So whoever has many cores of
-//! others in its own is **crowded**: it was put there. Two crowded ones pass through each other. All else still stops
-//! them: the ground, walls and whoever is not crowded. The first few of a crowd are never crowded, and so it comes apart.
+//! The **core** of a collider is the box around its shape, turned with it and half as large, or smaller if the shape fills
+//! little of it. Solid things do not get so deep into each other that their cores meet, except for a few in a pile of
+//! thin things. So whoever has many cores of others in its own is **crowded**: it was put there. Two crowded ones pass
+//! through each other. All else still stops them: the ground, walls and whoever is not crowded. The first few of a crowd
+//! stay solid as long as that does not cost too much, and so it comes apart.
 //!
 //! Something in a hollow thing, such as somebody in a lift, is not deep in it: only two simple shapes or two hollow ones
 //! have cores for each other.
@@ -23,10 +24,14 @@ use agentengine_world::Entity;
 use rapier::geometry::{Aabb, Collider as Solid};
 use rapier::parry::partitioning::{Bvh, BvhBuildStrategy, BvhWorkspace};
 use rapier::pipeline::PairFilterContext;
+use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 
-/// The default of [`Physics::crowd_limit`].
-pub(super) const LIMIT: u32 = 24;
-/// Of a crowd so many stay solid for each of the others.
+/// The default of [`Physics::crowd_limit`]. Only this has to change for another one, also for 0.
+pub(super) const DEFAULT: u32 = 24;
+/// The limit that [`PAIRS`] are for. Another one allows more or fewer.
+const USUAL: u32 = 24;
+/// Of a crowd so many stay solid for each of the others, if the step can take it.
 const FIRST: u32 = 4;
 /// So many pairs are always fine, and so many more for each collider that has the core of another one in its own. A pile
 /// of thin rods that were put into each other at random has 8.
@@ -72,6 +77,8 @@ struct One {
 struct Turned {
     sides: Sides,
     around: Vector,
+    /// How large its core is as a part of this box.
+    core: f32,
     /// Half of its longest and its shortest side.
     ends: [f32; 2],
     groups: InteractionGroups,
@@ -93,20 +100,26 @@ impl One {
         let solid = &state.colliders[self.solid];
         let turn = solid.position().rotation;
         let half = solid.shape().compute_local_aabb().half_extents();
+        // A plate that lies askew in its own box, or a cup, fills little of it. Then the core is no thicker than the plate,
+        // so those in a stack are not deep in each other. Balls, capsules and cylinders fill more than half of theirs.
+        let room = sides(half).iter().map(|side| 2. * side.length()).product::<f32>();
+        let fill = solid.volume() / room;
+        // Some meshes have no volume.
+        let core = if fill > 0. { fill.min(0.5) } else { 0. };
         let mut sides = sides(half).map(|side| turn * side);
         // Two rods mostly pass each other between their long sides, so ask there first.
         sides.sort_by(|a, b| b.length_squared().total_cmp(&a.length_squared()));
         let around = sides.iter().map(|side| side.abs()).sum();
-        Turned { around, sides, ends: [half.max_element(), half.min_element()], groups: solid.collision_groups() }
+        Turned { around, sides, core, ends: [half.max_element(), half.min_element()], groups: solid.collision_groups() }
     }
 }
 
-/// Whether two boxes meet that are so far apart.
-fn meet(way: Vector, a: &Turned, b: &Turned) -> bool {
-    if (way.abs() - a.around - b.around).max_element() > 0. {
+/// Whether two boxes meet that are so far apart, or parts of them that are so large.
+fn meet(way: Vector, (a, large): (&Turned, f32), (b, large_b): (&Turned, f32)) -> bool {
+    if (way.abs() - a.around * large - b.around * large_b).max_element() > 0. {
         return false;
     }
-    let (a, b) = (&a.sides, &b.sides);
+    let (a, b) = (&a.sides.map(|side| side * large), &b.sides.map(|side| side * large_b));
     let apart = |axis: Vector| way.dot(axis).abs() > a.iter().chain(b).map(|side| side.dot(axis).abs()).sum();
     !(between(a, b).any(apart) || a.iter().chain(b).any(|side| apart(*side)))
 }
@@ -129,16 +142,32 @@ impl Cell {
     }
 }
 
-/// Cheap, for each step of each game: whether anybody can be crowded. Counts the middles in the cells of a grid. Things
-/// of another size have another grid, with cells between once and one and a half times as large as they are.
-fn is_full(all: &[One], limit: u32) -> bool {
+type Cells = HashSet<u64, BuildHasherDefault<Mixed>>;
+/// The keys of cells are mixed already.
+#[derive(Default)]
+struct Mixed(u64);
+impl Hasher for Mixed {
+    fn write(&mut self, _: &[u8]) {}
+    fn write_u64(&mut self, key: u64) {
+        // The lowest bit is always set.
+        self.0 = key.rotate_right(1);
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Cheap, for each step of each game: those who can be crowded, and all that can touch them. Counts the middles in the
+/// cells of a grid. Things of another size have another grid, with cells between once and one and a half times as large as
+/// they are.
+fn full(all: &[One], limit: u32) -> Vec<usize> {
     let full = FULL.min(limit);
     let most = most_pairs(0, limit);
     // Even if all of them touch each other.
     let costly = |count: u64, parts: u64| (count * count + parts * parts / u64::from(PARTS)) / 2 > most;
     let (count, parts) = (all.len(), all.iter().map(|one| u64::from(one.parts)).sum());
     if count <= full as usize && !costly(count as u64, parts) {
-        return false;
+        return Vec::new();
     }
     let mut table = vec![Cell::default(); (2 * all.len()).next_power_of_two()];
     let mask = table.len() - 1;
@@ -154,66 +183,95 @@ fn is_full(all: &[One], limit: u32) -> bool {
         let bits = one.long.to_bits();
         2 * (bits >> 23) + u32::from(bits & 0x7F_FFFF >= 0x35_04F3)
     };
-    let key = |one: &One, level: u32| {
+    let place = |one: &One, level: u32| {
         // `long` is half of the size.
-        let edge = f32::from_bits((level / 2 + 1).min(254) << 23) * [std::f32::consts::SQRT_2, 2.][level as usize % 2];
+        let edge = f32::from_bits((level / 2 + 1).min(254) << 23) * [1.5, 2.][level as usize % 2];
+        // Games put things at whole and half numbers, and with a seventh no border is there.
+        (one.middle / edge).to_array().map(|x| (x - 1. / 7.).floor() as i32)
+    };
+    let key = |place: &[i32], level: u32| {
         let mix = |key: u64, next: u32| (key.rotate_left(23) ^ u64::from(next)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let key = (one.middle / edge).to_array().iter().fold(mix(0, level), |key, x| mix(key, x.floor() as i32 as u32));
+        let key = place.iter().fold(mix(0, level), |key, x| mix(key, *x as u32));
         (key ^ (key >> 31)) | 1
     };
     let is_full = |cell: Cell| {
         cell.lively && (cell.count > full || (cell.count > 1 && costly(cell.count.into(), cell.parts.into())))
     };
     let mut levels = Vec::new();
-    let mut asleep = false;
+    let mut any = false;
     for one in all {
         let level = level(one);
         if levels.last() != Some(&level) && !levels.contains(&level) {
             levels.push(level);
         }
-        asleep |= !one.awake;
-        let key = key(one, level);
+        let key = key(&place(one, level), level);
         let at = find(&table, key);
         table[at].add(Cell { key, count: 1, parts: one.parts, lively: !one.still });
         table[at].key = key;
-        if !asleep && is_full(table[at]) {
-            return true;
-        }
+        any |= is_full(table[at]);
+    }
+    if !any && levels.len() == 1 {
+        return Vec::new();
     }
     // Also with those that are larger. A crowd that sleeps costs nothing as long as nobody comes to it.
-    (levels.len() > 1 || asleep)
-        && all.iter().filter(|one| one.awake).any(|one| {
-            let own = level(one);
-            let (mut near, mut larger) = (Cell::default(), Cell::default());
-            for &level in levels.iter().filter(|level| **level >= own) {
-                let cell = table[find(&table, key(one, level))];
-                // Up to twice as large is alike.
-                if level < own + 3 {
-                    near.add(cell);
-                }
-                larger.add(cell);
+    let (mut seen, mut near_full) = (Cells::default(), Cells::default());
+    for one in all.iter().filter(|one| one.awake) {
+        let own = level(one);
+        let (mut near, mut larger) = (Cell::default(), Cell::default());
+        for &level in levels.iter().filter(|level| **level >= own) {
+            let cell = table[find(&table, key(&place(one, level), level))];
+            // Up to twice as large is alike.
+            if level < own + 3 {
+                near.add(cell);
             }
-            is_full(near) || (larger.lively && larger.count > 2 * full)
-        })
+            larger.add(cell);
+        }
+        if !is_full(near) && !(larger.lively && larger.count > 2 * full) {
+            continue;
+        }
+        for &level in levels.iter().filter(|level| **level >= own) {
+            let place = place(one, level);
+            if seen.insert(key(&place, level)) {
+                // This cell and all beside it.
+                for number in 0..3_i32.pow(place.len() as u32) {
+                    let mut number = number;
+                    let beside = place.map(|x| {
+                        let step = number % 3 - 1;
+                        number /= 3;
+                        x.wrapping_add(step)
+                    });
+                    near_full.insert(key(&beside, level));
+                }
+            }
+        }
+    }
+    if seen.is_empty() {
+        return Vec::new();
+    }
+    let is_near = |one: &One| {
+        let own = level(one);
+        levels.iter().any(|&level| level >= own && near_full.contains(&key(&place(one, level), level)))
+    };
+    (0..all.len()).filter(|&i| is_near(&all[i])).collect()
 }
 
 /// The most that all pairs of a step may cost, if so many have the core of another one in their own.
 fn most_pairs(deep: u64, limit: u32) -> u64 {
-    (u64::from(PAIRS.0) + u64::from(PAIRS.1) * deep) * u64::from(limit) / u64::from(LIMIT)
+    (u64::from(PAIRS.0) + u64::from(PAIRS.1) * deep) * u64::from(limit) / u64::from(USUAL)
 }
 
 /// Those of a crowd that need no look at each pair of them, which would grow with the square: they are in the last place,
 /// see [`crowded`]. In cells so small that the cores of all in one surely meet, that is whoever comes after the first ones
 /// and has more than `last` others.
-fn sunk(state: &State, all: &[One], boxes: &[Turned], last: u32) -> Vec<bool> {
+fn sunk(state: &State, all: &[&One], boxes: &[Turned], last: u32) -> Vec<bool> {
     let mut cells: Vec<_> = (0..all.len())
         .filter_map(|i| {
-            let (one, Turned { ends, groups, .. }) = (&all[i], &boxes[i]);
+            let (one, Turned { ends: [long, short], core, groups, .. }) = (all[i], &boxes[i]);
             let apart = state.colliders[one.solid].active_hooks().contains(ActiveHooks::FILTER_CONTACT_PAIRS);
             let alone = state.bodies[one.body].colliders().len() == 1;
             // Between these powers of two the sizes are alike.
-            let [long, short] = ends.map(|end| end.to_bits() >> 23);
-            // Half of the power of two below the shorter side, so no rounding.
+            let [long, short] = [*long, short * 2. * core].map(|end| end.to_bits() >> 23);
+            // Half of the power of two below the shorter side of the core, so no rounding.
             let edge = f32::from_bits(short.saturating_sub(1) << 23);
             let cell = (one.middle / edge).to_array().map(|x| x.floor().to_bits());
             let kind = (long, short, one.hollow, groups.memberships.bits(), groups.filter.bits());
@@ -237,15 +295,16 @@ fn sunk(state: &State, all: &[One], boxes: &[Turned], last: u32) -> Vec<bool> {
 }
 
 /// Who is crowded, and what the pairs cost that are left.
-fn crowded(state: &State, all: &[One], limit: u32) -> (Vec<bool>, u64) {
+fn crowded(state: &State, all: &[&One], limit: u32) -> (Vec<bool>, u64) {
     let boxes: Vec<_> = all.iter().map(|one| one.turned(state)).collect();
     // Nobody has more than all.
     let last = limit.min(all.len() as u32);
     let sunk = sunk(state, all, &boxes, last);
-    // Each pair of `some` once whose upright boxes meet at this size, but for those of two sunk ones, and no list of them.
+    // Each pair of `some` once whose upright boxes meet, or those of their cores, but for those of two sunk ones, and no list of them.
     // What cannot touch does not count.
-    let each_pair = |some: &[usize], size: f32, visit: &mut dyn FnMut(usize, usize)| {
-        let around = |i: usize| Aabb::from_half_extents(all[i].middle, boxes[i].around * size);
+    let each_pair = |some: &[usize], cores: bool, visit: &mut dyn FnMut(usize, usize)| {
+        let size = |i: usize| if cores { boxes[i].core } else { 1. };
+        let around = |i: usize| Aabb::from_half_extents(all[i].middle, boxes[i].around * size(i));
         let list = |fits: &dyn Fn(usize) -> bool| some.iter().copied().filter(|&i| fits(i)).collect::<Vec<_>>();
         let tree = |some: &[usize]| {
             Bvh::from_leaves(BvhBuildStrategy::Binned, &some.iter().map(|&i| around(i)).collect::<Vec<_>>())
@@ -255,7 +314,7 @@ fn crowded(state: &State, all: &[One], limit: u32) -> (Vec<bool>, u64) {
         let (lively_tree, still_tree) = (tree(&lively), tree(&still));
         let mut see = |i: usize, j: usize| {
             let (i, j) = (i.min(j), i.max(j));
-            let (one, other) = (&all[i], &all[j]);
+            let (one, other) = (all[i], all[j]);
             if one.body != other.body && boxes[i].groups.test(boxes[j].groups) && !state.apart(one, other) {
                 visit(i, j);
             }
@@ -274,14 +333,13 @@ fn crowded(state: &State, all: &[One], limit: u32) -> (Vec<bool>, u64) {
     // The cores of others in each, and how many of those come first.
     let mut cores = vec![(0, 0); all.len()];
     let is_last = |(near, before): (u32, u32)| near > last && before >= FIRST;
-    each_pair(&(0..all.len()).collect::<Vec<_>>(), 0.5, &mut |i, j| {
-        let (one, other) = (&all[i], &all[j]);
+    each_pair(&(0..all.len()).collect::<Vec<_>>(), true, &mut |i, j| {
+        let (one, other) = (all[i], all[j]);
         // A tub is not full of its own kind, and nothing in it is in a crowd because of the tub.
         let alike = one.hollow == other.hollow && one.long <= 2. * other.long && other.long <= 2. * one.long;
-        // Cores that are half as large meet where whole ones would that are twice as far apart.
         if alike
             && !(is_last(cores[i]) && is_last(cores[j]))
-            && meet((other.middle - one.middle) * 2., &boxes[i], &boxes[j])
+            && meet(other.middle - one.middle, (&boxes[i], boxes[i].core), (&boxes[j], boxes[j].core))
         {
             cores[i].0 += 1;
             cores[j].0 += 1;
@@ -298,14 +356,15 @@ fn crowded(state: &State, all: &[One], limit: u32) -> (Vec<bool>, u64) {
     let most = most_pairs(deep.len() as u64, limit);
     // Nothing if the pair goes in any case, or if the two only are near each other.
     let cost = |i: usize, j: usize| {
-        let (one, other) = (&all[i], &all[j]);
-        let stays = ranks[i].min(ranks[j]) < last + 2 && meet(other.middle - one.middle, &boxes[i], &boxes[j]);
+        let (one, other) = (all[i], all[j]);
+        let stays =
+            ranks[i].min(ranks[j]) < last + 2 && meet(other.middle - one.middle, (&boxes[i], 1.), (&boxes[j], 1.));
         if stays { 1 + u64::from(one.parts) * u64::from(other.parts) / u64::from(PARTS) } else { 0 }
     };
     // Whoever touches is in one heap, as a tree: each knows one that is nearer to the root, and that one what all cost.
     let mut heap: Vec<usize> = (0..all.len()).collect();
     let mut costs = vec![0; all.len()];
-    each_pair(&deep, 1., &mut |i, j| {
+    each_pair(&deep, false, &mut |i, j| {
         let (a, b) = (root(&mut heap, i), root(&mut heap, j));
         // A heap that costs too much by itself needs no further look.
         if a == b && costs[a] > most {
@@ -336,7 +395,7 @@ fn crowded(state: &State, all: &[One], limit: u32) -> (Vec<bool>, u64) {
     // Find the highest rank that is enough.
     let (mut least, mut sum) = (last + 2, fine);
     let mut costs = vec![0; least as usize];
-    each_pair(&deep, 1., &mut |i, j| {
+    each_pair(&deep, false, &mut |i, j| {
         let rank = ranks[i].min(ranks[j]);
         if fault[i] && rank < least {
             let cost = cost(i, j);
@@ -436,6 +495,10 @@ impl Physics {
         let limit = self.crowd_limit.min(10_000);
         let state = &mut *self.state;
         let known = state.has_crowds();
+        if limit == 0 && !known {
+            state.crowds = Some(false);
+            return 0;
+        }
         if known {
             // Scenery is never crowded, also if it was no scenery before.
             let is_fixed = |solid: &Solid| solid.parent().is_none_or(|body| state.bodies[body].is_fixed());
@@ -445,13 +508,20 @@ impl Physics {
             }
         }
         let all = state.moving();
-        let full = limit > 0 && is_full(&all, limit);
-        let (crowded, cost) = if full { crowded(state, &all, limit) } else { Default::default() };
-        if full || known {
+        let some = if limit > 0 { full(&all, limit) } else { Vec::new() };
+        let (crowded, cost) = if some.is_empty() {
+            Default::default()
+        } else {
+            crowded(state, &some.iter().map(|&i| &all[i]).collect::<Vec<_>>(), limit)
+        };
+        let mut seen: Vec<Option<bool>> = vec![None; all.len()];
+        some.iter().zip(&crowded).for_each(|(&i, &crowded)| seen[i] = Some(crowded));
+        let any = known || crowded.contains(&true);
+        if any {
             for (i, one) in all.iter().enumerate() {
                 let solid = &state.colliders[one.solid];
                 // Without a look at them the sleeping ones stay as they are.
-                let crowded = crowded.get(i).copied().unwrap_or(!one.awake && is_crowded(solid));
+                let crowded = seen[i].unwrap_or(!one.awake && is_crowded(solid));
                 let types = state.notices(solid) & if crowded { !AMONG } else { ActiveCollisionTypes::all() };
                 if types != solid.active_collision_types() {
                     renew(state.colliders.get_mut(one.solid).expect("it was just there"), types);
@@ -459,7 +529,31 @@ impl Physics {
             }
         }
         // Whoever is crowded and not in the list counts too, so look at all.
-        state.crowds = Some((full || known) && state.colliders.iter().any(|(_, solid)| is_crowded(solid)));
+        state.crowds = Some(any && state.colliders.iter().any(|(_, solid)| is_crowded(solid)));
         if crowded.contains(&true) { cost } else { 0 }
     }
+}
+
+/// One full place does not make a step look at everybody.
+#[test]
+fn only_those_near_a_full_place_get_a_look() {
+    let one = |x: f32, size: f32| One {
+        solid: ColliderHandle::invalid(),
+        body: RigidBodyHandle::invalid(),
+        awake: true,
+        still: false,
+        hollow: false,
+        parts: 1,
+        middle: Vector::X * x,
+        long: size / 2.,
+    };
+    let mut all: Vec<_> = (0..200).map(|i| one(i as f32 * 1.1, 1.)).collect();
+    assert!(full(&all, USUAL).is_empty());
+    all.extend((0..20).map(|_| one(500., 1.)));
+    // Beside them: one that touches, a large one, and a small one with nobody else in its place.
+    all.extend([one(500.9, 1.), one(502., 4.), one(500.52, 0.05), one(530., 1.)]);
+    assert_eq!(full(&all, USUAL), (200..223).collect::<Vec<_>>());
+    // Those who sleep only count if somebody who is awake comes.
+    all.iter_mut().for_each(|one| one.awake = false);
+    assert!(full(&all, USUAL).is_empty());
 }

@@ -26,6 +26,19 @@ impl Game {
     }
 }
 
+/// These tests are about the limit, so they do not depend on what a game gets that sets none.
+const LIMIT: u32 = 24;
+fn limited(mut scene: Scene) -> Scene {
+    scene.physics.crowd_limit = LIMIT;
+    scene
+}
+fn empty() -> Scene {
+    limited(Scene::new())
+}
+fn ground() -> Scene {
+    limited(Scene::with_floor())
+}
+
 /// What no step with so many bodies has more of, however they lie.
 fn most_pairs(bodies: usize) -> usize {
     3000 + 8 * bodies
@@ -47,7 +60,7 @@ fn piece(size: Vec3, offset: Vec3) -> Piece {
 
 #[test]
 fn a_crowd_keeps_its_ground_and_comes_apart() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     let all = crowd(&mut scene, 150, at(0., 3., 0.));
     let mut crowded = Vec::new();
     for _ in 0..900 {
@@ -71,7 +84,7 @@ fn a_crowd_keeps_its_ground_and_comes_apart() {
 #[test]
 fn many_sizes_in_one_place_do_not_get_past_the_limit() {
     for factor in [1.9_f32, 2.1, 4., 10.] {
-        let mut scene = Scene::with_floor();
+        let mut scene = ground();
         for i in 0..240 {
             let size = Vec3::ONE * f64::from(0.05 * factor.powi(i % 12 % if factor > 3. { 4 } else { 12 }));
             scene.add("one", at(0., 5., 0.), Some(Body::dynamic()), Collider::cuboid(size));
@@ -89,7 +102,7 @@ fn many_sizes_in_one_place_do_not_get_past_the_limit() {
 #[test]
 fn a_crowd_elsewhere_lets_nothing_fall_through_a_tub() {
     let run = |crowds: bool| {
-        let mut scene = Scene::with_floor();
+        let mut scene = ground();
         let parts = room(0.6).into_iter().map(|part| match part.shape {
             // Low walls.
             Shape::Box { size } if size.y > 1. => {
@@ -126,7 +139,7 @@ fn a_crowd_elsewhere_lets_nothing_fall_through_a_tub() {
 
 #[test]
 fn stacks_that_are_no_crowd_each_do_not_get_past_the_limit_together() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     for i in 0..320 {
         let place = i / 5;
         crowd(
@@ -144,7 +157,7 @@ fn stacks_that_are_no_crowd_each_do_not_get_past_the_limit_together() {
 #[test]
 fn a_heap_is_no_crowd() {
     let run = |limit| {
-        let mut scene = Scene::with_floor();
+        let mut scene = ground();
         scene.physics.crowd_limit = limit;
         for i in 0..240 {
             let (x, y, z) = ((i % 5) as f32, (i / 25) as f32, (i / 5 % 5) as f32);
@@ -170,7 +183,7 @@ fn a_heap_is_no_crowd() {
 /// others took the places of some that are gone.
 #[test]
 fn a_crowd_goes_on_in_the_same_way_after_a_load() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     scene.physics.crowd_limit = 12;
     let mut all = crowd(&mut scene, 60, at(0., 4., 0.));
     // Scenery in one place.
@@ -212,7 +225,7 @@ fn a_load_at_any_time_changes_nothing() {
         }
     };
     let run = |loads: bool| -> Vec<u64> {
-        let mut scene = Scene::with_floor();
+        let mut scene = ground();
         scene.physics.gravity = Vec3::ZERO;
         let blocks: Vec<_> = (0..20).map(|_| block(&mut scene, 2., 2.)).collect();
         let (mut asleep, mut gone) = (Vec::new(), Vec::new());
@@ -257,7 +270,7 @@ fn a_load_at_any_time_changes_nothing() {
 
 #[test]
 fn those_who_sleep_count_when_others_come_to_them() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     scene.physics.gravity = Vec3::ZERO;
     // Twelve places with 20 each are no crowds, and with 40 each they are.
     let come = |scene: &mut Scene, height: f32| -> Vec<Entity> {
@@ -283,7 +296,7 @@ fn those_who_sleep_count_when_others_come_to_them() {
 
 #[test]
 fn a_sensor_sees_all_of_a_crowd() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     let gate = scene.add("gate", at(0., 3., 0.), None, Collider::ball(3.).sensor());
     let hand = scene.add("hand", at(0.5, 3., 0.), Some(Body::kinematic()), Collider::cuboid(Vec3::ONE).sensor());
     crowd(&mut scene, 80, at(0., 3., 0.));
@@ -295,7 +308,7 @@ fn a_sensor_sees_all_of_a_crowd() {
 
 #[test]
 fn characters_in_one_place_keep_their_ground_and_walls() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     scene.add("wall", at(3., 2., 0.), None, Collider::cuboid(Vec3::new(1., 4., 30.)));
     let walk = Vec3::new(3., 0., 0.);
     let all: Vec<_> = (0..40).map(|_| walker(&mut scene, at(0., 1., 0.), walk)).collect();
@@ -356,7 +369,7 @@ fn nothing_falls_through_a_house_full_of_things() {
         _ => unreachable!(),
     };
     for shape in ["mesh", "compound", "box", "nested"] {
-        let mut scene = Scene::new();
+        let mut scene = empty();
         // First the things and then the house, and the other way round.
         for first in [true, false] {
             if first == (shape != "box") {
@@ -399,7 +412,7 @@ fn block(scene: &mut Scene, size: f32, height: f32) -> Entity {
 /// Of twenty equal fixed ones the first eight let a crate through. The others hold it.
 #[test]
 fn equal_fixed_ones_hold_whatever_the_first_ones_let_through() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     let blocks: Vec<_> = (0..20).map(|_| block(&mut scene, 2., 2.)).collect();
     let one = scene.crate_at(0., 2.6, 0.);
     steps(&mut scene, 60);
@@ -415,7 +428,7 @@ fn equal_fixed_ones_hold_whatever_the_first_ones_let_through() {
 /// The last of nine looks out a little, as a part of its size.
 #[test]
 fn nothing_sinks_into_a_fixed_one_that_is_a_little_higher() {
-    let mut scene = Scene::new();
+    let mut scene = empty();
     (0..8).for_each(|_| _ = block(&mut scene, 100., 0.));
     block(&mut scene, 100., 0.9);
     let one = scene.crate_at(0., 1.5, 0.);
@@ -427,7 +440,7 @@ fn nothing_sinks_into_a_fixed_one_that_is_a_little_higher() {
 
 #[test]
 fn a_trampoline_among_equal_stones_is_hit() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     (0..8).for_each(|_| _ = block(&mut scene, 2., 2.));
     let last = block(&mut scene, 2., 2.);
     scene.world.get_mut::<Collider>(last).unwrap().restitution = 1.;
@@ -443,7 +456,7 @@ fn a_trampoline_among_equal_stones_is_hit() {
 /// What a character touches is told, also while many fixed ones are in one place elsewhere.
 #[test]
 fn a_character_is_told_of_its_ground_and_walls() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     let wall = scene.add("wall", at(3., 1., 0.), None, Collider::cuboid(Vec3::new(1., 4., 8.)));
     (0..20).for_each(|_| _ = scene.add("block", at(15., 1., 15.), None, Collider::cuboid(Vec3::splat(2.))));
     let hero = walker(&mut scene, at(0., 1., 0.), Vec3::new(3., 0., 0.));
@@ -458,7 +471,7 @@ fn a_character_is_told_of_its_ground_and_walls() {
 
 #[test]
 fn hundreds_of_sensors_in_one_place_all_see() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     for i in 0..400 {
         let place = at((i % 20) as f32 * 0.1, 5. + (i / 20) as f32 * 0.1, 0.);
         scene.add("sight", place, Some(Body::kinematic()), Collider::ball(5.).sensor());
@@ -473,7 +486,7 @@ fn hundreds_of_sensors_in_one_place_all_see() {
 #[test]
 fn kinematic_ones_that_touch_nobody_are_no_crowd() {
     let run = |limit| {
-        let mut scene = Scene::with_floor();
+        let mut scene = ground();
         scene.physics.crowd_limit = limit;
         let bullet =
             |scene: &mut Scene| scene.add("bullet", at(0., 9., 0.), Some(Body::kinematic()), Collider::ball(0.1));
@@ -485,7 +498,7 @@ fn kinematic_ones_that_touch_nobody_are_no_crowd() {
     assert_eq!(run(24), run(0));
 
     // A platform of many, onto which a crowd falls.
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     let size = Vec3::new(9., 1., 9.);
     (0..40).for_each(|_| _ = scene.add("piece", at(0., 10., 0.), Some(Body::kinematic()), Collider::cuboid(size)));
     let all = crowd(&mut scene, 40, at(0., 11.2, 0.));
@@ -514,7 +527,7 @@ fn cabin(height: f32) -> Collider {
 #[test]
 fn a_crowd_elsewhere_changes_nothing() {
     let run = |crates: usize| {
-        let mut scene = Scene::with_floor();
+        let mut scene = ground();
         let up = Body { velocity: Vec3::UP, ..Body::kinematic() };
         let lift = scene.add("lift", at(-12., 1., 0.), Some(up), cabin(2.3));
         let hero = walker(&mut scene, at(-12., 2.1, 0.), Vec3::ZERO);
@@ -555,7 +568,7 @@ fn a_crowd_elsewhere_changes_nothing() {
 fn any_limit_works() {
     for limit in [1, 2, 3, 4, 5, u32::MAX] {
         for count in [2, 3, 6, 40] {
-            let mut scene = Scene::with_floor();
+            let mut scene = ground();
             scene.physics.crowd_limit = limit;
             crowd(&mut scene, count, at(0., 3., 0.));
             steps(&mut scene, 1);
@@ -572,7 +585,7 @@ fn any_limit_works() {
 
 #[test]
 fn a_crowd_is_told_of_once_and_can_be_counted() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     crowd(&mut scene, 60, at(0., 3., 0.));
     steps(&mut scene, 1);
     let told = scene.physics.problems();
@@ -590,36 +603,85 @@ fn a_crowd_is_told_of_once_and_can_be_counted() {
 
 #[test]
 fn the_limit_can_be_changed_and_is_saved() {
-    let run = |limit: Option<u32>| {
-        let mut scene = Scene::with_floor();
-        scene.physics.crowd_limit = limit.unwrap_or(scene.physics.crowd_limit);
+    let run = |limit| {
+        let mut scene = ground();
+        scene.physics.crowd_limit = limit;
         crowd(&mut scene, 40, at(0., 3., 0.));
         steps(&mut scene, 1);
         (scene.physics.crowded(), scene.physics.contacts().len())
     };
     // Four stay solid for each other and for the rest: 6 + 4 * 36 pairs, and 40 with the ground or none.
-    assert_eq!(run(None), (36, 150));
-    assert_eq!(run(Some(38)), (36, 150));
-    assert_eq!(run(Some(39)), (0, 40 * 39 / 2));
-    assert_eq!(run(Some(0)), (0, 40 * 39 / 2));
+    assert_eq!(run(24), (36, 150));
+    assert_eq!(run(38), (36, 150));
+    assert_eq!(run(39), (0, 40 * 39 / 2));
+    assert_eq!(run(0), (0, 40 * 39 / 2));
 
-    // A save of before there was a limit has none, and gets the usual one.
+    // A save of before there was a limit has none, and gets the usual one. Only another one is in a save and in the hash.
     let usual = Physics::new();
+    let save_of = |physics: &Physics| load_with::<Physics>(&save(physics), Reader::tolerant()).unwrap().0;
     assert!(usual.to_save().get("crowd_limit").is_none());
-    let mut changed = Physics::new();
-    changed.crowd_limit = 7;
-    assert_eq!(changed.to_save()["crowd_limit"], 7);
-    assert_ne!(state_hash(&usual), state_hash(&changed));
-    let (loaded, _) = load_with::<Physics>(&save(&changed), Reader::tolerant()).unwrap();
-    assert_eq!((loaded.crowd_limit, usual.crowd_limit), (7, 24));
-    let mut set = usual;
-    set.set_at(&["crowd_limit"], &100.into(), &mut Reader::tolerant());
-    assert_eq!(set.crowd_limit, 100);
+    assert_eq!(save_of(&usual).crowd_limit, usual.crowd_limit);
+    for limit in [0, 7, 24].into_iter().filter(|limit| *limit != usual.crowd_limit) {
+        let mut changed = Physics::new();
+        changed.set_at(&["crowd_limit"], &limit.into(), &mut Reader::tolerant());
+        assert_eq!(changed.to_save()["crowd_limit"], limit);
+        assert_ne!(state_hash(&usual), state_hash(&changed));
+        assert_eq!(save_of(&changed).crowd_limit, limit);
+    }
+}
+
+/// Plates that lie askew in their own box, and cups of a few boxes. In a stack they are no crowd, but in one place.
+#[test]
+fn a_stack_of_plates_or_cups_is_no_crowd() {
+    let askew = Quat::from_euler(Vec3::new(35., 0., 45.));
+    let side = |i: i32, bit: i32, size: f32| if i & bit == 0 { -size / 2. } else { size / 2. };
+    let points = (0..8).map(|i| askew * Vec3::new(side(i, 1, 1.), side(i, 2, 0.05), side(i, 4, 1.))).collect();
+    let plate: Collider = Shape::Hull { points }.into();
+    let parts = vec![
+        piece(Vec3::new(0.3, 0.01, 0.3), Vec3::new(0., 0.4, 0.)),
+        piece(Vec3::new(0.01, 0.4, 0.3), Vec3::new(-0.15, 0.2, 0.)),
+    ];
+    let cup: Collider = Shape::Compound { parts }.into();
+    let plates = (askew.inverse(), Vec3::new(0., 0.05, 0.), &plate);
+    let cups = (Quat::IDENTITY, Vec3::new(0.011, 0.012, 0.), &cup);
+    for (what, (rotation, apart, shape)) in [("plates", plates), ("cups", cups)] {
+        let run = |limit, apart: Vec3| {
+            let mut scene = ground();
+            scene.physics.crowd_limit = limit;
+            for i in 0..50 {
+                let place = Transform { rotation, ..Transform::at(Vec3::UP * 0.025 + apart * f64::from(i)) };
+                scene.add("one", place, Some(Body::dynamic()), shape.clone());
+            }
+            steps(&mut scene, 1);
+            let crowded = scene.physics.crowded();
+            steps(&mut scene, 60);
+            (crowded, state_hash(&scene.world))
+        };
+        assert_eq!(run(24, apart), run(0, apart), "{what}");
+        assert_eq!(run(24, Vec3::ZERO).0, 46, "{what}");
+    }
+}
+
+/// Also where games spawn: at the origin and at whole and half numbers.
+#[test]
+fn a_crowd_is_seen_wherever_it_is() {
+    for size in [0.5, 1., 1.5, 3.] {
+        for middle in [-1., 0., 0.5, 1., 1.5, 2., 3., 10.] {
+            let mut scene = empty();
+            for i in 0..26 {
+                let near = |i: i32| (i % 3 - 1) as f32 * 0.02 + middle;
+                let place = at(near(i), near(i / 3), near(i / 9));
+                scene.add("one", place, Some(Body::dynamic()), Collider::cuboid(Vec3::splat(size)));
+            }
+            steps(&mut scene, 1);
+            assert_eq!(scene.physics.crowded(), 22, "boxes of {size} m at {middle}");
+        }
+    }
 }
 
 #[test]
 fn extra_iterations_of_a_large_heap_are_limited() {
-    let mut scene = Scene::with_floor();
+    let mut scene = ground();
     let eager = Body { iterations: 100, can_sleep: false, ..Body::dynamic() };
     let all: Vec<_> = (0..2000)
         .map(|i| {

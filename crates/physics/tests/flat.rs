@@ -566,6 +566,7 @@ fn a_body_put_to_sleep_beside_an_awake_one_does_not_sink() {
 fn a_crowd_in_the_plane_keeps_its_ground_and_comes_apart() {
     for unit in [1., 100.] {
         let mut game = Game::new(unit);
+        game.physics.crowd_limit = 24;
         let square = Collider2::rect(Vec2::new(unit, unit));
         let all: Vec<_> =
             (0..100).map(|_| game.add("one", at(0., 4. * unit), Some(Body2::dynamic()), square.clone())).collect();
