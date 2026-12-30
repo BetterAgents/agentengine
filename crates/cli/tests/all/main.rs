@@ -9,6 +9,7 @@ mod helper;
 mod kept;
 mod kits;
 mod mcp;
+mod mods;
 mod new;
 mod play;
 mod processes;

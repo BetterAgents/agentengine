@@ -66,6 +66,11 @@ fn chosen(folder: &Path, args: &[&str]) -> Option<String> {
     if !list(FEATURE).any(|part| part.as_str().and_then(|part| part.strip_prefix("dep:")) == Some(CRATE)) {
         return None;
     }
+    // It has no folder of its own for each build, where the library could lie.
+    #[cfg(target_os = "macos")]
+    if crate::launch::identity::has_voice(root) {
+        return None;
+    }
     // From the top of a workspace cargo can build others than the package there.
     if manifest.get("workspace").is_some_and(|all| all.get("default-members").is_some()) {
         return None;
@@ -256,6 +261,15 @@ mod tests {
             assert!(!has(words), "{words}");
         }
         assert!(chosen(&folder.path().join("src"), &["build"]).is_some());
+        // One with a voice stays one file, as `launch` keeps it.
+        #[cfg(target_os = "macos")]
+        assert!(
+            chosen(
+                game(&format!("{MANIFEST}voice = [\"agentengine-game/voice\"]\n"), &[("src/main.rs", MAIN)]).path(),
+                &["build"]
+            )
+            .is_none()
+        );
     }
 
     #[test]

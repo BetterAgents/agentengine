@@ -113,7 +113,7 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     absolute(&mut start.args, &context.folder);
     let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
     let (ours, others): (Vec<Game>, Vec<Game>) = old.into_iter().partition(|game| game.record.is_some());
-    let mut note = String::new();
+    let mut note = without_mods(&game);
     for old in ours {
         // It may have been the game of somebody else who works here.
         let pid = old.entry.pid;
@@ -475,6 +475,13 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
         crate::eager::begin(&game, &built.exe);
     }
     Ok(game)
+}
+
+/// That the game has left out the mods which its player has on. Nobody sees that in a picture of it.
+fn without_mods(game: &Game) -> String {
+    let lines = game.record.as_ref().map(|record| record.output(40)).unwrap_or_default();
+    let line = lines.iter().find(|line| line.contains("the game runs without mods: "));
+    line.map(|line| format!("\n  {line}")).unwrap_or_default()
 }
 
 /// What a game says about an old state that it had to adapt.

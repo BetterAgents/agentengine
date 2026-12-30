@@ -49,11 +49,16 @@ fn keep(built: &Built, bin: &Path) -> io::Result<Program> {
     let (time, size) = key(&built.exe)?;
     let names = shared::needs(&built.exe, &built.root)?;
     let library = (!names.is_empty()).then(|| library(built, bin, &names, time)).transpose()?;
-    let place = Identity::of(&built.root, &built.name).place(bin, &format!("{time}-{size}"))?;
-    if let Some((from, _)) = &library {
-        names.iter().try_for_each(|name| link(&from.join(name), &place.join(name), bin))?;
-    }
-    let path = place.join(&built.name);
+    // Such a game never has the library: `shared::program` knows.
+    let path = if library.is_none() && identity::has_voice(&built.root) {
+        bin.join(format!("{}-{time}-{size}", built.name))
+    } else {
+        let place = Identity::of(&built.root, &built.name).place(bin, &format!("{time}-{size}"))?;
+        if let Some((from, _)) = &library {
+            names.iter().try_for_each(|name| link(&from.join(name), &place.join(name), bin))?;
+        }
+        place.join(&built.name)
+    };
     match path.symlink_metadata() {
         Ok(data) if data.is_file() && data.len() == size => {}
         Ok(_) => return Err(io::Error::other(format!("{} is not a complete copy", path.display()))),
@@ -150,7 +155,7 @@ fn is_library(name: &OsStr) -> bool {
     name.to_str().and_then(|name| name.split_once('-')).is_some_and(|(time, size)| number(time) && number(size))
 }
 
-/// The way from `.x/bin`: that of `Identity::place`, or in older versions the name of the file alone.
+/// The way from `.x/bin`: that of `Identity::place`, or the name of the file alone, as with a voice or in older versions.
 fn inside(path: &Path) -> Option<&Path> {
     let folder = path.parent()?;
     let bin = [Some(folder), folder.ancestors().nth(4)].into_iter().flatten().find(|bin| bin.ends_with(".x/bin"))?;
@@ -595,6 +600,26 @@ mod tests {
         fs::create_dir_all(&theirs).unwrap();
         built_at(&built, 7);
         assert!(!root.path().join(OWN).join("8-20").exists() && theirs.is_dir());
+    }
+
+    #[test]
+    fn a_game_with_a_voice_has_no_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let built = build(root.path());
+        let bin = root.path().join(".x/bin");
+        let dependency = |features: &str| {
+            let text =
+                format!("[package]\nname = \"ship\"\n[dependencies]\nagentengine-game = {{ features = {features} }}");
+            fs::write(root.path().join("Cargo.toml"), text).unwrap();
+        };
+        dependency("[\"physics\"]");
+        assert!(built_at(&built, 1).path.starts_with(root.path().join(OWN)));
+        dependency("[\"physics\", \"voice\"]");
+        let all = [2, 3, 4].map(|time| built_at(&built, time).path);
+        assert_eq!(all[0], bin.join("ship-room-1-2-2-20"));
+        assert_eq!(program_name(&all[0]), "ship-room-1-2");
+        // They count together, so the one with an identity has gone.
+        assert!(all.iter().all(|path| path.is_file()) && identity::known(root.path()).is_empty());
     }
 
     #[test]
