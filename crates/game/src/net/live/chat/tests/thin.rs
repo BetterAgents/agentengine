@@ -158,7 +158,7 @@ struct Pair {
 }
 impl Pair {
     fn open(home: &std::path::Path, rate: Option<f64>) -> Result<Self> {
-        let link = Link { rate, buffer: Duration::from_millis(100), delay: Duration::from_millis(30) };
+        let link = Link { rate, buffer: Duration::from_millis(100), delay: Duration::from_millis(30), loss: 0. };
         let mut host = Room::<Fair>::host_in(home.join("host"), 7, None, Route::local(), true)?;
         let pass = ticket(&mut host)?;
         let address = pass.text().rsplit("lan:").next().unwrap().to_owned();
