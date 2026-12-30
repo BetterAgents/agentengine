@@ -320,6 +320,11 @@ figure that only the guest has, such as one of the scenery, stands still. In a s
 [`match`](../crates/animation/Matching.md#limits) a guest chooses the frame of the recording itself, by how it sees the
 figure go and turn. So a foot can be at another point of the step than on the host.
 
+**A guest plants no feet.** `feet = {}` puts them onto slopes and stairs only on the host, in `step.physics`. A guest runs
+no step, and its physics does not hold the ground. On level ground nobody sees it. On a slope of 15 degrees the soles are
+2.5 to 3.1 cm in or above the ground, and the hips 3 cm higher than on the host. With `feet.stay` no foot is held either,
+and a figure from recordings shows its head and hips up to 13 cm higher for 0.4 seconds after it sets off.
+
 ### Figures that go limp
 
 Call `step.limp(...)` on the host and do nothing else. Every guest sees the same body fall, and somebody who
