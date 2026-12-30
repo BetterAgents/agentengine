@@ -916,6 +916,20 @@ fn a_guest_without_the_part_or_its_animator_says_so_once_and_stays_in_the_room()
     Ok(())
 }
 
+/// A name can have any length. A guest does not find such a part, and says so as for any other one.
+#[test]
+fn a_part_with_a_very_long_name_fits_into_a_message() -> Result {
+    let one = World::new().spawn_unnamed();
+    let fall = Fall { part: "\u{e9}".repeat(40_000), plan: 1, anchors: Vec::new() };
+    let pose = Pose { lying: false, hips: Vec3::ZERO, turns: vec![[0., 0., 0., 1.]], place: None };
+    let body = Body { limbs: (one, one), fall, pose, moves: 0, still: false };
+    let (bytes, ..) = body.reliable(None, true, &[])?.expect("a fall begins");
+    let mut track = Track::default();
+    assert!(track.reliable(Tick(1), &bytes, true)?);
+    assert_eq!(track.last().unwrap().0.part, "\u{e9}".repeat(NAME / 2));
+    Ok(())
+}
+
 #[test]
 fn a_fallen_part_moves_neither_its_root_nor_what_stands_beside_it() -> Result {
     let mut pair = Pair::new()?;

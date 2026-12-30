@@ -295,8 +295,9 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 - `speed` is in metres per second, whatever the game sets on the host. So use that there too. With a measure such as 0 to
   1 a guest shows the wrong clip.
 - The host sends the rest reliably and only when it changes: `grounded` and `crouched` if the graph has them, the state
-  and the layers, up to 32 at once. Standing and walking at any speed cost nothing if one state blends them. With a
-  state for each, every change between them is sent. The changes count and wait like those of the registered fields.
+  and the layers, up to 32 at once and with names of up to 256 bytes. Standing and walking at any speed cost nothing if
+  one state blends them. With a state for each, every change between them is sent. The changes count and wait like those
+  of the registered fields.
 - A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
   after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
 - The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.

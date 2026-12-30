@@ -481,6 +481,52 @@ fn a_figure_with_more_than_thirty_two_layers_shows_the_first_of_them() -> Result
     Ok(())
 }
 
+/// Anybody can write any name into an animator. One that no message can hold is left out and told once, and all stay.
+#[test]
+fn a_name_that_no_message_can_hold_is_left_out() -> Result {
+    let mut room = Room::new("animator = { model = 'mannequin', graph = 'many' }", 3, Conditions::default())?;
+    room.net.step(30)?;
+    let (longest, longer, long) = ("n".repeat(256), "n".repeat(257), "\u{e9}".repeat(40_000));
+    let game = room.net.player(HOST)?.game_mut();
+    let who = game.of(2);
+    let animator = game.world.get_mut::<Animator>(who).unwrap();
+    for layer in ["10", "", longest.as_str(), longer.as_str(), long.as_str()] {
+        animator.play_on(layer, "go", 0.1);
+    }
+    animator.play_on("11", &long, 0.1);
+    room.net.step(60)?;
+    let late = room.net.join(Network::default())?;
+    room.net.step(60)?;
+    for peer in [2, 3, late] {
+        let all = &room.animator(peer, 2)?.layers;
+        let layers: Vec<_> = all.iter().filter(|(_, track)| !track.state.is_empty()).map(|(name, _)| name).collect();
+        assert_eq!(layers, ["10", longest.as_str()], "player {peer}");
+    }
+    let told = |room: &Room| -> Result<usize> {
+        let log = room.net.peer(HOST)?.host.session.log(Tick(0));
+        Ok(log.iter().filter(|(_, event)| event.to_string().contains("more than 256 bytes")).count())
+    };
+    assert_eq!(told(&room)?, 1);
+
+    // The same for the whole body. The next state comes as always.
+    let play = |room: &mut Room, state: &str| -> Result {
+        let game = room.net.player(HOST)?.game_mut();
+        game.world.get_mut::<Animator>(who).unwrap().play(state, 0.1);
+        room.net.step(60)?;
+        Ok(())
+    };
+    play(&mut room, &long)?;
+    for peer in [3, late] {
+        assert!(room.animator(peer, 2)?.state.is_empty(), "player {peer}");
+    }
+    play(&mut room, "go")?;
+    for peer in [3, late] {
+        assert_eq!(room.animator(peer, 2)?.state, "go", "player {peer}");
+    }
+    assert_eq!(told(&room)?, 1);
+    room.net.check()
+}
+
 /// A state that depends on what only the host knows stays as long as there, for everybody.
 #[test]
 fn the_host_decides_over_states_that_a_guest_cannot_know() -> Result {

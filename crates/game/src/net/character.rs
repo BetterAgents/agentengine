@@ -102,7 +102,9 @@ macro_rules! dimension{
                     capture:Box::new(move|game,e|{
                         let world=game.world().ok_or_else(malformed)?;
                         let Ok(stride)=physics(game).stride(world,e) else{return Ok(None)};
-                        encode(&stride)
+                        // On a floor with a very long name, or faster than any number, it is not predicted, like a
+                        // shape that has no format. The room goes on.
+                        Ok(encode(&stride).unwrap_or_default())
                     }),
                     mount:Box::new(move|game,e|{
                         let world=game.world().ok_or_else(malformed)?;

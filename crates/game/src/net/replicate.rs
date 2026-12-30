@@ -421,9 +421,12 @@ impl Projection {
         }
         let figure = objects.figures.get(&entity).filter(|f| new || self.figures.get(&id) != Some(&f.version));
         if let Some(figure) = figure {
+            let figure = figure.write(objects.ticks)?;
             FIGURE.write(&mut bytes)?;
             id.write(&mut bytes)?;
-            put(&mut bytes, &figure.write(objects.ticks)?)?;
+            // Beside large fields it can be too much for a frame. Then the root waits, and that is no reason to stop.
+            u16::try_from(figure.len()).map_err(|_| malformed())?.write(&mut bytes)?;
+            bytes.extend(figure);
         }
         large |= bytes.len() > FRAME - HEAD;
         let sample = (new || cut).then_some(sample);

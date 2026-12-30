@@ -409,6 +409,28 @@ macro_rules! static_ground {
             assert_eq!(room.stats(2)?.prediction.corrections, 1);
             room.check()
         }
+        #[test]
+        fn on_a_floor_whose_name_is_too_long_to_send_nobody_predicts_and_all_stay() -> Result {
+            let mut room = NetPlay::<Platform>::with(7, 2, Network::rtt(60))?;
+            room.step(12)?;
+            assert!(!room.stats(2)?.unsupported);
+            let world = &mut room.player(HOST)?.game_mut().world;
+            let floor = world.find("floor").unwrap();
+            world.rename(floor, &"n".repeat(97));
+            room.step(30)?;
+            assert!(room.stats(2)?.unsupported);
+            // It still goes where its player wants, a little later.
+            room.hold(2, "right")?.step(40)?.release(2, "right")?.step(60)?;
+            let p = room.peer(2)?.game().world.all::<Pawn>().next().unwrap().0;
+            let host = &room.peer(HOST)?.game().world;
+            let there = *host.get::<$t>(host.find("walker").unwrap()).unwrap();
+            assert!(there.position.x > 1.);
+            assert_eq!(room.peer(2)?.game().world.get::<$t>(p), Some(&there));
+            room.player(HOST)?.game_mut().world.rename(floor, "floor");
+            room.step(30)?;
+            assert!(!room.stats(2)?.unsupported);
+            room.check()
+        }
     };
 }
 #[cfg(feature = "physics")]

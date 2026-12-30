@@ -21,6 +21,10 @@ const HOLD: u64 = 8;
 const OWN: u64 = 60;
 /// So many layers of a figure its guests get. The time that a figure takes grows with their square.
 const LAYERS: usize = 32;
+/// So many bytes the name of a state or a layer has at most. Anybody can write a longer one, and it would not fit.
+const NAME: usize = 256;
+// The body and all layers, each with two names, always fit into one message.
+const _: () = assert!(3 + (1 + LAYERS) * (2 * (2 + NAME) + 5) <= agentengine_net::stream::FRAME / 2);
 
 /// What the whole body or one layer shows.
 #[derive(Clone, Default)]
@@ -98,6 +102,16 @@ impl State {
             layers: layers.collect(),
         })
     }
+    /// Leave out what no message can hold. Whether there was nothing of that kind.
+    fn fits(&mut self) -> bool {
+        let is_short = |slot: &Slot| slot.state.len() <= NAME;
+        let (count, fits) = (self.layers.len(), is_short(&self.body));
+        if !fits {
+            self.body = Slot::default();
+        }
+        self.layers.retain(|name, slot| (1..=NAME).contains(&name.len()) && is_short(slot));
+        fits && self.layers.len() == count
+    }
     fn is(&self, other: &Self) -> bool {
         (self.grounded, self.crouched) == (other.grounded, other.crouched)
             && self.body.is(&other.body)
@@ -139,6 +153,13 @@ pub(super) fn sources(
         let known = before.remove(&root).filter(|known| known.figure == figure);
         let before = known.as_ref().map(|known| &known.now);
         let Some(mut state) = State::of(library, animator, before, tick) else { continue };
+        if !state.fits() {
+            let cause = format!(
+                "the figure `{}` shows a state or a layer whose name is empty or has more than {NAME} bytes",
+                world.label(figure)
+            );
+            faults.push(Fault::new(cause).fix("use the short names of its graph, because guests do not see this one"));
+        }
         if let Some(name) = state.layers.keys().nth(LAYERS).cloned() {
             state.layers.split_off(&name);
             let cause = format!("the figure `{}` shows more than {LAYERS} layers at once", world.label(figure));
