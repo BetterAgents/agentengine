@@ -208,9 +208,12 @@ fn natural_changes_no_placement_or_collision() {
 
 #[test]
 fn the_widest_spacing_looks_only_at_the_squares_that_are_there() {
-    assert_eq!(around(3, i32::MAX, &(1..6)), -2..3);
-    assert_eq!(around(3, 1, &(1..9)), -1..2);
-    assert_eq!(around(1, 0, &(0..5)), 0..1);
+    let spot = Spot { height: 0., normal: Vec3::UP, paint: [0.; 4] };
+    let good = [[0, 5], [1, 0], [1, 4], [1, 5], [1, 6], [1, i32::MAX - 1], [2, 9], [1 << 30, 5]].map(|at| (at, spot));
+    let seen = |at, reach| near(&good, at, reach).map(|(at, _)| *at).collect::<Vec<_>>();
+    assert_eq!(seen([1, 5], i32::MAX), good.map(|(at, _)| at));
+    assert_eq!(seen([1, 5], 1), [[0, 5], [1, 4], [1, 5], [1, 6]]);
+    assert_eq!(seen([1, 5], 0), [[1, 5]]);
     let limits = Limits::default();
     let floor = Floor::Level(Vec2::splat(20.));
     let rules = Rules { floor, limits: &limits, seed: 0, zone: None, clearings: &[] };

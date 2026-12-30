@@ -114,8 +114,7 @@ fn tiles(world: &World, art: &Art) -> Vec<Tiles> {
         };
         let at = world.get::<Transform2>(entity).map_or(Vec2::ZERO, |place| place.position);
         let corner = at + Vec2::new(left as f32 * map.tile_size.x, low as f32 * map.tile_size.y);
-        let long = |from: i32, to: i32| (i64::from(to) - i64::from(from)) as f32;
-        let size = Vec2::new(long(left, right) * map.tile_size.x, long(low, top) * map.tile_size.y);
+        let size = Vec2::new((right - left) as f32 * map.tile_size.x, (top - low) as f32 * map.tile_size.y);
         let solid = map.rects(art, "solid").into_iter().map(|rect| Rect2::new(at + rect.position, rect.size)).collect();
         maps.push(Tiles { bounds: Rect2::new(corner, size), tile: map.tile_size.x.min(map.tile_size.y), solid });
     }
