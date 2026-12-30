@@ -255,7 +255,7 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
         if doll.sampled() {
             guest::apply(&machine.rig.skeleton, own, pose, doll, plan);
         } else if !doll.physical() {
-            rise::apply(&machine.rig.skeleton, plan, doll, animator, pose);
+            rise::apply(&machine.rig.skeleton, plan, doll, animator, pose, |alone| machine.body_pose(alone, own));
         } else if doll.intact(world, entity, plan) {
             fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
         }

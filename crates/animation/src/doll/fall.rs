@@ -81,14 +81,15 @@ impl Library {
     fn places_in(&self, world: &World, figure: Entity, frame: Option<Transform3D>) -> Option<Vec<Transform>> {
         let animator = world.get::<Animator>(figure)?;
         let plan = self.doll_plan(&animator.model, &animator.graph)?;
-        let skeleton = &self.rig(&animator.model)?.skeleton;
-        let mut pose = self.body_pose(world, figure)?;
+        let machine = self.machine(&animator.model, &animator.graph).ok()?;
+        let own = Own::of(world, figure, self, 0);
+        let mut pose = machine.body_pose(animator, &own);
         // A new blow starts on the displayed pose. Motor targets still
         // sample just the body in model space, before the doll stage.
         if frame.is_some() {
-            super::rise::at_blow(world, figure, (skeleton, plan), animator, &mut pose);
+            super::rise::at_blow(&machine, &own, plan, animator, &mut pose);
         }
-        plan.places(&pose, skeleton, frame.unwrap_or(Transform3D::IDENTITY))
+        plan.places(&pose, &machine.rig.skeleton, frame.unwrap_or(Transform3D::IDENTITY))
     }
 }
 
@@ -159,7 +160,7 @@ impl DollStart {
         }
         let plan = library.doll_plan(&animator.model, &animator.graph)?;
         let mut pose = machine.body_pose(&next, &own);
-        super::rise::at_blow(world, figure, (&machine.rig.skeleton, plan), &next, &mut pose);
+        super::rise::at_blow(&machine, &own, plan, &next, &mut pose);
         let places = plan.places(&pose, &machine.rig.skeleton, own.place)?;
         Some((places, Some(next)))
     }

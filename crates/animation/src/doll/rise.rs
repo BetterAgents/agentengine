@@ -220,11 +220,13 @@ impl RiseFrame {
             let up = (own.place.basis.transposed() * up).normalized();
             [up.x, up.y, up.z, -space::dot(up, own.place.affine_inverse() * point)]
         }));
-        let movement = super::floor::mark(skeleton, &plan.skin, &mut kept, own.place, &clip)?;
+        let first = m.body_pose(&alone(&self.player), &own);
         let playing = self.player.playing.first_mut()?;
         let waits = playing.once;
         playing.fade = self.fade.max(Tick::DT);
+        // Without waiting, the pose under a detour would move, and no speed measured now would hold.
         if waits {
+            let movement = super::floor::mark(skeleton, &plan.skin, &mut kept, own.place, &first)?;
             // The clip waits on its first pose while the limbs come to it. If it moved on under them, all that is
             // still turned would swing its whole movement to another side, however long the fade is.
             playing.fade = (movement / STEP).clamp(FADE[0], FADE[1]);
@@ -299,21 +301,47 @@ fn weight(seconds: f64, duration: f64) -> f64 {
     left * (1. + 3. * t + 6. * t * t)
 }
 
-// A new blow begins on the picture of an unfinished rise. The solver takes the pending start out of the
-// component before it asks for the second sample.
-pub(super) fn at_blow(
-    world: &World,
-    figure: Entity,
-    (skeleton, plan): (&Skeleton, &DollPlan),
-    animator: &Animator,
-    pose: &mut Pose,
-) {
-    if let Some(doll) = world.get::<Doll>(figure).filter(|d| d.plan == plan.id && !d.physical()) {
-        apply(skeleton, plan, doll, animator, pose);
+/// Whether nothing is seen but the first pose of the clip.
+fn is_alone(animator: &Animator) -> bool {
+    animator.playing.len() == 1
+        && animator.playing[0].time < 1e-6
+        && animator.layers.is_empty()
+        && animator.goals.is_empty()
+        && animator.grips.is_empty()
+        && animator.sway.is_none()
+}
+
+/// The same figure with the first pose of its clip and nothing else.
+fn alone(animator: &Animator) -> Animator {
+    let first = |rise: &Playing| Playing { time: rise.time.min(0.), phase: rise.phase.min(0.), ..rise.clone() };
+    Animator {
+        model: animator.model.clone(),
+        graph: animator.graph.clone(),
+        state: animator.state.clone(),
+        parameters: animator.parameters.clone(),
+        playing: animator.playing.first().map(first).into_iter().collect(),
+        ..Animator::default()
     }
 }
 
-pub(super) fn apply(skeleton: &Skeleton, plan: &DollPlan, doll: &Doll, animator: &Animator, pose: &mut Pose) {
+// A new blow begins on the picture of an unfinished rise. The solver takes the pending start out of the
+// component before it asks for the second sample.
+pub(super) fn at_blow(machine: &Machine, own: &Own, plan: &DollPlan, animator: &Animator, pose: &mut Pose) {
+    let doll = own.above.world.get::<Doll>(own.above.entity);
+    if let Some(doll) = doll.filter(|d| d.plan == plan.id && !d.physical()) {
+        apply(&machine.rig.skeleton, plan, doll, animator, pose, |alone| machine.body_pose(alone, own));
+    }
+}
+
+/// Add what is left of the difference. `body` gives the pose of an animator.
+pub(super) fn apply(
+    skeleton: &Skeleton,
+    plan: &DollPlan,
+    doll: &Doll,
+    animator: &Animator,
+    pose: &mut Pose,
+    body: impl FnOnce(&Animator) -> Pose,
+) {
     // The rise was alone when it began, so it is at the bottom until something covers it completely.
     let Some((player, above)) = animator.playing.split_first() else { return };
     if player.seconds >= player.fade
@@ -322,9 +350,20 @@ pub(super) fn apply(skeleton: &Skeleton, plan: &DollPlan, doll: &Doll, animator:
     {
         return;
     }
+    let left = weight(player.seconds, player.fade);
     // What the game plays over an unfinished rise covers the difference as well.
     let share: f64 = above.iter().map(|playing| 1. - cover(playing)).product();
-    Way::new(skeleton, &plan.skin, &doll.kept, pose).go(weight(player.seconds, player.fade) * share, pose);
+    if !player.once || is_alone(animator) {
+        return Way::new(skeleton, &plan.skin, &doll.kept, pose).go(left * share, pose);
+    }
+    // The way fits the first pose of the clip only. So it is worked out on that one, and what it adds there goes to the
+    // pose that is shown.
+    let first = body(&alone(animator));
+    let mut there = first.clone();
+    Way::new(skeleton, &plan.skin, &doll.kept, &first).go(left, &mut there);
+    if let Some(more) = differences(&there, &first) {
+        add(&more, share, pose);
+    }
 }
 
 /// So much of the difference.
@@ -706,11 +745,11 @@ mod tests {
             let mut animator = Animator::default();
             animator.playing.push(Playing { state: "rise".into(), fade: 0.4, ..Playing::default() });
             let mut result = clip.clone();
-            apply(skeleton, &DollPlan::default(), &doll, &animator, &mut result);
+            apply(skeleton, &DollPlan::default(), &doll, &animator, &mut result, |_| clip.clone());
             assert!((result.bones[0].rotation * Vec3::UP).distance_to(q * Vec3::UP) < 1e-5);
             animator.playing[0].seconds = 0.4;
             let mut result = clip.clone();
-            apply(skeleton, &DollPlan::default(), &doll, &animator, &mut result);
+            apply(skeleton, &DollPlan::default(), &doll, &animator, &mut result, |_| clip.clone());
             assert_eq!(result, clip);
         }
     }

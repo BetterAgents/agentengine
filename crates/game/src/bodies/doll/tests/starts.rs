@@ -204,6 +204,47 @@ fn a_clip_that_has_no_floor_lets_a_figure_stand_up() {
     assert!((hips[0] - hips[1]).abs() > 0.01, "the floor makes no difference: {hips:?}");
 }
 
+/// The most that a joint moves in a tick while a figure gets up and the pose of its clip moves too. `around` off takes
+/// the ways around the body away.
+fn moved_over(figures: &animation::Library, start: usize, what: &str, around: bool) -> f64 {
+    let (mut scene, figure) = fallen(figures, MOVES[start], start);
+    let animator = scene.world.get_mut::<Animator>(figure).unwrap();
+    match what {
+        "stands up" => _ = animator.stand_up("crouch", 0.8),
+        _ => request_rise(&mut scene.world, figures, figure).unwrap(),
+    }
+    scene.tick(figures);
+    let doll = scene.world.get_mut::<Doll>(figure).unwrap();
+    assert_eq!(doll.phase, DollPhase::Rising);
+    if !around {
+        doll.kept.iter_mut().step_by(3).filter(|row| row[3] <= 1. && row[3] > 0.).for_each(|row| row[3] = 0.);
+    }
+    let mut shown = points(figures, &scene.world, figure);
+    let mut most = 0_f64;
+    for tick in 0..90 {
+        let animator = scene.world.get_mut::<Animator>(figure).unwrap();
+        match what {
+            "covered" if tick == 35 => _ = animator.play("crouch", 0.4),
+            "waves" if tick == 0 => _ = animator.play_on("spine", "wave", 0.2),
+            _ => {}
+        }
+        scene.tick(figures);
+        let now = points(figures, &scene.world, figure);
+        most = most.max(largest(apart(&shown, &now)));
+        shown = now;
+    }
+    most
+}
+
+#[test]
+fn no_limb_jumps_around_the_body_when_the_pose_of_the_clip_moves() {
+    let figures = figures(MODELS[0].1);
+    for (what, start) in [("stands up", 7), ("covered", 7), ("covered", 12)] {
+        let [around, straight] = [true, false].map(|around| moved_over(&figures, start, what, around));
+        assert!(around < straight * 1.1, "{what} {start}: {around} m in a tick instead of {straight}");
+    }
+}
+
 #[test]
 fn a_blow_during_the_fade_lets_it_fall_from_the_picture_shown() {
     let figures = figures(MODELS[0].1);
