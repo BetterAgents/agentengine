@@ -28,6 +28,8 @@ pub(crate) struct Choosing {
     root: PathBuf,
     /// The folder of the player. Without one the choice is forgotten at the end, like all that a new player does.
     home: Option<PathBuf>,
+    /// The same in an open room, only to look there.
+    pub shown: Option<PathBuf>,
     game: &'static str,
     permissions: Mods,
     choice: Selection,
@@ -74,14 +76,16 @@ impl Choosing {
             return;
         }
         self.read();
-        let home = self.home.as_deref();
+        let home = self.home.as_deref().or(self.shown.as_deref());
         let (mut found, faults) = package::candidates(&self.root, home, None);
+        // Without that folder nobody knows whether one lies there.
+        let missing = if home.is_some() { "it is not installed" } else { "" };
         let mut listed = Vec::new();
         for Choice { name, .. } in &self.choice.active {
             let key = name.to_ascii_lowercase();
             listed.push(match found.get(&key).is_some_and(|one| one.name == *name).then(|| found.remove(&key)) {
                 Some(Some(one)) => self.describe(one, true),
-                _ => Listed { name: name.clone(), on: true, fault: "it is not installed".into(), ..Listed::default() },
+                _ => Listed { name: name.clone(), on: true, fault: missing.into(), ..Listed::default() },
             });
         }
         listed.extend(found.into_values().map(|one| self.describe(one, false)));

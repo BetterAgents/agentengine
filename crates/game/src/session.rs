@@ -422,7 +422,7 @@ pub(crate) struct Session<G: ?Sized> {
     shown: f64,
     /// The first second with the mods of the player.
     #[cfg(feature = "mods")]
-    trial: Option<crate::mods::Trial>,
+    pub(crate) trial: Option<crate::mods::Trial>,
     /// A page asks for them while it is described.
     #[cfg(feature = "mods")]
     pub mods: Rc<RefCell<crate::mods::Choosing>>,
@@ -556,23 +556,34 @@ impl<G: Game> Session<G> {
         choices: &crate::mods::Selection,
         settings: &Settings,
     ) -> Result<(Base, Files, Vec<Fault>)> {
-        let mut layers = choices.resolve(folder, home, G::NAME, settings.mods)?;
+        let layers = choices.resolve(folder, home, G::NAME, settings.mods)?;
         let mut files = Files::new(folder, &settings.tables);
         #[cfg(not(feature = "packaged"))]
         files.mount(layers.watch(folder));
         let library = crate::library::Library::new(folder.to_owned());
-        layers.resolve_texts(folder, &library, &settings.tables)?;
-        layers.prepare_tables(folder, &settings.tables).map_err(|faults| {
+        let base = Self::layered(folder, library, layers, &settings.tables)?;
+        let faults = base.layers.as_ref().map_or_else(Vec::new, |layers| layers.hints.clone());
+        files.watch(base.types.folders().map(|name| (name, base.types.ending_of_files(name))).collect());
+        Ok((base, files, faults))
+    }
+
+    /// Put the mods over the files and tables of the game.
+    #[cfg(feature = "mods")]
+    pub(crate) fn layered(
+        folder: &std::path::Path,
+        library: crate::library::Library,
+        mut layers: crate::mods::Layers,
+        tables: &[&'static dyn agentengine_core::Reload],
+    ) -> Result<Base> {
+        layers.resolve_texts(folder, &library, tables)?;
+        layers.prepare_tables(folder, tables).map_err(|faults| {
             faults.into_iter().next().unwrap_or_else(|| {
                 Fault::new("a mod table failed validation").fix("correct the mod table or disable the mod")
             })
         })?;
         let _tables = agentengine_core::table::Scope::enter(Some(&layers.tables));
-        let faults = layers.hints.clone();
         library.mount(Arc::new(layers));
-        let base = Base::from_library::<G>(folder, library)?;
-        files.watch(base.types.folders().map(|name| (name, base.types.ending_of_files(name))).collect());
-        Ok((base, files, faults))
+        Base::from_library::<G>(folder, library)
     }
 
     fn stock(seed: u64, scene: Option<&str>, folder: PathBuf, player: Player, mut settings: Settings) -> Result<Self> {
@@ -873,6 +884,10 @@ impl Session<dyn AnyGame> {
     #[cfg(feature = "multiplayer")]
     pub(crate) fn presented(&mut self, tick: Tick) {
         self.tick = tick;
+        #[cfg(feature = "mods")]
+        if self.trial.as_mut().is_some_and(crate::mods::Trial::pass) {
+            self.trial = None;
+        }
         if let Some(world) = self.state.game.world_mut() {
             crate::speak::advance(world, &self.state.base.library, tick);
         }
@@ -1416,6 +1431,10 @@ impl Session<dyn AnyGame> {
                 // A recording chooses nothing for whoever looks at it.
                 #[cfg(feature = "mods")]
                 Ask::Mods(_) if self.script.is_some() || self.played => Ok(()),
+                // A room does not know its player, so it could keep nothing. A guest may have sent it, too.
+                #[cfg(feature = "mods")]
+                Ask::Mods(_) if !can_load => Err(Fault::new("an open room keeps its mods")
+                    .fix("leave the room, choose them in a solo game, and start the game again")),
                 #[cfg(feature = "mods")]
                 Ask::Mods(names) => self.mods.borrow_mut().choose(&names),
                 Ask::Load { .. } if !can_load => Err(Fault::new("a network game cannot load another state")

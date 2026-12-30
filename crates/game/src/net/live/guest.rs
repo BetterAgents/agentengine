@@ -1,5 +1,4 @@
 use super::*;
-use crate::base::Base;
 #[cfg(feature = "voice")]
 mod voice;
 #[cfg(feature = "voice")]
@@ -9,12 +8,11 @@ use voice::Listening;
 pub struct Joining<G: Multiplayer> {
     node: Option<Node>,
     scene: Option<String>,
-    base: Base,
+    own: identity::Own,
     plan: Option<Plan<G>>,
     pipe: Option<Pipe>,
     staged: Option<(u32, Client<G>, Session<G>)>,
     since: Instant,
-    without_mods: Option<Fault>,
     #[cfg(feature = "voice")]
     profile: Option<Result<profile::Profile>>,
 }
@@ -24,15 +22,23 @@ impl<G: Multiplayer> Joining<G> {
         scene: Option<&str>,
         route: Route,
         pass: &Invitation,
-        #[cfg(feature = "voice")] player: Option<&std::path::Path>,
+        player: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let identity::Setup { base, content, settings: _settings, without_mods } = identity::open::<G>(folder)?;
+        let identity::Setup { plain, modded, content } = identity::open::<G>(folder)?;
+        let own = identity::Own {
+            plain,
+            modded,
+            folder: player.and_then(|file| file.parent()).unwrap_or(folder).join("mods"),
+        };
+        // Both sides describe the messages with the tables of the plain game.
+        #[cfg(feature = "mods")]
+        let _plain = agentengine_core::table::Scope::enter(None);
         let plan = Plan::<G>::of()?;
         let identity = identity::of(scene, &plan, content);
         #[cfg(not(feature = "voice"))]
         let node = Node::join(route, identity, pass)?;
         #[cfg(feature = "voice")]
-        let (node, profile) = if _settings.voice.on {
+        let (node, profile) = if identity::settings::<G>(&own.plain).voice.on {
             let (profile, seed) = profile::Profile::enter(G::NAME, folder, player)?;
             (Node::join_voice(route, identity, pass, Some(seed))?, Some(profile))
         } else {
@@ -41,12 +47,11 @@ impl<G: Multiplayer> Joining<G> {
         Ok(Self {
             node: Some(node),
             scene: scene.map(str::to_owned),
-            base,
+            own,
             plan: Some(plan),
             pipe: None,
             staged: None,
             since: Instant::now(),
-            without_mods,
             #[cfg(feature = "voice")]
             profile,
         })
@@ -65,7 +70,7 @@ impl<G: Multiplayer> Joining<G> {
         let Some(pipe) = &mut self.pipe else { return Ok(None) };
         let stats = pipe.poll()?;
         if let Some(bytes) = pipe.read_baseline() {
-            let (serial, client, session) = baseline::open(&bytes, plan, &self.base, self.scene.as_deref())?;
+            let (serial, client, session) = baseline::open(&bytes, plan, &self.own, self.scene.as_deref())?;
             if self
                 .staged
                 .as_ref()
@@ -79,6 +84,8 @@ impl<G: Multiplayer> Joining<G> {
             pipe.control(ready)?;
         }
         let Some((serial, client, session)) = &mut self.staged else { return Ok(None) };
+        #[cfg(feature = "mods")]
+        let _tables = session.base().tables();
         for _ in 0..messages::LIMIT {
             let Some(packet) = pipe.read_control() else { break };
             if packet.first() == Some(&messages::CHANGES) {
@@ -101,9 +108,8 @@ impl<G: Multiplayer> Joining<G> {
             {
                 return Err(malformed());
             }
-            let (_, mut client, mut session) = self.staged.take().ok_or_else(malformed)?;
+            let (_, mut client, session) = self.staged.take().ok_or_else(malformed)?;
             client.timing = Timing::with_lead(lead);
-            identity::tell(&mut session, self.without_mods.take());
             #[cfg(feature = "voice")]
             let voice = self
                 .profile
@@ -122,7 +128,7 @@ impl<G: Multiplayer> Joining<G> {
                 #[cfg(feature = "voice")]
                 voice,
             };
-            let live = Connection::new(self.node.take().ok_or_else(malformed)?, Role::Guest(Box::new(guest)));
+            let live = Connection::new(self.node.take().ok_or_else(malformed)?, Role::Guest(Box::new(guest)), None);
             return Ok(Some(Room { host: Host::new(session), connection: live }));
         }
         Ok(None)

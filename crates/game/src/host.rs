@@ -149,6 +149,9 @@ impl<G: Game> Host<G> {
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
         next.menu = Menu::default();
+        // The one that is shown tells whether the game lives with its mods.
+        #[cfg(feature = "mods")]
+        std::mem::swap(&mut next.session.trial, &mut self.session.trial);
         std::mem::replace(self, next)
     }
 }

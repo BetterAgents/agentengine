@@ -1,5 +1,8 @@
 //! Match portable content, never executable bytes, local bindings or player progress.
-use super::{Multiplayer, Plan};
+use super::{
+    Multiplayer, Plan,
+    same_mods::{self, Shared},
+};
 use crate::{
     Settings,
     base::Base,
@@ -9,7 +12,7 @@ use agentengine_assets::{Assets, Kind, Root, cook};
 use agentengine_core::{Fault, Reload, Result, Tick};
 use agentengine_net::peer::Identity;
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 struct Digest(blake3::Hasher);
@@ -24,43 +27,99 @@ impl Digest {
 }
 
 pub(super) struct Setup {
-    pub base: Base,
-    pub settings: Settings,
+    pub plain: Base,
+    /// The same with the mods of whoever opens the room, if any are on.
+    pub modded: Option<Base>,
+    /// Of the plain game. The mods are compared by themselves.
     pub content: [u8; 32],
-    /// Why the mods of whoever plays are off here.
-    pub without_mods: Option<Fault>,
 }
 
 /// Prepare the content before starting the game. A later file edit can only enter a new room.
 pub(super) fn open<G: Multiplayer>(folder: &Path) -> Result<Setup> {
-    #[cfg(feature = "mods")]
-    let without_mods = Base::plays_with_mods::<G>().then(|| {
-        Fault::new("warning: a room has the plain game for everybody, and the mods that are on stay outside")
-            .fix("leave the room to play with them")
-    });
-    #[cfg(not(feature = "mods"))]
-    let without_mods = None;
+    let last = Base::latest_modded::<G>();
     // The tables of the game that opens the room can be those of its mods.
     #[cfg(feature = "mods")]
     let _plain = agentengine_core::table::Scope::enter(None);
-    let assets = assets(folder)?;
-    let (settings, content) = configure(folder, assets.as_ref(), Settings::of::<G>)?;
-    let library = Library::from_origin(folder.to_owned(), Origin::Cooked(assets));
-    let base = Base::from_library::<G>(folder, library)?;
-    if let Some(fault) = base.check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
-        return Err(fault);
-    }
-    Ok(Setup { base, settings, content, without_mods })
+    // After a failure the next room still has the mods.
+    prepare::<G>(folder, last.as_ref()).inspect_err(|_| last.iter().for_each(Base::keep))
 }
 
-/// Tell it once, in the log and to whoever plays.
-pub(super) fn tell<G: Multiplayer>(session: &mut crate::session::Session<G>, without_mods: Option<Fault>) {
-    if let Some(fault) = &without_mods {
-        session.fault(fault);
-    }
+fn prepare<G: Multiplayer>(folder: &Path, _last: Option<&Base>) -> Result<Setup> {
+    let assets = assets(folder)?;
+    let read = || configure(folder, assets.as_ref(), Settings::of::<G>);
+    let (_settings, content) = read()?;
+    let library = || Library::from_origin(folder.to_owned(), Origin::Cooked(assets.clone()));
+    let plain = checked(Base::from_library::<G>(folder, library())?)?;
     #[cfg(feature = "mods")]
-    {
-        session.without_mods = without_mods;
+    let modded = _last
+        .and_then(|last| last.layers.as_ref())
+        .map(|on| crate::session::Session::<G>::layered(folder, library(), on.again()?, &_settings.tables))
+        .transpose()?
+        .map(checked)
+        .transpose()?;
+    #[cfg(not(feature = "mods"))]
+    let modded = None;
+    // The mods were put over tables that were read once more.
+    if modded.is_some() && !cfg!(feature = "packaged") && read()?.1 != content {
+        return Err(Fault::new("a table changed while the room was opened").fix("open the room again"));
+    }
+    Ok(Setup { plain, modded, content })
+}
+
+fn checked(base: Base) -> Result<Base> {
+    match base.check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
+        Some(fault) => Err(fault),
+        None => Ok(base),
+    }
+}
+
+/// A table of a mod can change how the game looks, but neither what it permits nor how the players talk.
+pub(super) fn settings<G: Multiplayer>(_base: &Base) -> Settings {
+    #[cfg(feature = "mods")]
+    let _plain = agentengine_core::table::Scope::enter(None);
+    let plain = Settings::of::<G>();
+    #[cfg(feature = "mods")]
+    if _base.layers.is_some() {
+        let _tables = _base.tables();
+        let Settings { mods, tables, voice, .. } = plain;
+        return Settings { mods, tables, voice, ..Settings::of::<G>() };
+    }
+    plain
+}
+
+/// Its mods in the order in which they apply.
+pub(super) fn mods(_base: &Base) -> Vec<Shared> {
+    #[cfg(feature = "mods")]
+    let all = _base.file_mods().into_iter().map(|id| Shared {
+        digest: blake3::Hash::from_hex(&id.digest).expect("a digest made here").into(),
+        name: id.name,
+        version: id.version,
+    });
+    #[cfg(not(feature = "mods"))]
+    let all = std::iter::empty();
+    all.collect()
+}
+
+/// What a guest can show. Only the first state says whether the host plays with mods.
+pub(super) struct Own {
+    pub plain: Base,
+    pub modded: Option<Base>,
+    /// Where the mods of this player lie.
+    pub folder: PathBuf,
+}
+impl Own {
+    /// The base for a host with these mods, and a word if the own ones stay outside.
+    pub fn pick(&self, host: &[Shared]) -> Result<(&Base, Option<Fault>)> {
+        let own = self.modded.as_ref().map_or_else(Vec::new, mods);
+        if host.is_empty() {
+            let outside = (!own.is_empty()).then(|| {
+                Fault::new("warning: the host plays without mods, so those that are on here stay outside")
+                    .fix("leave the room to play with them")
+            });
+            return Ok((&self.plain, outside));
+        }
+        same_mods::compare(host, &own, &self.folder)?;
+        Ok((self.modded.as_ref().unwrap_or(&self.plain), None))
     }
 }
 

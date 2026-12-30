@@ -19,7 +19,7 @@ Open two copies with `cargo run`. On **This computer**, choose **Host a room** i
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
-A room has the plain game for everybody: [file mods](Mods.md) stay outside, and a player who has any on is told so.
+A room has the [file mods](Mods.md#in-a-room) of its host, and each guest needs the same ones.
 
 For LAN play each player chooses their private interface. Cycling from **This computer** checks the
 current interfaces, so you can connect to a LAN with the menu already open. For internet play set
@@ -390,6 +390,7 @@ movement function, permission check or other simulation rule changes. The engine
 name, tick rate, scene, registered wire schemas, movement settings, table contents and the names and
 content hashes of cooked assets. That includes models, collision data, animation and cosmetic files.
 The development build cooks into `.x/assets` once when opening a room. The player build reads its pack.
+Mods are compared apart from this, by name, version, content and order. The room menu names each difference.
 Both peers keep the asset index they compared, including scenes, prefabs and sounds first used later.
 Playing a sound cannot start a file watcher during a tick. To use an asset edit, leave and open a new
 room with matching content. Ordinary development play keeps live reload.
