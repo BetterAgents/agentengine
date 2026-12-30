@@ -1096,6 +1096,8 @@ fn a_cut_outside_of_the_recording_names_its_length() {
     }
     let (cause, fix) = wrong("'wlak.bvh' = [0, 2]");
     assert!(cause.contains("`wlak.bvh`") && fix.contains("`walk.bvh`"), "{cause} {fix}");
+    let (cause, fix) = wrong("'walk.bvh' = [1, 2]");
+    assert!(cause.contains("`cut` keeps only 1.00 s of `walk.bvh`") && fix.contains("1.1 s"), "{cause} {fix}");
     let fault = figure("from = ['mannequin#walk']\n[cut]\n'mannequin#walk' = [0, 0.5]").unwrap_err();
     assert!(fault.cause.contains("loop in place") && fault.fix.contains("tidy"), "{fault:?}");
 }
@@ -1193,6 +1195,27 @@ fn ground_distance_is_independent_of_the_height_of_the_skeleton() {
     let text = walk().replacen("OFFSET 0 0 0", "OFFSET 0 90 0", 1).replace(" 90 -", " 0 -");
     let set = Motions::read("steps", &bvh(&text, "").unwrap().0).unwrap();
     assert!((set.frames[30].root.z + 1.6).abs() < 0.001);
+}
+
+#[test]
+fn soles_of_another_shape_stand_on_the_floor() {
+    let body = Body::new().unwrap();
+    let skeleton = &body.rig.skeleton;
+    let height = skeleton.rest.position(skeleton, body.hips).y;
+    let toes = body.rig.feet.as_ref().unwrap().each_ref().map(|foot| foot.toe);
+    let low = |pose: &crate::Pose| {
+        let high = |bone: usize| pose.position(skeleton, bone).y;
+        toes.iter().map(|toe| high(*toe)).fold(f32::INFINITY, f32::min)
+    };
+    // The same walk with ankles that are high above the toes or low.
+    for toe in ["0 -10 -12", "0 -5 -12"] {
+        let text = walk().replacen("OFFSET 0 0 0", "OFFSET 0 90 0", 1).replace(" 90 -", " 0 -");
+        let text = text.replace("OFFSET 0 -5 -12", &format!("OFFSET {toe}"));
+        let take = body.recording(&bvh::read(&text, height).unwrap(), "recording").unwrap();
+        let samples = body.sample(&take, take.variants[0], LIMIT).unwrap();
+        let above = low(&samples[30].pose) - low(&skeleton.rest);
+        assert!(above.abs() < 0.01, "{toe}: {above}");
+    }
 }
 
 #[test]

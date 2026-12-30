@@ -48,6 +48,10 @@ impl Take {
             return Err(Fault::new(format!("`{name}` lasts {length} s, and `cut` keeps {from} to {to}"))
                 .fix(format!("end at {length} or before, and begin before that")));
         }
+        if ((to - from) * f64::from(HZ)).round() < 32.0 {
+            return Err(Fault::new(format!("`cut` keeps only {:.2} s of `{name}`", to - from))
+                .fix("keep 1.1 s or more, as a search looks a second ahead"));
+        }
         self.start = from as f32;
         self.clip.length = (to - from) as f32;
         self.clip.events.retain(|event| (from..=to).contains(&f64::from(event.time)));
@@ -97,9 +101,12 @@ impl Body {
         let mut one = source.clone();
         one.clips = vec![clip.clone()];
         let (mut clips, scale) = retarget::clips_with_scale(&one, &self.rig, true)?;
-        let clip = clips.pop().ok_or_else(|| {
+        let made = clips.pop().ok_or_else(|| {
             Fault::new("no movement remained after retargeting").fix("match the bone names to the mannequin")
         })?;
+        // A foot of another shape or hips of another height would leave the soles above the floor or below it.
+        let ground = retarget::Ground::new(&one, &self.rig);
+        let clip = retarget::Ground::seek(ground.as_ref(), &one.clips[0], made);
         Ok((clip, scale))
     }
 
