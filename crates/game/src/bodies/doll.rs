@@ -42,9 +42,13 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
     }
     if world.get::<Doll>(figure).is_some_and(|d| d.physical() || d.start.is_some()) {
         // Who is hit again, or dies as it lies there, does not get up because of what was asked before.
-        if let Some(doll) = world.get_mut::<Doll>(figure).filter(|doll| !doll.clip.is_empty()) {
+        if let Some(doll) = world.get_mut::<Doll>(figure).filter(|d| !d.clip.is_empty() || !d.problem.is_empty()) {
             doll.clip.clear();
             doll.problem.clear();
+        }
+        let lies = world.get::<Doll>(figure).is_some_and(Doll::physical);
+        if let Some(animator) = world.get_mut::<Animator>(figure).filter(|animator| lies && !animator.down) {
+            animator.down = true;
         }
         return Ok(());
     }
@@ -657,7 +661,7 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
             let rules = world.get::<Animator>(entity).and_then(|a| rules(figures, a));
             fade(world, &doll, rules.map_or(20., |r| r.tone));
         }
-        if rise::wants(world, entity, &doll) {
+        if rise::wants(world, figures, entity, &mut doll) {
             rising.push(entity);
         }
         carries_collider |= sense(world, carrier, &mut changed);
@@ -745,11 +749,20 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
 }
 
 pub(super) fn controls(world: &World, entity: Entity) -> bool {
+    carries(world, entity, Doll::physical)
+}
+
+/// Whether it is getting up, or the figure that it carries.
+pub(super) fn rises(world: &World, entity: Entity) -> bool {
+    carries(world, entity, |doll| doll.phase == DollPhase::Rising)
+}
+
+fn carries(world: &World, entity: Entity, doll: impl Fn(&Doll) -> bool) -> bool {
     if world.first::<Doll>().is_none() {
         return false;
     }
-    let physical = |e| world.get::<Doll>(e).is_some_and(Doll::physical);
-    physical(entity) || (world.has::<Character>(entity) && world.children(entity).iter().copied().any(physical))
+    let is = |e| world.get::<Doll>(e).is_some_and(&doll);
+    is(entity) || (world.has::<Character>(entity) && world.children(entity).iter().copied().any(is))
 }
 
 #[cfg(test)]

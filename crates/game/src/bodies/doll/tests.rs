@@ -621,7 +621,8 @@ fn only_the_carriers_own_colliders_are_sensors_during_the_solve() {
 }
 
 fn single() -> animation::Library {
-    let mut figures = ready("move", "[states.wait]\nclip = 'idle'\n[doll]\nlimit = 1");
+    let mut figures =
+        ready("move", "[states.wait]\nclip = 'idle'\n[states.wounded]\nclip = 'idle'\nstays = true\n[doll]\nlimit = 1");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
     plan.limbs.truncate(1);
     plan.apart.clear();

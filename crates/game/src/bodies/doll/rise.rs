@@ -7,7 +7,7 @@ impl<C> Step<'_, C> {
     /// whose name begins with `rise`. The animator fires `rose` when that clip has ended, but not if the figure has begun
     /// to die by then, with a state named `die` or one that `stays`. While it has to stay down, `problem` of its
     /// [`Doll`] says why, and it tries again every half second. A [`limp`](Self::limp) before it begins to rise takes
-    /// this back.
+    /// this back, and a `stand_up` of its [`Animator`] too.
     pub fn rise(&mut self, world: &mut World, figure: Entity) {
         let result = {
             let figures = self.base.library.figures_of(world);
@@ -268,10 +268,21 @@ fn sync(world: &mut World, physics: &mut Physics) {
     }
 }
 
-/// Whether a figure that lies wants to get up.
-pub(super) fn wants(world: &World, entity: Entity, doll: &Doll) -> bool {
-    doll.phase == DollPhase::Lying
-        && (!doll.clip.is_empty() || world.get::<Animator>(entity).is_some_and(|animator| !animator.down))
+/// Whether a figure that lies wants to get up. Nobody stands up to die.
+pub(super) fn wants(world: &mut World, figures: &animation::Library, entity: Entity, doll: &mut Doll) -> bool {
+    let Some(animator) = world.get_mut::<Animator>(entity).filter(|_| doll.phase == DollPhase::Lying) else {
+        return false;
+    };
+    if animator.down {
+        return !doll.clip.is_empty();
+    }
+    let state = &animator.state;
+    animator.down = state == "die" || figures.movement(animator, state).is_some_and(|movement| movement.stays);
+    if animator.down {
+        doll.clip.clear();
+        doll.problem.clear();
+    }
+    !animator.down
 }
 
 /// Two may each have room to stand, but not both. So each sees those before it already standing.

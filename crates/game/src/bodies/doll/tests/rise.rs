@@ -231,6 +231,65 @@ fn who_is_hit_or_dies_while_it_lies_there_does_not_get_up_any_more() {
 }
 
 #[test]
+fn who_lies_there_stays_down_when_a_blow_or_death_comes_before_it_stands_up() {
+    let figures = stander();
+    // The game takes it back, or says something else instead. Both `die` and a state that stays are the end.
+    for end in ["limp", "die", "wounded"] {
+        for asked in ["idle", "rise"] {
+            let mut scene = Scene::new();
+            let (figure, _) = sleeping(&mut scene, &figures);
+            if asked == "rise" {
+                request_rise(&mut scene.world, &figures, figure).unwrap();
+            }
+            let animator = scene.world.get_mut::<Animator>(figure).unwrap();
+            animator.stand_up(if end == "limp" { asked } else { end }, 0.2);
+            if end == "limp" {
+                begin(&mut scene.world, &figures, figure, Blow::default()).unwrap();
+            }
+            for _ in 0..60 {
+                scene.tick(&figures);
+            }
+            let doll = scene.world.get::<Doll>(figure).unwrap();
+            assert!(doll.phase == DollPhase::Lying && doll.clip.is_empty(), "{end} after {asked}");
+            // It is not locked: who is told to stand up afterwards does.
+            scene.world.get_mut::<Animator>(figure).unwrap().stand_up("idle", 0.2);
+            scene.tick(&figures);
+            assert_eq!(scene.world.get::<Doll>(figure).unwrap().phase, DollPhase::Rising, "{end} after {asked}");
+        }
+    }
+}
+
+#[test]
+fn nobody_turns_to_a_target_while_it_is_getting_up() {
+    use crate::{Toward, Turns};
+    let figures = stander();
+    for ease in [0., 0.3] {
+        let mut scene = Scene::new();
+        let (figure, _) = sleeping(&mut scene, &figures);
+        // It fell while it turned quickly to the same side.
+        let turns = Turns { at: Toward::Point(Vec3::new(50., 1., 50.)), speed: 180., ease, now: -180. };
+        scene.world.insert(figure, turns.clone());
+        request_rise(&mut scene.world, &figures, figure).unwrap();
+        scene.tick(&figures);
+        let rotation = |scene: &Scene| scene.world.get::<Transform>(figure).unwrap().rotation;
+        let before = rotation(&scene);
+        while scene.world.has::<Doll>(figure) {
+            crate::bodies::turn(&mut scene.world, &figures);
+            assert_eq!(rotation(&scene), before);
+            scene.tick(&figures);
+        }
+        // Then it begins like somebody who stood still.
+        let still = scene.world.spawn("still");
+        scene.world.with(still, *scene.world.get::<Transform>(figure).unwrap()).with(still, Turns { now: 0., ..turns });
+        for _ in 0..5 {
+            crate::bodies::turn(&mut scene.world, &figures);
+            assert_eq!(rotation(&scene), scene.world.get::<Transform>(still).unwrap().rotation, "{ease}");
+        }
+        assert!(rotation(&scene).angle_to(before) > 0.001);
+    }
+}
+
+#[test]
 fn a_held_key_moves_nobody_who_is_getting_up() {
     let figures = stander();
     let mut scene = Scene::new();

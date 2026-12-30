@@ -39,7 +39,8 @@ in 0.4 to 2.2 seconds and then plays the clip.
 The animator fires `rose` once when that clip has ended, and never if the figure dies on the way, in a state named
 `die` or one with `stays = true`. If it has to stay down, `doll/problem` says why. Without room or ground it tries
 again every half second, and meanwhile the engine looks at every figure that rests in each tick. Another `step.limp`
-before it begins takes the request back, so whoever dies lying there stays down.
+before it begins takes the request back, so whoever dies lying there stays down. That also takes back a `stand_up`, and
+so does a `stand_up` into `die` or a state that stays.
 
 `stand_up` of the animator on a figure that lies there removes the limbs too, and the figure stands where they were.
 With the name of a `rise` clip it is the same as `step.rise`, but without a choice. With any other state, such as
@@ -80,8 +81,8 @@ figures on one heap: `cargo run -p agentengine-game --example dolls -- --check` 
 - The numbers of `motion --check` fit a figure about as large as a person. For a giant of 6 m, 80 mm are little.
 - **The way to the first pose takes up to 2.2 s**, and more than 1.6 s in 28 of 48 trial falls. If that is too long for
   your game, call `stand_up("crouch", 0.8)` instead, and go on with another state when the animator fires `rose`. The
-  limbs are faster then: up to 90 mm a tick in a trial, and 42 mm with
-  `step.rise` on a level floor.
+  limbs are faster then: a joint moves up to 122 mm a tick on the mannequin and 139 mm on the knight, but at most 42 mm
+  with `step.rise` on a level floor. These numbers grow with the figure: at a scale of 3 it is 105 mm with `step.rise`.
 - **Let the clip begin flat on the floor.** One that begins sitting, or 20 cm above the floor, is played like that: the
   way there sits the figure up or lifts it. `agentengine check` names a model whose clips all begin upright.
 - **A limb can still sink in for a moment** where the way around would be too fast. In 2 of 48 trial falls a joint went
