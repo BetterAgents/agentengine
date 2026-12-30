@@ -2,7 +2,8 @@
 //! `cargo run --release -p agentengine-physics --example physics_times`
 //! Repeat with `--no-default-features --features space`, which leaves out the threads, and compare the hashes as well as
 //! the times. Several threads share the large steps, and `RAYON_NUM_THREADS=1` in the environment takes one.
-//! With `-- crowd 500` it only puts so many boxes in one place, and with `-- crowd 100 0` with that `crowd_limit` in place of 24.
+//! With `-- crowd 500` it only puts so many boxes in one place, with a `crowd_limit` of 24, and with `-- crowd 100 0` with
+//! that one in place of 24. All else has the default, which is no limit.
 use agentengine_core::{Vec2, Vec3, jobs};
 use agentengine_physics::{Body, Character, Collider, Filter, Physics, Shape};
 use agentengine_reflect::{Reflect, StateHash};

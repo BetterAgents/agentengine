@@ -616,17 +616,18 @@ fn the_limit_can_be_changed_and_is_saved() {
     assert_eq!(run(39), (0, 40 * 39 / 2));
     assert_eq!(run(0), (0, 40 * 39 / 2));
 
-    // A save of before there was a limit has none, and gets the usual one. Only another one is in a save and in the hash.
+    // It is off to begin with, and also after a load of a save without the field. Only another one is in a save and in
+    // the hash.
     let usual = Physics::new();
     let save_of = |physics: &Physics| load_with::<Physics>(&save(physics), Reader::tolerant()).unwrap().0;
     assert!(usual.to_save().get("crowd_limit").is_none());
-    assert_eq!(save_of(&usual).crowd_limit, usual.crowd_limit);
+    assert_eq!((usual.crowd_limit, save_of(&usual).crowd_limit), (0, 0));
     let mut shapes = Shapes::default();
     Physics::describe(&mut shapes);
     let kind = &shapes.types().find(|shape| shape.name == "Physics").unwrap().kind;
     let TypeKind::Struct { fields, .. } = kind else { panic!("{kind:?}") };
     assert!(fields.iter().all(|field| field.added == (field.name == "crowd_limit")));
-    for limit in [0, 7, 24].into_iter().filter(|limit| *limit != usual.crowd_limit) {
+    for limit in [7, 24] {
         let mut changed = Physics::new();
         changed.set_at(&["crowd_limit"], &limit.into(), &mut Reader::tolerant());
         assert_eq!(changed.to_save()["crowd_limit"], limit);

@@ -23,11 +23,13 @@ pub struct Physics {
     pub unit: f32,
     /// More make tall stacks and long chains stiffer, and cost time.
     pub iterations: u32,
-    /// How many others of about its size may be in one place with a body, as deep in it as half of its size. With more it
-    /// is crowded: all that are crowded pass through each other until they are apart, because else a few hundred in one
-    /// place take seconds for each step. If far too many still touch there, fewer are enough. The ground, the walls and
-    /// whoever is not crowded hold them as always. 24 to begin with. 0 turns this off, and with it the limit of what
-    /// extra iterations may cost in a step.
+    /// How many others of about its size may be in one place with a body, as deep in it as half of its size. 0 to begin
+    /// with, which is no limit: a few hundred in one place can then take half a second for each step. 24 is recommended
+    /// for a game that lets others put things into its world. With more than that a body is crowded: all that are crowded pass
+    /// through each other until they are apart. If far too many still touch there, fewer are enough. The ground, the
+    /// walls and whoever is not crowded hold them as always. In an ordinary scene it can change how hundreds of slices
+    /// fall that meet in one point, such as a pane that breaks, because they count as a crowd. It also limits what extra
+    /// iterations may cost in a step.
     pub crowd_limit: u32,
     pub(super) state: Box<State>,
     pub(super) work: Workspace,

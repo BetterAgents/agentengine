@@ -1,5 +1,6 @@
 //! Extra solver iterations. The largest number among bodies that touch or are joined holds for all of them, so one body
-//! with 100 of them in a large heap makes the whole heap 25 times as slow. Here each step limits what they cost in all.
+//! with 100 of them in a large heap makes the whole heap 25 times as slow. With a [`Physics::crowd_limit`] each step
+//! limits what they cost in all.
 use super::dim::*;
 use super::physics::{Link, Physics};
 use crate::common::Problem;

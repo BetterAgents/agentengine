@@ -1,5 +1,5 @@
 //! Many bodies in one place. Each touches all others there, so their pairs grow with the square of their number and one
-//! step takes seconds. Here each step limits them before Rapier makes any of them.
+//! step takes seconds. If the game sets [`Physics::crowd_limit`], each step limits them before Rapier makes any of them.
 //!
 //! The **core** of a collider is the box around its shape, turned with it and half as large, or smaller if the shape fills
 //! little of it. Solid things do not get so deep into each other that their cores meet, except for a few in a pile of
@@ -27,9 +27,9 @@ use rapier::pipeline::PairFilterContext;
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 
-/// The default of [`Physics::crowd_limit`]. Only this has to change for another one, also for 0.
-pub(super) const DEFAULT: u32 = 24;
-/// The limit that [`PAIRS`] are for. Another one allows more or fewer.
+/// The default of [`Physics::crowd_limit`], which is off. Only this has to change for another one.
+pub(super) const DEFAULT: u32 = 0;
+/// The recommended limit, which [`PAIRS`] are for. Another one allows more or fewer.
 const USUAL: u32 = 24;
 /// Of a crowd so many stay solid for each of the others, if the step can take it.
 const FIRST: u32 = 4;
