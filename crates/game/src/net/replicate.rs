@@ -66,8 +66,10 @@ pub(super) struct Objects {
     owned: BTreeMap<PeerId, Vec<Entity>>,
     down: BTreeMap<Entity, Body>,
     figures: BTreeMap<Entity, Source>,
-    /// What the figures cannot show to guests.
+    /// What guests cannot get or see, for the log of the host.
     pub faults: Vec<Fault>,
+    /// Entities with a marker that are no root, because of a mistake that was told.
+    refused: BTreeSet<Entity>,
     /// Calls of `sync`, one a tick.
     ticks: u64,
 }
@@ -75,17 +77,25 @@ impl Objects {
     pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>, library: &Library) -> Result<BTreeSet<PeerId>> {
         let mut changed = BTreeSet::new();
         let mut now = BTreeMap::new();
+        // Before the room begins a mistake stops it. Later it costs only the root that has it.
+        let begins = self.ticks == 0;
+        let mut wrong = BTreeMap::new();
         self.owned.clear();
         if let Some(world) = game.world() {
             for (index, kind) in plan.kinds.iter().enumerate() {
                 for entity in (kind.collect)(world) {
                     if let Some(cell) = game.map().and_then(|map| map.owner(entity)) {
-                        return Err(Fault::new(format!(
+                        let fault = Fault::new(format!(
                             "{} belongs to map cell `{cell}` and has network marker `{}`",
                             world.label(entity),
                             kind.marker
                         ))
-                        .fix("keep file scenery local and spawn a separate dynamic root on the host"));
+                        .fix("keep file scenery local and spawn a separate dynamic root on the host");
+                        if begins {
+                            return Err(fault);
+                        }
+                        wrong.insert(entity, fault);
+                        continue;
                     }
                     let previous = self.roots.get(&entity).filter(|old| old.kind as usize == index);
                     let owner = world.get::<Owner>(entity).map_or(0, |o| o.0);
@@ -104,16 +114,22 @@ impl Objects {
                     let size = previous.and_then(|old| old.size);
                     let root = Root { id, kind: index as u8, owner, size, sample: OnceCell::new() };
                     if let Some(other) = now.insert(entity, root) {
-                        return Err(Fault::new(format!(
+                        let fault = Fault::new(format!(
                             "{} has both network markers `{}` and `{}`",
                             world.label(entity),
                             plan.kinds[other.kind as usize].marker,
                             kind.marker
                         ))
-                        .fix("mark a network root with one prefab type"));
+                        .fix("mark a network root with one prefab type");
+                        if begins {
+                            return Err(fault);
+                        }
+                        wrong.insert(entity, fault);
                     }
                 }
             }
+            now.retain(|entity, _| !wrong.contains_key(entity));
+            self.owned.values_mut().for_each(|own| own.retain(|entity| !wrong.contains_key(entity)));
             if now.len() > ROOTS {
                 let fresh: Vec<_> = now.iter().filter(|(_, root)| root.size.is_none()).map(|(&e, _)| e).collect();
                 for entity in fresh {
@@ -129,6 +145,11 @@ impl Objects {
         }
         changed.remove(&0);
         self.roots = now;
+        let known = std::mem::replace(&mut self.refused, wrong.keys().copied().collect());
+        for (_, fault) in wrong.into_iter().filter(|(entity, _)| !known.contains(entity)) {
+            let cause = format!("warning: guests do not get a root for now: {}", fault.cause);
+            self.faults.push(Fault { cause, ..fault });
+        }
         let (before, figures) = (std::mem::take(&mut self.down), std::mem::take(&mut self.figures));
         self.ticks += 1;
         if let Some(world) = game.world() {

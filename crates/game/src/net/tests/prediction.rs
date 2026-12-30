@@ -873,3 +873,30 @@ fn a_motor_with_a_number_that_cannot_be_sent_is_not_predicted_for_so_long() -> R
     room.release(2, "right")?.step(12)?;
     room.check()
 }
+
+#[test]
+fn a_root_that_gets_two_markers_in_a_running_room_is_left_out_until_it_has_one() -> Result {
+    // Before the room begins it is an error.
+    let mut play = Play::<Track>::new(7)?;
+    let world = &mut play.game_mut().world;
+    let e = world.find("pawn").unwrap();
+    world.insert(e, Cargo);
+    let fault = NetPlay::from_play(play, 2, Network::default()).err().unwrap();
+    assert!(fault.cause.contains("both network markers"), "{fault}");
+
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    let mut both = two_more(&mut room)?;
+    let stone = both[0].0;
+    room.player(HOST)?.game_mut().world.insert(stone, Cargo);
+    room.step(12)?;
+    assert_eq!(room.id(stone), None);
+    assert_eq!(known(&room, 2, both)?, [None, Some(1.)]);
+    room.hold(2, "right")?.step(1)?.release(2, "right")?.step(12)?;
+    assert_eq!((motor(&room, 2).x, motor(&room, HOST).x), (1, 1));
+    assert_eq!(told(&room, &["stone has both network markers"])?, 1);
+    room.player(HOST)?.game_mut().world.remove::<Cargo>(stone);
+    room.step(12)?;
+    both[0].1 = room.id(stone).unwrap();
+    assert_eq!(known(&room, 2, both)?, [Some(1.); 2]);
+    room.check()
+}

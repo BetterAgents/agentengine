@@ -165,7 +165,9 @@ presentation, even across dropped snapshots. Guest scenery never runs
 `Game::step` or replays the history of the host.
 
 Keep file scenery static. A network marker on a file entity would create
-two copies, so the room rejects it. Spawn changing objects separately on
+two copies, so a room does not begin with it, and one that runs leaves
+the entity out and says so once in the log of the host. The same holds
+for a root with the markers of two kinds. Spawn changing objects separately on
 the host and replicate just the fields the player may see. Use an absolute
 view for small changes such as whether a door is open. Streaming edited
 files, saved worlds or arbitrary cell changes over the connection is
