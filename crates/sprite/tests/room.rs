@@ -56,14 +56,14 @@ fn modded(own: &str, text: String, left: usize) -> Result<Scenes, Fault> {
 
 #[test]
 fn a_short_text_makes_no_large_map() {
-    // 4 GB, and what the last cells of a number would be.
+    // 4 GB, and what would lie behind the last cell that a number can name.
     let rows = vec!["1000000*1"; 1024];
     let fault = read::<Cells>(&json!({ "rows": rows }), Reader::strict()).unwrap_err();
     assert!(fault.contains("this takes 3922 MB, and there is room for 512 MB"), "{fault}");
     for value in [
         json!({ "rows": [vec!["1000000*."; 2200].join(" ")] }),
-        json!({ "at": [i32::MAX, 0], "rows": ["1"] }),
-        json!({ "at": [0, i32::MAX], "rows": ["1"] }),
+        json!({ "at": [i32::MAX, 0], "rows": ["1 1"] }),
+        json!({ "at": [0, i32::MAX], "rows": ["1", "1"] }),
     ] {
         let fault = read::<Cells>(&value, Reader::strict()).unwrap_err();
         assert!(fault.contains("too far away"), "{fault}");

@@ -721,8 +721,13 @@ impl Gather<'_> {
             };
             // `inspect` wants to know about the layer, not about its rows.
             if layer.by_y && !self.all {
-                for row in from[1]..to[1] {
-                    push(row, row + 1, Some((place * Vec2::new(0., (f64::from(row) * h) as f32)).y));
+                // Only where chunks are: there can be a long way without any between them.
+                let mut lines: Vec<i32> = chunks.keys().map(|(cy, _)| cy * SIDE).collect();
+                lines.dedup();
+                for line in lines {
+                    for row in line.max(from[1])..line.saturating_add(SIDE).min(to[1]) {
+                        push(row, row + 1, Some((place * Vec2::new(0., (f64::from(row) * h) as f32)).y));
+                    }
                 }
             } else {
                 push(from[1], to[1], None);

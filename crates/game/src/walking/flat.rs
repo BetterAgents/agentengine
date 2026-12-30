@@ -4,13 +4,14 @@ use agentengine_core::{Fault, Rect2, Vec2, Vec2i};
 use agentengine_nav::{Goal, Grid, MAX_COST, Walker};
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_sprite::{Art, Tilemap, global2};
-use agentengine_world::{Transform2, World};
+use agentengine_world::{Entity, Transform2, World};
 
 /// Where walkers can go in a flat world seen from above: around the tiles with the tag `solid` and around colliders that
 /// stand still. Keep it in the state and give it to [`Step::navigate2`](crate::Step::navigate2).
 ///
 /// With tile maps the ground is as large as they are, and a cell is a tile, or a third of one if there are colliders or
 /// areas too. Without any it lies around everybody who walks, and a cell is half of the radius of the slimmest one.
+/// Maps so far from each other that this takes more than 67,108,864 cells have no ground: nobody finds a way.
 #[derive(Clone, Debug, Default, Reflect)]
 #[reflect(default)]
 pub struct Navigation2 {
@@ -31,11 +32,14 @@ struct Layout {
 
 /// The longest side in cells. More would only be slow.
 const MOST: f32 = 1024.;
+/// Tile maps that need more cells than this have no ground.
+const MOST_CELLS: i64 = 1 << 26;
 /// Up to this many cells away from the walkers and their goals, colliders count for the size of the ground.
 const FAR: f32 = 160.;
 
 /// The tiles of a map that are in the way, in the world.
 struct Tiles {
+    entity: Entity,
     bounds: Rect2,
     tile: f32,
     solid: Vec<Rect2>,
@@ -60,7 +64,6 @@ use without::*;
 #[cfg(not(feature = "physics-flat"))]
 mod without {
     use super::*;
-    use agentengine_world::Entity;
     pub struct Scenery {
         pub entity: Entity,
         pub hash: u64,
@@ -105,9 +108,10 @@ fn walkers(world: &World) -> Option<(Rect2, f32, f32)> {
 fn tiles(world: &World, art: &Art) -> Vec<Tiles> {
     let mut maps = Vec::new();
     for (entity, map) in world.all::<Tilemap>() {
-        let bounds = map.layers.iter().filter_map(|layer| layer.cells.bounds());
-        let Some([left, low, right, top]) = bounds
-            .map(|[x, y, width, height]| [x, y, x + width, y + height])
+        let ends = map.layers.iter().filter_map(|layer| layer.cells.ends());
+        let Some([left, low, right, top]) = ends
+            .map(|([left, low], [right, top])| [left, low, right, top].map(i64::from))
+            .map(|[left, low, right, top]| [left, low, right + 1, top + 1])
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
         else {
             continue;
@@ -116,12 +120,43 @@ fn tiles(world: &World, art: &Art) -> Vec<Tiles> {
         let corner = at + Vec2::new(left as f32 * map.tile_size.x, low as f32 * map.tile_size.y);
         let size = Vec2::new((right - left) as f32 * map.tile_size.x, (top - low) as f32 * map.tile_size.y);
         let solid = map.rects(art, "solid").into_iter().map(|rect| Rect2::new(at + rect.position, rect.size)).collect();
-        maps.push(Tiles { bounds: Rect2::new(corner, size), tile: map.tile_size.x.min(map.tile_size.y), solid });
+        let tile = map.tile_size.x.min(map.tile_size.y);
+        maps.push(Tiles { entity, bounds: Rect2::new(corner, size), tile, solid });
     }
     maps
 }
 
+/// Names the maps at the four sides, and the one with the smallest tiles, which make the ground so large.
+fn too_large(world: &World, maps: &[Tiles], cell: f32) -> Fault {
+    let least = |rate: &dyn Fn(&Tiles) -> f32| maps.iter().min_by(|a, b| rate(a).total_cmp(&rate(b)));
+    let smallest = least(&|map| map.tile).filter(|map| maps.iter().any(|other| other.tile > map.tile));
+    let sides = [
+        least(&|map| map.bounds.position.x),
+        least(&|map| map.bounds.position.y),
+        least(&|map| -map.bounds.end().x),
+        least(&|map| -map.bounds.end().y),
+    ];
+    let mut names: Vec<String> = Vec::new();
+    for map in sides.into_iter().chain([smallest]).flatten() {
+        let name = format!("`{}`", world.label(map.entity));
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let size = maps.iter().map(|map| map.bounds).reduce(Rect2::merge).unwrap_or_default().size;
+    let (width, height) = ((size.x / cell).round(), (size.y / cell).round());
+    Fault::new(format!(
+        "nobody can walk on the tile maps: from one end to the other of {} there are {width} x {height} cells, and at \
+         most {MOST_CELLS} are possible",
+        names.join(", ")
+    ))
+    .fix("move the maps and their far tiles nearer to each other, and give all maps the same `tile_size`")
+}
+
 impl Layout {
+    /// One blocked cell, for maps that are too large. No other ground of one cell has this radius.
+    const NONE: Self = Self { cell: 1., low: Vec2::ZERO, size: Vec2i::ONE, radius: Some(0.) };
+
     fn of(grid: &Grid) -> Self {
         // A radius that nobody has set is half a cell.
         let radius = Some(grid.radius()).filter(|radius| *radius != grid.cell_size() / 2.);
@@ -220,7 +255,7 @@ impl Navigation2 {
             let cause = format!("`{}` has a `link` in a flat world, where walkers know none", world.label(entity));
             Fault::new(cause).fix("leave a gap in the wall, or move the walker over with code")
         };
-        let faults: Vec<Fault> = links.map(|(entity, _)| link(entity)).collect();
+        let mut faults: Vec<Fault> = links.map(|(entity, _)| link(entity)).collect();
         let walkers = walkers(world);
         let tiles = tiles(world, art);
         if tiles.is_empty() && walkers.is_none() {
@@ -277,6 +312,16 @@ impl Navigation2 {
             None => None,
         };
         let Some(mut layout) = layout else { return faults };
+        if i64::from(layout.size.x) * i64::from(layout.size.y) > MOST_CELLS {
+            // Told once, and not again with each change of a map.
+            if old != Layout::NONE {
+                faults.push(too_large(world, &tiles, layout.cell));
+                let mut none = Grid::new(1, 1).with_radius(0.);
+                none.block(Vec2i::ZERO);
+                self.grid = none.after(&self.grid);
+            }
+            return faults;
+        }
         if tiles.is_empty() && old.is_enough_for(&layout) {
             layout = old;
         }
@@ -308,5 +353,41 @@ pub(crate) fn lead2(world: &mut World) {
         if let Some(character) = world.get_mut::<Character2>(entity) {
             character.walk = walk;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_that_are_too_large_have_no_ground_and_are_told_once() {
+        let (mut world, art) = (World::new(), Art::default());
+        let mut map = Tilemap::new("ground.png");
+        for at in [i32::MIN, i32::MAX] {
+            map.set(0, [at, at], 1);
+        }
+        let ground = world.spawn("ground");
+        world.with(ground, Transform2::default()).with(ground, map);
+        let mut navigation = Navigation2::default();
+        let faults = navigation.look(&world, &art, 0);
+        assert_eq!(faults.len(), 1);
+        assert!(faults[0].cause.contains("of `ground` there are 4294967"), "{}", faults[0].cause);
+        assert!(navigation.grid.size() == Vec2i::ONE && navigation.grid.is_blocked(Vec2i::ZERO));
+        // It changes and is still too large.
+        let map = world.get_mut::<Tilemap>(ground).unwrap();
+        map.set(0, [0, 0], 1);
+        map.tile_size = Vec2::new(2., 1.);
+        assert!((1..100).all(|tick| navigation.look(&world, &art, tick).is_empty()));
+
+        let map = world.get_mut::<Tilemap>(ground).unwrap();
+        map.clear(0, [i32::MIN; 2]);
+        map.clear(0, [i32::MAX; 2]);
+        map.set(0, [4999, 1], 1);
+        map.tile_size = Vec2::ONE;
+        assert!(navigation.look(&world, &art, 105).is_empty());
+        // Wider than a grid can be, which was always possible.
+        assert_eq!(navigation.grid.size(), Vec2i::new(4096, 2));
+        assert!(!navigation.grid.is_blocked(Vec2i::ZERO));
     }
 }

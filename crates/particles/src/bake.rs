@@ -1,6 +1,7 @@
 //! From an effect as somebody wrote it to the numbers that the shaders read.
-use crate::layout::{Kind, RIBBON, flag};
+use crate::layout::{BLOCK, Kind, RIBBON, flag};
 use crate::meshes::{Model, Models};
+use crate::store::{Need, Space, Stream};
 use crate::timing::Timing;
 use crate::{Amount, Blend, Draw, Effect, Event, Form, Play, Sheet, Source, Start};
 use agentengine_core::{Fault, Vec3, real};
@@ -119,6 +120,25 @@ impl Baked {
         let memory = memory.into_iter().fold(0., f64::max);
         Self { effect, sources, memory, faults }
     }
+    /// Places for each of its sources, and no more than `most` for one. `wanted` is what those without a parent need, and
+    /// `tails` are the points for each particle.
+    pub fn needs(&self, wanted: &[u64], tails: &[u32], most: u32) -> Vec<Need> {
+        let mut needs: Vec<Need> = Vec::with_capacity(self.sources.len());
+        for ((source, wanted), tail) in self.sources.iter().zip(wanted).zip(tails) {
+            let parent = source.parent.map(|p| needs[p].capacity);
+            let (capacity, laps) = source.capacity(*wanted, parent, most);
+            needs.push(Need { capacity, laps, tail: *tail });
+        }
+        needs
+    }
+    /// Fewer places, where there is no room for all: half as many for the largest sources until it fits. Nothing if there
+    /// is not even a block for each.
+    pub fn fewer(&self, space: &Space, old: &[Stream], wanted: &[u64], tails: &[u32]) -> Option<Vec<Need>> {
+        let halves = (1_u32..).map(|half| MOST >> half).take_while(|most| *most >= BLOCK);
+        let needs = |most: u32| self.needs(wanted, tails, most);
+        space.has_room(old, &needs(BLOCK)).then_some(())?;
+        halves.map(needs).find(|needs| space.has_room(old, needs))
+    }
 }
 
 fn pair(amount: &Amount, scale: f32) -> [f32; 2] {
@@ -126,26 +146,23 @@ fn pair(amount: &Amount, scale: f32) -> [f32; 2] {
 }
 
 impl BakedSource {
-    /// Places for all of its particles. `speed` is that of the entity, `extra` counts the particles of bursts that were
-    /// asked for, and `parent` is what the parent has.
-    pub fn capacity(&self, tick: f64, speed: f64, extra: u64, parent: Option<u32>) -> (u32, u32) {
+    /// Places for all of its particles, and the laps of the parent, which has `parent` places. `most` is at most [`MOST`].
+    fn capacity(&self, wanted: u64, parent: Option<u32>, most: u32) -> (u32, u32) {
+        let limit = if self.source.limit > 0 { self.source.limit.min(most) } else { most };
         if let Some(parent) = parent {
             let each = self.source.after.as_ref().map_or(1, |a| a.count.max(1));
-            let most = if self.source.limit > 0 { self.source.limit.min(MOST) } else { MOST };
             // Without enough room keep fewer laps. The oldest go early then.
-            let fits = |laps: u32| u64::from(parent) * u64::from(each) * u64::from(laps) <= u64::from(most);
+            let fits = |laps: u32| u64::from(parent) * u64::from(each) * u64::from(laps) <= u64::from(limit);
             let laps = (1..=self.laps).rev().find(|laps| fits(*laps)).unwrap_or(1);
             let all = u64::from(parent) * u64::from(each) * u64::from(laps);
-            return (all.min(u64::from(MOST)) as u32, laps);
+            return (all.min(u64::from(most)) as u32, laps);
         }
-        let window = f64::from(self.source.lifetime.high) + self.linger + 2. * tick;
-        let need = self.timing.most(window, speed) + extra;
-        let limit = if self.source.limit > 0 { self.source.limit.min(MOST) } else { MOST };
-        ((need.max(1)).min(u64::from(limit)) as u32, 0)
+        (wanted.max(1).min(u64::from(limit)) as u32, 0)
     }
-    /// What it would need without its limit.
+    /// What it would need without its limit. `speed` is that of the entity, and `extra` counts the particles of bursts that
+    /// were asked for.
     pub fn wanted(&self, tick: f64, speed: f64, extra: u64) -> u64 {
-        self.timing.most(f64::from(self.source.lifetime.high) + self.linger + 2. * tick, speed) + extra
+        self.timing.most(f64::from(self.source.lifetime.high) + self.linger + 2. * tick, speed).saturating_add(extra)
     }
     /// Particles that every event gives, and the places in a tail with the time between them.
     pub fn each(&self) -> u32 {
