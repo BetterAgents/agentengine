@@ -159,6 +159,10 @@ fn a_game_with_a_voice_is_one_file_however_it_is_turned_on() {
         assert_eq!(game.good(&["cook", "--far"]), RIGHT);
         assert_eq!((flat(), programs(&game).len(), with()), (1, all, shared));
     }
+    // Without its notes it finds out again.
+    fs::remove_dir_all(game.root.join(".x")).unwrap();
+    assert_eq!(game.good(&["cook", "--far", "--features", "agentengine-voice"]), RIGHT);
+    assert_eq!((flat(), programs(&game).len(), libraries(&game).len()), (1, 0, 0));
 }
 
 #[test]
