@@ -31,3 +31,7 @@ test = true
 [[example]]
 name = "face"
 test = true
+
+[[example]]
+name = "correct"
+test = true

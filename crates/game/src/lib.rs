@@ -43,8 +43,12 @@ mod frame;
 mod frame_log;
 mod framing;
 mod freeze;
+mod functions;
 mod game;
 mod geometry;
+#[cfg(all(test, not(feature = "packaged")))]
+#[path = "../../scene/examples/worlds/fixture/glb.rs"]
+mod glb;
 mod grip;
 mod ground;
 mod hints;
@@ -62,7 +66,7 @@ pub use matching::cook_motions;
 mod materials;
 mod menu;
 #[cfg(feature = "mods")]
-mod mods;
+pub mod mods;
 pub mod motion;
 mod names;
 #[cfg(feature = "multiplayer")]
@@ -103,6 +107,7 @@ mod style;
 mod surface;
 mod tape;
 mod textures;
+mod threads;
 #[cfg(not(feature = "packaged"))]
 pub mod trace;
 mod trail;
@@ -132,6 +137,12 @@ pub use frame::{Flat, Frame, Marks, Painter2, fonts};
 pub use framing::{FrameSize, Framing, RigFrame, Thirds};
 pub use freeze::Freeze;
 pub use game::{Game, Mods, Mouse, Place, Settings, Sound, Spot, Start, Step, Voice};
+/// Microphone sources, worker and delivery interfaces for shared games.
+#[cfg(feature = "voice")]
+pub mod voice {
+    pub use crate::net::voice::{Consent, RoomLine, Routes};
+    pub use agentengine_voice::*;
+}
 pub use grip::{Gamepad, Grip};
 pub use look::{
     Air, Camera, Detail, Finish, Flash, Hidden, Layer, LayerBy, LayerField, Light, LightChannels, Look, Mapping,
@@ -244,6 +255,10 @@ pub mod prelude {
 #[doc = include_str!("../../../docs/Playtest.md")]
 #[doc = include_str!("../../../docs/Tuning.md")]
 mod interface {}
+
+#[cfg(all(doctest, feature = "mods", not(feature = "packaged")))]
+#[doc = include_str!("../../../docs/Mods.md")]
+mod file_mods {}
 
 #[cfg(all(doctest, feature = "multiplayer", not(feature = "packaged")))]
 #[doc = include_str!("../../../docs/Multiplayer.md")]

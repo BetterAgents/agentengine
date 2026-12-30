@@ -1,9 +1,13 @@
 #[cfg(feature = "p2p")]
 use super::Room;
 use super::*;
+mod crowds;
+mod figures;
 #[cfg(feature = "p2p")]
 pub(super) mod live;
 mod maps;
+#[cfg(all(feature = "p2p", feature = "mods"))]
+mod mods;
 mod prediction;
 mod replication;
 use crate::prelude::*;
@@ -34,6 +38,10 @@ pub(super) enum Command {
 impl Game for Line {
     const NAME: &str = "line";
     type Command = Command;
+    #[cfg(feature = "mods")]
+    fn settings(settings: &mut crate::Settings) {
+        settings.mods.files = true;
+    }
     fn new(_: &mut Start) -> Result<Self> {
         Ok(Self { local: HOST, ..Self::default() })
     }
@@ -157,6 +165,31 @@ fn gaps_hold_directions_briefly_and_clear_edges() -> Result {
     assert_eq!(room.stats(2)?.input.missing, 10);
     room.link(2, Conditions::default(), Conditions::default())?.release(2, "left")?.step(1)?;
     assert_eq!(room.peer(2)?.game().x[1], -4);
+    room.check()
+}
+
+#[test]
+fn a_short_line_with_jitter_or_loss_has_time_for_its_inputs() -> Result {
+    for (jitter_ms, loss) in [(5, 0.), (20, 0.), (40, 0.), (0, 0.05), (40, 0.05)] {
+        let line = Conditions { jitter_ms, loss, ..Default::default() };
+        let mut room = NetPlay::<Line>::with(7, 2, Network { to_host: line, to_guest: line, lead: None })?;
+        room.hold(2, "right")?.step(300)?;
+        let input = room.stats(2)?.input;
+        assert!(input.missing <= 6, "{jitter_ms} ms of jitter and {loss} loss: {input:?}");
+        room.check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn inputs_come_in_time_again_after_the_line_got_worse() -> Result {
+    let slow = Conditions { delay_ms: 60, jitter_ms: 10, ..Default::default() };
+    let mut room = NetPlay::<Line>::new(7, 2)?;
+    room.hold(2, "right")?.step(30)?.link(2, slow, slow)?.step(150)?;
+    let before = room.stats(2)?.input.missing;
+    room.step(200)?;
+    let input = room.stats(2)?.input;
+    assert!(input.missing <= before + 4, "{before} and then {input:?}");
     room.check()
 }
 

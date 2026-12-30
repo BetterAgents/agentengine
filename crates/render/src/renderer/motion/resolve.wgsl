@@ -67,7 +67,12 @@ fn stationary(uv: vec2f, d: f32) -> vec4f {
     let written = m.w >= 0.0;
     // The surface pass marks what blends with a depth of two.
     let blend = select(0.0, m.z, m.w > 1.0);
-    if !written { m = stationary(uv, d); }
+    if !written {
+        // What is painted over a still surface has only left its rejection.
+        let painted = m.z;
+        m = stationary(uv, d);
+        m.z = max(m.z, painted);
+    }
     if !all(abs(m.xy) < vec2f(65504.0)) { return Inputs(color, d, vec2f(0.0), 1.0, 0.0); }
     let prior = uv - m.xy + camera.last_jitter * camera.pixel;
     if any(prior < vec2f(0.0)) || any(prior >= vec2f(1.0)) {

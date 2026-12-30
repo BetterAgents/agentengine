@@ -34,7 +34,7 @@ Then the lines, in blocks:
 - `toml` belongs to `assets/scenes/main.toml` of the new game, and is added to what is there. A line
   `# In assets/prefabs/coin.toml:`, with the path in backticks, names another file, and
   `# In place of the old one:` before an entity takes the old one out first.
-- `text` with such a first line is a file that is no TOML, such as a talk.
+- `text` with such a first line is a file that is no TOML, such as a talk, or a shader below `shaders`.
 - `rust` belongs to `src/state.rs`. A comment before the lines names the place, and the build ends with the known ones
   when it is another:
 
@@ -53,6 +53,9 @@ Then the lines, in blocks:
 - `sh` with `agentengine run "..."` is the proof. It needs an `expect` or an `until`, and has one `shot` where there is
   something to see. More than one such line is allowed, each with a new game. With `let` and `$x` the script stands in
   single quotes, because a shell takes `$x` for its own between double ones.
+- Aim the picture at what the recipe explains: `--view` for a camera of the scene, or `--eye` and `--target` as in
+  [light in rooms](light-in-rooms.md). The proof checks that the view exists, also without a graphics card. With `PICTURES`
+  it draws that view with each `--overlay` of the shot.
 
 Rules:
 

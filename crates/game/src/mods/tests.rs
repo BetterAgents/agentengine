@@ -1,0 +1,2567 @@
+//! Small file layers installed in a game's folder and in a separate player profile.
+use super::*;
+use crate::player::Player;
+use crate::session::Session;
+use crate::{Settings, Start, Step, Tuning, glb};
+use agentengine_assets::{Model, Numbers, Texture};
+use agentengine_reflect::{Component, Reflect};
+use agentengine_world::{Types, World};
+use serde_json::json;
+use std::fs;
+use tempfile::tempdir;
+
+mod edits;
+mod fonts;
+mod player;
+mod snapshots;
+mod surfaces;
+mod tool;
+
+fn write(root: &Path, path: &str, text: impl AsRef<[u8]>) {
+    let path = root.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+}
+
+// These tests need every tick on both sides of an edit. A running game's
+// rolling history can skip copies while its time budget is exhausted.
+fn remember_all<G: Game>(play: &mut Play<G>) {
+    play.host.history.put(Box::new(crate::tape::Tape::<G>::new()));
+}
+
+fn declaration(name: &str, extra: &str) -> String {
+    format!("name = '{name}'\nversion = '1.2.3'\ngame = 'sample'\nneeds = '1.4'\n{extra}")
+}
+
+fn install(root: &Path, name: &str, extra: &str) -> PathBuf {
+    let folder = root.join("mods").join(name);
+    write(&folder, "mod.toml", declaration(name, extra));
+    folder
+}
+
+fn selected(names: &[&str]) -> Selection {
+    Selection { active: names.iter().map(|name| Choice::files(*name)).collect() }
+}
+
+/// What the page of a player lists who has chosen nothing.
+fn found(root: &Path, player: Option<&Path>) -> Vec<Listed> {
+    Choosing::new(root, player, "sample", allow(), Selection::default()).list()
+}
+
+fn allow() -> Mods {
+    Mods { files: true, version: "1.5.0", ..Mods::off() }
+}
+
+fn text_failure<T>(result: Result<T>) -> String {
+    result.err().expect("expected a fault").to_string()
+}
+
+#[derive(Clone, Reflect, Component)]
+struct Ink {
+    amount: u32,
+    #[reflect(default)]
+    strength: u32,
+}
+
+#[derive(Clone, Reflect)]
+struct Rule {
+    rate: u32,
+    extra: u32,
+}
+
+#[derive(Clone)]
+struct Price(u32);
+
+static RULES: Tuning<Rule> = Tuning::new("tune.toml", "rate = 1\nextra = 2");
+static COST: Tuning<Rule> = Tuning::new("assets/cost.toml", "rate = 3\nextra = 4");
+
+thread_local! {
+    static NESTED: std::cell::RefCell<Option<Play<Sample>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn rates(play: &Play<Sample>) -> (u32, u32, u32, u32) {
+    play.with_tables(|_| (RULES.rate, RULES.extra, COST.rate, COST.extra))
+}
+
+#[derive(Clone, Reflect)]
+struct Sample {
+    world: World,
+    points: u32,
+    greeting: String,
+}
+
+impl Game for Sample {
+    const NAME: &str = "sample";
+    type Command = String;
+
+    fn settings(settings: &mut Settings) {
+        settings.mods = allow();
+        settings.tables.push(&RULES);
+        settings.tables.push(&COST);
+    }
+
+    fn types(types: &mut Types) {
+        types.add::<Ink>();
+        types.files::<Rule>("items");
+        types.texts::<Price>("prices", "txt", "Apply the selected rate", |_, _| Ok(Price(RULES.rate)));
+    }
+
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { world: start.load("main")?, points: 0, greeting: start.read("assets/words.txt")? })
+    }
+
+    fn step(&mut self, step: &mut Step<String>) {
+        self.points += match step.commands.first().map(String::as_str) {
+            Some("tool") => self.world.files::<Rule>()["tool"].rate,
+            Some("paint") => {
+                use agentengine_core::Vec3;
+                let id = step.decal(&mut self.world, "paint", Vec3::ZERO, Vec3::UP, 1.);
+                self.world.get::<agentengine_land::Decal>(id).unwrap().glow as u32
+            }
+            Some("stamp") => {
+                let stamp = step.spawn(&mut self.world, "stamp", "stamp", ()).unwrap();
+                let amount = self.world.get::<Ink>(stamp).unwrap().amount;
+                self.world.despawn(stamp);
+                amount
+            }
+            _ => RULES.rate,
+        };
+        match step.commands.first().map(String::as_str) {
+            Some("save") => step.save("here"),
+            Some("load") => step.load("here"),
+            Some("recover") => step.load_without_missing_mods("here"),
+            Some("crash") => panic!("stop mid-tick"),
+            Some(text) if text.starts_with("choose") => {
+                step.choose_mods(&text.split(' ').skip(1).map(str::to_owned).collect::<Vec<_>>());
+            }
+            Some("nested") => {
+                let before = (RULES.rate, COST.extra);
+                let readings = agentengine_core::jobs::Pending::apart(|| (RULES.rate, COST.extra));
+                assert_eq!(readings.collect(), Some(before));
+                NESTED.with_borrow_mut(|other| {
+                    if let Some(other) = other {
+                        other.step(1);
+                    }
+                });
+                assert_eq!((RULES.rate, COST.extra), before);
+            }
+            _ => {}
+        }
+    }
+
+    fn playtest(&self, bot: &mut crate::Bot) {
+        bot.won(self.points == RULES.rate);
+    }
+
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+}
+
+fn stock(root: &Path) {
+    write(root, "assets/values.toml", "power = 1");
+    write(root, "assets/prefabs/tip.toml", "ink = { amount = 4, strength = \"$power\" }");
+    write(root, "assets/scenes/main.toml", "[entities.pen]\nprefab = 'tip'\n[entities.spare]\nink.amount = 6");
+    write(root, "assets/words.txt", "stock");
+    write(root, "assets/entries/one.toml", "count = 1\n[options]\nwet = false");
+    write(root, "tune.toml", "rate = 2\nextra = 5");
+}
+
+fn ink<'a>(play: &'a Play<Sample>, name: &str) -> &'a Ink {
+    let world = &play.game().world;
+    world.get::<Ink>(world.find(name).unwrap()).unwrap()
+}
+
+fn three(root: &Path) -> Selection {
+    stock(root);
+    let first = install(root, "blue", "about = 'First'");
+    write(&first, "values.add.toml", "power = 7");
+    write(&first, "prefabs/tip.add.toml", "ink.amount = 9");
+    write(&first, "scenes/main.add.toml", "remove = ['spare']\n[entities.note]\nprefab = 'tip'");
+    write(&first, "words.txt", "first");
+    write(&first, "tune.add.toml", "rate = 3");
+    write(&first, "entries/one.add.toml", "count = 6");
+    write(&first, "sounds/tap-1.wav", crate::sound::wav(8000, &[1; 64]));
+    write(&first, "sounds/tap-2.wav", crate::sound::wav(8000, &[2; 64]));
+    write(&first, "sounds/pop.wav", crate::sound::wav(8000, &[3; 64]));
+    let second = install(root, "red", "after = ['blue']");
+    write(&second, "assets/scenes/main.add.toml", "entities.pen.ink.amount = 13");
+    write(&second, "assets/entries/one.add.toml", "options.wet = true");
+    write(&second, "assets/tune.add.toml", "rate = 4");
+    write(&second, "assets/cost.add.toml", "extra = 18");
+    write(&second, "assets/sounds/pop.wav", crate::sound::wav(8000, &[8; 80]));
+    let last = install(root, "gold", "after = ['red']");
+    write(&last, "scenes/main.add.toml", "entities.pen.ink.amount = 17");
+    write(&last, "sounds/tap-3.wav", crate::sound::wav(8000, &[9; 64]));
+    write(&last, "words.txt", "last");
+    selected(&["gold", "red", "blue"])
+}
+
+#[test]
+fn three_layers_are_in_place_before_the_first_scene_and_step() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    let ids = play.file_mods();
+    assert_eq!(ids.iter().map(|id| id.name.as_str()).collect::<Vec<_>>(), ["blue", "red", "gold"]);
+    assert_eq!(play.active_mods()[0].manifest.about, "First");
+    assert_eq!(play.game().greeting, "last");
+    assert!(play.game().world.find("spare").is_none());
+    assert_eq!(ink(&play, "pen").amount, 17);
+    assert_eq!((ink(&play, "note").amount, ink(&play, "note").strength), (9, 7));
+    assert_eq!(rates(&play), (4, 5, 3, 18));
+    let base = play.host.session.base();
+    assert_eq!(
+        base.scenes.where_from(&play.game().world, "pen/ink/amount")?.lines[0].0,
+        "mods/gold/scenes/main.add.toml"
+    );
+    let library = &base.library;
+    let sibling = Library::with(library.common());
+    for lib in [library, &sibling] {
+        assert_eq!(&*lib.takes("tap"), ["sounds/tap-3.wav"]);
+        assert_eq!(lib.sound("pop")?.samples()?.len(), 80);
+        assert_eq!(lib.sound("tap-1")?.samples()?.len(), 64);
+        let entries = lib.texts("entries")?;
+        assert_eq!(entries.len(), 1);
+        let combined: Value = toml::from_str(&entries[0].2).unwrap();
+        assert_eq!(combined, json!({"count":6, "options":{"wet":true}}));
+    }
+    assert!(play.log().iter().any(|s| s.contains("red") && s.contains("blue") && s.contains("rate")));
+    play.step(3);
+    assert_eq!(play.game().points, 12);
+    let save = play.save_bytes();
+    let saved: Value = serde_json::from_slice(&save).unwrap();
+    assert_eq!(saved["file_mods"], json!(ids));
+    let hash = play.hash();
+    play.step(2).load_bytes(&save)?;
+    assert_eq!(play.hash(), hash);
+    drop(play);
+    let mut stock = Play::<Sample>::in_folder(root.path(), 1, None)?;
+    assert_eq!(rates(&stock), (2, 5, 3, 4));
+    assert_eq!(stock.game().greeting, "stock");
+    assert!(stock.game().world.find("spare").is_some());
+    assert_eq!(ink(&stock, "pen").amount, 4);
+    assert!(stock.file_mods().is_empty());
+    stock.step(3);
+    assert_eq!(stock.game().points, 6);
+    Ok(())
+}
+
+#[test]
+fn overlapping_runs_copies_nested_steps_and_replays_use_their_own_tables() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut main = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    let mut plain = Play::<Sample>::in_folder(root.path(), 1, None)?;
+    assert_eq!(rates(&plain), (2, 5, 3, 4));
+    assert_eq!(rates(&main), (4, 5, 3, 18));
+    let mut blue = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["blue"]))?;
+    assert_eq!(rates(&blue), (3, 5, 3, 4));
+    main.step(2);
+    plain.step(2);
+    blue.step(2);
+    assert_eq!((main.game().points, plain.game().points, blue.game().points), (8, 4, 6));
+    NESTED.set(Some(plain));
+    main.send("nested".into()).step(1);
+    let mut plain = NESTED.take().unwrap();
+    assert_eq!((main.game().points, plain.game().points), (12, 6));
+    main.check()?;
+    plain.check()?;
+    blue.check()?;
+    let mut copy = Play::from_session(main.host.session.copy()?);
+    drop(blue);
+    write(&root.path().join("mods/gold"), "tune.add.toml", "rate = 11");
+    main.host.session.reload_scenes().unwrap();
+    assert_eq!(main.step(1).game().points, 23);
+    assert_eq!(copy.step(1).game().points, 16);
+    assert_eq!(plain.step(1).game().points, 8);
+    drop(main);
+    assert_eq!(copy.step(1).game().points, 20);
+    assert_eq!(plain.step(1).game().points, 10);
+    Ok(())
+}
+
+#[test]
+fn every_table_rule_reads_the_whole_candidate_before_publication() -> Result<()> {
+    use agentengine_core::table::Table;
+    static METALS: Table<BTreeMap<String, u32>> = Table::new("metals.toml", "iron = 3");
+    static PARTS: Table<BTreeMap<String, String>> =
+        Table::new("parts.toml", "bar = 'iron'").checked(|parts, problems| {
+            for (part, metal) in parts {
+                problems.known(part, metal, METALS.get().contains_key(metal));
+            }
+        });
+    #[derive(Clone, Reflect)]
+    struct Workshop {
+        price: u32,
+    }
+    impl Game for Workshop {
+        const NAME: &str = "sample";
+        type Command = ();
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+            // Check the referring table first to exercise ordering independence.
+            settings.tables.push(&PARTS);
+            settings.tables.push(&METALS);
+        }
+        fn new(_: &mut Start) -> Result<Self> {
+            Ok(Self { price: METALS.get()[&PARTS.get()["bar"]] })
+        }
+        fn step(&mut self, _: &mut Step<()>) {
+            self.price = METALS.get()[&PARTS.get()["bar"]];
+        }
+    }
+    let root = tempdir()?;
+    let first = install(root.path(), "shop", "");
+    write(&first, "metals.add.toml", "tin = 7");
+    write(&first, "parts.add.toml", "bar = 'tin'");
+    let choice = selected(&["shop"]);
+    let mut modded = Play::<Workshop>::with_mods(root.path(), 1, None, &choice)?;
+    assert_eq!(modded.game().price, 7);
+    let mut plain = Play::<Workshop>::in_folder(root.path(), 1, None)?;
+    assert_eq!(plain.game().price, 3);
+    let ids = modded.file_mods();
+    {
+        let _outer = modded.host.session.base().tables();
+        plain.host.session.files.pause = std::time::Duration::ZERO;
+        write(root.path(), "parts.toml", "bar = 'tin'");
+        assert_eq!(plain.step(1).game().price, 3);
+        assert!(plain.host.session.broken.is_none());
+        assert_eq!(PARTS.get()["bar"], "tin");
+        fs::remove_file(root.path().join("parts.toml"))?;
+        let mut other = Play::<Workshop>::in_folder(root.path(), 1, None)?;
+        write(root.path(), "parts.toml", "bar = 'tin'");
+        other.host.session.restart(None)?;
+        assert_eq!(other.game().price, 3);
+        fs::remove_file(root.path().join("parts.toml"))?;
+    }
+    write(&first, "metals.add.toml", "lead = 9");
+    let faults = modded.host.session.reload_scenes().unwrap_err();
+    assert!(faults.iter().any(|f| f.file.contains("parts.add.toml") && f.cause.contains("tin")));
+    assert_eq!(modded.file_mods(), ids);
+    assert_eq!(modded.step(1).game().price, 7);
+    write(&first, "parts.add.toml", "bar = 'lead'");
+    modded.host.session.reload_scenes().unwrap();
+    assert_eq!(modded.step(1).game().price, 9);
+    assert_eq!(plain.step(1).game().price, 3);
+    modded.check()?;
+    assert_eq!(METALS.get().get("lead"), None);
+    Ok(())
+}
+
+#[test]
+fn the_tools_show_and_edit_only_what_is_of_the_game() -> Result<()> {
+    use crate::tune::Spot;
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    let stock = || {
+        ["assets/scenes/main.toml", "assets/prefabs/tip.toml", "tune.toml"]
+            .map(|file| fs::read(root.path().join(file)).unwrap())
+    };
+    let before = stock();
+    play.game_mut().world.spawn("new");
+    let hash = play.hash();
+    let save = json!({"name":"main", "save":true, "adopt":["new"]});
+    assert!(text_failure(play.host.scene_verb("scene_text", &save).unwrap()).contains("`gold`"));
+    assert_eq!(play.hash(), hash);
+    let view = play.host.scene_verb("scene_text", &json!({"name":"main"})).unwrap()?;
+    assert_eq!(view["saved"], false);
+    assert!(view["text"].as_str().unwrap().contains("note"));
+
+    let host = &mut play.host;
+    assert!(!host.tune.files(&host.session).iter().any(|file| file.ends_with("tune.toml")));
+    for (path, mods) in [("tune.toml/rate", "`blue`, `red`"), ("cost.toml/extra", "`red`")] {
+        let fault = text_failure(host.tune.find(&host.session, path));
+        assert!(fault.contains(mods), "{fault}");
+    }
+    let file = Spot::File("tune.toml".into(), "rate".into());
+    assert_eq!(host.tune.value(&host.session, &file), None);
+    assert!(text_failure(host.tune.set(&mut host.session, &file, &json!(30))).contains("`red`"));
+    let pen = Spot::Entity("pen".into(), "ink/amount".into());
+    host.tune.set(&mut host.session, &pen, &json!(81))?;
+    assert!(text_failure(host.tune.save(&mut host.session, Some(true))).contains("`gold`"));
+    assert_eq!(stock(), before);
+    assert_eq!(ink(&play, "pen").amount, 81);
+    Ok(())
+}
+
+#[test]
+fn a_first_mount_invalidates_cached_absences_on_every_shelf() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let layer = install(root.path(), "bells", "");
+    write(&layer, "sounds/bell-1.wav", crate::sound::wav(48_000, &[1, 2, 3]));
+    let library = Library::new(root.path().to_owned());
+    let copy = Library::with(library.common());
+    let old = [library.version(), copy.version()];
+    for shelf in [&library, &copy] {
+        assert!(shelf.takes("bell").is_empty());
+    }
+    let layers = Arc::new(selected(&["bells"]).resolve(root.path(), None, "sample", allow())?);
+    library.mount(layers.clone());
+    let now = [library.version(), copy.version()];
+    for (i, shelf) in [&library, &copy].iter().enumerate() {
+        assert_ne!(now[i], old[i]);
+        assert_eq!(&*shelf.takes("bell"), &["sounds/bell-1.wav"]);
+    }
+    library.mount(layers);
+    assert_eq!([library.version(), copy.version()], now);
+    Ok(())
+}
+
+#[test]
+fn tables_and_scenes_draw_from_the_same_remaining_allowance() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let first = install(root.path(), "edit", "");
+    write(&first, "words.txt", "merged");
+    write(&first, "tune.add.toml", "rate = 5");
+    write(&first, "scenes/main.add.toml", "entities.name.ink.amount = 12");
+    let choices = selected(&["edit"]);
+    let settings = Settings::of::<Sample>();
+    let library = Library::new(root.path().into());
+    let scenes = Scenes::open(root.path().join("assets"))?;
+    let mut layers = choices.resolve(root.path(), None, "sample", allow())?;
+    layers.resolve_texts(root.path(), &library, &settings.tables)?;
+    assert!(layers.remaining < package::LIMIT);
+    let before = layers.remaining;
+    layers.prepare_tables(root.path(), &settings.tables).unwrap();
+    assert!(layers.remaining < before);
+    layers.scenes(&scenes)?;
+    layers.remaining = 32;
+    assert!(text_failure(layers.scenes(&scenes)).contains("budget"));
+    layers.remaining = 64;
+    assert!(layers.prepare_tables(root.path(), &settings.tables).is_err());
+    Ok(())
+}
+
+#[test]
+fn an_edit_during_validation_is_seen_even_when_the_watcher_starts_later() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let layer = install(root.path(), "edit", "");
+    write(&layer, "tune.add.toml", "rate = 3");
+    let choices = selected(&["edit"]);
+    let layers = choices.resolve(root.path(), None, "sample", allow())?;
+    let next = layers.reread(false)?;
+    write(&layer, "tune.add.toml", "rate = 111");
+    let mut watch = next.watch(root.path());
+    assert!(watch.changed());
+    assert!(!watch.changed());
+    let again = next.reread(false)?;
+    assert_ne!(again.digest(), next.digest());
+    assert!(!again.watch(root.path()).changed());
+    write(&layer, "mod.toml", declaration("edit", "about = 'new'"));
+    assert!(again.watch(root.path()).changed());
+    Ok(())
+}
+
+#[test]
+fn rolling_history_reports_the_gap_when_an_edit_cannot_be_copied() -> Result<()> {
+    use crate::tape::Tape;
+    use std::time::Duration;
+
+    let root = tempdir()?;
+    stock(root.path());
+    let layer = install(root.path(), "edit", "");
+    write(&layer, "tune.add.toml", "rate = 3");
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["edit"]))?;
+    play.host.remember();
+    play.step(4);
+    play.host.history.get_mut::<Tape<Sample>>().unwrap().simulate_copy_cost(Duration::from_secs(60));
+    write(&layer, "tune.add.toml", "rate = 11");
+    play.host.session.reload_scenes().unwrap();
+    play.step(3);
+    let tape = play.host.history.get_mut::<Tape<Sample>>().unwrap();
+    assert_eq!((tape.len(), tape.lost()), (4, 3));
+    assert!(tape.record_last(&play.host.session, 1, || Ok(())).is_err());
+    tape.simulate_copy_cost(Duration::ZERO);
+    play.step(1);
+    let tape = play.host.history.get::<Tape<Sample>>().unwrap();
+    assert_eq!(tape.changes(5), [(4, 7, 3)]);
+    let last = tape.record_last(&play.host.session, 1, || Ok(()))?()?;
+    assert_eq!((last.from.0, last.until.0), (7, 8));
+    assert_eq!(play.game().points, 56);
+    Ok(())
+}
+
+#[test]
+fn every_kind_of_edit_starts_the_next_recording_before_its_first_tick() -> Result<()> {
+    use crate::tape::Tape;
+    // A table and a prefab of the mod, and files of the game that it leaves alone. Each gives this number of points.
+    for (command, in_mod, path, value) in [
+        ("", true, "tune.add.toml", "rate = "),
+        ("stamp", true, "prefabs/stamp.toml", "ink.amount = "),
+        ("stamp", false, "prefabs/stamp.toml", "ink.amount = "),
+        ("tool", false, "items/tool.toml", "extra = 1\nrate = "),
+        ("paint", false, "decals/paint.toml", "glow = "),
+    ] {
+        let root = tempdir()?;
+        stock(root.path());
+        let layer = install(root.path(), "edit", "");
+        write(&layer, "words.txt", "edit");
+        let folder = if in_mod { layer } else { root.path().join("assets") };
+        let set = |points| write(&folder, path, format!("{value}{points}"));
+        let step = |play: &mut Play<Sample>, ticks| {
+            for _ in 0..ticks {
+                play.send(command.into()).step(1);
+            }
+            play.game().points
+        };
+        set(3);
+        let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["edit"]))?;
+        remember_all(&mut play);
+        assert_eq!(step(&mut play, 4), 12, "{path}");
+        let (before, ids) = (play.host.session.edits, play.file_mods());
+        play.host.session.reload_scenes().unwrap();
+        assert_eq!(play.host.session.edits, before, "{path}");
+        set(11);
+        assert!(play.host.session.files.read(false).is_empty());
+        assert_eq!(step(&mut play, 3), 45, "{path}");
+        assert_eq!(play.host.session.edits, before + 1);
+        assert_eq!(play.host.session.recorded().unwrap().from.0, 4);
+        play.check()?;
+        let history = play.host.history.get::<Tape<Sample>>().unwrap();
+        assert_eq!(history.changes(7), [(4, 4, 0)]);
+        let mut then = Play::from_session(history.stretches()[0].start.copy()?).still();
+        assert_eq!(then.step(1).file_mods(), ids, "{path}");
+        assert_eq!(serde_json::from_slice::<Value>(&then.save_bytes()).unwrap()["file_mods"], json!(ids));
+        assert_eq!(play.file_mods() == ids, !in_mod, "{path}");
+        assert!(history.record_last(&play.host.session, 4, || Ok(())).is_err());
+        let last = history.record_last(&play.host.session, 3, || Ok(()))?()?;
+        assert_eq!((last.from.0, last.until.0), (4, 7));
+        assert_eq!(play.host.back(4)?.0, 3);
+        assert_eq!(play.game().points, 9);
+        assert_eq!(step(&mut play, 1), 20, "{path}");
+        play.check()?;
+        let history = play.host.history.get::<Tape<Sample>>().unwrap();
+        assert_eq!(history.changes(4), [(3, 3, 0)]);
+        let last = history.record_last(&play.host.session, 1, || Ok(()))?()?;
+        assert_eq!((last.from.0, last.until.0), (3, 4));
+        assert_eq!(step(&mut play, 2), 42, "{path}");
+        play.check()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn every_world_is_replayed_with_the_accepted_registrations() -> Result<()> {
+    #[derive(Clone, Reflect)]
+    struct Pair {
+        first: World,
+        more: Vec<Option<World>>,
+        points: (u32, u32),
+    }
+    impl Game for Pair {
+        const NAME: &str = "sample";
+        type Command = String;
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn types(types: &mut Types) {
+            types.files::<Rule>("items");
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { first: start.world(), more: vec![None, Some(start.world())], points: (0, 0) })
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.first)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.first)
+        }
+        fn step(&mut self, _: &mut Step<String>) {
+            self.points.0 += self.first.files::<Rule>()["tool"].rate;
+            self.points.1 += self.more[1].as_ref().unwrap().files::<Rule>()["tool"].rate;
+        }
+    }
+    let root = tempdir()?;
+    let layer = install(root.path(), "bell", "");
+    write(&layer, "sounds/pop.wav", crate::sound::wav(8000, &[3; 64]));
+    let set = |rate| write(root.path(), "assets/items/tool.toml", format!("rate = {rate}\nextra = 1"));
+    set(3);
+    let mut play = Play::<Pair>::with_mods(root.path(), 1, None, &selected(&["bell"]))?;
+    remember_all(&mut play);
+    play.step(4);
+    set(11);
+    play.host.session.reload_scenes().unwrap();
+    assert_eq!(play.step(3).game().points, (45, 45));
+    assert_eq!(play.host.back(4)?.0, 3);
+    assert_eq!(play.game().points, (9, 9));
+    assert_eq!(play.step(1).game().points, (20, 20));
+    // Replacing the registration when the first map appears and the last
+    // one goes must not orphan either world on the following edit.
+    for (present, rate) in [(true, 17), (false, 23)] {
+        let path = "assets/maps/field.toml";
+        if present {
+            write(root.path(), "assets/scenes/row/0_0.toml", "entities.eye.at = [1, 2, 3]");
+            write(root.path(), path, "cell = 32\nnear = 1\nahead = 1\ncells = 'row/*'");
+        } else {
+            fs::remove_file(root.path().join(path))?;
+        }
+        play.host.session.reload_scenes().unwrap();
+        set(rate);
+        play.host.session.reload_scenes().unwrap();
+        assert_eq!(play.game().first.files::<Rule>()["tool"].rate, rate);
+        assert_eq!(play.game().more[1].as_ref().unwrap().files::<Rule>()["tool"].rate, rate);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_state_goes_back_only_into_the_set_of_mods_it_came_from() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let blue = install(root.path(), "blue", "");
+    write(&blue, "tune.add.toml", "rate = 3");
+    write(&blue, "items/tool.toml", "rate = 3\nextra = 1");
+    write(&install(root.path(), "red", ""), "notes.txt", "unrelated");
+    let open = |names| Play::<Sample>::with_mods(root.path(), 1, None, &selected(names));
+    let mut runs = [Play::<Sample>::in_folder(root.path(), 1, None)?, open(&["blue"])?, open(&["blue", "red"])?];
+    for run in &mut runs {
+        run.step(2);
+    }
+    for from in 0..runs.len() {
+        for to in 0..runs.len() {
+            let (copy, session) = (runs[from].copy(), runs[from].host.session.copy()?);
+            let run = &mut runs[to];
+            let before = run.save_bytes();
+            if from == to {
+                run.step(1).back(&copy);
+                run.host.session.go_to(session)?;
+            } else {
+                for fault in [run.host.session.back_to(&copy), run.host.session.go_to(session)] {
+                    let fault = fault.unwrap_err();
+                    assert!(fault.cause.contains("mods") && fault.fix.contains("Play::another"), "{fault}");
+                }
+                let back = std::panic::AssertUnwindSafe(|| {
+                    run.back(&copy);
+                });
+                assert!(std::panic::catch_unwind(back).is_err(), "{from} into {to}");
+            }
+            assert_eq!(run.save_bytes(), before, "{from} into {to}");
+        }
+    }
+
+    // An edited file is not another set, and a second game with the same choices has the same one.
+    let run = &mut runs[1];
+    let old = run.copy();
+    write(&blue, "tune.add.toml", "rate = 5");
+    run.host.session.reload_scenes().unwrap();
+    assert_eq!(run.step(1).game().points, 11);
+    assert_eq!(run.back(&old).step(1).game().points, 11);
+    let mut twin = run.another(9)?;
+    assert_eq!(twin.file_mods(), run.file_mods());
+    assert_eq!(twin.back(&run.copy()).hash(), run.hash());
+    assert_eq!(run.back(&twin.step(1).copy()).game().points, 16);
+    // From then on each has its own files again.
+    write(&blue, "items/tool.toml", "rate = 17\nextra = 1");
+    twin.host.session.reload_scenes().unwrap();
+    let tool = |play: &Play<Sample>| play.game().world.files::<Rule>()["tool"].rate;
+    assert_eq!((tool(&twin), tool(run)), (17, 3));
+    Ok(())
+}
+
+#[test]
+fn stock_edits_keep_the_original_interruption_in_record_last() -> Result<()> {
+    use crate::tape::Tape;
+    let root = tempdir()?;
+    stock(root.path());
+    let mut play = Play::<Sample>::in_folder(root.path(), 1, None)?;
+    play.host.remember();
+    play.step(1);
+    write(root.path(), "assets/scenes/main.toml", "entities.pen.ink.amount = 42");
+    assert!(play.host.session.files.read(false).is_empty());
+    play.step(1);
+    assert_eq!(ink(&play, "pen").amount, 42);
+    let history = play.host.history.get::<Tape<Sample>>().unwrap();
+    assert!(history.record_last(&play.host.session, 1, || Ok(())).is_err());
+    Ok(())
+}
+
+#[test]
+fn a_game_relative_file_is_not_a_watched_asset() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let layer = install(root.path(), "blue", "");
+    write(&layer, "words.txt", "blue");
+    write(root.path(), "items/tool.toml", "from the game");
+    for has_asset in [false, true] {
+        if has_asset {
+            write(root.path(), "assets/items/tool.toml", "rate = 3\nextra = 1");
+        }
+        let play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["blue"]))?;
+        let start = Start::new(1, None, play.host.session.base(), &Default::default());
+        assert_eq!(start.read("items/tool.toml")?, "from the game");
+        assert_eq!(start.read("assets/items/tool.toml").is_ok(), has_asset);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_mod_can_carry_the_echo_of_a_room() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let recording = |at: usize| {
+        let mut samples = vec![0; 4800];
+        (samples[0], samples[at]) = (16384, 8192);
+        crate::sound::wav(48_000, &samples)
+    };
+    write(root.path(), "assets/echo/stone.wav", recording(2400));
+    let plain = Play::<Sample>::in_folder(root.path(), 1, None)?.host.session.base().library.echo("stone")?;
+    let layer = install(root.path(), "hall", "");
+    write(&layer, "echo/stone.wav", recording(3000));
+    let dest = root.path().join("hall.mod");
+    pack(&layer, &dest)?;
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["hall"]))?;
+    let library = play.host.session.base().library.clone();
+    let first = library.echo("stone")?;
+    assert_ne!(first, plain);
+    let packed = package::from_bytes(fs::read(dest)?)?;
+    assert_eq!(packed.assets.get::<agentengine_assets::Echo>("echo/stone.wav")?, first);
+    // The speaker asks again whenever the version is another one.
+    let version = library.version();
+    write(&layer, "echo/stone.wav", "partial");
+    assert!(play.host.session.reload_scenes().is_err());
+    assert_eq!((library.echo("stone")?, library.version()), (first.clone(), version));
+    write(&layer, "echo/stone.wav", recording(3600));
+    play.host.session.reload_scenes().unwrap();
+    assert_ne!(library.echo("stone")?, first);
+    assert_ne!(library.version(), version);
+    fs::remove_file(layer.join("echo/stone.wav"))?;
+    play.host.session.reload_scenes().unwrap();
+    assert_eq!(library.echo("stone")?, plain);
+    Ok(())
+}
+
+#[test]
+fn checking_a_layer_can_find_its_sound_and_still_reports_a_missing_one() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let layer = install(root.path(), "bell", "");
+    write(&layer, "sounds/chime.wav", crate::sound::wav(48_000, &[1, 2, 3, 2, 1]));
+    write(&layer, "scenes/main.add.toml", "entities.bell.sound.file = 'chime'\nentities.echo.sound.file = 'ghost'");
+    let play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["bell"]))?;
+    let faults = play.mistakes();
+    assert!(faults.iter().any(|fault| fault.cause.contains("ghost")), "{faults:?}");
+    assert!(!faults.iter().any(|fault| fault.cause.contains("chime")), "{faults:?}");
+    Ok(())
+}
+
+#[test]
+fn recording_and_fast_replay_use_the_layers_of_the_explicit_player() -> Result<()> {
+    use crate::args::Args;
+    use crate::recording::was_won;
+    use crate::run::fast_replay;
+    let (root, player) = (tempdir()?, tempdir()?);
+    stock(root.path());
+    let layer = install(player.path(), "blue", "");
+    let choices = selected(&["blue"]);
+    choices.save(player.path(), Sample::NAME)?;
+    let profile = player.path().join("player.profile.json");
+    let mut args = Args { files: Some(root.path().into()), player: Some(profile.clone()), ..Args::default() };
+    for later in [false, true] {
+        write(&layer, "tune.add.toml", "rate = 3");
+        let session = Session::<Sample>::begin(1, None, root.path().into(), Player::open(profile.clone()))?;
+        let mut play = Play::from_session(session).still();
+        play.host.session.record()?;
+        play.step(1).record_win(player.path().join("win.replay"))?;
+        assert!(was_won(&play.host.session.finish()?));
+        assert!(was_won(&play.host.session.recorded().unwrap()));
+        if later {
+            play.game_mut().points = 100;
+        }
+        play.step(2);
+        let old = play.host.session.recorded().unwrap();
+        assert_eq!(old.from.0, u64::from(later));
+        args.again = None;
+        assert!(fast_replay::<Sample>(&old, &args)?);
+        let out = player.path().join(if later { "later.replay" } else { "anew.replay" });
+        args.again = Some(out.clone());
+        assert!(fast_replay::<Sample>(&old, &args)?);
+        assert!(!out.exists());
+        write(&layer, "tune.add.toml", "rate = 11");
+        assert!(fast_replay::<Sample>(&old, &args)?);
+        let new = agentengine_sim::Replay::from_bytes(&fs::read(&out)?)?;
+        assert_ne!(old.hashes, new.hashes);
+        args.again = None;
+        assert!(fast_replay::<Sample>(&new, &args)?);
+        let plain = Args { player: None, ..args.clone() };
+        assert!(!fast_replay::<Sample>(&new, &plain)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_layers_need_a_separate_choice_for_bytes_and_for_a_player_slot() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    play.step(3);
+    let world = &mut play.game_mut().world;
+    let extra = world.find("note").unwrap();
+    let child = world.spawn("kept");
+    world.attach(child, Some(extra))?;
+    let bytes = play.save_bytes();
+    play.send("save".into()).step(1);
+    let slots = play.host.session.saves.clone();
+    let slot: Value = serde_json::from_slice(&slots.borrow_mut().read("here").unwrap()).unwrap();
+    assert_eq!(slot["file_mods"], json!(play.file_mods()));
+    drop(play);
+    let mut plain = Play::<Sample>::in_folder(root.path(), 2, None)?;
+    let before = plain.save_bytes();
+    let failure = text_failure(plain.load_bytes(&bytes));
+    assert!(failure.contains("blue") && failure.contains("1.2.3"));
+    assert_eq!(plain.save_bytes(), before);
+    let list = plain.load_without_missing_mods(&bytes)?;
+    assert_eq!(list.len(), 5, "{list:?}");
+    for name in ["blue", "red", "gold", "note"] {
+        assert!(list.iter().any(|s| s.contains(name)));
+    }
+    let world = &plain.game().world;
+    assert!(world.find("note").is_none());
+    assert!(world.find("pen").is_some());
+    assert!(world.contains(child) && world.parent(child).is_none());
+    assert!(list.iter().any(|s| s == "detached entity kept from note"), "{list:?}");
+    assert_eq!(plain.game().points, 12);
+    plain.load_bytes(&before)?;
+    plain.host.session.saves = slots;
+    plain.send("load".into()).step(1);
+    assert_eq!(plain.game().points, 2);
+    assert!(plain.host.session.saves.borrow_mut().list()[0].fault.contains("blue"));
+    plain.send("recover".into()).step(1);
+    assert_eq!(plain.game().points, 16);
+    assert!(plain.game().world.find("note").is_none());
+    let slot = plain.host.session.saves.borrow_mut().list().remove(0);
+    assert!(slot.fault.is_empty(), "{slot:?}");
+    for name in ["red", "gold", "note"] {
+        assert!(plain.log().iter().any(|s| s.contains(name)), "{:?}", plain.log());
+        assert!(slot.omitted.iter().any(|s| s.contains(name)), "{slot:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn reusing_a_removed_definition_and_slot_does_not_make_an_adopted_entity_disposable() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let layer = install(root.path(), "gifts", "");
+    write(&layer, "scenes/main.add.toml", "entities.bonus.ink.amount = 1");
+    let choices = selected(&["gifts"]);
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    let world = &mut play.game_mut().world;
+    let original = world.find("bonus").unwrap();
+    let old = world.source_stamp(original).unwrap();
+    world.despawn(original);
+    let replacement = world.spawn("bonus");
+    assert_eq!(original.index(), replacement.index());
+    assert_ne!(original, replacement);
+    world.with(replacement, Ink { amount: 29, strength: 0 });
+    agentengine_scene::adopt(world, replacement, "main")?;
+    assert_eq!(world.source_stamp(replacement), None);
+    // A newly introduced definition at reload gets its own stamp.
+    write(&layer, "scenes/main.add.toml", "entities.bonus.ink.amount = 1\nentities.extra.ink.amount = 2");
+    play.host.session.reload_scenes().unwrap();
+    let extra = play.game().world.find("extra").unwrap();
+    assert!(play.game().world.source_stamp(extra).is_some());
+    let mut plain = Play::<Sample>::in_folder(root.path(), 2, None)?;
+    for stamp in [None, Some(old)] {
+        play.game_mut().world.set_source_stamp(replacement, stamp);
+        let bytes = play.save_bytes();
+        let missing = plain.load_without_missing_mods(&bytes)?;
+        assert!(missing.iter().any(|s| s.contains("extra")));
+        assert!(missing.iter().all(|s| !s.contains("bonus")));
+        assert_eq!(plain.game().world.find("bonus"), Some(replacement));
+        assert_eq!(ink(&plain, "bonus").amount, 29);
+        assert!(!plain.game().world.contains(extra));
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_keeps_runtime_prefab_parts_and_adopted_entities() -> Result<()> {
+    for with_scene in [false, true] {
+        let root = tempdir()?;
+        stock(root.path());
+        let layer = install(root.path(), "bell", "");
+        write(&layer, "sounds/pop.wav", crate::sound::wav(8000, &[3; 64]));
+        if with_scene {
+            write(&layer, "scenes/main.add.toml", "entities.bonus.prefab = 'tip'");
+            write(&layer, "prefabs/tip.add.toml", "parts.plus.ink.amount = 17");
+        }
+        let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["bell"]))?;
+        let scenes = play.host.session.base().scenes.clone();
+        let world = &mut play.game_mut().world;
+        let parent = scenes.spawn(world, "tip", "tool", json!({"parts":{"extra":{"ink":{"amount":8}}}}))?;
+        let extra = world.find("tool.extra").unwrap();
+        let kept = world.spawn("taken");
+        agentengine_scene::adopt(world, kept, "main")?;
+        let save = play.save_bytes();
+        let mut plain = Play::<Sample>::in_folder(root.path(), 2, None)?;
+        let omitted = plain.load_without_missing_mods(&save)?;
+        let restored = &plain.game().world;
+        assert!(restored.contains(kept));
+        assert_eq!(restored.parent(extra), Some(parent));
+        assert_eq!(ink(&plain, "tool.extra").amount, 8);
+        assert!(restored.find("bonus").is_none());
+        assert!(restored.find("tool.plus").is_none());
+        assert!(restored.find("pen.plus").is_none());
+        assert!(omitted.iter().all(|name| !name.contains("extra") && !name.contains("taken")));
+        assert_eq!(omitted.iter().any(|name| name.contains("bonus")), with_scene);
+        let mut saved: Value = serde_json::from_slice(&save).unwrap();
+        if !with_scene {
+            assert!(saved.get("file_entities").is_none());
+            continue;
+        }
+        let before = plain.save_bytes();
+        let mut repeated = saved.clone();
+        let duplicate = repeated["file_entities"]["entries"][0].clone();
+        repeated["file_entities"]["entries"].as_array_mut().unwrap().push(duplicate);
+        let mut changed = saved.clone();
+        changed["file_entities"]["entries"][0]["names"][0] = json!("extra");
+        for damaged in [repeated, changed] {
+            assert!(plain.load_without_missing_mods(damaged.to_string().as_bytes()).is_err());
+            assert_eq!(plain.save_bytes(), before);
+        }
+        saved.as_object_mut().unwrap().remove("file_entities");
+        plain.load_without_missing_mods(saved.to_string().as_bytes())?;
+        assert!(plain.game().world.find("bonus").is_some());
+        assert!(plain.game().world.contains(kept));
+    }
+    Ok(())
+}
+
+#[test]
+fn crash_state_has_the_requirements_and_the_last_complete_tick() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    play.host.session.loud = false;
+    play.step(3);
+    let last = play.hash();
+    let saved: Value = serde_json::from_slice(&play.save_bytes()).unwrap();
+    play.send("crash".into()).step(1);
+    assert!(play.host.session.broken.is_some());
+    let state = fs::read_dir(root.path().join(".x/crash"))?
+        .filter_map(|e| e.ok())
+        .find(|e| e.file_name().to_string_lossy().ends_with(".state.json"))
+        .unwrap();
+    let bytes = fs::read(state.path())?;
+    let crash: Value = serde_json::from_slice(&bytes).unwrap();
+    for key in ["file_mods", "file_entities", "tick", "seed", "kept", "scenes"] {
+        assert_eq!(crash[key], saved[key], "{key}");
+    }
+    let mut matching = Play::<Sample>::with_mods(root.path(), 2, None, &choices)?;
+    matching.load_bytes(&bytes)?;
+    assert_eq!(matching.hash(), last);
+    let mut plain = Play::<Sample>::in_folder(root.path(), 2, None)?;
+    assert!(text_failure(plain.load_bytes(&bytes)).contains("blue"));
+    assert!(plain.load_without_missing_mods(&bytes)?.iter().any(|s| s.contains("note")));
+    assert!(plain.game().world.find("note").is_none());
+    Ok(())
+}
+
+#[test]
+fn damaged_save_metadata_is_rejected_before_changing_the_game() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut play = Play::<Sample>::with_mods(root.path(), 7, None, &choices)?;
+    let mut saved: Value = serde_json::from_slice(&play.step(1).save_bytes()).unwrap();
+    play.step(3);
+    let before = play.save_bytes();
+    for (key, bad) in [
+        ("tick", json!(-1)),
+        ("tick", json!(u64::MAX)),
+        ("tick", Value::Null),
+        ("seed", json!(0.5)),
+        ("seed", json!("12")),
+        ("kept", json!(false)),
+        ("kept", Value::Null),
+        ("kept", json!([])),
+    ] {
+        let mut edited = saved.clone();
+        edited[key] = bad;
+        let bytes = edited.to_string();
+        assert!(text_failure(play.load_bytes(bytes.as_bytes())).contains(key));
+        assert!(text_failure(play.load_without_missing_mods(bytes.as_bytes())).contains(key));
+        assert_eq!(play.save_bytes(), before);
+    }
+    for key in ["tick", "seed", "kept"] {
+        saved.as_object_mut().unwrap().remove(key);
+    }
+    play.load_bytes(saved.to_string().as_bytes())?;
+    assert_eq!(play.tick().0, 0);
+    assert_eq!(play.game().points, 4);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_list_of_mods_is_no_missing_mod() -> Result<()> {
+    let root = tempdir()?;
+    let choices = three(root.path());
+    let mut play = Play::<Sample>::with_mods(root.path(), 1, None, &choices)?;
+    play.step(2);
+    let old: Value = serde_json::from_slice(&play.save_bytes()).unwrap();
+    play.step(1);
+    let before = play.save_bytes();
+    let ids = play.file_mods();
+    for requirements in [
+        Value::Null,
+        json!({}),
+        json!(vec![&ids[0]; 257]),
+        json!([ids[0], ids[1], ids[2], ids[2]]),
+        json!([{"name":"../outside","version":"1.2.3","digest":"a".repeat(64)}]),
+        json!([{"name":"blue","version":"x","digest":"wrong"}]),
+    ] {
+        let mut edited = old.clone();
+        edited["file_mods"] = requirements;
+        let bytes = edited.to_string();
+        assert!(play.load_without_missing_mods(bytes.as_bytes()).is_err(), "{bytes}");
+        assert_eq!(play.save_bytes(), before);
+    }
+    let mut missing = old.clone();
+    let mut extra = ids[0].clone();
+    extra.name = "absent".into();
+    missing["file_mods"].as_array_mut().unwrap().insert(1, json!(extra));
+    assert!(play.load_bytes(missing.to_string().as_bytes()).is_err());
+    missing["state"] = Value::Null;
+    assert!(play.load_without_missing_mods(missing.to_string().as_bytes()).is_err());
+    assert_eq!(play.save_bytes(), before);
+    assert!(
+        requirements(&mut json!({"file_mods":ids}), &[ids[0].clone(), ids[2].clone()], true)?.omissions[0]
+            .contains("red")
+    );
+    Ok(())
+}
+
+#[cfg(feature = "physics-flat")]
+#[test]
+fn a_recovered_flat_room_loses_only_the_missing_platform() -> Result<()> {
+    use crate::physics::{Filter2, Physics2};
+    use agentengine_core::Vec2;
+
+    #[derive(Clone, Reflect)]
+    struct Flat {
+        physics: Physics2,
+        world: World,
+    }
+    impl Game for Flat {
+        const NAME: &str = "sample";
+        type Command = ();
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { physics: Physics2::new(), world: start.load("main")? })
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.world)
+        }
+        fn step(&mut self, step: &mut Step<()>) {
+            step.physics2(&mut self.world, &mut self.physics);
+        }
+    }
+
+    let root = tempdir()?;
+    write(root.path(), "assets/scenes/main.toml", "[entities.kept]\nat=[8,0]\ncollider2.shape.box.size=[4,2]");
+    let layer = install(root.path(), "bridge", "");
+    write(&layer, "scenes/main.add.toml", "[entities.platform]\nat=[0,0]\ncollider2.shape.box.size=[4,2]");
+    let ray = |play: &Play<Flat>, x| {
+        play.game().physics.ray(Vec2::new(x, 10.), Vec2::new(0., -1.), 20., &Filter2::all()).map(|hit| hit.distance)
+    };
+    let mut donor = Play::<Flat>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+    assert_eq!(ray(donor.step(1), 0.), Some(9.));
+    let mut room = Play::<Flat>::in_folder(root.path(), 1, None)?;
+    let omissions = room.load_without_missing_mods(&donor.save_bytes())?;
+    assert!(room.game().world.find("platform").is_none(), "{omissions:?}");
+    assert_eq!(ray(&room, 0.), None);
+    assert_eq!(ray(room.step(1), 0.), None);
+    assert_eq!(ray(&room, 8.), Some(9.));
+    Ok(())
+}
+
+#[cfg(feature = "physics")]
+mod geometry {
+    mod rooms;
+
+    use super::*;
+    use crate::physics::{Filter, Physics};
+    use agentengine_core::Vec3;
+    use agentengine_scene::Map;
+
+    #[derive(Clone, Reflect)]
+    struct Field {
+        physics: Physics,
+        spare: Option<Physics>,
+        navigation: crate::Navigation,
+        map: Map,
+        rate: u32,
+    }
+    impl Game for Field {
+        const NAME: &str = "sample";
+        type Command = String;
+
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+            settings.map_navigation = Some(Default::default());
+        }
+        fn types(types: &mut Types) {
+            types.files::<Rule>("items");
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self {
+                map: start.map("field")?,
+                physics: Physics::new(),
+                spare: None,
+                navigation: crate::Navigation::default(),
+                rate: 0,
+            })
+        }
+        fn map(&self) -> Option<&Map> {
+            Some(&self.map)
+        }
+        fn map_mut(&mut self) -> Option<&mut Map> {
+            Some(&mut self.map)
+        }
+        fn step(&mut self, step: &mut Step<String>) {
+            self.rate = self.map.world.files::<Rule>()["tool"].rate;
+            if step.commands.first().is_some_and(|command| command == "move platform") {
+                let id = self.map.world.find("platform").unwrap();
+                self.map.world.get_mut::<agentengine_world::Transform>(id).unwrap().position.x = 20.;
+            }
+            step.navigate(&mut self.map.world, &mut self.navigation, &mut self.physics);
+            step.physics(&mut self.map.world, &mut self.physics);
+        }
+    }
+
+    fn field() -> Result<tempfile::TempDir> {
+        let root = tempdir()?;
+        write(
+            root.path(),
+            "assets/maps/field.toml",
+            "cell = 32\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'row/*'",
+        );
+        write(root.path(), "assets/scenes/base.toml", "[entities.eye]\nat = [4, 3, 6]\ncamera = {}\nanchor = {}");
+        write(root.path(), "assets/scenes/row/0_0.toml", "entities.platform.at = [8, 0, 9]");
+        Ok(root)
+    }
+
+    #[derive(Clone, Reflect)]
+    struct Room {
+        physics: Physics,
+        world: World,
+    }
+    impl Game for Room {
+        const NAME: &str = "sample";
+        type Command = String;
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { physics: Physics::new(), world: start.load("main")? })
+        }
+        fn world(&self) -> Option<&World> {
+            Some(&self.world)
+        }
+        fn world_mut(&mut self) -> Option<&mut World> {
+            Some(&mut self.world)
+        }
+        fn step(&mut self, step: &mut Step<String>) {
+            step.physics(&mut self.world, &mut self.physics);
+        }
+    }
+
+    fn room() -> Result<(tempfile::TempDir, PathBuf, Play<Room>)> {
+        room_with_model(false)
+    }
+
+    fn room_with_model(stock: bool) -> Result<(tempfile::TempDir, PathBuf, Play<Room>)> {
+        let root = tempdir()?;
+        let layer = install(root.path(), "bridge", "");
+        write(
+            &layer,
+            "scenes/main.toml",
+            "[entities.platform]\nat = [8, 0, 9]\nmesh.model.file = 'platform.glb'\nsolid = {}",
+        );
+        let models = if stock { root.path().join("assets") } else { layer };
+        fs::create_dir_all(&models)?;
+        platform(&models, 1.)?;
+        let mut play = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        assert!((distance(play.step(1)) - 9.).abs() < 0.001);
+        Ok((root, models, play))
+    }
+    fn distance(play: &Play<Room>) -> f32 {
+        play.game().physics.ray(Vec3::new(8.5, 10., 8.25), -Vec3::UP, 20., &Filter::all()).unwrap().distance
+    }
+
+    /// Take away a file that the game needs. All stays as it was.
+    fn refuses<G: Game>(play: &mut Play<G>, file: &Path) -> Result<()> {
+        let now = |play: &Play<G>| (play.file_mods(), play.save_bytes(), play.host.session.edits);
+        let before = now(play);
+        fs::remove_file(file)?;
+        let name = file.file_stem().unwrap().to_str().unwrap();
+        let faults = play.host.session.reload_scenes().unwrap_err();
+        assert!(faults.iter().any(|f| f.to_string().contains(name) && !f.fix.is_empty()), "{faults:?}");
+        assert!(now(play) == before, "{name}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_that_a_scene_needs_cannot_go_away() -> Result<()> {
+        use crate::picture::Pixels;
+        use agentengine_scene::Cell;
+        use agentengine_world::Transform;
+
+        let (_root, layer, mut play) = room()?;
+        refuses(&mut play, &layer.join("platform.glb"))?;
+        assert!((distance(play.step(1)) - 9.).abs() < 0.001);
+        write(&layer, "scenes/main.toml", "[entities.platform]\nat = [8, 0, 9]\nmesh.box.size = [4, 4, 4]\nsolid = {}");
+        play.host.session.reload_scenes().unwrap();
+        assert!((distance(play.step(1)) - 8.).abs() < 0.001);
+
+        // A cell that sleeps needs it when it returns.
+        let root = field()?;
+        let layer = bridge(root.path())?;
+        let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        let eye = play.step(5).game().map.world.find("eye").unwrap();
+        let look = |play: &mut Play<Field>, x| {
+            play.game_mut().map.world.get_mut::<Transform>(eye).unwrap().position.x = x;
+            play.step(12).game().map.is_live(&Cell::Grid(0, 0))
+        };
+        assert!(!look(&mut play, 500.));
+        refuses(&mut play, &layer.join("platform.glb"))?;
+        assert!(look(&mut play, 4.));
+        assert!((platform_distance(&play) - 9.).abs() < 0.001);
+
+        // Without its picture the ground would be made up.
+        let root = field()?;
+        let layer = install(root.path(), "hill", "");
+        write(&layer, "items/tool.toml", "rate = 3\nextra = 1");
+        let hill = "size = [8, 8]\nheight = 4\npicture = 'heights/field.png'\nrough = 0\nflat = 0";
+        write(&layer, "scenes/row/0_0.add.toml", format!("[entities.platform.terrain]\nkind = 'flat'\n{hill}"));
+        let image = layer.join("heights/field.png");
+        fs::create_dir_all(layer.join("heights"))?;
+        Pixels { width: 4, height: 4, rgba: vec![255; 64] }.write_png(&image)?;
+        let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["hill"]))?;
+        assert!((platform_distance(play.step(5)) - 6.).abs() < 0.001);
+        refuses(&mut play, &image)?;
+        assert!((platform_distance(play.step(1)) - 6.).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn layered_copies_and_workers_pin_stock_models_across_live_publications() -> Result<()> {
+        let (_root, models, mut play) = room_with_model(true)?;
+        let live = play.host.session.base().library.clone();
+        let copy = play.host.session.copy()?;
+        let worker = Library::with(play.host.session.base().cell_library());
+        let blob = |library: &Library| library.asset_blob(agentengine_assets::Kind::Model, "platform.glb").unwrap();
+        let original = blob(&live);
+        assert_eq!(blob(&copy.base().library), original);
+        assert_eq!(blob(&worker), original);
+        for height in [3., 5.] {
+            platform(&models, height)?;
+            let accepted = blob(&live);
+            live.cook_now();
+            let raw = live.assets().unwrap().blob("platform.glb").unwrap();
+            assert_ne!(raw, accepted);
+            assert_eq!(blob(&live), accepted);
+            assert_eq!(blob(&play.host.session.copy()?.base().library), accepted);
+            play.host.session.look_at_files();
+            assert_eq!(blob(&live), raw);
+            assert_eq!(blob(&copy.base().library), original);
+            assert_eq!(blob(&worker), original);
+            assert_eq!(blob(&play.host.session.copy()?.base().library), raw);
+        }
+        Ok(())
+    }
+
+    fn stock_platform() -> Result<tempfile::TempDir> {
+        let root = field()?;
+        write(root.path(), "assets/items/tool.toml", "rate = 3\nextra = 1");
+        write(
+            root.path(),
+            "assets/scenes/row/0_0.toml",
+            "[entities.platform]\nat = [8, 0, 9]\nmesh.model.file = 'platform.glb'\nsolid = {}",
+        );
+        platform(&root.path().join("assets"), 1.)?;
+        let layer = install(root.path(), "bell", "");
+        write(&layer, "sounds/bell.wav", crate::sound::wav(8000, &[3; 64]));
+        Ok(root)
+    }
+
+    #[test]
+    fn recovery_requires_matching_geometry_but_can_omit_a_sound() -> Result<()> {
+        let root = stock_platform()?;
+        let open = |choices| Play::<Field>::with_mods(root.path(), 1, None, &selected(choices));
+        let mut play = open(&["bell"])?;
+        play.step(5);
+        assert!(play.game().physics.model_sources().next().is_some());
+        assert!(play.game().navigation.mesh.installed([0, 0]) > 0);
+        let saved = play.save_bytes();
+        let plain = || Play::<Field>::in_folder(root.path(), 1, None);
+        let mut other = plain()?;
+        assert!(text_failure(other.load_bytes(&saved)).contains("bell"));
+        let missing = other.load_without_missing_mods(&saved)?;
+        assert!(missing.iter().any(|note| note.contains("bell")), "{missing:?}");
+        // Physics begins anew from the components, also on the ground of a cell that was prepared before.
+        assert!((platform_distance(other.step(1)) - 9.).abs() < 0.001);
+        assert!(other.game().navigation.mesh.installed([0, 0]) > 0);
+        let world = |play: &Play<Field>| agentengine_reflect::state_hash(&play.game().map.world);
+        assert_eq!(world(other.step(2)), world(play.step(3)));
+        other.check()?;
+        // The files of a map belong to its save, with mods or without.
+        platform(&root.path().join("assets"), 3.)?;
+        let mut changed = plain()?;
+        let before = changed.hash();
+        let fault = changed.load_without_missing_mods(&saved).unwrap_err();
+        assert!(!fault.fix.is_empty(), "{fault}");
+        assert_eq!(changed.hash(), before);
+        Ok(())
+    }
+
+    fn platform_distance(play: &Play<Field>) -> f32 {
+        play.game().physics.ray(Vec3::new(8.5, 10., 8.25), -Vec3::UP, 20., &Filter::all()).unwrap().distance
+    }
+
+    #[test]
+    fn a_stock_model_reload_replaces_the_worker_before_any_cell_arrives() -> Result<()> {
+        for manual in [false, true] {
+            let root = stock_platform()?;
+            let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bell"]))?;
+            platform(&root.path().join("assets"), 3.)?;
+            play.host.session.base().library.cook_now();
+            if manual {
+                assert!(play.host.reload().is_empty());
+            }
+            assert!((platform_distance(play.step(5)) - 7.).abs() < 0.001, "manual {manual}");
+            let ground = play.game().navigation.mesh.nearest_within(Vec3::new(9., 3., 8.), 1.);
+            assert!(ground.is_some_and(|point| (point.y - 3.).abs() < 0.2), "{ground:?}");
+            let save = play.save_bytes();
+            play.load_bytes(&save)?;
+            play.step(1).check()?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_replay_crosses_a_manual_reload_only_when_its_geometry_still_matches() -> Result<()> {
+        use crate::picture::Pixels;
+        use crate::tape::Tape;
+        for (terrain, hidden) in [(false, false), (false, true), (true, false), (true, true)] {
+            let root = field()?;
+            let assets = root.path().join("assets");
+            let layer = install(root.path(), "bell", "");
+            write(&layer, "sounds/bell.wav", crate::sound::wav(8000, &[3; 64]));
+            write(&assets, "items/tool.toml", "rate = 3\nextra = 1");
+            let shape = if terrain {
+                "terrain = {size = [8, 8], height = 4, picture = 'heights/field.png', rough = 0, flat = 0}"
+            } else {
+                "mesh.model.file = 'platform.glb'\nsolid = {}"
+            };
+            write(&assets, "scenes/row/0_0.toml", format!("[entities.platform]\nat = [8, 0, 9]\n{shape}"));
+            let paint = |folder: &Path, raised: bool| -> Result<()> {
+                if terrain {
+                    fs::create_dir_all(folder.join("heights"))?;
+                    let c = if raised { 255 } else { 0 };
+                    Pixels { width: 4, height: 4, rgba: [c, c, c, 255].repeat(16) }
+                        .write_png(folder.join("heights/field.png"))?;
+                    Ok(())
+                } else {
+                    platform(folder, if raised { 4. } else { 0. })
+                }
+            };
+            paint(&assets, false)?;
+            if hidden {
+                // A game finds a model by the end of its path too.
+                let folder = if terrain { layer.clone() } else { layer.join("models") };
+                fs::create_dir_all(&folder)?;
+                paint(&folder, false)?;
+            }
+            let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bell"]))?;
+            if hidden && !terrain {
+                let library = &play.host.session.base().library;
+                for name in ["platform", "platform.glb"] {
+                    assert_eq!(library.asset_path(Kind::Model, name).unwrap().1, "models/platform.glb");
+                }
+            }
+            assert!((platform_distance(play.step(5)) - 10.).abs() < 0.001);
+            remember_all(&mut play);
+            let edits = play.host.session.edits;
+            play.step(1);
+            assert!(play.host.reload().is_empty());
+            play.step(1);
+            assert_eq!(play.host.session.edits, edits);
+            let history = play.host.history.get::<Tape<Field>>().unwrap();
+            let earlier = history.record_last(&play.host.session, 2, || Ok(()))?()?;
+            paint(&assets, true)?;
+            if hidden {
+                play.host.session.base().library.cook_now();
+                play.host.session.look_at_files();
+                assert_eq!(play.host.session.edits, edits);
+            }
+            assert!(play.host.reload().is_empty());
+            let wanted = if hidden { 10. } else { 6. };
+            assert!((platform_distance(play.step(1)) - wanted).abs() < 0.001, "terrain {terrain}, hidden {hidden}");
+            let history = play.host.history.get::<Tape<Field>>().unwrap();
+            assert_eq!(history.record_last(&play.host.session, 3, || Ok(())).is_ok(), hidden);
+            if hidden {
+                assert_eq!(play.host.session.edits, edits);
+                play.host.session.play(earlier)?;
+                assert!((platform_distance(play.step(2)) - 10.).abs() < 0.001);
+            } else {
+                assert_eq!(play.host.session.edits, edits + 1);
+                let hash = play.hash();
+                let fault = play.host.session.play(earlier).unwrap_err();
+                assert!(!fault.fix.is_empty(), "{fault}");
+                assert_eq!(play.hash(), hash);
+                play.check()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn platform(layer: &Path, height: f32) -> Result<()> {
+        let grid = glb::Grid::new(2, 2, [80, 90, 100], move |u, v| Vec3::new(u * 2., height, -2. * v));
+        glb::write(&[grid], fs::File::create(layer.join("platform.glb"))?)?;
+        Ok(())
+    }
+
+    fn bridge(root: &Path) -> Result<PathBuf> {
+        let layer = install(root, "bridge", "");
+        write(&layer, "items/tool.toml", "rate = 3\nextra = 1");
+        write(&layer, "scenes/row/0_0.add.toml", "[entities.platform]\nmesh.model.file = 'platform.glb'\nsolid = {}");
+        platform(&layer, 1.)?;
+        Ok(layer)
+    }
+
+    #[test]
+    fn missing_file_geometry_leaves_the_stock_entity_and_unrelated_runtime_model() -> Result<()> {
+        use crate::physics::Collider;
+        use crate::{Mesh, Solid};
+
+        let root = tempdir()?;
+        let layer = install(root.path(), "bridge", "");
+        write(root.path(), "assets/scenes/main.toml", "entities.platform.at=[8,0,9]");
+        write(&layer, "scenes/main.add.toml", "[entities.platform]\nmesh.model.file='platform.glb'\nsolid={}");
+        platform(&layer, 3.)?;
+        let mut donor = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        assert!((distance(donor.step(1)) - 7.).abs() < 0.001);
+        let (points, faces) = crate::bodies::triangles("platform.glb", &donor.host.session.base().library).unwrap();
+        donor.game_mut().physics.add_model("runtime", points, faces);
+        let saved = donor.save_bytes();
+        let mut stock = Play::<Room>::in_folder(root.path(), 1, None)?;
+        let before = stock.save_bytes();
+        assert!(stock.load_bytes(&saved).is_err());
+        let mut broken = serde_json::from_slice::<Value>(&saved).unwrap();
+        broken["file_entities"]["models"] = json!(["other.glb"]);
+        assert!(stock.load_without_missing_mods(broken.to_string().as_bytes()).is_err());
+        assert_eq!(stock.save_bytes(), before);
+        let omissions = stock.load_without_missing_mods(&saved)?;
+        assert!(omissions.iter().any(|s| s.contains("platform.glb")), "{omissions:?}");
+        for ticks in [0, 2] {
+            let game = stock.step(ticks).game();
+            let id = game.world.find("platform").unwrap();
+            assert!(game.world.has::<agentengine_world::Transform>(id));
+            assert!(!game.world.has::<Mesh>(id) && !game.world.has::<Solid>(id) && !game.world.has::<Collider>(id));
+            assert!(game.physics.has_model("runtime"));
+            assert!(game.physics.ray(Vec3::new(8.5, 10., 8.25), -Vec3::UP, 20., &Filter::all()).is_none());
+            stock.load_bytes(&stock.save_bytes())?;
+        }
+
+        // A changed collider no longer comes from the missing drawing.
+        let game = donor.game_mut();
+        let id = game.world.find("platform").unwrap();
+        game.world.insert(id, Collider::ball(2.));
+        game.physics.sync(&mut game.world);
+        let mut stock = Play::<Room>::in_folder(root.path(), 1, None)?;
+        stock.load_without_missing_mods(&donor.save_bytes())?;
+        let game = stock.step(1).game();
+        assert_eq!(game.world.get::<Collider>(id), Some(&Collider::ball(2.)));
+        assert!(!game.world.has::<Mesh>(id) && !game.world.has::<Solid>(id));
+        Ok(())
+    }
+
+    #[test]
+    fn an_entity_of_the_game_that_only_shows_a_missing_model_is_listed() -> Result<()> {
+        let root = tempdir()?;
+        let layer = install(root.path(), "bridge", "");
+        write(
+            root.path(),
+            "assets/scenes/main.toml",
+            "entities.platform.at=[8,0,9]\nentities.typo.mesh.model.file='gone'",
+        );
+        write(&layer, "scenes/main.add.toml", "[entities.platform]\nmesh.model.file='platform'");
+        platform(&layer, 3.)?;
+        let donor = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        let mut stock = Play::<Room>::in_folder(root.path(), 1, None)?;
+        let omissions = stock.load_without_missing_mods(&donor.save_bytes())?;
+        assert!(omissions.iter().any(|s| s == "omitted model `platform` on platform"), "{omissions:?}");
+        let world = &stock.game().world;
+        assert!(!world.has::<crate::Mesh>(world.find("platform").unwrap()));
+        // A mistake of the game stays one.
+        assert!(world.has::<crate::Mesh>(world.find("typo").unwrap()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_warm_stock_room_has_its_own_model_again_after_a_recovery() -> Result<()> {
+        let root = tempdir()?;
+        let layer = install(root.path(), "bridge", "");
+        write(
+            root.path(),
+            "assets/scenes/main.toml",
+            "[entities.platform]\nat = [8, 0, 9]\nmesh.model.file = 'platform.glb'\nsolid = {}",
+        );
+        platform(&root.path().join("assets"), 1.)?;
+        platform(&layer, 3.)?;
+        let mut donor = Play::<Room>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        assert!((distance(donor.step(1)) - 7.).abs() < 0.001);
+        let mut stock = Play::<Room>::in_folder(root.path(), 1, None)?;
+        assert!((distance(stock.step(1)) - 9.).abs() < 0.001);
+        // Whoever asks for the model of the game does not get a review of another one.
+        assert!(text_failure(crate::review::one(donor.host.session.base(), "platform", None)).contains("`bridge`"));
+        assert!(crate::review::one(stock.host.session.base(), "platform", None)?.starts_with("assets/platform.glb\n"));
+        assert!(!stock.load_without_missing_mods(&donor.save_bytes())?.is_empty());
+        assert!((distance(stock.step(1)) - 9.).abs() < 0.001);
+        Ok(())
+    }
+
+    #[test]
+    fn box_only_navigation_and_rays_agree_on_the_lookup_tick() -> Result<()> {
+        let root = field()?;
+        let layer = install(root.path(), "bridge", "");
+        write(&layer, "items/tool.toml", "rate = 3\nextra = 1");
+        let change = |extra: &str| {
+            write(
+                &layer,
+                "scenes/row/0_0.add.toml",
+                format!("[entities.platform]\nmesh.box.size = [4, 2, 4]\nsolid = {{}}\n{extra}"),
+            )
+        };
+        change("");
+        let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        play.step(14);
+        change("[entities.extra]\nat = [20, 0, 9]\nmesh.box.size = [4, 2, 4]\nsolid = {}");
+        play.host.session.reload_scenes().unwrap();
+        for tick in 15..=16 {
+            play.step(1);
+            for x in [8., 20.] {
+                let distance =
+                    play.game().physics.ray(Vec3::new(x, 10., 9.), -Vec3::UP, 20., &Filter::all()).unwrap().distance;
+                assert!((distance - 9.).abs() < 0.001, "tick {tick}, x {x}, ray {distance}");
+                let ground = play.game().navigation.mesh.nearest_within(Vec3::new(x, 1., 9.), 1.);
+                assert!(
+                    ground.is_some_and(|point| (point.y - 1.).abs() < 0.2),
+                    "tick {tick}, x {x}, ground {ground:?}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn moving_a_platform_on_the_lookup_tick_sees_the_same_ground_after_rewind() -> Result<()> {
+        let root = field()?;
+        let layer = install(root.path(), "bridge", "");
+        write(&layer, "items/tool.toml", "rate = 3\nextra = 1");
+        write(&layer, "scenes/row/0_0.add.toml", "[entities.platform]\nmesh.box.size = [4, 2, 4]\nsolid = {}");
+        let mut play = Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]))?;
+        let before = play.step(14).copy();
+        let move_it = |play: &mut Play<Field>| {
+            play.send("move platform".into()).step(1);
+            let game = play.game();
+            let ground = [8., 20.].map(|x| game.navigation.mesh.nearest_within(Vec3::new(x, 1., 9.), 1.).is_some());
+            (ground, play.hash())
+        };
+        let uninterrupted = move_it(&mut play);
+        let restored = move_it(play.back(&before));
+        assert_eq!(restored, uninterrupted);
+        assert_eq!(uninterrupted.0, [false, true]);
+        Ok(())
+    }
+
+    #[test]
+    fn a_frozen_departed_cell_cannot_leave_an_obsolete_saved_model() -> Result<()> {
+        let root = field()?;
+        let layer = bridge(root.path())?;
+        let open = || Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]));
+        let mut play = open()?;
+        play.step(5);
+        let world = &mut play.game_mut().map.world;
+        crate::freeze::begin(world, 64);
+        let eye = world.find("eye").unwrap();
+        world.get_mut::<agentengine_world::Transform>(eye).unwrap().position.x = 500.;
+        play.step(12);
+        assert!(!play.game().map.is_live(&agentengine_scene::Cell::Grid(0, 0)));
+        assert!(play.game().physics.model_sources().next().is_some());
+        platform(&layer, 3.)?;
+        play.host.session.reload_scenes().unwrap();
+        let mut later = open()?;
+        later.load_bytes(&play.save_bytes())?;
+        assert_eq!(play.hash(), later.hash());
+        Ok(())
+    }
+
+    #[test]
+    fn map_workers_and_rewinds_follow_the_accepted_model_and_registration() -> Result<()> {
+        for stock in [false, true] {
+            follow_the_accepted_model(stock)?;
+        }
+        Ok(())
+    }
+
+    /// The model lies in the mod or in the game.
+    fn follow_the_accepted_model(stock: bool) -> Result<()> {
+        let root = field()?;
+        let layer = install(root.path(), "bridge", "");
+        write(&layer, "items/tool.toml", "rate = 3\nextra = 1");
+        let models = if stock { root.path().join("assets") } else { layer.clone() };
+        let open = || Play::<Field>::with_mods(root.path(), 1, None, &selected(&["bridge"]));
+        let mut play = open()?;
+        play.step(3);
+        let model = |height| platform(&models, height);
+        let patch = |height| {
+            write(
+                &layer,
+                "scenes/row/0_0.add.toml",
+                format!("[entities.platform]\nat = [8, {height}, 9]\nmesh.model.file = 'platform.glb'\nsolid = {{}}"),
+            )
+        };
+        let distance = platform_distance;
+        let reload = |play: &mut Play<Field>| {
+            play.host.session.base().library.cook_now();
+            play.host.session.reload_scenes().map_err(|mut faults| faults.remove(0))
+        };
+        // The first edit supplies the model and the solid which needs it together.
+        model(1.)?;
+        patch(0);
+        reload(&mut play)?;
+        play.step(1);
+        assert!((distance(&play) - 9.).abs() < 0.001);
+        // No scene or model name changes. Previously installed geometry must change.
+        model(3.)?;
+        reload(&mut play)?;
+        // A player can save on the edit tick, before physics or navigation runs again.
+        let immediate = play.save_bytes();
+        let mut restored = open()?;
+        restored.load_bytes(&immediate)?;
+        assert_eq!(play.hash(), restored.hash());
+        play.step(1).check()?;
+        restored.step(1);
+        assert_eq!(play.hash(), restored.hash());
+        assert!((distance(&play) - 7.).abs() < 0.001);
+        let good = play.file_mods();
+        let copy = play.copy();
+        let branch = play.host.session.copy()?;
+        let hash = play.hash();
+        fs::remove_file(models.join("platform.glb"))?;
+        assert!(text_failure(reload(&mut play)).contains("platform"));
+        assert_eq!(play.file_mods(), good);
+        assert_eq!(play.hash(), hash);
+        assert!((distance(&play) - 7.).abs() < 0.001);
+
+        model(3.)?;
+        patch(2);
+        write(&layer, "items/tool.toml", "rate = 11\nextra = 1");
+        reload(&mut play)?;
+        play.step(1);
+        assert!((distance(&play) - 5.).abs() < 0.001);
+        assert_eq!(play.game().map.world.files::<Rule>()["tool"].rate, 11);
+        assert_ne!(play.file_mods(), good);
+        let later = play.copy();
+        let later_save = play.save_bytes();
+        play.back(&copy);
+        assert_eq!(play.file_mods(), good);
+        assert_eq!(play.game().map.world.files::<Rule>()["tool"].rate, 3);
+        assert_eq!(play.hash(), hash);
+        let saved = play.save_bytes();
+        let mut newer = open()?;
+        newer.load_bytes(&later_save)?;
+        // A map keeps places of its files, so it cannot go on with others.
+        let fault = newer.load_bytes(&saved).unwrap_err();
+        assert!(fault.cause.contains("map") && !fault.fix.is_empty(), "{fault}");
+        play.back(&later);
+        assert_eq!(play.game().map.world.files::<Rule>()["tool"].rate, 11);
+        play.host.session.go_to(branch)?;
+        assert_eq!(play.file_mods(), good);
+        assert_eq!(play.game().map.world.files::<Rule>()["tool"].rate, 3);
+        assert_eq!(play.hash(), hash);
+        patch(0);
+        write(&layer, "items/tool.toml", "rate = 3\nextra = 1");
+        let mut restored = open()?;
+        restored.load_bytes(&saved)?;
+        assert_eq!(restored.hash(), hash);
+        assert!((distance(restored.step(1)) - 7.).abs() < 0.001);
+
+        // Reconstructing an intermediate tick must read the old registrations
+        // and colliders while replaying, before the live game takes them back.
+        remember_all(&mut restored);
+        restored.step(1);
+        let middle = restored.hash();
+        restored.step(2);
+        model(5.)?;
+        write(&layer, "items/tool.toml", "rate = 11\nextra = 1");
+        reload(&mut restored)?;
+        restored.step(2);
+        assert_eq!(restored.game().rate, 11);
+        restored.host.back(4)?;
+        assert_eq!(restored.game().rate, 3);
+        assert_eq!(restored.hash(), middle);
+        assert_eq!(restored.file_mods(), good);
+        assert!((distance(&restored) - 7.).abs() < 0.001);
+        Ok(())
+    }
+}
+
+#[test]
+fn replay_restores_engine_and_game_effects_and_forgets_mod_only_ones() -> Result<()> {
+    use crate::picture::Shot;
+    use agentengine_particles::{read, source};
+
+    let root = tempdir()?;
+    stock(root.path());
+    let game = "about = 'game'\n[emitters.a]\nrate = 10";
+    let changed = "about = 'changed'\n[emitters.b]\nrate = 20";
+    write(root.path(), "assets/effects/smoke.toml", game);
+    let layer = install(root.path(), "mist", "");
+    for name in ["fire", "smoke", "haze"] {
+        write(&layer, &format!("effects/{name}.toml"), changed);
+    }
+    let mut live = Play::<Sample>::in_folder(root.path(), 1, None)?;
+    let mut other = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["mist"]))?;
+    let shot = Shot::new([80, 45]);
+    let fire = read("fire.toml", source("fire").unwrap()).unwrap();
+    let game = read("smoke.toml", game).unwrap();
+    let changed = read("haze.toml", changed).unwrap();
+    for layered in [false, true, false] {
+        if layered {
+            live.host.draw(&other.host.session, &shot)?;
+        } else {
+            live.host.take(&shot)?;
+        }
+        let particles = live.host.painter()?.effects.particles.as_ref().unwrap();
+        assert_eq!(particles.effect("smoke"), Some(if layered { &changed } else { &game }));
+        assert_eq!(particles.effect("haze"), layered.then_some(&changed));
+        assert_eq!(particles.effect("fire"), Some(if layered { &changed } else { &fire }));
+    }
+
+    // Measuring the effect in isolation runs before the preview's first canvas.
+    write(&install(root.path(), "notes", ""), "notes.txt", "unrelated");
+    let notes = Play::<Sample>::with_mods(root.path(), 1, None, &selected(&["notes"]))?;
+    assert_eq!(other.host.composer.library.version(), notes.host.composer.library.version());
+    other.host.draw(&notes.host.session, &shot)?;
+    let what = crate::alone::Alone::parse("effect:haze+30").unwrap();
+    assert_eq!(other.host.alone(&what, [128, 128])?.len(), 1);
+
+    Ok(())
+}
+
+#[test]
+fn a_model_replacement_uses_its_own_geometry_and_disabling_it_restores_the_picture() -> Result<()> {
+    use crate::picture::Shot;
+    use agentengine_assets::Pieces;
+    use agentengine_core::Vec3;
+
+    use agentengine_scene::Map;
+
+    #[derive(Clone, Reflect)]
+    struct Walk {
+        map: Map,
+    }
+    impl Game for Walk {
+        const NAME: &str = "sample";
+        type Command = String;
+
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            Ok(Self { map: start.map("field")? })
+        }
+        fn map(&self) -> Option<&Map> {
+            Some(&self.map)
+        }
+        fn map_mut(&mut self) -> Option<&mut Map> {
+            Some(&mut self.map)
+        }
+        fn step(&mut self, _: &mut Step<String>) {}
+    }
+
+    let root = tempdir()?;
+    write(root.path(), "assets/maps/field.toml", "cell = 100\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'row/*'");
+    write(root.path(), "assets/scenes/base.toml", "[entities.eye]\nat = [4, 3, 6]\ncamera = {}\nanchor = {}");
+    write(root.path(), "assets/scenes/row/0_0.toml", "[entities.wall]\nat = [4, 3, 0]\nmesh.model.file = 'wall.glb'");
+    let wall = |folder: &Path, columns, color| -> Result<()> {
+        let grid = glb::Grid::new(columns, 32, color, |u, v| Vec3::new(8. * u - 4., 5. * v - 2.5, 0.));
+        glb::write(&[grid], fs::File::create(folder.join("wall.glb"))?)?;
+        Ok(())
+    };
+    // 10,240 triangles cross the cooker's threshold for page generation.
+    wall(&root.path().join("assets"), 160, [255, 96, 60])?;
+    write(root.path(), "assets/assets.toml", "[[model]]\nfiles = ['wall.glb']\npieces = true");
+    let shot = Shot::new([160, 90]);
+    let mut original = Play::<Walk>::in_folder(root.path(), 1, None)?;
+    let stock = original.step(3).host.take(&shot)?;
+    let pages = original.host.painter()?.counted()?;
+    assert!(pages["stream"]["kinds"]["page"]["resident"].as_u64().is_some_and(|n| n > 0), "{pages}");
+    let index = Pieces::path("wall.glb");
+    let library = &original.host.session.base().library;
+    assert!(library.assets().unwrap().contains(&index));
+    let version = library.version();
+    // The model itself is unchanged. Removing only its page directory must invalidate the picture cache.
+    write(root.path(), "assets/assets.toml", "");
+    library.cook_now();
+    library.poll();
+    assert!(!library.assets().unwrap().contains(&index));
+    assert_ne!(library.version(), version);
+    drop(original);
+    write(root.path(), "assets/assets.toml", "[[model]]\nfiles = ['wall.glb']\npieces = true");
+    let layer = install(root.path(), "paint", "");
+    wall(&layer, 1, [32, 96, 255])?;
+    let mut painted = Play::<Walk>::with_mods(root.path(), 1, None, &selected(&["paint"]))?;
+    painted.step(3);
+    let library = &painted.host.session.base().library;
+    assert!(library.assets().unwrap().contains(&index));
+    let (assets, path) = library.asset_path(Kind::Model, "wall.glb").unwrap();
+    assert_eq!(path, "wall.glb");
+    assert!(!assets.contains(&index));
+    let mut tape = crate::tape::Tape::new();
+    tape.before(&painted.host.session);
+    let blue = painted.step(1).host.take(&shot)?;
+    assert!(blue.mismatches(&stock)? > 0);
+    let old = painted.host.session.copy()?;
+    wall(&layer, 1, [32, 255, 96])?;
+    painted.host.session.reload_scenes().unwrap();
+    tape.before(&painted.host.session);
+    let green = painted.step(1).host.take(&shot)?;
+    assert!(blue.mismatches(&green)? > 0);
+    assert_eq!(painted.host.draw(&old, &shot)?.mismatches(&blue)?, 0);
+    let mut seen = Vec::new();
+    painted.host.replay(&tape, &mut |host, moment| {
+        let expected = if moment.left == 1 { &blue } else { &green };
+        seen.push(host.take(&shot)?.mismatches(expected)?);
+        Ok(true)
+    })?;
+    assert_eq!(seen, [0, 0]);
+    // An interrupted film must give back the live compositor as well.
+    let failed = painted.host.replay(&tape, &mut |host, _| {
+        assert_eq!(host.take(&shot)?.mismatches(&blue)?, 0);
+        Err(Fault::new("stop filming"))
+    });
+    assert_eq!(failed.unwrap_err().cause, "stop filming");
+    assert_eq!(painted.host.take(&shot)?.mismatches(&green)?, 0);
+    // A film draws again from its saved moments after the live game has returned.
+    use crate::film::{Filming, Pick};
+    painted.host.history.put(Box::new(tape));
+    let (strip, _) =
+        painted.host.film_last(2, &mut |_| Ok(Filming { pick: Pick::Every(1), whole: true, ..Filming::default() }))?;
+    assert!(strip.note.contains("only where no prior version was retained"), "{}", strip.note);
+    let colored = |channel: usize, other: usize| {
+        strip
+            .picture
+            .rgba
+            .chunks_exact(4)
+            .filter(|pixel| {
+                pixel[channel].saturating_sub(pixel[other]) > 30 && pixel[channel].saturating_sub(pixel[0]) > 30
+            })
+            .count()
+    };
+    assert!(colored(2, 1) > 100 && colored(1, 2) > 100, "{:?}", strip.frames);
+    assert_eq!(painted.host.take(&shot)?.mismatches(&green)?, 0);
+    drop(painted);
+    let mut restored = Play::<Walk>::with_mods(root.path(), 1, None, &Selection::default())?;
+    assert_eq!(restored.step(3).host.take(&shot)?.mismatches(&stock)?, 0);
+    Ok(())
+}
+
+#[test]
+fn no_choice_ignores_even_broken_installs_and_preserves_an_old_save() -> Result<()> {
+    let root = tempdir()?;
+    stock(root.path());
+    let mut plain = Play::<Sample>::in_folder(root.path(), 7, None)?;
+    plain.step(4);
+    let bytes = plain.save_bytes();
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(saved.get("file_mods").is_none());
+    assert!(saved.get("file_entities").is_none());
+    let hash = plain.hash();
+    drop(plain);
+    write(root.path(), "mods/broken.mod", "bad");
+    write(root.path(), "mods/other/mod.toml", "bad = [");
+    let mut same = Play::<Sample>::with_mods(root.path(), 7, None, &Selection::default())?;
+    same.step(4);
+    assert_eq!(same.hash(), hash);
+    assert_eq!(same.save_bytes(), bytes);
+    same.step(1).load_bytes(&bytes)?;
+    assert_eq!(same.hash(), hash);
+    assert!(same.load_without_missing_mods(&bytes)?.is_empty());
+    assert!(same.active_mods().is_empty());
+    assert_eq!(found(root.path(), None).iter().filter(|one| !one.fault.is_empty()).count(), 2);
+    Ok(())
+}
+
+#[test]
+fn player_choices_are_per_game_and_loaded_before_start() -> Result<()> {
+    let (root, player) = (tempdir()?, tempdir()?);
+    stock(root.path());
+    let first = install(root.path(), "one", "");
+    write(&first, "words.txt", "one");
+    let two = install(player.path(), "two", "after = ['one']");
+    write(&two, "words.txt", "two");
+    assert_eq!(Selection::load(player.path(), "sample")?, Selection::default());
+    let choices = selected(&["two", "one"]);
+    choices.save(player.path(), Sample::NAME)?;
+    assert_eq!(Selection::load(player.path(), Sample::NAME)?, choices);
+    assert_eq!(Selection::load(player.path(), "another")?, Selection::default());
+    let open = || Player::open(player.path().join("player.json"));
+    let mut play = Play::from_session(Session::<Sample>::begin(1, None, root.path().into(), open())?);
+    assert_eq!(play.game().greeting, "two");
+    Selection::default().save(player.path(), Sample::NAME)?;
+    play.step(1);
+    assert_eq!(play.file_mods().len(), 2);
+    drop(play);
+    let plain = Play::from_session(Session::<Sample>::begin(1, None, root.path().into(), open())?);
+    assert!(plain.file_mods().is_empty());
+    assert_eq!(plain.game().greeting, "stock");
+    Ok(())
+}
+
+#[test]
+fn one_broken_mod_does_not_hide_the_others() -> Result<()> {
+    let (root, player) = (tempdir()?, tempdir()?);
+    let good = install(root.path(), "good", "");
+    write(&good, "words.txt", "good");
+    install(player.path(), "own", "");
+    write(root.path(), "mods/broken.mod", "bad");
+    write(root.path(), "mods/torn/mod.toml", "bad = [");
+    write(root.path(), "mods/other-name/mod.toml", declaration("another", ""));
+    write(root.path(), "mods/bad name.mod", "bad");
+    install(root.path(), "Twice", "");
+    install(player.path(), "twice", "");
+    let (faults, usable): (Vec<_>, Vec<_>) =
+        found(root.path(), Some(player.path())).into_iter().partition(|one| !one.fault.is_empty());
+    assert_eq!(usable.iter().map(|one| one.name.as_str()).collect::<Vec<_>>(), ["good", "own"]);
+    let faults: Vec<_> = faults.into_iter().map(|one| one.fault).collect();
+    assert_eq!(faults.len(), 5, "{faults:?}");
+    for file in ["broken.mod", "torn", "other-name", "bad name.mod", "wice"] {
+        assert!(faults.iter().any(|fault| fault.contains(file) && fault.contains("fix")), "{file}: {faults:?}");
+    }
+    let open = |name| selected(&[name]).resolve(root.path(), Some(player.path()), "sample", allow());
+    assert_eq!(open("good")?.active().count(), 1);
+    assert!(text_failure(open("twice")).contains("two installations"));
+    // One of the two places is no directory.
+    let odd = tempdir()?;
+    write(odd.path(), "mods", "a file");
+    let all = found(odd.path(), Some(player.path()));
+    assert_eq!(all.iter().map(|one| one.fault.is_empty()).collect::<Vec<_>>(), [true, true, false], "{all:?}");
+    assert!(all[2].fault.contains("expected a mods directory"), "{all:?}");
+    assert!(selected(&["own"]).resolve(odd.path(), Some(player.path()), "sample", allow()).is_ok());
+    let fault = text_failure(selected(&["good"]).resolve(odd.path(), Some(player.path()), "sample", allow()));
+    assert!(fault.contains("expected a mods directory"), "{fault}");
+    Ok(())
+}
+
+#[test]
+fn a_broken_mod_that_is_switched_on_leaves_the_plain_game() -> Result<()> {
+    /// It stops on words that it does not expect.
+    #[derive(Clone, Reflect)]
+    struct Strict(String);
+    impl Game for Strict {
+        const NAME: &str = "sample";
+        type Command = String;
+        fn settings(settings: &mut Settings) {
+            settings.mods = allow();
+        }
+        fn types(types: &mut Types) {
+            Sample::types(types);
+        }
+        fn new(start: &mut Start) -> Result<Self> {
+            let words = start.read("assets/words.txt")?;
+            assert_eq!(words, "stock");
+            Ok(Self(words))
+        }
+        fn step(&mut self, _: &mut Step<String>) {}
+    }
+    let (root, player) = (tempdir()?, tempdir()?);
+    stock(root.path());
+    let folder = install(root.path(), "one", "");
+    let open = || Player::open(player.path().join("player.json"));
+    let begin = || Session::<Sample>::begin(1, None, root.path().into(), open());
+    let choices = selected(&["one"]);
+    choices.save(player.path(), Sample::NAME)?;
+    let plain = |session: Result<Session<Sample>>, cause: &str| -> Result<()> {
+        let session = session?;
+        let fault = session.without_mods.as_ref().expect("a fault about the mod").to_string();
+        assert!(fault.contains(cause), "{fault}");
+        let told = session.log(agentengine_core::Tick(0));
+        let told = told.iter().filter(|(_, line)| line.to_string().contains("the game runs without mods"));
+        assert_eq!(told.count(), 1);
+        let play = Play::from_session(session);
+        assert_eq!(play.game().greeting, "stock");
+        assert!(play.active_mods().is_empty());
+        Ok(())
+    };
+    for (path, text, cause) in [
+        ("tune.add.toml", "= 1", "tune.add.toml"),
+        ("scenes/main.toml", "[entities.pen]\nunknown.amount = 1", "unknown"),
+        ("shaders/lava.wgsl", "fn surface() {}", "shaders/lava.wgsl:1"),
+        ("mod.toml", "bad = [", "mod.toml"),
+    ] {
+        write(&folder, path, text);
+        assert!(Play::<Sample>::with_mods(root.path(), 1, None, &choices).is_err(), "{path}");
+        plain(begin(), cause)?;
+        fs::remove_file(folder.join(path))?;
+    }
+    fs::remove_dir_all(&folder)?;
+    plain(begin(), "not installed")?;
+    let folder = install(root.path(), "one", "");
+    write(&folder, "words.txt", "modded");
+    let session = begin()?;
+    assert!(session.without_mods.is_none());
+    assert_eq!(Play::from_session(session).game().greeting, "modded");
+    // The game itself cannot live with it.
+    let session = Session::<Strict>::begin(1, None, root.path().into(), open())?;
+    let fault = session.without_mods.as_ref().unwrap();
+    assert!(fault.cause.contains("panicked"), "{fault}");
+    assert_eq!(Play::from_session(session).game().0, "stock");
+    fs::write(Selection::path(player.path(), Sample::NAME), "{")?;
+    plain(begin(), "preferences")
+}
+
+#[test]
+fn a_file_that_hides_another_by_a_short_name_is_told() -> Result<()> {
+    let root = tempdir()?;
+    let sound = |folder: &Path, path: &str| write(folder, path, crate::sound::wav(8000, &[1; 64]));
+    let one = install(root.path(), "one", "");
+    sound(&one, "sounds/fox.wav");
+    sound(&one, "sounds/owl.wav");
+    sound(&one, "sounds/crow.wav");
+    let two = install(root.path(), "two", "after = ['one']");
+    sound(&two, "more/sounds/fox.wav");
+    sound(&two, "sounds/owl.wav");
+    sound(&two, "sounds/frog.wav");
+    let layers = selected(&["one", "two"]).resolve(root.path(), None, "sample", allow())?;
+    let told: Vec<_> = layers.hints.iter().map(|hint| (hint.file.as_str(), hint.cause.as_str())).collect();
+    let short = "warning: `two` overrides `one` for `sounds/fox.wav`, which was sounds/fox.wav";
+    let whole = "warning: `two` overrides `one`";
+    assert_eq!(told, [("more/sounds/fox.wav", short), ("sounds/owl.wav", whole)]);
+    Ok(())
+}
+
+#[test]
+fn words_of_a_stranger_are_shown_without_hidden_characters() -> Result<()> {
+    let text = "about = \"One\\u202e line\\nand\\u001b[2J another\"\nauthor = \"A\\u200bnn\"";
+    let manifest = Manifest::parse(&declaration("m", text))?;
+    assert_eq!((manifest.about.as_str(), manifest.author.as_str()), ("One line\nand[2J another", "Ann"));
+    assert!(Manifest::parse(&declaration("m", "").replace("'sample'", "\"sam\\u200bple\"")).is_err());
+    let root = tempdir()?;
+    write(root.path(), "mods/m/mod.toml", declaration("m", "\"\\u001b[2J\" = 1"));
+    let [Listed { fault, .. }] = &found(root.path(), None)[..] else { panic!("expected a fault") };
+    assert!(!fault.is_empty() && !fault.contains('\u{1b}'), "{fault:?}");
+    Ok(())
+}
+
+#[test]
+fn dependencies_have_a_stable_order_and_an_ordered_identity() -> Result<()> {
+    let root = tempdir()?;
+    let root = root.path();
+    for name in ["a", "b", "c"] {
+        let folder = install(root, name, if name == "c" { "after = ['a']" } else { "" });
+        write(&folder, "words.txt", name);
+    }
+    let layers = |names: &[&str]| selected(names).resolve(root, None, "sample", allow());
+    let names = |layers: &Layers| layers.active().map(|a| a.manifest.name.clone()).collect::<Vec<_>>();
+    let first = layers(&["c", "b", "a"])?;
+    assert_eq!(names(&first), ["b", "a", "c"]);
+    assert_eq!(first.digest(), layers(&["b", "a", "c"])?.digest());
+    assert_ne!(first.digest(), layers(&["a", "b", "c"])?.digest());
+    assert!(layers(&[])?.digest().is_none());
+    assert!(text_failure(layers(&["c"])).contains("`a`"));
+    assert!(text_failure(layers(&["a", "A"])).contains("twice"));
+    assert!(text_failure(layers(&["missing"])).contains("missing"));
+    install(root, "a", "after = ['c']");
+    let fault = text_failure(layers(&["a", "b", "c"]));
+    assert!(fault.contains("cycle") && fault.contains("a, c"), "{fault}");
+    let choices = Selection { active: (0..=256).map(|i| Choice::files(format!("n{i}"))).collect() };
+    assert!(text_failure(choices.resolve(root, None, "sample", allow())).contains("256"));
+    Ok(())
+}
+
+#[test]
+fn game_versions_and_names_are_checked() -> Result<()> {
+    let valid = Manifest::parse(&declaration("m", "after = ['first']"))?;
+    valid.accepts("sample", "1.4.0")?;
+    for (game, version) in [("other", "1.4.0"), ("sample", ""), ("sample", "1.3.0"), ("sample", "2.0.0")] {
+        assert!(valid.accepts(game, version).is_err());
+    }
+    let any = Manifest::parse("name='m'\nversion='1.0.0'\ngame='sample'")?;
+    any.accepts("sample", "")?;
+    for name in ["", ".", "..", "/rooted", "a/b", "a\\b", ".hidden", "x y", "con", "lpt1", "a.mod", &"x".repeat(65)] {
+        assert!(Manifest::parse(&declaration(name, "")).is_err(), "{name}");
+    }
+    for extra in ["after=['m']", "after=['a', 'A']", "unknown=true"] {
+        assert!(Manifest::parse(&declaration("m", extra)).is_err(), "{extra}");
+    }
+    // A mod for a later version is refused, and not loaded in part.
+    for (table, line) in [("code", "file='go.wasm'"), ("settings", "size=2")] {
+        let fault = text_failure(Manifest::parse(&declaration("m", &format!("[{table}]\n{line}"))));
+        assert!(fault.contains(&format!("`{table}`")), "{fault}");
+    }
+    assert!(Manifest::parse(&" ".repeat(package::MANIFEST + 1)).is_err());
+    assert!(Manifest::parse(&declaration("m", "").replace("1.2.3", "bad")).is_err());
+    assert!(Manifest::parse(&declaration("m", "").replace("1.4", "bad")).is_err());
+    let root = tempdir()?;
+    let layer = install(root.path(), "sized", "author = 'test'");
+    write(&layer, "words.txt", "file");
+    assert_eq!(found(root.path(), None)[0].manifest.as_ref().unwrap().author, "test");
+    let choices = selected(&["sized"]);
+    let open = |choices: &Selection, rights| choices.resolve(root.path(), None, "sample", rights);
+    assert!(open(&choices, Mods::off()).is_err());
+    let files = open(&choices, allow())?;
+    assert_eq!(files.active().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_folder_and_its_pack_are_the_same_layer() -> Result<()> {
+    let (source, player, root) = (tempdir()?, tempdir()?, tempdir()?);
+    stock(root.path());
+    let mod_dir = install(source.path(), "mixed", "");
+    write(&mod_dir, "words.txt", "layer");
+    write(&mod_dir, "scenes/main.add.toml", "entities.pen.ink.amount = 81");
+    write(&mod_dir, "sounds/note.wav", crate::sound::wav(8000, &[0; 64]));
+    // Such a name only means work at the top.
+    write(&mod_dir, "sounds/keys/c4.wav", crate::sound::wav(8000, &[0; 32]));
+    for path in [
+        "src/data.toml",
+        "target/out.txt",
+        "build/out.txt",
+        ".dir/hidden.txt",
+        "mod-api.json",
+        "Cargo.toml",
+        "Cargo.lock",
+        "keys/sign.key",
+        "extra.pem",
+        "guest.wasm",
+    ] {
+        write(&mod_dir, path, "private test marker");
+    }
+    let choices = selected(&["mixed"]);
+    let folder = choices.resolve(source.path(), None, "sample", allow())?;
+    let id = &folder.active().next().unwrap().identity;
+    let dest = player.path().join("mods/mixed.mod");
+    fs::create_dir_all(dest.parent().unwrap())?;
+    assert_eq!(pack(&mod_dir, &dest)?, *id);
+    assert_eq!(&fs::read(&dest)?[..5], b"AMOD1");
+    let installed = choices.resolve(root.path(), Some(player.path()), "sample", allow())?;
+    assert_eq!(installed.digest(), folder.digest());
+    let assets = installed.assets().next().unwrap();
+    assert_eq!(assets.list(Kind::Text, ""), ["scenes/main.add.toml", "words.txt"]);
+    assert_eq!(assets.get::<agentengine_assets::Sound>("sounds/note.wav")?.frames, 64);
+    assert_eq!(assets.get::<agentengine_assets::Sound>("sounds/keys/c4.wav")?.frames, 32);
+    assert!(
+        matches!(&found(root.path(), Some(player.path()))[..], [one] if one.name == "mixed" && one.fault.is_empty())
+    );
+    let [twice] = &found(source.path(), Some(player.path()))[..] else { panic!("expected one fault") };
+    assert!(twice.fault.contains("two installations"));
+    assert!(choices.resolve(source.path(), Some(player.path()), "sample", allow()).is_err());
+    choices.save(player.path(), Sample::NAME)?;
+    let p = Player::open(player.path().join("player.json"));
+    let mut play = Play::from_session(Session::<Sample>::begin(3, None, root.path().into(), p)?);
+    assert_eq!(play.game().greeting, "layer");
+    assert_eq!(ink(&play, "pen").amount, 81);
+    fs::write(&dest, "broken")?;
+    play.host.session.reload_scenes().unwrap();
+    assert_eq!(play.file_mods(), std::slice::from_ref(id));
+    assert_eq!(ink(&play, "pen").amount, 81);
+    assert!(choices.resolve(root.path(), Some(player.path()), "sample", allow()).is_err());
+    Ok(())
+}
+
+#[test]
+fn discovery_does_not_cook_unselected_sources_and_ambiguous_installs_fail() -> Result<()> {
+    let root = tempdir()?;
+    let folder = install(root.path(), "off", "");
+    write(&folder, "large.png", "bad image");
+    let choices = selected(&["off"]);
+    let open = || choices.resolve(root.path(), None, "sample", allow());
+    assert!(matches!(&found(root.path(), None)[..], [one] if one.fault.is_empty()));
+    assert!(text_failure(open()).contains("large.png"));
+    let good = install(root.path(), "on", "");
+    write(&good, "words.txt", "ok");
+    assert!(selected(&["on"]).resolve(root.path(), None, "sample", allow()).is_ok());
+    fs::remove_file(folder.join("large.png"))?;
+    write(&folder, "words.txt", "first");
+    write(&folder, "assets/words.txt", "second");
+    assert!(text_failure(open()).contains("ambiguous"));
+    fs::remove_file(folder.join("words.txt"))?;
+    write(&folder, "assets/font.ttf", "font");
+    assert!(text_failure(open()).contains("font.ttf"));
+    write(root.path(), "mods/off.mod", "pack");
+    assert!(text_failure(open()).contains("two installations"));
+    Ok(())
+}
+
+/// A file that is left out without a word looks as if the mod did nothing.
+#[test]
+fn every_kind_of_asset_in_a_folder_is_read_or_refused_by_name() -> Result<()> {
+    let root = tempdir()?;
+    let folder = install(root.path(), "one", "");
+    let endings = "png jpg jpeg webp dds svg wav ogg qoa glb gltf bin motion ttf otf npy cube wgsl TTF PNG";
+    let files = endings.split(' ').map(|ending| format!("thing.{ending}"));
+    for file in files.chain(["echo/hall.wav", "echo/hall.echo", "heights/hill.png"].map(String::from)) {
+        write(&folder, &file, "damaged");
+        let told = text_failure(selected(&["one"]).resolve(root.path(), None, "sample", allow()));
+        assert!(told.contains(&file), "{file}: {told}");
+        let fix = match file.rsplit_once('.').unwrap().1 {
+            "echo" => "as echo/NAME.wav",
+            "motion" => "a mod cannot bring one",
+            "wgsl" => "move it there",
+            "TTF" | "PNG" => "in small letters",
+            _ => "",
+        };
+        assert!(told.contains(fix), "{file}: {told}");
+        fs::remove_file(folder.join(&file))?;
+    }
+    for ending in ["toml", "json", "tmj", "tsj", "csv", "txt"] {
+        write(&folder, &format!("thing.{ending}"), "[]");
+    }
+    let layers = selected(&["one"]).resolve(root.path(), None, "sample", allow())?;
+    assert_eq!(layers.layers[0].assets.list(Kind::Text, "").len(), 6);
+    // Formats that people try are named once with what to use, but not if that is there already.
+    for file in ["sounds/step.MP3", "sounds/stop.mp3", "notes.md", "doll.blend"] {
+        write(&folder, file, "unread");
+    }
+    write(&folder, "doll.glb", agentengine_animation::MANNEQUIN);
+    let hints = selected(&["one"]).resolve(root.path(), None, "sample", allow())?.hints;
+    let [step] = &hints[..] else { panic!("{hints:?}") };
+    assert_eq!((step.file.as_str(), step.fix.as_str()), ("sounds/step.MP3", "convert it to .ogg or .wav"));
+    assert!(step.cause.ends_with("without this file and 1 more"), "{step}");
+    Ok(())
+}
+
+fn example_pack() -> Result<Vec<u8>> {
+    let root = tempdir()?;
+    let folder = install(root.path(), "test", "about = 'blue'");
+    write(&folder, "sounds/test.wav", crate::sound::wav(8000, &[5; 80]));
+    write(&folder, "scenes/main.toml", "[entities.thing]\nink.amount = 14");
+    let dest = root.path().join("test.mod");
+    pack(&folder, &dest)?;
+    Ok(fs::read(dest)?)
+}
+
+fn open_bytes(bytes: Vec<u8>) -> Result<()> {
+    let layer = package::from_bytes(bytes)?;
+    let mut limit = package::LIMIT;
+    for path in layer.assets.list(Kind::Text, "") {
+        let text = layer.assets.get::<Text>(&path)?;
+        let mut document = Overlay::new(&path, None);
+        document.put_bounded("test", &path, &text.0, &mut limit)?;
+        if path.ends_with(crate::speak::ENDING) {
+            crate::speak::read(&path, &text.0)?;
+        }
+    }
+    for path in layer.assets.list(Kind::Sound, "") {
+        layer.assets.get::<agentengine_assets::Sound>(&path)?.samples()?;
+    }
+    for path in layer.assets.list(Kind::Font, "") {
+        let mut fonts = agentengine_canvas::Fonts::new()?;
+        let font = fonts.add_untrusted(&layer.assets.get::<agentengine_assets::Font>(&path)?.data, 0)?;
+        for ch in "│∶⇧□◇�".chars() {
+            // Only a damaged glyph has a fault here.
+            let _ = fonts.glyph_bitmap(font, ch, 16);
+        }
+        fonts.shape(font, "│∶⇧□◇�", 16)?;
+    }
+    for path in layer.assets.list(Kind::Echo, "") {
+        layer.assets.get::<agentengine_assets::Echo>(&path)?;
+    }
+    for path in layer.assets.list(Kind::Texture, "") {
+        let image = layer.assets.get::<Texture>(&path)?;
+        (0..image.layers).for_each(|layer| (0..image.levels).for_each(|level| drop(image.rgba(layer, level))));
+    }
+    for path in layer.assets.list(Kind::Numbers, "") {
+        let numbers = layer.assets.get::<Numbers>(&path)?;
+        let _ = (numbers.floats(), numbers.integers());
+    }
+    for path in layer.assets.list(Kind::Model, "") {
+        let model = layer.assets.get::<Model>(&path)?;
+        for surface in model.meshes.iter().flat_map(|mesh| &mesh.surfaces) {
+            let _ = (model.tangents_of(surface), model.influences(surface), model.influences8(surface));
+        }
+        for morph in &model.morphs {
+            let surfaces = 0..model.meshes[morph.mesh as usize].surfaces.len();
+            surfaces.for_each(|at| (0..morph.names.len()).for_each(|name| drop(model.morph_offsets(morph, at, name))));
+        }
+        let rig = agentengine_animation::Rig::of(&model);
+        for clip in agentengine_animation::Clip::of(&model) {
+            for time in [0., 0.4 * clip.length, clip.length] {
+                rig.show(&rig.sample(&clip, time));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_outer_lengths_never_reach_the_inner_reader() -> Result<()> {
+    let original = example_pack()?;
+    open_bytes(original.clone())?;
+    for i in 0..original.len() {
+        assert!(open_bytes(original[..i].to_vec()).is_err());
+    }
+    for field in [5, 9] {
+        for size in [1, u32::MAX, (package::LIMIT + 1) as u32] {
+            let mut bytes = original.clone();
+            bytes[field..field + 4].copy_from_slice(&size.to_le_bytes());
+            assert!(open_bytes(bytes).is_err());
+        }
+    }
+    let mut bytes = original;
+    bytes.push(1);
+    assert!(open_bytes(bytes).is_err());
+    Ok(())
+}
+
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 as usize
+    }
+    fn of<T: Copy>(&mut self, list: &[T]) -> T {
+        list[self.next() % list.len()]
+    }
+}
+
+/// Truncation, extension, bit flips and overwrites in the wrapper, declaration, index and compressed frames. Nearly all
+/// of them stop at the hash of a blob. Keep the same code path as a normal installed file.
+fn change_pack(original: &[u8], draw: &mut Draw) {
+    let mut bytes = original.to_vec();
+    for _ in 0..=draw.next() % 5 {
+        if bytes.is_empty() {
+            break;
+        }
+        let index = draw.next() % bytes.len();
+        match draw.next() % 8 {
+            0 => bytes.truncate(index),
+            1 => bytes.extend_from_slice(&draw.next().to_le_bytes()),
+            2 if index + 4 <= bytes.len() => {
+                bytes[index..index + 4].copy_from_slice(&(draw.next() as u32).to_le_bytes());
+            }
+            3 => bytes[index] = draw.next() as u8,
+            _ => bytes[index] ^= 1 << (draw.next() % 8),
+        }
+    }
+    let _ = open_bytes(bytes);
+}
+
+/// A pack with a single asset, taken apart to be packed again with a valid index and hash.
+#[derive(Clone)]
+struct Single {
+    declaration: Vec<u8>,
+    path: String,
+    entry: agentengine_assets::Entry,
+    data: Vec<u8>,
+    header: Vec<u8>,
+}
+
+impl Single {
+    fn new(path: &str, file: impl AsRef<[u8]>) -> Result<Self> {
+        let root = tempdir()?;
+        let folder = install(root.path(), "test", "");
+        write(&folder, path, file);
+        let dest = root.path().join("test.mod");
+        pack(&folder, &dest)?;
+        let bytes = fs::read(dest)?;
+        let length = |at: usize| u32::from_le_bytes(*bytes[at..].first_chunk().unwrap()) as usize;
+        let (declaration, files) = bytes[13..].split_at(length(5));
+        let (index, blob) = files[12..].split_at(u32::from_le_bytes(*files[4..].first_chunk().unwrap()) as usize);
+        let index: agentengine_assets::Manifest = serde_json::from_slice(index).unwrap();
+        let [(path, entry)] = &index.assets.into_iter().collect::<Vec<_>>()[..] else { panic!("one asset expected") };
+        let mut data = zstd::decode_all(&blob[4..])?;
+        let header = u32::from_le_bytes(*data.last_chunk().unwrap()) as usize;
+        data.truncate(data.len() - 4);
+        let header = data.split_off(data.len() - header);
+        Ok(Self { declaration: declaration.to_vec(), path: path.clone(), entry: entry.clone(), data, header })
+    }
+
+    fn pack(&self) -> Vec<u8> {
+        let raw = [&self.data[..], &self.header, &(self.header.len() as u32).to_le_bytes()].concat();
+        let blob = [b"ACB1".as_slice(), &zstd::bulk::compress(&raw, 1).unwrap()].concat();
+        let mut entry = self.entry.clone();
+        entry.blob = blake3::hash(&blob).to_hex()[..32].to_owned();
+        entry.bytes = blob.len() as u64;
+        let index = agentengine_assets::Manifest { assets: [(self.path.clone(), entry)].into() };
+        let index = serde_json::to_vec_pretty(&index).unwrap();
+        let files = [b"ACP1".as_slice(), &(index.len() as u64).to_le_bytes(), &index, &blob].concat();
+        let lengths = [self.declaration.len(), files.len()].map(|n| (n as u32).to_le_bytes()).concat();
+        [b"AMOD1".as_slice(), &lengths, &self.declaration, &files].concat()
+    }
+
+    /// Other values in the data, or other numbers in the description, which keeps its form.
+    fn change(&mut self, draw: &mut Draw) {
+        for _ in 0..=draw.next() % 3 {
+            let numbers: Vec<_> = (0..self.header.len())
+                .filter(|&at| self.header[at].is_ascii_digit() && (at == 0 || b":[,-".contains(&self.header[at - 1])))
+                .collect();
+            if !numbers.is_empty() && draw.next().is_multiple_of(2) {
+                let start = draw.of(&numbers);
+                let rest = &self.header[start..];
+                let length = rest.iter().take_while(|byte| b"0123456789.e-".contains(byte)).count();
+                let old = std::str::from_utf8(&rest[..length]).unwrap();
+                let new = if old.contains(['.', 'e']) {
+                    draw.of(&["0.0", "1.0", "0.5", "1000.0", "1e30"]).to_owned()
+                } else {
+                    let old: u64 = old.parse().unwrap_or(0);
+                    let near = [old.wrapping_add(1), old.saturating_sub(1), old * 2, draw.next() as u64 % 64];
+                    let far = [0, 1, 255, 8193, 65_535, 65_536, u64::from(u32::MAX)];
+                    if draw.next().is_multiple_of(2) { draw.of(&near) } else { draw.of(&far) }.to_string()
+                };
+                self.header.splice(start..start + length, new.into_bytes());
+            } else if self.data.len() >= 4 {
+                let at = draw.next() % (self.data.len() - 3);
+                match draw.next() % 8 {
+                    0 => self.data.truncate(at),
+                    1 => {
+                        let number = draw.of(&[f32::NAN, f32::INFINITY, f32::MAX, -1., 1e-40]);
+                        self.data[at..at + 4].copy_from_slice(&number.to_le_bytes());
+                    }
+                    2 => self.data[at..at + 4].fill(0xff),
+                    _ => self.data[at] ^= 1 << (draw.next() % 8),
+                }
+            }
+        }
+    }
+}
+
+/// One asset for each decoder, and compressed pictures, which a mod gets only from a tool.
+fn singles() -> Result<Vec<Single>> {
+    use crate::picture::Pixels;
+    let folder = tempdir()?;
+    let file = folder.path().join("dot.png");
+    let rgba = (0..144u8).flat_map(|at| [at, 255 - at, 9, 255]).collect();
+    Pixels { width: 12, height: 12, rgba }.write_png(&file)?;
+    let picture = Single::new("dot.png", fs::read(file)?)?;
+    let mut all = vec![
+        Single::new("scenes/main.toml", "[entities.thing]\nink.amount = 14")?,
+        Single::new(
+            "word.mouth.toml",
+            "text = 'The old bridge is closed, so take the road by the mill.'\nkeys = '0 aa, .2 PP .5, .9 sil'",
+        )?,
+        Single::new("sounds/test.wav", crate::sound::wav(8000, &[5; 80]))?,
+        Single::new("echo/hall.wav", crate::sound::wav(48_000, &[0, 16384, -8192, 4096]))?,
+        Single::new("curve.npy", npy(&[2, 3], &[1., 2., 3., 4., 5., 6.]))?,
+        Single::new("title.ttf", include_bytes!("../../../canvas/assets/symbols.ttf"))?,
+        Single::new("doll.glb", agentengine_animation::MANNEQUIN)?,
+        Single::new("bent.glb", bent())?,
+    ];
+    let bent = &all.last().unwrap().header;
+    assert_eq!(serde_json::from_slice::<Value>(bent).unwrap()["eight_joints"], true);
+    for (format, side) in [("bc3", 4), ("bc5", 4), ("bc7", 4), ("astc4", 4), ("astc6", 6)] {
+        let mut made = picture.clone();
+        let mut header: Value = serde_json::from_slice(&made.header).unwrap();
+        (header["format"], header["levels"]) = (json!(format), json!(1));
+        made.header = serde_json::to_vec(&header).unwrap();
+        // A block of one colour in ASTC. The others take any bytes.
+        let block = [0xfc, 0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff];
+        made.data = block.repeat((12 / side) * (12 / side));
+        all.push(made);
+    }
+    all.push(picture);
+    Ok(all)
+}
+
+/// A triangle that hangs on eight joints.
+fn bent() -> Vec<u8> {
+    let corners = [0f32, 0., 0., 1., 0., 0., 0., 1., 0.];
+    let mut data: Vec<u8> = corners.iter().flat_map(|number| number.to_le_bytes()).collect();
+    for row in [[0, 1, 2, 3], [4, 5, 6, 7], [40, 35, 30, 30], [30, 30, 30, 30]] {
+        data.extend(row.repeat(3));
+    }
+    let view = |start: usize, length: usize| json!({"buffer": 0, "byteOffset": start, "byteLength": length});
+    let bytes = |view: usize| json!({"bufferView": view, "componentType": 5121, "count": 3, "type": "VEC4", "normalized": view > 2});
+    let model = json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": (0..9).collect::<Vec<_>>()}],
+        "nodes": (0..9).map(|at| if at == 8 { json!({"mesh": 0, "skin": 0}) } else { json!({}) }).collect::<Vec<_>>(),
+        "skins": [{"joints": (0..8).collect::<Vec<_>>()}],
+        "meshes": [{"primitives": [{"attributes": {
+            "POSITION": 0, "JOINTS_0": 1, "JOINTS_1": 2, "WEIGHTS_0": 3, "WEIGHTS_1": 4
+        }}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+            bytes(1), bytes(2), bytes(3), bytes(4)
+        ],
+        "bufferViews": [view(0, 36), view(36, 12), view(48, 12), view(60, 12), view(72, 12)],
+        "buffers": [{"byteLength": data.len()}]
+    });
+    crate::parts::container(&model, &data)
+}
+
+fn npy(shape: &[usize], values: &[f32]) -> Vec<u8> {
+    let shape: String = shape.iter().map(|n| format!("{n}, ")).collect();
+    let header = format!("{{'descr': '<f4', 'fortran_order': False, 'shape': ({shape}), }}\n");
+    let head = [b"\x93NUMPY\x01\x00".as_slice(), &(header.len() as u16).to_le_bytes(), header.as_bytes()].concat();
+    head.into_iter().chain(values.iter().flat_map(|value| value.to_le_bytes())).collect()
+}
+
+/// Change packs with a fixed seed while `goes_on` says so, both as a whole and behind a valid hash. The answer has how
+/// many each decoder took and refused.
+fn change_packs(mut goes_on: impl FnMut(u64) -> bool) -> Result<(u64, BTreeMap<String, [u64; 2]>)> {
+    let (whole, singles) = (example_pack()?, singles()?);
+    let mut decoders = BTreeMap::<String, [u64; 2]>::new();
+    for single in &singles {
+        open_bytes(single.pack()).map_err(|fault| fault.at(&single.path, 0))?;
+    }
+    let (mut draw, mut count) = (Draw(51_002), 0);
+    while goes_on(count) {
+        count += 1;
+        change_pack(&whole, &mut draw);
+        let mut single = singles[draw.next() % singles.len()].clone();
+        single.change(&mut draw);
+        if single.path == "title.ttf" {
+            // Otherwise the checksums alone refuse nearly all of them.
+            fonts::mend(&mut single.data);
+        }
+        let format = serde_json::from_slice(&single.header).ok();
+        let format = format.and_then(|header: Value| Some(format!(" {}", header.get("format")?.as_str()?)));
+        let reached = decoders.entry(format!("{}{}", single.path, format.unwrap_or_default())).or_default();
+        match open_bytes(single.pack()) {
+            Ok(()) => reached[0] += 1,
+            Err(fault) if fault.file.contains(&single.path) && fault.cause != "damaged mod asset" => reached[1] += 1,
+            Err(fault) => panic!("a valid pack stopped before its asset: {fault}"),
+        }
+    }
+    assert_eq!(decoders.len(), singles.len(), "{decoders:?}");
+    let [taken, refused] = [0, 1].map(|at| decoders.values().all(|reached| reached[at] > 0));
+    assert!(taken && refused, "a decoder was never reached: {decoders:?}");
+    Ok((count, decoders))
+}
+
+#[test]
+fn malformed_pack_smoke_test() -> Result<()> {
+    change_packs(|count| count < 1024).map(drop)
+}
+
+#[test]
+#[ignore = "ten minutes of synthetic malformed mod packs in a long turn"]
+fn malformed_packs_for_ten_minutes() -> Result<()> {
+    let start = std::time::Instant::now();
+    let seconds = std::env::var("AE_SECONDS").ok().and_then(|n| n.parse().ok()).unwrap_or(600);
+    let (count, decoders) = change_packs(|_| start.elapsed().as_secs() < seconds)?;
+    println!(
+        "Checked {count} changed packs and {count} changed assets in {seconds} seconds, taken and refused: {decoders:?}"
+    );
+    Ok(())
+}

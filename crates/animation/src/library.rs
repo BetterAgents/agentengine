@@ -1,5 +1,5 @@
 //! The models and graphs that animators name, and the systems that use them.
-use crate::animator::Animator;
+use crate::animator::{Animator, Passed};
 use crate::body::Build;
 use crate::feet::Feet;
 use crate::graph::Graph;
@@ -9,13 +9,13 @@ use crate::rig::{Facts, Rig, Shown};
 use crate::skeleton::{Pose, plain};
 use crate::space;
 use crate::space::By;
-use crate::{DollPlan, Motions, Mouth, retarget};
+use crate::{Clip, DollPlan, Motions, Mouth, Wish, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, Transform, World};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 /// Models and graphs by name. It is no part of the state: the program fills it while loading, and again when
@@ -153,7 +153,7 @@ impl Library {
     pub(crate) fn rig_for(&self, model: &str, graph: &Graph, problems: &mut Problems) -> Result<Arc<Rig>> {
         let rig = self.rigs.get(model).ok_or_else(|| self.no_model(model))?;
         if graph.clips_from.0.is_empty() {
-            return Ok(rig.clone());
+            return Ok(floors(rig.clone(), graph));
         }
         let physical = graph.doll.is_some() || graph.states.values().any(|s| s.limp.is_some());
         if physical {
@@ -204,7 +204,7 @@ impl Library {
                 }
             }
         }
-        Ok(Arc::new(whole))
+        Ok(floors(Arc::new(whole), graph))
     }
 
     /// The bytes that the keys of all clips take, each counted once, however many models play them.
@@ -246,6 +246,27 @@ impl Library {
         Machine::new(self, rig, source.graph.clone(), &mut problems);
         let faults = problems.faults(&source.path, &source.text);
         if faults.is_empty() { Ok(()) } else { Err(faults) }
+    }
+
+    /// Inspect the given mesh with its registered model and graph, including the clips fitted for play.
+    pub fn review_model(
+        &self,
+        model: &str,
+        graph: &str,
+        mesh: &Model,
+        pictures: &BTreeMap<String, crate::Picture>,
+    ) -> Result<String> {
+        let source = self.graphs.get(graph).ok_or_else(|| self.no_graph(graph))?;
+        let mut problems = Problems::default();
+        let rig = self.rig_for(model, &source.graph, &mut problems)?;
+        if rig.joints.as_ref() != mesh.joints() || *rig.skeleton != crate::Skeleton::of(mesh) {
+            return Err(Fault::new(format!("the mesh does not match the skeleton registered for `{model}`"))
+                .fix(format!("pass the same model as in `Library::add(\"{model}\", ...)`")));
+        }
+        if let Some(fault) = problems.faults(&source.path, &source.text).into_iter().next() {
+            return Err(fault);
+        }
+        Ok(crate::review::fitted_text(model, mesh, pictures, &rig, Some(&source.graph)))
     }
 
     pub fn rig(&self, model: &str) -> Option<&Rig> {
@@ -384,10 +405,9 @@ impl Shared {
         let mut fitted = self.fitted.lock().unwrap_or_else(PoisonError::into_inner);
         // The same skeleton can wear meshes whose morph targets come in a different order.
         let fits = |f: &Fitted| f.physical == physical && (self.rig.morphs.is_empty() || f.rig.morphs == to.morphs);
-        if let Some(known) = fitted
-            .iter()
-            .find(|f| fits(f) && (Arc::ptr_eq(&f.rig.skeleton, &to.skeleton) || f.rig.skeleton == to.skeleton))
-        {
+        let same = |f: &Fitted| Arc::ptr_eq(&f.rig.skeleton, &to.skeleton) || f.rig.skeleton == to.skeleton;
+        // Bodies of the same bones share keys, but each lies as high as it is thick.
+        if let Some(known) = fitted.iter().find(|f| fits(f) && f.rig.hull == to.hull && same(f)) {
             return Ok(known.rig.clone());
         }
         // A rebake contains only the bones of the model that asked for it. A
@@ -397,17 +417,19 @@ impl Shared {
         // after loading the models in a different order.
         let remade = fitted
             .iter()
-            .filter(|f| !physical && f.remade && fits(f) && f.rig.skeleton.bones == to.skeleton.bones)
+            .filter(|f| f.remade && fits(f) && (same(f) || !physical && f.rig.skeleton.bones == to.skeleton.bones))
             .map(|f| &*f.rig);
         let mut sources = std::iter::once(&self.rig).chain(remade);
         let seated = sources.find_map(|source| Some((source, retarget::seat(source, to)?)));
         let mut rig = Rig { clips: Vec::new(), facts: Vec::new(), ..to.clone() };
         let mut remade = false;
         if let Some((source, seat)) = seated {
+            let ground = retarget::Ground::new(&self.rig, to);
             let same = seat.rests.is_empty() && seat.bones.iter().all(Option::is_some);
             let seat = Arc::new(seat);
-            for (clip, facts) in source.clips.iter().zip(&source.facts) {
+            for (own, (clip, facts)) in self.rig.clips.iter().zip(source.clips.iter().zip(&source.facts)) {
                 let clip = retarget::seated(clip, &seat, source, to);
+                let clip = retarget::Ground::seek(ground.as_ref(), own, clip);
                 // A discarded track may have carried the entire figure along the ground.
                 let facts = if same {
                     Facts { carrier: facts.carrier.and_then(|bone| seat.bones[bone]), ..*facts }
@@ -427,6 +449,18 @@ impl Shared {
         fitted.push(Fitted { rig: rig.clone(), remade, physical });
         Ok(rig)
     }
+}
+
+/// What a graph says about the floor of clips goes before what their names say.
+fn floors(mut rig: Arc<Rig>, graph: &Graph) -> Arc<Rig> {
+    for (name, rules) in &graph.clips {
+        let Some((floor, clip)) = rules.floor.zip(rig.find_clip(name)) else { continue };
+        if rig.clips[clip].floor() == Some(!floor) {
+            let clip = &mut Arc::make_mut(&mut rig).clips[clip];
+            *clip = Arc::new(Clip::clone(clip).with_floor(floor));
+        }
+    }
+    rig
 }
 
 /// The name of a clip, or for one that a tool has named the file: `run.glb` becomes `run`, or `run-2` if there are
@@ -452,15 +486,50 @@ pub fn animate(world: &mut World, library: &Library, seconds: f64) {
 
 /// As [`animate`], with the simulation tick for decisions staggered between figures.
 pub fn animate_at(world: &mut World, library: &Library, seconds: f64, tick: u64) {
-    advance(world, library, seconds, tick);
+    animate_with(world, library, seconds, tick, &BTreeMap::new());
 }
 
-pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: u64) -> Vec<Entity> {
+/// As [`animate_at`], with local wishes for matching states. A figure without a wish uses its graph parameters.
+pub fn animate_with(world: &mut World, library: &Library, seconds: f64, tick: u64, wishes: &BTreeMap<Entity, Wish>) {
+    advance(world, library, seconds, tick, |entity| Some((wishes.get(&entity)?, None)), None);
+}
+
+/// Figures that follow those of another computer. See [`animate_led`].
+#[derive(Clone, Copy)]
+pub struct Led<'a> {
+    /// Time passes for these alone.
+    pub figures: &'a BTreeSet<Entity>,
+    /// Whether a figure may take a way of its graph by itself. It gets the figure, the layer, the state in which that is,
+    /// and the parameters of the graph on which the way depends.
+    pub leaves: &'a dyn Fn(Entity, &str, &str, &[&str]) -> bool,
+    /// How each figure is seen to go, for states with recordings. One without a wish uses its graph parameters.
+    pub wishes: &'a BTreeMap<Entity, Wish>,
+}
+
+/// As [`animate_at`], for figures whose place and states come from another computer. Root motion moves nobody.
+pub fn animate_led(world: &mut World, library: &Library, seconds: f64, tick: u64, led: Led<'_>) {
+    advance(world, library, seconds, tick, |entity| Some((led.wishes.get(&entity)?, None)), Some(led));
+}
+
+/// A wish can come with the body that carries it out. That goes where a recording leads by itself, and here it only turns.
+pub(crate) fn advance<'a>(
+    world: &mut World,
+    library: &Library,
+    seconds: f64,
+    tick: u64,
+    wish: impl Fn(Entity) -> Option<(&'a Wish, Option<Entity>)>,
+    led: Option<Led<'_>>,
+) -> Vec<Entity> {
     let mut ready = Vec::new();
+    // Of bodies above their figure.
+    let mut turns = BTreeMap::new();
     crate::attach::hold(world, library);
     // Figures of one kind usually stand side by side.
     let mut last: Option<(String, String, Arc<Machine>)> = None;
     let mut advance = |entity, animator: &mut Animator, build: Option<&Build>| {
+        if led.is_some_and(|led| !led.figures.contains(&entity)) {
+            return None;
+        }
         let known = last.as_ref().filter(|(model, graph, _)| *model == animator.model && *graph == animator.graph);
         let machine = match known {
             Some((.., machine)) => machine.clone(),
@@ -478,13 +547,25 @@ pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: 
             },
         };
         let size = build.map_or(1.0, Build::stride);
-        let (travel, limp) = animator.step(&machine, seconds, size, entity, tick);
+        let (wish, body) = wish(entity).unzip();
+        let body = body.flatten();
+        // Neither a body nor what is seen of a figure says the same twice.
+        let time =
+            Passed { led, ..Passed::new(animator, seconds, size, entity, tick, wish, body.is_some() || led.is_some()) };
+        let (mut travel, limp) = animator.step(&machine, time, None);
         if limp {
             ready.push(entity);
         }
+        if let Some(body) = body.filter(|_| crate::matching::leads(&machine, animator)) {
+            travel.distance = Vec3::ZERO;
+            if body != entity {
+                turns
+                    .insert(body, crate::clip::Travel { turn: std::mem::take(&mut travel.turn), ..Default::default() });
+            }
+        }
         Some((travel, size))
     };
-    if library.dolls.is_empty() || world.first::<crate::Doll>().is_none() {
+    if led.is_none() && (library.dolls.is_empty() || world.first::<crate::Doll>().is_none()) {
         world.each::<(&mut Animator, Option<&mut Transform>, Option<&Build>)>(
             |entity, (animator, transform, build)| {
                 if let Some((travel, size)) = advance(entity, animator, build) {
@@ -498,6 +579,7 @@ pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: 
         let mut moving = Vec::new();
         world.each::<(&mut Animator, Option<&Build>)>(|entity, (animator, build)| {
             if let Some((travel, size)) = advance(entity, animator, build)
+                && led.is_none()
                 && (travel.distance != Vec3::ZERO || travel.turn != 0.0)
             {
                 moving.push((entity, travel, size));
@@ -506,6 +588,9 @@ pub(crate) fn advance(world: &mut World, library: &Library, seconds: f64, tick: 
         for (entity, travel, size) in moving {
             travel.apply(world.get_mut::<Transform>(entity), size);
         }
+    }
+    for (body, travel) in turns {
+        travel.apply(world.get_mut::<Transform>(body), 1.);
     }
     crate::attach::follow(world, library);
     crate::attach::span(world, library);
@@ -558,6 +643,15 @@ impl<'a> Own<'a> {
             place: world.global(entity),
         }
     }
+}
+
+#[test]
+fn a_model_report_checks_that_the_mesh_belongs_to_the_registered_rig() {
+    let mut lib = Library::default();
+    lib.add("prop", &Model::default());
+    lib.add_graph("idle", "idle.toml", "[states.idle]\nclip = 'idle'").unwrap();
+    let fault = lib.review_model("prop", "idle", crate::mannequin(), &BTreeMap::new()).unwrap_err();
+    assert!(fault.to_string().contains("prop"), "{fault}");
 }
 
 #[test]
@@ -714,4 +808,81 @@ mod fitted_faces {
         poses.update(&world, &library);
         assert_eq!(poses.pose(entity, 0.5).unwrap().morphs, [0., 1.]);
     }
+}
+
+#[cfg(test)]
+/// Two bones. The walk goes a metre forward in a second, the others turn the upper bone.
+fn walker() -> Model {
+    let half = std::f32::consts::FRAC_1_SQRT_2;
+    let keys = [0., 1., 0., 0., 0., 0., 0., -1., 0., 0., 0., 1., 0., half, 0., half];
+    let keys: Vec<u8> = keys.into_iter().flat_map(f32::to_le_bytes).collect();
+    let clip = |name: &str, node: u8, path: &str, keys: u8| {
+        serde_json::json!({
+            "name": name, "samplers": [{"input": 0, "output": keys, "interpolation": "LINEAR"}],
+            "channels": [{"sampler": 0, "target": {"node": node, "path": path}}]
+        })
+    };
+    let file = serde_json::json!({
+        "asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "root", "children": [1]}, {"name": "chest"}],
+        "buffers": [{"uri": "keys.bin", "byteLength": 64}],
+        "bufferViews": [
+            {"buffer": 0, "byteLength": 8}, {"buffer": 0, "byteOffset": 8, "byteLength": 24},
+            {"buffer": 0, "byteOffset": 32, "byteLength": 32}
+        ],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "type": "SCALAR", "count": 2},
+            {"bufferView": 1, "componentType": 5126, "type": "VEC3", "count": 2},
+            {"bufferView": 2, "componentType": 5126, "type": "VEC4", "count": 2}
+        ],
+        "animations": [
+            clip("walk", 0, "translation", 1), clip("fall", 1, "rotation", 2), clip("wave", 1, "rotation", 2)
+        ]
+    });
+    agentengine_assets::read_gltf("walker.gltf", file.to_string().as_bytes(), |_| Some(keys.clone())).unwrap().model
+}
+
+/// Whoever may leave each state by itself does what it does anyway, only that its clips carry it nowhere.
+#[test]
+fn a_figure_that_is_led_differs_only_in_its_place_and_in_the_ways_that_it_may_not_take() {
+    let graph = "start = 'go'\n[parameters]\ngrounded = true\nblock = false\n[states.go]\nclip = 'walk'\n\
+        [states.guard]\nclip = 'fall'\n[clips.walk]\nroot = 'move'\n[layers.arms]\nmask = 'chest'\n\
+        [states.wave]\nclip = 'wave'\nlayer = 'arms'\nonce = true\n\
+        [[transitions]]\nfrom = 'go'\nto = 'guard'\nwhen = 'block'\n\
+        [[transitions]]\nfrom = 'guard'\nto = 'go'\nwhen = 'not block'\n\
+        [[transitions]]\nto = 'wave'\nwhen = 'not grounded'";
+    let mut library = Library::new();
+    library.add("walker", &walker());
+    library.add_graph("move", "move.toml", graph).unwrap();
+    let mut world = World::new();
+    let [free, led, held, other] = ["free", "led", "held", "other"].map(|name| {
+        let figure = world.spawn(name);
+        world.with(figure, Animator::with_graph("walker", "move")).with(figure, Transform::default());
+        figure
+    });
+    let figures = BTreeSet::from([led, held]);
+    let leaves = |figure: Entity, _: &str, _: &str, names: &[&str]| figure == led || names != ["block"];
+    let mut whole = world.clone();
+    for tick in 0..240 {
+        for world in [&mut world, &mut whole] {
+            for figure in [free, led, held, other] {
+                let animator = world.get_mut::<Animator>(figure).unwrap();
+                animator.set("block", (60..120).contains(&tick)).set("grounded", tick != 90);
+            }
+        }
+        animate_at(&mut whole, &library, 1. / 60., tick);
+        animate_led(
+            &mut world,
+            &library,
+            1. / 60.,
+            tick,
+            Led { figures: &figures, leaves: &leaves, wishes: &BTreeMap::new() },
+        );
+        assert_eq!(world.get::<Animator>(led), whole.get::<Animator>(led), "at {tick}");
+        assert_eq!(world.get::<Animator>(held).unwrap().state, "go");
+    }
+    assert!(world.get::<Animator>(held).unwrap().problem.is_empty());
+    assert!(world.get::<Animator>(other).unwrap().playing.is_empty());
+    assert!(whole.get::<Transform>(led) != Some(&Transform::default()), "the clip carries nobody");
+    assert_eq!(world.get::<Transform>(led), Some(&Transform::default()));
 }

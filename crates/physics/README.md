@@ -1,7 +1,7 @@
 # agentengine-physics
 
 Bodies, colliders, joints and characters are components of a [`World`](../world). Save, hash and replay
-`Physics` with it. The same steps give the same bits in space and in the plane, also with several threads.
+`Physics` with it. The same steps give the same bits in space and in the plane, with any number of threads.
 
 ```rust
 use agentengine_core::{Vec2, Vec3};
@@ -50,11 +50,11 @@ physics.step(&mut world);
 |---|---|
 | `Body` | `dynamic()`, `kinematic()` or `fixed()`; velocity, mass or density, damping, locked axes |
 | `Collider` | `cuboid`, `rect`, `ball`, `capsule`, `hull`, `line`, `model`, or any `Shape`: also cylinder, cone, mesh, heights, compound. `.sensor()`, `.one_way()`, `.on(layer)`, `.hitting(layers)` |
-| `Joint` | Fixed, hinge, slider, ball, spring, rope; limits, motors, a strength at which it breaks |
+| `Joint` | Fixed, hinge, slider, ball, spring, rope, limb; limits, motors, a strength at which it breaks. Both bodies of a `Limb` stop with their neighbours at a wall instead of alone, also after the joint is gone |
 | `Character` | Walks, jumps, crouches, slopes, steps, corners, lifts, a pull of its own; pushes bodies |
 
 - Use `ray`, `ray_all`, `cast`, `overlap`, `closest` for shapes and `events`, `entered`, `left`, `contacts`, `touching` for contacts.
-  Also `is_asleep`, `mass`, `joint_position`, `joint_force`. For sound, `wall` checks a ray and `sound_walls` visits obstacles in a box.
+  Also `is_asleep`, `mass`, `depths`, `joint_position`, `joint_force`, `joint_anchors`. For sound, `wall` checks a ray, `sound_walls` visits obstacles in a box and `buried` names the scenery that a place is in or under.
   Paths use `scenery` with `surface` for fixed obstacles and `moving` for others. In the plane use `scenery2`, `block2`, `moving2`.
 - `types(&mut types)` registers the components. Agents read `physics/counts`, `physics/contacts`,
   `physics/problems` and `physics/bodies/<name>`, and write `physics/gravity`.
@@ -76,24 +76,24 @@ physics.step(&mut world);
 ## What goes wrong
 
 - **Units.** In pixels use `Physics2::with_unit` and `Character2::with_unit`, or everything floats and sinks.
-  `Vec2::UP` is up on a screen: here up is `Vec2::new(0., 1.)`. Sizes and places go up to 10,000,000.
+  `Vec2::UP` is up on a screen: here up is `Vec2::new(0., 1.)`. Sizes and places go up to 10,000,000, and what moves and is thin up to 100 km.
 - **Mass** is 1 kg unless given. Something 100 times heavier on top of something light sinks in a little, 1,000 times heavier squeezes it out.
 - **Moving scenery** by its transform carries nobody. Give it `Body::kinematic()` and a velocity or a place in each step.
-- **Hollow shapes** (mesh, heights, line) are for scenery, bodies need a hull. Cut up triangles as long as a kilometre.
-- **Speed.** Scenery stops fast bodies. Other bodies only do with `continuous`, and 400 metres per second is the
-  most: use `ray` for bullets. Characters never go through.
+- **Hollow shapes** (mesh, heights, line) are for scenery, bodies need a hull. Cut up triangles as long as a kilometre. A moving body that covers 40,000 triangles costs 10 to 100 ms a step.
+- **Speed.** Scenery stops fast bodies. Other bodies only do with `continuous`, and 400 metres per second is the most: use `ray` for bullets. Characters never go through.
 - **A ray** hits what it starts in: leave out who asks. A layer has to be wanted by both sides.
 - **A pile on steep ground** can creep for a long time, and one body that moves keeps awake all that it touches.
+- **Many bodies in one place**, such as all crates spawned at one point, are slow: each touches all others. Put back there in each step, 96 cost 1.9 ms a step, 250 cost 21 and 500 cost 209. With 2,000 one step took over a minute and 10 GB. Spawn them apart.
 
 ## How fast
 
-Milliseconds on an Apple M5 Pro with one thread, from `cargo run --release -p agentengine-physics --example physics_times`:
+Milliseconds on an Apple M5 Pro, from `cargo run --release -p agentengine-physics --example physics_times`. There four threads share a step with much to do. By default all steps have one thread: only a `jobs::Chooser` shares them out, as the window of `agentengine-game` does while that saves time. A small game pays up to about 15 µs a tick for the feature `threads`, if it draws between the ticks: about half to make a pool of one thread for each step, and the rest in Rapier's code for several threads, both with cold caches. With warm ones it is 1 to 2 µs. While other programs keep every core busy, a shared step takes 5 to 8 times as long as one on one thread:
 | | |
 |---|---|
-| 1,000 / 5,000 active boxes in a heap | 1.0 / 6.9 (3.0 with the feature `threads`) |
-| 5,000 boxes in a settled pile, asleep / kept awake | 0.24 / 6.8 |
+| 1,000 / 5,000 active boxes in a heap | 0.53 / 2.6, with one thread 1.0 / 6.4 |
+| 5,000 boxes in a settled pile, asleep / kept awake | 0.14 / 2.4, with one thread 0.14 / 6.4 |
 | 100 characters on a floor / on hills | 0.7 / 2.8 |
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 
-The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also with `--features threads`.
+The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`. There bodies moved the same way in all scenes tried, but the bytes of `Physics` can differ. So compare hashes and recordings only between builds with the same choice. Without `agentengine-game`, a panic in Rapier's solver on several threads hangs: see `jobs::never_returns`. With it the program ends, also after a panic while the solver prepares, and in a stripped build after any panic on a thread of the team, although those would come back.

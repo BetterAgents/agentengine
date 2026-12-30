@@ -168,7 +168,7 @@ fn source(refused: bool) -> (Box<dyn Mic>, Receiver<()>, Receiver<()>) {
 fn refused_input_does_not_stop_listening_and_replacement_needs_a_new_press() -> Result {
     let (wire, ticks, ear, samples) = devices();
     let (mic, read, gone) = source(true);
-    let open = How { open: true };
+    let open = How { open: true, ..How::default() };
     let voice = Voice::start(Some(mic), wire.clone(), ear, None, open)?;
     for _ in 0..3 {
         ticks.recv_timeout(TIMEOUT).unwrap();
@@ -195,6 +195,42 @@ fn refused_input_does_not_stop_listening_and_replacement_needs_a_new_press() -> 
 }
 
 #[test]
+fn a_game_that_stands_still_closes_the_gate_after_a_second() {
+    for open in [false, true] {
+        let ear = Box::new(Output(mpsc::channel().0));
+        let mut gate = Controls::new(Input { mic: None, tap: None, how: How { open, ..How::default() } }, ear);
+        gate.input = None;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        gate.talk(true, at(0));
+        assert!(gate.authorized(at(300)) && gate.authorized(at(999)) && !gate.authorized(at(1000)));
+        gate.alive(at(300));
+        assert!(gate.authorized(at(1299)));
+        // What the device has recorded meanwhile is thrown away first.
+        gate.alive(at(1300));
+        assert!(std::mem::take(&mut gate.discard));
+        assert_eq!(gate.authorized(at(1300)), open);
+        gate.talk(false, at(1400));
+        gate.talk(true, at(1500));
+        assert!(gate.authorized(at(1500)));
+    }
+}
+
+/// The game thread stands still with the key down.
+#[test]
+fn a_game_that_stands_still_does_not_keep_the_microphone_open() -> Result {
+    let (wire, _ticks, ear, _samples) = devices();
+    let (mic, read, _gone) = source(false);
+    let voice = Voice::start(Some(mic), wire, ear, None, How::default())?;
+    voice.talk(true);
+    read.recv_timeout(TIMEOUT).unwrap();
+    thread::sleep(ALIVE + Duration::from_millis(50));
+    while read.try_recv().is_ok() {}
+    assert!(read.recv_timeout(Duration::from_millis(100)).is_err());
+    Ok(())
+}
+
+#[test]
 fn mute_and_leave_stay_silent_as_packets_keep_arriving() -> Result {
     let (wire, _, ear, samples) = devices();
     let voice = Voice::start(None, wire.clone(), ear, None, How::default())?;
@@ -213,6 +249,56 @@ fn mute_and_leave_stay_silent_as_packets_keep_arriving() -> Result {
     assert!(samples.recv_timeout(Duration::from_millis(60)).is_err());
     assert_eq!(voice.state().speakers[2], Speaker::default());
     Ok(())
+}
+
+#[test]
+fn worker_forwards_the_final_audio_only_while_the_slot_stays_open() {
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Advance,
+        More(u8),
+        Last(u8, usize),
+    }
+    struct Watch(Sender<Event>);
+    impl Ear for Watch {
+        fn advance(&mut self) {
+            self.0.send(Event::Advance).unwrap();
+        }
+        fn push(&mut self, speaker: u8, _: &[f32]) {
+            self.0.send(Event::More(speaker)).unwrap();
+        }
+        fn push_last(&mut self, speaker: u8, mono: &[f32]) {
+            self.0.send(Event::Last(speaker, mono.len())).unwrap();
+        }
+        fn waiting(&self, _: u8) -> usize {
+            0
+        }
+    }
+    let (sender, events) = mpsc::channel();
+    let voice = manual(Box::new(Watch(sender)));
+    let wire = Wire::default();
+    let mut ports = Ports { controls: &voice.controls, line: &wire };
+    let mut listener = Listener::new();
+    wire.offer(packets(1, false).pop().unwrap());
+    for _ in 0..3 {
+        listener.step(&wire, &mut ports);
+    }
+    assert_eq!(
+        events.try_iter().collect::<Vec<_>>(),
+        [Event::Advance, Event::Advance, Event::Advance, Event::Last(0, FRAME)]
+    );
+
+    // The worker may have decoded a final packet before the control
+    // change. Its handoff must observe the same gate as ordinary audio.
+    voice.set(0, 0.);
+    voice.set(0, 1.);
+    voice.reset(2);
+    ports.push_last(0, &[0.5]);
+    ports.push_last(2, &[0.5]);
+    ports.push_last(3, &[0.5]);
+    voice.controls.lock().unwrap().stop = true;
+    ports.push_last(3, &[0.5]);
+    assert_eq!(events.try_iter().collect::<Vec<_>>(), [Event::Last(3, 1)]);
 }
 
 #[test]
@@ -241,7 +327,7 @@ fn rapid_start_and_drop_joins_each_worker_without_arming_capture() -> Result {
     for _ in 0..20 {
         let (wire, _, ear, _) = devices();
         let (mic, read, gone) = source(false);
-        let voice = Voice::start(Some(mic), wire.clone(), ear, None, How { open: true })?;
+        let voice = Voice::start(Some(mic), wire.clone(), ear, None, How { open: true, ..How::default() })?;
         voice.reset(u8::MAX);
         voice.set(8, f32::NAN);
         drop(voice);

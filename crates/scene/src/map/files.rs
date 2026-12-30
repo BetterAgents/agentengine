@@ -29,7 +29,7 @@ pub(super) struct Place {
 }
 
 impl Settings {
-    fn read(file: &File) -> Result<Self, Vec<Fault>> {
+    fn read(scenes: &Scenes, file: &File) -> Result<Self, Vec<Fault>> {
         let mut reader = Reader::strict();
         let mut value = file.root.value();
         if let Some(table) = value.as_object_mut() {
@@ -46,26 +46,29 @@ impl Settings {
                 } else {
                     format!("{}: {}", problem.path, problem.cause)
                 };
-                file.fault(at, cause, problem.fix)
+                scenes.fault(file, at, cause, problem.fix)
             })
             .collect();
         let Some(settings) = settings else { return Err(faults) };
         if !settings.cell.is_finite() || settings.cell <= 0. {
-            faults.push(file.fault(
+            faults.push(scenes.fault(
+                file,
                 file.root.below("cell").at,
                 "cell is not a positive distance",
                 "give its side in metres",
             ));
         }
         if !settings.near.is_finite() || settings.near < 0. {
-            faults.push(file.fault(
+            faults.push(scenes.fault(
+                file,
                 file.root.below("near").at,
                 "near is not a finite, nonnegative distance",
                 "give a distance in metres",
             ));
         }
         if !settings.budget.valid() {
-            faults.push(file.fault(
+            faults.push(scenes.fault(
+                file,
                 file.root.below("budget").at,
                 "a tick has no room for work",
                 "allow at least one entity, collider and tile per tick",
@@ -80,7 +83,8 @@ impl Settings {
         let at = file.root.below("cells").at;
         let found = layers::included(scenes, file, &self.cells);
         if found.is_empty() {
-            faults.push(file.fault(
+            faults.push(scenes.fault(
+                file,
                 at,
                 format!("no cells match `{}`", self.cells),
                 "write a scene such as scenes/grid/0_0.toml and set cells = \"grid/*\"",
@@ -88,7 +92,8 @@ impl Settings {
         }
         for name in found {
             let Some(cell @ Cell::Grid(x, z)) = Cell::grid(name.rsplit('/').next().unwrap_or(name)) else {
-                faults.push(file.fault(
+                faults.push(scenes.fault(
+                    file,
                     at,
                     format!("`{name}` has no cell coordinates"),
                     "name the scene X_Z.toml, such as 3_-2.toml",
@@ -96,14 +101,16 @@ impl Settings {
                 continue;
             };
             if [x, z].iter().any(|n| f64::from(*n) * self.cell < -8000. || (f64::from(*n) + 1.) * self.cell > 8000.) {
-                faults.push(file.fault(
+                faults.push(scenes.fault(
+                    file,
                     at,
                     format!("cell {cell} extends past 8 km from the origin"),
                     "move it closer or use a smaller cell size",
                 ));
             }
             if let Some(other) = entries.insert(cell, name.to_owned()) {
-                faults.push(file.fault(
+                faults.push(scenes.fault(
+                    file,
                     at,
                     format!("cells `{other}` and `{name}` overlap"),
                     "give each scene different X_Z coordinates",
@@ -112,7 +119,8 @@ impl Settings {
         }
         for name in &self.always {
             if entries.insert(Cell::Always(name.clone()), name.clone()).is_some() {
-                faults.push(file.fault(
+                faults.push(scenes.fault(
+                    file,
                     file.root.below("always").at,
                     format!("`{name}` is in always twice"),
                     "name each scene only once",
@@ -122,14 +130,16 @@ impl Settings {
         for (name, place) in &self.places {
             let path = format!("places/{name}");
             if name.is_empty() || name.contains(['/', '*']) {
-                faults.push(file.fault(
+                faults.push(scenes.fault(
+                    file,
                     file.root.below(&path).key,
                     "a place needs a name",
                     "write a name without / or *",
                 ));
             }
             if place.doors.is_empty() {
-                faults.push(file.fault(
+                faults.push(scenes.fault(
+                    file,
                     file.root.below(&path).key,
                     format!("place `{name}` has no doors"),
                     "give doors a list of entity names",
@@ -196,7 +206,7 @@ impl Scenes {
     pub(crate) fn map_members(&self) -> BTreeSet<String> {
         let mut members = BTreeSet::new();
         for file in self.files.values().filter(|file| file.kind == Kind::Map) {
-            if let Ok(settings) = Settings::read(file) {
+            if let Ok(settings) = Settings::read(self, file) {
                 let cells = layers::included(self, file, &settings.cells);
                 let places = settings.places.values().map(|p| p.scene.as_str());
                 for name in cells.into_iter().chain(places).chain(settings.always.iter().map(String::as_str)) {
@@ -220,20 +230,21 @@ impl Index {
             return Err(vec![Fault::new(format!("there is no map `{name}`")).fix(fix)]);
         };
         if !file.faults.is_empty() {
-            return Err(file.faults.clone());
+            return Err(scenes.mistakes(file));
         }
         let mut expected = Types::new();
         super::types(&mut expected);
         for name in expected.names() {
             if types.contains(name) && !types.agree(&expected, name) {
-                return Err(vec![file.fault(
+                return Err(vec![scenes.fault(
+                    file,
                     0,
                     format!("the map component `{name}` has the name of another component"),
                     "give the other component a different name with `#[component(name = \"...\")]`",
                 )]);
             }
         }
-        let settings = Settings::read(file)?;
+        let settings = Settings::read(scenes, file)?;
         let entries = settings.entries(scenes, file)?;
         let mut faults = Vec::new();
         let mut sources = BTreeMap::new();
@@ -249,7 +260,8 @@ impl Index {
             };
             let at = file.root.below(&key).at;
             if !files.insert(path.clone()) {
-                faults.push(file.fault(
+                faults.push(scenes.fault(
+                    file,
                     at,
                     format!("scene `{scene}` belongs to two cells"),
                     "list each scene only once",
@@ -259,7 +271,7 @@ impl Index {
             if !scenes.files.contains_key(&path) {
                 let fix = closest(&scene, scenes.scenes());
                 let fix = if fix.is_empty() { format!("write {path}") } else { fix };
-                faults.push(file.fault(at, format!("there is no scene `{scene}`"), fix));
+                faults.push(scenes.fault(file, at, format!("there is no scene `{scene}`"), fix));
                 continue;
             }
             let template = match scenes.template(types, &path) {
@@ -273,7 +285,7 @@ impl Index {
             for used in &template.uses {
                 input.bytes(used.as_bytes());
                 if let Some(file) = scenes.files.get(used) {
-                    file.root.hash(&mut input);
+                    scenes.hash_file(file, &mut input);
                 }
             }
             let input = input.finish();
@@ -300,7 +312,9 @@ impl Index {
         faults.extend(
             index
                 .assign(|_| next.next().map(|slot| Entity::from_bits(u64::from(slot))))
-                .map_err(|fault| vec![fault])?,
+                .map_err(|fault| vec![fault])?
+                .into_iter()
+                .map(|fault| scenes.blame(fault)),
         );
         index.check(scenes, types, file, &mut faults);
         if !faults.is_empty() {
@@ -376,7 +390,12 @@ impl Index {
             for (i, door) in place.doors.iter().enumerate() {
                 if !self.names.contains_key(door) {
                     let at = file.root.below(&format!("places/{name}/doors/{i}")).at;
-                    faults.push(file.fault(at, format!("door `{door}` of `{name}` has no entity"), advice(door)));
+                    faults.push(scenes.fault(
+                        file,
+                        at,
+                        format!("door `{door}` of `{name}` has no entity"),
+                        advice(door),
+                    ));
                 }
             }
         }
@@ -400,7 +419,8 @@ impl Index {
                         faults.extend(builder.out.faults.into_iter().map(|fault| fault.fix(advice(absolute(name)))));
                         continue;
                     }
-                    faults.push(own.fault(
+                    faults.push(scenes.fault(
+                        own,
                         own.root.below("needs").at,
                         format!("no cell has an entity `{name}`"),
                         advice(absolute(name)),
@@ -422,7 +442,8 @@ impl Index {
                             .get("entities")
                             .and_then(|table| table.get(&piece.name))
                             .map_or(0, |node| node.key);
-                        faults.push(own.fault(
+                        faults.push(scenes.fault(
+                            own,
                             at,
                             format!("{}.{} links to another cell and cannot be empty", piece.name, link.component),
                             "use Option<Entity> for a link that can be away",
@@ -439,7 +460,8 @@ impl Index {
             while let Some(entity) = next.filter(|e| !checked.contains(e)) {
                 if !path.insert(entity) {
                     let (source, at) = self.source(entity);
-                    faults.push(file.fault(
+                    faults.push(scenes.fault(
+                        file,
                         0,
                         format!("the parents of `{}` lead back to it", source.name(at)),
                         "remove one parent",

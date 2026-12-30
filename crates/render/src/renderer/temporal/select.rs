@@ -52,10 +52,8 @@ impl Backend {
             Method::MetalFx => {
                 let info = gpu.adapter.get_info();
                 Err(Fault::new(format!("MetalFX needs a Mac, and {} runs on {:?}", info.name, info.backend))
-                    .fix("Set sky.upscale to fsr or auto, or choose off for spatial enlargement"))
+                    .fix("Set sky.upscale to fsr, or to off for spatial enlargement"))
             }
-            Method::Dlss => Err(Fault::new("DLSS is not in this build")
-                .fix("Set sky.upscale to fsr or auto, or choose off for spatial enlargement")),
         }
     }
 
@@ -168,7 +166,6 @@ mod tests {
             (refused(Fault::new("Out of Memory").fix("Close another program")), Method::Fsr, "Out of Memory"),
             (Pool::default(), Method::Fsr, "FSR was not prepared"),
             (Pool::default(), Method::MetalFx, "MetalFX"),
-            (Pool::default(), Method::Dlss, "DLSS"),
         ] {
             let mut selection = Selection::new(&gpu, &pool, size, method, true)?;
             assert_eq!(selection.used(), None);

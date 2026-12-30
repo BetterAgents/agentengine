@@ -117,15 +117,25 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
 /// Like [`cook()`], choosing the blocks requested by `compress = "small"` for the destination.
 /// The `astc-encoder` feature enables ASTC. Otherwise try BC7 where supported, then keep RGBA.
 pub fn cook_for(roots: &[Root], out: &Path, target: TextureTarget) -> Result<Report> {
-    cook_with(roots, out, Effort::Default, target)
+    cook_with(roots, out, Effort::Default, target, false)
 }
 
 /// Like [`cook()`], with faster BC7 compression while editing. Run [`cook()`] before packing for players.
 pub fn cook_for_edit(roots: &[Root], out: &Path) -> Result<Report> {
-    cook_with(roots, out, Effort::Fast, TextureTarget::NATIVE)
+    cook_with(roots, out, Effort::Fast, TextureTarget::NATIVE, false)
 }
 
-fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) -> Result<Report> {
+/// The files of one mod, for edits like [`cook_for_edit`] or as players get them. Its surface functions lie among them:
+/// see [`Assets::surface_name`](crate::Assets::surface_name).
+pub fn cook_mod(folder: &Path, out: &Path, for_edit: bool) -> Result<Report> {
+    let (effort, target) = match for_edit {
+        true => (Effort::Fast, TextureTarget::NATIVE),
+        false => (Effort::Default, TextureTarget::DESKTOP),
+    };
+    cook_with(&[Root::new("", folder)], out, effort, target, true)
+}
+
+fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget, of_a_mod: bool) -> Result<Report> {
     let blobs = out.join("blobs");
     std::fs::create_dir_all(&blobs).map_err(|e| Fault::from(e).at(blobs.display().to_string(), 0))?;
     let _lock = store::lock(out)?;
@@ -139,7 +149,7 @@ fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) 
     let mut report = Report::default();
 
     let (files, recipes) = gather(roots, &mut report.faults)?;
-    let jobs = plan(&files, &recipes, effort, target.available(), &mut report.faults);
+    let jobs = plan(&files, &recipes, effort, target.available(), of_a_mod, &mut report.faults);
     let hashes = refresh_stamps(&files, &mut state.files);
     let made = jobs::map(&jobs, |job| {
         if !job.faults.is_empty() {
@@ -204,6 +214,7 @@ fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) 
 
     // Even a game drawn entirely in code needs a readable manifest for export and admission.
     if publish || manifest != old {
+        retire(&blobs, &old, &manifest);
         store::write_manifest(out, &manifest)?;
     }
     let text = serde_json::to_vec(&state).map_err(|e| Fault::new(e.to_string()))?;
@@ -340,6 +351,7 @@ fn plan<'a>(
     recipes: &[RecipeFile],
     effort: Effort,
     target: TextureTarget,
+    of_a_mod: bool,
     faults: &mut Vec<Fault>,
 ) -> Vec<Job<'a>> {
     let by_name: BTreeMap<&str, &Source> = files.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -418,6 +430,8 @@ fn plan<'a>(
             "cube" => Recipe::Cube,
             // Tables, what an editor exports for a sheet, and maps of Tiled.
             "toml" | "json" | "tmj" | "tsj" | "txt" | "csv" => Recipe::Text,
+            // A game has them beside its assets.
+            "wgsl" if of_a_mod && crate::Assets::surface_name(&file.name).is_some() => Recipe::Text,
             _ => {
                 faults.push(
                     Fault::new("no asset uses this file")
@@ -686,12 +700,28 @@ static COOKER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     hash(code.concat().as_bytes())
 });
 
+/// A blob that leaves the manifest gets the time of now. The hour before it is removed begins then, so a game in
+/// another process can still read what it has open.
+fn retire(blobs: &Path, old: &Manifest, new: &Manifest) {
+    let used: BTreeSet<&str> = new.assets.values().map(|e| e.blob.as_str()).collect();
+    for entry in old.assets.values().filter(|e| store::is_blob(&e.blob) && !used.contains(&*e.blob)) {
+        let file = std::fs::File::options().write(true).open(blobs.join(&entry.blob));
+        let _ = file.and_then(|file| file.set_modified(SystemTime::now()));
+    }
+}
+
 /// Remove blobs that nothing refers to, and what an interrupted cook left. A
 /// running game may still read the ones of the last hour. Files with other names
 /// are not ours. Failing to clean up is no reason to fail.
 fn sweep(out: &Path, blobs: &Path, manifest: &Manifest) {
     let used: BTreeSet<&str> = manifest.assets.values().map(|e| e.blob.as_str()).collect();
-    let spare = |name: &str| store::is_blob(name) && !used.contains(name);
+    // Only an old, otherwise unused blob needs the manifests that this process has open.
+    let open = std::cell::OnceCell::new();
+    let spare = |name: &str| {
+        store::is_blob(name)
+            && !used.contains(name)
+            && open.get_or_init(|| crate::assets::retained(out)).as_ref().is_some_and(|live| !live.contains(name))
+    };
     remove_old(blobs, |name| spare(name) || store::left_over(name).is_some_and(store::is_blob));
     remove_old(out, |name| store::left_over(name).is_some_and(|name| ["manifest.json", "state.json"].contains(&name)));
 }
@@ -700,7 +730,7 @@ fn remove_old(folder: &Path, unwanted: impl Fn(&str) -> bool) {
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let modified = entry.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok());
         let age = modified.and_then(|time| SystemTime::now().duration_since(time).ok());
-        if unwanted(&entry.file_name().to_string_lossy()) && age.is_some_and(|age| age > Duration::from_secs(3600)) {
+        if age.is_some_and(|age| age > Duration::from_secs(3600)) && unwanted(&entry.file_name().to_string_lossy()) {
             let _ = std::fs::remove_file(entry.path());
         }
     }

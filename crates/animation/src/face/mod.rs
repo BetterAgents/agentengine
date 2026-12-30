@@ -41,6 +41,7 @@ pub struct Face {
     pub look: Option<Vec3>,
     #[reflect(min = 0)]
     pub blinks: f32,
+    /// Each tick writes this from what `Step::say` has begun. Read it, and use `say` and `hush` to change it.
     pub says: Option<Saying>,
 }
 
@@ -261,7 +262,7 @@ mod tests {
             *world.get::<Face>(actor).unwrap()
         );
         assert_eq!(Poses::current_at(&world, &library, tick)[0].1.morphs, closed.morphs);
-        assert!(overlay_named(&world, &library, "faces").unwrap().labels[0].1.contains("word"));
+        assert!(overlay_named(&world, &library, &Default::default(), "faces").unwrap().labels[0].1.contains("word"));
     }
 
     #[test]

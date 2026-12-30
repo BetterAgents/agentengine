@@ -281,6 +281,8 @@ impl World {
             kind,
             group,
             row,
+            ranks: item.ranks,
+            place: item.order.0,
             plain: false,
             polish: false,
             indices: if own { &triangles.look } else { &triangles.shape }.clone(),

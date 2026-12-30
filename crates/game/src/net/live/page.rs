@@ -37,8 +37,8 @@ pub fn lobby<G: Multiplayer>(relay: Option<&str>, draw: Draw) {
             {
                 return crate::run::play_window(host, args, None);
             }
-            let mut driver = Driver::new(&mut host, args, relay, draw);
-            crate::run::play_window(host, args, Some(Box::new(move |host| driver.tick(host, &mut Desktop))))
+            let driver = Driver::new(&mut host, args, relay, draw);
+            crate::run::play_window(host, args, Some(Box::new(driver)))
         },
     );
 }
@@ -110,6 +110,18 @@ struct Driver<G: Multiplayer> {
     scene: Option<String>,
     seed: u64,
 }
+impl<G: Multiplayer> crate::run::LiveStep<G> for Driver<G> {
+    fn step(&mut self, host: &mut Host<G>) -> Result {
+        self.tick(host, &mut Desktop)
+    }
+    #[cfg(feature = "voice")]
+    fn chat(&mut self) -> Option<&mut super::Chat> {
+        match &mut self.mode {
+            Mode::Online { connection, .. } => connection.chat(),
+            _ => None,
+        }
+    }
+}
 impl<G: Multiplayer> Driver<G> {
     fn new(host: &mut Host<G>, args: &Args, relay: Option<&str>, draw: Draw) -> Self {
         let choices = routes(None, Vec::new());
@@ -139,6 +151,11 @@ impl<G: Multiplayer> Driver<G> {
         {
             self.leave(host)?;
             info.notice = fault.to_string();
+        }
+        if let Mode::Online { connection, .. } = &mut self.mode
+            && let Some(note) = connection.note.take()
+        {
+            info.notice = note;
         }
         self.status(info);
         host.menu.lobby = Some(page);
@@ -184,13 +201,29 @@ impl<G: Multiplayer> Driver<G> {
             }
             (Mode::Menu, Action::Solo) => self.mode = Mode::Solo,
             (Mode::Menu, Action::Host) => {
-                let room = Room::host_in(&self.folder, self.seed, self.scene.as_deref(), route.clone(), true)?;
+                // A room takes over the mods of the last game, which can be that of the room before.
+                host.session.base().keep();
+                let room = Room::host_for(
+                    &self.folder,
+                    self.seed,
+                    self.scene.as_deref(),
+                    route.clone(),
+                    true,
+                    #[cfg(any(feature = "voice", feature = "mods"))]
+                    host.session.player.file().map(PathBuf::as_path),
+                )?;
                 self.begin(host, room);
             }
             (Mode::Menu, Action::Join) => {
                 let pass = exchange.paste()?;
-                self.mode =
-                    Mode::Joining(Box::new(Room::join_in(&self.folder, self.scene.as_deref(), route.clone(), &pass)?));
+                host.session.base().keep();
+                self.mode = Mode::Joining(Box::new(Joining::new(
+                    &self.folder,
+                    self.scene.as_deref(),
+                    route.clone(),
+                    &pass,
+                    host.session.player.file().map(PathBuf::as_path),
+                )?));
             }
             (Mode::Online { connection, .. }, Action::Copy) => {
                 let pass = connection.invite(Duration::from_secs(120))?;

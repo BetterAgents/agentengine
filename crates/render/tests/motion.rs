@@ -354,6 +354,100 @@ fn a_figure_uses_its_rigid_motion_and_rejects_half_the_history() -> Result<()> {
 }
 
 #[test]
+fn a_bent_figure_moves_with_its_joint_and_its_node() -> Result<()> {
+    use agentengine_core::Transform3D;
+    for samples in [1, 4] {
+        let mut s = Stage::new(samples)?;
+        let mut face = cuboid(Vec3::new(2., 2., 0.2))?.surfaces()[0].clone();
+        face.material = Some(Material::new(Unshaded::default()));
+        let n = face.positions.len();
+        let weights = Bends { joints: vec![[0; 4]; n], weights: vec![[1., 0., 0., 0.]; n], ..Default::default() };
+        let skin = Skin::new(Mesh::single(face)?, vec![weights], 1)?;
+        // The second one has its vertices further on in the same buffer.
+        let figures = [skin.figure(), skin.figure()];
+        let nodes = figures.each_ref().map(|figure| s.scene.add(figure.mesh()));
+        for (x, id) in [-2., 1.6].into_iter().zip(nodes) {
+            s.scene[id].transform.origin = Vec3::new(x, 0., -3.);
+        }
+        let at = |x, y| [Transform3D { origin: Vec3::new(x, y, 0.), ..Transform3D::IDENTITY }];
+        for figure in &figures {
+            figure.pose(&at(0., 0.), &[])?;
+            figure.previous_pose(None)?;
+        }
+        s.present()?;
+        let made = s.gpu.pipelines_made();
+        figures[0].pose(&at(0.25, 0.), &[])?;
+        figures[0].previous_pose(Some((&at(0., 0.), &[])))?;
+        figures[1].pose(&at(0., 0.2), &[])?;
+        figures[1].previous_pose(Some((&at(0., 0.), &[])))?;
+        s.scene[nodes[1]].transform.origin.x += 0.1;
+        s.present()?;
+        check(s.pixel([40, 50])?, [5., 0.], 0.5);
+        check(s.pixel([114, 50])?, [2., -4.], 0.5);
+        // It stands still again, and later no pose is asked for.
+        figures[0].pose(&at(0.25, 0.), &[])?;
+        figures[0].previous_pose(None)?;
+        figures[1].pose(&at(0., 0.2), &[])?;
+        s.scene[nodes[1]].transform.origin.x += 0.1;
+        s.present()?;
+        check(s.pixel([40, 50])?, [0., 0.], 0.5);
+        check(s.pixel([114, 50])?, [2., 0.], 0.5);
+        assert_eq!(s.gpu.pipelines_made(), made);
+    }
+    Ok(())
+}
+
+/// A tint over the whole picture, and a mark on whatever lies in a box, are no surfaces.
+#[test]
+fn what_is_painted_over_the_picture_keeps_the_motion_below_it() -> Result<()> {
+    let folder = std::env::temp_dir().join(format!("agentengine-paint-{}", std::process::id()));
+    std::fs::create_dir_all(&folder)?;
+    let shader = |state: &str, at: &str| {
+        format!(
+            r#"//! pass=transparent {state} reads=scene
+#include "include/spatial.wgsl"
+const FOG = false;
+@vertex fn vs(vertex: VertexIn) -> @builtin(position) vec4f {{
+    load_vertex(vertex);
+    place_vertex();
+    return {at};
+}}
+@fragment fn fs() -> @location(0) vec4f {{ return vec4f(0.0, 0.0, 0.0, 0.25); }}
+"#
+        )
+    };
+    let whole = shader("blend=mix cull=none depth=none", "vec4f(vertex.position.xy, 0.5, 1.0)");
+    std::fs::write(folder.join("whole.wgsl"), whole)?;
+    let within = shader("blend=mix cull=front depth=read", "clip_position()");
+    std::fs::write(folder.join("within.wgsl"), within)?;
+    for samples in [1, 4] {
+        for name in ["whole", "within"] {
+            let mut s = Stage::new(samples)?;
+            let quality = Quality { size: SIZE, samples, shadow_size: 64, ..Default::default() };
+            s.renderer = Renderer::new(&s.gpu, &folder, quality)?;
+            s.slab(0., -8., 12.)?;
+            let id = s.slab(-1., -3., 1.5)?;
+            // The box of a mark is inside out, so that its near sides are drawn with `cull=front`.
+            let mut sides = cuboid(Vec3::new(9., 9., 9.))?.surfaces()[0].clone();
+            sides.indices.reverse();
+            let mut paint = Node::from(Mesh::single(sides)?).material(Material::imported(name, vec![]));
+            paint.transform.origin.z = -5.;
+            s.scene.add(paint);
+            s.present()?;
+            s.scene[id].transform.origin.x += 0.5;
+            s.view.camera.origin[0] += 0.1;
+            s.present()?;
+            // The moving slab, the still wall behind it, and what the slab has laid open.
+            check(s.pixel([68, 50])?, [8., 0.], 0.25);
+            check(s.pixel([120, 50])?, [-2., 0.], 0.25);
+            check(s.pixel([46, 50])?, [-2., 0.], 1.);
+        }
+    }
+    std::fs::remove_dir_all(folder)?;
+    Ok(())
+}
+
+#[test]
 fn the_actual_leaf_shader_sways_between_pictures() -> Result<()> {
     use std::f32::consts::PI;
     let mut s = Stage::new(4)?;

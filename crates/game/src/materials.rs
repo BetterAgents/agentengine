@@ -133,6 +133,16 @@ impl Materials {
     }
 }
 
+impl Materials {
+    /// Why the file of this name does not get its surface function.
+    fn function_fault(&self, name: &str, library: &Library) -> Option<Fault> {
+        let fault = crate::functions::fault(self.known.get(name)?, false, library)?;
+        // A mistake in the function has its own place.
+        let is_here = fault.file.is_empty();
+        Some(if is_here { fault.at(format!("assets/{FOLDER}/{name}.toml"), 0) } else { fault })
+    }
+}
+
 /// Those that a material asks for itself.
 fn names(look: &Material) -> impl Iterator<Item = &String> {
     look.like.iter().chain(look.over.iter().filter_map(|over| over.like.as_ref()))
@@ -160,7 +170,15 @@ fn read(path: &str, text: &str) -> Result<Material, Vec<Fault>> {
 
 /// What is wrong in the files, also of those that nothing shows yet.
 pub fn mistakes(library: &Library) -> Vec<Fault> {
-    library.materials().faults.clone()
+    let all = library.materials();
+    let mut faults = all.faults.clone();
+    faults.extend(library.functions().mistakes().cloned());
+    for fault in all.names().filter_map(|name| all.function_fault(name, library)) {
+        if !faults.contains(&fault) {
+            faults.push(fault);
+        }
+    }
+    faults
 }
 
 /// Check a named map even if no current view reads it. Only `check` needs to see its source.
@@ -215,6 +233,26 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
             layer.like.iter().for_each(|name| look(entity, "terrain_look", name));
         }
     }
+    let all = library.materials();
+    let mut told: Vec<Fault> = Vec::new();
+    for (entity, own) in world.all::<Material>() {
+        if !crate::functions::wanted(own)
+            && !own.like.as_ref().and_then(|name| all.known.get(name)).is_some_and(crate::functions::wanted)
+        {
+            continue;
+        }
+        let sways = world.has::<crate::surface::Sway>(entity);
+        let Some(fault) = crate::functions::fault(&all.whole(own), sways, library) else { continue };
+        let base = own.like.as_ref().and_then(|name| all.function_fault(name, library));
+        let fault = base.unwrap_or_else(|| match fault.file.is_empty() {
+            true => Fault { cause: format!("`{}`/material: {}", world.label(entity), fault.cause), ..fault },
+            false => fault,
+        });
+        if !told.contains(&fault) {
+            told.push(fault);
+        }
+    }
+    faults.append(&mut told);
     for (entity, own) in world.all::<TerrainLook>() {
         if own.mesh_tint.is_some()
             && (own.bank.is_none()
@@ -275,11 +313,16 @@ impl Material {
         macro_rules! take {
             ($($field:ident: $kind:ident),+ $(,)?) => {{
                 // A new field that is not in the list is an error here.
-                let Self { like: _, reset, $($field),+ } = self;
+                let Self { like: _, reset, numbers, $($field),+ } = self;
                 let reset = reset.as_deref().unwrap_or_default();
                 $(if *$field != usual.$field || reset.contains(&MaterialField::$kind) {
                     whole.$field.clone_from($field);
                 })+
+                // They belong to their shader, and join by name.
+                if whole.shader != base.shader || reset.contains(&MaterialField::Numbers) {
+                    whole.numbers.clear();
+                }
+                whole.numbers.extend(numbers.iter().map(|(name, value)| (name.clone(), *value)));
             }};
         }
         take! {
@@ -287,7 +330,7 @@ impl Material {
             finish: Finish, texture: Texture, normal: Normal, tile: Tile, shadow: Shadow,
             normal_strength: NormalStrength, orm: Orm, emission_texture: EmissionTexture, height: Height,
             mapping: Mapping, vary: Vary, flow: Flow, over: Over, wet: Wet, bend: Bend, cut: Cut, through: Through,
-            waterline: Waterline, weather: Weather, polish: Polish,
+            waterline: Waterline, weather: Weather, polish: Polish, shader: Shader,
         }
         whole
     }

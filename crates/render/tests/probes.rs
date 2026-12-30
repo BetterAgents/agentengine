@@ -12,6 +12,8 @@ use std::{
 
 #[path = "probes/blockers.rs"]
 mod blockers;
+#[path = "probes/cover.rs"]
+mod cover;
 
 const SIZE: [u32; 2] = [192, 128];
 

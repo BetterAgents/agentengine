@@ -8,6 +8,7 @@ use crate::framing::{self, Framed};
 use crate::game::Mouse;
 use crate::library::Library;
 use crate::look::{Camera, Light, Sky, Smoothing};
+use crate::map_shaders::{Own, Reach};
 use crate::menu::{Menu, append};
 use crate::plane;
 use crate::portrait::{self, Second};
@@ -17,7 +18,7 @@ use crate::saves;
 use crate::session::{Live, Session};
 use crate::sky::{Lit, Weather};
 use crate::sound::Ear;
-use crate::stage::{Item, Stage, around, has_scene};
+use crate::stage::{Item, Stage, around, has_scene, lighting::vectors};
 use crate::veil::Line;
 use crate::view::{self, Eye, Sight};
 mod cells;
@@ -169,10 +170,14 @@ fn widened(part: Part, whole: [u32; 2], moving: bool) -> Part {
 
 /// Everything that makes a picture, before the graphics card.
 pub struct Composed {
+    /// The poses of a picture for the window, if it has vectors.
+    pub(crate) figures: vectors::Figures,
     /// What is drawn.
     pub size: [u32; 2],
     /// Where that begins which somebody wants to have of it, and how large it is, if it is not all.
     pub keep: Option<([u32; 2], [u32; 2])>,
+    /// Of the game, when this picture is not its own.
+    own_view: Option<Own>,
     /// So much further to the right and down, in pixels, is the scene seen.
     pub shift: [f64; 2],
     /// The size of the whole picture and where this one begins in it, if it is only a part.
@@ -234,11 +239,7 @@ impl Composed {
     }
     /// From where it is heard.
     pub fn ear(&self) -> Ear {
-        match (&self.eye, self.flat_eye()) {
-            (Some(eye), _) => Ear::Space(eye.place),
-            (None, Some(eye)) => Ear::Flat { center: eye.center, height: eye.height },
-            (None, None) => Ear::Nowhere,
-        }
+        ear(self.eye.as_ref(), self.flat_eye())
     }
     /// Keep only a part.
     fn cut(&mut self, part: Part) {
@@ -259,16 +260,26 @@ impl Composed {
         eye.projection().part(pixels(whole), corner, pixels(self.size))
     }
     fn flat_eye(&self) -> Option<FlatEye> {
-        match self.look.map(|look| look.drawn()) {
-            Some(look) => Some(FlatEye {
-                center: look.focus(),
-                height: look.size[1] as f32 / look.scale,
-                degrees: look.degrees,
-                size: look.size,
-            }),
-            None if self.eye.is_some() => None,
-            None => self.flat.map(|flat| plane::flat_eye(&flat, self.place, self.size)),
-        }
+        flat_eye(self.look, self.flat.filter(|_| self.eye.is_none()), self.place, self.size)
+    }
+}
+
+/// From where a flat world is seen, whether a camera shows it or the game draws it by itself.
+fn flat_eye(look: Option<View2>, flat: Option<crate::Flat>, place: Transform2D, size: [u32; 2]) -> Option<FlatEye> {
+    let seen = look.map(|look| look.drawn()).map(|look| FlatEye {
+        center: look.focus(),
+        height: look.size[1] as f32 / look.scale,
+        degrees: look.degrees,
+        size: look.size,
+    });
+    seen.or_else(|| flat.map(|flat| plane::flat_eye(&flat, place, size)))
+}
+
+fn ear(eye: Option<&Eye>, flat: Option<FlatEye>) -> Ear {
+    match (eye, flat) {
+        (Some(eye), _) => Ear::Space(eye.place),
+        (None, Some(eye)) => Ear::Flat { center: eye.center, height: eye.height },
+        (None, None) => Ear::Nowhere,
     }
 }
 
@@ -276,11 +287,17 @@ fn entity(world: &World, name: &str) -> Result<Entity> {
     world.find(name).ok_or_else(|| Fault::new(format!("there is no entity `{name}`")))
 }
 
+type Skins = std::collections::BTreeSet<(agentengine_render::skin::Blend, bool)>;
+
 struct MapShaders {
     name: String,
     files: u64,
+    /// A prefab that comes later is not among the files of the map.
+    scenes: Arc<agentengine_scene::Scenes>,
+    reach: Arc<Reach>,
     version: u32,
     names: Arc<[String]>,
+    skins: Skins,
     pieces: bool,
     budget: agentengine_render::StreamBudget,
 }
@@ -327,6 +344,16 @@ impl Composer {
         Self { library, stage: Stage::default(), map: None, fonts: None, weather: Weather::default() }
     }
 
+    /// A run recorded before a file edit has its own models, textures and
+    /// map shader set. Keep the live stage intact for when the run ends.
+    #[cfg(feature = "mods")]
+    pub(crate) fn select(&mut self, library: &Library) -> Option<Self> {
+        if self.library.same_picture_files(library) {
+            return None;
+        }
+        Some(std::mem::replace(self, Self::new(library.clone())))
+    }
+
     /// Reading the fonts takes a few milliseconds, which a game without a picture does not spend.
     pub fn fonts(&mut self) -> Result<&mut Fonts> {
         if self.fonts.is_none() {
@@ -361,6 +388,8 @@ impl Composer {
         window: bool,
     ) -> Result<Composed> {
         shot.check_settled()?;
+        #[cfg(feature = "mods")]
+        let _tables = session.base().tables();
         let size = shot.part.map_or(shot.size, |part| part.whole(shot.size));
         if shot.settled.is_some() && shot.part.is_some() && size.into_iter().any(|n| n > WIDEST) {
             return Err(Fault::new(format!("The full settled view exceeds {WIDEST} pixels on a side"))
@@ -388,13 +417,19 @@ impl Composer {
         if let Some(map) = map {
             let version = self.library.version();
             if self.map.as_ref().is_none_or(|known| {
-                known.files != map.files_hash() || known.name != map.name() || known.version != version
+                known.files != map.files_hash()
+                    || known.name != map.name()
+                    || known.version != version
+                    || !Arc::ptr_eq(&known.scenes, &session.base().scenes)
             }) {
                 self.map = Some(MapShaders {
                     name: map.name().to_owned(),
                     files: map.files_hash(),
+                    scenes: session.base().scenes.clone(),
+                    reach: Reach::of(session.base(), map)?.into(),
                     version,
                     names: crate::map_shaders::names(session.base(), map)?.into(),
+                    skins: figures::skins(&self.library),
                     pieces: !session.base().library.list(agentengine_assets::Kind::Pieces, "").is_empty(),
                     budget: session.settings.streaming,
                 });
@@ -531,6 +566,11 @@ impl Composer {
         let mut place =
             Transform2D { x: Vec2::new(scale as f32, 0.), y: Vec2::new(0., scale as f32), origin: Vec2::ZERO };
         let bounds = self.stage.bounds();
+        let whole = bounds.unwrap_or(Aabb::new(Vec3::splat(-1.), Vec3::splat(2.)));
+        let usual = || eye.unwrap_or_else(|| view::fit(whole, view::SIDES[0].1, aspect));
+        // Another view shows the ways to the ear of the game, not to its own eye.
+        let shows_sound = shot.overlays.iter().any(|name| name == "sound");
+        let ear = shows_sound.then(|| ear(scene.map(|_| usual()).as_ref(), flat_eye(look, flat, place, size)));
         // Another view of the flat world, or of the scene without it.
         let flat_sight = match (&shot.sight, world, look) {
             (_, _, None) | (_, None, _) | (Sight::Game, ..) => None,
@@ -581,7 +621,6 @@ impl Composer {
                     .fix("leave out the view, or name an entity"));
             }
             (Some(world), sight) => {
-                let whole = bounds.unwrap_or(Aabb::new(Vec3::splat(-1.), Vec3::splat(2.)));
                 if *sight != Sight::Game {
                     canvas.clear();
                 } else {
@@ -591,7 +630,7 @@ impl Composer {
                 Some(match sight {
                     Sight::Map => cells::above(need_map()?, aspect),
                     Sight::Game if show_cells && eye.is_none() && bounds.is_none() => cells::above(need_map()?, aspect),
-                    Sight::Game => eye.unwrap_or_else(|| view::fit(whole, view::SIDES[0].1, aspect)),
+                    Sight::Game => usual(),
                     Sight::Side(direction) => view::fit(whole, *direction, aspect),
                     Sight::All => view::fit(whole, view::SIDES[0].1, aspect),
                     Sight::Flat { .. } => {
@@ -632,6 +671,24 @@ impl Composer {
         };
         if let Some(world) = world {
             self.overlay(world, session, shot, eye.is_some(), look.is_none() && flat.is_some(), &mut marks);
+        }
+        if let Some(ear) = ear {
+            crate::overlays::sound::draw(session, ear, shot.sight == Sight::Game, &self.library, &mut marks);
+        }
+        // The fog is made for the player, who is not as far away as somebody who sees all.
+        let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
+        let own_view = (shot.sight != Sight::Game).then(|| Own { lens: original_eye.map(|eye| eye.lens), far });
+        if far {
+            (sky.fog, sky.air) = (None, None);
+        }
+        let fine = session.settings.fine;
+        let mut lit = eye
+            .as_ref()
+            .map(|eye| self.weather.light(&sky, eye, bounds, fine, session.tick, shot.grain, &self.library));
+        if shot.overlays.iter().any(|name| name == "soft-shadows")
+            && let (Some(lit), Some(eye)) = (&lit, &eye)
+        {
+            crate::overlays::cover::draw(&lit.environment, bounds, eye, &mut marks);
         }
         let back = place.affine_inverse();
         for (at, (menu, laid_out)) in menus.iter().enumerate() {
@@ -675,14 +732,21 @@ impl Composer {
                 shot.sight == Sight::Map,
             );
         }
-        let project = |at: Vec3| match (&eye, flat) {
+        // A plan cuts off the ceilings, but no way of a sound and no ear above them.
+        let marked = eye.map(|mut eye| {
+            if shows_sound && matches!(shot.sight, Sight::Plan(_)) {
+                eye.lens.near = 0.1;
+            }
+            eye
+        });
+        let project = |at: Vec3| match (&marked, flat) {
             (Some(eye), _) => eye.project(at, pixels),
             _ if look.is_some() => look.map(|look| look.to_screen(Vec2::new(at.x, at.y))),
             (None, Some(flat)) => Some(place * flat.to_canvas(Vec2::new(at.x, at.y))),
             _ => Some(place * Vec2::new(at.x, at.y)),
         };
         for (from, to, color) in &marks.lines {
-            let line = match &eye {
+            let line = match &marked {
                 Some(eye) => eye.project_line(*from, *to, pixels),
                 None => project(*from).zip(project(*to)),
             };
@@ -705,6 +769,11 @@ impl Composer {
                 caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
             });
         }
+        if shows_sound && !shot.bare {
+            crate::overlays::sound::legend(corner, seen.x, unit, |text, at, size, ink| {
+                caption(&mut canvas, fonts, text, at, size, ink, Align::Center);
+            });
+        }
         if !shot.caption.is_empty() {
             let at = corner + Vec2::new(10. * unit, seen.y - 10. * unit);
             // The cells of a sheet are small, and their names have to be read all the same.
@@ -713,13 +782,6 @@ impl Composer {
         if !shot.notice.is_empty() {
             notice(&mut canvas, &shot.notice, pixels, unit);
         }
-        // The fog is made for the player, who is not as far away as somebody who sees all.
-        let far = matches!(shot.sight, Sight::Side(_) | Sight::All | Sight::Map | Sight::Plan(_) | Sight::Orbit { .. });
-        if far {
-            (sky.fog, sky.air) = (None, None);
-        }
-        let (fine, grain) = (session.settings.fine, shot.grain.then_some(session.tick));
-        let mut lit = eye.as_ref().map(|eye| self.weather.light(&sky, eye, bounds, fine, grain, &self.library));
         if let (Some(lit), Some(world)) = (&mut lit, scene) {
             if let Some(eye) = &eye {
                 self.stage.backdrop.haze(&sky, &mut lit.environment, far || eye.lens.ortho.is_some(), eye.lens.far);
@@ -802,6 +864,7 @@ impl Composer {
                 }
             }
         }
+        let mut moved = vectors::Figures::new();
         let preferences = session.preferences();
         let upscale = if session.is_played() && shot.settled.is_none() {
             crate::Upscale::Off
@@ -828,16 +891,27 @@ impl Composer {
                 // Every sample sees this same instant, independent of the window and the previous tick.
                 env.vectors = motion_overlay
                     .then(|| Arc::new(agentengine_render::MotionVectors { overlay: true, ..Default::default() }));
+                // The last picture of the window can have left earlier poses.
+                faults.extend(vectors::bend(session, &self.stage, &self.library, None, None).err());
             } else if motion_overlay
                 || (window && upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
             {
-                env.vectors = Some(crate::stage::lighting::vectors::request(
+                let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
+                let earlier = own.then_some(window);
+                let past = if earlier == Some(false) { vectors::earlier(session, &self.stage) } else { None };
+                let past = past.as_deref();
+                faults.extend(vectors::bend(session, &self.stage, &self.library, earlier, past).err());
+                if earlier == Some(true) {
+                    moved = self.stage.poses(shown);
+                }
+                env.vectors = Some(vectors::request(
                     session,
                     shot,
                     &self.stage,
                     &self.library,
                     motion,
                     window,
+                    past,
                     original_eye,
                     eye,
                 ));
@@ -870,6 +944,7 @@ impl Composer {
             }
         }
         let mut composed = Composed {
+            figures: moved,
             size,
             keep,
             shift: [0.; 2],
@@ -877,6 +952,7 @@ impl Composer {
             eye,
             framed,
             lit,
+            own_view,
             smoothing: preferences.smoothing.or(sky.smoothing),
             upscale,
             settled: shot.settled,
@@ -905,6 +981,27 @@ impl Composer {
             composed.cut(part);
         }
         Ok(composed)
+    }
+
+    /// See [`Reach::lights`]. `eye` is that of the view with the light `now`.
+    fn lights(
+        &self,
+        reach: &Reach,
+        now: &agentengine_render::Environment,
+        eye: &Eye,
+        own: Option<Own>,
+        fine: bool,
+    ) -> Vec<agentengine_render::Environment> {
+        let Some(sky) = &self.weather.known else { return vec![now.clone()] };
+        // The faults of the other skies are told when they come. Those of the present one are told already.
+        let told = self.library.take_faults();
+        let mut weather = Weather::default();
+        let lights = reach.lights(now, sky, &eye.lens, own, |sky| {
+            weather.light(sky, eye, None, fine, agentengine_core::Tick(0), false, &self.library).environment
+        });
+        self.library.take_faults();
+        told.into_iter().for_each(|fault| self.library.fault(fault));
+        lights
     }
 
     /// Through the camera of an entity, or at it with some of what is around.
@@ -998,7 +1095,17 @@ impl Composer {
             }
         }
         for name in agentengine_animation::OVERLAYS.into_iter().filter(|name| has(name)) {
-            if let Some(overlay) = agentengine_animation::overlay_named(world, &self.library.figures(), name) {
+            let library = self.library.figures();
+            let overlay = match name {
+                #[cfg(feature = "physics")]
+                "dolls" => Some(crate::motion::doll_overlay(world, &library)),
+                _ => {
+                    let wishes = crate::matching::wishes(world, &library).into_iter();
+                    let wishes = wishes.map(|(entity, (wish, _))| (entity, wish)).collect();
+                    agentengine_animation::overlay_named(world, &library, &wishes, name)
+                }
+            };
+            if let Some(overlay) = overlay {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
                 overlay.labels.into_iter().for_each(|(at, text, color)| marks.label(at, text, color));
             }
@@ -1062,6 +1169,7 @@ pub use agentengine_testkit::Image as Pixels;
 
 struct PreparedMap {
     names: Arc<[String]>,
+    skins: Skins,
     pieces: bool,
     motion: bool,
     temporal: bool,
@@ -1074,11 +1182,15 @@ pub struct Painter {
     renderer: Option<Renderer>,
     map_shaders: Option<PreparedMap>,
     upscaling: temporal::Upscaling,
+    /// What the light of the map was loaded for, for the game and for pictures from far away.
+    reach: Option<(Arc<Reach>, [bool; 2])>,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
     warned_astc: bool,
     library: u32,
+    #[cfg(feature = "mods")]
+    selection: crate::library::PictureSource,
     /// Of pictures beside the window, by their size.
     targets: Vec<([u32; 2], Texture)>,
     /// Of pictures inside the picture, by their names.
@@ -1089,6 +1201,8 @@ pub struct Painter {
     /// Of what is in front of particles in a flat world.
     above: Tessellator,
     shaders: std::path::PathBuf,
+    /// The surface functions that the renderer has got.
+    functions: Option<Arc<crate::functions::Functions>>,
     fine: bool,
     timings: Vec<(String, Duration)>,
     /// What the last picture of a scene was made of.
@@ -1130,18 +1244,22 @@ impl Painter {
             renderer: None,
             map_shaders: None,
             upscaling: Default::default(),
+            reach: None,
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
             warned_astc: false,
             library: 0,
+            #[cfg(feature = "mods")]
+            selection: Default::default(),
             targets: Vec::new(),
             seconds: HashMap::new(),
             flat: None,
             sprites: None,
             effects: Effects::default(),
             above: Tessellator::default(),
-            shaders: root.join("shaders"),
+            shaders: root.join(crate::functions::FOLDER),
+            functions: None,
             fine,
             timings: Vec::new(),
             drawn: None,
@@ -1166,6 +1284,19 @@ impl Painter {
         Ok(())
     }
 
+    /// Another session comes into the window. The renderer knows its programs by name, so it begins anew if the session
+    /// has another surface function with the name of one that is compiled. After a map has loaded it takes no new name
+    /// either.
+    #[cfg(feature = "p2p")]
+    pub fn enter(&mut self, library: &Library) {
+        let Some(known) = &self.functions else { return };
+        let sealed = self.map_shaders.is_some();
+        let is_other = |new: &agentengine_render::Function| known.get(new.name()).map_or(sealed, |old| old != new);
+        if library.functions().all().iter().any(is_other) {
+            (self.renderer, self.map_shaders) = (None, None);
+        }
+    }
+
     fn quality(&self, size: [u32; 2], wanted: Option<Smoothing>) -> Quality {
         use agentengine_render::Smoothing as How;
         let usual = if self.fine { Smoothing::Samples } else { Smoothing::None };
@@ -1180,7 +1311,12 @@ impl Painter {
     }
 
     /// Draw. For the window the renderer keeps its own target, whatever other pictures are taken.
-    pub fn paint(
+    pub fn paint(&mut self, picture: Composed, composer: &mut Composer, live: Live, window: bool) -> Result<Painted> {
+        let painted = self.paint_all(picture, composer, live, window);
+        painted.map_err(|fault| if composer.map.is_some() { crate::map_shaders::late(fault) } else { fault })
+    }
+
+    fn paint_all(
         &mut self,
         mut picture: Composed,
         composer: &mut Composer,
@@ -1189,6 +1325,7 @@ impl Painter {
     ) -> Result<Painted> {
         let request = self.upscaling.choose(&picture, window)?;
         self.register(&mut picture, &composer.library)?;
+        self.effects.expected = composer.map.as_ref().is_some_and(|map| map.reach.emitters);
         self.effects.follow(&self.gpu, live.trail, &composer.library, picture.weight)?;
         if let Some(particles) = &mut self.effects.particles {
             particles.hide(composer.stage.gone.clone());
@@ -1202,8 +1339,14 @@ impl Painter {
             }
             // Also inside of it, where no particles are: otherwise its materials would be compiled once more in play.
             let casts = self.effects.shadows;
-            let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([lit]);
+            let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([&mut *lit]);
             all.for_each(|lit| lit.environment.guest_shadows = casts);
+            if let (Some(map), Some(sky)) = (&composer.map, &composer.weather.known) {
+                let coming = map.reach.coming(sky);
+                lit.environment.coming = coming;
+                let cameras = picture.seconds.iter_mut().filter(|one| !portrait::is_figure(&one.name));
+                cameras.for_each(|one| one.lit.environment.coming = coming);
+            }
         }
         let size = picture.size;
         self.drawn = None;
@@ -1237,6 +1380,7 @@ impl Painter {
                         (map.pieces && !loaded.pieces)
                             || (motion && !loaded.motion)
                             || (temporal && !loaded.temporal)
+                            || !map.skins.is_subset(&loaded.skins)
                             || (!Arc::ptr_eq(&loaded.names, &map.names)
                                 && map.names.iter().any(|name| loaded.names.binary_search(name).is_err()))
                     })
@@ -1244,11 +1388,52 @@ impl Painter {
                     self.renderer = None;
                     self.map_shaders = None;
                 }
+                // Once for each state of the files, all the light that the cells can bring to each camera.
+                let far = usize::from(picture.own_view.is_some_and(|own| own.far));
+                let mut lights = Vec::new();
+                let later = if temporal { None } else { self.upscaling.later(&picture, window) };
+                let mut later_lights = Vec::new();
                 let one = self.quality(temporal::LATER, Some(Smoothing::None));
+                let mut reach = None;
+                if let Some(map) = &composer.map {
+                    let known =
+                        self.reach.take().filter(|(of, _)| self.map_shaders.is_some() && Arc::ptr_eq(of, &map.reach));
+                    let (_, loaded) = reach.insert(known.unwrap_or_else(|| (map.reach.clone(), [false; 2])));
+                    if !std::mem::replace(&mut loaded[far], true) {
+                        for (one, (_, _, view)) in picture.seconds.iter().zip(&inside) {
+                            lights.push(match portrait::is_figure(&one.name) {
+                                true => vec![view.environment.clone()],
+                                false => composer.lights(&map.reach, &view.environment, &one.eye, None, self.fine),
+                            });
+                        }
+                        let own = picture.own_view;
+                        lights.push(composer.lights(&map.reach, &view.environment, eye, own, self.fine));
+                        if later.is_some() {
+                            later_lights.clone_from(&lights[inside.len()]);
+                            later_lights.iter_mut().for_each(|light| light.temporal = later);
+                        }
+                    }
+                }
                 let renderer = match &mut self.renderer {
                     Some(renderer) => renderer,
-                    None => self.renderer.insert(renderer(&self.gpu, &self.shaders, quality)?),
+                    None => {
+                        self.functions = None;
+                        let mut new = renderer(&self.gpu, &self.shaders, quality)?;
+                        // A figure can come later also without a map, which prepares its own below.
+                        if composer.map.is_none() {
+                            for (blend, eight) in figures::skins(&composer.library) {
+                                new.anticipate_skin(&self.gpu, blend, eight)?;
+                            }
+                        }
+                        self.renderer.insert(new)
+                    }
                 };
+                // Before anything loads, and after an edit in `reload`.
+                let functions = composer.library.functions();
+                if self.functions.as_ref().is_none_or(|known| !Arc::ptr_eq(known, &functions)) {
+                    renderer.set_functions(functions.all().to_vec())?;
+                    self.functions = Some(functions);
+                }
                 renderer.set_ray_overlay(false);
                 if view.environment.rays.is_some() {
                     renderer.prepare_rays(&self.gpu);
@@ -1286,48 +1471,64 @@ impl Painter {
                         for name in &*map.names {
                             renderer.anticipate(&self.gpu, name)?;
                         }
+                        for &(blend, eight) in &map.skins {
+                            renderer.anticipate_skin(&self.gpu, blend, eight)?;
+                        }
                     }
                     let capture = waters.reflection(scene, Some((&view, scene_size)))?;
                     let views: Vec<_> = inside.iter().map(|(_, _, v)| v).chain([&view]).chain(capture.iter()).collect();
                     let exact = !window || loading || !renderer.can_keep_cells(scene, &views);
                     renderer.stream_cells(&self.gpu, scene, &views, exact)?;
-                    if loading {
+                    let more =
+                        !loading && !lights.iter().chain([&later_lights]).all(|one| renderer.has_cell_lights(one));
+                    if more {
+                        renderer.load_more();
+                    }
+                    if loading || more {
                         let mirrors = map.names.iter().any(|s| s == "water");
-                        for camera in &views {
+                        let loaded = views.iter().enumerate().try_for_each(|(i, &camera)| {
                             renderer.load(&self.gpu, scene, camera)?;
-                            if camera.environment.mirror.is_none() {
-                                renderer.load_cell_targets(&self.gpu, camera, mirrors)?;
-                            }
-                        }
-                        let later = if temporal { None } else { self.upscaling.later(&picture, window) };
-                        let mut kinds = vec![view.environment.clone()];
-                        if let Some(request) = later {
+                            // A mirror has what is loaded for the view that shows it.
+                            let Some(lights) = lights.get(i) else { return Ok(()) };
+                            renderer.load_cell_lights(&self.gpu, camera, lights, mirrors)
+                        });
+                        // The window can grow, and then draws a smaller scene from several pictures.
+                        let loaded = loaded.and_then(|()| {
+                            let Some(request) = later else { return Ok(()) };
                             let [width, height] = request.output;
-                            let mut small =
-                                View { target: Target::Texture(Texture::target(width, height)?), ..view.clone() };
-                            small.environment.temporal = Some(request);
+                            let target = Target::Texture(Texture::target(width, height)?);
+                            let mut small = View { target, ..view.clone() };
+                            small.environment.temporal = later;
                             renderer.set_smoothing(one.samples, one.smoothing);
                             renderer.resize(temporal::LATER[0], temporal::LATER[1]);
-                            renderer.load(&self.gpu, scene, &small)?;
-                            renderer.load_cell_targets(&self.gpu, &small, mirrors)?;
+                            let loaded = renderer
+                                .load(&self.gpu, scene, &small)
+                                .and_then(|()| renderer.load_cell_lights(&self.gpu, &small, &later_lights, mirrors));
                             renderer.set_smoothing(quality.samples, quality.smoothing);
                             renderer.resize(scene_size[0], scene_size[1]);
-                            kinds.push(small.environment);
+                            loaded
+                        });
+                        if more || loaded.is_ok() {
+                            renderer.finish_loading();
                         }
-                        let (motion, temporal) = (motion || later.is_some(), temporal || later.is_some());
-                        if temporal {
-                            // Particle pipelines depend on sample count too. A later spatial capture
-                            // must be able to use the original quality without a new compilation.
-                            for samples in [1, Quality::sample_counts(&self.gpu)[2]] {
-                                for kind in &kinds {
-                                    self.effects.scene(&self.gpu, renderer, samples, kind)?;
-                                }
-                            }
-                        }
-                        renderer.finish_loading();
-                        self.map_shaders =
-                            Some(PreparedMap { names: map.names.clone(), pieces: map.pieces, motion, temporal });
+                        loaded?;
+                        let before = self.map_shaders.as_ref();
+                        self.map_shaders = Some(PreparedMap {
+                            names: map.names.clone(),
+                            skins: map.skins.clone(),
+                            pieces: map.pieces,
+                            motion: motion || later.is_some() || before.is_some_and(|b| b.motion),
+                            temporal: temporal || later.is_some() || before.is_some_and(|b| b.temporal),
+                        });
                     }
+                    if !lights.is_empty() {
+                        lights.push(later_lights);
+                        self.effects.load(&self.gpu, renderer, &lights.concat(), map.reach.flat, OUTPUT)?;
+                        if map.reach.flat.is_some() && self.sprites.is_none() {
+                            self.sprites = Some(SpriteRenderer::new(&self.gpu, OUTPUT)?);
+                        }
+                    }
+                    self.reach = reach;
                 }
                 if !inside.is_empty() {
                     waters.reflection(scene, None)?;
@@ -1567,8 +1768,12 @@ impl Painter {
         for (_, image) in self.images.extract_if(|file, _| gone(file)) {
             image.iter().for_each(|image| self.pass.remove_image(image));
         }
-        if self.library != library.version() {
-            self.library = library.version();
+        let version = library.version();
+        let changed = self.library != version;
+        #[cfg(feature = "mods")]
+        let changed = library.picture_changed(&mut self.selection) || changed;
+        if changed {
+            self.library = version;
             for image in self.images.drain().filter_map(|(_, image)| image) {
                 self.pass.remove_image(&image);
             }
@@ -1731,6 +1936,14 @@ impl Painter {
                 }
                 value["view_allocations"] = renderer.view_allocations().into();
                 value["rebuilds"] = renderer.rebuilds().into();
+                if let Some(report) = renderer.cover() {
+                    let layer = report.cover;
+                    value["cover"] = json!({
+                        "amount": layer.amount, "height": layer.height, "size": layer.size, "shade": layer.shade,
+                        "draw": layer.draw, "seed": layer.seed, "offset": layer.offset,
+                        "tile_bytes": report.tile_bytes, "upload_bytes": report.uploaded,
+                    });
+                }
                 if let Some(report) = renderer.polish() {
                     value["polish"] = json!({
                         "draws": report.draws, "direct_triangles": report.triangles,
@@ -1776,6 +1989,17 @@ impl Painter {
                     "ready":report.is_ready, "points":report.points, "nodes":report.nodes,
                     "bakes":report.bakes, "lit":report.lit, "seconds":report.seconds,
                 });
+                if let Some(revision) = report.ray_revision {
+                    value["probe_stats"]["rays"] = json!({
+                        "revision": revision, "queries": report.ray_queries, "updated": report.changed,
+                        "updates": report.updates, "rays_per_probe": report.rays, "bounce_rays": report.bounce_rays,
+                    });
+                    if let Some(ms) = probes::ray_cost(self.latest()) {
+                        value["probe_stats"]["rays"]["latest_gpu_ms"] = ms.into();
+                    }
+                } else if let Some(fault) = &report.ray_fault {
+                    value["probe_stats"]["rays"] = json!({"fault":{"cause":fault.cause, "fix":fault.fix}});
+                }
                 if report.blockers != 0 {
                     value["blockers"] = json!({
                         "boxes":report.blockers, "per_grid":report.blockers.min(32), "updates":report.updates,
@@ -1841,10 +2065,23 @@ impl Painter {
     }
 
     /// Read the shaders again. After a fault the old ones stay.
-    pub fn reload(&mut self, stage: &Scene) -> Result<()> {
+    pub fn reload(&mut self, stage: &Scene, library: &Library) -> Result<()> {
         let size = [64, 64];
         let Some(renderer) = &mut self.renderer else { return Ok(()) };
-        let view = View::to(&Texture::target(size[0], size[1])?)?;
+        let functions = library.functions();
+        let known = self.functions.replace(functions.clone());
+        // The scene is as it was, and can still show one whose file is gone.
+        let gone = known.iter().flat_map(|known| known.all()).filter(|one| functions.get(one.name()).is_none());
+        let all = functions.all().iter().chain(gone).take(agentengine_render::FUNCTIONS).cloned();
+        renderer.set_functions(all.collect())?;
+        let is_new = |name: &str| known.as_ref().is_none_or(|known| known.get(name).is_none());
+        if self.map_shaders.is_some() && functions.all().iter().any(|one| is_new(one.name())) {
+            // A map has every pipeline before it begins to play, so it loads again.
+            (self.renderer, self.map_shaders) = (None, None);
+            return Ok(());
+        }
+        // A map uploads nothing for the layer of the probes, and refuses a camera that asks for it.
+        let view = View { layers: !probes::LAYER, ..View::to(&Texture::target(size[0], size[1])?)? };
         #[cfg(not(feature = "packaged"))]
         {
             self.passes = None;
@@ -1862,7 +2099,8 @@ fn streamed(report: &agentengine_render::StreamReport) -> Value {
     };
     let mut value = json!({
         "total":bytes(&report.all), "cached":bytes(&report.cached), "pending":report.pending,
-        "lists":report.lists, "reused":report.reused, "cells": {}, "kinds": {},
+        "lists":report.lists, "list_total":report.list_total, "reused":report.reused,
+        "rows":report.rows, "list_ms":report.list_time.as_secs_f64() * 1000., "cells": {}, "kinds": {},
     });
     for (kind, count) in &report.by_kind {
         let name = match kind {
@@ -2204,6 +2442,52 @@ mod tests {
     }
 
     #[test]
+    fn cloud_motion_keeps_the_tick_when_grain_is_off() -> Result<()> {
+        use crate::Cover;
+        use agentengine_core::Tick;
+        let mut host = host("boxes");
+        let sky = host.session.state.game.world.spawn("sky");
+        let layer =
+            Cover { amount: 0.5, height: 40., size: 24., shade: 0.9, seed: 13, wind: Vec2::new(6., -2.), draw: true };
+        let shot = Shot { grain: false, ..Shot::new([240, 136]) };
+        let set = |host: &mut Host<Boxes>, cover| {
+            let day = Sky {
+                cover,
+                grain: 0.5,
+                tone: Some(crate::Tone::Neutral),
+                sun: Some([65., 25.]),
+                ..Sky::new(Mood::Day)
+            };
+            host.session.state.game.world.with(sky, day);
+        };
+        set(&mut host, None);
+        let clear = host.take(&shot)?;
+        set(&mut host, Some(Cover { amount: 0., ..layer }));
+        assert!(clear == host.take(&shot)?);
+        assert!(host.painter()?.drawn().get("cover").is_none());
+        set(&mut host, Some(layer));
+        let grain = Shot { grain: true, ..shot.clone() };
+        let mut seen = Vec::new();
+        for tick in [0, 1, 2_160_001, 0] {
+            host.session.tick = Tick(tick);
+            let plain = host.take(&shot)?;
+            let offsets = json!(layer.at_tick(Tick(tick)).offset);
+            assert_eq!(host.painter()?.drawn()["cover"]["offset"], offsets);
+            assert!(plain.mismatches(&host.take(&grain)?)? > 100);
+            let report = host.painter()?.drawn();
+            assert_eq!(report["cover"]["offset"], offsets);
+            assert_eq!(report["cover"]["tile_bytes"], 699_050);
+            assert_eq!(report["cover"]["upload_bytes"], 0);
+            seen.push(plain);
+        }
+        assert!(seen[0] != clear && seen[0] != seen[1]);
+        assert!(seen[0] == seen[3] && seen[1] == seen[2]);
+        let overlay = Shot { overlays: vec!["soft-shadows".into()], ..shot };
+        assert!(host.take(&overlay)? != seen[0]);
+        Ok(())
+    }
+
+    #[test]
     fn only_games_asking_for_a_scene_ceiling_load_the_filter() -> Result<()> {
         let mut host = host("boxes");
         let shot = Shot::new([240, 136]);
@@ -2298,7 +2582,7 @@ mod tests {
         let sky = game.session.state.game.world.spawn("sky");
         let mut day = Sky::new(Mood::Day);
         day.render_height = 120;
-        day.upscale = Upscale::Auto;
+        day.upscale = Upscale::Fsr;
         game.session.state.game.world.with(sky, day);
         let size = [320, 180];
         let plain = Shot { grain: false, ..Shot::new(size) };

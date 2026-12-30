@@ -12,6 +12,8 @@ use std::collections::{HashMap, HashSet};
 type Value = Handle<E>;
 type Call = Handle<Function>;
 const HERE: Span = Span::UNDEFINED;
+/// Of the vertex as it was bent in the previous picture, after those in `include/spatial.wgsl`.
+pub(in crate::renderer) const EARLIER: u32 = 6;
 
 fn redirect(block: &mut Block, earlier: &HashMap<Call, Call>) {
     for statement in block.iter_mut() {
@@ -140,7 +142,29 @@ fn location(location: u32, integer: bool) -> Binding {
     }
 }
 
-pub(in crate::renderer) fn motion(source: &str, blend: bool, refracts: bool) -> Result<Module> {
+/// The arguments with the earlier vertex of a bent figure in place of the present one. Everything else that belongs to a
+/// vertex stays. A shader without a position in location 0 gets its own arguments back.
+fn before_bend(module: &Module, f: &mut Function, args: &[Value]) -> Vec<Value> {
+    let place = |b: &Option<Binding>| matches!(b, Some(Binding::Location { location: 0, .. }));
+    let mut all = args.to_vec();
+    for (i, &value) in args.iter().enumerate() {
+        let ty = f.arguments[i].ty;
+        if place(&f.arguments[i].binding) {
+            all[i] = argument(f, "ae_bent", ty, location(EARLIER, false));
+        } else if let TypeInner::Struct { members, .. } = &module.types[ty].inner
+            && let Some(own) = members.iter().position(|m| place(&m.binding))
+        {
+            let bent = argument(f, "ae_bent", members[own].ty, location(EARLIER, false));
+            let components =
+                (0..members.len()).map(|m| if m == own { bent } else { member(f, value, m as u32) }).collect();
+            all[i] = emit(f, E::Compose { ty, components });
+        }
+    }
+    all
+}
+
+/// `paints` is for what covers the picture and not a place in the scene.
+pub(in crate::renderer) fn motion(source: &str, blend: bool, refracts: bool, paints: bool) -> Result<Module> {
     let wrong = || {
         Fault::new("Cannot repeat the surface shader for motion")
             .fix("Return @builtin(position) from vs and @location(0) vec4f from a blending fs")
@@ -164,7 +188,8 @@ pub(in crate::renderer) fn motion(source: &str, blend: bool, refracts: bool) -> 
     let args = arguments(vs);
     let row = builtin(&module, vs, &args, "ae_row", uint, BuiltIn::InstanceIndex);
     let now = call(vs, current, args.clone());
-    let old = call(vs, earlier, args);
+    let bent = before_bend(&module, vs, &args);
+    let old = call(vs, earlier, bent);
     let mask = call(vs, flags, vec![row]);
 
     // Keep the original varyings only if the fragment needs them for opacity.
@@ -237,8 +262,9 @@ pub(in crate::renderer) fn motion(source: &str, blend: bool, refracts: bool) -> 
     let at = builtin(&module, fs, &args, "ae_position", vector, BuiltIn::Position { invariant: false });
     let previous = argument(fs, "ae_prior", vector, prior);
     let mask = argument(fs, "ae_mask", uint, bits);
-    let [blend, refracts] = [blend, refracts].map(|b| fs.expressions.append(E::Literal(naga::Literal::Bool(b)), HERE));
-    let value = call(fs, result, vec![at, previous, mask, opacity, blend, refracts]);
+    let [blend, refracts, paints] =
+        [blend, refracts, paints].map(|b| fs.expressions.append(E::Literal(naga::Literal::Bool(b)), HERE));
+    let value = call(fs, result, vec![at, previous, mask, opacity, blend, refracts, paints]);
     fs.result = Some(FunctionResult { ty: vector, binding: Some(location(0, false)) });
     fs.body.push(S::Return { value: Some(value) }, HERE);
     module.entry_points.extend([vertex, pixel]);
@@ -270,7 +296,7 @@ mod tests {
                 }
                 @fragment fn fs(v: V) -> @location(0) vec4f { return vec4f(v.uv, v.p.xy); }",
             ] {
-                let mut module = agentengine_gpu::settled::<String>(&motion(source, blend, false)?, &[&[]]);
+                let mut module = agentengine_gpu::settled::<String>(&motion(source, blend, false, false)?, &[&[]]);
                 super::super::repeat::positions(&mut module)?;
                 Validator::new(Default::default(), Capabilities::all()).validate(&module).unwrap();
             }
@@ -295,7 +321,7 @@ fn every_engine_surface_can_be_drawn_a_second_time() -> Result<()> {
         }
         let source = agentengine_gpu::unchecked(&file)?;
         let state = ShaderState::parse(&source)?;
-        let own = motion(&source, state.blend != Blend::None, state.reads_scene)?;
+        let own = motion(&source, state.blend != Blend::None, state.reads_scene, state.paints())?;
         let mut result = agentengine_gpu::settled::<String>(&own, &[&[]]);
         super::repeat::positions(&mut result)?;
         naga::valid::Validator::new(Default::default(), naga::valid::Capabilities::all())

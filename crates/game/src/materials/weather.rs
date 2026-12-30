@@ -174,7 +174,7 @@ impl Climate<'_> {
 
 /// The treatment a still, lit mesh receives. `own` keeps the name. `look` includes inherited settings.
 pub(crate) fn weathering(own: &Material, look: &Material, automatic: bool) -> Option<Weathering> {
-    if look.finish != Finish::Lit {
+    if look.finish != Finish::Lit || look.shader.is_some() {
         return None;
     }
     match look.weather {

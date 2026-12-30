@@ -142,7 +142,9 @@ fn a_method_that_is_not_there_leaves_an_enlarged_picture_and_one_warning() -> Re
     let mut r = renderer(&gpu)?;
     let scene = objects()?;
     let mut v = view(DISPLAY, Color::rgb(0.08, 0.1, 0.12))?;
-    v.environment.temporal.as_mut().unwrap().method = Method::Dlss;
+    // More than four times as large is too much where MetalFX runs, and elsewhere it is not there.
+    r.resize(40, 23);
+    v.environment.temporal.as_mut().unwrap().method = Method::MetalFx;
     r.load(&gpu, &scene, &v)?;
     r.finish_loading();
     let count = gpu.pipelines_made();
@@ -150,10 +152,12 @@ fn a_method_that_is_not_there_leaves_an_enlarged_picture_and_one_warning() -> Re
     for i in 0..3 {
         r.record(&gpu, &mut graph, &scene, &v)?;
         let report = r.upscale().unwrap();
-        assert_eq!((report.requested, report.used, report.samples), (Method::Dlss, None, 1));
+        assert_eq!((report.requested, report.used, report.samples), (Method::MetalFx, None, 1));
         let warning = r.take_upscale_warning();
         assert_eq!(warning.is_some(), i == 0);
-        assert!(warning.is_none_or(|w| w.cause.starts_with("warning: DLSS") && w.fix.contains("off")));
+        // One names the heights that would do, the other the settings.
+        let fix = if cfg!(target_os = "macos") { "height between" } else { "sky.upscale to fsr" };
+        assert!(warning.is_none_or(|w| w.cause.starts_with("warning: MetalFX") && w.fix.contains(fix)));
         let frame = r.recorded_motion().unwrap();
         Renderer::submit(&gpu, &mut graph)?.wait(&gpu)?;
         frame.presented();
@@ -197,6 +201,32 @@ fn a_small_loaded_view_lets_a_window_grow_and_shrink_without_compiling() -> Resu
         assert_eq!(r.read_back(&gpu)?.len() as u32, 4 * size[0] * size[1]);
         assert_eq!(r.upscale().is_some(), grown);
         assert_eq!(gpu.pipelines_made(), made);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_cell_can_bring_other_light_to_a_temporal_view_without_compiling() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let scene = objects()?;
+    let mut r = renderer(&gpu)?;
+    let v = view(DISPLAY, Color::BLACK)?;
+    let mut lights = vec![v.environment.clone(); 4];
+    lights[1].air = Some(Air::default());
+    lights[2].bloom = Some(Bloom { strength: 0.5, ..Default::default() });
+    lights[3].focus = Some(Focus { opening: 0.14, ..Default::default() });
+    lights[3].auto_exposure = true;
+    r.anticipate(&gpu, "empty_sky")?;
+    r.load(&gpu, &scene, &v)?;
+    r.load_cell_lights(&gpu, &v, &lights, false)?;
+    r.finish_loading();
+    assert!(r.has_cell_lights(&lights));
+    let made = gpu.pipelines_made();
+    for (i, light) in lights.into_iter().enumerate() {
+        r.draw(&gpu, &mut graph, &scene, &View { environment: light, ..v.clone() })?;
+        assert_eq!(r.upscale().unwrap().used, Some(Method::Fsr));
+        assert_eq!(gpu.pipelines_made(), made, "light {i}");
     }
     Ok(())
 }

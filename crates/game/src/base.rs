@@ -3,6 +3,8 @@ use crate::any::{AnyGame, GameKind};
 use crate::game::{Game, Settings};
 use crate::library::{self, Library};
 use agentengine_assets::{Kind, Text};
+#[cfg(feature = "mods")]
+use agentengine_core::table::Scope;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::Reader;
 use agentengine_scene::Scenes;
@@ -24,6 +26,9 @@ pub(crate) struct Base {
     pub title: Arc<str>,
     /// There was a folder `assets` when the scenes were read.
     assets: bool,
+    /// Of the active mods. Without any the game is the plain one.
+    #[cfg(feature = "mods")]
+    pub(crate) layers: Option<Arc<crate::mods::Layers>>,
 }
 
 /// What bases on several threads have in common.
@@ -37,11 +42,77 @@ pub(crate) struct Common {
     library: library::Common,
     title: Arc<str>,
     assets: bool,
+    #[cfg(feature = "mods")]
+    layers: Option<Arc<crate::mods::Layers>>,
 }
 
 thread_local! {
     /// Of the last session on this thread, for a recording that is checked: it has nobody else to ask.
     static KNOWN: RefCell<Vec<(TypeId, Base)>> = const { RefCell::new(Vec::new()) };
+    #[cfg(feature = "mods")]
+    static REPLAY: RefCell<Option<Base>> = const { RefCell::new(None) };
+}
+
+/// A nested replay can open another session of the same game on this thread.
+#[cfg(feature = "mods")]
+pub(crate) struct ReplayBase(Option<Base>);
+
+#[cfg(feature = "mods")]
+impl Drop for ReplayBase {
+    fn drop(&mut self) {
+        drop(REPLAY.replace(self.0.take()));
+    }
+}
+
+/// Check the files a sleeping cell or a plain room will need on the
+/// next step. Only a live room can supply models from game code.
+#[cfg(feature = "mods")]
+fn check_geometry(world: &World, next: &Library, _from_file: &dyn Fn(&str) -> bool) {
+    for (_, ground) in world.all::<agentengine_land::Terrain>() {
+        if let Some(file) = &ground.picture {
+            let _ = agentengine_land::Around::picture(next, file);
+        }
+    }
+    #[cfg(feature = "physics")]
+    check_models(world, next, _from_file);
+}
+
+#[cfg(all(feature = "mods", feature = "physics"))]
+fn check_models(world: &World, next: &Library, from_file: &dyn Fn(&str) -> bool) {
+    use crate::physics::{Collider, Shape};
+    use crate::{Mesh, Solid};
+
+    let mut required = std::collections::BTreeSet::new();
+    for (id, _) in world.all::<Solid>() {
+        if let Some(Mesh::Model { file, part }) = world.get::<Mesh>(id) {
+            required.insert(if part.is_empty() { file.clone() } else { format!("{file}#{part}") });
+        }
+    }
+    for (id, collider) in world.all::<Collider>() {
+        if world.has::<Solid>(id) && world.has::<Mesh>(id) {
+            continue; // fit takes the shape from the new mesh.
+        }
+        let Shape::Model { name, .. } = &collider.shape else { continue };
+        let file = name.split_once('#').map_or(name.as_str(), |pair| pair.0);
+        // A game can also build a named shape with Physics::add_model.
+        if !crate::ground::is_land(name) && from_file(file) {
+            required.insert(name.clone());
+        }
+    }
+    for (_, scatter) in world.all::<agentengine_land::Scatter>() {
+        if scatter.is_solid() {
+            required.extend(scatter.models.iter().cloned());
+        }
+    }
+    for name in required {
+        // The library already reports a missing or ambiguous model.
+        if crate::bodies::triangles(&name, next).is_some_and(|(_, faces)| faces.is_empty()) {
+            next.fault(
+                Fault::new(format!("the collider model `{name}` has no triangles"))
+                    .fix("restore the model or choose a mesh part with visible faces"),
+            );
+        }
+    }
 }
 
 impl Base {
@@ -52,6 +123,10 @@ impl Base {
         Self::of_kind(GameKind::of::<G>(), folder, library)
     }
     fn of_kind(kind: GameKind, folder: &Path, library: Library) -> Result<Self> {
+        #[cfg(feature = "mods")]
+        let layers = library.mods();
+        #[cfg(feature = "mods")]
+        let _selected = Scope::enter(layers.as_deref().map(|layer| &layer.tables));
         let scenes = read(folder, &library)?;
         let settings = Settings::by(kind);
         let base = Self {
@@ -63,7 +138,21 @@ impl Base {
             library,
             title: settings.title.into(),
             assets: folder.join("assets").is_dir(),
+            #[cfg(feature = "mods")]
+            layers,
         };
+        // A broken layer must not become the known base, even if the game starts in another scene.
+        #[cfg(feature = "mods")]
+        if let Some(layers) = &base.layers {
+            base.check_layers().map_err(|mut faults| faults.remove(0))?;
+            // Running worlds share the mutable registration. Keep a separate copy
+            // of the accepted files for replays that can cross a reload.
+            if base.types.folders().next().is_some() {
+                let fixed = types(kind, &base.scenes);
+                fixed.publish_files(&base.types);
+                let _ = layers.registered.set(fixed);
+            }
+        }
         // Whoever opens it asks for the mistakes with `check`.
         base.read_files();
         base.keep();
@@ -72,6 +161,15 @@ impl Base {
 
     /// Take over the files of the game's own kinds, see [`Types::files`], and tell what is wrong in them.
     pub fn read_files(&self) -> Vec<Fault> {
+        // A check on a live layered game must not republish unchecked files.
+        #[cfg(feature = "mods")]
+        if self.layers.is_some() {
+            return Vec::new();
+        }
+        self.register_files()
+    }
+
+    fn register_files(&self) -> Vec<Fault> {
         let mut faults = Vec::new();
         for folder in self.types.folders() {
             match self.library.texts_with(folder, self.types.ending_of_files(folder)) {
@@ -87,15 +185,189 @@ impl Base {
         faults
     }
 
+    /// A copy or a cell job can outlive the next authoring reload. Its
+    /// asset lookups must stay on the same layers as its tables and scenes.
+    #[cfg(feature = "mods")]
+    fn pinned(&self) -> Option<Library> {
+        let layers = self.layers.as_ref()?;
+        let stock = self.library.assets().map(|assets| assets.snapshot());
+        let library = Library::from_origin(self.folder.clone(), library::Origin::Cooked(stock));
+        library.mount(layers.clone());
+        library.share_functions(&self.library);
+        Some(library)
+    }
+
+    pub(crate) fn for_copy(&self) -> Self {
+        #[cfg(feature = "mods")]
+        if let Some(library) = self.pinned() {
+            let fixed = self.layers.as_ref().and_then(|layers| layers.registered.get());
+            return Self { library, types: fixed.unwrap_or(&self.types).clone(), ..self.clone() };
+        }
+        Self { library: self.library.for_copy(), ..self.clone() }
+    }
+
+    pub(crate) fn cell_library(&self) -> library::Common {
+        #[cfg(feature = "mods")]
+        if let Some(library) = self.pinned() {
+            return library.common();
+        }
+        self.library.common()
+    }
+
+    #[cfg(feature = "mods")]
+    pub(crate) fn connect_files(&self, game: &mut dyn AnyGame) {
+        if self.layers.is_some() || game.map().is_some() {
+            self.follow_files(game);
+        }
+    }
+
+    #[cfg(feature = "mods")]
+    fn follow_files(&self, game: &mut dyn AnyGame) {
+        if self.types.folders().next().is_none() {
+            return;
+        }
+        // Also support a hand-written game that exposes its world directly.
+        if let Some(world) = game.world_mut() {
+            world.follow_files(&self.types);
+        }
+        game.visit_mut(&mut |item| {
+            if let Some(world) = item.downcast_mut::<World>() {
+                world.follow_files(&self.types);
+            }
+        });
+    }
+
+    /// A room goes on with the files as they are now. Bring what has changed in them since into
+    /// this copy of an older state, and check it before it replaces the running game.
+    #[cfg(feature = "mods")]
+    pub(crate) fn resume_room(
+        &self,
+        game: &mut dyn AnyGame,
+        then: &Scenes,
+        layers: &crate::mods::Layers,
+    ) -> Result<()> {
+        let _tables = self.tables();
+        self.follow_files(game);
+        let (mut scenes, edits) = then.towards(&self.scenes);
+        if !edits.is_empty()
+            && let Some(world) = game.world_mut()
+        {
+            scenes.reload(world, &edits).map_err(|faults| {
+                faults.into_iter().next().unwrap_or_else(|| {
+                    Fault::new("the older room cannot use the files as they are now").fix("undo the last edit")
+                })
+            })?;
+        }
+        let Some(world) = game.world() else { return Ok(()) };
+        let scratch = Library::with(self.library.common());
+        // A scene can disappear while its instances survive. Their models must not be missed then.
+        check_geometry(world, &scratch, &|file| {
+            layers.has_model(file) || self.library.path(Kind::Model, file).is_some()
+        });
+        if world.first::<agentengine_animation::Animator>().is_some() {
+            crate::figures::Figures::default().prepare(world, &scratch);
+        }
+        scratch.take_faults().into_iter().next().map_or(Ok(()), Err)
+    }
+
+    /// A map goes back to its files of then. Another run may still use their registrations, so
+    /// this one gets its own.
+    #[cfg(feature = "mods")]
+    pub(crate) fn restore_layers(
+        &mut self,
+        scenes: Arc<Scenes>,
+        layers: Arc<crate::mods::Layers>,
+        cells: crate::cell_jobs::Jobs,
+    ) {
+        let _tables = Scope::enter(Some(&layers.tables));
+        self.types = types(self.kind, &scenes);
+        if let Some(fixed) = layers.registered.get() {
+            self.types.publish_files(fixed);
+        }
+        self.scenes = scenes;
+        self.cells = cells;
+        self.library.mount(layers.clone());
+        #[cfg(not(feature = "packaged"))]
+        self.library.resume_watching();
+        self.layers = Some(layers);
+        self.keep();
+    }
+
     pub fn common(&self) -> Common {
-        let Self { kind, folder, types, scenes, library, title, assets, cells } = self.clone();
-        Common { kind, folder, types, scenes, library: library.common(), title, assets, cells }
+        Common {
+            kind: self.kind,
+            folder: self.folder.clone(),
+            types: self.types.clone(),
+            scenes: self.scenes.clone(),
+            library: self.library.common(),
+            title: self.title.clone(),
+            assets: self.assets,
+            cells: self.cells.clone(),
+            #[cfg(feature = "mods")]
+            layers: self.layers.clone(),
+        }
     }
     pub fn with(common: Common) -> Self {
-        let Common { kind, folder, types, scenes, library, title, assets, cells } = common;
-        let base = Self { kind, folder, types, scenes, library: Library::with(library), title, assets, cells };
+        let base = Self {
+            kind: common.kind,
+            folder: common.folder,
+            types: common.types,
+            scenes: common.scenes,
+            library: Library::with(common.library),
+            title: common.title,
+            assets: common.assets,
+            cells: common.cells,
+            #[cfg(feature = "mods")]
+            layers: common.layers,
+        };
         base.keep();
         base
+    }
+
+    #[cfg(feature = "mods")]
+    pub(crate) fn tables(&self) -> agentengine_core::table::Entered {
+        Scope::enter(self.layers.as_deref().map(|layer| &layer.tables))
+    }
+
+    pub(crate) fn mod_names(&self) -> Vec<String> {
+        #[cfg(feature = "mods")]
+        let names = self.file_mods().into_iter().map(|id| id.name).collect();
+        #[cfg(not(feature = "mods"))]
+        let names = Vec::new();
+        names
+    }
+
+    /// The last game of this kind on this thread, if it has mods.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn latest_modded<G: Game>() -> Option<Self> {
+        Self::latest::<G, _>(|base| (!base.mod_names().is_empty()).then(|| base.clone())).flatten()
+    }
+
+    #[cfg(feature = "mods")]
+    pub(crate) fn file_mods(&self) -> Vec<crate::mods::Identity> {
+        self.layers.as_ref().map_or_else(Vec::new, |layers| layers.active().map(|a| a.identity.clone()).collect())
+    }
+
+    #[cfg(feature = "mods")]
+    pub(crate) fn same_recording_files(&self, other: &Self) -> bool {
+        match (&self.layers, &other.layers) {
+            (Some(left), Some(right)) => {
+                (Arc::ptr_eq(left, right)
+                    || (left.tables.same(&right.tables)
+                        && left.digest() == right.digest()
+                        && left.geometry_digest() == right.geometry_digest()
+                        && left.texts == right.texts
+                        && left.gameplay.get() == right.gameplay.get()))
+                    && (Arc::ptr_eq(&self.scenes, &other.scenes) || self.scenes.hash() == other.scenes.hash())
+            }
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "mods")]
+    pub(crate) fn for_replay(&self) -> ReplayBase {
+        ReplayBase(REPLAY.replace(Some(self.clone())))
     }
 
     pub(crate) fn keep(&self) {
@@ -106,12 +378,26 @@ impl Base {
     }
 
     fn latest<G: Game, T>(read: impl FnOnce(&Self) -> T) -> Option<T> {
+        #[cfg(feature = "mods")]
+        if let Some(base) =
+            REPLAY.with_borrow(|active| active.as_ref().filter(|b| b.kind.id == TypeId::of::<G>()).cloned())
+        {
+            return Some(read(&base));
+        }
         KNOWN.with_borrow(|known| known.iter().find(|(game, _)| *game == TypeId::of::<G>()).map(|(_, base)| read(base)))
     }
 
     /// Without a session before, the files come from the present folder, where cargo starts tests.
     pub fn known<G: Game>() -> Result<Self> {
-        Self::latest::<G, _>(Self::clone).map_or_else(|| Self::open::<G>(&std::env::current_dir()?), Ok)
+        let known = Self::latest::<G, _>(|base| {
+            // A replay of a game with mods plays with the files that are accepted now.
+            #[cfg(feature = "mods")]
+            if base.layers.is_some() {
+                return base.for_copy();
+            }
+            base.clone()
+        });
+        known.map_or_else(|| Self::open::<G>(&std::env::current_dir()?), Ok)
     }
 
     /// The simulation can also read a single command without opening a game first.
@@ -138,6 +424,12 @@ impl Base {
 
     /// Read the scene files anew, for a state that is made anew.
     pub fn again(&self) -> Result<Self> {
+        // Layered restarts already poll and validate the entire candidate.
+        // A second read could combine rejected stock edits with accepted layers.
+        #[cfg(feature = "mods")]
+        if self.layers.is_some() {
+            return Ok(self.clone());
+        }
         let assets = self.folder.join("assets").is_dir();
         let mut base = Self { assets, ..self.clone() };
         base.take_scenes(read(&self.folder, &self.library)?);
@@ -157,11 +449,20 @@ impl Base {
         if edits.is_empty() {
             return Ok(Vec::new());
         }
-        let mut scenes = Scenes::clone(&self.scenes);
+        self.apply(game, Scenes::clone(&self.scenes), &edits)
+    }
+
+    fn apply(
+        &mut self,
+        game: &mut dyn AnyGame,
+        mut scenes: Scenes,
+        edits: &agentengine_scene::Edits,
+    ) -> Result<Vec<agentengine_scene::Change>, Vec<Fault>> {
+        let one = |fault: Fault| vec![shown(fault)];
         let changes = if let Some(map) = game.map_mut() {
             let mut next = map.clone();
             let changes = scenes
-                .reload_map(&mut next, &edits)
+                .reload_map(&mut next, edits)
                 .map_err(|faults| faults.into_iter().map(shown).collect::<Vec<_>>())?;
             self.cells.attach(self, &mut next).map_err(one)?;
             *map = next;
@@ -169,7 +470,7 @@ impl Base {
         } else {
             let mut empty = None;
             let world = game.world_mut().unwrap_or_else(|| empty.insert(self.world()));
-            scenes.reload(world, &edits)
+            scenes.reload(world, edits)
         };
         let changes = changes.map_err(|all| all.into_iter().map(shown).collect::<Vec<_>>())?;
         self.take_scenes(scenes);
@@ -177,8 +478,146 @@ impl Base {
         Ok(changes)
     }
 
+    #[cfg(feature = "mods")]
+    fn check_layers(&self) -> Result<(), Vec<Fault>> {
+        if let Some(layers) = &self.layers {
+            layers.capture(&self.library, &self.types).map_err(|fault| vec![fault])?;
+        }
+        let mut faults = self.register_files();
+        faults.extend(self.check());
+        faults.extend(crate::effects::mistakes(&self.library));
+        faults.extend(crate::sound::mistakes(&self.library));
+        faults.extend(crate::sound::check_layers(&self.library));
+        faults.extend(crate::speak::check_layers(&self.library));
+        faults.extend(crate::ground::mistakes(&self.library));
+        faults.extend(crate::materials::mistakes(&self.library));
+        crate::figures::Figures::check_layers(self);
+        faults.extend(self.library.take_faults());
+        faults.retain(|fault| !agentengine_scene::is_warning(fault));
+        if faults.is_empty() { Ok(()) } else { Err(faults) }
+    }
+
+    /// Check against a separate library and registration of game-defined files. Only the
+    /// successful edit reaches the world, the live asset shelf or the tables.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) fn reload_layers(
+        &mut self,
+        game: &mut dyn AnyGame,
+        layers: Arc<crate::mods::Layers>,
+        settings: &Settings,
+    ) -> Result<(Vec<agentengine_scene::Change>, bool), Vec<Fault>> {
+        let library = Library::from_origin(self.folder.clone(), self.library.origin().map_err(|f| vec![f])?);
+        let _tables = Scope::enter(Some(&layers.tables));
+        library.mount(layers.clone());
+        let scenes = read(&self.folder, &library).map_err(|f| vec![f])?;
+        let next = Self {
+            // Candidate libraries can have the same edition number as one
+            // another. Never reuse prepared geometry from an earlier candidate.
+            cells: crate::cell_jobs::Jobs::new(settings, &scenes),
+            types: types(self.kind, &scenes),
+            scenes: Arc::new(scenes),
+            library,
+            layers: Some(layers.clone()),
+            ..self.clone()
+        };
+        next.check_layers()?;
+        let live = self.types.clone();
+        let (mut scenes, edits) = self.scenes.towards(&next.scenes);
+        // Code may have created new animators since the game began. Check only
+        // surviving pairs, including a changed model or graph in the same edit.
+        let check_live = |world: &World| {
+            if world.first::<agentengine_animation::Animator>().is_some() {
+                crate::figures::Figures::default().prepare(world, &next.library);
+            }
+            let faults = next.library.take_faults();
+            if faults.is_empty() { Ok(()) } else { Err(faults) }
+        };
+        let geometry_changed = self.layers.as_ref().and_then(|old| old.geometry_digest()) != layers.geometry_digest();
+        let changes = if let Some(map) = game.map_mut() {
+            let mut staged = map.clone();
+            let changes = if edits.is_empty() {
+                Vec::new()
+            } else {
+                scenes
+                    .reload_map(&mut staged, &edits)
+                    .map_err(|faults| faults.into_iter().map(shown).collect::<Vec<_>>())?
+            };
+            // Even an asset-only edit can replace an installed collider. Keep
+            // scheduled ticks and replace the worker only on the staged map.
+            let refresh = geometry_changed
+                || !staged.has_worker()
+                || self.layers.as_ref().and_then(|old| old.digest()) != layers.digest();
+            if refresh {
+                next.cells.prepare(&next, &mut staged).map_err(|f| vec![shown(f)])?;
+                if let Some(sleeping) = crate::cell_jobs::sleeping_geometry(&staged).map_err(|f| vec![shown(f)])? {
+                    check_geometry(&sleeping, &next.library, &|_| true);
+                }
+            }
+            check_live(&staged.world)?;
+            #[cfg(feature = "physics")]
+            if refresh {
+                let old = crate::cell_jobs::Active::new(map, &[], false);
+                crate::cell_jobs::Active::replace(game, old, staged, &next).map_err(|fault| vec![shown(fault)])?;
+            } else {
+                *map = staged;
+            }
+            #[cfg(not(feature = "physics"))]
+            {
+                *map = staged;
+            }
+            self.take_scenes(scenes);
+            if refresh {
+                self.cells = next.cells.clone();
+            }
+            changes
+        } else {
+            if let Some(world) = game.world()
+                && (cfg!(feature = "physics")
+                    || world.first::<agentengine_land::Terrain>().is_some()
+                    || world.first::<agentengine_animation::Animator>().is_some())
+            {
+                let check_room = |world: &World| {
+                    check_geometry(world, &next.library, &|file| self.library.path(Kind::Model, file).is_some());
+                    check_live(world)
+                };
+                if edits.is_empty() {
+                    check_room(world)?;
+                } else {
+                    let mut projected = world.clone();
+                    scenes.clone().reload(&mut projected, &edits)?;
+                    check_room(&projected)?;
+                }
+            }
+            if edits.is_empty() {
+                self.scenes = Arc::new(scenes);
+                Vec::new()
+            } else {
+                self.apply(game, scenes, &edits)?
+            }
+        };
+        // Existing worlds hold clones of the original registration. A change between a
+        // map and a plain scene can also have created another one for the next world.
+        live.publish_files(&next.types);
+        if !Arc::ptr_eq(&live, &self.types) {
+            self.types.publish_files(&next.types);
+            self.connect_files(game);
+        }
+        if next.types.folders().next().is_some() {
+            let _ = layers.registered.set(next.types);
+        }
+        self.layers = next.layers;
+        if geometry_changed {
+            self.library.accept_stock(&next.library);
+        }
+        self.library.mount(layers);
+        self.keep();
+        Ok((changes, geometry_changed))
+    }
+
     /// All mistakes and warnings in the scene files, and in those of the game's own kinds, which it reads again.
     pub fn check(&self) -> Vec<Fault> {
+        #[cfg(feature = "mods")]
+        let _tables = self.tables();
         let mut faults = self.read_files();
         faults.extend(self.types.taken().map(|(name, [engine, own])| {
             let cause = format!("warning: the component `{name}` is `{own}`, and no longer `{engine}`: scenes and pieces that mean the one of the engine get the other");
@@ -245,6 +684,15 @@ pub(crate) fn shown(mut fault: Fault) -> Fault {
 
 /// No files are no mistake: a small game has none.
 fn read(folder: &Path, library: &Library) -> Result<Scenes> {
+    let stock = read_stock(folder, library)?;
+    #[cfg(feature = "mods")]
+    if let Some(layers) = library.mods() {
+        return layers.scenes(&stock);
+    }
+    Ok(stock)
+}
+
+fn read_stock(folder: &Path, library: &Library) -> Result<Scenes> {
     if let library::Origin::Cooked(assets) = library.origin()? {
         let mut texts = Vec::new();
         if let Some(assets) = assets {

@@ -81,13 +81,18 @@ library![
     "include/foliage.wgsl",
     "include/foliage_fields.wgsl",
     "include/frame.wgsl",
+    "include/function.wgsl",
     "include/land.wgsl",
     "include/lighting.wgsl",
     "include/model.wgsl",
     "include/model_fields.wgsl",
     "include/model_surface.wgsl",
     "include/noise.wgsl",
+    "include/point.wgsl",
     "include/polish.wgsl",
+    "include/probe_box.wgsl",
+    "include/probe_ray.wgsl",
+    "include/probe_word.wgsl",
     "include/probes.wgsl",
     "include/range.wgsl",
     "include/reach.wgsl",
@@ -142,10 +147,12 @@ library![
     "model_blend.wgsl",
     "model_cut.wgsl",
     "model_double.wgsl",
+    "nearest.wgsl",
     "occlusion.wgsl",
     "picture_sky.wgsl",
     "live_probes.wgsl",
     "probes.wgsl",
+    "ray_probes.wgsl",
     "ray_scene.wgsl",
     "reflection.wgsl",
     "rich.wgsl",
@@ -228,6 +235,18 @@ pub struct Reflected {
 }
 pub fn reflect(path: impl AsRef<Path>) -> Result<Reflected> {
     validate(expand(path.as_ref())?, path.as_ref())
+}
+/// A shader of the engine with the text of a game behind it. Faults name the line in `file`.
+pub fn reflect_with(path: impl AsRef<Path>, file: &str, text: &str) -> Result<Reflected> {
+    let mut shader = expand(path.as_ref())?;
+    let from = shader.files.len() as u32;
+    shader.files.push(file.into());
+    for (i, line) in text.lines().enumerate() {
+        shader.lines.push((from, i as u32 + 1));
+        shader.text.push_str(line);
+        shader.text.push('\n');
+    }
+    validate(shader, path.as_ref())
 }
 /// The text of a shader with its includes, as `reflect` gives it, but nothing has checked it.
 pub fn unchecked(path: impl AsRef<Path>) -> Result<String> {

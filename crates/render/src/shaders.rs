@@ -43,8 +43,15 @@ pub struct ShaderState {
     pub cull: Cull,
     pub depth: Depth,
     pub reads_scene: bool,
+    /// Of the scene only the depth. `fs_half` finds every fourth pixel of it in place of the color.
+    pub reads_depth: bool,
+    /// It does the same to all samples of a pixel, everywhere, so it can be drawn over the resolved picture.
+    pub covers: bool,
     pub half: bool,
     pub early: bool,
+    /// Numbers of a `pass=post`. Only while one of them is above zero it reads the smaller levels of the picture and what
+    /// `fs_half` draws. Without a name it always does.
+    pub levels: Vec<String>,
     pub own_shadow: bool,
     /// It casts none, and is in no picture of the depth alone: its vertices are not where the mesh has them.
     pub no_shadow: bool,
@@ -67,6 +74,12 @@ pub enum Diffuse {
     Wrap,
 }
 impl ShaderState {
+    /// Whether it colors what is in the picture already, wherever that is, and is no surface of its own: over the whole
+    /// picture, or on what lies in a box, as `decal.wgsl` does.
+    pub(crate) fn paints(&self) -> bool {
+        self.depth == Depth::None
+            || self.reads_scene && self.blend != Blend::None && self.cull == Cull::Front && self.depth == Depth::Read
+    }
     pub fn parse(source: &str) -> Result<Self> {
         let err = |word: &str| {
             Fault::new(format!("Invalid shader directive {word}"))
@@ -97,8 +110,11 @@ impl ShaderState {
             cull: if matches!(pass, Pass::Opaque | Pass::Transparent) { Cull::Back } else { Cull::None },
             depth: if transparent { Depth::Read } else { Depth::Write },
             reads_scene: false,
+            reads_depth: false,
+            covers: false,
             half: false,
             early: false,
+            levels: vec![],
             own_shadow: false,
             no_shadow: false,
             black: vec![],
@@ -130,8 +146,13 @@ impl ShaderState {
                 ("depth", "none") => s.depth = Depth::None,
                 ("depth", "prepass") => s.depth = Depth::Prepass,
                 ("reads", "scene") => s.reads_scene = true,
+                ("reads", "depth") => (s.reads_scene, s.reads_depth) = (true, true),
+                ("covers", "picture") => s.covers = true,
                 ("size", "half") => s.half = true,
                 ("early", "half") => s.early = true,
+                ("levels", names) if pass == Pass::Post && names.split(',').all(|n| !n.is_empty()) => {
+                    s.levels = names.split(',').map(str::to_owned).collect()
+                }
                 ("shadow", "own") => s.own_shadow = true,
                 ("shadow", "none") => s.no_shadow = true,
                 ("shadow", "shared") => s.own_shadow = false,
@@ -221,6 +242,14 @@ impl ShaderState {
             {
                 return Err(Fault::new(format!("Invalid zero parameter {name}"))
                     .fix("List each optional scalar or vector in Material once and leave out fields of a define"));
+            }
+        }
+        for name in &self.levels {
+            let is_number =
+                |f: &naga::StructMember| f.name.as_ref() == Some(name) && matches!(m.types[f.ty].inner, Ty::Scalar(_));
+            if !fields.iter().any(is_number) {
+                return Err(Fault::new(format!("Invalid number {name} for levels"))
+                    .fix("Name scalars of Material, or leave out `levels` so that they are always drawn"));
             }
         }
         for (name, params) in &self.defines {

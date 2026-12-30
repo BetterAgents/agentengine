@@ -238,8 +238,9 @@ fn systems() -> [Vec<Step>; 2] {
     ["windows", "linux"].map(|name| vec![Step { name, words: ["sh".into(), format!("tools/check-{name}.sh")].into() }])
 }
 
+/// The physics takes several threads unless a build leaves that out. The other tests are with them, so this is without.
 fn threads() -> Step {
-    cargo("threads", "test -p agentengine-physics --features threads")
+    cargo("threads", "test -p agentengine-physics --no-default-features --features space,flat")
 }
 
 /// Each lane stops at its first failure. They run at the same time, and share the processors.

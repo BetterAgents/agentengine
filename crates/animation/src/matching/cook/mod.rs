@@ -16,6 +16,7 @@ use agentengine_core::{
 };
 use agentengine_reflect::{Reader, Reflect, Value};
 use path::{Body, Sample, Take};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 const HZ: f32 = 30.0;
@@ -37,6 +38,9 @@ pub enum Input {
 #[derive(Reflect)]
 struct Rules {
     from: Vec<String>,
+    /// The seconds to keep of an entry.
+    #[reflect(default)]
+    cut: BTreeMap<String, [f64; 2]>,
     #[reflect(default)]
     mirror: bool,
     #[reflect(default, min = 0, max = 1)]
@@ -125,6 +129,7 @@ fn rules(path: &str, text: &str) -> Result<Rules> {
 pub fn make(path: &str, text: &str, mut resolve: impl FnMut(&str) -> Result<Vec<Input>>) -> Result<(Vec<u8>, String)> {
     let rules = rules(path, text)?;
     let inputs = inputs::resolve(path, &rules, &mut resolve)?;
+    let cuts = inputs::cuts(path, text, &rules, &inputs)?;
     let mut hash = blake3::Hasher::new();
     let mut source = |bytes: &[u8]| {
         hash.update(&(bytes.len() as u64).to_le_bytes());
@@ -140,8 +145,8 @@ pub fn make(path: &str, text: &str, mut resolve: impl FnMut(&str) -> Result<Vec<
     let mut cook = Cook::new()?;
     let mut previous = None;
     for (index, input) in inputs.into_iter().enumerate() {
-        let (file, label, take) = match input {
-            inputs::Source::Bvh { name, text } => {
+        let (file, label, mut take) = match input {
+            inputs::Source::Bvh { name, text, .. } => {
                 previous = None;
                 source(name.as_bytes());
                 source(text.as_bytes());
@@ -168,6 +173,9 @@ pub fn make(path: &str, text: &str, mut resolve: impl FnMut(&str) -> Result<Vec<
                 (choice.name, label, take)
             }
         };
+        if let Some(cut) = cuts[index] {
+            take.keep(&label, cut).map_err(|f| f.at(path, 0))?;
+        }
         cook.add(&file, &label, &take, rules.mirror).map_err(|f| f.at(file, 0))?;
         if let Some(group) = &mut group {
             group.keep(index, take);
@@ -178,7 +186,7 @@ pub fn make(path: &str, text: &str, mut resolve: impl FnMut(&str) -> Result<Vec<
     }
     cook.set.feel = rules.feel.unwrap_or(0.5);
     features::index(&cook.rows, &mut cook.set);
-    let report = cook.report.text(cook.rows.len(), cook.writer.clips);
+    let report = cook.report.text(&cook.set, cook.writer.clips);
     Ok((cook.writer.finish(&cook.set, hash.finalize().as_bytes()), report))
 }
 

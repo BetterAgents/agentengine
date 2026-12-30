@@ -2,7 +2,7 @@
 //! creates replicas, samples input, admits members and advances the simulation.
 use super::{
     HOST, InputStats, Multiplayer, NetId, PLAYERS, PeerId, Plan, PredictionStats, Receipt, Timing, Wire, messages,
-    room::{Authority, Client, Outgoing, absent},
+    room::{Authority, Client, Line, Outgoing, absent},
 };
 use crate::{args::Args, files::Files, host::Host, session::Session};
 use agentengine_core::{Fault, Result, Tick};
@@ -14,9 +14,22 @@ use agentengine_world::{Entity, World};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 mod baseline;
+#[cfg(feature = "voice")]
+mod capture;
+#[cfg(feature = "voice")]
+mod chat;
+#[cfg(feature = "voice")]
+pub use chat::Chat;
 mod guest;
 mod identity;
+#[cfg(feature = "voice")]
+mod media;
 mod page;
+#[cfg(feature = "voice")]
+mod permissions;
+#[cfg(feature = "voice")]
+mod profile;
+mod same_mods;
 pub(crate) use page::Page;
 pub use page::lobby;
 mod server;
@@ -78,7 +91,8 @@ impl Events {
     }
 }
 
-/// Transport activity is for the remote connection. Input counts come from the authority.
+/// Transport activity is for the remote connection, as it was at the start of the last step.
+/// Input counts come from the authority.
 /// Prediction counters describe only the local player.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LiveStats {
@@ -93,6 +107,10 @@ pub struct LiveStats {
     pub resets: u64,
     pub max_correction_milli: u64,
     pub unsupported: bool,
+    /// Roots that wait to change or to appear for this guest. Known to the host.
+    pub waiting_roots: usize,
+    /// Roots that this guest does not see, because others are nearer. Known to the host.
+    pub left_out: usize,
 }
 
 enum Role<G: Multiplayer> {
@@ -106,10 +124,12 @@ pub struct Connection<G: Multiplayer> {
     role: Role<G>,
     events: Events,
     leaving: bool,
+    /// What the host reads about its mods, until the room menu shows it.
+    note: Option<String>,
 }
 impl<G: Multiplayer> Connection<G> {
-    fn new(node: Node, role: Role<G>) -> Self {
-        Self { node, role, events: Events::default(), leaving: false }
+    fn new(node: Node, role: Role<G>, note: Option<String>) -> Self {
+        Self { node, role, events: Events::default(), leaving: false, note }
     }
     pub fn local(&self) -> PeerId {
         match &self.role {
@@ -158,6 +178,8 @@ impl<G: Multiplayer> Connection<G> {
     }
     /// Close the window or stop the paced loop at this tick.
     pub fn leave(&mut self) {
+        #[cfg(feature = "voice")]
+        self.stop_voice();
         self.leaving = true;
     }
     pub fn request<T: Wire>(&mut self, value: T) -> Result<u64> {
@@ -189,7 +211,10 @@ impl<G: Multiplayer> Connection<G> {
         match &self.role {
             Role::Host(s) => {
                 let player = s.room.players.get(&peer).ok_or_else(|| absent(peer))?;
+                let (waiting_roots, left_out) = player.missing();
                 Ok(LiveStats {
+                    waiting_roots,
+                    left_out,
                     route: s.route(peer).unwrap_or_default(),
                     input: player.inputs.stats(),
                     confirmed: s.room.tick,
@@ -216,9 +241,24 @@ impl<G: Multiplayer> Connection<G> {
         }
     }
     fn step(&mut self, host: &mut Host<G>) -> Result {
+        let result = self.advance(host);
+        #[cfg(feature = "voice")]
+        if result.is_err() || host.session.quit {
+            self.stop_voice();
+        }
+        result
+    }
+    fn advance(&mut self, host: &mut Host<G>) -> Result {
+        // Inputs, views and prediction read the same tables as the steps of the host.
+        #[cfg(feature = "mods")]
+        let _tables = host.session.base().tables();
         let session = &mut host.session;
         if let Some(fault) = &session.broken {
             return Err(fault.clone());
+        }
+        #[cfg(feature = "voice")]
+        if let Some(chat) = self.voice() {
+            chat.sample(&mut session.controls);
         }
         let actions = session.local_actions();
         session.state.game.local(&session.controls, &actions, self)?;
@@ -232,13 +272,22 @@ impl<G: Multiplayer> Connection<G> {
         }
     }
 }
+impl<G: Multiplayer> crate::run::LiveStep<G> for Connection<G> {
+    fn step(&mut self, host: &mut Host<G>) -> Result {
+        self.step(host)
+    }
+    #[cfg(feature = "voice")]
+    fn chat(&mut self) -> Option<&mut Chat> {
+        self.chat()
+    }
+}
 fn host_only() -> Fault {
     Fault::new("only the host manages membership").fix("ask the host to invite or remove a player")
 }
 
 /// A live player or an unattended authority. For a deterministic test use NetPlay.
 pub struct Room<G: Multiplayer> {
-    host: Host<G>,
+    pub(super) host: Host<G>,
     pub connection: Connection<G>,
 }
 impl<G: Multiplayer> Room<G> {
@@ -253,16 +302,63 @@ impl<G: Multiplayer> Room<G> {
         route: Route,
         play: bool,
     ) -> Result<Self> {
-        let identity::Setup { base, settings, content } = identity::open::<G>(folder.as_ref())?;
-        let session =
+        Self::host_for(
+            folder.as_ref(),
+            seed,
+            scene,
+            route,
+            play,
+            #[cfg(any(feature = "voice", feature = "mods"))]
+            None,
+        )
+    }
+    fn host_for(
+        folder: &std::path::Path,
+        seed: u64,
+        scene: Option<&str>,
+        route: Route,
+        play: bool,
+        #[cfg(any(feature = "voice", feature = "mods"))] player: Option<&std::path::Path>,
+    ) -> Result<Self> {
+        let identity::Setup { plain, modded, content } = identity::open::<G>(folder)?;
+        // Both sides describe the messages with the tables of the plain game.
+        #[cfg(feature = "mods")]
+        let _plain = agentengine_core::table::Scope::enter(None);
+        let base = modded.transpose()?.unwrap_or(plain);
+        let settings = identity::settings::<G>(&base);
+        let note = same_mods::for_host(&identity::mods(&base))?;
+        // Without the player nothing in the room can change what they have chosen.
+        let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
+        #[cfg(feature = "mods")]
+        {
+            session.mods.borrow_mut().shown = player.and_then(|file| file.parent()).map(Into::into);
+        }
+        if let Some(note) = &note {
+            session.note(note);
+        }
         let mut room = Authority::new(&session)?;
         if !play {
             room.dedicated();
         }
         let identity = identity::of(scene, &room.plan, content);
+        let server = Server::new(room);
+        #[cfg(not(feature = "voice"))]
         let node = Node::listen(route, identity)?;
-        let connection = Connection::new(node, Role::Host(Box::new(Server::new(room))));
+        #[cfg(feature = "voice")]
+        let (node, server) = if session.settings.voice.on {
+            let profile = play.then(|| profile::Profile::enter(G::NAME, folder, player)).transpose()?;
+            let node = Node::listen_voice(route, identity, profile.as_ref().map(|(_, seed)| *seed), play)?;
+            let switch = node.switch().ok_or_else(malformed)?;
+            let settings = &session.settings.voice;
+            let local = profile.map(|(profile, _)| Chat::new(HOST, settings, profile, switch.voice()));
+            let mut server = server;
+            server.voice = Some(Box::new(server::Hosting::new(switch, local, settings.line.is_some())));
+            (node, server)
+        } else {
+            (Node::listen(route, identity)?, server)
+        };
+        let connection = Connection::new(node, Role::Host(Box::new(server)), note);
         Ok(Self { host: Host::new(session), connection })
     }
     pub fn join(route: Route, pass: &Invitation) -> Result<Joining<G>> {
@@ -274,7 +370,7 @@ impl<G: Multiplayer> Room<G> {
         route: Route,
         pass: &Invitation,
     ) -> Result<Joining<G>> {
-        Joining::new(folder.as_ref(), scene, route, pass)
+        Joining::new(folder.as_ref(), scene, route, pass, None)
     }
     pub fn game(&self) -> &G {
         &self.host.session.state.game
@@ -312,8 +408,8 @@ impl<G: Multiplayer> Room<G> {
         self.show(&Args::default())
     }
     pub(super) fn show(self, args: &Args) -> Result<bool> {
-        let Self { host, mut connection } = self;
-        crate::run::play_window(host, args, Some(Box::new(move |host| connection.step(host))))
+        let Self { host, connection } = self;
+        crate::run::play_window(host, args, Some(Box::new(connection)))
     }
     /// Run at the simulation rate without a window, GPU or development socket. Stop when
     /// the callback returns false. It can also issue invitations and drain membership events.
@@ -384,6 +480,34 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(feature = "mods")]
+    #[test]
+    fn a_host_without_mods_has_the_plain_game_and_tells_a_guest_whose_mods_are_on() -> Result {
+        use crate::mods::{Choice, Selection};
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir_all(dir.path().join("mods/loud/tuning"))?;
+        std::fs::write(dir.path().join("mods/loud/mod.toml"), "name = 'loud'\nversion = '1.0.0'\ngame = 'line'")?;
+        std::fs::write(dir.path().join("mods/loud/tuning/points.toml"), "points = 9")?;
+        for names in [&["loud"][..], &[]] {
+            let menu = |names: &[&str]| {
+                let choices = Selection { active: names.iter().map(|name| Choice::files(*name)).collect() };
+                crate::Play::<Line>::with_mods(dir.path(), 1, None, &choices)
+            };
+            let _host = menu(&[])?;
+            let mut room = Room::<Line>::host_in(dir.path(), 7, None, Route::local(), true)?;
+            assert_eq!(menu(names)?.file_mods().len(), names.len());
+            let guest = crate::net::tests::live::pair(&mut room, dir.path())?;
+            let session = &guest.host.session;
+            assert!(session.base().library.texts("tuning")?.is_empty());
+            let log = session.log(Tick(0));
+            assert_eq!(log.iter().filter(|(_, line)| line.to_string().contains("stay outside")).count(), names.len());
+            assert_eq!(session.notice().is_some_and(|text| text.contains("stay outside")), !names.is_empty());
+            let next = Room::<Line>::host_in(dir.path(), 8, None, Route::local(), true)?;
+            assert_eq!(next.host.session.base().mod_names(), names, "a guest goes on with its own mods");
+        }
+        Ok(())
+    }
+
     #[test]
     fn a_room_without_assets_stays_empty_when_a_folder_appears() -> Result {
         let dir = tempfile::tempdir()?;
@@ -431,8 +555,21 @@ mod tests {
         assert!(room.receive(2, &[]).is_err());
         assert!(room.request(2, &[]).is_err());
         let view = room.outgoing(&session, 2, true)?;
-        let mut frame = baseline::encode(2, 1, session.seed, session.tick, view)?;
-        let open = |bytes: &[u8]| baseline::open(bytes, &room.plan, session.base(), None);
+        // Without a map and mods nothing but the flag of the changes stands before the packets.
+        let mut plain = Vec::new();
+        PeerId::write(&2, &mut plain)?;
+        1_u32.write(&mut plain)?;
+        session.seed.write(&mut plain)?;
+        session.tick.0.write(&mut plain)?;
+        u8::from(!view.reliable.is_empty()).write(&mut plain)?;
+        for packet in view.reliable.iter().chain(&view.datagrams) {
+            (packet.len() as u32).write(&mut plain)?;
+            plain.extend(packet);
+        }
+        let mut frame = baseline::encode(2, 1, session.seed, session.tick, &[], view)?;
+        assert_eq!(frame, plain);
+        let own = identity::Own { plain: session.base().clone(), modded: None, folder: dir.path().join("mods") };
+        let open = |bytes: &[u8]| baseline::open(bytes, &room.plan, &own, None);
         for n in 0..frame.len() {
             assert!(open(&frame[..n]).is_err());
         }

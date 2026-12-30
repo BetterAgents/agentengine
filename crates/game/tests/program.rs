@@ -324,6 +324,11 @@ fn arguments_decide_how_it_ends(root: &Path) {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--headless"));
     let output = game(root, &["--scene", "armd", "--headless"]).output().unwrap();
     assert!(String::from_utf8_lossy(&output.stderr).contains("`armed`"));
+    // `agentengine mod` asks so. The answer is what its reader has to do first.
+    let output = game(root, &["--mod", "{\"do\": \"list\"}"]).output().unwrap();
+    assert_eq!((output.status.code(), output.stdout.len()), (Some(1), 0));
+    let fix = if cfg!(feature = "mods") { "settings.mods.files = true" } else { "add \"mods\" to the features" };
+    assert!(String::from_utf8_lossy(&output.stderr).contains(fix));
 }
 
 fn a_test_sees_a_panic_of_the_game(_: &Path) {

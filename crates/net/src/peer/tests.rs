@@ -2,6 +2,12 @@ use super::*;
 use crate::{DATAGRAM, stream::FRAME};
 use tokio::time::timeout;
 
+#[cfg(feature = "voice")]
+mod relay;
+mod slow;
+#[cfg(feature = "voice")]
+mod thin;
+
 fn identity() -> Identity {
     Identity { game: [1; 32], protocol: 1, rate: 60, scene: [2; 32], schema: [3; 32], content: [4; 32], rules: [5; 32] }
 }
@@ -70,6 +76,42 @@ async fn two_workers_use_the_loopback_interface_and_notice_leaving() -> Result {
     Ok(())
 }
 
+/// The game of the guest stands still for longer than its queue lasts.
+#[tokio::test]
+async fn a_guest_with_a_full_queue_holds_the_host_back_and_still_gets_datagrams() -> Result {
+    let mut host = Node::listen(Route::local(), identity())?;
+    let pass = invite(&mut host).await?;
+    let mut guest = Node::join(Route::local(), identity(), &pass)?;
+    let mut server = until(|| host.poll()).await?;
+    let mut client = until(|| guest.poll()).await?;
+    // Too many bytes, and then too many frames.
+    for (count, size) in [(6, FRAME), (300, 1)] {
+        for n in 0..count {
+            until(|| {
+                let (bytes, frames) = server.queue();
+                Ok((bytes + size <= FRAME && frames < 16).then_some(()))
+            })
+            .await?;
+            server.control(vec![n as u8; size])?;
+        }
+        server.datagram(vec![9; 32])?;
+        assert_eq!(until(|| Ok(client.read_datagram())).await?, [9; 32]);
+        client.poll()?;
+        for n in 0..count {
+            assert_eq!(until(|| Ok(client.read_control())).await?, vec![n as u8; size]);
+        }
+    }
+    // The host does not wait for a guest.
+    for _ in 0..crate::stream::BACKLOG / FRAME + 1 {
+        until(|| Ok((client.queue().0 == 0).then_some(()))).await?;
+        client.control(vec![1; FRAME])?;
+    }
+    until(|| Ok(server.poll().err())).await?;
+    guest.shutdown();
+    host.shutdown();
+    Ok(())
+}
+
 #[tokio::test]
 async fn plain_rooms_keep_speech_out_of_the_game_even_in_a_voice_build() -> Result {
     let mut host = Node::listen(Route::local(), identity())?;
@@ -100,6 +142,43 @@ async fn plain_rooms_keep_speech_out_of_the_game_even_in_a_voice_build() -> Resu
     drop((client, server));
     guest.shutdown();
     host.shutdown();
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_full_send_queue_loses_its_front_and_the_pipe_tells_what_waits()
+-> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    // One runtime for both ends: QUIC sends nothing between two awaits.
+    let buffer = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(GAME_SEND).build();
+    let guest = Route::local().builder()?.bind().await?;
+    let host = Route::local().builder()?.transport_config(buffer).bind().await?;
+    let (outgoing, incoming) = timeout(HANDSHAKE, async {
+        tokio::join!(host.connect(guest.addr(), PROTOCOL), async { guest.accept().await.unwrap().await })
+    })
+    .await?;
+    let (conn, receiver) = (outgoing?, incoming?);
+    let (tx, rx) = conn.open_bi().await?;
+    let mut pipe = Pipe::open(conn, tx, rx, true, Chat::Off);
+    assert_eq!(pipe.waiting(), 0);
+    // Two samples of a view, a checkpoint and eight packets of roots.
+    let packet = |n: u8| vec![n; if n % 10 < 2 { 50 } else { DATAGRAM }];
+    for n in 10..20 {
+        pipe.datagram(packet(n))?;
+    }
+    assert_eq!(pipe.waiting(), 8100);
+    for n in 20..30 {
+        pipe.datagram(packet(n))?;
+    }
+    // The view and the checkpoint of the first one go before any of its roots.
+    let left: Vec<u8> = (13..30).collect();
+    assert_eq!(pipe.waiting(), left.iter().map(|&n| packet(n).len()).sum::<usize>());
+    for n in left {
+        assert_eq!(timeout(HANDSHAKE, receiver.read_datagram()).await??.as_ref(), packet(n));
+    }
+    assert_eq!(pipe.waiting(), 0);
+    drop(pipe);
+    guest.close().await;
+    host.close().await;
     Ok(())
 }
 
@@ -1145,12 +1224,12 @@ mod chat {
             let sent = conn.stats().frame_tx.datagram;
             pipe.datagram(first.clone())?;
             let accepted = (0..512).filter(|_| speech.send(&voice)).count();
-            let reserved = if capacity == 16_000 { 10 * (DATAGRAM + descriptor) } else { 16_000 };
+            let reserved = if capacity == 16_000 { 11 * (DATAGRAM + descriptor) } else { 16_000 };
             let expected = (capacity - first.len() - descriptor - reserved) / (voice.len() + descriptor);
             assert_eq!(accepted, expected);
             assert!(accepted > 0 && accepted < 512);
             let count = reserved / (DATAGRAM + descriptor);
-            assert!(count >= 10);
+            assert!(count >= 11);
             for _ in 0..count {
                 pipe.datagram(snapshot.clone())?;
             }
@@ -1163,6 +1242,7 @@ mod chat {
             assert_eq!(conn.stats().frame_tx.datagram, sent);
             let queued = empty - conn.datagram_send_buffer_space();
             assert_eq!(queued, first.len() + accepted * voice.len() + count * DATAGRAM + tail.len());
+            assert_eq!(pipe.waiting(), queued);
 
             // Resume the driver and check what really crossed the connection.
             let (mut starts, mut snapshots, mut tails) = (0, 0, 0);

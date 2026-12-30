@@ -150,13 +150,23 @@ impl Particles {
         for (name, picture) in textures::all() {
             particles.add_texture(gpu, name, &picture)?;
         }
+        particles.reset_effects()?;
+        Ok(particles)
+    }
+
+    /// Stop all emitters and restore the engine's definitions before loading
+    /// another set of files. Keep textures, meshes and prepared pipelines.
+    pub fn reset_effects(&mut self) -> Result<()> {
+        self.clear();
+        self.effects.clear();
         for (name, text) in library::FILES {
-            particles.read(name, &format!("{name}.toml"), text).map_err(|faults| {
+            self.read(name, &format!("{name}.toml"), text).map_err(|faults| {
                 faults.into_iter().next().unwrap_or_else(|| Fault::new("an effect of the engine is broken"))
             })?;
         }
-        Ok(particles)
+        Ok(())
     }
+
     /// Prepare the pipelines for scenes of a renderer with this number of samples for each pixel. Call it again for
     /// every other number that the player can choose.
     ///
@@ -172,8 +182,8 @@ impl Particles {
             light: env.range != agentengine_render::Range::Display,
             air: env.air.is_some(),
             smoke: env.cloud_shadows,
-            cover: env.cover.is_some(),
-            rooms: env.mirrors.as_ref().is_some_and(|m| !m.rooms.is_empty()),
+            cover: env.has_cover(),
+            rooms: env.reads_rooms(),
             motion: env.vectors.is_some() || env.temporal.is_some(),
         };
         self.scenes(gpu, renderer, samples, holds)

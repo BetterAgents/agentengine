@@ -3,6 +3,7 @@
 use crate::model::{Mesh, Model, Surface};
 use agentengine_core::{Fault, Result, Transform3D, Vec3};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 /// The bones that bend some meshes.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -209,6 +210,20 @@ impl Model {
         rows.iter().map(read).collect()
     }
 
+    /// As [`Self::influences`] with up to eight joints. Between equal weights the joint whose node comes first
+    /// stands first, so the copies of a vertex agree on it. Empty if no vertex of the model has more than four.
+    pub fn influences8(&self, surface: &Surface) -> Vec<([u16; 8], [f32; 8])> {
+        if !self.eight_joints {
+            return Vec::new();
+        }
+        let range = surface.first_vertex as usize..(surface.first_vertex + surface.vertices) as usize;
+        let read = |row: &[u8; 32]| {
+            let [joints, weights]: [[u16; 8]; 2] = bytemuck::pod_read_unaligned(row);
+            (joints, weights.map(|n| f32::from(n) / 65535.0))
+        };
+        self.influence8_data().as_chunks::<32>().0[range].iter().map(read).collect()
+    }
+
     /// The asset paths of all images that its materials use, sorted, each once.
     pub fn images(&self) -> Vec<&str> {
         let plain = self.materials.iter().flat_map(|m| m.image.iter().chain(m.normal_map.iter().map(|(path, _)| path)));
@@ -269,15 +284,15 @@ impl Model {
             let meshes =
                 skin.nodes.iter().filter_map(|node| self.meshes.get(self.nodes[*node as usize].mesh? as usize));
             for surface in meshes.flat_map(|mesh: &Mesh| &mesh.surfaces) {
-                if self
-                    .influences(surface)
-                    .iter()
-                    .any(|(joints, _)| joints.iter().any(|j| *j as usize >= skin.joints.len()))
+                let missing = |j: &u16| *j as usize >= skin.joints.len();
+                if self.influences(surface).iter().any(|(joints, _)| joints.iter().any(missing))
+                    || self.influences8(surface).iter().any(|(joints, _)| joints.iter().any(missing))
                 {
                     return bad(format!("a vertex names a joint that skin {} does not have", skin.name));
                 }
             }
         }
+        let targets = self.targets();
         for morph in &self.morphs {
             let Some(mesh) = self.meshes.get(morph.mesh as usize) else {
                 return bad("a morph target of a mesh that is not there".into());
@@ -298,8 +313,14 @@ impl Model {
                 let width = match channel.path {
                     Path::Rotation => 4,
                     Path::Translation | Path::Scale => 3,
-                    Path::Weights => self.targets_of(channel.node),
+                    Path::Weights => {
+                        let mesh = self.nodes.get(channel.node as usize).and_then(|node| node.mesh);
+                        mesh.and_then(|mesh| targets.get(&mesh)).map_or(0, |(_, count)| *count)
+                    }
                 };
+                if width == 0 {
+                    return bad(format!("animation {} moves morph targets that are not there", animation.name));
+                }
                 let width = width as u64 * if channel.interpolation == Interpolation::Cubic { 3 } else { 1 };
                 let ends = [
                     u64::from(channel.times) + u64::from(channel.count),
@@ -321,10 +342,15 @@ impl Model {
         Ok(())
     }
 
-    /// How many morph targets the mesh at a node has.
-    pub fn targets_of(&self, node: u32) -> usize {
-        let mesh = self.nodes.get(node as usize).and_then(|node| node.mesh);
-        mesh.and_then(|mesh| self.morph(mesh)).map_or(0, |morph| morph.names.len())
+    /// For each mesh with morph targets the first of them, counted over all of [`Self::morphs`], and how many it has.
+    pub fn targets(&self) -> HashMap<u32, (usize, usize)> {
+        let mut all = 0;
+        let mut targets = HashMap::new();
+        for morph in &self.morphs {
+            targets.entry(morph.mesh).or_insert((all, morph.names.len()));
+            all += morph.names.len();
+        }
+        targets
     }
 }
 

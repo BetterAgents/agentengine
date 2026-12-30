@@ -1,0 +1,201 @@
+//! What a mod asks for, what the player chose and what is actually mounted are three different things.
+use super::{bad, named, package};
+use agentengine_core::{Fault, Result, portable::mod_name};
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+pub(super) const MAX_MODS: usize = 256;
+const PREFERENCES: usize = 1 << 20;
+
+/// A mod's mod.toml. A declaration alone never activates anything.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    /// Portable installation name, also the name of the folder or the stem of the pack.
+    pub name: String,
+    /// Semantic version of the mod.
+    pub version: String,
+    /// Exact `Game::NAME`.
+    pub game: String,
+    /// Compatible game versions, for example `"1.4"` or `"=1.4.3"`.
+    #[serde(default)]
+    pub needs: Option<String>,
+    /// Other enabled mods that have to come first.
+    #[serde(default)]
+    pub after: Vec<String>,
+    /// The author's description.
+    #[serde(default)]
+    pub about: String,
+    /// As written by the author. This is no proof of identity.
+    #[serde(default)]
+    pub author: String,
+}
+
+/// One enabled mod.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    /// The installed name.
+    pub name: String,
+    /// Allow its file layer.
+    #[serde(default)]
+    pub files: bool,
+}
+
+impl Choice {
+    /// Enable its files.
+    pub fn files(name: impl Into<String>) -> Self {
+        Self { name: name.into(), files: true }
+    }
+}
+
+/// Local preferences, in the player's order. A missing file means nothing is enabled.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Selection {
+    /// Ties in `after` are resolved in this order, from lowest priority to highest.
+    pub active: Vec<Choice>,
+}
+
+/// The identity saved for a file layer. The digest covers its files and their interpretation.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    /// The mod name.
+    pub name: String,
+    /// The exact mod version.
+    pub version: String,
+    /// A lower-case BLAKE3 digest.
+    pub digest: String,
+}
+
+fn version(text: &str) -> Result<Version> {
+    if text.len() > 128 {
+        return Err(bad("a mod version exceeds 128 bytes"));
+    }
+    Version::parse(text).map_err(|_| bad(format!("invalid version `{text}`, expected major.minor.patch")))
+}
+
+impl Manifest {
+    /// Parse and check the declaration.
+    pub fn parse(text: &str) -> Result<Self> {
+        if text.len() > package::MANIFEST {
+            return Err(bad("mod.toml exceeds 64 KiB").at("mod.toml", 0));
+        }
+        let mut manifest: Self =
+            agentengine_core::table::parse("mod.toml", text).map_err(|mut errors| errors.swap_remove(0))?;
+        manifest.check().map_err(|f| f.at("mod.toml", 0))?;
+        for text in [&mut manifest.about, &mut manifest.author] {
+            *text = agentengine_assets::shown(text);
+        }
+        Ok(manifest)
+    }
+    fn check(&self) -> Result<()> {
+        mod_name(&self.name)?;
+        version(&self.version)?;
+        if self.game.is_empty() || self.game.len() > 256 || self.game.contains(agentengine_assets::hidden) {
+            return Err(bad("expected the exact game name in `game`"));
+        }
+        if let Some(needs) = &self.needs {
+            VersionReq::parse(needs).map_err(|_| bad(format!("invalid game version requirement `{needs}`")))?;
+        }
+        let mut names = BTreeSet::new();
+        for name in &self.after {
+            mod_name(name)?;
+            if name == &self.name || !names.insert(name.to_ascii_lowercase()) {
+                return Err(bad(format!("duplicate or circular `after` entry `{name}` in `{}`", self.name)));
+            }
+        }
+        if self.after.len() >= MAX_MODS {
+            return Err(bad("too many dependencies in `after`"));
+        }
+        Ok(())
+    }
+
+    /// Check compatibility against the version supplied by the game itself.
+    pub fn accepts(&self, game: &str, game_version: &str) -> Result<()> {
+        if self.game != game {
+            return Err(Fault::new(format!("mod `{}` is for `{}`, not `{game}`", self.name, self.game))
+                .fix("install the mod for this game or disable it"));
+        }
+        if let Some(needs) = &self.needs {
+            if game_version.is_empty() {
+                return Err(Fault::new(format!(
+                    "mod `{}` needs `{game}` {needs}, but the game declares no version",
+                    self.name
+                ))
+                .fix("set settings.mods.version in the game or disable this mod"));
+            }
+            let requirement =
+                VersionReq::parse(needs).map_err(|_| bad(format!("invalid `needs` requirement `{needs}`")))?;
+            if !requirement.matches(&version(game_version)?) {
+                return Err(Fault::new(format!("mod `{}` needs `{game}` {needs}, found {game_version}", self.name))
+                    .fix("install a compatible version or disable this mod"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Identity {
+    pub(super) fn check(&self) -> Result<()> {
+        mod_name(&self.name)?;
+        version(&self.version)?;
+        if self.digest.len() != 64 || !self.digest.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+            return Err(bad(format!("invalid file digest for `{}`", self.name)));
+        }
+        Ok(())
+    }
+}
+
+impl Selection {
+    /// The preferences beside one game's player profile. Different games never share them.
+    pub fn path(player: &Path, game: &str) -> PathBuf {
+        let id = blake3::hash(game.as_bytes()).to_hex();
+        player.join(format!("player.mods.{}.json", &id[..32]))
+    }
+
+    /// Read preferences without looking at any installed mod.
+    pub fn load(player: &Path, game: &str) -> Result<Self> {
+        let file = Self::path(player, game);
+        if !file.try_exists()? {
+            return Ok(Self::default());
+        }
+        let bytes = package::read_file(&file, PREFERENCES)?;
+        let selection: Self = serde_json::from_slice(&bytes).map_err(|e| {
+            bad(format!("invalid mod preferences: {e}")).at(file.display().to_string(), e.line() as u32)
+        })?;
+        selection.check().map_err(|f| named(f, &file))?;
+        Ok(selection)
+    }
+
+    /// Atomically replace local preferences. They take effect on the next start.
+    pub fn save(&self, player: &Path, game: &str) -> Result<()> {
+        self.check()?;
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| bad(e.to_string()))?;
+        if bytes.len() > PREFERENCES {
+            return Err(bad("mod preferences exceed 1 MiB"));
+        }
+        std::fs::create_dir_all(player)?;
+        package::publish(&Self::path(player, game), &bytes)
+    }
+
+    pub(super) fn check(&self) -> Result<()> {
+        if self.active.len() > MAX_MODS {
+            return Err(bad("enable at most 256 mods"));
+        }
+        let mut names = BTreeSet::new();
+        for choice in &self.active {
+            mod_name(&choice.name)?;
+            if !names.insert(choice.name.to_ascii_lowercase()) {
+                return Err(bad(format!("mod `{}` is enabled twice", choice.name)));
+            }
+            if !choice.files {
+                return Err(bad(format!("remove disabled mod `{}` from the active list", choice.name)));
+            }
+        }
+        Ok(())
+    }
+}

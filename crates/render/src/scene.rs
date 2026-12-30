@@ -1,6 +1,8 @@
 use crate::{LampShadow, Light, Material, Mesh, Pose};
 use agentengine_core::{Aabb, Color, Fault, Result, Transform3D};
 use std::{
+    collections::{HashMap, HashSet},
+    hash::{BuildHasherDefault, Hasher},
     ops::{Index, IndexMut},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -221,6 +223,27 @@ pub struct NodeId {
     index: usize,
     serial: u64,
 }
+/// Both numbers of a [`NodeId`] are counters of the scene, so one multiplication spreads them. A large map looks up every
+/// node a few times for a new list.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ById(u64);
+impl Hasher for ById {
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|&b| self.write_u64(b.into()));
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+pub(crate) type NodeMap<T> = HashMap<NodeId, T, BuildHasherDefault<ById>>;
+pub(crate) type NodeSet = HashSet<NodeId, BuildHasherDefault<ById>>;
+
 /// Nodes that enter and leave together. A place behind a door takes priority over open ground.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DrawCell {
@@ -265,6 +288,7 @@ struct Entry {
     id: NodeId,
     node: Node,
     reflected: bool,
+    probe_mover: bool,
     lamp_mask: Option<u32>,
     parent: Option<NodeId>,
     children: Vec<NodeId>,
@@ -276,7 +300,8 @@ pub struct Scene {
     free: Vec<usize>,
     roots: Vec<NodeId>,
     pub(crate) standby: Option<NodeId>,
-    cells: Option<std::collections::HashMap<NodeId, DrawCell>>,
+    cells: Option<NodeMap<DrawCell>>,
+    probe_owners: Option<NodeMap<NodeId>>,
     pub(crate) distant: Option<std::sync::Arc<[crate::DistantBlock]>>,
     pub(crate) rooms: Option<std::sync::Arc<Rooms>>,
     pub(crate) blockers: Option<std::sync::Arc<Blockers>>,
@@ -305,6 +330,7 @@ impl Scene {
         self.roots.clear();
         self.standby = None;
         self.cells = None;
+        self.probe_owners = None;
         self.distant = None;
         self.rooms = None;
         self.blockers = None;
@@ -336,6 +362,39 @@ impl Scene {
             self.revision += 1;
             e.revision = self.revision;
         }
+    }
+    /// Include this node on its probe layers only for live ray lighting.
+    /// It never enters a stored bake. Children keep their own choice.
+    pub fn set_probe_mover(&mut self, id: NodeId, moving: bool) {
+        if let Some(e) = self.nodes.get_mut(id.index).and_then(Option::as_mut)
+            && e.id == id
+            && e.probe_mover != moving
+        {
+            e.probe_mover = moving;
+            self.revision += 1;
+            e.revision = self.revision;
+        }
+    }
+    /// Whether this node is left out of the stored bake.
+    pub fn probe_mover(&self, id: NodeId) -> bool {
+        self.entry(id).is_some_and(|e| e.probe_mover)
+    }
+    /// Keep a probe-only copy with the camera node it represents during cell uploads.
+    /// A removed owner stays absent until its copy is removed or explicitly rebound.
+    pub fn set_probe_owner(&mut self, id: NodeId, owner: Option<NodeId>) {
+        if self.entry(id).is_none() || self.probe_owner(id) == owner {
+            return;
+        }
+        if let Some(owner) = owner {
+            self.probe_owners.get_or_insert_with(Default::default).insert(id, owner);
+        } else if let Some(owners) = &mut self.probe_owners {
+            owners.remove(&id);
+        }
+        self.revision += 1;
+    }
+    /// The camera node this probe-only copy follows, if any.
+    pub fn probe_owner(&self, id: NodeId) -> Option<NodeId> {
+        self.probe_owners.as_ref()?.get(&id).copied()
     }
     /// Which local lamps can light this surface, or which surfaces a lamp can light.
     /// The two masks must share a bit. None uses the node's visibility layers as before.
@@ -515,6 +574,7 @@ impl Scene {
             parent,
             node,
             reflected: true,
+            probe_mover: false,
             lamp_mask: None,
             children: Vec::new(),
         });
@@ -554,6 +614,9 @@ impl Scene {
         let mut todo = vec![id];
         while let Some(n) = todo.pop() {
             self.drop_cell(n);
+            if let Some(owners) = &mut self.probe_owners {
+                owners.remove(&n);
+            }
             if self.standby == Some(n) {
                 self.standby = None;
             }

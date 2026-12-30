@@ -316,6 +316,24 @@ fn walls_are_in_front_of_the_camera_and_never_around_it() {
     }
 }
 
+/// Without its physics a camera goes through walls, and nobody is told.
+#[test]
+fn the_camera_finds_a_physics_that_is_not_always_there() {
+    #[derive(Clone, Reflect)]
+    struct Maybe {
+        physics: Option<Physics>,
+    }
+    #[derive(Clone, Reflect)]
+    struct Boxed {
+        physics: Box<Physics>,
+    }
+    let is_found = |game: &dyn Reflect| super::follow::with_physics(game, |physics| physics.is_some());
+    assert!(
+        is_found(&Maybe { physics: Some(Physics::new()) }) && is_found(&Boxed { physics: Box::new(Physics::new()) })
+    );
+    assert!(!is_found(&Maybe { physics: None }));
+}
+
 /// Around the end of a wall in a narrow corridor, with a camera that turns along.
 #[test]
 fn it_foresees_the_end_of_a_wall() {

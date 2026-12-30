@@ -46,9 +46,9 @@ pipeline before the quiet turn, check that the count stays fixed during it and t
 
 ## The loop
 
-1. **Profile.** `--hot` looks at the main thread every fifth of a millisecond for two seconds. It tells which crates and
-   functions work, for whom, and with all that they call. `pace --grow` plays growing numbers of seven kinds of things,
-   and flags what grows faster than its count.
+1. **Profile.** `--hot` looks at the main thread, and in a window at those that share a large step, every fifth of a
+   millisecond for two seconds. It tells which crates and functions work, for whom, and with all that they call.
+   `pace --grow` plays growing numbers of seven kinds of things, and flags what grows faster than its count.
 2. **One hypothesis.** Write down what should get less, and by how much, before the code changes.
 3. **Variants.** If a number or one of several ways is to be found, do not build each:
 
@@ -94,6 +94,9 @@ clear win, because nobody has to be woken up. What the counts are good for is th
 | Instructions of all threads, a tick; all times | 10 % and much more: only a hint |
 
 - The column `noise` tells how far five starts of one program are apart. What is not clearly more says nothing.
+- The main thread does all steps of the physics alone, as in every game without a window. In a window several threads
+  share the large ones while that saves time. How often those look for work and wait for each other is another number
+  each time, so they are not counted.
 - Work that goes from the main thread to others makes its count smaller, and nothing has become cheaper. So look at the
   line of all threads too. `--grow` shows both, and says so where it happens.
 - Threads that wait for work turn around for a while before they sleep, and that is counted for all threads. How long
@@ -110,8 +113,12 @@ clear win, because nobody has to be woken up. What the counts are good for is th
 
 ## What `--hot` can see
 
-- Only the main thread. The report says for how much of the time it ran, waited (for another thread, the graphics card
-  or a lock), and had no processor because of others. The shares are of what it ran.
+- The main thread. In a window also those that share the large steps of the physics, while they have a part of one, and
+  as often as the window lets them: on a full computer it goes back to one thread. A line tells how
+  much of all shares is theirs. While they work the main thread waits. They run also when they wait for each other, and
+  that is told as its own function, such as `StageSync::sync`. No other threads.
+- The report says for how much of the time the main thread ran, waited (for another thread, the graphics card or a
+  lock), and had no processor because of others. The shares are of what ran.
 - Names always. A `file:line` stands beside all with `--release`, and with `--profile measure` only beside what is
   built together with the program.
 - The instructions of each tick or picture are all that it ran, about as many as `--count` tells. The looks see most of
@@ -174,7 +181,42 @@ A logged replay leaves the system pointer free while the recording supplies the 
 - Times are in nanoseconds. `since_first_ns` starts at zero. Skip the first `gap_ns` when counting gaps
   between calls to present. Inspect the long ones by tick. `acquire_ns` times the last request for a drawable
   surface. It can include waiting for the screen. `refresh_ns` is the reported refresh period or zero if unknown.
+- `missed` estimates how many refreshes passed without a new picture. It rounds each gap to whole periods and
+  subtracts one. It is empty for the first picture and where the period is unknown or has changed.
+- `fixed_ns` is the time of a fixed loop just before the picture, and `full_ns` that of the same loop at full speed.
+  `full_ns / fixed_ns` tells how fast the thread ran. The loop is not in `cpu_ns`.
+- `cpu_ns` is the sum of `stream_ns`, `lists_ns`, `materials_ns`, `upload_ns`, `record_ns`,
+  `submit_ns` and `rest_ns`. `lists_changed` is 1 for a picture that rebuilt its draw lists. Its cell can have arrived
+  on an earlier tick.
 
 This measures when the application hands over a picture. The compositor, the GPU and the panel can keep
 working after that. The log has no measurement of when a pixel lights up. Writing one line per picture also
 costs time. Use a local file, keep a run without logging for comparison and use `passes` to investigate GPU work.
+
+## What takes time when a part of a map arrives?
+
+The step can install the ground of a cell some pictures before the renderer has its meshes. So look at two things: the
+steps in which cells changed, and the pictures that rebuilt their draw lists. The example `world_walk` makes a map of
+its own and reports both. Play the same commands as exact pictures and in a window:
+
+```sh
+agentengine turn -- cargo build --release -p agentengine-game --example world_walk
+walk=target/release/examples/world_walk
+agentengine turn --quiet --strict --for 2m -- "$walk" plain --map --rooms --hz 60 --every 1 --ticks 2450 --write exact.json
+agentengine turn --quiet --for 2m -- "$walk" plain --map --rooms --window --frame-log walk.csv --ticks 2450 --write live.json
+```
+
+For the town take `town` in place of `plain` and add `--hall pieces --scan pieces`. Each run needs new file names. On a
+Mac the window makes the compositor work, which `--strict` would count as work of others.
+
+- `step_cells` are the steps with a cell that arrived or left. For the slowest ones on the whole route leave out
+  `--hz` and `--ticks` and take `--every 60`. The walk then runs as fast as it can. The processor is faster and the
+  workers have less time, so do not compare it with a run at 60 Hz.
+- `cpu_lists_changed` are the pictures that rebuilt lists. If a change makes them fewer, compare the same ticks too: maybe
+  only the cheap ones are gone.
+- `work` is the longer of the processor and the card for each exact picture, because the two overlap. A window does not
+  wait for the card. It can draw a tick twice or leave one out.
+
+`--against exact.json` compares a second run with the first. It refuses another route, final state, size of the window or
+refresh rate, and a processor whose speed differs by more than 15%. The `hash` of an exact run and one in a window is
+the same. [A report](benchmarks/2026-12-28-walk-frame-times.md) has the numbers of one Mac.

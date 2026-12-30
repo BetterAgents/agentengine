@@ -1,0 +1,26 @@
+[package]
+name = "agentengine-shared"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The whole engine as one shared library, for builds while developing"
+
+[lints]
+workspace = true
+
+# Without tests of its own, `cargo test --workspace` never links it.
+[lib]
+crate-type = ["dylib"]
+test = false
+doctest = false
+
+[dependencies]
+agentengine-reflect-derive.workspace = true
+
+# Elsewhere this crate is empty: Windows cannot export so many names, and nobody has measured what Linux would gain.
+[target.'cfg(target_os = "macos")'.dependencies]
+# Without features: the game chooses them for the one build of this crate that both use.
+agentengine-game.workspace = true

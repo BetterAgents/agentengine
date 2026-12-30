@@ -25,6 +25,16 @@ pub fn key(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     expand_key(&input).unwrap_or_else(Error::into_compile_error).into()
 }
 
+/// A number that no other compilation gets, for `agentengine-shared`. Only a macro runs at each of them.
+#[doc(hidden)]
+#[proc_macro]
+pub fn nonce(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    // The clock of a Mac counts microseconds, and two builds can go on at the same time.
+    let time = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_nanos());
+    let nonce = proc_macro::Literal::u128_suffixed(time << 32 | u128::from(std::process::id()));
+    proc_macro::TokenTree::from(nonce).into()
+}
+
 /// The crate as the caller can reach it: directly, or through `agentengine` or `agentengine-game`.
 fn root() -> TokenStream {
     let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
@@ -247,6 +257,11 @@ impl Shape {
             quote!(visit(#root::Part { key: #key, item: #held, saved: #saved });)
         });
         quote!(let strict = false; #whole #(#parts)*)
+    }
+
+    fn visit_mut(&self, root: &TokenStream) -> TokenStream {
+        let held = self.seen().map(|field| &field.held);
+        quote!(#(#root::Reflect::visit_mut(#held, visit);)*)
     }
 
     fn group(&self, root: &TokenStream) -> TokenStream {
@@ -531,7 +546,9 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         quote!(Self::from_value(&#root::Value::Null, &mut #root::Reader::quiet(strict)))
     };
     let copy = shape.copy(root, &quote!(Self));
+    let visit = shape.visit_mut(root);
     let common = quote! {
+        fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn ::core::any::Any)) { #of_self #visit }
         #[allow(unused_variables)]
         fn set_at(&mut self, path: &[&str], value: &#root::Value, reader: &mut #root::Reader) { #set }
         fn from_value(value: &#root::Value, reader: &mut #root::Reader) -> Option<Self> { #read }
@@ -602,8 +619,8 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
 }
 
 fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, whole: bool) -> Result<TokenStream> {
-    let mut parts = [const { Vec::<TokenStream>::new() }; 8];
-    let [each, kinds, names, sets, reads, shapes, numbers, copies] = &mut parts;
+    let mut parts = [const { Vec::<TokenStream>::new() }; 9];
+    let [each, kinds, names, sets, reads, shapes, numbers, copies, visits] = &mut parts;
     let (mut keys, mut old_names) = (Vec::new(), Vec::new());
     // Variants share them: a field of the same name means the same.
     let mut roles = [Vec::new(), Vec::new()];
@@ -643,6 +660,8 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
                 return;
             }));
         }
+        let fields = shape.visit_mut(root);
+        visits.push(quote!(Self::#name #braces => { #fields },));
         let copy = shape.copy(root, &quote!(Self::#name));
         copies.push(quote!(Self::#name #braces => #copy,));
         let read = shape.read(root, &format!("{title}::{name}"), &quote!(Self::#name));
@@ -685,6 +704,9 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
         }
         fn each_part(&self, visit: &mut dyn FnMut(#root::Part<'_>)) {
             match self { #(#each)* #[allow(unreachable_patterns)] _ => {} }
+        }
+        fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn ::core::any::Any)) {
+            match self { #(#visits)* #[allow(unreachable_patterns)] _ => {} }
         }
         fn set_at(&mut self, path: &[&str], value: &#root::Value, reader: &mut #root::Reader) {
             let named = path.is_empty() && value.is_string();

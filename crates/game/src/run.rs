@@ -11,7 +11,7 @@ use crate::host::Host;
 use crate::picture::{Pixels, Shot};
 use crate::player::{self, Player};
 use crate::proof::Proof;
-use crate::recording::{again, play, same_scenes, was_won};
+use crate::recording::{again, missing_mods, play, recorded_reason, same_scenes, was_won};
 use crate::rumble::Shaker;
 use crate::saves::{Saves, shared};
 use crate::session::Session;
@@ -77,7 +77,9 @@ pub(crate) fn program<G: Game>(
         Err(fault) => {
             eprintln!("{fault}");
             #[cfg(all(feature = "packaged", any(windows, target_os = "macos")))]
-            agentengine_platform::error_dialog(G::NAME, &fault.to_string());
+            if args.mods.is_none() {
+                agentengine_platform::error_dialog(G::NAME, &fault.to_string());
+            }
             std::process::exit(1);
         }
     }
@@ -133,6 +135,36 @@ fn start<G: Game>(
         println!("{}", crate::cook_motions(&args.folder(), name)?);
         return Ok(true);
     }
+    #[cfg(all(feature = "voice", not(feature = "packaged")))]
+    if let Some(options) = &args.voice {
+        println!("{}", crate::net::voice::trial::run(options)?);
+        return Ok(true);
+    }
+    #[cfg(all(not(feature = "voice"), not(feature = "packaged")))]
+    if args.voice.is_some() {
+        return Err(
+            Fault::new("this game has no voice").fix("add \"voice\" to the features of agentengine-game in Cargo.toml")
+        );
+    }
+    #[cfg(feature = "mods")]
+    if let Some(asked) = &args.mods {
+        // Of the installed game it is the folder of the player, and of this one that of a window of `cargo run`.
+        let home = || match cfg!(feature = "packaged") {
+            true => GameFolders { name: G::NAME, old: None }.place(),
+            false => Ok(Some(args.folder().join(".x/saves"))),
+        };
+        println!("{}", crate::mods::told::<G>(asked, &args.folder(), home)?);
+        return Ok(true);
+    }
+    #[cfg(not(feature = "mods"))]
+    if args.mods.is_some() {
+        let fix = if cfg!(feature = "packaged") {
+            "only whoever makes the game can allow them"
+        } else {
+            "add \"mods\" to the features of agentengine-game in Cargo.toml, and allow them as docs/Mods.md says"
+        };
+        return Err(Fault::new("this game takes no mods").fix(fix));
+    }
     #[cfg(not(feature = "packaged"))]
     if let Some(out) = &args.export {
         println!("{}", crate::export::export::<G>(&args.folder(), &std::path::absolute(out)?)?);
@@ -145,16 +177,10 @@ fn start<G: Game>(
         return Ok(answer["fault"].is_null());
     }
     let replay = args.replay.as_deref().map(read_replay).transpose()?;
-    if let (Some(replay), Some(out)) = (&replay, &args.again) {
-        let answer = again::<G>(replay, &args.folder(), out);
-        println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
-        return Ok(answer.is_ok());
-    }
     if let Some(replay) = &replay
-        && !args.hold
-        && !args.window
+        && (args.again.is_some() || !args.hold && !args.window)
     {
-        return verify::<G>(replay, &args.folder());
+        return fast_replay::<G>(replay, args);
     }
     let root = args.root.as_ref().map(std::path::absolute).transpose()?;
     // Players have their own folder, and nobody else may write into it.
@@ -170,6 +196,13 @@ fn start<G: Game>(
     let mut session = guard(|| Session::<G>::begin(args.seed, args.scene.as_deref(), args.folder(), player))
         .map_err(|fault| Fault { cause: format!("{} in `Game::new`", fault.cause), ..fault })??;
     (session.files.prepare, session.files.made) = (prepare, made);
+    #[cfg(not(feature = "packaged"))]
+    if let Some(at) = args.echo_at {
+        println!("{}", crate::sound::echo::measure(&mut session, at, args.bake.as_deref(), args.ticks)?);
+        return Ok(true);
+    }
+    #[cfg(feature = "mods")]
+    session.tell_unused_mods();
     session.talk();
     if let Some(root) = root {
         session.write_to(root);
@@ -211,16 +244,55 @@ const SINCE: &str = "two runs are the same here, so the game, its files or the e
                      it was made on another computer. Only what is different at each start of the program would not show, \
                      such as the environment";
 
+/// Only an explicit profile can opt a recording into installed layers.
+fn replay_base<G: Game>(args: &Args) -> Result<Base> {
+    let folder = args.folder();
+    #[cfg(feature = "mods")]
+    if let Some(profile) = &args.player {
+        let _stock = agentengine_core::table::Scope::enter(None);
+        let settings = Settings::of::<G>();
+        if settings.mods.files
+            && let Some(home) = std::path::absolute(profile)?.parent()
+        {
+            let choices = crate::mods::Selection::load(home, G::NAME)?;
+            if !choices.active.is_empty() {
+                return Session::<G>::selected_files(&folder, Some(home), &choices, &settings).map(|(base, _, _)| base);
+            }
+        }
+    }
+    let base = Base::open::<G>(&folder)?;
+    Files::new(&folder, &Settings::of::<G>().tables).read(true);
+    Ok(base)
+}
+
 /// Play a recording as fast as possible and compare. One line of JSON tells the result.
-fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
-    let base = Base::open::<G>(folder)?;
-    // As at any other start.
-    Files::new(folder, &Settings::of::<G>().tables).read(true);
+pub(crate) fn fast_replay<G: Game>(replay: &Replay, args: &Args) -> Result<bool> {
+    let loaded = replay_base::<G>(args);
+    #[cfg(feature = "mods")]
+    let _selected =
+        loaded.as_ref().ok().filter(|base| base.layers.is_some()).map(|base| (base.for_replay(), base.tables()));
+    if let Some(out) = &args.again {
+        let answer = loaded.and_then(|base| {
+            let missing = missing_mods(replay, &base);
+            let mut answer = again::<G>(replay, base, out)?;
+            if !missing.is_empty() {
+                answer["without_mods"] = json!(missing);
+            }
+            Ok(answer)
+        });
+        println!("{}", answer.as_ref().map_or_else(|fault| json!({"fault": fault.to_string()}), Value::clone));
+        return Ok(answer.is_ok());
+    }
+    let base = loaded?;
     let began = Instant::now();
     let (played, course) = play::<G>(replay);
     let seconds = began.elapsed().as_secs_f64();
     let ticks = replay.until.0 - replay.from.0;
     let mut out = json!({"game": G::NAME, "ticks": ticks, "from": replay.from.0, "until": replay.until.0});
+    let missing = missing_mods(replay, &base);
+    if !missing.is_empty() {
+        out["without_mods"] = json!(missing);
+    }
     let mut ok = match played {
         Err(fault) => {
             out["fault"] = fault.to_string().into();
@@ -263,6 +335,9 @@ fn verify<G: Game>(replay: &Replay, folder: &Path) -> Result<bool> {
             }
         },
     };
+    if !ok && let Some(own) = recorded_reason(replay, &base) {
+        out["fix"] = format!("{}: {}", own.cause, own.fix).into();
+    }
     course.tell(&mut out);
     if was_won(replay) {
         out["was_won"] = true.into();
@@ -358,7 +433,7 @@ mod socket {
                 continue;
             }
             let now = Instant::now();
-            let speed = speed * pace(&host.session.state.game);
+            let speed = speed * pace(&host.session);
             for _ in 0..clock.advance((now - last).mul_f64(speed)).steps {
                 host.step();
             }
@@ -486,8 +561,10 @@ mod no_socket {
 use no_socket::{Socket, headless};
 
 /// How fast the game lets its time go. It never stands still, or no step could start it again.
-fn pace(game: &impl Game) -> f64 {
-    let speed = game.speed();
+fn pace<G: Game>(session: &Session<G>) -> f64 {
+    #[cfg(feature = "mods")]
+    let _tables = session.base().tables();
+    let speed = session.state.game.speed();
     if speed.is_finite() { speed.clamp(0.01, 10.) } else { 1. }
 }
 
@@ -495,10 +572,24 @@ fn window<G: Game>(host: Host<G>, args: &Args) -> Result<bool> {
     play_window(host, args, None)
 }
 
-type LiveStep<G> = Box<dyn FnMut(&mut Host<G>) -> Result>;
+/// Online drivers also see physical window events between ticks. A timed
+/// playback supplies only a step and can never request a microphone.
+pub(crate) trait LiveStep<G: Game> {
+    fn step(&mut self, host: &mut Host<G>) -> Result;
+    #[cfg(all(feature = "voice", feature = "p2p"))]
+    fn chat(&mut self) -> Option<&mut crate::net::Chat> {
+        None
+    }
+}
+
+impl<G: Game, F: FnMut(&mut Host<G>) -> Result> LiveStep<G> for F {
+    fn step(&mut self, host: &mut Host<G>) -> Result {
+        self(host)
+    }
+}
 
 /// A live room supplies the tick and keeps exclusive control of the simulation.
-pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<LiveStep<G>>) -> Result<bool> {
+pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Box<dyn LiveStep<G>>>) -> Result<bool> {
     if live.is_some()
         && (args.hold || args.speed != 1. || args.proof.is_some() || args.state.is_some() || args.replay.is_some())
     {
@@ -541,6 +632,7 @@ pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Live
         failed: false,
     };
     screen.host.session.smooth = true;
+    screen.host.session.threads = Some(crate::threads::Threads::new());
     // A tick comes with every picture, and an agent waits longer than one.
     screen.host.session.files.pause = Duration::from_millis(25);
     if let Some(ticks) = screen.end {
@@ -593,7 +685,7 @@ impl Output {
 /// very next picture.
 struct Screen<G: Game> {
     socket: Option<Socket>,
-    live: Option<LiveStep<G>>,
+    live: Option<Box<dyn LiveStep<G>>>,
     speaker: Option<Speaker>,
     shaker: Shaker,
     host: Host<G>,
@@ -702,8 +794,20 @@ impl<G: Game> Screen<G> {
         }
         let event = &event;
         self.host.session.controls.notice(event);
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
+            && chat.answer(event)
+        {
+            return;
+        }
         // The panel for whoever makes the game comes first, then the interface. What the window is like concerns all.
         let used = (self.live.is_none() && self.host.panel_window(event)) || self.host.menu.window(event);
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
+            && chat.event(event, used)
+        {
+            return;
+        }
         if used && !matches!(event, Input::Focus(_) | Input::Resize { .. } | Input::Quit) {
             return;
         }
@@ -775,10 +879,18 @@ impl<G: Game> Screen<G> {
             let size = self.host.size;
             if let Err(fault) = self.host.describe_ui(size, false) {
                 self.host.session.fault(&fault);
-                self.host.session.broken = Some(fault);
+                self.host.session.break_off(fault);
             }
         }
+        #[cfg(feature = "mods")]
+        let tick = self.host.session.tick;
         self.advance(held, elapsed)?;
+        #[cfg(feature = "mods")]
+        {
+            let session = &mut self.host.session;
+            let stepped = session.tick != tick;
+            session.pictured(elapsed.as_secs_f64(), stepped);
+        }
         if std::mem::take(&mut self.host.session.played)
             && let Some(socket) = &mut self.socket
         {
@@ -796,7 +908,13 @@ impl<G: Game> Screen<G> {
         if ends {
             return Ok(false);
         }
-        let mouse = if held || session.broken.is_some() { Mouse::Visible } else { session.state.game.mouse() };
+        let mouse = if held || session.broken.is_some() {
+            Mouse::Visible
+        } else {
+            #[cfg(feature = "mods")]
+            let _tables = session.base().tables();
+            session.state.game.mouse()
+        };
         let mouse = self.host.panel.mouse(mouse);
         self.host.session.controls.capture(mouse == Mouse::Captured);
         let menu = if self.host.panel.is_used() { &mut self.host.panel.menu } else { &mut self.host.menu };
@@ -825,6 +943,18 @@ impl<G: Game> Screen<G> {
         self.host.session.gamepad = crate::Gamepad::of(desktop.gamepad);
         self.rumble(held, elapsed, desktop);
         self.present(held, &desktop.window)?;
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        {
+            let chat = self.live.as_mut().and_then(|live| live.chat());
+            if let Some(chat) = chat {
+                chat.poll(|| self.speaker.as_mut().map(Speaker::tap));
+                if let Some(speaker) = &mut self.speaker {
+                    speaker.voices(Some(chat.voices()));
+                }
+            } else if let Some(speaker) = &mut self.speaker {
+                speaker.voices(None);
+            }
+        }
         if let Some(speaker) = &mut self.speaker {
             let session = &self.host.session;
             let wanted = session.preferences();
@@ -849,26 +979,31 @@ impl<G: Game> Screen<G> {
     fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
         let host = &mut self.host;
         let waits = host.session.settings.pauses && !host.session.controls.focused();
+        // What spoken lines keep time with.
+        let mut lines = 1.;
         if let Some(live) = &mut self.live {
             for _ in 0..self.clock.advance(elapsed).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
                 }
-                live(host)?;
+                live.step(host)?;
             }
         } else if self.proof.is_some() {
+            lines = 0.;
             // The same picture all the time, whenever somebody looks.
             while self.end.is_some_and(|end| host.session.tick.0 < end) && host.session.broken.is_none() {
                 host.step();
             }
         } else if held || waits {
             // This time is not caught up, and the picture is the last tick and not one between two.
+            lines = 0.;
             self.clock = Clock::default();
             if std::mem::take(&mut self.once) {
                 host.step();
             }
         } else {
-            let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session.state.game);
+            let speed = self.speed * if self.slow { 0.25 } else { 1. } * pace(&host.session);
+            lines = speed as f32;
             for _ in 0..self.clock.advance(elapsed.mul_f64(speed)).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
@@ -877,10 +1012,17 @@ impl<G: Game> Screen<G> {
             }
         }
         let session = &mut self.host.session;
+        if let Some(motion) = session.now.motion.as_deref() {
+            // A hold can present many pictures without a tick. Only the
+            // ordinary clock pauses for a hold or loss of focus.
+            let paused = self.live.is_none() && self.proof.is_none() && (held || waits);
+            motion.hold(session.broken.is_some() || paused);
+        }
         let library = &self.host.composer.library;
         let (mut sounds, stingers) = (std::mem::take(&mut session.sounds), std::mem::take(&mut session.stingers));
         sounds.extend(self.host.menu.sounds.drain(..).map(|sound| Cue::plain(sound, library)));
         if let Some(speaker) = &mut self.speaker {
+            speaker.pace(if session.broken.is_some() { 0. } else { lines });
             session.heard_from(self.host.ear, |around| speaker.play(sounds, around, library));
             speaker.music(session.now.tune.as_ref(), stingers, library);
         }
@@ -903,15 +1045,12 @@ impl<G: Game> Screen<G> {
             shot.overlays.extend(session.settings.overlays.iter().cloned());
         }
         let speed = self.speed * if self.slow { 0.25 } else { 1. };
-        match &session.broken {
-            Some(fault) if cfg!(feature = "packaged") => {
-                shot.notice = format!("Something went wrong, and the game cannot go on.\n\n{}", fault.cause);
-            }
-            Some(fault) => shot.notice = fault.to_string(),
-            None if held => shot.caption = format!("held at tick {} (F9 goes on, F10 one tick)", session.tick.0),
-            None if speed != 1. => shot.caption = format!("speed {speed}"),
-            None => {}
+        if held && session.broken.is_none() {
+            shot.caption = format!("held at tick {} (F9 goes on, F10 one tick)", session.tick.0);
+        } else if speed != 1. && session.broken.is_none() {
+            shot.caption = format!("speed {speed}");
         }
+        shot.notice = session.notice().unwrap_or_default();
         shot
     }
 
@@ -924,6 +1063,17 @@ impl<G: Game> Screen<G> {
         }
         let next = output.next.take();
         let mut shot = self.shot(held);
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        let question = self
+            .live
+            .as_mut()
+            .and_then(|live| live.chat())
+            .and_then(|chat| chat.notice())
+            .filter(|_| next.is_some() && shot.notice.is_empty());
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if let Some(notice) = question {
+            shot.notice = notice.to_owned();
+        }
         shot.size = size;
         let mut timing = None;
         let shown = if next.is_none() {
@@ -939,10 +1089,7 @@ impl<G: Game> Screen<G> {
         let shown = match shown {
             Ok(shown) => shown,
             Err(fault) => {
-                // The state can still be looked at with overlays, or be repaired.
-                self.host.session.motion_history.missed();
-                self.host.session.once(&fault);
-                self.host.session.broken.get_or_insert(fault);
+                self.host.session.has_no_picture(fault);
                 return Ok(());
             }
         };
@@ -964,6 +1111,12 @@ impl<G: Game> Screen<G> {
             self.host.session.motion_history.presented();
         } else {
             self.host.session.motion_history.missed();
+        }
+        #[cfg(all(feature = "voice", feature = "p2p"))]
+        if question.is_some()
+            && let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
+        {
+            chat.presented();
         }
         if let (Some(log), Some(cpu)) = (&mut self.frame_log, timing) {
             log.presented(

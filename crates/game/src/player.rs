@@ -155,7 +155,7 @@ pub(crate) const FILE: &str = "player.profile.json";
 const PAUSE: Duration = Duration::from_secs(1);
 
 /// The profile, and where it lies.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Player {
     pub profile: Profile,
     /// Without one everything is forgotten at the end: a new player, for tests and agents.

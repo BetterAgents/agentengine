@@ -427,7 +427,7 @@ fn checked(name: &str, args: &Value) -> Result<()> {
     }
     if name == "check" {
         if given(&args["route"]) {
-            clash("route", &["look", "critic", "types", "model", "script"])?;
+            clash("route", &["look", "critic", "types", "model", "graph", "script"])?;
             if args["compare_art"] == true && !given(&args["against"]) {
                 return Err(Problem::usage("`compare_art` needs `against`").fix("give an earlier route directory"));
             }
@@ -438,9 +438,9 @@ fn checked(name: &str, args: &Value) -> Result<()> {
         }
     }
     if name == "check" && args["look"] == true {
-        clash("look", &["types", "model"])?;
+        clash("look", &["types", "model", "graph"])?;
     } else if name == "check" && args["critic"] == true {
-        clash("critic", &["types", "model"])?;
+        clash("critic", &["types", "model", "graph"])?;
     } else if name == "check" && given(&args["script"]) {
         return Err(Problem::usage("`script` is only for `critic` and `look`")
             .fix("set one of them too, or use the tool `play`"));
@@ -630,7 +630,8 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
         }
         "check" => {
             words.extend((args["types"] == true).then(|| "--types".into()));
-            words.extend(text("model").into_iter().flat_map(|file| ["--model".into(), Word::from(file.as_str())]));
+            option(&mut words, "--model", text("model"));
+            option(&mut words, "--graph", text("graph"));
             "check".into()
         }
         "test" if text("net").is_some() || text("net_replay").is_some() => {
@@ -867,6 +868,7 @@ fn tools(commands: &str) -> Value {
         })),
         tool("check", "Find all mistakes at once: compiler errors and warnings, and scene and data files. With `critic` also what players would criticise. The running game is not touched.".into(), true, &[], json!({
             "types": flag("Only compile and parse, without starting the game"),
+            "graph": text("With `model`: also the limbs with which it falls, with the limits from the clips of this animation graph"),
             "model": text("Instead: what a .glb file is like, also before it is in the game: size, front, origin, triangles, draws, pictures, mistakes with fixes"),
             "critic": flag("Instead: play the game in copies and judge it: placeholders, texts that cannot be read, silent actions, stiff figures, dead keys, menus, speed. With places, fixes and a picture"),
             "look": flag("Instead: measure light, colors and how the player stands out against assets/lookdev.toml, and tell what to change"),
@@ -948,8 +950,8 @@ mod tests {
         bad("game", json!({"action": "run", "style": "naturalistic"}), ["`style`", "`new`"]);
         bad("kits", json!({"add": ["knight"], "words": "sword"}), ["`add`", "`words`"]);
         bad("kits", json!({"update": true, "add": ["knight"]}), ["`update`", "`add`"]);
-        for key in ["look", "critic", "types", "model", "script"] {
-            let value = if matches!(key, "model" | "script") { json!("x") } else { json!(true) };
+        for key in ["look", "critic", "types", "model", "graph", "script"] {
+            let value = if matches!(key, "model" | "graph" | "script") { json!("x") } else { json!(true) };
             bad("check", json!({"route": "path", key: value}), ["`route`", key]);
         }
         bad("check", json!({"against": "earlier"}), ["`against`", "`route`"]);
@@ -1038,6 +1040,9 @@ mod tests {
         let art = json!({"route":"walk", "against":"old", "compare_art":true, "strict":true});
         checked("check", &art).unwrap();
         assert_eq!(line("check", art), "critic|--route|walk|--against|old|--compare-art|--check");
+        let args = json!({"model": "a b.glb", "graph": "walk"});
+        checked("check", &args).unwrap();
+        assert_eq!(line("check", args), "check|--model|a b.glb|--graph|walk");
         let args = json!({"action":"new","name":"coast","style":"naturalistic","quality":"high"});
         checked("game", &args).unwrap();
         assert_eq!(line("game", args), "new|coast|--style|naturalistic|--quality|high");

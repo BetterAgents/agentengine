@@ -13,7 +13,8 @@ use wgpu::naga::{
 /// not if all pipelines agree by chance: a graphics compiler can round the last bit of a color in another way as soon as
 /// code goes that never ran. So the text of a shader must not depend on what else is loaded, and what surfaces had before
 /// these parts stays as it was.
-const PARTS: [&str; 8] = ["AIR", "COVER", "POLISH", "PROBES", "ROOMS", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
+const PARTS: [&str; 9] =
+    ["AIR", "COVER", "POLISH", "PROBES", "ROOMS", "ROOMS_COME", "SCENE_LIGHT", "SMOKE", "SURFACE_PASS"];
 
 struct Known<'a> {
     overrides: HashMap<Handle<Override>, f64>,
@@ -248,10 +249,11 @@ mod tests {
                 let flags = [("SMOKE", f64::from(smoke)), ("COVER", f64::from(cover))];
                 let left = settled(&whole, &[&flags]);
                 let [functions, globals] = names(&left);
-                assert_eq!(functions.contains(&"sun_through"), smoke || cover);
                 assert_eq!(functions.contains(&"smoke_through"), smoke);
                 assert_eq!(functions.contains(&"cover_through"), cover);
+                assert_eq!(functions.contains(&"cloud_noise"), cover);
                 assert_eq!(globals.contains(&"sun_smoke"), smoke);
+                assert_eq!(globals.contains(&"cover_tile"), cover);
                 assert!(!globals.contains(&"MIRROR_LEFT"));
             }
         }

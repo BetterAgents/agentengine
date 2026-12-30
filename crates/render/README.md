@@ -23,7 +23,7 @@ fn tile(scene: &mut Scene, parent: NodeId, mesh: Mesh) -> Result<NodeId> {
 | Node3D | `let id = scene.add(Node::default())`, `scene.child(id, node)?` |
 | MeshInstance3D | `scene.add(mesh)`, with `Mesh::single(surface)?` or `Mesh::new(surfaces)?` |
 | MultiMeshInstance3D | `scene.add(MultiMesh::new(mesh, instances))`, visible count is `Option<usize>` |
-| ShaderMaterial | `params!`, `Material::new(p)`, `set(p)?` or `edit(closure)?` |
+| ShaderMaterial | `params!`, `Material::new(p)`, `set(p)?` or `edit(closure)?`. With a surface `Function`: `set_functions`, `Material::with_function` |
 | material_override | `scene[id].material_override = Some(m)`, then surface overrides, then mesh materials |
 | next_pass | `m.next_pass = Some(next.into())` |
 | render_priority | `m.priority` and `scene[id].priority` |
@@ -48,11 +48,11 @@ Replace an image with a new texture to change its pixels. This costs a full uplo
 `Assembly` holds up to 200,000 parts. `set(i, Some(part))?` replaces or
 appends at len, `set(i, None)?` leaves a vacant slot. Reuse vacant slots.
 
-`View` uses vertical FOV in degrees or orthographic height in metres, a
-world-space camera Pose and an Environment with sky, fog, ambient, sun,
-optional shadows, fill and lens. +Z points to the sun. Use Light nodes for omni
-and spot lights, and `Node::casts` for their shadows. [Lamps](Lamps.md) says how
-many a picture can have. The default target is the window. [Pixel motion](Motion.md) follows each view.
+`View` uses vertical FOV in degrees or orthographic height in metres, a world-space camera Pose and an Environment
+with sky, fog, ambient, sun, optional shadows, fill and lens. +Z points to the sun. `Shadows::error` allows simpler
+meshes in the sun's maps, and never finer ones than the camera's. Use Light nodes for omni and spot lights, and
+`Node::casts` for their shadows. [Lamps](Lamps.md) says how many a picture can have. The default target is the window.
+[Pixel motion](Motion.md) follows each view.
 
 ## Places
 
@@ -70,8 +70,8 @@ sky, shadow, screen, post, compute and canvas. Optional space-separated
 directives are listed below. Unknown or repeated keys fail loading.
 
 - `blend=none|mix|add`, `cull=none|back|front`, `depth=write|read|none|prepass`
-- `shadow=own|shared`, `reads=scene`, `size=half`, `early=half`, `black=name,name`
-- `vertex=skip`, `lighting=unshaded`, `fog=off`, `shadows=off`,
+- `shadow=own|shared`, `reads=scene|depth`, `size=half`, `covers=picture`, `early=half`, `black=name,name`
+- [`levels=name,name`](Bloom.md#glow), `vertex=skip`, `lighting=unshaded`, `fog=off`, `shadows=off`,
   `diffuse=burley|lambert|lambert_wrap`, `specular=schlick_ggx|off`
 
 [Godot render modes](RenderModes.md) lists what they replace. Write the vertex and lighting
@@ -95,5 +95,5 @@ Pass position, normal, UV and a flat part id between shader stages. Read everyth
 fragment shader. Measure again after adding interpolated values. See [assembly passes](Instances.md).
 Run `cargo test -p agentengine-render` or just `cargo test -p agentengine-render --test scene` without a graphics card.
 
-See [Drawing](Drawing.md) for Renderer, targets, views, reflections and readback, [Models and figures](Figures.md), [Edges](Edges.md),
-[Tone](Tone.md) for light above white, [Bloom](Bloom.md), [Focus](Focus.md), [Air](Air.md), [Probes](Probes.md).
+See [Drawing](Drawing.md) for Renderer, targets, views, reflections and readback, [Models and figures](Figures.md), [Edges](Edges.md) and enlargement,
+[Tone](Tone.md) for light above white, [Bloom](Bloom.md), [Focus](Focus.md) and motion blur, [Air](Air.md), [Clouds](Cover.md), [Probes](Probes.md) and their rays.

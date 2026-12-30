@@ -1,17 +1,25 @@
 //! States that choose frames of a set of movements.
 pub mod cook;
+mod cuts;
+mod lack;
+mod search;
+mod speeds;
+mod why;
 
-use crate::animator::{Passed, Told};
-use crate::clip::Travel;
-use crate::machine::Machine;
-use crate::{Clip, Graph, Library, Overlay, Parameter, Playing, Pose, Rig, State};
+#[cfg(test)]
+mod tests;
+
+pub(crate) use cuts::{base, first, left, step};
+pub use lack::Lack;
+pub use why::{Choice, Verdict, Why};
+pub(crate) use why::{leads, overlay, planted};
+
+use crate::{Clip, Graph, Library, Rig, State, mannequin, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
-use agentengine_core::{Fault, Vec3};
-use agentengine_reflect::Reflect;
-use agentengine_world::World;
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use agentengine_core::{Fault, Result, Vec3};
+use agentengine_reflect::{Reflect, closest};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// What moves the figure over the ground in a matching state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
@@ -25,7 +33,9 @@ pub enum Lead {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
 pub struct Cut {
     pub clip: u16,
+    /// Second of the chosen frame. The oldest of two or three keeps its final sample instead.
     pub time: f64,
+    /// Age of the fading difference in seconds. The playhead is in `Playing::time`.
     pub since: f64,
 }
 
@@ -45,21 +55,14 @@ pub struct Motions {
 
 pub use agentengine_assets::motion::Frame;
 
-/// Where a figure wants to go, with places and headings a third of a second apart.
+/// Where a figure wants to go, relative to where it is and faces now. Forward is -Z.
+/// Speeds are in metres per second and headings in radians, positive to the left.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Wish {
     pub speed: Vec3,
     pub heading: f64,
+    /// Explicit offsets and headings after 1/3, 2/3 and 1 second, in place of the spring.
     pub path: Option<[(Vec3, f64); 3]>,
-}
-
-/// Why a frame won. Costs are for the feet, hips, path and heading, in that order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Why {
-    pub frame: u32,
-    pub parts: [i64; 4],
-    pub others: Vec<(u32, [i64; 4])>,
-    pub stayed: bool,
 }
 
 impl Library {
@@ -80,40 +83,82 @@ impl Library {
     }
 }
 
-/// Kept with the state, so choosing and sampling a frame need no lookup by name.
+/// A graph keeps the search index shared. Only clips that need other bones get new keys.
 #[derive(Debug)]
 pub(crate) struct Matched {
-    pub name: String,
     pub lead: Lead,
     pub motions: Option<Arc<Motions>>,
+    /// Only where the game leads.
+    speeds: Option<speeds::Speeds>,
+    /// Forward, back, left and right in metres per second: what a recording keeps up for a second, and from which wish on
+    /// a figure that stands sets off. The second takes long and is only for who asks for less.
+    fastest: [f64; 4],
+    slowest: OnceLock<[Option<f32>; 4]>,
+    clips: Vec<cuts::Sequence>,
+    problem: String,
+    speed: f64,
+    once: bool,
+    limp: Option<f64>,
+    pace: Vec<String>,
 }
 
-pub(crate) fn compile(library: &Library, _name: &str, state: &State, _: &Rig, _: &mut Problems) -> Matched {
-    Matched { name: state.r#match.clone(), lead: state.lead, motions: library.motions.get(&state.r#match).cloned() }
+pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, problems: &mut Problems) -> Matched {
+    let set = &state.r#match;
+    let motions = library.motions.get(set).cloned();
+    if let (Some(data), Some(at)) = (&motions, state.limp)
+        && let Some(clip) = data.clips.iter().find(|clip| !(0. ..=clip.length).contains(&(at as f32)))
+    {
+        problems.at(
+            format!("states.{name}.limp"),
+            format!("the handover at {at} s is outside `{}` in `{set}`", clip.name),
+            format!("give a time from 0 to {} seconds", clip.length),
+        );
+    }
+    let prepare = || -> Result<Vec<cuts::Sequence>> {
+        let Some(data) = &motions else {
+            let advice = closest(set, library.motions.keys().map(String::as_str));
+            let fix = if advice.is_empty() { format!("cook it with `agentengine motions {set}`") } else { advice };
+            return Err(Fault::new(format!("there is no motion set `{set}`")).fix(fix));
+        };
+        if data.features.len() != data.frames.len() || !data.frames.iter().any(|frame| !frame.last) {
+            return Err(Fault::new(format!("motion set `{set}` has no usable search table"))
+                .fix(format!("include a clip longer than 32 frames and run `agentengine motions {set}`")));
+        }
+        static SOURCE: LazyLock<Rig> = LazyLock::new(|| Rig::of(mannequin()));
+        let clips = if SOURCE.skeleton == rig.skeleton {
+            data.clips.clone()
+        } else {
+            let source = Rig { clips: data.clips.clone(), ..SOURCE.clone() };
+            retarget::clips(&source, rig)?.into_iter().map(Arc::new).collect()
+        };
+        cuts::sequences(set, data, clips)
+    };
+    let (clips, problem) = match prepare() {
+        Ok(clips) => (clips, String::new()),
+        Err(fault) => {
+            problems.at(format!("states.{name}.match"), &fault.cause, &fault.fix);
+            (Vec::new(), fault.to_string())
+        }
+    };
+    let playable = motions.as_deref().filter(|_| problem.is_empty());
+    Matched {
+        lead: state.lead,
+        speeds: playable.filter(|_| state.lead == Lead::Game).map(speeds::Speeds::of),
+        fastest: playable.map_or([0.; 4], Motions::fastest),
+        slowest: OnceLock::new(),
+        motions,
+        clips,
+        problem,
+        speed: state.speed,
+        once: state.once,
+        limp: state.limp.filter(|_| state.layer.is_empty()),
+        pace: state.pace.0.clone(),
+    }
 }
-
-pub(crate) fn step(
-    _: &Machine,
-    Matched { name: _name, lead: _lead, motions: _motions }: &Matched,
-    _: &mut Playing,
-    _: &BTreeMap<String, Parameter>,
-    Passed { entity: _entity, tick: _tick, .. }: Passed,
-    _: Option<&mut Told>,
-    _: &mut Travel,
-) {
-}
-
-pub(crate) fn left(_: &Matched, _: &Playing) -> f64 {
-    f64::INFINITY
-}
-
-pub(crate) fn base(_: &Machine, _: &Matched, _: &Playing, _: &mut Pose) {}
 
 pub(crate) fn tell(_: &Model, _: &Rig, _: Option<&Graph>) -> Vec<String> {
     Vec::new()
 }
-
-pub(crate) fn overlay(_: &World, _: &Library, _: &mut Overlay) {}
 
 pub(crate) fn check(_: &State, _: &Rig) -> Vec<Fault> {
     Vec::new()

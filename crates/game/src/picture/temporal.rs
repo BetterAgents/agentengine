@@ -55,7 +55,7 @@ impl Upscaling {
                     .fix("Set sky.render_height above zero and below the shot height, or increase --size beyond the chosen render height"));
             }
             let requested = match picture.upscale {
-                Upscale::Off => Upscale::Auto,
+                Upscale::Off => Upscale::Fsr,
                 other => other,
             };
             return Ok(requested.temporal(size));
@@ -127,7 +127,6 @@ fn name(method: Method) -> &'static str {
     match method {
         Method::Fsr => "fsr",
         Method::MetalFx => "metalfx",
-        Method::Dlss => "dlss",
     }
 }
 
@@ -145,7 +144,8 @@ pub(super) fn label(report: Option<UpscaleReport>) -> String {
 }
 
 pub(super) fn cost(report: Option<UpscaleReport>, timings: &[(String, Duration)]) -> Option<(UpscaleReport, Duration)> {
-    let report = report?;
+    // MetalFX draws outside the passes that are timed. A part of its cost would mislead.
+    let report = report.filter(|r| r.used != Some(Method::MetalFx))?;
     let mut passes = timings
         .iter()
         .filter(|(pass, _)| pass.starts_with("FSR ") || pass == "temporal resolve")

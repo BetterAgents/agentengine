@@ -1,6 +1,13 @@
 //! Limbs that follow a figure or take over from its clips.
 mod fall;
+mod floor;
+mod guest;
 mod plan;
+mod rise;
+mod tell;
+
+#[doc(hidden)]
+pub use rise::{Fallen, RiseFrame};
 
 use crate::library::Own;
 use crate::machine::Machine;
@@ -51,7 +58,8 @@ pub struct Doll {
     pub since: u32,
     pub quiet: u32,
     pub grips: Vec<f32>,
-    /// Differences from the pose of the clip, for getting up.
+    /// Differences from the pose of the clip, for getting up. On a guest that is shown the fall of
+    /// its host, the rotations of the limbs in the world, in plan order.
     pub kept: Vec<[f32; 4]>,
     pub hips: Vec3,
     pub clip: String,
@@ -71,6 +79,9 @@ pub struct Doll {
     /// A physics event waiting for the animator to clear the preceding tick.
     #[reflect(added, memory)]
     pub notice: String,
+    /// Only on such a guest: where each limb after the first sits on its parent, in the frame of the parent.
+    #[reflect(skip)]
+    pub anchors: Vec<Vec3>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
@@ -79,7 +90,6 @@ pub enum DollPhase {
     Held,
     Falling,
     Lying,
-    Gathering,
     Rising,
 }
 
@@ -99,6 +109,8 @@ pub struct DollPlan {
     /// Pairs of limbs that do not collide.
     pub apart: Vec<(u16, u16)>,
     pub notes: Vec<String>,
+    /// What the ground holds up while the figure stands up again. It is worked out on installation too.
+    pub skin: Skin,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -155,6 +167,9 @@ impl Library {
             id.word((u64::from(a) << 16) | u64::from(b));
         }
         plan.id = id.finish().max(1);
+        if let Some((rig, hips)) = rig.zip(plan.limbs.first()) {
+            plan.skin = Skin::new(rig, hips.bone);
+        }
         self.dolls.entry(model.into()).or_default().insert(graph.into(), plan);
         self
     }
@@ -199,7 +214,7 @@ pub struct DollStart {
 impl Doll {
     /// The limbs now control the whole figure, including its feet.
     pub fn physical(&self) -> bool {
-        !self.limbs.is_empty() && matches!(self.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering)
+        !self.limbs.is_empty() && matches!(self.phase, DollPhase::Falling | DollPhase::Lying)
     }
 
     /// A replaced graph or a streamed-out body must not move a different bone.
@@ -214,8 +229,13 @@ impl Doll {
     }
 }
 
+/// Whether the clip that it stands up with has not ended yet.
+pub(crate) fn rises(world: &World, entity: Entity) -> bool {
+    world.get::<Doll>(entity).is_some_and(|doll| doll.phase == DollPhase::Rising)
+}
+
 pub(crate) fn on_ground(world: &World, entity: Entity) -> bool {
-    world.get::<Doll>(entity).is_some_and(Doll::physical)
+    world.get::<Doll>(entity).is_some_and(|doll| doll.sampled() || doll.physical())
 }
 
 pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
@@ -223,24 +243,29 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
         return;
     }
     let (world, entity) = (own.above.world, own.above.entity);
-    let Some(doll) = world.get::<Doll>(entity).filter(|doll| doll.physical()) else {
+    let Some(doll) = world.get::<Doll>(entity) else {
         return;
     };
     let Some(animator) = world.get::<crate::Animator>(entity) else {
         return;
     };
     if let Some(plan) = own.library.doll_plan(&animator.model, &animator.graph)
-        && doll.intact(world, entity, plan)
+        && plan.id == doll.plan
     {
-        fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
+        if doll.sampled() {
+            guest::apply(&machine.rig.skeleton, own, pose, doll, plan);
+        } else if !doll.physical() {
+            rise::apply(&machine.rig.skeleton, plan, doll, animator, pose, |alone| machine.body_pose(alone, own));
+        } else if doll.intact(world, entity, plan) {
+            fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
+        }
     }
 }
 
-pub(crate) fn tell(_: &Model, _: &Rig, _: Option<&Graph>) -> Vec<String> {
-    Vec::new()
-}
-
-pub(crate) fn overlay(_: &World, _: &Library, _: &mut Overlay) {}
+pub use floor::Skin;
+pub use plan::MAX_LIMBS;
+pub use tell::overlay_with;
+pub(crate) use tell::{overlay, tell};
 
 pub(crate) fn check(rules: &Rules, rig: &Rig) -> Vec<Fault> {
     let mut faults = Vec::new();

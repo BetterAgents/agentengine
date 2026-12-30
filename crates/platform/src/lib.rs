@@ -80,7 +80,7 @@ pub use counters::{Counting, all_instructions, allocations, can_test, instructio
 pub use keys::*;
 pub use profile::*;
 #[cfg(feature = "counters")]
-pub use samples::{Own, Sample, Samples, Switch, sample};
+pub use samples::{Helper, Origin, Own, Sample, Samples, Switch, sample};
 
 #[cfg(target_os = "macos")]
 mod macos;

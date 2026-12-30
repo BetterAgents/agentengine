@@ -4,7 +4,7 @@ use agentengine_reflect::json;
 
 const SKY: &str = r#"
 [entities.sky]
-sky = { mood = "day", render_height = 90, upscale = "auto" }
+sky = { mood = "day", render_height = 90, upscale = "fsr" }
 "#;
 
 #[test]
@@ -31,19 +31,21 @@ fn a_window_can_grow_and_shrink_without_compiling_the_map_again() -> Result {
 #[test]
 fn a_method_that_is_not_there_gives_the_window_its_samples_back() -> Result {
     let root = files();
-    write(root.path(), "scenes/base.toml", &format!("{BASE}{SKY}"));
+    // More than four times as large is too much where MetalFX runs, and elsewhere it is not there.
+    let sky = SKY.replace("render_height = 90", "render_height = 40");
+    write(root.path(), "scenes/base.toml", &format!("{BASE}{sky}"));
     let mut host = Host::new(Session::<Walk>::new(7, None, root.path().to_owned())?);
-    host.session.player.profile.preferences.upscale = Some(Upscale::Dlss);
+    host.session.player.profile.preferences.upscale = Some(Upscale::Metalfx);
     let shot = Shot::new([320, 180]);
     host.show(&shot)?;
     let drawn = host.painter()?.drawn();
-    assert_eq!((&drawn["upscale"]["requested"], &drawn["upscale"]["used"]), (&json!("dlss"), &json!("spatial")));
+    assert_eq!((&drawn["upscale"]["requested"], &drawn["upscale"]["used"]), (&json!("metalfx"), &json!("spatial")));
     let made = host.painter()?.gpu.pipelines_made();
     for _ in 0..2 {
         host.show(&shot)?;
         let painter = host.painter()?;
         assert!(painter.drawn().get("upscale").is_none());
-        assert_eq!(painter.drawn()["scene_size"], json!([160, 90]));
+        assert_eq!(painter.drawn()["scene_size"], json!([71, 40]));
         assert!(painter.take_upscale_warning().is_none());
         assert_eq!(painter.gpu.pipelines_made(), made);
     }

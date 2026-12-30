@@ -2,6 +2,7 @@
 //! belong to the view, just like the rest of a picture waiting for submission.
 mod mesh;
 mod paint;
+pub(super) mod probes;
 mod scene;
 mod select;
 mod show;
@@ -63,6 +64,8 @@ pub(super) struct Source<'a> {
     pub materials: &'a Materials,
     /// Distance selection in scene axes relative to batch.origin.
     pub eye: [f64; 3],
+    /// Match the material transfer of the drawn probe baker.
+    pub probes: bool,
     pub overlay: Option<(&'a View, [u32; 2])>,
 }
 
@@ -102,14 +105,26 @@ impl Cache {
         result
     }
 
+    #[cfg(test)]
+    pub fn meshes(&self) -> usize {
+        self.meshes.len()
+    }
+
     pub fn collect(&mut self) {
         self.meshes.retain(|_, geometry| Arc::strong_count(&geometry.shape) > 1);
     }
 }
 
+/// The most copies that one ray scene holds on this device.
+pub(super) fn most_copies(gpu: &Gpu) -> usize {
+    select::MAX.min(gpu.device.limits().max_tlas_instance_count as usize)
+}
+
 #[derive(PartialEq)]
 struct Placement {
     mesh: usize,
+    // Its first material row.
+    row: u32,
     transform: [f32; 12],
     mask: u8,
 }
@@ -196,6 +211,7 @@ impl ScenePass {
                 batch: &self.batch,
                 materials: &self.materials,
                 eye: camera.pose.origin,
+                probes: false,
                 overlay: cache.show.then_some((&camera, size)),
             };
             cache.trace(gpu, graph, source, previous, &mut report)

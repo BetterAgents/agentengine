@@ -1,5 +1,5 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
-use super::{Air, MirrorRoom, Sky, Upscale};
+use super::{Air, MirrorRoom, Sky};
 use crate::{Finish, Material, library::Library};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
@@ -11,30 +11,21 @@ pub(crate) trait Pending {
 
 impl Pending for Sky {
     fn pending(&self, mut tell: impl FnMut(&'static str)) {
-        if self.cover.is_some() {
-            tell("sky.cover");
-        }
         if let Some(rays) = self.rays {
             if rays.mirrors {
                 tell("sky.rays.mirrors");
-            }
-            if rays.probes {
-                tell("sky.rays.probes");
             }
             if rays.sun {
                 tell("sky.rays.sun");
             }
         }
-        if matches!(self.upscale, Upscale::Metalfx | Upscale::Dlss) {
-            tell("sky.upscale");
-        }
     }
 }
 
 fn fault(field: &str) -> Fault {
-    if field == "sky.upscale" {
-        return Fault::new("`sky.upscale` is not built yet for that native method")
-            .fix("Choose fsr or auto with render_height below the window height, or choose off");
+    if field == "sky.rays.sun" {
+        return Fault::new(format!("`{field}` was tried and put aside, because shadow maps are faster and cleaner"))
+            .fix(format!("leave out `{field}`, `shadows = true` in the sky is enough"));
     }
     Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
@@ -53,6 +44,9 @@ pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {
 
 /// `materials` are given when one of them may have changed.
 pub(crate) fn check(world: &World, sky: &Sky, materials: Option<&Library>, faults: &mut Vec<Fault>) {
+    if let Some(cover) = sky.cover {
+        faults.extend(cover.check().err());
+    }
     sky.pending(|field| faults.push(fault(field)));
     if !sky.air.is_some_and(|air| air.shadows) {
         for (entity, _) in world.all::<Air>().filter(|(_, air)| air.shadow > 0.) {

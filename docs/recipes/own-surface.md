@@ -1,0 +1,66 @@
+# How do I write my own surface, such as lava or a force field?
+
+<!-- world: space -->
+<!-- words: custom shader, shader, ShaderMaterial, Shader Graph, ShaderLab, surface shader, spatial shader, fragment, WGSL, GLSL, HLSL, procedural texture, noise, lava, force field, hologram, snow, stripes, animated texture, uniform -->
+
+Write one function in `shaders/lava.wgsl` and name it in a material. It gets the point of the surface and gives back a
+color, metal, light and a normal. The engine does the rest: lamps, shadows, fog, mirrors.
+
+```text
+# In `shaders/lava.wgsl`:
+//! numbers heat=1 size=0.7
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    // The noise repeats after 256 cells of `size` metres, and what is finer than a pixel fades to its mean.
+    let high = hills3(at.place / at.my.size + vec3f(0.0, at.time * 0.15, 0.0), 256);
+    let seen = saturate(1.5 - 2.0 * at.pixel / at.my.size);
+    let crack = 1.0 - smoothstep(0.38, 0.6, mix(0.5, high, seen));
+    look.color = at.color * (1.0 - crack);
+    look.roughness = mix(0.95, 0.4, crack);
+    // The cracks are about half of it, so the mean stays that of the material.
+    look.light = at.light * 2.0 * crack * at.my.heat;
+    return look;
+}
+```
+
+```toml
+[entities.lava]
+at = [-16, 0.05, 0]
+mesh.box.size = [8, 0.1, 8]
+material = { shader = "lava", numbers = { heat = 1.5 }, color = "#3a2420", emission = "#ff5a14", energy = 2 }
+
+[entities.rock]
+at = [-16, 0.9, -1]
+mesh.ball.radius = 1
+material = { shader = "lava", numbers = { heat = 0.3, size = 0.4 }, color = "#4a3a34", emission = "#ff5a14", energy = 2 }
+
+[entities.lava_view]
+at = [-16, 3, 6]
+transform.rotation = [-24, 0, 0]
+camera = { fov = 52, priority = -1 }
+```
+
+```sh
+agentengine run "step 2; expect world/lava/material/numbers/heat == 1.5; shot --view lava_view"
+```
+
+`Point` has `place` (metres in the world), `own` (metres along the thing, for what moves), `uv`, `normal`, `eye`,
+`color`, `metallic`, `roughness`, `light`, `pixel` (metres that a pixel covers), `my` (your numbers) and `time`. The
+first line names up to four numbers with their usual values. Change one in play as often as you like.
+
+- `agentengine check` tells every mistake with its line. After an edit `reload` shows it, and a mistake keeps the
+  last good picture.
+- Loops, bindings and derivatives are not there. A function may take 512 operations, about a millisecond on a whole
+  picture. `hills3` takes 191 and `hills2` 102. `+` or `max` counts 1, also for a `vec3f`. For one number `exp` counts
+  1, `pow` 2, `sin` 8, `acos` and a `/` or `%` of whole numbers 16, and for a `vec3f` three times that.
+- Read a table that never changes from a `const` outside of the function. An array in a variable counts at least four
+  times its length.
+- A file has at most 64 KiB, 256 functions, constants, structs and aliases, and 4096 numbers in its tables. The length of
+  an array is a number, or a `const` that is one.
+- A game has room for 16 functions with its mods. Each one is compiled while the game loads, so use numbers instead of a
+  second file.
+- A mod brings one in its own `shaders`, see [Mods.md](../Mods.md#surfaces).
+- It is for solid things. Glass, `cut`, `wet`, `weather`, `sway` and the like beside `shader` are a mistake.
+- Give the material the `color` and `emission` that the surface has on the whole. Ray probes, `blocks_light`, the far
+  tiles of a map and a thing that fades before the camera show those, and not the function.
+- A `Flash` comes in `at.color` and `at.light`. Whoever ignores both does not flash.

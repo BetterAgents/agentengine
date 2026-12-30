@@ -12,6 +12,14 @@ clips_from = "animations/person.glb"          # Or several. Each is read once, w
 
 - The bones belong together by their names (`upperarm.l` is `UpperArm_L`), and proportions may differ. Figures with the
   same bones share one copy of the keys. A clip of the model itself wins over one of a file with the same name.
+- Who lies, sits or kneels in a clip does so on the floor, whatever the length of the legs. For that each figure keeps
+  its own height of the hips, worked out from its skin when it is loaded. In the air, on a wall and on a chair the hips
+  keep the height of the clip. A fast roll can still sink in or hover, and tails, cloaks and held things may sink in.
+  So does an arm that is longer than that of the file and goes through the floor for a moment.
+- A clip with a word in its name that starts with `swim`, `float` or `dive` has no floor and is played as it is.
+  `[clips.drown]` with `floor = false` says so of another one, and `[clips.dive_roll]` with `floor = true` gives a floor to
+  one that lands. `agentengine check --model hero.glb --graph fighter` names those without a floor, and why.
+- A model that is only a part of a body, such as the arms of a first person view, is not brought to the floor.
 - If fewer than the most important bones fit, a fault names the file, the line and the bones that are missing.
 - [tidy](Tidy.md) makes such files. A changed file counts while the game runs.
 
@@ -50,6 +58,16 @@ How far low feet slide, in millimetres for each metre of the way, in 12 directio
 | 0.5 m/s | 75 to 630 | 0 to 19 |
 | half a turn on the spot in a second, in all | 1170 mm | 151 mm |
 | start, 1.5 m/s for a second, stop, in all | 295 mm | 45 mm |
+
+These numbers count toes that are less than 12 mm above their place at rest. **A figure that is dragged along in its idle
+gets 0 there**, because its feet hang in the air. So the example now counts the feet that stand and have their sole on the
+ground, and says beside it how much of the time a sole is there, how far one goes into the ground, and the old number.
+Both counts for the graph `adventurer` of the [kit](../../kits), which has a clip for each direction, 0.5 to 4.5 m/s:
+
+| | clips alone | with `feet.stay` |
+|---|---|---|
+| feet that stand with their sole on the ground | 12 to 1086 | 0 to 6 |
+| low toes, as above, the worst direction of each speed | 23 to 806 | 6 to 21 |
 
 ### On four legs
 
@@ -103,6 +121,81 @@ other.play_once_on("arms", "block", 0.1); // A layer of the graph, or the name o
 - `animator.pause`, `flinch` and `play` do nothing to somebody who is `down`.
 - `step.movement(&world, hero, "hurt_hard")` of `agentengine-game` is `None` if a figure has no such state or clip, and
   else tells its layer, length and windows. `step.bone(&world, hero, "hand.r")` is where a bone is.
+
+## Arms that twist and models with many joints
+
+```toml
+# assets/animations/fighter.toml
+[figure]
+twist = true                                  # Extra joints for arms and legs that twist.
+```
+
+`agentengine check --model hero.glb --graph fighter` says what a model needs. It names the limbs that get thin in a clip,
+how much of the width is left with and without `twist`, and how far a vertex moves because it keeps only four joints.
+With `--graph` it also looks at the clips of `clips_from`. After a `reload`, or when a file has changed, all figures
+start still: one picture has no motion blur for them.
+
+| In `[figure]` | Take it for |
+|---|---|
+| nothing | Nearly every model. Artists see a linear blend while they paint the weights, so it stays the best for those |
+| `twist = true` | First for a wrist, a forearm, an upper arm or a thigh that gets thin. An elbow stays as it is |
+| `skin = "mixed"` | A neck, a spine or a tail that gets thin. Dual quaternions along a bone, linear where bones branch |
+| `skin = "dual"` | The same everywhere. It bulges and stretches more where bones branch |
+| `joints = 8` | A model with more than four joints for a vertex, if `check --model` says that the others move it far |
+
+`twist` puts three joints along each upper arm, forearm, thigh and shin when it draws. They take a quarter, half and
+three quarters of the twist of the next bone. If a wrist has a hand below it, or a roll bone stands between, they take
+their parts of the twist of the last one, and the bone between turns with it. At 170 degrees an arm whose hand is painted
+near the wrist keeps 93 % of its width, and 9 % without. If the weight of the hand fades along the whole forearm it is
+less: 78 % at 150 degrees, and 26 % without. In the clips of `kits` the left forearm of the knight keeps 93 % in
+`rifle_shoot`, and 42 % without. The bones need their usual names, such as `forearm.l` and `hand.l`. It has a price:
+
+- A pose does not say how often a hand went around. So past 180 degrees the extra joints jump to the other side in one
+  picture. `check --model` names each clip that goes there or almost, such as `wave` of the mannequin and
+  `skeleton_wake` in `kits`, whose left foot turns that far.
+- A foot whose weight goes far up the shin keeps less: the shin of the knight has 47 % in `skeleton_wake`, and 1 %
+  without.
+- Where a wrist and its hand share no vertex, as in `skeleton` and `skeleton-mage`, a turn of the hand alone costs no
+  width without `twist`, and with it 79 % is left at 150 degrees. In their clips the forearms still gain.
+- A stiff plate that belongs to the skin, such as a bracer on a forearm, twists with it. As a mesh of its own that hangs
+  on the bone it stays stiff.
+- It goes only with a linear skin and four joints. A graph with both is a fault that says what to remove.
+
+`mixed` has a price too: a bend gets rounder and larger than with linear, so an elbow or a knee can stand out like a
+ball. The engine chooses the share for each vertex itself, and it cannot be set for one joint. A model painted for
+linear gets worse with it: in 1,639 poses of the knight in `kits`, 0.007 % of its edges are stretched to more than twice
+their length with linear, 0.035 % with mixed and 0.077 % with dual.
+
+A map prepares what all graphs in `assets/animations` ask for, so a figure of a later cell compiles nothing. To bend
+200 knights on the card of an Apple M5 Pro takes 0.22 ms linear, 0.28 ms mixed or dual, and with eight joints 0.25 ms
+linear and 0.56 ms dual. `twist` draws with eight joints, linear. `dual` also takes time of the processor for its bounds,
+more than `mixed`, in models with many joints.
+
+## Elbows and knees that get thin
+
+A linear bend of 120 degrees leaves half of the width at the joint. Give the model a shape for it:
+
+```sh
+cargo run -p agentengine-animation --example correct -- knight.glb --bone forearm.l --bend 120
+```
+
+This writes `knight-corrected.glb` and prints the table for the graph:
+
+```toml
+[correct.forearm_l_120]
+bone = "forearm.l"
+shape = "forearm_l_120"
+bend = [69, 120]                              # Degrees at which it begins and is full.
+```
+
+- `--bend` is the largest bend in the clips. `--axis X,Y,Z` in the space of the model is for a bone that bends another
+  way than an elbow or a knee. Give the new file to the next call for another joint.
+- A shape from an artist works the same: any morph target of the model, and the bend at which it is right.
+- It is for a joint that bends one way, such as an elbow or a knee. Only the angle counts, so at a hip or a shoulder a
+  shape for a bend to the front would also come with one to the side.
+- A turn around the bone does not count as a bend. The shape adds to what a clip or a face does with it.
+- The shapes are made for a linear skin and go together with `twist`. With `mixed` or `dual` they are a fault.
+- The overlay `correctives` shows the angle and the strength at each joint.
 
 ## Other proportions
 

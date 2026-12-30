@@ -14,5 +14,4 @@ pub struct Temporal {
 pub enum Method {
     Fsr,
     MetalFx,
-    Dlss,
 }

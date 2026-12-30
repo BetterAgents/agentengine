@@ -174,6 +174,53 @@ adds up `measure blockers`, `sort blockers`, `light blockers` and `bounce blocke
 values after submission. Only an overlay that needs those values before submission should turn on
 `Renderer::inspect_probes`.
 
+## Rays for everything that moves
+
+A box fits a door. For any other shape, and for a hole in a wall that nobody marked, let the probes look with rays.
+
+```rust,ignore
+let gpu = Gpu::with_rays()?;                                   // an ordinary device never has them
+view.environment.rays = Some(Rays { probes: true, ..Default::default() });
+renderer.load(&gpu, &scene, &view)?;                           // before finish_loading
+```
+
+In a game that is `sky.rays = { probes = true }`, set before the game opens. Every mesh and lamp on `Probes::layers`
+then counts where it is now. `Scene::set_probe_mover` keeps one out of the stored bake, which stays the light of cards
+without rays. A marked wall keeps its box, and should not be on these layers as well.
+
+- **It needs** ray queries, see `Gpu::can_trace`. Without them, or after a fault, the drawn bake lights the same
+  picture and `ProbeReport::ray_fault` tells the cause and what to do.
+- **After a fault** the drawn bake stays until a mesh, a material or a place changes, even if the cause is gone before.
+- **An unchanged scene costs no rays.** After a change a picture traces all 1536 directions of each point again, and so
+  does not depend on the ones before it, if all that moves is marked with `set_probe_mover`.
+- **Mark what moves**, in a game with `movable`. The points start where the drawn bake put them, and that bake is made
+  once, from the scene of the first picture. A thing without the mark that stood over a point then has pushed it aside for
+  good, wherever the thing goes later. A game from a save starts with another bake, so its light differs: at one point of a
+  small room by a fifth.
+- **In a window**, that is after `renderer.wait_for_probes(false)`, it keeps what it can. Each direction is compared with
+  the bounds of what changed, old and new, up to the depth it had, and only one that meets them is traced again. So a
+  mesh behind a wall costs no rays, however it moves. Up to 8 boxes hold the changes, and more changes share them. The
+  light is then that of a fresh start to the bit, except for rays that end on an edge or where two surfaces lie in the
+  same place. There a card may take either, and which one can depend on what else is in the scene. In a small room that
+  moved the light by up to 0.2%, and by 1.6% with all such rays pushed to one side.
+- **The rest is done in full after each change**: the list of copies, the shadows of the lamps, and the light with its
+  three bounces for all points, with the rays of the table above. A lamp that moves costs only its shadows and the light.
+  So a small mesh far away that no probe sees costs nearly as much as a door: 2.3 ms on an M5 Pro and 1.6 ms on the
+  processor with 500 points and 8 lamps. Leave off these layers what moves all the time and need not count.
+- `Renderer::probe_stats` gives `ray_queries`, the most rays the picture could need. `Renderer::probes` reads back
+  how many it traced, `ray_traced`, and for how many points, `ray_points`.
+
+| Limit | What happens |
+| --- | --- |
+| 20,000 copies on `Probes::layers`, fewer if the card holds fewer | the drawn bake, with a fault that names both numbers |
+| Cutout images beyond the space for their masks | the drawn bake, with a fault |
+| A cutout that uses a render target | the drawn bake, with a fault |
+| Any other render target on a surface | counts as white |
+| Bent figures, glass, and versions of a mesh that begin further away | not seen, as in the drawn bake |
+
+One renderer has one light for all its views. Two views share it with the same grids, layers and `rays.probes`. If they
+differ, each switch between them works everything out again.
+
 ## What is worked out without moving boxes
 
 1. **What each probe sees.** The solid scene is drawn from every probe into six pictures of 16 x 16: color, normal, own

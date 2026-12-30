@@ -47,6 +47,37 @@ pub struct Grid {
 fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+fn square(v: f32) -> f32 {
+    v * v
+}
+
+/// What the cells of a slice have in common, with their slack.
+struct Slice {
+    /// Its depth, from and to.
+    ends: [f32; 2],
+    /// How much further from its middle a line of the picture is at both ends than at distance 1.
+    scale: [f32; 2],
+    /// How far each column begins and ends from the middle of the camera, and each row from the top.
+    wide: [[f32; 2]; CELLS[0]],
+    tall: [[f32; 2]; CELLS[1]],
+}
+impl Slice {
+    fn new(lens: &Lens, from: f32, to: f32) -> Self {
+        let ends = [from * (1. - SLACK), to * (1. + SLACK)];
+        let scale = if lens.parallel { [1.; 2] } else { ends };
+        let strip = |i: usize, count: usize, half: f32, middle: f32| {
+            let line = |v: f32| middle + (v / count as f32 * 2. - 1.) * half;
+            let (low, high) = (line(i as f32 - SLACK), line(i as f32 + 1. + SLACK));
+            [(low * scale[0]).min(low * scale[1]), (high * scale[0]).max(high * scale[1])]
+        };
+        Self {
+            ends,
+            scale,
+            wide: std::array::from_fn(|i| strip(i, CELLS[0], lens.width, lens.shift[0])),
+            tall: std::array::from_fn(|i| strip(i, CELLS[1], lens.height, -lens.shift[1])),
+        }
+    }
+}
 
 impl Grid {
     /// False if everything is as it was, so that `words` need no upload.
@@ -66,49 +97,45 @@ impl Grid {
         let near = first.clamp(lens.near.max(far * 1e-3).min(far / 1.001), far / 1.001);
         let scale = slices as f32 / (far / near).log2();
         self.depth = [scale, -near.log2() * scale, far];
-        // The first slice begins at the camera.
+        // Where the slices and their strips lie is the same for all lamps. The first slice begins at the camera.
         let edge = |i: usize| if i == 0 { lens.near } else { near * (far / near).powf(i as f32 / slices as f32) };
+        let edges: [f32; CELLS[2] + 1] = std::array::from_fn(edge);
+        let layers: [Slice; CELLS[2]] = std::array::from_fn(|i| Slice::new(&lens, edges[i], edges[i + 1]));
 
         for (index, lamp) in lamps.iter().enumerate() {
             let [x, y, z] = lamp.center;
             let depth = -z;
-            for slice in 0..slices {
-                let (a, b) = (edge(slice) * (1. - SLACK), edge(slice + 1) * (1. + SLACK));
+            let whole = square(lamp.range);
+            for (slice, Slice { ends: [a, b], scale, wide, tall }) in layers.iter().enumerate() {
+                // All others are further away.
+                if a - depth >= lamp.range {
+                    break;
+                }
                 let off = (a - depth).max(depth - b).max(0.);
                 if off >= lamp.range {
                     continue;
                 }
-                let radius = (lamp.range * lamp.range - off * off).sqrt();
-                // How far a line of the picture is from its middle at both ends of the slice.
-                let (a1, b1) = if lens.parallel { (1., 1.) } else { (a, b) };
-                // The lines of one direction between which the lamp lies, and how far each of the
-                // strips between two lines is from its centre.
-                let strips = |at: f32, half: f32, middle: f32, count: usize| {
+                let radius = (whole - square(off)).sqrt();
+                // The lines of one direction between which the lamp lies.
+                let between = |at: f32, half: f32, middle: f32, count: usize| {
                     let place = |v: f32| ((v - middle) / half * 0.5 + 0.5) * count as f32;
                     let (low, high) = (at - radius, at + radius);
-                    let low = place((low / a1).min(low / b1)) - SLACK;
-                    let high = place((high / a1).max(high / b1)) + SLACK;
-                    let range = low.max(0.) as usize..(high.max(0.).ceil() as usize).min(count);
-                    let bounds = move |i: usize| {
-                        let line = |v: f32| middle + (v / count as f32 * 2. - 1.) * half;
-                        let (low, high) = (line(i as f32 - SLACK), line(i as f32 + 1. + SLACK));
-                        [(low * a1).min(low * b1), (high * a1).max(high * b1)]
-                    };
-                    (range, bounds)
+                    let low = place((low / scale[0]).min(low / scale[1])) - SLACK;
+                    let high = place((high / scale[0]).max(high / scale[1])) + SLACK;
+                    low.max(0.) as usize..(high.max(0.).ceil() as usize).min(count)
                 };
-                let (across, wide) = strips(x, lens.width, lens.shift[0], columns);
+                let across = between(x, lens.width, lens.shift[0], columns);
                 // Rows count from the top.
-                let (down, tall) = strips(-y, lens.height, -lens.shift[1], rows);
-                let square = |v: f32| v * v;
+                let down = between(-y, lens.height, -lens.shift[1], rows);
                 for row in down {
-                    let [top, bottom] = tall(row);
+                    let [top, bottom] = tall[row];
                     let above = square(off) + square((top + y).max(-y - bottom).max(0.));
-                    if above >= square(lamp.range) {
+                    if above >= whole {
                         continue;
                     }
                     for column in across.clone() {
-                        let [left, right] = wide(column);
-                        if above + square((left - x).max(x - right).max(0.)) >= square(lamp.range) {
+                        let [left, right] = wide[column];
+                        if above + square((left - x).max(x - right).max(0.)) >= whole {
                             continue;
                         }
                         if let Some(cone) = &lamp.cone {
@@ -214,6 +241,160 @@ mod tests {
             }
             assert!(lit > 10_000 && listed < 4 * lit, "{lit} of {listed} are needed");
         }
+    }
+    /// The cells as they were found before the slices were worked out once for all lamps: each lamp by itself.
+    fn one_by_one(lens: Lens, lamps: &[Reach]) -> (Vec<u32>, [f32; 3]) {
+        let [columns, rows, slices] = CELLS;
+        let first = lamps.iter().map(|l| -l.center[2] - l.range).fold(f32::INFINITY, f32::min);
+        let last = lamps.iter().map(|l| -l.center[2] + l.range).fold(0., f32::max);
+        let far = last.clamp(lens.near, lens.far).max(lens.near * 1.001);
+        let near = first.clamp(lens.near.max(far * 1e-3).min(far / 1.001), far / 1.001);
+        let scale = slices as f32 / (far / near).log2();
+        let mut cells = vec![vec![]; columns * rows * slices];
+        // The first slice begins at the camera.
+        let edge = |i: usize| if i == 0 { lens.near } else { near * (far / near).powf(i as f32 / slices as f32) };
+
+        for (index, lamp) in lamps.iter().enumerate() {
+            let [x, y, z] = lamp.center;
+            let depth = -z;
+            for slice in 0..slices {
+                let (a, b) = (edge(slice) * (1. - SLACK), edge(slice + 1) * (1. + SLACK));
+                let off = (a - depth).max(depth - b).max(0.);
+                if off >= lamp.range {
+                    continue;
+                }
+                let radius = (lamp.range * lamp.range - off * off).sqrt();
+                // How far a line of the picture is from its middle at both ends of the slice.
+                let (a1, b1) = if lens.parallel { (1., 1.) } else { (a, b) };
+                // The lines of one direction between which the lamp lies, and how far each of the
+                // strips between two lines is from its centre.
+                let strips = |at: f32, half: f32, middle: f32, count: usize| {
+                    let place = |v: f32| ((v - middle) / half * 0.5 + 0.5) * count as f32;
+                    let (low, high) = (at - radius, at + radius);
+                    let low = place((low / a1).min(low / b1)) - SLACK;
+                    let high = place((high / a1).max(high / b1)) + SLACK;
+                    let range = low.max(0.) as usize..(high.max(0.).ceil() as usize).min(count);
+                    let bounds = move |i: usize| {
+                        let line = |v: f32| middle + (v / count as f32 * 2. - 1.) * half;
+                        let (low, high) = (line(i as f32 - SLACK), line(i as f32 + 1. + SLACK));
+                        [(low * a1).min(low * b1), (high * a1).max(high * b1)]
+                    };
+                    (range, bounds)
+                };
+                let (across, wide) = strips(x, lens.width, lens.shift[0], columns);
+                // Rows count from the top.
+                let (down, tall) = strips(-y, lens.height, -lens.shift[1], rows);
+                let square = |v: f32| v * v;
+                for row in down {
+                    let [top, bottom] = tall(row);
+                    let above = square(off) + square((top + y).max(-y - bottom).max(0.));
+                    if above >= square(lamp.range) {
+                        continue;
+                    }
+                    for column in across.clone() {
+                        let [left, right] = wide(column);
+                        if above + square((left - x).max(x - right).max(0.)) >= square(lamp.range) {
+                            continue;
+                        }
+                        if let Some(cone) = &lamp.cone {
+                            // The ball around the cell against the cone.
+                            let middle = [(left + right) * 0.5, -(top + bottom) * 0.5, -(a + b) * 0.5];
+                            let half = [(right - left) * 0.5, (bottom - top) * 0.5, (b - a) * 0.5];
+                            let ball = dot(half, half).sqrt();
+                            let to = [middle[0] - x, middle[1] - y, middle[2] - z];
+                            let along = dot(to, cone.axis);
+                            let aside = (dot(to, to) - along * along).max(0.).sqrt();
+                            if aside * cone.cos - along * cone.sin > ball {
+                                continue;
+                            }
+                        }
+                        let cell = (slice * rows + row) * columns + column;
+                        cells[cell].push(index as u32);
+                    }
+                }
+            }
+        }
+        let mut words = vec![2 * (cells.len() as u32 + 1)];
+        for cell in &cells {
+            words.push(words[words.len() - 1] + cell.len() as u32);
+        }
+        for pair in cells.concat().chunks(2) {
+            words.push(pair[0] | pair.get(1).map_or(0, |second| second << 16));
+        }
+        (words, [scale, -near.log2() * scale, far])
+    }
+    #[test]
+    fn the_cells_are_those_of_each_lamp_by_itself_to_the_bit() {
+        let mut seed = 11u32;
+        let mut random = move |low: f32, high: f32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            low + (high - low) * (seed >> 8) as f32 / 16_777_216.
+        };
+        let lenses = [([0.; 2], 1.), ([0.6, -0.4], 1.), ([-3., 2.], 0.2)].into_iter().flat_map(|(shift, size)| {
+            [(false, 1.), (true, 12.)].map(|(parallel, wider)| {
+                let [width, height] = [1.2, 0.7].map(|half| half * size * wider);
+                Lens { width, height, shift: shift.map(|v| v * wider), parallel, near: 0.1, far: 90. }
+            })
+        });
+        let planes = [(0.1, 90.), (0.05, 4000.), (0.001, 1e6), (2., 2.001), (2., 2.), (30., 31.)];
+        let (mut grid, mut tried, mut touched, mut found) = (Grid::default(), 0, 0, 0);
+        for lens in lenses.flat_map(|lens| planes.map(|(near, far)| Lens { near, far, ..lens })) {
+            for count in [0, 1, 2, 40, 512] {
+                let mut lamps = vec![];
+                for i in 0..count {
+                    // Around the camera, behind it, on its planes, and too far away to be seen.
+                    let depth = match i % 8 {
+                        0 => -random(0., 50.),
+                        1 => lens.near,
+                        2 => lens.far,
+                        3 => random(0., 3.) * lens.far,
+                        4 => random(lens.near, lens.far),
+                        _ => random(0., 60.),
+                    };
+                    let range = match i % 11 {
+                        0 => 0.,
+                        1 => 1e-6,
+                        2 => random(100., 1e5),
+                        3 => 1e12,
+                        _ => random(0.1, 14.),
+                    };
+                    let aside = if i % 13 == 0 { 1e5 } else { 30. };
+                    let center = [random(-aside, aside), random(-9., 9.), -depth];
+                    let mut axis = [random(-1., 1.), random(-1., 1.), random(-1., 1.)];
+                    let length = dot(axis, axis).sqrt();
+                    axis = axis.map(|v| v / length);
+                    let (sin, cos) = random(0.02, 3.1).sin_cos();
+                    lamps.push(Reach { center, range, cone: (i % 3 == 0).then_some(Cone { axis, sin, cos }) });
+                }
+                for touching in [false, true] {
+                    if touching {
+                        // One lamp that reaches everything keeps the slices in place. The others begin or end exactly
+                        // where a slice does.
+                        let far = lens.far.max(lens.near * 1.001);
+                        let near = lens.near.max(far * 1e-3).min(far / 1.001);
+                        for (i, lamp) in lamps.iter_mut().enumerate() {
+                            let slice = i % (CELLS[2] + 1);
+                            let edge = near * (far / near).powf(slice as f32 / CELLS[2] as f32);
+                            let edge = edge * [1. - SLACK, 1. + SLACK][i / 2 % 2];
+                            let depth = if i % 2 == 0 { edge - lamp.range } else { edge + lamp.range };
+                            lamp.center[2] = -depth;
+                            touched += usize::from(lamp.range > 0. && (edge - depth).abs() == lamp.range);
+                        }
+                        if let Some(lamp) = lamps.first_mut() {
+                            *lamp = Reach { center: [0.; 3], range: 1e12, cone: None };
+                        }
+                    }
+                    grid.fill(lens, &lamps);
+                    let (words, depth) = one_by_one(lens, &lamps);
+                    assert!(grid.words == words, "{lens:?} with {count} lamps");
+                    assert_eq!(grid.depth.map(f32::to_bits), depth.map(f32::to_bits), "{lens:?} with {count} lamps");
+                    tried += count;
+                    found += words[words[0] as usize / 2 - 1] - words[0];
+                }
+            }
+        }
+        assert!(tried > 30_000 && touched > 5_000, "{tried} lamps, of which {touched} touch a slice");
+        assert!(found > 1_000_000, "{found} places in cells");
     }
     #[test]
     fn a_picture_without_lamps_has_empty_cells() {

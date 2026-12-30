@@ -230,6 +230,24 @@ fn a_mistake_leaves_the_world_as_it_was() {
 }
 
 #[test]
+fn a_component_that_was_half_written_comes_back() {
+    let mut world = sample();
+    let before = state_hash(&world);
+    for (path, value) in [
+        (["ship", "transform"], json!({"position": [7, 8, 9], "size": 2})),
+        (["ship", "target"], json!({"who": "gun", "whom": 1})),
+        (["ship", "parent"], json!("gun")),
+        (["ship", "id"], json!(7)),
+        (["rock", "health"], json!(1)),
+    ] {
+        let mut reader = Reader::strict();
+        world.set_at(&path, &value, &mut reader);
+        assert!(!reader.problems().is_empty(), "{path:?}");
+        assert_eq!(state_hash(&world), before, "{path:?}");
+    }
+}
+
+#[test]
 fn a_child_moves_with_its_parent() {
     let mut world = sample();
     let (ship, gun) = (world.find("ship").unwrap(), world.find("gun").unwrap());
@@ -466,4 +484,36 @@ fn a_partial_save_keeps_children_and_rejects_conflicting_slots() {
     let mut reader = Reader::strict();
     assert!(World::restore_with(&save, &mut reader, &[(first, false), (third, true)]).is_none());
     assert!(reader.finish().is_err());
+}
+
+#[test]
+fn a_registration_changes_only_with_what_the_types_know() {
+    #[derive(Clone, Reflect, Component)]
+    struct Plan;
+    impl Maker for Plan {
+        fn make(&self, _: &mut Parts) {}
+    }
+    #[derive(Clone, Reflect, Component)]
+    struct Wall;
+    let mut types = Types::new();
+    types.add::<Plan>().offer::<Wall>();
+    let same = types.clone();
+    types.add::<Plan>().offer::<Wall>().add::<Wall>();
+    assert!(types.registration() == same.registration());
+    types.add_maker::<Plan>();
+    assert!(types.registration() != same.registration() && !types.same(&same));
+    let maker = types.registration().clone();
+    types.add_maker::<Plan>().add::<Plan>();
+    assert!(types.registration() == &maker);
+    let mut other = Types::new();
+    other.add_maker::<Plan>().add::<Wall>();
+    assert!(types.registration() != other.registration() && types.same(&other));
+}
+
+#[test]
+fn a_world_is_found_where_it_is_not_always_there() {
+    use agentengine_reflect::Reflect;
+    let is_world = |item: &dyn Reflect| item.as_any().is_some_and(|any| any.is::<World>());
+    assert!(is_world(&Some(World::default())) && is_world(&Box::new(World::default())));
+    assert!(!is_world(&None::<World>) && !is_world(&Some(1)));
 }

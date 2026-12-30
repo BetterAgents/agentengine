@@ -157,7 +157,17 @@ impl Physics {
                 if data.user_data != 0 {
                     data.limits = joint.data.limits;
                 }
-                configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+                let new = configure_limb(
+                    &wanted.kind,
+                    &mut data,
+                    (&mut state.bodies, &mut state.colliders, &mut state.joints),
+                    that,
+                    this,
+                    self.unit,
+                )?;
+                if new {
+                    state.limbs = None;
+                }
                 state.joints.get_mut(handle, true).expect("it was just there").data = data;
             }
             return Ok(());
@@ -179,7 +189,17 @@ impl Physics {
         let length = (this_pose * own.translation).distance(that_pose * anchor);
         let mut data = rule(wanted, length)?;
         (data.local_frame1, data.local_frame2) = (far, own);
-        configure_limb(&wanted.kind, &mut data, &mut state.joints, that, this)?;
+        let new = configure_limb(
+            &wanted.kind,
+            &mut data,
+            (&mut state.bodies, &mut state.colliders, &mut state.joints),
+            that,
+            this,
+            self.unit,
+        )?;
+        if new {
+            state.limbs = None;
+        }
         let previous = link.fastened.take();
         if let Some(old) = previous {
             remove_joint(&mut state.joints, old);
@@ -274,6 +294,13 @@ impl Physics {
         }
     }
 
+    /// Where the solver holds a joint: the point on its own body, then that on the other body or in the world.
+    /// The scale at fastening is in them. Nothing if the solver refused the joint.
+    pub fn joint_anchors(&self, entity: Entity) -> Option<(Point, Point)> {
+        let joint = self.state.joints.get(self.link(entity)?.held()?)?;
+        Some((outward(joint.data.local_frame2.translation), outward(joint.data.local_frame1.translation)))
+    }
+
     /// How hard the joint of an entity was pulled in the last step, in newtons.
     pub fn joint_force(&self, entity: Entity) -> Option<f32> {
         let joint = self.state.joints.get(self.link(entity)?.held()?)?;
@@ -299,6 +326,30 @@ fn limits(joint: Option<&Joint>) -> Option<[f32; 2]> {
     }
 }
 
+/// Rapier panics some steps after a motor has made a number that is none. A value without end is well as long as
+/// something holds it back: the strength, or a limit that stops a slider.
+fn check(motor: &Motor, turns: bool, limited: bool) -> Result<(), Refusal> {
+    let Motor { speed, target, strength } = *motor;
+    let numbers = [("speed", speed), ("target", target.unwrap_or(0.)), ("strength", strength)];
+    if let Some((what, _)) = numbers.into_iter().find(|(_, value)| value.is_nan()) {
+        let fix = format!("check how the {what} is calculated, and give it a number");
+        return refuse(format!("the {what} of its motor is not a number"), fix);
+    }
+    let far = target.is_some_and(f32::is_infinite);
+    if far && turns && !limited {
+        let fix = "give it a target in degrees, or only a `speed` to turn for ever";
+        return refuse("its motor turns to a target without end", fix);
+    }
+    let endless = if far { speed == 0. || speed.is_infinite() } else { target.is_none() && speed.is_infinite() };
+    if endless && strength == f32::INFINITY && (turns || !limited) {
+        return refuse(
+            "the speed and the strength of its motor are both without end",
+            "give one of them a finite number",
+        );
+    }
+    Ok(())
+}
+
 /// What a joint allows. `length` is the distance at the start.
 fn rule(joint: &Joint, length: f32) -> Result<GenericJoint, Refusal> {
     let mut data: GenericJoint = match &joint.kind {
@@ -321,6 +372,7 @@ fn rule(joint: &Joint, length: f32) -> Result<GenericJoint, Refusal> {
         data.set_limits(axis, [inner(low), inner(high)]);
     }
     if let Some((axis, motor)) = motor(&joint.kind) {
+        check(motor, axis == JointAxis::AngX, limits(Some(joint)).is_some())?;
         data.set_motor_velocity(axis, if motor.target.is_some() { 0. } else { inner(motor.speed) }, GRIP);
         data.set_motor_max_force(axis, motor.strength.max(0.));
     }

@@ -5,12 +5,17 @@ use agentengine_core::Result;
 pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 mod character;
+mod crowd;
 mod cue;
+mod doll;
+mod figure;
 pub(crate) use cue::Effect;
 #[cfg(feature = "p2p")]
 mod live;
 #[cfg(feature = "p2p")]
 pub use agentengine_net::peer::{Invitation, Path, Route, RouteStats};
+#[cfg(all(feature = "p2p", feature = "voice"))]
+pub use live::Chat;
 #[cfg(feature = "p2p")]
 pub use live::{Change, Connection, Joining, LiveStats, Room};
 mod lobby;
@@ -31,6 +36,8 @@ pub use plan::{NetId, Owner, Plan, Prefab};
 
 #[cfg(not(feature = "packaged"))]
 mod play;
+#[cfg(all(feature = "voice", not(feature = "packaged")))]
+pub use play::HeardVoice;
 #[cfg(not(feature = "packaged"))]
 pub use play::{NetPlay, Network, Stats};
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
@@ -68,6 +75,9 @@ pub trait Multiplayer: Game {
     const RULES: &'static str = "1";
 
     /// When voice is enabled, who may hear a speaker and where they sound.
+    /// Return `At` for (listener, listener) to place the ear explicitly.
+    /// Otherwise it follows the map anchor or the player's single owned root.
+    /// A missing place closes a positional route. Plain speech needs no place.
     fn hears(&self, _speaker: PeerId, _listener: PeerId) -> Hears {
         Hears::Plain
     }

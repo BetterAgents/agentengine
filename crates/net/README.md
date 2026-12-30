@@ -22,6 +22,10 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
   gives the game a bounded control stream, separate one-way baseline stream and lossy datagrams.
   Each game receive queue holds the last 64 datagrams in arrival order. Overflow evicts the oldest
   and increments `RouteStats::dropped`, without touching the reliable streams.
+  QUIC takes 32 to 256 KiB before the guest reads it, as much as the link carries in two round trips.
+  `RouteStats::queued` counts what waits behind that. Baselines share it, so they go before any control.
+  A full queue ends the pipe at once. After admission a stream may be slow, but if a frame stands
+  still for 10 seconds, that ends the pipe too.
   Register a private interface or a configured HTTPS relay. An invitation is single-use and expires
   in at most ten minutes. Never put its text in logs, arguments or the game state. If the configured
   relay disconnects, `Node::ready` goes false and new invitations pause until it reconnects.
@@ -59,7 +63,7 @@ Keep speech out of logs, state, recordings and reports.
 6. Use `pipe.voice()` on a guest and `switch.voice()` on a playing host. The worker forwards
    directly. Each speaker has a queue of 32 frames. A voice connection adds 8,000 bytes of
    send space and keeps the original 16,000 bytes available to the game. Voice leaves room
-   for a snapshot, a checkpoint and eight sample datagrams, including queue overhead.
+   for a snapshot, a checkpoint and nine sample datagrams, including queue overhead.
    The host accepts 60 packets per guest per second. Ten seconds of continuous
    excess mute that guest for a minute. `RouteStats` counts voice sends, receives, local drops,
    queue evictions and routing restrictions separately from game traffic.

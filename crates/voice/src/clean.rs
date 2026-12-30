@@ -139,6 +139,7 @@ fn remove_loopback(mic: &mut Block, render: &Block) {
 }
 
 pub(crate) struct Clean {
+    pub echo: bool,
     audio: AudioProcessing,
     detector: VoiceActivityDetectorWrapper,
     noise: u8,
@@ -187,7 +188,7 @@ impl Clean {
             .echo_canceller3_config(aec)
             .build();
         let detector = VoiceActivityDetectorWrapper::new(sonora_simd::detect_backend(), RATE as i32);
-        Self { audio, detector, noise: 0, render: 0, voice: 0, input: 0., near: 0, gain: 1. }
+        Self { echo, audio, detector, noise: 0, render: 0, voice: 0, input: 0., near: 0, gain: 1. }
     }
 
     pub fn process(&mut self, mut mic: Block, reference: Option<&Block>, out: &mut Block) -> Result<bool> {

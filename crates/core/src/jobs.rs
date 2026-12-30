@@ -1,5 +1,7 @@
 //! Parallel work whose result never depends on which thread finished first.
 use crate::Tick;
+#[cfg(feature = "table-scopes")]
+use crate::table::Scope;
 use rayon::prelude::*;
 use std::{
     cell::Cell,
@@ -8,9 +10,25 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError},
 };
 
+mod cores;
+mod team;
+mod watch;
+pub use team::{Chooser, Team, alone, choosing, each_of_team, never_returns, together};
+pub use watch::{tell, watched, watching};
+
 /// Run `work` for each item on the pool. Results come back in item order.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
-    items.par_iter().map(work).collect()
+    // Also a panic on another thread is told to who watches this one.
+    let slot = watch::begin();
+    let here = || watch::Here::enter(slot.clone());
+    #[cfg(feature = "table-scopes")]
+    {
+        // Enter once per partition, including for work stolen by a nested job.
+        let scope = Scope::current();
+        items.par_iter().map_init(|| (here(), Scope::enter(scope.as_ref())), |_, item| work(item)).collect()
+    }
+    #[cfg(not(feature = "table-scopes"))]
+    items.par_iter().map_init(here, |_, item| work(item)).collect()
 }
 
 thread_local! {
@@ -23,9 +41,10 @@ pub fn attempt<T>(work: impl FnOnce() -> T) -> Option<T> {
     ATTEMPTS.set(ATTEMPTS.get() - 1);
     result.ok()
 }
-/// Whether a panic on this thread ends in [`attempt`]. A panic hook can ask.
+/// Whether a panic on this thread ends in [`attempt`], also when the thread belongs to a [`Team`] that works for
+/// another one. A panic hook can ask.
 pub fn attempting() -> bool {
-    ATTEMPTS.get() > 0
+    ATTEMPTS.get() > 0 || team::caught()
 }
 
 /// A job started on one tick and collected on a fixed later tick, so the
@@ -110,8 +129,15 @@ pub struct Pending<T> {
 impl<T: Send + 'static> Pending<T> {
     fn channel(work: impl FnOnce() -> T + Send + 'static) -> (Self, impl FnOnce() + Send + 'static) {
         let (sender, receiver) = std::sync::mpsc::channel();
+        #[cfg(feature = "table-scopes")]
+        let scope = Scope::current();
         // A panic that leaves the closure would end the whole program.
-        (Self { receiver }, move || drop(attempt(move || sender.send(work()))))
+        let job = move || {
+            #[cfg(feature = "table-scopes")]
+            let _tables = Scope::enter(scope.as_ref());
+            drop(attempt(move || sender.send(work())));
+        };
+        (Self { receiver }, job)
     }
     pub fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Self {
         let (pending, job) = Self::channel(work);
@@ -154,7 +180,13 @@ impl<T: Send + 'static> Pending<T> {
                 .stack_size(STACK)
                 .build()
                 .expect("Cannot start background workers");
-            pool.install(work)
+            #[cfg(feature = "table-scopes")]
+            let scope = Scope::current();
+            pool.install(move || {
+                #[cfg(feature = "table-scopes")]
+                let _tables = Scope::enter(scope.as_ref());
+                work()
+            })
         })
     }
     /// Poll a presentation job without waiting. A ready value is consumed.
@@ -166,6 +198,38 @@ impl<T: Send + 'static> Pending<T> {
     pub fn collect(self) -> Option<T> {
         self.receiver.recv().ok()
     }
+}
+
+#[cfg(all(test, feature = "table-scopes"))]
+#[test]
+fn jobs_keep_the_callers_tables_through_nested_maps_and_restore_even_after_a_panic() {
+    use crate::table::Table;
+    static COUNT: Table<u32> = Table::new("count.json", "1");
+    let make = |n| Scope::build(&[(&COUNT, n)]).unwrap();
+    let nested = || {
+        assert_eq!(*COUNT.get(), 3);
+        map(&[(); 64], |_| {
+            assert_eq!(*COUNT.get(), 3);
+            let other = Scope::build(&[(&COUNT, "7")]).unwrap();
+            let _selected = Scope::enter(Some(&other));
+            assert_eq!(map(&[(); 8], |_| *COUNT.get()), [7; 8]);
+            let _plain = Scope::enter(None);
+            assert_eq!(map(&[(); 8], |_| *COUNT.get()), [1; 8]);
+        });
+        *COUNT.get()
+    };
+    let jobs = {
+        let _selected = Scope::enter(Some(&make("3")));
+        [Pending::spawn(nested), Pending::apart(nested), Pending::loading(Tick(1), nested), Pending::isolated(nested)]
+    };
+    let _selected = Scope::enter(Some(&make("9")));
+    for job in jobs {
+        assert_eq!(job.collect(), Some(3));
+    }
+    assert_eq!(Pending::loading(Tick(2), || -> u32 { panic!("stop") }).collect(), None);
+    assert_eq!(*COUNT.get(), 9);
+    let _plain = Scope::enter(None);
+    assert_eq!(Pending::loading(Tick(3), || *COUNT.get()).collect(), Some(1));
 }
 
 #[test]

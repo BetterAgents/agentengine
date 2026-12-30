@@ -1,5 +1,8 @@
 //! Match portable content, never executable bytes, local bindings or player progress.
-use super::{Multiplayer, Plan};
+use super::{
+    Multiplayer, Plan,
+    same_mods::{self, Shared},
+};
 use crate::{
     Settings,
     base::Base,
@@ -9,7 +12,7 @@ use agentengine_assets::{Assets, Kind, Root, cook};
 use agentengine_core::{Fault, Reload, Result, Tick};
 use agentengine_net::peer::Identity;
 use std::collections::{BTreeMap, btree_map::Entry};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Default)]
 struct Digest(blake3::Hasher);
@@ -24,21 +27,102 @@ impl Digest {
 }
 
 pub(super) struct Setup {
-    pub base: Base,
-    pub settings: Settings,
+    pub plain: Base,
+    /// The same with the mods of whoever opens the room, if any are on, or why they cannot be used here.
+    pub modded: Option<Result<Base>>,
+    /// Of the plain game. The mods are compared by themselves.
     pub content: [u8; 32],
 }
 
 /// Prepare the content before starting the game. A later file edit can only enter a new room.
 pub(super) fn open<G: Multiplayer>(folder: &Path) -> Result<Setup> {
-    let assets = assets(folder)?;
-    let (settings, content) = configure(folder, assets.as_ref(), Settings::of::<G>)?;
-    let library = Library::from_origin(folder.to_owned(), Origin::Cooked(assets));
-    let base = Base::from_library::<G>(folder, library)?;
-    if let Some(fault) = base.check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
-        return Err(fault);
+    let last = Base::latest_modded::<G>();
+    // The tables of the game that opens the room can be those of its mods.
+    #[cfg(feature = "mods")]
+    let _plain = agentengine_core::table::Scope::enter(None);
+    let setup = prepare::<G>(folder, last.as_ref());
+    if !matches!(&setup, Ok(Setup { modded: Some(Ok(_)), .. })) {
+        // After a failure the next room still has the mods.
+        last.iter().for_each(Base::keep);
     }
-    Ok(Setup { base, settings, content })
+    setup
+}
+
+fn prepare<G: Multiplayer>(folder: &Path, _last: Option<&Base>) -> Result<Setup> {
+    let assets = assets(folder)?;
+    let read = || configure(folder, assets.as_ref(), Settings::of::<G>);
+    let (_settings, content) = read()?;
+    let library = || Library::from_origin(folder.to_owned(), Origin::Cooked(assets.clone()));
+    let plain = checked(Base::from_library::<G>(folder, library())?)?;
+    #[cfg(feature = "mods")]
+    let modded = _last.and_then(|last| last.layers.as_ref()).map(|on| {
+        let base = crate::session::Session::<G>::layered(folder, library(), on.again()?, &_settings.tables)?;
+        // The mods were put over tables that were read once more.
+        if !cfg!(feature = "packaged") && read()?.1 != content {
+            return Err(Fault::new("a table changed while the room was opened").fix("open the room again"));
+        }
+        checked(base)
+    });
+    #[cfg(not(feature = "mods"))]
+    let modded = None;
+    Ok(Setup { plain, modded, content })
+}
+
+fn checked(base: Base) -> Result<Base> {
+    match base.check().into_iter().find(|f| !agentengine_scene::is_warning(f)) {
+        Some(fault) => Err(fault),
+        None => Ok(base),
+    }
+}
+
+/// A table of a mod can change how the game looks, but neither what it permits nor how the players talk.
+pub(super) fn settings<G: Multiplayer>(_base: &Base) -> Settings {
+    #[cfg(feature = "mods")]
+    let _plain = agentengine_core::table::Scope::enter(None);
+    let plain = Settings::of::<G>();
+    #[cfg(feature = "mods")]
+    if _base.layers.is_some() {
+        let _tables = _base.tables();
+        let Settings { mods, tables, voice, .. } = plain;
+        return Settings { mods, tables, voice, ..Settings::of::<G>() };
+    }
+    plain
+}
+
+/// Its mods in the order in which they apply.
+pub(super) fn mods(_base: &Base) -> Vec<Shared> {
+    #[cfg(feature = "mods")]
+    let all = _base.file_mods().into_iter().map(|id| Shared {
+        digest: blake3::Hash::from_hex(&id.digest).expect("a digest made here").into(),
+        name: id.name,
+        version: id.version,
+    });
+    #[cfg(not(feature = "mods"))]
+    let all = std::iter::empty();
+    all.collect()
+}
+
+/// What a guest can show. Only the first state says whether the host plays with mods.
+pub(super) struct Own {
+    pub plain: Base,
+    pub modded: Option<Result<Base>>,
+    /// Where the mods of this player lie.
+    pub folder: PathBuf,
+}
+impl Own {
+    /// The base for a host with these mods, and a word if the own ones stay outside.
+    pub fn pick(&self, host: &[Shared]) -> Result<(&Base, Option<Fault>)> {
+        if host.is_empty() {
+            let outside = self.modded.is_some().then(|| {
+                Fault::new("warning: the host plays without mods, so those that are on here stay outside")
+                    .fix("leave the room to play with them")
+            });
+            return Ok((&self.plain, outside));
+        }
+        let modded = self.modded.as_ref().map(Result::as_ref).transpose().map_err(Clone::clone)?;
+        same_mods::compare(host, &modded.map_or_else(Vec::new, mods), &self.folder)?;
+        Ok((modded.unwrap_or(&self.plain), None))
+    }
 }
 
 fn assets(folder: &Path) -> Result<Option<Assets>> {
@@ -147,6 +231,15 @@ fn source<'a>(
     })
 }
 
+/// Increase it when the engine sends something else than before. A build with another number is told that it has another
+/// protocol version.
+const ENGINE: u32 = 2;
+
+/// The number of the game and that of the engine.
+fn protocol(game: u32) -> u32 {
+    game.wrapping_add(ENGINE << 16)
+}
+
 pub(super) fn of<G: Multiplayer>(scene: Option<&str>, plan: &Plan<G>, content: [u8; 32]) -> Identity {
     let digest = |name: &str| blake3::hash(name.as_bytes()).into();
     let mut rules = Digest::default();
@@ -163,7 +256,7 @@ pub(super) fn of<G: Multiplayer>(scene: Option<&str>, plan: &Plan<G>, content: [
     Identity {
         game: digest(G::NAME),
         rate: Tick::RATE,
-        protocol: G::PROTOCOL,
+        protocol: protocol(G::PROTOCOL),
         scene: scene_id.finish(),
         schema: digest(&plan.describe()),
         content,
@@ -302,6 +395,22 @@ mod tests {
         assert_ne!(first, next);
         std::fs::write(&path, [0xff])?;
         assert_eq!(configure(dir.path(), None, make).err().unwrap().file, "level.json");
+        Ok(())
+    }
+    #[test]
+    fn a_build_from_before_hears_that_the_protocol_version_differs() -> Result {
+        use crate::net::tests::live::wait;
+        use agentengine_net::peer::{Node, Route};
+        let now = of(None, &Plan::<Line>::of()?, [0; 32]);
+        let before = Identity { protocol: Line::PROTOCOL, ..now };
+        let mut host = Node::listen(Route::local(), now)?;
+        let pass = wait(|| {
+            host.poll()?;
+            Ok(if host.ready() { Some(host.invite(std::time::Duration::from_secs(30))?) } else { None })
+        })?;
+        let mut guest = Node::join(Route::local(), before, &pass)?;
+        let fault = wait(|| Ok(guest.poll().err()))?;
+        assert!(fault.cause.contains("different protocol version"), "{fault}");
         Ok(())
     }
 }

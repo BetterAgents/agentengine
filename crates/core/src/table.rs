@@ -1,4 +1,9 @@
 //! Tuning tables: TOML or JSON data files compiled into the program, replaceable while it runs.
+#[cfg(feature = "table-scopes")]
+mod scope;
+#[cfg(feature = "table-scopes")]
+pub use scope::{Entered, Scope};
+
 use crate::{Fault, Result};
 use serde::de::DeserializeOwned;
 use std::ops::RangeInclusive;
@@ -35,12 +40,13 @@ pub struct Table<T: 'static> {
     text: &'static str,
     check: fn(&T, &mut Problems),
     first: OnceLock<T>,
-    newer: AtomicPtr<T>,
+    /// What everybody reads: the value in `first`, or that of the last reload. Null before the first use.
+    current: AtomicPtr<T>,
 }
 
 impl<T: DeserializeOwned + Send + Sync> Table<T> {
     pub const fn new(path: &'static str, text: &'static str) -> Self {
-        Self { path, text, check: |_, _| {}, first: OnceLock::new(), newer: AtomicPtr::new(std::ptr::null_mut()) }
+        Self { path, text, check: |_, _| {}, first: OnceLock::new(), current: AtomicPtr::new(std::ptr::null_mut()) }
     }
 
     /// Add rules that [`Reload::check`] and a reload apply. They may read other tables.
@@ -52,18 +58,38 @@ impl<T: DeserializeOwned + Send + Sync> Table<T> {
     /// The current contents. Panics on the first use when the compiled-in file does not fit its type,
     /// which a test of every table must rule out with [`Reload::check`]. Does not apply the rules of
     /// [`Table::checked`], so two tables may refer to each other.
+    #[inline]
     pub fn get(&'static self) -> &'static T {
-        let newer = self.newer.load(Ordering::Acquire);
-        if newer.is_null() {
-            return self
-                .first
-                .get_or_init(|| parse(self.path, self.text).unwrap_or_else(|faults| panic!("{}", list(&faults))));
+        #[cfg(feature = "table-scopes")]
+        if let Some(value) = Scope::get(self) {
+            return value;
         }
-        // SAFETY: only `reload` stores here, always a leaked `Box<T>` that is never freed or changed.
+        let mut current = self.current.load(Ordering::Acquire);
+        if current.is_null() {
+            current = self.start();
+        }
+        // SAFETY: `current` holds a leaked `Box<T>`, or the value inside `first` of this `&'static self`. Neither is ever
+        // moved, changed or freed.
         #[allow(unsafe_code)]
         unsafe {
-            &*newer
+            &*current
         }
+    }
+
+    /// Read the compiled-in file. A reload that came in between wins.
+    #[cold]
+    #[inline(never)]
+    fn start(&'static self) -> *mut T {
+        let first = self.first.get_or_init(|| {
+            // This value serves every session. A serde default may read
+            // other tables, including on a worker, while initializing it.
+            #[cfg(feature = "table-scopes")]
+            let _global = Scope::enter(None);
+            parse(self.path, self.text).unwrap_or_else(|faults| panic!("{}", list(&faults)))
+        });
+        let first = std::ptr::from_ref(first).cast_mut();
+        let before = self.current.compare_exchange(std::ptr::null_mut(), first, Ordering::Release, Ordering::Acquire);
+        before.err().unwrap_or(first)
     }
 }
 
@@ -79,6 +105,20 @@ pub trait Reload: Sync {
     fn check(&self) -> Vec<Fault>;
     /// Check and take over new contents. Keeps the old ones on any fault, and returns all of them.
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>>;
+    /// Parse one input of a complete snapshot, without checking references or publishing it.
+    #[cfg(feature = "table-scopes")]
+    fn stage(&'static self, _text: &str, _scope: &mut Scope) -> Result<(), Vec<Fault>> {
+        Err(vec![
+            Fault::new("this table cannot be scoped to a session")
+                .at(self.path(), 0)
+                .fix("implement Reload::stage or disable file mods"),
+        ])
+    }
+    /// Check the parsed value after every registered input is visible to the checking code.
+    #[cfg(feature = "table-scopes")]
+    fn validate(&'static self, _text: &str, _scope: &Scope) -> Vec<Fault> {
+        Vec::new()
+    }
     /// The types behind the values with their comments and limits, for a tool that knows this form. `None` if the table
     /// cannot tell.
     fn shape(&self) -> Option<Box<dyn std::any::Any>> {
@@ -113,9 +153,26 @@ impl<T: DeserializeOwned + Send + Sync> Reload for Table<T> {
     }
 
     fn replace(&self, text: &str) -> Result<(), Vec<Fault>> {
+        // Defaults and checks may read other tables. They have to see those of everybody, like the first read.
+        #[cfg(feature = "table-scopes")]
+        let _global = Scope::enter(None);
         let next = self.read(text)?;
-        self.newer.store(Box::leak(Box::new(next)), Ordering::Release);
+        self.current.store(Box::leak(Box::new(next)), Ordering::Release);
         Ok(())
+    }
+
+    #[cfg(feature = "table-scopes")]
+    fn stage(&'static self, text: &str, scope: &mut Scope) -> Result<(), Vec<Fault>> {
+        scope.stage(self, text, || parse::<T>(self.path, text))
+    }
+
+    #[cfg(feature = "table-scopes")]
+    fn validate(&'static self, text: &str, scope: &Scope) -> Vec<Fault> {
+        let mut problems = Problems::default();
+        if let Some(value) = scope.value(self) {
+            (self.check)(value, &mut problems);
+        }
+        problems.faults(self.path, text)
     }
 }
 
@@ -160,8 +217,9 @@ impl Problems {
             Some(table) => locate_toml(table.get_ref(), key),
             None => locate_json(text, key),
         };
+        let lines = Lines::of(text);
         let mut faults: Vec<Fault> =
-            self.0.into_iter().map(|(key, fault)| fault.at(path, line(text, place(&key)))).collect();
+            self.0.into_iter().map(|(key, fault)| fault.at(path, lines.at(place(&key)))).collect();
         faults.sort_by_key(|fault| fault.line);
         faults
     }
@@ -171,9 +229,18 @@ fn is_toml(path: &str) -> bool {
     path.ends_with(".toml")
 }
 
-/// The number of the line with this byte.
-fn line(text: &str, offset: usize) -> u32 {
-    1 + text.as_bytes()[..offset.min(text.len())].iter().filter(|byte| **byte == b'\n').count() as u32
+/// Where each line of a text ends. A broken file can have a fault for nearly every byte, so none of them counts
+/// the lines again.
+struct Lines(Vec<usize>);
+
+impl Lines {
+    fn of(text: &str) -> Self {
+        Self(text.match_indices('\n').map(|(at, _)| at).collect())
+    }
+    /// The number of the line with this byte.
+    fn at(&self, offset: usize) -> u32 {
+        1 + self.0.partition_point(|end| *end < offset) as u32
+    }
 }
 
 /// Read a data file. `path` names it in the faults, and its ending chooses the format. Reports every
@@ -187,9 +254,10 @@ pub fn parse<T: DeserializeOwned>(path: &str, text: &str) -> Result<T, Vec<Fault
             vec![Fault::new(cause).at(path, error.line() as u32).fix(misfit(cause))]
         });
     }
+    let lines = Lines::of(text);
     let fault = |error: &toml::de::Error, fix: &str| {
         let start = error.span().map_or(0, |span| span.start);
-        Fault::new(error.message().trim().replace('\n', ", ")).at(path, line(text, start)).fix(fix)
+        Fault::new(error.message().trim().replace('\n', ", ")).at(path, lines.at(start)).fix(fix)
     };
     let (table, errors) = DeTable::parse_recoverable(text);
     if !errors.is_empty() {
@@ -348,6 +416,41 @@ mod tests {
         assert_eq!(fault.fix, "did you mean `thrust`?");
         assert_eq!(TUNING.get().thrust, 3.0);
     }
+
+    #[test]
+    fn a_reload_before_or_during_the_first_read_wins() {
+        static EARLY: Table<Tuning> = Table::new("data/early.json", r#"{"thrust": 1.0}"#);
+        EARLY.reload(r#"{"thrust": 4.0}"#).unwrap();
+        assert_eq!(EARLY.get().thrust, 4.0);
+
+        #[derive(serde::Deserialize)]
+        struct Late {
+            #[serde(default = "reload_late")]
+            rate: u32,
+        }
+        fn reload_late() -> u32 {
+            LATE.reload(r#"{"rate": 2}"#).unwrap();
+            1
+        }
+        static LATE: Table<Late> = Table::new("data/late.json", "{}");
+        assert_eq!((LATE.get().rate, LATE.get().rate), (2, 2));
+    }
+
+    #[test]
+    fn all_threads_get_the_same_first_value() {
+        static SHARED: Table<Tuning> = Table::new("data/shared.json", r#"{"thrust": 1.0}"#);
+        let start = std::sync::Barrier::new(16);
+        let read = || {
+            start.wait();
+            std::ptr::from_ref(SHARED.get()) as usize
+        };
+        let seen: Vec<_> = std::thread::scope(|threads| {
+            let all: Vec<_> = (0..16).map(|_| threads.spawn(read)).collect();
+            all.into_iter().map(|one| one.join().unwrap()).collect()
+        });
+        assert_eq!(seen, [std::ptr::from_ref(SHARED.get()) as usize; 16]);
+    }
+
     #[test]
     fn toml_faults_name_the_line() {
         static NOTED: Table<Tuning> = Table::new("data/noted.toml", "# Newtons\nthrust = 1.0\n");
@@ -436,6 +539,14 @@ zinc = 2
     }
 
     #[test]
+    fn a_fault_on_every_line_has_its_own() {
+        let text = "=\n".repeat(32 << 10);
+        let faults = parse::<Tuning>("data/broken.toml", &text).err().unwrap();
+        assert!(faults.len() >= 32 << 10, "{}", faults.len());
+        assert_eq!(faults.last().unwrap().line, 32 << 10);
+    }
+
+    #[test]
     fn keys_lead_to_the_closest_place() {
         let toml = DeTable::parse(PARTS_TOML).unwrap();
         for (key, in_toml, in_json) in [
@@ -447,8 +558,10 @@ zinc = 2
             ("metals.lead", 11, 9),
             ("nothing", 1, 1),
         ] {
-            let found =
-                (line(PARTS_TOML, locate_toml(toml.get_ref(), key)), line(PARTS_JSON, locate_json(PARTS_JSON, key)));
+            let found = (
+                Lines::of(PARTS_TOML).at(locate_toml(toml.get_ref(), key)),
+                Lines::of(PARTS_JSON).at(locate_json(PARTS_JSON, key)),
+            );
             assert_eq!(found, (in_toml, in_json), "{key}");
         }
     }

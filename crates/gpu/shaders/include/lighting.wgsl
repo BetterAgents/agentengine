@@ -60,33 +60,125 @@ fn add_light(lit: ptr<function, Lit>, s: Surface, to_light: vec3f, color: vec3f,
     }
 }
 
-fn shadow_tap(at: vec3f) -> f32 {
-    let p = frame.shadow_pixel;
-    var sum = textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy, at.z);
-    sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy + vec2f(p, 0.0), at.z);
-    sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy - vec2f(p, 0.0), at.z);
-    sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy + vec2f(0.0, p), at.z);
-    sum += textureSampleCompareLevel(shadow_atlas, shadow_compare, at.xy - vec2f(0.0, p), at.z);
-    return sum * 0.2;
+// The normal of the triangle at this pixel, on the side of the other one. Ask for it outside of any branch.
+fn triangle_normal(shaded: vec3f) -> vec3f {
+    let sides = cross(dpdx(VERTEX), dpdy(VERTEX));
+    let size = length(sides);
+    let side = select(-size, size, dot(sides, shaded) >= 0.0);
+    return select(shaded, sides / side, size > 0.0);
 }
 
-// Two shadow maps: a sharp one near the camera that blends into a wide one.
-fn sun_shadow(normal: vec3f) -> f32 {
+fn shadow_metre(place: mat4x4f) -> vec3f {
+    return vec3f(length(vec3f(place[0].x, place[1].x, place[2].x)),
+                 length(vec3f(place[0].y, place[1].y, place[2].y)),
+                 length(vec3f(place[0].z, place[1].z, place[2].z)));
+}
+// How a triangle rises towards the sun, in metres for each metre across and down the maps. Both maps lie the same way.
+// The third is 1 where the light under a wall must not count, see `sun_sum`.
+fn sun_tilt(triangle: vec3f, shaded: vec3f) -> vec3f {
+    let place = frame.shadow_far;
+    let metre = shadow_metre(place);
+    let facing = (place * vec4f(triangle, 0.0)).xyz / metre;
+    // One that the light only grazes counts as a little less steep than it is. So does one that turns away from the
+    // sun on a round thing that is lit there.
+    let lit = (place * vec4f(shaded, 0.0)).z >= 0.0;
+    let towards = select(min(facing.z, -0.03), max(facing.z, 0.03), lit);
+    let tilt = -facing.xy / towards;
+    // Ground comes nearer to the sun downwards and goes on under a wall. A wall comes nearer upwards and ends at its
+    // foot, so what hides it there is mostly the ground before it. Only one that the light grazes needs the same care.
+    // From 25 to 40 degrees of the sun all of them get it more and more, or a thin ledge would lose its shadow on them.
+    let up = frame.view[1].xyz;
+    let downwards = (dot(triangle, up) - facing.z * dot(frame.sun, up)) / towards;
+    let high = smoothstep(0.423, 0.643, dot(frame.sun, up));
+    return vec3f(tilt, saturate(max(max(4.0 * downwards, length(tilt) - 0.6), high)));
+}
+
+// The surface at this pixel in one of the maps. All lengths across are in texels.
+struct SunPlane {
+    at: vec2f,
+    depth: f32,
+    // How the depth changes from texel to texel.
+    rise: vec2f,
+    // The third of `sun_tilt`.
+    under: f32,
+}
+fn sun_plane(place: mat4x4f, point: vec3f, tilt: vec3f) -> SunPlane {
+    let metre = shadow_metre(place);
+    let at = (place * vec4f(point, 1.0)).xyz;
+    return SunPlane(at.xy / frame.shadow_pixel, at.z, tilt.xy * (metre.z * frame.shadow_pixel / metre.xy), tilt.z);
+}
+// How much nearer to the sun the surface goes on at the four texels around a corner, in the order of `textureGather`.
+// Take 0 where it falls away: nothing behind the pixel itself hides it.
+fn sun_rise(p: SunPlane, corner: vec2f) -> vec4f {
+    return p.rise.x * vec4f(-0.5, 0.5, 0.5, -0.5) + p.rise.y * vec4f(0.5, 0.5, -0.5, -0.5) + dot(corner - p.at, p.rise);
+}
+// How far above the surface something stands in the way at these texels. Each is compared with the depth that the
+// surface has there. With one depth for all, a floor would shade itself in stripes.
+fn sun_above(p: SunPlane, nearer: vec4f, corner: vec2f) -> vec4f {
+    return textureGather(shadow_atlas, nearest_clamp, corner * frame.shadow_pixel) - nearer - p.depth;
+}
+// Of four texels: how much is lit, and how much of that lies nearer to the sun. `share` is what each counts.
+fn sun_share(p: SunPlane, nearer: vec4f, above: vec4f, share: vec4f) -> vec2f {
+    let light = select(vec4f(0.0), share, above <= vec4f(0.0));
+    let little = 0.25 * max(abs(p.rise.x) + abs(p.rise.y), 1e-9);
+    return vec2f(dot(light, vec4f(1.0)), dot(light, saturate(nearer / little)));
+}
+// The light through all of them together. Lit ground nearer to the sun can lie on the other side of the wall that hides
+// this pixel. It does not count, or light would leak under the wall.
+fn sun_sum(p: SunPlane, parts: vec2f, all: f32) -> f32 {
+    let hidden = all - parts.x;
+    return 1.0 - hidden / max(all - p.under * parts.y, max(hidden, 0.001));
+}
+
+// Five smooth looks into the map in the form of a cross. They share 16 texels.
+fn shadow_tap(p: SunPlane) -> f32 {
+    let a = floor(p.at - 0.5);
+    let b = a + vec2f(2.0, 0.0);
+    let c = a + vec2f(0.0, 2.0);
+    let d = a + vec2f(2.0, 2.0);
+    let start = sun_rise(p, a);
+    let step = 2.0 * p.rise;
+    let near_a = max(start, vec4f(0.0));
+    let near_b = max(start + step.x, vec4f(0.0));
+    let near_c = max(start + step.y, vec4f(0.0));
+    let near_d = max(start + (step.x + step.y), vec4f(0.0));
+    let above_a = sun_above(p, near_a, a);
+    let above_b = sun_above(p, near_b, b);
+    let above_c = sun_above(p, near_c, c);
+    let above_d = sun_above(p, near_d, d);
+    let most = max(max(above_a, above_b), max(above_c, above_d));
+    var light = 1.0;
+    // Most pixels are not at the edge of a shadow.
+    if max(max(most.x, most.y), max(most.z, most.w)) > 0.0 {
+        let f = p.at - 0.5 - a;
+        let x = vec4f(0.0, 1.0 - f.x, f.x, 0.0);
+        let y = vec4f(0.0, 1.0 - f.y, f.y, 0.0);
+        let wide_x = vec4f(1.0 - f.x, 1.0, 1.0, f.x);
+        let beside_y = vec4f(1.0 - f.y, f.y, 1.0 - f.y, f.y);
+        var sum = sun_share(p, near_a, above_a, wide_x.xyyx * y.yyxx + x.xyyx * beside_y.yyxx);
+        sum += sun_share(p, near_b, above_b, wide_x.zwwz * y.yyxx + x.zwwz * beside_y.yyxx);
+        sum += sun_share(p, near_c, above_c, wide_x.xyyx * y.wwzz + x.xyyx * beside_y.wwzz);
+        sum += sun_share(p, near_d, above_d, wide_x.zwwz * y.wwzz + x.zwwz * beside_y.wwzz);
+        light = sun_sum(p, sum, 5.0);
+    }
+    return light;
+}
+
+// Two shadow maps: a sharp one near the camera that blends into a wide one. `plane` is the normal of the triangle.
+fn sun_shadow(normal: vec3f, plane: vec3f) -> f32 {
     let depth = -VERTEX.z;
     if depth >= frame.shadow_split.y {
         return 1.0;
     }
     let lift = normal * (1.0 - max(0.0, dot(frame.sun, -normal)));
-    let far = (frame.shadow_far * vec4f(VERTEX + lift * frame.shadow_normal_bias.y, 1.0)).xyz;
-    var shadow = shadow_tap(far);
+    let tilt = sun_tilt(plane, normal);
+    var shadow = shadow_tap(sun_plane(frame.shadow_far, VERTEX + lift * frame.shadow_normal_bias.y, tilt));
     if depth < frame.shadow_split.x {
-        let near = (frame.shadow_near * vec4f(VERTEX + lift * frame.shadow_normal_bias.x, 1.0)).xyz;
+        let near = sun_plane(frame.shadow_near, VERTEX + lift * frame.shadow_normal_bias.x, tilt);
         shadow = mix(shadow_tap(near), shadow, smoothstep(0.0, frame.shadow_split.x, depth));
     }
     if SMOKE {
-        shadow *= sun_through(VERTEX);
-    } else if COVER {
-        shadow *= sun_through(VERTEX);
+        shadow *= smoke_through(VERTEX);
     }
     shadow = mix(shadow, 1.0, smoothstep(frame.shadow_fade.x, frame.shadow_fade.y, depth));
     return mix(1.0, shadow, frame.shadow_opacity);
@@ -233,6 +325,7 @@ fn lit_surface() -> SurfaceLight {
     let around = ambient_around(VERTEX, geometry_normal, VIEW);
     // A shadow is looked up away from the front, also where the back is seen and lit.
     let front_normal = select(-geometry_normal, geometry_normal, FRONT_FACING);
+    let plane = triangle_normal(front_normal);
     let albedo = srgb_to_linear(sound_color(ALBEDO));
     let emission = srgb_to_linear(EMISSION);
     var s: Surface;
@@ -347,7 +440,10 @@ fn lit_surface() -> SurfaceLight {
     // Soft light uses a sun with zero energy to make the maps, then samples
     // those maps with its own filter. Skip this second lookup for a dark sun.
     if any(frame.sun_color != vec3f(0.0)) && (mode & 2u) == 0u {
-        var shadow = select(1.0, sun_shadow(front_normal), SHADOWS);
+        var shadow = select(1.0, sun_shadow(front_normal, plane), SHADOWS);
+        if COVER {
+            shadow *= cover_through(VERTEX);
+        }
         if AIR != 0u {
             shadow *= mist_through(VERTEX);
         }

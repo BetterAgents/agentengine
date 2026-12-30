@@ -2,7 +2,7 @@
 use agentengine_core::{Basis, Color, Result, Transform3D, Vec2, Vec3, Vec4};
 use agentengine_gpu::{Gpu, Graph};
 use agentengine_render::{
-    library::{Glass, Grade, GradientSky, Standard, Unshaded, cuboid},
+    library::{Glass, Grade, GradientSky, Standard, Unshaded, cuboid, sphere},
     *,
 };
 
@@ -443,6 +443,48 @@ fn a_near_object_that_hides_a_hit_never_paints_its_own_colour_on_the_floor() -> 
     Ok(())
 }
 
+/// The lamp hangs far in front of the wall, and its own mirror image lies below the picture. So the floor shows only the
+/// wall. The blurred levels of the picture have the light of the lamp all around it.
+#[test]
+fn a_lamp_does_not_glow_in_the_reflection_of_the_wall_behind_it() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let mut stone = Material::new(Standard { metallic: 0.3, roughness: 0.16, ..Default::default() });
+    stone.polish = true;
+    scene.add(Node::from(cuboid(Vec3::new(10., 0.2, 14.))?).material(stone).at(at(0., -0.1, 0.)));
+    let shine = |light, emission_energy| {
+        let emission = Color::rgb(light, light, light);
+        Material::new(Standard { albedo: Color::BLACK, emission, emission_energy, ..Default::default() })
+    };
+    scene.add(Node::from(cuboid(Vec3::new(10., 4., 0.2))?).material(shine(0.5, 1.)).at(at(0., 2., -6.5)));
+    let lamp = at(0.6, 1.95, -4.4);
+    let ball = scene.add(Node::from(sphere(0.12, 16)?).material(shine(1., 9.)).at(lamp));
+    for (samples, fine) in [(1, false), (4, false), (1, true)] {
+        let mut view = camera(fine);
+        view.camera = at(0.46, 1.47, 1.2).looking_at(Vec3::new(0.1, 1.2, -2.9), Vec3::UP).into();
+        view.projection = Projection::Perspective { fov_y: 51. };
+        let mut r = Renderer::new(&gpu, "", quality(samples))?;
+        r.load(&gpu, &scene, &view)?;
+        r.finish_loading();
+        scene[ball].transform = lamp;
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+        let lit = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        scene[ball].transform = at(0.6, 1.95, 4.);
+        let wall = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        // The foot of the wall is above row 105. All below it is floor.
+        let floor = (4 * W * 110..4 * W * H).step_by(4);
+        let reflected = floor.clone().filter(|&p| wall[p] > plain[p] + 4).count();
+        assert!(reflected > 5000, "{samples}x: the wall is in {reflected} pixels");
+        let glows = floor.clone().map(|p| lit[p].saturating_sub(wall[p])).max().unwrap();
+        assert!(glows <= 2, "{samples}x, fine={fine}: the floor is brighter by {glows} around the hidden wall");
+        // Only what the lamp hides falls back to the first drawing.
+        let hidden = floor.filter(|&p| lit[p] + 2 < wall[p]).count();
+        assert!((4..150).contains(&hidden), "{samples}x, fine={fine}: {hidden} pixels are hidden");
+    }
+    Ok(())
+}
+
 fn room_floor(wall_material: Material) -> Result<(Scene, View, NodeId, NodeId)> {
     let (mut scene, floor, post) = floor()?;
     scene[floor].layers = 2;
@@ -768,5 +810,99 @@ fn a_lit_shader_with_early_parts_loads_beside_a_polished_floor() -> Result<()> {
     let green = image.chunks_exact(4).filter(|p| p[1] > 60 && p[0] < 20 && p[2] < 20).count();
     assert!(green > 200, "{green} pixels show the early color");
     std::fs::remove_dir_all(folder)?;
+    Ok(())
+}
+
+#[test]
+fn a_cloud_shades_the_sun_on_a_polished_floor_but_not_its_reflection() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    for samples in [1, 4] {
+        // Only the sun makes this floor blue. All of its red is a reflection, of the post or of the sky.
+        let (mut scene, floor, _) = floor()?;
+        let mut blue = Material::new(Standard {
+            albedo: Color::rgb(0., 0., 1.),
+            metallic_specular: 1.,
+            roughness: 0.06,
+            ..Default::default()
+        });
+        blue.polish = true;
+        scene[floor].material_override = Some(blue);
+        let mut view = camera(false);
+        let env = &mut view.environment;
+        env.ambient_energy = 0.;
+        env.sky = Some(Material::new(GradientSky::default()));
+        env.reflection = true;
+        let sun = Transform3D::IDENTITY.looking_at(Vec3::new(-0.3, -1., 0.2), Vec3::UP);
+        env.sun = Some(Directional { pose: sun.into(), energy: 0.6, specular: 0., ..Default::default() });
+        let clouds = Cover { amount: 1., size: 600., height: 300., shade: 0.9, draw: true, ..Default::default() };
+        let mut cloudy = view.clone();
+        cloudy.environment.cover = Some(clouds);
+        let mut r = Renderer::new(&gpu, "", quality(samples))?;
+        r.load(&gpu, &scene, &view)?;
+        r.load(&gpu, &scene, &cloudy)?;
+        r.finish_loading();
+        let ready = gpu.pipelines_made();
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &cloudy, true)?;
+        let [clear, shaded] = [&view, &cloudy].map(|v| draw(&gpu, &mut graph, &mut r, &scene, v, false));
+        let (clear, shaded) = (clear?, shaded?);
+        assert!(r.polish().is_some() && r.cover().is_some());
+        assert_eq!(gpu.pipelines_made(), ready);
+        // The post ends in row 116, and below it lies nothing but the floor.
+        for i in W * 120..W * H {
+            let [clear, shaded] = [&clear, &shaded].map(|p| [p[4 * i], p[4 * i + 2]]);
+            assert!(clear[0].abs_diff(shaded[0]) <= 1, "{samples}x: the mirror goes from {clear:?} to {shaded:?}");
+            assert!(shaded[1] + 60 < clear[1], "{samples}x: the floor goes from {clear:?} to {shaded:?}");
+        }
+        let post = |p: &[u8]| p[4 * (W * 130 + W / 2)];
+        assert!(post(&shaded) > post(&plain) + 10, "{samples}x: {} and {}", post(&shaded), post(&plain));
+    }
+    Ok(())
+}
+
+/// The rays from the lower half of the ball go down to the plate, each with another slope. Nothing hides the plate
+/// there, so no pixel may be darker than those around it.
+#[test]
+fn a_ball_reflects_what_it_stands_on_without_dots() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let mut metal = Material::new(Standard { metallic: 1., roughness: 0.105, ..Default::default() });
+    metal.polish = true;
+    scene.add(Node::from(sphere(0.55, 48)?).material(metal));
+    let red = Material::new(Unshaded { albedo: Color::rgb(1., 0., 0.) });
+    scene.add(Node::from(cuboid(Vec3::new(8., 0.045, 8.))?).material(red).at(at(0., -0.565, 0.)));
+    const SIZE: [usize; 2] = [640, 360];
+    for (samples, fine) in [(1, false), (4, false), (1, true), (4, true)] {
+        let mut view = camera(fine);
+        view.camera = at(0., 0.3, 4.).into();
+        view.projection = Projection::Perspective { fov_y: 30. };
+        let quality = Quality { size: SIZE.map(|v| v as u32), ..quality(samples) };
+        let mut r = Renderer::new(&gpu, "", quality)?;
+        r.load(&gpu, &scene, &view)?;
+        r.finish_loading();
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+        let image = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        assert_eq!(r.recorded_samples()?, samples);
+        // Without its reflection the ball is black. Look only where the pixels around are on the ball too.
+        let red = |a: &[u8], x: usize, y: usize| i32::from(a[4 * (SIZE[0] * y + x)]);
+        let ball = |x, y| red(&plain, x, y) < 10;
+        let (mut found, mut dots) = (0, 0);
+        for y in 180..SIZE[1] - 3 {
+            for x in 3..SIZE[0] - 3 {
+                if !(ball(x - 3, y) && ball(x + 3, y) && ball(x, y - 3) && ball(x, y + 3)) {
+                    continue;
+                }
+                let here = red(&image, x, y);
+                found += usize::from(here > 100);
+                let row = red(&image, x - 3, y).min(red(&image, x + 3, y));
+                let column = red(&image, x, y - 3).min(red(&image, x, y + 3));
+                dots += usize::from(here + 20 < row.max(column));
+            }
+        }
+        assert!(found > 2000, "{samples}x, fine={fine}: the ball shows the plate in only {found} pixels");
+        // A few faint ones are left.
+        assert!(dots <= 60, "{samples}x, fine={fine}: {dots} dark dots among {found} pixels");
+    }
     Ok(())
 }

@@ -1,6 +1,10 @@
 //! Seal each guest's inbox before stepping the game. A broken connection affects only its member.
 use super::*;
 use agentengine_net::stream::{BACKLOG, MESSAGES};
+#[cfg(feature = "voice")]
+mod voice;
+#[cfg(feature = "voice")]
+pub(super) use voice::Hosting;
 
 struct Waiting {
     serial: u32,
@@ -58,6 +62,8 @@ struct Member {
     stats: RouteStats,
     roster: Vec<PeerId>,
     early: Vec<EarlyInput>,
+    #[cfg(feature = "voice")]
+    voice: Option<Box<permissions::Registration>>,
 }
 
 impl Member {
@@ -68,12 +74,18 @@ impl Member {
         }
         room.restart_baseline(id)?;
         let view = room.outgoing(session, id, true)?;
-        let bytes = baseline::encode(id, serial, session.seed, session.tick, view)?;
+        let bytes = baseline::encode(id, serial, session.seed, session.tick, &identity::mods(session.base()), view)?;
         self.pipe.baseline(bytes)?;
         self.waiting = Some(Waiting { serial, bytes: 0, catch_up: Vec::new() });
         Ok(())
     }
-    fn incoming<G: Multiplayer>(&mut self, id: PeerId, room: &mut Authority<G>, session: &Session<G>) -> Result {
+    fn incoming<G: Multiplayer>(
+        &mut self,
+        id: PeerId,
+        room: &mut Authority<G>,
+        session: &Session<G>,
+        #[cfg(feature = "voice")] mut chat: Option<&mut Hosting>,
+    ) -> Result {
         self.stats = self.pipe.poll()?;
         if self.heard.elapsed() > TIMEOUT {
             return Err(timed_out());
@@ -106,8 +118,20 @@ impl Member {
                 self.pipe.control(start)?;
                 self.waiting = None;
                 room.activate(id, first)?;
+                #[cfg(feature = "voice")]
+                if let Some(chat) = chat.as_deref_mut() {
+                    chat.bind(&self.pipe, id)?;
+                }
                 self.heard = Instant::now();
             } else {
+                #[cfg(feature = "voice")]
+                if packet.first() == Some(&agentengine_net::VOICE) {
+                    let chat = chat.as_deref_mut().ok_or_else(malformed)?;
+                    let registration = self.voice.as_mut().ok_or_else(malformed)?;
+                    registration.receive(&packet)?;
+                    chat.confirm(&self.pipe, id, registration)?;
+                    break;
+                }
                 room.request(id, &packet)?;
             }
         }
@@ -122,8 +146,21 @@ impl Member {
         room: &mut Authority<G>,
         session: &Session<G>,
         roster: &[PeerId],
+        #[cfg(feature = "voice")] chat: Option<&Hosting>,
     ) -> Result {
-        let view = room.outgoing(session, id, false)?;
+        #[cfg(feature = "voice")]
+        if let Some(fault) = self.voice.as_mut().and_then(|r| r.fault.take()) {
+            return Err(fault);
+        }
+        // The last baseline stays, however long the guest loads. What finds no space beside it comes when it has joined.
+        let line = match &self.waiting {
+            Some(wait) => {
+                let last = wait.serial == agentengine_net::peer::BASELINES;
+                Line::loading(if last { (wait.bytes, wait.catch_up.len()) } else { (0, 0) })
+            }
+            None => Line::new(self.pipe.waiting(), self.pipe.queue()),
+        };
+        let view = room.outgoing_on(session, id, false, line)?;
         if let Some(wait) = &mut self.waiting {
             for frame in view.reliable {
                 wait.bytes += frame.len();
@@ -135,10 +172,18 @@ impl Member {
             }
             return Ok(());
         }
-        if self.roster != roster {
+        let changed = self.roster != roster;
+        #[cfg(feature = "voice")]
+        let changed = changed || chat.zip(self.voice.as_ref()).is_some_and(|(c, r)| c.roster.revision != r.announced);
+        if changed {
             let mut packet = vec![ROSTER, roster.len() as u8];
             for id in roster {
                 id.write(&mut packet)?;
+            }
+            #[cfg(feature = "voice")]
+            if let Some(chat) = chat {
+                chat.roster.write(&mut packet)?;
+                self.voice.as_mut().ok_or_else(malformed)?.announced = chat.roster.revision;
             }
             self.pipe.control(packet)?;
             self.roster = roster.to_vec();
@@ -156,10 +201,17 @@ impl Member {
 pub(super) struct Server<G: Multiplayer> {
     pub room: Authority<G>,
     members: BTreeMap<PeerId, Member>,
+    #[cfg(feature = "voice")]
+    pub(super) voice: Option<Box<Hosting>>,
 }
 impl<G: Multiplayer> Server<G> {
     pub fn new(room: Authority<G>) -> Self {
-        Self { room, members: BTreeMap::new() }
+        Self {
+            room,
+            members: BTreeMap::new(),
+            #[cfg(feature = "voice")]
+            voice: None,
+        }
     }
     pub fn route(&self, id: PeerId) -> Option<RouteStats> {
         Some(self.members.get(&id)?.stats)
@@ -167,7 +219,19 @@ impl<G: Multiplayer> Server<G> {
     pub fn disconnect(&mut self, id: PeerId, log: &mut Events, reason: Option<Fault>) -> Result {
         let active = self.room.players.get(&id).is_some_and(|player| player.active);
         self.room.remove(id)?;
+        // READY activates a game player before its voice bind can fail.
+        // Only dropping a bound pipe will invalidate the current grants.
+        #[cfg(feature = "voice")]
+        let mut changed = self.voice.as_deref_mut().filter(|chat| chat.roster.slot(id).is_some());
+        #[cfg(feature = "voice")]
+        if let Some(chat) = &mut changed {
+            chat.suspend();
+        }
         self.members.remove(&id);
+        #[cfg(feature = "voice")]
+        if let Some(chat) = changed {
+            chat.membership();
+        }
         log.push(if active { Change::Left { id, reason } } else { Change::Cancelled { id, reason } });
         Ok(())
     }
@@ -183,6 +247,8 @@ impl<G: Multiplayer> Server<G> {
                 stats: RouteStats::default(),
                 roster: Vec::new(),
                 early: Vec::new(),
+                #[cfg(feature = "voice")]
+                voice: self.voice.as_ref().map(|_| Box::default()),
             };
             match member.baseline(id, &mut self.room, &host.session) {
                 Ok(()) => {
@@ -194,7 +260,13 @@ impl<G: Multiplayer> Server<G> {
         let mut gone = Vec::new();
         for (&id, member) in &mut self.members {
             let pending = member.waiting.is_some();
-            match member.incoming(id, &mut self.room, &host.session) {
+            match member.incoming(
+                id,
+                &mut self.room,
+                &host.session,
+                #[cfg(feature = "voice")]
+                self.voice.as_deref_mut(),
+            ) {
                 Ok(()) if pending && member.waiting.is_none() => log.push(Change::Joined(id)),
                 Ok(()) => {}
                 Err(fault) => gone.push((id, fault)),
@@ -205,8 +277,19 @@ impl<G: Multiplayer> Server<G> {
         }
         self.room.step(host)?;
         let roster = self.roster();
+        #[cfg(feature = "voice")]
+        if let Some(chat) = &mut self.voice {
+            chat.update(&host.session, &roster, &mut self.members)?;
+        }
         for (&id, member) in &mut self.members {
-            if let Err(fault) = member.outgoing(id, &mut self.room, &host.session, &roster) {
+            if let Err(fault) = member.outgoing(
+                id,
+                &mut self.room,
+                &host.session,
+                &roster,
+                #[cfg(feature = "voice")]
+                self.voice.as_deref(),
+            ) {
                 gone.push((id, fault));
             }
         }

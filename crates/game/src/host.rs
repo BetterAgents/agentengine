@@ -17,6 +17,7 @@ use crate::tape::Tape;
 use crate::trace::Tracing;
 use crate::tune::{Panel, Tune};
 use crate::view::{Sight, moment, orbits};
+use agentengine_animation::Poses;
 use agentengine_core::sheet::Grid;
 use agentengine_core::{Fault, Result, Vec2};
 use agentengine_gpu::Gpu;
@@ -48,6 +49,8 @@ pub(crate) struct Host<G: ?Sized> {
     pub panel: Panel,
     /// The session is a copy that looks into the future, or for another reason nothing may come of a look.
     ahead: bool,
+    /// The files that the kept poses of the figures come from, see [`Library::version`](crate::library::Library::version).
+    posed: u32,
     /// What went wrong with files while a copy is measured. The game that comes back tells it, for nobody finds it twice.
     pub(crate) aside: Option<Vec<Fault>>,
     /// Looks at how everything moves, see [`step`](Self::step).
@@ -117,6 +120,7 @@ impl<G: Game> Host<G> {
             tune: Tune::default(),
             panel: Panel::default(),
             ahead: false,
+            posed: 0,
             aside: None,
             watch: Held::default(),
             film: Held::default(),
@@ -140,11 +144,20 @@ impl<G: Game> Host<G> {
         std::mem::swap(&mut next.graphics, &mut self.graphics);
         next.size = self.size;
         next.session.smooth = self.session.smooth;
+        next.session.threads = self.session.threads.take();
         next.session.controls.resize(next.size, next.session.settings.canvas.into());
         next.session.controls.input(&agentengine_platform::Input::Focus(false));
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
         next.menu = Menu::default();
+        // The one that is shown tells whether the game lives with its mods, if it has them.
+        #[cfg(feature = "mods")]
+        if next.session.base().layers.is_some() == self.session.base().layers.is_some() {
+            std::mem::swap(&mut next.session.trial, &mut self.session.trial);
+        }
+        if let Graphics::Open(painter) = &mut next.graphics {
+            painter.enter(&next.composer.library);
+        }
         std::mem::replace(self, next)
     }
 }
@@ -242,6 +255,9 @@ impl<G: Game> Host<G> {
         self.step_from(None);
     }
     pub(crate) fn step_from(&mut self, commands: Option<Commands>) {
+        let prepared = self.session.prepare_layers();
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         #[cfg(not(feature = "packaged"))]
         {
             self.note_aside();
@@ -260,11 +276,11 @@ impl<G: Game> Host<G> {
         if let Some(mut watch) = self.watch.take::<Watch<G>>() {
             watch.before(&mut self.session);
             let began = Instant::now();
-            self.session.advance(commands);
+            self.session.advance_prepared(commands, prepared);
             watch.after(self, began.elapsed());
             self.watch.put(watch);
         } else {
-            self.session.advance(commands);
+            self.session.advance_prepared(commands, prepared);
         }
         self.tune.stepped(&mut self.session);
         self.film_now();
@@ -319,6 +335,11 @@ impl Host<dyn AnyGame> {
         }
         if !self.ahead {
             self.session.look_at_files();
+        }
+        let version = self.session.base().library.version();
+        if self.posed != version {
+            // Another model or graph can have other joints than the poses of the last ticks.
+            (self.posed, self.session.poses) = (version, Poses::new());
         }
         if shot.sight != Sight::Game || shot.bare {
             let picture = self.composer.compose_for(&self.session, shot, &[], window)?;
@@ -436,6 +457,17 @@ impl Host<dyn AnyGame> {
 
     /// Draw another world than the one of the game.
     pub fn draw(&mut self, other: &Session<dyn AnyGame>, shot: &Shot) -> Result<Pixels> {
+        #[cfg(feature = "mods")]
+        let original = self.composer.select(&other.base().library);
+        let picture = self.draw_session(other, shot);
+        #[cfg(feature = "mods")]
+        if let Some(original) = original {
+            self.composer = original;
+        }
+        picture
+    }
+
+    fn draw_session(&mut self, other: &Session<dyn AnyGame>, shot: &Shot) -> Result<Pixels> {
         let mut picture = self.composer.compose(other, shot, &[])?;
         self.tell(std::mem::take(&mut picture.faults));
         self.painter()?;
@@ -462,7 +494,8 @@ impl Host<dyn AnyGame> {
 
     /// Draw for a window, whose size this is, and leave the picture on the graphics card.
     pub fn show(&mut self, shot: &Shot) -> Result<wgpu::TextureView> {
-        let picture = self.prepare_for(shot, true)?;
+        let mut picture = self.prepare_for(shot, true)?;
+        self.session.motion_history.drawn = std::mem::take(&mut picture.figures);
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), true)?;
@@ -557,14 +590,37 @@ impl Host<dyn AnyGame> {
         if shot.sight == Sight::Game {
             let loudness = session.preferences().loudness();
             let library = &self.composer.library;
-            let (heard, echo) = session.heard_from(picture.ear(), |around| {
-                (session.now.list(around, session.tick, library, loudness, most), Now::echo(around, library))
+            let (sounds, echo, cost) = session.heard_from(picture.ear(), |around| {
+                let heard = session.now.list(around, session.tick, library, loudness, usize::MAX);
+                (heard, Now::echo(around, library), session.now.cost(around))
             });
+            if let Some(cost) = cost {
+                seen["hearing"] = cost;
+            }
+            // Those that nobody hears are the last ones. Many loud ones must not push them out.
+            let (mut heard, mut silent): (Vec<_>, Vec<_>) =
+                sounds.into_iter().partition(|one| one.get("silent").is_none());
+            let left_out = heard.len().saturating_sub(most) + silent.len().saturating_sub(most);
+            if left_out > 0 {
+                seen["more"]["sounds"] = left_out.into();
+            }
+            heard.truncate(most);
+            heard.extend(silent.drain(..silent.len().min(most)));
             for (key, list) in [("sounds", heard), ("echo", echo)] {
                 if !list.is_empty() {
                     seen[key] = list.into();
                 }
             }
+        }
+        #[cfg(feature = "multiplayer")]
+        if let Some((display, world)) = session.places.display.as_ref().zip(session.live().world)
+            && !display.figures.is_empty()
+        {
+            let told = display.figures.iter().map(|&(figure, by_game)| {
+                let who = if by_game { "game" } else { "engine" };
+                json!({"entity": world.label(figure), "clips_moved_by": who})
+            });
+            seen["figures"] = told.collect::<Vec<_>>().into();
         }
         if let Some(framed) = picture.framed {
             seen["frame"] = framed.told;
@@ -574,11 +630,22 @@ impl Host<dyn AnyGame> {
 
     /// Read tables, shaders, models and pictures again.
     pub fn reload(&mut self) -> Vec<Fault> {
+        #[cfg(feature = "mods")]
+        let _before = self.session.base().tables();
         let mut faults = self.session.files.read(true);
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        if self.session.files.mods.is_some()
+            && let Err(problems) = self.session.reload_all_scenes()
+        {
+            faults.extend(problems);
+            return faults;
+        }
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         self.session.read_bindings();
         self.composer.library.reload();
         if let Graphics::Open(painter) = &mut self.graphics
-            && let Err(fault) = painter.reload(&self.composer.stage.scene)
+            && let Err(fault) = painter.reload(&self.composer.stage.scene, &self.composer.library)
         {
             faults.push(fault);
         }
@@ -588,6 +655,7 @@ impl Host<dyn AnyGame> {
         faults.extend(self.session.problems(true));
         faults.extend(crate::effects::mistakes(&self.composer.library));
         faults.extend(crate::sound::mistakes(&self.composer.library));
+        faults.extend(crate::speak::mistakes(&self.composer.library));
         faults.extend(crate::ground::mistakes(&self.composer.library));
         faults.extend(crate::materials::mistakes(&self.composer.library));
         faults.extend(self.session.base().read_files());
@@ -819,6 +887,8 @@ impl Host<dyn AnyGame> {
     /// Move the pointer to a pixel.
     pub fn pointer(&mut self, at: Vec2) -> Result<()> {
         // No window tells it if there is none, and whoever looks around by hand asks for it.
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         let captured = self.session.state.game.mouse() == Mouse::Captured;
         self.session.controls.capture(captured);
         if !self.session.smooth && !captured {
@@ -835,6 +905,8 @@ impl Host<dyn AnyGame> {
     /// Move the mouse by so many points. While the game has captured it, that turns the view, and otherwise it moves the
     /// pointer.
     pub fn turn(&mut self, by: Vec2) -> Result<()> {
+        #[cfg(feature = "mods")]
+        let _tables = self.session.base().tables();
         let captured = self.session.state.game.mouse() == Mouse::Captured;
         if captured {
             self.session.controls.capture(true);

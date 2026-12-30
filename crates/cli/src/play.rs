@@ -270,7 +270,8 @@ impl<'a> Player<'a> {
                 }
             }
             Action::Trace { steps, past } => self.trace(steps, past),
-            Action::Motion { steps, plot, rate, check, every_frame } => {
+            Action::Motion { steps, why: Some((name, at)), .. } => self.why(steps, name, *at),
+            Action::Motion { steps, plot, rate, check, every_frame, why: None } => {
                 self.motion(steps, plot.as_deref(), *rate, *check, *every_frame)
             }
             Action::Shot { file, full, size, view, overlays, part, passes } if passes.is_empty() => {
@@ -969,10 +970,19 @@ impl<'a> Player<'a> {
             self.watched("trace", steps)?;
         }
         let answer = self.call("trace", ask).map_err(untraced)?;
-        let (tick, mut value) = (answer.tick, answer.value);
-        let text = value.as_object_mut().and_then(|all| all.shift_remove("text")).unwrap_or_default();
-        let text = text.as_str().unwrap_or_default().lines().map(str::to_owned).collect();
-        Ok(Done { tick, value, text, advice: "`--json`", ..Done::default() })
+        Ok(written(answer.tick, answer.value))
+    }
+
+    /// Play steps, and let the game tell why a figure has chosen what it plays.
+    fn why(&mut self, steps: &[Step], name: &str, at: Option<u64>) -> Result<Done> {
+        let mut args = json!({"start": true, "why": name});
+        if let Some(at) = at {
+            args["at"] = at.into();
+        }
+        self.call("motion", args)?;
+        self.watched("motion", steps)?;
+        let answer = self.call("motion", json!({}))?;
+        Ok(written(answer.tick, answer.value))
     }
 
     /// What a picture is made of, and what is wrong with that. The game tells it with the picture.
@@ -1576,6 +1586,13 @@ pub fn sheet(context: &mut Context, root: &Path, file: &str) -> Result<()> {
     context.pictures.push(file);
     context.answer(text, &value, "");
     Ok(())
+}
+
+/// An answer whose text is for the reader.
+fn written(tick: u64, mut value: Value) -> Done {
+    let text = value.as_object_mut().and_then(|all| all.shift_remove("text")).unwrap_or_default();
+    let text = text.as_str().unwrap_or_default().lines().map(str::to_owned).collect();
+    Done { tick, value, text, advice: "`--json`", ..Done::default() }
 }
 
 /// One with a frame of its own around the engine may not know the word.

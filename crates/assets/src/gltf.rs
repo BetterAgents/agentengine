@@ -72,6 +72,138 @@ fn parse(text: &[u8]) -> Result<Document> {
         .map_err(|e| Fault::new(e.to_string()).at("", e.line() as u32).fix("export the model again, as glTF 2.0"))
 }
 
+/// Preflight an authoring source, including sparse arrays, repeated uses and embedded pictures.
+/// Installed mods have cooked assets only and never enter the glTF reader.
+pub(crate) fn mod_size(
+    name: &str,
+    bytes: &[u8],
+    file: &dyn Fn(&str) -> Option<Vec<u8>>,
+    picture: impl Fn(&[u8]) -> Result<usize>,
+) -> Result<usize> {
+    const LIMIT: usize = 512 << 20;
+    let large = || Fault::new("a mod model exceeds 2 million triangles or 512 MiB").fix("split or simplify the model");
+    let (text, inside) = split(bytes)?;
+    if text.len() > 32 << 20 {
+        return Err(large());
+    }
+    let source = parse(text)?;
+    let mut total = 0usize;
+    let mut charge = |count: usize, size: usize| -> Result<()> {
+        let n = count.checked_mul(size).ok_or_else(large)?;
+        total = total.checked_add(n).filter(|&n| n <= LIMIT).ok_or_else(large)?;
+        Ok(())
+    };
+    let count = |id: usize| source.accessors.get(id).map(|a| a.count).filter(|&n| n <= LIMIT / 4).ok_or_else(large);
+    for a in &source.accessors {
+        let width = match a.shape.as_str() {
+            "SCALAR" => 1,
+            "VEC2" => 2,
+            "VEC3" => 3,
+            "VEC4" | "MAT2" => 4,
+            "MAT3" => 9,
+            "MAT4" => 16,
+            _ => return Err(Fault::new("unknown accessor shape").fix("export the model again")),
+        };
+        if a.count > LIMIT / (4 * width) || a.sparse.as_ref().is_some_and(|s| s.count > a.count) {
+            return Err(large());
+        }
+    }
+    let (mut corners, mut vertices) = (0usize, 0usize);
+    let (mut tangents, mut uv2, mut bends, mut eight) = (false, false, false, false);
+    for mesh in &source.meshes {
+        let targets = mesh.primitives.iter().map(|p| p.targets.len()).max().unwrap_or(0);
+        for part in &mesh.primitives {
+            let positions = part.attributes.get("POSITION").copied().map(count).transpose()?.unwrap_or(0);
+            let indices = part.indices.map(count).transpose()?.unwrap_or(positions);
+            let indices = if matches!(part.mode, Some(5 | 6)) { indices.saturating_sub(2) * 3 } else { indices };
+            corners = corners.saturating_add(indices);
+            if positions > 6_000_000 || corners > 6_000_000 {
+                return Err(large());
+            }
+            // A surface without normals gets a vertex and morph offsets per triangle corner.
+            // Even when there are fewer corners, the reader first loads every source vertex.
+            let has = |name: &str| part.attributes.contains_key(name);
+            let normals = has("NORMAL");
+            let rows = if normals { positions } else { positions.max(indices) };
+            vertices = vertices.checked_add(rows).ok_or_else(large)?;
+            tangents |= normals && has("TANGENT");
+            uv2 |= has("TEXCOORD_1");
+            bends |= has("JOINTS_0") && has("WEIGHTS_0");
+            eight |= part.attributes.keys().any(|name| name.starts_with("JOINTS_") && name != "JOINTS_0");
+            charge(rows, targets.checked_mul(24).ok_or_else(large)?)?;
+            charge(indices, 4)?;
+            for lod in &part.extras.lods {
+                charge(count(lod.indices)?, 4)?;
+            }
+        }
+    }
+    // Optional streams span the whole model, even surfaces without the attribute.
+    let stride =
+        28 + 4 * usize::from(tangents) + 8 * usize::from(uv2) + 16 * usize::from(bends) + 32 * usize::from(eight);
+    charge(vertices, stride)?;
+    // The reader makes a finish for every material before checking whether all are plain.
+    charge(source.materials.len(), size_of::<crate::Material>() + size_of::<crate::Finish>())?;
+    // Even an empty node gets a transform. Skin users and lights are recorded per node.
+    charge(source.nodes.len(), size_of::<Node>())?;
+    let lights = &source.extensions.lights.lights;
+    for node in &source.nodes {
+        if node.mesh.is_some() && node.skin.is_some_and(|i| i < source.skins.len()) {
+            charge(1, size_of::<u32>())?;
+        }
+        if node.extensions.light.as_ref().is_some_and(|entry| entry.light < lights.len()) {
+            charge(1, size_of::<crate::Light>())?;
+        }
+    }
+    charge(source.skins.len(), size_of::<crate::Skin>())?;
+    for skin in &source.skins {
+        charge(skin.joints.len(), size_of::<u32>())?;
+        // Each use converts all the matrices to transforms before keeping just the joint prefix.
+        // Without an accessor the reader makes an identity transform for each joint.
+        match skin.inverse_bind_matrices {
+            Some(id) => charge(count(id)?, size_of::<[f32; 16]>() + size_of::<Transform3D>())?,
+            None => charge(skin.joints.len(), size_of::<Transform3D>())?,
+        }
+    }
+    for animation in &source.animations {
+        for channel in &animation.channels {
+            let Some(sampler) = animation.samplers.get(channel.sampler) else { continue };
+            charge(count(sampler.input)?, 4)?;
+            charge(count(sampler.output)?, 16)?;
+        }
+    }
+    // Bound buffer copies as well as byteLength. Two buffer entries may name the same large companion.
+    let mut buffered = 0usize;
+    let mut data = Vec::new();
+    for (i, buffer) in source.buffers.iter().enumerate() {
+        let bytes: Cow<'_, [u8]> = match &buffer.uri {
+            None if i == 0 => Cow::Borrowed(inside.unwrap_or_default()),
+            Some(uri) => match reader::embedded(uri) {
+                Some(bytes) => Cow::Owned(bytes?),
+                None => Cow::Owned(file(&reader::beside(folder(name), uri)).ok_or_else(|| {
+                    Fault::new(format!("missing model data `{uri}`")).fix("put it beside the model or export a .glb")
+                })?),
+            },
+            _ => return Err(large()),
+        };
+        buffered = buffered.checked_add(bytes.len()).filter(|&n| n <= LIMIT).ok_or_else(large)?;
+        if bytes.len() < buffer.byte_length {
+            return Err(Fault::new("model buffer is too short").fix("export the model again"));
+        }
+        data.push(bytes);
+    }
+    let reader = Reader { buffers: data, document: &source, notes: RefCell::default() };
+    for image in &source.images {
+        if let Some(uri) = &image.uri {
+            if let Some(embedded) = reader::embedded(uri) {
+                charge(1, picture(&embedded?)?)?;
+            }
+        } else if let Some(view) = image.buffer_view {
+            charge(1, picture(reader.view(view).ok_or_else(large)?)?)?;
+        }
+    }
+    Ok(total.max(bytes.len()))
+}
+
 /// The files with vertices that a `.gltf` file at the path `name` needs.
 pub(crate) fn companions(name: &str, bytes: &[u8]) -> Vec<String> {
     #[derive(serde::Deserialize)]

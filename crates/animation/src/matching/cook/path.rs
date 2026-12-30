@@ -21,6 +21,8 @@ pub(super) struct Take {
     pub variants: Vec<Variant>,
     pub gait: Option<Gait>,
     idle: Option<Clip>,
+    /// The second of the clip at which the part to use begins. `length` and events count from there.
+    start: f32,
     /// Undo the change of scale made by retargeting a recorded ground path.
     metres: f32,
 }
@@ -31,6 +33,33 @@ pub(super) struct Sample {
     pub pose: Pose,
     /// Two feet and the hips in the space of the figure.
     pub local: [Vec3; 3],
+}
+
+impl Take {
+    /// Use only the part from one second to another, as if the rest had never been recorded.
+    pub fn keep(&mut self, name: &str, [from, to]: [f64; 2]) -> Result<()> {
+        if self.variants.iter().any(|v| v.velocity.is_some()) {
+            return Err(Fault::new(format!("`{name}` is a loop in place, and `cut` keeps a part of what travels"))
+                .fix("cut it in its model with `tidy`"));
+        }
+        // Round down, so that the length in the message is one that works.
+        let length = (f64::from(self.clip.length) * 100.0 + 0.01).floor() / 100.0;
+        if to > length.max(f64::from(self.clip.length)) {
+            return Err(Fault::new(format!("`{name}` lasts {length} s, and `cut` keeps {from} to {to}"))
+                .fix(format!("end at {length} or before, and begin before that")));
+        }
+        if ((to - from) * f64::from(HZ)).round() < 32.0 {
+            return Err(Fault::new(format!("`cut` keeps only {:.2} s of `{name}`", to - from))
+                .fix("keep 1.1 s or more, as a search looks a second ahead"));
+        }
+        self.start = from as f32;
+        self.clip.length = (to - from) as f32;
+        self.clip.events.retain(|event| (from..=to).contains(&f64::from(event.time)));
+        for event in &mut self.clip.events {
+            event.time = (event.time - self.start).clamp(0.0, self.clip.length);
+        }
+        Ok(())
+    }
 }
 
 impl Body {
@@ -72,9 +101,12 @@ impl Body {
         let mut one = source.clone();
         one.clips = vec![clip.clone()];
         let (mut clips, scale) = retarget::clips_with_scale(&one, &self.rig, true)?;
-        let clip = clips.pop().ok_or_else(|| {
+        let made = clips.pop().ok_or_else(|| {
             Fault::new("no movement remained after retargeting").fix("match the bone names to the mannequin")
         })?;
+        // A foot of another shape or hips of another height would leave the soles above the floor or below it.
+        let ground = retarget::Ground::new(&one, &self.rig);
+        let clip = retarget::Ground::seek(ground.as_ref(), &one.clips[0], made);
         Ok((clip, scale))
     }
 
@@ -94,7 +126,7 @@ impl Body {
     }
 
     pub fn recorded(clip: Clip, scale: f32) -> Take {
-        Take { clip, variants: vec![Variant::default()], idle: None, metres: scale.recip(), gait: None }
+        Take { clip, variants: vec![Variant::default()], idle: None, start: 0.0, metres: scale.recip(), gait: None }
     }
 
     /// Clips which already travel keep their course. For a loop in place the feet tell both pace and direction.
@@ -225,7 +257,7 @@ impl Body {
                 variants.push(Variant { velocity: Some(velocity), speed: factor * rate, factor, stride, turn, rounds });
             }
         }
-        Ok(Take { clip, idle, variants, metres: 1.0, gait: None })
+        Ok(Take { clip, idle, variants, start: 0.0, metres: 1.0, gait: None })
     }
 
     // A recording can come back to the same spot. Look inside as well as at the two ends.
@@ -287,7 +319,7 @@ impl Body {
         };
         for i in 0..=count {
             let time = (i as f32 - step as f32) * speed / HZ;
-            let time = if velocity.is_some() { time.rem_euclid(clip.length) } else { time };
+            let time = if velocity.is_some() { time.rem_euclid(clip.length) } else { take.start + time };
             let mut pose = self.rig.sample(clip, time);
             if let Some(idle) = idle.filter(|_| variant.stride < 1.0 || i < step || i > end - step) {
                 let rest = self.rig.sample(idle, (i as f32 / HZ) % idle.length);

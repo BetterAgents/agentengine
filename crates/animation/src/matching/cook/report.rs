@@ -1,5 +1,6 @@
 //! A set's useful speeds and directions, before the game asks it to go faster than its recordings.
-use super::{Frame, HZ, features::Row};
+use super::{Frame, HZ, Motions, features::Row};
+use crate::matching::speeds::Speeds;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
@@ -34,7 +35,8 @@ impl Report {
         self.fastest = self.fastest.max(*speeds.select_nth_unstable_by(at, f32::total_cmp).1);
     }
 
-    pub fn text(&self, frames: usize, clips: u16) -> String {
+    pub fn text(&self, set: &Motions, clips: u16) -> String {
+        let frames = set.frames.len();
         let mut text = format!(
             "{frames} frames at 30 Hz, {clips} clips, {} bytes of features\n\
              fastest sustained speed {:.1} m/s (best clip's 90th percentile, peak {:.1} m/s)\n\
@@ -54,6 +56,30 @@ impl Report {
                 let _ = write!(text, "{cell:>8}");
             }
         }
+        let speeds = Speeds::of(set);
+        for (how, speeds) in [
+            ("a figure that stands answers wishes from", None),
+            ("or, where the game leads and steps can play at half their speed, from", Some(&speeds)),
+        ] {
+            let _ = write!(text, "\n{how}");
+            for (dir, slowest) in ["forward", "back", "left", "right"].into_iter().zip(set.slowest(speeds)) {
+                let _ = match slowest {
+                    Some(speed) => write!(text, " {speed:.1} {dir}"),
+                    None => write!(text, " -- {dir}"),
+                };
+            }
+            text.push_str(" (m/s)");
+        }
+        text.push_str("\na slower wish can leave it standing");
+        // No clock runs here. The root lies above all that was measured with 24 sets of 1 to 32 minutes.
+        let root = (frames.max(1000) as f64 / 1000.0).sqrt();
+        let _ = write!(
+            text,
+            "\n95 of 100 searches take up to {:.0} us, and 95 of 100 ticks with 100 figures up to {:.1} ms \
+             (worked out from the frames, for one core of an Apple M5 Pro)",
+            22.0 * root,
+            0.21 * root,
+        );
         for (name, &n) in &self.sources {
             let _ = write!(text, "\n{:5.1}%  {name}  ({n} frames)", n as f32 * 100.0 / frames as f32);
         }

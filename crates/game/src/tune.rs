@@ -188,6 +188,11 @@ impl Tune {
         let mut all: Vec<String> =
             tables.filter(|path| path.ends_with(".toml") && folder.join(path).is_file()).collect();
         all.extend(session.base().library.drafts().into_iter().map(|path| format!("{ASSETS}{path}")));
+        // The file does not have the values that count.
+        #[cfg(feature = "mods")]
+        if let Some(layers) = &session.base().layers {
+            all.retain(|path| layers.setters(path).is_empty());
+        }
         all
     }
 
@@ -216,6 +221,10 @@ impl Tune {
                 go.then_some(step)
             });
             let name = name.collect::<String>().trim_end_matches('/').to_owned();
+            #[cfg(feature = "mods")]
+            if session.base().layers.as_ref().is_some_and(|layers| !layers.setters(&name).is_empty()) {
+                session.base().library.allow_stock_edit(&name)?;
+            }
             let fix = closest(&name, files.iter().map(String::as_str));
             return Err(Fault::new(format!("`{name}` is no file with values of this game")).fix(fix));
         }
@@ -326,6 +335,10 @@ impl Tune {
         if self.drafts.contains_key(file) {
             return Ok(());
         }
+        #[cfg(feature = "mods")]
+        if session.base().layers.as_ref().is_some_and(|layers| !layers.setters(file).is_empty()) {
+            session.base().library.allow_stock_edit(file)?;
+        }
         let place = session.base().folder.join(file);
         let disk = std::fs::read_to_string(&place).map_err(|e| Fault::from(e).at(file, 0))?;
         let table = session.settings.tables.iter().copied().find(|table| table.path() == file);
@@ -412,6 +425,10 @@ impl Tune {
 
     /// Change a value. All calls until [`settle`](Self::settle) that mean the same value are one step for undo.
     pub fn set(&mut self, session: &mut Session<dyn AnyGame>, spot: &Spot, value: &Value) -> Result<()> {
+        #[cfg(feature = "mods")]
+        if let Spot::File(file, _) = spot {
+            session.base().library.allow_stock_edit(file)?;
+        }
         let (spot, value) = self.whole(session, spot, value);
         self.allowed(session)?;
         self.compare(session, false)?;
@@ -703,6 +720,8 @@ impl Tune {
     /// Write all changes to where they come from. `every` answers for all changes whether the place that several
     /// entities share is meant, or only the one that was changed.
     pub fn save(&mut self, session: &mut Session<dyn AnyGame>, every: Option<bool>) -> Result<Report> {
+        #[cfg(feature = "mods")]
+        session.base().library.allow_stock_edit("")?;
         self.settle();
         self.compare(session, false)?;
         if cfg!(feature = "packaged") {
@@ -871,6 +890,12 @@ impl Tune {
     /// Somebody else has written a file. The changes go into its new text.
     fn look_at_files(&mut self, session: &mut Session<dyn AnyGame>) {
         let folder = session.base().folder.clone();
+        // With mods nobody edits here, and a reload checks all files together. The next look reads it anew.
+        #[cfg(feature = "mods")]
+        if session.base().layers.is_some() {
+            self.drafts.retain(|file, draft| changed(&folder.join(file)) == draft.seen);
+            return;
+        }
         for (file, draft) in &mut self.drafts {
             let place = folder.join(file);
             let now = changed(&place);

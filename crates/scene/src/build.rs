@@ -1,6 +1,6 @@
 //! From files to templates: every entity with its components ready, and every mistake with its place.
 use crate::file::{Data, File, Kind, Node, short};
-use crate::layers::{included, is_copy_of, layers, makes_copies, means_all};
+use crate::layers::{DEEPEST, copy_number, included, is_copy_of, layers, makes_copies, means_all};
 use crate::links::{Link, Target, find_links, resolve};
 use crate::place::{self, Place, Places};
 use crate::{Origin, Scenes};
@@ -22,6 +22,12 @@ const FLOOR: f64 = -100.;
 
 /// Two of a prefab that has two of another, and so on, are soon more than the memory can hold.
 const MOST: usize = 250_000;
+
+/// What layers can add to the entities of one file.
+const MORE: usize = 100_000;
+
+/// More mistakes than this in one file of a layer are not worth looking for the closest names.
+pub(crate) const FAULTS: usize = 64;
 
 /// An entity to be.
 #[derive(Clone, Default)]
@@ -110,6 +116,10 @@ pub(crate) struct Template {
     pub uses: BTreeSet<String>,
     /// How many component types there were. With more of them a fault can be gone.
     pub types: usize,
+    /// The most files of layers inside each other, from this one on. Cached descendants still count.
+    pub depth: usize,
+    /// The bytes that have been copied to make it.
+    pub copied: usize,
 }
 
 impl Template {
@@ -158,7 +168,25 @@ pub(crate) struct Builder<'a> {
     pub stack: Vec<String>,
     /// It has a fault because of too many entities.
     is_full: bool,
+    /// How many entities fit.
+    most: usize,
+    /// What the game needs for this file without any layer is free.
+    own: usize,
+    /// The files of the game that are counted in `most` and `own`.
+    counted: BTreeSet<String>,
+    /// Whether layers have changed something, so that there is a limit for everything.
+    is_limited: bool,
+    inside: Inside,
     pub out: Template,
+}
+
+/// Where to find the parts of an entity and the copies of a list, for the first pieces of a template.
+#[derive(Default)]
+struct Inside {
+    count: usize,
+    parts: HashMap<usize, Vec<usize>>,
+    /// By the name without a number.
+    lists: HashMap<String, Vec<usize>>,
 }
 
 impl<'a> Builder<'a> {
@@ -169,19 +197,65 @@ impl<'a> Builder<'a> {
             file: path.to_owned(),
             uses: [path.to_owned()].into(),
             types: types.names().count(),
+            depth: usize::from(scenes.is_layered(path)),
             ..Template::default()
         };
-        Self { scenes, types, advise, stack, is_full: false, out }
+        let inside = Inside::default();
+        Self {
+            scenes,
+            types,
+            advise,
+            stack,
+            is_full: false,
+            most: MOST,
+            own: 0,
+            counted: BTreeSet::new(),
+            is_limited: false,
+            inside,
+            out,
+        }
+    }
+
+    /// Bound what the layers add to a file. `own` is what the game has there.
+    pub fn limit(&mut self, own: Option<Arc<Template>>) {
+        self.is_limited = true;
+        self.most = MORE;
+        self.count(own);
+    }
+
+    /// What the game has by itself does not count.
+    fn count(&mut self, own: Option<Arc<Template>>) {
+        if let Some(own) = own {
+            self.most += own.pieces.len();
+            self.own = self.own.saturating_add(own.copied);
+            self.counted.extend(own.uses.iter().cloned());
+        }
     }
 
     fn fault(&mut self, file: &File, at: u32, cause: impl std::fmt::Display, fix: impl Into<String>) {
-        self.out.faults.push(file.fault(at, cause, fix));
+        if !self.has_enough() {
+            self.out.faults.push(self.scenes.fault(file, at, cause, fix));
+        }
+    }
+    // A substituted table can give unrelated fields the same offset.
+    fn fault_at(&mut self, file: &File, node: &Node, at: u32, cause: impl std::fmt::Display, fix: impl Into<String>) {
+        if !self.has_enough() {
+            let (file, at) = self.scenes.source(file, at, Some(node));
+            self.out.faults.push(file.fault(at, cause, fix));
+        }
     }
     fn warn(&mut self, file: &File, at: u32, cause: impl std::fmt::Display, fix: impl Into<String>) {
-        self.out.warnings.push(file.fault(at, format!("{}{cause}", crate::WARNING), fix));
+        if !self.is_limited || self.out.warnings.len() < FAULTS {
+            self.out.warnings.push(self.scenes.fault(file, at, format!("{}{cause}", crate::WARNING), fix));
+        }
+    }
+    /// Many mistakes times many names are too much work.
+    fn has_enough(&self) -> bool {
+        self.is_limited && self.out.faults.len() >= FAULTS
     }
 
     pub fn prefab(mut self, file: &File) -> Template {
+        self.reserve_copies(file, 0, || crate::add::dependency(&file.path));
         let root = &file.root;
         self.words(file, Role::Root);
         match root.get("extends") {
@@ -195,22 +269,53 @@ impl<'a> Builder<'a> {
     }
 
     pub fn scene(mut self, file: &Arc<File>) -> Template {
+        self.reserve_copies(file, 0, || crate::add::dependency(&file.path));
         let mut order = Vec::new();
-        self.includes(file, &mut Vec::new(), &mut order);
+        let _ = self.includes(file, &mut Vec::new(), &mut order);
+        // A layer can include a scene of the game. The ones that include others come later.
+        if let Some(stock) = self.scenes.stock(self.types).filter(|_| self.is_limited) {
+            for (file, _) in order.iter().rev().skip(1) {
+                if !self.counted.contains(&file.path) {
+                    self.count(stock.template_in(self.types, &file.path, &[]));
+                }
+            }
+        }
         // Which file has introduced an entity.
         let mut owners: HashMap<String, usize> = HashMap::new();
         for (i, (file, sees)) in order.iter().enumerate() {
+            if file.path != self.out.file
+                && !self.reserve_copies(file, file.root.at, || crate::add::declaration(&file.root))
+            {
+                break;
+            }
             self.words(file, Role::Entity);
+            if let Some(names) = self.scenes.recreated(&file.path) {
+                for name in names {
+                    self.remove_all(name);
+                }
+            }
             let Some(entities) = file.root.get("entities") else { continue };
             let Some(table) = entities.table() else {
-                self.fault(file, entities.key, "`entities` has to be a table by name", "write `[entities.player]`");
+                self.fault_at(
+                    file,
+                    entities,
+                    entities.key,
+                    "`entities` has to be a table by name",
+                    "write `[entities.player]`",
+                );
                 continue;
             };
             for (name, node) in self.in_order(None, table) {
-                let owner = owners.get(name).map(|owner| &order[*owner].0.path);
-                if let Some(owner) = owner.filter(|owner| **owner != file.path && !sees.contains(*owner)) {
+                if let Some(&owner) = owners.get(name).filter(|&&owner| owner != i && !sees.contains(&owner)) {
+                    let owner = &order[owner].0.path;
                     let cause = format!("`{name}` is in {owner} too");
-                    self.fault(file, node.key, cause, "rename one of them, or include that file here to change it");
+                    self.fault_at(
+                        file,
+                        node,
+                        node.key,
+                        cause,
+                        "rename one of them, or include that file here to change it",
+                    );
                     continue;
                 }
                 let before = self.out.pieces.len();
@@ -222,7 +327,10 @@ impl<'a> Builder<'a> {
         }
         for (file, _) in &order {
             for (name, at) in self.list_of_names(file, "remove") {
-                if !self.remove_all(&name) {
+                if self.has_enough() {
+                    break;
+                }
+                if !self.remove_all(&name) && !self.scenes.cleared(file, at) {
                     let fix = closest(&name, self.out.names());
                     self.fault(file, at, format!("there is no entity `{name}` to remove"), fix);
                 }
@@ -236,11 +344,21 @@ impl<'a> Builder<'a> {
     }
 
     /// What it includes, each once and before the one that includes it.
-    fn includes(&mut self, file: &Arc<File>, above: &mut Vec<String>, order: &mut Vec<(Arc<File>, BTreeSet<String>)>) {
+    fn includes(
+        &mut self,
+        file: &Arc<File>,
+        above: &mut Vec<String>,
+        order: &mut Vec<(Arc<File>, BTreeSet<usize>)>,
+    ) -> Option<usize> {
+        // With this one there would be more.
+        if self.is_limited && self.scenes.layered_in(above) >= DEEPEST {
+            self.fault(file, 0, "more than 64 nested scene includes", "use fewer nested scenes");
+            return None;
+        }
         above.push(file.path.clone());
         let mut sees = BTreeSet::new();
         let scenes = self.scenes;
-        for (said, at) in self.list_of_names(file, "include") {
+        'includes: for (said, at) in self.list_of_names(file, "include") {
             let names = included(scenes, file, &said);
             if names.is_empty() {
                 self.includes_nothing(file, at, &said);
@@ -263,23 +381,32 @@ impl<'a> Builder<'a> {
                     }
                     continue;
                 }
-                let Some(other) = scenes.files.get(&path).cloned() else {
+                let Some(other) = scenes.files.get(&path) else {
                     let fix = closest(name, scenes.names_of(Kind::Scene));
                     self.fault(file, at, format!("there is no scene `{name}`"), fix);
                     continue;
                 };
-                self.out.uses.insert(path.clone());
-                if !order.iter().any(|(known, _)| known.path == path) {
-                    self.includes(&other, above, order);
+                if !self.dependency(file, at, &path) {
+                    break 'includes;
                 }
-                sees.extend(
-                    order.iter().find(|(known, _)| known.path == path).into_iter().flat_map(|(_, s)| s.clone()),
-                );
-                sees.insert(path);
+                // Keep indices in the transitive sets. Each file path only
+                // needs to be copied into the template once.
+                let index = order
+                    .iter()
+                    .position(|(known, _)| known.path == path)
+                    .or_else(|| self.includes(other, above, order));
+                if self.is_full {
+                    break 'includes;
+                }
+                if let Some(index) = index {
+                    sees.extend(&order[index].1);
+                    sees.insert(index);
+                }
             }
         }
         above.pop();
         order.push((file.clone(), sees));
+        Some(order.len() - 1)
     }
 
     /// No file is there yet, or the last one is gone: that is no mistake, or nobody could begin with the folder, or take
@@ -329,10 +456,16 @@ impl<'a> Builder<'a> {
                 _ if node.table().is_some() => format!("an entity is written as `[entities.{key}]`"),
                 advice => advice,
             };
-            self.fault(file, node.key, format!("a scene has no `{key}`"), fix);
+            self.fault_at(file, node, node.key, format!("a scene has no `{key}`"), fix);
         }
         if let Some(floor) = file.root.get("floor").filter(|floor| !floor.value().is_number()) {
-            self.fault(file, floor.at, format!("expected a height, found {}", floor.shown()), "use a number of metres");
+            self.fault_at(
+                file,
+                floor,
+                floor.at,
+                format!("expected a height, found {}", floor.shown()),
+                "use a number of metres",
+            );
         }
     }
 
@@ -349,7 +482,7 @@ impl<'a> Builder<'a> {
         let list = node.list().and_then(|list| list.iter().map(|n| Some((n.text()?.to_owned(), n.at))).collect());
         single.or(list).unwrap_or_else(|| {
             let fix = format!("write `{key} = [\"name\"]`");
-            self.fault(file, node.at, format!("expected a list of names, found {}", node.shown()), fix);
+            self.fault_at(file, node, node.at, format!("expected a list of names, found {}", node.shown()), fix);
             Vec::new()
         })
     }
@@ -357,7 +490,10 @@ impl<'a> Builder<'a> {
     /// Add the pieces of a prefab under a new name.
     fn embed(&mut self, file: &File, around: Option<usize>, name: &str, prefab: &Node) {
         let start = self.out.pieces.len();
-        let base = self.base(file, prefab).filter(|base| self.has_room(file, prefab.at, base.pieces.len()));
+        let base = self.base(file, prefab).filter(|base| {
+            self.has_room(file, prefab.at, base.pieces.len())
+                && self.reserve_copies(file, prefab.at, || crate::add::embedding(base, name.len()))
+        });
         let Some(base) = base.filter(|base| !base.pieces.is_empty()) else {
             // Whatever its changes say cannot be checked, so they are not blamed.
             let broken = self.types.names().map(str::to_owned).collect();
@@ -375,21 +511,71 @@ impl<'a> Builder<'a> {
         self.out.needs.extend(base.needs.iter().cloned());
     }
 
+    /// Count what is copied before it is, once there are layers. A program can spawn what it wants.
+    fn reserve_copies(&mut self, file: &File, at: u32, bytes: impl FnOnce() -> usize) -> bool {
+        if self.scenes.sources.is_none() || self.out.file.is_empty() {
+            return true;
+        }
+        self.out.copied = self.out.copied.saturating_add(bytes());
+        if !self.is_limited || self.scenes.copies_fit(&self.out.file, self.out.copied.saturating_sub(self.own)) {
+            return true;
+        }
+        self.fault(
+            file,
+            at,
+            "the expanded entities exceed the remaining mod budget",
+            "use fewer placements or smaller components",
+        );
+        self.is_full = true;
+        false
+    }
+
+    fn dependency(&mut self, file: &File, at: u32, path: &str) -> bool {
+        if self.is_limited && self.is_full {
+            return false;
+        }
+        if self.out.uses.contains(path) {
+            return true;
+        }
+        if !self.reserve_copies(file, at, || crate::add::dependency(path)) {
+            return false;
+        }
+        self.out.uses.insert(path.to_owned());
+        true
+    }
+
+    fn placements_fit(&mut self, file: &File, at: u32, start: usize, extra: usize, paid: usize) -> bool {
+        let made = self.out.pieces.len() - start;
+        if !self.has_room(file, at, made.saturating_mul(extra)) {
+            return false;
+        }
+        if self.scenes.sources.is_none() || extra <= paid {
+            return true;
+        }
+        let size = crate::add::copy_cost(&self.out.pieces[start..], 8);
+        self.reserve_copies(file, at, || size.saturating_mul(extra - paid))
+    }
+
     fn has_room(&mut self, file: &File, at: u32, more: usize) -> bool {
         let count = self.out.pieces.len().saturating_add(more);
-        if count > MOST {
-            let cause = format!("this makes {count} entities, and more than {MOST} do not fit in one file");
+        let most = self.most;
+        if count > most {
+            let cause = format!("this makes {count} entities, and more than {most} do not fit in one file");
             self.fault(file, at, cause, "make fewer copies, or load several scenes");
             self.is_full = true;
         }
-        count <= MOST
+        count <= most
     }
 
     fn base(&mut self, file: &File, prefab: &Node) -> Option<Arc<Template>> {
+        // Two uses in each file would double the work with every step.
+        if self.out.depth > DEEPEST {
+            return None;
+        }
         let Some(name) = prefab.text() else {
             if !prefab.is_null() {
                 let cause = format!("expected the name of a prefab, found {}", prefab.shown());
-                self.fault(file, prefab.at, cause, "write `prefab = \"crate\"` for prefabs/crate.toml");
+                self.fault_at(file, prefab, prefab.at, cause, "write `prefab = \"crate\"` for prefabs/crate.toml");
             }
             return None;
         };
@@ -399,21 +585,42 @@ impl<'a> Builder<'a> {
                 advice if advice.is_empty() => format!("write {path}"),
                 advice => advice,
             };
-            self.fault(file, prefab.at, format!("there is no prefab `{name}`"), fix);
+            self.fault_at(file, prefab, prefab.at, format!("there is no prefab `{name}`"), fix);
             return None;
         }
-        if self.stack.contains(&path) {
-            let circle: Vec<&str> = self.stack.iter().map(|path| short(path)).chain([name]).collect();
-            let cause = format!("prefabs contain each other: {}", circle.join(" > "));
-            self.fault(file, prefab.at, cause, "remove one of them");
-            self.out.uses.insert(path);
-            return None;
+        let above = self.scenes.layered_in(&self.stack);
+        let is_here = self.stack.contains(&path);
+        if !is_here && above + usize::from(self.scenes.is_layered(&path)) > DEEPEST {
+            return self.too_deep(file, prefab);
         }
         // Also of one that cannot be read, or this would go on without it as if nothing was wrong.
-        self.out.uses.insert(path.clone());
+        if !self.dependency(file, prefab.at, &path) {
+            return None;
+        }
+        if is_here {
+            let circle: Vec<&str> = self.stack.iter().map(|path| short(path)).chain([name]).collect();
+            let cause = format!("prefabs contain each other: {}", circle.join(" > "));
+            self.fault_at(file, prefab, prefab.at, cause, "remove one of them");
+            return None;
+        }
         let base = self.scenes.template_in(self.types, &path, &self.stack)?;
-        self.out.uses.extend(base.uses.iter().cloned());
+        for used in &base.uses {
+            if !self.dependency(file, prefab.at, used) {
+                return None;
+            }
+        }
+        self.out.depth = self.out.depth.max(usize::from(self.scenes.is_layered(&self.out.file)) + base.depth);
+        if above + base.depth > DEEPEST {
+            return self.too_deep(file, prefab);
+        }
         Some(base)
+    }
+
+    /// Another file can still use this one by itself, so what was cut short here must not be kept.
+    fn too_deep(&mut self, file: &File, prefab: &Node) -> Option<Arc<Template>> {
+        self.out.depth = DEEPEST + 1;
+        self.fault_at(file, prefab, prefab.at, "more than 64 nested prefabs", "use fewer nested prefabs");
+        None
     }
 
     /// Make an entity, or change one that is there already.
@@ -421,9 +628,10 @@ impl<'a> Builder<'a> {
         let role = if around.is_some() { Role::Part } else { Role::Entity };
         if node.is_null() && around.is_some() {
             let full = join(&self.out.pieces[around.unwrap_or_default()].name, name);
-            if !self.remove_piece(&full) {
-                self.fault(
+            if !self.has_enough() && !self.remove_piece(&full) {
+                self.fault_at(
                     file,
+                    node,
                     node.key,
                     format!("there is no part `{full}` to remove"),
                     closest(&full, self.out.names()),
@@ -436,7 +644,7 @@ impl<'a> Builder<'a> {
         }
         if node.table().is_none() {
             let cause = format!("expected the components of `{name}`, found {}", node.shown());
-            return self.fault(file, node.at, cause, "write `{ prefab = \"crate\" }`");
+            return self.fault_at(file, node, node.at, cause, "write `{ prefab = \"crate\" }`");
         }
         let id = name.split_once('v').is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok());
         if name.is_empty() || id || name.contains(['.', '/', '*', '#']) {
@@ -445,14 +653,22 @@ impl<'a> Builder<'a> {
             } else {
                 "use letters and digits"
             };
-            return self.fault(file, node.key, format!("`{name}` cannot be the name of an entity"), fix);
+            return self.fault_at(file, node, node.key, format!("`{name}` cannot be the name of an entity"), fix);
+        }
+        if self.is_limited && self.is_full {
+            return;
+        }
+        let prefix = around.map_or(0, |parent| self.out.pieces[parent].name.len());
+        if !self.reserve_copies(file, node.key, || crate::add::part_name(prefix, name)) {
+            return;
         }
         let full = around.map_or_else(|| name.to_owned(), |at| join(&self.out.pieces[at].name, name));
         if let Some(at) = self.out.by_name.get(&full).copied() {
             if let Some(prefab) = node.get("prefab") {
                 let cause = format!("there is a `{full}` already{}", self.reason(&full));
-                return self.fault(
+                return self.fault_at(
                     file,
+                    prefab,
                     prefab.key,
                     cause,
                     "without `prefab` this changes that one, or take another name",
@@ -463,10 +679,15 @@ impl<'a> Builder<'a> {
         }
 
         // `shutter` is all of `shutter-1`, `shutter-2` and so on, which a file below has made.
+        self.look_inside();
         let listed = self.listed(&full);
         if means_all(node) && !listed.is_empty() {
             let has_all = |at: &usize| self.has_all(&self.out.pieces[*at], node);
             if listed.iter().all(has_all) {
+                let size = || crate::add::declaration(node).saturating_mul(listed.len());
+                if !self.reserve_copies(file, node.key, size) {
+                    return;
+                }
                 return listed.into_iter().for_each(|at| self.body(file, at, node, role));
             }
             let first = &self.out.pieces[listed[0]].name;
@@ -475,12 +696,15 @@ impl<'a> Builder<'a> {
         }
 
         let start = self.out.pieces.len();
+        if self.is_limited && !self.has_room(file, node.key, 1) {
+            return;
+        }
         // The number of the copies decides the name of the first, so look at `at` before.
         let several = makes_copies(node);
         let first = if several { format!("{full}-1") } else { full.clone() };
         if several && self.out.by_name.contains_key(&first) {
             let cause = format!("there is a `{first}` already, which is what the first copy of `{full}` is called");
-            return self.fault(file, node.key, cause, "rename one of them");
+            return self.fault_at(file, node, node.key, cause, "rename one of them");
         }
         match node.get("prefab") {
             Some(prefab) => self.embed(file, around, &first, prefab),
@@ -489,6 +713,11 @@ impl<'a> Builder<'a> {
         self.body(file, start, node, role);
         self.is_other_meant(file, start, name, node);
         let Some(at) = node.get("at") else { return };
+        // Bound the expansion before computing or allocating any positions.
+        let planned = if self.is_limited { place::copies(at).saturating_sub(1) } else { 0 };
+        if planned > 0 && !self.placements_fit(file, at.at, start, planned, 0) {
+            return;
+        }
         // `{ line = 9, .. }` looks the same in both kinds of world, so what stands there decides.
         let likely = self.out.pieces[start..].iter().any(Piece::looks_flat);
         let read = match place::read(at, self.out.pieces[start].is_flat(), likely) {
@@ -501,16 +730,20 @@ impl<'a> Builder<'a> {
         match read.places {
             Places::One(place) => put_at(&mut self.out.pieces[start], place, read.flat),
             Places::Many(places) => {
-                let made = self.out.pieces.len() - start;
-                if !self.has_room(file, at.at, made.saturating_mul(places.len().saturating_sub(1))) {
+                let extra = places.len().saturating_sub(1);
+                if (planned == 0 || extra > planned) && !self.placements_fit(file, at.at, start, extra, planned) {
                     return;
                 }
+                let made = self.out.pieces.len() - start;
                 self.out.pieces[start].listed = true;
+                if start < self.inside.count {
+                    self.inside.lists.entry(full.clone()).or_default().push(start);
+                }
                 for (i, place) in places.iter().enumerate().skip(1) {
                     let name = format!("{full}-{}", i + 1);
                     if self.out.by_name.contains_key(&name) {
                         let cause = format!("there is a `{name}` already, which is what a copy of `{full}` is called");
-                        return self.fault(file, node.key, cause, "rename one of them");
+                        return self.fault_at(file, node, node.key, cause, "rename one of them");
                     }
                     let shift = self.out.pieces.len() - start;
                     for from in start..start + made {
@@ -530,25 +763,49 @@ impl<'a> Builder<'a> {
     }
 
     /// The tables of entities or parts, and first those that speak of a whole list, so that one of it can differ.
-    fn in_order<'n>(&self, around: Option<usize>, table: &'n IndexMap<String, Node>) -> Vec<(&'n String, &'n Node)> {
+    fn in_order<'n>(
+        &mut self,
+        around: Option<usize>,
+        table: &'n IndexMap<String, Node>,
+    ) -> Vec<(&'n String, &'n Node)> {
+        self.look_inside();
         let full = |name: &str| around.map_or_else(|| name.to_owned(), |at| join(&self.out.pieces[at].name, name));
         let (mut all, one): (Vec<_>, Vec<_>) =
             table.iter().partition(|(name, node)| means_all(node) && !self.listed(&full(name)).is_empty());
         all.extend(one);
         all
     }
-    /// All of the list that is called so: `crate-1`, `crate-2` and so on for `crate`.
+    /// Bring [`Inside`] up to date with the pieces that have come since.
+    fn look_inside(&mut self) {
+        for (at, piece) in self.out.pieces.iter().enumerate().skip(self.inside.count) {
+            crate::add::step(1);
+            if let Some(around) = piece.around {
+                self.inside.parts.entry(around).or_default().push(at);
+            }
+            if let Some((list, _)) = copy_number(&piece.name).filter(|_| piece.listed) {
+                self.inside.lists.entry(list.to_owned()).or_default().push(at);
+            }
+        }
+        self.inside.count = self.out.pieces.len();
+    }
+    /// All of the list that is called so: `crate-1`, `crate-2` and so on for `crate`. After [`look_inside`](Self::look_inside).
     fn listed(&self, name: &str) -> Vec<usize> {
         if self.out.by_name.contains_key(name) {
             return Vec::new();
         }
-        let of_it = |piece: &Piece| piece.listed && !piece.gone && is_copy_of(&piece.name, name);
-        (0..self.out.pieces.len()).filter(|at| of_it(&self.out.pieces[*at])).collect()
+        let all = self.inside.lists.get(name).into_iter().flatten().copied();
+        let mut all: Vec<usize> = all.filter(|at| !self.out.pieces[*at].gone).collect();
+        all.sort_unstable();
+        all
     }
     /// One, or all of a list.
     fn remove_all(&mut self, name: &str) -> bool {
+        self.look_inside();
         let all: Vec<String> = self.listed(name).into_iter().map(|at| self.out.pieces[at].name.clone()).collect();
         let mut any = self.remove_piece(name);
+        if !all.is_empty() {
+            self.inside.lists.remove(name);
+        }
         for name in all {
             any |= self.remove_piece(&name);
         }
@@ -574,6 +831,10 @@ impl<'a> Builder<'a> {
     fn place_again(&mut self, file: &File, piece: usize, node: &Node) {
         let Some(at) = node.get("at") else { return };
         let full = self.out.pieces[piece].name.clone();
+        if self.is_limited && place::copies(at) > 1 {
+            let cause = format!("`{full}` exists already, so it has only one place");
+            return self.fault_at(file, at, at.at, cause, "use `at = [x, y, z]`");
+        }
         match place::read(at, self.out.pieces[piece].is_flat(), false) {
             Err(wrong) => self.wrong_place(file, &full, wrong),
             Ok(read) => match read.places {
@@ -584,14 +845,14 @@ impl<'a> Builder<'a> {
                 }
                 Places::Many(_) => {
                     let cause = format!("`{full}` exists already, so it has only one place");
-                    self.fault(file, at.at, cause, "use `at = [x, y, z]`");
+                    self.fault_at(file, at, at.at, cause, "use `at = [x, y, z]`");
                 }
             },
         }
     }
-    fn wrong_place(&mut self, file: &File, name: &str, wrong: Vec<place::Wrong>) {
-        for (at, cause, fix) in wrong {
-            self.fault(file, at, format!("{name}/at: {cause}"), fix);
+    fn wrong_place(&mut self, file: &File, name: &str, wrong: Vec<place::Wrong<'_>>) {
+        for ((node, at), cause, fix) in wrong {
+            self.fault_at(file, node, at, format!("{name}/at: {cause}"), fix);
         }
     }
     fn has_transform(&mut self, file: &File, at: &Node, flat: bool) -> bool {
@@ -599,26 +860,28 @@ impl<'a> Builder<'a> {
         let known = self.types.contains(name);
         if !known {
             let cause = format!("`at` needs the component `{name}`, which this game does not have");
-            self.fault(file, at.key, cause, "add `agentengine_scene::types(&mut types)` to the game");
+            self.fault_at(file, at, at.key, cause, "add `agentengine_scene::types(&mut types)` to the game");
         }
         known
     }
     fn placed_twice(&mut self, file: &File, node: &Node, flat: bool) -> bool {
         let name = if flat { Transform2::NAME } else { Transform::NAME };
         let Some(position) = node.get(name).and_then(|transform| transform.get("position")) else { return false };
-        self.fault(file, position.key, "the place is given twice, here and by `at`", "keep one of them");
+        self.fault_at(file, position, position.key, "the place is given twice, here and by `at`", "keep one of them");
         true
     }
 
-    /// Everything that the table of one entity says.
-    pub fn changes(&mut self, node: &Node) {
+    /// Apply spawn changes and return the number of surviving prefab pieces.
+    pub fn changes(&mut self, node: &Node) -> usize {
         let nowhere = File::parse("", Kind::Prefab, "", None);
+        let original = self.out.pieces.len();
         self.body(&nowhere, 0, node, Role::Spawned);
         self.place_again(&nowhere, 0, node);
-    }
-
-    pub fn finish_changes(&mut self) {
-        self.finish(&File::parse("", Kind::Prefab, "", None));
+        // New parts are appended, even when reusing a removed name. Finishing
+        // compacts the survivors in order, so the originals still come first.
+        let inherited = self.out.pieces[..original].iter().filter(|piece| !piece.gone).count();
+        self.finish(&nowhere);
+        inherited
     }
 
     /// A part that is new, stands nowhere and has only what one beside it has too, under a name that is almost the same:
@@ -628,7 +891,9 @@ impl<'a> Builder<'a> {
         if !means_all(node) {
             return;
         }
-        let beside = self.out.pieces[..at].iter().filter(|other| other.around == Some(around) && !other.gone);
+        self.look_inside();
+        let beside = self.inside.parts.get(&around).into_iter().flatten().filter(|other| **other < at);
+        let beside = beside.map(|other| &self.out.pieces[*other]).filter(|other| !other.gone);
         let known = beside.filter(|other| self.has_all(other, node));
         let known = known.map(|other| other.name.rsplit('.').next().unwrap_or(&other.name).to_owned());
         // Few mistakes are in the first letter, and a `belt` beside a `helm` is none.
@@ -643,22 +908,34 @@ impl<'a> Builder<'a> {
 
     fn body(&mut self, file: &File, at: usize, node: &Node, role: Role) {
         let Some(table) = node.table() else {
-            return self.fault(file, node.at, format!("expected components by name, found {}", node.shown()), "");
+            return self.fault_at(
+                file,
+                node,
+                node.at,
+                format!("expected components by name, found {}", node.shown()),
+                "",
+            );
         };
         let removals = table.get("remove").map(|node| self.names_in(file, node, "remove")).unwrap_or_default();
         // Without what the prefab brings a component starts afresh, so this comes before the changes.
         let (mut fields, mut copies) = (Vec::new(), Vec::new());
         let removed = removals.clone();
         for (path, place) in removals {
+            if self.has_enough() {
+                break;
+            }
             if let Some(part) = path.strip_prefix("parts.") {
                 // `parts.gun.parts.sight` as in the file, or `parts.gun.sight` as in the world.
                 let full = join(&self.out.pieces[at].name, &part.replace(".parts.", "."));
-                if !self.remove_all(&full) {
+                if !self.remove_all(&full) && !self.scenes.cleared(file, place) {
                     copies.push((full, place));
                 }
             } else if path.contains('.') {
                 fields.push((path, place));
-            } else if !self.out.pieces[at].remove(&path) && !self.out.pieces[at].broken.contains(&path) {
+            } else if !self.out.pieces[at].remove(&path)
+                && !self.out.pieces[at].broken.contains(&path)
+                && !self.scenes.cleared(file, place)
+            {
                 let known: Vec<&str> = self.out.pieces[at].components.iter().map(AnyComponent::name).collect();
                 let fix = if self.out.by_name.contains_key(&path) {
                     format!(
@@ -682,19 +959,22 @@ impl<'a> Builder<'a> {
                     }
                     None => {
                         let cause = format!("expected the name of an entity, found {}", node.shown());
-                        self.fault(file, node.at, cause, "write `parent = \"ship\"`");
+                        self.fault_at(file, node, node.at, cause, "write `parent = \"ship\"`");
                     }
                 },
                 // The caller has dealt with it.
                 ("parent", Role::Spawned) => {}
                 (Origin::NAME, _) => {
-                    self.fault(file, node.key, "`origin` is set by the engine", "leave it out");
+                    self.fault_at(file, node, node.key, "`origin` is set by the engine", "leave it out");
                 }
                 (_, Role::Spawned) if node.is_null() => drop(self.out.pieces[at].remove(key)),
                 _ => self.component(file, at, key, node, role),
             }
         }
         for (path, place) in &fields {
+            if self.has_enough() {
+                break;
+            }
             self.remove_field(file, at, path, *place);
         }
         for maker in self.types.makers() {
@@ -711,13 +991,13 @@ impl<'a> Builder<'a> {
                 }
                 None => {
                     let fix = "write `parts.gun = { prefab = \"gun\" }`";
-                    self.fault(file, parts.at, "`parts` has to be a table by name", fix);
+                    self.fault_at(file, parts, parts.at, "`parts` has to be a table by name", fix);
                 }
             }
         }
         // One of several copies that this very table makes.
         for (full, place) in copies {
-            if !self.remove_piece(&full) {
+            if !self.has_enough() && !self.remove_piece(&full) {
                 let around = full.match_indices('.').rev().map(|(i, _)| full.split_at(i));
                 let part = around.into_iter().find(|(part, _)| self.out.by_name.contains_key(*part));
                 let fix =
@@ -735,8 +1015,9 @@ impl<'a> Builder<'a> {
 
     /// The parts that a component brings, in place of those that it has brought before it changed.
     fn make(&mut self, file: &File, at: usize, maker: &'static str, node: &Node) {
-        let own = |piece: &Piece| piece.around == Some(at) && piece.made == Some(maker) && !piece.gone;
-        let old = self.out.pieces.iter().filter(|piece| own(piece)).map(|piece| piece.name.clone());
+        self.look_inside();
+        let old = self.inside.parts.get(&at).into_iter().flatten().map(|part| &self.out.pieces[*part]);
+        let old = old.filter(|piece| piece.made == Some(maker) && !piece.gone).map(|piece| piece.name.clone());
         for name in old.collect::<Vec<_>>() {
             self.remove_piece(&name);
         }
@@ -752,6 +1033,11 @@ impl<'a> Builder<'a> {
         let advise = std::mem::take(&mut self.advise);
         for part in parts.list {
             let (place, start) = (file.spot(node, &part.spot), self.out.pieces.len());
+            // A maker can repeat or expand its input. Its output was never
+            // in the parsed file, so charge it before copying it into a Node.
+            if !self.reserve_copies(file, place, || crate::add::bytes(&part.table)) {
+                break;
+            }
             self.entity(file, Some(at), &part.name, &Node::from_value(&part.table).moved(place, place));
             for piece in &mut self.out.pieces[start..] {
                 piece.made = piece.made.or((piece.around == Some(at)).then_some(maker));
@@ -771,12 +1057,16 @@ impl<'a> Builder<'a> {
                 Role::Part if key == "parent" => "a part belongs to the entity around it".into(),
                 _ => format!("there is no component `{key}`"),
             };
-            return self.fault(file, node.key, cause, fix);
+            return self.fault_at(file, node, node.key, cause, fix);
         }
         let later = &self.scenes.later;
         let asked = later.count();
         let value = node.value();
-        let mut reader = Reader::strict().give(later.clone());
+        let room = match self.is_limited {
+            true => self.scenes.copies_left(&self.out.file).saturating_add(self.own).saturating_sub(self.out.copied),
+            false => usize::MAX,
+        };
+        let mut reader = Reader::strict().give(later.clone()).room(room);
         let piece = &mut self.out.pieces[at];
         if piece.broken.iter().any(|broken| broken == key) {
             return;
@@ -793,6 +1083,7 @@ impl<'a> Builder<'a> {
                 None => piece.broken.push(key.to_owned()),
             },
         }
+        let made = reader.made();
         let problems = reader.take_problems();
         if problems.is_empty() && (had_links || later.count() != asked) {
             let links = piece.get(key).map(|component| find_links(component, later)).unwrap_or_default();
@@ -800,13 +1091,17 @@ impl<'a> Builder<'a> {
             piece.links.extend(links);
         }
         let name = join_path(&[&piece.name, key]);
+        if made > 0 && !self.reserve_copies(file, node.key, || made) {
+            return;
+        }
+        let piece = &self.out.pieces[at];
         let after = before.is_some().then(|| piece.get(key).map(|c| c.item().to_save())).flatten();
         for problem in problems {
             // It has the name of a value that does not exist, which is told already.
             if !file.path.is_empty() && node.below(&problem.path).is_null() {
                 continue;
             }
-            let place = node.locate(&problem.path, problem.key.as_deref());
+            let (field, place) = node.problem(&problem.path, problem.key.as_deref());
             let path = join_path(&[&name, &problem.path]);
             let (cause, mut fix) = match problem.cause.as_str() {
                 "is missing" => (format!("{path} is missing"), "give it a value".to_owned()),
@@ -819,7 +1114,7 @@ impl<'a> Builder<'a> {
             if matches!(node.data, Data::Value(Value::Bool(false))) {
                 fix = format!("to take a component away, write `remove = [\"{key}\"]`");
             }
-            self.fault(file, place, cause, fix);
+            self.fault_at(file, field, place, cause, fix);
         }
         if let (Some(before), Some(after)) = (before, after) {
             self.idle_change(file, &name, node, &before, &after);
@@ -878,11 +1173,18 @@ impl<'a> Builder<'a> {
         let known: Vec<&str> = piece.components.iter().map(AnyComponent::name).collect();
         let fix = closest(key, known.into_iter());
         let name = join_path(&[&piece.name, key]);
+        let cleared = self.scenes.cleared(file, place);
         let Some(component) = piece.get_mut(key) else {
+            if cleared {
+                return;
+            }
             return self.fault(file, place, format!("there is no `{key}` to remove `{path}` from"), fix);
         };
         let mut reader = Reader::strict();
         let there = !steps.is_empty() && value_at(&component.item().to_save(), &steps).is_some_and(|v| !v.is_null());
+        if cleared && !there {
+            return;
+        }
         component.item_mut().set_at(&steps, &Value::Null, &mut reader);
         let links = find_links(component, &self.scenes.later);
         piece.links.retain(|link| link.component != key);
@@ -899,19 +1201,23 @@ impl<'a> Builder<'a> {
     /// Take away an entity and what is inside of it.
     fn remove_piece(&mut self, name: &str) -> bool {
         let Some(at) = self.out.by_name.get(name).copied() else { return false };
-        let mut gone = BTreeSet::from([at]);
-        for i in at..self.out.pieces.len() {
-            if i == at || self.out.pieces[i].around.is_some_and(|around| gone.contains(&around)) {
-                gone.insert(i);
-                self.out.pieces[i].gone = true;
-                self.out.by_name.remove(&self.out.pieces[i].name);
+        self.look_inside();
+        let mut gone = vec![at];
+        while let Some(at) = gone.pop() {
+            crate::add::step(1);
+            self.out.pieces[at].gone = true;
+            // Another one can have the name of a part that has gone before.
+            if self.out.by_name.get(&self.out.pieces[at].name) == Some(&at) {
+                self.out.by_name.remove(&self.out.pieces[at].name);
             }
+            gone.extend(self.inside.parts.remove(&at).into_iter().flatten());
         }
         true
     }
 
     /// Put the names and references in order, and look at the whole.
     pub fn finish(&mut self, file: &File) {
+        self.inside = Inside::default();
         if self.out.pieces.iter().any(|piece| piece.gone) {
             let mut places = vec![None; self.out.pieces.len()];
             let left = self.out.pieces.iter().enumerate().filter(|(_, piece)| !piece.gone);
@@ -922,6 +1228,13 @@ impl<'a> Builder<'a> {
             self.out.pieces.retain(|piece| !piece.gone);
             for piece in &mut self.out.pieces {
                 piece.around = piece.around.and_then(|around| places[around]);
+            }
+        }
+        let size = crate::add::references;
+        if self.scenes.sources.is_some() && !self.out.file.is_empty() {
+            let size = size(&self.out.pieces, &self.scenes.later);
+            if !self.reserve_copies(file, file.root.at, || size) {
+                return;
             }
         }
         let is_scene = file.kind == Kind::Scene && !file.path.is_empty();
@@ -958,6 +1271,9 @@ impl<'a> Builder<'a> {
             }
             missing.retain(|(_, _, name)| !self.out.needs.contains(name));
             for (entity, path, name) in &missing {
+                if self.has_enough() {
+                    break;
+                }
                 self.unknown_entity(file, entity, path, name);
             }
             self.circles(file);
@@ -981,20 +1297,22 @@ impl<'a> Builder<'a> {
         let around = above.filter(|_| own.is_empty()).find_map(|above| {
             let layer = layers(self.scenes, &file.path, above).into_iter().next()?;
             let cause = format!("{}: there is no entity `{name}`", join_path(&[entity, path]));
-            Some(layer.file.fault(layer.node.key, cause, String::new()))
+            Some(self.scenes.fault(layer.file, layer.node.key, cause, String::new()))
         });
         let found = own.into_iter().find_map(|layer| {
             let node = layer.node.get(component)?;
             // The text itself, which can be deeper than the part that is set as a whole.
             let place = find_text(node, rest, name)?;
-            Some(layer.file.fault(
+            Some(self.scenes.fault(
+                layer.file,
                 place,
                 format!("{}: there is no entity `{name}`", join_path(&[entity, path])),
                 String::new(),
             ))
         });
-        let mut fault =
-            found.or(around).unwrap_or_else(|| Fault::new(format!("there is no entity `{name}`")).at(&file.path, 0));
+        let mut fault = found
+            .or(around)
+            .unwrap_or_else(|| self.scenes.blame(Fault::new(format!("there is no entity `{name}`")).at(&file.path, 0)));
         let first = format!("{name}-1");
         fault.fix = if self.out.by_name.contains_key(&first) {
             format!("there are several, called `{first}`, `{name}-2` and so on")
@@ -1010,12 +1328,13 @@ impl<'a> Builder<'a> {
     fn circles(&mut self, file: &File) {
         // Those whose way to the top is known.
         let mut fine = vec![false; self.out.pieces.len()];
+        let mut seen = vec![usize::MAX; self.out.pieces.len()];
         let mut faults = Vec::new();
         for start in 0..self.out.pieces.len() {
             let mut way = Vec::new();
             let mut next = Some(start);
             while let Some(at) = next.filter(|at| !fine[*at]) {
-                if way.contains(&at) {
+                if std::mem::replace(&mut seen[at], start) == start {
                     let names: Vec<&str> =
                         way.iter().chain([&at]).map(|at| self.out.pieces[*at].name.as_str()).collect();
                     let name =
@@ -1023,7 +1342,7 @@ impl<'a> Builder<'a> {
                     let layer = layers(self.scenes, &file.path, &self.out.pieces[name].name).into_iter();
                     let node = layer.filter_map(|layer| Some((layer.file, layer.node.get("parent")?.at))).next();
                     let cause = format!("entities are attached to each other: {}", names.join(" > "));
-                    faults.extend(node.map(|(file, at)| file.fault(at, cause, "remove one `parent`")));
+                    faults.extend(node.map(|(file, at)| self.scenes.fault(file, at, cause, "remove one `parent`")));
                     break;
                 }
                 way.push(at);
@@ -1095,7 +1414,7 @@ impl<'a> Builder<'a> {
             let layers = layers(self.scenes, &file.path, &self.out.pieces[i].name);
             let Some(layer) = layers.first() else { continue };
             let at = layer.node.get("at").or_else(|| layer.node.get(Transform::NAME)).map_or(layer.node.key, |n| n.key);
-            let warning = layer.file.fault(at, format!("{}{cause}", crate::WARNING), fix);
+            let warning = self.scenes.fault(layer.file, at, format!("{}{cause}", crate::WARNING), fix);
             self.out.warnings.push(warning);
         }
     }

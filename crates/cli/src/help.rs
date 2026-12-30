@@ -16,13 +16,13 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   sweep KEY=VALUES SCRIPT      try each value in a copy. --measure PATH,.. for a table, --find for a threshold
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   cook --far                   build the game's cache of distant map geometry without opening a window
+  echo --at X,Y,Z, voice --from A.wav   how a place sounds and why; what a bad line does to speech. mod: make mods
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
   critic [SCRIPT | FILE]       before you call it finished: play it and tell what players would criticise, with
                                places and fixes. Then `motion` for what moves, playtest, and `tune` with a person
   net test SCRIPT              run a room in memory, inspect each peer and check the host replay. describe net
-  echo, voice, mod             not built yet
   playtest [--time 30s]        bots play the game: crashes, traps, dead ends, what nobody comes to, how hard it is
   watch [--scene NAME]         a bot plays once and tells what happened, with pictures; --games 8 how often it wins
   wait                         blocks until a call that was not done yet has ended, and prints its answer
@@ -133,7 +133,13 @@ run [SCRIPT] [OPTIONS]
   While the game runs, saving source files starts a quiet build after 200 ms. AGENTENGINE_EAGER=off disables it.
   The next matching build waits for it. Cargo checks the files again and reports any errors.
   The output of the game is in .x/log, and `log` shows its end.
-  On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks."),
+  On macOS, .x/bin keeps copies. New standard games use a private --help flag to start once without callbacks.
+  There a game with the feature `shared` (see `doctor`) has the engine in a library while developing.
+  AGENTENGINE_SHARED=off builds one program as before.
+  A copy has the identifier of the game with `.development`, so macOS keeps its compiled shaders for later builds.
+  A program in `target`, also with `cargo run`, has none, and may compile them all before the first picture.
+  So may the first two starts after an edit of a shader, and the first of a game whose path has another length.
+  A game with the feature `voice` has none either, because nobody has tried the microphone with one yet."),
     ("restart", "\
 restart [SCRIPT] [--no-effect | --effect]
   For a change in the code without losing the situation: builds, saves the state of the running game,
@@ -179,17 +185,67 @@ sweep KEY=LOW..HIGH SCRIPT --find \"PATH OP VALUE\" --within X [--measure PATH,.
   Copies use their own assets and TOML files. Custom game code that writes to fixed paths can still write there.
   Over MCP use `play` with `script`, `sweep` (a list of KEY=VALUES), `measure` (paths), `find` and `within`."),
     ("check", "\
-check [--types | --model FILE]
+check [--types | --model FILE [--graph NAME]]
   Compiles everything including tests and shows errors and warnings, parses every .toml file, then starts
   the game for a moment and lets it read its scenes and tables: all mistakes at once. It does not touch the
   running game. --types leaves out the start of the game. What it compiles, `run` and `test` need not compile.
   A model that a scene shows a hundred times too large or on its back, or whose picture has no UVs, is told too.
   --model FILE  only one model, also a .glb that is not in the game yet. Ask before you use it: size, where it
-                looks, its origin, triangles near and far, draws, pictures and memory, mistakes with fixes."),
+                looks, its origin, triangles near and far, draws, pictures and memory, mistakes with fixes.
+                --graph NAME adds the limbs with which it falls: mass, length and limits."),
     ("cook", "\
 cook --far [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
   Builds the game and runs it once without a window to cache distant geometry in the project.
   Reports maps, cells, groups and bytes. Use --json for the counts as one object."),
+    ("voice", "\
+voice --from A.wav [--game B.wav] [--loss PERCENT] [--jitter MS] [--seed N] [--out HEARD.wav]
+voice --test
+      [-p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
+  Sends the speech in A.wav, at most a minute, the way of a live room: cleaned, encoded, in packets, through the
+  buffer and the mixer. It takes simulated time and needs no microphone, no loudspeaker and no second player.
+  --loss 10     so many of 100 packets never arrive. --jitter 40: each comes 0 to 40 ms later than it could
+  --game B.wav  plays in the room of the speaker, and its echo gets into the microphone. How much of it is left
+                is measured while the speaker is silent
+  --out FILE    writes what the listener hears. Another --seed loses other packets
+  Prints the delay from mouth to ear (add the way of a packet and the devices), the packets, how far the sound is
+  from the original in dB (less is better, and the same line without faults for comparison), echo and clipping.
+  A lost packet is repaired from the next one, or filled with what the decoder makes up, also after the last word.
+  --test opens the microphone, and nothing else here does. After a tone it records three seconds, plays them and
+  forgets them. It prints the device, level and noise. macOS asks first, in the name of the terminal it runs in.
+  It runs only while you wait for it, and ends with code 1 if it heard only zeros or could not play.
+  The game needs the feature \"voice\" of agentengine-game: --features agentengine-game/voice builds it with it."),
+    ("mod", "\
+mod new NAME              begin a mod for this game in mods/NAME, with a small file that changes something
+mod list                  which mods there are, which are on and in which order, and what their files do
+mod check NAME [--scene NAME] [--ticks 600]    play the game with it, and tell what it does and what is wrong
+mod pack NAME [--out FOLDER]    make the one file that players get: .x/mods/NAME.mod
+      [--program FILE | -p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
+  A mod is a folder with a mod.toml and files that go over those of the game: scenes, prefabs, tables, pictures,
+  models, sounds, fonts and the look of surfaces. A file has the path that it has below assets in the game and
+  replaces that one. NAME.add.toml only changes what it names. The game has to allow mods first, and shows a page
+  on which the player switches them on. The guide for all of it is docs/Mods.md of the engine.
+  All ask the game itself. In its folder they build it first. --program names the program of an installed game (or
+  its .app), and then mods/NAME is in the present folder. check needs the folder of the game.
+  new gives the first thing in the start scene that has a color another one, so that the mod can be seen at once.
+  check plays without a window, once with the mod and once without it, and tells only the faults that come with
+  the mod, each with its file and fix. On are NAME and the mods in its `after`. It also tells what each file does,
+  which ones change nothing or are named nowhere, and which surfaces have no room in the game. Exit code 0 only if
+  nothing is wrong and it has seen that: the mod changes the game, which was played to the end, and each scene and
+  prefab of the mod was in it. Otherwise it says what it does not know. --scene begins in another scene.
+  list is about the player of a window of `cargo run`, and with --program about the one of the installed game. It
+  has exit code 1 for a broken mod that is on, and not for one that is off.
+  pack makes the same bytes each time, and refuses a mod that is not for this game. It names the files in it, and
+  says where players put it. A game for players takes no folder, only such a file."),
+    ("echo", "\
+echo --at X,Y,Z [--bake NAME] [--scene NAME] [--seed N] [--ticks N] [-p PACKAGE] [--bin NAME | --example NAME]
+  Builds the game, starts it without a window, and sends rays from that point of the world. Tells its size, the
+  seconds in which each band falls by 60 dB, how open it is, where the tail and the first echoes come from, and
+  what a player there hears now and why: the scene, a room, the response that a room names, or nothing.
+  --bake NAME   25 times as many rays, and the echo as assets/echo/NAME.echo. It replaces an old bake of that name,
+                never a recording NAME.wav. After --bake hall a room plays it: room = { response = \"hall\" }
+  --ticks N     at least N steps, not one. A map also gets those that its cells need to arrive, up to 600. A cell
+                that is still not there is told under `missing`, and nothing is baked
+  A decay of 0 s means that nothing comes back in that band after the first echoes. describe hearing, room"),
     ("critic", "\
 critic [SCRIPT | FILE] [--ticks N] [--sheet FILE.png] [--check] [--scene NAME] [--seed N] [--release]
   Judges the game as somebody would who plays it for the first time. Without a script the game plays itself for
@@ -263,7 +319,10 @@ inspect [--view NAME | --frame NAME ..] [--at X,Y]
   What a picture of `shot` would show, without looking at it. `rect` is x, y, width and height in pixels from the
   upper left corner, `share` the part of the picture that is this, `seen` the part of the thing that nothing
   covers (all of it if there is no number), and `distance` is from the camera. Then the texts, and the names of
-  what is behind something or outside. --at tells only what is at this pixel, the nearest first."),
+  what is behind something or outside. --at tells only what is at this pixel, the nearest first.
+  Then `sounds`, the loudest first and those that are not heard last: `silent` says why. `db` is what the volume,
+  the distance, the way with its walls and the settings do to each, `via` the door it comes through, `muffled` how
+  much wall is between, `late` the seconds it takes. `echo` is what answers here. docs/Sound.md explains all."),
     ("replay", "\
 replay FILE
   Builds the game, plays the recording in it and compares the hashes: exit code 0 when all agree, or 1 and
@@ -363,7 +422,9 @@ shot --frame NAME [--size close|medium|full|wide] [--thirds left|right] [--lens 
   is a place to look from: `front`, `iso`, `top`, `all`, the name of an entity, `plan` for the rooms around the
   player from above without their ceilings (`plan:door` around another), or in a flat game a part of it,
   --view '{\"center\": [40, 8], \"height\": 20}', which shows a level well with `--size 1600x400`. An overlay
-  draws on top what is else invisible, such as `physics` or `names`.
+  draws on top what is else invisible, such as `physics` or `names`. `--view top --overlay sound` has the way of
+  each sound to the ear (`--view map` in a game with a map). In the player's own view only its labels help, because
+  each way ends in the eye.
   `--view map` shows the grid from above with anchors, doors and cell states. Use `--overlay cells3`
   for the same marks over another view. See `describe map`.
   A part of the picture is drawn anew as large as it is useful, or N times, and not blown up: `--around hero` is
@@ -454,6 +515,7 @@ sheet A.png B.png .. [--out FILE]     as a command: pictures that exist, each wi
   All are views of `shot` too. `describe assets` lists the names."),
     ("motion", "\
 motion { STEPS } [--plot [FILE]] [--check] [--rate 144] [--every-frame]
+motion --why ENTITY [--at TICK] { STEPS }
   Alone, agentengine motion \"hold right; step 90\"
   Single pictures hide a stutter. This plays the steps and looks at every picture that screens of 60 and of 144
   (--rate) pictures a second would show, also between two ticks. Use it after a change of the camera, of how
@@ -473,7 +535,10 @@ motion { STEPS } [--plot [FILE]] [--check] [--rate 144] [--every-frame]
   ticks. The count at 120 remains an estimate. In --json look for pictures.consecutive_ms.
   Pixels are those of the size of the game. A shaking that fades, cuts and stairs are no faults. --plot draws the
   curves into a PNG, --json has all numbers, and with --check it fails when something is bad, late pictures aside:
-  a line for tests/NAME.play. In a test of cargo: `play.motion(|play| ..)?.check()?`, see `describe Motion`."),
+  a line for tests/NAME.play. In a test of cargo: `play.motion(|play| ..)?.check()?`, see `describe Motion`.
+  --why is for a figure whose graph has `match`: what it wanted at its last search in these steps, or up to
+  --at, the best frame and the one it played with the cost of feet, hips, path and heading, and why it was taken or
+  not. `shot --overlay matching` draws the wish green and the way of the frame yellow."),
     ("trace", "\
 trace { STEPS }                alone: agentengine trace \"press jump; step 30\"
 trace --ticks 120..180         the same for ticks that have passed already, also when a person has played them
@@ -512,6 +577,7 @@ describe net
   peer N hold KEY | release KEY | press KEY | axis NAME VALUE
   peer N state [PATH] | shot FILE.png | expect PATH == VALUE | until PATH >= VALUE [--max N]
   peer N predict on|off | link --rtt-ms 50 --loss 0.01 | leave
+  peer N speak [off] | hears M [--not] [--max N]    a generated voice, and who heard it in the last 200 ms
   join [link options]                    add a fresh guest with the original settings or the ones given
   net stats | peer N stats               input, traffic, queues, corrections and presentation
   net check | record FILE.replay         verify the host recording, or save it
@@ -625,8 +691,8 @@ wait                      as a command: blocks until the call that was not done 
                           takes, and prints its whole answer, with its exit code. Let it run in the background, and
                           do something else. Nobody needs a loop. --timeout S says how far it is after that time
 wait 0.5s                 as a step: lets real time pass, for a game that runs in a window
-  run, restart, sweep, check, cook, test, critic, playtest, replay, worktree and `record --again` can return code 6
-  during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
+  run, restart, sweep, check, cook, echo, mod, test, critic, playtest, replay, worktree and `record --again` can
+  return code 6 during a first build or on a busy computer. The command goes on. Ctrl-C ends it."),
     ("turn", "\
 turn [--long | --spare] -- COMMAND ..       share processors and pass the command's exit code on
 turn --quiet [--for 3m] [--strict] -- COMMAND ..    measure alone, then report other work and the clock

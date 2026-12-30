@@ -34,7 +34,33 @@ fn scale(item: &dyn Reflect, flat: bool) -> Option<f32> {
     None
 }
 
+/// The scenery of this physics world that a place is in or under.
+#[cfg(not(feature = "packaged"))]
+fn buried(item: &dyn Reflect, at: Vec3, flat: bool) -> Option<Entity> {
+    let any = item.as_any()?;
+    #[cfg(feature = "physics")]
+    if !flat {
+        return any.downcast_ref::<agentengine_physics::Physics>()?.buried(at);
+    }
+    #[cfg(feature = "physics-flat")]
+    if flat {
+        let at = agentengine_core::Vec2::new(at.x, at.y);
+        return any.downcast_ref::<agentengine_physics::Physics2>()?.buried(at);
+    }
+    let _ = (any, at, flat);
+    None
+}
+
 impl Around<'_> {
+    /// What nobody can hear from: the rays leave out what they begin in, and so would tell of both sides of a wall.
+    #[cfg(not(feature = "packaged"))]
+    pub fn buried(&self, at: Vec3) -> Option<Entity> {
+        let game = self.game?;
+        let flat = matches!(self.ear, Ear::Flat { .. });
+        let mut found = buried(game, at, flat);
+        super::space::each(game, |item| found = found.or_else(|| buried(item, at, flat)));
+        found
+    }
     /// The scale of a matching physics world, even when the first ray misses.
     pub fn unit(&self) -> Option<f32> {
         let game = self.game?;
@@ -141,7 +167,6 @@ impl<'a> Rays<'a> {
     }
 
     /// The first surface in the given direction, for the scene echo.
-    #[allow(dead_code, reason = "for the scene tracer")]
     pub fn first_hit(&self, from: Vec3, way: Vec3, most: f32) -> Option<Hit> {
         self.take().ok()?;
         (self.around.hits)(from, way, most, self.flat)

@@ -19,18 +19,18 @@ default = ["remote", "physics", "physics-flat", "multiplayer"]
 multiplayer = ["dep:agentengine-net", "dep:serde"]
 # Explicit host and join with an authenticated peer connection.
 p2p = ["multiplayer", "agentengine-net/p2p", "dep:blake3"]
-voice = ["multiplayer", "dep:agentengine-voice", "agentengine-net/voice"]
-mods = ["dep:agentengine-mods"]
+voice = ["multiplayer", "dep:agentengine-voice", "agentengine-net/voice", "dep:getrandom"]
+mods = ["dep:agentengine-mods", "dep:blake3", "dep:semver", "dep:serde", "agentengine-core/table-scopes"]
 mods-fast = ["mods", "agentengine-mods/mods-fast"]
 # The socket for agents, and what counts and samples the work of a game for them.
 remote = ["dep:agentengine-remote", "agentengine-platform/counters", "agentengine-assets/astc-encoder"]
 # Lets `AGENTENGINE_VARIANTS` choose between the versions of `variant!`. Only for trying out what is faster.
 variants = ["agentengine-core/variants"]
 # Bodies and colliders in space and in the plane. Each takes some seconds of a clean build, so a game takes what it needs.
-physics = ["dep:agentengine-physics", "agentengine-physics/space"]
-physics-flat = ["dep:agentengine-physics", "agentengine-physics/flat"]
-# For thousands of active bodies. Only affects dimensions the game already uses.
-physics-threads = ["agentengine-physics?/threads"]
+physics = ["dep:agentengine-physics", "agentengine-physics/space", "agentengine-physics/threads"]
+physics-flat = ["dep:agentengine-physics", "agentengine-physics/flat", "agentengine-physics/threads"]
+# Does nothing. A window shares out large steps of the physics without it, but games that asked for it still have to build.
+physics-threads = []
 # A build for players. It has no development socket even when `remote` is on, uses the exported and built-in shaders and
 # keeps saves in the folder of the player.
 packaged = ["agentengine-gpu/packaged"]
@@ -61,6 +61,8 @@ agentengine-physics = { path = "../physics", optional = true, default-features =
 agentengine-remote = { workspace = true, optional = true, features = ["server"] }
 agentengine-testkit.workspace = true
 blake3 = { workspace = true, optional = true }
+semver = { version = "1", optional = true }
+getrandom = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json.workspace = true
 png.workspace = true
@@ -85,6 +87,14 @@ test = true
 name = "yard"
 test = true
 
+[[example]]
+name = "echo"
+required-features = ["physics"]
+
+[[example]]
+name = "dolls"
+required-features = ["physics"]
+
 # How fast the engine is.
 [[example]]
 name = "pace"
@@ -103,6 +113,7 @@ required-features = ["remote"]
 
 [dev-dependencies]
 tempfile.workspace = true
+zstd.workspace = true
 
 [[example]]
 name = "world_walk"

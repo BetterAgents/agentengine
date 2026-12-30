@@ -28,8 +28,15 @@ and `Guest::cast` draws into the maps of `include/smoke_map.wgsl` for each light
 
 A shader with `size=half` is drawn into a picture of half the size, which is then enlarged along the edges of the
 scene. It can bring entry points of its own for the two steps: `fs_half` draws the small picture, and `fs_over`
-finds it as `scene_color_texture`. `fs` stays the one that works in place, for `Quality::exact` and for scenes with
-two such materials. `contact.wgsl` is an example.
+finds it as `scene_color_texture`. A step between them, `fs_between`, draws a second small picture from the first, and
+`fs_over` then finds that. `fs` stays the one that works in place, for `Quality::exact` and for scenes with two such
+materials. `contact.wgsl` is an example.
+
+`reads=depth` in place of `reads=scene` says that it needs the depth of the scene and not its color. `fs_half` then finds
+one pixel of four in each direction, (4x + 2, 4y + 2), in the red of `scene_color_texture`. Points far away are cheaper to
+look up there than in `scene_depth_texture`, because they lie closer together in memory. Add `covers=picture` to a shader
+with these three steps if `fs_over` does the same to all samples of a pixel and the mesh covers the whole picture. If
+nothing else blends, the renderer then draws it over the resolved picture and need not keep the samples.
 
 `lit()`, `soft_lit()` and `unlit()` end in `surface_exit` of `include/exit.wgsl`, also in the shaders of a game. A shader
 that goes on with the color takes `lit_surface()`, `soft_surface(glow)` or `unlit_surface()`, changes that and gives it
@@ -51,8 +58,10 @@ load such a view too. Textures can keep the blocks of `Format::Bc3`, `Bc5` and `
 
 Set `Environment::mirrors` to `Mirrors { screen: true, .. }` and `polish = true` on a solid material whose shader ends in
 `lit()` or `soft_lit()`. After the solids the renderer draws these surfaces once more, at exactly the same depth, and looks
-for each reflected ray in a copy of the picture. A miss keeps the first drawing. `Renderer::polish()` reports the extra
-draws. The passes are `polish blur` and `polish`, and `renderer.skip = Some("polish".into())` leaves both out.
+for each reflected ray in a copy of the picture. A miss keeps the first drawing, also where something hides what the floor
+should reflect. A rough floor reads a blurred copy, but never so blurred that it holds light of what stands far in front
+of the hit: a lamp does not glow in the reflection of the wall behind it. `Renderer::polish()` reports the extra draws. The
+passes are `polish blur` and `polish`, and `renderer.skip = Some("polish".into())` leaves both out.
 
 Load a view with `screen` and a visible polished material before `finish_loading`. With cells, `anticipate` and
 `load_cell_targets` prepare those that come later. `fine` needs a load of its own. `Mirrors::rooms` are pictures of
@@ -95,7 +104,10 @@ While loading, call `renderer.load_cells(&gpu, budget)?`, then `anticipate` for
 the material shaders of cells that are still away. Before the first `load`,
 call `renderer.stream_cells(&gpu, &scene, &[&view], true)?`. Load each view.
 Use `load_cell_targets(&gpu, &view, mirrors)?` to include the other smoothing
-modes and an optional planar reflection. Finish with `finish_loading()`.
+modes and an optional planar reflection. If a cell can bring other light, such as the first
+mist, room with mirrors or probes, give each `Environment` that it can make, and that of
+the view, to `load_cell_lights(&gpu, &view, &lights, mirrors)?` instead. Set `Environment::coming` from
+the first picture on if rooms or more probe grids can come: then one set of pipelines does for both. Finish with `finish_loading()`.
 
 For each later picture, pass all views together to `stream_cells` after the
 last scene edit and before recording them. Use `true` for exact pictures and
@@ -111,6 +123,20 @@ image. The resident limit covers complete cell resources and the full
 allocation of each upload in progress. It excludes render targets, per-view
 draw buffers and worker scratch space. Pending commands pin their resources.
 On pressure the oldest unused data leaves first, including its idle views.
+
+Each view keeps a draw list per visible cell and one for any objects
+outside cells. The lists share a buffer. When a cell leaves, another can
+take its place without moving the neighbours. Ties in a blend still follow
+scene order. Solids are sorted by shader, textures, material and mesh, each
+in the order of its first use in the scene. The names of cells change neither.
+A change to a parent can move a whole cell without a new list.
+
+After recording, `streamed().unwrap().lists` counts rebuilt lists out of
+`list_total` across views. `list_time` measures the CPU work to put the
+lists together. `reused` counts retained objects, including extra passes
+and groups in assemblies. `rows` counts direct instance rows written to
+view buffers, including copies placed from resident data. Assembly culling
+writes its own results each picture. The shared upload budget is unchanged.
 
 ### Enclosed spaces
 

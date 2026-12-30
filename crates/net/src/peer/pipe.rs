@@ -6,21 +6,26 @@ use super::{Chat, problem};
 use crate::{
     DATAGRAM,
     stream::{BACKLOG, FRAME, MESSAGES, full, malformed},
+    window::Window,
 };
 use agentengine_core::{Fault, Result};
 use concurrent_queue::ConcurrentQueue;
-use iroh::endpoint::{Connection, RecvStream, SendStream};
+use iroh::endpoint::{Connection, PathId, RecvStream, SendStream};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 
 const FAST: usize = 64;
 const BASELINE: usize = 2 * FRAME;
+/// For a whole frame before admission. A stranger cannot hold a place with a byte now and then.
 const DEADLINE: Duration = Duration::from_secs(5);
+/// After admission a stream may be slow, but not stand still for longer. A guest that loads a map may take
+/// nothing for some seconds, and the game waits as long for a sign of life.
+const STILL: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Path {
@@ -102,26 +107,57 @@ impl Frame {
 }
 
 pub(super) async fn write(stream: &mut SendStream, bytes: &[u8]) -> Result {
+    timeout(DEADLINE, write_slowly(stream, bytes, DEADLINE)).await.map_err(|_| full())?
+}
+pub(super) async fn read(stream: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
+    let mut word = [0; 4];
+    stream.read_exact(&mut word).await.map_err(|_| gone())?;
+    let mut bytes = vec![0; length(word, limit)?];
+    timeout(DEADLINE, stream.read_exact(&mut bytes)).await.map_err(|_| full())?.map_err(|_| gone())?;
+    Ok(bytes)
+}
+/// Fails only if QUIC takes nothing for as long as `still`.
+async fn write_slowly(stream: &mut SendStream, bytes: &[u8], still: Duration) -> Result {
     if bytes.is_empty() || bytes.len() > BASELINE {
         return Err(malformed());
     }
-    let len = (bytes.len() as u32).to_le_bytes();
-    let send = async {
-        stream.write_all(&len).await?;
-        stream.write_all(bytes).await
-    };
-    timeout(DEADLINE, send).await.map_err(|_| full())?.map_err(|_| gone())
+    for mut rest in [&(bytes.len() as u32).to_le_bytes(), bytes] {
+        while !rest.is_empty() {
+            let taken = timeout(still, stream.write(rest)).await.map_err(|_| full())?.map_err(|_| gone())?;
+            rest = &rest[taken..];
+        }
+    }
+    Ok(())
 }
-pub(super) async fn read(stream: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
-    let mut word = [0u8; 4];
-    stream.read_exact(&mut word).await.map_err(|_| gone())?;
+/// Waits for a frame as long as it takes. From its first byte on, it fails only if nothing comes for as long as `still`.
+async fn read_slowly(stream: &mut RecvStream, limit: usize, still: Duration, came: &AtomicU64) -> Result<Vec<u8>> {
+    let mut word = [0; 4];
+    stream.read_exact(&mut word[..1]).await.map_err(|_| gone())?;
+    fill(stream, &mut word[1..], still, came).await?;
+    let mut bytes = vec![0; length(word, limit)?];
+    fill(stream, &mut bytes, still, came).await?;
+    Ok(bytes)
+}
+async fn fill(stream: &mut RecvStream, mut bytes: &mut [u8], still: Duration, came: &AtomicU64) -> Result {
+    while !bytes.is_empty() {
+        let next = timeout(still, stream.read(bytes)).await.map_err(|_| full())?;
+        let some = next.ok().flatten().ok_or_else(gone)?;
+        came.fetch_add(some as u64, Ordering::Relaxed);
+        bytes = &mut bytes[some..];
+    }
+    Ok(())
+}
+fn length(word: [u8; 4], limit: usize) -> Result<usize> {
     let length = u32::from_le_bytes(word) as usize;
     if length == 0 || length > limit {
         return Err(malformed());
     }
-    let mut bytes = vec![0; length];
-    timeout(DEADLINE, stream.read_exact(&mut bytes)).await.map_err(|_| full())?.map_err(|_| gone())?;
-    Ok(bytes)
+    Ok(length)
+}
+/// The path in use and its round trip in seconds.
+fn route(conn: &Connection) -> Option<(PathId, f64)> {
+    let paths = conn.paths();
+    paths.iter().find(|path| path.is_selected()).map(|path| (path.id(), path.rtt().as_secs_f64()))
 }
 pub(super) fn gone() -> Fault {
     problem("the multiplayer connection closed")
@@ -133,6 +169,8 @@ pub struct Pipe {
     #[cfg(feature = "voice")]
     pub(super) voice: Option<Arc<voice::Channel>>,
     conn: Connection,
+    /// What the send buffer reports as free with nothing in it.
+    empty_space: usize,
     send: mpsc::Sender<Frame>,
     recv: mpsc::Receiver<Frame>,
     bulk_send: mpsc::Sender<Vec<u8>>,
@@ -158,7 +196,17 @@ impl Pipe {
     pub(super) fn has_direct_path(&self) -> bool {
         self.conn.paths().iter().any(|p| p.is_ip())
     }
-    pub(super) fn open(conn: Connection, mut send: SendStream, mut recv: RecvStream, host: bool, _chat: Chat) -> Self {
+    pub(super) fn open(conn: Connection, send: SendStream, recv: RecvStream, host: bool, chat: Chat) -> Self {
+        Self::with(conn, send, recv, host, chat, STILL)
+    }
+    pub(super) fn with(
+        conn: Connection,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        host: bool,
+        _chat: Chat,
+        still: Duration,
+    ) -> Self {
         #[cfg(feature = "voice")]
         let voice = voice::Channel::open(_chat, &conn);
         #[cfg(feature = "voice")]
@@ -175,17 +223,26 @@ impl Pipe {
         let (fail, error) = mpsc::channel(1);
         let worker = conn.clone();
         tokio::spawn(async move {
+            // The bytes that both streams have brought, and the space in the queue for the game.
+            let (came, space) = (AtomicU64::new(0), Arc::new(Semaphore::new(BACKLOG)));
             let sending = async {
                 while let Some(frame) = output.recv().await {
-                    write(&mut send, &frame.data).await?;
+                    write_slowly(&mut send, &frame.data, still).await?;
                 }
                 Err::<(), Fault>(gone())
             };
             let receiving = async {
-                let space = Arc::new(Semaphore::new(BACKLOG));
                 loop {
-                    let frame = Frame::new(read(&mut recv, FRAME).await?, &space)?;
-                    input.try_send(frame).map_err(|_| full())?;
+                    let data = read_slowly(&mut recv, FRAME, still, &came).await?;
+                    if host {
+                        // No guest may fill the memory of the host.
+                        input.try_send(Frame::new(data, &space)?).map_err(|_| full())?;
+                        continue;
+                    }
+                    // A game that stands still for a moment lets QUIC hold back the host, which then sends less.
+                    // Datagrams go on. After ten seconds without space the write of the host ends the connection.
+                    let permit = space.clone().acquire_many_owned(data.len() as u32).await.map_err(|_| gone())?;
+                    input.send(Frame { data, _space: permit }).await.map_err(|_| gone())?;
                 }
             };
             // A separate one-way stream keeps admission traffic out of the control queue.
@@ -195,8 +252,8 @@ impl Pipe {
                     if host {
                         let bytes = bulk_out.recv().await.ok_or_else(gone)?;
                         let mut stream =
-                            timeout(DEADLINE, worker.open_uni()).await.map_err(|_| full())?.map_err(|_| gone())?;
-                        write(&mut stream, &bytes).await?;
+                            timeout(still, worker.open_uni()).await.map_err(|_| full())?.map_err(|_| gone())?;
+                        write_slowly(&mut stream, &bytes, still).await?;
                         stream.finish().map_err(|_| gone())?;
                     } else {
                         let mut stream = worker.accept_uni().await.map_err(|_| gone())?;
@@ -204,9 +261,30 @@ impl Pipe {
                         if received > super::BASELINES {
                             return Err(malformed());
                         }
-                        let bytes = timeout(DEADLINE, read(&mut stream, BASELINE)).await.map_err(|_| full())??;
+                        let bytes = read_slowly(&mut stream, BASELINE, still, &came).await?;
                         bulk_in.send(bytes).await.map_err(|_| gone())?;
                     }
+                }
+            };
+            // Only the guest knows how fast the changes come, and only the receiver can change a window.
+            let measuring = async {
+                if host {
+                    return std::future::pending().await;
+                }
+                let mut window = Window::new();
+                let (mut start, mut before, mut held) = (Instant::now(), 0, false);
+                loop {
+                    tokio::time::sleep(Duration::from_secs_f64(window.pause())).await;
+                    let (now, bytes) = (Instant::now(), came.load(Ordering::Relaxed));
+                    // A game that takes nothing holds the stream back, and then all comes at once. Neither is the link.
+                    let holds = space.available_permits() < FRAME || input.capacity() == 0;
+                    if !(holds || held)
+                        && let Some((path, trip)) = route(&worker)
+                    {
+                        let took = (now - start).as_secs_f64();
+                        worker.set_receive_window(window.next(path, trip, bytes - before, took).into());
+                    }
+                    (start, before, held) = (now, bytes, holds);
                 }
             };
             let packets = async {
@@ -237,6 +315,7 @@ impl Pipe {
                 result=receiving=>result,
                 result=packets=>result,
                 result=baselines=>result,
+                result=measuring=>result,
                 _=worker.closed()=>Err(gone()),
             };
             if let Err(fault) = result {
@@ -251,6 +330,7 @@ impl Pipe {
             bulk_send,
             baselines: 0,
             bulk_recv,
+            empty_space: conn.datagram_send_buffer_space(),
             conn,
             send: tx,
             recv: rx,
@@ -260,7 +340,9 @@ impl Pipe {
             stats: RouteStats::default(),
         }
     }
-    /// The host sends one baseline at a time. A guest can only receive it.
+    /// The host sends one baseline at a time. A guest can only receive it. Both streams share what may be on its way,
+    /// so send control only after the guest has confirmed its last baseline, and no baseline after that. If more than
+    /// the game has space for stands before a baseline, the pipe ends after ten seconds unless the game reads control.
     pub fn baseline(&mut self, data: Vec<u8>) -> Result {
         if self.member.is_none() || data.is_empty() || data.len() > BASELINE {
             return Err(malformed());
@@ -299,6 +381,16 @@ impl Pipe {
         self.send_packet(data)?;
         self.stats.sent += size as u64;
         Ok(())
+    }
+    /// The bytes and the frames of the control stream that QUIC has yet to take.
+    pub fn queue(&self) -> (usize, usize) {
+        (BACKLOG - self.space.available_permits(), MESSAGES - self.send.capacity())
+    }
+    /// Bytes of datagrams, speech too, that QUIC has yet to send. When its buffer is full, a new
+    /// datagram pushes out the oldest, so send less while many wait. It differs between runs:
+    /// let it decide what to send, and nothing in the state of the game.
+    pub fn waiting(&self) -> usize {
+        self.empty_space.saturating_sub(self.conn.datagram_send_buffer_space())
     }
     fn send_packet(&self, data: Vec<u8>) -> Result {
         #[cfg(feature = "voice")]

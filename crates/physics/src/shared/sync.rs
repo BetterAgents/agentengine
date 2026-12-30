@@ -1,6 +1,7 @@
 //! Takes over what the game has changed in the world: compares each entity with how it was last
 //! seen. Nothing here may depend on more than the two, so that a loaded save goes on in the same way.
 use super::dim::*;
+use super::events::is_limb;
 use super::physics::{Link, Outfit, Physics, State};
 use super::shape::{build, is_near, scaled};
 use super::{Body, Character, Collider, Joint, PreparedColliders, Shape};
@@ -9,6 +10,12 @@ use agentengine_reflect::{Reflect, StateHash};
 use agentengine_world::{AnyOf, Entity, World};
 use rapier::geometry::Collider as Solid;
 use std::collections::BTreeSet;
+
+/// Metres. Above it, the numbers are too coarse to find when something `THIN` that moves meets a triangle. Rapier then
+/// looks for seconds on a mesh with many of them.
+const LONGEST: f32 = 1e5;
+/// So many times longer than thick. A planet may be larger.
+const THIN: f32 = 1e3;
 
 fn own(world: &World, entity: Entity) -> Place {
     world.get::<Place>(entity).copied().unwrap_or_default()
@@ -361,9 +368,10 @@ impl Physics {
             let group = body.as_ref().and_then(group_of);
             if group != link.body.as_ref().and_then(group_of) {
                 rigid.user_data = u128::from(link.entity) | u128::from(group.map_or(0, Entity::to_bits)) << 64;
+                let limb = is_limb(rigid);
                 for &handle in rigid.colliders() {
                     if let Some(solid) = state.colliders.get_mut(handle) {
-                        filter_pairs(solid, group.is_some());
+                        set_hooks(solid, group.is_some(), limb);
                         // Changing hooks alone does not invalidate an existing contact.
                         solid.set_shape(solid.shared_shape().clone());
                     }
@@ -549,6 +557,17 @@ impl Physics {
             }
         };
         let kind = rigid.map_or(RigidBodyType::Fixed, |rigid| self.state.bodies[rigid].body_type());
+        if kind == RigidBodyType::Dynamic && !is_hollow(&collider.shape) {
+            let shape = made.as_ref().or_else(|| Some(self.state.colliders.get(handle?)?.shared_shape()));
+            let size = shape.map_or(Vector::ZERO, |shape| shape.compute_local_aabb().extents());
+            let (long, thick) = (size.max_element(), size.min_element());
+            let most = LONGEST * self.parameters().length_unit;
+            if long > most && long > THIN * thick {
+                let fix = format!("make it shorter than {most}, or give it a fixed or kinematic body");
+                refuse(self, link, format!("its body moves, but is {long} long and only {thick} thick"), fix, later);
+                return outfit;
+            }
+        }
         if is_hollow(&collider.shape) && !collider.sensor {
             if link.walks {
                 let fix = "give it a capsule, a box or a hull";
@@ -600,8 +619,9 @@ impl Physics {
             let made = made.unwrap_or_else(|| solid.shared_shape().clone());
             solid.set_shape(made);
             dress_solid(solid, collider, link, (on, hits));
-            if grouped {
-                filter_pairs(solid, true);
+            let limb = rigid.is_some_and(|rigid| is_limb(&state.bodies[rigid]));
+            if grouped || limb {
+                set_hooks(solid, grouped, limb);
             }
         }
         if changed || moved {
@@ -659,9 +679,13 @@ impl Physics {
     }
 }
 
-fn filter_pairs(solid: &mut Solid, grouped: bool) {
+/// The parts of a group can pass through each other. A limb looks ahead, and goes through one-way platforms whole.
+pub(super) fn set_hooks(solid: &mut Solid, grouped: bool, limb: bool) {
     let mut hooks = solid.active_hooks();
-    hooks.set(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR, grouped);
+    hooks.set(ActiveHooks::FILTER_CONTACT_PAIRS | ActiveHooks::FILTER_INTERSECTION_PAIR, grouped || limb);
+    if limb {
+        hooks |= ActiveHooks::MODIFY_SOLVER_CONTACTS;
+    }
     solid.set_active_hooks(hooks);
 }
 
@@ -698,6 +722,9 @@ impl State {
         for solid in self.bodies.get(handle).map(|body| body.colliders().to_vec()).unwrap_or_default() {
             self.wake_around(solid);
             self.colliders.remove(solid, &mut self.islands, &mut self.bodies, soft, true);
+        }
+        if self.bodies.get(handle).is_some_and(is_limb) {
+            self.limbs = None;
         }
         self.gone.push(handle);
     }

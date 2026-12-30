@@ -1,6 +1,7 @@
 # agentengine-core
 
-The foundation of every crate: maths, fixed-step time (`time`), jobs (`jobs`), errors a user can act on (`fault`)
+The foundation of every crate: maths, fixed-step time (`time`), jobs (`jobs`), errors a user can act on (`fault`),
+names of files that every system can have (`portable`)
 and several versions of one piece of code (`variant!`, see [docs/Faster.md](../../docs/Faster.md)).
 The rest of this file is about `math`, which gives the same bits as Godot 4.6.3.
 
@@ -73,6 +74,14 @@ of the inputs below 1000. `atan2f` differs for 6 % of ordinary inputs.
 All types are `#[repr(C)]` with an alignment of 4 and no padding. The feature `bytemuck` makes them `Pod`.
 Bytes: Vec2 8, Vec3 12, Vec4 16 (integers the same), Color, Quat, Plane, Rect2, Rect2i 16, Aabb and Transform2D 24, Basis 36,
 Transform3D 48. `Basis` is stored by rows, `Transform2D` by columns.
+
+## Tables
+
+With `table-scopes`, `table::Scope::build` parses a complete set before checking references between tables.
+Hold the guard from `Scope::enter` during a call. Nested calls restore the previous snapshot, also on panic.
+A table can retain 1024 versions and 64 MiB of source text. Repeated input shares a version. The limit
+applies when admitting a new version. Old references and already accepted snapshots stay valid.
+Run `cargo test -p agentengine-core --features table-scopes --lib -- table::` for both kinds of reload.
 
 ## Tests
 

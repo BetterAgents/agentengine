@@ -100,8 +100,9 @@ choosing a ceiling.
 
 ## Temporal upscaling
 
-With `sky.upscale = "auto"` or `"fsr"`, a smaller player view uses FSR 2. Set
-`Preferences::upscale` to override the sky. The default is off. An ordinary picture, film
+With `sky.upscale = "fsr"` or `"metalfx"`, a smaller player view is built from several pictures. Set
+`Preferences::upscale` to override the sky. The default is off, and both cost more than drawing at full
+size [in the scenes measured](../../docs/recipes/temporal-upscaling.md). An ordinary picture, film
 or replay has no previous view. [A settled shot](../../docs/recipes/temporal-upscaling.md)
 starts a separate sequence at one instant. A crop takes its pixels after reconstruction.
 
