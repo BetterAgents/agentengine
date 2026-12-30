@@ -2,6 +2,7 @@
 use super::Room;
 use super::*;
 mod crowds;
+mod figures;
 #[cfg(feature = "p2p")]
 pub(super) mod live;
 mod maps;

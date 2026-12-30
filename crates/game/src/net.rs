@@ -8,6 +8,7 @@ mod character;
 mod crowd;
 mod cue;
 mod doll;
+mod figure;
 pub(crate) use cue::Effect;
 #[cfg(feature = "p2p")]
 mod live;

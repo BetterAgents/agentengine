@@ -3,7 +3,7 @@
 //!
 //! The start, the pose in which the body comes to rest and the end are reliable. While it moves, each sample
 //! of the root carries a complete pose, so that no packet depends on another one that can be lost. This goes on
-//! until the figure has got up, because a guest advances no clips.
+//! until the figure has got up.
 use super::plan::{Local, NetId};
 use crate::library::Library;
 use agentengine_animation::doll::MAX_LIMBS;

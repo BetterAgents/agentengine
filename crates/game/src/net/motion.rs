@@ -17,6 +17,8 @@ pub(super) struct Driver<I> {
     pub step: Step<I>,
     pub install: Install,
     pub clear: fn(&mut World, Entity),
+    /// Whether it stands on something, if the engine knows this motor.
+    pub ground: fn(&World, Entity) -> Option<bool>,
 }
 
 type Capture<G> = Box<dyn Fn(&G, Entity) -> Result<Option<Vec<u8>>>>;
@@ -85,6 +87,7 @@ impl<G: Multiplayer> Plan<G> {
             }),
             mount: Box::new(move |_, _| {
                 Ok(Driver {
+                    ground: |_, _| None,
                     clear: |world, e| {
                         world.remove::<M>(e);
                     },
@@ -255,6 +258,10 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
     }
     pub fn entity(&self) -> Option<Entity> {
         self.active.as_ref().map(|a| a.entity)
+    }
+    pub fn ground(&self, world: Option<&World>) -> Option<bool> {
+        let active = self.active.as_ref()?;
+        (active.driver.ground)(world?, active.entity)
     }
     pub fn input(&mut self, tick: Tick, input: &I) -> Result {
         if !self.enabled {
