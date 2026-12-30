@@ -395,6 +395,8 @@ fn the_pieces_are_those_of_the_engine_at_an_address() {
     let mut game = Project::empty();
     game.root = place.root.join("yard");
     game.more.clone_from(&place.more);
+    // This engine has no library of its own.
+    assert!(!read(&game, "Cargo.toml").contains("shared") && !game.good(&["doctor"]).contains("faster edits"));
     let checkout = home.join("git").join("checkouts").to_string_lossy().into_owned();
     says(&game.good(&["kits", "prop/barrel"]), &["picture: ", &checkout, "picture.jpg"]);
     says(&read(&game, "kits.toml"), &["[\"prop/barrel\"]\nengine = \"0.7.0 ", &first[..12]]);

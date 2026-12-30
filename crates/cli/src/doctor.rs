@@ -209,6 +209,11 @@ fn library(context: &Context) -> Option<Check> {
     let root = context.folder.ancestors().find(|folder| folder.join("Cargo.toml").is_file())?;
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).ok()?.parse().ok()?;
     let lines = shared::lacks(root, &manifest).filter(|_| cfg!(target_os = "macos"))?;
+    // Only cargo knows the engine behind an address.
+    let (engine, _) = crate::engine::find(context).ok()?;
+    if !shared::is_in(&engine.folder) {
+        return None;
+    }
     let found = format!("an edit is built sooner with the engine in a library of its own. Add\n  {lines}");
     Some(check("faster edits", found, ""))
 }

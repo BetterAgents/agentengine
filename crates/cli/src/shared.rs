@@ -213,14 +213,19 @@ pub fn unloadable(said: &str) -> Option<Problem> {
     Some(Problem::new(Kind::Lost, cause).fix(fix))
 }
 
+/// Whether the engine in this folder has the crate. An older one does not.
+pub fn is_in(engine: &Path) -> bool {
+    engine.join("crates/shared/Cargo.toml").is_file()
+}
+
 /// The lines that a game lacks to be built faster, for `doctor`. `None` when it has all, or cannot have them.
 pub fn lacks(root: &Path, manifest: &toml::Table) -> Option<String> {
     let game = manifest.get("dependencies")?.get("agentengine-game")?;
     let text = |key: &str| game.get(key).and_then(toml::Value::as_str);
     let from = if let Some(path) = text("path") {
-        let path = Path::new(path).parent()?.join("shared");
-        // An older engine has no such crate.
-        root.join(&path).join("Cargo.toml").is_file().then(|| format!("path = {:?}", path.to_string_lossy()))?
+        let crates = Path::new(path).parent()?;
+        let path = crates.join("shared");
+        is_in(root.join(crates).parent()?).then(|| format!("path = {:?}", path.to_string_lossy()))?
     } else {
         let url = text("git")?;
         let more = ["rev", "tag", "branch"].iter().find_map(|key| Some(format!(", {key} = {:?}", text(key)?)));

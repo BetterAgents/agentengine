@@ -185,7 +185,12 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
     }
     let mut count = 0;
     // An older engine has no library of its own.
-    let alone = matches!(&engine, Engine::Path(path) if !path.join("crates/shared").is_dir());
+    let alone = match &engine {
+        Engine::Path(path) => !shared::is_in(path),
+        Engine::Git { rev, .. } if rev == COMMIT => false,
+        Engine::Git { .. } => !engine::fetch(context, &source(&engine, folder, "crates/game"))
+            .is_ok_and(|engine| shared::is_in(&engine.folder)),
+    };
     for (path, content) in files {
         let file = folder.join(path);
         if let Some(folder) = file.parent() {
