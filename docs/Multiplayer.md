@@ -298,13 +298,13 @@ its prefab, one figure for each root.
   its pose less often. On a thin link their poses and the places of other roots become rarer in turn. The own figure
   and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
 - The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
-  does. Prediction stays paused until the game removes the `Doll` from the figure. Until then the body lies there.
-- After that a guest goes over to what its own animator shows, within 0.15 seconds. The engine advances no clips on
-  a guest.
+  does. Prediction stays paused until the figure stands again.
+- Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to
+  what its own animator shows, within 0.15 seconds. The engine advances no clips on a guest.
 - Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
-- Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
-  sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection
-  stalls through the whole fall.
+- Without a character on the root, a part stands up where it fell. Somebody who joins after that sees it where the
+  prefab has it, because only the root has a place on the network. So does a guest whose connection stalls through the
+  whole fall.
 - Somebody who joins gets the lying bodies in the first frame of 64 KiB, in a test 219 of them with 24 limbs. More come
   in the ticks after it.
 - A root with more than 888 bytes of sampled fields has no room for a pose. Its figure goes from the start of the fall
