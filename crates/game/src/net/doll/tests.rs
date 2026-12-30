@@ -1283,6 +1283,7 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
                     2 if owner.is_none() && peer > 1 => drop(self.world.insert(root, Owner(peer))),
                     3 if owner == Some(Owner(peer)) => drop(self.world.remove::<Owner>(root)),
                     4 if peer == 1 => drop(self.world.remove::<Animator>(figure)),
+                    5 if peer == 1 => step.rise(&mut self.world, figure),
                     0 | 1 if owner == Some(Owner(peer)) => {
                         drive(self.world.get_mut::<Character>(root).unwrap(), &key, step.tick);
                     }
@@ -1310,7 +1311,11 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
             Ok(Self { world, physics: Physics::new() })
         }
         fn input(&self, _: PeerId, controls: &Controls) -> u8 {
-            if controls.pressed("r") { 4 } else { u8::from(controls.held("right")) }
+            match () {
+                () if controls.pressed("r") => 4,
+                () if controls.pressed("t") => 5,
+                () => u8::from(controls.held("right")),
+            }
         }
         fn command(peer: PeerId, input: u8) -> Self::Command {
             (peer, input)
@@ -1368,6 +1373,42 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
     let world = &room.peer(owner)?.game().world;
     assert!(world.first::<Doll>().is_none());
     assert!(world.first::<Character>().is_some_and(|(_, character)| character.walk.x > 0.));
+    room.check()?;
+
+    // Every guest sees it get up as it does on the host.
+    let even = Conditions { delay_ms: 50, ..Default::default() };
+    let link = Network { to_host: even, to_guest: even, lead: None };
+    let able = folder("clips_from = 'animations/extras.glb'\n[states.rest]\nclip = 'idle'\n[doll]")?;
+    // A clip of the mannequin under a name of the same length.
+    let mut clips = agentengine_animation::MANNEQUIN.to_vec();
+    let at = clips.windows(6).position(|w| w == br#""wave""#).unwrap();
+    clips[at + 1..at + 5].copy_from_slice(b"rise");
+    std::fs::write(able.path().join("assets/animations/extras.glb"), clips)?;
+    let mut room = NetPlay::from_play(Play::<Fall>::in_folder(able.path(), 5, None)?, 3, link)?;
+    room.until(1, 420, |g| g.world.first::<Doll>().is_some_and(|(_, d)| d.phase == DollPhase::Lying))?;
+    room.step(30)?.press(1, "t")?;
+    let limbs = |play: &Play<Fall>| {
+        let world = &play.game().world;
+        let figure = world.first::<Animator>().unwrap().0;
+        play.host.session.base().library.figures_of(world).limbs_shown(world, figure).unwrap()
+    };
+    let (mut poses, mut worst, mut same) = (BTreeMap::new(), 0.0_f64, 0);
+    for _ in 0..300 {
+        room.step(1)?;
+        let host = room.peer(1)?;
+        if host.game().world.first::<Doll>().is_some_and(|(_, doll)| doll.phase == DollPhase::Rising) {
+            poses.insert(host.host.session.tick.0, limbs(host));
+        }
+        let shown = room.stats(3)?.remote_tick.0;
+        let Some(there) = poses.get(&shown).filter(|_| shown.is_multiple_of(3)) else { continue };
+        for (there, here) in there.iter().zip(limbs(room.peer(3)?)) {
+            worst = worst.max(there.rotation.angle_to(here.rotation).to_degrees());
+        }
+        same += 1;
+    }
+    eprintln!("rising: {} ticks on the host, {same} poses compared, {worst} degrees apart", poses.len());
+    assert!(same > 5 && worst < 1.6);
+    assert!([1, 2, 3].iter().all(|&peer| room.peer(peer).unwrap().game().world.first::<Doll>().is_none()));
     room.check()?;
 
     // The solver keeps the body in motion until it lies, so the pose at rest is sent once.
