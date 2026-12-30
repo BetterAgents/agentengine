@@ -100,6 +100,11 @@ impl Upscaling {
         {
             value["gpu_ms"] = (elapsed.as_secs_f64() * 1000.).into();
         }
+        if report.used == Some(Method::MetalFx) {
+            value["untimed"] = "MetalFX draws outside the passes that are timed, so gpu_ms is left out. Compare \
+                                the time of the whole picture with that of another upscale"
+                .into();
+        }
         value
     }
 }
@@ -152,4 +157,22 @@ pub(super) fn cost(report: Option<UpscaleReport>, timings: &[(String, Duration)]
         .map(|(_, time)| *time);
     let total = passes.next()? + passes.sum::<Duration>();
     Some((report, total))
+}
+
+#[cfg(test)]
+#[test]
+fn a_missing_time_on_the_card_says_why() {
+    let time = |name: &str| (name.to_owned(), Duration::from_millis(2));
+    let timings = [time("FSR accumulate"), time("temporal resolve"), time("solid")];
+    let report =
+        |used| UpscaleReport { requested: used, used: Some(used), render: [64, 36], display: [96, 54], samples: 3 };
+    let told = |used| {
+        let cost = cost(Some(report(used)), &timings);
+        Upscaling { cost, ..Default::default() }.report(report(used))
+    };
+    let fsr = told(Method::Fsr);
+    assert_eq!((fsr["gpu_ms"].as_f64(), fsr.get("untimed")), (Some(4.), None));
+    let metalfx = told(Method::MetalFx);
+    assert!(metalfx["gpu_ms"].is_null(), "{metalfx}");
+    assert!(metalfx["untimed"].as_str().is_some_and(|why| why.contains("whole")), "{metalfx}");
 }
