@@ -108,24 +108,25 @@ fn feet(play: &Play<Street>) -> [(Vec3, bool); 2] {
     [("toe.l", feet.left), ("toe.r", feet.right)].map(|(name, sole)| (toe(name), sole.stands && sole.step == 0.))
 }
 
-/// How far the feet that stay slide in so many ticks, and how far the body goes.
-fn slides(play: &mut Play<Street>, ticks: u64) -> (f64, f64) {
+/// How far the feet that stay slide in so many ticks, how far the body goes, and in how many ticks a foot stays.
+fn slides(play: &mut Play<Street>, ticks: u64) -> (f64, f64, u64) {
     slides_on(play, ticks, Vec3::ZERO)
 }
 
 /// The same on ground that goes so far in each tick.
-fn slides_on(play: &mut Play<Street>, ticks: u64, moved: Vec3) -> (f64, f64) {
-    let (mut slid, mut way) = (0., 0.);
+fn slides_on(play: &mut Play<Street>, ticks: u64, moved: Vec3) -> (f64, f64, u64) {
+    let (mut slid, mut way, mut stood) = (0., 0., 0);
     for _ in 0..ticks {
         let (before, from) = (feet(play), hero(play).1);
         play.step(1);
         let after = feet(play);
-        for ((a, stood), (b, stands)) in before.into_iter().zip(after) {
-            slid += if stood && stands { level(a + moved, b) } else { 0. };
+        stood += u64::from((0..2).any(|foot| before[foot].1 && after[foot].1));
+        for ((a, stays), (b, stands)) in before.into_iter().zip(after) {
+            slid += if stays && stands { level(a + moved, b) } else { 0. };
         }
         way += level(from + moved, hero(play).1);
     }
-    (slid, way)
+    (slid, way, stood)
 }
 fn level(a: Vec3, b: Vec3) -> f64 {
     Vec3::new(b.x - a.x, 0., b.z - a.z).length()
@@ -134,13 +135,13 @@ fn level(a: Vec3, b: Vec3) -> f64 {
 #[test]
 fn ten_wishes_are_met_and_the_feet_that_stand_stay() {
     let (_folder, mut play) = street("game");
-    let (mut slid, mut way) = (0., 0.);
+    let (mut slid, mut way, mut stood) = (0., 0., 0);
     for [x, z] in
         [[0., 1.3], [1.3, 0.], [0., 0.], [-1.3, 0.], [1.3, 0.], [2., 2.], [0., 0.], [-2., 0.], [-1., 1.], [0., 0.]]
     {
         let walk = Vec3::new(x, 0., z);
-        let (more, further) = slides(play.send(walk), 60);
-        (slid, way) = (slid + more, way + further);
+        let (more, further, long) = slides(play.send(walk), 60);
+        (slid, way, stood) = (slid + more, way + further, stood + long);
         let (_, _, velocity) = hero(&play);
         assert!(velocity.distance_to(walk) < 0.05, "{velocity:?} instead of {walk:?}");
         // It looks where it goes, so all of the wish is ahead.
@@ -148,6 +149,7 @@ fn ten_wishes_are_met_and_the_feet_that_stand_stay() {
         assert!((own.speed - Vec3::FORWARD * walk.length()).length() < 0.05 && own.heading.abs() < 0.05, "{own:?}");
     }
     assert!(way > 10. && slid < 0.019 * way, "{slid} m of {way} m");
+    assert!(stood > 400, "a foot stands in {stood} of 600 ticks");
     play.check().unwrap();
 }
 
@@ -268,7 +270,7 @@ solid = {}
 #[test]
 fn motion_tells_why_a_figure_plays_what_it_plays() {
     let (_folder, mut play) = street("game");
-    let ask = |path: &str| json!({"start": true, "why": path, "at": 40});
+    let ask = |path: &str| json!({"start": true, "why": path, "at": 31});
     let before = play.hash();
     let fault = play.host.motion_verb(&ask("ground")).unwrap_err();
     assert!(fault.fix.contains("hero"), "{fault}");
@@ -277,7 +279,8 @@ fn motion_tells_why_a_figure_plays_what_it_plays() {
     assert_eq!(play.hash(), before);
     play.send(Vec3::BACK * 1.4).step(60);
     let told = play.host.motion_verb(&json!({})).unwrap();
-    assert!((31..=40).contains(&told["tick"].as_u64().unwrap()), "{told}");
+    // At once, as the wish is new.
+    assert_eq!(told["tick"], json!(31), "{told}");
     assert!(["feet", "hips", "path", "heading"].contains(&told["decided"].as_str().unwrap()), "{told}");
     assert!(told["text"].as_str().unwrap().contains("wants"), "{told}");
     // Asking has changed nothing.
@@ -405,14 +408,15 @@ body = {{ kind = "kinematic", velocity = [{}, {}, 0] }}
         let (_, start, _) = hero(&play);
         for _ in 0..120 {
             assert!(feet(&play).iter().all(|(_, stays)| *stays) && wish(&play).speed.length() < 0.01);
-            let (slid, way) = slides_on(&mut play, 1, moved);
+            let (slid, way, _) = slides_on(&mut play, 1, moved);
             assert!(slid < 1e-3 && way < 1e-3, "{slid} m, and the body {way} m");
         }
         let (_, at, _) = hero(&play);
         assert!((at.y() - start.y() - side).abs() < 0.02, "{start:?} {at:?}");
         play.send(Vec3::FORWARD * 1.3);
-        let (slid, way) = slides_on(&mut play, 180, moved);
+        let (slid, way, stood) = slides_on(&mut play, 180, moved);
         assert!(way > 3.5 && slid < 0.019 * way, "{slid} m of {way} m");
+        assert!(stood > 120, "a foot stands in {stood} of 180 ticks");
         assert!((wish(&play).speed - Vec3::FORWARD * 1.3).length() < 0.05, "{:?}", wish(&play));
         play.check().unwrap();
     }
@@ -432,17 +436,18 @@ animator = { model = "mannequin", graph = "going" }
 feet = { stay = true }
 "#;
     let (_folder, mut play) = scene("game", &[GROUND, child]);
-    let (mut slid, mut way) = (0., 0.);
+    let (mut slid, mut way, mut stood) = (0., 0., 0);
     for walk in [Vec3::FORWARD * 1.3, Vec3::RIGHT * 1.3, Vec3::ZERO] {
         play.send(walk);
         for _ in 0..60 {
-            let (more, further) = slides(&mut play, 1);
-            (slid, way) = (slid + more, way + further);
+            let (more, further, long) = slides(&mut play, 1);
+            (slid, way, stood) = (slid + more, way + further, stood + long);
             let feet = play.game().world.get::<Feet>(figure(&play)).unwrap();
             assert!([feet.left, feet.right].iter().all(|sole| sole.lift.abs() < 0.02), "{feet:?}");
         }
         assert!((wish(&play).speed.length() - walk.length()).abs() < 0.05, "{:?}", wish(&play));
     }
     assert!(way > 2. && slid < 0.019 * way, "{slid} m of {way} m");
+    assert!(stood > 120, "a foot stands in {stood} of 180 ticks");
     play.check().unwrap();
 }
