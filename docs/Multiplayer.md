@@ -300,7 +300,8 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 - A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
   after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
 - The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
-  Which foot is in front can differ.
+  Which foot is in front can differ. If a change comes late, the figure fades from now on into the state where it is by
+  then, within 0.2 seconds if the change has no fade. An arm that is up by then rises faster than on the host.
 - The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and
   jumps at once. Its layers, and states that depend on what only the host knows, come after a round trip. To show a wave
   at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it, unless the
@@ -318,6 +319,11 @@ walks on a guest, because its place moves. Further figures below one root get it
 figure that only the guest has, such as one of the scenery, stands still. In a state with
 [`match`](../crates/animation/Matching.md#limits) a guest chooses the frame of the recording itself, by how it sees the
 figure go and turn. So a foot can be at another point of the step than on the host.
+
+**A guest plants no feet.** `feet = {}` puts them onto slopes and stairs only on the host, in `step.physics`. A guest runs
+no step, and its physics does not hold the ground. On level ground nobody sees it. On a slope of 15 degrees the soles are
+2.5 to 3.1 cm in or above the ground, and the hips 3 cm higher than on the host. With `feet.stay` no foot is held either,
+and a figure from recordings shows its head and hips up to 13 cm higher for 0.4 seconds after it sets off.
 
 ### Figures that go limp
 

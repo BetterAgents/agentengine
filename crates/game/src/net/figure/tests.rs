@@ -93,12 +93,80 @@ fn a_state_of_eighteen_minutes_is_taken_over_in_one_step() -> Result {
         assert!(alone.animator().fired.len() <= 1, "{:?}", alone.animator().fired);
         assert!(alone.animator().playing.len() <= 6);
         let wave = alone.animator().layers["chest"].playing.last().unwrap();
-        assert!((wave.seconds - 65535. / 60.).abs() < 0.03, "{wave:?}");
+        // It is where it should be, and fades in from now on.
+        assert!((wave.time - 65535. / 60.).abs() < 0.03 && wave.seconds < 0.02, "{wave:?}");
         alone.step(Some(message(1, ("ground", false), &[])))?;
     }
     eprintln!("a change of an age of 65,535 ticks and one of an age of one take {:?}", begin.elapsed() / 100);
     alone.step(None)?;
     assert_eq!(alone.animator().state, "ground");
+    Ok(())
+}
+
+/// The most that a joint moves in one tick after a change that comes `late`, over the moments of a stride. Then where the
+/// new clip is in the end, and how far it goes in a tick.
+fn change(from: &str, to: &str, late: u64, tell: impl Fn(&mut Alone, u64) -> Result) -> Result<(f64, [f64; 2])> {
+    let joints = |alone: &Alone| {
+        let library = alone.library.figures();
+        let pose = library.pose(&alone.world, alone.figure).unwrap();
+        pose.places(&library.rig("mannequin").unwrap().skeleton)
+    };
+    let (mut most, mut end) = (0_f64, [0.; 2]);
+    for moment in 0..8 {
+        let mut alone = Alone::new();
+        alone.step(Some(message(1, (from, false), &[])))?;
+        for _ in 0..40 + 7 * moment {
+            alone.step(None)?;
+        }
+        tell(&mut alone, late)?;
+        for _ in 0..30 {
+            let before = joints(&alone);
+            assert!(alone.step(None)?.is_empty());
+            let ways = before.iter().zip(joints(&alone)).map(|(a, b)| a.origin.distance_to(b.origin));
+            most = ways.fold(most, f64::max);
+            let phase = alone.animator().current().unwrap().phase;
+            end = [phase, (phase - end[0]).rem_euclid(1.)];
+        }
+        assert_eq!(alone.animator().state, to);
+    }
+    Ok((most, end))
+}
+
+fn no_jump(from: &str, to: &str, tell: impl Fn(&mut Alone, u64) -> Result) -> Result {
+    let (usual, [phase, pace]) = change(from, to, 0, &tell)?;
+    for late in [8, 16, 30] {
+        let (most, [now, _]) = change(from, to, late, &tell)?;
+        let what = format!("{from} to {to}, {late} ticks late: {most:.3} m in a tick, and {usual:.3} m without delay");
+        eprintln!("{what}");
+        assert!(most < 1.5 * usual, "{what}");
+        // Who sets off or stands still is as far in the clip as on the host. From a run to a walk the feet just go on.
+        let ahead = if [from, to].contains(&"idle") { late as f64 * pace } else { 0. };
+        let off = (now - phase - ahead + 0.5).rem_euclid(1.) - 0.5;
+        assert!(off.abs() < 0.01, "{what}, {off} of a cycle beside it");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_message_that_comes_late_makes_no_figure_jump() -> Result {
+    for (from, to) in [("run", "walk"), ("walk", "run"), ("run", "idle"), ("idle", "walk")] {
+        no_jump(from, to, |alone, late| {
+            let sent = Tick(alone.tick + 1 - late);
+            alone.track.entry(1).or_default().read(sent, &message(1, (to, false), &[]))
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_message_that_is_lost_makes_no_figure_jump_when_the_next_one_comes() -> Result {
+    for (from, to) in [("run", "walk"), ("walk", "run"), ("run", "idle"), ("idle", "walk")] {
+        // The next one is new itself and tells of a state that has begun some time before.
+        no_jump(from, to, |alone, late| {
+            let told = message(late as u16 + 1, (to, false), &[]);
+            alone.track.entry(1).or_default().read(Tick(alone.tick + 1), &told)
+        })?;
+    }
     Ok(())
 }
 
