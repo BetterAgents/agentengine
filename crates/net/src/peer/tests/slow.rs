@@ -32,6 +32,13 @@ fn pipe((conn, send, recv): End, host: bool) -> Pipe {
     Pipe::with(conn, send, recv, host, Chat::Off, STILL)
 }
 
+/// The two ends of a guest that has been let in.
+fn member(host: End, guest: End) -> (Pipe, Pipe) {
+    let (mut host, guest) = (pipe(host, true), pipe(guest, false));
+    host.member = std::sync::Arc::new(tokio::sync::Semaphore::new(1)).try_acquire_owned().ok();
+    (host, guest)
+}
+
 /// How long the pipe lives, up to 12 seconds.
 async fn life(pipe: &mut Pipe) -> f64 {
     let start = Instant::now();
@@ -126,6 +133,49 @@ async fn a_guest_that_loads_stays_and_gets_everything_in_order_and_one_that_neve
     }
     let life = life(&mut host).await;
     assert!((1. ..10.).contains(&life), "{life}");
+    Ok(())
+}
+
+/// The order of a room. More control follows than the queue of the game holds, and the game does not read it at first.
+#[tokio::test]
+async fn three_baselines_and_then_more_control_than_the_queue_holds_all_arrive() -> Any {
+    let (_nodes, host, guest) = ends().await?;
+    let (mut host, mut guest) = member(host, guest);
+    for n in 0..BASELINES as u8 {
+        host.baseline(vec![n; 2 * FRAME])?;
+    }
+    tokio::time::sleep(STILL / 2).await;
+    for n in 0..BASELINES as u8 {
+        assert_eq!(until(|| Ok(guest.read_baseline())).await?, vec![n; 2 * FRAME]);
+        guest.control(vec![n])?;
+        assert_eq!(until(|| Ok(host.read_control())).await?, [n]);
+    }
+    for n in 0..64 {
+        until(|| Ok((host.poll()?.queued + 8192 <= crate::stream::BACKLOG).then_some(()))).await?;
+        host.control(vec![n; 8192])?;
+    }
+    tokio::time::sleep(STILL / 2).await;
+    for n in 0..64 {
+        assert_eq!(until(|| Ok(guest.read_control())).await?, vec![n; 8192]);
+    }
+    guest.poll()?;
+    host.poll()?;
+    Ok(())
+}
+
+/// The wrong order: the control that the game does not read takes the space of the baseline.
+#[tokio::test]
+async fn a_baseline_behind_more_control_than_the_queue_holds_ends_the_pipe() -> Any {
+    let (_nodes, host, guest) = ends().await?;
+    let (mut host, mut guest) = member(host, guest);
+    for _ in 0..64 {
+        until(|| Ok((host.poll()?.queued + 8192 <= crate::stream::BACKLOG).then_some(()))).await?;
+        host.control(vec![1; 8192])?;
+    }
+    host.baseline(vec![2; 2 * FRAME])?;
+    let life = life(&mut host).await;
+    assert!((1. ..10.).contains(&life), "{life}");
+    assert!(guest.read_baseline().is_none());
     Ok(())
 }
 
