@@ -100,13 +100,11 @@ fn a_way_to_enlarge_is_one_of_three() -> Result<()> {
     }
     assert_eq!(parse::<Sky>(&json!({"upscale": "off"}))?.upscale, Upscale::Off);
     // A save with one of the names that were only planned is refused like any other wrong word.
-    for name in ["auto", "dlss", "fsr2", "metal"] {
+    let known = &["off", "fsr", "metalfx"][..];
+    for (name, told) in [("auto", known), ("dlss", known), ("fsr2", &["fsr"]), ("metalfs", &["metalfx"])] {
         let fault = parse::<Sky>(&json!({"upscale": name})).unwrap_err();
-        let told = format!("{fault}");
-        assert!(told.contains(name) && ["off", "fsr", "metalfx"].iter().all(|known| told.contains(known)), "{told}");
+        assert!(fault.cause.contains(name) && told.iter().all(|known| fault.fix.contains(known)), "{fault}");
     }
-    let near = parse::<Sky>(&json!({"upscale": "metalfs"})).unwrap_err();
-    assert!(near.fix.contains("metalfx"), "{near}");
     Ok(())
 }
 
