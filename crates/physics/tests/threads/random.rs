@@ -301,7 +301,7 @@ mod space {
             scale: Vec3::new(3_000_000., 1., 1.),
         };
         let cylinder = Shape::Cylinder { radius: 0.52949005, height: 1.0589801 };
-        world.with(sensor, place).with(sensor, Body::dynamic());
+        world.with(sensor, place);
         world.with(sensor, Collider { sensor: true, ..Collider::from(cylinder) });
         let hull = world.spawn("hull");
         let place = Transform {
@@ -315,7 +315,8 @@ mod space {
             Vec3::new(-0.3148948, 0.27849045, 0.020679206),
             Vec3::new(0.030742139, -0.11438684, 0.36109874),
         ];
-        world.with(hull, place).with(hull, Collider::from(Shape::Hull { points }));
+        world.with(hull, place).with(hull, Body::dynamic());
+        world.with(hull, Collider::from(Shape::Hull { points }));
         Space { world, physics: Physics::new(), all: vec![sensor, hull] }
     }
 

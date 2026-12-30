@@ -507,8 +507,8 @@ fn a_sensor_on_a_child_figure_follows_the_change_of_carrier_origin() {
     }
 }
 
-#[test]
-fn a_session_can_get_up_with_its_feet_and_events_in_both_step_orders() {
+/// A game with a graph `move` whose figures can fall and get up.
+fn folder_to_rise() -> tempfile::TempDir {
     let folder = tempfile::tempdir().unwrap();
     let graphs = folder.path().join("assets/animations");
     std::fs::create_dir_all(&graphs).unwrap();
@@ -523,6 +523,12 @@ fn a_session_can_get_up_with_its_feet_and_events_in_both_step_orders() {
         "clips_from = 'animations/extras.glb'\n[states.wait]\nclip = 'idle'\n[doll]",
     )
     .unwrap();
+    folder
+}
+
+#[test]
+fn a_session_can_get_up_with_its_feet_and_events_in_both_step_orders() {
+    let folder = folder_to_rise();
     for early in [false, true] {
         let mut session = crate::session::Session::<Scene>::new(1, None, folder.path().into()).unwrap();
         let figure = session.state.game.world.first::<Animator>().unwrap().0;
@@ -985,4 +991,69 @@ fn a_hit_pushes_who_stays_on_its_feet_and_brakes_slowly() {
     };
     assert!(pushed(Character::default().acceleration) < 0.05);
     assert!(pushed(6.) > 0.4);
+}
+
+/// Somebody with a walker and no character, who falls on its way and gets up.
+#[derive(Clone, Reflect)]
+struct Patrol {
+    scene: Scene,
+    navigation: crate::Navigation,
+    /// The phases of the fall in which the walker has moved or turned the figure.
+    moved: Vec<String>,
+}
+
+impl crate::Game for Patrol {
+    const NAME: &'static str = "patrol";
+    type Command = ();
+
+    fn new(_: &mut crate::Start) -> Result<Self> {
+        let mut scene = Scene::new();
+        let figure = scene.figure("move");
+        scene.world.remove::<Character>(figure);
+        scene.world.remove::<Collider>(figure);
+        scene.world.insert(figure, crate::nav::Walker::default().with_goal(Vec3::RIGHT * 6.));
+        Ok(Self { scene, navigation: Default::default(), moved: Vec::new() })
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        let Scene { world, solver } = &mut self.scene;
+        let figure = world.first::<Animator>().unwrap().0;
+        let before = *world.get::<Transform>(figure).unwrap();
+        step.navigate(world, &mut self.navigation, solver);
+        let phase = world.get::<Doll>(figure).map(|doll| doll.phase);
+        if let Some(phase) = phase {
+            if *world.get::<Transform>(figure).unwrap() != before {
+                self.moved.push(format!("{phase:?}"));
+            }
+            step.rise(world, figure);
+        } else if step.tick.0 == 6 {
+            // It still turns to its goal.
+            step.limp(world, figure, Blow { at: Vec3::UP, way: Vec3::LEFT * 12. });
+        }
+        step.physics(world, solver);
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.scene.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.scene.world)
+    }
+}
+
+#[test]
+fn a_walker_without_a_character_waits_until_its_figure_stands_again() {
+    let folder = folder_to_rise();
+    let mut session = crate::session::Session::<Patrol>::new(1, None, folder.path().into()).unwrap();
+    let figure = session.state.game.scene.world.first::<Animator>().unwrap().0;
+    let mut events = vec![];
+    for _ in 0..1200 {
+        session.step();
+        let animator = session.state.game.scene.world.get::<Animator>(figure).unwrap();
+        events.extend(animator.fired.iter().filter(|s| matches!(s.as_str(), "limp" | "lies" | "rose")).cloned());
+    }
+    let Patrol { scene, moved, .. } = &session.state.game;
+    assert_eq!(events, ["limp", "lies", "rose"]);
+    assert_eq!(*moved, [""; 0]);
+    // It has gone on to its goal.
+    assert!(scene.world.get::<crate::nav::Walker>(figure).unwrap().has_arrived());
+    assert!(scene.world.get::<Transform>(figure).unwrap().position.distance_to(Vec3::RIGHT * 6.) < 0.2);
 }

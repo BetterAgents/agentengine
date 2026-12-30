@@ -132,6 +132,35 @@ fn an_edit_keeps_the_library_and_a_change_of_the_engine_brings_another() {
     assert!(!game.root.join("target/release").join(LIBRARY).exists());
 }
 
+/// Such a program lies beside others, where each would find the library of the last one.
+#[test]
+fn a_game_with_a_voice_is_one_file_however_it_is_turned_on() {
+    let game = game("shared-voice");
+    fs::create_dir_all(game.root.join("voice/src")).unwrap();
+    game.write("voice/src/lib.rs", "");
+    game.write(
+        "voice/Cargo.toml",
+        "[package]\nname = \"agentengine-voice\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    let voice = "[dependencies]\nagentengine-voice = { path = \"voice\", optional = true }";
+    game.edit("Cargo.toml", "[dependencies]", voice);
+    let flat =
+        || fs::read_dir(game.root.join(".x/bin")).unwrap().filter(|e| e.as_ref().unwrap().path().is_file()).count();
+    let with = || programs(&game).iter().filter(|path| path.with_file_name(LIBRARY).exists()).count();
+    assert_eq!(game.good(&["cook", "--far"]), RIGHT);
+    assert_eq!((flat(), with()), (0, 1));
+    // Only on the command line, so that no manifest tells. The second call knows it.
+    for _ in 0..2 {
+        assert_eq!(game.good(&["cook", "--far", "--features", "agentengine-voice"]), RIGHT);
+        assert_eq!((flat(), with()), (1, 1));
+    }
+    // One build finds out that the voice has gone, and the next one has the library again.
+    for (all, shared) in [(2, 1), (2, 1)] {
+        assert_eq!(game.good(&["cook", "--far"]), RIGHT);
+        assert_eq!((flat(), programs(&game).len(), with()), (1, all, shared));
+    }
+}
+
 #[test]
 fn a_mistake_is_told_with_the_words_of_the_user() {
     let game = game("shared-mistake");

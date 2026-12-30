@@ -33,11 +33,13 @@ know this crate.
 - `same` comes before anything else of the engine. For a game without that line `agentengine` builds one file.
 - `same` is compiled into the program at every level of optimization, and the name of what it asks for never changes.
 - `.x/bin/library/TIME-SIZE` of a game holds one library (150 MB, a clone at first), which never changes. Each build
-  that uses it has a symbolic link beside its program. It goes with the last of them, so there are at most three beside those
-  in use. A program is never put beside another library.
+  that uses it has a symbolic link beside its program. It goes with the last of them, so there are at most three beside
+  those in use. A program is never put beside another library.
 - The library stays at one path. Under a new one, also that of a hard link, macOS checks it all again: 0.67 s a start.
 - No file holds the path of the library. The program looks beside itself, so a copied folder uses its own.
 - The features come from the game: cargo builds `agentengine-game` once, for the game and for this crate.
+- A game with a voice is one file, because it has no folder of its own for each build. Only a build tells whether it has
+  one, so the first with a voice is done twice, and `.x/tool/voice` remembers it.
 - On Linux and Windows the crate is empty. Windows allows 65,535 exported names, and the engine has 170,000.
 
 ## Tests

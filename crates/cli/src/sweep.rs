@@ -287,7 +287,7 @@ impl Snapshot {
             fs::copy(&from, &to).map_err(|e| Problem::file(&from, &e))?;
         }
         let name = launch::program_name(&self.exe).to_string_lossy().into_owned();
-        Ok(Built { root: copy.into(), exe: self.exe.clone(), name, warnings: 0 })
+        Ok(Built { root: copy.into(), exe: self.exe.clone(), name, warnings: 0, voice: false })
     }
 
     fn rows(&self, context: &Context, sweep: &Sweep, grid: &[Vec<Value>]) -> Vec<Row> {

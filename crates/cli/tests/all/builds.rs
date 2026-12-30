@@ -1,6 +1,30 @@
 //! What a change of the code does.
 use crate::helper::{Project, says, wait_until};
 
+/// Nobody has tried the microphone from a program with an identity.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_game_with_the_voice_of_the_engine_starts_without_an_identity() {
+    let game = Project::new();
+    let voice = game.root.join("voice");
+    std::fs::create_dir_all(voice.join("src")).unwrap();
+    std::fs::write(voice.join("src/lib.rs"), "").unwrap();
+    let package = "[package]\nname = \"agentengine-voice\"\nversion = \"0.0.0\"\nedition = \"2024\"\n";
+    std::fs::write(voice.join("Cargo.toml"), package).unwrap();
+    let optional = "[dependencies]\nagentengine-voice = { path = \"voice\", optional = true }";
+    game.edit("Cargo.toml", "[dependencies]", optional);
+    let bin = game.root.join(".x/bin");
+    let flat = || std::fs::read_dir(&bin).unwrap().filter(|file| file.as_ref().unwrap().path().is_file()).count();
+    game.good(&["run", "step"]);
+    assert_eq!(flat(), 0);
+    // Only on the command line, so that no manifest tells.
+    game.good(&["run", "--features", "agentengine-voice", "step"]);
+    assert_eq!(flat(), 1);
+    // Nothing is compiled this time.
+    game.good(&["restart", "step"]);
+    assert_eq!(flat(), 1);
+}
+
 #[test]
 fn a_restart_keeps_the_situation() {
     let game = Project::new();

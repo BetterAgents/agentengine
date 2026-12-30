@@ -7,8 +7,12 @@ mod beside;
 #[cfg(target_os = "macos")]
 pub use beside::{LIBRARY, needs};
 
+#[cfg(target_os = "macos")]
+use crate::compile::Built;
 use crate::kept;
 use crate::new::MAIN;
+#[cfg(target_os = "macos")]
+use crate::problem::Result;
 use crate::problem::{Kind, Problem};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -47,6 +51,30 @@ pub fn program(folder: &Path, args: &[&str]) -> Option<String> {
     chosen(folder, args)
 }
 
+/// Remembers that the last build of this game had a voice.
+fn voice(root: &Path) -> PathBuf {
+    root.join(".x").join("tool").join("voice")
+}
+
+/// Whether to build this again. A game with a voice stays one file, because `launch` gives it no folder where the library
+/// could lie. Only a whole build tells whether it has one. The next build knows it before.
+#[cfg(target_os = "macos")]
+pub fn must_be_one_file(programs: &[Built]) -> Result<bool> {
+    let mut again = false;
+    for built in programs {
+        let note = voice(&built.root);
+        if !built.voice {
+            // Without it the next build only takes longer, and with it that one looks again.
+            let _ = fs::remove_file(note);
+        } else if !needs(&built.exe, &built.root).map_err(|e| Problem::file(&built.exe, &e))?.is_empty() {
+            crate::games::folder(&built.root, "tool")?;
+            fs::write(&note, "").map_err(|e| Problem::file(&note, &e))?;
+            again = true;
+        }
+    }
+    Ok(again)
+}
+
 fn chosen(folder: &Path, args: &[&str]) -> Option<String> {
     let (mut wanted, mut features) = (None, vec!["default".to_owned()]);
     let mut words = args.strip_prefix(&["build"])?.iter();
@@ -66,9 +94,7 @@ fn chosen(folder: &Path, args: &[&str]) -> Option<String> {
     if !list(FEATURE).any(|part| part.as_str().and_then(|part| part.strip_prefix("dep:")) == Some(CRATE)) {
         return None;
     }
-    // It has no folder of its own for each build, where the library could lie.
-    #[cfg(target_os = "macos")]
-    if crate::launch::identity::has_voice(root) {
+    if voice(root).exists() {
         return None;
     }
     // From the top of a workspace cargo can build others than the package there.
@@ -261,15 +287,6 @@ mod tests {
             assert!(!has(words), "{words}");
         }
         assert!(chosen(&folder.path().join("src"), &["build"]).is_some());
-        // One with a voice stays one file, as `launch` keeps it.
-        #[cfg(target_os = "macos")]
-        assert!(
-            chosen(
-                game(&format!("{MANIFEST}voice = [\"agentengine-game/voice\"]\n"), &[("src/main.rs", MAIN)]).path(),
-                &["build"]
-            )
-            .is_none()
-        );
     }
 
     #[test]

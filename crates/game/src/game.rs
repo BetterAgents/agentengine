@@ -1254,10 +1254,18 @@ impl<C> Step<'_, C> {
         passing: &[agentengine_nav::Passing],
     ) -> Vec<agentengine_nav::Event> {
         let flat = ground.is_flat();
+        #[cfg(feature = "physics")]
+        let down = |entity: Entity| crate::bodies::is_down(world, entity);
+        #[cfg(not(feature = "physics"))]
+        let down = |_: Entity| false;
+        // Who fell or gets up goes on when it stands. One that something else moves is left alone in any case.
+        let waits = |entity: Entity, walker: &agentengine_nav::Walker| {
+            world.has::<agentengine_world::Transform>(entity) == flat || walker.moves && down(entity)
+        };
         let others: Vec<Entity> = world
             .all::<agentengine_nav::Walker>()
+            .filter(|(entity, walker)| waits(*entity, walker))
             .map(|(entity, _)| entity)
-            .filter(|entity| world.has::<agentengine_world::Transform>(*entity) == flat)
             .collect();
         let only = |entity: Entity, _: &agentengine_nav::Walker| !others.contains(&entity);
         let mut options = agentengine_nav::Options { passing, ..agentengine_nav::Options::default() };

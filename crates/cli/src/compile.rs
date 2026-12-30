@@ -30,6 +30,8 @@ pub struct Built {
     pub root: PathBuf,
     pub name: String,
     pub warnings: usize,
+    /// Whether the voice of the engine is in it, however the game has turned it on.
+    pub voice: bool,
 }
 
 /// What cargo has written.
@@ -65,6 +67,12 @@ pub fn target(args: &mut Args) -> Result<Vec<String>> {
 pub fn build(context: &Context, target: &[String]) -> Result<Built> {
     let args: Vec<&str> = ["build"].into_iter().chain(target.iter().map(String::as_str)).collect();
     let output = cargo(context, &args)?;
+    #[cfg(target_os = "macos")]
+    let output = if output.success && shared::must_be_one_file(&programs(&output.messages))? {
+        cargo(context, &args)?
+    } else {
+        output
+    };
     let found = diagnostics(&output.messages);
     if !output.success {
         return Err(failed(&output, &found));
@@ -72,7 +80,7 @@ pub fn build(context: &Context, target: &[String]) -> Result<Built> {
     if let Some(kept) = Kept::here() {
         kept.keep(&context.folder, &args, &output.messages);
     }
-    let programs: Vec<Built> = output.messages.iter().filter_map(program).collect();
+    let programs = programs(&output.messages);
     // Whoever starts it by hand finds all of it too.
     #[cfg(target_os = "macos")]
     for program in &programs {
@@ -91,13 +99,20 @@ pub fn build(context: &Context, target: &[String]) -> Result<Built> {
     }
 }
 
-pub fn program(message: &Value) -> Option<Built> {
+/// The programs that a build has made, or that were ready.
+pub fn programs(messages: &[Value]) -> Vec<Built> {
+    // Cargo names each crate of a build, also those that were ready.
+    let voice = messages.iter().any(|message| message["target"]["name"] == "agentengine_voice");
+    messages.iter().filter_map(program).map(|built| Built { voice, ..built }).collect()
+}
+
+fn program(message: &Value) -> Option<Built> {
     let kinds = message["target"]["kind"].as_array()?;
     let starts = kinds.iter().any(|kind| kind == "bin" || kind == "example");
     let exe = message["executable"].as_str().filter(|_| starts)?;
     let root = Path::new(message["manifest_path"].as_str()?).parent()?;
     let name = message["target"]["name"].as_str()?.to_owned();
-    Some(Built { exe: exe.into(), root: root.to_owned(), name, warnings: 0 })
+    Some(Built { exe: exe.into(), root: root.to_owned(), name, warnings: 0, voice: false })
 }
 
 /// The problem of a build that did not work.
@@ -440,6 +455,21 @@ mod tests {
         }
         prune_older(folder.path(), "cargo", day);
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 90);
+    }
+
+    #[test]
+    fn a_voice_is_in_the_program_however_the_game_turned_it_on() {
+        let game = json!({"reason": "compiler-artifact", "manifest_path": "/ship/Cargo.toml", "fresh": false,
+            "target": {"kind": ["bin"], "name": "ship"}, "executable": "/ship/target/debug/ship"});
+        let library = |name: &str| {
+            json!({"reason": "compiler-artifact", "manifest_path": "/engine/Cargo.toml", "fresh": true,
+                "features": ["voice"], "target": {"kind": ["lib"], "name": name}, "executable": null})
+        };
+        // A feature of that name says nothing.
+        for (other, voice) in [("agentengine_game", false), ("agentengine_voice", true)] {
+            let found = programs(&[library(other), game.clone()]);
+            assert_eq!((found.len(), &*found[0].name, found[0].voice), (1, "ship", voice));
+        }
     }
 
     #[test]
