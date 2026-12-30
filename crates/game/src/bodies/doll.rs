@@ -92,11 +92,10 @@ impl<C> Step<'_, C> {
     pub fn rise(&mut self, _world: &mut World, _figure: Entity) {}
 
     pub(crate) fn step_bodies(&mut self, world: &mut World, physics: &mut Physics) {
-        // A save can resume here before animation has loaded a single graph.
+        // A save can resume here before animation has loaded a graph, and it goes on as if nothing had happened.
         let library = &self.base.library;
         let active = world.first::<Doll>().is_some();
-        let figures =
-            if active || world.first::<Limb>().is_some() { library.figures_of(world) } else { library.figures() };
+        let figures = library.figures_of(world);
         let mut recording = self.order.dolls.as_deref_mut().filter(|_| active);
         if let Some(watch) = recording.as_deref_mut() {
             watch.before(world, &figures);
