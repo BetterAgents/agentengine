@@ -299,11 +299,11 @@ fn a_build_that_was_stopped_leaves_no_pair_that_goes_on() {
 fn a_copied_folder_uses_its_own_library() {
     let game = game("shared-copied");
     assert_eq!(game.good(&["cook", "--far"]), RIGHT);
-    let pair = libraries(&game).remove(0);
     let program = programs(&game).remove(0);
+    let pair = program.parent().unwrap();
     let copied = game.root.with_file_name("copied");
     copy(&game.root.join("target/debug"), &copied.join("debug"));
-    copy(&pair, &copied.join("pair"));
+    copy(pair, &copied.join("pair"));
     let mode = fs::metadata(&program).unwrap().permissions();
     let kept = copied.join("pair").join(program.file_name().unwrap());
     for file in [&copied.join("debug/ship"), &kept] {
@@ -320,7 +320,7 @@ fn a_copied_folder_uses_its_own_library() {
     build(&game, &[], &[]);
     assert_eq!([said(&copied.join("debug/ship")), said(&kept)], [right.clone(), right.clone()]);
     fs::remove_dir_all(game.root.join("target")).unwrap();
-    fs::remove_dir_all(&pair).unwrap();
+    fs::remove_dir_all(game.root.join(".x/bin")).unwrap();
     assert_eq!([said(&copied.join("debug/ship")), said(&kept)], [right.clone(), right]);
     // No file of a pair names a folder where it was built.
     for file in [&kept, &copied.join("pair").join(LIBRARY)] {
