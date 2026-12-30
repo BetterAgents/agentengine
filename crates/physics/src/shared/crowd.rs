@@ -295,31 +295,37 @@ fn crowded(state: &State, all: &[One], limit: u32) -> (Vec<bool>, u64) {
 
     // A pair goes if both are crowded, so it goes with the lower rank of the two.
     let deep: Vec<_> = (0..all.len()).filter(|i| ranks[*i] > 0).collect();
-    let each_cost = |visit: &mut dyn FnMut(usize, usize, u64)| {
-        each_pair(&deep, 1., &mut |i, j| {
-            if ranks[i].min(ranks[j]) < last + 2 && meet(all[j].middle - all[i].middle, &boxes[i], &boxes[j]) {
-                visit(i, j, 1 + u64::from(all[i].parts) * u64::from(all[j].parts) / u64::from(PARTS));
-            }
-        });
+    let most = most_pairs(deep.len() as u64, limit);
+    // Nothing if the pair goes in any case, or if the two only are near each other.
+    let cost = |i: usize, j: usize| {
+        let (one, other) = (&all[i], &all[j]);
+        let stays = ranks[i].min(ranks[j]) < last + 2 && meet(other.middle - one.middle, &boxes[i], &boxes[j]);
+        if stays { 1 + u64::from(one.parts) * u64::from(other.parts) / u64::from(PARTS) } else { 0 }
     };
-    // Whoever touches is in one heap, as a tree: each knows one that is nearer to the root.
+    // Whoever touches is in one heap, as a tree: each knows one that is nearer to the root, and that one what all cost.
     let mut heap: Vec<usize> = (0..all.len()).collect();
     let mut costs = vec![0; all.len()];
-    each_cost(&mut |i, j, cost| {
+    each_pair(&deep, 1., &mut |i, j| {
         let (a, b) = (root(&mut heap, i), root(&mut heap, j));
-        heap[a] = b;
-        costs[i] += cost;
+        // A heap that costs too much by itself needs no further look.
+        if a == b && costs[a] > most {
+            return;
+        }
+        let cost = cost(i, j);
+        if cost > 0 {
+            let sum = costs[a] + cost + if a == b { 0 } else { costs[b] };
+            heap[a] = b;
+            costs[a] = 0;
+            costs[b] = sum;
+        }
     });
-    let most = most_pairs(deep.len() as u64, limit);
     let sum: u64 = costs.iter().sum();
     if sum <= most {
         return (ranks.into_iter().map(|rank| rank == last + 2).collect(), sum);
     }
     // Too many. The heaps that cost the least stay as they are, so that nobody falls through a pile because of a crowd
     // elsewhere. The others share what is left.
-    let mut heaps = vec![0; all.len()];
-    deep.iter().for_each(|&i| heaps[root(&mut heap, i)] += costs[i]);
-    let mut order: Vec<_> = heaps.iter().copied().zip(0..).filter(|(cost, _)| *cost > 0).collect();
+    let mut order: Vec<_> = costs.into_iter().zip(0..).filter(|(cost, _)| *cost > 0).collect();
     order.sort_unstable();
     let (mut fine, mut fault) = (0, vec![false; all.len()]);
     for (cost, at) in order {
@@ -330,9 +336,10 @@ fn crowded(state: &State, all: &[One], limit: u32) -> (Vec<bool>, u64) {
     // Find the highest rank that is enough.
     let (mut least, mut sum) = (last + 2, fine);
     let mut costs = vec![0; least as usize];
-    each_cost(&mut |i, j, cost| {
+    each_pair(&deep, 1., &mut |i, j| {
         let rank = ranks[i].min(ranks[j]);
         if fault[i] && rank < least {
+            let cost = cost(i, j);
             costs[rank as usize] += cost;
             sum += cost;
             while sum > most {
