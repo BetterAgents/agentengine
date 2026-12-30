@@ -203,7 +203,7 @@ pub enum Mouse {
     Captured,
 }
 
-/// Which files and actions a game allows mods to supply.
+/// What a game allows mods to supply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
     /// The game's version for `needs` in mod.toml. Set this to `env!("CARGO_PKG_VERSION")` in the game.
@@ -211,20 +211,20 @@ pub struct Mods {
     pub version: &'static str,
     /// Load files from enabled mods.
     pub files: bool,
-    /// Let enabled mods run code.
+    /// Has no effect: the engine does not run the code of mods.
     pub code: bool,
-    /// State paths they can read.
+    /// Has no effect: the engine does not run the code of mods.
     pub reads: &'static [&'static str],
-    /// Commands they can send.
+    /// Has no effect: the engine does not run the code of mods.
     pub sends: &'static [&'static str],
-    /// Actions they can request, such as `play` or `spawn:lamp`.
+    /// Has no effect: the engine does not run the code of mods.
     pub does: &'static [&'static str],
-    /// Names of questions they can answer in [`Step::ask`].
+    /// Has no effect: the engine does not run the code of mods.
     pub answers: &'static [&'static str],
 }
 
 impl Mods {
-    /// No files, code or permissions.
+    /// Nothing.
     pub fn off() -> Self {
         Self::default()
     }
@@ -892,7 +892,7 @@ impl<'a> Step<'a, ()> {
 }
 
 impl<C> Step<'_, C> {
-    /// Ask enabled mods a question. Without an answer the original value comes back unchanged.
+    /// Gives back `asked`, because the engine does not run the code of mods.
     #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
     pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
         #[cfg(feature = "mods")]
@@ -1254,10 +1254,18 @@ impl<C> Step<'_, C> {
         passing: &[agentengine_nav::Passing],
     ) -> Vec<agentengine_nav::Event> {
         let flat = ground.is_flat();
+        #[cfg(feature = "physics")]
+        let down = |entity: Entity| crate::bodies::is_down(world, entity);
+        #[cfg(not(feature = "physics"))]
+        let down = |_: Entity| false;
+        // Who fell or gets up goes on when it stands. One that something else moves is left alone in any case.
+        let waits = |entity: Entity, walker: &agentengine_nav::Walker| {
+            world.has::<agentengine_world::Transform>(entity) == flat || walker.moves && down(entity)
+        };
         let others: Vec<Entity> = world
             .all::<agentengine_nav::Walker>()
+            .filter(|(entity, walker)| waits(*entity, walker))
             .map(|(entity, _)| entity)
-            .filter(|entity| world.has::<agentengine_world::Transform>(*entity) == flat)
             .collect();
         let only = |entity: Entity, _: &agentengine_nav::Walker| !others.contains(&entity);
         let mut options = agentengine_nav::Options { passing, ..agentengine_nav::Options::default() };
@@ -1281,8 +1289,11 @@ impl<C> Step<'_, C> {
     pub fn plant_feet(&mut self, world: &mut World, physics: &crate::physics::Physics) {
         self.animate(world);
         let library = self.base.library.figures();
+        let carriers = crate::bodies::carriers(world, &library);
         agentengine_animation::plant_feet_on(world, &library, Tick::DT, |entity, from, depth| {
-            let hit = physics.ray(from, Vec3::DOWN, depth as f32, &crate::physics::Filter::all().without(entity))?;
+            let mut filter = crate::physics::Filter::all().without(entity);
+            filter.without.extend(carriers.get(&entity));
+            let hit = physics.ray(from, Vec3::DOWN, depth as f32, &filter)?;
             let moved = physics.velocity_at(hit.entity, hit.point) * Tick::DT;
             Some(agentengine_animation::Floor { point: hit.point, normal: hit.normal, moved })
         });

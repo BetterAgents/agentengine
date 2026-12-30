@@ -17,6 +17,8 @@ pub(super) struct Driver<I> {
     pub step: Step<I>,
     pub install: Install,
     pub clear: fn(&mut World, Entity),
+    /// Whether it stands on something, if the engine knows this motor.
+    pub ground: fn(&World, Entity) -> Option<bool>,
 }
 
 type Capture<G> = Box<dyn Fn(&G, Entity) -> Result<Option<Vec<u8>>>>;
@@ -85,6 +87,7 @@ impl<G: Multiplayer> Plan<G> {
             }),
             mount: Box::new(move |_, _| {
                 Ok(Driver {
+                    ground: |_, _| None,
                     clear: |world, e| {
                         world.remove::<M>(e);
                     },
@@ -136,6 +139,7 @@ impl<G: Multiplayer> Plan<G> {
         tick: Tick,
         revision: u64,
         grant: u32,
+        is_behind_a_cut: impl Fn(NetId) -> bool,
     ) -> Result<Option<Vec<u8>>> {
         if self.rules.is_empty() {
             return Ok(None);
@@ -152,6 +156,10 @@ impl<G: Multiplayer> Plan<G> {
                 if packet.is_some() {
                     return Err(Fault::new(format!("player {peer} has two predicted roots"))
                         .fix("give a player one motor and interpolate their other roots"));
+                }
+                // The guest still knows another owner or another place for it, so it has no use for the motor.
+                if is_behind_a_cut(id) {
+                    return Ok(None);
                 }
                 let down = objects.is_down(entity);
                 let bytes = if down { None } else { (rule.capture)(game, entity)? }.unwrap_or_default();
@@ -250,6 +258,10 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
     }
     pub fn entity(&self) -> Option<Entity> {
         self.active.as_ref().map(|a| a.entity)
+    }
+    pub fn ground(&self, world: Option<&World>) -> Option<bool> {
+        let active = self.active.as_ref()?;
+        (active.driver.ground)(world?, active.entity)
     }
     pub fn input(&mut self, tick: Tick, input: &I) -> Result {
         if !self.enabled {

@@ -43,10 +43,6 @@ pub(crate) struct Page {
 }
 
 /// What is wrong in the files, with what they and the code name and nobody has, and the warnings.
-#[cfg_attr(
-    feature = "packaged",
-    expect(clippy::extra_unused_type_parameters, reason = "only development builds check the game's lookdev rules")
-)]
 pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
     #[cfg(feature = "mods")]
     let _tables = base.tables();

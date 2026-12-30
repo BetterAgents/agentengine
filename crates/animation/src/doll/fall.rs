@@ -2,20 +2,25 @@
 use super::{Doll, DollPlan, DollStart};
 use crate::library::Own;
 use crate::space::{join, unit};
-use crate::{Animator, Library, Pose, Skeleton};
+use crate::{Animator, Library, Pose, Skeleton, Wish};
 use agentengine_assets::Model;
 use agentengine_core::{Basis, Fault, Result, Tick, Transform3D, Vec3};
 use agentengine_world::{Entity, Transform, World};
+use std::collections::BTreeMap;
 
 impl Library {
-    /// As [`crate::animate_at`], returning the figures that crossed a handover time this step.
+    /// As [`crate::animate_with`], returning the figures that crossed a handover time this step. Where a recording
+    /// leads one with a wish, its body has to follow with the speed of [`Library::led`].
     #[doc(hidden)]
-    pub fn animate_collect(&self, world: &mut World, seconds: f64, tick: u64) -> Vec<Entity> {
-        self.with_handovers(
-            world,
-            |_| true,
-            |world| crate::library::advance(world, self, seconds, tick, &Default::default()),
-        )
+    pub fn animate_collect(
+        &self,
+        world: &mut World,
+        seconds: f64,
+        tick: u64,
+        wishes: &BTreeMap<Entity, (Wish, Entity)>,
+    ) -> Vec<Entity> {
+        let wish = |entity| wishes.get(&entity).map(|(wish, body)| (wish, Some(*body)));
+        self.with_handovers(world, |_| true, |world| crate::library::advance(world, self, seconds, tick, wish, None))
     }
 
     /// Keep adjacent samples only for the figures this animation pass advances.
@@ -32,7 +37,7 @@ impl Library {
                 let frame = world.global(figure);
                 // A game can animate after physics one tick and before it the
                 // next. The two samples must still be one interval apart.
-                let before = start.advanced.then(|| self.places_in(world, figure, frame).unwrap_or_default());
+                let before = start.advanced.then(|| self.places_in(world, figure, Some(frame)).unwrap_or_default());
                 pending.push((figure, frame.origin, before));
             }
         }
@@ -75,14 +80,21 @@ impl Library {
 
     /// The origins and rotations of the limbs in model space before physics.
     pub fn limb_places(&self, world: &World, figure: Entity) -> Option<Vec<Transform>> {
-        self.places_in(world, figure, Transform3D::IDENTITY)
+        self.places_in(world, figure, None)
     }
 
-    fn places_in(&self, world: &World, figure: Entity, frame: Transform3D) -> Option<Vec<Transform>> {
+    fn places_in(&self, world: &World, figure: Entity, frame: Option<Transform3D>) -> Option<Vec<Transform>> {
         let animator = world.get::<Animator>(figure)?;
         let plan = self.doll_plan(&animator.model, &animator.graph)?;
-        let skeleton = &self.rig(&animator.model)?.skeleton;
-        plan.places(&self.body_pose(world, figure)?, skeleton, frame)
+        let machine = self.machine(&animator.model, &animator.graph).ok()?;
+        let own = Own::of(world, figure, self, 0);
+        let mut pose = machine.body_pose(animator, &own);
+        // A new blow starts on the displayed pose. Motor targets still
+        // sample just the body in model space, before the doll stage.
+        if frame.is_some() {
+            super::rise::at_blow(&machine, &own, plan, animator, &mut pose);
+        }
+        plan.places(&pose, &machine.rig.skeleton, frame.unwrap_or(Transform3D::IDENTITY))
     }
 }
 
@@ -90,7 +102,7 @@ impl DollStart {
     /// The world pose just before handing over.
     pub fn capture(library: &Library, world: &World, figure: Entity, blow: super::Blow) -> Option<Self> {
         let frame = world.global(figure);
-        let before = library.places_in(world, figure, frame)?;
+        let before = library.places_in(world, figure, Some(frame))?;
         (!before.is_empty()).then_some(Self { before, blow, advanced: false, origin: frame.origin })
     }
 
@@ -110,11 +122,12 @@ impl DollStart {
         tick: u64,
         inputs: impl FnOnce(&mut Animator),
     ) -> Option<Vec<Transform>> {
-        self.handover(library, world, figure, tick, inputs).map(|(places, _)| places)
+        self.handover(library, world, figure, tick, None, inputs).map(|(places, _)| places)
     }
 
     /// Also keep the playback that supplied the places. Bones without a body
     /// still use the clip, layers and grips when the figure stops advancing.
+    /// `wish` is what [`Library::animate_collect`] would get for this figure.
     #[doc(hidden)]
     pub fn handover(
         &self,
@@ -122,10 +135,11 @@ impl DollStart {
         world: &World,
         figure: Entity,
         tick: u64,
+        wish: Option<&(Wish, Entity)>,
         inputs: impl FnOnce(&mut Animator),
     ) -> Option<(Vec<Transform>, Option<Animator>)> {
         if self.advanced {
-            return Some((library.places_in(world, figure, world.global(figure))?, None));
+            return Some((library.places_in(world, figure, Some(world.global(figure)))?, None));
         }
         let animator = world.get::<Animator>(figure)?;
         let machine = library.machine(&animator.model, &animator.graph).ok()?;
@@ -138,21 +152,39 @@ impl DollStart {
         // its target before step decides whether the weight and time advance.
         crate::attach::hold_for(world, library, figure, &mut next);
         let size = own.build.map_or(1., crate::Build::stride);
-        let (travel, _) = next.step(&machine, Tick::DT, size, figure, tick, None);
-        if let Some(mut transform) = world.get::<Transform>(figure).copied() {
-            travel.apply(Some(&mut transform), size);
-            // Keep the same order of multiplication as World::global.
-            own.place = transform.matrix();
-            let mut parent = world.parent(figure);
-            while let Some(up) = parent {
-                if let Some(transform) = world.get::<Transform>(up) {
-                    own.place = transform.matrix() * own.place;
+        let time = crate::animator::Passed::new(
+            &next,
+            Tick::DT,
+            size,
+            figure,
+            tick,
+            wish.map(|(wish, _)| wish),
+            wish.is_some(),
+        );
+        let (mut travel, _) = next.step(&machine, time, None);
+        let body = wish.filter(|_| crate::matching::leads(&machine, &next)).map(|(_, body)| *body);
+        if body.is_some() {
+            travel.distance = Vec3::ZERO;
+        }
+        if travel.distance != Vec3::ZERO || travel.turn != 0. {
+            let (mut place, mut up) = (None, Some(figure));
+            while let Some(one) = up {
+                if let Some(mut transform) = world.get::<Transform>(one).copied() {
+                    if one == body.unwrap_or(figure) {
+                        travel.apply(Some(&mut transform), size);
+                    }
+                    // Keep the same order of multiplication as World::global.
+                    let above = transform.matrix();
+                    place = Some(place.map_or(above, |below| above * below));
                 }
-                parent = world.parent(up);
+                up = world.parent(one);
             }
+            own.place = place.unwrap_or(own.place);
         }
         let plan = library.doll_plan(&animator.model, &animator.graph)?;
-        let places = plan.places(&machine.body_pose(&next, &own), &machine.rig.skeleton, own.place)?;
+        let mut pose = machine.body_pose(&next, &own);
+        super::rise::at_blow(&machine, &own, plan, &next, &mut pose);
+        let places = plan.places(&pose, &machine.rig.skeleton, own.place)?;
         Some((places, Some(next)))
     }
 }
@@ -248,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn only_physical_feet_skip_planting() {
+    fn feet_are_not_planted_from_the_fall_until_it_has_risen() {
         let mut world = World::new();
         let lib = Library::with_mannequin();
         let figure = world.spawn("figure");
@@ -258,8 +290,7 @@ mod tests {
             (DollPhase::Held, true),
             (DollPhase::Falling, false),
             (DollPhase::Lying, false),
-            (DollPhase::Gathering, false),
-            (DollPhase::Rising, true),
+            (DollPhase::Rising, false),
         ] {
             world.insert(figure, Doll { phase, limbs: vec![hip], ..Doll::default() });
             let mut asked = false;
@@ -440,7 +471,7 @@ mod tests {
             let figure = world.spawn("rod");
             world.with(figure, Animator::with_graph("rod", "go"));
             for tick in 1..=20 {
-                let ready = lib.animate_collect(&mut world, Tick::DT, tick);
+                let ready = lib.animate_collect(&mut world, Tick::DT, tick, &Default::default());
                 assert_eq!(ready.contains(&figure), valid, "speed {speed}, tick {tick}");
             }
         }
@@ -485,11 +516,11 @@ mod tests {
         let (velocity, _) = root.motion(&start.before[0], &predicted[0], Vec3::UP);
         assert!(velocity.distance_to(platform.forward() + Vec3::UP) < 1e-4, "{velocity:?}");
         world.insert(figure, Doll { start: Some(start), ..Doll::default() });
-        lib.animate_collect(&mut world, Tick::DT, 2);
+        lib.animate_collect(&mut world, Tick::DT, 2, &Default::default());
         let pending = |world: &World| world.get::<Doll>(figure).unwrap().start.clone().unwrap();
         assert_eq!(pending(&world).next(&lib, &world, figure, 2).unwrap(), predicted);
         // Physics ran first on the preceding tick and will run last on this one.
-        lib.animate_collect(&mut world, Tick::DT, 3);
+        lib.animate_collect(&mut world, Tick::DT, 3, &Default::default());
         let start = pending(&world);
         assert_eq!(start.before, predicted);
         let now = start.next(&lib, &world, figure, 3).unwrap();
@@ -511,7 +542,7 @@ mod tests {
             world.with(figure, Animator::with_graph("mannequin", "go"));
             let mut times = Vec::new();
             for tick in 1..=70 {
-                let ready = lib.animate_collect(&mut world, Tick::DT, tick);
+                let ready = lib.animate_collect(&mut world, Tick::DT, tick, &Default::default());
                 let animator = world.get::<Animator>(figure).unwrap();
                 assert_eq!(ready.contains(&figure), animator.has_fired("mark"), "tick {tick}");
                 if !ready.is_empty() {

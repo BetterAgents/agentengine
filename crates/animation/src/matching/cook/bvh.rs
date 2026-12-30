@@ -258,7 +258,9 @@ JOINT {side}Ankle {{ OFFSET 0 -40 0 CHANNELS 0 }} }} }}"
         let source = read(&text, height).unwrap();
         let hips = retarget::part(&source.skeleton, "hips", None).unwrap();
         assert!((source.skeleton.rest.position(&source.skeleton, hips).y - rest).abs() < 1e-5);
-        let take = body.recording(&source, "recording").unwrap();
+        // Before it is brought to the floor, as these straight legs would go through it.
+        let (mut clips, scale) = retarget::clips_with_scale(&source, &body.rig, true).unwrap();
+        let take = super::Body::recorded(clips.remove(0), scale);
         body.sample(&take, take.variants[0], LIMIT).unwrap()
     };
     // Hips can carry the path too. A dummy ground root must not change the pose.

@@ -41,6 +41,7 @@ pub struct Plan {
     pub pieces: BTreeSet<String>,
     /// Type check the other systems too.
     pub systems: bool,
+    /// Test the physics once more, without threads.
     pub threads: bool,
     /// Those of `tests` that use the game crate.
     above: BTreeSet<String>,

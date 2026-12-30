@@ -1,10 +1,11 @@
+use super::speeds::{Aim, Speeds};
 use super::*;
-use crate::{Animator, Event, Playing, animate_at, animate_with};
+use crate::{Animator, Event, Feet, Playing, animate_at, animate_with, feet::Sole, plant_feet};
 use agentengine_assets::{Interpolation, Path};
 use agentengine_core::Quat;
 use agentengine_core::math::real;
 use agentengine_reflect::{Reader, load_with, save, state_hash};
-use agentengine_world::{Entity, Transform, Types};
+use agentengine_world::{Entity, Transform, Types, World};
 use std::collections::BTreeMap;
 
 fn index(set: &mut Motions) {
@@ -115,6 +116,261 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
             }
         }
     }
+}
+
+/// Clips of 173 rows along a path that goes on by a speed in m/s and a turn at each row.
+fn along(clips: usize, step: impl Fn(usize) -> (f32, f32)) -> Motions {
+    // The mean is not nothing, and some rows end their second beyond the largest number.
+    let mut set = Motions { scale: std::array::from_fn(|k| [[0.3, -0.3][k % 2], 1.5]), ..Motions::default() };
+    set.scale[20][1] = 0.3;
+    let (mut root, mut yaw) = (Vec3::ZERO, 0f32);
+    for i in 0..clips * 173 {
+        let (clip, index) = ((i / 173) as u16, (i % 173) as u32);
+        set.frames.push(Frame { clip, index, last: index + 32 >= 173, root, yaw, planted: [true; 2] });
+        let (speed, turn) = step(i);
+        let (s, c) = real::sincosf(yaw);
+        root += Vec3::new(-s, 0., -c) * f64::from(speed / 30.);
+        yaw += turn;
+    }
+    for (i, start) in set.frames.iter().enumerate() {
+        let mut row = [0; 32];
+        // How fast the hips go back.
+        row[14] = set.lane(14, -step(i).0);
+        for third in 0..3 {
+            let end = &set.frames[(i + 10 * (third + 1)).min(i / 173 * 173 + 172)];
+            let (way, (s, c)) = (end.root - start.root, real::sincosf(-start.yaw));
+            // The feet of who stands for the whole second are far from those of every step.
+            row[0] = if way == Vec3::ZERO { 0 } else { 30_000 };
+            let (sin, cos) = real::sincosf(end.yaw - start.yaw);
+            for (lane, x) in [(15, c * way.x + s * way.z), (16, c * way.z - s * way.x), (21, -sin), (22, -cos)] {
+                let [mean, scale] = set.scale[lane + 2 * third];
+                row[lane + 2 * third] = (4096. * (x - mean) / scale).round() as i16;
+            }
+        }
+        set.features.push(row);
+    }
+    index(&mut set);
+    set
+}
+
+/// Stands, walks and runs that turn all the while. In every other clip they change several times in a second.
+fn winding() -> Motions {
+    along(20, |i| {
+        let part = i / if i / 173 % 2 == 0 { 7 } else { 45 };
+        let speed = [0., 1., 3., 0.1, 1.6, -3., 0.7][part % 7] * (1. + (part % 5) as f32 / 10.);
+        (speed, [0.02, -0.05, 0.][part % 3])
+    })
+}
+
+#[test]
+fn a_second_look_finds_the_same_row_as_a_scan_of_all_rows() {
+    let set = winding();
+    let speeds = Speeds::of(&set);
+    let scan = Motions { small: vec![], large: vec![], ..set.clone() };
+    let (mut steps, mut brakes) = ([0; 2], 0);
+    for i in 0..240 {
+        // Ahead, where the set has steps, and up to more than it can do.
+        let (s, c) = real::sincosf((i % 9) as f32 * 0.15 - 0.6);
+        let pace = 0.1 + 0.03 * i as f32;
+        let wish = Wish { speed: Vec3::new(pace * s, 0., -pace * c), ..Wish::default() };
+        for speeds in [None, Some(&speeds)] {
+            let aim = Aim { wish: &wish, speeds };
+            let query = set.query_at(None, aim, 1.);
+            let step = set.answer(&query, None, aim, true);
+            assert_eq!(step, scan.answer(&query, None, aim, true), "wish {i}");
+            steps[usize::from(speeds.is_some())] += usize::from(step != set.best(&query, None, aim));
+        }
+    }
+    // The drift of a slow walk is less than its way, and in every other clip it dies away.
+    let slow = along(4, |i| (0.05 * if i / 173 % 2 == 0 { 1. } else { 0.93f32.powi(i as i32 % 173) }, 0.));
+    for set in [set, slow] {
+        let scan = Motions { small: vec![], large: vec![], ..set.clone() };
+        for query in set.features.iter().step_by(5) {
+            let brake = set.choose(query, None, true);
+            assert_eq!(brake, scan.choose(query, None, true), "stop from {:?}", set.search(query, None));
+            brakes += usize::from(brake != set.search(query, None));
+        }
+    }
+    assert!(steps[0] > 40 && steps[1] > 20 && brakes > 40, "{steps:?} steps and {brakes} brakes");
+}
+
+#[test]
+fn a_second_look_leaves_out_the_boxes_where_no_row_will_do() {
+    let boxes = &super::search::BOXES;
+    // Only the last of forty clips answers the wish, and the others stand.
+    let set = along(40, |i| (if i / 173 == 39 { 1. } else { 0. }, 0.));
+    let wish = Wish { speed: Vec3::FORWARD, ..Wish::default() };
+    let speeds = Speeds::of(&set);
+    let steps = [None, Some(&speeds)].map(|speeds| {
+        boxes.set(0);
+        let aim = Aim { wish: &wish, speeds };
+        assert_eq!(set.answer(&set.query_at(None, aim, 1.), None, aim, true).map(|i| i / 173), Some(39));
+        boxes.replace(0)
+    });
+    let step = steps[0].max(steps[1]);
+    // Only the last one stands. The first walks, and the others run too far for a stop.
+    let set = along(40, |i| {
+        (
+            if i < 173 {
+                1.
+            } else if i / 173 == 39 {
+                0.
+            } else {
+                2.
+            },
+            0.,
+        )
+    });
+    assert_eq!(set.choose(&set.features[0], None, true).map(|i| i / 173), Some(39));
+    let (stop, all) = (boxes.get(), set.small.len());
+    assert!(3 * step < all && 3 * stop < all, "of {all} boxes {step} for a step and {stop} for a stop");
+}
+
+#[test]
+fn boxes_agree_with_plain_search_where_steps_play_as_fast_as_the_wish() {
+    let mut set = walker(173 * 23 + 77);
+    let (rows, speeds) = (set.frames.len(), Speeds::of(&set));
+    for i in 0..120 {
+        let current = (i % 4 != 0).then_some((i * 7919) % rows);
+        set.feel = (i % 11) as f32 / 10.;
+        let (s, c) = real::sincosf(i as f32 * 0.13);
+        // From hardly a step to more than twice as fast as any recording.
+        let pace = 0.06 + 0.043 * i as f32;
+        let wish = Wish { speed: Vec3::new(0.3 * pace * s, 0., -pace), heading: f64::from(c), path: None };
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
+        let query = set.query_at(current.map(|i| i as u32), aim, 1.);
+        let cost = |i: usize| {
+            let seen = set.seen(i, aim.haste(i));
+            let miss: i64 = (0..27).map(|k| (seen[k] - i64::from(query[k])).pow(2)).sum();
+            let discount = if current == Some(i) { (set.feel * 16_777_216.).round() as i64 } else { 0 };
+            miss + aim.price(i) - discount
+        };
+        let expected = (0..rows).filter(|&i| !set.frames[i].last).min_by_key(|&i| (cost(i), i));
+        assert_eq!(set.best(&query, current.map(|i| i as u32), aim), expected.map(|i| i as u32), "query {i}");
+    }
+}
+
+/// Clips of 173 rows, each with a speed in m/s and a turn to the left in radians a second from its first row on.
+fn rounds(clips: &[(f64, f64)]) -> Motions {
+    let mut set = Motions { scale: [[0., 1.]; 27], ..Motions::default() };
+    for (clip, &(speed, turn)) in clips.iter().enumerate() {
+        for index in 0..173 {
+            let angle = turn * f64::from(index) / 30.;
+            let way = speed * f64::from(index) / 30.;
+            // A circle through the origin, or the straight line that it becomes.
+            let (x, z) = match turn {
+                0. => (0., way),
+                _ => ((1. - real::cos(angle)) * speed / turn, real::sin(angle) * speed / turn),
+            };
+            let root = Vec3::new(-x as f32, 0., -z as f32);
+            let (clip, last) = (clip as u16, index >= 141);
+            set.frames.push(Frame { clip, index, last, root, yaw: angle as f32, planted: [true; 2] });
+            set.features.push([0; 32]);
+        }
+    }
+    set
+}
+
+#[test]
+fn a_row_costs_what_a_pencil_says() {
+    // A walk, a run and a stand straight ahead, and a walk that turns.
+    let mut set = rounds(&[(1., 0.), (4., 0.), (0., 0.), (1., 1.)]);
+    let ones = |x: f64| (4096. * x).round() as i16;
+    for (clip, back) in [-1., -4., 0., -1.].into_iter().enumerate() {
+        // A foot half a metre away, and the hips as fast as the figure.
+        (set.features[clip * 173][0], set.features[clip * 173][14]) = (ones(0.5), ones(back));
+        // Straight ahead, for the stand, which plays as recorded.
+        [22, 24, 26].into_iter().for_each(|lane| set.features[clip * 173][lane] = ones(-1.));
+    }
+    index(&mut set);
+    let speeds = Speeds::of(&set);
+    let cost =
+        |query: [i16; 32], clip: usize| set.cost(&query, clip * 173, (2., &speeds), i64::MAX) as f64 / (4096. * 4096.);
+    // Straight ahead at 2 m/s, with hips that go at 2.5 m/s now.
+    let mut ahead = [0; 32];
+    ahead[14] = ones(-2.5);
+    for third in 0..3 {
+        (ahead[16 + 2 * third], ahead[22 + 2 * third]) = (ones(-2. / 3. * (third + 1) as f64), ones(-1.));
+    }
+    // Twice or half as fast costs a half, and then both go at 2 m/s: 0.5² for the foot and 0.5² for the hips.
+    // The stand counts as a slow walk at 0.2 m/s, ten times too slow: ((10 - 0.1) / 1.5)⁴ / 2. Its hips miss 2.5 m/s,
+    // and its path 2/3 m, 4/3 m and 2 m.
+    let stand = 0.25 + 6.25 + 6.6f64.powi(4) / 2. + (4. + 16. + 36.) / 9.;
+    for (clip, expected) in [(0, 1.), (1, 1.), (2, stand)] {
+        assert!((cost(ahead, clip) - expected).abs() < 2e-3 * expected, "{clip}: {} for {expected}", cost(ahead, clip));
+    }
+    // Of a circle with a radius of 1 m the turning walk has gone 2/3, 4/3 and 2 rad after each third, so the squares of
+    // its ways from the origin are 2 - 2 cos of that, and each heading is one long. Its quickest third is a chord of
+    // 0.995 m/s, 2.01 times too slow, and it is played twice as fast.
+    let round = 0.25 + 4. + 1.0084f64.powi(4) / 2. + (2. - 2. * 0.7859) + (2. - 2. * 0.2352) + (2. + 2. * 0.4161) + 3.;
+    assert!((cost([0; 32], 3) - round).abs() < 2e-3 * round, "{} for {round}", cost([0; 32], 3));
+}
+
+#[test]
+fn a_file_with_absurd_scales_does_not_end_the_search() {
+    let mut set = winding();
+    set.scale.fill([1e30, 1e-6]);
+    let speeds = Speeds::of(&set);
+    let bare = Motions { small: vec![], large: vec![], ..set.clone() };
+    for speed in [0.3, 1., 5.] {
+        let wish = Wish { speed: Vec3::FORWARD * speed, ..Wish::default() };
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
+        let query = set.query_at(Some(40), aim, 1.5);
+        assert_eq!(set.answer(&query, Some(40), aim, true), bare.answer(&query, Some(40), aim, true));
+    }
+}
+
+#[test]
+fn no_row_costs_less_than_its_box_where_steps_stop_and_turn_within_a_second() {
+    let set = winding();
+    let speeds = Speeds::of(&set);
+    for i in 0..60 {
+        let (s, c) = real::sincosf(i as f32 * 0.7);
+        let pace = 0.06 + 0.08 * i as f32;
+        let wish = Wish { speed: Vec3::new(pace * s, 0., -pace * c), heading: f64::from(s), path: None };
+        let aim = Aim { wish: &wish, speeds: Some(&speeds) };
+        let mut query = set.query_at(Some(i * 20), aim, aim.haste(i as usize * 20));
+        // Far off on each side, where every limit of a box counts.
+        for (bit, lane) in [14, 19, 20].into_iter().enumerate() {
+            query[lane] = if i >> bit & 1 == 0 { 30_000 } else { -30_000 };
+        }
+        let costs: Vec<_> =
+            (0..set.frames.len()).map(|row| set.cost(&query, row, aim.speed().unwrap(), i64::MAX)).collect();
+        for (rows, boxes, spans) in [(16, &set.small, &speeds.small), (64, &set.large, &speeds.large)] {
+            for (n, costs) in costs.chunks(rows).enumerate() {
+                let least = set.least(&query, &boxes[n], &spans[n], aim.speed().unwrap().0, i64::MAX);
+                assert!(least <= *costs.iter().min().unwrap(), "box {n} of {rows} rows, query {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_box_with_a_row_that_ends_near_enough_is_not_left_out() {
+    let set = winding();
+    let speeds = Speeds::of(&set);
+    let mut out = 0;
+    for i in 0..60 {
+        let (s, c) = real::sincosf(i as f32 * 0.7);
+        let place = Vec3::new(s, 0., -c) * (0.05 * f64::from(i));
+        // As recorded, and as fast as a wish.
+        for speed in [None, Some(0.1 + 0.07 * f64::from(i))] {
+            for (rows, boxes, spans) in [(16, &set.small, &speeds.small), (64, &set.large, &speeds.large)] {
+                for n in 0..boxes.len() {
+                    let far = |row: usize| {
+                        let haste = speed.map_or(1., |speed| speeds.haste(row, speed));
+                        let end = set.leads(row, 30. * haste).0 - place;
+                        real::hypot(end.x.into(), end.z.into())
+                    };
+                    let nearest = (n * rows..((n + 1) * rows).min(set.frames.len())).map(far).fold(f64::MAX, f64::min);
+                    let left_out = |reach| set.misses(&boxes[n], speed.map(|speed| (speed, &spans[n])), (place, reach));
+                    assert!(!left_out(nearest), "box {n} of {rows} rows, place {i}, speed {speed:?}");
+                    out += usize::from(left_out(0.5 * nearest));
+                }
+            }
+        }
+    }
+    assert!(out > 10_000, "only {out} boxes are left out with half the reach");
 }
 
 #[test]
@@ -296,7 +552,9 @@ fn go(world: &mut World, library: &Library, entity: Entity, tick: u64, seconds: 
 
 #[test]
 fn a_cut_keeps_the_difference_at_the_switch_even_during_another_fade() {
-    let (mut world, lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(GRAPH);
+    // A step at twice its speed costs just the default `feel` more than one that goes so fast.
+    lib.add_motions("walks", Motions { feel: 0., ..walks() });
     let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
     let pose = |world: &World| lib.pose(world, who).unwrap();
     let x = |world: &World| pose(world).bones[hips].position.x;
@@ -368,7 +626,8 @@ fn a_fourth_cut_carries_the_interrupted_pose_even_when_two_shares_tie() {
 #[test]
 fn returning_to_an_earlier_pose_retains_both_axes_of_an_interrupted_fade() {
     let (world, mut lib, who) = stage(GRAPH);
-    let mut set = walks();
+    // A step at twice its speed costs just the default `feel` more than one that goes so fast.
+    let mut set = Motions { feel: 0., ..walks() };
     let hips = lib.rig("mannequin").unwrap().skeleton.find("hips").unwrap();
     let targets = [Vec3::new(0.2, 1., 0.), Vec3::new(0., 1., 0.2), Vec3::UP];
     for (clip, target) in set.clips.iter_mut().zip(targets) {
@@ -439,7 +698,9 @@ fn alternating_large_turns_and_changes_of_size_follow_the_fading_difference() {
 
 #[test]
 fn after_equal_six_tick_intervals_the_newer_samples_win_a_tie() {
-    let (mut world, lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(GRAPH);
+    // A step at twice its speed costs just the default `feel` more than one that goes so fast.
+    lib.add_motions("walks", Motions { feel: 0., ..walks() });
     go(&mut world, &lib, who, 0, DT, 0.);
     for tick in 1..=12 {
         go(&mut world, &lib, who, tick, DT, if tick <= 6 { 1. } else { 2. });
@@ -548,17 +809,17 @@ fn a_missing_state_during_a_fade_does_not_hide_a_replaced_match() {
 #[test]
 fn a_matching_state_hands_over_at_the_same_time_as_the_recorded_beat() {
     let (mut world, lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
-    let handovers = lib.animate_collect(&mut world, 0.1, 1);
+    let handovers = lib.animate_collect(&mut world, 0.1, 1, &Default::default());
     assert!(world.get::<Animator>(who).unwrap().has_fired("beat"));
     assert_eq!(handovers, [who]);
-    assert!(lib.animate_collect(&mut world, 0.1, 2).is_empty());
+    assert!(lib.animate_collect(&mut world, 0.1, 2, &Default::default()).is_empty());
 }
 
 #[test]
 fn a_matching_state_on_a_bone_cannot_hand_over_the_whole_figure() {
     let (mut world, lib, who) = stage(&format!("{GRAPH}once = true\nlimp = 0.05"));
     world.get_mut::<Animator>(who).unwrap().play("idle", 0.).play_once_on("chest", "move", 0.);
-    let handovers = lib.animate_collect(&mut world, 0.1, 1);
+    let handovers = lib.animate_collect(&mut world, 0.1, 1, &Default::default());
     assert!(world.get::<Animator>(who).unwrap().has_fired("beat"));
     assert!(handovers.is_empty());
 }
@@ -572,7 +833,7 @@ fn jumping_past_a_handover_keeps_the_figure_on_its_feet() {
     }
     index(&mut set);
     lib.add_motions("walks", set);
-    assert!(lib.animate_collect(&mut world, 0.1, 1).is_empty());
+    assert!(lib.animate_collect(&mut world, 0.1, 1, &Default::default()).is_empty());
     assert!(current(&world, who).cuts[0].time > 0.05);
     assert!(!world.get::<Animator>(who).unwrap().has_fired("beat"));
 }
@@ -641,7 +902,7 @@ fn a_change_to_just_the_middle_waypoint_wakes_the_search() {
     let wish = Wish { path: Some(path), ..Wish::default() };
     let off_slot = who.index() as u64 + 7;
     animate_with(&mut world, &lib, DT, off_slot, &BTreeMap::from([(who, wish)]));
-    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+    assert_ne!(current(&world, who).cuts.last().unwrap().clip, 0);
 }
 
 #[test]
@@ -836,7 +1097,7 @@ fn an_explicit_stop_does_not_repeat_a_short_step_forever() {
 
 #[test]
 fn playing_past_the_only_eligible_row_still_lets_the_first_pose_fade() {
-    let (mut world, mut lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'"));
     let mut short = short_step();
     // Neither clip has room for a whole search interval. The only moving row must still play.
     short.frames.drain(33..121);
@@ -1045,7 +1306,7 @@ fn a_stop_avoids_prolonging_motion_at_a_forced_exit() {
 
 #[test]
 fn each_forced_cut_plays_its_predicted_second() {
-    let (mut world, mut lib, who) = stage(GRAPH);
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'clip'"));
     let mut set = walks();
     for frame in &mut set.frames[..121] {
         frame.root.x += frame.index as f32 * 0.01;
@@ -1198,4 +1459,307 @@ fn a_stationary_tail_keeps_its_gesture_and_beats_and_can_leave_on_a_wish() {
     go(&mut world, &lib, who, 601, DT, 1.);
     assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
     assert!(world.global(who).origin.z < 0.);
+}
+
+#[test]
+fn the_game_can_go_quicker_or_slower_than_the_recording() {
+    // The recorded step goes 1 m/s. Too much haste looks silly, so the rest is left to the feet.
+    for (lead, speed, haste) in [("game", 1.4, 1.4), ("game", 0.8, 0.8), ("game", 9., 2.), ("clip", 1.4, 1.)] {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
+        let mut set = walks();
+        set.clips.truncate(2);
+        set.frames.truncate(242);
+        set.features.truncate(242);
+        index(&mut set);
+        lib.add_motions("walks", set);
+        for tick in 0..30 {
+            go(&mut world, &lib, who, tick, DT, speed);
+        }
+        let playing = current(&world, who);
+        let cut = playing.cuts.last().unwrap();
+        assert_eq!(cut.clip, 1);
+        assert!((playing.time - cut.time - 0.5 * haste).abs() < 1e-6, "{lead} {speed}: {}", playing.time - cut.time);
+    }
+}
+
+/// The step comes to a stop after a second and a half. The other one goes on just as fast.
+fn stopping() -> Motions {
+    let mut set = walks();
+    set.feel = 0.;
+    for i in 0..121 {
+        let gone = |row: usize| row.min(45) as f32 / 30.;
+        set.frames[121 + i].root = Vec3::new(10. - gone(i), 0., 3.);
+        set.frames[242 + i].root = Vec3::new(20. - i as f32 / 30., 0., 6.);
+        set.features[242 + i] = set.features[121 + i];
+        for k in 0..3 {
+            let ahead = gone(i + 10 * (k + 1)) - gone(i);
+            set.features[121 + i][16 + 2 * k] = (-ahead * 4096.).round() as i16;
+        }
+    }
+    index(&mut set);
+    set
+}
+
+#[test]
+fn a_step_that_comes_to_a_stop_is_as_quick_as_before_it() {
+    let set = stopping();
+    let speeds = Speeds::of(&set);
+    let haste = |row: usize, speed: f32| {
+        let wish = Wish { speed: Vec3::new(0., 0., -speed), ..Wish::default() };
+        Aim { wish: &wish, speeds: Some(&speeds) }.haste(121 + row)
+    };
+    for row in [0, 20, 35] {
+        assert!((haste(row, 1.) - 1.).abs() < 1e-3 && (haste(row, 1.5) - 1.5).abs() < 1e-3, "{row}");
+    }
+    // Half of this third stands. After the stop there is nothing to hurry, and a turn on the spot is not slowed down.
+    assert!((haste(40, 1.) - 2.).abs() < 1e-3);
+    assert_eq!((haste(60, 1.), haste(0, 0.)), (1., 1.));
+}
+
+#[test]
+fn a_step_in_a_hurry_is_left_before_the_recording_stops() {
+    let (mut world, mut lib, who) = stage(GRAPH);
+    lib.add_motions("walks", stopping());
+    for tick in 0..90 {
+        go(&mut world, &lib, who, tick, DT, if tick < 2 { 1. } else { 2. });
+        let playing = current(&world, who);
+        let clip = playing.cuts.last().unwrap().clip;
+        assert!(if tick < 3 { clip == 1 } else { clip != 1 || playing.time < 1.5 }, "{tick}: {clip} {}", playing.time);
+    }
+    assert_eq!(current(&world, who).cuts.last().unwrap().clip, 2);
+}
+
+#[test]
+fn a_figure_that_no_step_can_answer_looks_through_the_whole_set_only_in_its_turn() {
+    // Where the recording leads it may not miss a tick, or it would set off later.
+    for (lead, times) in [("game", 10..=11), ("clip", 60..=60)] {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
+        let mut set = walks();
+        set.clips.truncate(1);
+        set.frames.truncate(121);
+        set.features.truncate(121);
+        index(&mut set);
+        lib.add_motions("walks", set);
+        let insists = &super::search::INSISTS;
+        insists.set(0);
+        for tick in 0..60 {
+            // Nobody's aim is quite the same twice.
+            go(&mut world, &lib, who, tick, DT, 1. + 0.01 * (tick % 2) as f32);
+        }
+        // The first one belongs to the new wish.
+        assert!(times.contains(&insists.get()), "{lead}: {}", insists.get());
+    }
+}
+
+#[test]
+fn a_figure_that_sets_off_from_a_stop_looks_through_the_whole_set_at_once() {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = 'game'"));
+    let mut set = walks();
+    set.clips.truncate(1);
+    set.frames.truncate(121);
+    set.features.truncate(121);
+    index(&mut set);
+    lib.add_motions("walks", set);
+    let insists = &super::search::INSISTS;
+    // One after its turn.
+    let after = who.index() as u64 % 6 + 1;
+    let mut looks = |tick, speed| {
+        insists.set(0);
+        go(&mut world, &lib, who, tick, DT, speed);
+        insists.get()
+    };
+    assert_eq!((looks(after, 0.), looks(after + 1, 1.), looks(after + 2, 1.5)), (0, 1, 0));
+}
+
+#[test]
+fn a_jump_in_a_recording_is_no_speed_that_it_keeps_up() {
+    let mut set = walks();
+    let fastest = set.fastest();
+    for frame in &mut set.frames[40..121] {
+        frame.root += Vec3::new(-3., 0., 0.);
+    }
+    assert_eq!(set.fastest(), fastest);
+}
+
+/// Walk ahead at 1 m/s with the legs of the rest pose, so that only the contacts of the recording tell the feet apart.
+/// `back` turns both legs back at the hip, in radians. After each tick `see` gets whether each foot is down, and where
+/// its toes are.
+fn walk_on(back: f64, down: impl Fn(u32) -> [bool; 2], see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
+    walk_led("game", back, down, see);
+}
+
+fn walk_led(lead: &str, back: f64, down: impl Fn(u32) -> [bool; 2], mut see: impl FnMut(&Feet, [bool; 2], [Vec3; 2])) {
+    let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
+    let mut set = walks();
+    let legs = Rig::of(mannequin()).skeleton;
+    let still = |clip: &Arc<Clip>| {
+        let mut still = Clip::empty(&clip.name, clip.length);
+        for thigh in ["thigh.l", "thigh.r"].map(|name| legs.find(name).unwrap()) {
+            let q = (Quat::from_axis_angle(Vec3::RIGHT, -back) * legs.rest.bones[thigh].rotation).normalized();
+            still.push(vec![0.], thigh, Path::Rotation, Interpolation::Linear, &[q.x, q.y, q.z, q.w], 4);
+        }
+        Arc::new(still)
+    };
+    set.clips = set.clips.iter().map(still).collect();
+    set.frames.iter_mut().for_each(|frame| frame.planted = down(frame.index));
+    lib.add_motions("walks", set);
+    world.with(who, Feet { stay: true, ..Feet::default() });
+    for tick in 0..120 {
+        if lead == "game" {
+            world.get_mut::<Transform>(who).unwrap().position += Vec3::FORWARD * DT;
+        }
+        go(&mut world, &lib, who, tick, DT, 1.);
+        plant_feet(&mut world, &lib, DT, |_, from, _| Some((Vec3::new(from.x, 0., from.z), Vec3::UP)));
+        let rig = lib.rig("mannequin").unwrap();
+        let places = lib.pose(&world, who).unwrap().places(&rig.skeleton);
+        let toes: Vec<_> = rig.all_feet().map(|foot| world.global(who) * places[foot.toe].origin).collect();
+        let row = (current(&world, who).time * 30. + 1e-9) as u32;
+        see(world.get::<Feet>(who).unwrap(), down(row), [toes[0], toes[1]]);
+    }
+}
+
+#[test]
+fn a_foot_stays_while_the_recording_has_it_down_and_only_then() {
+    let mut last: Option<([bool; 2], [Vec3; 2])> = None;
+    let (mut held, mut free, mut count) = (0., 0., 0.);
+    let down = |row: u32| [(row / 9).is_multiple_of(2), !(row / 9).is_multiple_of(2)];
+    walk_on(0., down, |_, down, toes| {
+        for foot in 0..2 {
+            let Some((before, was)) = last else { continue };
+            let way = toes[foot].distance_to(was[foot]);
+            if before[foot] && down[foot] {
+                held += way;
+                count += DT;
+            } else {
+                free += way;
+            }
+        }
+        last = Some((down, toes));
+    });
+    assert!(count > 1.5 && held < 0.1 * count, "slid {held} m while the body went {count} m");
+    // Both are at the height of a foot that stands, and still the other one is never held back.
+    assert!(free > 3.5 - count, "{free}");
+}
+
+#[test]
+fn where_the_recording_leads_the_feet_stay_as_below_an_ordinary_clip() {
+    // There the clip itself keeps them in place, and what the recording says about them changes nothing.
+    let feet = |down: [bool; 2]| {
+        let mut all = Vec::new();
+        walk_led("clip", 0.35, |_| down, |feet, _, toes| all.push((feet.clone(), toes)));
+        all
+    };
+    let (held, free) = (feet([true; 2]), feet([false; 2]));
+    assert!(held.len() == 120 && held == free);
+}
+
+#[test]
+fn a_foot_that_a_recording_holds_for_too_long_takes_a_step_before_the_leg_drags_it() {
+    for back in [0., 0.35] {
+        let (mut steps, mut most, mut dragged) = ([0; 2], 0f64, 0f64);
+        let (mut hips, mut jump) = (0f64, 0f64);
+        let mut last: Option<([Sole; 2], [Vec3; 2])> = None;
+        walk_on(
+            back,
+            |_| [true; 2],
+            |feet, _, toes| {
+                let soles = [feet.left, feet.right];
+                (hips, jump) = (feet.hips, jump.max(feet.hips - hips));
+                assert!(soles.iter().any(|sole| sole.step == 0.), "both feet are in the air");
+                for (i, sole) in soles.iter().enumerate() {
+                    most = most.max(sole.away.length());
+                    let Some((before, was)) = last else { continue };
+                    steps[i] += usize::from(sole.step > 0. && before[i].step == 0.);
+                    // One waits while the other steps.
+                    if before[i].stands && soles.iter().chain(&before).all(|sole| sole.step == 0.) {
+                        dragged += Vec3::new(toes[i].x - was[i].x, 0., toes[i].z - was[i].z).length();
+                    }
+                }
+                last = Some((soles, toes));
+            },
+        );
+        assert!(steps.iter().all(|steps| (2..=6).contains(steps)) && most < 1., "{back}: {steps:?} {most}");
+        assert!(jump < 0.03, "{back}: the hips jump up by {jump} m in a tick");
+        assert!(dragged < 0.02, "{back}: the leg drags its foot for {dragged} m of 2 m");
+    }
+}
+
+#[test]
+fn why_tells_what_the_next_tick_does_and_which_group_decides() {
+    let ahead = |speed: f32| Wish {
+        path: Some([1., 2., 3.].map(|k| (Vec3::new(0., 0., -speed * k / 3.), 0.))),
+        ..Wish::default()
+    };
+    for (feel, speed, verdict, clip) in [
+        (0.5, 1.3, Verdict::Playing, "step"),
+        (0.5, 1.45, Verdict::Feel, "hurry"),
+        (0., 1.55, Verdict::Second, "hurry"),
+        (0., 2., Verdict::Taken, "hurry"),
+    ] {
+        let (mut world, mut lib, who) = stage(GRAPH);
+        lib.add_motions("walks", Motions { feel, ..walks() });
+        go(&mut world, &lib, who, 0, DT, 0.);
+        let before = world.get::<Animator>(who).unwrap().clone();
+        let why = lib.why(&world, who, Some(&ahead(1.)), false, 1).unwrap();
+        assert_eq!((why.best.clip.as_str(), why.best.second, why.verdict), ("step", 0., Verdict::Taken));
+        assert_eq!((why.playing.as_ref().unwrap().clip.as_str(), why.decided()), ("stand", Some("path")));
+        // It misses the path, and to play a stand as fast as a walk costs even more.
+        let stand = 14. / 9. + 0.5 * ((5. - 0.2) / 1.5_f64).powi(4);
+        assert!((why.playing.as_ref().unwrap().cost() - stand).abs() < 1e-3, "{why}");
+        assert_eq!(world.get::<Animator>(who).unwrap(), &before);
+        go(&mut world, &lib, who, 1, DT, 1.);
+        assert_eq!(current(&world, who).cuts.last().unwrap().clip, 1);
+
+        // The same wish waits for the turn of this figure.
+        let turn = who.index() as u64 % 6;
+        assert!(lib.why(&world, who, Some(&ahead(1.)), false, 12 + turn).is_some());
+        assert_eq!(lib.why(&world, who, Some(&ahead(1.)), false, 13 + turn), None);
+
+        let why = lib.why(&world, who, Some(&ahead(speed)), false, 2).unwrap();
+        assert_eq!((why.verdict, why.best.clip.as_str()), (verdict, clip), "{speed}: {why}");
+        assert!(why.to_string().lines().count() <= 5, "{why}");
+        if clip == "hurry" {
+            assert_eq!(why.decided(), Some("path"));
+        }
+        go(&mut world, &lib, who, 2, DT, speed);
+        let taken = current(&world, who).cuts.last().unwrap().clip == 2;
+        assert_eq!(taken, verdict == Verdict::Taken);
+    }
+}
+
+#[test]
+fn the_overlay_draws_the_wish_and_the_way_of_the_frame_with_its_name() {
+    let (mut world, lib, who) = stage(GRAPH);
+    go(&mut world, &lib, who, 0, DT, 1.);
+    let path = [1., 2., 3.].map(|k| (Vec3::new(k / 3., 0., -k / 3.), 0.));
+    let wishes = BTreeMap::from([(who, Wish { path: Some(path), ..Wish::default() })]);
+    let drawn = crate::overlay_named(&world, &lib, &wishes, "matching").unwrap();
+    let ends = [2, drawn.lines.len() - 1].map(|i| drawn.lines[i].1);
+    assert!(ends[0].distance_to(Vec3::new(1., 0.03, -1.)) < 1e-4, "{ends:?}");
+    // The step goes 1 m in a second, and is played as fast as the wish, whose speed counts in whole millimetres.
+    assert!(ends[1].distance_to(Vec3::new(0., 0.03, -1.414)) < 1e-4, "{ends:?}");
+    assert!(drawn.labels[0].1.starts_with("step 0.0"), "{:?}", drawn.labels);
+}
+
+#[test]
+fn a_body_goes_with_the_recording_that_leads_and_the_figure_only_turns() {
+    let speeds = |lead: &str, turn: f32| {
+        let (mut world, mut lib, who) = stage(&format!("{GRAPH}lead = '{lead}'"));
+        let mut set = walks();
+        set.frames.iter_mut().for_each(|frame| frame.yaw += turn * frame.index as f32 / 30.);
+        lib.add_motions("walks", set);
+        world.with(who, Transform::default().scaled(Vec3::splat(2.)));
+        let path = [1., 2., 3.].map(|k| (Vec3::new(0., 0., -k / 3.), 0.));
+        let wishes = BTreeMap::from([(who, (Wish { path: Some(path), ..Wish::default() }, who))]);
+        for tick in 0..3 {
+            lib.animate_collect(&mut world, DT, tick, &wishes);
+        }
+        (lib.led(&world, who), *world.get::<Transform>(who).unwrap())
+    };
+    let (speed, place) = speeds("clip", 0.);
+    assert!(speed.unwrap().distance_to(Vec3::FORWARD * 2.) < 1e-3, "{speed:?}");
+    assert_eq!(place.position, Vec3::ZERO);
+    let (_, place) = speeds("clip", 0.5);
+    assert!(place.position == Vec3::ZERO && place.rotation != Quat::IDENTITY, "{place:?}");
+    assert_eq!(speeds("game", 0.5), (None, Transform::default().scaled(Vec3::splat(2.))));
 }

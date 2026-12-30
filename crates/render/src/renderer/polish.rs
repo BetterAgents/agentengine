@@ -76,8 +76,17 @@ pub(super) struct Second {
 /// Indexed like the first drawing. The second target has fewer shaders, in a different order.
 pub(super) type Pipelines = Vec<Option<Second>>;
 
+/// The nearest depth in blocks of 2, 4, 8 and more pixels, to tell what a blurred level of the picture has in it.
+#[derive(Clone)]
+pub(super) struct Nearest {
+    pub(super) blocks: TextureView,
+    /// Each level with what it is made from.
+    levels: Vec<(TextureView, BindGroup)>,
+}
+
 pub(super) struct Picture {
     pipelines: Pipelines,
+    pub(super) nearest: Nearest,
     pub(super) group: BindGroup,
     calls: Vec<usize>,
     pub(super) mirrors: Option<Result<Mirrors>>,
@@ -123,9 +132,13 @@ impl ScenePass {
         let screen = keys.next().map(|key| Self::seconds(gpu, cache, materials, &bases, key)).transpose()?;
         let (pipelines, _) = screen.unwrap_or_default();
         let old = self.polish.as_ref();
-        let group = match old {
-            Some(old) => old.group.clone(),
-            None => self.polish_group(gpu, &cache.layouts.polish, &self.white)?,
+        let (nearest, group) = match old {
+            Some(old) => (old.nearest.clone(), old.group.clone()),
+            None => {
+                let nearest = self.nearest(gpu, cache)?;
+                let group = self.polish_group(gpu, &cache.layouts.polish, &self.white, &nearest.blocks)?;
+                (nearest, group)
+            }
         };
         // Without them the picture still has its search of the screen.
         let mirrors = keys.next().zip(keys.next()).map(|(asking, using)| {
@@ -137,6 +150,7 @@ impl ScenePass {
         });
         Ok(Some(Box::new(Picture {
             pipelines,
+            nearest,
             group,
             calls: Vec::new(),
             mirrors,
@@ -198,15 +212,54 @@ impl ScenePass {
         Ok((pipelines, fault))
     }
 
+    fn nearest(&self, gpu: &Gpu, cache: &Resources) -> Result<Nearest> {
+        let size = self.behind_depth.texture().size();
+        let half = Extent3d { width: (size.width / 2).max(1), height: (size.height / 2).max(1), ..size };
+        // The shader asks two levels above the one of the picture.
+        let count = half.max_mips(TextureDimension::D2).min(self.screen.len() as u32 + 1);
+        let blocks = gpu.device.create_texture(&TextureDescriptor {
+            label: Some("nearest depth"),
+            size: half,
+            mip_level_count: count,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R32Float,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let mut source = self.behind_depth.clone();
+        let mut levels = Vec::new();
+        for base_mip_level in 0..count {
+            let one = TextureViewDescriptor { base_mip_level, mip_level_count: Some(1), ..Default::default() };
+            let view = blocks.create_view(&one);
+            let group = gpu.device.create_bind_group(&BindGroupDescriptor {
+                label: Some("nearest depth"),
+                layout: &cache.layouts.nearest,
+                entries: &[at(0, &source)],
+            });
+            levels.push((view.clone(), group));
+            source = view;
+        }
+        gpu.check()?;
+        Ok(Nearest { blocks: blocks.create_view(&Default::default()), levels })
+    }
+
     /// `answer` is what the rays found, or white for a drawing that does not ask.
-    pub(super) fn polish_group(&self, gpu: &Gpu, layout: &BindGroupLayout, answer: &TextureView) -> Result<BindGroup> {
+    pub(super) fn polish_group(
+        &self,
+        gpu: &Gpu,
+        layout: &BindGroupLayout,
+        answer: &TextureView,
+        nearest: &TextureView,
+    ) -> Result<BindGroup> {
         // The screen pyramid is free until transparency is resolved. While we read it we write
         // only to the multisampled colour and its separate resolve, or directly to that resolve.
         let pyramid = self.screen[0].texture().create_view(&Default::default());
         let group = gpu.device.create_bind_group(&BindGroupDescriptor {
             label: Some("solid picture for polished surfaces"),
             layout,
-            entries: &[at(2, answer), at(3, &pyramid), at(4, &self.behind_depth)],
+            entries: &[at(2, answer), at(3, &pyramid), at(4, &self.behind_depth), at(5, nearest)],
         });
         gpu.check()?;
         Ok(group)
@@ -253,6 +306,12 @@ impl ScenePass {
         for (view, group) in self.screen[1..].iter().zip(&self.blur_groups) {
             let mut pass = graph.render("polish blur", &[Some(target(view, LoadOp::Clear(Color::BLACK)))], None);
             pass.set_pipeline(&self.materials.blur);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        for (view, group) in &picture.nearest.levels {
+            let mut pass = graph.render("polish blur", &[Some(target(view, LoadOp::Clear(Color::BLACK)))], None);
+            pass.set_pipeline(&self.materials.nearest);
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }

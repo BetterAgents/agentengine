@@ -2,6 +2,7 @@
 //! engine writes the shader around it. All that can be wrong with one is found here, without a card.
 mod count;
 mod scan;
+mod size;
 
 use agentengine_core::{Fault, Result, closest};
 use scan::{Word, declared, words};
@@ -72,9 +73,11 @@ impl Function {
             let line = fault.line;
             fault.at(file, line)
         };
+        size::length(text).map_err(here)?;
         let numbers = first_line(text).map_err(here)?;
         let words = words(text).map_err(here)?;
-        names(&words).map_err(here)?;
+        size::deep(&words).and_then(|()| size::written_out(&words)).map_err(here)?;
+        names(&words).and_then(|()| size::types(&words)).map_err(here)?;
 
         // The text of the author first: then all lines are right.
         let joined = format!("{text}\n;{}{}{}", made(&numbers), engine(POINT), engine(NOISE));
@@ -113,6 +116,10 @@ impl Function {
         let text = format!("{}\n{}", self.text, made(&self.numbers));
         agentengine_gpu::reflect_with(shell(folder), &self.file, &text)
     }
+    /// Whether it also goes together with the shaders of a project. Its files in `include` come before those of the engine.
+    pub fn fits(&self, folder: &Path) -> Result<()> {
+        self.whole(folder).map(drop)
+    }
     /// What [`Material::shader`](crate::Material::shader) says of a material with the function of this name. No shader of
     /// the engine or of a project is called like that.
     pub fn shader(name: &str) -> String {
@@ -127,6 +134,10 @@ impl Function {
     }
     pub fn file(&self) -> &str {
         &self.file
+    }
+    /// What its author has written.
+    pub fn text(&self) -> &str {
+        &self.text
     }
     /// The names of its numbers with their usual values, in the order of the first line.
     pub fn numbers(&self) -> &[(String, f32)] {

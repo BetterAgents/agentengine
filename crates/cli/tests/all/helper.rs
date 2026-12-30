@@ -55,7 +55,11 @@ impl Project {
     }
 
     pub fn empty() -> Self {
-        let folder = tempfile::tempdir().unwrap();
+        Self::empty_in(&std::env::temp_dir())
+    }
+
+    pub fn empty_in(place: &Path) -> Self {
+        let folder = tempfile::tempdir_in(place).unwrap();
         let root = real(folder.path()).join("ball");
         fs::create_dir(&root).unwrap();
         // The end of the project, so that nobody looks for games above it.

@@ -5,6 +5,13 @@ message! {
     #[derive(Clone,Reflect,Component)]
     struct Motor{x:i32,jumps:u32}
 }
+/// A second root of the player.
+#[derive(Clone, Default, Reflect, Component)]
+struct Cargo;
+message! {
+    #[derive(Clone,Reflect,Component)]
+    struct Freight{words:[u32;20000]}
+}
 message! {
     #[derive(Clone,Default,Reflect,PartialEq)]
     struct Move{dx:i8,jump:bool,warp:bool,pass:bool}
@@ -31,7 +38,7 @@ impl Game for Track {
     const NAME: &str = "track";
     type Command = Order;
     fn types(t: &mut Types) {
-        t.add::<Pawn>().add::<Motor>().add::<Owner>();
+        t.add::<Pawn>().add::<Motor>().add::<Owner>().add::<Cargo>().add::<Freight>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
@@ -72,6 +79,7 @@ impl Multiplayer for Track {
     type View = ();
     fn network(p: &mut Plan<Self>) {
         p.entity::<Pawn>().sample::<Transform>();
+        p.entity::<Cargo>().on_change::<Freight>();
         p.predict::<Pawn, Motor>(walk, pose);
         p.cue::<u8>(|m| m.jump.then_some(1), |g, n| g.cues += u32::from(n));
     }
@@ -145,9 +153,9 @@ fn start_stop_reverse_and_jump_respond_on_the_next_sample() -> Result {
 type Heard = std::collections::BTreeMap<(u8, NetId), Vec<(u64, u64)>>;
 
 /// 300 ticks with 200 other roots over a link that takes `rate` bytes a tick. Its queue is like that of QUIC:
-/// 16,000 bytes with 32 for each packet, and what is new pushes out the oldest. Returns all that was sent, and
-/// for each kind and root the ticks that arrived, with when.
-fn over_a_link(rate: usize, tells: bool) -> Result<(Vec<Vec<u8>>, Heard)> {
+/// 16,000 bytes with 32 for each packet, and what is new pushes out the oldest. So many bytes of changes wait all the
+/// time. Returns all that was sent, and for each kind and root the ticks that arrived, with when.
+fn over_a_link(rate: usize, tells: bool, changes: usize) -> Result<(Vec<Vec<u8>>, Heard)> {
     use crate::net::room::Authority;
     let mut host = Play::<Track>::new(7)?;
     for _ in 0..200 {
@@ -164,7 +172,8 @@ fn over_a_link(rate: usize, tells: bool) -> Result<(Vec<Vec<u8>>, Heard)> {
     for now in 1..=300 {
         authority.step(&mut host.host)?;
         let waiting: usize = if tells { queue.iter().map(Vec::len).sum() } else { 0 };
-        for packet in authority.outgoing_behind(&host.host.session, 2, false, waiting)?.datagrams {
+        let line = crate::net::room::Line::new(waiting, (changes, 1));
+        for packet in authority.outgoing_on(&host.host.session, 2, false, line)?.datagrams {
             sent.push(packet.clone());
             while queue.iter().map(|p| p.len() + 32).sum::<usize>() + packet.len() > 16_000 {
                 queue.pop_front();
@@ -200,7 +209,7 @@ fn a_thin_link_brings_the_view_the_motor_and_the_own_root_and_every_other_in_tur
         [((agentengine_net::SNAPSHOT, 0), 1), ((crate::net::motion::OWNER, 0), 3), ((3, 1), 3)];
     // A sample of everything takes 8,000 bytes. These links take 3,000 and 1,500 in that time.
     for (rate, late, apart) in [(1000, 9, 21), (500, 18, 45)] {
-        let (_, heard) = over_a_link(rate, true)?;
+        let (_, heard) = over_a_link(rate, true, 0)?;
         for (what, every) in first {
             let ticks = &heard[&what];
             // None is missing but those still on their way.
@@ -217,11 +226,31 @@ fn a_thin_link_brings_the_view_the_motor_and_the_own_root_and_every_other_in_tur
         }
     }
     // Without a word about the queue it is always the front that gets lost.
-    let (_, heard) = over_a_link(1000, false)?;
+    let (_, heard) = over_a_link(1000, false, 0)?;
     assert!(first.iter().all(|(what, _)| heard.get(what).map_or(0, Vec::len) < 10));
     // A link that takes everything gets the same bytes either way.
-    let (wide, all) = (over_a_link(100_000, true)?, over_a_link(100_000, false)?);
+    let (wide, all) = (over_a_link(100_000, true, 0)?, over_a_link(100_000, false, 0)?);
     assert!(wide.0 == all.0 && wide.1 == all.1);
+    assert!(over_a_link(100_000, true, 5000)?.0 == all.0);
+    Ok(())
+}
+
+#[test]
+fn samples_leave_space_on_a_thin_link_for_the_changes_that_wait() -> Result {
+    let first = [(agentengine_net::SNAPSHOT, 0), (crate::net::motion::OWNER, 0), (3, 1)];
+    for rate in [1500, 2000] {
+        let share = |changes| -> Result<(usize, Heard)> {
+            let (sent, heard) = over_a_link(rate, true, changes)?;
+            Ok((sent.iter().map(Vec::len).sum::<usize>() * 100 / (rate * 300), heard))
+        };
+        let (alone, _) = share(0)?;
+        let (beside, heard) = share(5000)?;
+        // The view and the motor come on top of the samples.
+        assert!(alone > 80 && (30..70).contains(&beside), "{alone} and {beside} % at {rate}");
+        // What goes first is as fresh as before, and every other root still has its turn.
+        assert!(first.iter().all(|what| heard[what].iter().all(|(tick, now)| now - tick <= 9)));
+        assert!((2..=201).all(|id| heard[&(3, id)].len() > 3), "{rate}");
+    }
     Ok(())
 }
 
@@ -607,5 +636,31 @@ fn a_trace_finds_the_first_visible_field_that_changed() -> Result {
     let e = replay().unwrap_err();
     assert!(e.cause.contains("peer 2 first differs at tick 7, object 1 field transform"), "{e}");
     assert!(e.fix.contains("net replay"));
+    Ok(())
+}
+
+/// The guest would slide its figure to where the host has put it.
+#[test]
+fn the_motor_waits_for_a_cut_that_has_no_space() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    room.step(5)?.narrow(2, Some((0, 0)))?.press(2, "t")?.step(9)?;
+    assert_eq!((motor(&room, HOST).x, motor(&room, 2).x), (500, 0));
+    room.narrow(2, None)?.step(3)?;
+    assert_eq!((motor(&room, 2).x, x(&room, 2)), (500, 50.));
+    Ok(())
+}
+
+/// It gets its owner in the same tick in which it becomes too large for a frame, so the guest never hears of either.
+#[test]
+fn another_root_that_waits_for_ever_does_not_stop_the_motor() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    let world = &mut room.player(HOST)?.game_mut().world;
+    let cargo = world.spawn_unnamed();
+    world.insert(cargo, Cargo);
+    room.step(5)?;
+    let world = &mut room.player(HOST)?.game_mut().world;
+    world.with(cargo, Owner(2)).with(cargo, Freight { words: [1; 20000] });
+    room.step(5)?.press(2, "t")?.step(9)?;
+    assert_eq!((motor(&room, HOST).x, motor(&room, 2).x), (500, 500));
     Ok(())
 }

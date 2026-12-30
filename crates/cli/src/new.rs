@@ -10,7 +10,7 @@ use crate::kit::{self, Kit, PHYSICS, START, World};
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use crate::process::ask;
-use crate::{add, ahead, calls, compile, kits, setup};
+use crate::{add, ahead, calls, compile, kits, setup, shared};
 use serde_json::json;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -184,12 +184,20 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
         put(&mut files, &file.to, content);
     }
     let mut count = 0;
+    // An older engine has no library of its own.
+    let alone = match &engine {
+        Engine::Path(path) => !shared::is_in(path),
+        Engine::Git { rev, .. } if rev == COMMIT => false,
+        Engine::Git { .. } => !engine::fetch(context, &source(&engine, folder, "crates/game"))
+            .is_ok_and(|engine| shared::is_in(&engine.folder)),
+    };
     for (path, content) in files {
         let file = folder.join(path);
         if let Some(folder) = file.parent() {
             fs::create_dir_all(folder).map_err(|e| Problem::file(folder, &e))?;
         }
-        let mut filled = std::str::from_utf8(&content).map(|text| fill(text, &values).into_bytes()).unwrap_or(content);
+        let text = |text: &str| if alone { one_file(&fill(text, &values)) } else { fill(text, &values) };
+        let mut filled = std::str::from_utf8(&content).map(|own| text(own).into_bytes()).unwrap_or(content);
         match fs::read_to_string(&file) {
             Ok(old) => filled = with(&old, &String::from_utf8_lossy(&filled), file.extension().is_some()).into_bytes(),
             Err(_) => count += 1,
@@ -501,6 +509,7 @@ fn values(name: &str, folder: &Path, engine: &Engine) -> Vec<(&'static str, Stri
         ("title", title.trim_end().to_owned()),
         ("crate", name.replace('-', "_")),
         ("engine", source(engine, folder, "crates/game")),
+        ("shared", source(engine, folder, "crates/shared")),
         ("freetype", source(engine, folder, "vendor/freetype-sys")),
         ("exclude", inside.unwrap_or_default()),
         ("rust", env!("AGENTENGINE_RUST").to_owned()),
@@ -511,14 +520,36 @@ fn fill(text: &str, values: &[(&str, String)]) -> String {
     values.iter().fold(text.to_owned(), |text, (key, value)| text.replace(&format!("{{{{{key}}}}}"), value))
 }
 
+/// A file of a new game without the lines for the library of the engine, and what is said above them.
+fn one_file(text: &str) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if ["agentengine-shared", "agentengine_shared", shared::LINES[0]].iter().any(|part| line.contains(part)) {
+            let is_said = |line: &&str| line.starts_with("# ") || line.trim_start().starts_with("// ");
+            while lines.last().is_some_and(is_said) {
+                lines.pop();
+            }
+        } else {
+            lines.push(line);
+        }
+    }
+    lines.join("\n") + "\n"
+}
+
 /// A starting point can replace the modules of the template but use its ordinary entry point.
 /// Only when creating that game, give it the current entry point. Leave custom programs alone.
 pub const MAIN: &str = include_str!("../templates/common/src/main.rs");
 
 fn entry(code: String) -> String {
-    const SIMPLE: &str = "fn main() {\n    agentengine_game::run::<state::State>();\n}\n";
-    match (code.strip_suffix(SIMPLE), MAIN.split_once("\n\n")) {
-        (Some(modules), Some((_, main))) if modules.is_empty() || modules.ends_with('\n') => format!("{modules}{main}"),
+    const USUAL: &str = "agentengine_game::run::<state::State>();";
+    // A room for several players has `net::lobby` in its place. Nothing else may be there.
+    let parts = code.split_once("fn main() {\n    ").and_then(|(modules, rest)| {
+        let call = rest.strip_suffix("\n}\n").filter(|call| !call.contains('\n') && call.ends_with(';'))?;
+        let ours = [USUAL, "agentengine_game::net::"].iter().any(|start| call.starts_with(start));
+        (ours && (modules.is_empty() || modules.ends_with('\n'))).then_some((modules, call))
+    });
+    match (parts, MAIN.split_once("\n\n")) {
+        (Some((modules, call)), Some((_, main))) => format!("{modules}{}", main.replace(USUAL, call)),
         _ => code,
     }
 }
@@ -549,7 +580,7 @@ fn titled(table: &str, title: &str) -> String {
 }
 
 /// The way from one folder to another, as every system reads it.
-fn relative(from: &Path, to: &Path) -> String {
+pub fn relative(from: &Path, to: &Path) -> String {
     let real = |path: &Path| real(path).unwrap_or_else(|| path.to_owned());
     let (from, to) = (real(from), real(to));
     let (a, b): (Vec<Component>, Vec<Component>) = (from.components().collect(), to.components().collect());
@@ -659,6 +690,29 @@ mod tests {
         assert_eq!(entry(game.clone()), game);
         let custom = simple.replace("agentengine_game::", "custom();\n    agentengine_game::");
         assert_eq!(entry(custom.clone()), custom);
+        // The rooms for several players.
+        for start in ["beacons", "beacons-flat"] {
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kits/start").join(start);
+            let room = entry(fs::read_to_string(file.join("game/src/main.rs")).unwrap());
+            assert!(
+                room.contains(shared::LINES[1]) && room.contains("\n    agentengine_game::net::lobby::<"),
+                "{room}"
+            );
+            assert!(!room.contains("agentengine_game::run::<"), "{room}");
+        }
+    }
+
+    #[test]
+    fn an_older_engine_has_no_library() {
+        let file = |name: &str| std::str::from_utf8(FILES.iter().find(|(path, _)| *path == name).unwrap().1).unwrap();
+        for name in ["common/Cargo.toml.template", "common/src/main.rs"] {
+            let whole = file(name);
+            let one = one_file(whole);
+            assert!(whole.contains("shared") && !one.contains("shared") && !one.contains("library"), "{one}");
+            let kept = one.lines().filter(|line| !whole.lines().any(|own| own == *line)).count();
+            assert_eq!((kept, whole.lines().count() - one.lines().count()), (0, 3), "{one}");
+        }
+        assert!(one_file(MAIN).contains("return;\n    }\n    agentengine_game::run::<state::State>();\n}\n"));
     }
 
     #[test]

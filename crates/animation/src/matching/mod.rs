@@ -1,20 +1,25 @@
 //! States that choose frames of a set of movements.
 pub mod cook;
 mod cuts;
+mod lack;
 mod search;
+mod speeds;
+mod why;
 
 #[cfg(test)]
 mod tests;
 
 pub(crate) use cuts::{base, first, left, step};
+pub use lack::Lack;
+pub use why::{Choice, Verdict, Why};
+pub(crate) use why::{leads, overlay, planted};
 
-use crate::{Clip, Graph, Library, Overlay, Rig, State, mannequin, retarget};
+use crate::{Clip, Graph, Library, Rig, State, mannequin, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::{Reflect, closest};
-use agentengine_world::World;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// What moves the figure over the ground in a matching state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
@@ -60,15 +65,6 @@ pub struct Wish {
     pub path: Option<[(Vec3, f64); 3]>,
 }
 
-/// Why a frame won. Costs are for the feet, hips, path and heading, in that order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Why {
-    pub frame: u32,
-    pub parts: [i64; 4],
-    pub others: Vec<(u32, [i64; 4])>,
-    pub stayed: bool,
-}
-
 impl Library {
     /// Supply the set named by `match`. Replacing it also invalidates compiled graphs.
     pub fn add_motions(&mut self, name: &str, motions: Motions) -> &mut Self {
@@ -92,6 +88,12 @@ impl Library {
 pub(crate) struct Matched {
     pub lead: Lead,
     pub motions: Option<Arc<Motions>>,
+    /// Only where the game leads.
+    speeds: Option<speeds::Speeds>,
+    /// Forward, back, left and right in metres per second: what a recording keeps up for a second, and from which wish on
+    /// a figure that stands sets off. The second takes long and is only for who asks for less.
+    fastest: [f64; 4],
+    slowest: OnceLock<[Option<f32>; 4]>,
     clips: Vec<cuts::Sequence>,
     problem: String,
     speed: f64,
@@ -138,8 +140,12 @@ pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, p
             (Vec::new(), fault.to_string())
         }
     };
+    let playable = motions.as_deref().filter(|_| problem.is_empty());
     Matched {
         lead: state.lead,
+        speeds: playable.filter(|_| state.lead == Lead::Game).map(speeds::Speeds::of),
+        fastest: playable.map_or([0.; 4], Motions::fastest),
+        slowest: OnceLock::new(),
         motions,
         clips,
         problem,
@@ -153,8 +159,6 @@ pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, p
 pub(crate) fn tell(_: &Model, _: &Rig, _: Option<&Graph>) -> Vec<String> {
     Vec::new()
 }
-
-pub(crate) fn overlay(_: &World, _: &Library, _: &mut Overlay) {}
 
 pub(crate) fn check(_: &State, _: &Rig) -> Vec<Fault> {
     Vec::new()

@@ -479,6 +479,8 @@ fn bad_input_is_told_and_does_no_harm() {
     bad(|world, e| world.get_mut::<Transform>(e).unwrap().position.x = 1e30, "too far away");
     // Rapier would panic on it.
     bad(|world, e| world.get_mut::<Transform>(e).unwrap().scale = Vec3::splat(1e30), "size");
+    // Rapier would look for seconds for the triangles that it meets.
+    bad(|world, e| world.get_mut::<Transform>(e).unwrap().scale.x = 3e6, "3000000 long and only 1 thick");
     bad(|world, e| world.get_mut::<Body>(e).unwrap().velocity.x = f32::NAN, "velocity");
     bad(|world, e| world.get_mut::<Body>(e).unwrap().mass = 0., "mass");
     bad(|world, e| world.get_mut::<Body>(e).unwrap().mass = f32::NAN, "mass");
@@ -512,6 +514,28 @@ fn bad_input_is_told_and_does_no_harm() {
     let mesh = Shape::Mesh { points: vec![Vec3::ZERO, Vec3::RIGHT, Vec3::UP], triangles: vec![[0, 1, 2]] };
     scene.add("cloth", at(0., 3., 0.), Some(Body::dynamic()), mesh.into());
     scene.problem("hollow");
+}
+
+#[test]
+fn only_what_moves_and_is_thin_has_a_longest_size() {
+    let bar = |long, thick| Collider::cuboid(Vec3::new(long, thick, thick));
+    let all = [
+        (Body::dynamic(), bar(1e5, 1.)),
+        (Body::dynamic(), bar(1e6, 1e4)),
+        (Body::dynamic(), Collider::ball(4e6)),
+        (Body::kinematic(), bar(3e6, 1.)),
+        (Body::fixed(), bar(3e6, 1.)),
+    ];
+    for (body, collider) in all {
+        let mut scene = Scene::new();
+        let one = scene.add("bar", at(0., 0., 0.), Some(body), collider);
+        scene.run(3);
+        // The shape stays, but now it moves.
+        if scene.world.get::<Collider>(one) == Some(&bar(3e6, 1.)) {
+            scene.world.insert(one, Body::dynamic());
+            scene.problem("3000000 long");
+        }
+    }
 }
 
 #[test]

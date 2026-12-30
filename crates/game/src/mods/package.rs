@@ -1,8 +1,10 @@
 //! AMOD1, then two little-endian u32 lengths, then mod.toml and an ACP1 file layer.
 //! Discovery reads the declaration alone. Only selection opens the complete file layer.
-use super::{Identity, Manifest, bad, manifest::check_name, named};
-use agentengine_assets::{Assets, Font, Kind};
-use agentengine_core::{Fault, Result};
+use super::{Identity, Manifest, bad, named};
+use agentengine_assets::{Assets, Font, Kind, Text};
+use agentengine_core::{Fault, Result, portable::mod_name};
+use agentengine_render::Function;
+use agentengine_scene::{Overlay, target};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -56,6 +58,23 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = fs::remove_file(temp);
     }
     done.map_err(|e| named(e.into(), path))
+}
+
+/// Whether a pack may be written there: over nothing but another pack.
+pub(super) fn has_room(path: &Path) -> Result<()> {
+    if path.extension() != Some("mod".as_ref()) {
+        return Err(named(bad("the file of a pack ends in .mod"), path));
+    }
+    if fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let mut head = [0; MAGIC.len()];
+    if plain(path)?.is_file() && File::open(path)?.read_exact(&mut head).is_ok() && head == *MAGIC {
+        return Ok(());
+    }
+    Err(Fault::new("something else than a pack is there already")
+        .at(path.display().to_string(), 0)
+        .fix("name another file"))
 }
 
 fn lengths(head: &[u8], total: u64) -> Result<[usize; 2]> {
@@ -179,7 +198,7 @@ fn installation(path: &Path, name: &str, file: &str) -> Result<bool> {
     } else if !kind.is_file() || file == name {
         return Ok(false);
     }
-    check_name(name)?;
+    mod_name(name)?;
     Ok(true)
 }
 
@@ -188,6 +207,7 @@ pub(super) struct Opened {
     pub stamps: Option<super::author::Stamps>,
     pub manifest: Manifest,
     pub assets: Assets,
+    pub functions: Vec<Function>,
     pub identity: Identity,
     /// What it takes of [`LIMIT`].
     pub bytes: usize,
@@ -250,19 +270,32 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened>
         let font = assets.get::<Font>(&path)?;
         agentengine_canvas::FontBook::default().add_untrusted(&font.data, 0).map_err(|fault| fault.at(&path, 0))?;
     }
+    let functions = super::surfaces::read(&assets)?;
     Ok(Opened {
         #[cfg(not(feature = "packaged"))]
         stamps: None,
         manifest,
         assets,
+        functions,
         identity,
         bytes: LIMIT - allowance,
     })
 }
 
+/// Whether each text can be read at all, by what reads it when the game starts. What is in it depends on the game.
+fn readable(assets: &Assets) -> Result<()> {
+    for path in assets.list(Kind::Text, "") {
+        // Without the file that it changes only the text itself is looked at.
+        let whole = target(&path);
+        let text = assets.get::<Text>(&path)?;
+        let read = Overlay::new(&whole, None).put_bounded("", &whole, &text.0, &mut LIMIT.clone());
+        read.map_err(|fault| Fault { file: path, ..fault })?;
+    }
+    Ok(())
+}
+
 /// Cook a mod folder into an installed pack at the explicit output path. Keep the destination
 /// outside both discovery roots while developing, to avoid installing a name twice.
-#[cfg(not(feature = "packaged"))]
 pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
     let (text, files, _) = super::author::cook(folder, None)?;
     let manifest = declaration(&text)?;
@@ -279,6 +312,7 @@ pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
     bytes.extend_from_slice(&files);
     let other = total - files.len();
     let opened = validated(manifest, files, other)?;
+    readable(&opened.assets)?;
     publish(destination, &bytes)?;
     Ok(opened.identity)
 }

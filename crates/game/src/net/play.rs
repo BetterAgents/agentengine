@@ -1,4 +1,4 @@
-use super::room::{Authority, Client, absent, snapshot};
+use super::room::{Authority, Client, Line, absent, snapshot};
 use super::{Conditions, HOST, InputStats, Multiplayer, PLAYERS, PeerId, Traffic};
 use super::{NetId, Plan, Receipt, Wire};
 use crate::blame;
@@ -10,6 +10,7 @@ use agentengine_net::{Link, WINDOW};
 use agentengine_world::Entity;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::{Duration, Instant};
 mod trace;
 use trace::Trace;
 #[cfg(feature = "voice")]
@@ -69,6 +70,10 @@ pub struct Stats {
     pub max_correction_milli: u64,
     pub lead: u64,
     pub degraded: bool,
+    /// Roots that wait to change or to appear for this guest, because too much has changed at once.
+    pub waiting_roots: usize,
+    /// Roots that this guest does not see, because others are nearer.
+    pub left_out: usize,
 }
 
 struct Guest<G: Multiplayer> {
@@ -81,6 +86,8 @@ struct Guest<G: Multiplayer> {
     down: Link,
     requests: Stream,
     changes: Stream,
+    #[cfg(test)]
+    line: Option<Line>,
 }
 
 impl<G: Multiplayer> Guest<G> {
@@ -118,6 +125,7 @@ pub struct NetPlay<G: Multiplayer> {
     authority: Authority<G>,
     guests: BTreeMap<PeerId, Guest<G>>,
     stopped: Option<Fault>,
+    host_time: Duration,
     trace: Option<Trace>,
     #[cfg(feature = "voice")]
     voice: Option<Box<voice::Room>>,
@@ -146,6 +154,7 @@ impl<G: Multiplayer> NetPlay<G> {
             authority,
             guests: BTreeMap::new(),
             stopped: None,
+            host_time: Duration::ZERO,
             trace: None,
             #[cfg(feature = "voice")]
             voice: None,
@@ -179,6 +188,8 @@ impl<G: Multiplayer> NetPlay<G> {
             down: Link::new(stream ^ 1, network.to_guest)?,
             requests: Stream::new(!stream, network.to_host)?,
             changes: Stream::new(!stream ^ 1, network.to_guest)?,
+            #[cfg(test)]
+            line: None,
         };
         guest.client.replica.verify = Some(id);
         guest.client.timing = super::Timing::with_lead(lead as u8);
@@ -257,6 +268,10 @@ impl<G: Multiplayer> NetPlay<G> {
     pub fn tick(&self) -> Tick {
         self.host.tick()
     }
+    /// What the last tick took of the host: the step of the game and all that it sends. The work of the guests is not in it.
+    pub fn host_time(&self) -> Duration {
+        self.host_time
+    }
     pub fn peer(&self, id: PeerId) -> Result<&Play<G>> {
         if id == HOST {
             return Ok(&self.host);
@@ -271,9 +286,13 @@ impl<G: Multiplayer> NetPlay<G> {
     }
     /// Connection statistics as seen by the host and the guest.
     pub fn stats(&self, id: PeerId) -> Result<Stats> {
-        let input = self.authority.players.get(&id).ok_or_else(|| absent(id))?.inputs.stats();
+        let player = self.authority.players.get(&id).ok_or_else(|| absent(id))?;
+        let input = player.inputs.stats();
+        let (waiting_roots, left_out) = player.missing();
         let guest = self.guests.get(&id);
         Ok(Stats {
+            waiting_roots,
+            left_out,
             uplink: guest.map(|g| g.up.conditions()).unwrap_or_default(),
             downlink: guest.map(|g| g.down.conditions()).unwrap_or_default(),
             to_host: guest.map(|g| g.up.traffic()).unwrap_or_default(),
@@ -357,6 +376,13 @@ impl<G: Multiplayer> NetPlay<G> {
         }
         Ok(self)
     }
+    /// What the host believes about the link until the next call: the bytes that wait and the space for changes.
+    #[cfg(test)]
+    pub(crate) fn narrow(&mut self, id: PeerId, line: Option<(usize, usize)>) -> Result<&mut Self> {
+        let line = line.map(|(waiting, free)| Line { waiting, free, queued: 0 });
+        self.guests.get_mut(&id).ok_or_else(|| absent(id))?.line = line;
+        Ok(self)
+    }
     fn once(&mut self) -> Result {
         let now = self.tick().next();
         #[cfg(feature = "voice")]
@@ -385,13 +411,20 @@ impl<G: Multiplayer> NetPlay<G> {
                 self.authority.receive(id, &packet)?;
             }
         }
+        let start = Instant::now();
         if let Some(trace) = &mut self.trace {
             self.authority.step_with(&mut self.host.host, |id, input, missing| trace.decided(id, input, missing))?;
         } else {
             self.authority.step(&mut self.host.host)?;
         }
+        self.host_time = start.elapsed();
         for (&id, guest) in &mut self.guests {
-            let outgoing = self.authority.outgoing(&self.host.host.session, id, false)?;
+            let line = Line::new(0, (guest.changes.queued(), guest.changes.frames()));
+            #[cfg(test)]
+            let line = guest.line.unwrap_or(line);
+            let start = Instant::now();
+            let outgoing = self.authority.outgoing_on(&self.host.host.session, id, false, line)?;
+            self.host_time += start.elapsed();
             for packet in outgoing.reliable {
                 guest.changes.send(now, packet)?;
             }

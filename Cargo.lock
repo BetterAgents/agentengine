@@ -196,11 +196,13 @@ dependencies = [
  "agentengine-core",
  "agentengine-testkit",
  "bytemuck",
+ "libc",
  "libm",
  "rayon",
  "serde",
  "serde_json",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -457,6 +459,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentengine-shared"
+version = "0.1.0"
+dependencies = [
+ "agentengine-game",
+ "agentengine-reflect-derive",
+]
+
+[[package]]
 name = "agentengine-sim"
 version = "0.1.0"
 dependencies = [
@@ -473,6 +483,7 @@ dependencies = [
  "agentengine-core",
  "agentengine-gpu",
  "agentengine-reflect",
+ "agentengine-scene",
  "agentengine-testkit",
  "agentengine-world",
  "bytemuck",

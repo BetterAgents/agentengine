@@ -41,6 +41,8 @@ pub struct Args {
     pub cook_motions: Option<String>,
     /// What `agentengine voice` asks for, as JSON.
     pub voice: Option<String>,
+    /// What `agentengine mod` asks for, as JSON.
+    pub mods: Option<String>,
     /// Tell how the scene sounds at this point, and end. After at least `ticks`, and once its map is there.
     pub echo_at: Option<Vec3>,
     /// With `echo_at`: write that echo into `assets/echo` under this name.
@@ -77,6 +79,7 @@ impl Default for Args {
             cook_far: false,
             cook_motions: None,
             voice: None,
+            mods: None,
             echo_at: None,
             bake: None,
             files: None,
@@ -87,7 +90,7 @@ impl Default for Args {
     }
 }
 
-const NAMES: [&str; 23] = [
+const NAMES: [&str; 24] = [
     "--headless",
     "--no-gpu",
     "--window",
@@ -107,6 +110,7 @@ const NAMES: [&str; 23] = [
     "--cook-far",
     "--cook-motions",
     "--voice",
+    "--mod",
     "--echo-at",
     "--bake",
     "--playtest",
@@ -139,6 +143,7 @@ pub const HELP: &str = "\
 --cook-far        prepare distant scenery for every map, without a window
 --cook-motions NAME  prepare one set of movements. Use `agentengine motions` for all sets
 --voice JSON      send speech from a file over a simulated line. Use `agentengine voice --from a.wav`
+--mod JSON        list, check or pack the mods of this game. `agentengine mod` is easier
 --echo-at X,Y,Z   print how the scene sounds at a point, after at least --ticks. `agentengine echo` is easier
 --bake NAME       with --echo-at: write that echo into assets/echo/NAME.echo for a room
 --export FOLDER   build the game for players into this folder: `cargo run -- --export dist`. `icon.png` beside
@@ -200,6 +205,7 @@ impl Args {
                     out.cook_motions = Some(set);
                 }
                 "--voice" if !cfg!(feature = "packaged") => out.voice = Some(value("its options as JSON")?),
+                "--mod" => out.mods = Some(value("what to tell, as JSON")?),
                 "--echo-at" if !cfg!(feature = "packaged") => {
                     let text = value("a point X,Y,Z")?;
                     let numbers = text.split(',').map(|x| x.trim().parse().ok().filter(|x: &f32| x.is_finite()));
@@ -245,6 +251,7 @@ impl Args {
             (out.cook_far, "--cook-far"),
             (out.cook_motions.is_some(), "--cook-motions"),
             (out.voice.is_some(), "--voice"),
+            (out.mods.is_some(), "--mod"),
             (out.state.is_some(), "--state"),
         ];
         if out.echo_at.is_some()
@@ -380,9 +387,16 @@ fn an_echo_has_a_point_and_a_plain_name() {
         assert!(parse(&format!("--echo-at 1,2,3 --bake {wrong}")).unwrap_err().cause.contains("no name"), "{wrong}");
     }
     assert!(parse("--bake hall").unwrap_err().fix.contains("--echo-at"));
-    for other in
-        ["--replay a", "--playtest {}", "--export a", "--cook-far", "--cook-motions a", "--voice {}", "--state a"]
-    {
+    for other in [
+        "--replay a",
+        "--playtest {}",
+        "--export a",
+        "--cook-far",
+        "--cook-motions a",
+        "--voice {}",
+        "--mod {}",
+        "--state a",
+    ] {
         let fault = parse(&format!("--echo-at 1,2,3 {other}")).unwrap_err();
         assert!(fault.cause.contains(other.split(' ').next().unwrap()) && fault.fix.contains("--echo-at"), "{fault}");
     }

@@ -3,7 +3,8 @@
 use super::{MAGIC, Place, Store, hash, lock, manifest_text};
 use crate::figure::{Interpolation, Path as Property};
 use crate::{Asset, Assets, Codec, Echo, Entry, Kind, Manifest, Model, Numbers, Sound, Texture, blob};
-use agentengine_core::{Fault, Result};
+pub use agentengine_core::portable::hidden;
+use agentengine_core::{Fault, Result, portable};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
@@ -125,6 +126,11 @@ impl Assets {
         })
     }
 
+    /// The name in `shaders/NAME.wgsl`, the only form in which a mod brings a surface function.
+    pub fn surface_name(path: &str) -> Option<&str> {
+        path.strip_prefix("shaders/")?.strip_suffix(".wgsl").filter(|name| !name.contains('/'))
+    }
+
     /// Check an asset-relative name before staging authoring files or reading a packed index.
     pub fn check_mod_path(path: &str) -> Result<()> {
         visible(path)?;
@@ -137,6 +143,9 @@ impl Assets {
                     .fix("rename this file or folder, and what refers to it")
                     .at(path, 0));
             }
+        }
+        if Self::surface_name(path).is_some() {
+            return Ok(());
         }
         let file = path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
         if matches!(
@@ -153,6 +162,8 @@ impl Assets {
             let fault = match file.rsplit_once('.') {
                 Some((_, "echo")) => bad(cause).fix("bring the recording as echo/NAME.wav"),
                 Some((_, "motion")) => bad(cause).fix("remove it, a mod cannot bring one"),
+                Some((_, "wgsl")) => Fault::new("a mod has surface functions only as shaders/NAME.wgsl")
+                    .fix("move it there, or remove it"),
                 _ => bad(cause),
             };
             return Err(fault.at(path, 0));
@@ -163,24 +174,11 @@ impl Assets {
 
 /// What is wrong with a file or folder in the path of an asset, if anything.
 fn wrong(part: &str, top: bool) -> Option<&'static str> {
-    let lower = part.to_ascii_lowercase();
-    let device = lower.split('.').next().unwrap_or("");
-    let port = device.strip_prefix("com").or(device.strip_prefix("lpt"));
-    Some(match part {
-        "" => "is empty",
-        _ if part.starts_with('.') => "begins with a dot",
-        _ if part.ends_with([' ', '.']) => "ends with a space or a dot",
-        _ if part.contains(['\\', ':', '*', '?', '"', '<', '>', '|']) => r#"has one of \ : * ? " < > |"#,
-        _ if top && matches!(&*lower, "src" | "target" | "build" | "keys" | "assets") => {
-            "is no folder for assets at the top of a mod"
-        }
-        _ if matches!(device, "con" | "prn" | "aux" | "nul")
-            || matches!(port.map(str::as_bytes), Some([b'1'..=b'9'])) =>
-        {
-            "is a name that Windows keeps for devices"
-        }
-        _ => return None,
-    })
+    let is_kept = |lower: String| matches!(&*lower, "src" | "target" | "build" | "keys" | "assets");
+    if top && is_kept(part.to_ascii_lowercase()) {
+        return Some("is no folder for assets at the top of a mod");
+    }
+    portable::unfit(part)
 }
 
 fn visible(path: &str) -> Result<()> {
@@ -288,17 +286,6 @@ fn read_pack(bytes: Vec<u8>, allowance: &mut usize) -> Result<Assets> {
     Ok(Assets::new(Path::new(""), Store::new(manifest, Place::Mod(bytes, ranges))))
 }
 
-/// Whether a reader cannot see this character, or it changes how those around it are shown: control characters, marks
-/// without a width or for the direction, and letters that are drawn as nothing.
-pub fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(c,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}'..='\u{1160}' | '\u{17b4}'..='\u{17b5}'
-            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-            | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-            | '\u{fff0}'..='\u{fffb}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
-}
-
 /// Words of a stranger without their [`hidden`] characters, for a page or a fault. Lines stay lines.
 pub fn shown(text: &str) -> String {
     text.chars().filter(|c| *c == '\n' || !hidden(*c)).collect()
@@ -313,7 +300,7 @@ fn validate_path(path: &str, kind: Kind) -> Result<()> {
     }
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
     let allowed = match kind {
-        Kind::Text => matches!(ext, "toml" | "json" | "tmj" | "tsj" | "csv" | "txt"),
+        Kind::Text => matches!(ext, "toml" | "json" | "tmj" | "tsj" | "csv" | "txt" | "wgsl"),
         Kind::Model => matches!(ext, "glb" | "gltf"),
         Kind::Numbers => matches!(ext, "npy" | "cube") || path.starts_with("heights/") && ext == "png",
         Kind::Echo => ext == "wav" && path.starts_with("echo/"),
@@ -675,7 +662,7 @@ impl Assets {
             }
             "wav" | "qoa" | "ogg" => crate::sound::mod_size(ext, bytes),
             "glb" | "gltf" => crate::gltf::mod_size(path, bytes, &companion, size),
-            "toml" | "json" | "tmj" | "tsj" | "csv" | "txt" if bytes.len() > TEXT => {
+            "toml" | "json" | "tmj" | "tsj" | "csv" | "txt" | "wgsl" if bytes.len() > TEXT => {
                 Err(bad("a mod text exceeds 16 MiB"))
             }
             _ => Ok(bytes.len()),
@@ -1142,6 +1129,9 @@ mod tests {
             "font.ttf",
             "font.OTF",
             "draw.wgsl",
+            "shaders/a/draw.wgsl",
+            "shaders/draw.WGSL",
+            "Shaders/draw.wgsl",
             "program.wasm",
             "pic.svg",
             "shader.spv",
@@ -1150,7 +1140,9 @@ mod tests {
         ] {
             assert!(read(one(path, Kind::Text, &text)).is_err(), "{path}");
         }
-        for path in ["models/keys/a.txt", "build.txt", "my/src/target/build/a.txt", "command/com10.txt"] {
+        for path in
+            ["shaders/lava.wgsl", "models/keys/a.txt", "build.txt", "my/src/target/build/a.txt", "command/com10.txt"]
+        {
             read(one(path, Kind::Text, &text))?;
         }
         for (path, why) in [

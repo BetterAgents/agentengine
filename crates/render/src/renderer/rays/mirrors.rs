@@ -205,7 +205,13 @@ struct Targets {
 }
 
 impl Targets {
-    fn new(pass: &ScenePass, gpu: &Gpu, tools: &Tools, layout: &BindGroupLayout) -> Result<Self> {
+    fn new(
+        pass: &ScenePass,
+        gpu: &Gpu,
+        tools: &Tools,
+        layout: &BindGroupLayout,
+        nearest: &TextureView,
+    ) -> Result<Self> {
         let samples = pass.quality.samples;
         let image = |name, samples, usage| {
             let size = Extent3d { width: pass.width, height: pass.height, depth_or_array_layers: 1 };
@@ -230,7 +236,7 @@ impl Targets {
                 at(2, &answer),
             ],
         });
-        let polish = pass.polish_group(gpu, layout, &answer)?;
+        let polish = pass.polish_group(gpu, layout, &answer, nearest)?;
         Ok(Self { asked, answer, camera, trace, polish })
     }
 
@@ -278,10 +284,10 @@ impl Mirrors {
         self.light.as_ref().and(self.targets.as_ref()).map(|t| &t.polish)
     }
 
-    fn select(&mut self, pass: &ScenePass, gpu: &Gpu, view: &View, frame: &Frame) -> Result<()> {
+    fn select(&mut self, pass: &ScenePass, gpu: &Gpu, view: &View, frame: &Frame, nearest: &TextureView) -> Result<()> {
         gpu.check()?;
         if self.targets.is_none() {
-            self.targets = Some(Targets::new(pass, gpu, &self.tools, &self.layout)?);
+            self.targets = Some(Targets::new(pass, gpu, &self.tools, &self.layout, nearest)?);
         }
         let around = pass.around();
         let light = gpu.device.create_bind_group(&BindGroupDescriptor {
@@ -318,7 +324,7 @@ impl ScenePass {
             mirrors.light = None;
             let asks = picture.report.draws != 0 && !self.skips("ray mirror") && wanted(&self.batch.environment);
             if asks && self.rays().is_some() {
-                picture.ray_fault = mirrors.select(self, gpu, view, frame).err();
+                picture.ray_fault = mirrors.select(self, gpu, view, frame, &picture.nearest.blocks).err();
             }
         }
         self.polish = Some(picture);

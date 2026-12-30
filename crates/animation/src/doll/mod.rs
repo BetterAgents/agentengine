@@ -1,8 +1,13 @@
 //! Limbs that follow a figure or take over from its clips.
 mod fall;
+mod floor;
 mod guest;
 mod plan;
+mod rise;
 mod tell;
+
+#[doc(hidden)]
+pub use rise::{Fallen, RiseFrame};
 
 use crate::library::Own;
 use crate::machine::Machine;
@@ -85,7 +90,6 @@ pub enum DollPhase {
     Held,
     Falling,
     Lying,
-    Gathering,
     Rising,
 }
 
@@ -105,6 +109,8 @@ pub struct DollPlan {
     /// Pairs of limbs that do not collide.
     pub apart: Vec<(u16, u16)>,
     pub notes: Vec<String>,
+    /// What the ground holds up while the figure stands up again. It is worked out on installation too.
+    pub skin: Skin,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,6 +167,9 @@ impl Library {
             id.word((u64::from(a) << 16) | u64::from(b));
         }
         plan.id = id.finish().max(1);
+        if let Some((rig, hips)) = rig.zip(plan.limbs.first()) {
+            plan.skin = Skin::new(rig, hips.bone);
+        }
         self.dolls.entry(model.into()).or_default().insert(graph.into(), plan);
         self
     }
@@ -205,7 +214,7 @@ pub struct DollStart {
 impl Doll {
     /// The limbs now control the whole figure, including its feet.
     pub fn physical(&self) -> bool {
-        !self.limbs.is_empty() && matches!(self.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering)
+        !self.limbs.is_empty() && matches!(self.phase, DollPhase::Falling | DollPhase::Lying)
     }
 
     /// A replaced graph or a streamed-out body must not move a different bone.
@@ -218,6 +227,11 @@ impl Doll {
                     && world.parent(entity).is_none()
             })
     }
+}
+
+/// Whether the clip that it stands up with has not ended yet.
+pub(crate) fn rises(world: &World, entity: Entity) -> bool {
+    world.get::<Doll>(entity).is_some_and(|doll| doll.phase == DollPhase::Rising)
 }
 
 pub(crate) fn on_ground(world: &World, entity: Entity) -> bool {
@@ -235,15 +249,20 @@ pub(crate) fn apply(machine: &Machine, own: &Own, pose: &mut Pose) {
     let Some(animator) = world.get::<crate::Animator>(entity) else {
         return;
     };
-    if let Some(plan) = own.library.doll_plan(&animator.model, &animator.graph) {
+    if let Some(plan) = own.library.doll_plan(&animator.model, &animator.graph)
+        && plan.id == doll.plan
+    {
         if doll.sampled() {
             guest::apply(&machine.rig.skeleton, own, pose, doll, plan);
-        } else if doll.physical() && doll.intact(world, entity, plan) {
+        } else if !doll.physical() {
+            rise::apply(&machine.rig.skeleton, plan, doll, animator, pose, |alone| machine.body_pose(alone, own));
+        } else if doll.intact(world, entity, plan) {
             fall::apply(&machine.rig.skeleton, own, pose, doll, plan);
         }
     }
 }
 
+pub use floor::Skin;
 pub use plan::MAX_LIMBS;
 pub use tell::overlay_with;
 pub(crate) use tell::{overlay, tell};

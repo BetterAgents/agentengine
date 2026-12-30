@@ -36,6 +36,14 @@ into the layer for red. It takes a sixth of the red light, a twentieth of the gr
 a hundredth of the height. One sees that before something dark. It is a share of the levels that there are anyway and
 takes no time of its own.
 
+## Glow
+
+A shader with `pass=post` can read smaller levels of the picture in `scene_color_texture`, as the `glow` of `Grade` does.
+They take five passes, and one more for `fs_half` with `early=half`. `levels=glow,halo` on the first line names the numbers
+of `Material` that ask for them: while none is above 0, neither is drawn, and what is in there is old. A number can change
+at any time, and the picture with the new one has its levels. Without the word they are drawn for each picture. So a shader
+that reads them for something else names that number too, or leaves out the word. Without a lens nobody reads them.
+
 ## Tables of colors
 
 `lut` of `Grade` is a 3D texture, red along its first side. A game reads it from a `.cube` file, and a wrong line there is

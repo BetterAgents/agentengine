@@ -1074,7 +1074,11 @@ impl Composer {
             let overlay = match name {
                 #[cfg(feature = "physics")]
                 "dolls" => Some(crate::motion::doll_overlay(world, &library)),
-                _ => agentengine_animation::overlay_named(world, &library, name),
+                _ => {
+                    let wishes = crate::matching::wishes(world, &library).into_iter();
+                    let wishes = wishes.map(|(entity, (wish, _))| (entity, wish)).collect();
+                    agentengine_animation::overlay_named(world, &library, &wishes, name)
+                }
             };
             if let Some(overlay) = overlay {
                 overlay.lines.into_iter().for_each(|(from, to, color)| marks.line(from, to, color));
@@ -1243,6 +1247,19 @@ impl Painter {
             self.renderer = Some(renderer(&self.gpu, &self.shaders, quality)?);
         }
         Ok(())
+    }
+
+    /// Another session comes into the window. The renderer knows its programs by name, so it begins anew if the session
+    /// has another surface function with the name of one that is compiled. After a map has loaded it takes no new name
+    /// either.
+    #[cfg(feature = "p2p")]
+    pub fn enter(&mut self, library: &Library) {
+        let Some(known) = &self.functions else { return };
+        let sealed = self.map_shaders.is_some();
+        let is_other = |new: &agentengine_render::Function| known.get(new.name()).map_or(sealed, |old| old != new);
+        if library.functions().all().iter().any(is_other) {
+            (self.renderer, self.map_shaders) = (None, None);
+        }
     }
 
     fn quality(&self, size: [u32; 2], wanted: Option<Smoothing>) -> Quality {

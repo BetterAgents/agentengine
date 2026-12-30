@@ -5,6 +5,7 @@ use crate::launch::{self, Start};
 use crate::out::{Context, LONG};
 use crate::play;
 use crate::problem::{Kind, Problem, Result};
+use crate::shared;
 use crate::step::{self, Step};
 use crate::turn;
 use crate::words::{self, Word};
@@ -14,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// How a script or a recording went.
@@ -375,16 +377,30 @@ pub fn with_input(
     input: Option<String>,
 ) -> Result<(ExitStatus, String, String)> {
     let program = launch::program(built)?;
+    alone(context, &program.path, &built.root, args, what, input, (context.one(LONG), u64::MAX))
+}
+
+/// The same for the file of a program. Its folder is where it starts and where its files go. It may take so long and
+/// print so many bytes.
+pub fn alone(
+    context: &Context,
+    program: &Path,
+    folder: &Path,
+    args: &[impl AsRef<OsStr>],
+    what: &str,
+    input: Option<String>,
+    (time, most): (Duration, u64),
+) -> Result<(ExitStatus, String, String)> {
     // A private comparison can have been cancelled while another launch held the folder.
     context.go_on()?;
-    let mut command = Command::new(&program.path);
-    command.args(args).arg("--root").arg(&built.root).current_dir(&built.root);
+    let mut command = Command::new(program);
+    command.args(args).arg("--root").arg(folder).current_dir(folder);
     let mut child = command
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| Problem::file(&program.path, &e))?;
+        .map_err(|e| Problem::file(program, &e))?;
     // Keep a large script out of the command line, including on Windows. A game that cannot
     // read it can quit early, so neither a stalled reader nor a broken pipe can block our clock.
     if let (Some(input), Some(mut pipe)) = (input, child.stdin.take()) {
@@ -394,31 +410,49 @@ pub fn with_input(
         });
     }
     // A full pipe would stop the game, so somebody has to read all the time.
-    let pipes = [child.stdout.take().map(reader), child.stderr.take().map(reader)];
-    let until = Instant::now() + context.one(LONG);
+    let pipes =
+        [child.stdout.take().map(|pipe| reader(pipe, most)), child.stderr.take().map(|pipe| reader(pipe, most))];
+    let until = Instant::now() + time;
+    let late = || {
+        let cause = format!("the time is over, and {what} still plays");
+        Problem::new(Kind::Late, cause).fix("`--timeout 600` waits longer")
+    };
     let status = loop {
-        if let Some(status) = child.try_wait().map_err(|e| Problem::file(&program.path, &e))? {
+        if let Some(status) = child.try_wait().map_err(|e| Problem::file(program, &e))? {
             break status;
         }
         if Instant::now() > until || context.go_on().is_err() {
             let _ = child.kill();
             let _ = child.wait();
-            let cause = format!("the time is over, and {what} still plays");
-            return Err(Problem::new(Kind::Late, cause).fix("`--timeout 600` waits longer"));
+            return Err(late());
         }
         std::thread::sleep(Duration::from_millis(3));
     };
-    let [out, errors] = pipes.map(|pipe| pipe.and_then(|pipe| pipe.join().ok()).unwrap_or_default());
-    Ok((status, out, errors))
+    // Something that it has started can hold its output open for longer than it lives.
+    let until = until.max(Instant::now() + Duration::from_secs(1));
+    let read = |pipe: Option<Receiver<String>>| match pipe {
+        Some(pipe) => pipe.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| late()),
+        None => Ok(String::new()),
+    };
+    let [out, errors] = pipes;
+    let (out, errors) = (read(out)?, read(errors)?);
+    match shared::unloadable(&errors).filter(|_| !status.success()) {
+        Some(problem) => Err(problem),
+        None => Ok((status, out, errors)),
+    }
 }
 
-fn reader(mut pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<String> {
+fn reader(pipe: impl std::io::Read + Send + 'static, most: u64) -> Receiver<String> {
+    let (send, receive) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        use std::io::Read;
         let mut bytes = Vec::new();
         // What came until then is better than nothing.
-        let _ = pipe.read_to_end(&mut bytes);
-        String::from_utf8_lossy(&bytes).into_owned()
-    })
+        let _ = pipe.take(most).read_to_end(&mut bytes);
+        // Nobody waits for it when it was too late.
+        let _ = send.send(String::from_utf8_lossy(&bytes).into_owned());
+    });
+    receive
 }
 
 #[cfg(test)]
