@@ -65,12 +65,12 @@ impl Bundle {
 
 /// Refuse a program that looks for the engine in a library, see `crates/shared`. Players would not have it.
 fn whole(program: &Path) -> Result<()> {
-    let mut file = std::fs::File::open(program)?;
+    let file = std::fs::File::open(program)?;
     // The head tells its own length after 20 bytes, and names all libraries.
     let mut head = Vec::new();
-    file.by_ref().take(32).read_to_end(&mut head)?;
+    (&file).take(32).read_to_end(&mut head)?;
     let length = head.get(20..24).map_or(0, |size| u32::from_le_bytes(size.try_into().unwrap_or_default()));
-    file.take(length.into()).read_to_end(&mut head)?;
+    (&file).take(length.into()).read_to_end(&mut head)?;
     let name = b"@rpath/libagentengine_shared.dylib";
     if head.windows(name.len()).any(|part| part == name) {
         return Err(Fault::new("the program for players has the engine in a library, and nobody but you has that one")
