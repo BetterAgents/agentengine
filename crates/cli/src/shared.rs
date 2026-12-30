@@ -56,8 +56,8 @@ fn voice(root: &Path) -> PathBuf {
     root.join(".x").join("tool").join("voice")
 }
 
-/// Whether to build this again. A game with a voice stays one file, because `launch` gives it no folder where the library
-/// could lie. Only a whole build tells whether it has one. The next build knows it before.
+/// Whether to build this again. A game with a voice stays one file, because `launch` gives it no folder where the
+/// library could lie. Only a whole build tells whether it has one. The next build knows it before.
 #[cfg(target_os = "macos")]
 pub fn must_be_one_file(programs: &[Built]) -> Result<bool> {
     let mut again = false;
