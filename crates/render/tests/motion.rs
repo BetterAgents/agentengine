@@ -140,7 +140,7 @@ fn glass_that_moves_away_takes_its_past_with_it() -> Result<()> {
 #[test]
 fn alpha_controls_rejection_even_while_the_camera_moves() -> Result<()> {
     for samples in [1, 4] {
-        // Clear glass keeps the motion of the wall behind it. What hides more than half brings its own.
+        // Clear glass keeps the motion of the wall behind it. What hides half or more brings its own.
         for (panes, opacity, expected, reactive) in
             [(1, 0.25, [-2., 4.], 0.125), (4, 0.25, [-2., 4.], 1.), (1, 0.7, [8., 4.], 0.7), (2, 0.7, [8., 4.], 0.7)]
         {

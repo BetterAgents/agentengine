@@ -134,16 +134,27 @@ These choices came from two scenes at 360 to 540 lines, with the mean error of 2
 - **Mip levels.** One finer. On a floor with fine grain it had 3.73, none 4.40, and more changed nothing.
 - **No sharpening.** At half strength the yard rose from 0.97 to 1.20 and shimmered more.
 
-Four samples enlarged in space have 1.37 in the hall and 1.28 in the yard. In a moving view of the
-hall they stay ahead, with 1.37 against 1.97, and FSR takes longer on the card.
+- **Clear glass.** A pane that hides less than half [keeps the motion behind it](Motion.md). Behind one
+  that moved, the error of FSR fell from 5.70 to 4.77. Four samples have 3.00.
+
+Four samples enlarged in space have 1.39 in the hall and 1.30 in the yard. In a moving view of the
+hall they stay ahead, with 1.39 against 1.93, and FSR takes longer on the card.
+
+A bright lamp has a coloured rim, since the pixel on its edge mixes light before the tone curve makes
+the lamp pale. Taking colour from bright light before FSR and giving it back later cured that, but
+wires before a bright sky got worse, from 0.26 to 0.44. No limit tells a lamp from such a sky.
 
 `Method::MetalFx` runs MetalFX on a Mac with macOS 14. Every size of the scene and display compiles for
 almost a second, so load each view that uses it. A size that comes later is only enlarged, as is a view
-whose recording never reached the card. With the same scenes it had 1.53 and 1.34 at rest and 1.89 and 1.65
-in a pan, where four samples have 1.37 and 1.29. It crawls less: with 0.3 pixels for each picture, the 99th
-percentile of the change that 16 samples do not have was 36 on a lattice mast, against 87. Its thin dark
-lines before a bright sky come out too dark, and tinted in motion. A test checks depth, vectors and jitter
-against a known camera, and neither another exposure nor a bounded range of colour cured the loss in a pan.
+whose recording never reached the card. With the same scenes it has 1.49 and 1.11 at rest and 1.88 and 1.44
+in a pan, where four samples have 1.39 and 1.30. It crawls less: with 0.3 pixels for each picture, the 99th
+percentile of the change that 16 samples do not have is 38 on a lattice mast, against 89.
+
+MetalFX sharpens brightness more than colour, also with perfect depth, vectors and jitter. Thin dark lines
+before a bright sky came out too dark, and teal in motion. So `display.wgsl` takes only the share of sky
+and line from MetalFX and their colours from the scene, where all near the sky is much darker. On the mast the
+error in a pan fell from 5.13 to 3.67. At rest it flickers more, with a 99th percentile of 19 instead of 7.
+Other exposures, masks and ranges of colour did not cure it.
 
 ## Earlier smoothing experiments
 

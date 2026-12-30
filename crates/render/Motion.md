@@ -46,7 +46,7 @@ gets a second mask with nothing but the opacity of what blends in.
 The renderer projects stationary points from depth. It repeats the vertex shader
 of each moving surface with the earlier frame and instances, including wind,
 waves and custom vertex helpers. The nearest covered sample supplies depth and
-motion. Particles, glows and glass that hides more than half bring their own motion and
+motion. Particles, glows and glass that hides half or more bring their own motion and
 reject history according to opacity. Clearer glass with `blend=mix` keeps the motion
 behind it, with half the rejection. Where it came or went, all is rejected. Refracting water
 and figures with bones reject at least half.

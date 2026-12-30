@@ -9,18 +9,19 @@ for the whole picture on an Apple M5 Pro, in a hall and in a yard:
 
 | Window | Full size, four samples | `off`, two thirds | `fsr`, two thirds | `metalfx`, two thirds |
 | --- | --- | --- | --- | --- |
-| 1920 by 1080 | 0.76, 0.71 | 0.72, 0.53 | 1.82, 1.78 | 1.84, 1.81 |
-| 2560 by 1440 | 1.04, 1.05 | 0.78, 0.73 | 2.94, 2.92 | 2.96, 3.43 |
+| 1920 by 1080 | 0.91, 0.83 | 0.74, 0.61 | 1.90, 1.80 | 2.21, 2.04 |
+| 2560 by 1440 | 1.28, 1.23 | 0.92, 0.84 | 3.05, 2.94 | 3.56, 3.56 |
 
 A scene that takes far longer for each pixel could gain. Measure yours before you choose.
 
 `off` is the default. It enlarges one picture with four samples per pixel. The others can show more of
 thin posts and fine patterns while the view stands still, and have these faults:
 
-- What moves behind glass smears.
-- Bright lamps can have a coloured rim.
+- Bright lamps can have a coloured rim: orange with `fsr`, yellow with `metalfx`.
+- Glass that hides half or more, and particles, smear what moves behind them. Clearer glass smears little.
 - In leaves, and when a lot moves, they are less exact than `off`, and a thin edge can shimmer.
-- `metalfx` makes thin lines before a bright sky too dark, and tints them in motion.
+- `metalfx` makes thin lines before a bright sky a little too dark, and lets them flicker more than `fsr`
+  while the view stands still.
 
 Set the maximum height of the scene and choose one. At 960 by 540 this draws the world at 640 by 360
 with one sample per pixel. FSR 2 combines successive views before the lens. The interface is drawn once
@@ -56,3 +57,7 @@ let the player choose. Try a moving view on the target card before choosing a li
 `fsr` runs on every system, `metalfx` on a Mac with macOS 14. MetalFX compiles for each size of the
 window, so it works at the size at which a map was loaded. If the card, its memory or the size does not
 allow the method, the window goes back to `off` and one warning says why.
+
+`call drawn` tells the method in use under `upscale`, with the milliseconds of its passes on the card as
+`gpu_ms`. With `metalfx` that number is missing, because macOS draws outside the passes that are timed.
+Compare the time of the whole picture instead.
