@@ -18,14 +18,17 @@ pub use watch::{tell, watched, watching};
 
 /// Run `work` for each item on the pool. Results come back in item order.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    // Also a panic on another thread is told to who watches this one.
+    let slot = watch::begin();
+    let here = || watch::Here::enter(slot.clone());
     #[cfg(feature = "table-scopes")]
     {
         // Enter once per partition, including for work stolen by a nested job.
         let scope = Scope::current();
-        items.par_iter().map_init(|| Scope::enter(scope.as_ref()), |_, item| work(item)).collect()
+        items.par_iter().map_init(|| (here(), Scope::enter(scope.as_ref())), |_, item| work(item)).collect()
     }
     #[cfg(not(feature = "table-scopes"))]
-    items.par_iter().map(work).collect()
+    items.par_iter().map_init(here, |_, item| work(item)).collect()
 }
 
 thread_local! {
