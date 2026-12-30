@@ -74,40 +74,50 @@ fn quoted(all: &[Shared]) -> Vec<String> {
 
 /// Whether both have the same files in the same order. `folder` is where the mods of this player lie.
 pub(super) fn compare(host: &[Shared], own: &[Shared], folder: &Path) -> Result {
-    let mut other = Vec::new();
+    let (mut other, mut wanted, mut replaces) = (Vec::new(), Vec::new(), false);
     for Shared { name, version, digest } in host {
-        match own.iter().find(|one| one.name == *name) {
-            None => other.push(format!("`{name}` {version} is not on here")),
-            Some(one) if one.version != *version => {
-                other.push(format!("`{name}` is {} here and {version} there", one.version));
-            }
-            Some(one) if one.digest != *digest => other.push(format!("`{name}` {version} has other files")),
-            Some(_) => {}
-        }
+        let known = own.iter().find(|one| one.name == *name);
+        other.push(match known {
+            None => format!("`{name}` {version} is not on here"),
+            Some(one) if one.version != *version => format!("`{name}` is {} here and {version} there", one.version),
+            Some(one) if one.digest != *digest => format!("`{name}` {version} has other files"),
+            Some(_) => continue,
+        });
+        wanted.push(format!("`{name}`"));
+        replaces |= known.is_some();
     }
     let only_here = own.iter().filter(|one| !host.iter().any(|there| there.name == one.name));
     other.extend(only_here.map(|one| format!("`{}` {} is on only here", one.name, one.version)));
-    let order_alone = other.is_empty();
-    if order_alone {
-        if host.iter().map(|one| &one.name).eq(own.iter().map(|one| &one.name)) {
-            return Ok(());
-        }
-        let [here, there] = [own, host].map(|list| some(&quoted(list), SHOWN));
-        other.push(format!("the order here is {here} and there {there}"));
+    if other.is_empty() {
+        let mut places = own.iter().zip(host).enumerate();
+        other.push(match places.find(|(_, (here, there))| here.name != there.name) {
+            Some((at, (here, there))) => {
+                format!("the order differs at place {}: `{}` is here and `{}` there", at + 1, here.name, there.name)
+            }
+            None if host.len() == own.len() => return Ok(()),
+            // The host has named one twice.
+            None => return Err(malformed()),
+        });
     }
     let names = some(&host.iter().map(|one| one.name.clone()).collect::<Vec<_>>(), ORDER);
     let fix = if !cfg!(feature = "mods") {
         "this build of the game takes no mods, so join a host without them or use a build that takes them".into()
     } else {
-        let first = if order_alone {
-            String::new()
-        } else {
-            format!(
-                "ask the host for the .mod files that you do not have, put them into {}, \
-                 keep only one copy of each, also beside `assets`, ",
+        let mut first = String::new();
+        if !wanted.is_empty() {
+            let place = if replaces { " in place of your own" } else { "" };
+            // A player has neither a folder of a mod nor `assets`.
+            let copies = if cfg!(feature = "packaged") {
+                ""
+            } else {
+                "remove other copies and folders of them, also beside `assets`, "
+            };
+            let wanted = some(&wanted, ORDER);
+            first = format!(
+                "ask the host for its .mod files of {wanted}, put them into {}{place}, {copies}",
                 folder.display()
-            )
-        };
+            );
+        }
         format!(
             "{first}switch on just these in this order: {names}. Then start the game again and ask for a new invitation"
         )
@@ -183,7 +193,13 @@ mod tests {
              `fox` 2.0.0 has other files, `old` 1.0.0 is on only here"
         );
         if cfg!(feature = "mods") {
-            assert!(fault.fix.contains("also beside `assets`, switch on just these in this order: lamps, dim, fox."));
+            let wanted = "of `lamps`, `dim`, `fox`, put them into home/mods in place of your own, ";
+            assert!(fault.fix.contains(wanted), "{fault}");
+            assert!(fault.fix.contains("switch on just these in this order: lamps, dim, fox."), "{fault}");
+            // Whoever lacks them has nothing to replace, and whoever has too many needs none.
+            let fix = |own: &[Shared]| compare(&host[..1], own, folder).unwrap_err().fix;
+            assert!(fix(&[]).contains("of `lamps`, put them into home/mods, "));
+            assert!(fix(&[host[0].clone(), host[1].clone()]).starts_with("switch on just these"));
         } else {
             assert!(fault.fix.contains("takes no mods"));
         }
@@ -198,9 +214,12 @@ mod tests {
         let folder = Path::new("mods");
         let [a, b] = [one("a", "1.0.0", 1), one("b", "1.0.0", 2)];
         compare(&[a.clone(), b.clone()], &[a.clone(), b.clone()], folder).unwrap();
-        let fault = compare(&[a.clone(), b.clone()], &[b, a.clone()], folder).unwrap_err();
-        assert!(fault.cause.ends_with("the order here is `b`, `a` and there `a`, `b`"), "{fault}");
-        assert!(!fault.fix.contains("ask the host for the .mod"), "{fault}");
+        let first: Vec<_> = (0..7).map(|n| one(&format!("m{n}"), "1.0.0", 3)).collect();
+        let [host, own] = [[&a, &b], [&b, &a]].map(|last| [&first[..], &last.map(Clone::clone)].concat());
+        let fault = compare(&host, &own, folder).unwrap_err();
+        assert!(fault.cause.ends_with("the order differs at place 8: `b` is here and `a` there"), "{fault}");
+        assert!(!fault.fix.contains("ask the host for its .mod"), "{fault}");
+        assert!(compare(&[a.clone(), a.clone()], std::slice::from_ref(&a), folder).is_err());
         assert_eq!(for_host(&[]).unwrap(), None);
         assert_eq!(for_host(&[a]).unwrap().unwrap(), "Guests need the same files of `a`.");
     }

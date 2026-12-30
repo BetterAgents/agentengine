@@ -28,8 +28,8 @@ impl Digest {
 
 pub(super) struct Setup {
     pub plain: Base,
-    /// The same with the mods of whoever opens the room, if any are on.
-    pub modded: Option<Base>,
+    /// The same with the mods of whoever opens the room, if any are on, or why they cannot be used here.
+    pub modded: Option<Result<Base>>,
     /// Of the plain game. The mods are compared by themselves.
     pub content: [u8; 32],
 }
@@ -40,8 +40,12 @@ pub(super) fn open<G: Multiplayer>(folder: &Path) -> Result<Setup> {
     // The tables of the game that opens the room can be those of its mods.
     #[cfg(feature = "mods")]
     let _plain = agentengine_core::table::Scope::enter(None);
-    // After a failure the next room still has the mods.
-    prepare::<G>(folder, last.as_ref()).inspect_err(|_| last.iter().for_each(Base::keep))
+    let setup = prepare::<G>(folder, last.as_ref());
+    if !matches!(&setup, Ok(Setup { modded: Some(Ok(_)), .. })) {
+        // After a failure the next room still has the mods.
+        last.iter().for_each(Base::keep);
+    }
+    setup
 }
 
 fn prepare<G: Multiplayer>(folder: &Path, _last: Option<&Base>) -> Result<Setup> {
@@ -51,18 +55,16 @@ fn prepare<G: Multiplayer>(folder: &Path, _last: Option<&Base>) -> Result<Setup>
     let library = || Library::from_origin(folder.to_owned(), Origin::Cooked(assets.clone()));
     let plain = checked(Base::from_library::<G>(folder, library())?)?;
     #[cfg(feature = "mods")]
-    let modded = _last
-        .and_then(|last| last.layers.as_ref())
-        .map(|on| crate::session::Session::<G>::layered(folder, library(), on.again()?, &_settings.tables))
-        .transpose()?
-        .map(checked)
-        .transpose()?;
+    let modded = _last.and_then(|last| last.layers.as_ref()).map(|on| {
+        let base = crate::session::Session::<G>::layered(folder, library(), on.again()?, &_settings.tables)?;
+        // The mods were put over tables that were read once more.
+        if !cfg!(feature = "packaged") && read()?.1 != content {
+            return Err(Fault::new("a table changed while the room was opened").fix("open the room again"));
+        }
+        checked(base)
+    });
     #[cfg(not(feature = "mods"))]
     let modded = None;
-    // The mods were put over tables that were read once more.
-    if modded.is_some() && !cfg!(feature = "packaged") && read()?.1 != content {
-        return Err(Fault::new("a table changed while the room was opened").fix("open the room again"));
-    }
     Ok(Setup { plain, modded, content })
 }
 
@@ -103,23 +105,23 @@ pub(super) fn mods(_base: &Base) -> Vec<Shared> {
 /// What a guest can show. Only the first state says whether the host plays with mods.
 pub(super) struct Own {
     pub plain: Base,
-    pub modded: Option<Base>,
+    pub modded: Option<Result<Base>>,
     /// Where the mods of this player lie.
     pub folder: PathBuf,
 }
 impl Own {
     /// The base for a host with these mods, and a word if the own ones stay outside.
     pub fn pick(&self, host: &[Shared]) -> Result<(&Base, Option<Fault>)> {
-        let own = self.modded.as_ref().map_or_else(Vec::new, mods);
         if host.is_empty() {
-            let outside = (!own.is_empty()).then(|| {
+            let outside = self.modded.is_some().then(|| {
                 Fault::new("warning: the host plays without mods, so those that are on here stay outside")
                     .fix("leave the room to play with them")
             });
             return Ok((&self.plain, outside));
         }
-        same_mods::compare(host, &own, &self.folder)?;
-        Ok((self.modded.as_ref().unwrap_or(&self.plain), None))
+        let modded = self.modded.as_ref().map(Result::as_ref).transpose().map_err(Clone::clone)?;
+        same_mods::compare(host, &modded.map_or_else(Vec::new, mods), &self.folder)?;
+        Ok((modded.unwrap_or(&self.plain), None))
     }
 }
 

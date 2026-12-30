@@ -324,7 +324,7 @@ impl<G: Multiplayer> Room<G> {
         // Both sides describe the messages with the tables of the plain game.
         #[cfg(feature = "mods")]
         let _plain = agentengine_core::table::Scope::enter(None);
-        let base = modded.unwrap_or(plain);
+        let base = modded.transpose()?.unwrap_or(plain);
         let settings = identity::settings::<G>(&base);
         let note = same_mods::for_host(&identity::mods(&base))?;
         // Without the player nothing in the room can change what they have chosen.

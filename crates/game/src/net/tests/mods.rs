@@ -10,7 +10,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tempfile::tempdir;
+use tempfile::{TempDir, tempdir};
 
 static PACE: Table<BTreeMap<String, i32>> = Table::new("pace.toml", "step = 1");
 thread_local! { static REPLICAS: Cell<u32> = const { Cell::new(0) }; }
@@ -54,6 +54,9 @@ impl Game for Yard {
     fn settings(settings: &mut crate::Settings) {
         settings.tables.push(&PACE);
         settings.mods.files = true;
+        settings.mods.version = if pace() == 1 { "1.0.0" } else { "2.0.0" };
+        settings.voice.range = pace() as f32;
+        settings.size = [640, 480 + pace().unsigned_abs()];
     }
     fn types(types: &mut Types) {
         if let Some(file) = EDIT.take() {
@@ -91,6 +94,7 @@ impl Multiplayer for Yard {
     type Input = Push;
     type View = i32;
     fn network(plan: &mut Plan<Self>) {
+        assert_eq!(pace(), 1, "both sides describe it with the tables of the game");
         plan.entity::<Pawn>().sample::<Transform>();
         plan.predict::<Pawn, Cart>(roll, pose);
     }
@@ -127,10 +131,11 @@ type Files<'a> = &'a [(&'a str, &'a str)];
 const QUICK: Files = &[("pace.add.toml", "step = 3")];
 const OTHER: Files = &[("pace.add.toml", "step = 5")];
 
+/// The files can have another `mod.toml`.
 fn make(folder: &Path, version: &str, files: Files) -> Result {
     let name = folder.file_name().unwrap().display();
     let about = format!("name = '{name}'\nversion = '{version}'\ngame = 'yard'");
-    for (path, text) in files.iter().copied().chain([("mod.toml", about.as_str())]) {
+    for (path, text) in [("mod.toml", about.as_str())].into_iter().chain(files.iter().copied()) {
         let file = folder.join(path);
         fs::create_dir_all(file.parent().unwrap())?;
         fs::write(file, text)?;
@@ -191,8 +196,12 @@ fn both_sides_predict_with_the_table_of_the_same_mod() -> Result {
 
 /// What a guest hears whose player has these on. No state of the room is opened for it.
 fn refused(host: &mut Room<Yard>, there: &Path, names: &[&str]) -> Result<Fault> {
-    let pass = ticket(host)?;
     let _menu = menu(there, &files(names))?;
+    turned_away(host, there)
+}
+/// The same for the game that was opened last.
+fn turned_away(host: &mut Room<Yard>, there: &Path) -> Result<Fault> {
+    let pass = ticket(host)?;
     let mut join = Room::<Yard>::join_in(there, None, Route::local(), &pass)?;
     let before = REPLICAS.get();
     let fault = wait(|| {
@@ -213,7 +222,7 @@ fn a_guest_with_other_mods_hears_the_difference_and_opens_no_state() -> Result {
         ("1.1.0", QUICK, &["quick", "tint"], "`quick` is 1.1.0 here and 1.0.0 there"),
         ("1.0.0", OTHER, &["quick", "tint"], "`quick` 1.0.0 has other files"),
         ("1.0.0", QUICK, &["quick", "tint", "old"], "`old` 1.0.0 is on only here"),
-        ("1.0.0", QUICK, &["tint", "quick"], "the order here is `tint`, `quick` and there `quick`, `tint`"),
+        ("1.0.0", QUICK, &["tint", "quick"], "the order differs at place 1: `tint` is here and `quick` there"),
     ] {
         let there = tempdir()?;
         install(there.path(), "quick", version, own)?;
@@ -224,7 +233,7 @@ fn a_guest_with_other_mods_hears_the_difference_and_opens_no_state() -> Result {
         assert_eq!(fault.cause, format!("the host plays with other mods: {words}"));
         assert!(fault.fix.contains("in this order: quick, tint. Then start the game again"), "{fault}");
         let place = there.path().join("mods").display().to_string();
-        assert_eq!(fault.fix.contains(&place), !words.contains("order"), "{fault}");
+        assert_eq!(fault.fix.contains(&place), !words.contains("order") && !words.contains("only"), "{fault}");
     }
     Ok(())
 }
@@ -340,13 +349,13 @@ fn a_guest_cannot_choose_the_mods_of_the_host() -> Result {
 
     let file = Selection::path(player.path(), Yard::NAME);
     let before = fs::read(&file)?;
-    guest.key("a", true)?;
     wait(|| {
+        guest.key("a", guest.tick().0 % 2 == 0)?;
         guest.step()?;
         host.step()?;
-        Ok((host.game().chosen > 0).then_some(()))
+        Ok((host.game().chosen > 2).then_some(()))
     })?;
-    assert!(log(&host).contains("an open room keeps its mods"), "{}", log(&host));
+    assert_eq!(log(&host).matches("an open room keeps its mods").count(), 1, "{}", log(&host));
     assert!(host.host.session.mods.borrow_mut().list()[0].on);
 
     // The recording of the room plays in a solo game with the same mods, and chooses nothing there.
@@ -374,5 +383,151 @@ fn a_table_that_changes_while_a_room_opens_stops_that_room_alone() -> Result {
     let fault = open().err().unwrap();
     assert!(fault.cause.contains("a table changed"), "{fault}");
     assert_eq!(open()?.host.session.base().mod_names(), ["quick"]);
+    Ok(())
+}
+
+#[test]
+fn a_mod_that_no_longer_fits_stops_only_a_room_with_mods() -> Result {
+    const FLAT: &str = "fn surface(at: Point) -> Look { return plain(at); }";
+    let [here, there] = [tempdir()?, tempdir()?];
+    for home in [&here, &there] {
+        fs::create_dir(home.path().join("shaders"))?;
+        fs::write(home.path().join("shaders/lava.wgsl"), FLAT)?;
+        install(home.path(), "flat", "1.0.0", &[("shaders/lava.wgsl", FLAT)])?;
+    }
+    let [mut plain, mut modded] = [host(here.path(), &[])?, host(here.path(), &files(&["flat"]))?];
+    let _menu = menu(there.path(), &files(&["flat"]))?;
+    // The function of the mod lacks this number.
+    fs::write(there.path().join("shaders/lava.wgsl"), format!("//! numbers heat=1\n{FLAT}"))?;
+    let guest = pair(&mut plain, there.path())?;
+    assert!(guest.host.session.base().mod_names().is_empty());
+    assert!(log(&guest).contains("stay outside"), "{}", log(&guest));
+    let fault = turned_away(&mut modded, there.path())?;
+    assert!(fault.cause.contains("the number `heat`"), "{fault}");
+    let open = || Room::<Yard>::host_in(there.path(), 7, None, Route::local(), true);
+    let fault = open().err().unwrap();
+    assert!(fault.cause.contains("the number `heat`"), "{fault}");
+    fs::write(there.path().join("shaders/lava.wgsl"), FLAT)?;
+    assert_eq!(open()?.host.session.base().mod_names(), ["flat"]);
+    Ok(())
+}
+
+#[test]
+fn a_table_of_a_mod_changes_neither_the_voice_nor_the_mods_of_a_room() -> Result {
+    let [here, there] = [tempdir()?, tempdir()?];
+    for home in [&here, &there] {
+        install(home.path(), "quick", "1.0.0", QUICK)?;
+    }
+    let mut host = host(here.path(), &files(&["quick"]))?;
+    let _menu = menu(there.path(), &files(&["quick"]))?;
+    let guest = pair(&mut host, there.path())?;
+    for room in [&host, &guest] {
+        let settings = &room.host.session.settings;
+        assert_eq!((settings.voice.range, settings.mods.version, settings.size[1]), (1., "1.0.0", 483));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_room_without_mods_does_not_end_the_trial_of_a_game_with_them() -> Result {
+    let [here, there, player] = [tempdir()?, tempdir()?, tempdir()?];
+    install(there.path(), "quick", "1.0.0", QUICK)?;
+    Selection { active: files(&["quick"]) }.save(player.path(), Yard::NAME)?;
+    let mut host = host(here.path(), &[])?;
+    let known = crate::player::Player::open(player.path().join("player.json"));
+    let mut window = Host::new(Session::<Yard>::begin(1, None, there.path().to_owned(), known)?);
+    let Room { host: room, connection: _connection } = pair(&mut host, there.path())?;
+    let before = window.exchange(room);
+    assert!(window.session.trial.is_none() && before.session.trial.is_some());
+    window.exchange(before);
+    assert!(window.session.trial.is_some());
+    Ok(())
+}
+
+/// A prefab names both.
+#[derive(Clone, Default, Reflect, Component)]
+#[reflect(default)]
+struct Bird {}
+#[derive(Clone, Default, Reflect, Component)]
+#[reflect(default)]
+struct Song {
+    notes: u32,
+    loud: u32,
+}
+/// All its birds are in mods.
+#[derive(Clone, Reflect)]
+struct Nest {
+    world: World,
+}
+impl Game for Nest {
+    const NAME: &str = "nest";
+    type Command = bool;
+    fn settings(settings: &mut crate::Settings) {
+        settings.mods.files = true;
+    }
+    fn types(types: &mut Types) {
+        types.add::<Bird>().add::<Song>();
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { world: start.world() })
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+    fn step(&mut self, step: &mut Step<bool>) {
+        if step.tick.0 == 1 {
+            step.spawn(&mut self.world, "bird", "", Vec3::ZERO);
+        }
+    }
+}
+impl Multiplayer for Nest {
+    type Input = bool;
+    type View = ();
+    fn network(plan: &mut Plan<Self>) {
+        plan.prefab::<Bird>("bird").sample::<Transform>();
+    }
+    fn input(&self, _: PeerId, _: &Controls) -> bool {
+        false
+    }
+    fn command(_: PeerId, input: bool) -> bool {
+        input
+    }
+    fn view_for(&self, _: PeerId) {}
+    fn apply(&mut self, _: PeerId, _: ()) -> Result {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_guest_shows_a_prefab_that_only_the_mods_have() -> Result {
+    let homes = [tempdir()?, tempdir()?];
+    let [birds, choir] = [("birds", ""), ("choir", "after = ['birds']")]
+        .map(|(name, after)| format!("name = '{name}'\nversion = '1.0.0'\ngame = 'nest'\n{after}"));
+    let bird = "spawned = true\nbird = {}\ntransform = {}\nsong.notes = 2";
+    for home in &homes {
+        install(home.path(), "birds", "1.0.0", &[("mod.toml", birds.as_str()), ("prefabs/bird.toml", bird)])?;
+        let louder = [("mod.toml", choir.as_str()), ("prefabs/bird.add.toml", "song.loud = 5")];
+        install(home.path(), "choir", "1.0.0", &louder)?;
+    }
+    let [here, there] = homes.each_ref().map(TempDir::path);
+    let menu = |home: &Path, names: &[&str]| {
+        crate::Play::<Nest>::with_mods(home, 1, None, &Selection { active: files(names) })
+    };
+    // `after` gives both the same order.
+    let _host = menu(here, &["choir", "birds"])?;
+    let mut host = Room::<Nest>::host_in(here, 7, None, Route::local(), true)?;
+    let _guest = menu(there, &["birds", "choir"])?;
+    let mut guest = pair(&mut host, there)?;
+    assert_eq!(guest.host.session.base().mod_names(), ["birds", "choir"]);
+    let song = wait(|| {
+        host.step()?;
+        guest.step()?;
+        Ok(guest.game().world.all::<Song>().next().map(|(_, song)| (song.notes, song.loud)))
+    })?;
+    // No song is sent, so the guest has it from its own files.
+    assert_eq!(song, (2, 5));
     Ok(())
 }

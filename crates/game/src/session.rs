@@ -1433,8 +1433,11 @@ impl Session<dyn AnyGame> {
                 Ask::Mods(_) if self.script.is_some() || self.played => Ok(()),
                 // A room does not know its player, so it could keep nothing. A guest may have sent it, too.
                 #[cfg(feature = "mods")]
-                Ask::Mods(_) if !can_load => Err(Fault::new("an open room keeps its mods")
-                    .fix("leave the room, choose them in a solo game, and start the game again")),
+                Ask::Mods(_) if !can_load => {
+                    let fix = "leave the room, choose them in a solo game, and start the game again";
+                    self.once(&Fault::new("an open room keeps its mods").fix(fix));
+                    Ok(())
+                }
                 #[cfg(feature = "mods")]
                 Ask::Mods(names) => self.mods.borrow_mut().choose(&names),
                 Ask::Load { .. } if !can_load => Err(Fault::new("a network game cannot load another state")

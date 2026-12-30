@@ -203,7 +203,10 @@ fn a_room_after_a_room_still_has_the_mods_of_the_menu() -> Result {
     let trials = homes.each_ref().map(|home| Selection::path(home.path(), "line").with_extension("trial"));
     assert!(trials.iter().all(|file| file.exists()));
     let mut clip = Memory::default();
+    // The last game on this thread has no mods, and each window still has its own.
+    let plain = || Session::<Line>::new(1, None, folder.path().to_owned());
     for _ in 0..2 {
+        let _other = plain()?;
         a.go(Action::Host, &mut clip)?;
         assert_eq!(a.info().stage, Stage::Hosting, "{:?}", a.info());
         assert_eq!(a.host.session.base().mod_names(), ["loud"]);
@@ -215,6 +218,7 @@ fn a_room_after_a_room_still_has_the_mods_of_the_menu() -> Result {
             Ok(a.info().can_invite.then_some(()))
         })?;
         a.go(Action::Copy, &mut clip)?;
+        let _other = plain()?;
         b.go(Action::Join, &mut clip)?;
         wait(|| {
             a.tick(&mut clip)?;
