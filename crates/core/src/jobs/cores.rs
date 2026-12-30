@@ -12,12 +12,19 @@ pub(super) fn team() -> usize {
 /// The other work of a frame wants cores too, also on a computer with many.
 const MOST: usize = 8;
 
+/// A third of the fast cores stays free for the sound, the drawing and other programs. A step waits for the last of its
+/// threads, so one that finds no core free costs more than it does. Measured with 1,000 boxes on six fast cores: beside
+/// two busy threads four took 0.41 ms and six 0.59 ms, and alone 0.41 ms and 0.35 ms.
+fn part(fast: usize) -> usize {
+    fast - fast / 3
+}
+
 fn size(fast: Option<usize>, available: usize, asked: Option<&str>) -> usize {
     // Without an answer from the system suppose that two threads share each core, as on most desktop processors.
     let fast = fast.filter(|&n| n > 0).unwrap_or(available / 2);
     // 0 leaves the choice to the program, as in Rayon.
     let asked = asked.and_then(|text| text.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(MOST);
-    fast.min(available).min(asked).clamp(1, MOST)
+    part(fast).min(available).min(asked).clamp(1, MOST)
 }
 
 #[cfg(target_os = "macos")]
@@ -128,16 +135,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_team_has_the_fast_cores_and_no_more_than_the_program_may_use() {
+    fn a_team_leaves_fast_cores_free_and_has_no_more_than_the_program_may_use() {
         for (fast, available, asked, threads) in [
-            (Some(6), 18, None, 6),
+            (Some(6), 18, None, 4),
+            (Some(8), 8, None, 6),
             (Some(16), 32, None, 8),
+            (Some(2), 4, None, 2),
             (Some(8), 2, None, 2),
             (Some(8), 16, Some("1"), 1),
-            (Some(4), 8, Some("32"), 4),
-            (Some(4), 8, Some("0"), 4),
-            (Some(4), 8, Some("many"), 4),
-            (None, 12, None, 6),
+            (Some(4), 8, Some("2"), 2),
+            (Some(4), 8, Some("32"), 3),
+            (Some(4), 8, Some("0"), 3),
+            (Some(4), 8, Some("many"), 3),
+            (None, 12, None, 4),
             (None, 1, None, 1),
             (Some(0), 4, None, 2),
         ] {

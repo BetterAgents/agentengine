@@ -75,9 +75,12 @@ fn team() -> &'static Team {
 }
 
 /// Run `work` on the threads of the program for large steps, or [`alone`] when somebody else has them. Whatever it
-/// does with Rayon is shared out between them. They start with the first call: as many as there are fast cores, at
-/// most 8 and at most `RAYON_NUM_THREADS`. A panic comes back to the caller, and the next call gets the threads again. Only
-/// one in Rapier's solver does not, see [`never_returns`].
+/// does with Rayon is shared out between them. They start with the first call: two thirds as many as there are
+/// fast cores, at most 8 and at most `RAYON_NUM_THREADS`. A panic comes back to the caller, and the next call gets the
+/// threads again. Only one in Rapier's solver does not, see [`never_returns`].
+///
+/// If other programs keep every core busy, the work can take much longer than on one thread. Rayon and Rapier give
+/// their core away while they wait, and get it back some milliseconds later.
 pub fn together<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     if BY_ONE.get() { alone(work) } else { team().together(work) }
 }

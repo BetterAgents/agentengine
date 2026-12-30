@@ -159,7 +159,7 @@ impl State {
     /// Whether the next step is sooner done by several threads. The work is in what the moving bodies touch and what
     /// joints hold them, and little is in the bodies themselves. What sleeps does not count, however much it is.
     ///
-    /// The numbers are measured with six threads. Several are faster from some 350 boxes in a heap on, from 100 limbs
+    /// The numbers are measured with six threads, and four are as good with so little to do. Several are faster from some 350 boxes in a heap on, from 100 limbs
     /// of figures and from 2,000 balls that touch nothing.
     fn is_large(&self) -> bool {
         const LEAST: usize = 80;
