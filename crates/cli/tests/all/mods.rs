@@ -201,13 +201,15 @@ fn check_tells_what_the_game_found_and_what_is_next() {
     let project = game();
     install(&project, "dim");
     let good = json!({"mod": "dim", "good": true, "scene": "main", "ticks": 600, "faults": [], "notes": [],
-        "files": [{"file": "prefabs/fly.toml", "how": "replaces the one of the game"}]});
+        "files": [{"file": "prefabs/fly.toml", "how": "replaces the one of the game"},
+            {"file": "scenes/main.add.toml", "how": "adds to it", "new": "`plyer` (did you mean `player`?)"}]});
     answer(&project, good.clone());
     let said = project.good(&["mod", "check", "dim"]);
     says(
         &said,
         &["played with dim for 600 ticks in the scene `main`", "prefabs/fly.toml replaces the one of the game"],
     );
+    says(&said, &["\n  new in it: `plyer` (did you mean `player`?)\n"]);
     says(&said, &["next: switch dim on in the game to see it, or: agentengine mod pack dim"]);
     assert_eq!(asked(&project), json!({"do": "check", "name": "dim", "ticks": 600, "scene": null}));
     project.good(&["mod", "check", "dim", "--ticks", "90", "--scene", "hall"]);
@@ -341,7 +343,8 @@ fn a_mod_goes_all_the_way_to_a_player() {
         game.edit(state, before, &format!("{line}\n{before}"));
     }
     let page = of_the_guide("/// A switch for each mod.", "```");
-    game.write(state, &format!("{}\n{page}{SEEN}", read(&game, state)));
+    let tests = "#[cfg(test)]\nmod tests {";
+    game.edit(state, tests, &format!("{page}{SEEN}\n{tests}"));
     game.edit(state, "        self.fall(step);", "        seen(&self.world);\n        self.fall(step);");
     game.edit("src/main.rs", "fn main() {", "fn main() {\n    if state::choose() {\n        return;\n    }");
 
@@ -350,18 +353,40 @@ fn a_mod_goes_all_the_way_to_a_player() {
     is_told("`mods/glow/prefabs/coin.add.toml`");
     fs::create_dir(game.root.join("mods/glow/prefabs")).unwrap();
     game.write("mods/glow/prefabs/coin.add.toml", &of_the_guide("shape2.form.circle.radius", "```"));
+    let scene = "mods/glow/scenes/main.add.toml";
+    game.write(scene, &format!("{}\n{}", read(&game, scene), of_the_guide("[entities.moon]", "```")));
     let said = good("mod check glow");
     says(&said, &["played with glow for 600 ticks in the scene `main`", "prefabs/coin.add.toml adds to the one of"]);
-    says(&said, &["scenes/main.add.toml adds to the one of the game", "agentengine mod pack glow"]);
+    says(
+        &said,
+        &["scenes/main.add.toml adds to the one of the game\n  new in it: `moon`\n", "agentengine mod pack glow"],
+    );
     let script = "send menu true; step 1; act menu/glow click; step 1; ui";
     let page = game.good(&["run", script]);
     says(&page, &["toggle \"glow\" = true"]);
     assert!(!page.contains("problem: "), "{page}");
+    // As the guide does it without a window.
+    let runs = of_the_guide("agentengine run --player", "```");
+    let runs: Vec<_> = runs.lines().map(|line| line.split_once(" \"").unwrap()).collect();
+    let run = |(words, script): (&str, &str)| {
+        let words = words.split(' ').skip(1).chain([script.trim_end_matches('"')]);
+        game.good(&words.collect::<Vec<_>>())
+    };
+    run(runs[0]);
+    let said = run(runs[1]);
+    assert!(!said.contains("without mods"), "{said}");
+    says(&said, &[".png"]);
+    // The next start finds one that has not played for a second yet, and says what that means.
+    let without = "the game runs without mods: the last start with the mods `glow` did not last a second";
+    for is_without in [false, true, false] {
+        let said = run((runs[1].0, "step 1"));
+        assert_eq!(said.contains(without), is_without, "{said}");
+    }
     let said = good("mod pack glow");
     let install = home.join("mods");
     says(&said, &["packed glow 0.1.0 into .x/mods/glow.mod", "puts it into", &install.to_string_lossy()]);
     let pack = fs::read(game.root.join(".x/mods/glow.mod")).unwrap();
-    says(&good("mod list"), &["off glow 0.1.0", "none is on"]);
+    says(&good("mod list"), &["1. glow 0.1.0", "new in it: `moon`"]);
 
     // The game as players get it.
     is_told("cargo run -- --export dist");

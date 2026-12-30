@@ -333,6 +333,67 @@ fn list_tells_the_order_and_who_wins() -> Result<()> {
 }
 
 #[test]
+fn a_new_entity_is_named_and_so_is_a_name_with_a_mistake() -> Result<()> {
+    let (root, home) = (tempdir()?, tempdir()?);
+    let root = root.path();
+    stock(root);
+    let main = "include = ['base', 'more/*']\nentities.player.ink.amount = 1\nentities.coin-6.ink.amount = 1";
+    write(root, "assets/scenes/main.toml", main);
+    write(root, "assets/scenes/base.toml", "entities.floor.ink.amount = 1");
+    write(root, "assets/scenes/more/tree.toml", "entities.tree.ink.amount = 1");
+    let folder = install(root, "one", "");
+    let new = |says: &Value| says["files"][0]["new"].as_str().map(str::to_owned);
+    let ink = |names: &[&str]| names.iter().map(|name| format!("entities.{name}.ink.amount = 2\n")).collect::<String>();
+    write(&folder, "scenes/main.add.toml", ink(&["player", "floor", "tree"]));
+    let says = check(root);
+    assert_eq!((new(&says), &says["good"]), (None, &true.into()), "{says}");
+    // Both are legal, and only somebody who reads it knows which one is a mistake.
+    write(&folder, "scenes/main.add.toml", ink(&["moon", "plyer", "coin-7"]));
+    let says = check(root);
+    let named = "`moon`, `plyer` (did you mean `player`?), `coin-7`";
+    assert_eq!((new(&says).as_deref(), &says["good"]), (Some(named), &true.into()), "{says}");
+    selected(&["one"]).save(home.path(), "sample")?;
+    let says = ask(root, Some(home.path()), json!({"do": "list"}))?;
+    assert_eq!(new(&says["mods"][0]).as_deref(), Some(named), "{says}");
+    write(&folder, "scenes/main.add.toml", ink(&["a1", "b1", "c1", "d1", "e1", "f1", "g1"]));
+    assert_eq!(new(&check(root)).as_deref(), Some("`a1`, `b1`, `c1`, `d1`, `e1`, and 2 more"));
+    Ok(())
+}
+
+#[test]
+fn pack_refuses_a_text_that_nobody_can_read_and_leaves_the_good_pack() -> Result<()> {
+    let root = tempdir()?;
+    let root = root.path();
+    let folder = install(root, "one", "");
+    let out = root.join("out");
+    fs::create_dir(&out)?;
+    let file = out.join("one.mod");
+    let pack = || ask(root, None, json!({"do": "pack", "folder": folder, "file": file}));
+    // The game has none of these files, and that is nothing for `pack`.
+    write(&folder, "prefabs/coin.add.toml", "ink.amount = 2");
+    write(&folder, "words.txt", "radius = = 0.5");
+    assert!(pack()?["faults"].is_null());
+    let good = fs::read(&file)?;
+    for (name, text) in [("prefabs/coin.add.toml", "\nradius = = 0.5"), ("prefabs/own.toml", "\n[ink")] {
+        write(&folder, name, text);
+        let says = pack()?;
+        let fault = &says["faults"][0];
+        assert_eq!(fault["place"], format!("{name}:2"), "{says}");
+        assert!(fault["fix"].as_str().unwrap().contains("repair this line"), "{says}");
+        assert!(fs::read(&file)? == good && fs::read_dir(&out)?.count() == 1, "only the good pack lies there");
+        write(&folder, name, "ink.amount = 2");
+    }
+    assert!(pack()?["faults"].is_null() && fs::read(&file)? != good);
+    // A file that cannot be cooked has its place in the same words.
+    stock(root);
+    write(&folder, "sounds/tap.wav", "no sound");
+    assert_eq!(pack()?["faults"][0]["place"], "sounds/tap.wav");
+    let text = check(root)["faults"][0]["text"].as_str().unwrap().to_owned();
+    assert!(text.starts_with("mods/one/sounds/tap.wav: "), "{text}");
+    Ok(())
+}
+
+#[test]
 fn a_wrong_question_says_what_to_ask() {
     #[derive(Clone, Reflect)]
     struct Closed {}

@@ -39,8 +39,8 @@ settings.mods.version = env!("CARGO_PKG_VERSION");
 | in `step`, a line of `match command` | `Command::Mods(names) => step.choose_mods(names),` |
 | in `ui`, below `ui.preferences(..)` in the menu | `mods(ui, send);` |
 
-This function goes to the end of the file. `ui.mods()` lists what is installed, and `step.choose_mods(names)` keeps a
-choice for the next start. The running game goes on as it is.
+This function goes above the tests at the end of the file. `ui.mods()` lists what is installed, and
+`step.choose_mods(names)` keeps a choice for the next start. The running game goes on as it is.
 
 ```rust
 # use agentengine_game::prelude::*;
@@ -135,6 +135,18 @@ shape2.form.circle.radius = 0.5
 A file in the mod has the path that it has below `assets` in the game. With the same name it replaces that file, and
 with `.add` before the ending it changes only what it names. A new file needs somebody who names it, such as a scene.
 
+In `scenes/main.add.toml` a name that the scene does not have makes a new entity, such as this one. `check` names the
+new ones, so that you see a name with a mistake in it.
+
+```toml
+[entities.moon]
+at = [3, 2]
+shape2 = { form = { circle = { radius = 0.4 } }, fill = "#3fd0ff" }
+```
+
+The new game has no sound files, because the engine makes its sounds. `step.sound("coin", at)` plays `sounds/coin.wav`
+if a mod brings that file.
+
 **5. Check it.**
 
 ```sh
@@ -152,6 +164,17 @@ with another scene, `agentengine mod check glow --scene cave` begins there.
 Now the figure has another color and the coins are large. While the game runs, edit a file of the mod: the game checks
 all of its files together and shows the change. If something is wrong it says so and keeps what it had until the repair.
 
+Without a window, these two commands do the same and take a picture. They need the file of a player, because a run
+without one has no mods.
+
+```sh
+agentengine run --player .x/saves/player.profile.json "send menu true; step 1; act menu/glow click; step 1"
+agentengine run --player .x/saves/player.profile.json "step 60; shot"
+```
+
+Let a game with mods play 60 ticks before you start the next one. Otherwise that one thinks that the mods have stopped
+the game, and runs once without them. `run` says so then, and the start after that has them again.
+
 **7. Make the file for players.**
 
 ```sh
@@ -159,7 +182,8 @@ agentengine mod pack glow
 ```
 
 It writes `.x/mods/glow.mod`, names all files in it, and says in which folder of this computer a player of the game puts
-it. The table in [Install and choose](#install-and-choose) has that folder for each system.
+it. The table in [Install and choose](#install-and-choose) has that folder for each system. `pack` refuses a file that
+cannot be read, and leaves the pack that was there. Only `check` tells whether the files fit the game.
 
 **8. Try it as a player.** Make the game for players. It lies in `dist` then.
 

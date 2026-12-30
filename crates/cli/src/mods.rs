@@ -197,9 +197,11 @@ fn notes(says: &Value, folder: &str, lines: &mut Vec<String>) {
     }
 }
 
-/// What a file of a mod does.
-fn changed(one: &Value) -> String {
-    format!("{} {}", text(&one["file"]), text(&one["how"]))
+/// What a file of a mod does, and which entities it makes.
+fn changed(one: &Value, before: &str) -> Vec<String> {
+    let mut lines = vec![format!("{before}{} {}", text(&one["file"]), text(&one["how"]))];
+    lines.extend(one["new"].as_str().map(|new| format!("{before}  new in it: {}", plain(new))));
+    lines
 }
 
 fn new(context: &mut Context, args: &mut Args) -> Result<()> {
@@ -279,7 +281,7 @@ fn list(context: &mut Context, args: &mut Args) -> Result<()> {
         if one["fault"].is_string() {
             lines.push(format!("   fault: {}", text(&one["fault"])));
         }
-        lines.extend(all(one, "files").map(|file| format!("   {}", changed(file))));
+        lines.extend(all(one, "files").flat_map(|file| changed(file, "   ")));
     }
     if lines.is_empty() {
         lines.push("there are no mods here. `agentengine mod new NAME` begins one".into());
@@ -327,7 +329,7 @@ fn check(context: &mut Context, args: &mut Args) -> Result<()> {
             lines.push(format!("{word}{tick}: {}", text(&one["text"])));
         }
     }
-    lines.extend(all(&says, "files").map(changed));
+    lines.extend(all(&says, "files").flat_map(|file| changed(file, "")));
     for one in all(&says, "unsure") {
         lines.push(format!("not known: {}", text(&one["cause"])));
         lines.push(format!("  fix: {}", text(&one["fix"])));

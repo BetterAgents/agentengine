@@ -1,9 +1,10 @@
 //! AMOD1, then two little-endian u32 lengths, then mod.toml and an ACP1 file layer.
 //! Discovery reads the declaration alone. Only selection opens the complete file layer.
 use super::{Identity, Manifest, bad, named};
-use agentengine_assets::{Assets, Font, Kind};
+use agentengine_assets::{Assets, Font, Kind, Text};
 use agentengine_core::{Fault, Result, portable::mod_name};
 use agentengine_render::Function;
+use agentengine_scene::{Overlay, target};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -281,6 +282,18 @@ fn validated(manifest: Manifest, bytes: Vec<u8>, other: usize) -> Result<Opened>
     })
 }
 
+/// Whether each text can be read at all, by what reads it when the game starts. What is in it depends on the game.
+fn readable(assets: &Assets) -> Result<()> {
+    for path in assets.list(Kind::Text, "") {
+        // Without the file that it changes only the text itself is looked at.
+        let whole = target(&path);
+        let text = assets.get::<Text>(&path)?;
+        let read = Overlay::new(&whole, None).put_bounded("", &whole, &text.0, &mut LIMIT.clone());
+        read.map_err(|fault| Fault { file: path, ..fault })?;
+    }
+    Ok(())
+}
+
 /// Cook a mod folder into an installed pack at the explicit output path. Keep the destination
 /// outside both discovery roots while developing, to avoid installing a name twice.
 pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
@@ -299,6 +312,7 @@ pub fn pack(folder: &Path, destination: &Path) -> Result<Identity> {
     bytes.extend_from_slice(&files);
     let other = total - files.len();
     let opened = validated(manifest, files, other)?;
+    readable(&opened.assets)?;
     publish(destination, &bytes)?;
     Ok(opened.identity)
 }

@@ -60,8 +60,10 @@ fn bad(cause: impl Into<String>) -> Fault {
 fn named(mut fault: Fault, path: &Path) -> Fault {
     if fault.file.is_empty() {
         fault.file = path.display().to_string();
-    } else {
-        fault.file = format!("{} / {}", path.display(), fault.file);
+    } else if Path::new(&fault.file).is_relative() && !fault.file.starts_with("mods/") {
+        // The same path as in a fault about what stands in the file.
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        fault.file = format!("mods/{}/{}", name.trim_end_matches(".mod"), fault.file);
     }
     if fault.fix.is_empty() {
         fault.fix = "repair the mod installation or disable it".into();

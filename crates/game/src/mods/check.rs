@@ -13,7 +13,7 @@ use crate::{Game, Settings};
 use agentengine_core::{Fault, Result, closest};
 use agentengine_reflect::{Value, json};
 use agentengine_scene::{Origin, target};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// So many faults, notes and files are told.
@@ -134,8 +134,9 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
         unsure.push(Fault::new(cause).fix(format!("if it should end there, play only so long: `--ticks {end}`")));
     }
     let base = session.base();
-    let mut files = Vec::new();
+    let (mut files, mut added) = (Vec::new(), BTreeMap::new());
     if let Some(layers) = &base.layers {
+        added = layers.added(name, &base.library);
         files = layers.changes(name, &base.library, &settings.tables);
         // Its surfaces are a part of what it wants to show.
         if let Some(full) = layers.full.get(name) {
@@ -175,7 +176,7 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
     let unsure: Vec<_> = unsure.iter().map(|one| json!({"cause": one.cause, "fix": one.fix})).collect();
     Ok(json!({
         "mod": name, "good": heard.faults.is_empty() && unsure.is_empty(), "scene": seen, "ticks": end,
-        "files": told(&files), "faults": said(heard.faults), "notes": said(heard.notes), "unsure": unsure,
+        "files": told(&files, &added), "faults": said(heard.faults), "notes": said(heard.notes), "unsure": unsure,
     }))
 }
 

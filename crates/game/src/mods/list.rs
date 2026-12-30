@@ -7,9 +7,10 @@ use crate::library::Library;
 use crate::session::Session;
 use crate::{Game, Settings};
 use agentengine_assets::{Assets, Kind, Text, names_of};
-use agentengine_core::{Fault, Reload, Result};
+use agentengine_core::{Fault, Reload, Result, closest};
 use agentengine_reflect::{Value, json};
 use agentengine_scene::Overlay;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// The files of a mod that hide others of the same name.
@@ -38,7 +39,7 @@ pub(super) fn list<G: Game>(folder: &Path, home: Option<&Path>) -> Result<Value>
             order.iter().filter(|name| text.contains(&format!("`{name}`"))).count() > 1
         };
         notes.extend(base.check().into_iter().filter(names_two));
-        let mut known = std::collections::BTreeSet::new();
+        let mut known = BTreeSet::new();
         notes.retain(|note| known.insert(note.to_string()));
     }
     let mut all = Choosing::new(folder, home, G::NAME, settings.mods, Selection::default()).list();
@@ -55,7 +56,8 @@ pub(super) fn list<G: Game>(folder: &Path, home: Option<&Path>) -> Result<Value>
             entry["fault"] = one.fault.into();
         }
         if let Some((base, layers)) = layers.filter(|_| one.on) {
-            entry["files"] = told(&layers.changes(&one.name, &base.library, &settings.tables));
+            let added = layers.added(&one.name, &base.library);
+            entry["files"] = told(&layers.changes(&one.name, &base.library, &settings.tables), &added);
         }
         entry
     });
@@ -79,8 +81,16 @@ const NAMED: &str = "is new, and another file names it";
 pub(super) const SAME: &str = "changes nothing, because all of it was so before";
 const UNUSED: &str = "is named in no file, so maybe nobody uses it";
 
-pub(super) fn told(files: &[(String, &str)]) -> Value {
-    files.iter().map(|(file, how)| json!({"file": file, "how": how})).collect()
+/// So many names of new entities are told for each file.
+const NAMES: usize = 5;
+
+/// `added` is what a file brings, for those that bring something.
+pub(super) fn told(files: &[(String, &str)], added: &BTreeMap<String, String>) -> Value {
+    let all = files.iter().map(|(file, how)| match added.get(file) {
+        Some(new) => json!({"file": file, "how": how, "new": new}),
+        None => json!({"file": file, "how": how}),
+    });
+    all.collect()
 }
 
 impl Layers {
@@ -143,6 +153,63 @@ impl Layers {
         all
     }
 
+    /// The entities that each `.add.toml` of a scene makes, because nothing before it has the name. That can be what the
+    /// mod wants, or a name with a mistake in it.
+    pub(super) fn added(&self, name: &str, library: &Library) -> BTreeMap<String, String> {
+        let stock = library.assets();
+        let mut all = BTreeMap::new();
+        for (key, texts) in self.documents.iter().filter(|(key, _)| key.starts_with("scenes/")) {
+            for (at, (_, source, text)) in texts.iter().enumerate().filter(|(_, (own, ..))| own == name) {
+                let Ok(own) = text.0.parse::<toml::Table>() else { continue };
+                if source == key {
+                    continue;
+                }
+                let mut known = BTreeSet::new();
+                self.entities(key, at, stock.as_ref(), &mut known, &mut BTreeSet::new());
+                let new: Vec<_> = names_in(&own).filter(|name| !known.contains(*name)).collect();
+                let mut told: Vec<_> = new.iter().take(NAMES).map(|name| with_near(name, &known)).collect();
+                told.extend((new.len() > NAMES).then(|| format!("and {} more", new.len() - NAMES)));
+                if !told.is_empty() {
+                    all.insert(source.clone(), told.join(", "));
+                }
+            }
+        }
+        all
+    }
+
+    /// The names in a scene with the first `count` changes of mods in it, and in all that it includes.
+    fn entities(
+        &self,
+        key: &str,
+        count: usize,
+        stock: Option<&Assets>,
+        found: &mut BTreeSet<String>,
+        seen: &mut BTreeSet<String>,
+    ) {
+        if !seen.insert(key.to_owned()) {
+            return;
+        }
+        let base = self.original(key, stock, &[]);
+        let text = match self.documents.contains_key(key) {
+            true => self.merged(key, base, count).and_then(Result::ok),
+            false => base.and_then(|text| text.parse().ok()),
+        };
+        let Some(text) = text else { return };
+        found.extend(names_in(&text).cloned());
+        let include = text.get("include");
+        let include = include.map(|one| one.as_array().map_or(std::slice::from_ref(one), Vec::as_slice));
+        for name in include.into_iter().flatten().filter_map(toml::Value::as_str) {
+            let path = format!("scenes/{name}.toml");
+            let Some((begin, _)) = path.split_once('*') else {
+                self.entities(&path, usize::MAX, stock, found, seen);
+                continue;
+            };
+            let all = stock.map(|stock| stock.list(Kind::Text, "")).unwrap_or_default();
+            let all = all.iter().chain(self.documents.keys()).filter(|path| path.starts_with(begin));
+            all.for_each(|path| self.entities(path, usize::MAX, stock, found, seen));
+        }
+    }
+
     /// The text that the game itself has there.
     fn original(&self, key: &str, stock: Option<&Assets>, tables: &[&'static dyn Reload]) -> Option<String> {
         if let Some(table) = tables.iter().find(|table| tables::relative(table.path()) == key) {
@@ -173,6 +240,18 @@ impl Layers {
             |text: &str| text.parse::<toml::Table>().is_ok_and(|text| text.values().any(|one| any(one, &is_name)));
         if others.any(|(_, text)| names_it(text)) { NAMED } else { UNUSED }
     }
+}
+
+fn names_in(scene: &toml::Table) -> impl Iterator<Item = &String> {
+    scene.get("entities").and_then(toml::Value::as_table).into_iter().flat_map(|all| all.keys())
+}
+
+/// `moon`, or with the one that was probably meant. Of several like `coin-6` a further one is no mistake.
+fn with_near(name: &str, known: &BTreeSet<String>) -> String {
+    let word = |name: &str| name.trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+    let others = known.iter().map(String::as_str).filter(|other| word(other) != word(name));
+    let near = closest(name, others);
+    if near.starts_with("did you mean") { format!("`{name}` ({near})") } else { format!("`{name}`") }
 }
 
 /// Whether one of the texts in it is so. A part behind `#` is no part of a name.

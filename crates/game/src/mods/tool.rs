@@ -64,19 +64,25 @@ fn packed(asked: &Value, game: &str, allowed: Mods, home: Option<PathBuf>) -> Re
         path.ok_or_else(|| Fault::new(format!("`pack` needs `{key}`")).fix("give the whole path"))
     };
     let (folder, file) = (path("folder")?, path("file")?);
-    package::has_room(&file)?;
+    made(&folder, &file, game, allowed, home).or_else(|fault| {
+        // One in a file of the mod has the same form as those of `check`.
+        let is_inside = !fault.file.is_empty() && Path::new(&fault.file).is_relative();
+        if is_inside { Ok(json!({"faults": [note(&fault)]})) } else { Err(fault) }
+    })
+}
+
+fn made(folder: &Path, file: &Path, game: &str, allowed: Mods, home: Option<PathBuf>) -> Result<Value> {
+    package::has_room(file)?;
     let text = package::read_file(&folder.join("mod.toml"), package::MANIFEST)?;
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
-    if let Err(fault) = taken(&name, &String::from_utf8_lossy(&text), game, allowed) {
-        let file = "mod.toml".to_owned();
-        return Ok(json!({"faults": [note(&Fault { file, ..fault })]}));
-    }
-    let unread = author::unread(&folder, author::stamps(&folder)?.iter().map(|(path, _)| path));
-    let files: Vec<_> = ["mod.toml".to_owned()].into_iter().chain(author::names(&folder)?).collect();
-    let identity = package::pack(&folder, &file)?;
+    taken(&name, &String::from_utf8_lossy(&text), game, allowed)
+        .map_err(|fault| Fault { file: "mod.toml".to_owned(), ..fault })?;
+    let unread = author::unread(folder, author::stamps(folder)?.iter().map(|(path, _)| path));
+    let files: Vec<_> = ["mod.toml".to_owned()].into_iter().chain(author::names(folder)?).collect();
+    let identity = package::pack(folder, file)?;
     Ok(json!({
         "name": identity.name, "version": identity.version, "digest": identity.digest, "file": file,
-        "bytes": std::fs::metadata(&file)?.len(), "files": files,
+        "bytes": std::fs::metadata(file)?.len(), "files": files,
         "install": home.map(|home| home.join("mods").display().to_string()),
         "notes": unread.iter().map(note).collect::<Vec<_>>(),
     }))
