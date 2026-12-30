@@ -444,6 +444,12 @@ impl Layers {
         self.layers.iter().map(|layer| &layer.active)
     }
 
+    /// The same mods for a room, whose files of the game are those of now. Nothing of a mod is read again.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn again(&self) -> Result<Self> {
+        Self::new(self.layers.clone(), self.selection.clone(), &self.game, self.permissions, &self.root)
+    }
+
     pub(crate) fn selection(&self) -> &Selection {
         &self.selection
     }

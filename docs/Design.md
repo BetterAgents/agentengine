@@ -62,8 +62,8 @@ picture: a click becomes a command, and only the command changes the state.
 | [`agentengine-net`](../crates/net) | Messages between players, ticked inputs, prediction and simulated or live links |
 | [`agentengine-turns`](../crates/turns) | Shares the processors between all builds and tests on a computer |
 | [`agentengine-voice`](../crates/voice) | Interfaces for a microphone, packets and listeners |
-| [`agentengine-mods`](../crates/mods) | Host interfaces for bounded calls and the actions returned by mods |
-| [`agentengine-mod`](../crates/mod-guest) | Guest interface for a mod written in Rust |
+| [`agentengine-mods`](../crates/mods) | Runs a WebAssembly module within limits, by itself. No game uses it |
+| [`agentengine-mod`](../crates/mod-guest) | The other side, for a module written in Rust. No game uses it |
 | [`agentengine-video`](../crates/video) | Makes an mp4 of pictures with the encoder that the system has |
 | [`agentengine-testkit`](../crates/testkit) | Picture comparison, contact sheets, tests in a process of their own |
 

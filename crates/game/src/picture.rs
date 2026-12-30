@@ -1245,6 +1245,19 @@ impl Painter {
         Ok(())
     }
 
+    /// Another session comes into the window. The renderer knows its programs by name, so it begins anew if the session
+    /// has another surface function with the name of one that is compiled. After a map has loaded it takes no new name
+    /// either.
+    #[cfg(feature = "p2p")]
+    pub fn enter(&mut self, library: &Library) {
+        let Some(known) = &self.functions else { return };
+        let sealed = self.map_shaders.is_some();
+        let is_other = |new: &agentengine_render::Function| known.get(new.name()).map_or(sealed, |old| old != new);
+        if library.functions().all().iter().any(is_other) {
+            (self.renderer, self.map_shaders) = (None, None);
+        }
+    }
+
     fn quality(&self, size: [u32; 2], wanted: Option<Smoothing>) -> Quality {
         use agentengine_render::Smoothing as How;
         let usual = if self.fine { Smoothing::Samples } else { Smoothing::None };

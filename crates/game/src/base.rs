@@ -337,10 +337,10 @@ impl Base {
         names
     }
 
-    /// Whether the last game of this kind on this thread has mods.
-    #[cfg(all(feature = "mods", feature = "p2p"))]
-    pub(crate) fn plays_with_mods<G: Game>() -> bool {
-        Self::latest::<G, _>(|base| base.layers.is_some()).unwrap_or(false)
+    /// The last game of this kind on this thread, if it has mods.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn latest_modded<G: Game>() -> Option<Self> {
+        Self::latest::<G, _>(|base| (!base.mod_names().is_empty()).then(|| base.clone())).flatten()
     }
 
     #[cfg(feature = "mods")]

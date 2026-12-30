@@ -223,8 +223,18 @@ second, because the game stopped, hung or could not show its picture. A game tha
 lasted after ten seconds. If it stops later, the message names the mods that are on and the file with the choice.
 A mod that was broken at the start is not watched: start again after the repair.
 
-A room of a [multiplayer game](Multiplayer.md) has the plain game for everybody, and says so to a player whose mods are
-on.
+### In a room
+
+A room of a [multiplayer game](Multiplayer.md) has the mods that are on in the game of its host.
+
+- Each guest needs the same mods with the same files, in the same order. Surface functions count too. Otherwise it does
+  not join, and the room menu names each difference and the order to choose. No file is sent between the players.
+- Use the same `.mod` pack on all computers. A folder can differ from its pack, because compressed pictures are cooked
+  quickly for edits there.
+- If the host has no mods, a guest plays without its own and is told so.
+- Choose mods in a solo game before you open a room. An open room refuses each choice with a fault, also one that the
+  command of a guest asks for.
+- A program that opens a room itself takes the mods of its last game on the same thread. A dedicated host has none.
 
 ## Surfaces
 
