@@ -146,8 +146,9 @@ Single ticks can take longer: up to 0.7 ms with 5 minutes, 1.2 ms with corners, 
 - **A foot skids a little while its heel lands.** Only a foot that lies flat is held. In the tenth of a second before
   that it goes on by 0.5 to 2 cm at 1 to 1.4 m/s and by 1 to 3 cm at 1.8 m/s. Up to 1 cm of it is the round heel that
   rolls. At a slow walk at an angle the toes of the other foot swing close above the ground, as if they slid.
-- **In a room a guest chooses the frames itself**, by the speed that it sees. So a foot can be at another point of the
-  step than on the host.
+- **In a room a guest chooses the frames itself**, by how it sees the figure go and turn. The graph needs no parameter
+  for it. So a foot can be at another point of the step than on the host, and a wish that a game gives with
+  `animate_with` does not reach the guest.
 - **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. With
   `lead = "clip"` it stays for good if the set has no gentle bend: one figure walked 10 degrees beside its way until
   the end. Record long curves, or use `lead = "game"`, where a figure follows its line exactly.

@@ -502,11 +502,13 @@ pub struct Led<'a> {
     /// Whether a figure may take a way of its graph by itself. It gets the figure, the layer, the state in which that is,
     /// and the parameters of the graph on which the way depends.
     pub leaves: &'a dyn Fn(Entity, &str, &str, &[&str]) -> bool,
+    /// How each figure is seen to go, for states with recordings. One without a wish uses its graph parameters.
+    pub wishes: &'a BTreeMap<Entity, Wish>,
 }
 
 /// As [`animate_at`], for figures whose place and states come from another computer. Root motion moves nobody.
 pub fn animate_led(world: &mut World, library: &Library, seconds: f64, tick: u64, led: Led<'_>) {
-    advance(world, library, seconds, tick, |_| None, Some(led));
+    advance(world, library, seconds, tick, |entity| Some((led.wishes.get(&entity)?, None)), Some(led));
 }
 
 /// A wish can come with the body that carries it out. That goes where a recording leads by itself, and here it only turns.
@@ -547,7 +549,9 @@ pub(crate) fn advance<'a>(
         let size = build.map_or(1.0, Build::stride);
         let (wish, body) = wish(entity).unzip();
         let body = body.flatten();
-        let time = Passed { led, ..Passed::new(animator, seconds, size, entity, tick, wish, body.is_some()) };
+        // Neither a body nor what is seen of a figure says the same twice.
+        let time =
+            Passed { led, ..Passed::new(animator, seconds, size, entity, tick, wish, body.is_some() || led.is_some()) };
         let (mut travel, limp) = animator.step(&machine, time, None);
         if limp {
             ready.push(entity);
@@ -867,7 +871,13 @@ fn a_figure_that_is_led_differs_only_in_its_place_and_in_the_ways_that_it_may_no
             }
         }
         animate_at(&mut whole, &library, 1. / 60., tick);
-        animate_led(&mut world, &library, 1. / 60., tick, Led { figures: &figures, leaves: &leaves });
+        animate_led(
+            &mut world,
+            &library,
+            1. / 60.,
+            tick,
+            Led { figures: &figures, leaves: &leaves, wishes: &BTreeMap::new() },
+        );
         assert_eq!(world.get::<Animator>(led), whole.get::<Animator>(led), "at {tick}");
         assert_eq!(world.get::<Animator>(held).unwrap().state, "go");
     }

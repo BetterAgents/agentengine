@@ -118,7 +118,7 @@ fn a_figure_that_lies_there_goes_on_below_its_fall() -> Result {
 }
 
 /// A figure in a state with recordings. The host tells the state and not the frame.
-fn recorded(folder: &std::path::Path, lead: &str) -> Alone {
+fn recorded(folder: &std::path::Path, lead: &str, parameters: &str) -> Alone {
     let write = |name: &str, text: &str| {
         let path = folder.join("assets").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -127,7 +127,7 @@ fn recorded(folder: &std::path::Path, lead: &str) -> Alone {
     write("motions/steps.toml", "from = ['mannequin#idle', 'mannequin#walk']\n");
     crate::matching::cook_motions(folder, "steps").unwrap();
     let graph = format!(
-        "start = 'move'\n[parameters]\nspeed = 0.0\n[states.move]\nmatch = 'steps'\nlead = '{lead}'\n\
+        "start = 'move'\n{parameters}[states.move]\nmatch = 'steps'\nlead = '{lead}'\n\
          [states.run]\nclip = 'run'\n"
     );
     write("animations/person.toml", &graph);
@@ -139,15 +139,18 @@ fn recorded(folder: &std::path::Path, lead: &str) -> Alone {
 }
 
 #[test]
-fn a_figure_from_recordings_chooses_its_steps_on_a_guest_by_its_speed() -> Result {
+fn a_figure_from_recordings_chooses_its_steps_on_a_guest_by_how_it_goes() -> Result {
     let folder = tempfile::tempdir().unwrap();
-    for lead in ["game", "clip"] {
-        let (mut alone, mut calm) = (recorded(folder.path(), lead), recorded(folder.path(), lead));
+    let speed = "[parameters]\nspeed = 0.0\n";
+    for (lead, parameters) in [("game", ""), ("clip", ""), ("game", speed), ("clip", speed)] {
+        let [mut alone, mut calm] = [0; 2].map(|_| recorded(folder.path(), lead, parameters));
         let shown = |alone: &Alone| alone.library.figures().pose(&alone.world, alone.figure).unwrap();
         let rest = alone.library.figures().rig("mannequin").unwrap().skeleton.rest.clone();
         let mut age = 0;
         for (speed, clip) in [(1.4, "mannequin#walk"), (0., "mannequin#idle")] {
-            for tick in 0..120 {
+            // A figure remembers the last wish that it looked for.
+            let (mut last, mut looked) = (None, 0);
+            for tick in 0..240 {
                 age += 1;
                 for alone in [&mut alone, &mut calm] {
                     // Places that came over a network give no even speed.
@@ -157,15 +160,28 @@ fn a_figure_from_recordings_chooses_its_steps_on_a_guest_by_its_speed() -> Resul
                 assert!(alone.step((tick % 10 == 0).then(|| message(age, ("move", false), &[])))?.is_empty());
                 assert!(calm.step((age == 1).then(|| message(age, ("move", false), &[])))?.is_empty());
                 assert_eq!(shown(&alone), shown(&calm), "{lead}: {tick}");
+                let now = alone.animator().current().unwrap().at;
+                looked += usize::from(last.replace(now) != Some(now));
             }
             let playing = alone.animator().current().unwrap();
             assert!((playing.seconds - f64::from(age) / 60.).abs() < 0.02, "{lead}: {playing:?}");
             let library = alone.library.figures();
             let cut = playing.cuts.last().unwrap();
             assert_eq!(library.motions("steps").unwrap().clips[usize::from(cut.clip)].name, clip, "{lead}");
+            assert!(looked <= 40, "{lead}: {looked} times in 240 ticks");
             assert!(shown(&alone) != rest);
         }
         assert!(alone.world.get::<Transform>(alone.figure) == Some(&Transform::default()), "the host has the place");
+        // One that grows out of nothing has no speed of its own size.
+        alone.velocity = Vec3::FORWARD * 1.4;
+        for size in [0., 1.] {
+            alone.world.get_mut::<Transform>(alone.figure).unwrap().scale = Vec3::ONE * size;
+            for _ in 0..30 {
+                assert!(alone.step(None)?.is_empty());
+                assert!(shown(&alone).bones.iter().all(|bone| bone.position.is_finite()), "{lead}: {size}");
+                assert!(alone.animator().current().unwrap().at.iter().all(|part| part.is_finite()), "{lead}: {size}");
+            }
+        }
         alone.step(Some(message(1, ("run", false), &[])))?;
         for _ in 0..30 {
             assert!(alone.step(None)?.is_empty());

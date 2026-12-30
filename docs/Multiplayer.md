@@ -315,9 +315,9 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 These stay on the host: sounds and events of the clips, `aim` and the parameters of the game, pauses, the sway after a
 blow, and hands that reach or hold. To let guests hear steps, send an event. A figure that stands on a moving platform
 walks on a guest, because its place moves. Further figures below one root get its speed, and their graph does the rest. A
-figure that only the guest has, such as one of the scenery, stands still. In a
-state with [`match`](../crates/animation/Matching.md#limits) a guest chooses the frame of the recording itself, so a foot
-can be at another point of the step than on the host.
+figure that only the guest has, such as one of the scenery, stands still. In a state with
+[`match`](../crates/animation/Matching.md#limits) a guest chooses the frame of the recording itself, by how it sees the
+figure go and turn. So a foot can be at another point of the step than on the host.
 
 ### Figures that go limp
 

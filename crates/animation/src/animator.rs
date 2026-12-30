@@ -612,7 +612,7 @@ pub(crate) struct Passed<'a> {
     pub entity: Entity,
     pub tick: u64,
     pub wish: Option<&'a Wish>,
-    /// The wish comes from a body, which says it anew in each tick and never quite the same.
+    /// The wish comes from a body or from another computer, which say it anew in each tick and never quite the same.
     pub body: bool,
     pub led: Option<Led<'a>>,
     /// Stride interval of a matched base, for the layers above it.
