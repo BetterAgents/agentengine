@@ -74,14 +74,23 @@ fn shadow_metre(place: mat4x4f) -> vec3f {
                  length(vec3f(place[0].z, place[1].z, place[2].z)));
 }
 // How a triangle rises towards the sun, in metres for each metre across and down the maps. Both maps lie the same way.
-fn sun_tilt(triangle: vec3f, shaded: vec3f) -> vec2f {
+// The third is 1 where the light under a wall must not count, see `sun_sum`.
+fn sun_tilt(triangle: vec3f, shaded: vec3f) -> vec3f {
     let place = frame.shadow_far;
     let metre = shadow_metre(place);
     let facing = (place * vec4f(triangle, 0.0)).xyz / metre;
     // One that the light only grazes counts as a little less steep than it is. So does one that turns away from the
     // sun on a round thing that is lit there.
     let lit = (place * vec4f(shaded, 0.0)).z >= 0.0;
-    return -facing.xy / select(min(facing.z, -0.03), max(facing.z, 0.03), lit);
+    let towards = select(min(facing.z, -0.03), max(facing.z, 0.03), lit);
+    let tilt = -facing.xy / towards;
+    // Ground comes nearer to the sun downwards and goes on under a wall. A wall comes nearer upwards and ends at its
+    // foot, so what hides it there is mostly the ground before it. Only one that the light grazes needs the same care.
+    // From 25 to 40 degrees of the sun all of them get it more and more, or a thin ledge would lose its shadow on them.
+    let up = frame.view[1].xyz;
+    let downwards = (dot(triangle, up) - facing.z * dot(frame.sun, up)) / towards;
+    let high = smoothstep(0.423, 0.643, dot(frame.sun, up));
+    return vec3f(tilt, saturate(max(max(4.0 * downwards, length(tilt) - 0.6), high)));
 }
 
 // The surface at this pixel in one of the maps. All lengths across are in texels.
@@ -90,11 +99,13 @@ struct SunPlane {
     depth: f32,
     // How the depth changes from texel to texel.
     rise: vec2f,
+    // The third of `sun_tilt`.
+    under: f32,
 }
-fn sun_plane(place: mat4x4f, point: vec3f, tilt: vec2f) -> SunPlane {
+fn sun_plane(place: mat4x4f, point: vec3f, tilt: vec3f) -> SunPlane {
     let metre = shadow_metre(place);
     let at = (place * vec4f(point, 1.0)).xyz;
-    return SunPlane(at.xy / frame.shadow_pixel, at.z, tilt * (metre.z * frame.shadow_pixel / metre.xy));
+    return SunPlane(at.xy / frame.shadow_pixel, at.z, tilt.xy * (metre.z * frame.shadow_pixel / metre.xy), tilt.z);
 }
 // How much nearer to the sun the surface goes on at the four texels around a corner, in the order of `textureGather`.
 // Take 0 where it falls away: nothing behind the pixel itself hides it.
@@ -114,9 +125,9 @@ fn sun_share(p: SunPlane, nearer: vec4f, above: vec4f, share: vec4f) -> vec2f {
 }
 // The light through all of them together. Lit ground nearer to the sun can lie on the other side of the wall that hides
 // this pixel. It does not count, or light would leak under the wall.
-fn sun_sum(parts: vec2f, all: f32) -> f32 {
+fn sun_sum(p: SunPlane, parts: vec2f, all: f32) -> f32 {
     let hidden = all - parts.x;
-    return 1.0 - hidden / max(all - parts.y, max(hidden, 0.001));
+    return 1.0 - hidden / max(all - p.under * parts.y, max(hidden, 0.001));
 }
 
 // Five smooth looks into the map in the form of a cross. They share 16 texels.
@@ -148,7 +159,7 @@ fn shadow_tap(p: SunPlane) -> f32 {
         sum += sun_share(p, near_b, above_b, wide_x.zwwz * y.yyxx + x.zwwz * beside_y.yyxx);
         sum += sun_share(p, near_c, above_c, wide_x.xyyx * y.wwzz + x.xyyx * beside_y.wwzz);
         sum += sun_share(p, near_d, above_d, wide_x.zwwz * y.wwzz + x.zwwz * beside_y.wwzz);
-        light = sun_sum(sum, 5.0);
+        light = sun_sum(p, sum, 5.0);
     }
     return light;
 }

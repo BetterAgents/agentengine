@@ -35,7 +35,7 @@ fn soft_tap(p: SunPlane, place: vec2f) -> vec2f {
 }
 
 // How much of the sun is seen. `place` leads into one of the two maps, `first` and `last` are its rows.
-fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
+fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec3f) -> f32 {
     // Lengths of a metre in the map. Depth is 1 next to the sun.
     let metre = shadow_metre(place);
     let size = vec2f(textureDimensions(shadow_atlas));
@@ -96,7 +96,7 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
                 let spot = p.at + quad_disc(i, 20) * blur * across;
                 sum += soft_tap(p, vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
             }
-            light = sun_sum(sum * touch, 20.0);
+            light = sun_sum(p, sum * touch, 20.0);
         } else {
             // The next sample of this pixel is four places further around the spiral.
             // Rotate the ray for the filtered taps. Keep the direct angle in the
@@ -110,7 +110,7 @@ fn soft_map(place: mat4x4f, rows: vec2f, normal: vec3f, tilt: vec2f) -> f32 {
                 ray = ray * STEP.x + vec2f(-ray.y, ray.x) * STEP.y;
                 sum += soft_tap(p, vec2f(spot.x, clamp(spot.y, limits.x, limits.y)));
             }
-            light = sun_sum(sum * touch, f32(taps));
+            light = sun_sum(p, sum * touch, f32(taps));
         }
     }
     return light;
