@@ -58,13 +58,14 @@ impl From<Reflections> for render::Mirrors {
     }
 }
 
-/// The scene for experimental ray queries. An empty table enables inspection alone.
+/// What ray queries do on a card that has them. An empty table also builds the scene for `shot --overlay rays`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 #[reflect(default)]
 pub struct Rays {
-    /// Show in polished surfaces what the screen cannot, such as things behind the camera. Needs
-    /// `reflections = { screen = true }` and a card with ray queries. Choose it before a map is loaded.
-    pub mirrors: bool,
+    /// Show in polished surfaces what the screen cannot, such as things behind the camera. `null` does so wherever
+    /// `reflections = { screen = true }` is set and the card has ray queries, `false` never. `true` is the same as
+    /// `null`, and `drawn` also says why if the card cannot. Choose it before a map is loaded.
+    pub mirrors: Option<bool>,
     /// Refresh indirect light from current meshes at each probe. Enable before opening the game.
     /// Without ray queries the drawn bake and moving light blockers still work.
     /// Inspect the light with `shot --overlay probes` and the query count in `drawn` under `probe_stats.rays`.
@@ -74,33 +75,36 @@ pub struct Rays {
     pub sun: bool,
 }
 
-impl From<Rays> for render::Rays {
-    fn from(own: Rays) -> Self {
-        Self { mirrors: own.mirrors, probes: own.probes, sun: own.sun }
-    }
+/// What a view asks of the card. Screen reflections alone are enough for rays.
+pub(crate) fn rays(own: Option<Rays>, reflections: Option<Reflections>) -> Option<render::Rays> {
+    let Rays { mirrors, probes, sun } = own.unwrap_or_default();
+    let on = reflections.is_some_and(|r| r.screen) && mirrors != Some(false);
+    // Whoever only switches them off wants no ray scene either.
+    let named = own.is_some_and(|own| own != Rays { mirrors: Some(false), ..Default::default() });
+    (on || named).then_some(render::Rays { mirrors: on, probes, sun })
 }
 
-/// How to reconstruct the player's picture when the scene is drawn smaller than the window.
-/// `sky.upscale` is not built yet: any value but `off` is an error.
+/// How to enlarge the player's picture when `render_height` draws the scene smaller than the window.
+/// `fsr` and `metalfx` cost more on the card than drawing at full size did in the scenes measured.
+/// See the recipe `temporal-upscaling`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
 pub enum Upscale {
+    /// Enlarge one picture, with four samples per pixel unless `smoothing` says otherwise.
     #[default]
     Off,
-    Auto,
+    /// Build it from several pictures with FSR 2, on every card that has the limits for it.
     Fsr,
+    /// Build it from several pictures with MetalFX, on a Mac with macOS 14 or later.
     Metalfx,
-    Dlss,
 }
 
 impl Upscale {
     pub(crate) fn temporal(self, output: [u32; 2]) -> Option<render::Temporal> {
         let method = match self {
             Self::Off => return None,
-            Self::Auto | Self::Fsr => render::Method::Fsr,
+            Self::Fsr => render::Method::Fsr,
             Self::Metalfx => render::Method::MetalFx,
-            Self::Dlss => render::Method::Dlss,
         };
-        // Until a window keeps its previous picture every picture starts anew.
         Some(render::Temporal { method, output, cut: true, seconds: 0. })
     }
 }

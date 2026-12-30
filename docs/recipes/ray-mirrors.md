@@ -3,14 +3,14 @@
 <!-- world: space -->
 <!-- words: ray tracing, ray query, hardware reflections, off screen, mirror, polished metal, SSR -->
 
-Add `rays = { mirrors = true }` to the sky, beside the search of the screen. It counts from the first picture on. Here
-the camera looks down, and the red lamp is above and behind it. On a card with ray queries the plate shows the lamp all
+It does so by itself on a card with ray queries, as soon as the sky has `reflections = { screen = true }` and the floor
+has `polish = true`. Here the camera looks down, and the red lamp is above and behind it. The plate shows the lamp all
 the same.
 
 ```toml
 # In place of the old one:
 [entities.sky]
-sky = { mood = "dusk", tone = "agx", reflections = { screen = true }, rays = { mirrors = true } }
+sky = { mood = "dusk", tone = "agx", reflections = { screen = true } }
 
 [entities.plate]
 at = [-20, 0.04, 0]
@@ -27,8 +27,10 @@ material = { color = "#d22604", emission = "#ff2404", energy = 3 }
 agentengine run "step 2; expect world/plate/material/polish == true; shot --eye -20,3,0.8 --target -20,0,0"
 ```
 
-The rays only fill what the screen leaves open, so `reflections = { screen = true }` has to stay. Take `rays` out to see
-what a card without ray queries draws. Both kinds of reflection fade between a roughness of 0.25 and 0.4, after wetting.
+**To switch it off**, add `rays = { mirrors = false }` to the sky. That is also what a card without ray queries draws, so
+use it to see what other players see. The rays only fill what the search of the screen leaves open. Both kinds of
+reflection fade between a roughness of 0.25 and 0.4, after wetting. A picture without a polished surface costs nothing
+more.
 
 A ray sees solid meshes with their holes, the sun with its shadow, and the eight lamps nearest to the eye. It does not
 see figures with bones, glass, water or particles, and each material has one mean color there instead of its image. One
@@ -36,4 +38,5 @@ with a [surface function](own-surface.md) shows its plain `color` and `emission`
 missing there too. A character shows in the floor as far as the camera sees it, and ends there. For the walls of a room
 use `mirror_room` too.
 
-If nothing changes, read `rays` in `drawn`: it has a `fault` with a fix, and under `mirrors` the draws and their cost.
+If the lamp is not there, write `rays = { mirrors = true }`. Nothing else changes, but now `drawn` says under `rays` why
+the card cannot, with a fix. With rays it has their draws and their cost under `rays.mirrors`.

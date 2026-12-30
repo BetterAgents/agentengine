@@ -1,5 +1,5 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
-use super::{Air, MirrorRoom, Sky, Upscale};
+use super::{Air, MirrorRoom, Sky};
 use crate::{Finish, Material, library::Library};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
@@ -11,27 +11,17 @@ pub(crate) trait Pending {
 
 impl Pending for Sky {
     fn pending(&self, mut problem: impl FnMut(&'static str, Fault)) {
-        let mut tell = |field| problem(field, fault(field));
         if self.rays.is_some_and(|r| r.sun) {
-            tell("sky.rays.sun");
+            let own = Fault::new("`sky.rays.sun` was tried and put aside, because shadow maps are faster and cleaner")
+                .fix("leave out `sky.rays.sun`, `shadows = true` in the sky is enough");
+            problem("sky.rays.sun", own);
         }
-        if self.upscale != Upscale::Off {
-            tell("sky.upscale");
-        }
-        if self.rays.is_some_and(|r| r.mirrors) && !self.reflections.is_some_and(|r| r.screen) {
+        if self.rays.is_some_and(|r| r.mirrors == Some(true)) && !self.reflections.is_some_and(|r| r.screen) {
             let own = Fault::new("`sky.rays.mirrors` only fills what the search of the screen leaves open")
                 .fix("add `reflections = { screen = true }` to the sky, or leave out `mirrors`");
             problem("sky.rays.mirrors", own);
         }
     }
-}
-
-fn fault(field: &str) -> Fault {
-    if field == "sky.rays.sun" {
-        return Fault::new(format!("`{field}` was tried and put aside, because shadow maps are faster and cleaner"))
-            .fix(format!("leave out `{field}`, `shadows = true` in the sky is enough"));
-    }
-    Fault::new(format!("`{field}` is not built yet")).fix(format!("leave out `{field}`"))
 }
 
 pub(crate) fn read(own: &impl Pending, _: &Value, reader: &mut Reader) {

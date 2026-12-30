@@ -71,6 +71,8 @@ pub struct Picture {
     pub zoom: Option<f64>,
     /// The mean of so many pictures of the same moment, each a part of a pixel beside the others.
     pub fine: Option<u32>,
+    /// Reconstruct this instant from a fresh sequence of 1 to 64 samples.
+    pub settled: Option<u32>,
 }
 
 /// Something a player does with a keyboard or a pointer.
@@ -145,6 +147,33 @@ fn handle(request: Request, game: &mut impl RenderSide) {
     request.answer(game.tick(), result);
 }
 
+fn settled(value: &Value, fine: Option<u32>) -> Result<Option<u32>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    if fine.is_some() {
+        return Err(Fault::new("A shot cannot combine fine and settled samples")
+            .fix("Take a separate shot for each comparison"));
+    }
+    let Some(n @ 1..=64) = value.as_u64() else {
+        return Err(Fault::new(format!("Invalid settled sample count {value}"))
+            .fix("Choose a whole number from 1 to 64, such as 16"));
+    };
+    Ok(Some(n as u32))
+}
+
+#[test]
+fn a_settled_picture_has_one_sample_count() {
+    assert_eq!(settled(&Value::Null, Some(4)).unwrap(), None);
+    for n in [1, 16, 64] {
+        assert_eq!(settled(&Value::from(n), None).unwrap(), Some(n));
+    }
+    for value in [Value::from(0), Value::from(-1), Value::from(65), Value::from(1.5), Value::from("16")] {
+        assert!(settled(&value, None).is_err());
+    }
+    assert!(settled(&Value::from(16), Some(1)).is_err());
+}
+
 fn shot(request: &Request, game: &mut impl RenderSide) -> Result<Value> {
     let file = picture(request)?;
     let size = &request.args()["size"];
@@ -169,7 +198,9 @@ fn shot(request: &Request, game: &mut impl RenderSide) -> Result<Value> {
     let wrong = || Fault::new(format!("`fine` is a number of pictures, not {fine}")).fix("such as 16");
     let count = || fine.as_u64().and_then(|count| u32::try_from(count).ok()).ok_or_else(wrong);
     let fine = (!fine.is_null()).then(count).transpose()?;
-    let mut done = draw(&file, |new| game.picture(new, &Picture { size, view, overlays, around, crop, zoom, fine }))?;
+    let settled = settled(&request.args()["settled"], fine)?;
+    let mut done =
+        draw(&file, |new| game.picture(new, &Picture { size, view, overlays, around, crop, zoom, fine, settled }))?;
     let framed = game.framed();
     if !framed.is_null() {
         done["frame"] = framed;

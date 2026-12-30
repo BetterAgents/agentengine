@@ -80,6 +80,9 @@ particles or water. A material has one mean color there instead of its picture, 
 throw no shadow there, and mist and the shade of clouds are missing. So a figure in a floor ends where the search of the
 screen ends.
 
+A picture without a polished surface builds no ray scene and has none of the textures. A scene that has one keeps the
+meshes for when the camera turns back. While nothing moves, the scene of the picture before is used again.
+
 `Renderer::ray_mirror_report()` has the draws, the bytes and a fault when a view sends no rays, and `ray_report()` tells
 why there is no ray scene. Load such a view before `finish_loading`. Without that the screen alone answers. A shader that
 changes what `lit()` returns also keeps the screen alone. The passes are `ray mirror surface` and `ray mirror`. The

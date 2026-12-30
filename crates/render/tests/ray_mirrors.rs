@@ -78,6 +78,50 @@ fn a_box_behind_the_eye_shows_in_the_floor_and_leaves_with_the_box() -> Result<(
 }
 
 #[test]
+fn only_a_picture_with_a_polished_surface_pays_for_rays() -> Result<()> {
+    // Metal without the mark: the search of the screen is on, and still nothing of the rays is there.
+    let Some(mut s) = Stage::with_rays(4)? else { return Ok(()) };
+    let (mut dull, floor, _) = scene()?;
+    dull[floor].material_override.as_mut().unwrap().polish = false;
+    let view = above();
+    s.r.load(&s.gpu, &dull, &without_rays(&view))?;
+    let (count, made) = (s.r.pipeline_count(), s.gpu.pipelines_made());
+    assert_eq!(s.load(&dull, &[&view])?, made);
+    assert_eq!(s.r.pipeline_count(), count);
+    same(&s.draw(&dull, &without_rays(&view))?, &s.draw(&dull, &view)?);
+    assert!(s.r.ray_report().is_none() && s.r.ray_mirror_report().is_none());
+
+    // The camera turns away from the floor and back.
+    let Some(mut s) = Stage::with_rays(4)? else { return Ok(()) };
+    let (mut scene, floor, lamp) = scene()?;
+    let mut up = view.clone();
+    up.camera = at(0., 3., 0.).looking_at(Vec3::new(0., 9., 0.), Vec3::new(0., 0., -1.)).into();
+    s.load(&scene, &[&up])?;
+    let sky = s.draw(&scene, &up)?;
+    assert!(s.r.ray_report().is_none() && s.r.ray_mirror_report().is_none());
+    same(&sky, &s.draw(&scene, &without_rays(&up))?);
+    let red = s.draw(&scene, &view)?;
+    assert!(is_red(centre(&red)));
+    let first = s.r.ray_report().unwrap().clone();
+    s.draw(&scene, &up)?;
+    assert!(s.r.ray_report().is_none());
+    // What has moved meanwhile is where it is now, and the meshes are still there.
+    scene[lamp].transform.origin.x = -1.4;
+    assert!(!is_red(centre(&s.draw(&scene, &view)?)));
+    assert_eq!(s.r.ray_report().unwrap().built, 0);
+    scene[lamp].transform.origin.x = 0.;
+    for _ in 0..3 {
+        same(&red, &s.draw(&scene, &view)?);
+    }
+    assert!(s.r.ray_report().unwrap().revision > first.revision);
+    // Without the last polished surface nothing is kept.
+    scene.remove(floor);
+    s.draw(&scene, &view)?;
+    assert!(s.r.ray_report().is_none() && s.r.ray_mirror_report().is_none());
+    Ok(())
+}
+
+#[test]
 fn what_the_eye_does_not_show_is_not_in_the_mirror_either() -> Result<()> {
     let Some(mut s) = Stage::with_rays(1)? else { return Ok(()) };
     let (mut scene, _, lamp) = scene()?;

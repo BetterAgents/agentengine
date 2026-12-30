@@ -171,6 +171,8 @@ mod pages;
 mod polish;
 #[cfg(not(feature = "packaged"))]
 mod rooms;
+#[cfg(not(feature = "packaged"))]
+mod upscale;
 
 #[cfg(not(feature = "packaged"))]
 mod raw {

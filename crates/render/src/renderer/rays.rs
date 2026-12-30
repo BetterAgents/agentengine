@@ -24,7 +24,7 @@ use std::{
 };
 
 /// The last picture's ray scene. A fault leaves the ordinary picture intact.
-/// No report is made for a view that did not request rays.
+/// No report is made for a view that did not request rays, or that wants them for mirrors and shows none.
 #[derive(Clone, Default, Debug)]
 pub struct RayReport {
     /// Changes when the selected geometry, transforms or materials change.
@@ -135,6 +135,8 @@ pub(super) struct Traced {
     pub group: BindGroup,
     pub revision: u64,
     recording: std::sync::Weak<()>,
+    /// Whether the card got the build of `tlas`, and how many of its meshes were compact then.
+    built: (agentengine_gpu::Submission, usize),
     tools: Arc<Tools>,
     overlay: Option<Overlay>,
     tlas: Tlas,
@@ -150,12 +152,14 @@ pub(super) struct Traced {
 pub(super) struct State {
     report: RayReport,
     traced: Option<Traced>,
+    /// Kept for a later picture. This one shows nothing polished and has built nothing.
+    idle: bool,
 }
 
 impl Renderer {
     /// Counts, work and any fallback reason for the last recorded view.
     pub fn ray_report(&self) -> Option<&RayReport> {
-        Some(&self.last().ok()?.ray.as_ref()?.report)
+        self.last().ok()?.ray.as_ref().filter(|state| !state.idle).map(|state| &state.report)
     }
 
     /// Group zero for a compute shader including `include/trace_scene.wgsl`.
@@ -167,9 +171,14 @@ impl Renderer {
     }
 }
 
+/// Only polished surfaces need the scene, so wait until the picture is known to have one.
+fn waits_for_mirrors(cache: &Cache, env: &crate::Environment) -> bool {
+    mirrors::wanted(env) && !cache.show
+}
+
 impl ScenePass {
     pub(super) fn rays(&self) -> Option<&Traced> {
-        self.ray.as_ref()?.traced.as_ref()
+        self.ray.as_ref().filter(|state| !state.idle)?.traced.as_ref()
     }
 
     pub(super) fn load_rays(&mut self, gpu: &Gpu, cache: &mut Cache, view: &crate::View) -> Result<()> {
@@ -177,7 +186,14 @@ impl ScenePass {
             return Ok(());
         }
         let mut graph = Graph::new(gpu, 0)?;
-        self.step_rays(gpu, &mut graph, cache, view, None)?;
+        if waits_for_mirrors(cache, &view.environment) {
+            // Also when the camera does not look at one yet, so that turning around costs no wait.
+            if super::polish::marked(&self.batch, view.layers).next().is_some() {
+                self.build_rays(gpu, &mut graph, cache, &self.ray_eye(view), true)?;
+            }
+        } else {
+            self.step_rays(gpu, &mut graph, cache, view, None)?;
+        }
         if self.rays().is_some() {
             graph.submit(gpu)?;
         }
@@ -201,20 +217,60 @@ impl ScenePass {
             }
             return Ok(());
         }
+        if waits_for_mirrors(cache, &view.environment) {
+            // A view that has lost its last polished surface gives the meshes back.
+            if super::polish::marked(&self.batch, view.layers).next().is_none() {
+                self.ray = None;
+                cache.collect();
+            } else if let Some(state) = &mut self.ray {
+                state.idle = true;
+            }
+            return Ok(());
+        }
+        self.build_rays(gpu, graph, cache, &self.ray_eye(view), view.environment.rays.is_some())
+    }
+
+    fn ray_eye(&self, view: &crate::View) -> View {
+        let mut camera = View::new(view, [self.width, self.height]);
+        camera.pose = camera.pose.relative(self.batch.origin);
+        camera
+    }
+
+    /// The ray scene of a picture that shows a polished surface, once its draws are chosen.
+    pub(super) fn step_mirror_rays(
+        &mut self,
+        gpu: &Gpu,
+        graph: &mut Graph,
+        cache: &mut Cache,
+        camera: &crate::View,
+    ) -> Result<()> {
+        let asks = waits_for_mirrors(cache, &camera.environment) && self.polished().is_some();
+        if !asks || self.skips("rays") || self.skips("ray mirror") {
+            return Ok(());
+        }
+        self.build_rays(gpu, graph, cache, &View::new(camera, [self.width, self.height]), true)
+    }
+
+    /// `camera` is relative to the origin of the batch. Without `wanted` there is only the overlay that asks.
+    fn build_rays(
+        &mut self,
+        gpu: &Gpu,
+        graph: &mut Graph,
+        cache: &mut Cache,
+        camera: &View,
+        wanted: bool,
+    ) -> Result<()> {
         // Never turn a pre-existing device error into a ray fallback.
         gpu.check()?;
         let mut report = RayReport::default();
         let previous = self.ray.take().and_then(|state| state.traced);
-        let result = if view.environment.rays.is_some() {
-            let size = [self.width, self.height];
-            let mut camera = View::new(view, size);
-            camera.pose = camera.pose.relative(self.batch.origin);
+        let result = if wanted {
             let source = Source {
                 batch: &self.batch,
                 materials: &self.materials,
                 eye: camera.pose.origin,
                 probes: false,
-                overlay: cache.show.then_some((&camera, size)),
+                overlay: cache.show.then_some((camera, [self.width, self.height])),
             };
             cache.trace(gpu, graph, source, previous, &mut report)
         } else {
@@ -234,7 +290,7 @@ impl ScenePass {
                 None
             }
         };
-        self.ray = Some(Box::new(State { report, traced }));
+        self.ray = Some(Box::new(State { report, traced, idle: false }));
         Ok(())
     }
 }

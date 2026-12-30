@@ -147,6 +147,16 @@ impl Cache {
         } else {
             None
         };
+        // Nothing has moved since a build that the card got, so its scene is still right.
+        let same = |o: &Traced| {
+            let faces = o.faces == faces && o.table == table;
+            let built = o.built.0.submitted() && o.built.1 == report.compacted;
+            o.revision == revision && faces && built && o.overlay.is_none()
+        };
+        if inputs.is_empty() && overlay.is_none() && old.as_ref().is_some_and(same) {
+            report.revision = revision;
+            return Ok(Traced { recording: graph.recording(), ..old.unwrap() });
+        }
         let reusable = old
             .as_ref()
             .filter(|o| {
@@ -221,6 +231,7 @@ impl Cache {
             group,
             revision,
             recording: graph.recording(),
+            built: (graph.submission(), report.compacted),
             tools,
             overlay,
             tlas,

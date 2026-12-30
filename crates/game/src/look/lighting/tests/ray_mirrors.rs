@@ -1,4 +1,4 @@
-//! The game requests the device before opening the first picture. Wetting happens in the material.
+//! Screen reflections are enough to ask for rays, before the first picture opens the card. Wetting happens in the material.
 use super::check;
 use crate::{
     Game, Material, Mesh, Mood, Rays, Reflections, Sight, Sky, Start, Step, host::Host, picture::Shot, session::Session,
@@ -8,9 +8,34 @@ use agentengine_reflect::{Reflect, json, parse};
 use agentengine_world::{Transform, World};
 
 #[test]
+fn screen_reflections_bring_rays_until_somebody_says_no() -> Result<()> {
+    let ask = |mirrors, probes| Some(agentengine_render::Rays { mirrors, probes, sun: false });
+    for (sky, rays) in [
+        (json!({}), None),
+        (json!({"reflections": {"fine": true}}), None),
+        (json!({"rays": {"mirrors": false}}), None),
+        (json!({"rays": {}}), ask(false, false)),
+        (json!({"rays": {"probes": true}}), ask(false, true)),
+        (json!({"reflections": {"screen": true}}), ask(true, false)),
+        (json!({"reflections": {"screen": true}, "rays": {"mirrors": true}}), ask(true, false)),
+        (json!({"reflections": {"screen": true}, "rays": {"probes": true}}), ask(true, true)),
+        (json!({"reflections": {"screen": true}, "rays": {"mirrors": false}}), None),
+        (json!({"reflections": {"screen": true}, "rays": {"mirrors": false, "probes": true}}), ask(false, true)),
+    ] {
+        let own = parse::<Sky>(&sky)?;
+        assert_eq!(super::super::rays(own.rays, own.reflections), rays, "{sky}");
+        let mut world = World::new();
+        let id = world.spawn("sky");
+        world.with(id, own);
+        assert_eq!(crate::overlays::rays::requested(Some(&world)), rays.is_some(), "{sky}");
+    }
+    Ok(())
+}
+
+#[test]
 fn mirror_rays_need_the_search_of_the_screen() -> Result<()> {
     let both = parse::<Sky>(&json!({"rays": {"mirrors": true}, "reflections": {"screen": true}}))?;
-    assert!(both.reflections.unwrap().screen && both.rays.unwrap().mirrors);
+    assert!(both.reflections.unwrap().screen && both.rays.unwrap().mirrors == Some(true));
     assert_eq!(both, parse::<Sky>(&both.to_save())?);
     for sky in
         [json!({"rays": {"mirrors": true}}), json!({"rays": {"mirrors": true}, "reflections": {"screen": false}})]
@@ -19,7 +44,7 @@ fn mirror_rays_need_the_search_of_the_screen() -> Result<()> {
         assert!(fault.cause.contains("sky.rays.mirrors") && fault.fix.contains("screen = true"), "{fault}");
     }
     // The same when a game sets it.
-    let sky = Sky { rays: Some(Rays { mirrors: true, ..Default::default() }), ..Default::default() };
+    let sky = Sky { rays: Some(Rays { mirrors: Some(true), ..Default::default() }), ..Default::default() };
     let mut faults = Vec::new();
     check(&World::new(), &sky, None, &mut faults);
     assert!(faults.len() == 1 && faults[0].fix.contains("screen = true"), "{faults:?}");
@@ -40,7 +65,6 @@ impl Game for Plate {
         world.with(
             sky,
             Sky {
-                rays: Some(Rays { mirrors: true, ..Default::default() }),
                 reflections: Some(Reflections { screen: true, fine: false }),
                 sun_energy: 0.,
                 shadows: false,
@@ -98,8 +122,9 @@ fn wet_pixels_can_ask_for_a_ray_and_a_missing_device_keeps_the_picture() -> Resu
     // Stone reflects only a little from above, so compare with the same floor without rays.
     let world = &mut host.session.state.game.world;
     let sky = world.find("sky").unwrap();
-    world.get_mut::<Sky>(sky).unwrap().rays = None;
+    world.get_mut::<Sky>(sky).unwrap().rays = Some(Rays { mirrors: Some(false), ..Default::default() });
     let plain = host.take(&shot)?;
+    assert!(host.painter()?.drawn().get("rays").is_none());
     let pairs = wet.rgba.chunks_exact(4).zip(plain.rgba.chunks_exact(4));
     let red = pairs.filter(|(a, b)| a[0] > b[0].saturating_add(10) && a[2] <= b[2]).count();
     if host.painter()?.gpu.can_trace().is_ok() {
@@ -108,10 +133,15 @@ fn wet_pixels_can_ask_for_a_ray_and_a_missing_device_keeps_the_picture() -> Resu
         assert!(mirrors["texture_bytes"].as_u64().unwrap() > 0);
         assert!(red > 100, "{red} wet pixels show the red lamp");
     } else {
+        assert_eq!(wet.mismatches(&plain)?, 0);
+        // Nobody wrote the setting, so nobody hears about the card. Whoever does write it gets the reason.
+        assert!(report.get("rays").is_none(), "{report}");
+        let world = &mut host.session.state.game.world;
+        world.get_mut::<Sky>(sky).unwrap().rays = Some(Rays { mirrors: Some(true), ..Default::default() });
+        assert_eq!(wet.mismatches(&host.take(&shot)?)?, 0);
+        let report = host.painter()?.drawn();
         assert_eq!(report["rays"]["ready"], false, "{report}");
         assert!(!report["rays"]["fault"]["fix"].as_str().unwrap().is_empty());
-        assert!(report["rays"].get("mirrors").is_none());
-        assert_eq!(wet.mismatches(&plain)?, 0);
     }
     Ok(())
 }

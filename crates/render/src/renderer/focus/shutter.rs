@@ -103,10 +103,14 @@ impl Shutter {
         let uniform = buffer(device, size_of::<Camera>() as u64, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
         let measured = buffer(device, 16, BufferUsages::UNIFORM | BufferUsages::STORAGE | BufferUsages::COPY_SRC);
         let autofocus = tools.focus.as_ref().map(|p| {
-            group(device, p.get_bind_group_layout(0), &[bound(0, &uniform), at(2, &pass.depth), bound(3, &measured)])
+            group(
+                device,
+                p.get_bind_group_layout(0),
+                &[bound(0, &uniform), at(2, pass.post_depth()), bound(3, &measured)],
+            )
         });
         let exposure = tools.exposure.as_ref().map(|(meter, expose)| {
-            let picture = &pass.screen[0];
+            let picture = &pass.display()[0];
             (
                 group(
                     device,
@@ -137,8 +141,8 @@ impl Moving {
                 .create_texture(&TextureDescriptor {
                     label: Some(label),
                     size: Extent3d {
-                        width: pass.width.div_ceil(divisor),
-                        height: pass.height.div_ceil(divisor),
+                        width: pass.display_size()[0].div_ceil(divisor),
+                        height: pass.display_size()[1].div_ceil(divisor),
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -158,7 +162,7 @@ impl Moving {
         let write = group(
             device,
             steps.0.get_bind_group_layout(0),
-            &[bound(0, &shutter.uniform), at(2, &pass.depth), bound(5, &movers)],
+            &[bound(0, &shutter.uniform), at(2, pass.post_depth()), bound(5, &movers)],
         );
         let longest = group(device, steps.1.get_bind_group_layout(0), &[at(6, &velocity), at(7, &tiles)]);
         let streak = group(
@@ -166,7 +170,7 @@ impl Moving {
             steps.2.get_bind_group_layout(0),
             &[
                 bound(0, &shutter.uniform),
-                at(1, &pass.screen[0]),
+                at(1, &pass.display()[0]),
                 bound(4, &shutter.measured),
                 at(6, &velocity),
                 at(8, &tiles),
@@ -223,8 +227,8 @@ impl ScenePass {
             .take()
             .filter(|s| Arc::ptr_eq(&s.tools, &tools))
             .unwrap_or_else(|| Box::new(Shutter::new(self, tools)));
-        let view = View::new(camera, [self.width, self.height]);
-        let (w, h) = (self.width as f32, self.height as f32);
+        let view = View::new(camera, self.display_size());
+        let [w, h] = self.display_size().map(|n| n as f32);
         let mut params = Camera {
             extent: [w, h, 1. / w, 1. / h],
             lens: [view.width, view.height, view.shift[0], view.shift[1]].map(|v| v as f32),
@@ -232,7 +236,7 @@ impl ScenePass {
                 view.near as f32,
                 view.far as f32,
                 f32::from(u8::from(view.parallel)),
-                focus.map_or(0., |f| -numbers(f, &view, self.height)[1]),
+                focus.map_or(0., |f| -numbers(f, &view, self.display_size()[1])[1]),
             ],
             adjust: [
                 0.,
@@ -312,7 +316,7 @@ impl ScenePass {
             (s.moving.as_ref().filter(|_| s.active), &s.tools.motion)
         {
             draw(graph, "motion blur", &m.velocity, write, &m.write, 6, 1 + s.subjects.len() as u32);
-            let tiles = [self.width, self.height].map(|n| n.div_ceil(TILE));
+            let tiles = self.display_size().map(|n| n.div_ceil(TILE));
             compute(graph, "motion blur", longest, &m.longest, tiles);
             ("motion blur", streak, &m.streak)
         } else if let Some(((_, expose), (_, group))) = exposure {
@@ -320,11 +324,11 @@ impl ScenePass {
         } else {
             return;
         };
-        draw(graph, label, &self.behind, step, group, 3, 1);
+        draw(graph, label, self.post_behind(), step, group, 3, 1);
         graph.encoder.copy_texture_to_texture(
-            self.behind.texture().as_image_copy(),
-            self.screen[0].texture().as_image_copy(),
-            self.behind.texture().size(),
+            self.post_behind().texture().as_image_copy(),
+            self.display()[0].texture().as_image_copy(),
+            self.post_behind().texture().size(),
         );
     }
 }

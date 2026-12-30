@@ -9,8 +9,13 @@ pub(in crate::renderer) struct Tools {
     pub resolve: RenderPipeline,
     pub overlay: RenderPipeline,
 }
-pub(super) const FORMATS: [TextureFormat; 4] =
-    [TextureFormat::Rgba16Float, TextureFormat::R32Float, TextureFormat::Rg16Float, TextureFormat::R8Unorm];
+pub(super) const FORMATS: [TextureFormat; 5] = [
+    TextureFormat::Rgba16Float,
+    TextureFormat::R32Float,
+    TextureFormat::Rg16Float,
+    TextureFormat::R8Unorm,
+    TextureFormat::R8Unorm,
+];
 
 fn texture(binding: u32, filterable: bool, multisampled: bool) -> BindGroupLayoutEntry {
     BindGroupLayoutEntry {
@@ -92,6 +97,7 @@ impl Tools {
                 texture(2, false, false),
                 depth,
                 texture(4, false, many),
+                texture(5, false, false),
             ],
         );
         let overlay = layout("motion overlay", &[0, 1, 2].map(|i| texture(i, false, false)));

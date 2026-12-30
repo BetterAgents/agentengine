@@ -33,6 +33,11 @@ pub(in crate::renderer) fn wanted(env: &Environment) -> bool {
     env.rays.is_some_and(|r| r.mirrors) && polish::quality(env).is_some()
 }
 
+/// Whether loading a view prepares the ray scene also without a polished surface. For mirrors that surface does it.
+pub(in crate::renderer) fn scene_first(env: &Environment) -> bool {
+    env.rays.is_some_and(|r| r.probes || !wanted(env))
+}
+
 impl Cache {
     pub(in crate::renderer) fn prepare_mirrors(&mut self, gpu: &Gpu, shaders: &Path, sealed: bool) {
         self.prepare(gpu, shaders, sealed);

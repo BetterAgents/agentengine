@@ -74,6 +74,8 @@ pub struct Extra {
     pub rays: u8,
     /// Both drawings need to agree on depth when motion or reflections redraw a surface.
     pub invariant: bool,
+    /// The built-in world maps sample one step finer in the jittered view.
+    pub temporal: bool,
     pub motion: bool,
     /// `PROBES` in `include/around.wgsl`.
     pub probes: u8,
@@ -103,6 +105,7 @@ pub fn target(quality: &super::Quality, env: &crate::Environment) -> TargetKey {
         polish: false,
         polish_fine: false,
         rays: 0,
+        temporal: env.temporal.is_some(),
         motion,
         invariant: motion || mirrors.is_some_and(|m| m.screen),
         probes,
@@ -157,6 +160,7 @@ fn apart((samples, format, extra): TargetKey, other: TargetKey) -> Vec<&'static 
         (extra.polish != other.2.polish, "polish"),
         (extra.polish_fine != other.2.polish_fine, "fine screen reflections"),
         (extra.rays != other.2.rays, "ray reflections"),
+        (extra.temporal != other.2.temporal, "temporal texture bias"),
         (extra.motion != other.2.motion, "pixel motion"),
         (extra.invariant != other.2.invariant, "screen reflections or temporal upscaling"),
         (extra.sides != other.2.sides, "light that is not the same on all sides (ambient_along, Fog::around)"),
@@ -1341,12 +1345,20 @@ impl Materials {
                             operation: BlendOperation::Max,
                         };
                         let paints = s.paints();
+                        // Glass that lets most through has an alpha of zero here. It keeps the motion behind it.
+                        let over = BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
+                            operation: BlendOperation::Add,
+                        };
+                        let part = if paints { most } else { over };
                         let motion = Recipe {
                             layout: Fixed { raw, groups: Arc::default() },
                             buffers: 3,
                             pixel: "fs",
                             fragment: &[HALF],
-                            blend: paints.then_some(BlendState { color: most, alpha: most }),
+                            blend: (paints || s.blend != Blend::None)
+                                .then_some(BlendState { color: part, alpha: part }),
                             writes: if paints { ColorWrites::BLUE } else { ColorWrites::ALL },
                             depth: Some(depth),
                             ..color.clone()
@@ -1513,6 +1525,18 @@ impl Materials {
         let files: HashMap<_, _> = kinds.iter().map(|kind| (kind.name.as_str(), kind)).collect();
         let parts = jobs::map(&Vec::from_iter(files), |(file, kind)| {
             let own = recipes.iter().filter(|(_, of, _)| of == file).map(|(.., recipe)| recipe.constants.as_slice());
+            // Build the regular and repeated passes from the same surface maps.
+            // Both must agree on coverage before applying invariant positioning.
+            let biased;
+            let kind = if extra.temporal
+                && matches!(kind.state.pass, crate::Pass::Opaque | crate::Pass::Transparent)
+                && let Some((text, module)) = super::temporal::maps(&kind.name, &kind.text)?
+            {
+                biased = Kind { text: Arc::new(text), module: Arc::new(module), ..(*kind).clone() };
+                &biased
+            } else {
+                *kind
+            };
             let ordinary = Part::new(gpu, shaders, kind, &Vec::from_iter(own), extra.invariant)?;
             let mut made = vec![ordinary];
             if motion_tools.is_some() {
@@ -1525,7 +1549,7 @@ impl Materials {
                     paired.module = Arc::new(
                         super::motion::shader::motion(
                             &kind.text,
-                            kind.state.blend != Blend::None,
+                            kind.state.blend,
                             kind.state.reads_scene,
                             kind.state.paints(),
                         )
@@ -2192,7 +2216,24 @@ impl Programs {
             let shaders = marked.chain(later).collect::<Vec<_>>();
             (!shaders.is_empty()).then_some((second, shaders))
         });
-        let polished: Vec<_> = polished.collect();
+        let mut polished: Vec<_> = polished.collect();
+        // A temporal view has one sample only. Its own light has been loaded with it, but not that of
+        // a later cell, nor the second drawing of materials that only a later cell has.
+        // The motion overlay may also be requested without reconstruction.
+        if extra.temporal {
+            let key = (1, format, extra);
+            self.ensure(gpu, shaders, layouts, key, &requested)?;
+            self.shutter(gpu, shaders, key, env)?;
+            if env.focus.is_some() {
+                self.focus(gpu, shaders, layouts, key, None)?;
+            }
+            for (second, used) in &mut polished {
+                let requests = used.iter().map(|(name, values)| (name.as_str(), values.clone())).collect::<Vec<_>>();
+                self.ensure(gpu, shaders, layouts, (1, format, *second), &requests)?;
+                second.temporal = false;
+            }
+        }
+        let extra = Extra { temporal: false, ..extra };
         // A motion diagnostic can be followed immediately by an ordinary
         // picture of the same map. Prepare both keys before sealing it.
         let ordinary = extra.motion.then(|| Extra {

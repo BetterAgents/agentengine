@@ -56,6 +56,8 @@ pub trait Pages {
     /// A menu for the maximum height of the main 3D picture. Game follows the game settings
     /// and Native always draws at full resolution. The interface keeps its resolution.
     fn render_height(&mut self, label: &str) -> Response;
+    /// Choose how to reconstruct the 3D picture when render height is below display height.
+    fn upscale(&mut self, label: &str) -> Response;
     /// One of the rows with a text of your own.
     fn preference(&mut self, label: &str, what: Preference) -> Response;
     /// What the player has chosen, for widgets of your own. [`set_player`](Self::set_player) takes it back.
@@ -205,6 +207,24 @@ impl Pages for Ui {
         let response = self.dropdown(label, &mut at, options);
         if response.changed() && at < HEIGHTS.len() {
             all.render_height = HEIGHTS[at];
+            self.set_player(all);
+        }
+        response
+    }
+    fn upscale(&mut self, label: &str) -> Response {
+        use crate::Upscale;
+        let mut all = self.player();
+        let mut choices = vec![None, Some(Upscale::Off), Some(Upscale::Fsr)];
+        let mut names = vec!["Game", "Off", "FSR 2"];
+        // A choice of before stays to be seen, also on a system without it.
+        if cfg!(target_os = "macos") || all.upscale == Some(Upscale::Metalfx) {
+            choices.push(Some(Upscale::Metalfx));
+            names.push("MetalFX");
+        }
+        let mut at = choices.iter().position(|x| *x == all.upscale).unwrap_or(0);
+        let response = self.dropdown(label, &mut at, &names);
+        if response.changed() {
+            all.upscale = choices[at];
             self.set_player(all);
         }
         response

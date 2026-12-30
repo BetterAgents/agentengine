@@ -37,12 +37,18 @@ one pixel counted from the top left. A positive X moves right, a positive Y down
 Subtract this vector from the pixel to find the earlier place. The vector excludes
 the projection shift. Depth runs from one at the near plane to zero at the far
 plane. Colour is linear, before the lens. The reactive value runs from zero for
-a match to one for a missing or unreliable sample.
+a match to one for a missing or unreliable sample. A stationary or solid point is
+rejected where everything within a pixel of its earlier place was nearer to the eye.
+One pixel is not enough, since a shift lets a thin rail fall between two of them.
+What a pane or a particle covered and has left is rejected as well. Upscaling also
+gets a second mask with nothing but the opacity of what blends in.
 
 The renderer projects stationary points from depth. It repeats the vertex shader
 of each moving surface with the earlier frame and instances, including wind,
 waves and custom vertex helpers. The nearest covered sample supplies depth and
-motion. Glass and particles reject history according to opacity. Refracting water
+motion. Particles, glows and glass that hides half or more bring their own motion and
+reject history according to opacity. Clearer glass with `blend=mix` keeps the motion
+behind it, with half the rejection. Where it came or went, all is rejected. Refracting water
 and figures with bones reject at least half.
 
 A figure is drawn from the vertices of its earlier pose, so its limbs have their

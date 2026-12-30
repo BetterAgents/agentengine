@@ -82,8 +82,8 @@ and column through each display pixel. As in the spatial pass of
 stops rising and starts falling, or the reverse. It estimates how much of the pixel lies on each
 side of an edge and mixes the four nearest colours in those proportions. The mix cannot overshoot
 at a dark branch against a bright sky. There is no sharpening. Text, menus and sprites then draw
-at display size. An offscreen crop or `shot --fine 16` bypasses this path. A normal full shot shows
-what players see.
+at display size. An offscreen crop or `shot --fine 16` bypasses this path. A normal full shot uses
+this spatial filter when enlarged, even with temporal upscaling enabled for play.
 
 On one Apple M5 Pro we enlarged the [slow pan](../game/src/motion/pan.rs) from 128 by 64 and
 170 by 85 to 256 by 128 with `Samples` and `Best`. Against a 1024 by 512 reference, mean colour
@@ -97,6 +97,64 @@ A renderer used on its own calls `prepare_enlargement` before `finish_loading`. 
 and call `enlarge` on a different, single-sample Rgba8Unorm attachment. No earlier frame is read.
 The lower resolution can lose thin features. Measure the whole pass and inspect a slow pan before
 choosing a ceiling.
+
+## Temporal upscaling
+
+With `sky.upscale = "fsr"` or `"metalfx"`, a smaller player view is built from several pictures. Set
+`Preferences::upscale` to override the sky. The default is off, and both cost more than drawing at full
+size [in the scenes measured](../../docs/recipes/temporal-upscaling.md). An ordinary picture, film
+or replay has no previous view. [A settled shot](../../docs/recipes/temporal-upscaling.md)
+starts a separate sequence at one instant. A crop takes its pixels after reconstruction.
+
+Use one sample and `Quality::size` for the scene, `Temporal::output` for the display. Load
+that view before `finish_loading`. Keep the token from `Renderer::recorded_motion` before
+recording another view and call `presented` only after successful submission and presentation.
+A missed frame, resize, camera change, cut or load restarts the sequence. Set `Temporal::cut`
+on a discontinuity and `seconds` to the elapsed time. Inspect `Renderer::upscale` for the
+method and sample count. Without the card, the memory or the build for a method, `used` is None,
+the picture is only enlarged from its one sample, and `take_upscale_warning` says why once. Leave
+out `temporal` from then on for four samples. A window that can grow beyond its limit later needs
+both kinds of view loaded, the temporal one at any small size.
+
+The camera shifts by a fraction of a scene pixel. Motion excludes that shift. Built-in surface
+maps sample one mip level finer, including cutouts. The resolver reads linear colour, reversed
+depth, motion and [two masks](Motion.md#reading-a-pixel). The lens, focus, motion blur and bloom
+use the display dimensions. Four writable textures per compute
+stage suffice. Cards without texture atomics use a storage buffer for previous depth and copy
+its padded rows to a texture before depth clipping.
+
+These choices came from two scenes at 360 to 540 lines, with the mean error of 255 against 16 samples:
+
+- **Masks.** The past is rejected only where it was hidden for a whole pixel around, FSR keeps a
+  tenth of it even there, and locks on thin lines only fear what blends. Before, rails and leaves
+  never settled. A still yard fell from 2.75 to below 1.2.
+- **Rounding.** Some cards cut off what a half cannot hold. The history lost light in every picture.
+  A still hall fell from 1.77 to 1.42.
+- **Exposure.** FSR gets that of the picture, so the result does not depend on how bright the world is.
+- **Mip levels.** One finer. On a floor with fine grain it had 3.73, none 4.40, and more changed nothing.
+- **No sharpening.** At half strength the yard rose from 0.97 to 1.20 and shimmered more.
+
+- **Clear glass.** A pane that hides less than half [keeps the motion behind it](Motion.md). Behind one
+  that moved, the error of FSR fell from 5.70 to 4.77. Four samples have 3.00.
+
+Four samples enlarged in space have 1.39 in the hall and 1.30 in the yard. In a moving view of the
+hall they stay ahead, with 1.39 against 1.93, and FSR takes longer on the card.
+
+A bright lamp has a coloured rim, since the pixel on its edge mixes light before the tone curve makes
+the lamp pale. Taking colour from bright light before FSR and giving it back later cured that, but
+wires before a bright sky got worse, from 0.26 to 0.44. No limit tells a lamp from such a sky.
+
+`Method::MetalFx` runs MetalFX on a Mac with macOS 14. Every size of the scene and display compiles for
+almost a second, so load each view that uses it. A size that comes later is only enlarged, as is a view
+whose recording never reached the card. With the same scenes it has 1.49 and 1.11 at rest and 1.88 and 1.44
+in a pan, where four samples have 1.39 and 1.30. It crawls less: with 0.3 pixels for each picture, the 99th
+percentile of the change that 16 samples do not have is 38 on a lattice mast, against 89.
+
+MetalFX sharpens brightness more than colour, also with perfect depth, vectors and jitter. Thin dark lines
+before a bright sky came out too dark, and teal in motion. So `display.wgsl` takes only the share of sky
+and line from MetalFX and their colours from the scene, where all near the sky is much darker. On the mast the
+error in a pan fell from 5.13 to 3.67. At rest it flickers more, with a 99th percentile of 19 instead of 7.
+Other exposures, masks and ranges of colour did not cure it.
 
 ## Earlier smoothing experiments
 

@@ -6,10 +6,16 @@ use agentengine_render::{RayMirrorReport, RayReport};
 use agentengine_world::World;
 use std::time::Duration;
 
-/// Match the first sky used to compose the picture. An ordinary game never
-/// requests experimental features, even on a device offering them.
+/// Match the first sky used to compose the picture. A game without screen reflections
+/// never requests experimental features, even on a device offering them.
 pub(crate) fn requested(world: Option<&World>) -> bool {
-    world.and_then(|w| w.first::<crate::Sky>()).is_some_and(|(_, sky)| sky.rays.is_some())
+    let sky = world.and_then(|w| w.first::<crate::Sky>());
+    sky.is_some_and(|(_, sky)| crate::look::lighting::rays(sky.rays, sky.reflections).is_some())
+}
+
+/// Whether a missing ray scene is worth a word: not to someone who only has the default.
+pub(crate) fn named(sky: &crate::Sky) -> bool {
+    sky.rays.is_some_and(|own| own != crate::Rays { mirrors: Some(false), ..Default::default() })
 }
 
 pub(crate) fn headless(request: bool) -> Result<Gpu> {

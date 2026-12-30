@@ -28,7 +28,7 @@ named `sky` and no player override. The pass `enlarge` follows the edges of the 
 and menus are drawn after it at full resolution. Count its cost too. It reads one picture and no earlier
 ones, so check small moving leaves, highlights and the thinnest railings. A part or `shot --fine 16`
 uses the requested resolution directly. Use a normal full shot to see the player's picture. Leave out
-`sky.upscale`. It is not built yet, and any value but `off` is an error.
+`sky.upscale`: [several pictures](temporal-upscaling.md) cost more than the full size in the scenes measured.
 
 Set `sky.render_height` to zero for native. In Rust a game can supply
 `Preferences { render_height: Some(900), ..Default::default() }` or let the player choose with

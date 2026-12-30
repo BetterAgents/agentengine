@@ -27,6 +27,23 @@ pub fn part(args: &mut Args) -> Result<Map<String, Value>> {
     Ok(part)
 }
 
+/// Only a shot of the final picture can settle a temporal history.
+pub fn settled(args: &mut Args, part: &mut Map<String, Value>, passes: &[String]) -> Result<()> {
+    let Some(n) = args.number::<u32>("--settled")? else { return Ok(()) };
+    if !(1..=64).contains(&n) {
+        return Err(args
+            .wrong(format!("invalid settled sample count {n}"))
+            .fix("use a number from 1 to 64, such as `--settled 16`"));
+    }
+    if part.contains_key("fine") || !passes.is_empty() {
+        return Err(args
+            .wrong("`--settled` cannot be combined with `--fine` or `--pass`".into())
+            .fix("take each picture in its own shot"));
+    }
+    part.insert("settled".into(), n.into());
+    Ok(())
+}
+
 /// `10s` or `600`: a number alone counts ticks, as everywhere in a script.
 pub fn time(args: &Args, text: &str) -> Result<u64> {
     let ticks = match text.parse::<u64>() {
