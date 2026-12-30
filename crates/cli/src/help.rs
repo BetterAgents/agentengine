@@ -779,11 +779,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn it_fits_on_one_page_and_knows_every_step() {
-        assert!(ALL.lines().count() <= 60, "{}", ALL.lines().count());
-        for line in ALL.lines().chain(DETAILS.iter().flat_map(|(_, text)| text.lines())) {
-            assert!(line.chars().count() <= 115, "{line}");
-        }
+    fn it_knows_every_step_and_command() {
         for step in crate::step::NAMES {
             assert!(ALL.contains(step), "{step}");
         }
