@@ -526,7 +526,7 @@ pub(crate) fn advance(
         };
         let size = build.map_or(1.0, Build::stride);
         let wish = wishes.get(&entity);
-        let time = Passed::new(&animator, seconds, size, entity, tick, wish);
+        let time = Passed::new(animator, seconds, size, entity, tick, wish);
         let (mut travel, limp) = animator.step(&machine, time, None);
         if limp {
             ready.push(entity);
