@@ -87,7 +87,7 @@ physics.step(&mut world);
 
 ## How fast
 
-Milliseconds on an Apple M5 Pro, from `cargo run --release -p agentengine-physics --example physics_times`. There four threads share a step with much to do. By default all steps have one thread: only a `jobs::Chooser` shares them out, as the window of `agentengine-game` does while that saves time. While other programs keep every core busy, a shared step takes 5 to 8 times as long as one on one thread:
+Milliseconds on an Apple M5 Pro, from `cargo run --release -p agentengine-physics --example physics_times`. There four threads share a step with much to do. By default all steps have one thread: only a `jobs::Chooser` shares them out, as the window of `agentengine-game` does while that saves time. A small game pays up to about 15 µs a tick for the feature `threads`, if it draws between the ticks: about half to make a pool of one thread for each step, and the rest in Rapier's code for several threads, both with cold caches. With warm ones it is 1 to 2 µs. While other programs keep every core busy, a shared step takes 5 to 8 times as long as one on one thread:
 | | |
 |---|---|
 | 1,000 / 5,000 active boxes in a heap | 0.53 / 2.6, with one thread 1.0 / 6.4 |

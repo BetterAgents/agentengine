@@ -212,7 +212,7 @@ fn with_tables<R>(work: impl FnOnce() -> R + Send) -> impl FnOnce() -> R + Send 
 }
 
 /// Run `work` on this thread, together with all that it does with Rayon. No other thread takes part and none is
-/// started. It costs about a microsecond. A panic comes back to the caller.
+/// started. It costs about a microsecond, or up to 14 after the processor has slept. A panic comes back to the caller.
 pub fn alone<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     if current_thread_index().is_some() { apart(work) } else { here(work) }
 }
