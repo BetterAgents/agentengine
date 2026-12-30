@@ -91,6 +91,33 @@ impl Identity {
     }
 }
 
+/// Whether the manifest of a game, or that of its workspace, turns on the feature `voice`. Such a game starts without an
+/// identity until somebody has tried the microphone with one. macOS then asks for the game and not for the terminal, and
+/// it ends a program whose list does not say why it wants to listen.
+pub fn has_voice(root: &Path) -> bool {
+    /// Only lists of features count. A path or a member can have the same name.
+    fn turns_on(table: &toml::Table, inside: bool) -> bool {
+        table.iter().any(|(key, value)| match value {
+            toml::Value::Array(all) if inside || key == "features" => {
+                all.iter().filter_map(toml::Value::as_str).any(|name| name == "voice" || name.ends_with("/voice"))
+            }
+            toml::Value::Table(table) => turns_on(table, key == "features"),
+            _ => false,
+        })
+    }
+    for folder in root.ancestors() {
+        let text = fs::read_to_string(folder.join("Cargo.toml")).unwrap_or_default();
+        let cargo: toml::Table = text.parse().unwrap_or_default();
+        if turns_on(&cargo, false) {
+            return true;
+        }
+        if cargo.contains_key("workspace") {
+            break;
+        }
+    }
+    false
+}
+
 /// Whether it is a folder and no link to one.
 pub fn is_real(folder: &Path) -> bool {
     folder.symlink_metadata().is_ok_and(|data| data.is_dir())
@@ -212,6 +239,34 @@ mod tests {
         // Without one, with a useless one or without a file that can be read, each program has its own.
         for cargo in ["", "[package", "[package]\nname = \"sea\"", "[package.metadata.bundle]\nidentifier = \"..\""] {
             assert_eq!(identity(cargo), Identity { id: "local.ship.development".into(), name: "ship".into() });
+        }
+    }
+
+    #[test]
+    fn a_voice_is_found_wherever_a_manifest_turns_it_on() {
+        let folder = tempfile::tempdir().unwrap();
+        let game = folder.path().join("games/ship");
+        fs::create_dir_all(&game).unwrap();
+        let write = |folder: &Path, text: &str| fs::write(folder.join("Cargo.toml"), text).unwrap();
+        for (own, workspace, voice) in [
+            ("[dependencies]\nagentengine-game = { features = [\"physics\", \"voice\"] }", "", true),
+            ("[dependencies.agentengine-game]\nfeatures = [\"voice\"]", "", true),
+            ("[features]\ndefault = [\"talk\"]\ntalk = [\"agentengine-game/voice\"]", "", true),
+            ("[target.'cfg(unix)'.dependencies]\nagentengine-game = { features = [\"voice\"] }", "", true),
+            ("[dependencies]", "[workspace.dependencies]\nagentengine-game = { features = [\"voice\"] }", true),
+            (
+                "[dependencies]\nagentengine-game = { features = [\"physics\"] }",
+                "[workspace]\nmembers = [\"voice\", \"crates/voice\"]\n[workspace.dependencies]\nvoice = { path = \"crates/voice\" }",
+                false,
+            ),
+            // A workspace of its own does not look further up.
+            ("[workspace]", "[workspace.dependencies]\nagentengine-game = { features = [\"voice\"] }", false),
+            ("[package]\nname = \"voice\"", "", false),
+            ("[broken", "", false),
+        ] {
+            write(&game, own);
+            write(folder.path(), workspace);
+            assert_eq!(has_voice(&game), voice, "{own}\n{workspace}");
         }
     }
 

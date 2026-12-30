@@ -41,7 +41,11 @@ fn keep(built: &Built, bin: &Path) -> io::Result<Program> {
         std::thread::sleep(Duration::from_millis(5));
     }
     let (time, size) = key(&built.exe)?;
-    let path = Identity::of(&built.root, &built.name).place(bin, &format!("{time}-{size}"))?.join(&built.name);
+    let path = if identity::has_voice(&built.root) {
+        bin.join(format!("{}-{time}-{size}", built.name))
+    } else {
+        Identity::of(&built.root, &built.name).place(bin, &format!("{time}-{size}"))?.join(&built.name)
+    };
     match path.symlink_metadata() {
         Ok(data) if data.is_file() && data.len() == size => {}
         Ok(_) => return Err(io::Error::other(format!("{} is not a complete copy", path.display()))),
@@ -69,7 +73,7 @@ fn keep(built: &Built, bin: &Path) -> io::Result<Program> {
     Ok(Program { path, _held: Some(held) })
 }
 
-/// The way from `.x/bin`: that of `Identity::place`, or in older versions the name of the file alone.
+/// The way from `.x/bin`: that of `Identity::place`, or the name of the file alone, as with a voice or in older versions.
 fn inside(path: &Path) -> Option<&Path> {
     let folder = path.parent()?;
     let bin = [Some(folder), folder.ancestors().nth(4)].into_iter().flatten().find(|bin| bin.ends_with(".x/bin"))?;
@@ -344,6 +348,26 @@ mod tests {
         assert!(!first.exists() && !second.exists());
         assert_eq!(identity::known(root.path()), ["org.ex.ship.development"]);
         assert_eq!(root.path().join(".x/bin").read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_game_with_a_voice_has_no_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let built = build(root.path());
+        let bin = root.path().join(".x/bin");
+        let dependency = |features: &str| {
+            let text =
+                format!("[package]\nname = \"ship\"\n[dependencies]\nagentengine-game = {{ features = {features} }}");
+            fs::write(root.path().join("Cargo.toml"), text).unwrap();
+        };
+        dependency("[\"physics\"]");
+        assert!(built_at(&built, 1).path.starts_with(root.path().join(OWN)));
+        dependency("[\"physics\", \"voice\"]");
+        let all = [2, 3, 4].map(|time| built_at(&built, time).path);
+        assert_eq!(all[0], bin.join("ship-room-1-2-2-20"));
+        assert_eq!(program_name(&all[0]), "ship-room-1-2");
+        // They count together, so the one with an identity has gone.
+        assert!(all.iter().all(|path| path.is_file()) && identity::known(root.path()).is_empty());
     }
 
     #[test]
