@@ -51,8 +51,10 @@ load such a view too. Textures can keep the blocks of `Format::Bc3`, `Bc5` and `
 
 Set `Environment::mirrors` to `Mirrors { screen: true, .. }` and `polish = true` on a solid material whose shader ends in
 `lit()` or `soft_lit()`. After the solids the renderer draws these surfaces once more, at exactly the same depth, and looks
-for each reflected ray in a copy of the picture. A miss keeps the first drawing. `Renderer::polish()` reports the extra
-draws. The passes are `polish blur` and `polish`, and `renderer.skip = Some("polish".into())` leaves both out.
+for each reflected ray in a copy of the picture. A miss keeps the first drawing, also where something hides what the floor
+should reflect. A rough floor reads a blurred copy, but never so blurred that it holds light of what stands far in front
+of the hit: a lamp does not glow in the reflection of the wall behind it. `Renderer::polish()` reports the extra draws. The
+passes are `polish blur` and `polish`, and `renderer.skip = Some("polish".into())` leaves both out.
 
 Load a view with `screen` and a visible polished material before `finish_loading`. With cells, `anticipate` and
 `load_cell_targets` prepare those that come later. `fine` needs a load of its own. `Mirrors::rooms` are pictures of

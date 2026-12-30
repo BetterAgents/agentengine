@@ -147,6 +147,7 @@ library![
     "model_blend.wgsl",
     "model_cut.wgsl",
     "model_double.wgsl",
+    "nearest.wgsl",
     "occlusion.wgsl",
     "picture_sky.wgsl",
     "live_probes.wgsl",
