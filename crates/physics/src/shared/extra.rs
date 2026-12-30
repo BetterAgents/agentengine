@@ -15,6 +15,15 @@ fn most_extra(pairs: &[u64; 101], most: u32) -> u32 {
     (LEAST..most).rev().find(|&cap| cost(cap) <= MOST).unwrap_or(LEAST)
 }
 
+/// Where a tree ends whose members each know one that is nearer to its root.
+pub(super) fn root(next: &mut [usize], mut at: usize) -> usize {
+    while next[at] != at {
+        next[at] = next[next[at]];
+        at = next[at];
+    }
+    at
+}
+
 impl Physics {
     /// Before the solver, and after a look at the crowds: so many pairs can touch among them. Their contacts are only
     /// known after the step in which they meet.
@@ -66,13 +75,6 @@ impl Physics {
         };
         let size = state.bodies.iter().map(|(handle, _)| place(handle) + 1).max().unwrap_or(0);
         let mut next: Vec<usize> = (0..size).collect();
-        fn root(next: &mut [usize], mut at: usize) -> usize {
-            while next[at] != at {
-                next[at] = next[next[at]];
-                at = next[at];
-            }
-            at
-        }
         let parent = |solid| state.colliders.get(solid).and_then(|solid| solid.parent());
         let ends: Vec<_> = touching()
             .map(|pair| [parent(pair.collider1), parent(pair.collider2)])

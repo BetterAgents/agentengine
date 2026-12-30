@@ -120,9 +120,7 @@ impl Way<'_> {
         // deep in something takes long.
         let passes = |solid: &Solid| {
             let crowded = (self.crowded, is_crowded(solid));
-            crowded == (true, true)
-                || (crowded != (false, false) && self.state.walks(solid))
-                || self.state.is_spare(solid)
+            crowded == (true, true) || (crowded != (false, false) && self.state.walks(solid))
         };
         let fits = &|handle: ColliderHandle, solid: &Solid| !passes(solid) && fits(handle, solid);
         ask(broad.as_query_pipeline(narrow.query_dispatcher(), bodies, colliders, query.predicate(&fits)))

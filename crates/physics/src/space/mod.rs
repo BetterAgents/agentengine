@@ -31,8 +31,6 @@ mod saved;
 mod scenery;
 #[path = "../shared/shape.rs"]
 mod shape;
-#[path = "../shared/spare.rs"]
-mod spare;
 #[path = "../shared/stride.rs"]
 mod stride;
 #[path = "../shared/sync.rs"]

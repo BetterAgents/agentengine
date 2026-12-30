@@ -569,7 +569,6 @@ fn a_crowd_in_the_plane_keeps_its_ground_and_comes_apart() {
         let square = Collider2::rect(Vec2::new(unit, unit));
         let all: Vec<_> =
             (0..100).map(|_| game.add("one", at(0., 4. * unit), Some(Body2::dynamic()), square.clone())).collect();
-        // All of these but eight are spare.
         for _ in 0..60 {
             game.add("block", at(0., 0.5 * unit), None, Collider2::rect(Vec2::new(4. * unit, unit)));
         }

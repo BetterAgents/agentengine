@@ -27,7 +27,7 @@ pub struct Physics {
     /// is crowded: all that are crowded pass through each other until they are apart, because else a few hundred in one
     /// place take seconds for each step. If far too many still touch there, fewer are enough. The ground, the walls and
     /// whoever is not crowded hold them as always. 24 to begin with. 0 turns this off, and with it the limit of what
-    /// extra iterations may cost in a step. Set it before the first step: scenery is only looked at when it changes.
+    /// extra iterations may cost in a step.
     pub crowd_limit: u32,
     pub(super) state: Box<State>,
     pub(super) work: Workspace,
@@ -72,12 +72,9 @@ pub(super) struct State {
     /// Whether there is any limb. `None` after a load and when one came or went: look again.
     #[serde(skip)]
     pub limbs: Option<bool>,
-    /// Whether anybody is crowded. `None` after a load: look again.
+    /// `Some(false)` if nobody is crowded, and else look. Only saves time.
     #[serde(skip)]
     pub crowds: Option<bool>,
-    /// Whether any fixed collider is spare. `None` after a load: look again.
-    #[serde(skip)]
-    pub spares: Option<bool>,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }

@@ -36,6 +36,11 @@ fn crowd(scene: &mut Scene, count: usize, place: Transform) -> Vec<Entity> {
 fn steps(scene: &mut Scene, count: usize) {
     (0..count).for_each(|_| scene.physics.step(&mut scene.world));
 }
+fn walker(scene: &mut Scene, place: Transform, walk: Vec3) -> Entity {
+    let one = scene.world.spawn("walker");
+    scene.world.with(one, place).with(one, Character { walk, ..Character::default() });
+    one
+}
 fn piece(size: Vec3, offset: Vec3) -> Piece {
     Piece { shape: Shape::Box { size }, offset, rotation: Quat::IDENTITY }
 }
@@ -168,7 +173,7 @@ fn a_crowd_goes_on_in_the_same_way_after_a_load() {
     let mut scene = Scene::with_floor();
     scene.physics.crowd_limit = 12;
     let mut all = crowd(&mut scene, 60, at(0., 4., 0.));
-    // Scenery of which much is spare.
+    // Scenery in one place.
     (0..12).for_each(|_| _ = scene.add("block", at(1.5, 1., 0.), None, Collider::cuboid(Vec3::splat(2.))));
     let mut game = Game { world: scene.world, physics: scene.physics };
     let mut loaded = game.again();
@@ -196,6 +201,58 @@ fn a_crowd_goes_on_in_the_same_way_after_a_load() {
         assert_eq!(game.step(), loaded.step(), "after step {step}");
         assert!(step > 0 || game.physics.crowded() > 0);
     }
+}
+
+/// Loaded again before each step, while things come, fall asleep, get visitors and are gone.
+#[test]
+fn a_load_at_any_time_changes_nothing() {
+    let visit = |scene: &mut Scene, count: usize, x: f32, z: f32| {
+        for one in crowd(scene, count, at(x, 8., z)) {
+            scene.body(one).velocity = Vec3::DOWN * 180.;
+        }
+    };
+    let run = |loads: bool| -> Vec<u64> {
+        let mut scene = Scene::with_floor();
+        scene.physics.gravity = Vec3::ZERO;
+        let blocks: Vec<_> = (0..20).map(|_| block(&mut scene, 2., 2.)).collect();
+        let (mut asleep, mut gone) = (Vec::new(), Vec::new());
+        let step = |step| {
+            match step {
+                // Of many fixed ones most are gone, and then the first one comes that can move.
+                2 => blocks[8..].iter().for_each(|&one| _ = scene.world.despawn(one)),
+                4 => _ = scene.crate_at(0., 2.4, 0.),
+                // Twenty are no crowd, but with six more they are.
+                6 => asleep = crowd(&mut scene, 20, at(-5., 5., 0.)),
+                // Some fly to those who sleep, and in the same step a crowd comes elsewhere. Then it is gone.
+                10 => {
+                    gone = crowd(&mut scene, 40, at(8., 5., 0.));
+                    visit(&mut scene, 6, -5., 0.);
+                }
+                11 => gone.iter().for_each(|&one| _ = scene.world.despawn(one)),
+                20 => asleep = crowd(&mut scene, 40, at(8., 5., 8.)),
+                25 => visit(&mut scene, 5, 8., 8.),
+                40 => asleep.iter().for_each(|&one| scene.body(one).kind = BodyKind::Fixed),
+                45 => asleep.iter().for_each(|&one| scene.body(one).kind = BodyKind::Dynamic),
+                _ => {}
+            }
+            let world = std::mem::replace(&mut scene.world, World::new());
+            let mut game = Game { world, physics: std::mem::take(&mut scene.physics) };
+            if loads {
+                game = game.again();
+            }
+            if matches!(step, 6..9 | 21) {
+                game.physics.sync(&mut game.world);
+                asleep.iter().for_each(|&one| game.physics.sleep(&mut game.world, one));
+            }
+            let hash = game.step();
+            (scene.world, scene.physics) = (game.world, game.physics);
+            hash
+        };
+        (0..60).map(step).collect()
+    };
+    let (once, loaded) = (run(false), run(true));
+    let other: Vec<usize> = (0..60).filter(|&step| once[step] != loaded[step]).collect();
+    assert!(other.is_empty(), "another hash in steps {other:?}");
 }
 
 #[test]
@@ -241,13 +298,7 @@ fn characters_in_one_place_keep_their_ground_and_walls() {
     let mut scene = Scene::with_floor();
     scene.add("wall", at(3., 2., 0.), None, Collider::cuboid(Vec3::new(1., 4., 30.)));
     let walk = Vec3::new(3., 0., 0.);
-    let all: Vec<_> = (0..40)
-        .map(|_| {
-            let one = scene.world.spawn("walker");
-            scene.world.with(one, at(0., 1., 0.)).with(one, Character { walk, ..Character::default() });
-            one
-        })
-        .collect();
+    let all: Vec<_> = (0..40).map(|_| walker(&mut scene, at(0., 1., 0.), walk)).collect();
     steps(&mut scene, 1);
     assert_eq!(scene.physics.crowded(), 36);
     steps(&mut scene, 240);
@@ -317,7 +368,7 @@ fn nothing_falls_through_a_house_full_of_things() {
                 }
             }
         }
-        // Equal ones in one place: all but eight are spare.
+        // Equal ones in one place.
         for _ in 0..20 {
             scene.add("chest", at(0., 0.5, 0.), None, Collider::cuboid(Vec3::ONE));
         }
@@ -340,72 +391,183 @@ fn nothing_falls_through_a_house_full_of_things() {
     }
 }
 
-/// Crates that lie on many equal blocks, whatever happens to some of them.
+/// A fixed one with its top at this height.
+fn block(scene: &mut Scene, size: f32, height: f32) -> Entity {
+    scene.add("block", at(0., height - size / 2., 0.), Some(Body::fixed()), Collider::cuboid(Vec3::splat(size)))
+}
+
+/// Of twenty equal fixed ones the first eight let a crate through. The others hold it.
 #[test]
-fn equal_fixed_ones_in_one_place_hold_what_lies_on_them() {
+fn equal_fixed_ones_hold_whatever_the_first_ones_let_through() {
     let mut scene = Scene::with_floor();
-    let block = |scene: &mut Scene| scene.add("block", at(0., 1., 0.), None, Collider::cuboid(Vec3::new(8., 2., 8.)));
-    let blocks: Vec<_> = (0..250).map(|_| block(&mut scene)).collect();
-    let loose = Body { can_sleep: false, ..Body::dynamic() };
-    let crates: Vec<_> = (0..25)
-        .map(|i| {
-            let place = at((i % 5) as f32 * 1.5 - 3., 2.6, (i / 5) as f32 * 1.5 - 3.);
-            scene.add("crate", place, Some(loose.clone()), Collider::cuboid(Vec3::ONE))
-        })
-        .collect();
-    let held = |scene: &mut Scene, most: usize, height: f32| {
-        for _ in 0..40 {
-            scene.run(1);
-            assert!(scene.physics.contacts().len() <= 25 * most, "{} touch", scene.physics.contacts().len());
-            crates.iter().for_each(|&one| assert!(scene.place(one).y > 2.45, "it is at {:?}", scene.place(one)));
-        }
-        crates.iter().for_each(|&one| near(scene.place(one).y, height, 0.05));
-    };
-    held(&mut scene, 8, 2.5);
-    // The eight that hold the others go: some are gone, some change, some move away.
-    blocks[..3].iter().for_each(|&one| _ = scene.world.despawn(one));
-    held(&mut scene, 8, 2.5);
-    blocks[3..6].iter().for_each(|&one| scene.world.get_mut::<Collider>(one).unwrap().sensor = true);
-    held(&mut scene, 11, 2.5);
-    blocks[6..8].iter().for_each(|&one| scene.world.get_mut::<Transform>(one).unwrap().position.x = 30.);
-    held(&mut scene, 11, 2.5);
-    // None of the first eight is left.
-    blocks[8..11]
-        .iter()
-        .for_each(|&one| _ = scene.world.insert(one, Body { kind: BodyKind::Kinematic, ..loose.clone() }));
-    // Kinematic ones touch sensors too.
-    held(&mut scene, 15, 2.5);
-    // One that is a little higher is not spare: they lie on it.
-    scene.world.get_mut::<Transform>(blocks[100]).unwrap().position.y = 1.1;
-    held(&mut scene, 16, 2.6);
-    // Without the limit they touch all.
-    scene.physics.crowd_limit = 0;
-    scene.world.get_mut::<Transform>(blocks[100]).unwrap().position.y = 1.;
-    scene.run(40);
-    assert!(scene.physics.contacts().len() > 25 * 200, "{} touch", scene.physics.contacts().len());
-    // Only one is left.
-    blocks.iter().filter(|&&one| one != blocks[60]).for_each(|&one| _ = scene.world.despawn(one));
-    held(&mut scene, 200, 2.5);
+    let blocks: Vec<_> = (0..20).map(|_| block(&mut scene, 2., 2.)).collect();
+    let one = scene.crate_at(0., 2.6, 0.);
+    steps(&mut scene, 60);
+    let friends = blocks[..8].iter().copied().chain([one]);
+    friends.for_each(|friend| scene.body(friend).group = Some(blocks[0]));
+    steps(&mut scene, 1);
+    let pairs: Vec<_> = blocks[..8].iter().map(|&block| (block, one)).collect();
+    scene.physics.apart(blocks[0], &pairs);
+    steps(&mut scene, 100);
+    near(scene.place(one).y, 2.5, 0.05);
+}
+
+/// The last of nine looks out a little, as a part of its size.
+#[test]
+fn nothing_sinks_into_a_fixed_one_that_is_a_little_higher() {
+    let mut scene = Scene::new();
+    (0..8).for_each(|_| _ = block(&mut scene, 100., 0.));
+    block(&mut scene, 100., 0.9);
+    let one = scene.crate_at(0., 1.5, 0.);
+    let hero = walker(&mut scene, at(3., 1.9, 0.), Vec3::ZERO);
+    steps(&mut scene, 120);
+    near(scene.place(one).y, 1.4, 0.02);
+    near(scene.place(hero).y, 1.8, 0.03);
 }
 
 #[test]
-fn small_fixed_ones_inside_of_large_ones_are_spare() {
+fn a_trampoline_among_equal_stones_is_hit() {
     let mut scene = Scene::with_floor();
-    // Of eight sizes, each with all of the small ones in it.
-    for i in 0..8 {
-        scene.add("rock", at(0., 1., 0.), None, Collider::cuboid(Vec3::new(4. + i as f32 * 0.1, 2., 4.)));
+    (0..8).for_each(|_| _ = block(&mut scene, 2., 2.));
+    let last = block(&mut scene, 2., 2.);
+    scene.world.get_mut::<Collider>(last).unwrap().restitution = 1.;
+    let ball = scene.add("ball", at(0., 6., 0.), Some(Body::dynamic()), Collider::ball(0.5));
+    let mut hits = 0;
+    for _ in 0..120 {
+        steps(&mut scene, 1);
+        hits += scene.physics.entered(last).filter(|touch| touch.b == ball).count();
     }
-    for i in 0..60 {
-        scene.add("stone", at((i % 5) as f32 * 0.3 - 0.6, 1.2, 0.), None, Collider::ball(0.79));
+    assert!(hits > 0 && scene.place(ball).y > 3., "{hits} hits, and it is at {:?}", scene.place(ball));
+}
+
+/// What a character touches is told, also while many fixed ones are in one place elsewhere.
+#[test]
+fn a_character_is_told_of_its_ground_and_walls() {
+    let mut scene = Scene::with_floor();
+    let wall = scene.add("wall", at(3., 1., 0.), None, Collider::cuboid(Vec3::new(1., 4., 8.)));
+    (0..20).for_each(|_| _ = scene.add("block", at(15., 1., 15.), None, Collider::cuboid(Vec3::splat(2.))));
+    let hero = walker(&mut scene, at(0., 1., 0.), Vec3::new(3., 0., 0.));
+    let mut entered = Vec::new();
+    for _ in 0..120 {
+        steps(&mut scene, 1);
+        entered.extend(scene.physics.entered(hero).map(|touch| touch.b));
     }
-    let one = scene.crate_at(0., 2.5, 0.);
-    scene.run(60);
-    near(scene.place(one).y, 2.5, 0.05);
-    assert!(scene.physics.touching(one).len() <= 8, "{}", scene.physics.touching(one).len());
-    // This one looks out of them.
-    let top = scene.add("top", at(0., 1.4, 0.), None, Collider::ball(0.79));
-    scene.run(1);
-    assert!(scene.physics.touching(one).iter().any(|touch| touch.b == top));
+    assert_eq!((entered.len(), entered.contains(&wall)), (2, true));
+    assert_eq!(scene.physics.touching(hero).len(), 2);
+}
+
+#[test]
+fn hundreds_of_sensors_in_one_place_all_see() {
+    let mut scene = Scene::with_floor();
+    for i in 0..400 {
+        let place = at((i % 20) as f32 * 0.1, 5. + (i / 20) as f32 * 0.1, 0.);
+        scene.add("sight", place, Some(Body::kinematic()), Collider::ball(5.).sensor());
+    }
+    let door = scene.add("door", at(0., 5., 0.), Some(Body::kinematic()), Collider::cuboid(Vec3::ONE));
+    let one = scene.crate_at(3., 5., 0.);
+    steps(&mut scene, 1);
+    assert_eq!([door, one].map(|one| scene.physics.entered(one).count()), [400, 400]);
+}
+
+/// Kinematic ones that wait in one place notice nobody there, so they cost nothing and are no crowd.
+#[test]
+fn kinematic_ones_that_touch_nobody_are_no_crowd() {
+    let run = |limit| {
+        let mut scene = Scene::with_floor();
+        scene.physics.crowd_limit = limit;
+        let bullet =
+            |scene: &mut Scene| scene.add("bullet", at(0., 9., 0.), Some(Body::kinematic()), Collider::ball(0.1));
+        (0..60).for_each(|_| _ = bullet(&mut scene));
+        steps(&mut scene, 5);
+        assert_eq!((scene.physics.crowded(), scene.physics.problems().len()), (0, 0));
+        scene.physics.to_save()["state"].clone()
+    };
+    assert_eq!(run(24), run(0));
+
+    // A platform of many, onto which a crowd falls.
+    let mut scene = Scene::with_floor();
+    let size = Vec3::new(9., 1., 9.);
+    (0..40).for_each(|_| _ = scene.add("piece", at(0., 10., 0.), Some(Body::kinematic()), Collider::cuboid(size)));
+    let all = crowd(&mut scene, 40, at(0., 11.2, 0.));
+    for _ in 0..60 {
+        steps(&mut scene, 1);
+        for &one in &all {
+            let place = scene.place(one);
+            assert!(place.y > 10.7 || place.length() > 11.5, "it is at {place:?}");
+        }
+    }
+}
+
+/// A closed cabin on its floor, which is 10 cm thick.
+fn cabin(height: f32) -> Collider {
+    let wall = |size: [f32; 3], offset: [f32; 3]| piece(Vec3::from(size), Vec3::from(offset));
+    let (low, high) = (0.05, height - 0.05);
+    let mut parts = vec![wall([2., 0.1, 2.], [0., low, 0.]), wall([2., 0.1, 2.], [0., high, 0.])];
+    for side in [-0.95, 0.95] {
+        parts.push(wall([0.1, height, 2.], [side, height / 2., 0.]));
+        parts.push(wall([2., height, 0.1], [0., height / 2., side]));
+    }
+    Shape::Compound { parts }.into()
+}
+
+/// Somebody in a lift, a crate in a cart and a pile of rods, while hundreds of crates are in each other elsewhere.
+#[test]
+fn a_crowd_elsewhere_changes_nothing() {
+    let run = |crates: usize| {
+        let mut scene = Scene::with_floor();
+        let up = Body { velocity: Vec3::UP, ..Body::kinematic() };
+        let lift = scene.add("lift", at(-12., 1., 0.), Some(up), cabin(2.3));
+        let hero = walker(&mut scene, at(-12., 2.1, 0.), Vec3::ZERO);
+        let cart = scene.add("cart", at(-8., 0.1, 0.), Some(Body { mass: 100., ..Body::dynamic() }), cabin(2.));
+        let load = scene.add("load", at(-8., 0.9, 0.), Some(Body::dynamic()), Collider::cuboid(Vec3::splat(1.2)));
+        let rods: Vec<_> = (0..300)
+            .map(|i| {
+                let rotation = Quat::from_euler(Vec3::new(i as f32 * 37., i as f32 * 71., i as f32 * 13.));
+                let step = |n: usize| (n % 6) as f32 * 0.35;
+                let place = at(step(i) - 15., 1.5 + (i / 36) as f32 * 0.4, step(i / 6) - 12.);
+                let rod = Collider::cuboid(Vec3::new(4., 0.1, 0.1));
+                scene.add("rod", Transform { rotation, ..place }, Some(Body::dynamic()), rod)
+            })
+            .collect();
+        for i in 0..crates {
+            let step = |n: usize| (n % 8) as f32 * 0.99;
+            crowd(&mut scene, 2, at(8. + step(i), 0.5 + (i / 64) as f32 * 0.99, 8. + step(i / 8)));
+        }
+        steps(&mut scene, 1);
+        let touching: Vec<_> = rods.iter().map(|&rod| scene.physics.touching(rod).len()).collect();
+        let crowded = scene.physics.crowded();
+        steps(&mut scene, 90);
+        let height = rods.iter().map(|&rod| scene.place(rod).y).sum::<f32>() / 300.;
+        let above = [scene.place(hero).y - scene.place(lift).y, scene.place(load).y - scene.place(cart).y];
+        (crowded, touching, height, above)
+    };
+    let (alone, beside) = (run(0), run(400));
+    assert_eq!((alone.0, beside.0), (0, 800));
+    // Not one rod passes through another one.
+    assert_eq!(alone.1, beside.1);
+    // The order in which all are solved is another one, so a pile that tumbles down does not end in the same places.
+    near(alone.2, beside.2, 0.15);
+    assert_eq!(alone.3.map(|y| (y * 100.).round()), beside.3.map(|y| (y * 100.).round()));
+    assert!(beside.3[0] > 0.98 && beside.3[1] > 0.68, "{:?}", beside.3);
+}
+
+#[test]
+fn any_limit_works() {
+    for limit in [1, 2, 3, 4, 5, u32::MAX] {
+        for count in [2, 3, 6, 40] {
+            let mut scene = Scene::with_floor();
+            scene.physics.crowd_limit = limit;
+            crowd(&mut scene, count, at(0., 3., 0.));
+            steps(&mut scene, 1);
+            let crowded = scene.physics.crowded();
+            assert_eq!(
+                crowded > 0,
+                count > 4 && count > limit.saturating_add(1) as usize,
+                "{limit}, {count}: {crowded}"
+            );
+            steps(&mut scene, 5);
+        }
+    }
 }
 
 #[test]
