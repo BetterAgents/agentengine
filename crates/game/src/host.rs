@@ -149,6 +149,14 @@ impl<G: Game> Host<G> {
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
         next.menu = Menu::default();
+        // The one that is shown tells whether the game lives with its mods, if it has them.
+        #[cfg(feature = "mods")]
+        if next.session.base().layers.is_some() == self.session.base().layers.is_some() {
+            std::mem::swap(&mut next.session.trial, &mut self.session.trial);
+        }
+        if let Graphics::Open(painter) = &mut next.graphics {
+            painter.enter(&next.composer.library);
+        }
         std::mem::replace(self, next)
     }
 }

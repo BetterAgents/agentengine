@@ -9,7 +9,7 @@ use crate::rig::{Facts, Rig, Shown};
 use crate::skeleton::{Pose, plain};
 use crate::space;
 use crate::space::By;
-use crate::{DollPlan, Motions, Mouth, Wish, retarget};
+use crate::{Clip, DollPlan, Motions, Mouth, Wish, retarget};
 use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Quat, Result, Transform3D, Vec3};
@@ -153,7 +153,7 @@ impl Library {
     pub(crate) fn rig_for(&self, model: &str, graph: &Graph, problems: &mut Problems) -> Result<Arc<Rig>> {
         let rig = self.rigs.get(model).ok_or_else(|| self.no_model(model))?;
         if graph.clips_from.0.is_empty() {
-            return Ok(rig.clone());
+            return Ok(floors(rig.clone(), graph));
         }
         let physical = graph.doll.is_some() || graph.states.values().any(|s| s.limp.is_some());
         if physical {
@@ -204,7 +204,7 @@ impl Library {
                 }
             }
         }
-        Ok(Arc::new(whole))
+        Ok(floors(Arc::new(whole), graph))
     }
 
     /// The bytes that the keys of all clips take, each counted once, however many models play them.
@@ -449,6 +449,18 @@ impl Shared {
         fitted.push(Fitted { rig: rig.clone(), remade, physical });
         Ok(rig)
     }
+}
+
+/// What a graph says about the floor of clips goes before what their names say.
+fn floors(mut rig: Arc<Rig>, graph: &Graph) -> Arc<Rig> {
+    for (name, rules) in &graph.clips {
+        let Some((floor, clip)) = rules.floor.zip(rig.find_clip(name)) else { continue };
+        if rig.clips[clip].floor() == Some(!floor) {
+            let clip = &mut Arc::make_mut(&mut rig).clips[clip];
+            *clip = Arc::new(Clip::clone(clip).with_floor(floor));
+        }
+    }
+    rig
 }
 
 /// The name of a clip, or for one that a tool has named the file: `run.glb` becomes `run`, or `run-2` if there are

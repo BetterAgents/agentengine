@@ -36,6 +36,7 @@ pub(super) struct Player<G: Multiplayer> {
     pub grant: u32,
     pub inbox: Inbox<G>,
     projection: Projection,
+    pace: Pace,
     changed: bool,
     pub active: bool,
 }
@@ -49,6 +50,10 @@ impl<G: Multiplayer> Player<G> {
 /// So often, in ticks, what has waited gets [`PIECE`] bytes of a busy link.
 const SHARE: u64 = 15;
 const PIECE: usize = 2 * 1024;
+/// Changes that may stand before the next event on a link that is behind. QUIC holds twice as much besides.
+const BEFORE: usize = 16 * 1024;
+/// The packets of a full sample take this much.
+const FULL: usize = 8 * DATAGRAM;
 
 /// What the link to one guest can take in this tick, in bytes.
 #[derive(Clone, Copy)]
@@ -57,21 +62,48 @@ pub(super) struct Line {
     pub waiting: usize,
     /// Space for reliable changes.
     pub free: usize,
+    /// Changes and events that have to go first.
+    pub queued: usize,
 }
 impl Line {
     /// Half of the queue stays for events, answers and the roster. `queued` bytes in so many `frames` are in it.
     pub fn new(waiting: usize, (queued, frames): (usize, usize)) -> Self {
         let free = if frames < MESSAGES / 2 { (BACKLOG / 2).saturating_sub(queued) } else { 0 };
-        Self { waiting, free }
+        Self { waiting, free, queued }
     }
     /// To somebody who loads. Samples begin right behind these frames, so they are as small as on a busy link.
     #[cfg(feature = "p2p")]
     pub fn loading(queue: (usize, usize)) -> Self {
-        Self::new(DATAGRAM, queue)
+        Self { queued: 0, ..Self::new(DATAGRAM, queue) }
     }
     /// Less than a datagram can be speech.
     fn is_busy(self) -> bool {
         self.waiting >= DATAGRAM
+    }
+}
+
+/// What a link that is behind has taken from one sample to the next. QUIC sends datagrams first, so samples that fill
+/// the link would leave nothing to the changes.
+#[derive(Default)]
+struct Pace {
+    /// Bytes of datagrams since the last sample, with those that waited then.
+    sent: usize,
+    /// Nothing on a link that keeps up.
+    takes: Option<usize>,
+}
+impl Pace {
+    /// Before each sample. The link can have become better, so this grows by half in a second and a half.
+    fn measure(&mut self, waiting: usize) {
+        self.takes = if waiting >= DATAGRAM {
+            Some(self.sent.saturating_sub(waiting).max(DATAGRAM))
+        } else {
+            self.takes.map(|takes| takes + takes / 64).filter(|&takes| takes < 2 * FULL)
+        };
+        self.sent = waiting;
+    }
+    /// The packets of a sample while changes wait: half of what the link takes.
+    fn half(&self) -> usize {
+        self.takes.map_or(usize::MAX, |takes| (takes / 2 / DATAGRAM).max(1))
     }
 }
 
@@ -140,6 +172,7 @@ impl<G: Multiplayer> Authority<G> {
                 grant: id,
                 inbox: Inbox::new(),
                 projection: Projection::default(),
+                pace: Pace::default(),
                 changed: false,
             },
         );
@@ -153,6 +186,8 @@ impl<G: Multiplayer> Authority<G> {
         }
         player.active = true;
         player.projection.joins();
+        // What the guest took while it was loading says nothing about its link.
+        player.pace = Pace::default();
         player.inputs = Inputs::new(player.grant, first);
         self.joining.push(id);
         Ok(())
@@ -298,12 +333,21 @@ impl<G: Multiplayer> Authority<G> {
             peer.changed = false;
         }
         let before = view.revision;
-        let alone = line.free.min(FRAME).saturating_sub(HEAD);
+        let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
+        if sample_now && peer.active {
+            peer.pace.measure(line.waiting);
+        }
+        let behind = line.is_busy() || peer.pace.takes.is_some();
+        let before_events = if behind { BEFORE.saturating_sub(line.queued) } else { FRAME };
+        // A root that needs more goes when nothing is before it.
+        let free = if line.queued > 0 { line.free.min(before_events) } else { line.free };
+        let alone = free.min(FRAME).saturating_sub(HEAD);
+        let all = alone.min(before_events.saturating_sub(HEAD));
         // Roots that have waited give way to speech and movement, but not for ever.
         let turn = (session.tick.0 + u64::from(id)).is_multiple_of(SHARE);
         let mut space = match line.is_busy() {
-            false => Space { all: alone, alone, late: PART },
-            true => Space { all: alone.min(PART - HEAD), alone, late: if turn { PIECE } else { 0 } },
+            false => Space { all, alone, late: PART },
+            true => Space { all: all.min(PART - HEAD), alone, late: if turn { PIECE } else { 0 } },
         };
         if !peer.active {
             // Who loads gets what changes. The rest of a large world would only make it load again.
@@ -333,7 +377,6 @@ impl<G: Multiplayer> Authority<G> {
             return Ok(out);
         }
         out.datagrams.push(snapshot(session, id, view.revision, peer.inputs.stats().arrival)?);
-        let sample_now = session.tick.0.is_multiple_of(agentengine_net::predict::INTERVAL);
         if (sample_now || baseline || before != view.revision)
             && let Some(packet) = self.plan.checkpoint(
                 game,
@@ -349,10 +392,12 @@ impl<G: Multiplayer> Authority<G> {
             out.datagrams.push(packet);
         }
         if !baseline && sample_now {
-            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick, line.waiting)? {
+            let most = if line.queued > 0 { peer.pace.half() } else { usize::MAX };
+            for bytes in view.samples(&self.objects, game, &self.plan, id, session.tick, (line.waiting, most))? {
                 out.datagrams.push(encode(SAMPLE, session.tick, &Sample { revision: view.revision, bytes })?);
             }
         }
+        peer.pace.sent += out.datagrams.iter().map(Vec::len).sum::<usize>();
         Ok(out)
     }
 }

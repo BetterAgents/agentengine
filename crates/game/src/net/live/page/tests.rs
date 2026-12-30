@@ -177,3 +177,59 @@ fn the_menu_can_host_join_play_and_return_after_host_loss() -> Result {
     }
     Ok(())
 }
+
+#[cfg(feature = "mods")]
+#[test]
+fn a_room_after_a_room_still_has_the_mods_of_the_menu() -> Result {
+    use crate::mods::{Choice, Selection};
+    let folder = tempfile::tempdir()?;
+    let choices = Selection { active: vec![Choice::files("loud")] };
+    let homes = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let open = |home: &std::path::Path| -> Result<Window> {
+        // Each player has it in their own folder.
+        let of_mod = home.join("mods/loud");
+        std::fs::create_dir_all(of_mod.join("tuning"))?;
+        std::fs::write(of_mod.join("mod.toml"), "name = 'loud'\nversion = '1.0.0'\ngame = 'line'")?;
+        std::fs::write(of_mod.join("tuning/points.toml"), "points = 9")?;
+        choices.save(home, "line")?;
+        let mut window = Window::new(folder.path())?;
+        let page = window.host.menu.lobby.take();
+        let player = crate::player::Player::open(home.join("player.json"));
+        window.host = Host::new(Session::begin(7, None, folder.path().to_owned(), player)?);
+        window.host.menu.lobby = page;
+        Ok(window)
+    };
+    let (mut a, mut b) = (open(homes[0].path())?, open(homes[1].path())?);
+    let trials = homes.each_ref().map(|home| Selection::path(home.path(), "line").with_extension("trial"));
+    assert!(trials.iter().all(|file| file.exists()));
+    let mut clip = Memory::default();
+    // The last game on this thread has no mods, and each window still has its own.
+    let plain = || Session::<Line>::new(1, None, folder.path().to_owned());
+    for _ in 0..2 {
+        let _other = plain()?;
+        a.go(Action::Host, &mut clip)?;
+        assert_eq!(a.info().stage, Stage::Hosting, "{:?}", a.info());
+        assert_eq!(a.host.session.base().mod_names(), ["loud"]);
+        let listed = a.host.session.mods.borrow_mut().list();
+        assert!(listed.len() == 1 && listed[0].on && listed[0].fault.is_empty(), "{listed:?}");
+        assert_eq!(a.info().notice, "Guests need the same files of `loud`.");
+        wait(|| {
+            a.tick(&mut clip)?;
+            Ok(a.info().can_invite.then_some(()))
+        })?;
+        a.go(Action::Copy, &mut clip)?;
+        let _other = plain()?;
+        b.go(Action::Join, &mut clip)?;
+        wait(|| {
+            a.tick(&mut clip)?;
+            b.tick(&mut clip)?;
+            assert_ne!(b.info().stage, Stage::Menu, "{:?}", b.info());
+            Ok((b.info().stage == Stage::Guest && !trials.iter().any(|file| file.exists())).then_some(()))
+        })?;
+        assert_eq!(b.host.session.base().mod_names(), ["loud"]);
+        b.go(Action::Leave, &mut clip)?;
+        a.go(Action::Leave, &mut clip)?;
+        assert_eq!(a.host.session.base().mod_names(), ["loud"]);
+    }
+    Ok(())
+}

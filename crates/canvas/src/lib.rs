@@ -13,7 +13,7 @@ use agentengine_core::{Color, Rect2, Transform2D, Vec2};
 pub use geometry::{Batch, Geometry, Tessellator, Texture, Vertex};
 pub use raster::{Pixels, rasterize};
 use std::{ops::Range, sync::Arc};
-pub use text::{ATLAS_SIDE, Atlas, FontBook, Fonts, Glyph, GlyphBitmap, Line, TextOptions};
+pub use text::{ATLAS_SIDE, Atlas, FontBook, Fonts, Glyph, GlyphBitmap, Line, TextOptions, UNTRUSTED_PAGES};
 
 pub const WHITE: Color = Color::ONE;
 pub const DEFAULT_FONT_SIZE: u16 = 16;

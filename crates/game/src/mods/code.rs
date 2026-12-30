@@ -498,7 +498,7 @@ impl<G: ?Sized> State<G> {
 
 impl<G: ?Sized> Session<G> {
     /// Let mods run beside this session from the next tick on. A recording is played after this and not before.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the runner of the sandbox comes in here"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "only tests run any"))]
     pub(crate) fn run_mods(&mut self, names: &[&str], live: Box<dyn Live>) {
         let names = names.iter().map(|name| (*name).to_owned()).collect();
         let code = self.state.mods.get_or_insert_default();

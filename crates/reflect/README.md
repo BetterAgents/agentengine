@@ -73,6 +73,8 @@ enum without data be the key of a `BTreeMap`.
 - What people write is read by a strict `Reader`: an unknown field or a missing one without a default is a
   problem, and all problems are told at once. A save is read by a tolerant one, so it survives new and
   removed fields.
+- A type written by hand whose text can stand for more than it says, such as `1000*7`, asks `reader.make(bytes)` first and
+  makes nothing if that is `false`. A strict reader has room for 512 MB, and `room` gives it less.
 - A rotation can be written as `[x, y, z]` in degrees, a colour as `"#ff8800"` or `"orange"`.
 - There is no `HashMap`: its order differs between runs, and the hash with it.
 - `Shapes::text()` describes types with their comments, limits and defaults. `Shapes::json_schema()` gives

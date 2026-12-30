@@ -117,15 +117,25 @@ pub fn cook(roots: &[Root], out: &Path) -> Result<Report> {
 /// Like [`cook()`], choosing the blocks requested by `compress = "small"` for the destination.
 /// The `astc-encoder` feature enables ASTC. Otherwise try BC7 where supported, then keep RGBA.
 pub fn cook_for(roots: &[Root], out: &Path, target: TextureTarget) -> Result<Report> {
-    cook_with(roots, out, Effort::Default, target)
+    cook_with(roots, out, Effort::Default, target, false)
 }
 
 /// Like [`cook()`], with faster BC7 compression while editing. Run [`cook()`] before packing for players.
 pub fn cook_for_edit(roots: &[Root], out: &Path) -> Result<Report> {
-    cook_with(roots, out, Effort::Fast, TextureTarget::NATIVE)
+    cook_with(roots, out, Effort::Fast, TextureTarget::NATIVE, false)
 }
 
-fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) -> Result<Report> {
+/// The files of one mod, for edits like [`cook_for_edit`] or as players get them. Its surface functions lie among them:
+/// see [`Assets::surface_name`](crate::Assets::surface_name).
+pub fn cook_mod(folder: &Path, out: &Path, for_edit: bool) -> Result<Report> {
+    let (effort, target) = match for_edit {
+        true => (Effort::Fast, TextureTarget::NATIVE),
+        false => (Effort::Default, TextureTarget::DESKTOP),
+    };
+    cook_with(&[Root::new("", folder)], out, effort, target, true)
+}
+
+fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget, of_a_mod: bool) -> Result<Report> {
     let blobs = out.join("blobs");
     std::fs::create_dir_all(&blobs).map_err(|e| Fault::from(e).at(blobs.display().to_string(), 0))?;
     let _lock = store::lock(out)?;
@@ -139,7 +149,7 @@ fn cook_with(roots: &[Root], out: &Path, effort: Effort, target: TextureTarget) 
     let mut report = Report::default();
 
     let (files, recipes) = gather(roots, &mut report.faults)?;
-    let jobs = plan(&files, &recipes, effort, target.available(), &mut report.faults);
+    let jobs = plan(&files, &recipes, effort, target.available(), of_a_mod, &mut report.faults);
     let hashes = refresh_stamps(&files, &mut state.files);
     let made = jobs::map(&jobs, |job| {
         if !job.faults.is_empty() {
@@ -341,6 +351,7 @@ fn plan<'a>(
     recipes: &[RecipeFile],
     effort: Effort,
     target: TextureTarget,
+    of_a_mod: bool,
     faults: &mut Vec<Fault>,
 ) -> Vec<Job<'a>> {
     let by_name: BTreeMap<&str, &Source> = files.iter().map(|f| (f.name.as_str(), f)).collect();
@@ -419,6 +430,8 @@ fn plan<'a>(
             "cube" => Recipe::Cube,
             // Tables, what an editor exports for a sheet, and maps of Tiled.
             "toml" | "json" | "tmj" | "tsj" | "txt" | "csv" => Recipe::Text,
+            // A game has them beside its assets.
+            "wgsl" if of_a_mod && crate::Assets::surface_name(&file.name).is_some() => Recipe::Text,
             _ => {
                 faults.push(
                     Fault::new("no asset uses this file")

@@ -18,7 +18,7 @@ pub(super) const ROOTS: usize = 1024;
 /// Before the operations of a frame: its kind, the tick and the revision.
 pub(super) const HEAD: usize = 1 + 8 + 8;
 /// What has waited gets this much of a tick, so that it does not hold up speech and movement. On a busy link it is the
-/// largest frame, because each frame has to arrive within five seconds and datagrams go first.
+/// largest frame, because datagrams go first and an event has to wait until the frames before it have arrived.
 pub(super) const PART: usize = 8 * 1024;
 /// So often, in ticks, a crowded guest gets another choice of roots.
 const CHOICE: u64 = 15;
@@ -696,7 +696,8 @@ impl Projection {
     /// go in up to half of what is left, or in one packet, and what they own beyond that takes turns
     /// with all others, for which there is one packet at least. Without so many the first packet
     /// always goes. What waits counts twice, so that on a thin link a new sample soon gets its turn
-    /// and speech finds space as well.
+    /// and speech finds space as well. There are at most `limit` packets. Two more are possible: one for others beside
+    /// many own roots, and one that a figure that falls opens.
     pub fn samples<G: Multiplayer>(
         &mut self,
         objects: &Objects,
@@ -704,7 +705,7 @@ impl Projection {
         plan: &Plan<G>,
         peer: PeerId,
         tick: Tick,
-        waiting: usize,
+        (waiting, limit): (usize, usize),
     ) -> Result<Vec<Vec<u8>>> {
         const PACKETS: usize = 8;
         // What the poses of figures that are down can take of one sample, for which there is a packet more.
@@ -726,7 +727,7 @@ impl Projection {
         let (mut poses, mut used, mut one) = (BTreeMap::new(), 0, false);
         for (other, _, id, body, sent) in down {
             let Some(pose) = body.sample(sent, tick)? else { continue };
-            let room = if other { POSES * PACKETS.saturating_sub(behind) / PACKETS } else { POSES };
+            let room = if other { POSES * PACKETS.saturating_sub(behind).min(limit) / PACKETS } else { POSES };
             let size = 3 + pose.0.len();
             if used + size > room && (one || !other) {
                 continue;
@@ -736,7 +737,7 @@ impl Projection {
             poses.insert(id, pose);
         }
         let packets = PACKETS + usize::from(!poses.is_empty());
-        let mut most = packets.saturating_sub(behind);
+        let mut most = packets.saturating_sub(behind).min(limit);
         let mut places = Vec::new();
         for (&id, sent) in self.sent.iter().filter(|(_, sent)| !sent.leaves) {
             let entity = sent.entity;

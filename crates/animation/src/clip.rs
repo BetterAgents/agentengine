@@ -29,6 +29,8 @@ pub struct Clip {
 pub(crate) struct Lift {
     pub bone: usize,
     pub ways: Arc<[Vec3]>,
+    /// Off for who swims. A graph can say otherwise.
+    pub on: bool,
 }
 
 /// The numbers of a clip.
@@ -192,6 +194,15 @@ impl Clip {
         Self { lift: lift.filter(|lift| self.shifts(lift.bone)), ..self }
     }
 
+    /// Whether it is brought to the floor of this skeleton. `None` if nothing is known of that.
+    pub(crate) fn floor(&self) -> Option<bool> {
+        self.lift.as_ref().map(|lift| lift.on)
+    }
+
+    pub(crate) fn with_floor(self, on: bool) -> Self {
+        Self { lift: self.lift.map(|lift| Lift { on, ..lift }), ..self }
+    }
+
     /// Whether the clip moves this bone and does not only turn it.
     pub(crate) fn shifts(&self, bone: usize) -> bool {
         let mut tracks = self.keys.tracks.iter().filter(|track| track.path == Path::Translation);
@@ -261,7 +272,7 @@ impl Clip {
             let (_, i, part, step) = found;
             self.apply(track, i, part, step, pose);
         }
-        if let Some(Lift { bone, ways }) = &self.lift
+        if let Some(Lift { bone, ways, on: true }) = &self.lift
             && let Some(bone) = pose.bones.get_mut(*bone)
             && let Some(last) = ways.len().checked_sub(1)
         {
