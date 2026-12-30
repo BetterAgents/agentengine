@@ -207,7 +207,7 @@ fn spawn(
         let already = (moved.dot(carry) / carry.length_squared()).clamp(0., 1.);
         character.velocity + carry * (1. - already)
     });
-    let wish = super::wishes(world, figures).remove(&figure);
+    let wish = super::wish(world, figures, figure);
     let (now, playback) = start.handover(figures, world, figure, tick, wish.as_ref(), |next| {
         let (heading, tallest) = super::space::inputs(world, figures, figure, animator, |name, value| {
             next.set(name, value);
