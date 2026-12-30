@@ -1,5 +1,6 @@
 //! Takes over what the game has changed in the world: compares each entity with how it was last
 //! seen. Nothing here may depend on more than the two, so that a loaded save goes on in the same way.
+use super::crowd::notices;
 use super::dim::*;
 use super::events::is_limb;
 use super::physics::{Link, Outfit, Physics, State};
@@ -704,13 +705,7 @@ fn dress_solid(solid: &mut Solid, collider: &Collider, link: &Link, (on, hits): 
     let (on, hits) = (Group::from_bits_retain(on), Group::from_bits_retain(hits));
     solid.set_collision_groups(InteractionGroups::new(on, hits, InteractionTestMode::And));
     solid.set_active_events(ActiveEvents::COLLISION_EVENTS);
-    // A sensor notices whatever moves. Scenery does not enter scenery.
-    let notices = if collider.sensor || link.walks {
-        ActiveCollisionTypes::all() & !ActiveCollisionTypes::FIXED_FIXED
-    } else {
-        ActiveCollisionTypes::default()
-    };
-    solid.set_active_collision_types(notices);
+    solid.set_active_collision_types(notices(collider.sensor, link.walks));
     let one_way = if collider.one_way { ActiveHooks::MODIFY_SOLVER_CONTACTS } else { ActiveHooks::empty() };
     solid.set_active_hooks(one_way);
     solid.user_data = u128::from(link.entity) | u128::from(collider.one_way) << 64;

@@ -2,9 +2,13 @@
 #[path = "../shared/ask.rs"]
 mod ask;
 mod crouch;
+#[path = "../shared/crowd.rs"]
+mod crowd;
 mod dim;
 #[path = "../shared/events.rs"]
 mod events;
+#[path = "../shared/extra.rs"]
+mod extra;
 mod groups;
 mod heights;
 #[path = "../shared/joints.rs"]

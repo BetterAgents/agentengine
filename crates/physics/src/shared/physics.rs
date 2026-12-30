@@ -23,6 +23,14 @@ pub struct Physics {
     pub unit: f32,
     /// More make tall stacks and long chains stiffer, and cost time.
     pub iterations: u32,
+    /// How many others of about its size may be in one place with a body, as deep in it as half of its size. 0 to begin
+    /// with, which is no limit: a few hundred in one place can then take half a second for each step. 24 is recommended
+    /// for a game that lets others put things into its world. With more than that a body is crowded: all that are crowded pass
+    /// through each other until they are apart. If far too many still touch there, fewer are enough. The ground, the
+    /// walls and whoever is not crowded hold them as always. In an ordinary scene it can change how hundreds of slices
+    /// fall that meet in one point, such as a pane that breaks, because they count as a crowd. It also limits what extra
+    /// iterations may cost in a step.
+    pub crowd_limit: u32,
     pub(super) state: Box<State>,
     pub(super) work: Workspace,
     /// The version of the colliders that the state has seen. Only saves time.
@@ -66,6 +74,9 @@ pub(super) struct State {
     /// Whether there is any limb. `None` after a load and when one came or went: look again.
     #[serde(skip)]
     pub limbs: Option<bool>,
+    /// `Some(false)` if nobody is crowded, and else look. Only saves time.
+    #[serde(skip)]
+    pub crowds: Option<bool>,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -191,6 +202,7 @@ impl Clone for Physics {
             gravity: self.gravity,
             unit: self.unit,
             iterations: self.iterations,
+            crowd_limit: self.crowd_limit,
             state: self.state.clone(),
             work: Workspace { shapes: self.work.shapes.clone(), ..Workspace::default() },
             colliders_seen: None,
@@ -222,6 +234,7 @@ impl Physics {
             gravity: UP * (-9.81 * f64::from(unit)),
             unit,
             iterations: 4,
+            crowd_limit: super::crowd::DEFAULT,
             state: Box::default(),
             work: Workspace::default(),
             colliders_seen: None,
@@ -274,6 +287,8 @@ impl Physics {
         let fastened = self.fasten(world);
         self.apply_pushes(world);
         self.drive(world);
+        let crowd = self.part_crowds();
+        self.limit_extra(crowd);
         self.walk(world);
         self.steer();
         let listener = self.solve();
@@ -505,6 +520,8 @@ impl Physics {
         let state = &self.state;
         let mut all: Vec<_> = state.links.iter().flatten().flat_map(|link| link.problems.iter().cloned()).collect();
         all.extend(state.problems.iter().cloned());
+        all.extend(self.crowd_problem());
+        all.extend(self.extra_problem());
         for name in state.layers.unused() {
             let others = state.layers.names.iter().map(String::as_str).filter(|other| *other != name);
             all.push(Problem {

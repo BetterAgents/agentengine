@@ -125,6 +125,8 @@ impl Physics {
             if driven {
                 self.drive(world);
             }
+            let crowd = self.part_crowds();
+            self.limit_extra(crowd);
             let active = self.state.islands.num_active_bodies() != 0;
             if active || motors {
                 self.steer();
