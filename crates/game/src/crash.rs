@@ -58,13 +58,16 @@ pub fn listen() {
 /// recording, so that is lost.
 fn end(fault: Fault) -> ! {
     let fault = fault.fix(
-        "a panic in the solver of the physics ends the program when several threads share the step. Play it again \
-         with `RAYON_NUM_THREADS=1` in the environment, then the panic leaves a recording in `.x/crash`",
+        "a panic in the solver of the physics ends the program when several threads share the step, and then there is \
+         no recording. `RAYON_NUM_THREADS=1` in the environment gives it: play the same again with that, and the \
+         panic leaves the recording in `.x/crash`",
     );
     // `eprintln!` would tell it to the test that has started this thread, and nobody would read it there.
     let _ = writeln!(std::io::stderr(), "{fault}");
-    let report = REPORT.try_lock().ok().and_then(|mut report| report.take());
-    if let Some(file) = report.map(|file| file.with_added_extension("txt")) {
+    // The solver can panic on several threads at once. Whoever comes later waits here until the program is gone, or it
+    // would end it before the report is written.
+    let report = REPORT.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(file) = report.as_ref().map(|file| file.with_added_extension("txt")) {
         let _ = file.parent().map(std::fs::create_dir_all);
         let _ = std::fs::write(file, format!("{fault}\n"));
     }
@@ -87,20 +90,19 @@ fn a_panic_becomes_a_fault_with_its_place() {
     // The threads for large steps, and the one that helps a worker of Rayon.
     let line = line!() + 1;
     let fail = || -> () { panic!("somewhere {}", 7) };
+    let shared = || jobs::choosing(std::rc::Rc::new(true), || jobs::together(1, fail));
     let helped = jobs::map(&[()], |_| guard(|| jobs::alone(fail)).unwrap_err());
-    for fault in [guard(|| jobs::together(fail)).unwrap_err(), helped[0].clone()] {
+    for fault in [guard(shared).unwrap_err(), helped[0].clone()] {
         assert_eq!((&*fault.cause, fault.line), ("the game panicked: somewhere 7", line));
         assert!(fault.file.ends_with("crash.rs"), "{fault}");
     }
 }
 
-/// Stands for the solver of Rapier: these names are on the stack there.
+/// Stands for the solver of Rapier: this name is on the stack there, of a module or of a file.
 #[cfg(test)]
-mod staged_island_solver {
-    #[inline(never)]
-    pub fn run_worker() {
-        panic!("in the solver");
-    }
+#[inline(never)]
+fn staged_island_solver() {
+    panic!("in the solver");
 }
 
 /// Runs the rest of a test in a program of its own, with this name of a test, and gives what became of it.
@@ -132,7 +134,7 @@ fn a_panic_in_the_solver_on_a_thread_of_the_team_ends_the_program_with_a_report(
     let ended = apart(name, folder.path(), |folder| {
         report_to(folder, "trap");
         // Catching it does not help, because the other threads of the stage would wait for good.
-        let _ = team().together(|| guard(staged_island_solver::run_worker));
+        let _ = team().together(|| guard(staged_island_solver));
         std::process::exit(0);
     });
     let Some(ended) = ended else { return };
@@ -146,6 +148,32 @@ fn a_panic_in_the_solver_on_a_thread_of_the_team_ends_the_program_with_a_report(
 }
 
 #[test]
+fn panics_in_the_solver_on_all_threads_at_once_leave_one_whole_report() {
+    let name = "panics_in_the_solver_on_all_threads_at_once_leave_one_whole_report";
+    for _ in 0..20 {
+        let folder = tempfile::tempdir().unwrap();
+        let ended = apart(name, folder.path(), |folder| {
+            report_to(folder, "trap");
+            let team = team();
+            let all = std::sync::Barrier::new(team.threads());
+            let panic = |_: &()| {
+                all.wait();
+                staged_island_solver();
+            };
+            let _ = team.together(|| guard(|| jobs::map(&[(); 3], panic)));
+            std::process::exit(0);
+        });
+        let Some(ended) = ended else { return };
+        let told = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(ended.status.code(), Some(101), "{told}");
+        let files: Vec<_> = std::fs::read_dir(folder.path()).unwrap().map(|file| file.unwrap().path()).collect();
+        let [file] = &files[..] else { panic!("{files:?}\n{told}") };
+        let report = std::fs::read_to_string(file).unwrap();
+        assert!(report.contains("in the solver") && report.contains("RAYON_NUM_THREADS=1"), "{report}\n{told}");
+    }
+}
+
+#[test]
 fn a_panic_outside_of_the_solver_comes_back_and_the_team_goes_on() {
     let name = "a_panic_outside_of_the_solver_comes_back_and_the_team_goes_on";
     let ended = apart(name, &std::env::temp_dir(), |_| {
@@ -156,7 +184,7 @@ fn a_panic_outside_of_the_solver_comes_back_and_the_team_goes_on() {
             // Also when somebody else catches it, and nobody waits for a fault.
             assert_eq!(jobs::attempt(|| team.together(|| -> () { panic!("beside it") })), None);
             // One thread does all of the solver, so nobody waits for it.
-            let fault = guard(|| jobs::alone(staged_island_solver::run_worker)).unwrap_err();
+            let fault = guard(|| jobs::alone(staged_island_solver)).unwrap_err();
             assert_eq!(fault.cause, "the game panicked: in the solver");
             assert_eq!(team.together(|| 7), 7);
         }
