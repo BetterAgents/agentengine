@@ -262,6 +262,11 @@ belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
   the samples take about half of what the link has taken lately. The own roots go first, then what has waited longest.
   There a root of another player counts as a minute older, so it goes before nearly everything and yet keeps nobody
   waiting for ever. A larger root goes alone. A guest gets the newest state, not each step to it.
+- What the link carries in two round trips may be on its way to a guest, from 32 to 256 KiB. An event stands behind no
+  more. The guest measures this and starts with 32 KiB, so the first large changes can come two round trips later. After
+  that an event needs no longer than its way, measured with up to 20 kB in every tick at 150 ms. When a link fell to
+  600 kbit/s in the middle of a game, an event took up to 1.5 s with 5 kB of changes in every tick, and up to 8 s with 84 kB.
+  About 3 and 9 seconds after the change it was 1 s again, and the guest stayed.
 - Each root arrives whole. But two that change in the same tick can arrive in different ticks when that tick is too
   large. If a thing goes from one chest into another, a guest can see it in both or in neither for a while, and then in
   exactly one. Keep what must agree in one root.
@@ -522,7 +527,7 @@ which is more than any of these links takes. The age of a view stands for that o
 | 300 kbit/s | 5 to 8 % | 250 and 320 ms | 0.2 and 0.3 s | 3.5 and 4.0 s |
 | 600 kbit/s | 2 to 3 % | 170 and 220 ms | 0.15 and 0.3 s | 0.9 and 1.3 s |
 | 1,300 kbit/s | 1 to 2 % | 150 and 170 ms | 0.13 and 0.2 s | 0.4 and 0.7 s |
-| Free | below 1 % | 50 and 70 ms | 0.07 and 0.07 s | 0.3 and 0.35 s |
+| Free | below 1 % | 50 and 70 ms | 0.07 and 0.07 s | 0.07 and 0.09 s |
 
 Nobody lost the connection.
 

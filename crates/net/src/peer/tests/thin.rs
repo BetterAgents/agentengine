@@ -15,7 +15,8 @@ struct Room {
 }
 impl Room {
     async fn open(rate: f64) -> Result<Self> {
-        let link = Link { rate: Some(rate), buffer: Duration::from_millis(100), delay: Duration::from_millis(30) };
+        let link =
+            Link { rate: Some(rate), buffer: Duration::from_millis(100), delay: Duration::from_millis(30), loss: 0. };
         let mut host = Node::listen_voice(Route::local(), identity(), None, true)?;
         let pass = invite(&mut host).await?;
         let address = pass.text().rsplit("lan:").next().unwrap().to_owned();
@@ -134,5 +135,22 @@ fn a_thin_link_throws_nobody_out_and_brings_voice_and_events() -> Result {
         assert!(report.spoken == 300 && report.heard > 150, "{} heard", report.heard);
     }
     assert!(wider.came > 0 && wider.events.iter().all(|&ms| ms < 6000.), "{:?}", wider.events);
+    Ok(())
+}
+
+/// The window of the guest has grown by then and stands before the first events. It shrinks as the guest reads. Without
+/// that, only the three events before the change come in time.
+#[test]
+fn a_link_that_becomes_thin_keeps_the_guest_and_soon_brings_events_again() -> Result {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut room = runtime.block_on(Room::open(1e9))?;
+    let link = room.relay.link.clone();
+    let turn = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(2500));
+        link.lock().unwrap().rate = Some(600_000.);
+    });
+    let report = play(&mut room, 8 * 1024)?;
+    turn.join().unwrap();
+    assert!(report.came >= 5, "{:?}", report.events);
     Ok(())
 }

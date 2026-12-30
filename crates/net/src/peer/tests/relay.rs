@@ -16,6 +16,8 @@ pub struct Link {
     pub rate: Option<f64>,
     pub buffer: Duration,
     pub delay: Duration,
+    /// This share of the packets is lost, wherever the queue stands.
+    pub loss: f64,
 }
 impl Link {
     /// When a packet arrives that comes at `now`, or `None` if it is lost. `free` is when the link has sent all before it.
@@ -45,6 +47,8 @@ pub struct Relay {
     pub address: SocketAddr,
     /// To the host and to the guest.
     pub counts: [Arc<Count>; 2],
+    /// For both directions. A test may change it at any time.
+    pub link: Arc<Mutex<Link>>,
     stop: Arc<AtomicBool>,
 }
 impl Drop for Relay {
@@ -56,16 +60,17 @@ impl Relay {
     pub fn new(host: SocketAddr, link: Link) -> std::io::Result<Self> {
         let front = Arc::new(UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))?);
         let back = Arc::new(UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?);
-        let relay = Self { address: front.local_addr()?, counts: Default::default(), stop: Arc::default() };
+        let link = Arc::new(Mutex::new(link));
+        let relay = Self { address: front.local_addr()?, counts: Default::default(), link, stop: Arc::default() };
         let guest = Arc::new(Mutex::new(None));
-        relay.carry(&front, &back, link, 0, {
+        relay.carry(&front, &back, 0, {
             let guest = guest.clone();
             move |source| {
                 *guest.lock().unwrap() = Some(source);
                 Some(host)
             }
         })?;
-        relay.carry(&back, &front, link, 1, move |_| *guest.lock().unwrap())?;
+        relay.carry(&back, &front, 1, move |_| *guest.lock().unwrap())?;
         Ok(relay)
     }
     /// One thread stamps what arrives and the other sends it on when it is due, so that neither delays the other.
@@ -73,20 +78,23 @@ impl Relay {
         &self,
         from: &Arc<UdpSocket>,
         to: &Arc<UdpSocket>,
-        link: Link,
         way: usize,
         target: impl Fn(SocketAddr) -> Option<SocketAddr> + Send + 'static,
     ) -> std::io::Result<()> {
         from.set_read_timeout(Some(Duration::from_millis(100)))?;
         let (from, to, stop, count) = (from.clone(), to.clone(), self.stop.clone(), self.counts[way].clone());
+        let link = self.link.clone();
         let (send, due) = channel::<(Instant, SocketAddr, Vec<u8>)>();
         thread::spawn(move || {
-            let (mut bytes, mut free) = (vec![0; 65536], None);
+            let (mut bytes, mut free, mut dice) = (vec![0; 65536], None, 1u32);
             while !stop.load(Relaxed) {
                 let Ok((size, source)) = from.recv_from(&mut bytes) else { continue };
                 let Some(target) = target(source) else { continue };
                 count.offered.fetch_add(size as u64, Relaxed);
-                let Some(at) = link.pass(&mut free, Instant::now(), size) else {
+                let link = *link.lock().unwrap();
+                dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let falls = f64::from(dice >> 8) < link.loss * f64::from(1 << 24);
+                let Some(at) = link.pass(&mut free, Instant::now(), size).filter(|_| !falls) else {
                     count.lost.fetch_add(1, Relaxed);
                     continue;
                 };
@@ -107,7 +115,8 @@ impl Relay {
 
 #[test]
 fn the_relay_keeps_its_rate_and_loses_what_its_buffer_cannot_hold() {
-    let link = Link { rate: Some(800_000.), buffer: Duration::from_millis(100), delay: Duration::from_millis(30) };
+    let link =
+        Link { rate: Some(800_000.), buffer: Duration::from_millis(100), delay: Duration::from_millis(30), loss: 0. };
     let (start, mut free) = (Instant::now(), None);
     // A packet of 1,000 bytes with its headers takes 10 ms. Ten wait behind the first one.
     let arrivals: Vec<_> = (0..20).map_while(|_| link.pass(&mut free, start, 1000 - HEADERS)).collect();
