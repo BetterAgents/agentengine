@@ -1,7 +1,7 @@
 //! Text that belongs to the world: names, numbers and signs. For menus use `agentengine-canvas` or a
 //! crate for interfaces.
 use crate::{Blend, Lighting};
-use agentengine_canvas::{Align, Canvas, Font, Fonts, Tessellator, TextOptions, UNTRUSTED_PAGES};
+use agentengine_canvas::{Align, Canvas, Font, Fonts, Tessellator, TextOptions};
 use agentengine_core::{Color, Fault, Result, Transform2D, Vec2};
 use agentengine_reflect::{Component, Reflect, closest};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -113,8 +113,8 @@ impl Text2 {
 const MEASURE: u16 = 64;
 /// More pages than this are not kept for sizes that nobody may see again.
 const PAGES: usize = 8;
-/// Pages of untrusted fonts, beyond one for each of them or when there is no room for more, go only after so many
-/// pictures. Otherwise one of them could have all letters drawn again for every picture.
+/// Pages of untrusted fonts, beyond one for each of them, go only after so many pictures. Otherwise one of them could have all letters drawn again for
+/// every picture.
 const KEPT: u32 = 600;
 
 /// A letter in the picture of a text, in its pixels from the upper left.
@@ -209,8 +209,7 @@ impl Lettering {
         fonts.next_picture();
         let owned = fonts.atlases.iter().filter_map(|page| page.owner());
         let (untrusted, owners) = (owned.clone().count(), owned.collect::<HashSet<_>>().len());
-        let is_full = untrusted - owners > PAGES || untrusted >= UNTRUSTED_PAGES;
-        if fonts.atlases.len() - untrusted > PAGES || is_full && self.pictures > KEPT {
+        if fonts.atlases.len() - untrusted > PAGES || untrusted - owners > PAGES && self.pictures > KEPT {
             // Another scale throws the pages of the first away.
             fonts.begin_frame(2., &[]);
             fonts.begin_frame(1., &[]);
@@ -382,23 +381,6 @@ mod tests {
         let round = letters.written().0;
         (0..=KEPT).for_each(|_| letters.begin());
         assert_eq!((letters.pages().len(), letters.written().0), (PAGES + 1, round));
-    }
-
-    #[test]
-    fn a_font_of_a_mod_gets_a_page_after_others_have_had_them_all() {
-        let mut letters = Lettering::default();
-        let text = |i: usize| Text2 { font: i.to_string(), ..Text2::new("a", 1.) };
-        for i in 0..=UNTRUSTED_PAGES {
-            let font = include_bytes!("../../canvas/fonts/space-grotesk.ttf");
-            letters.add(&i.to_string(), |fonts| fonts.add_untrusted(font, 0)).unwrap();
-            letters.begin();
-            letters.write(&text(i), 32.).unwrap();
-        }
-        let last = letters.write(&text(UNTRUSTED_PAGES), 32.).unwrap();
-        assert_eq!(boxes(&letters, &last), 1);
-        (0..=KEPT).for_each(|_| letters.begin());
-        let last = letters.write(&text(UNTRUSTED_PAGES), 32.).unwrap();
-        assert_eq!(boxes(&letters, &last), 0);
     }
 
     #[test]
