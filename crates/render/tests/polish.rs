@@ -859,3 +859,50 @@ fn a_cloud_shades_the_sun_on_a_polished_floor_but_not_its_reflection() -> Result
     }
     Ok(())
 }
+
+/// The rays from the lower half of the ball go down to the plate, each with another slope. Nothing hides the plate
+/// there, so no pixel may be darker than those around it.
+#[test]
+fn a_ball_reflects_what_it_stands_on_without_dots() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut scene = Scene::new();
+    let mut metal = Material::new(Standard { metallic: 1., roughness: 0.105, ..Default::default() });
+    metal.polish = true;
+    scene.add(Node::from(sphere(0.55, 48)?).material(metal));
+    let red = Material::new(Unshaded { albedo: Color::rgb(1., 0., 0.) });
+    scene.add(Node::from(cuboid(Vec3::new(8., 0.045, 8.))?).material(red).at(at(0., -0.565, 0.)));
+    const SIZE: [usize; 2] = [640, 360];
+    for (samples, fine) in [(1, false), (4, false), (1, true), (4, true)] {
+        let mut view = camera(fine);
+        view.camera = at(0., 0.3, 4.).into();
+        view.projection = Projection::Perspective { fov_y: 30. };
+        let quality = Quality { size: SIZE.map(|v| v as u32), ..quality(samples) };
+        let mut r = Renderer::new(&gpu, "", quality)?;
+        r.load(&gpu, &scene, &view)?;
+        r.finish_loading();
+        let plain = draw(&gpu, &mut graph, &mut r, &scene, &view, true)?;
+        let image = draw(&gpu, &mut graph, &mut r, &scene, &view, false)?;
+        assert_eq!(r.recorded_samples()?, samples);
+        // Without its reflection the ball is black. Look only where the pixels around are on the ball too.
+        let red = |a: &[u8], x: usize, y: usize| i32::from(a[4 * (SIZE[0] * y + x)]);
+        let ball = |x, y| red(&plain, x, y) < 10;
+        let (mut found, mut dots) = (0, 0);
+        for y in 180..SIZE[1] - 3 {
+            for x in 3..SIZE[0] - 3 {
+                if !(ball(x - 3, y) && ball(x + 3, y) && ball(x, y - 3) && ball(x, y + 3)) {
+                    continue;
+                }
+                let here = red(&image, x, y);
+                found += usize::from(here > 100);
+                let row = red(&image, x - 3, y).min(red(&image, x + 3, y));
+                let column = red(&image, x, y - 3).min(red(&image, x, y + 3));
+                dots += usize::from(here + 20 < row.max(column));
+            }
+        }
+        assert!(found > 2000, "{samples}x, fine={fine}: the ball shows the plate in only {found} pixels");
+        // A few faint ones are left.
+        assert!(dots <= 60, "{samples}x, fine={fine}: {dots} dark dots among {found} pixels");
+    }
+    Ok(())
+}
