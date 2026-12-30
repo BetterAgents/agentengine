@@ -82,7 +82,8 @@ picture: a click becomes a command, and only the command changes the state.
   The same commands from the same state give the same bits as the order written in the step, on any number of
   threads. So a step uses threads only through `core::jobs`, and so does the physics when many bodies move. For the
   physics [`threads.rs`](../crates/physics/tests/threads.rs) proves it on macOS and [Linux](Linux.md) on ARM64. On
-  Windows run that test as well as the steps in [Windows.md](Windows.md).
+  Windows run that test as well as the steps in [Windows.md](Windows.md). That holds within one build: without the
+  feature `threads` of the physics the bodies moved the same in all scenes tried, but not each byte is the same.
 
 ## Files
 

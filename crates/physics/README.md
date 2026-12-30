@@ -1,7 +1,7 @@
 # agentengine-physics
 
 Bodies, colliders, joints and characters are components of a [`World`](../world). Save, hash and replay
-`Physics` with it. The same steps give the same bits in space and in the plane, also with several threads.
+`Physics` with it. The same steps give the same bits in space and in the plane, with any number of threads.
 
 ```rust
 use agentengine_core::{Vec2, Vec3};
@@ -96,4 +96,4 @@ Milliseconds on an Apple M5 Pro, whose six fast cores share a step with much to 
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 
-The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`.
+The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`. There bodies moved the same way in all scenes tried, but the bytes of `Physics` can differ. So compare hashes and recordings only between builds with the same choice. Without `agentengine-game`, a panic in Rapier's solver on several threads hangs: see `jobs::never_returns`.

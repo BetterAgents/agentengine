@@ -16,7 +16,8 @@ default = ["space", "flat", "threads"]
 # Each dimension is a library of its own. A flat game does not have to build the other.
 space = ["dep:rapier3d"]
 flat = ["dep:rapier2d"]
-# Several threads for a step with hundreds of moving bodies. The results stay the same.
+# Several threads for a step with hundreds of moving bodies. The state is the same for every number of them. Without the
+# feature bodies move the same way as far as was tried, but the bytes of the state can differ.
 threads = ["rapier2d?/parallel", "rapier3d?/parallel"]
 
 [dependencies]
