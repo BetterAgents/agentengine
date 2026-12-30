@@ -505,6 +505,8 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
 fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &Options) -> Result<TokenStream> {
     let braces = shape.braces();
     let mut set = shape.set(root, title);
+    // With a check the change is made twice, so it stands in a closure.
+    let this = if own.check.is_some() { quote!(this) } else { quote!(self) };
     let mut read = shape.read(root, title, &quote!(Self));
     if let Some(check) = &own.check {
         read = quote!({
@@ -528,16 +530,25 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         set = quote!(
             if path.is_empty() && value.is_string() {
                 if let Some(new) = <Self as #root::Reflect>::from_value(value, reader) {
-                    *self = new;
+                    *#this = new;
                 }
                 return;
             }
-            let Self #braces = self;
+            let Self #braces = #this;
             #set
         );
         about_text = quote!(shapes.text_is(::core::any::type_name::<Self>(), #key););
     } else {
-        set = quote!(let Self #braces = self; #set);
+        set = quote!(let Self #braces = #this; #set);
+    }
+    if let Some(check) = &own.check {
+        // What was written is only a part, which says nothing about the rest, so the check sees no value.
+        set = quote!(#root::set_checked(
+            self,
+            reader,
+            |this: &mut Self, reader: &mut #root::Reader| { #set },
+            |made: &Self, reader: &mut #root::Reader| { (#check)(made, &#root::Value::Null, reader) },
+        ));
     }
     let of_self = quote!(#[allow(unused_variables)] let Self #braces = self;);
     let absent = if shape.whole_default {

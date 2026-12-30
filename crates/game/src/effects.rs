@@ -127,7 +127,8 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
         }
         let files = files.get_or_insert_with(|| library.texts(FOLDER).unwrap_or_default());
         // `step.effect` lets it go after ten seconds, and until then it goes on.
-        let once = emitter.until.is_none() && emitter.on && emitter.remove_at == Some(emitter.since + 600);
+        let once =
+            emitter.until.is_none() && emitter.on && emitter.remove_at == Some(emitter.since.saturating_add(600));
         if once && looped.insert(&emitter.effect) {
             if is_endless(&emitter.effect, library) {
                 faults.push(endless(&emitter.effect));
@@ -365,6 +366,9 @@ mod tests {
         let magic = place(&mut world, "magic");
         let told = problems(&world, &library);
         assert!(told.len() == 1 && told[0].cause.contains("`magic` has no end"), "{told:?}");
+        // A file can hold any tick.
+        world.get_mut::<Emitter>(magic).unwrap().since = u64::MAX;
+        assert_eq!(problems(&world, &library), []);
         // As `step.effect_for` does it.
         world.get_mut::<Emitter>(magic).unwrap().until = Some(30);
         assert_eq!(problems(&world, &library), []);

@@ -137,7 +137,8 @@ impl Tilemap {
         self.layers.iter().filter_map(|layer| layer.cells.bounds()).reduce(|a, b| {
             let low = [a[0].min(b[0]), a[1].min(b[1])];
             let high = [(a[0] + a[2]).max(b[0] + b[2]), (a[1] + a[3]).max(b[1] + b[3])];
-            [low[0], low[1], high[0] - low[0], high[1] - low[1]]
+            // As in a single layer: from one end of the numbers to the other is too wide for them.
+            [low[0], low[1], high[0].saturating_sub(low[0]), high[1].saturating_sub(low[1])]
         })
     }
 
@@ -555,6 +556,16 @@ mod tests {
         assert_eq!(area / 2, 8);
     }
 
+    #[test]
+    fn layers_at_both_ends_of_the_numbers_have_bounds() {
+        let layer = |x: i32| {
+            let mut cells = Cells::default();
+            cells.set([x, 0], 1);
+            TileLayer { cells, ..TileLayer::default() }
+        };
+        let map = Tilemap { layers: vec![layer(-2_000_000_000), layer(2_000_000_000)], ..Tilemap::default() };
+        assert_eq!(map.bounds(), Some([-2_000_000_000, 0, i32::MAX, 1]));
+    }
     #[test]
     fn tiles_that_do_not_exist() {
         let mut map = map("#");

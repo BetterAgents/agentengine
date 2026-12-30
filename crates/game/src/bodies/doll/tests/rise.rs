@@ -373,6 +373,10 @@ fn who_hangs_in_the_air_does_not_stand_on_the_floor_far_below() {
     let doll = scene.world.get::<Doll>(figure).unwrap();
     assert!(doll.phase == DollPhase::Lying && doll.hips.y > 3., "{doll:?}");
     assert!(doll.problem.contains("nothing below"), "{}", doll.problem);
+    // It tries again after a while, also if a file says that it has waited for ever.
+    scene.world.get_mut::<Doll>(figure).unwrap().since = u32::MAX;
+    scene.tick(&figures);
+    assert_eq!(scene.world.get::<Doll>(figure).unwrap().since, 0);
 }
 
 #[test]

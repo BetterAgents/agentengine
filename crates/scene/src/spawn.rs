@@ -224,7 +224,7 @@ pub(crate) fn connect(
     for link in &piece.links {
         let value = linked(world, link, &link.value, of);
         let path: Vec<&str> = link.path.iter().map(String::as_str).collect();
-        let mut reader = Reader::strict();
+        let mut reader = Reader::strict().only_tell();
         world.set_component(entity, link.component, &path, &value, &mut reader);
         reader.finish()?;
     }

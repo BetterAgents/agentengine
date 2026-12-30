@@ -25,7 +25,8 @@ pub use looks::{Grain, Layer, Material, MeshTint, TerrainLook, Theme};
 pub use plants::{Block, FORMS, Form, Palette, Plant, block, form, wrap};
 pub use road::{PathLine, PathPoint, PathStrip, Road};
 pub use scatter::{
-    Blade, Clearing, Floor, Grass, Habitat, Limits, MOST_THINGS, Rules, Scatter, Thing, Wind, Zone, places,
+    Blade, Clearing, Floor, Grass, Habitat, Limits, MOST_SQUARES, MOST_THINGS, Rules, Scatter, Thing, Wind, Zone,
+    places, squares,
 };
 pub use shape::Picture;
 pub use support::Footprint;

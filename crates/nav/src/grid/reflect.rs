@@ -97,7 +97,7 @@ impl Reflect for Grid {
     }
     fn set_at(&mut self, path: &[&str], value: &Value, reader: &mut Reader) {
         let (mut file, before) = (self.file(), reader.problems().len());
-        file.version += 1;
+        file.version = file.version.wrapping_add(1);
         file.set_at(path, value, reader);
         if reader.problems().len() == before {
             if let Some(grid) = Self::from_file(file, reader) {

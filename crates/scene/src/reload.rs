@@ -290,7 +290,7 @@ impl Update<'_> {
     fn set(&mut self, entity: Entity, name: &str, path: &[String], value: &Value) -> bool {
         let path: Vec<&str> = path.iter().map(String::as_str).collect();
         let before = self.world.copy_component(entity, name);
-        let mut reader = Reader::strict();
+        let mut reader = Reader::strict().only_tell();
         self.world.set_component(entity, name, &path, value, &mut reader);
         let done = reader.problems().is_empty();
         if let Some(before) = before.filter(|_| !done) {

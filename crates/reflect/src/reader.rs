@@ -1,3 +1,4 @@
+use crate::checked::Checks;
 use crate::implement::number;
 use crate::{Map, Reflect, Value, look::advice, same_name};
 use agentengine_core::{Fault, Result};
@@ -38,6 +39,9 @@ pub struct Reader {
     context: Vec<Arc<dyn Any + Send + Sync>>,
     room: usize,
     made: usize,
+    pub(crate) checks: Checks,
+    /// What a check has found, for a reader that only tells it.
+    pub(crate) told: Vec<Problem>,
 }
 
 impl Reader {
@@ -52,6 +56,8 @@ impl Reader {
             // What the program has saved fits again.
             room: if strict { ROOM } else { usize::MAX },
             made: 0,
+            checks: Checks::Refuse,
+            told: Vec::new(),
         }
     }
     /// For what somebody has written: unknown and missing fields are problems.
@@ -68,6 +74,33 @@ impl Reader {
     }
     pub fn is_strict(&self) -> bool {
         self.strict
+    }
+    /// For one file that changes what another has made, such as a scene with a prefab. A change to a part after which the
+    /// `check` of the whole fails is made then, and [`take_told`](Self::take_told) has what is wrong. Without this it is a
+    /// problem, and the old value stays.
+    pub fn only_tell(mut self) -> Self {
+        self.checks = Checks::Tell;
+        self
+    }
+    pub fn take_told(&mut self) -> Vec<Problem> {
+        std::mem::take(&mut self.told)
+    }
+    /// One for the same place and with the same knowledge, whose problems are its own.
+    pub(crate) fn aside(&self, checks: Checks) -> Self {
+        Self {
+            path: self.path.clone(),
+            context: self.context.clone(),
+            room: self.room,
+            checks,
+            ..Self::new(self.strict, self.quiet)
+        }
+    }
+    /// The same, for a copy of what is there.
+    pub(crate) fn saved(&self) -> Self {
+        Self { context: self.context.clone(), ..Self::tolerant() }
+    }
+    pub(crate) fn add_all(&mut self, problems: Vec<Problem>) {
+        self.problems.extend(problems);
     }
     /// Allow less than usual for what a short text stands for, see [`make`](Self::make).
     pub fn room(mut self, bytes: usize) -> Self {

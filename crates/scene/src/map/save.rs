@@ -240,6 +240,7 @@ impl Reflect for Map {
             worker: self.worker.clone(),
             prepared: self.prepared.clone(),
             deadlines: self.deadlines.clone(),
+            warnings: self.warnings.clone(),
         })
     }
 

@@ -530,6 +530,73 @@ fn a_text_alone_can_stand_for_a_field_and_the_whole_can_be_checked() {
     assert_eq!(shapes.json_schema(&shape)["$defs"]["Wood"]["anyOf"][0]["type"], "string");
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(default, check = Self::rises)]
+struct Steps {
+    heights: Vec<f32>,
+    label: String,
+}
+impl Steps {
+    fn rises(&self, _: &Value, reader: &mut Reader) {
+        if !self.heights.is_sorted() {
+            reader.within("heights", |r| r.problem("the steps do not rise", "give the lowest first"));
+        }
+    }
+}
+/// It must not have more than three steps, whatever they are made of.
+#[derive(Clone, Debug, Default, PartialEq, Reflect, Component)]
+#[reflect(default, check = Self::is_short)]
+struct Stairs {
+    steps: Steps,
+    by_name: BTreeMap<String, Steps>,
+}
+impl Stairs {
+    fn is_short(&self, _: &Value, reader: &mut Reader) {
+        if self.steps.heights.len() > 3 {
+            reader.problem("the stairs are too long", "take 3 steps");
+        }
+    }
+}
+
+#[test]
+fn a_change_of_a_part_is_checked_with_all_that_is_around_it() {
+    let steps = |heights: &[f32]| Steps { heights: heights.into(), label: String::new() };
+    let mut stairs = Stairs { steps: steps(&[1., 2.]), by_name: [("back".into(), steps(&[1., 2.]))].into() };
+    let write = |stairs: &mut Stairs, path: &[&str], value: Value| {
+        let mut reader = Reader::strict();
+        stairs.set_at(path, &value, &mut reader);
+        reader.take_problems().iter().map(|p| format!("{}: {}", p.path, p.cause)).collect::<Vec<_>>().join("; ")
+    };
+    let before = stairs.clone();
+    // At every depth, and also what is added to a list is not there afterwards.
+    assert_eq!(write(&mut stairs, &["steps", "heights", "0"], json!(5)), "steps/heights: the steps do not rise");
+    assert_eq!(write(&mut stairs, &["steps", "heights", "2"], json!(0)), "steps/heights: the steps do not rise");
+    assert_eq!(
+        write(&mut stairs, &["by_name", "back", "heights"], json!([3, 2])),
+        "by_name/back/heights: the steps do not rise"
+    );
+    assert_eq!(write(&mut stairs, &["steps", "heights"], json!([1, 2, 3, 4])), ": the stairs are too long");
+    // Only one of them is told for a mistake in the value itself.
+    assert_eq!(write(&mut stairs, &["steps", "label"], json!(3)).matches("label").count(), 1);
+    assert_eq!(stairs, before);
+    // What is right is written once.
+    assert_eq!(write(&mut stairs, &["steps", "heights", "2"], json!(3)), "");
+    assert_eq!(stairs.steps.heights, [1., 2., 3.]);
+
+    // What code has made wrong already does not stand in the way of the other fields.
+    stairs.steps.heights = vec![2., 1.];
+    assert_eq!(write(&mut stairs, &["steps", "label"], json!("old")), "");
+    assert_eq!(write(&mut stairs, &["steps", "heights", "0"], json!(0)), "");
+    assert_eq!((stairs.steps.heights[0], stairs.steps.label.as_str()), (0., "old"));
+
+    // Whoever reads a scene goes on, and can tell of it.
+    let mut reader = Reader::strict().only_tell();
+    stairs.set_at(&["steps", "heights", "0"], &json!(7), &mut reader);
+    assert_eq!((stairs.steps.heights[0], reader.take_problems().len()), (7., 0));
+    let told = reader.take_told();
+    assert_eq!(told.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["steps/heights"]);
+}
+
 #[test]
 fn a_field_can_be_written_in_another_way() {
     const KNOTS: Also = Also {

@@ -54,14 +54,14 @@ impl Index {
             };
             let value = replace_entities(&link.value, &|handle| resolve(handle).map(|id| id.to_string()));
             let path: Vec<_> = link.path.iter().map(String::as_str).collect();
-            let mut reader = Reader::strict();
+            let mut reader = Reader::strict().only_tell();
             component.item_mut().set_at(&path, &value, &mut reader);
             reader.finish()?;
             if let [(handle, _)] = link.targets.as_slice()
                 && link.value.is_string()
                 && let Some(target) = resolve(*handle)
             {
-                let mut test = Reader::strict();
+                let mut test = Reader::strict().only_tell();
                 component.clone().item_mut().set_at(&path, &Value::Null, &mut test);
                 if test.problems().is_empty() {
                     links.push(Link { component: link.component, path: link.path.clone(), target });
@@ -223,7 +223,7 @@ impl Map {
                 continue;
             };
             let path: Vec<_> = link.path.iter().map(String::as_str).collect();
-            component.item_mut().set_at(&path, &Value::Null, &mut Reader::tolerant());
+            component.item_mut().set_at(&path, &Value::Null, &mut Reader::tolerant().only_tell());
         }
         visible
     }
@@ -349,9 +349,25 @@ impl Map {
     pub(super) fn bind(&mut self) -> Result<()> {
         let mut waiting = std::mem::take(&mut self.state.waiting);
         for (&child, &parent) in &waiting {
-            if self.world.contains(child) && self.world.parent(child).is_none() && self.world.contains(parent) {
-                self.world.attach(child, Some(parent))?;
+            if !self.world.contains(child) || self.world.parent(child).is_some() || !self.world.contains(parent) {
+                continue;
             }
+            // While the parent was away, the game may have put what is above it below this child.
+            let mut above = Some(parent);
+            while let Some(one) = above.filter(|one| *one != child) {
+                above = self.world.parent(one);
+            }
+            if above.is_some() {
+                let (child, parent) = (self.world.label(child), self.world.label(parent));
+                self.warn(
+                    Fault::new(format!(
+                        "{parent} has come and is below {child} by now, so {child} is not put below it"
+                    ))
+                    .fix(format!("change the `parent` of one of them, or attach {child} to something else")),
+                );
+                continue;
+            }
+            self.world.attach(child, Some(parent))?;
         }
         waiting.retain(|&child, parent| {
             self.world.contains(child) && self.world.parent(child).is_none() && self.world.is_reserved(*parent)
@@ -380,7 +396,7 @@ impl Map {
                 };
                 if let Some(value) = next {
                     let path: Vec<_> = link.path.iter().map(String::as_str).collect();
-                    let mut reader = Reader::tolerant();
+                    let mut reader = Reader::tolerant().only_tell();
                     self.world.set_component(id, link.component, &path, &value, &mut reader);
                     reader.finish()?;
                     if value.is_null() {
@@ -445,6 +461,36 @@ mod tests {
         map.suspend_batch(&ids);
         assert!(!map.away.is_empty());
         assert_eq!(save(&map), save(&serial));
+        Ok(())
+    }
+
+    #[test]
+    fn a_parent_that_comes_and_would_close_a_circle_is_left_out_and_told() -> Result<()> {
+        let mut types = Types::new();
+        crate::types(&mut types);
+        let scenes = Scenes::from_texts([
+            ("maps/test.toml", "cell = 100\nnear = 0\nahead = 0\ncells = \"row/*\""),
+            ("scenes/row/0_0.toml", "[entities.first]\n[entities.last]\nparent = \"middle\""),
+            ("scenes/row/1_0.toml", "[entities.middle]\nparent = \"first\""),
+        ]);
+        let mut map = scenes.map(&types, "test")?;
+        map.hold(Cell::Grid(0, 0))?;
+        map.step(Tick(0))?;
+        let [first, last] = ["first", "last"].map(|name| map.world.find(name).unwrap());
+        map.world.attach(first, Some(last))?;
+        let at = map.hold(Cell::Grid(1, 0))?;
+        for tick in 1..=at.0 {
+            map.step(Tick(tick))?;
+        }
+        let middle = map.world.find("middle").unwrap();
+        let ends = [first, middle, last].into_iter().filter(|id| map.world.parent(*id).is_none());
+        assert_eq!(ends.count(), 1);
+        let told = map.take_warnings();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].cause.contains("is not put below it"), "{told:?}");
+        // It is told once, and the map goes on.
+        map.step(Tick(at.0 + 1))?;
+        assert!(map.take_warnings().is_empty());
         Ok(())
     }
 

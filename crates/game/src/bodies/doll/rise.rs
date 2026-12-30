@@ -211,7 +211,7 @@ fn stand(
         return Ok(false);
     }
     if !doll.problem.is_empty() {
-        doll.since += 1;
+        doll.since = doll.since.saturating_add(1);
         if doll.since < 30 {
             return Ok(false);
         }

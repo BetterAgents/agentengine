@@ -8,6 +8,8 @@ use agentengine_render::{
     params,
 };
 use agentengine_world::Entity;
+use std::cmp::Ordering;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -20,6 +22,8 @@ const LEVELS: u32 = 6;
 /// The most that can push plants aside at once.
 pub const MOVERS: usize = 12;
 const COLORS: usize = 6;
+/// The most of the largest patches from the eye to the end. The densest meadow on the largest terrain needs fewer.
+const FAR: i64 = 640;
 
 params! {
     struct Blades("grass") {
@@ -380,12 +384,12 @@ impl Meadow {
             let most = side * f64::from(1 << LEVELS);
             // The patches count from a place near the eye that is a corner of the largest ones.
             let first = [f64::from(eye.x) + half[0], f64::from(eye.z) + half[1]].map(|v| (v / most).floor());
-            let reach = (f64::from(self.grass.distance) / most).ceil() as i64;
+            let distance = f64::from(self.grass.distance);
             let around = Around {
                 eye,
                 detail,
                 whole: kind.whole,
-                distance: self.grass.distance.into(),
+                distance,
                 half,
                 size: self.size,
                 high,
@@ -397,8 +401,10 @@ impl Meadow {
                 from: first.map(|v| v * most),
                 side,
             };
-            for j in -reach..=reach {
-                for i in -reach..=reach {
+            let [across, down] = [(0, self.size.x), (1, self.size.y)]
+                .map(|(k, size)| patches(around.from[k], size.into(), around.margin, most, distance));
+            for j in down {
+                for i in across.clone() {
                     around.visit([i, j], LEVELS, &mut wanted);
                 }
             }
@@ -427,6 +433,16 @@ impl Meadow {
     pub fn forget_nodes(&mut self) {
         self.kinds.iter_mut().for_each(|kind| kind.nodes.clear());
     }
+}
+
+/// The largest patches along one side that can have something: not further than the meadow is seen, and not beside it.
+/// So a distance of any length is all of the meadow. Patch 0 begins at `from`, counted from the edge.
+fn patches(from: f64, size: f64, margin: f64, most: f64, distance: f64) -> RangeInclusive<i64> {
+    let reach = ((distance / most).ceil() as i64).min(FAR);
+    // One more on each side, because the division is not exact.
+    let first = ((-margin - from) / most).floor() as i64;
+    let last = ((size + margin - from) / most).ceil() as i64;
+    (-reach).max(first.saturating_sub(2))..=reach.min(last.saturating_add(1))
 }
 
 /// A copy without a patch.
@@ -459,7 +475,8 @@ impl Around<'_> {
             std::array::from_fn(|k| part(low[k] - self.margin, k)),
             std::array::from_fn(|k| part(low[k] + side + self.margin, k)),
         );
-        if (0..2).any(|k| last[k] <= first[k]) {
+        // A size or an eye that is no number is nowhere.
+        if (0..2).any(|k| first[k].partial_cmp(&last[k]) != Some(Ordering::Less)) {
             return;
         }
         // A root can jitter by half a cell of the coarser patch on both axes. Keep the
