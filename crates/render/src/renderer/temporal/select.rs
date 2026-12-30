@@ -50,6 +50,8 @@ impl Backend {
             }
             #[cfg(not(target_os = "macos"))]
             Method::MetalFx => {
+                // Only MetalFX compiles for each size.
+                let _ = sealed;
                 let info = gpu.adapter.get_info();
                 Err(Fault::new(format!("MetalFX needs a Mac, and {} runs on {:?}", info.name, info.backend))
                     .fix("Set sky.upscale to fsr, or to off for spatial enlargement"))
