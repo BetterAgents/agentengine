@@ -96,7 +96,8 @@ fn changed(what: &str) -> io::Error {
 }
 
 /// A folder of its own for each library of the engine. It appears whole or not at all. Every build that uses it has it
-/// beside its program as another name of the same file: a copy would be another file, which macOS checks again.
+/// beside its program as another name of the same file. That saves the space of a copy, and no time: macOS checks the
+/// library again under each new path, about 0.67 s for each start of a new build.
 fn library(built: &Built, bin: &Path, names: &[String], program: u128) -> io::Result<(PathBuf, (u128, u64))> {
     let from = built.exe.with_file_name(LIBRARY);
     let now = key(&from).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", from.display())))?;
