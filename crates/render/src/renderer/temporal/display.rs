@@ -1,6 +1,9 @@
 //! Resolve to the lens inputs, and enlarge a picture that no method has. No postprocessing pass writes to FSR's history.
 use super::{Gpu, Graph, Picture, Result, Sources, materials};
-use crate::renderer::{at, depth, target};
+use crate::{
+    Method,
+    renderer::{at, depth, target},
+};
 use agentengine_gpu::{Pipeline, Pipelines, wgpu::*};
 
 pub(super) fn pipeline(gpu: &Gpu, format: TextureFormat) -> Result<RenderPipeline> {
@@ -48,7 +51,7 @@ impl Resolve {
     pub(super) fn new(gpu: &Gpu, pipeline: RenderPipeline) -> Self {
         let shift = gpu.device.create_buffer(&BufferDescriptor {
             label: Some("temporal displacement"),
-            size: 16,
+            size: 32,
             usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -60,13 +63,14 @@ impl Resolve {
         gpu: &Gpu,
         graph: &mut Graph,
         picture: &Picture<'_>,
-        image: &TextureView,
+        (image, method): (&TextureView, Option<Method>),
         destination: &TextureView,
         z: &TextureView,
         store_depth: bool,
     ) {
         let size = [destination.texture().width() as f32, destination.texture().height() as f32];
-        gpu.queue.write_buffer(&self.shift, 0, bytemuck::cast_slice(&[picture.jitter, size]));
+        let metalfx = [f32::from(u8::from(method == Some(Method::MetalFx))), 0.];
+        gpu.queue.write_buffer(&self.shift, 0, bytemuck::cast_slice(&[picture.jitter, size, metalfx, [0.; 2]]));
         let binding = &mut self.bindings[(picture.index % 2) as usize];
         if binding.as_ref().is_none_or(|(old, sources, _)| old != image || sources != picture.sources) {
             let group = gpu.device.create_bind_group(&BindGroupDescriptor {

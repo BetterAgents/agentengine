@@ -291,8 +291,8 @@ impl ScenePass {
         let t = self.temporal.as_mut().expect("prepared temporal scene");
         picture.check(t.size)?;
         let image = t.selection.record(gpu, graph, &picture)?;
-        t.resolve.draw(gpu, graph, &picture, &image, &t.screen[0], &t.depth, store_depth);
         let used = t.selection.used();
+        t.resolve.draw(gpu, graph, &picture, (&image, used), &t.screen[0], &t.depth, store_depth);
         t.report = Some(UpscaleReport {
             requested: method,
             used,

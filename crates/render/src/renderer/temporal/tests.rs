@@ -1,6 +1,6 @@
 //! The low-level fixture supplies the same four planes as motion without a window or scene.
 use super::{Gpu, Graph, Picture, Result, Size, Sources, fsr, jitter, texture};
-use crate::renderer::packing::half;
+use crate::{Method, renderer::packing::half};
 use agentengine_gpu::wgpu::{TextureFormat::*, *};
 use std::sync::Arc;
 
@@ -441,7 +441,7 @@ fn display_depth_and_coverage_follow_the_drawn_texel() -> Result<()> {
         write(&gpu, &input.depth, &depths);
         write(&gpu, &input.color, &depths.map(|a| [0., 0., 0., a].map(half)));
         let picture = Picture { sources: &input, jitter, index: 0, exposure: 1., seconds: 0., depth_to_view: [1.; 4] };
-        resolve.draw(&gpu, &mut graph, &picture, &image, &output, &z, true);
+        resolve.draw(&gpu, &mut graph, &picture, (&image, Some(Method::Fsr)), &output, &z, true);
         graph.submit(&gpu)?;
         let pixels = gpu.arrived(gpu.bring(output.texture())?)?;
         let depth = gpu.arrived(gpu.bring(z.texture())?)?;
@@ -476,7 +476,7 @@ fn a_picture_without_a_method_is_enlarged_where_it_was_drawn() -> Result<()> {
         }
         write(&gpu, &input.color, &slope);
         let picture = Picture { sources: &input, jitter, index: 0, exposure: 1., seconds: 0., depth_to_view: [1.; 4] };
-        resolve.draw(&gpu, &mut graph, &picture, &input.color, &output, &z, false);
+        resolve.draw(&gpu, &mut graph, &picture, (&input.color, None), &output, &z, false);
         graph.submit(&gpu)?;
         for (i, pixel) in read(&gpu, &output)?.iter().enumerate() {
             let [x, y] = [i % 32, i / 32];
@@ -486,6 +486,45 @@ fn a_picture_without_a_method_is_enlarged_where_it_was_drawn() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_dark_line_before_the_sky_keeps_its_hue_with_metalfx() -> Result<()> {
+    use super::{display, materials};
+    use TextureUsages as U;
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let size = Size { render: [5; 2], display: [5; 2] };
+    let target = |format| texture(&gpu, "resolved", size.display, format, U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let (output, z) = (target(Rgba16Float), target(materials::DEPTH));
+    let image = texture(&gpu, "history", size.display, Rgba16Float, U::COPY_DST);
+    let (sky, iron, leaf) = ([0.25, 0.5, 1.], [0.0625, 0.03125, 0.03125], [0.125, 0.5, 0.125]);
+    // What MetalFX makes of a thin line in motion: the brightness of a mixture, with too little red.
+    let teal = [0.0625, 0.25, 0.5];
+    write(&gpu, &image, &[[teal[0], teal[1], teal[2], 1.].map(half); 25]);
+    let mut middle = |method, solid: [f32; 3], behind: f32| -> Result<[f32; 3]> {
+        let input = inputs(&gpu, size);
+        let line = |i: usize| i % 5 == 2;
+        let color = |i| if line(i) { solid } else { sky };
+        let colors: [_; 25] = std::array::from_fn(|i| color(i).map(half)).map(|[r, g, b]| [r, g, b, half(1.)]);
+        write(&gpu, &input.color, &colors);
+        write(&gpu, &input.depth, &std::array::from_fn::<f32, 25, _>(|i| if line(i) { 0.5 } else { behind }));
+        let picture =
+            Picture { sources: &input, jitter: [0.; 2], index: 0, exposure: 1., seconds: 0., depth_to_view: [1.; 4] };
+        let mut resolve = display::Resolve::new(&gpu, display::pipeline(&gpu, Rgba16Float)?);
+        resolve.draw(&gpu, &mut graph, &picture, (&image, method), &output, &z, false);
+        graph.submit(&gpu)?;
+        Ok(read(&gpu, &output)?[12].map(linear))
+    };
+    let mended = middle(Some(Method::MetalFx), iron, 0.)?;
+    let share: [f32; 3] = std::array::from_fn(|c| (mended[c] - iron[c]) / (sky[c] - iron[c]));
+    assert!(share.iter().all(|s| (s - share[0]).abs() < 0.01), "a third colour in {mended:?}: {share:?}");
+    assert!((0.4..0.7).contains(&share[0]), "{share:?}");
+    // The others stay as they came: another method, a leaf that is no darker than the sky, a wall behind the line.
+    assert_eq!(middle(Some(Method::Fsr), iron, 0.)?, teal);
+    assert_eq!(middle(Some(Method::MetalFx), leaf, 0.)?, teal);
+    assert_eq!(middle(Some(Method::MetalFx), iron, 0.25)?, teal);
     Ok(())
 }
 

@@ -3,7 +3,7 @@
 @group(0) @binding(0) var image: texture_2d<f32>;
 @group(0) @binding(1) var z: texture_2d<f32>;
 @group(0) @binding(2) var scene: texture_2d<f32>;
-struct Drawn { shift: vec2f, size: vec2f }
+struct Drawn { shift: vec2f, size: vec2f, metalfx: f32 }
 @group(0) @binding(3) var<uniform> drawn: Drawn;
 override encoded: bool = false;
 override coverage: bool = false;
@@ -31,6 +31,45 @@ fn enlarged(at: vec2f) -> vec3f {
     return sum;
 }
 
+fn luminance(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
+}
+
+// MetalFX sharpens brightness more than colour. Before a bright sky it makes thin dark lines too dark, and in motion it
+// leaves them the blue of the sky and takes their red. Such a pixel is a mixture of the sky and of the dark thing beside
+// it, so take only the share from MetalFX. Things that are not much darker, such as leaves, keep their colour.
+fn before_sky(c: vec3f, p: vec2i) -> vec3f {
+    let last = vec2i(textureDimensions(scene)) - 1;
+    var sky = vec4f(0.0);
+    for (var i = 0; i < 9; i++) {
+        let q = clamp(p + vec2i(i % 3, i / 3) - 1, vec2i(0), last);
+        if textureLoad(z, q, 0).r == 0.0 { sky += vec4f(textureLoad(scene, q, 0).rgb, 1.0); }
+    }
+    if sky.a == 0.0 { return c; }
+    var dark = vec3f(0.0);
+    var least = 1e9;
+    var most = 0.0;
+    for (var i = 0; i < 25; i++) {
+        let q = clamp(p + vec2i(i % 5, i / 5) - 2, vec2i(0), last);
+        if textureLoad(z, q, 0).r == 0.0 { continue; }
+        let n = textureLoad(scene, q, 0).rgb;
+        let l = luminance(n);
+        most = max(most, l);
+        if l < least {
+            least = l;
+            dark = n;
+        }
+    }
+    let bright = sky.rgb / sky.a;
+    let light = luminance(bright);
+    // With nothing solid near there is no mixture, and with something bright there is a third colour in it.
+    if least == 1e9 || luminance(c) >= light || most >= 0.5 * light { return c; }
+    let sure = 1.0 - smoothstep(0.2, 0.5, most / light);
+    let share = saturate((luminance(c) - least) / (light - least));
+    // Of thin lines it makes about half as much again as there is.
+    return mix(c, mix(dark, bright, share * (1.5 - 0.5 * share)), sure);
+}
+
 @fragment fn resolve(@builtin(position) position: vec4f) -> Display {
     let extent = textureDimensions(z);
     let uv = position.xy / drawn.size;
@@ -39,6 +78,7 @@ fn enlarged(at: vec2f) -> vec3f {
     var rgb: vec3f;
     if all(vec2f(textureDimensions(image)) == drawn.size) {
         rgb = textureLoad(image, vec2i(position.xy), 0).rgb;
+        if drawn.metalfx != 0.0 { rgb = before_sky(rgb, p); }
     } else {
         rgb = enlarged(at - 0.5);
     }
