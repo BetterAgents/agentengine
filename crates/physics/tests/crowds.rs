@@ -62,6 +62,63 @@ fn a_crowd_keeps_its_ground_and_comes_apart() {
     assert!(all.iter().enumerate().all(|(i, a)| all[..i].iter().all(|b| apart(a, b))));
 }
 
+/// Boxes of one size are no crowd here, but all of them together touch as often.
+#[test]
+fn many_sizes_in_one_place_do_not_get_past_the_limit() {
+    for factor in [1.9_f32, 2.1, 4., 10.] {
+        let mut scene = Scene::with_floor();
+        for i in 0..240 {
+            let size = Vec3::ONE * f64::from(0.05 * factor.powi(i % 12 % if factor > 3. { 4 } else { 12 }));
+            scene.add("one", at(0., 5., 0.), Some(Body::dynamic()), Collider::cuboid(size));
+        }
+        for _ in 0..3 {
+            steps(&mut scene, 1);
+            let touching = scene.physics.contacts().len();
+            // Also those with the floor and with somebody who has nobody of about its size.
+            assert!(scene.physics.crowded() > 100 && touching <= most_pairs(240) + 240, "{factor}: {touching} touch");
+        }
+    }
+}
+
+/// Crates in a tub, while a crowd beside it lets far too many touch. What is in no crowd stays solid.
+#[test]
+fn a_crowd_elsewhere_lets_nothing_fall_through_a_tub() {
+    let run = |crowds: bool| {
+        let mut scene = Scene::with_floor();
+        let parts = room(0.6).into_iter().map(|part| match part.shape {
+            // Low walls.
+            Shape::Box { size } if size.y > 1. => {
+                piece(Vec3::new(size.x, 3., size.z), Vec3::new(part.offset.x, 1.5, part.offset.z))
+            }
+            _ => part,
+        });
+        let body = Body { mass: 5000., ..Body::dynamic() };
+        let tub = scene.add("tub", at(0., 0.4, 0.), Some(body), Shape::Compound { parts: parts.collect() }.into());
+        let crates: Vec<_> = (0..100)
+            .map(|i| {
+                scene.crate_at((i % 5) as f32 * 1.02 - 2.04, 0.95 + (i / 25) as f32, (i / 5 % 5) as f32 * 1.02 - 2.04)
+            })
+            .collect();
+        for i in 0..if crowds { 400 } else { 0 } {
+            let place = i / 5;
+            let step = |n: i32| 10. + n as f32 * 0.51;
+            crowd(&mut scene, 1, at(step(place % 4), 1. + (place / 16) as f32 * 0.51, step(place / 4 % 4)));
+        }
+        let mut most = 0;
+        for _ in 0..60 {
+            steps(&mut scene, 1);
+            most = most.max(scene.physics.crowded());
+            for &one in &crates {
+                assert!(scene.place(one).y > scene.place(tub).y + 0.4, "it is at {:?}", scene.place(one));
+            }
+        }
+        (most > 0, crates.iter().map(|&one| scene.place(one).y).fold(f32::MAX, f32::min))
+    };
+    let (alone, beside) = (run(false), run(true));
+    assert_eq!((alone.0, beside.0), (false, true));
+    near(alone.1, beside.1, 0.02);
+}
+
 #[test]
 fn stacks_that_are_no_crowd_each_do_not_get_past_the_limit_together() {
     let mut scene = Scene::with_floor();
@@ -402,7 +459,7 @@ fn the_limit_can_be_changed_and_is_saved() {
 fn extra_iterations_of_a_large_heap_are_limited() {
     let mut scene = Scene::with_floor();
     let eager = Body { iterations: 100, can_sleep: false, ..Body::dynamic() };
-    let all: Vec<_> = (0..500)
+    let all: Vec<_> = (0..2000)
         .map(|i| {
             let place = at((i % 10) as f32 * 0.99, 0.5 + (i / 100) as f32 * 0.99, (i / 10 % 10) as f32 * 0.99);
             scene.add("box", place, Some(eager.clone()), Collider::cuboid(Vec3::ONE))

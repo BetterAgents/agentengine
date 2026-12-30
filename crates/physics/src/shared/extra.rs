@@ -7,7 +7,7 @@ use crate::common::Problem;
 /// Never fewer than these, whatever they cost. Limbs have 4.
 const LEAST: u32 = 8;
 /// Extra iterations times the contacts and joints that they are for, in one step.
-const MOST: u64 = 100_000;
+const MOST: u64 = 600_000;
 
 /// The largest number that all may have, if so many `pairs` want each number.
 fn most_extra(pairs: &[u64; 101], most: u32) -> u32 {
@@ -108,9 +108,9 @@ fn extra_iterations_fit_and_never_go_below_the_least() {
         all.iter().for_each(|&(wish, count)| pairs[wish] = count);
         pairs
     };
-    assert_eq!(most_extra(&pairs(&[(100, 1000)]), 101), 100);
-    assert_eq!(most_extra(&pairs(&[(100, 2000)]), 101), 50);
+    assert_eq!(most_extra(&pairs(&[(100, 6000)]), 101), 100);
+    assert_eq!(most_extra(&pairs(&[(100, 12_000)]), 101), 50);
     // Groups that want less than that keep what they want.
-    assert_eq!(most_extra(&pairs(&[(100, 1000), (4, 10_000)]), 101), 60);
+    assert_eq!(most_extra(&pairs(&[(100, 6000), (4, 60_000)]), 101), 60);
     assert_eq!(most_extra(&pairs(&[(100, 1_000_000)]), 101), LEAST);
 }

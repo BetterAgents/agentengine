@@ -133,11 +133,13 @@ fn is_full(all: &[One], sensors: bool, limit: u32) -> bool {
         (key ^ (key >> 31)) | 1
     };
     let is_full = |count: u32, parts: u32| count > full || (count > 1 && costly(count.into(), parts.into()));
-    let first = level(&all[0]);
-    let (mut mixed, mut asleep) = (false, false);
+    let mut levels = Vec::new();
+    let mut asleep = false;
     for one in all {
         let level = level(one);
-        mixed |= level != first;
+        if levels.last() != Some(&level) && !levels.contains(&level) {
+            levels.push(level);
+        }
         asleep |= !one.awake;
         let key = key(one, level);
         let at = find(&table, key);
@@ -146,13 +148,20 @@ fn is_full(all: &[One], sensors: bool, limit: u32) -> bool {
             return true;
         }
     }
-    // Also with those that are up to twice as large. A crowd that sleeps costs nothing as long as nobody comes to it.
-    (mixed || asleep)
+    // Also with those that are larger. A crowd that sleeps costs nothing as long as nobody comes to it.
+    (levels.len() > 1 || asleep)
         && all.iter().filter(|one| one.awake).any(|one| {
-            let level = level(one);
-            let near = (level..level + 3).map(|level| table[find(&table, key(one, level))]);
-            let (count, parts) = near.fold((0, 0), |sum, cell| (sum.0 + cell.1, sum.1 + cell.2));
-            is_full(count, parts)
+            let own = level(one);
+            let (mut near, mut larger) = ((0, 0), 0);
+            for &level in levels.iter().filter(|level| **level >= own) {
+                let (_, count, parts) = table[find(&table, key(one, level))];
+                // Up to twice as large is alike.
+                if level < own + 3 {
+                    near = (near.0 + count, near.1 + parts);
+                }
+                larger += count;
+            }
+            is_full(near.0, near.1) || larger > 2 * full
         })
 }
 
@@ -166,7 +175,7 @@ fn most_pairs(deep: u32, sensors: bool, limit: u32) -> u64 {
 fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> (Vec<bool>, u64) {
     let boxes: Vec<_> = all.iter().map(|one| one.turned(state)).collect();
     // Each pair of `some` once whose upright boxes meet at this size, and no list of them: that would grow with the
-    // square. What cannot touch, or is of quite another size, does not count: a tub is not full of its own kind.
+    // square. What cannot touch does not count.
     let each_pair = |some: &[usize], size: f32, visit: &mut dyn FnMut(usize, usize)| {
         let around = |&i: &usize| Aabb::from_half_extents(all[i].middle, boxes[i].around * size);
         let around: Vec<_> = some.iter().map(around).collect();
@@ -174,8 +183,7 @@ fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> (Vec<bool>,
         tree.traverse_bvtt_single_tree::<false>(&mut BvhWorkspace::default(), &mut |a, b| {
             let (i, j) = (some[a.min(b) as usize], some[a.max(b) as usize]);
             let (one, other) = (&all[i], &all[j]);
-            let alike = one.long <= 2. * other.long && other.long <= 2. * one.long;
-            if alike && one.body != other.body && boxes[i].groups.test(boxes[j].groups) && !state.apart(one, other) {
+            if one.body != other.body && boxes[i].groups.test(boxes[j].groups) && !state.apart(one, other) {
                 visit(i, j);
             }
         });
@@ -187,8 +195,13 @@ fn crowded(state: &State, all: &[One], sensors: bool, limit: u32) -> (Vec<bool>,
     let mut cores = vec![(0, 0); all.len()];
     let is_last = |(near, before): (u32, u32)| near > last && before >= FIRST;
     each_pair(&(0..all.len()).collect::<Vec<_>>(), 0.5, &mut |i, j| {
+        let (one, other) = (&all[i], &all[j]);
+        // A tub is not full of its own kind, and nothing in it is in a crowd because of the tub.
+        let alike = one.long <= 2. * other.long && other.long <= 2. * one.long;
         // Cores that are half as large meet where whole ones would that are twice as far apart.
-        if !(is_last(cores[i]) && is_last(cores[j])) && meet((all[j].middle - all[i].middle) * 2., &boxes[i], &boxes[j])
+        if alike
+            && !(is_last(cores[i]) && is_last(cores[j]))
+            && meet((other.middle - one.middle) * 2., &boxes[i], &boxes[j])
         {
             cores[i].0 += 1;
             cores[j].0 += 1;
@@ -243,11 +256,11 @@ impl State {
     fn moving(&self, asleep: bool) -> [Vec<One>; 2] {
         let mut all = [Vec::new(), Vec::new()];
         for link in self.links.iter().flatten() {
-            let Some(body) = link.rigid.and_then(|body| self.bodies.get(body)).filter(|body| !body.is_fixed()) else {
-                continue;
-            };
+            let Some(handle) = link.rigid else { continue };
+            let Some(body) = self.bodies.get(handle).filter(|body| !body.is_fixed()) else { continue };
             // One that was made and put to sleep before its first step still has to find its pairs.
-            let awake = !body.is_sleeping() || link.awake;
+            let is_new = || self.islands.persistent_island_of(&self.bodies, handle).is_none();
+            let awake = !body.is_sleeping() || is_new();
             if awake || asleep {
                 for &solid in body.colliders() {
                     let list = &mut all[usize::from(self.colliders[solid].is_sensor())];

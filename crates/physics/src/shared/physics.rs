@@ -493,14 +493,13 @@ impl Physics {
         if link.entity != entity.to_bits() {
             return;
         }
-        let Some(handle) = link.rigid.filter(|&h| state.bodies.get(h).is_some_and(RigidBody::is_dynamic)) else {
+        let Some(rigid) = link.rigid.and_then(|h| state.bodies.get_mut(h)).filter(|body| body.is_dynamic()) else {
             return;
         };
         let (Some(seen), Some(body)) = (&mut link.body, world.get_mut::<Body>(entity)) else { return };
-        // Before its first step it is still new.
-        link.awake = state.islands.persistent_island_of(&state.bodies, handle).is_none();
-        state.bodies[handle].sleep();
+        rigid.sleep();
         state.sleep_checked = false;
+        link.awake = false;
         (body.velocity, body.spin) = (Point::ZERO, Spin::default());
         (seen.velocity, seen.spin) = (body.velocity, body.spin);
     }
