@@ -541,6 +541,10 @@ pub struct Materials {
     pub shadow: Vec<Option<RenderPipeline>>,
     pub two_sided: Vec<Option<RenderPipeline>>,
     pub half: Vec<Option<RenderPipeline>>,
+    /// A second step of such a shader at half size, `fs_between`.
+    pub between: Vec<Option<RenderPipeline>>,
+    /// `fs_over` once more, for a picture without samples and depth.
+    pub paint: Vec<Option<RenderPipeline>>,
     /// For a shader at half size that has its own way back to the full one, `fs_over`.
     pub over: Vec<Option<RenderPipeline>>,
     /// For shaders with early parts: their smaller pass and the surface that uses it.
@@ -558,6 +562,8 @@ pub struct Materials {
     pub halo: [RenderPipeline; 2],
     pub copy_depth: RenderPipeline,
     pub nearest: RenderPipeline,
+    /// Every fourth pixel of that copy, once a shader asks for it.
+    pub sparse_depth: Option<RenderPipeline>,
     pub unpack: ComputePipeline,
     pub halve: ComputePipeline,
     pub soften: ComputePipeline,
@@ -577,6 +583,9 @@ pub struct Layouts {
     pub blur: BindGroupLayout,
     pub nearest: BindGroupLayout,
     pub depth: [BindGroupLayout; 2],
+    pub sparse: BindGroupLayout,
+    /// Of the solid scene, of every fourth pixel and of all.
+    pub depths: BindGroupLayout,
     pub unpack: BindGroupLayout,
     pub halve: BindGroupLayout,
     pub soften: BindGroupLayout,
@@ -715,6 +724,16 @@ impl Layouts {
                     }],
                 )
             }),
+            sparse: make(
+                "sparse depth",
+                &[texture_entry(2, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2)],
+            ),
+            depths: make(
+                "depths",
+                &[0, 1].map(|binding| {
+                    texture_entry(binding, TextureSampleType::Float { filterable: false }, TextureViewDimension::D2)
+                }),
+            ),
             unpack: make("unpack", &[compute(texture_entry(0, smooth, TextureViewDimension::D2)), target]),
             halve: make("halve", &[target, compute(texture_entry(5, smooth, TextureViewDimension::D2Array))]),
             soften: make(
@@ -1349,11 +1368,22 @@ impl Materials {
                     }
                     if s.half {
                         let pixel = if has("fs_half") { "fs_half" } else { "fs" };
-                        let half =
+                        let mut half =
                             Recipe { pixel, fragment: &[HALF], blend: None, depth: None, samples: 1, ..color.clone() };
+                        if has("fs_between") {
+                            let between = Recipe { pixel: "fs_between", ..half.clone() };
+                            add(format!("{} between", kind.label), name, between)?;
+                        }
+                        if s.reads_depth {
+                            half.layout = layout(&[used[0], used[1], used[2], Some(&layouts.depths)]);
+                        }
                         add(format!("{} half", kind.label), name, half)?;
                         if has("fs_over") {
                             let over = Recipe { pixel: "fs_over", ..color.clone() };
+                            if s.covers && s.reads_depth {
+                                let paint = Recipe { depth: None, samples: 1, ..over.clone() };
+                                add(format!("{} paint", kind.label), name, paint)?;
+                            }
                             add(format!("{} over", kind.label), name, over)?;
                         }
                     }
@@ -1402,45 +1432,54 @@ impl Materials {
                 ..screen.clone()
             };
             add("upsample".into(), "upsample", over)?;
-            for (name, format, group) in [
+        }
+        let once = shared.is_none().then(|| {
+            [
                 ("blur", format, &layouts.blur),
                 ("halo", HALF, &layouts.blur),
                 ("halo next", HALF, &layouts.blur),
                 ("copy_depth", TextureFormat::R32Float, &layouts.depth[usize::from(samples == 1)]),
                 ("nearest", TextureFormat::R32Float, &layouts.nearest),
-            ] {
-                let fixed = layout(&[Some(group)]).raw;
-                let path = shaders.join(name.split(' ').next().unwrap_or(name)).with_extension("wgsl");
-                let constants: &[_] = if light && name == "halo" { &[("SCENE_LIGHT", 1.)] } else { &[] };
-                let entry = match name {
-                    "copy_depth" if samples == 1 => "fs_single",
-                    "halo next" => "fs_next",
-                    _ => "fs",
-                };
-                list.declare(&format!("{prefix}{name}"), path, move |d, module, cache| {
-                    Pipeline::Render(d.create_render_pipeline(&RenderPipelineDescriptor {
-                        label: Some(name),
-                        layout: Some(&fixed),
-                        vertex: VertexState {
-                            module,
-                            entry_point: Some("vs"),
-                            compilation_options: Default::default(),
-                            buffers: &[],
-                        },
-                        primitive: Default::default(),
-                        depth_stencil: None,
-                        multisample: Default::default(),
-                        fragment: Some(FragmentState {
-                            module,
-                            entry_point: Some(entry),
-                            compilation_options: PipelineCompilationOptions { constants, ..Default::default() },
-                            targets: &[Some(format.into())],
-                        }),
-                        multiview_mask: None,
-                        cache,
-                    }))
-                })?;
-            }
+            ]
+        });
+        let sparse = kinds.iter().any(|kind| kind.state.half && kind.state.reads_depth)
+            && shared.is_none_or(|s| s.sparse_depth.is_none());
+        let sparse = sparse.then_some(("copy_depth sparse", TextureFormat::R32Float, &layouts.sparse));
+        for (name, format, group) in once.into_iter().flatten().chain(sparse) {
+            let fixed = layout(&[Some(group)]).raw;
+            let path = shaders.join(name.split(' ').next().unwrap_or(name)).with_extension("wgsl");
+            let constants: &[_] = if light && name == "halo" { &[("SCENE_LIGHT", 1.)] } else { &[] };
+            let entry = match name {
+                "copy_depth" if samples == 1 => "fs_single",
+                "copy_depth sparse" => "fs_sparse",
+                "halo next" => "fs_next",
+                _ => "fs",
+            };
+            list.declare(&format!("{prefix}{name}"), path, move |d, module, cache| {
+                Pipeline::Render(d.create_render_pipeline(&RenderPipelineDescriptor {
+                    label: Some(name),
+                    layout: Some(&fixed),
+                    vertex: VertexState {
+                        module,
+                        entry_point: Some("vs"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    fragment: Some(FragmentState {
+                        module,
+                        entry_point: Some(entry),
+                        compilation_options: PipelineCompilationOptions { constants, ..Default::default() },
+                        targets: &[Some(format.into())],
+                    }),
+                    multiview_mask: None,
+                    cache,
+                }))
+            })?;
+        }
+        if shared.is_none() {
             for (name, group) in [("unpack", &layouts.unpack), ("halve", &layouts.halve), ("blur", &layouts.soften)] {
                 let fixed = layout(&[Some(group)]).raw;
                 list.declare(
@@ -1595,6 +1634,8 @@ impl Draft {
             shadow: kinds.iter().map(|k| render(&format!("{} shadow", k.label)).ok()).collect(),
             half: kinds.iter().map(|k| render(&format!("{} half", k.label)).ok()).collect(),
             over: kinds.iter().map(|k| render(&format!("{} over", k.label)).ok()).collect(),
+            between: kinds.iter().map(|k| render(&format!("{} between", k.label)).ok()).collect(),
+            paint: kinds.iter().map(|k| render(&format!("{} paint", k.label)).ok()).collect(),
             early: kinds
                 .iter()
                 .map(|k| {
@@ -1635,6 +1676,10 @@ impl Draft {
             nearest: match shared {
                 Some(s) => s.nearest.clone(),
                 None => render("nearest")?,
+            },
+            sparse_depth: match shared.and_then(|s| s.sparse_depth.clone()) {
+                Some(known) => Some(known),
+                None => render("copy_depth sparse").ok(),
             },
             unpack: match shared {
                 Some(s) => s.unpack.clone(),
@@ -1906,7 +1951,8 @@ impl Programs {
             + self.mirrors.as_ref().map_or(0, |tools| tools.count())
             + self.focus.count();
         let targets = self.loaded.iter().map(|((.., extra), m)| {
-            usize::from(!extra.polish) * (9 + 3 * usize::from(m.plain_depth.is_some()))
+            usize::from(!extra.polish)
+                * (9 + 3 * usize::from(m.plain_depth.is_some()) + usize::from(m.sparse_depth.is_some()))
                 + m.depth.iter().flatten().count()
                 + m.two_sided.iter().flatten().count()
                 + m.color.iter().flatten().count()
@@ -1915,7 +1961,7 @@ impl Programs {
                 + m.plain.iter().flatten().count()
                 + m.shadow.iter().flatten().count()
                 + m.cube.iter().flatten().count()
-                + m.half.iter().chain(&m.over).flatten().count()
+                + m.half.iter().chain(&m.between).chain(&m.over).chain(&m.paint).flatten().count()
                 + 2 * m.early.iter().flatten().count()
         });
         tools + targets.sum::<usize>()
@@ -2282,7 +2328,10 @@ impl Programs {
             old.depth.extend(next.depth);
             old.two_sided.extend(next.two_sided);
             old.cube.extend(next.cube);
+            old.sparse_depth = old.sparse_depth.take().or(next.sparse_depth);
             old.half.extend(next.half);
+            old.between.extend(next.between);
+            old.paint.extend(next.paint);
             old.over.extend(next.over);
             old.early.extend(next.early);
         } else {
