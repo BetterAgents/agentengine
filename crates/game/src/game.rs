@@ -793,6 +793,7 @@ impl Told {
                 }
             },
         );
+        self.warnings.append(&mut map.take_warnings());
         // Prepared data becomes visible only after applying the batches.
         for (cell, ms, lead) in waits {
             let prepare = if events.is_ok() { crate::cell_jobs::preparation_ms(map, &cell) } else { None };

@@ -54,7 +54,7 @@ pub(crate) fn find_links(component: &AnyComponent, later: &Later) -> Vec<Link> {
 
 fn can_set(component: &AnyComponent, path: &[String], value: &Value) -> bool {
     let steps: Vec<&str> = path.iter().map(String::as_str).collect();
-    let mut reader = Reader::strict();
+    let mut reader = Reader::strict().only_tell();
     component.clone().item_mut().set_at(&steps, value, &mut reader);
     reader.problems().is_empty()
 }

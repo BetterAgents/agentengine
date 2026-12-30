@@ -7,6 +7,7 @@ use agentengine_core::math::real;
 use agentengine_core::{Basis, Color, Quat, Transform3D, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_world::Entity;
+use std::ops::Range;
 
 #[cfg(test)]
 mod tests;
@@ -550,26 +551,67 @@ pub fn expected(scatter: &Scatter, size: Vec2) -> f64 {
     own.map_or(all, |own| own.min(all)) * f64::from(scatter.density) / 100.
 }
 
+/// The most squares of a grid that one scatter looks at. Twice as many would take many seconds and most of the memory.
+pub(crate) const MOST_SQUARES: u64 = 1 << 27;
+
+/// A grid with one thing somewhere in each square.
+struct Squares {
+    side: f64,
+    /// Only those that a zone can reach.
+    across: Range<i32>,
+    lines: Range<i32>,
+}
+
+impl Squares {
+    fn new(side: f64, size: Vec2, zone: Option<&Zone>) -> Self {
+        let range = |n: usize, long: f32| {
+            let count = (f64::from(long) / side).ceil() as i32;
+            let Some(zone) = zone else { return 0..count };
+            let corner = -f64::from(long) / 2.;
+            let square = |way: f64| (zone.middle[n] + way * (zone.reach + zone.soft) - corner) / side;
+            (square(-1.).floor() as i32).clamp(0, count)..(square(1.).ceil() as i32).clamp(0, count)
+        };
+        Self { side, across: range(0, size.x), lines: range(1, size.y) }
+    }
+    fn count(&self) -> u64 {
+        self.across.len() as u64 * self.lines.len() as u64
+    }
+    /// For so many things as the scatter asks for. `None` where nothing can stand.
+    fn wanted(scatter: &Scatter, size: Vec2, zone: Option<&Zone>) -> Option<Self> {
+        // An area can have a side below 0, and there is no land without an end.
+        if !(size.is_finite() && size.x > 0. && size.y > 0.) {
+            return None;
+        }
+        let share = (MOST_THINGS as f64 * 0.9 / expected(scatter, size).max(1.)).min(1.);
+        let density = f64::from(scatter.density) / 100. * share;
+        (density > 0.).then(|| Self::new(1. / density.sqrt(), size, zone))
+    }
+    /// Wider squares until there are not too many. A long and narrow area has few things in many squares.
+    fn bounded(mut self, size: Vec2, zone: Option<&Zone>) -> Self {
+        while self.count() > MOST_SQUARES {
+            self = Self::new(self.side * 1.5, size, zone);
+        }
+        self
+    }
+}
+
+/// How many squares the grid of a scatter would have. Above [`MOST_SQUARES`] its things are further apart.
+pub(crate) fn squares(scatter: &Scatter, rules: &Rules) -> u64 {
+    Squares::wanted(scatter, rules.floor.size(), rules.zone.as_ref()).map_or(0, |squares| squares.count())
+}
+
+/// The steps of at most `reach` that stay within a range. So the widest spacing looks at no more than there is.
+fn around(at: i32, reach: i32, all: &Range<i32>) -> Range<i32> {
+    (all.start - at).max(-reach)..(all.end - at).min(reach.saturating_add(1))
+}
+
 /// The places of all things, row after row.
 pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
-    let size = rules.floor.size();
-    let share = (MOST_THINGS as f64 * 0.9 / expected(scatter, size).max(1.)).min(1.);
-    let density = f64::from(scatter.density) / 100. * share;
-    if density <= 0. {
-        return Vec::new();
-    }
-    // Each square of a grid has one thing somewhere in it.
-    let side = 1. / density.sqrt();
-    let (columns, rows) = ((f64::from(size.x) / side).ceil() as i32, (f64::from(size.y) / side).ceil() as i32);
+    let (size, zone) = (rules.floor.size(), rules.zone.as_ref());
+    let Some(squares) = Squares::wanted(scatter, size, zone) else { return Vec::new() };
+    let Squares { side, across, lines: down } = squares.bounded(size, zone);
     let seed = scatter.seed.wrapping_mul(7919).wrapping_add(17);
     let corner = [-f64::from(size.x) / 2., -f64::from(size.y) / 2.];
-    // Only the squares that a zone can reach.
-    let range = |n: usize, count: i32| {
-        let Some(zone) = &rules.zone else { return 0..count };
-        let square = |way: f64| (zone.middle[n] + way * (zone.reach + zone.soft) - corner[n]) / side;
-        (square(-1.).floor() as i32).clamp(0, count)..(square(1.).ceil() as i32).clamp(0, count)
-    };
-    let (across, lines) = (range(0, columns), range(1, rows));
     let at = |i: i32, j: i32| {
         [
             corner[0] + (f64::from(i) + unit(seed, i, j, 1)) * side,
@@ -592,7 +634,7 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
             Vec3::UP
         }
     };
-    let lines: Vec<i32> = lines.collect();
+    let lines: Vec<i32> = down.clone().collect();
     let good: Vec<Vec<Option<Spot>>> = crate::grounds::rows(&lines, |j| {
         let one = |i: i32| {
             let [x, z] = at(i, *j);
@@ -615,7 +657,7 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
         line.get(usize::try_from(i - across.start).ok()?)?.as_ref()
     };
     let spacing = f64::from(scatter.spacing);
-    let reach = (spacing / side).ceil() as i32;
+    let reach = ((spacing / side).ceil() as i32).max(0);
     let kinds = scatter.kinds().max(1);
     let made = crate::grounds::rows(&lines, |j| {
         let mut line = Vec::new();
@@ -624,8 +666,8 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
             let [x, z] = at(i, *j);
             let rank = (hash(seed.wrapping_add(4), i, *j), i, *j);
             // Of two that are too close the one with the higher number stays.
-            let crowded = (-reach..=reach).any(|dj| {
-                (-reach..=reach).any(|di| {
+            let crowded = around(*j, reach, &down).any(|dj| {
+                around(i, reach, &across).any(|di| {
                     let (a, b) = (i + di, *j + dj);
                     (di, dj) != (0, 0) && found(a, b).is_some() && (hash(seed.wrapping_add(4), a, b), a, b) > rank && {
                         let [u, v] = at(a, b);

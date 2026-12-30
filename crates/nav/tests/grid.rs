@@ -239,6 +239,11 @@ fn a_grid_is_text_for_agents_and_exact_in_a_save() {
     assert!(write(&mut grid, "rows/0", "\"..\"").unwrap_err().fix.contains("equally long"));
     assert!(write(&mut grid, "rows/1", "\".!.\"").unwrap_err().cause.contains("row 2 column 2"));
     assert!(write(&mut grid, "cell_size", "0").is_err());
+    // A file can hold any version, and the next one is only another one.
+    write(&mut grid, "version", &u64::MAX.to_string()).unwrap();
+    let last = grid.version();
+    write(&mut grid, "rows/0", "\".#.\"").unwrap();
+    assert!(grid.set_cost(at(1, 1), 7) && grid.version() != last);
     assert!(Grid::parse("").is_err());
 }
 

@@ -547,10 +547,10 @@ impl Flash {
         }
         let mut over = Vec::new();
         world.each::<&mut Self>(|entity, flash| {
-            flash.passed += 1;
-            if flash.passed > flash.ticks {
+            if flash.passed >= flash.ticks {
                 over.push(entity);
             }
+            flash.passed = flash.passed.saturating_add(1);
         });
         for entity in over {
             world.remove::<Self>(entity);
@@ -1218,4 +1218,20 @@ pub fn types(types: &mut Types) {
     types.offer::<crate::Fades>().offer::<crate::Trail>().offer::<Air>();
     types.offer::<crate::Probes>().offer::<crate::Movable>();
     types.offer::<MirrorRoom>().offer::<BlocksLight>();
+}
+
+#[test]
+fn a_flash_that_was_nearly_over_for_ever_ends() {
+    let mut world = World::new();
+    let flash = |ticks: u32, passed: u32| Flash { ticks, passed, ..Flash::default() };
+    let [short, long, over] = [flash(1, 0), flash(u32::MAX, u32::MAX - 1), flash(8, u32::MAX)].map(|flash| {
+        let entity = world.spawn_unnamed();
+        world.insert(entity, flash);
+        entity
+    });
+    let there = |world: &World| [short, long, over].map(|entity| world.get::<Flash>(entity).is_some());
+    Flash::pass(&mut world);
+    assert_eq!(there(&world), [true, true, false]);
+    Flash::pass(&mut world);
+    assert_eq!(there(&world), [false; 3]);
 }

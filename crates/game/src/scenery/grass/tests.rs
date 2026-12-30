@@ -274,3 +274,19 @@ fn a_cloud_reaches_grass_beyond_the_last_shadow_map() {
     let green = |picture: &Photo| picture.rgba[..90 * 320 * 4].chunks_exact(4).map(|p| u64::from(p[1])).sum::<u64>();
     assert!(green(&clear) > green(&dark) + 1000, "{} vs {}", green(&clear), green(&dark));
 }
+
+#[test]
+fn a_distance_without_an_end_is_all_of_the_meadow() {
+    // Patches of 10 metres over a meadow of 100, whose edge is 40 metres from patch 0.
+    let across = |distance| patches(-40., 100., 2., 10., distance);
+    assert_eq!(across(1e30), across(500.));
+    assert!(across(1e30).count() < 20);
+    for i in -100..100 {
+        let low = -40. + 10. * i as f64;
+        assert!(!(low + 12. > 0. && low - 2. < 100.) || across(1e30).contains(&i), "{i}");
+    }
+    // A near end counts, a meadow far away has none, and one without an end has only so many.
+    assert_eq!(across(20.), 1..=2);
+    assert_eq!(patches(1e30, 100., 2., 10., 1e30).count(), 0);
+    assert!(patches(0., 1e30, 2., 10., 1e30).count() < 1000);
+}

@@ -55,7 +55,7 @@ impl Births {
     /// Leave out the first ones where more come than have a place.
     pub fn fit(mut self, capacity: u32) -> Self {
         let mut over = self.count().saturating_sub(u64::from(capacity));
-        self.first += over;
+        self.first = self.first.saturating_add(over);
         for run in [&mut self.by_time, &mut self.by_metre] {
             let less = over.min(u64::from(run.count));
             run.count -= less as u32;
@@ -70,7 +70,7 @@ impl Births {
 /// The number of extra particles before a tick.
 pub(crate) fn extra(bursts: &[Extra], tick: i64) -> u64 {
     match bursts.iter().rfind(|burst| (burst.tick as i64) < tick) {
-        Some(last) => last.before + u64::from(last.count),
+        Some(last) => last.before.saturating_add(last.count.into()),
         None => bursts.first().map_or(0, |first| first.before),
     }
 }
@@ -119,11 +119,12 @@ impl Timing {
     fn sudden(&self, moment: &Moment) -> u64 {
         let (runs, time) = self.split(moment.clock);
         let now: u64 = self.bursts.iter().take_while(|b| b.0 < time - 1e-9).map(|b| b.1).sum();
-        runs as u64 * self.in_bursts + now + moment.extra
+        (runs as u64).saturating_mul(self.in_bursts).saturating_add(now).saturating_add(moment.extra)
     }
     /// All particles until now.
     pub fn total(&self, moment: &Moment) -> u64 {
-        whole(self.by_time(moment)) + whole(moment.distance * self.per_metre) + self.sudden(moment)
+        let steady = whole(self.by_time(moment)).saturating_add(whole(moment.distance * self.per_metre));
+        steady.saturating_add(self.sudden(moment))
     }
     pub fn between(&self, from: &Moment, to: &Moment) -> Births {
         let run = |a: f64, b: f64| {
@@ -226,6 +227,15 @@ mod tests {
                 assert!(most <= bound && bound <= most * 6 / 5 + 24, "{window} {most} {bound}");
             }
         }
+    }
+    /// A file can say that any number came before.
+    #[test]
+    fn a_count_at_the_end_of_the_numbers_gives_no_more() {
+        let bursts = [Extra { tick: 3, count: 5, before: u64::MAX - 1 }];
+        let moments = [3, 4].map(|tick| Moment { extra: extra(&bursts, tick), ..at(1.) });
+        let births =
+            timing(true, Source { rate: 10., burst: 3, ..Source::default() }).between(&moments[0], &moments[1]);
+        assert_eq!((births.first, births.fit(0).first), (u64::MAX, u64::MAX));
     }
     #[test]
     fn a_burst_knows_its_moment_and_the_last_ones_fit() {
