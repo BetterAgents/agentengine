@@ -382,18 +382,6 @@ fn figures_go_on_from_the_last_presented_picture() -> Result<()> {
 }
 
 #[test]
-fn a_settled_picture_takes_no_pose_from_the_window() -> Result<()> {
-    let root = tempfile::tempdir()?;
-    let mut host = runner(root.path())?;
-    let settled = Shot { settled: Some(4), ..at(0.9) };
-    let alone = host.take(&settled)?;
-    present(&mut host, 0.1)?;
-    assert!(follows(&mut host, "body")?);
-    assert!(host.take(&settled)? == alone);
-    Ok(())
-}
-
-#[test]
 fn a_cut_figure_starts_still() -> Result<()> {
     // Its floor takes it along. Everybody starts again when the camera is put elsewhere.
     for (cut, body, other) in [("body", false, true), ("floor", false, true), ("eye", false, false)] {

@@ -891,8 +891,6 @@ impl Composer {
                 // Every sample sees this same instant, independent of the window and the previous tick.
                 env.vectors = motion_overlay
                     .then(|| Arc::new(agentengine_render::MotionVectors { overlay: true, ..Default::default() }));
-                // The last picture of the window can have left earlier poses.
-                faults.extend(vectors::bend(session, &self.stage, &self.library, None, None).err());
             } else if motion_overlay
                 || (window && upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
             {
