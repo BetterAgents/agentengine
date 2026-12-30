@@ -41,7 +41,9 @@ fn keep(built: &Built, bin: &Path) -> io::Result<Program> {
         std::thread::sleep(Duration::from_millis(5));
     }
     let (time, size) = key(&built.exe)?;
-    let path = if identity::has_voice(&built.root) {
+    // Nobody has tried the microphone from a program with an identity. macOS then asks for the game and not for the
+    // terminal, and it ends a program whose list does not say why it wants to listen.
+    let path = if built.voice {
         bin.join(format!("{}-{time}-{size}", built.name))
     } else {
         Identity::of(&built.root, &built.name).place(bin, &format!("{time}-{size}"))?.join(&built.name)
@@ -201,7 +203,7 @@ mod tests {
         let exe = root.join("ship-room-1-2");
         fs::write(&exe, "#!/bin/sh\necho good\n").unwrap();
         fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
-        Built { root: root.into(), exe, name: "ship-room-1-2".into(), warnings: 0 }
+        Built { root: root.into(), exe, name: "ship-room-1-2".into(), warnings: 0, voice: false }
     }
     const OWN: &str = ".x/bin/local.ship-room-1-2.development";
 
@@ -353,18 +355,11 @@ mod tests {
     #[test]
     fn a_game_with_a_voice_has_no_identity() {
         let root = tempfile::tempdir().unwrap();
-        let built = build(root.path());
-        let bin = root.path().join(".x/bin");
-        let dependency = |features: &str| {
-            let text =
-                format!("[package]\nname = \"ship\"\n[dependencies]\nagentengine-game = {{ features = {features} }}");
-            fs::write(root.path().join("Cargo.toml"), text).unwrap();
-        };
-        dependency("[\"physics\"]");
+        let mut built = build(root.path());
         assert!(built_at(&built, 1).path.starts_with(root.path().join(OWN)));
-        dependency("[\"physics\", \"voice\"]");
+        built.voice = true;
         let all = [2, 3, 4].map(|time| built_at(&built, time).path);
-        assert_eq!(all[0], bin.join("ship-room-1-2-2-20"));
+        assert_eq!(all[0], root.path().join(".x/bin/ship-room-1-2-2-20"));
         assert_eq!(program_name(&all[0]), "ship-room-1-2");
         // They count together, so the one with an identity has gone.
         assert!(all.iter().all(|path| path.is_file()) && identity::known(root.path()).is_empty());

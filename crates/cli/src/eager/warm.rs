@@ -60,7 +60,7 @@ pub fn prepare(output: &Output, entry: Option<&Path>) -> Option<launch::Program>
     if !output.success {
         return None;
     }
-    let mut programs = output.messages.iter().filter_map(compile::program);
+    let mut programs = compile::programs(&output.messages).into_iter();
     let built = programs.next()?;
     if programs.next().is_some() {
         return None;
