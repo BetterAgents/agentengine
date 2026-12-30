@@ -1,7 +1,7 @@
 # agentengine-physics
 
 Bodies, colliders, joints and characters are components of a [`World`](../world). Save, hash and replay
-`Physics` with it. The same steps give the same bits in space and in the plane, also with several threads.
+`Physics` with it. The same steps give the same bits in space and in the plane, with any number of threads.
 
 ```rust
 use agentengine_core::{Vec2, Vec3};
@@ -87,13 +87,13 @@ physics.step(&mut world);
 
 ## How fast
 
-Milliseconds on an Apple M5 Pro with one thread, from `cargo run --release -p agentengine-physics --example physics_times`:
+Milliseconds on an Apple M5 Pro, from `cargo run --release -p agentengine-physics --example physics_times`. There four threads share a step with much to do. By default all steps have one thread: only a `jobs::Chooser` shares them out, as the window of `agentengine-game` does while that saves time. A small game pays up to about 15 µs a tick for the feature `threads`, if it draws between the ticks: about half to make a pool of one thread for each step, and the rest in Rapier's code for several threads, both with cold caches. With warm ones it is 1 to 2 µs. While other programs keep every core busy, a shared step takes 5 to 8 times as long as one on one thread:
 | | |
 |---|---|
-| 1,000 / 5,000 active boxes in a heap | 1.0 / 6.9 (3.0 with the feature `threads`) |
-| 5,000 boxes in a settled pile, asleep / kept awake | 0.24 / 6.8 |
+| 1,000 / 5,000 active boxes in a heap | 0.53 / 2.6, with one thread 1.0 / 6.4 |
+| 5,000 boxes in a settled pile, asleep / kept awake | 0.14 / 2.4, with one thread 0.14 / 6.4 |
 | 100 characters on a floor / on hills | 0.7 / 2.8 |
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 
-The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also with `--features threads`.
+The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`. There bodies moved the same way in all scenes tried, but the bytes of `Physics` can differ. So compare hashes and recordings only between builds with the same choice. Without `agentengine-game`, a panic in Rapier's solver on several threads hangs: see `jobs::never_returns`. With it the program ends, also after a panic while the solver prepares, and in a stripped build after any panic on a thread of the team, although those would come back.

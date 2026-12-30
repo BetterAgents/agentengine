@@ -4,7 +4,7 @@ use crate::base::{Base, shown};
 #[cfg(not(feature = "packaged"))]
 use crate::controls::Heard;
 use crate::controls::{Bindings, Controls};
-use crate::crash::{UNFINISHED, guard};
+use crate::crash::{self, UNFINISHED, guard};
 use crate::effects::Trail;
 use crate::figures;
 use crate::files::Files;
@@ -26,6 +26,7 @@ use crate::rig;
 use crate::rumble::{Rumble, RumbleCurve};
 use crate::saves::{self, Make, Saved, Saves, shared};
 use crate::sound::{self, Around, Asked, Cue, Ear, Now};
+use crate::threads::{Chooser, chosen};
 #[cfg(not(feature = "packaged"))]
 use crate::trace::Heeded;
 use crate::trail;
@@ -439,6 +440,8 @@ pub(crate) struct Session<G: ?Sized> {
     usual: Arc<Bindings>,
     /// Panics leave the step, for a test.
     pub loud: bool,
+    /// Chooses for the large steps of a game in a window. Without a window, and in a copy, they have one thread.
+    pub threads: Option<Rc<dyn Chooser>>,
     /// Tell faults on the error output too.
     pub talks: bool,
     queue: Commands,
@@ -722,6 +725,7 @@ impl<G: Game> Session<G> {
             #[cfg(feature = "mods")]
             mods: Default::default(),
             loud: false,
+            threads: None,
             talks: false,
             queue: Commands::of::<G>(),
             counted: None,
@@ -907,6 +911,7 @@ impl Session<dyn AnyGame> {
     /// Begin the recording that runs all the time, with a hash after so many ticks.
     fn record_always(&mut self, every: u32) {
         self.black_box = Some(self.state.recorder(self.seed, self.tick, every));
+        crash::report_to(&self.root.join(crash::FOLDER), self.base().kind.name);
         #[cfg(feature = "mods")]
         if let Some(log) = self.state.mods_log() {
             log.begin(self.tick);
@@ -983,11 +988,16 @@ impl Session<dyn AnyGame> {
         let sample = supplied.is_none();
         let mut commands = supplied.unwrap_or_else(|| self.queue.take());
         let began = Instant::now();
-        let result = if self.loud {
-            self.compute(tick, &mut commands, sample);
+        let loud = self.loud;
+        // Only the tick itself. What follows a panic plays the last ticks again, and that has one thread.
+        let threads = self.threads.clone();
+        let compute = || chosen(threads, || self.compute(tick, &mut commands, sample));
+        let result = if loud {
+            crash::listen();
+            compute();
             Ok(())
         } else {
-            guard(|| self.compute(tick, &mut commands, sample))
+            guard(compute)
         };
         if self.times.len() == TIMES {
             self.times.pop_front();
@@ -2208,7 +2218,7 @@ impl Session<dyn AnyGame> {
 
     /// Write the recording and the state before its last tick.
     fn leave(&self, replay: &Replay, tick: Tick, fault: &Fault) -> Result<(String, Option<String>)> {
-        let folder = self.root.join(".x/crash");
+        let folder = self.root.join(crash::FOLDER);
         std::fs::create_dir_all(&folder)?;
         let name = format!("{}-{}-tick{}", self.base().kind.name, std::process::id(), tick.0);
         let file = folder.join(format!("{name}.replay"));
@@ -2505,6 +2515,7 @@ impl<G: Game> Session<G> {
             borrowed: other.borrowed,
             usual: other.usual.clone(),
             loud: false,
+            threads: None,
             talks: false,
             queue: Commands::of::<G>(),
             counted: None,

@@ -23,14 +23,14 @@ const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 
 static SERVERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
 
-/// Write a file about every panic from now on. The hook that is there stays in front.
+/// Write a file about every panic from now on. The hook that is there comes after it, because it may end the program.
 pub fn panics(shared: &Arc<Shared>) {
     static HOOK: Once = Once::new();
     HOOK.call_once(|| {
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            before(info);
             note(info);
+            before(info);
         }));
     });
     clean(shared);

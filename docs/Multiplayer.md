@@ -400,6 +400,10 @@ Both peers keep the asset index they compared, including scenes, prefabs and sou
 Playing a sound cannot start a file watcher during a tick. To use an asset edit, leave and open a new
 room with matching content. Ordinary development play keeps live reload.
 
+The number of threads of the physics does not have to match, and neither does its feature `threads`. The engine steps
+the physics only on the host. A guest shows what it receives, and for its own character it only asks its physics what is
+in the way.
+
 A development peer reads each table file once per admission. A table can refer to a name in a later
 file, or select another table. The engine retries pending references as tables load, derives the settings
 from the selected values and checks the final references before comparing peers. An invalid edit stops

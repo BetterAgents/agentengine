@@ -1,8 +1,10 @@
-//! Where a thread is while it works, looked up many times a second by another thread of the same program. That needs no
+//! Where threads are while they work, looked up many times a second by another thread of the same program. That needs no
 //! rights, which the profilers of the system want. Only on a Mac with an arm64 processor; elsewhere there are no samples.
 //!
 //! The thread stands still while its frames are read. Whatever it holds then, such as the lock of the allocator, stays
 //! locked, so [`mac::look`] neither allocates nor waits for anything, and cannot panic.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub use mac::Helper;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -25,6 +27,8 @@ pub struct Sample {
 pub struct Samples {
     /// Only those at which it had run since the one before.
     pub all: Vec<Sample>,
+    /// The same of each [`Helper`]. Also those where it only looks for work.
+    pub helpers: Vec<Sample>,
     /// All looks, and those at which it waited: for a lock, a thread, the graphics card, time.
     pub looks: usize,
     pub waited: usize,
@@ -66,6 +70,17 @@ fn now() -> (Duration, u64) {
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     let ran = Duration::ZERO;
     (ran, crate::instructions().unwrap_or_default())
+}
+
+/// Another thread that takes over some of the work, see [`sample`].
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+pub enum Helper {}
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+impl Helper {
+    /// This thread. `None` where it cannot be looked at.
+    pub fn here() -> Option<Self> {
+        None
+    }
 }
 
 /// Says which part of the work counts.
@@ -132,16 +147,16 @@ impl Drop for End<'_> {
     }
 }
 
-/// Do `work` on this thread, and look at it where it has turned the switch on. The looks end with the work, and in any case
-/// after `most` or with [`Samples::MOST`]. `None` where that is not possible.
-pub fn sample<T>(most: Duration, work: impl FnOnce(&Switch) -> T) -> (T, Option<Samples>) {
+/// Do `work` on this thread, and look at it where it has turned the switch on, or at one of the `helpers` in turn while
+/// it waits. The looks end with the work, and in any case after `most` or with [`Samples::MOST`]. `None` where that is not possible.
+pub fn sample<T>(most: Duration, helpers: &[Helper], work: impl FnOnce(&Switch) -> T) -> (T, Option<Samples>) {
     let switch = Switch::default();
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         let thread = mac::Thread::here();
         std::thread::scope(|scope| {
             let watcher = std::thread::Builder::new().name("samples".into());
-            let watcher = watcher.spawn_scoped(scope, || mac::watch(thread?, &switch, most));
+            let watcher = watcher.spawn_scoped(scope, || mac::watch(thread?, helpers, &switch, most));
             let end = End(&switch);
             let done = work(&switch);
             switch.set(false);
@@ -153,7 +168,7 @@ pub fn sample<T>(most: Duration, work: impl FnOnce(&Switch) -> T) -> (T, Option<
     }
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
-        let _ = most;
+        let _ = (most, helpers);
         let _end = End(&switch);
         (work(&switch), None)
     }
@@ -164,6 +179,7 @@ mod mac {
     use super::*;
     use nix::libc;
     use std::ffi::{CStr, c_void};
+    use std::sync::Arc;
 
     const PAUSE: Duration = Duration::from_micros(200);
     const DEPTH: usize = 128;
@@ -273,11 +289,35 @@ mod mac {
         }
     }
 
+    /// Another thread that takes over some of the work, see [`sample`](super::sample).
+    pub struct Helper {
+        thread: Thread,
+        /// Nobody looks at a thread that has ended, and none ends while somebody holds this.
+        lives: Arc<Mutex<bool>>,
+    }
+    impl Helper {
+        /// This thread. `None` where it cannot be looked at.
+        pub fn here() -> Option<Self> {
+            struct Life(Arc<Mutex<bool>>);
+            impl Drop for Life {
+                fn drop(&mut self) {
+                    *self.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
+                }
+            }
+            thread_local!(static LIFE: Life = Life(Arc::new(Mutex::new(true))));
+            Some(Self { thread: Thread::here()?, lives: LIFE.with(|life| life.0.clone()) })
+        }
+        fn living<T>(&self, look: impl FnOnce(Thread) -> Option<T>) -> Option<T> {
+            let lives = self.lives.lock().unwrap_or_else(PoisonError::into_inner);
+            lives.then(|| look(self.thread)).flatten()
+        }
+    }
+
     /// Goes on when this is dropped.
     struct Stopped(u32);
     impl Stopped {
         fn new(thread: Thread) -> Option<Self> {
-            // SAFETY: the thread lives: it waits for the one that calls this before it ends.
+            // SAFETY: the thread lives: it waits for the one that calls this before it ends, or see `Helper::living`.
             (unsafe { thread_suspend(thread.port) } == 0).then_some(Self(thread.port))
         }
     }
@@ -315,7 +355,7 @@ mod mac {
         Some((instructions, now.pc & ADDRESS, now.lr & ADDRESS, found))
     }
 
-    pub fn watch(thread: Thread, switch: &Switch, most: Duration) -> Option<Samples> {
+    pub fn watch(thread: Thread, helpers: &[Helper], switch: &Switch, most: Duration) -> Option<Samples> {
         // SAFETY: it only says that this thread is urgent, or the samples would lie far apart on a busy computer.
         unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
         // Once while it runs, so that nothing is prepared for the first time while it stands still.
@@ -324,9 +364,11 @@ mod mac {
         let mut samples = Samples { base: base()?, ..Samples::default() };
         let mut frames = [0; DEPTH];
         let mut shares = Shares::default();
+        let mut others: Vec<_> = helpers.iter().map(|helper| (helper, Shares::default())).collect();
+        let (mut last, mut turn) = (0, 0);
         let began = Instant::now();
         while !switch.end.load(Ordering::Acquire) {
-            if began.elapsed() >= most || samples.all.len() >= Samples::MOST {
+            if began.elapsed() >= most || samples.all.len().max(samples.helpers.len()) >= Samples::MOST {
                 samples.early = true;
                 break;
             }
@@ -335,10 +377,28 @@ mod mac {
             if part.is_multiple_of(2) {
                 continue;
             }
+            if part != last {
+                // The thread that works tells what it had run when the part began. The others are asked now.
+                for (helper, shares) in &mut others {
+                    shares.last = helper.living(Thread::instructions).map(|now| (part, now));
+                }
+                last = part;
+            }
             samples.looks += 1;
             // It stands somewhere for long that has cost nothing. What it ran before that goes to the next look.
             if thread.waits() {
                 samples.waited += 1;
+                // Otherwise the helpers have nothing of this thread to do, but perhaps of another one. Only one of them:
+                // while it stands still, the others may wait for it.
+                turn = (turn + 1) % others.len().max(1);
+                if let Some((helper, shares)) = others.get_mut(turn)
+                    && let Some((now, at, link, count)) =
+                        helper.living(|helper| if helper.waits() { None } else { look(helper, &mut frames) })
+                    && switch.turned.load(Ordering::Acquire) == part
+                    && let Some(instructions) = shares.next(part, now, now)
+                {
+                    samples.helpers.push(Sample { instructions, at, link, frames: frames[..count].to_vec() });
+                }
                 continue;
             }
             let Some((now, at, link, count)) = look(thread, &mut frames) else { continue };
@@ -401,7 +461,7 @@ mod tests {
         let end = AtomicBool::new(false);
         let (_, samples) = std::thread::scope(|scope| {
             scope.spawn(|| timer(&end, 300));
-            sample(Duration::from_secs(10), |switch| {
+            sample(Duration::from_secs(10), &[], |switch| {
                 switch.set(true);
                 busy(&end)
             })
@@ -422,9 +482,49 @@ mod tests {
     }
 
     #[test]
+    fn helpers_are_seen_while_they_work_and_live() {
+        let end = AtomicBool::new(false);
+        let (send, come) = std::sync::mpsc::channel();
+        // One ends before it is looked at, one sleeps, one works.
+        let (_, samples) = std::thread::scope(|scope| {
+            for i in 0..3 {
+                let (send, end) = (send.clone(), &end);
+                let helper = std::thread::Builder::new().spawn_scoped(scope, move || {
+                    send.send(Helper::here()).unwrap();
+                    match i {
+                        0 => {}
+                        1 => timer(end, 300),
+                        _ => drop(busy(end)),
+                    }
+                });
+                if i == 0 {
+                    helper.unwrap().join().unwrap();
+                }
+            }
+            let helpers: Vec<_> = come.iter().take(3).flatten().collect();
+            sample(Duration::from_secs(10), &helpers, |switch| {
+                switch.set(true);
+                while !end.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            })
+        });
+        if !crate::can_test(samples.is_some()) {
+            return;
+        }
+        let samples = samples.unwrap_or_default();
+        let begin = busy as *const () as u64;
+        let within =
+            |one: &&Sample| [one.at, one.link].iter().chain(&one.frames).any(|at| (begin..begin + 4096).contains(at));
+        let (all, found) = (samples.helpers.len(), samples.helpers.iter().filter(within).count());
+        assert!(all > 5 && found * 10 > all * 8, "{found} of {all}");
+        assert!(samples.helpers.iter().all(|one| one.instructions > 0));
+    }
+
+    #[test]
     fn it_tells_who_waits_who_runs_and_who_gets_no_processor() {
         let of = |work: &dyn Fn(&Switch)| {
-            let (_, samples) = sample(Duration::from_secs(10), |switch| {
+            let (_, samples) = sample(Duration::from_secs(10), &[], |switch| {
                 switch.set(true);
                 work(switch);
             });
@@ -477,21 +577,21 @@ mod tests {
 
     #[test]
     fn it_ends_by_itself_and_after_a_panic() {
-        let switch_off = sample(Duration::from_secs(10), |_| 7);
+        let switch_off = sample(Duration::from_secs(10), &[], |_| 7);
         assert_eq!(switch_off.0, 7);
         assert!(switch_off.1.is_none_or(|samples| samples.all.is_empty()));
         // The looks are over long before the work is.
         let end = AtomicBool::new(false);
         let (_, samples) = std::thread::scope(|scope| {
             scope.spawn(|| timer(&end, 200));
-            sample(Duration::from_millis(20), |switch| {
+            sample(Duration::from_millis(20), &[], |switch| {
                 switch.set(true);
                 busy(&end)
             })
         });
         assert!(samples.is_none_or(|samples| samples.early && samples.all.len() < 150));
         let failed = std::panic::catch_unwind(|| {
-            sample(Duration::from_secs(60), |switch| {
+            sample(Duration::from_secs(60), &[], |switch| {
                 switch.set(true);
                 panic!("in the test");
             })

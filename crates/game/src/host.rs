@@ -144,6 +144,7 @@ impl<G: Game> Host<G> {
         std::mem::swap(&mut next.graphics, &mut self.graphics);
         next.size = self.size;
         next.session.smooth = self.session.smooth;
+        next.session.threads = self.session.threads.take();
         next.session.controls.resize(next.size, next.session.settings.canvas.into());
         next.session.controls.input(&agentengine_platform::Input::Focus(false));
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));

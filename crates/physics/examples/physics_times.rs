@@ -1,7 +1,8 @@
 //! How long the physics takes. Run it in release:
 //! `cargo run --release -p agentengine-physics --example physics_times`
-//! Repeat with `--features threads` and compare the hashes as well as the times.
-use agentengine_core::{Vec2, Vec3};
+//! Repeat with `--no-default-features --features space`, which leaves out the threads, and compare the hashes as well as
+//! the times. Several threads share the large steps, and `RAYON_NUM_THREADS=1` in the environment takes one.
+use agentengine_core::{Vec2, Vec3, jobs};
 use agentengine_physics::{Body, Character, Collider, Filter, Physics, Shape};
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_world::{Transform, World};
@@ -88,6 +89,10 @@ fn sync_time(count: usize) {
 }
 
 fn main() {
+    jobs::choosing(std::rc::Rc::new(true), times);
+}
+
+fn times() {
     for (side, layers) in [(10, 10), (25, 8)] {
         let mut scene = Scene::on_hills();
         scene.boxes(side, layers, &Body { can_sleep: false, ..Body::dynamic() });
