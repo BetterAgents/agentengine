@@ -80,10 +80,10 @@ physics.step(&mut world);
 - **Mass** is 1 kg unless given. Something 100 times heavier on top of something light sinks in a little, 1,000 times heavier squeezes it out.
 - **Moving scenery** by its transform carries nobody. Give it `Body::kinematic()` and a velocity or a place in each step.
 - **Hollow shapes** (mesh, heights, line) are for scenery, bodies need a hull. Cut up triangles as long as a kilometre.
-- **Speed.** Scenery stops fast bodies. Other bodies only do with `continuous`, and 400 metres per second is the
-  most: use `ray` for bullets. Characters never go through.
+- **Speed.** Scenery stops fast bodies. Other bodies only do with `continuous`, and 400 metres per second is the most: use `ray` for bullets. Characters never go through.
 - **A ray** hits what it starts in: leave out who asks. A layer has to be wanted by both sides.
 - **A pile on steep ground** can creep for a long time, and one body that moves keeps awake all that it touches.
+- **Many bodies in one place**, such as all crates spawned at one point, are slow: each touches all others. Put back there in each step, 96 cost 1.9 ms a step, 250 cost 21 and 500 cost 209. With 2,000 one step took over a minute and 10 GB. Spawn them apart.
 
 ## How fast
 
