@@ -99,7 +99,7 @@ macro_rules! dimension{
                 self.rules.push(Rule{
                     marker:P::NAME,pose:$place::NAME,cut:1.,
                     name:concat!(stringify!($character)," v1 on named static ground. Interpolate moving supports, interactions and unsupported shapes").into(),
-                    capture:Box::new(move|game,e|{
+                    capture:Box::new(move|game,e,_|{
                         let world=game.world().ok_or_else(malformed)?;
                         let Ok(stride)=physics(game).stride(world,e) else{return Ok(None)};
                         // On a floor with a very long name, or faster than any number, it is not predicted, like a

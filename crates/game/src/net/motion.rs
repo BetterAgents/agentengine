@@ -23,7 +23,8 @@ pub(super) struct Driver<I> {
     pub ground: fn(&World, Entity) -> Option<bool>,
 }
 
-type Capture<G> = Box<dyn Fn(&G, Entity) -> Result<Option<Vec<u8>>>>;
+/// The motor of this tick, or nothing if it is not predicted. The last is for what the host has to hear of that.
+type Capture<G> = Box<dyn Fn(&G, Entity, &mut Option<Fault>) -> Result<Option<Vec<u8>>>>;
 type Mount<G> = Box<dyn Fn(&G, Entity) -> Result<Driver<<G as Multiplayer>::Input>>>;
 
 pub(super) struct Rule<G: Multiplayer> {
@@ -80,12 +81,25 @@ impl<G: Multiplayer> Plan<G> {
             pose: T::NAME,
             name: M::schema(),
             cut: 1.,
-            capture: Box::new(|g, e| {
-                let value = g.world().and_then(|w| w.get::<M>(e)).ok_or_else(|| {
+            capture: Box::new(|g, e, fails| {
+                let world = g.world().ok_or_else(malformed)?;
+                let value = world.get::<M>(e).ok_or_else(|| {
                     Fault::new(format!("{} has no movement component {}", P::NAME, M::NAME))
                         .fix("initialize the motor on the host before spawning its root")
                 })?;
-                Ok(Some(save(value)?))
+                Ok(match save(value) {
+                    Ok(bytes) => Some(bytes),
+                    Err(why) => {
+                        let cause = format!(
+                            "warning: the movement of `{}` is not predicted for now, because its `{}` cannot be sent: {}",
+                            world.label(e),
+                            M::NAME,
+                            why.cause
+                        );
+                        *fails = Some(Fault { cause, ..why });
+                        None
+                    }
+                })
             }),
             mount: Box::new(move |_, _| {
                 Ok(Driver {
@@ -142,6 +156,7 @@ impl<G: Multiplayer> Plan<G> {
         revision: u64,
         grant: u32,
         is_behind_a_cut: impl Fn(NetId) -> bool,
+        fails: &mut Option<Fault>,
     ) -> Result<Option<Vec<u8>>> {
         if self.rules.is_empty() {
             return Ok(None);
@@ -164,7 +179,7 @@ impl<G: Multiplayer> Plan<G> {
                     return Ok(None);
                 }
                 let down = objects.is_down(entity);
-                let bytes = if down { None } else { (rule.capture)(game, entity)? }.unwrap_or_default();
+                let bytes = if down { None } else { (rule.capture)(game, entity, fails)? }.unwrap_or_default();
                 packet = Some(encode(OWNER, tick, &Checkpoint { revision, grant, id, bytes })?);
             }
         }

@@ -280,6 +280,9 @@ belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
   than five seconds. It names the kind that takes the most, and says it again only after a calm time.
   `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.
 - One root with more than 64 KiB of fields never arrives. The host names its kind.
+- A number that is not finite cannot be sent, and neither can the sampled fields of one root if they need more than one
+  packet. Then nobody has to leave. Guests keep what they last heard of these fields, and who joins does not get the
+  root. The host names the root and the field once, and the root goes again as soon as the value is right.
 
 QUIC sends datagrams before the reliable stream, so what waits hardly delays [voice](#voice-chat).
 
