@@ -86,7 +86,7 @@ fn it_fills_a_large_map_piece_by_piece() {
         let mut tick = String::new();
         // `$at` is the number of the cell.
         for (one, place) in places(&reply, b",999").into_iter().enumerate() {
-            write!(tick, "global.get $n i32.const {piece} i32.mul i32.const {one} i32.add local.set $at\n").unwrap();
+            writeln!(tick, "global.get $n i32.const {piece} i32.mul i32.const {one} i32.add local.set $at").unwrap();
             for (number, end) in [("i32.rem_u", place - 1), ("i32.div_u", place + 3)] {
                 for (digit, by) in [1, 10, 100].into_iter().enumerate() {
                     write!(

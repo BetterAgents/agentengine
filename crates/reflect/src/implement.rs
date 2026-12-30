@@ -272,14 +272,17 @@ impl Reflect for () {
 
 /// Any JSON, for data that only the game understands.
 impl Reflect for Value {
-    fn more_bytes(&self, cost: Cost) -> usize {
+    fn more_bytes(&self, _: Cost) -> usize {
         const ONE: usize = size_of::<Value>();
-        match self {
-            Value::String(text) => text.len(),
-            Value::Array(list) => list.iter().map(|one| ONE + one.more_bytes(cost)).sum(),
-            Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + one.more_bytes(cost)).sum(),
-            _ => 0,
+        fn more(value: &Value) -> usize {
+            match value {
+                Value::String(text) => text.len(),
+                Value::Array(list) => list.iter().map(|one| ONE + more(one)).sum(),
+                Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + more(one)).sum(),
+                _ => 0,
+            }
         }
+        more(self)
     }
     fn to_value(&self) -> Value {
         self.clone()
