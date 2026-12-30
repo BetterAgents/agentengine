@@ -26,12 +26,13 @@ use crate::rig;
 use crate::rumble::{Rumble, RumbleCurve};
 use crate::saves::{self, Make, Saved, Saves, shared};
 use crate::sound::{self, Around, Asked, Cue, Ear, Now};
+use crate::threads::chosen;
 #[cfg(not(feature = "packaged"))]
 use crate::trace::Heeded;
 use crate::trail;
 use crate::view::{Eye, View};
 use agentengine_animation::{Animator, Poses};
-use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
+use agentengine_core::{Fault, Result, Tick, Vec2, Vec3, jobs};
 use agentengine_reflect::{Reader, Reflect, Shape, Shapes, TypeKind, Value, closest, json, state_hash};
 use agentengine_sim::{Recorder, Replay, Simulation};
 use agentengine_sprite::{self as sprite, AnimationEvent, Camera2, Past, SpriteAnimation, View2};
@@ -439,6 +440,8 @@ pub(crate) struct Session<G: ?Sized> {
     usual: Arc<Bindings>,
     /// Panics leave the step, for a test.
     pub loud: bool,
+    /// Chooses for the large steps of a game in a window. Without a window, and in a copy, they have one thread.
+    pub threads: Option<Rc<dyn jobs::Chooser>>,
     /// Tell faults on the error output too.
     pub talks: bool,
     queue: Commands,
@@ -709,6 +712,7 @@ impl<G: Game> Session<G> {
             #[cfg(feature = "mods")]
             mods: Default::default(),
             loud: false,
+            threads: None,
             talks: false,
             queue: Commands::of::<G>(),
             counted: None,
@@ -967,12 +971,16 @@ impl Session<dyn AnyGame> {
         let sample = supplied.is_none();
         let mut commands = supplied.unwrap_or_else(|| self.queue.take());
         let began = Instant::now();
-        let result = if self.loud {
+        let loud = self.loud;
+        // Only the tick itself. What follows a panic plays the last ticks again, and that has one thread.
+        let threads = self.threads.clone();
+        let compute = || chosen(threads, || self.compute(tick, &mut commands, sample));
+        let result = if loud {
             crash::listen();
-            self.compute(tick, &mut commands, sample);
+            compute();
             Ok(())
         } else {
-            guard(|| self.compute(tick, &mut commands, sample))
+            guard(compute)
         };
         if self.times.len() == TIMES {
             self.times.pop_front();
@@ -2483,6 +2491,7 @@ impl<G: Game> Session<G> {
             borrowed: other.borrowed,
             usual: other.usual.clone(),
             loud: false,
+            threads: None,
             talks: false,
             queue: Commands::of::<G>(),
             counted: None,

@@ -29,7 +29,7 @@ variants = ["agentengine-core/variants"]
 # Bodies and colliders in space and in the plane. Each takes some seconds of a clean build, so a game takes what it needs.
 physics = ["dep:agentengine-physics", "agentengine-physics/space", "agentengine-physics/threads"]
 physics-flat = ["dep:agentengine-physics", "agentengine-physics/flat", "agentengine-physics/threads"]
-# Does nothing. The physics takes several threads by itself, but games that asked for it still have to build.
+# Does nothing. A window shares out large steps of the physics without it, but games that asked for it still have to build.
 physics-threads = []
 # A build for players. It has no development socket even when `remote` is on, uses the exported and built-in shaders and
 # keeps saves in the folder of the player.

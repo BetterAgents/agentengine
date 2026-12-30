@@ -53,8 +53,8 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 - `camera.lens = 35`, in millimetres, or `fov`. `focus = "player"` and `aperture = 2.8` blur the rest. `shot --frame NAME`
   finds a place for it. `rig = { kind = "behind", target = "player" }` follows and stays out of walls, `rig.frame =
   "full"` finds how far away: `describe rig` has all kinds.
-- `solid = {}` follows the mesh. For `body`, `character` and `joint` call `step.physics` or `step.physics2`. A step
-  with many bodies takes several threads by itself, with the same result for any number.
+- `solid = {}` follows the mesh. For `body`, `character` and `joint` call `step.physics` or `step.physics2`. In
+  a window a step with many bodies gets several threads while they save time. The result is the same as with one.
 - A `walker` with a goal needs `step.navigate` before that, or `step.navigate2` in a flat world seen from above. It goes
   around whatever is solid, and around bodies that move. `link = { to = [0, 3, -1] }` is a ladder, a jump or a door, and
   `area = { size = [6, 2, 3], cost = 5 }` is mud, or a road below 1, or closed with `inf`. Flat worlds take no `link`.

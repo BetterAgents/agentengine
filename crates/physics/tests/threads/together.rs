@@ -94,7 +94,8 @@ fn at_once(threads: Threads, steps: usize, scenes: &[(fn() -> Scene, [u64; 2])])
         for (number, (scene, one)) in scenes.iter().enumerate() {
             let name = &name;
             scope.spawn(move || {
-                assert_eq!(scene().run(threads, steps), *one, "copy {number} with {name}");
+                let state = choosing(Rc::new(true), || scene().run(threads, steps));
+                assert_eq!(state, *one, "copy {number} with {name}");
                 println!("copy {number} with {name} has ended");
             });
         }
@@ -185,15 +186,16 @@ fn a_copy_may_go_while_others_step() {
 fn all_workers_of_rayon_may_step_at_once() {
     ends("all_workers_of_rayon_may_step_at_once", || {
         const STEPS: usize = 60;
-        let one = Scene::swarm(300).on_one_thread(STEPS);
+        let one = Scene::heap(400).on_one_thread(STEPS);
         for threads in [None, Some(&Arc::new(Team::new(2)))] {
-            assert_eq!(rayon::scope(|_| Scene::swarm(300).run(threads, STEPS)), one);
-            let all = rayon::broadcast(|_| Scene::swarm(300).run(threads, STEPS));
+            let run = || choosing(Rc::new(true), || Scene::heap(400).run(threads, STEPS));
+            assert_eq!(rayon::scope(|_| run()), one);
+            let all = rayon::broadcast(|_| run());
             assert!(all.iter().all(|state| *state == one), "{all:x?} and not {one:x?}");
         }
         // Also from inside the team itself.
         let team = Arc::new(Team::new(2));
-        let both = team.together(|| rayon::broadcast(|_| Scene::swarm(300).run(Some(&team), STEPS)));
+        let both = team.together(|| rayon::broadcast(|_| Scene::heap(400).run(Some(&team), STEPS)));
         assert_eq!(both, [one; 2]);
     });
 }

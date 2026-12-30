@@ -87,7 +87,7 @@ physics.step(&mut world);
 
 ## How fast
 
-Milliseconds on an Apple M5 Pro, where four threads share a step with much to do, from `cargo run --release -p agentengine-physics --example physics_times`. While other programs keep every core busy, such a step takes 5 to 8 times as long as on one thread, which `RAYON_NUM_THREADS=1` asks for:
+Milliseconds on an Apple M5 Pro, from `cargo run --release -p agentengine-physics --example physics_times`. There four threads share a step with much to do. By default all steps have one thread: only a `jobs::Chooser` shares them out, as the window of `agentengine-game` does while that saves time. While other programs keep every core busy, a shared step takes 5 to 8 times as long as one on one thread:
 | | |
 |---|---|
 | 1,000 / 5,000 active boxes in a heap | 0.53 / 2.6, with one thread 1.0 / 6.4 |
@@ -96,4 +96,4 @@ Milliseconds on an Apple M5 Pro, where four threads share a step with much to do
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 
-The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`. There bodies moved the same way in all scenes tried, but the bytes of `Physics` can differ. So compare hashes and recordings only between builds with the same choice. Without `agentengine-game`, a panic in Rapier's solver on several threads hangs: see `jobs::never_returns`.
+The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`. There bodies moved the same way in all scenes tried, but the bytes of `Physics` can differ. So compare hashes and recordings only between builds with the same choice. Without `agentengine-game`, a panic in Rapier's solver on several threads hangs: see `jobs::never_returns`. With it the program ends, also after a panic while the solver prepares, and in a stripped build after any panic on a thread of the team, although those would come back.

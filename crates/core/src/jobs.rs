@@ -13,7 +13,7 @@ use std::{
 mod cores;
 mod team;
 mod watch;
-pub use team::{Team, alone, by_one, each_of_team, never_returns, together};
+pub use team::{Chooser, Team, alone, choosing, each_of_team, never_returns, together};
 pub use watch::{tell, watched, watching};
 
 /// Run `work` for each item on the pool. Results come back in item order.

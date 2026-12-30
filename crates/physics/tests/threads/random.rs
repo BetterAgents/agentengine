@@ -1,9 +1,10 @@
 //! Random scenes: the same after every step on one thread and with a number of threads that is another in each step,
 //! also in a clone and after a save.
 use super::*;
-use agentengine_core::jobs::attempt;
+use agentengine_core::jobs::{attempt, each_of_team};
 use agentengine_reflect::{Reader, Reflect, load_with, save};
 use agentengine_world::{Entity, Random, Types};
+use std::cell::RefCell;
 
 const STEPS: usize = 60;
 
@@ -14,6 +15,20 @@ trait Scene: Clone + Reflect {
     /// The physics and the world.
     fn hashes(&self) -> [u64; 2];
     fn types() -> Types;
+}
+
+/// Allows the program's own team at random, and counts the steps that had it.
+struct Now {
+    random: RefCell<Random>,
+    shared: Cell<usize>,
+}
+impl Chooser for Now {
+    fn begins(&self, _: usize) -> bool {
+        self.random.borrow_mut().chance(0.7)
+    }
+    fn ended(&self, shared: bool) {
+        self.shared.set(self.shared.get() + usize::from(shared));
+    }
 }
 
 /// Changes the scene before a step.
@@ -27,14 +42,16 @@ enum End {
     Panicked(usize),
 }
 
-fn compare<S: Scene>(seed: u64, scene: fn(&mut Random) -> S, act: Act<S>) -> End {
+/// Also how many large steps the program's own team has shared. `None` in [`teams`] leaves that to a [`Chooser`].
+fn compare<S: Scene>(seed: u64, steps: usize, scene: fn(&mut Random) -> S, act: Act<S>) -> (End, usize) {
     let teams = teams();
     let mut random = Random::new(seed);
     let mut one = scene(&mut random);
     one.threads(Some(&Arc::new(Team::new(1))));
     let mut other = one.clone();
     let mut choose = random.fork("threads");
-    for step in 0..STEPS {
+    let now = Rc::new(Now { random: RefCell::new(random.fork("now")), shared: Cell::new(0) });
+    for step in 0..steps {
         let mut same = random.clone();
         act(&mut one, &mut random, step);
         act(&mut other, &mut same, step);
@@ -48,24 +65,38 @@ fn compare<S: Scene>(seed: u64, scene: fn(&mut Random) -> S, act: Act<S>) -> End
             }
             _ => {}
         }
-        let team = choose.pick(&teams).unwrap().as_ref();
+        let team = if choose.chance(0.5) { None } else { choose.pick(&teams).unwrap().as_ref() };
         other.threads(team);
-        let panics = [&mut one, &mut other].map(|side| attempt(|| side.step()).is_none());
+        let panics = [&mut one, &mut other].map(|side| attempt(|| choosing(now.clone(), || side.step())).is_none());
         let threads = team.map(|team| team.threads());
         assert_eq!(panics[0], panics[1], "seed {seed}, step {step}, {threads:?} threads: only one side panics");
         if panics[0] {
-            return End::Panicked(step);
+            return (End::Panicked(step), now.shared.get());
         }
         assert_eq!(one.hashes(), other.hashes(), "seed {seed}, step {step}, {threads:?} threads: another state");
     }
-    End::Same
+    (End::Same, now.shared.get())
 }
 
 /// No ordinary scene may panic, because nothing would be compared after that.
-fn all_the_same<S: Scene>(seeds: std::ops::Range<u64>, scene: fn(&mut Random) -> S, act: Act<S>) {
-    let skipped: Vec<_> =
-        seeds.map(|seed| (seed, compare(seed, scene, act))).filter(|(_, end)| *end != End::Same).collect();
-    assert_eq!(skipped, [], "these scenes were not compared to the end");
+/// Gives how many steps the program's own team has shared.
+fn all_the_same<S: Scene>(
+    seeds: std::ops::Range<u64>,
+    steps: usize,
+    scene: fn(&mut Random) -> S,
+    act: Act<S>,
+) -> usize {
+    let all: Vec<_> = seeds.map(|seed| (seed, compare(seed, steps, scene, act))).collect();
+    let skipped: Vec<_> = all.iter().filter(|(_, (end, _))| *end != End::Same).collect();
+    assert!(skipped.is_empty(), "these scenes were not compared to the end: {skipped:?}");
+    all.iter().map(|(_, (_, shared))| shared).sum()
+}
+
+/// Small scenes have no large steps. Those of a crowd must have had the program's own team, or it was never tried.
+fn was_shared(steps: usize) {
+    // A computer with few processors has no team.
+    let has_team = cfg!(feature = "threads") && !each_of_team(|| ()).is_empty();
+    assert!(steps > 10 || !has_team, "only {steps} steps had the program's own team");
 }
 
 #[cfg(feature = "space")]
@@ -139,6 +170,9 @@ mod space {
 
     /// Bodies of all kinds in a heap over uneven or flat ground.
     fn heap(random: &mut Random) -> Space {
+        heap_of(random, None)
+    }
+    fn heap_of(random: &mut Random, count: Option<i64>) -> Space {
         let (mut world, mut all) = (World::new(), Vec::new());
         let ground = world.spawn("ground");
         let uneven = Shape::Heights {
@@ -153,7 +187,8 @@ mod space {
         world.with(walker, Transform::at(Vec3::new(-6., 3., 0.)));
         world.with(walker, Character { walk: Vec3::RIGHT * 3., ..Character::default() });
         let (joints, fast) = (random.unit() * 0.5, random.unit() * 0.6);
-        for i in 0..random.whole(90, 260) {
+        let usual = random.whole(90, 260);
+        for i in 0..count.unwrap_or(usual) {
             let place = Vec3::new((i % 6) as f32 - 3., (i / 36) as f32 + 1.2, (i / 6 % 6) as f32 - 3.);
             let one = world.spawn("");
             world.with(one, Transform::at(place * random.range(0.9, 1.3) + near(random, 0.1)));
@@ -206,7 +241,16 @@ mod space {
 
     #[test]
     fn random_scenes_in_space_are_the_same_with_any_number_of_threads() {
-        all_the_same(1..25, heap, act);
+        all_the_same(1..25, STEPS, heap, act);
+    }
+
+    /// Rapier shares out its work in pieces of up to 1,024 bodies, pairs or joints, and small scenes fill only one. These
+    /// seeds have found the most mistakes that were put into it for a trial.
+    #[test]
+    fn a_crowd_in_space_is_the_same_with_any_number_of_threads() {
+        let some = all_the_same(6..8, STEPS, |random| heap_of(random, Some(1400)), act);
+        let many = all_the_same(2..3, 20, |random| heap_of(random, Some(5200)), act);
+        was_shared(some + many);
     }
 
     /// Rapier puts what changes its kind into its tree again. Beside it lifts jump, which changes the tree too.
@@ -221,7 +265,7 @@ mod space {
                 }
             }
         };
-        all_the_same(1..9, heap, act);
+        all_the_same(1..9, STEPS, heap, act);
     }
 
     /// What is left of a random scene with 2,600 bodies: a sensor stretched to 3,000 kilometres beside a hull. Parry 0.31.1
@@ -255,7 +299,7 @@ mod space {
 
     #[test]
     fn a_step_panics_with_any_number_of_threads_or_with_none() {
-        assert_eq!(compare(1, stretched, |_, _, _| ()), End::Panicked(0));
+        assert_eq!(compare(1, STEPS, stretched, |_, _, _| ()).0, End::Panicked(0));
         let panic = |team: Threads| {
             let mut scene = stretched(&mut Random::new(1));
             scene.threads(team);
@@ -320,6 +364,9 @@ mod flat {
     }
 
     fn wall(random: &mut Random) -> Flat {
+        wall_of(random, None)
+    }
+    fn wall_of(random: &mut Random, count: Option<i64>) -> Flat {
         let (mut world, mut all) = (World::new(), Vec::new());
         let ground = world.spawn("ground");
         let uneven = Shape2::Heights { width: 80., heights: (0..200).map(|_| number(random, 0., 0.6)).collect() };
@@ -327,7 +374,8 @@ mod flat {
         world.with(ground, Transform2::at(Vec2::new(0., -0.5)));
         world.with(ground, Collider2::from(if random.chance(0.5) { uneven } else { flat }));
         let (joints, fast) = (random.unit() * 0.5, random.unit() * 0.6);
-        for i in 0..random.whole(120, 400) {
+        let usual = random.whole(120, 400);
+        for i in 0..count.unwrap_or(usual) {
             let place = Vec2::new((i % 25) as f32 - 12., (i / 25) as f32 + 1.2);
             let one = world.spawn("");
             world.with(one, Transform2::at(place * random.range(0.9, 1.3) + near(random, 0.1)));
@@ -385,7 +433,12 @@ mod flat {
 
     #[test]
     fn random_scenes_in_the_plane_are_the_same_with_any_number_of_threads() {
-        all_the_same(1..25, wall, act);
+        all_the_same(1..25, STEPS, wall, act);
+    }
+
+    #[test]
+    fn a_crowd_in_the_plane_is_the_same_with_any_number_of_threads() {
+        was_shared(all_the_same(1..3, STEPS, |random| wall_of(random, Some(1400)), act));
     }
 
     #[test]
@@ -400,6 +453,6 @@ mod flat {
                 }
             }
         };
-        all_the_same(1..9, wall, act);
+        all_the_same(1..9, STEPS, wall, act);
     }
 }

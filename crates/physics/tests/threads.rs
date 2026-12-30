@@ -5,12 +5,13 @@
 //! the bytes of its [`Physics`](agentengine_physics::Physics) can differ.** Rapier then puts bodies that have changed
 //! into its tree in another order. So a hash of the whole state is only good for one of the two builds.
 #![cfg(any(feature = "space", feature = "flat"))]
-use agentengine_core::jobs::Team;
+use agentengine_core::jobs::{Chooser, Team, choosing};
 use agentengine_reflect::state_hash;
 use agentengine_world::World;
-use std::sync::Arc;
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
-/// Threads for a step. `None` lets the physics choose, as in a game.
+/// Threads for a step. `None` asks the chooser of this thread before a large one, as in a game. Without one there is one
+/// thread.
 type Threads<'a> = Option<&'a Arc<Team>>;
 
 /// Every number of threads that this build can have.
@@ -19,15 +20,28 @@ fn teams() -> Vec<Option<Arc<Team>>> {
     [None].into_iter().chain(numbers.iter().map(|&n| Some(Arc::new(Team::new(n))))).collect()
 }
 
-/// Runs a scene with every number of threads, and compares the hashes.
+/// Shares out some large steps and others not, as a window does while other programs come and go.
+struct Dice(Cell<u32>);
+impl Chooser for Dice {
+    fn begins(&self, size: usize) -> bool {
+        assert!(size > 0);
+        self.0.set(self.0.get().wrapping_mul(1_664_525).wrapping_add(1_013_904_223));
+        self.0.get() >> 31 == 0
+    }
+    fn ended(&self, _: bool) {}
+}
+
+/// Runs a scene with every number of threads and with one that changes, and compares the hashes.
 fn same_with_any_number_of_threads(scene: fn(Threads) -> u64, pinned: u64) {
-    let hashes: Vec<_> =
-        teams().iter().map(|team| (team.as_ref().map(|team| team.threads()), scene(team.as_ref()))).collect();
+    let mut hashes: Vec<_> = teams()
+        .iter()
+        .map(|team| (team.as_ref().map_or("one".into(), |team| team.threads().to_string()), scene(team.as_ref())))
+        .collect();
+    for seed in 1..4 {
+        hashes.push((format!("dice {seed}"), choosing(Rc::new(Dice(Cell::new(seed))), || scene(None))));
+    }
     let one = hashes[0].1;
-    assert!(
-        hashes.iter().all(|(_, hash)| *hash == one),
-        "the results depend on the number of threads, `None` is the choice of the physics: {hashes:x?}"
-    );
+    assert!(hashes.iter().all(|(_, hash)| *hash == one), "the results depend on the number of threads: {hashes:x?}");
     assert!(
         one == pinned,
         "all {} runs of this build agree on {one:#x}, but {pinned:#x} is pinned. If a change of the physics is meant \

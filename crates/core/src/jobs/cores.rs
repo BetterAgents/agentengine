@@ -15,8 +15,14 @@ const MOST: usize = 8;
 /// A third of the fast cores stays free for the sound, the drawing and other programs. A step waits for the last of its
 /// threads, so one that finds no core free costs more than it does. Measured with 1,000 boxes on six fast cores: beside
 /// two busy threads four took 0.41 ms and six 0.59 ms, and alone 0.41 ms and 0.35 ms.
-fn part(fast: usize) -> usize {
-    fast - fast / 3
+///
+/// A small computer has less to spare. With up to 4 processors the drawing, the sound and the system fill the others.
+fn part(fast: usize, available: usize) -> usize {
+    match available {
+        0..=4 => 1,
+        5..=8 => 2,
+        _ => fast - fast / 3,
+    }
 }
 
 fn size(fast: Option<usize>, available: usize, asked: Option<&str>) -> usize {
@@ -24,7 +30,7 @@ fn size(fast: Option<usize>, available: usize, asked: Option<&str>) -> usize {
     let fast = fast.filter(|&n| n > 0).unwrap_or(available / 2);
     // 0 leaves the choice to the program, as in Rayon.
     let asked = asked.and_then(|text| text.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(MOST);
-    part(fast).min(available).min(asked).clamp(1, MOST)
+    part(fast, available).min(available).min(asked).clamp(1, MOST)
 }
 
 #[cfg(target_os = "macos")]
@@ -138,18 +144,21 @@ mod tests {
     fn a_team_leaves_fast_cores_free_and_has_no_more_than_the_program_may_use() {
         for (fast, available, asked, threads) in [
             (Some(6), 18, None, 4),
-            (Some(8), 8, None, 6),
+            (Some(4), 8, None, 2),
             (Some(16), 32, None, 8),
-            (Some(2), 4, None, 2),
-            (Some(8), 2, None, 2),
+            (Some(4), 6, None, 2),
+            (Some(6), 12, None, 4),
+            (Some(8), 16, None, 6),
+            (Some(4), 4, None, 1),
+            (Some(8), 2, None, 1),
             (Some(8), 16, Some("1"), 1),
-            (Some(4), 8, Some("2"), 2),
-            (Some(4), 8, Some("32"), 3),
-            (Some(4), 8, Some("0"), 3),
-            (Some(4), 8, Some("many"), 3),
+            (Some(8), 16, Some("2"), 2),
+            (Some(8), 16, Some("32"), 6),
+            (Some(8), 16, Some("0"), 6),
+            (Some(4), 8, Some("many"), 2),
             (None, 12, None, 4),
             (None, 1, None, 1),
-            (Some(0), 4, None, 2),
+            (Some(0), 12, None, 4),
         ] {
             assert_eq!(size(fast, available, asked), threads, "{fast:?} fast of {available}, asked for {asked:?}");
         }

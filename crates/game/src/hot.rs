@@ -1,6 +1,6 @@
 //! Where the time of ticks or pictures goes, as text for whoever has no window to look at. Another thread looks many
 //! times a second where this one is, and each look weighs what the thread has run since the one before, so other
-//! programs on the computer change nothing. The threads that share a large step of the physics are looked at too. How often it did not run is told beside that, and why. `atos` of the system knows the names and the lines.
+//! programs on the computer change nothing. In a window the threads that share a large step of the physics are looked at too. How often it did not run is told beside that, and why. `atos` of the system knows the names and the lines.
 use crate::game::Game;
 use crate::host::{Host, known, size};
 use crate::work::WARM;
@@ -45,8 +45,11 @@ impl<G: Game> Host<G> {
         }
         let size = size(args)?.unwrap_or(self.size);
         let long = Duration::from_secs_f64(seconds);
-        let helpers: Vec<_> = jobs::each_of_team(Helper::here).into_iter().flatten().collect();
+        // What a window does. Without one there are no helpers.
+        let threads = self.session.threads.clone();
+        let helpers = threads.iter().flat_map(|_| jobs::each_of_team(Helper::here)).flatten().collect::<Vec<_>>();
         let (count, samples) = self.as_played(|host, live| {
+            host.session.threads.clone_from(&live.threads);
             if is_picture {
                 // The first ones compile shaders, which can take longer than all looks.
                 for _ in 0..WARM {
@@ -59,6 +62,7 @@ impl<G: Game> Host<G> {
                 let (began, mut count) = (Instant::now(), 0);
                 while count == 0 || began.elapsed() < long {
                     host.again(live)?;
+                    host.session.threads.clone_from(&live.threads);
                     // The first ones make what the later ones use.
                     for i in 0..if is_picture { PICTURES } else { TICKS } {
                         switch.set(!is_picture && i >= WARM);
@@ -390,50 +394,27 @@ mod tests {
         assert_eq!(host.session.tick.0, 0, "it goes on as before");
     }
 
-    /// Boxes that fall on each other, enough for several threads.
-    #[cfg(feature = "physics")]
-    #[derive(Clone, Reflect)]
-    struct Heap {
-        world: World,
-        physics: Physics,
-    }
-    #[cfg(feature = "physics")]
-    impl Game for Heap {
-        const NAME: &str = "heap";
-        type Command = ();
-        fn new(start: &mut Start) -> Result<Self> {
-            let mut world = start.world();
-            let ground = world.spawn("ground");
-            world.with(ground, Transform::at(Vec3::DOWN * 0.5));
-            world.with(ground, Collider::cuboid(Vec3::new(90., 1., 90.)));
-            for i in 0..1000 {
-                let at = Vec3::new((i % 10) as f32 * 1.1, 0.6 + (i / 100) as f32 * 1.2, (i / 10 % 10) as f32 * 1.1);
-                let one = world.spawn("");
-                let body = Body { can_sleep: false, ..Body::dynamic() };
-                world.with(one, Transform::at(at)).with(one, Collider::cuboid(Vec3::ONE)).with(one, body);
-            }
-            Ok(Self { world, physics: Physics::new() })
-        }
-        fn step(&mut self, _: &mut Step<()>) {
-            self.physics.step(&mut self.world);
-        }
-    }
-
     #[cfg(feature = "physics")]
     #[test]
     fn physics_on_several_threads_is_seen_and_counted() {
+        use crate::threads::tests::Heap;
+
         let folder = tempfile::tempdir().unwrap();
         let mut host = Host::new(Session::<Heap>::new(1, None, folder.path().into()).unwrap());
-        let answer = host.other("hot", &json!({"seconds": 0.5})).unwrap();
-        if !agentengine_platform::can_test(answer.is_ok()) {
-            return;
+        let is_shared = |text: &str| text.contains("looks at the threads that share its large steps");
+        for in_window in [false, true] {
+            // A window measures, and on a full computer it would keep to one thread.
+            host.session.threads = in_window.then(|| std::rc::Rc::new(true) as _);
+            let answer = host.other("hot", &json!({"seconds": 0.5})).unwrap();
+            if !agentengine_platform::can_test(answer.is_ok()) {
+                return;
+            }
+            let answer = answer.unwrap();
+            let text = answer.as_str().unwrap();
+            assert!(text.contains("\nby crate: rapier3d") && text.lines().count() <= 40, "{text}");
+            assert_eq!(is_shared(text), in_window && !jobs::each_of_team(|| ()).is_empty(), "{text}");
         }
-        let answer = answer.unwrap();
-        let text = answer.as_str().unwrap();
-        assert!(text.contains("\nby crate: rapier3d") && text.lines().count() <= 40, "{text}");
-        let threads = jobs::each_of_team(|| ()).len();
-        assert_eq!(text.contains("looks at the threads that share its large steps"), threads > 0, "{text}");
-        // All of it is on one thread there, and the same again.
+        // All of it is on one thread there, also in a window, and the same again.
         let mut count = || {
             let work = host.other("work", &json!({"ticks": 20, "pictures": 0, "again": 3})).unwrap().unwrap();
             work["tick"]["instructions"].as_f64().unwrap()

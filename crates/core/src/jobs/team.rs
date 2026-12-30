@@ -16,8 +16,9 @@ use super::{
 use rayon::{ThreadPool, ThreadPoolBuilder, current_thread_index};
 use std::{
     backtrace::Backtrace,
-    cell::{Cell, OnceCell},
+    cell::{OnceCell, RefCell},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    rc::Rc,
     sync::{
         Arc, Mutex, OnceLock, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -37,7 +38,7 @@ struct Caller {
 thread_local! {
     /// On a thread of a team.
     static CALLER: OnceCell<Arc<Caller>> = const { OnceCell::new() };
-    static BY_ONE: Cell<bool> = const { Cell::new(false) };
+    static CHOOSER: RefCell<Option<Rc<dyn Chooser>>> = const { RefCell::new(None) };
 }
 /// See [`attempting`].
 pub(super) fn caught() -> bool {
@@ -63,39 +64,75 @@ pub fn never_returns() -> bool {
 /// to do that one thread did it all. Then the panic would come back, but nothing shows it.
 fn is_stuck(stack: &str) -> bool {
     // A thread that waits for others in Rayon does other work meanwhile. What it waits in stands below that work.
-    let work = stack.split("::wait_until").next().unwrap_or_default();
+    let work = stack.split("wait_until").next().unwrap_or_default();
     // Every thread of a team stands in Rayon. If that has no name here, the program has lost its names: it was stripped,
     // or on Windows its `.pdb` is not beside it. It is better to end after any panic then than to hang after some.
-    work.contains("staged_island_solver") || !stack.contains("rayon_core")
+    // In a crate with tables of lines a function has no module before its name, but its file is told below it.
+    work.contains("staged_island_solver") || !["rayon_core", "rayon-core"].iter().any(|name| stack.contains(name))
 }
 
 static TEAM: OnceLock<Team> = OnceLock::new();
 fn team() -> &'static Team {
-    TEAM.get_or_init(|| Team::new(cores::team()))
+    TEAM.get_or_init(|| Team::new(size()))
+}
+/// How many threads the team has or would have. It does not start them.
+fn size() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    *SIZE.get_or_init(cores::team)
 }
 
-/// Run `work` on the threads of the program for large steps, or [`alone`] when somebody else has them. Whatever it
-/// does with Rayon is shared out between them. They start with the first call: two thirds as many as there are
-/// fast cores, at most 8 and at most `RAYON_NUM_THREADS`. A panic comes back to the caller, and the next call gets the
-/// threads again. Only one in Rapier's solver does not, see [`never_returns`].
+/// Decides whether a large piece of work is shared out. It changes how long the work takes and nothing else, so it may
+/// look at a clock. This crate and those of the state do not.
 ///
-/// If other programs keep every core busy, the work can take much longer than on one thread. Rayon and Rapier give
-/// their core away while they wait, and get it back some milliseconds later.
-pub fn together<R: Send>(work: impl FnOnce() -> R + Send) -> R {
-    if BY_ONE.get() { alone(work) } else { team().together(work) }
+/// It is worth its while because other programs decide which is faster. While they keep every core busy, several
+/// threads can take ten times as long as one: Rayon and Rapier give their core away while they wait for each other, and
+/// get it back some milliseconds later.
+pub trait Chooser {
+    /// Work of this size begins. Whether several threads may do it.
+    fn begins(&self, size: usize) -> bool;
+    /// It has ended, and whether several threads did it. This is not called after a panic.
+    fn ended(&self, shared: bool);
+}
+/// The same answer each time.
+impl Chooser for bool {
+    fn begins(&self, _: usize) -> bool {
+        *self
+    }
+    fn ended(&self, _: bool) {}
 }
 
-/// Until `work` ends, what this thread gives to [`together`] is done [`alone`]. Then all of it can be counted on this
-/// thread. How often the threads of a team look for work or wait for each other is different each time.
-pub fn by_one<R>(work: impl FnOnce() -> R) -> R {
-    struct Before(bool);
+/// Until `work` ends, let `chooser` decide about what this thread gives to [`together`]. Without one it is done
+/// [`alone`].
+pub fn choosing<R>(chooser: Rc<dyn Chooser>, work: impl FnOnce() -> R) -> R {
+    chosen_by(Some(chooser), work)
+}
+fn chosen_by<R>(chooser: Option<Rc<dyn Chooser>>, work: impl FnOnce() -> R) -> R {
+    struct Before(Option<Rc<dyn Chooser>>);
     impl Drop for Before {
         fn drop(&mut self) {
-            BY_ONE.set(self.0);
+            CHOOSER.set(self.0.take());
         }
     }
-    let _before = Before(BY_ONE.replace(true));
+    let _before = Before(CHOOSER.replace(chooser));
     work()
+}
+
+/// Run a large `work` on the threads of the program for it if the [`Chooser`] of this thread says so, and else
+/// [`alone`]. So it does when somebody else has them. Whatever it does with Rayon is shared out between them. `size` is
+/// how much there is to do, in any unit that stays the same from call to call.
+///
+/// The threads start with the first work that is shared out. A computer with up to 4 processors has none, one with up to
+/// 8 has 2, and a larger one two thirds as many as it has fast cores, at most 8. `RAYON_NUM_THREADS` can only make them
+/// fewer. A panic comes back to the caller, and the next call gets the threads again. Only one in Rapier's solver does
+/// not, see [`never_returns`].
+pub fn together<R: Send>(size: usize, work: impl FnOnce() -> R + Send) -> R {
+    let chooser = CHOOSER.with_borrow(Clone::clone).filter(|_| self::size() > 1);
+    let Some(chooser) = chooser else { return alone(work) };
+    // What stands in the work is a part of it, so nobody is asked again.
+    let begin = || if chooser.begins(size) { team().share(work) } else { (alone(work), false) };
+    let (result, shared) = chosen_by(None, begin);
+    chooser.ended(shared);
+    result
 }
 
 /// Let each thread behind [`together`] say something, for example who it is. They start if they have not yet. These
@@ -137,22 +174,29 @@ impl Team {
         self.pool.as_ref().map_or(1, ThreadPool::current_num_threads)
     }
 
-    /// See [`together`].
+    /// See [`together`]. No chooser is asked.
     pub fn together<R: Send>(&self, work: impl FnOnce() -> R + Send) -> R {
+        self.share(work).0
+    }
+
+    /// Also whether several threads did it.
+    fn share<R: Send>(&self, work: impl FnOnce() -> R + Send) -> (R, bool) {
         let work = with_tables(work);
         // From a worker of Rayon `install` would take up other work while it waits, perhaps another step.
-        let Some(pool) = self.pool.as_ref().filter(|_| current_thread_index().is_none()) else { return alone(work) };
+        let Some(pool) = self.pool.as_ref().filter(|_| current_thread_index().is_none()) else {
+            return (alone(work), false);
+        };
         let _only = match self.taken.try_lock() {
             Ok(only) => only,
             // The last work panicked. There is nothing behind the lock that could be broken.
             Err(TryLockError::Poisoned(only)) => only.into_inner(),
-            Err(TryLockError::WouldBlock) => return alone(work),
+            Err(TryLockError::WouldBlock) => return (alone(work), false),
         };
         self.caller.caught.store(attempting(), Relaxed);
         let slot = slot_here();
         slot.as_ref().inspect(|slot| clear(slot));
         *self.caller.slot.lock().unwrap_or_else(PoisonError::into_inner) = slot;
-        pool.install(work)
+        (pool.install(work), true)
     }
 }
 
@@ -229,6 +273,11 @@ mod tests {
         (ids, (0..10_000u64).into_par_iter().sum())
     }
     const SUM: u64 = 49_995_000;
+
+    /// On the threads of the program, if somebody else does not have them.
+    fn shared<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+        choosing(Rc::new(true), || together(1, work))
+    }
 
     fn message(work: impl FnOnce()) -> String {
         let panic = catch_unwind(AssertUnwindSafe(work)).unwrap_err();
@@ -337,17 +386,15 @@ mod tests {
         assert!(!watching() && team.together(|| rayon::broadcast(|_| !watching())) == [true; 3]);
     }
 
-    /// Stands for the solver of Rapier: these names are on the stack there.
-    mod staged_island_solver {
-        #[inline(never)]
-        pub fn run_worker<R>(work: impl FnOnce() -> R) -> R {
-            std::hint::black_box(work())
-        }
+    /// Stands for the solver of Rapier: this name is on the stack there, of a module or of a file.
+    #[inline(never)]
+    fn staged_island_solver<R>(work: impl FnOnce() -> R) -> R {
+        std::hint::black_box(work())
     }
 
     #[test]
     fn only_a_panic_in_the_solver_on_a_thread_of_the_team_never_returns() {
-        use staged_island_solver::run_worker;
+        use staged_island_solver as run_worker;
         let team = Team::new(2);
         assert_eq!(team.together(|| (never_returns(), run_worker(never_returns))), (false, true));
         // On each thread that has a part of it.
@@ -381,19 +428,57 @@ mod tests {
                      2: rapier3d::dynamics::solver::staged_island_solver::init::init_and_solve";
         let bare = "0: <unknown>\n1: <unknown>";
         assert_eq!([solver, other, bare].map(is_stuck), [true, false, true]);
+        // With tables of lines.
+        let solver = "0: run_worker\n at rapier3d-0.36.1/src/dynamics/solver/staged_island_solver/worker.rs:9\n1: \
+                      wait_until_cold\n at rayon-core-1.13.0/src/registry.rs:9";
+        let other = "0: refit\n at parry3d-0.31.1/src/partitioning/bvh/bvh_refit.rs:9\n1: wait_until_cold\n at \
+                     rayon-core-1.13.0/src/registry.rs:9\n2: init_and_solve\n at \
+                     rapier3d-0.36.1/src/dynamics/solver/staged_island_solver/init.rs:9";
+        assert_eq!([solver, other].map(is_stuck), [true, false]);
     }
 
     #[test]
     fn the_team_of_the_program_starts_once_and_can_be_left_out() {
         for _ in 0..100 {
-            assert_eq!(together(busy).1, SUM);
+            assert_eq!(shared(busy).1, SUM);
         }
         let here = thread::current().id();
-        assert_eq!(by_one(|| (by_one(|| together(busy)).0, together(busy).0)), (vec![here], vec![here]));
-        assert!(catch_unwind(|| by_one(|| panic!("in the test 8"))).is_err() && !BY_ONE.get());
+        // Nobody has chosen the team here.
+        assert_eq!(together(1, busy).0, [here]);
+        assert_eq!(choosing(Rc::new(false), || (shared(|| busy().0.len()), together(1, busy).0)).1, [here]);
+        assert!(catch_unwind(|| choosing(Rc::new(true), || panic!("in the test 8"))).is_err());
+        assert_eq!(together(1, busy).0, [here]);
         let all = each_of_team(|| thread::current().id());
         assert!(all.len() == team().threads() || all.is_empty() && team().threads() == 1);
         assert!(!all.contains(&here));
         assert_eq!(rayon::scope(|_| each_of_team(|| ())), []);
+    }
+
+    #[test]
+    fn a_chooser_hears_of_each_large_work() {
+        #[derive(Default)]
+        struct Notes(RefCell<Vec<(usize, Option<bool>)>>);
+        impl Chooser for Notes {
+            fn begins(&self, size: usize) -> bool {
+                self.0.borrow_mut().push((size, None));
+                size > 5
+            }
+            fn ended(&self, shared: bool) {
+                self.0.borrow_mut().last_mut().unwrap().1 = Some(shared);
+            }
+        }
+        let notes = Rc::<Notes>::default();
+        choosing(notes.clone(), || {
+            assert_eq!(together(3, rayon::current_num_threads), 1);
+            together(7, || ());
+            assert_eq!(attempt(|| together(8, || panic!("in the test 9"))), None);
+            together(4, || together(9, || ()));
+        });
+        let notes = notes.0.take();
+        // Another test may have the team, and a small computer has none.
+        let shared: Vec<_> = notes.iter().map(|&(size, shared)| (size, shared.is_some())).collect();
+        let all = [(3, true), (7, true), (8, false), (4, true)];
+        assert_eq!(shared, if size() > 1 { &all[..] } else { &[] });
+        assert!(notes.first().is_none_or(|first| first.1 == Some(false)));
     }
 }

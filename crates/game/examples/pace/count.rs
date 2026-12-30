@@ -158,7 +158,7 @@ fn table(all: &[Starts], scene: Option<&str>) -> String {
         let noise = all.iter().map(|one| one.noise(i)).fold(0., f64::max);
         out += &format!("{:>7.2} %", noise * 100.);
     }
-    out + "\nif it does not say more, a number is that of the main thread, which does the physics alone here"
+    out + "\nif it does not say more, a number is that of the main thread, which does the physics alone"
 }
 /// In percent.
 fn more(before: f64, now: f64) -> f64 {

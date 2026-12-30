@@ -137,31 +137,34 @@ pub(super) struct Workspace {
     team: Option<Arc<Team>>,
 }
 
-/// Take a step of Rapier, with several threads if it is a large one. The state after it is the same with any number.
+/// Take a step of Rapier. A large one, which has a size, may get several threads: see [`jobs::together`]. The state after
+/// it is the same with any number.
+///
+/// [`jobs::together`]: agentengine_core::jobs::together
 #[cfg(feature = "threads")]
-fn share(team: Option<Arc<Team>>, is_large: bool, step: impl FnOnce() + Send) {
+fn share(team: Option<Arc<Team>>, large: Option<usize>, step: impl FnOnce() + Send) {
     use agentengine_core::jobs;
 
-    match team {
-        Some(team) => team.together(step),
-        None if is_large => jobs::together(step),
-        None => jobs::alone(step),
+    match (team, large) {
+        (Some(team), _) => team.together(step),
+        (None, Some(size)) => jobs::together(size, step),
+        (None, None) => jobs::alone(step),
     }
 }
 /// Rapier is another one here: it puts what has changed into its tree in another order. Everything has moved the same way
 /// in all scenes that were tried, but the bytes of the state can differ from those of the build above.
 #[cfg(not(feature = "threads"))]
-fn share(_: Option<Arc<Team>>, _: bool, step: impl FnOnce()) {
+fn share(_: Option<Arc<Team>>, _: Option<usize>, step: impl FnOnce()) {
     step();
 }
 
 impl State {
-    /// Whether the next step is sooner done by several threads. The work is in what the moving bodies touch and what
+    /// How large the next step is, if several threads do it sooner. The work is in what the moving bodies touch and what
     /// joints hold them, and little is in the bodies themselves. What sleeps does not count, however much it is.
     ///
-    /// The numbers are measured with six threads, and four are as good with so little to do. Several are faster from some 350 boxes in a heap on, from 100 limbs
-    /// of figures and from 2,000 balls that touch nothing.
-    fn is_large(&self) -> bool {
+    /// Measured on a quiet computer with a team of four. It is faster from some 350 boxes in a heap on, from 100 limbs of
+    /// figures and from 2,000 balls that touch nothing.
+    fn large(&self) -> Option<usize> {
         const LEAST: usize = 80;
         const MUCH: usize = 2200;
         /// Counting costs time too, so not more bodies than these are asked, evenly from all.
@@ -169,7 +172,7 @@ impl State {
 
         let moving = self.islands.num_active_bodies();
         if !cfg!(feature = "threads") || moving < LEAST {
-            return false;
+            return None;
         }
         let (mut asked, mut work) = (0, 0);
         for body in self.islands.active_bodies().step_by(moving.div_ceil(ASKED)) {
@@ -178,7 +181,7 @@ impl State {
             asked += 1;
             work += 1 + pairs + 3 * self.joints.attached_joints(body).count();
         }
-        work * moving >= MUCH * asked
+        Some(work * moving / asked.max(1)).filter(|&size| size >= MUCH)
     }
 }
 
@@ -237,7 +240,7 @@ impl Physics {
         self.most_extra = 0;
     }
 
-    /// Only for tests: take every step with these threads, whatever moves. `None` chooses by itself again. It is no
+    /// Only for tests: take every step with these threads, whatever moves. `None` leaves the choice to `jobs` again. It is no
     /// part of the state: a save or a clone does not have it. Without the feature `threads` it changes nothing.
     #[doc(hidden)]
     pub fn step_with(&mut self, team: Option<&Arc<Team>>) {
@@ -303,7 +306,7 @@ impl Physics {
             }
         }
         // Those that are new or that wake in this step count from the next one on.
-        let is_large = state.is_large();
+        let large = state.large();
         let gravity = inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO });
         let step = || {
             self.work.pipeline.step(
@@ -322,7 +325,7 @@ impl Physics {
                 &listener,
             );
         };
-        share(self.work.team.clone(), is_large, step);
+        share(self.work.team.clone(), large, step);
         if !pending.is_empty() {
             // An island that has lost a contact or a joint is split before it can rest, which takes a step or two.
             // All of it wants to rest unless one is not ready, so ask again then. The others go on.
@@ -554,6 +557,8 @@ impl Link {
 #[test]
 fn a_step_is_shared_out_if_what_moves_touches_or_holds_much() {
     use super::{Joint, JointKind};
+    use agentengine_core::jobs;
+    use std::rc::Rc;
 
     // Balls beside each other, so far apart, and more of them asleep that touch each other.
     let is_large = |count: usize, gap: f64, held: bool, asleep: usize| {
@@ -576,7 +581,7 @@ fn a_step_is_shared_out_if_what_moves_touches_or_holds_much() {
         }
         // They rest after the next step.
         physics.step(&mut world);
-        physics.state.is_large()
+        physics.state.large().is_some()
     };
     // What they touch counts.
     assert_eq!([200, 400].map(|count| is_large(count, 0.99, false, 0)), [false, true]);
@@ -585,12 +590,16 @@ fn a_step_is_shared_out_if_what_moves_touches_or_holds_much() {
     // What sleeps does not.
     assert!(!is_large(100, 3., false, 1000) && !is_large(0, 3., false, 1000));
 
-    let threads = |is_large| {
+    let threads = |large| {
         let mut threads = 0;
-        share(None, is_large, || threads = rayon::current_num_threads());
+        share(None, large, || threads = rayon::current_num_threads());
         threads
     };
-    assert_eq!([false, true].map(threads), [1, agentengine_core::jobs::together(rayon::current_num_threads)]);
+    let large = Some(5000);
+    // Nobody has chosen the team, so there is one thread.
+    assert_eq!([None, large].map(threads), [1, 1]);
+    let all = jobs::choosing(Rc::new(true), || jobs::together(1, rayon::current_num_threads));
+    assert_eq!(jobs::choosing(Rc::new(true), || [None, large].map(threads)), [1, all]);
 }
 
 #[cfg(feature = "threads")]
