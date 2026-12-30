@@ -27,6 +27,7 @@ struct Alone {
     track: BTreeMap<NetId, Track>,
     followers: BTreeMap<Entity, Follower>,
     tick: u64,
+    velocity: Vec3,
 }
 impl Alone {
     fn new() -> Self {
@@ -34,8 +35,15 @@ impl Alone {
         let figure = world.spawn("other");
         world.with(figure, Animator::with_graph("mannequin", "person")).with(figure, Transform::default());
         let library = Library::new(Default::default());
-        let mut alone =
-            Self { world, library, figure, track: BTreeMap::new(), followers: BTreeMap::new(), tick: 100_000 };
+        let mut alone = Self {
+            world,
+            library,
+            figure,
+            track: BTreeMap::new(),
+            followers: BTreeMap::new(),
+            tick: 100_000,
+            velocity: Vec3::FORWARD * 1.4,
+        };
         assert!(alone.step(Some(message(1, ("ground", false), &[]))).unwrap().is_empty());
         alone
     }
@@ -44,7 +52,7 @@ impl Alone {
         if let Some(message) = message {
             self.track.entry(1).or_default().read(Tick(self.tick), &message)?;
         }
-        let way = Move { velocity: Vec3::FORWARD * 1.4, ..Move::new(1, Quat::IDENTITY) };
+        let way = Move { velocity: self.velocity, ..Move::new(1, Quat::IDENTITY) };
         let moves = BTreeMap::from([(self.figure, way)]);
         let Self { world, library, track, followers, tick, .. } = self;
         Ok(show(followers, track, &moves, world, library, *tick, *tick))
@@ -109,39 +117,60 @@ fn a_figure_that_lies_there_goes_on_below_its_fall() -> Result {
     Ok(())
 }
 
-/// The host tells the state and not the frame of the recording, so the guest shows the rest pose until the next clip.
-#[test]
-fn a_figure_from_recordings_looks_for_no_step_on_a_guest() -> Result {
-    let folder = tempfile::tempdir().unwrap();
+/// A figure in a state with recordings. The host tells the state and not the frame.
+fn recorded(folder: &std::path::Path, lead: &str) -> Alone {
     let write = |name: &str, text: &str| {
-        let path = folder.path().join("assets").join(name);
+        let path = folder.join("assets").join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
     write("motions/steps.toml", "from = ['mannequin#idle', 'mannequin#walk']\n");
-    crate::matching::cook_motions(folder.path(), "steps")?;
+    crate::matching::cook_motions(folder, "steps").unwrap();
+    let graph = format!(
+        "start = 'move'\n[parameters]\nspeed = 0.0\n[states.move]\nmatch = 'steps'\nlead = '{lead}'\n\
+         [states.run]\nclip = 'run'\n"
+    );
+    write("animations/person.toml", &graph);
+    let mut alone = Alone { library: Library::new(folder.into()), ..Alone::new() };
+    alone.world.insert(alone.figure, Animator::with_graph("mannequin", "person"));
+    alone.followers.clear();
+    alone.track.clear();
+    alone
+}
+
+#[test]
+fn a_figure_from_recordings_chooses_its_steps_on_a_guest_by_its_speed() -> Result {
+    let folder = tempfile::tempdir().unwrap();
     for lead in ["game", "clip"] {
-        let graph = format!(
-            "start = 'move'\n[parameters]\nspeed = 0.0\n[states.move]\nmatch = 'steps'\npace = 'speed'\nlead = '{lead}'\n\
-             [states.run]\nclip = 'run'\n"
-        );
-        write("animations/person.toml", &graph);
-        let mut alone = Alone { library: Library::new(folder.path().into()), ..Alone::new() };
-        alone.world.insert(alone.figure, Animator::with_graph("mannequin", "person"));
-        for tick in 0..60 {
-            let faults = alone.step((tick == 0).then(|| message(1, ("move", false), &[])))?;
-            assert!(faults.is_empty(), "{faults:?}");
-        }
-        let playing = alone.animator().current().unwrap();
-        assert!(playing.state == "move" && playing.cuts.is_empty(), "{lead}: {playing:?}");
+        let (mut alone, mut calm) = (recorded(folder.path(), lead), recorded(folder.path(), lead));
         let shown = |alone: &Alone| alone.library.figures().pose(&alone.world, alone.figure).unwrap();
         let rest = alone.library.figures().rig("mannequin").unwrap().skeleton.rest.clone();
-        assert_eq!(shown(&alone), rest);
+        let mut age = 0;
+        for (speed, clip) in [(1.4, "mannequin#walk"), (0., "mannequin#idle")] {
+            for tick in 0..120 {
+                age += 1;
+                for alone in [&mut alone, &mut calm] {
+                    // Places that came over a network give no even speed.
+                    alone.velocity = Vec3::FORWARD * speed * (1. + 0.01 * f64::from(tick % 3));
+                }
+                // Told again and again, with the same start.
+                assert!(alone.step((tick % 10 == 0).then(|| message(age, ("move", false), &[])))?.is_empty());
+                assert!(calm.step((age == 1).then(|| message(age, ("move", false), &[])))?.is_empty());
+                assert_eq!(shown(&alone), shown(&calm), "{lead}: {tick}");
+            }
+            let playing = alone.animator().current().unwrap();
+            assert!((playing.seconds - f64::from(age) / 60.).abs() < 0.02, "{lead}: {playing:?}");
+            let library = alone.library.figures();
+            let cut = playing.cuts.last().unwrap();
+            assert_eq!(library.motions("steps").unwrap().clips[usize::from(cut.clip)].name, clip, "{lead}");
+            assert!(shown(&alone) != rest);
+        }
+        assert!(alone.world.get::<Transform>(alone.figure) == Some(&Transform::default()), "the host has the place");
         alone.step(Some(message(1, ("run", false), &[])))?;
         for _ in 0..30 {
             assert!(alone.step(None)?.is_empty());
         }
-        assert!(alone.animator().state == "run" && shown(&alone) != rest);
+        assert_eq!(alone.animator().state, "run");
     }
     Ok(())
 }
