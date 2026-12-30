@@ -293,6 +293,9 @@ impl<T: Reflect> Reflect for Option<T> {
     fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
         self.iter_mut().for_each(|item| item.visit_mut(visit));
     }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        self.as_ref().and_then(Reflect::as_any)
+    }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.iter().for_each(|item| item.each_part(visit));
     }
@@ -342,6 +345,9 @@ impl<T: Reflect> Reflect for Box<T> {
     }
     fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn std::any::Any)) {
         (**self).visit_mut(visit);
+    }
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        (**self).as_any()
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         (**self).each_part(visit)
