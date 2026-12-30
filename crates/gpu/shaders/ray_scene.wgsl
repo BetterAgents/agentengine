@@ -17,6 +17,10 @@ struct RayEye {
 @group(1) @binding(0) var<uniform> ray_eye: RayEye;
 @group(1) @binding(1) var ray_picture: texture_storage_2d<rgba8unorm, write>;
 
+// Only binds the scene. The ray build dispatches no groups of it.
+@compute @workgroup_size(1)
+fn reach() {}
+
 @compute @workgroup_size(8, 8)
 fn show_rays(@builtin(global_invocation_id) id: vec3u) {
     let size = textureDimensions(ray_picture);

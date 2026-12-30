@@ -203,6 +203,16 @@ impl Cache {
                 ],
             })
         });
+        // Metal must be told which meshes a command buffer reaches through a TLAS. wgpu does so where the
+        // TLAS is bound, but not where it is built. After about a second without use the card has let go of
+        // the meshes, and the new TLAS would miss them. So bind it here, with a dispatch of nothing, because
+        // wgpu ignores a binding without one.
+        if let Some(reach) = &tools.reach {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor::default());
+            pass.set_pipeline(reach);
+            pass.set_bind_group(0, &group, &[]);
+            pass.dispatch_workgroups(0, 0, 0);
+        }
         let buffer = encoder.finish();
         gpu.check()?;
         graph.insert(gpu, buffer);
