@@ -72,7 +72,7 @@ A number can be `0.5`, a range `[0.2, 0.5]` or a curve over life `[[0, 1], [1, 0
 - The box of an emitter holds all its particles, so what lies outside of the picture costs no drawing.
 - `lit` particles get the light of every lamp of the scene, and the shadows of lamps with `Node::casts`, with one
   look at the map per pixel. A `Spot { shadow: true }` without `Node::casts` lights them without its shadow.
-- Particles live on when their entity goes or its emitter is off, and their memory is free after the last one.
+- Particles live on when their entity goes or its emitter is off. All share 128 MB: later emitters get fewer or none.
 - Everything blends in encoded colours, or in light with a tone. `shadow` darkens the scene, see [Shadows](Shadows.md).
 - After `finish_loading` nothing compiles a shader. A number of samples that was not prepared is a fault.
 

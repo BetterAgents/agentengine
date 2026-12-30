@@ -51,7 +51,8 @@ pub struct Source {
     pub delay: f32,
     /// Emit where the particles of another emitter are born, die or hit something.
     pub after: Option<After>,
-    /// The most particles that live at the same time, or 0 for as many as it takes. Above it the oldest go early.
+    /// The most particles that live at the same time, or 0 for as many as it takes. Above it the oldest go early. All
+    /// emitters of a world share 128 MB: 2,097,152 particles without a `trail`. Whoever comes later gets fewer or none.
     #[reflect(max = 1048576)]
     pub limit: u32,
 

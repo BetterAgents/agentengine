@@ -1,5 +1,6 @@
 //! How many particles an emitter has given by a moment. This is a formula and not a sum over ticks, so that a jump to
 //! a tick finds the same numbers as playing until there.
+use crate::bake::MOST;
 use crate::emitter::Extra;
 use crate::{Curve, Effect, Source};
 
@@ -161,10 +162,19 @@ impl Timing {
             let runs = if self.again { (window / self.duration).ceil() as usize + 1 } else { 1 };
             let all =
                 (0..runs).flat_map(|run| self.bursts.iter().map(move |b| (b.0 + run as f64 * self.duration, b.1)));
-            let within = all.filter(|(at, _)| *at >= first.0 && *at <= first.0 + window);
-            sudden = sudden.max(within.map(|b| b.1).sum());
+            let mut within = all.filter(|(at, _)| *at >= first.0 && *at <= first.0 + window);
+            // More than any emitter can have need no exact number, and an effect of 0.01 seconds has many runs.
+            let (Ok(sum) | Err(sum)) = within.try_fold(0_u64, |sum, burst| {
+                let sum = sum + burst.1;
+                if sum < u64::from(MOST) { Ok(sum) } else { Err(sum) }
+            });
+            sudden = sudden.max(sum);
+            if sudden >= u64::from(MOST) {
+                break;
+            }
         }
-        steady + moving + sudden + u64::from(steady > 0) + u64::from(moving > 0)
+        let more = [moving, sudden, u64::from(steady > 0), u64::from(moving > 0)];
+        more.into_iter().fold(steady, u64::saturating_add)
     }
 }
 fn whole(count: f64) -> u64 {
