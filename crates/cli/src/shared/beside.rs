@@ -80,6 +80,20 @@ pub fn stamp(file: &Path) -> io::Result<Option<u128>> {
     Ok(None)
 }
 
+/// Whether all is there that the head speaks of. Where the disk cannot clone, cargo fills the file for a while, and the
+/// number at its begin is right long before its end is.
+pub fn is_whole(file: &Path) -> io::Result<bool> {
+    const SEGMENT: u32 = 0x19;
+    let mut file = File::open(file)?;
+    let size = file.metadata()?.len();
+    let long = |command: &[u8], at: usize| {
+        command.get(at..at + 8).map_or(0, |eight| u64::from_le_bytes(eight.try_into().unwrap_or_default()))
+    };
+    let all = commands(&mut file)?;
+    let mut segments = all.iter().filter(|(kind, _)| *kind == SEGMENT);
+    Ok(segments.all(|(_, command)| long(command, 40).saturating_add(long(command, 48)) <= size))
+}
+
 /// The paths of the libraries that a program for a Mac names. A file of another kind has none.
 fn loads(exe: &Path) -> io::Result<Vec<String>> {
     /// `LC_LOAD_DYLIB`, for a weak one, and for one that is given on.
@@ -159,6 +173,9 @@ mod tests {
         fs::write(&half, &fs::read(std::env::current_exe().unwrap()).unwrap()[..200]).unwrap();
         loads(&half).unwrap();
         stamp(&half).unwrap();
+        let whole = fs::read(std::env::current_exe().unwrap()).unwrap();
+        fs::write(&half, &whole[..whole.len() / 2]).unwrap();
+        assert!(!is_whole(&half).unwrap() && is_whole(&std::env::current_exe().unwrap()).unwrap());
     }
 
     #[test]

@@ -28,6 +28,9 @@ extern "C" fn agentengine_shared_stamp() -> u128 {
 
 /// End the program unless it was built with this library. It has to stay the first of the engine that a game calls.
 ///
+/// macOS looks for some names before `main`. If the library has other features and lacks one, the program ends there with
+/// the message of macOS, and never comes here.
+///
 /// It is always compiled into the program. A copy inside of the library would only compare the library with itself.
 #[inline(always)]
 #[allow(unsafe_code, reason = "no instruction of it runs")]

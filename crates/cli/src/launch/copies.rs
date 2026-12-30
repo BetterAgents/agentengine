@@ -151,6 +151,10 @@ fn publish(built: &Built, bin: &Path, names: &[String], stamp: u128) -> io::Resu
     if shared::stamp(&from).map_err(named)? != Some(stamp) {
         return Err(other());
     }
+    // Under this number nobody would ever look at another one.
+    if !shared::is_whole(&from).map_err(named)? {
+        return Err(changed("the library of the engine in the build is not complete"));
+    }
     let (next, name) = (bin.join(".next-library"), format!("{stamp}-{size}"));
     clear(&next)?;
     let copy = || {

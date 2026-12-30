@@ -29,7 +29,8 @@ know this crate.
 
 - **A program never goes on with the library of another build.** `same` compares a number that each compilation of this
   crate makes anew. The program has it as a constant, and the library tells its own. Cargo compiles this crate again for
-  any change of the engine, its features, the profile, the flags or the compiler, also for one private field.
+  any change of the engine, its features, the profile, the flags or the compiler, also for one private field. If the
+  library has other features, macOS can end the program before `same`, with "Symbol not found".
 - Both also have the number in the section `__agentengine` of their file. There `agentengine` reads which library a
   program needs. What lies beside it in `target/debug` can be that of another game of the workspace or of other
   features, and older or newer than the program.
@@ -46,6 +47,9 @@ know this crate.
   one, so the first with a voice is done twice, and `.x/tool/voice` remembers it.
 - Only `agentengine` switches the feature on, because it also tells the linker where the program finds the library. With
   `--all-features`, or `shared` in `default` and `--release`, a program does not start. An export with it is refused.
+- A game with `panic = "abort"` in `[profile.dev]` or a `#[global_allocator]` in `main.rs` is one file. The library of
+  Rust can only unwind, and the engine in a library would not use the allocator. `agentengine` does not see
+  `-C panic=abort` in `rustflags` or an allocator in another file. Use `AGENTENGINE_SHARED=off` for these.
 - On Linux and Windows the crate is empty. Windows allows 65,535 exported names, and the engine has 170,000.
 
 ## Tests

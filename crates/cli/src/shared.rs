@@ -7,7 +7,7 @@ mod beside;
 #[cfg(all(test, target_os = "macos"))]
 pub use beside::small;
 #[cfg(target_os = "macos")]
-pub use beside::{LIBRARY, is_ours, needs, patient, stamp};
+pub use beside::{LIBRARY, is_ours, is_whole, needs, patient, stamp};
 
 #[cfg(target_os = "macos")]
 use crate::compile::Built;
@@ -99,6 +99,10 @@ fn chosen(folder: &Path, args: &[&str]) -> Option<String> {
     if voice(root).exists() {
         return None;
     }
+    // The library of Rust can only unwind, and the compiler refuses to link it with such a program.
+    if aborts(root) {
+        return None;
+    }
     // From the top of a workspace cargo can build others than the package there.
     if manifest.get("workspace").is_some_and(|all| all.get("default-members").is_some()) {
         return None;
@@ -120,7 +124,22 @@ fn chosen(folder: &Path, args: &[&str]) -> Option<String> {
         None => return None,
     };
     let code = fs::read_to_string(root.join(file)).ok()?;
-    (guarded(&code) && !kept::is_for_another(root)).then_some(name)
+    // The engine in the library would go on with the allocator of Rust, and without a word.
+    let allocates = code.contains("#[global_allocator]");
+    (guarded(&code) && !allocates && !kept::is_for_another(root)).then_some(name)
+}
+
+/// Whether a panic ends the program at once in builds while developing. Profiles count at the top of a workspace.
+fn aborts(root: &Path) -> bool {
+    let is = |panic: &str| panic == "abort";
+    if let Ok(own) = std::env::var("CARGO_PROFILE_DEV_PANIC") {
+        return is(&own);
+    }
+    let top = kept::root(root).unwrap_or_else(|| root.to_owned());
+    let text = fs::read_to_string(top.join("Cargo.toml")).unwrap_or_default();
+    let manifest: toml::Table = text.parse().unwrap_or_default();
+    let dev = manifest.get("profile").and_then(|all| all.get("dev"));
+    dev.and_then(|dev| dev.get("panic")).and_then(toml::Value::as_str).is_some_and(is)
 }
 
 /// Whether `main` compares both before it does anything else. Only what `new` writes there may come first, and a print.
@@ -326,6 +345,10 @@ mod tests {
         }
         assert_eq!(has(&format!("{MANIFEST}[workspace]\ndefault-members = [\"a\"]\n"), &[main], "build"), None);
         assert_eq!(has("[workspace]\nmembers = [\"a\"]\n", &[], "build"), None);
+        assert_eq!(has(&format!("{MANIFEST}[profile.dev]\npanic = \"abort\"\n"), &[main], "build"), None);
+        assert!(has(&format!("{MANIFEST}[profile.dev]\npanic = \"unwind\"\n"), &[main], "build").is_some());
+        let own = format!("#[global_allocator]\nstatic OWN: System = System;\n{MAIN}");
+        assert_eq!(has(MANIFEST, &[("src/main.rs", &own)], "build"), None);
         // A library beside the program changes nothing.
         assert!(has(MANIFEST, &[main, ("src/lib.rs", "")], "build").is_some());
         let two = [main, ("src/bin/tool/main.rs", "fn main() {}")];
