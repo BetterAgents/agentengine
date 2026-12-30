@@ -117,9 +117,10 @@ pub struct Atlas {
     row: usize,
 }
 pub const ATLAS_SIDE: usize = 1024;
-/// Pages of one untrusted font, and of all of them together. A texture has at least 256 layers for all pages.
+/// Pages of one untrusted font. A texture has at least 256 layers for all pages.
 const PAGES: usize = 16;
-const ALL_PAGES: usize = 64;
+/// Pages of all untrusted fonts together. A further glyph is a box until some of them go.
+pub const UNTRUSTED_PAGES: usize = 64;
 /// The longest text that is kept after shaping, in bytes. Rules of untrusted fonts may do more work, and 4,000
 /// characters of any script fit into their limit.
 const KEPT: usize = 4096;
@@ -996,7 +997,7 @@ fn place(
         None => {
             let own = atlases.iter().filter(|a| a.owner == owner).count();
             let all = atlases.iter().filter(|a| a.owner.is_some()).count();
-            if owner.is_some() && (own >= PAGES || all >= ALL_PAGES) {
+            if owner.is_some() && (own >= PAGES || all >= UNTRUSTED_PAGES) {
                 return Err(Fault::new(format!("the glyphs of this font fill more than {PAGES} pages"))
                     .fix("Draw it smaller, or in fewer sizes and with fewer characters"));
             }

@@ -360,7 +360,8 @@ pub struct Environment {
     pub mirrors: Option<Mirrors>,
     /// For a scene that streams.
     pub coming: Coming,
-    /// Static geometry seen by the rooms. Defaults to the probe layers, or the view's layers without probes.
+    /// Static geometry seen by the rooms, without what [`crate::Scene::set_probe_mover`] marks. Defaults to the probe
+    /// layers, or the view's layers without probes.
     pub mirror_layers: Option<u32>,
     /// Moving boxes in the light of the probes. An empty list keeps their pipelines ready.
     pub blockers: Option<Arc<Vec<Blocker>>>,

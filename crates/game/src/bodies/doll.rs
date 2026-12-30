@@ -1,4 +1,6 @@
 //! Where the physics of moving limbs meets the step of the game.
+mod rise;
+
 use crate::Step;
 use crate::animation::{
     self, Animator, Blow, Doll, DollPhase, DollPlan, Limb, LimbPlan,
@@ -39,6 +41,15 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
             .fix("give a point in the world and an impulse in newton seconds"));
     }
     if world.get::<Doll>(figure).is_some_and(|d| d.physical() || d.start.is_some()) {
+        // Who is hit again, or dies as it lies there, does not get up because of what was asked before.
+        if let Some(doll) = world.get_mut::<Doll>(figure).filter(|d| !d.clip.is_empty() || !d.problem.is_empty()) {
+            doll.clip.clear();
+            doll.problem.clear();
+        }
+        let lies = world.get::<Doll>(figure).is_some_and(Doll::physical);
+        if let Some(animator) = world.get_mut::<Animator>(figure).filter(|animator| lies && !animator.down) {
+            animator.down = true;
+        }
         return Ok(());
     }
     if let Some(body) = competing_body(world, figure) {
@@ -66,12 +77,22 @@ fn begin(world: &mut World, figures: &animation::Library, figure: Entity, blow: 
         return Err(Fault::new(format!("{} has no limbs for graph {}", animator.model, animator.graph))
             .fix("give the figure a graph with a [doll] table or a state with limp"));
     };
-    world.insert(figure, Doll { phase: DollPhase::Falling, start: Some(start), plan: plan.id, ..Doll::default() });
+    // A blow can hit during the rise. The limbs begin on the picture of it, not on that of its clip.
+    let plan = plan.id;
+    let kept = world
+        .get_mut::<Doll>(figure)
+        .filter(|d| d.phase == DollPhase::Rising && d.plan == plan)
+        .map(|d| std::mem::take(&mut d.kept))
+        .unwrap_or_default();
+    world.insert(figure, Doll { phase: DollPhase::Falling, start: Some(start), plan, kept, ..Doll::default() });
     Ok(())
 }
 
 impl<C> Step<'_, C> {
-    /// Let the limbs of a figure take over after a blow.
+    /// Let the limbs of a figure take over after a blow. Who lies already stays down, also if it was to
+    /// [`rise`](Self::rise) and has not begun to. To push a figure that stays on its feet, call
+    /// [`Physics::hit`] with the entity of its [`Character`] and the same newton seconds, and set `acceleration` of that
+    /// character to about 6 for this second, or it brakes at once.
     pub fn limp(&mut self, world: &mut World, figure: Entity, blow: Blow) {
         let result = {
             let figures = self.base.library.figures_of(world);
@@ -84,12 +105,6 @@ impl<C> Step<'_, C> {
             }
         }
     }
-
-    /// Push a figure that can still keep its footing.
-    pub fn shove(&mut self, _world: &mut World, _figure: Entity, _blow: Blow) {}
-
-    /// Let a fallen figure get up.
-    pub fn rise(&mut self, _world: &mut World, _figure: Entity) {}
 
     pub(crate) fn step_bodies(&mut self, world: &mut World, physics: &mut Physics) {
         // A save can resume here before animation has loaded a graph, and it goes on as if nothing had happened.
@@ -116,7 +131,14 @@ impl<C> Step<'_, C> {
 
 fn after_animation(world: &mut World, figures: &animation::Library, ready: Vec<Entity>) {
     for figure in world.having::<(&Animator, &Doll)>() {
-        let Some(doll) = world.get::<Doll>(figure).filter(|d| d.physical()) else { continue };
+        let Some(doll) = world.get::<Doll>(figure) else { continue };
+        if doll.phase == DollPhase::Rising {
+            figures.finish_rise(world, figure);
+            continue;
+        }
+        if !doll.physical() {
+            continue;
+        }
         let event = if doll.notice.is_empty() {
             String::new()
         } else {
@@ -130,7 +152,8 @@ fn after_animation(world: &mut World, figures: &animation::Library, ready: Vec<E
         }
     }
     for figure in ready {
-        if !world.has::<Doll>(figure)
+        // A death can reach its marker while it still covers a rise.
+        if world.get::<Doll>(figure).is_none_or(|doll| doll.phase == DollPhase::Rising)
             && let Err(fault) = begin(world, figures, figure, Blow::default())
             && let Some(animator) = world.get_mut::<Animator>(figure)
         {
@@ -268,7 +291,9 @@ fn spawn(
     {
         physics.hit_at(limb, start.blow.way, start.blow.at);
     }
-    world.get_mut::<Doll>(figure)?.limbs = limbs;
+    let doll = world.get_mut::<Doll>(figure)?;
+    doll.limbs = limbs;
+    doll.kept = Vec::new();
     let animator = world.get_mut::<Animator>(figure)?;
     if let Some(mut next) = playback {
         // Freeze the whole sample. Only the live animation pass may consume a
@@ -520,6 +545,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
     for (entity, doll) in world.all::<Doll>() {
         if doll.phase != DollPhase::Lying
             || doll.resumed
+            || !doll.clip.is_empty()
             || doll.start.is_some()
             || doll.limbs.is_empty()
             || world.parent(entity).is_some()
@@ -535,7 +561,7 @@ fn step_resting(world: &mut World, physics: &mut Physics, figures: &animation::L
         }
         let animator = world.get::<Animator>(entity)?;
         let plan = figures.doll_plan(&animator.model, &animator.graph)?;
-        if plan.id != doll.plan || plan.limbs.len() != doll.limbs.len() {
+        if !animator.down || plan.id != doll.plan || plan.limbs.len() != doll.limbs.len() {
             return None;
         }
         count += doll.limbs.len();
@@ -590,16 +616,24 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         return super::step(world, physics, figures);
     }
     let mut moving = Vec::new();
+    let mut rising = Vec::new();
     let mut changed = Vec::new();
     let mut carries_collider = false;
     for entity in world.having::<&Doll>() {
         let carrier = root(world, entity);
         let Some(known) = world.get::<Doll>(entity) else { continue };
         let fresh = known.start.is_some();
+        if known.phase == DollPhase::Rising
+            && let Some(character) = world.get_mut::<Character>(carrier)
+        {
+            // It goes nowhere before it stands, whatever key is held.
+            character.walk = Vec3::ZERO;
+            character.jump = 0.;
+        }
+        let Some(known) = world.get::<Doll>(entity) else { continue };
         if !fresh && !known.physical() {
-            if known.kept.is_empty()
-                && matches!(known.phase, DollPhase::Falling | DollPhase::Lying | DollPhase::Gathering)
-            {
+            let empty = known.kept.is_empty() && matches!(known.phase, DollPhase::Falling | DollPhase::Lying);
+            if empty || !world.has::<Animator>(entity) {
                 discard(world, physics, entity);
             }
             continue;
@@ -626,6 +660,9 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         if doll.phase == DollPhase::Falling && doll.since <= 60 {
             let rules = world.get::<Animator>(entity).and_then(|a| rules(figures, a));
             fade(world, &doll, rules.map_or(20., |r| r.tone));
+        }
+        if rise::wants(world, figures, entity, &mut doll) {
+            rising.push(entity);
         }
         carries_collider |= sense(world, carrier, &mut changed);
         // A sensor does not stop a character from casting its shape and
@@ -708,14 +745,24 @@ fn step(world: &mut World, physics: &mut Physics, figures: &animation::Library, 
         }
         world.insert(entity, doll);
     }
+    rise::stand_all(world, physics, figures, rising, (animated, tick));
 }
 
 pub(super) fn controls(world: &World, entity: Entity) -> bool {
+    carries(world, entity, Doll::physical)
+}
+
+/// Whether it is getting up, or the figure that it carries.
+pub(super) fn rises(world: &World, entity: Entity) -> bool {
+    carries(world, entity, |doll| doll.phase == DollPhase::Rising)
+}
+
+fn carries(world: &World, entity: Entity, doll: impl Fn(&Doll) -> bool) -> bool {
     if world.first::<Doll>().is_none() {
         return false;
     }
-    let physical = |e| world.get::<Doll>(e).is_some_and(Doll::physical);
-    physical(entity) || (world.has::<Character>(entity) && world.children(entity).iter().copied().any(physical))
+    let is = |e| world.get::<Doll>(e).is_some_and(&doll);
+    is(entity) || (world.has::<Character>(entity) && world.children(entity).iter().copied().any(is))
 }
 
 #[cfg(test)]

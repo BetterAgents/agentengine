@@ -140,7 +140,8 @@ pub fn plant_feet_on(
     mut ground: impl FnMut(Entity, Vec3, f64) -> Option<Floor>,
 ) {
     for entity in world.having::<(&Animator, &Feet)>() {
-        if crate::doll::on_ground(world, entity) {
+        // Who gets up lies on the ground at first, and the way there would jump if the feet were drawn to it.
+        if crate::doll::on_ground(world, entity) || crate::doll::rises(world, entity) {
             continue;
         }
         let (Some(animator), Some(feet)) = (world.get::<Animator>(entity), world.get::<Feet>(entity)) else { continue };

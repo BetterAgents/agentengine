@@ -69,8 +69,10 @@ struct Shelf {
     luts: RefCell<BTreeMap<String, Lut>>,
     /// The materials with a name, and the version of the files that they were read from.
     materials: RefCell<(Option<u32>, Rc<Materials>)>,
-    /// The renderer has compiled these, so only [`Library::reload`] reads them again.
+    /// The renderer has compiled these, so only [`Library::reload`] makes them anew.
     functions: RefCell<Option<Arc<Functions>>>,
+    /// Those of the game alone.
+    stock_functions: RefCell<Option<Arc<Functions>>>,
     /// Of the triangles that the physics got from the files, as long as mods are active.
     #[cfg(all(feature = "mods", feature = "physics"))]
     handed: RefCell<BTreeMap<String, u64>>,
@@ -474,6 +476,7 @@ impl Library {
             luts: RefCell::default(),
             materials: RefCell::default(),
             functions: RefCell::default(),
+            stock_functions: RefCell::default(),
             #[cfg(all(feature = "mods", feature = "physics"))]
             handed: RefCell::default(),
             own_models: RefCell::default(),
@@ -649,10 +652,11 @@ impl Library {
         let old = std::mem::replace(&mut *lock(&self.0.stock.open), (State::Closed, None));
         drop(old);
         self.forget();
-        let before = self.0.functions.borrow_mut().take();
+        *self.0.functions.borrow_mut() = None;
+        let before = self.0.stock_functions.borrow_mut().take();
         if let Some(before) = before {
             let read = Functions::read(&self.0.stock.root, Some(&before));
-            *self.0.functions.borrow_mut() = Some(read.into());
+            *self.0.stock_functions.borrow_mut() = Some(read.into());
         }
         #[cfg(feature = "mods")]
         if self.mods().is_some() {
@@ -859,10 +863,26 @@ impl Library {
         materials
     }
 
-    /// Those of `shaders`.
+    /// Those of `shaders`, and over them those of the mods that were there when somebody first asked.
     pub(crate) fn functions(&self) -> Arc<Functions> {
+        let all = || -> Arc<Functions> {
+            #[cfg(feature = "mods")]
+            if let Some(layers) = self.mods() {
+                return self.stock_functions().with(&self.0.stock.root, layers.functions()).into();
+            }
+            self.stock_functions()
+        };
+        self.0.functions.borrow_mut().get_or_insert_with(all).clone()
+    }
+    /// A copy of the game draws with the programs that the renderer has already, whatever the files say by now.
+    #[cfg(feature = "mods")]
+    pub(crate) fn share_functions(&self, other: &Self) {
+        self.0.functions.borrow_mut().clone_from(&other.0.functions.borrow());
+        self.0.stock_functions.borrow_mut().clone_from(&other.0.stock_functions.borrow());
+    }
+    pub(crate) fn stock_functions(&self) -> Arc<Functions> {
         let read = || Functions::read(&self.0.stock.root, None).into();
-        self.0.functions.borrow_mut().get_or_insert_with(read).clone()
+        self.0.stock_functions.borrow_mut().get_or_insert_with(read).clone()
     }
 
     /// What remembers the land of all worlds that use these files.

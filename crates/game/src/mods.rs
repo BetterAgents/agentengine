@@ -20,6 +20,7 @@ mod manifest;
 mod package;
 pub(crate) mod record;
 mod saves;
+mod surfaces;
 mod tables;
 
 #[cfg(all(test, not(feature = "packaged")))]
@@ -41,6 +42,7 @@ use crate::library::{Library, Origin};
 use crate::{Game, Mods, Play};
 use agentengine_assets::{Assets, Kind, Text, names_of};
 use agentengine_core::{Fault, Reload, Result};
+use agentengine_render::Function;
 use agentengine_scene::{Finished, Overlay, Scenes, target};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -79,6 +81,7 @@ pub struct Active {
 struct Layer {
     active: Active,
     assets: Assets,
+    functions: Vec<Function>,
     /// What it takes of its [`package::LIMIT`].
     bytes: usize,
     path: PathBuf,
@@ -99,6 +102,8 @@ pub(crate) struct Layers {
     /// Non-scene texts resolved against the game's own files. Scenes keep their source locations separately.
     pub(crate) texts: BTreeMap<String, String>,
     pub(crate) hints: Vec<Fault>,
+    /// The mods with a surface function that has no room in the game, and what the player can do.
+    pub(crate) full: BTreeMap<String, Fault>,
     /// The accepted game files, including the absence of a file in a watched folder.
     pub(crate) gameplay: std::sync::OnceLock<Gameplay>,
     /// Geometry belongs to the same accepted edit as the scenes. A map
@@ -299,6 +304,7 @@ impl Layer {
         Ok(Arc::new(Self {
             active,
             assets: opened.assets,
+            functions: opened.functions,
             bytes: opened.bytes,
             path: path.into(),
             #[cfg(not(feature = "packaged"))]
@@ -328,13 +334,20 @@ fn fit(layers: &[Arc<Layer>]) -> Result<()> {
         .fix(format!("switch one of the largest off: {}", names.join(", "))))
 }
 
+fn is_surface(path: &str) -> bool {
+    Assets::surface_name(path).is_some()
+}
+
 /// The files of one mod that hide those of another. The game may ask for a file by a part of its path, so
 /// `more/models/fox.glb` also hides `models/fox.glb`.
 fn overrides(layers: &[Arc<Layer>]) -> Vec<Fault> {
     let mut hints = Vec::new();
-    for kind in [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Echo, Kind::Texture, Kind::Font] {
-        let files: Vec<_> =
+    // Of the texts only the surface functions. The others say more, line by line.
+    let kinds = [Kind::Model, Kind::Numbers, Kind::Sound, Kind::Echo, Kind::Texture, Kind::Font, Kind::Text];
+    for kind in kinds {
+        let mut files: Vec<_> =
             layers.iter().map(|layer| (&*layer.active.manifest.name, layer.assets.list(kind, ""))).collect();
+        files.iter_mut().for_each(|(_, paths)| paths.retain(|p| kind != Kind::Text || is_surface(p)));
         let mut owners = BTreeMap::<&str, (&str, &str)>::new();
         for (own, paths) in &files {
             for path in paths {
@@ -389,6 +402,7 @@ impl Layers {
         let mut documents = BTreeMap::<String, Vec<_>>::new();
         for layer in &layers {
             let mut paths = layer.assets.list(Kind::Text, "");
+            paths.retain(|path| !is_surface(path));
             // A layer can supply both the file and a patch of it.
             paths.sort_by_key(|path| target(path) != *path);
             for path in paths {
@@ -409,6 +423,7 @@ impl Layers {
             documents,
             texts: BTreeMap::new(),
             hints,
+            full: BTreeMap::new(),
             selection,
             game: game.into(),
             root: root.into(),
@@ -423,6 +438,12 @@ impl Layers {
     /// The declarations and file identities in the order in which they apply.
     pub(crate) fn active(&self) -> impl Iterator<Item = &Active> {
         self.layers.iter().map(|layer| &layer.active)
+    }
+
+    /// The same mods for a room, whose files of the game are those of now. Nothing of a mod is read again.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn again(&self) -> Result<Self> {
+        Self::new(self.layers.clone(), self.selection.clone(), &self.game, self.permissions, &self.root)
     }
 
     pub(crate) fn selection(&self) -> &Selection {
@@ -468,6 +489,25 @@ impl Layers {
         self.layers.iter().rev().map(|layer| &layer.assets)
     }
 
+    /// The surface functions of each mod by its name, lowest first.
+    pub(crate) fn functions(&self) -> impl Iterator<Item = (&str, &[Function])> {
+        self.layers.iter().map(|layer| (&*layer.active.manifest.name, &*layer.functions))
+    }
+
+    /// Look at their surface functions beside those of the game, before anything draws.
+    fn check_functions(&mut self, library: &Library) -> Result<()> {
+        if self.functions().all(|(_, own)| own.is_empty()) {
+            return Ok(());
+        }
+        let all = library.stock_functions().with(&self.root, self.functions());
+        if let Some(fault) = all.refused.into_iter().next() {
+            return Err(fault);
+        }
+        self.hints.extend(all.full.values().cloned());
+        self.full = all.full;
+        Ok(())
+    }
+
     fn document(&self, path: &str, base: Option<String>, left: &mut usize) -> Result<Finished> {
         let mut doc = Overlay::new(path, base);
         for (name, source, text) in self.documents.get(path).into_iter().flatten() {
@@ -491,6 +531,7 @@ impl Layers {
         library: &Library,
         tables: &[&'static dyn Reload],
     ) -> Result<()> {
+        self.check_functions(library)?;
         let origin = library.origin()?;
         let mut left = self.remaining;
         for (key, changes) in &self.documents {

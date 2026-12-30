@@ -1,3 +1,6 @@
+mod rise;
+mod starts;
+
 use super::*;
 use crate::animation::{Attached, Feet};
 use agentengine_core::Tick;
@@ -69,6 +72,12 @@ impl crate::Game for Scene {
             let blow = Blow { at: Vec3::UP, way: Vec3::LEFT * 12. };
             step.limp(&mut self.world, figure, blow);
             if step.commands.contains(&true) {
+                step.animate(&mut self.world);
+            }
+        } else if let Some(&early) = step.commands.first() {
+            let figure = self.world.first::<Animator>().unwrap().0;
+            step.rise(&mut self.world, figure);
+            if early {
                 step.animate(&mut self.world);
             }
         }
@@ -648,7 +657,8 @@ fn only_the_carriers_own_colliders_are_sensors_during_the_solve() {
 }
 
 fn single() -> animation::Library {
-    let mut figures = ready("move", "[states.wait]\nclip = 'idle'\n[doll]\nlimit = 1");
+    let mut figures =
+        ready("move", "[states.wait]\nclip = 'idle'\n[states.wounded]\nclip = 'idle'\nstays = true\n[doll]\nlimit = 1");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
     plan.limbs.truncate(1);
     plan.apart.clear();

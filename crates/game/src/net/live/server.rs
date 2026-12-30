@@ -74,7 +74,7 @@ impl Member {
         }
         room.restart_baseline(id)?;
         let view = room.outgoing(session, id, true)?;
-        let bytes = baseline::encode(id, serial, session.seed, session.tick, view)?;
+        let bytes = baseline::encode(id, serial, session.seed, session.tick, &identity::mods(session.base()), view)?;
         self.pipe.baseline(bytes)?;
         self.waiting = Some(Waiting { serial, bytes: 0, catch_up: Vec::new() });
         Ok(())

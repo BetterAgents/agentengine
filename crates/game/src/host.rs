@@ -149,6 +149,14 @@ impl<G: Game> Host<G> {
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
         next.menu = Menu::default();
+        // The one that is shown tells whether the game lives with its mods, if it has them.
+        #[cfg(feature = "mods")]
+        if next.session.base().layers.is_some() == self.session.base().layers.is_some() {
+            std::mem::swap(&mut next.session.trial, &mut self.session.trial);
+        }
+        if let Graphics::Open(painter) = &mut next.graphics {
+            painter.enter(&next.composer.library);
+        }
         std::mem::replace(self, next)
     }
 }
@@ -595,6 +603,16 @@ impl Host<dyn AnyGame> {
                     seen[key] = list.into();
                 }
             }
+        }
+        #[cfg(feature = "multiplayer")]
+        if let Some((display, world)) = session.places.display.as_ref().zip(session.live().world)
+            && !display.figures.is_empty()
+        {
+            let told = display.figures.iter().map(|&(figure, by_game)| {
+                let who = if by_game { "game" } else { "engine" };
+                json!({"entity": world.label(figure), "clips_moved_by": who})
+            });
+            seen["figures"] = told.collect::<Vec<_>>().into();
         }
         if let Some(framed) = picture.framed {
             seen["frame"] = framed.told;

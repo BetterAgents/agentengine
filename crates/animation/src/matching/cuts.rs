@@ -335,6 +335,10 @@ pub(crate) fn step(
         }
         return;
     };
+    // Which frame it plays only the computer knows that leads this figure.
+    if time.led.is_some() {
+        return;
+    }
     let cuts = &mut playing.cuts;
     // A reloaded set may no longer have a clip from the save.
     if cuts.len() > 3 || cuts.iter().any(|cut| usize::from(cut.clip) >= matched.clips.len()) {

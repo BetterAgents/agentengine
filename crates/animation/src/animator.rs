@@ -3,7 +3,8 @@ use crate::body::Sway;
 use crate::clip::{Travel, between_times};
 use crate::condition::Situation;
 use crate::graph::{FADE, Root};
-use crate::machine::{ClipFacts, Machine, Pace, Ready, weights};
+use crate::library::Led;
+use crate::machine::{ClipFacts, Machine, Pace, Ready, Way, weights};
 use crate::matching::{self, Cut, Why, Wish};
 use crate::space::By;
 use crate::value::{Beginning, Parameter};
@@ -473,13 +474,13 @@ pub(crate) fn mix(machine: &Machine, state: &Ready, at: [f64; 2], pace: Option<P
 }
 
 impl Playing {
-    /// The second of a clip that is shown. `ends` is for a state that does not repeat.
+    /// The second of a clip that is shown. `ends` is for a state that does not repeat. Before 0 it waits.
     pub(crate) fn second(&self, facts: &ClipFacts, ends: bool) -> f64 {
         let length = facts.length;
         match (facts.gait, ends) {
             (true, false) if facts.shift != 0.0 => (self.phase + facts.shift).fract() * length,
-            (true, _) => self.phase * length,
-            (false, true) => self.time.min(length),
+            (true, _) => self.phase.max(0.) * length,
+            (false, true) => self.time.min(length).max(0.),
             (false, false) => self.time % length,
         }
     }
@@ -613,6 +614,7 @@ pub(crate) struct Passed<'a> {
     pub wish: Option<&'a Wish>,
     /// The wish comes from a body, which says it anew in each tick and never quite the same.
     pub body: bool,
+    pub led: Option<Led<'a>>,
     /// Stride interval of a matched base, for the layers above it.
     pub phase: Option<[f64; 2]>,
 }
@@ -627,7 +629,7 @@ impl<'a> Passed<'a> {
         wish: Option<&'a Wish>,
         body: bool,
     ) -> Self {
-        Self { seconds, clip: seconds * animator.speed, size, entity, tick, wish, body, phase: None }
+        Self { seconds, clip: seconds * animator.speed, size, entity, tick, wish, body, led: None, phase: None }
     }
 }
 
@@ -686,7 +688,7 @@ impl Slot<'_> {
             let advice = machine.rig.skeleton.advice(self.layer);
             *told.problem = format!("there is no layer or bone `{}`: {advice}", self.layer);
         }
-        self.change(machine, given, size, told.before);
+        self.change(machine, given, time, told.before);
         // One foot stays before the other in a change from walking to running.
         let gaits = |playing: &Playing| {
             let state = machine.find(&playing.state).map(|state| &machine.states[state]);
@@ -751,11 +753,12 @@ impl Slot<'_> {
                 let heaviest = mix.clips.iter().fold((usize::MAX, 0.0), |a, b| if b.1 > a.1 { *b } else { a }).0;
                 if let Some(facts) = machine.clips.get(heaviest) {
                     let strides = time.phase.filter(|_| !ends && facts.gait);
-                    let first = if fresh && strides.is_none() && from_time == 0.0 && from_phase == 0.0 {
-                        -1.0
+                    let begins = if from_time < 0.0 {
+                        playing.time >= 0.0
                     } else {
-                        now(facts, from_time, from_phase)
+                        fresh && strides.is_none() && from_time == 0.0 && from_phase == 0.0
                     };
+                    let first = if begins { -1.0 } else { now(facts, from_time, from_phase) };
                     let last = now(facts, playing.time, playing.phase);
                     if self.layer.is_empty()
                         && let Some(at) = state.limp
@@ -823,8 +826,9 @@ impl Slot<'_> {
     }
 
     /// Follow the ways out of the current state.
-    fn change(&mut self, machine: &Machine, given: &BTreeMap<String, Parameter>, size: f64, open: &[String]) {
-        let Some(current) = self.playing.last() else { return self.leave_nothing(machine, given) };
+    fn change(&mut self, machine: &Machine, given: &BTreeMap<String, Parameter>, time: Passed<'_>, open: &[String]) {
+        let Some(current) = self.playing.last() else { return self.leave_nothing(machine, given, time) };
+        let size = time.size;
         let index = machine.find(&current.state);
         let ready = index.map(|index| &machine.states[index]);
         let (mut left, mut finished, mut once) = (f64::INFINITY, false, current.once);
@@ -849,7 +853,7 @@ impl Slot<'_> {
         }
         let way = machine.ways.iter().filter(|way| way.layer == self.layer).find(|way| {
             let leaves = way.from.is_empty() && !stays || index.is_some_and(|index| way.from.contains(&index));
-            leaves && (way.again || way.to != current.state) && way.when.holds(&now)
+            leaves && (way.again || way.to != current.state) && way.when.holds(&now) && self.may(way, machine, time)
         });
         if let Some(way) = way {
             return self.go(&way.to, way.fade);
@@ -864,12 +868,22 @@ impl Slot<'_> {
     }
 
     /// A layer that has never shown anything can still begin.
-    fn leave_nothing(&mut self, machine: &Machine, given: &BTreeMap<String, Parameter>) {
+    fn leave_nothing(&mut self, machine: &Machine, given: &BTreeMap<String, Parameter>, time: Passed<'_>) {
         let now = Situation { parameters: given, time: 0.0, finished: false, open: &[] };
         let mut ways = machine.ways.iter().filter(|way| way.layer == self.layer && way.from.is_empty());
-        if let Some(way) = ways.find(|way| !way.to.is_empty() && way.when.holds(&now)) {
+        if let Some(way) = ways.find(|way| !way.to.is_empty() && way.when.holds(&now) && self.may(way, machine, time)) {
             self.go(&way.to, way.fade);
         }
+    }
+
+    /// Whether whoever leads this figure lets it go this way by itself.
+    fn may(&self, way: &Way, machine: &Machine, time: Passed<'_>) -> bool {
+        time.led.is_none_or(|led| {
+            let mut names = Vec::new();
+            way.when.names(&mut names);
+            names.retain(|name| machine.graph.parameters.contains_key(*name));
+            (led.leaves)(time.entity, self.layer, self.state.as_str(), &names)
+        })
     }
 
     fn go(&mut self, to: &str, fade: f64) {

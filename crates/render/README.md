@@ -70,8 +70,8 @@ sky, shadow, screen, post, compute and canvas. Optional space-separated
 directives are listed below. Unknown or repeated keys fail loading.
 
 - `blend=none|mix|add`, `cull=none|back|front`, `depth=write|read|none|prepass`
-- `shadow=own|shared`, `reads=scene`, `size=half`, `early=half`, `black=name,name`, [`levels=name,name`](Bloom.md#glow)
-- `vertex=skip`, `lighting=unshaded`, `fog=off`, `shadows=off`,
+- `shadow=own|shared`, `reads=scene|depth`, `size=half`, `covers=picture`, `early=half`, `black=name,name`
+- [`levels=name,name`](Bloom.md#glow), `vertex=skip`, `lighting=unshaded`, `fog=off`, `shadows=off`,
   `diffuse=burley|lambert|lambert_wrap`, `specular=schlick_ggx|off`
 
 [Godot render modes](RenderModes.md) lists what they replace. Write the vertex and lighting

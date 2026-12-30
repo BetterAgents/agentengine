@@ -414,6 +414,13 @@ pub fn turn(world: &mut World, figures: &agentengine_animation::Library) {
             continue;
         }
         let Some(place) = world.get::<Transform>(entity) else { continue };
+        // Who is getting up turns nowhere, or its body would sweep over the ground. It begins from rest afterwards.
+        if super::doll::rises(world, entity) {
+            if turns.now != 0. {
+                news.push((entity, place.rotation, 0.));
+            }
+            continue;
+        }
         let figure = world.get::<Animator>(entity);
         // Neither the dead nor the frozen turn, and in the middle of a blow nobody turns to where he wants to walk.
         if figure.is_some_and(|figure| figure.down || figure.paused > 0) {
