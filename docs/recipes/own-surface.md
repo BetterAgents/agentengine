@@ -59,6 +59,7 @@ first line names up to four numbers with their usual values. Change one in play 
   an array is a number, or a `const` that is one.
 - A game has room for 16 functions with its mods. Each one is compiled while the game loads, so use numbers instead of a
   second file.
+- A mod brings one in its own `shaders`, see [Mods.md](../Mods.md#surfaces).
 - It is for solid things. Glass, `cut`, `wet`, `weather`, `sway` and the like beside `shader` are a mistake.
 - Give the material the `color` and `emission` that the surface has on the whole. Ray probes, `blocks_light`, the far
   tiles of a map and a thing that fades before the camera show those, and not the function.
