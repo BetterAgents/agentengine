@@ -162,8 +162,8 @@ impl State {
     /// How large the next step is, if several threads do it sooner. The work is in what the moving bodies touch and what
     /// joints hold them, and little is in the bodies themselves. What sleeps does not count, however much it is.
     ///
-    /// Measured on a quiet computer with a team of four. It is faster from some 350 boxes in a heap on, from 100 limbs of
-    /// figures and from 2,000 balls that touch nothing.
+    /// Measured on a quiet computer with six fast cores: several threads are faster from some 350 boxes in a heap on, from
+    /// 100 limbs of figures and from 2,000 balls that touch nothing.
     fn large(&self) -> Option<usize> {
         const LEAST: usize = 80;
         const MUCH: usize = 2200;
@@ -240,8 +240,8 @@ impl Physics {
         self.most_extra = 0;
     }
 
-    /// Only for tests: take every step with these threads, whatever moves. `None` leaves the choice to `jobs` again. It is no
-    /// part of the state: a save or a clone does not have it. Without the feature `threads` it changes nothing.
+    /// Only for tests: take every step with these threads, whatever moves. `None` leaves the choice to `jobs` again. It is
+    /// no part of the state: a save or a clone does not have it. Without the feature `threads` it changes nothing.
     #[doc(hidden)]
     pub fn step_with(&mut self, team: Option<&Arc<Team>>) {
         self.work.team = team.cloned();
