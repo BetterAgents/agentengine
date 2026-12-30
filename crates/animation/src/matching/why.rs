@@ -133,7 +133,7 @@ impl Motions {
 }
 
 /// The matching state of the whole body, if it is in one, with the frame that says how quickly it plays and that of now.
-fn playing<'a>(machine: &'a Machine, animator: &Animator) -> Option<(&'a Matched, &'a Motions, [usize; 2])> {
+pub(super) fn playing<'a>(machine: &'a Machine, animator: &Animator) -> Option<(&'a Matched, &'a Motions, [usize; 2])> {
     let playing = animator.current()?;
     let matched = machine.states[machine.find(&playing.state)?].matching.as_ref()?;
     let cut = playing.cuts.last()?;

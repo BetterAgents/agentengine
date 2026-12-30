@@ -35,6 +35,8 @@ type TextFile = (String, String, String);
 type Given = Rc<RefCell<BTreeMap<String, u32>>>;
 
 struct Shelf {
+    /// For [`Library::lacks`].
+    lacks: RefCell<crate::hints::Lacks>,
     stock: Arc<Stock>,
     textures: RefCell<HashMap<String, Option<Texture>>>,
     means: RefCell<HashMap<String, Color>>,
@@ -475,6 +477,7 @@ impl Library {
             #[cfg(all(feature = "mods", feature = "physics"))]
             handed: RefCell::default(),
             own_models: RefCell::default(),
+            lacks: RefCell::default(),
         };
         Self(
             Rc::new(shelf),
@@ -559,6 +562,11 @@ impl Library {
     /// The names that [`notice_own`](Self::notice_own) has told of. None without mods.
     pub(crate) fn own_models(&self) -> Vec<String> {
         self.0.own_models.borrow().iter().cloned().collect()
+    }
+
+    /// What the hints know of figures with recordings.
+    pub(crate) fn lacks(&self) -> std::cell::RefMut<'_, crate::hints::Lacks> {
+        self.0.lacks.borrow_mut()
     }
 
     pub fn fault(&self, fault: Fault) {

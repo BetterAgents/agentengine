@@ -289,6 +289,56 @@ fn motion_tells_why_a_figure_plays_what_it_plays() {
     assert_eq!(play.hash(), other.hash());
 }
 
+fn warned(play: &Play<Street>) -> Vec<String> {
+    play.log().into_iter().filter(|line| line.contains("the recordings of")).collect()
+}
+
+#[test]
+fn a_figure_walks_from_recordings_and_runs_with_a_clip() {
+    let (folder, mut play) = street("game");
+    let graph = "[parameters]\nspeed = 0.0\n[states.move]\nmatch = 'steps'\n\
+                 [states.run]\nblend = 'speed'\npace = 'speed'\nclips = { run = 3.4 }\n\
+                 [[transitions]]\nfrom = 'move'\nto = 'run'\nwhen = 'speed > 2.2'\nfade = 0.2\n\
+                 [[transitions]]\nfrom = 'run'\nto = 'move'\nwhen = 'speed < 2'\nfade = 0.2\n";
+    std::fs::write(folder.path().join("assets/animations/going.toml"), graph).unwrap();
+    assert_eq!(play.host.reload(), vec![]);
+    for (walk, state) in [(1.4, "move"), (9., "run"), (1.4, "move"), (9., "run"), (0., "move")] {
+        play.send(Vec3::BACK * walk).step(120);
+        let animator = play.game().world.get::<Animator>(figure(&play)).unwrap();
+        assert_eq!((animator.current().unwrap().state.as_str(), animator.playing.len()), (state, 1), "at {walk} m/s");
+    }
+    // The clip goes so fast, and nobody asks the recordings.
+    assert_eq!(warned(&play), [""; 0]);
+    play.check().unwrap();
+}
+
+#[test]
+fn a_figure_hears_once_what_its_recordings_do_not_have() {
+    let (_folder, mut play) = street("game");
+    for walk in [1.3, 0., 3., 0.] {
+        play.send(Vec3::BACK * walk).step(150);
+    }
+    assert_eq!(warned(&play), [""; 0]);
+    // It passes 6 m/s for a moment, then goes on.
+    play.send(Vec3::BACK * 9.).step(20).send(Vec3::ZERO).step(100);
+    assert_eq!(warned(&play), [""; 0]);
+    play.send(Vec3::FORWARD * 9.).step(240);
+    let told = warned(&play);
+    assert!(
+        told.len() == 1
+            && told[0].contains("`hero`")
+            && told[0].contains("9.0 m/s forward, and the recordings of `steps` go up to 3.9 m/s"),
+        "{told:?}"
+    );
+    let (_folder, mut play) = street("game");
+    play.send(Vec3::BACK * 0.06).step(240);
+    let told = warned(&play);
+    assert!(
+        told.len() == 1 && told[0].contains("0.06 m/s") && told[0].contains("set off from 0.10 m/s on"),
+        "{told:?}"
+    );
+}
+
 #[test]
 fn a_game_without_recordings_has_no_wishes() {
     let library = crate::library::Library::new(Path::new("no such folder").into());

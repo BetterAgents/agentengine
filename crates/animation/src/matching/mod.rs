@@ -1,6 +1,7 @@
 //! States that choose frames of a set of movements.
 pub mod cook;
 mod cuts;
+mod lack;
 mod search;
 mod speeds;
 mod why;
@@ -9,6 +10,7 @@ mod why;
 mod tests;
 
 pub(crate) use cuts::{base, first, left, step};
+pub use lack::Lack;
 pub use why::{Choice, Verdict, Why};
 pub(crate) use why::{leads, overlay, planted};
 
@@ -17,7 +19,7 @@ use agentengine_assets::Model;
 use agentengine_core::table::Problems;
 use agentengine_core::{Fault, Result, Vec3};
 use agentengine_reflect::{Reflect, closest};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 /// What moves the figure over the ground in a matching state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
@@ -88,6 +90,10 @@ pub(crate) struct Matched {
     pub motions: Option<Arc<Motions>>,
     /// Only where the game leads.
     speeds: Option<speeds::Speeds>,
+    /// Forward, back, left and right in metres per second: what a recording keeps up for a second, and from which wish on
+    /// a figure that stands sets off. The second takes long and is only for who asks for less.
+    fastest: [f64; 4],
+    slowest: OnceLock<[Option<f32>; 4]>,
     clips: Vec<cuts::Sequence>,
     problem: String,
     speed: f64,
@@ -138,6 +144,8 @@ pub(crate) fn compile(library: &Library, name: &str, state: &State, rig: &Rig, p
     Matched {
         lead: state.lead,
         speeds: playable.filter(|_| state.lead == Lead::Game).map(speeds::Speeds::of),
+        fastest: playable.map_or([0.; 4], Motions::fastest),
+        slowest: OnceLock::new(),
         motions,
         clips,
         problem,
