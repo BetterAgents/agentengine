@@ -203,7 +203,7 @@ pub enum Mouse {
     Captured,
 }
 
-/// Which files and actions a game allows mods to supply.
+/// What a game allows mods to supply.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Mods {
     /// The game's version for `needs` in mod.toml. Set this to `env!("CARGO_PKG_VERSION")` in the game.
@@ -211,20 +211,20 @@ pub struct Mods {
     pub version: &'static str,
     /// Load files from enabled mods.
     pub files: bool,
-    /// Let enabled mods run code.
+    /// Has no effect: the engine does not run the code of mods.
     pub code: bool,
-    /// State paths they can read.
+    /// Has no effect: the engine does not run the code of mods.
     pub reads: &'static [&'static str],
-    /// Commands they can send.
+    /// Has no effect: the engine does not run the code of mods.
     pub sends: &'static [&'static str],
-    /// Actions they can request, such as `play` or `spawn:lamp`.
+    /// Has no effect: the engine does not run the code of mods.
     pub does: &'static [&'static str],
-    /// Names of questions they can answer in [`Step::ask`].
+    /// Has no effect: the engine does not run the code of mods.
     pub answers: &'static [&'static str],
 }
 
 impl Mods {
-    /// No files, code or permissions.
+    /// Nothing.
     pub fn off() -> Self {
         Self::default()
     }
@@ -892,7 +892,7 @@ impl<'a> Step<'a, ()> {
 }
 
 impl<C> Step<'_, C> {
-    /// Ask enabled mods a question. Without an answer the original value comes back unchanged.
+    /// Gives back `asked`, because the engine does not run the code of mods.
     #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
     pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
         #[cfg(feature = "mods")]
