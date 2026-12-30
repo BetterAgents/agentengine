@@ -16,7 +16,8 @@ the figure and its wished path best, plays on from there and looks again. Nobody
    the ordinary graph (136 against 57 mm per tick³).
 5. **Cut the pose with spread arms at both ends.** Many recordings begin and end with it to measure the body, and a
    figure can come to rest in it. Look at the first and the last seconds of each file, and use `cut`.
-6. **Five minutes of recordings serve 200 figures** in less than 1 ms, see [the table](#how-many-figures).
+6. **Five minutes of recordings serve 100 figures** in less than 1 ms, also round corners, see
+   [the table](#how-many-figures).
 
 ## What to write
 
@@ -120,13 +121,18 @@ It was measured on one core of an Apple M5 Pro, with parts of six sets. What is 
 | recordings | frames | 100 figures, middle | 95 of 100 ticks | figures below 1 ms |
 |---|---|---|---|---|
 | 1 to 2 minutes | 2,000 to 4,000 | 0.12 to 0.21 ms | 0.17 to 0.27 ms | 400 |
-| 4 to 5 minutes | 7,200 to 8,800 | 0.12 to 0.35 ms | 0.22 to 0.50 ms | 200 to 400 |
-| 8 to 10 minutes | 14,500 to 17,700 | 0.19 to 0.60 ms | 0.33 to 0.87 ms | 100 to 300 |
-| 15 to 17 minutes | 26,800 to 30,700 | 0.39 to 0.72 ms | 0.61 to 1.04 ms | 90 to 170 |
-| 21 to 32 minutes | 38,700 to 57,800 | 0.55 to 0.90 ms | 0.89 to 1.30 ms | 70 to 110 |
+| 4 to 5 minutes | 7,200 to 9,200 | 0.12 to 0.36 ms | 0.22 to 0.50 ms | 200 to 400 |
+| the same, a corner every 5 m | 7,500 to 9,200 | 0.48 to 0.71 ms | 0.63 to 0.92 ms | 100 |
+| 8 to 10 minutes | 14,500 to 17,700 | 0.19 to 0.60 ms | 0.33 to 0.88 ms | 100 to 300 |
+| 16 to 17 minutes | 28,900 to 30,700 | 0.39 to 0.72 ms | 0.61 to 1.05 ms | 90 to 170 |
+| 24 to 32 minutes | 43,300 to 57,800 | 0.55 to 0.90 ms | 0.88 to 1.28 ms | 70 to 110 |
 
-`agentengine motions` prints the upper end for your set, worked out from its frames and not measured. Single ticks can
-take longer: up to 0.7 ms with 5 minutes, and 1.7 ms with 32.
+The row with corners is for bodies that follow a way with `lead = "game"` and turn by 90 degrees at each corner. They
+look more often there, and a path with a corner takes longer to compare: with a corner every 2 m 100 of them take 1.0 to
+1.6 ms, and 1.3 to 1.9 ms in 95 of 100 ticks. With `lead = "clip"` it is at most 0.2 ms.
+
+`agentengine motions` prints the upper end for your set, worked out from its frames for figures without corners.
+Single ticks can take longer: up to 0.7 ms with 5 minutes, 1.2 ms with corners, and 1.7 ms with 32 minutes.
 
 ## Limits
 
@@ -139,7 +145,7 @@ take longer: up to 0.7 ms with 5 minutes, and 1.7 ms with 32.
   side. After steps to the side a foot can also hang up to 6 cm high for moments.
 - **A foot skids a little while its heel lands.** Only a foot that lies flat is held. In the tenth of a second before
   that it goes on by 0.5 to 2 cm at 1 to 1.4 m/s and by 1 to 3 cm at 1.8 m/s. Up to 1 cm of it is the round heel that
-  rolls. At a slow walk at an angle the toes of the other foot swing close above the ground, which can look like sliding.
+  rolls. At a slow walk at an angle the toes of the other foot swing close above the ground, as if they slid.
 - **A small correction can wait up to a second**, if it is below a tenth of the step, about 6 degrees. With
   `lead = "clip"` it stays for good if the set has no gentle bend: one figure walked 10 degrees beside its way until
   the end. Record long curves, or use `lead = "game"`, where a figure follows its line exactly.
