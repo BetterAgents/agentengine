@@ -148,6 +148,8 @@ fn share(team: Option<Arc<Team>>, is_large: bool, step: impl FnOnce() + Send) {
         None => jobs::alone(step),
     }
 }
+/// Rapier is another one here: it puts what has changed into its tree in another order. Everything has moved the same way
+/// in all scenes that were tried, but the bytes of the state can differ from those of the build above.
 #[cfg(not(feature = "threads"))]
 fn share(_: Option<Arc<Team>>, _: bool, step: impl FnOnce()) {
     step();
@@ -614,7 +616,9 @@ fn many_bodies_may_go_between_two_large_steps() {
             hashes.push(state_hash(&physics));
             let (stay, go): (Vec<_>, Vec<_>) =
                 balls.into_iter().enumerate().partition(|(i, _)| each > 0 && i % each == 1);
-            go.into_iter().for_each(|(_, ball)| drop(world.despawn(ball)));
+            for (_, ball) in go {
+                world.despawn(ball);
+            }
             balls = stay.into_iter().map(|(_, ball)| ball).collect();
             // As the next step does before it looks how large it is. Rapier takes them out of its list at once.
             physics.sync(&mut world);

@@ -1,6 +1,9 @@
-//! Threads change no bit and never wait for each other for good. With the feature `threads`, which is on unless a
-//! build leaves it out, each scene is stepped with several numbers of threads. Without it a scene is stepped on one
-//! thread and has to end in the same pinned state.
+//! The number of threads changes no bit, and threads never wait for each other for good. With the feature `threads`,
+//! which is on unless a build leaves it out, each scene is stepped with several numbers of threads.
+//!
+//! **A build without `threads` moves everything the same way in the pinned scenes and in all others that were tried, but
+//! the bytes of its [`Physics`](agentengine_physics::Physics) can differ.** Rapier then puts bodies that have changed
+//! into its tree in another order. So a hash of the whole state is only good for one of the two builds.
 #![cfg(any(feature = "space", feature = "flat"))]
 use agentengine_core::jobs::Team;
 use agentengine_reflect::state_hash;
@@ -29,7 +32,7 @@ fn same_with_any_number_of_threads(scene: fn(Threads) -> u64, pinned: u64) {
         one == pinned,
         "all {} runs of this build agree on {one:#x}, but {pinned:#x} is pinned. If a change of the physics is meant \
          to change results, pin the new hash and run this test also with `--no-default-features --features \
-         space,flat`. If not, the two builds differ",
+         space,flat`. If not, bodies move in another way in one of the two builds",
         hashes.len()
     );
 }
@@ -98,6 +101,8 @@ fn any_number_of_threads_gives_the_same_in_the_plane() {
 #[cfg(feature = "space")]
 #[path = "threads/figures.rs"]
 mod figures;
+#[path = "threads/random.rs"]
+mod random;
 #[cfg(all(feature = "space", feature = "threads"))]
 #[path = "threads/together.rs"]
 mod together;
