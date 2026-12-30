@@ -124,12 +124,14 @@ fn glass_that_moves_away_takes_its_past_with_it() -> Result<()> {
     s.scene[id].transform.origin.z = -3.;
     s.present()?;
     s.present()?;
-    check(s.pixel(CENTER)?, [0.; 2], 0.4);
+    check(s.pixel(CENTER)?, [0.; 2], 0.2);
     s.scene[id].transform.origin.x += 2.;
     s.present()?;
     // The wall was never hidden, but the last picture shows it through the pane.
     check(s.pixel(CENTER)?, [0.; 2], 1.);
     check(s.pixel([60, 50])?, [0.; 2], 0.);
+    // Where it has come to, the last picture shows the wall without it.
+    check(s.pixel([120, 50])?, [0.; 2], 1.);
     s.present()?;
     check(s.pixel(CENTER)?, [0.; 2], 0.);
     Ok(())
@@ -137,17 +139,31 @@ fn glass_that_moves_away_takes_its_past_with_it() -> Result<()> {
 
 #[test]
 fn alpha_controls_rejection_even_while_the_camera_moves() -> Result<()> {
-    let mut stage = Stage::new(4)?;
-    stage.slab(0., -8., 7.)?;
-    let glass = Material::new(Glass { albedo: Color::new(0.6, 0.8, 1., 0.3), unshaded: true, ..Default::default() });
-    let id = stage.scene.add(Node::from(cuboid(Vec3::new(2., 2., 0.2))?).material(glass));
-    stage.scene[id].transform.origin.z = -3.;
-    stage.present()?;
-    stage.scene[id].transform.origin.x += 0.5;
-    stage.view.camera.origin = [0.1, 0.2, 0.];
-    stage.present()?;
-    check(stage.pixel(CENTER)?, [8., 4.], 0.3);
-    check(stage.pixel([120, 50])?, [-2., 4.], 0.);
+    for samples in [1, 4] {
+        // Clear glass keeps the motion of the wall behind it. What hides more than half brings its own.
+        for (panes, opacity, expected, reactive) in
+            [(1, 0.25, [-2., 4.], 0.125), (4, 0.25, [-2., 4.], 1.), (1, 0.7, [8., 4.], 0.7), (2, 0.7, [8., 4.], 0.7)]
+        {
+            let mut stage = Stage::new(samples)?;
+            stage.slab(0., -8., 7.)?;
+            let albedo = Color::new(0.6, 0.8, 1., opacity);
+            let glass = Material::new(Glass { albedo, unshaded: true, ..Default::default() });
+            let mut all = vec![];
+            for i in 0..panes {
+                let id = stage.scene.add(Node::from(cuboid(Vec3::new(2., 2., 0.2))?).material(glass.clone()));
+                stage.scene[id].transform.origin.z = -3. + i as f32 * 0.5;
+                all.push(id);
+            }
+            stage.present()?;
+            for id in all {
+                stage.scene[id].transform.origin.x += 0.5;
+            }
+            stage.view.camera.origin = [0.1, 0.2, 0.];
+            stage.present()?;
+            check(stage.pixel(CENTER)?, expected, reactive);
+            check(stage.pixel([120, 50])?, [-2., 4.], 0.);
+        }
+    }
     Ok(())
 }
 

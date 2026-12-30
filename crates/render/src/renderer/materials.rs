@@ -1334,12 +1334,20 @@ impl Materials {
                             operation: BlendOperation::Max,
                         };
                         let paints = s.paints();
+                        // Glass that lets most through has an alpha of zero here. It keeps the motion behind it.
+                        let over = BlendComponent {
+                            src_factor: BlendFactor::One,
+                            dst_factor: BlendFactor::OneMinusSrcAlpha,
+                            operation: BlendOperation::Add,
+                        };
+                        let part = if paints { most } else { over };
                         let motion = Recipe {
                             layout: Fixed { raw, groups: Arc::default() },
                             buffers: 3,
                             pixel: "fs",
                             fragment: &[HALF],
-                            blend: paints.then_some(BlendState { color: most, alpha: most }),
+                            blend: (paints || s.blend != Blend::None)
+                                .then_some(BlendState { color: part, alpha: part }),
                             writes: if paints { ColorWrites::BLUE } else { ColorWrites::ALL },
                             depth: Some(depth),
                             ..color.clone()
@@ -1530,7 +1538,7 @@ impl Materials {
                     paired.module = Arc::new(
                         super::motion::shader::motion(
                             &kind.text,
-                            kind.state.blend != Blend::None,
+                            kind.state.blend,
                             kind.state.reads_scene,
                             kind.state.paints(),
                         )

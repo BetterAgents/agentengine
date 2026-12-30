@@ -117,7 +117,8 @@ struct Camera {
     compare: u32,
     light: u32,
     parallel: u32,
-    pad: [u32; 2],
+    veils: u32,
+    pad: u32,
 }
 
 fn buffer(gpu: &Gpu, label: &str, size: u64, usage: BufferUsages) -> Buffer {
@@ -283,7 +284,9 @@ impl ScenePass {
             compare: u32::from(sample.is_none() && !inputs.reset),
             light: u32::from(light),
             parallel: u32::from(view.parallel),
-            pad: [0; 2],
+            // The first picture has no surfaces, so it does not know what blended in.
+            veils: u32::from(inputs.index > 1),
+            pad: 0,
         };
         gpu.queue.write_buffer(&motion.frame, 0, bytemuck::bytes_of(&old));
         gpu.queue.write_buffer(&motion.camera, 0, bytemuck::bytes_of(&params));
