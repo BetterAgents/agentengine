@@ -1,6 +1,6 @@
 //! `contact.wgsl`: a shader of half the size that covers the picture and reads only the depth of the scene.
 use agentengine_core::{Aabb, Color, Result, Transform3D, Vec2, Vec3};
-use agentengine_gpu::{Gpu, Graph};
+use agentengine_gpu::{Gpu, Graph, wgpu};
 use agentengine_render::{
     library::{Glass, Grade, GradientSky, Standard, cuboid, plane},
     *,
@@ -110,6 +110,76 @@ fn it_is_as_dark_as_in_place_at_any_size() -> Result<()> {
         let mean = |p: &[u8]| p.iter().map(|v| f64::from(*v)).sum::<f64>() / p.len() as f64;
         let off = (mean(&picture) - mean(&exact)).abs();
         assert!(off < if size[0] > 100 { 0.3 } else { 4. }, "{size:?}: off by {off}");
+    }
+    Ok(())
+}
+
+/// The mean of how far two pictures are apart.
+fn apart(a: &[u8], b: &[u8]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| f64::from(a.abs_diff(*b))).sum::<f64>() / a.len() as f64
+}
+
+/// The depths of a parallel camera all lie close to one, where 16 bits are too few to tell a block from the floor. The
+/// floor goes on past the upper edge, where looks outside of the picture must not make a wider rim than in place.
+#[test]
+fn a_parallel_camera_keeps_it_on_the_surface_it_belongs_to() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut eyes = Eyes { graph: Graph::new(&gpu, 0)?, gpu };
+    let scene = blocks()?;
+    for back in [0., 300.] {
+        for samples in [1, 4] {
+            let mut view = view(Projection::Orthographic { height: 4. }, Range::Display);
+            view.environment.fog = None;
+            let behind = view.camera.axes[2];
+            (0..3).for_each(|i| view.camera.origin[i] += back * behind[i]);
+            let quality = Quality { size: [320, 180], samples, shadow_size: 64, ..Default::default() };
+            let (picture, _) = eyes.draw(&scene, &view, quality, None)?;
+            let (without, _) = eyes.draw(&scene, &view, quality, Some("contact"))?;
+            let (exact, _) = eyes.draw(&scene, &view, Quality { exact: true, ..quality }, None)?;
+            let (off, all) = (apart(&picture, &exact), apart(&without, &exact));
+            assert!(off < 0.45 * all, "{back} m back, {samples}: off by {off} of {all}");
+        }
+    }
+    Ok(())
+}
+
+/// As with `sky.render_height`: the scene is drawn smaller than the window and enlarged.
+#[test]
+fn it_stays_in_place_in_an_enlarged_picture() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let scene = blocks()?;
+    let view = view(Projection::Perspective { fov_y: 50. }, Range::Display);
+    let [width, height] = [320, 180];
+    let window = agentengine_gpu::texture(
+        &gpu.device,
+        "window",
+        wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        wgpu::TextureFormat::Rgba8Unorm,
+        1,
+        wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+    );
+    let mut draw = |size, exact, samples, skip: Option<&str>| -> Result<Vec<u8>> {
+        let quality = Quality { size, samples, exact, shadow_size: 64, ..Default::default() };
+        let mut renderer = Renderer::new(&gpu, std::env::temp_dir(), quality)?;
+        renderer.skip = skip.map(str::to_owned);
+        renderer.load(&gpu, &scene, &view)?;
+        renderer.prepare_enlargement(&gpu)?;
+        renderer.finish_loading();
+        graph.begin(&gpu);
+        renderer.record(&gpu, &mut graph, &scene, &view)?;
+        renderer.enlarge(&gpu, &mut graph, &window.create_view(&Default::default()))?;
+        Renderer::submit(&gpu, &mut graph)?.wait(&gpu)?;
+        gpu.arrived(gpu.bring(&window)?)
+    };
+    // Two thirds, and an odd size.
+    for size in [[213, 120], [161, 91]] {
+        for samples in [1, 4] {
+            let picture = draw(size, false, samples, None)?;
+            let (exact, without) = (draw(size, true, samples, None)?, draw(size, false, samples, Some("contact"))?);
+            let (off, all) = (apart(&picture, &exact), apart(&without, &exact));
+            assert!(off < 0.65 * all, "{size:?}, {samples}: off by {off} of {all}");
+        }
     }
     Ok(())
 }

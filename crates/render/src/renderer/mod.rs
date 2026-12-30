@@ -348,6 +348,8 @@ struct ScenePass {
     sparse_depth: TextureView,
     sparse_from: BindGroup,
     sparse_group: BindGroup,
+    /// For the second step at half size of a shader that reads the depth.
+    mean_group: BindGroup,
     /// After the second step at half size, and the same for [`ScenePass::paint`].
     between_group: BindGroup,
     paint_group: BindGroup,
@@ -720,6 +722,7 @@ impl ScenePass {
         let between_group = bind("between", &layouts.scene, &[View(&early[0]), View(&behind_depth)]);
         // With one sample a shader can read the depth itself, but not where it is a target.
         let solid_depth = if samples == 1 { &depth } else { &behind_depth };
+        let mean_group = bind("half mean", &layouts.scene, &[View(&half), View(solid_depth)]);
         let paint_group = bind("paint", &layouts.scene, &[View(&early[0]), View(solid_depth)]);
         let sparse_from = device.create_bind_group(&BindGroupDescriptor {
             label: Some("sparse depth"),
@@ -826,6 +829,7 @@ impl ScenePass {
             sparse_from,
             sparse_group,
             between_group,
+            mean_group,
             paint_group,
             halves: None,
             early,
@@ -1491,7 +1495,8 @@ impl ScenePass {
                 self.shared(&mut pass);
                 pass.set_bind_group(0, &self.frame_groups[4], &[]);
                 self.material(&mut pass, call);
-                pass.set_bind_group(3, &self.half_group, &[]);
+                // `behind_depth` has not been filled if nobody else needs it.
+                pass.set_bind_group(3, if depths { &self.mean_group } else { &self.half_group }, &[]);
                 pass.set_pipeline(pipeline);
                 self.world.bind(&mut pass, call.page);
                 self.issue(&mut pass, call);

@@ -42,11 +42,9 @@ fn place(pixel: vec2i) -> vec3f {
 // The same for one that is far from the pixel it is for. `fs_half` has the depth of every fourth pixel in place of the
 // color of the scene: what all the pixels around here look at lies close together in memory there, and not in `place`.
 fn far_place(pixel: vec2i) -> vec3f {
-    let last = vec2i(frame.viewport) - 1;
-    let held = clamp(pixel, vec2i(0), last);
-    let depth = textureLoad(scene_color_texture, held >> vec2u(2u), 0).r;
-    // The one of the sixteen that it has. Outside of the picture its border goes on, as in `place`.
-    let shown = pixel - held + min((held & vec2i(-4)) + 2, last);
+    let depth = textureLoad(scene_color_texture, pixel >> vec2u(2u), 0).r;
+    // The one of the sixteen that it has.
+    let shown = min((pixel & vec2i(-4)) + 2, vec2i(frame.viewport) - 1);
     return view_position(vec4f((vec2f(shown) + 0.5) / (frame.viewport * frame.pixel), max(depth, 1e-7), 1.0));
 }
 
@@ -72,6 +70,39 @@ fn metres(depth: f32) -> f32 {
     return (c[3].w * c[2].z - c[3].z * c[2].w) / (low * low);
 }
 
+// The picture of half the size has 16 bits for a number. With perspective, depth is small where it is far, and they are
+// enough. A parallel camera has depths that all lie close to one, where a step of these bits can be metres long. So it
+// keeps how many metres a point is before what the middle of the picture shows, and nothing at all is far behind.
+const NOTHING = 6e4;
+fn is_parallel() -> bool {
+    return frame.clip[2].w == 0.0;
+}
+fn middle_depth() -> f32 {
+    let depth = depth_at(vec2i(frame.viewport) / 2);
+    return select(1.0, depth, depth > 0.0);
+}
+fn kept(depth: f32) -> f32 {
+    if is_parallel() {
+        return clamp((depth - middle_depth()) * metres(depth), -5e4, 5e4);
+    }
+    return depth;
+}
+fn depth_of(kept: f32) -> f32 {
+    if is_parallel() {
+        return kept / metres(1.0) + middle_depth();
+    }
+    return kept;
+}
+// What another small pixel would have kept so many pixels away, on its plane.
+fn plane_at(seen: vec4f, away: vec2f, parallel: bool) -> f32 {
+    let slope = dot(away, seen.zw);
+    return select(seen.y * (1.0 + slope), seen.y + slope, parallel);
+}
+// One over the distance from which on two planes are not the same, in what is kept.
+fn sharpness(depth: f32, reach: f32) -> f32 {
+    return select(metres(depth), 1.0, is_parallel()) / (0.15 * reach);
+}
+
 // What faces the eye at a point.
 fn normal_at(pixel: vec2i, center: vec3f) -> vec3f {
     let x = edge(center, place(pixel - vec2i(1, 0)), place(pixel + vec2i(1, 0)));
@@ -82,7 +113,7 @@ fn normal_at(pixel: vec2i, center: vec3f) -> vec3f {
 // Outside of the picture the depth of its border would float above the ground. Pictures without a tone have always
 // had the dark rim that comes of it, and stay as they are.
 fn is_outside(pixel: vec2i) -> bool {
-    return SCENE_LIGHT && (any(pixel < vec2i(0)) || any(pixel >= vec2i(frame.viewport)));
+    return any(pixel < vec2i(0)) || any(pixel >= vec2i(frame.viewport));
 }
 
 // How much light a point takes away that lies this way.
@@ -125,11 +156,13 @@ fn part_of_points(pixel: vec2i, center: vec3f, normal: vec3f, first: i32) -> f32
         let away = far_away.x * part;
         let there = pixel + vec2i(floor(way * away + 0.5));
         way = vec2f(way.x * TURN.x - way.y * TURN.y, way.x * TURN.y + way.y * TURN.x);
-        if is_outside(there) {
+        let outside = is_outside(there);
+        if SCENE_LIGHT && outside {
             continue;
         }
         var point: vec3f;
-        if away < FAR {
+        // One of every four would lie further in than the border, and so too near.
+        if away < FAR || outside {
             point = place(there);
         } else {
             point = far_place(there);
@@ -147,7 +180,7 @@ fn fs_half(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let pixel = small * 2 + 1;
     let depth = depth_at(pixel);
     if depth <= 0.0 {
-        return vec4f(0.0);
+        return vec4f(0.0, select(0.0, NOTHING, is_parallel()), 0.0, 0.0);
     }
     let left = depth - depth_at(pixel - vec2i(1, 0));
     let right = depth_at(pixel + vec2i(1, 0)) - depth;
@@ -162,8 +195,9 @@ fn fs_half(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let fine = (small.x & 3) + (small.y & 3) * 4;
     let coarse = ((small.x >> 2u) & 1) + ((small.y >> 2u) & 1) * 2;
     let dark = part_of_points(pixel, center, normalize(cross(x, y)), fine * 4 + coarse);
-    // Relative, because the numbers of the target are small.
-    return vec4f(dark, depth, across / depth, down / depth);
+    // With perspective relative to the depth, because the numbers of the target are small.
+    let slope = vec2f(across, down) * select(1.0 / depth, metres(depth), is_parallel());
+    return vec4f(dark, kept(depth), slope);
 }
 
 // The mean of eight by eight of them, which have all the points together, but only of those on the plane of this one. It
@@ -172,25 +206,27 @@ fn fs_half(@builtin(position) at: vec4f) -> @location(0) vec4f {
 fn fs_between(@builtin(position) at: vec4f) -> @location(0) vec4f {
     let small = vec2i(at.xy);
     let own = textureLoad(scene_color_texture, small, 0);
-    if own.y <= 0.0 {
-        return vec4f(0.0);
+    if own.y <= 0.0 && !is_parallel() || own.y >= NOTHING {
+        return own;
     }
     let pixel = small * 2 + 1;
-    let center = view_position(vec4f(at.xy, own.y, 1.0));
+    let depth = depth_of(own.y);
+    let center = view_position(vec4f(at.xy, depth, 1.0));
     let reach = reach_at(center);
-    let sharp = metres(own.y) / (0.15 * reach.y);
+    let sharp = sharpness(depth, reach.y);
     // Between four of the small pixels, so that each sample is the mean of all four. Where it looks around only a
     // little there are points enough, and the mean of four by four keeps it sharp.
     let size = vec2f(textureDimensions(scene_color_texture));
     let middle = vec2f(small) + 1.0;
     let step = clamp(reach.x / 40.0, 1.0, 2.0);
+    let parallel = is_parallel();
     var sum = 0.0;
     var weights = 0.0;
     for (var i = 0; i < 16; i++) {
         let other = clamp(middle + (vec2f(vec2i(i & 3, i >> 2u)) - 1.5) * step, vec2f(0.5), size - 0.5);
         let seen = textureSampleLevel(scene_color_texture, linear_clamp, other / size, 0.0);
         // Where this pixel would be on the plane of the other.
-        let there = seen.y * (1.0 + dot(vec2f(pixel) - other * 2.0, seen.zw));
+        let there = plane_at(seen, vec2f(pixel) - other * 2.0, parallel);
         let apart = (there - own.y) * sharp;
         let weight = 1.0 / (0.01 + apart * apart * apart * apart);
         sum += seen.x * weight;
@@ -207,19 +243,21 @@ fn fs_over(@builtin(position) at: vec4f) -> @location(0) vec4f {
         discard;
     }
     let center = place(pixel);
-    let sharp = metres(depth) / (0.15 * reach_at(center).y);
+    let own = kept(depth);
+    let sharp = sharpness(depth, reach_at(center).y);
     // The four corners around it, by how near they are and how well their planes fit.
     let last = vec2i(textureDimensions(scene_color_texture)) - 1;
     let first = (pixel - 2) >> vec2u(1u);
     let part = 0.25 + 0.5 * vec2f(pixel & vec2i(1));
+    let parallel = is_parallel();
     var sum = 0.0;
     var weights = 0.0;
     for (var i = 0; i < 4; i++) {
         let side = vec2i(i & 1, i >> 1u);
         let other = first + side;
         let seen = textureLoad(scene_color_texture, clamp(other, vec2i(0), last), 0);
-        let there = seen.y * (1.0 + dot(vec2f(pixel - other * 2 - 1), seen.zw));
-        let apart = (there - depth) * sharp;
+        let there = plane_at(seen, vec2f(pixel - other * 2 - 1), parallel);
+        let apart = (there - own) * sharp;
         let near = mix(1.0 - part, part, vec2f(side));
         let weight = near.x * near.y / (0.01 + apart * apart * apart * apart);
         sum += seen.x * weight;
@@ -245,7 +283,7 @@ fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
         let angle = n * 2.39996323 + turned;
         let part = (n + 0.5) / 128.0;
         let there = pixel + vec2i(floor(vec2f(cos(angle), sin(angle)) * far_away.x * part + 0.5));
-        if !is_outside(there) {
+        if !(SCENE_LIGHT && is_outside(there)) {
             sum += taken(place(there) - center, normal, far_away.y) * part;
         }
     }
