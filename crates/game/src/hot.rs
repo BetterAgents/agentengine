@@ -383,8 +383,8 @@ mod tests {
         let text = answer.as_str().unwrap();
         let first = text.lines().skip_while(|line| !line.starts_with("its own work")).nth(1).unwrap();
         assert!(first.contains("hot::tests::the_hot_one"), "{text}");
-        // `atos` has no lines of a program that was built with `--profile measure`.
-        assert!(first.contains("src/hot.rs:") || !cfg!(debug_assertions), "{text}");
+        // `atos` knows no lines of a program without line tables, such as one with `--profile measure`.
+        assert!(first.contains("src/hot.rs:") || !text.contains(".rs:"), "{text}");
         assert!(first.trim().split('.').next().unwrap().parse::<u32>().unwrap() > 80, "{text}");
         assert!(text.lines().count() <= 40, "{text}");
         assert_eq!(host.session.tick.0, 0, "it goes on as before");

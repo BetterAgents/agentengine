@@ -34,8 +34,18 @@ Run only the tests of the module or crate you changed. For example, use
 
 Define `turn() { cargo run -q -p agentengine-cli -- turn "$@"; }` or use an installed `agentengine turn`.
 A [turn](crates/turns) shares the processors with others. Use `--long` for what takes minutes. Short turns
-wait only for a quiet measurement. Run a waiting command in the background. Do not write loops that wait.
-`agentengine worktree NAME` reuses what is already built here.
+wait only for a quiet measurement. `agentengine worktree NAME` reuses what is already built here.
+
+Run what takes more than a minute in the background, all steps in one command. Then do other work or end your turn:
+your tool wakes you when it ends. Do not sleep, poll its log or write a loop that waits.
+
+Do not set `CARGO_INCREMENTAL=0` or other profile variables for a build on this computer. After an edit the tests of
+`game` are then built in 40 seconds in place of 6, to save 2.5 GB, and everything is built once more beside the first.
+To save disk, clean finished worktrees with `agentengine worktree --clean NAME`.
+Use only two sets of features, the default and `--features mods,voice,p2p`. Each other one is a build of its own.
+
+Before a push run `turn -- cargo clippy -p CRATE --all-targets -- -D warnings` for the crates you changed. It takes
+seconds, and a round on GitHub takes minutes.
 
 ## Benchmarks
 
