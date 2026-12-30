@@ -16,7 +16,7 @@ message! {
     #[derive(Clone,Reflect,Component)]
     struct Weight{kg:f32}
 }
-/// More than one packet of samples.
+// More than one packet of samples.
 message! {
     #[derive(Clone,Reflect,Component)]
     struct Bulk{words:[u32;300]}
