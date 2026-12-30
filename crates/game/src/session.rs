@@ -4,7 +4,7 @@ use crate::base::{Base, shown};
 #[cfg(not(feature = "packaged"))]
 use crate::controls::Heard;
 use crate::controls::{Bindings, Controls};
-use crate::crash::{UNFINISHED, guard};
+use crate::crash::{self, UNFINISHED, guard};
 use crate::effects::Trail;
 use crate::figures;
 use crate::files::Files;
@@ -890,6 +890,7 @@ impl Session<dyn AnyGame> {
     /// Begin the recording that runs all the time, with a hash after so many ticks.
     fn record_always(&mut self, every: u32) {
         self.black_box = Some(self.state.recorder(self.seed, self.tick, every));
+        crash::report_to(&self.root.join(crash::FOLDER), self.base().kind.name);
         #[cfg(feature = "mods")]
         if let Some(log) = self.state.mods_log() {
             log.begin(self.tick);
@@ -967,6 +968,7 @@ impl Session<dyn AnyGame> {
         let mut commands = supplied.unwrap_or_else(|| self.queue.take());
         let began = Instant::now();
         let result = if self.loud {
+            crash::listen();
             self.compute(tick, &mut commands, sample);
             Ok(())
         } else {
@@ -2184,7 +2186,7 @@ impl Session<dyn AnyGame> {
 
     /// Write the recording and the state before its last tick.
     fn leave(&self, replay: &Replay, tick: Tick, fault: &Fault) -> Result<(String, Option<String>)> {
-        let folder = self.root.join(".x/crash");
+        let folder = self.root.join(crash::FOLDER);
         std::fs::create_dir_all(&folder)?;
         let name = format!("{}-{}-tick{}", self.base().kind.name, std::process::id(), tick.0);
         let file = folder.join(format!("{name}.replay"));

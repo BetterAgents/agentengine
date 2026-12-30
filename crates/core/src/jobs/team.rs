@@ -15,6 +15,7 @@ use super::{
 };
 use rayon::{ThreadPool, ThreadPoolBuilder, current_thread_index};
 use std::{
+    backtrace::Backtrace,
     cell::{Cell, OnceCell},
     panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::{
@@ -47,6 +48,27 @@ pub(super) fn slot() -> Option<Slot> {
     CALLER.with(|caller| caller.get()?.slot.lock().unwrap_or_else(PoisonError::into_inner).clone())
 }
 
+/// Whether the work that this thread panics in can never end, so that a panic hook has to end the program. Ask only in a
+/// panic, because it looks at the whole stack.
+///
+/// The threads that share a stage of Rapier's solver wait for each other in a loop. When one of them panics, the others
+/// wait for its part for good, and with them the caller of [`together`]. A panic anywhere else in a step comes back,
+/// and so does one in the solver on a thread that is in no [`Team`], where no other has a part. **Without a panic hook
+/// that asks this, a program hangs after a panic in the solver.** The hook of `agentengine-game` does.
+pub fn never_returns() -> bool {
+    CALLER.with(|caller| caller.get().is_some()) && is_stuck(&Backtrace::force_capture().to_string())
+}
+
+/// Rapier says nowhere that the solver runs, so the names on the stack have to tell. The solver may have found so little
+/// to do that one thread did it all. Then the panic would come back, but nothing shows it.
+fn is_stuck(stack: &str) -> bool {
+    // A thread that waits for others in Rayon does other work meanwhile. What it waits in stands below that work.
+    let work = stack.split("::wait_until").next().unwrap_or_default();
+    // Every thread of a team stands in Rayon. If that has no name here, the program has lost its names: it was stripped,
+    // or on Windows its `.pdb` is not beside it. It is better to end after any panic then than to hang after some.
+    work.contains("staged_island_solver") || !stack.contains("rayon_core")
+}
+
 static TEAM: OnceLock<Team> = OnceLock::new();
 fn team() -> &'static Team {
     TEAM.get_or_init(|| Team::new(cores::team()))
@@ -54,7 +76,8 @@ fn team() -> &'static Team {
 
 /// Run `work` on the threads of the program for large steps, or [`alone`] when somebody else has them. Whatever it
 /// does with Rayon is shared out between them. They start with the first call: as many as there are fast cores, at
-/// most 8 and at most `RAYON_NUM_THREADS`. A panic comes back to the caller, and the next call gets the threads again.
+/// most 8 and at most `RAYON_NUM_THREADS`. A panic comes back to the caller, and the next call gets the threads again. Only
+/// one in Rapier's solver does not, see [`never_returns`].
 pub fn together<R: Send>(work: impl FnOnce() -> R + Send) -> R {
     if BY_ONE.get() { alone(work) } else { team().together(work) }
 }
@@ -309,6 +332,52 @@ mod tests {
         assert_eq!(told(&caught).as_deref(), Some("two"));
         assert_eq!(told(&|| panic!("in the test 7")), None);
         assert!(!watching() && team.together(|| rayon::broadcast(|_| !watching())) == [true; 3]);
+    }
+
+    /// Stands for the solver of Rapier: these names are on the stack there.
+    mod staged_island_solver {
+        #[inline(never)]
+        pub fn run_worker<R>(work: impl FnOnce() -> R) -> R {
+            std::hint::black_box(work())
+        }
+    }
+
+    #[test]
+    fn only_a_panic_in_the_solver_on_a_thread_of_the_team_never_returns() {
+        use staged_island_solver::run_worker;
+        let team = Team::new(2);
+        assert_eq!(team.together(|| (never_returns(), run_worker(never_returns))), (false, true));
+        // On each thread that has a part of it.
+        assert_eq!(team.together(|| rayon::broadcast(|_| run_worker(never_returns))), [true; 2]);
+        // Other threads do all of the solver themselves.
+        assert!(!run_worker(never_returns) && !alone(|| run_worker(never_returns)));
+        assert!(!Team::new(1).together(|| run_worker(never_returns)));
+        assert!(!rayon::scope(|_| alone(|| run_worker(never_returns))));
+        // One that waits in the solver for the others may take up something else.
+        let waits = || {
+            run_worker(|| {
+                let (tell, told) = channel();
+                rayon::scope(|scope| {
+                    for _ in 0..64 {
+                        let tell = tell.clone();
+                        scope.spawn(move |_| tell.send(never_returns()).unwrap());
+                    }
+                });
+                drop(tell);
+                told.into_iter().any(|stuck| stuck)
+            })
+        };
+        assert!(!team.together(waits));
+    }
+
+    #[test]
+    fn a_stack_without_names_is_taken_for_the_solver() {
+        let solver = "0: rapier3d::dynamics::solver::staged_island_solver::worker::run_worker\n1: \
+                      rayon_core::registry::WorkerThread::wait_until_cold";
+        let other = "0: parry3d::partitioning::bvh::Bvh::refit\n1: rayon_core::registry::WorkerThread::wait_until_cold\n\
+                     2: rapier3d::dynamics::solver::staged_island_solver::init::init_and_solve";
+        let bare = "0: <unknown>\n1: <unknown>";
+        assert_eq!([solver, other, bare].map(is_stuck), [true, false, true]);
     }
 
     #[test]
