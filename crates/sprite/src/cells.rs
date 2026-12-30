@@ -469,7 +469,12 @@ fn bytes([left, low]: [i32; 2], rows: &[&str], legend: Option<&Legend>) -> Optio
         }
         Some(())
     };
+    // Empty cells behind the last number are a mistake too.
+    let last = i64::from(i32::MAX);
     let mut y = above(low, rows, legend.is_some());
+    if y - 1 > last {
+        return None;
+    }
     for row in rows {
         let high = height(row, legend.is_some());
         y -= high.unwrap_or(1);
@@ -488,6 +493,9 @@ fn bytes([left, low]: [i32; 2], rows: &[&str], legend: Option<&Legend>) -> Optio
                 }
                 x += count;
             }
+        }
+        if x - 1 > last {
+            return None;
         }
     }
     filled.sort_unstable();
@@ -751,11 +759,12 @@ mod tests {
             assert_eq!(parse::<Cells>(&cells.to_save()).unwrap(), cells);
         }
 
-        // What lies behind the last number is told. Empty cells there are none.
+        // What lies behind the last number is told, also where it is empty.
         let last = i32::MAX;
         let read = |rows: Value| parse::<Cells>(&json!({ "at": [last, last], "rows": rows }));
-        assert_eq!(read(json!(["5*-", "1 3*."])).unwrap().count(), 1);
-        for rows in [json!(["1 1"]), json!(["1", "1"]), json!(["1", "4294967296*-"])] {
+        assert_eq!(read(json!(["1"])).unwrap().count(), 1);
+        for rows in [["1 1"].as_slice(), &["1", "1"], &["1", "4294967296*-"], &["5*-", "1"], &["1 3*."]] {
+            let rows = json!(rows);
             assert!(read(rows).unwrap_err().to_string().contains("too far away"));
         }
         // Many tiles in few letters still need their memory.
