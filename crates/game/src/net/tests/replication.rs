@@ -242,6 +242,30 @@ fn join_gets_current_fields_and_local_handles_but_no_old_events() -> Result {
     room.step(1)?.check()
 }
 
+/// What code makes of a rotation is not always one. The guests get the nearest, also those who come later.
+#[test]
+fn a_rotation_of_another_length_throws_nobody_out() -> Result {
+    let (_folder, play) = game()?;
+    let mut room = NetPlay::from_play(play, 3, Network::rtt(60))?;
+    room.step(12)?;
+    let one = room.peer(HOST)?.game().token(HOST).unwrap();
+    let half = 0.5_f32.sqrt();
+    let cases =
+        [([0., 3., 0., 3.], [0., half, 0., half]), ([0.; 4], [0., 0., 0., 1.]), ([0., 0., 1e30, 0.], [0., 0., 1., 0.])];
+    for (turn, wanted) in cases {
+        let world = &mut room.player(HOST)?.game_mut().world;
+        world.get_mut::<Transform>(one).unwrap().rotation = Quat::from(turn);
+        room.step(12)?.join(Network::rtt(60))?;
+        room.step(12)?;
+        for guest in room.peers().filter(|&peer| peer != HOST) {
+            let own = room.entity(guest, room.id(one).unwrap()).unwrap();
+            let shown = room.peer(guest)?.game().world.get::<Transform>(own).unwrap().rotation;
+            assert!(shown.is_equal_approx(Quat::from(wanted)), "player {guest} has {shown:?} for {turn:?}");
+        }
+    }
+    room.check()
+}
+
 #[test]
 fn hide_show_reuse_and_rejoin_discard_stale_movement_and_pending_actions() -> Result {
     let (_folder, host) = game()?;

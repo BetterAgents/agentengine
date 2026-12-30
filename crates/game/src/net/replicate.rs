@@ -31,9 +31,21 @@ const CREATE: u8 = 1;
 const UPDATE: u8 = 2;
 const DOLL: u8 = 3;
 const FIGURE: u8 = 4;
+/// How the host calls the place of the limbs of a figure that is down.
+const POSE: &str = "pose of the fall";
 
 fn exhausted() -> Fault {
     Fault::new("the room has used up its network numbers").fix("open a new room")
+}
+
+/// The value stays with the host until it can be sent. That is no reason to stop the room or to send a guest away.
+fn unsent(world: &World, root: Entity, field: &str, why: &Fault) -> Fault {
+    Fault::new(format!(
+        "warning: guests hear nothing new of `{}` for now, because its `{field}` cannot be sent: {}",
+        world.label(root),
+        why.cause
+    ))
+    .fix("repair the value on the host. The root goes again as soon as all of it can be sent")
 }
 
 struct Root {
@@ -54,8 +66,10 @@ pub(super) struct Objects {
     owned: BTreeMap<PeerId, Vec<Entity>>,
     down: BTreeMap<Entity, Body>,
     figures: BTreeMap<Entity, Source>,
-    /// What the figures cannot show to guests.
+    /// What guests cannot get or see, for the log of the host.
     pub faults: Vec<Fault>,
+    /// Entities with a marker that are no root, because of a mistake that was told.
+    refused: BTreeSet<Entity>,
     /// Calls of `sync`, one a tick.
     ticks: u64,
 }
@@ -63,17 +77,25 @@ impl Objects {
     pub fn sync<G: Multiplayer>(&mut self, game: &G, plan: &Plan<G>, library: &Library) -> Result<BTreeSet<PeerId>> {
         let mut changed = BTreeSet::new();
         let mut now = BTreeMap::new();
+        // Before the room begins a mistake stops it. Later it costs only the root that has it.
+        let begins = self.ticks == 0;
+        let mut wrong = BTreeMap::new();
         self.owned.clear();
         if let Some(world) = game.world() {
             for (index, kind) in plan.kinds.iter().enumerate() {
                 for entity in (kind.collect)(world) {
                     if let Some(cell) = game.map().and_then(|map| map.owner(entity)) {
-                        return Err(Fault::new(format!(
+                        let fault = Fault::new(format!(
                             "{} belongs to map cell `{cell}` and has network marker `{}`",
                             world.label(entity),
                             kind.marker
                         ))
-                        .fix("keep file scenery local and spawn a separate dynamic root on the host"));
+                        .fix("keep file scenery local and spawn a separate dynamic root on the host");
+                        if begins {
+                            return Err(fault);
+                        }
+                        wrong.insert(entity, fault);
+                        continue;
                     }
                     let previous = self.roots.get(&entity).filter(|old| old.kind as usize == index);
                     let owner = world.get::<Owner>(entity).map_or(0, |o| o.0);
@@ -92,16 +114,22 @@ impl Objects {
                     let size = previous.and_then(|old| old.size);
                     let root = Root { id, kind: index as u8, owner, size, sample: OnceCell::new() };
                     if let Some(other) = now.insert(entity, root) {
-                        return Err(Fault::new(format!(
+                        let fault = Fault::new(format!(
                             "{} has both network markers `{}` and `{}`",
                             world.label(entity),
                             plan.kinds[other.kind as usize].marker,
                             kind.marker
                         ))
-                        .fix("mark a network root with one prefab type"));
+                        .fix("mark a network root with one prefab type");
+                        if begins {
+                            return Err(fault);
+                        }
+                        wrong.insert(entity, fault);
                     }
                 }
             }
+            now.retain(|entity, _| !wrong.contains_key(entity));
+            self.owned.values_mut().for_each(|own| own.retain(|entity| !wrong.contains_key(entity)));
             if now.len() > ROOTS {
                 let fresh: Vec<_> = now.iter().filter(|(_, root)| root.size.is_none()).map(|(&e, _)| e).collect();
                 for entity in fresh {
@@ -117,6 +145,11 @@ impl Objects {
         }
         changed.remove(&0);
         self.roots = now;
+        let known = std::mem::replace(&mut self.refused, wrong.keys().copied().collect());
+        for (_, fault) in wrong.into_iter().filter(|(entity, _)| !known.contains(entity)) {
+            let cause = format!("warning: guests do not get a root for now: {}", fault.cause);
+            self.faults.push(Fault { cause, ..fault });
+        }
         let (before, figures) = (std::mem::take(&mut self.down), std::mem::take(&mut self.figures));
         self.ticks += 1;
         if let Some(world) = game.world() {
@@ -162,7 +195,7 @@ impl Objects {
         let seen = self.roots.iter().filter(|(entity, _)| self.is_visible(world, plan, peer, **entity));
         seen.map(|(e, r)| (*e, r.id)).collect()
     }
-    /// These fields hold no references, so they are the same for all guests.
+    /// These fields hold no references, so they are the same for all guests. Returns why they cannot go.
     fn sample<G: Multiplayer>(
         &self,
         world: &World,
@@ -177,13 +210,27 @@ impl Objects {
         let mut bytes = Vec::new();
         for (index, field) in plan.kinds[usize::from(root.kind)].fields.iter().enumerate() {
             if field.when == When::Sample {
+                let value =
+                    (field.encode)(world, entity, names).map_err(|why| unsent(world, entity, field.name, &why))?;
                 (index as u8).write(&mut bytes)?;
-                put(&mut bytes, &(field.encode)(world, entity, names)?)?;
+                put(&mut bytes, &value)?;
             }
+        }
+        if 10 + bytes.len() > BYTES {
+            return Err(too_long(world, plan, entity, root));
         }
         let bytes: Arc<[u8]> = bytes.into();
         Ok(root.sample.get_or_init(|| bytes).clone())
     }
+}
+
+/// All sampled fields of a root go together in one packet.
+fn too_long<G: Multiplayer>(world: &World, plan: &Plan<G>, entity: Entity, root: &Root) -> Fault {
+    let sampled = plan.kinds[usize::from(root.kind)].fields.iter().filter(|field| field.when == When::Sample);
+    let names: Vec<_> = sampled.map(|field| field.name).collect();
+    let why = Fault::new(format!("the sampled fields of one root need more than {BYTES} bytes"));
+    unsent(world, entity, &names.join("`, `"), &why)
+        .fix("sample fewer or smaller fields, or send some of them `on_change`")
 }
 
 struct Sent {
@@ -204,6 +251,8 @@ struct Late {
     since: u64,
     cut: bool,
     large: bool,
+    /// The host knows that a value of it cannot be sent.
+    told: bool,
 }
 
 /// The nearest of too many roots.
@@ -244,6 +293,8 @@ struct Op {
     replaces: bool,
     /// It needs more than a whole frame, so it never goes.
     large: bool,
+    /// Why it cannot go whatever its size is. Then it counts as too large.
+    unsent: Option<Fault>,
     bytes: Vec<u8>,
     values: Vec<(u8, Vec<u8>)>,
     sample: Option<Vec<u8>>,
@@ -299,6 +350,12 @@ pub(super) struct Projection {
     /// Calls of `changes`, one a tick.
     turn: u64,
     pub load: Load,
+    /// Roots that were left out of the last sample because of a value that cannot be sent.
+    unsent: BTreeSet<NetId>,
+    /// The same for the motor of the player.
+    pub is_motor_unsent: bool,
+    /// What the host has to hear of that, once each time.
+    pub faults: Vec<Fault>,
 }
 
 fn kinds(counts: impl Iterator<Item = (usize, usize)>) -> usize {
@@ -364,13 +421,24 @@ impl Projection {
         let new = sent.is_none();
         let cut = cuts.contains(&entity) || sent.map_or(0, |sent| sent.owner) != owner || self.is_behind_a_cut(id);
         let (mut fields, mut values, mut sample) = (Vec::new(), Vec::new(), Vec::new());
-        let mut large = false;
+        let (mut large, mut fails) = (false, None);
         for (i, field) in plan.kinds[root.kind as usize].fields.iter().enumerate() {
             let i = i as u8;
             if !new && (field.when == When::Spawn || (field.when == When::Sample && !cut)) {
                 continue;
             }
-            let value = if field.private && owner != peer { vec![0] } else { (field.encode)(world, entity, names)? };
+            let value = if field.private && owner != peer { Ok(vec![0]) } else { (field.encode)(world, entity, names) };
+            let value = match value {
+                Ok(value) => value,
+                Err(why) => {
+                    large = true;
+                    fails.get_or_insert_with(|| unsent(world, entity, field.name, &why));
+                    if field.when == When::Change {
+                        values.push((i, Vec::new()));
+                    }
+                    continue;
+                }
+            };
             if field.when == When::Change && sent.is_some_and(|sent| sent.values.get(&i) == Some(&value)) {
                 continue;
             }
@@ -390,6 +458,10 @@ impl Projection {
                 _ => {}
             }
         }
+        if (new || cut) && !large && 10 + sample.len() > BYTES {
+            large = true;
+            fails = Some(too_long(world, plan, entity, root));
+        }
         let mut bytes = Vec::new();
         if new || cut || !fields.is_empty() {
             (if new { CREATE } else { UPDATE }).write(&mut bytes)?;
@@ -401,12 +473,17 @@ impl Projection {
         }
         let mut replaces = false;
         let (fall, down) = match (objects.down.get(&entity), self.down.get(&id).copied()) {
-            (Some(body), known) => match body.reliable(known, new || cut, cuts)? {
-                Some((bytes, now, begins)) => {
+            (Some(body), known) => match body.reliable(known, new || cut, cuts) {
+                Ok(Some((bytes, now, begins))) => {
                     replaces = begins && known.is_some();
                     (Some((bytes, begins)), Some(Some(now)))
                 }
-                None => (None, None),
+                Ok(None) => (None, None),
+                Err(why) => {
+                    large = true;
+                    fails.get_or_insert_with(|| unsent(world, entity, POSE, &why));
+                    (None, None)
+                }
             },
             (None, Some(known)) => (Some((doll::end(world, entity, known)?, true)), Some(None)),
             (None, None) => (None, None),
@@ -421,9 +498,12 @@ impl Projection {
         }
         let figure = objects.figures.get(&entity).filter(|f| new || self.figures.get(&id) != Some(&f.version));
         if let Some(figure) = figure {
+            let figure = figure.write(objects.ticks)?;
             FIGURE.write(&mut bytes)?;
             id.write(&mut bytes)?;
-            put(&mut bytes, &figure.write(objects.ticks)?)?;
+            // Beside large fields it can be too much for a frame. Then the root waits, and that is no reason to stop.
+            u16::try_from(figure.len()).map_err(|_| malformed())?.write(&mut bytes)?;
+            bytes.extend(figure);
         }
         large |= bytes.len() > FRAME - HEAD;
         let sample = (new || cut).then_some(sample);
@@ -438,6 +518,7 @@ impl Projection {
             turns,
             replaces,
             large,
+            unsent: fails,
             bytes,
             values,
             sample,
@@ -601,7 +682,7 @@ impl Projection {
             later.extend(large);
         }
         // One that becomes too large only because another waits comes later, and is no fault.
-        self.load.large = later.first().map(|op| usize::from(op.kind));
+        self.load.large = later.iter().find(|op| op.unsent.is_none()).map(|op| usize::from(op.kind));
         // Whatever needs nothing now does not wait any more, for example a figure that has moved on.
         if !self.late.is_empty() {
             let needed: BTreeSet<_> = staged.iter().chain(&later).map(|op| op.id).collect();
@@ -660,7 +741,7 @@ impl Projection {
             self.figures.extend(op.figure.map(|version| (op.id, version)));
             self.late.remove(&op.id);
         }
-        for op in &later {
+        for op in &mut later {
             if let Some(sent) = self.sent.get_mut(&op.id) {
                 // Until it goes, the value can return to what the guest got last, or name a root that has left the guest
                 // and come back. So it goes in any case.
@@ -668,7 +749,11 @@ impl Projection {
                     sent.values.remove(i);
                 }
             }
-            let late = self.late.entry(op.id).or_insert(Late { since: self.turn, cut: false, large: false });
+            let late =
+                self.late.entry(op.id).or_insert(Late { since: self.turn, cut: false, large: false, told: false });
+            let fault = op.unsent.take();
+            let told = std::mem::replace(&mut late.told, fault.is_some());
+            self.faults.extend(fault.filter(|_| !told));
             late.large = op.large;
             late.cut |= !op.new && (op.cut || op.replaces);
         }
@@ -725,8 +810,16 @@ impl Projection {
             .collect();
         down.sort_by_key(|&(other, turn, id, ..)| (other, turn, id));
         let (mut poses, mut used, mut one) = (BTreeMap::new(), 0, false);
+        let mut fails = Vec::new();
         for (other, _, id, body, sent) in down {
-            let Some(pose) = body.sample(sent, tick)? else { continue };
+            let pose = match body.sample(sent, tick) {
+                Ok(Some(pose)) => pose,
+                Ok(None) => continue,
+                Err(why) => {
+                    fails.push((id, unsent(world, self.sent[&id].entity, POSE, &why)));
+                    continue;
+                }
+            };
             let room = if other { POSES * PACKETS.saturating_sub(behind).min(limit) / PACKETS } else { POSES };
             let size = 3 + pose.0.len();
             if used + size > room && (one || !other) {
@@ -748,11 +841,21 @@ impl Projection {
             if self.is_behind_a_cut(id) || !posed && !kind.fields.iter().any(|field| field.when == When::Sample) {
                 continue;
             }
-            let fields = objects.sample(world, plan, entity, &self.names)?;
+            let fields = match objects.sample(world, plan, entity, &self.names) {
+                Ok(fields) => fields,
+                Err(fault) => {
+                    fails.push((id, fault));
+                    // Its pose has had its turn as well.
+                    if poses.remove(&id).is_some() {
+                        self.down.get_mut(&id).expect("chosen").turn = tick;
+                    }
+                    continue;
+                }
+            };
             // A root whose fields fill a packet has to wait for the pose in which its figure comes to rest. That pose
             // is not sent, but it has had its turn, or it would stand in the way of all others.
             let pose = poses.remove(&id).filter(|(pose, _)| 13 + fields.len() + pose.len() <= BYTES);
-            let place = Place {
+            places.push(Place {
                 id,
                 other: sent.owner != peer,
                 posed,
@@ -762,13 +865,10 @@ impl Projection {
                 again: sent.again > 0,
                 fields,
                 pose,
-            };
-            if place.size() > BYTES {
-                return Err(Fault::new(format!("sample for root {} needs {} bytes", kind.marker, place.size()))
-                    .fix(format!("keep the entire sample below {BYTES} bytes")));
-            }
-            places.push(place);
+            });
         }
+        let known = std::mem::replace(&mut self.unsent, fails.iter().map(|&(id, _)| id).collect());
+        self.faults.extend(fails.into_iter().filter(|(id, _)| !known.contains(id)).map(|(_, fault)| fault));
         places.sort_by_key(|place| (place.other, !place.posed, place.sampled, place.id));
         let arrange = |places: &mut Vec<Place>| {
             let own = places.partition_point(|place| !place.other);

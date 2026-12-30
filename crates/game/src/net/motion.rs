@@ -10,6 +10,8 @@ use agentengine_reflect::Component;
 use agentengine_world::{Entity, Transform, Transform2, World};
 
 pub(super) const OWNER: u8 = 4;
+/// So many ticks later a guest tries again to predict what it could not. Each try copies the scenery.
+const REST: u64 = 30;
 
 pub(super) type Step<I> = Box<dyn FnMut(&[u8], &I, Tick) -> Result<Vec<u8>>>;
 pub(super) type Install = Box<dyn Fn(&[u8], &mut World, Entity) -> Result>;
@@ -21,7 +23,8 @@ pub(super) struct Driver<I> {
     pub ground: fn(&World, Entity) -> Option<bool>,
 }
 
-type Capture<G> = Box<dyn Fn(&G, Entity) -> Result<Option<Vec<u8>>>>;
+/// The motor of this tick, or nothing if it is not predicted. The last is for what the host has to hear of that.
+type Capture<G> = Box<dyn Fn(&G, Entity, &mut Option<Fault>) -> Result<Option<Vec<u8>>>>;
 type Mount<G> = Box<dyn Fn(&G, Entity) -> Result<Driver<<G as Multiplayer>::Input>>>;
 
 pub(super) struct Rule<G: Multiplayer> {
@@ -78,12 +81,25 @@ impl<G: Multiplayer> Plan<G> {
             pose: T::NAME,
             name: M::schema(),
             cut: 1.,
-            capture: Box::new(|g, e| {
-                let value = g.world().and_then(|w| w.get::<M>(e)).ok_or_else(|| {
+            capture: Box::new(|g, e, fails| {
+                let world = g.world().ok_or_else(malformed)?;
+                let value = world.get::<M>(e).ok_or_else(|| {
                     Fault::new(format!("{} has no movement component {}", P::NAME, M::NAME))
                         .fix("initialize the motor on the host before spawning its root")
                 })?;
-                Ok(Some(save(value)?))
+                Ok(match save(value) {
+                    Ok(bytes) => Some(bytes),
+                    Err(why) => {
+                        let cause = format!(
+                            "warning: the movement of `{}` is not predicted for now, because its `{}` cannot be sent: {}",
+                            world.label(e),
+                            M::NAME,
+                            why.cause
+                        );
+                        *fails = Some(Fault { cause, ..why });
+                        None
+                    }
+                })
             }),
             mount: Box::new(move |_, _| {
                 Ok(Driver {
@@ -140,6 +156,7 @@ impl<G: Multiplayer> Plan<G> {
         revision: u64,
         grant: u32,
         is_behind_a_cut: impl Fn(NetId) -> bool,
+        fails: &mut Option<Fault>,
     ) -> Result<Option<Vec<u8>>> {
         if self.rules.is_empty() {
             return Ok(None);
@@ -162,7 +179,7 @@ impl<G: Multiplayer> Plan<G> {
                     return Ok(None);
                 }
                 let down = objects.is_down(entity);
-                let bytes = if down { None } else { (rule.capture)(game, entity)? }.unwrap_or_default();
+                let bytes = if down { None } else { (rule.capture)(game, entity, fails)? }.unwrap_or_default();
                 packet = Some(encode(OWNER, tick, &Checkpoint { revision, grant, id, bytes })?);
             }
         }
@@ -206,6 +223,10 @@ pub(super) struct OwnerMotion<I> {
     active: Option<Active<I>>,
     newest: Option<(Tick, Checkpoint)>,
     last: Option<Tick>,
+    /// Why the last input could not be predicted.
+    failed: Option<Fault>,
+    /// Until then it does not try again.
+    rests: Option<Tick>,
 }
 
 impl<I> Default for OwnerMotion<I> {
@@ -217,6 +238,8 @@ impl<I> Default for OwnerMotion<I> {
             active: None,
             newest: None,
             last: None,
+            failed: None,
+            rests: None,
         }
     }
 }
@@ -269,7 +292,44 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         }
         self.prediction.push(tick, input.clone())?;
         if let Some(active) = &mut self.active {
-            self.prediction.update(None, &mut active.driver.step)?;
+            self.failed = self.prediction.update(None, &mut active.driver.step).err();
+        }
+        Ok(())
+    }
+    /// This guest cannot go on from what the host has, for example on a floor that only the host has. That is no reason to
+    /// leave the room: until the next try it shows its own root like those of others.
+    fn rest<G: Multiplayer<Input = I>>(&mut self, session: &mut Session<G>, fault: Fault) {
+        let tick = self.last.unwrap_or(Tick(0));
+        self.unmount(session.state.game.world_mut());
+        self.prediction.cut(tick);
+        self.unsupported = true;
+        self.rests = Some(Tick(tick.0 + REST));
+        let cause = format!("warning: the own movement is not predicted for now: {}", fault.cause);
+        session.once(&Fault { cause, ..fault });
+    }
+    /// Go on from this checkpoint, or from the last one.
+    fn advance(
+        &mut self,
+        world: &mut World,
+        checkpoint: Option<(Tick, Vec<u8>)>,
+        vis: &mut super::present::Presentation,
+    ) -> Result {
+        let Some(active) = &mut self.active else { return Ok(()) };
+        let e = active.entity;
+        let before = if checkpoint.is_some()
+            && let Some(bytes) = self.prediction.current()
+        {
+            (active.driver.install)(bytes, world, e)?;
+            vis.position(world, e)
+        } else {
+            None
+        };
+        let corrected = self.prediction.update(checkpoint, &mut active.driver.step)?;
+        if let Some(bytes) = self.prediction.current() {
+            (active.driver.install)(bytes, world, e)?;
+            if corrected && let Some(old) = before {
+                vis.correct(world, e, old, active.cut);
+            }
         }
         Ok(())
     }
@@ -297,7 +357,13 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
         replica: &Replica,
         vis: &mut super::present::Presentation,
     ) -> Result {
-        let mut checkpoint = None;
+        if let Some(fault) = self.failed.take()
+            && let Some(entity) = self.entity()
+        {
+            vis.forget(entity);
+            self.rest(session, fault);
+        }
+        let (mut checkpoint, mut begins) = (None, false);
         if let Some((tick, sample)) = self.newest.take() {
             let entity = replica.local[&sample.id];
             let game = &session.state.game;
@@ -307,7 +373,7 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
             let marker = plan.kinds[replica.kinds[&sample.id] as usize].marker;
             let rule = plan.rules.iter().find(|r| r.marker == marker).ok_or_else(malformed)?;
             self.last = Some(tick);
-            self.unsupported = sample.bytes.is_empty();
+            self.unsupported = sample.bytes.is_empty() || self.rests.is_some_and(|until| tick < until);
             if self.unsupported || !self.enabled {
                 if self.active.is_some() {
                     vis.forget(entity);
@@ -318,28 +384,36 @@ impl<I: Wire + Default + Clone> OwnerMotion<I> {
             }
             if self.entity() != Some(entity) {
                 self.prediction.cut(tick);
-                self.active = Some(Active { entity, driver: (rule.mount)(game, entity)?, cut: rule.cut });
-                vis.forget(entity);
+                match (rule.mount)(game, entity) {
+                    Ok(driver) => self.active = Some(Active { entity, driver, cut: rule.cut }),
+                    Err(fault) => {
+                        self.rest(session, fault);
+                        return Ok(());
+                    }
+                }
+                begins = true;
             }
             checkpoint = Some((tick, sample.bytes));
         }
-        let Some(active) = &mut self.active else { return Ok(()) };
+        let Some(entity) = self.entity() else { return Ok(()) };
         let world = session.state.game.world_mut().ok_or_else(malformed)?;
-        let e = active.entity;
-        let before = if checkpoint.is_some()
-            && let Some(bytes) = self.prediction.current()
-        {
-            (active.driver.install)(bytes, world, e)?;
-            vis.position(world, e)
-        } else {
-            None
-        };
-        let corrected = self.prediction.update(checkpoint, &mut active.driver.step)?;
-        if let Some(bytes) = self.prediction.current() {
-            (active.driver.install)(bytes, world, e)?;
-            if corrected && let Some(old) = before {
-                vis.correct(world, e, old, active.cut);
+        let place = (world.get::<Transform>(entity).copied(), world.get::<Transform2>(entity).copied());
+        let result = self.advance(world, checkpoint, vis);
+        if result.is_err() {
+            // A sample of this tick can have brought it to where the host has it.
+            if let Some(place) = place.0 {
+                world.insert(entity, place);
             }
+            if let Some(place) = place.1 {
+                world.insert(entity, place);
+            }
+        }
+        // One that could not begin has been shown like those of others all the time.
+        if begins == result.is_ok() {
+            vis.forget(entity);
+        }
+        if let Err(fault) = result {
+            self.rest(session, fault);
         }
         Ok(())
     }

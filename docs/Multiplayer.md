@@ -165,7 +165,9 @@ presentation, even across dropped snapshots. Guest scenery never runs
 `Game::step` or replays the history of the host.
 
 Keep file scenery static. A network marker on a file entity would create
-two copies, so the room rejects it. Spawn changing objects separately on
+two copies, so a room does not begin with it, and one that runs leaves
+the entity out and says so once in the log of the host. The same holds
+for a root with the markers of two kinds. Spawn changing objects separately on
 the host and replicate just the fields the player may see. Use an absolute
 view for small changes such as whether a door is open. Streaming edited
 files, saved worlds or arbitrary cell changes over the connection is
@@ -280,6 +282,9 @@ belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
   than five seconds. It names the kind that takes the most, and says it again only after a calm time.
   `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.
 - One root with more than 64 KiB of fields never arrives. The host names its kind.
+- A number that is not finite cannot be sent, and neither can the sampled fields of one root if they need more than one
+  packet. Then nobody has to leave. Guests keep what they last heard of these fields, and who joins does not get the
+  root. The host names the root and the field once, and the root goes again as soon as the value is right.
 
 QUIC sends datagrams before the reliable stream, so what waits hardly delays [voice](#voice-chat).
 
@@ -295,8 +300,9 @@ Give the guest the same prefab, with the same model, clips and graph, and sample
 - `speed` is in metres per second, whatever the game sets on the host. So use that there too. With a measure such as 0 to
   1 a guest shows the wrong clip.
 - The host sends the rest reliably and only when it changes: `grounded` and `crouched` if the graph has them, the state
-  and the layers, up to 32 at once. Standing and walking at any speed cost nothing if one state blends them. With a
-  state for each, every change between them is sent. The changes count and wait like those of the registered fields.
+  and the layers, up to 32 at once and with names of up to 256 bytes. Standing and walking at any speed cost nothing if
+  one state blends them. With a state for each, every change between them is sent. The changes count and wait like those
+  of the registered fields.
 - A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
   after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
 - The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.

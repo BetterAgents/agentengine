@@ -3,7 +3,7 @@ use super::*;
 struct Pawn;
 message! {
     #[derive(Clone,Reflect,Component)]
-    struct Motor{x:i32,jumps:u32}
+    struct Motor{x:i32,jumps:u32,wind:f32}
 }
 /// A second root of the player.
 #[derive(Clone, Default, Reflect, Component)]
@@ -11,6 +11,15 @@ struct Cargo;
 message! {
     #[derive(Clone,Reflect,Component)]
     struct Freight{words:[u32;20000]}
+}
+message! {
+    #[derive(Clone,Reflect,Component)]
+    struct Weight{kg:f32}
+}
+// More than one packet of samples.
+message! {
+    #[derive(Clone,Reflect,Component)]
+    struct Bulk{words:[u32;300]}
 }
 message! {
     #[derive(Clone,Default,Reflect,PartialEq)]
@@ -38,12 +47,12 @@ impl Game for Track {
     const NAME: &str = "track";
     type Command = Order;
     fn types(t: &mut Types) {
-        t.add::<Pawn>().add::<Motor>().add::<Owner>().add::<Cargo>().add::<Freight>();
+        t.add::<Pawn>().add::<Motor>().add::<Owner>().add::<Cargo>().add::<Freight>().add::<Weight>().add::<Bulk>();
     }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
         let e = world.spawn("pawn");
-        world.with(e, Pawn).with(e, Owner(2)).with(e, Transform::default()).with(e, Motor { x: 0, jumps: 0 });
+        world.with(e, Pawn).with(e, Owner(2)).with(e, Transform::default()).with(e, Motor { x: 0, jumps: 0, wind: 0. });
         Ok(Self { world, steps: 0, cues: 0 })
     }
     fn world(&self) -> Option<&World> {
@@ -79,7 +88,7 @@ impl Multiplayer for Track {
     type View = ();
     fn network(p: &mut Plan<Self>) {
         p.entity::<Pawn>().sample::<Transform>();
-        p.entity::<Cargo>().on_change::<Freight>();
+        p.entity::<Cargo>().on_change::<Freight>().on_change::<Weight>().sample::<Bulk>();
         p.predict::<Pawn, Motor>(walk, pose);
         p.cue::<u8>(|m| m.jump.then_some(1), |g, n| g.cues += u32::from(n));
     }
@@ -339,7 +348,7 @@ macro_rules! static_ground {
             const NAME: &str = "platform";
             type Command = Order;
             fn types(t: &mut Types) {
-                t.add::<Pawn>().add::<Owner>();
+                t.add::<Pawn>().add::<Owner>().add::<Cargo>();
             }
             fn new(start: &mut Start) -> Result<Self> {
                 let mut game = Self::replica(start, 1)?;
@@ -369,6 +378,7 @@ macro_rules! static_ground {
             type View = ();
             fn network(plan: &mut Plan<Self>) {
                 plan.entity::<Pawn>().sample::<$t>();
+                plan.entity::<Cargo>().sample::<$t>();
                 plan.$method::<Pawn>(|game| &game.physics, drive);
             }
             fn input(&self, _: PeerId, c: &Controls) -> Move {
@@ -408,6 +418,102 @@ macro_rules! static_ground {
             assert_eq!(room.peer(2)?.game().world.get::<$t>(p), host.get::<$t>(host.find("walker").unwrap()));
             assert_eq!(room.stats(2)?.prediction.corrections, 1);
             room.check()
+        }
+        #[test]
+        fn on_a_floor_whose_name_is_too_long_to_send_nobody_predicts_and_all_stay() -> Result {
+            let mut room = NetPlay::<Platform>::with(7, 2, Network::rtt(60))?;
+            room.step(12)?;
+            assert!(!room.stats(2)?.unsupported);
+            let world = &mut room.player(HOST)?.game_mut().world;
+            let floor = world.find("floor").unwrap();
+            world.rename(floor, &"n".repeat(97));
+            room.step(30)?;
+            assert!(room.stats(2)?.unsupported);
+            // It still goes where its player wants, a little later.
+            room.hold(2, "right")?.step(40)?.release(2, "right")?.step(60)?;
+            let p = room.peer(2)?.game().world.all::<Pawn>().next().unwrap().0;
+            let host = &room.peer(HOST)?.game().world;
+            let there = *host.get::<$t>(host.find("walker").unwrap()).unwrap();
+            assert!(there.position.x > 1.);
+            assert_eq!(room.peer(2)?.game().world.get::<$t>(p), Some(&there));
+            room.player(HOST)?.game_mut().world.rename(floor, "floor");
+            room.step(30)?;
+            assert!(!room.stats(2)?.unsupported);
+            room.check()
+        }
+        /// The guest cannot predict, and says so once. It stays, and its figure goes where the host has it.
+        fn goes_without(room: &mut NetPlay<Platform>, why: &str) -> Result {
+            // Time to land, and for the news of it.
+            room.step(30)?;
+            let x = |room: &NetPlay<Platform>, peer| -> Result<f32> {
+                let world = &room.peer(peer)?.game().world;
+                let (walker, _) = world.all::<Pawn>().next().unwrap();
+                Ok(world.get::<$t>(walker).unwrap().position.x)
+            };
+            let from = x(room, HOST)?;
+            room.hold(2, "right")?;
+            // Longer than the pause between two tries.
+            for _ in 0..70 {
+                room.step(1)?;
+                assert!(room.stats(2)?.unsupported);
+            }
+            room.release(2, "right")?.step(60)?;
+            assert!(x(room, HOST)? > from + 1.);
+            assert_eq!(x(room, 2)?, x(room, HOST)?);
+            let log = room.peer(2)?.log();
+            let told: Vec<_> = log.iter().filter(|line| line.contains("not predicted for now")).collect();
+            assert!(told.len() == 1 && told[0].contains(why), "{log:?}");
+            Ok(())
+        }
+        /// It moves in the tick of the key.
+        fn predicts_again(room: &mut NetPlay<Platform>) -> Result {
+            room.step(60)?;
+            assert!(!room.stats(2)?.unsupported);
+            room.hold(2, "right")?.step(1)?;
+            let world = &room.peer(2)?.game().world;
+            let (walker, _) = world.all::<Pawn>().next().unwrap();
+            assert!(world.get::<$c>(walker).unwrap().velocity.x > 0.);
+            room.release(2, "right")?.step(60)?;
+            room.check()
+        }
+        #[test]
+        fn on_a_floor_that_only_the_host_has_a_guest_stays_and_predicts_later() -> Result {
+            let mut room = NetPlay::<Platform>::with(7, 2, Network::rtt(60))?;
+            room.step(12)?;
+            assert!(!room.stats(2)?.unsupported);
+            // Its marker brings it to the guest, but without its name and its shape.
+            let world = &mut room.player(HOST)?.game_mut().world;
+            let slab = world.spawn("slab");
+            let mut at = $t::at($floor);
+            at.position.y += 1.;
+            world.with(slab, Cargo).with(slab, at).with(slab, $col::$shape($size));
+            let walker = world.find("walker").unwrap();
+            world.get_mut::<$t>(walker).unwrap().position.y += 1.1;
+            goes_without(&mut room, "static collider named `slab`")?;
+            let id = room.id(slab).unwrap();
+            assert!(room.entity(2, id).is_some());
+            // Somebody else comes while it is so.
+            let late = room.join(Network::rtt(60))?;
+            room.step(30)?;
+            assert!(room.entity(late, id).is_some());
+            room.player(HOST)?.game_mut().world.despawn(slab);
+            predicts_again(&mut room)
+        }
+        #[test]
+        fn with_other_layers_at_the_host_a_guest_stays_and_predicts_later() -> Result {
+            let mut room = NetPlay::<Platform>::with(7, 2, Network::rtt(60))?;
+            room.step(12)?;
+            assert!(!room.stats(2)?.unsupported);
+            let set = |room: &mut NetPlay<Platform>, layers: crate::physics::Layers| -> Result<_> {
+                let world = &mut room.player(HOST)?.game_mut().world;
+                let walker = world.find("walker").unwrap();
+                let collider = world.get_mut::<$col>(walker).unwrap();
+                Ok(std::mem::replace(&mut collider.layers, layers))
+            };
+            let before = set(&mut room, crate::physics::Layers::Bits(1))?;
+            goes_without(&mut room, "different collision layers")?;
+            set(&mut room, before)?;
+            predicts_again(&mut room)
         }
     };
 }
@@ -663,4 +769,134 @@ fn another_root_that_waits_for_ever_does_not_stop_the_motor() -> Result {
     room.step(5)?.press(2, "t")?.step(9)?;
     assert_eq!((motor(&room, HOST).x, motor(&room, 2).x), (500, 500));
     Ok(())
+}
+
+/// How often the log of the host has a line with all of these.
+fn told(room: &NetPlay<Track>, words: &[&str]) -> Result<usize> {
+    Ok(room.peer(HOST)?.log().iter().filter(|line| words.iter().all(|word| line.contains(word))).count())
+}
+/// A stone with a place and a chest with a weight. Returns their numbers as well.
+fn two_more(room: &mut NetPlay<Track>) -> Result<[(Entity, NetId); 2]> {
+    let world = &mut room.player(HOST)?.game_mut().world;
+    let (stone, chest) = (world.spawn("stone"), world.spawn("chest"));
+    world.with(stone, Pawn).with(stone, Transform::at(vec3(1., 0., 0.)));
+    world.with(chest, Cargo).with(chest, Weight { kg: 1. });
+    room.step(12)?;
+    Ok([stone, chest].map(|e| (e, room.id(e).unwrap())))
+}
+/// Where the stone is and what the chest weighs, as far as this guest knows them.
+fn known(room: &NetPlay<Track>, peer: PeerId, [stone, chest]: [(Entity, NetId); 2]) -> Result<[Option<f32>; 2]> {
+    let world = &room.peer(peer)?.game().world;
+    Ok([
+        room.entity(peer, stone.1).and_then(|e| world.get::<Transform>(e)).map(|t| t.position.x),
+        room.entity(peer, chest.1).and_then(|e| world.get::<Weight>(e)).map(|weight| weight.kg),
+    ])
+}
+
+#[test]
+fn a_root_with_a_number_that_cannot_be_sent_waits_and_everybody_stays() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    let both = two_more(&mut room)?;
+    let [(stone, _), (chest, _)] = both;
+    let set = |room: &mut NetPlay<Track>, x: f32, kg: f32| -> Result {
+        let world = &mut room.player(HOST)?.game_mut().world;
+        world.get_mut::<Transform>(stone).unwrap().position.x = x;
+        world.get_mut::<Weight>(chest).unwrap().kg = kg;
+        Ok(())
+    };
+    assert_eq!(known(&room, 2, both)?, [Some(1.); 2]);
+    set(&mut room, f32::NAN, f32::INFINITY)?;
+    room.step(12)?;
+    // The guest keeps what it had, and everything else goes on.
+    assert_eq!(known(&room, 2, both)?, [Some(1.); 2]);
+    room.hold(2, "right")?.step(1)?.release(2, "right")?.step(12)?;
+    assert_eq!((motor(&room, 2).x, motor(&room, HOST).x), (1, 1));
+    // Somebody comes meanwhile and gets all the others.
+    let late = room.join(Network::default())?;
+    room.step(12)?;
+    assert_eq!(known(&room, late, both)?, [None; 2]);
+    assert_eq!(x(&room, late), x(&room, HOST));
+    assert_eq!(told(&room, &["cannot be sent"])?, 2);
+    assert_eq!(told(&room, &["`stone`", Transform::NAME, "not finite"])?, 1);
+    assert_eq!(told(&room, &["`chest`", Weight::NAME, "not finite"])?, 1);
+    set(&mut room, 3., 3.)?;
+    room.step(12)?;
+    for peer in [2, late] {
+        assert_eq!(known(&room, peer, both)?, [Some(3.); 2]);
+    }
+    room.check()
+}
+
+#[test]
+fn a_root_whose_sample_is_too_long_waits_and_everybody_stays() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    let both = two_more(&mut room)?;
+    let chest = both[1].0;
+    room.player(HOST)?.game_mut().world.with(chest, Bulk { words: [1; 300] }).with(chest, Weight { kg: 2. });
+    room.step(12)?;
+    let late = room.join(Network::default())?;
+    room.step(12)?;
+    // What does not go with the samples still comes to whoever knows the root.
+    assert_eq!(known(&room, 2, both)?, [Some(1.), Some(2.)]);
+    assert_eq!(known(&room, late, both)?, [Some(1.), None]);
+    assert_eq!(told(&room, &["cannot be sent"])?, 1);
+    assert_eq!(told(&room, &["`chest`", Bulk::NAME, "bytes"])?, 1);
+    room.player(HOST)?.game_mut().world.remove::<Bulk>(chest);
+    room.step(12)?;
+    assert_eq!(known(&room, late, both)?, [Some(1.), Some(2.)]);
+    room.check()
+}
+
+#[test]
+fn a_motor_with_a_number_that_cannot_be_sent_is_not_predicted_for_so_long() -> Result {
+    let mut room = NetPlay::<Track>::with(7, 2, Network::rtt(60))?;
+    let wind = |room: &mut NetPlay<Track>, wind: f32| -> Result {
+        let e = pawn(room, HOST);
+        room.player(HOST)?.game_mut().world.get_mut::<Motor>(e).unwrap().wind = wind;
+        Ok(())
+    };
+    room.step(12)?;
+    assert!(!room.stats(2)?.unsupported);
+    wind(&mut room, f32::NAN)?;
+    room.step(12)?;
+    assert!(room.stats(2)?.unsupported);
+    room.hold(2, "right")?.step(20)?.release(2, "right")?.step(30)?;
+    assert!(room.stats(2)?.unsupported);
+    assert!(x(&room, HOST) > 1. && x(&room, 2) == x(&room, HOST));
+    assert_eq!(told(&room, &["`pawn`", Motor::NAME, "not predicted for now"])?, 1);
+    wind(&mut room, 0.)?;
+    room.step(12)?;
+    assert!(!room.stats(2)?.unsupported);
+    let before = motor(&room, 2).x;
+    room.hold(2, "right")?.step(1)?;
+    assert_eq!(motor(&room, 2).x, before + 1);
+    room.release(2, "right")?.step(12)?;
+    room.check()
+}
+
+#[test]
+fn a_root_that_gets_two_markers_in_a_running_room_is_left_out_until_it_has_one() -> Result {
+    // Before the room begins it is an error.
+    let mut play = Play::<Track>::new(7)?;
+    let world = &mut play.game_mut().world;
+    let e = world.find("pawn").unwrap();
+    world.insert(e, Cargo);
+    let fault = NetPlay::from_play(play, 2, Network::default()).err().unwrap();
+    assert!(fault.cause.contains("both network markers"), "{fault}");
+
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    let mut both = two_more(&mut room)?;
+    let stone = both[0].0;
+    room.player(HOST)?.game_mut().world.insert(stone, Cargo);
+    room.step(12)?;
+    assert_eq!(room.id(stone), None);
+    assert_eq!(known(&room, 2, both)?, [None, Some(1.)]);
+    room.hold(2, "right")?.step(1)?.release(2, "right")?.step(12)?;
+    assert_eq!((motor(&room, 2).x, motor(&room, HOST).x), (1, 1));
+    assert_eq!(told(&room, &["stone has both network markers"])?, 1);
+    room.player(HOST)?.game_mut().world.remove::<Cargo>(stone);
+    room.step(12)?;
+    both[0].1 = room.id(stone).unwrap();
+    assert_eq!(known(&room, 2, both)?, [Some(1.); 2]);
+    room.check()
 }

@@ -175,6 +175,38 @@ fn scenery_cannot_be_a_replicated_root() -> Result {
     Ok(())
 }
 
+#[test]
+fn scenery_with_a_marker_in_a_running_room_goes_to_nobody_and_the_others_go_on() -> Result {
+    let folder = files()?;
+    let play = Play::<Field>::in_folder(folder.path(), 7, None)?;
+    let mut room = NetPlay::from_play(play, 2, Network::default())?;
+    room.step(12)?;
+    let visitors = |room: &NetPlay<Field>, peer| -> Result<usize> {
+        Ok(room.peer(peer)?.game().map.world.all::<Visitor>().count())
+    };
+    assert_eq!(visitors(&room, 2)?, 2);
+    let world = &mut room.player(HOST)?.game_mut().map.world;
+    let sky = world.find("sky").unwrap();
+    world.insert(sky, Visitor);
+    room.step(12)?;
+    let late = room.join(Network::default())?;
+    room.hold(2, "right")?.step(30)?;
+    assert_eq!(room.id(sky), None);
+    // The three players and nothing else.
+    assert_eq!((visitors(&room, 2)?, visitors(&room, late)?), (3, 3));
+    let host = room.peer(HOST)?;
+    let id = room.id(host.game().map_anchor(2).unwrap()).unwrap();
+    for peer in [HOST, 2, late] {
+        let world = &room.peer(peer)?.game().map.world;
+        assert_eq!(world.global(room.entity(peer, id).unwrap()).origin.x, 650.);
+    }
+    let log = host.log();
+    assert_eq!(log.iter().filter(|line| line.contains("sky belongs to map cell")).count(), 1, "{log:?}");
+    room.player(HOST)?.game_mut().map.world.remove::<Visitor>(sky);
+    room.step(12)?;
+    room.check()
+}
+
 #[cfg(feature = "p2p")]
 #[test]
 fn a_live_replica_opens_the_hosts_map_and_tracks_only_its_player() -> Result {
