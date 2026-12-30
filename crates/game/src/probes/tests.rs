@@ -489,6 +489,7 @@ fn the_overlay_shows_each_point_in_its_light() {
 /// A picture on its own begins a new scene when a group of equal things comes or goes. Its nodes count from the start again.
 #[test]
 fn a_new_shape_and_one_that_is_gone_have_their_own_light() {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir().unwrap();
     let edits: [fn(&mut World, Entity); 3] = [
         |world, own| _ = world.with(own, Mesh::cuboid(1.8, 1.4, 1.2)),
@@ -638,6 +639,7 @@ fn an_export_has_the_light_of_the_walls_that_are_there() {
 
 #[test]
 fn an_export_bakes_the_textures_in_the_pack_even_if_the_source_changes() -> Result<()> {
+    agentengine_testkit::at_night!();
     use crate::export;
     use crate::session::Session;
     let root = tempfile::tempdir()?;
@@ -913,6 +915,7 @@ fn automatic_lamps_follow_the_eye_and_exposure_and_restore_the_authored_light() 
 
 #[test]
 fn a_walk_under_trees_keeps_the_bake_when_the_nearest_lamp_changes() {
+    agentengine_testkit::at_night!();
     use agentengine_land::{Landform, Scatter, Terrain};
     let root = tempfile::tempdir().unwrap();
     let mut host = house(root.path());

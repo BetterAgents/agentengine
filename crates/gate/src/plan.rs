@@ -12,6 +12,9 @@ const HEAVY: [&str; 3] = ["agentengine-cli", "kits", "recipes"];
 /// each other set of packages with other features.
 const HUB: &str = "agentengine-game";
 
+/// Their tests take minutes on a software card, below the crate `game`.
+const DRAW: [&str; 4] = ["agentengine-gpu", "agentengine-particles", "agentengine-render", "agentengine-sprite"];
+
 /// What GitHub runs. A change of it tries everything.
 const CHECKS: &str = ".github/workflows/ci.yml";
 
@@ -41,6 +44,8 @@ pub struct Plan {
     pub pieces: BTreeSet<String>,
     /// Type check the other systems too.
     pub systems: bool,
+    /// The changed packages with code for one system, which are tested on Windows too.
+    differ: BTreeSet<String>,
     /// Test the physics once more, without threads.
     pub threads: bool,
     /// Those of `tests` that use the game crate.
@@ -137,7 +142,10 @@ impl Workspace {
                 }
             } else if let Some(name) = self.owner(file) {
                 changed.insert(name);
-                plan.systems |= file.ends_with(".rs") && other_systems(&text(file));
+                if file.ends_with(".rs") && other_systems(&text(file)) {
+                    plan.systems = true;
+                    plan.differ.insert(name.to_owned());
+                }
             } else if file.starts_with("tools/check-") {
                 plan.systems = true;
             } else if file == CHECKS {
@@ -169,8 +177,33 @@ impl Workspace {
 }
 
 impl Plan {
+    /// What both plans run. If one is for the files since a commit that has passed and the other for those since another
+    /// one, a test that is missing in either has already run with the same files.
+    pub fn both(mut self, other: &Self) -> Self {
+        fn common<T: Ord + Clone>(a: &BTreeSet<T>, b: &BTreeSet<T>) -> BTreeSet<T> {
+            a.intersection(b).cloned().collect()
+        }
+        let documented = |plan: &Self| plan.docs.union(&plan.tests).cloned().collect();
+        let docs: BTreeSet<String> = self.docs.union(&other.docs).cloned().collect();
+        self.docs = common(&common(&docs, &documented(&self)), &documented(other));
+        self.pieces = match (self.tests.contains("kits"), other.tests.contains("kits")) {
+            (true, _) => other.pieces.clone(),
+            (_, true) => self.pieces,
+            _ => common(&self.pieces, &other.pieces),
+        };
+        self.tests = common(&self.tests, &other.tests);
+        self.docs.retain(|name| !self.tests.contains(name));
+        self.above = common(&self.above, &other.above);
+        self.differ = common(&self.differ, &other.differ);
+        self.code &= other.code;
+        self.systems &= other.systems;
+        self.threads &= other.threads;
+        self.everything &= other.everything;
+        self
+    }
+
     /// The outputs of the first job in `ci.yml`, one in a line. The merge queue has tested the same commit as `main`,
-    /// which only runs what the queue leaves out, or everything to make new caches.
+    /// which only runs everything to make new caches.
     pub fn jobs(&self, main: bool) -> String {
         let again = !main || self.everything;
         fn packages<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -178,12 +211,24 @@ impl Plan {
         }
         let tests = || self.tests.iter().map(String::as_str).filter(|_| again);
         let light = |above| tests().filter(move |n| !HEAVY.contains(n) && self.above.contains(*n) == above);
+        // One selection of packages for all parts of `game`, or cargo builds the engine with other features. `uses` has
+        // what is not in the one large program of `game`.
+        let above = packages(light(true));
+        let part = |targets: &str| if above.is_empty() { String::new() } else { format!("{above} {targets}") };
+        let uses = [part("--bins --examples --test *"), part("--doc")].join("\n").trim().to_owned();
+        let (mut draw, low): (BTreeSet<_>, BTreeSet<_>) = light(false).partition(|name| DRAW.contains(name));
+        if draw.contains("agentengine-render") {
+            // Without it the libraries of others get other features, and the kept ones are of no use.
+            draw.insert("agentengine-gpu");
+        }
         // The tests of `cli` read the sources of the engine, so any code can break them, and they take 3 minutes.
         let cli = if self.code && again { "-p agentengine-cli" } else { "" };
-        let heavy = |name: &&str| main && self.code || self.tests.contains(*name);
+        let heavy = |name: &&str| main && self.everything || self.tests.contains(*name);
         let mut jobs = vec![
-            ("game", packages(light(true)), String::new()),
-            ("crates", packages(light(false)), String::new()),
+            ("game", part("--lib"), String::new()),
+            ("uses", uses, String::new()),
+            ("draw", packages(draw.into_iter()), String::new()),
+            ("crates", packages(low.into_iter()), String::new()),
             (
                 "docs",
                 if self.docs.is_empty() || !again {
@@ -196,16 +241,18 @@ impl Plan {
             ("cli", cli.to_owned(), String::new()),
             ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
         ];
-        if jobs[4].1.is_empty() && !self.pieces.is_empty() {
+        let kits = jobs.len() - 1;
+        if jobs[kits].1.is_empty() && !self.pieces.is_empty() && again {
             let pieces: String = self.pieces.iter().map(|piece| format!(" pieces::{piece}")).collect();
-            jobs[4] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
+            jobs[kits] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
         }
         jobs.retain(|(_, packages, _)| !packages.is_empty());
         let linux: Vec<Value> = jobs
             .iter()
             .map(|(part, packages, only)| json!({"part": part, "packages": packages, "only": only}))
             .collect();
-        let windows = packages(tests().filter(|name| !draws(name) || *name == "agentengine-gpu"));
+        let differ = self.differ.iter().map(String::as_str).filter(|_| again);
+        let windows = packages(differ.filter(|name| !draws(name) || *name == "agentengine-gpu"));
         let (code, threads, linux) = (self.code && again, self.threads && again, Value::Array(linux));
         format!("code={code}\nthreads={threads}\nlinux={linux}\nwindows={windows}\n")
     }
@@ -261,7 +308,8 @@ mod tests {
             ("agentengine-turns", "crates/turns", &[]),
             ("agentengine-video", "crates/video", &[]),
             ("agentengine-physics", "crates/physics", &["agentengine-core"]),
-            ("agentengine-game", "crates/game", &["agentengine-core", "agentengine-physics"]),
+            ("agentengine-render", "crates/render", &["agentengine-core"]),
+            ("agentengine-game", "crates/game", &["agentengine-core", "agentengine-physics", "agentengine-render"]),
             ("agentengine-cli", "crates/cli", &["agentengine-core", "agentengine-turns"]),
             ("agentengine-gate", "crates/gate", &["agentengine-core", "agentengine-turns"]),
             ("kits", "kits", &["agentengine-game"]),
@@ -338,25 +386,47 @@ mod tests {
         };
         for (file, branch, main) in [
             ("docs/Interface.md", "docs", ""),
-            ("crates/cli/src/main.rs", "cli", "kits"),
-            ("kits/move/car/src/car.rs", "cli kits", "kits"),
-            ("crates/physics/src/lib.rs", "game crates cli", "kits"),
-            ("crates/game/src/lib.rs", "game cli", "kits"),
-            ("crates/video/Cargo.toml", "game crates cli", "game crates cli kits"),
-            ("Cargo.lock", "game crates cli", "game crates cli kits"),
-            (CHECKS, "game crates cli kits", "game crates cli kits"),
+            ("crates/cli/src/main.rs", "cli", ""),
+            ("kits/move/car/src/car.rs", "cli kits", ""),
+            ("crates/physics/src/lib.rs", "game uses crates cli", ""),
+            ("crates/game/src/lib.rs", "game uses cli", ""),
+            ("crates/render/src/lib.rs", "game uses draw cli", ""),
+            ("crates/video/Cargo.toml", "game uses draw crates cli", "game uses draw crates cli kits"),
+            ("Cargo.lock", "game uses draw crates cli", "game uses draw crates cli kits"),
+            (CHECKS, "game uses draw crates cli kits", "game uses draw crates cli kits"),
         ] {
             assert_eq!((&*parts(&jobs(file, false)), &*parts(&jobs(file, true))), (branch, main), "{file}");
         }
         let video = jobs("crates/video/src/lib.rs", false);
         assert!(video.contains(r#""packages":"-p agentengine-video""#), "{video}");
-        assert!(video.contains("threads=false") && video.ends_with("windows=-p agentengine-video\n"), "{video}");
+        assert!(video.contains("threads=false") && video.ends_with("windows=\n"), "{video}");
+        assert!(jobs("crates/video/src/window.rs", false).ends_with("windows=-p agentengine-video\n"));
         let car = jobs("kits/move/car/src/car.rs", false);
         assert!(car.contains("tests:: pieces::move_car") && car.ends_with("windows=\n"), "{car}");
         let physics = jobs("crates/physics/src/lib.rs", false);
         assert!(physics.contains("threads=true") && physics.contains(r#""-p agentengine-physics""#), "{physics}");
         // The queue has checked the rest of the same commit.
         assert!(jobs("crates/physics/src/lib.rs", true).starts_with("code=false\nthreads=false\n"));
+    }
+
+    #[test]
+    fn the_queue_tests_only_what_two_changes_reach_together() {
+        let both = |mine: &[&str], since: &[&str]| planned(mine, false).both(&planned(since, false));
+        let nothing = Plan::default().jobs(false);
+        // `main` stands where it stood, or has got only a report.
+        assert_eq!(both(&["crates/physics/src/lib.rs"], &[]).jobs(false), nothing);
+        assert_eq!(both(&["Cargo.lock"], &["docs/Design.md"]).jobs(false), nothing);
+        // `game` meets both. Physics was tested as it is, and so was `video`.
+        let met = both(&["crates/physics/src/lib.rs"], &["crates/game/src/lib.rs", "crates/video/src/lib.rs"]);
+        assert_eq!((met.tests, met.code, met.threads), (names(&["agentengine-game", "ember"]), true, false));
+        // Any code can break the tests that read the sources.
+        assert!(both(&["crates/video/src/lib.rs"], &["crates/turns/src/lib.rs"]).code);
+        // All of the kits, and one piece of them.
+        let kits = both(&["kits/src/stage.rs"], &["kits/move/car/src/car.rs", "docs/Interface.md"]);
+        assert_eq!((kits.pieces, kits.tests, kits.docs), (names(&["move_car"]), names(&[]), names(&[])));
+        // An example in a document, and the crate that it calls.
+        let docs = both(&["docs/Interface.md"], &["crates/physics/src/lib.rs"]);
+        assert_eq!((docs.docs, docs.tests), (names(&["agentengine-game"]), names(&[])));
     }
 
     #[test]

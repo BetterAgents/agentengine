@@ -124,6 +124,7 @@ const DARK: [([f32; 3], [f32; 3]); 5] = [
 
 #[test]
 fn no_light_comes_through_a_thin_wall_and_none_is_lost_before_it() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::new()?;
     // Rooms that stand across the grid too, and probes that lie within the wall, on it, right behind it and far from it.
     for (spacing, turn, shift) in [
@@ -163,6 +164,7 @@ fn no_light_comes_through_a_thin_wall_and_none_is_lost_before_it() -> Result<()>
 /// Where floor, walls and ceiling meet, probes see little and smooth edges ask beside the surface.
 #[test]
 fn seams_between_walls_are_no_dark_lines() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::with(4)?;
     for (spacing, turn, shift) in
         [(1., 0., Vec3::ZERO), (1.4, 0., Vec3::new(0., 0., 0.3)), (1.2, 0.9, Vec3::new(0.2, 0.1, 0.4))]
@@ -263,6 +265,7 @@ fn light_adds_up_as_it_does_in_a_closed_box() -> Result<()> {
 
 #[test]
 fn equal_scenes_give_equal_pictures_whatever_came_before() -> Result<()> {
+    agentengine_testkit::at_night!();
     let own = view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., probes(1.));
     let fresh = Stage::new()?.draw(&rooms(true, 0.)?.scene, &own)?;
     let mut stage = Stage::new()?;
@@ -334,6 +337,7 @@ impl ProbeStore for Files {
 
 #[test]
 fn a_file_has_the_same_light_and_a_broken_one_none() -> Result<()> {
+    agentengine_testkit::at_night!();
     let (files, view) = (Files::default(), view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., probes(1.)));
     let mut first = Stage::new()?;
     first.renderer.keep_probes(Some(Box::new(files.clone())));
@@ -404,6 +408,7 @@ fn a_file_has_a_lamp_only_where_it_rests() -> Result<()> {
 
 #[test]
 fn probes_within_something_solid_move_out_or_count_for_nothing() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::new()?;
     let mut own = rooms(false, 0.)?;
     own.scene.add(block([1., 0., -2.], [4., 3., 2.], white())?);
@@ -430,6 +435,7 @@ fn a_grid_that_is_too_fine_says_what_fits() -> Result<()> {
 /// The card takes only so many groups of work at once, and a wide spacing cuts each cell into the most parts.
 #[test]
 fn large_boxes_are_baked_as_they_were_promised() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::new()?;
     let mut scene = Scene::new();
     scene.add(block([-20., -0.2, -20.], [20., 0., 20.], white())?);
@@ -467,6 +473,7 @@ fn a_view_without_perspective_reads_the_light_where_the_surface_is() -> Result<(
 /// Its map has few texels for each metre there, and one can lie half beside the house.
 #[test]
 fn a_strong_lamp_far_away_does_not_shine_into_a_closed_house() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::new()?;
     for (range, place) in
         [(60., at(-42., 8., 3.)), (60., at(12.7, 12., 13.)), (30., at(-15., 9., 21.)), (12., at(0.5, 3.7, 6.9))]
@@ -526,6 +533,7 @@ fn local_grids_leave_the_open_air_and_its_reflection_alone() -> Result<()> {
 
 #[test]
 fn the_first_box_keeps_some_sky_while_a_finer_room_stays_dark() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::new()?;
     let mut own = rooms(false, 0.)?;
     own.scene.remove(own.lamp);
@@ -565,6 +573,7 @@ fn a_sky_that_changes_costs_nothing_and_is_as_bright_as_it_says() -> Result<()> 
 
 #[test]
 fn a_lamp_that_is_off_is_known_when_it_goes_on() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::new()?;
     let (files, own) = (Files::default(), view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., probes(1.)));
     let fresh = stage.draw(&rooms(true, 0.)?.scene, &own)?;
@@ -652,6 +661,7 @@ fn the_wall_around_a_door_has_the_light_of_outside() -> Result<()> {
 
 #[test]
 fn moving_a_sun_between_prepared_directions_only_changes_the_sum() -> Result<()> {
+    agentengine_testkit::at_night!();
     let own = rooms(true, 0.)?;
     let mut v = view([-3.5, 1.5, 0.], [0., 1.5, 0.], 0., probes(1.));
     let files = Files::default();

@@ -620,6 +620,7 @@ mod tests {
 
     #[test]
     fn a_look_at_one_thing_leaves_the_game_as_it_is() {
+        agentengine_testkit::at_night!();
         let root = tempfile::tempdir().unwrap();
         let write = |path: &str, text: &str| {
             let file = root.path().join("assets").join(path);

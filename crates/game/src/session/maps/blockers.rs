@@ -23,6 +23,7 @@ material.color = "#ee250c"
 
 #[test]
 fn walls_hide_only_while_opaque_and_in_the_current_view() -> Result {
+    agentengine_testkit::at_night!();
     let root = files();
     write(root.path(), "scenes/base.toml", FILE);
     let mut host = Host::new(Session::<Walk>::new(7, None, root.path().to_owned())?);

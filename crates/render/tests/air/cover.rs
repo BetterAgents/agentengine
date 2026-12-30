@@ -298,6 +298,7 @@ fn clouds_reach_the_horizon_and_turn_into_even_haze_there() -> Result<()> {
 
 #[test]
 fn mist_meets_drawn_clouds_at_the_horizon_as_softly_as_a_clear_sky() -> Result<()> {
+    agentengine_testkit::at_night!();
     // Level over a dark sea. The air at the horizon is all mist, and three degrees higher there is hardly any.
     let mut stage = Stage::large([32, 160], 1)?;
     let mut picture = view(Some(Air { density: 0.0025, height: 40., ..Default::default() }));

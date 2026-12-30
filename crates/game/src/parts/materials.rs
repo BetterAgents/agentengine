@@ -179,6 +179,7 @@ fn is(what: &str, [r, g, b]: [u8; 3]) -> bool {
 
 #[test]
 fn a_name_stands_for_a_whole_material() {
+    agentengine_testkit::at_night!();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     png(root, "red.png", [220, 40, 40]);
@@ -365,6 +366,7 @@ fn named_reset_reports_the_exact_fix_and_checks_names_on_writes() {
 
 #[test]
 fn land_and_figures_take_a_name_too() {
+    agentengine_testkit::at_night!();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     png(root, "red.png", [220, 40, 40]);

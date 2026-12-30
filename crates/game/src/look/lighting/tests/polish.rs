@@ -30,6 +30,7 @@ impl Game for Hall {
 
 #[test]
 fn rain_makes_the_floor_smooth_enough_to_reflect_the_post() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("assets"))?;
     let mut host = Host::<Hall>::new(Session::new(1, None, root.path().into())?);

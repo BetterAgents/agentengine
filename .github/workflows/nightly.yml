@@ -16,6 +16,8 @@ permissions:
 
 env:
   AGENTENGINE_TURNS: "off"
+  # What each pull request leaves out with `at_night!`.
+  AGENTENGINE_TESTS: all
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
 
@@ -50,6 +52,26 @@ jobs:
       - run: cargo test ${{ matrix.tests }}
       - if: matrix.part == 'cli'
         run: cargo test -p agentengine-cli --test all -- restart_checks_the_old_commands
+
+  # What needs no card, and `gpu`. The tests of `render` fail on WARP.
+  windows:
+    name: all of windows
+    runs-on: windows-2025
+    timeout-minutes: 90
+    env:
+      AGENTENGINE_GPU: software
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - run: >
+          cargo test --workspace --no-fail-fast
+          --exclude agentengine --exclude agentengine-cli --exclude agentengine-game --exclude agentengine-particles
+          --exclude agentengine-render --exclude agentengine-sprite --exclude kits --exclude recipes
+          --exclude agentengine-mod --exclude agentengine-mod-derive --exclude agentengine-mods
+          --exclude agentengine-mouth --exclude agentengine-voice
+          --exclude ember --exclude lantern --exclude skirmish --exclude valley
 
   # What needs no card. The virtual one of GitHub's Macs draws some pictures wrong.
   macos:

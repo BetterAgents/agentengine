@@ -58,13 +58,15 @@ repair and put it into the queue again. Add no further checks, and write no scri
 
 [The checks](.github/workflows/ci.yml) run what your files reach, as [the gate](crates/gate) works it out: a report only
 the format, a document its examples, a crate the tests of those that use it and clippy for Linux and Windows. The tests
-run on Linux with pictures from lavapipe. Those of `cli` run for any code, because they read the sources. The queue adds
-those on Windows that need no card. The tests of `kits` and the recipes run when a pull request changes them, and on
-`main` after each change of code. A changed `Cargo.toml` or `Cargo.lock` runs everything but these.
-[Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, a
-game from every start, and what needs no card on a Mac. So a mistake can reach `main` and show later. Then repair it in
-a new pull request, before other work. No Mac there draws, so look at pictures on a real one when you change `gpu` or
-`render`.
+run on Linux with pictures from lavapipe. Those of `cli` run for any code, because they read the sources. A crate with
+code for one system runs its tests on Windows too, if they need no card. The tests of `kits` and the recipes run when a
+pull request changes them. A changed `Cargo.toml` or `Cargo.lock` runs everything but these.
+The queue leaves out what has passed in the pull request with the same files. If `main` has not moved since, it takes
+seconds, and otherwise it tests what both changes reach.
+[Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, all
+kits and recipes, a game from every start, and what needs no card on a Mac and on Windows. So a mistake can reach `main`
+and show later. Then repair it in a new pull request, before other work. No Mac there draws, so look at pictures on a
+real one when you change `gpu` or `render`.
 
 [The gate](crates/gate) checks the same on this computer, for when GitHub cannot. Use it only then:
 

@@ -168,12 +168,21 @@ impl Tree {
     }
 }
 
-/// What GitHub has to run for the last commit of this folder.
-pub fn jobs(before: &str, main: bool) -> Result<i32> {
+/// What GitHub has to run for the last commit of this folder. `tested` is the commit that has passed as a pull request.
+pub fn jobs(before: &str, main: bool, tested: Option<&str>) -> Result<i32> {
     let here = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
-    let changed = git(&here, &["diff", "--name-only", "--no-renames", before, "HEAD"])?;
-    let changed: Vec<String> = changed.lines().map(str::to_owned).collect();
-    print!("{}", plan(&here, &changed, false)?.jobs(main));
+    let since = |commit: &str| -> Result<Vec<String>> {
+        let changed = git(&here, &["diff", "--name-only", "--no-renames", commit, "HEAD"])?;
+        Ok(changed.lines().map(str::to_owned).collect())
+    };
+    let changed = since(before)?;
+    let mut all = plan(&here, &changed, false)?;
+    // A pull request that changes the checks has checked itself by its own rules.
+    let own = |file: &String| file.starts_with(".github/") || file.starts_with("crates/gate/");
+    if let Some(tested) = tested.filter(|_| !changed.iter().any(own)) {
+        all = all.both(&plan(&here, &since(tested)?, false)?);
+    }
+    print!("{}", all.jobs(main));
     Ok(0)
 }
 

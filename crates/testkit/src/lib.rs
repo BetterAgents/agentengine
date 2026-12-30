@@ -21,6 +21,41 @@ pub fn skipped(reason: impl std::fmt::Display) {
     let reason = reason.to_string();
     println!("skipped: {}", reason.split('\n').map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; "));
 }
+/// Leave a test that compiles or draws so much that it takes long on a software card to the night. Write
+/// `agentengine_testkit::at_night!();` as its first line. With a graphics card it always runs, and on a software
+/// card only with `AGENTENGINE_TESTS=all`, as GitHub sets it every night. The output says so if it does not.
+#[macro_export]
+macro_rules! at_night {
+    () => {
+        if $crate::waits_for_the_night() {
+            return $crate::Passed::passed();
+        }
+    };
+}
+
+/// For [`at_night!`].
+pub fn waits_for_the_night() -> bool {
+    let is = |name: &str, value| std::env::var(name).as_deref() == Ok(value);
+    let waits = is("AGENTENGINE_GPU", "software") && !is("AGENTENGINE_TESTS", "all");
+    if waits {
+        skipped("it takes long on a software card, so it runs with AGENTENGINE_TESTS=all");
+    }
+    waits
+}
+
+/// What a test returns that has nothing to say. For [`at_night!`].
+pub trait Passed {
+    fn passed() -> Self;
+}
+impl Passed for () {
+    fn passed() {}
+}
+impl<E> Passed for Result<(), E> {
+    fn passed() -> Self {
+        Ok(())
+    }
+}
+
 /// Play the test that calls this alone, in a process of its own. True in that process.
 ///
 /// `real::use_system_math` switches a whole test program to the maths library of the computer, at any

@@ -68,6 +68,7 @@ fn most(a: &[u8], b: &[u8]) -> u8 {
 /// Alone it darkens the resolved picture. With something else that blends, it darkens each sample before that.
 #[test]
 fn it_looks_the_same_over_samples_and_over_the_resolved_picture() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::headless()?;
     let mut eyes = Eyes { graph: Graph::new(&gpu, 0)?, gpu };
     let lens = [Projection::Perspective { fov_y: 50. }, Projection::Orthographic { height: 4. }];

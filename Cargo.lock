@@ -176,6 +176,7 @@ dependencies = [
  "agentengine-mouth",
  "agentengine-remote",
  "agentengine-sim",
+ "agentengine-testkit",
  "agentengine-turns",
  "agentengine-video",
  "notify",

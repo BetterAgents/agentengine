@@ -481,6 +481,7 @@ mod tests {
 
     #[test]
     fn a_file_with_a_shadow_changes_the_picture() {
+        agentengine_testkit::at_night!();
         let root = tempfile::tempdir().unwrap();
         let shot = Shot::new([320, 180]);
         let take = |text: &str| yard(root.path(), text).take(&shot).unwrap();

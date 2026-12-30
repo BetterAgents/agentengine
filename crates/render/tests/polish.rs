@@ -669,6 +669,7 @@ fn paved(stone: &Material, slab: &Material) -> Result<(Scene, View, NodeId)> {
 
 #[test]
 fn a_later_cell_can_polish_stone_that_was_loaded_without_polish() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
     // The same constants, and only the later floor is polished.
@@ -707,6 +708,7 @@ fn a_later_cell_can_polish_stone_that_was_loaded_without_polish() -> Result<()> 
 
 #[test]
 fn a_polished_floor_can_become_wet_in_play_beside_wet_stone_without_polish() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
     let soaked = Paving { wets: true, wet: 0.9, surface: Vec4::new(0., 0.5, 0., 0.), ..Default::default() };
@@ -736,6 +738,7 @@ fn a_polished_floor_can_become_wet_in_play_beside_wet_stone_without_polish() -> 
 /// The same with rays: the general pipelines of both extra drawings, and nothing compiles.
 #[test]
 fn a_floor_that_becomes_wet_in_play_also_gets_its_rays() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::with_rays()?;
     if gpu.can_trace().is_err() {
         return Ok(());

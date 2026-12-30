@@ -346,6 +346,7 @@ fn a_bad_box_names_the_eye_or_the_wall_and_the_smallest_room() -> Result<()> {
 
 #[test]
 fn a_closed_room_replaces_the_sky_with_its_current_probe_light() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::headless()?;
     let mut graph = Graph::new(&gpu, 0)?;
     let mut hall = Hall::new()?;

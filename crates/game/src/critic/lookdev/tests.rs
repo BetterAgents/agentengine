@@ -100,6 +100,7 @@ fn find<'a>(look: &'a Lookdev, limit: &str) -> &'a Check {
 
 #[test]
 fn a_light_that_is_told_makes_it_right() {
+    agentengine_testkit::at_night!();
     // From behind the wall, so that a shadow is seen.
     let toned = SCENE.replace("ambient = 1", "ambient = 1\nsky.tone = \"agx\"").replace("[35, 140]", "[35, 40]");
     let dark = SCENE.replace("ambient = 1", "ambient = 1\nsky.exposure = -2");
@@ -141,6 +142,7 @@ fn a_light_that_is_told_makes_it_right() {
 /// In the dark nobody sees the player, and that is no reason to paint them.
 #[test]
 fn what_the_new_light_mends_needs_no_other_change() {
+    agentengine_testkit::at_night!();
     let dark = SCENE.replace("ambient = 1", "ambient = 1\nsky.exposure = -5");
     let limits = "brightness = [0.4, 0.5]\ncontrast = 0.15";
     let (_folder, mut play) = yard(&dark, limits);
@@ -157,6 +159,7 @@ fn what_the_new_light_mends_needs_no_other_change() {
 
 #[test]
 fn where_no_light_helps_it_says_why() {
+    agentengine_testkit::at_night!();
     let toned = SCENE.replace("ambient = 1", "ambient = 1\nsky.tone = \"agx\"");
     let (_folder, mut play) =
         yard(&toned, "brightness = [0.6, 0.7]\nclipped_bright = 0\nclipped_dark = 0\nkey_to_fill = [500, 900]");
@@ -192,6 +195,7 @@ fn where_no_light_helps_it_says_why() {
 
 #[test]
 fn the_player_has_to_stand_out_along_the_outline() {
+    agentengine_testkit::at_night!();
     let (_folder, mut play) = yard(SCENE, "contrast = 0.15");
     let look = play.lookdev().unwrap();
     assert!(look.is_good(), "{look}");
@@ -210,6 +214,7 @@ fn the_player_has_to_stand_out_along_the_outline() {
 
 #[test]
 fn a_palette_in_words_tells_what_is_missing_and_what_is_too_much() {
+    agentengine_testkit::at_night!();
     let words = "others = 0.1\n[palette]\nteal = [0.3, 0.7]\nsand = [0.1, 0.5]\nsteel-blue = [0.1, 0.4]\n";
     let (_folder, mut play) = yard(SCENE, words);
     let look = play.lookdev().unwrap();
@@ -227,6 +232,7 @@ fn a_palette_in_words_tells_what_is_missing_and_what_is_too_much() {
 
 #[test]
 fn a_file_from_a_still_holds_for_the_game_it_shows() {
+    agentengine_testkit::at_night!();
     let (folder, mut play) = yard(&SCENE.replace("ambient = 1", "ambient = 1\nsky.tone = \"agx\""), "contrast = 0.1");
     assert!(play.mistakes().is_empty());
     let still = folder.path().join("still.png");
@@ -287,6 +293,7 @@ fn all_that_is_wrong_in_the_file_is_told_at_once() {
 /// The one of a scene counts there, and `contrast = 0` is no limit.
 #[test]
 fn a_scene_has_its_own_limits() {
+    agentengine_testkit::at_night!();
     let text = "brightness = [0.9, 1]\ncontrast = 0.9\n[scenes.yard]\nbrightness = [0, 1]\ncontrast = 0\n";
     let (folder, mut play) = yard(SCENE, text);
     let look = play.lookdev().unwrap();
@@ -330,6 +337,7 @@ fn the_example_can_be_read() {
 /// It has another pattern in each tick, and would turn the same game now good and now bad.
 #[test]
 fn grain_does_not_count() {
+    agentengine_testkit::at_night!();
     let limits = "brightness = [0, 1]\nclipped_dark = 1\nothers = 1\n[palette]\nteal = [0, 1]\nsand = [0, 1]\n";
     let checks = |grain: &str| {
         let scene = SCENE.replace("ambient = 1", &format!("ambient = 1\nsky.tone = \"agx\"\nsky.grain = {grain}"));

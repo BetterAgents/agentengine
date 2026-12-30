@@ -208,6 +208,7 @@ water_optics = {}
 #[cfg(not(feature = "packaged"))]
 #[test]
 fn a_wet_model_keeps_its_separate_metal_and_roughness_map_above_the_line() {
+    agentengine_testkit::at_night!();
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path();
     let (text, data) = square(json!({
@@ -278,6 +279,7 @@ water_optics = {}
 
 #[test]
 fn the_crown_takes_the_sky_setting_unless_the_scatter_decides() {
+    agentengine_testkit::at_night!();
     let (_folder, mut host) = game(
         r#"
 [entities.sun]

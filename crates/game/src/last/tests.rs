@@ -100,6 +100,7 @@ fn again(host: &mut Host<Track>, ticks: u64) -> (Vec<(u64, u64)>, Option<u64>) {
 
 #[test]
 fn the_last_seconds_can_be_seen_again() {
+    agentengine_testkit::at_night!();
     let (_root, mut host) = host();
     let whole = |_: &mut Host<Track>| Ok(Filming::default());
     assert!(host.film_last(60, &mut { whole }).unwrap_err().cause.contains("nothing has happened"));
@@ -132,6 +133,7 @@ fn the_last_seconds_can_be_seen_again() {
 
 #[test]
 fn what_somebody_changes_is_seen_and_told() {
+    agentengine_testkit::at_night!();
     let (_root, mut host) = host();
     let mut went = play(&mut host, 100);
     let saved = host.session.save();
