@@ -117,6 +117,125 @@ fn boxes_agree_with_plain_search_for_a_thousand_wishes_and_on_a_large_set() {
     }
 }
 
+/// Clips of 173 rows along a path that goes on by a speed in m/s and a turn at each row.
+fn along(clips: usize, step: impl Fn(usize) -> (f32, f32)) -> Motions {
+    // The mean is not nothing, and some rows end their second beyond the largest number.
+    let mut set = Motions { scale: std::array::from_fn(|k| [[0.3, -0.3][k % 2], 1.5]), ..Motions::default() };
+    set.scale[20][1] = 0.3;
+    let (mut root, mut yaw) = (Vec3::ZERO, 0f32);
+    for i in 0..clips * 173 {
+        let (clip, index) = ((i / 173) as u16, (i % 173) as u32);
+        set.frames.push(Frame { clip, index, last: index + 32 >= 173, root, yaw, planted: [true; 2] });
+        let (speed, turn) = step(i);
+        let (s, c) = real::sincosf(yaw);
+        root += Vec3::new(-s, 0., -c) * f64::from(speed / 30.);
+        yaw += turn;
+    }
+    for (i, start) in set.frames.iter().enumerate() {
+        let mut row = [0; 32];
+        for third in 0..3 {
+            let end = &set.frames[(i + 10 * (third + 1)).min(i / 173 * 173 + 172)];
+            let (way, (s, c)) = (end.root - start.root, real::sincosf(-start.yaw));
+            // The feet of who stands for the whole second are far from those of every step.
+            row[0] = if way == Vec3::ZERO { 0 } else { 30_000 };
+            let (sin, cos) = real::sincosf(end.yaw - start.yaw);
+            for (lane, x) in [(15, c * way.x + s * way.z), (16, c * way.z - s * way.x), (21, -sin), (22, -cos)] {
+                let [mean, scale] = set.scale[lane + 2 * third];
+                row[lane + 2 * third] = (4096. * (x - mean) / scale).round() as i16;
+            }
+        }
+        set.features.push(row);
+    }
+    index(&mut set);
+    set
+}
+
+/// Stands, walks and runs that turn all the while. In every other clip they change several times in a second.
+fn winding() -> Motions {
+    along(20, |i| {
+        let part = i / if i / 173 % 2 == 0 { 7 } else { 45 };
+        let speed = [0., 1., 3., 0.1, 1.6, -3., 0.7][part % 7] * (1. + (part % 5) as f32 / 10.);
+        (speed, [0.02, -0.05, 0.][part % 3])
+    })
+}
+
+#[test]
+fn a_box_with_a_row_that_ends_near_enough_is_not_left_out() {
+    let set = winding();
+    let mut out = 0;
+    for i in 0..60 {
+        let (s, c) = real::sincosf(i as f32 * 0.7);
+        let place = Vec3::new(s, 0., -c) * (0.05 * f64::from(i));
+        for (rows, boxes) in [(16, &set.small), (64, &set.large)] {
+            for (n, lanes) in boxes.iter().enumerate() {
+                let far = |row: usize| {
+                    let off = set.second(row) - place;
+                    real::hypot(off.x(), off.z())
+                };
+                let nearest = (n * rows..((n + 1) * rows).min(set.frames.len())).map(far).fold(f64::MAX, f64::min);
+                assert!(!set.misses(lanes, (place, nearest)), "box {n} of {rows} rows, place {i}");
+                out += usize::from(set.misses(lanes, (place, 0.5 * nearest)));
+            }
+        }
+    }
+    assert!(out > 5_000, "only {out} boxes are left out with half the reach");
+}
+
+#[test]
+fn a_second_look_finds_the_same_row_as_a_scan_of_all_rows() {
+    let set = winding();
+    let scan = Motions { small: vec![], large: vec![], ..set.clone() };
+    let (mut steps, mut brakes) = (0, 0);
+    for i in 0..240 {
+        // Ahead, where the set has steps, and up to more than it can do.
+        let (s, c) = real::sincosf((i % 9) as f32 * 0.15 - 0.6);
+        let pace = 0.1 + 0.03 * i as f32;
+        let wish = Wish { speed: Vec3::new(pace * s, 0., -pace * c), ..Wish::default() };
+        let query = set.query(None, &wish);
+        let step = set.answer(&query, None, &wish);
+        assert_eq!(step, scan.answer(&query, None, &wish), "wish {i}");
+        steps += usize::from(step != set.search(&query, None));
+    }
+    // The drift of a slow walk is less than its way, and in every other clip it dies away.
+    let slow = along(4, |i| (0.05 * if i / 173 % 2 == 0 { 1. } else { 0.93f32.powi(i as i32 % 173) }, 0.));
+    for set in [set, slow] {
+        let scan = Motions { small: vec![], large: vec![], ..set.clone() };
+        for query in set.features.iter().step_by(5) {
+            let brake = set.choose(query, None, true);
+            assert_eq!(brake, scan.choose(query, None, true), "stop from {:?}", set.search(query, None));
+            brakes += usize::from(brake != set.search(query, None));
+        }
+    }
+    assert!(steps > 40 && brakes > 40, "{steps} steps and {brakes} brakes");
+}
+
+#[test]
+fn a_second_look_leaves_out_the_boxes_where_no_row_will_do() {
+    let boxes = &super::search::BOXES;
+    // Only the last of forty clips answers the wish, and the others stand.
+    let set = along(40, |i| (if i / 173 == 39 { 1. } else { 0. }, 0.));
+    let wish = Wish { speed: Vec3::FORWARD, ..Wish::default() };
+    boxes.set(0);
+    assert_eq!(set.answer(&set.query(None, &wish), None, &wish).map(|i| i / 173), Some(39));
+    let step = boxes.replace(0);
+    // Only the last one stands. The first walks, and the others run too far for a stop.
+    let set = along(40, |i| {
+        (
+            if i < 173 {
+                1.
+            } else if i / 173 == 39 {
+                0.
+            } else {
+                2.
+            },
+            0.,
+        )
+    });
+    assert_eq!(set.choose(&set.features[0], None, true).map(|i| i / 173), Some(39));
+    let (stop, all) = (boxes.get(), set.small.len());
+    assert!(3 * step < all && 3 * stop < all, "of {all} boxes {step} for a step and {stop} for a stop");
+}
+
 #[test]
 fn a_forced_exit_breaks_ties_by_row_across_large_boxes() {
     let mut set = walker(54_000);

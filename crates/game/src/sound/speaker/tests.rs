@@ -148,6 +148,32 @@ fn loud(heard: &[Frame]) -> f32 {
 fn jump(heard: &[Frame]) -> f32 {
     heard.windows(2).map(|pair| (pair[1][0] - pair[0][0]).abs().max((pair[1][1] - pair[0][1]).abs())).fold(0., f32::max)
 }
+/// A WAV with two channels.
+fn stereo(heard: &[Frame]) -> Vec<u8> {
+    let size = heard.len() as u32 * 4;
+    let mut out = b"RIFF".to_vec();
+    out.extend((36 + size).to_le_bytes());
+    out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    out.extend(RATE.to_le_bytes());
+    out.extend((RATE * 4).to_le_bytes());
+    out.extend(b"\x04\0\x10\0data");
+    out.extend(size.to_le_bytes());
+    for &x in heard.iter().flatten() {
+        out.extend(((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
+    }
+    out
+}
+/// Leave what is heard for somebody with ears, in the folder that `AGENTENGINE_SOUND_DIR` names.
+fn capture(name: &str, heard: &[Frame]) -> agentengine_core::Result<()> {
+    let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
+        .ok_or_else(|| agentengine_core::Fault::new("no output directory").fix("set AGENTENGINE_SOUND_DIR"))?;
+    std::fs::create_dir_all(&path)?;
+    assert!(loud(heard) > 0.01 && heard.iter().flatten().all(|x| x.is_finite()));
+    std::fs::write(Path::new(&path).join(format!("{name}.wav")), stereo(heard))?;
+    let seconds = heard.len() as f32 / RATE as f32;
+    eprintln!("{name}: {seconds} s, RMS {:.5}, largest step {:.5}", loud(heard), jump(heard));
+    Ok(())
+}
 fn tone(seconds: f32, hertz: f32, loud: f32) -> Vec<i16> {
     let wave = |i: usize| (i as f32 / 48000. * hertz * std::f32::consts::TAU).sin() * loud * 32767.;
     (0..(seconds * 48000.) as usize).map(|i| wave(i).round() as i16).collect()
@@ -1454,10 +1480,6 @@ fn walls_off_ignore_doors_bit_for_bit() {
 #[test]
 #[ignore = "set AGENTENGINE_SOUND_DIR to an output directory for listening"]
 fn capture_doors() -> agentengine_core::Result<()> {
-    let path = std::env::var_os("AGENTENGINE_SOUND_DIR")
-        .ok_or_else(|| agentengine_core::Fault::new("no output directory").fix("set AGENTENGINE_SOUND_DIR"))?;
-    let path = Path::new(&path);
-    std::fs::create_dir_all(path)?;
     for (name, factor, closing) in [
         ("door-past-old", None, false),
         ("door-past-06", Some(0.6), false),
@@ -1483,28 +1505,8 @@ fn capture_doors() -> agentengine_core::Result<()> {
             frames.extend(stage.listen(1));
             max_rays = max_rays.max(stage.speaker.space.rays);
         }
-        assert_eq!(frames.len(), 10 * RATE as usize);
-        assert!(loud(&frames) > 0.01 && frames.iter().flatten().all(|x| x.is_finite()));
-        let size = frames.len() as u32 * 4;
-        let mut out = b"RIFF".to_vec();
-        out.extend((36 + size).to_le_bytes());
-        out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
-        out.extend(RATE.to_le_bytes());
-        out.extend((RATE * 4).to_le_bytes());
-        out.extend(b"\x04\0\x10\0data");
-        out.extend(size.to_le_bytes());
-        for &x in frames.iter().flatten() {
-            out.extend(((x.clamp(-1., 1.) * 32767.).round() as i16).to_le_bytes());
-        }
-        let file = path.join(format!("{name}.wav"));
-        std::fs::write(&file, out)?;
-        eprintln!(
-            "{}  {RATE} Hz, {} frames, RMS {:.5}, largest sample step {:.5}, max routed rays {max_rays}",
-            file.display(),
-            frames.len(),
-            loud(&frames),
-            jump(&frames)
-        );
+        capture(name, &frames)?;
+        eprintln!("  at most {max_rays} rays for the ways");
     }
     Ok(())
 }

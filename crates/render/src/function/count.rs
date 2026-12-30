@@ -1,5 +1,5 @@
 //! What a function may consist of, and how much it calculates. All on the checked form of the compiler.
-use super::{OPERATIONS, Read};
+use super::{OPERATIONS, Read, line};
 use agentengine_core::Result;
 use wgpu::naga::{
     self, AddressSpace, ArraySize, BinaryOperator as Op, Block, Expression as E, Function, Handle, MathFunction as M,
@@ -7,6 +7,12 @@ use wgpu::naga::{
 };
 
 const ONLY: &str = "use only what is in Point";
+/// Numbers in all constants together. The card keeps them in memory, also those that a short text makes, such as
+/// `array<f32, 400000000>()`.
+pub(super) const TABLES: u32 = 4096;
+/// Statements and steps with all calls counted, also those that cost the card nothing. The driver puts each function in
+/// wherever it is called, and reads all of that before the first picture.
+pub(super) const PARTS: u32 = 16 << 10;
 
 /// Numbers in a value of this type, and whether there is an array in it.
 fn numbers(module: &Module, ty: &Ty) -> (u32, bool) {
@@ -261,6 +267,59 @@ pub(super) fn operations(module: &Module, info: &naga::valid::ModuleInfo) -> Vec
     whole
 }
 
+fn within(block: &Block, whole: &[u32]) -> u32 {
+    let all =
+        |blocks: &mut dyn Iterator<Item = &Block>| blocks.fold(0u32, |sum, b| sum.saturating_add(within(b, whole)));
+    block.iter().fold(0, |sum, statement| {
+        let inner = match statement {
+            S::Call { function, .. } => call(*function, whole),
+            S::Block(inner) => within(inner, whole),
+            S::If { accept, reject, .. } => all(&mut [accept, reject].into_iter()),
+            S::Switch { cases, .. } => all(&mut cases.iter().map(|case| &case.body)),
+            _ => 0,
+        };
+        sum.saturating_add(1).saturating_add(inner)
+    })
+}
+/// The length of each function with all that it calls, to hold against [`PARTS`].
+fn parts(module: &Module) -> Vec<u32> {
+    let mut whole: Vec<u32> = Vec::with_capacity(module.functions.len());
+    for (_, function) in module.functions.iter() {
+        whole.push((function.expressions.len() as u32).saturating_add(within(&function.body, &whole)));
+    }
+    whole
+}
+fn long(read: &Read) -> Result<()> {
+    let whole = parts(read.module);
+    if whole.get(read.surface.index()).is_none_or(|parts| *parts <= PARTS) {
+        return Ok(());
+    }
+    let own = read.module.functions.iter().map(|(at, f)| (whole[at.index()], read.module.functions.get_span(at), f));
+    let own = own.filter(|(_, span, _)| line(read.text, *span) > 0);
+    let name = |f: &Function| f.name.clone().unwrap_or_default();
+    let cause = format!("too long: more than {PARTS} statements and steps with all calls counted");
+    // The largest that still fits is called too often. Without one the first is too long by itself.
+    let (large, small): (Vec<_>, Vec<_>) = own.partition(|(parts, ..)| *parts > PARTS);
+    Err(match (small.iter().max_by_key(|(parts, ..)| *parts), large.first()) {
+        (Some((parts, span, f)), _) => {
+            read.fault(*span, cause, format!("call `{}` less often or make it shorter, it has {parts}", name(f)))
+        }
+        (None, Some((_, span, f))) => read.fault(*span, cause, format!("make `{}` shorter", name(f))),
+        (None, None) => read.fault(Span::UNDEFINED, cause, "make it shorter"),
+    })
+}
+fn tables(read: &Read) -> Result<()> {
+    let mut sum = 0u32;
+    for (handle, constant) in read.module.constants.iter() {
+        sum = sum.saturating_add(numbers(read.module, &read.module.types[constant.ty].inner).0);
+        if sum > TABLES {
+            let cause = format!("more than {TABLES} numbers in constants");
+            return Err(read.fault(read.module.constants.get_span(handle), cause, "make the tables smaller"));
+        }
+    }
+    Ok(())
+}
+
 /// The dearest step that the author has written, and what it costs. A noise of the engine is one step.
 fn dearest(read: &Read) -> Option<(u32, Span)> {
     let is_own = |span: &Span| span.to_range().is_some_and(|r| r.end <= read.text.len());
@@ -301,6 +360,7 @@ fn dearest(read: &Read) -> Option<(u32, Span)> {
 
 pub(super) fn limits(read: &Read) -> Result<()> {
     types(read)?;
+    tables(read)?;
     if let Some((_, global)) = read.module.global_variables.iter().next() {
         let name = global.name.as_deref().unwrap_or_default();
         return Err(read.fault(Span::UNDEFINED, format!("a global: {name}"), ONLY));
@@ -327,5 +387,5 @@ pub(super) fn limits(read: &Read) -> Result<()> {
             }
         });
     }
-    Ok(())
+    long(read)
 }

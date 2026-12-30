@@ -6,6 +6,8 @@ pub mod peer;
 pub mod predict;
 mod space;
 pub mod stream;
+#[cfg(any(test, feature = "p2p"))]
+mod window;
 mod wire;
 
 #[doc(hidden)]

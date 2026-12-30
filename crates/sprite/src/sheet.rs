@@ -339,6 +339,13 @@ impl<const N: usize> From<[&str; N]> for Frames {
 /// Like in a file: `"0-5, 8"`.
 impl From<&str> for Frames {
     fn from(text: &str) -> Self {
+        Self::parse(text, &mut |_| true).unwrap_or_default()
+    }
+}
+
+impl Frames {
+    /// Ask `make` for the bytes of each range before it becomes frames.
+    fn parse(text: &str, make: &mut dyn FnMut(usize) -> bool) -> Option<Self> {
         let mut list = Vec::new();
         for part in text.split(',').map(str::trim).filter(|p| !p.is_empty()) {
             let range = part
@@ -348,12 +355,20 @@ impl From<&str> for Frames {
                 (Ok(number), _) => list.push(Frame::Number(number)),
                 // Nobody means more, and a typing error should not fill the memory.
                 (_, Some((a, b))) if a.abs_diff(b) > 100_000 => list.push(Frame::Name(part.to_owned())),
-                (_, Some((a, b))) if a <= b => list.extend((a..=b).map(Frame::Number)),
-                (_, Some((a, b))) => list.extend((b..=a).rev().map(Frame::Number)),
+                (_, Some((a, b))) => {
+                    if !make((a.abs_diff(b) as usize + 1) * size_of::<Frame>()) {
+                        return None;
+                    }
+                    if a <= b {
+                        list.extend((a..=b).map(Frame::Number));
+                    } else {
+                        list.extend((b..=a).rev().map(Frame::Number));
+                    }
+                }
                 _ => list.push(Frame::Name(part.to_owned())),
             }
         }
-        Self(list)
+        Some(Self(list))
     }
 }
 
@@ -377,7 +392,7 @@ impl Reflect for Frames {
     }
     fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
         match value {
-            Value::String(text) => Some(text.as_str().into()),
+            Value::String(text) => Self::parse(text, &mut |bytes| reader.make(bytes)),
             Value::Array(_) => Vec::from_value(value, reader).map(Self),
             _ => {
                 reader.expected("frames, such as \"0-5\", [0, 1, 2] or [\"left\", \"right\"]", value);

@@ -5,6 +5,7 @@ use agentengine_core::Result;
 pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 mod character;
+mod crowd;
 mod cue;
 mod doll;
 pub(crate) use cue::Effect;

@@ -174,6 +174,37 @@ fn moving_a_light_changes_the_mask_and_repainting_changes_the_capture() -> Resul
     Ok(())
 }
 
+/// With rays the probe layers also hold what moves. The capture is not made again for it, so what it showed there would
+/// stay for good, and a game from a save would look different from the same game played on.
+#[test]
+fn what_moves_is_never_in_the_room_and_no_picture_depends_on_the_one_before() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut hall = Hall::new()?;
+    let glow = Material::new(Standard { emission: Color::GREEN, emission_energy: 3., ..Default::default() });
+    let mover = hall.scene.add(block([-1.8, 0., 3.6], [0.6, 0.6, 0.1], &glow)?);
+    hall.scene.set_probe_mover(mover, true);
+    let load = |hall: &Hall| -> Result<Renderer> {
+        let mut r = renderer(&gpu, 1)?;
+        r.load(&gpu, &hall.scene, &hall.view)?;
+        r.finish_loading();
+        Ok(r)
+    };
+    let mut r = load(&hall)?;
+    let mut first = vec![];
+    for x in [-1.8, 0.4, 2.9] {
+        hall.scene[mover].transform.origin.x = x;
+        first.push(hall.draw(&gpu, &mut graph, &mut r)?);
+        let fresh = hall.draw(&gpu, &mut graph, &mut load(&hall)?)?;
+        assert!(first[first.len() - 1] == fresh, "another picture after a load, with the mover at {x}");
+    }
+    hall.scene.remove(mover);
+    let without = hall.draw(&gpu, &mut graph, &mut load(&hall)?)?;
+    marked(&without);
+    assert!(first.iter().all(|one| *one == without), "the mover is in the reflection");
+    Ok(())
+}
+
 #[test]
 fn separate_recordings_cannot_change_each_others_light() -> Result<()> {
     let gpu = Gpu::headless()?;

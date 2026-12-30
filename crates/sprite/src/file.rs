@@ -34,7 +34,8 @@ impl File<'_> {
     /// The whole file as one value. Unknown and missing fields are problems.
     pub fn read<T: Reflect>(&self) -> Result<T> {
         let value = self.parse()?;
-        let mut reader = Reader::strict();
+        // Room for 32,000 frames in ranges such as `0-5`. A pack of a stranger can hold many files.
+        let mut reader = Reader::strict().room((1 << 20) + 256 * self.text.len());
         let read = T::from_value(&value, &mut reader);
         self.all(reader.take_problems())?;
         read.ok_or_else(|| Fault::new("the file does not fit").at(self.path, 0))

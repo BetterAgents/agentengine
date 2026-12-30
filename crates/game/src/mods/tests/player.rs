@@ -206,6 +206,9 @@ fn a_player_sees_what_is_installed_and_chooses_for_the_next_start() -> Result<()
     assert!(why(&play).is_some());
     let gone = list(&play).remove(1);
     assert!(gone.on && gone.name == "two" && gone.fault.contains("not installed"), "{gone:?}");
+    // Without the folder of the player it can lie there.
+    let unknown = Choosing::new(home.root.path(), None, Sample::NAME, allow(), selected(&["two"])).list().remove(0);
+    assert!(unknown.on && unknown.name == "two" && unknown.fault.is_empty(), "{unknown:?}");
     play.send("choose one".into()).step(1);
     drop(play);
     assert!(why(&home.begin()?).is_none());

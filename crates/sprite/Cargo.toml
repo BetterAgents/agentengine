@@ -22,4 +22,5 @@ toml.workspace = true
 wgpu.workspace = true
 
 [dev-dependencies]
+agentengine-scene.workspace = true
 agentengine-testkit.workspace = true

@@ -273,3 +273,121 @@ fn number_seventeen_names_those_in_use_and_its_file() -> Result<()> {
     assert!(fault.fix.contains("own1, own2,") && fault.fix.ends_with("own16"), "{fault}");
     Ok(())
 }
+
+/// The compiler calls itself for each step inside another one, and a full stack ends the game. All of these are only a
+/// little too deep, so that without the limit they would pass here.
+#[test]
+fn what_is_too_deep_for_the_stack_never_reaches_the_compiler() {
+    let set = |value: String| body(&format!("look.roughness = {value};"));
+    let around = |left: &str, right: &str, n: usize| format!("{}at.time{}", left.repeat(n), right.repeat(n));
+    let indexed = format!("var v: {}f32{}; let w = v{};", "array<".repeat(8), ",1>".repeat(8), "[0]".repeat(130));
+    let texts = [
+        set(around("", " + at.time", 130)),
+        set(around("", " /* , */ + array<f32, 2>(1.0, 2.0)[0]", 70)),
+        set(around("- ", "", 130)),
+        set(around("(", ")", 40)),
+        set(around("abs(", ")", 40)),
+        set(around("(", " + 1.0) + 1.0", 40)),
+        set(format!("at.place{}.x", ".xyz".repeat(130))),
+        body(&format!("if {}(at.time > 1.0) {{ }}", "!".repeat(130))),
+        body(&format!("let v = {};", around("vec4f(", ")", 40))),
+        body(&indexed),
+        body(&format!("{}{}", "{".repeat(20), "}".repeat(20))),
+        body(&format!("if at.time > 1.0 {{ }}{}", " else if at.time > 2.0 { }".repeat(20))),
+        body(&format!("{}{}", "if at.time > 1.0 { } else { ".repeat(20), "}".repeat(20))),
+        body(&format!("var v: {}f32{};", "array<".repeat(70), ",1>".repeat(70))),
+    ];
+    for text in texts {
+        refused(&text, 4, "too deep", "its own `let`");
+    }
+    // Many beside each other are not deep, and a table may be long.
+    let beside = "if at.time > 1.0 { look.roughness = 1.0; }\n".repeat(60);
+    let table = format!(
+        "const TABLE = array<vec3<f32>, 90>({}vec3<f32>(1.0, 2.0, 3.0));\n",
+        "vec3<f32>(-1.0, 2.0, 3.0), ".repeat(89)
+    );
+    read(&format!("{table}{}", body(&beside))).unwrap();
+}
+
+#[test]
+fn a_short_text_that_makes_a_large_module_is_refused() {
+    // Each one is two of the one before.
+    let twice = |count: usize, first: &str, next: &dyn Fn(usize) -> String| -> String {
+        (0..count)
+            .map(|i| if i == 0 { first.to_owned() } else { next(i - 1).replace("NEW", &format!("D{i}")) })
+            .collect()
+    };
+    let constants = twice(16, "const D0 = array(1.0, 1.0);\n", &|i| format!("const NEW = array(D{i}, D{i});\n"));
+    refused(&format!("{constants}{PLAIN}"), 13, "written out", "in one helper");
+    refused(&body(&constants.replace('\n', " ")), 4, "written out", "in one helper");
+    let structs = twice(14, "struct D0 { a: f32 }\n", &|i| format!("struct NEW {{ a: D{i}, b: D{i} }}\n"));
+    refused(&format!("{structs}{PLAIN}"), 14, "written out", "in one helper");
+    refused(&format!("const A = array(B);\nconst B = array(A);\n{PLAIN}"), 1, "`A` is made of itself", "another name");
+    let many: String = (0..300).map(|i| format!("const C{i} = 1.0;\n")).collect();
+    refused(&format!("{many}{PLAIN}"), 257, "more than 256 functions", "leave out");
+    refused(&format!("{PLAIN}\n//{}", " ".repeat(64 << 10)), 1, "at most 64", "leave out");
+    // All constants together.
+    let zero = |n: u32| {
+        let two = format!("const A = array<vec4f, {n}>();\nconst B = array<vec4f, {n}>();\n");
+        format!("{two}{}", body("look.color *= A[i32(at.time)].xyz + B[i32(at.time)].xyz;"))
+    };
+    assert!(read(&zero(500)).is_ok());
+    refused(&zero(520), 2, "more than 4096 numbers in constants", "smaller");
+}
+
+/// The compiler only refers to a table that a function looks into, so many looks are fine.
+#[test]
+fn a_noise_with_a_table_may_look_into_it_often() {
+    let table = format!("const TABLE = array<vec2f, 256>({}vec2f(0.5, 0.5));\n", "vec2f(0.25, -0.75), ".repeat(255));
+    let looks = "look.roughness += TABLE[u32(at.time) & 255u].x;\n".repeat(40);
+    read(&format!("{table}{}", body(&looks))).unwrap();
+}
+
+/// To move a number costs the card nothing, but its driver reads each statement wherever the function is called.
+#[test]
+fn cheap_statements_count_as_often_as_they_are_called() {
+    let cheap = |many: usize, calls: usize| {
+        let with = format!("var x = 1.0; {}", "move_it(&x, 2.0);".repeat(calls));
+        format!("fn move_it(to: ptr<function, f32>, x: f32) {{ {} }}\n{}", "*to = x;".repeat(many), body(&with))
+    };
+    assert!(read(&cheap(1000, 10)).is_ok());
+    refused(&cheap(1000, 20), 1, "too long", "call `move_it` less often");
+}
+
+/// The compiler writes an array of zeros out before it sees that there is no such sum. All of these are only a little too
+/// long.
+#[test]
+fn an_array_that_would_fill_the_memory_never_reaches_the_compiler() {
+    let short = "shorter";
+    for length in ["4097", "4097u", "4097i", "0x1001", "0X1001u", "LONG", "SAME", "4097 /* , 1 */", "4097,"] {
+        let consts = "const LONG = 4097; const SAME: i32 = 4097i;";
+        for with in [format!("array<f32, {length}>() + 1.0"), format!("all(array<vec2<f32>,\t{length}>())")] {
+            refused(&body(&format!("{consts} let z = {with};")), 4, "more than 4096 numbers", short);
+        }
+    }
+    let number = "as a constant that is just a number";
+    for length in ["(4096)", "1 << 13", "8 * 1024", "SUM", "NEXT", "NONE", "4e3", "-1", "8, 8"] {
+        let consts = "const LONG = 4097; const SUM = 4000 + 4000; const NEXT = LONG;";
+        refused(&body(&format!("{consts} let z = array<f32, {length}>() + 1.0;")), 4, "has to be calculated", number);
+    }
+    refused(&format!("{PLAIN}\nalias Any = array;"), 2, "has to be calculated", number);
+    // What counts is the product, however it is put together.
+    let more = "more than 4096 numbers";
+    refused(&body("let z = array<array<f32, 65>, 65>() + 1.0;"), 4, more, short);
+    refused(&format!("alias Row = array<vec4f, 40>;\nalias Rows = array<Row, 40>;\n{PLAIN}"), 2, more, short);
+    refused(
+        &format!("struct Two {{\n a: array<mat4x4f, 200>,\n b: array<vec3<f32>, 400>\n}}\n{PLAIN}"),
+        1,
+        more,
+        short,
+    );
+    refused(&format!("struct Two {{ a: vec4f, b: f32 }}\n{}", body("var z = array<Two, 1000>();")), 5, more, short);
+    // The larger one of two with the same name counts.
+    let two = |n: u32| {
+        format!("fn one() {{ const N = 4; }}\nfn two() {{ const N = {n}; let z = array<f32, N>(); }}\n{PLAIN}")
+    };
+    assert!(read(&two(5)).is_ok());
+    refused(&two(5000), 2, more, short);
+    let fine = "const N: u32 = 0x10u;\nalias Row = array<vec2<f32>, N>;\nstruct Rows { a: array<Row, 4,>, b: array<f32, 3i> }\n";
+    read(&format!("{fine}{PLAIN}")).unwrap();
+}

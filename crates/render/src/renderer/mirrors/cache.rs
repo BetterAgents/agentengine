@@ -11,7 +11,7 @@ use agentengine_core::Fault;
 use agentengine_gpu::{initialized, wgpu::*};
 use std::collections::VecDeque;
 
-const MAGIC: &[u8; 8] = b"rooms 01";
+const MAGIC: &[u8; 8] = b"rooms 02";
 const SEEN: usize = TEXELS * 12;
 const MASK: usize = TEXELS * 4;
 

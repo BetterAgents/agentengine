@@ -337,8 +337,10 @@ On an Apple M5 Pro a block of 512 frames has 10.7 ms. With 64 voices, all behind
 `hearing` costs up to 160 rays a picture (`rays`), and what is left over waits for the next one. `echo = "scene"` costs
 up to 288 more in a picture at 60 a second, however many bodies move, and up to 768 in a slower one. With 288 rays
 it takes 0.04 ms in a room or a hall, 0.05 ms from inside a car and 0.07 ms among 2,000 large colliders. With 768 it
-takes 0.1, 0.14 and 0.17 ms. Up to four new filters a second for the ear and as many for the next room are made on
-another thread. Without it nothing of this runs.
+takes 0.1, 0.14 and 0.17 ms. All of it at once, with 64 loops, 30 doors, `late`, `doppler` and two players who speak,
+takes 0.14 ms a picture, and the callback 3 % of its time, see [the report](benchmarks/2026-12-29-sound.md). Up to four
+new filters a second for the ear and as many for the next room are made on another thread. Without it nothing of this
+runs.
 
 Many loud sounds at once do not crackle: what would be louder than a loudspeaker can be is turned down for a moment, all of
 it together. Whatever stays below that comes out as it is.

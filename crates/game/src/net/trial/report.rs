@@ -42,6 +42,7 @@ impl Report {
                 "input":{"applied":i.applied,"substituted":i.missing,"late":i.late,"duplicates":i.duplicate,"stale":i.stale_grant,
                     "margin":i.arrival.margin},
                 "to_host":up,"to_guest":down,"queued_reliable_bytes":s.queued_reliable_bytes,
+                "waiting_roots":s.waiting_roots,"left_out":s.left_out,
                 "obsolete":s.obsolete_snapshots,"underruns":s.underruns,
                 "prediction":{"predicted":p.predicted.map(|t|t.0),"confirmed":p.confirmed.map(|t|t.0),
                     "corrections":p.corrections,"max_distance":s.max_correction_milli as f64/1000.,
@@ -72,6 +73,10 @@ impl Report {
                     ""
                 }
             );
+            let line = match (s.waiting_roots, s.left_out) {
+                (0, 0) => line,
+                (waiting, out) => format!("{line}  roots waiting {waiting}, left out {out}"),
+            };
             self.add(line, json!({"stats":data}))?;
         }
         Ok(())
