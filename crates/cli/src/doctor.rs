@@ -86,6 +86,7 @@ pub fn doctor(context: &mut Context) -> Result<()> {
     checks.push(project(context));
     checks.extend(library(context));
     checks.extend(profiles(context));
+    checks.extend(crate::worktree::told(&context.folder).map(|found| check("worktrees", found, "")));
     #[cfg(target_os = "macos")]
     {
         let shaders = games::roots(&context.folder).into_iter().filter_map(|root| crate::launch::identity::told(&root));

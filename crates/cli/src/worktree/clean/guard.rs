@@ -296,7 +296,7 @@ fn admin(here: &Path, place: &Path) -> Result<PathBuf> {
         return Err(unknown());
     }
     let name = io::read_to_string(open_entry(&back, &data, false)?).map_err(|e| Problem::file(&back, &e))?;
-    if Path::new(name.strip_suffix('\n').unwrap_or(&name)) != place.join(".git") {
+    if real(Path::new(name.strip_suffix('\n').unwrap_or(&name))) != Some(place.join(".git")) {
         return Err(unknown());
     }
     unlocked(&dir)?;

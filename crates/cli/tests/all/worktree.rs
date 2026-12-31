@@ -794,7 +794,6 @@ fn clean_refuses_dirty_recent_locked_or_busy_builds_including_nested_jobs() {
     }
     refused(root, &["worktree", "--clean=other", "two"]);
     assert!(build.is_file());
-    says(&refused(&two, CLEAN), &["current"]);
     says(&refused(&two, &["worktree", "--clean", "one"]), &["no worktree"]);
     good(root, "git", &["config", "status.showUntrackedFiles", "no"]);
     write(&two, "new", "work");
@@ -999,6 +998,143 @@ fn clean_never_follows_a_link_or_deletes_a_tracked_or_unidentified_target() {
     says(&refused(root, explicit), &["no Cargo build lock or cache tag"]);
     assert!(target.join("debug/deps/code.o").is_file());
     assert_eq!(fs::read_to_string(other.join("keep")).unwrap(), "safe");
+}
+
+/// A worktree whose build was just made, with a clone and a trial game in its scratch folder.
+fn tried(one: &Repository, name: &str) -> PathBuf {
+    let tree = finished(&one.root, name);
+    let scratch = tree.join("target/scratch");
+    write(&scratch, "game/src/main.rs", "fn main() {}");
+    write(&scratch, "game/target/debug/.cargo-lock", "");
+    write(&scratch, "game/examples/picture.png", "picture");
+    good(&one.root, "git", &["clone", "-q", ".", scratch.join("clone").to_str().unwrap()]);
+    good(&scratch.join("clone"), "git", &["worktree", "add", "-q", "--detach", "../beside"]);
+    tree
+}
+
+#[test]
+fn an_agent_cleans_its_own_build_with_clones_and_trials_at_once() {
+    use std::os::unix::fs::symlink;
+    let one = Repository::new();
+    let root = &one.root;
+    let two = tried(&one, "two");
+    let scratch = two.join("target/scratch");
+    write(root.parent().unwrap(), "elsewhere/keep", "safe");
+    symlink(root.with_file_name("elsewhere"), scratch.join("game/linked")).unwrap();
+    symlink(root.with_file_name("elsewhere/keep"), scratch.join("game/file")).unwrap();
+    symlink("nowhere", scratch.join("game/broken")).unwrap();
+    // Others have to wait for a day, and nobody cleans the main checkout.
+    says(&refused(root, CLEAN), &["kept", "last 24 hours"]);
+    says(&refused(root, &["worktree", "--clean", "."]), &["main checkout"]);
+    // Any program that waits. Of its own, a Mac ends a copy.
+    let program = scratch.join("game/program");
+    fs::copy(env!("CARGO_BIN_EXE_agentengine"), &program).unwrap();
+    let mut game = command(&scratch.join("game"), program.to_str().unwrap(), &["mcp"]);
+    let mut game = game.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    let said = refused(&two, &["worktree", "--clean", "."]);
+    assert!(game.try_wait().unwrap().is_none());
+    game.kill().unwrap();
+    game.wait().unwrap();
+    says(&said, &["kept", "runs from this build"]);
+    assert!(scratch.join("clone/note.txt").is_file());
+    says(&tool(&two.join("parts"), &["worktree", "--clean", "."]), &["removed", "two/target", "branch stay"]);
+    assert!(!two.join("target").exists() && two.join("note.txt").is_file());
+    assert_eq!(fs::read_to_string(root.with_file_name("elsewhere/keep")).unwrap(), "safe");
+}
+
+#[test]
+fn work_in_the_scratch_folder_that_is_nowhere_else_stays() {
+    let one = Repository::new();
+    let root = &one.root;
+    let two = tried(&one, "two");
+    let scratch = two.join("target/scratch");
+    let clone = scratch.join("clone");
+    let kept = |part: &str| {
+        says(&refused(&two, &["worktree", "--clean", "."]), &["kept", "scratch/", part, "delete /"]);
+        says(&refused(root, &["worktree", "--remove", "two"]), &["scratch/", part]);
+        assert!(clone.join("note.txt").is_file());
+    };
+    write(&clone, "new.txt", "work");
+    kept("not committed");
+    good(&clone, "git", &["add", "-A"]);
+    good(&clone, "git", &["stash", "-q"]);
+    kept("on no remote");
+    good(&clone, "git", &["stash", "drop", "-q"]);
+    write(&scratch.join("beside"), "new.txt", "work");
+    commit(&scratch.join("beside"));
+    kept("1 commit that is on no remote");
+    good(&scratch.join("beside"), "git", &["push", "-q", "origin", "HEAD:refs/heads/pushed"]);
+    good(root, "git", &["worktree", "add", "-q", "--detach", scratch.join("own").to_str().unwrap()]);
+    kept("is a worktree of");
+    good(root, "git", &["worktree", "remove", scratch.join("own").to_str().unwrap()]);
+    says(&tool(root, &["worktree", "--remove", "two"]), &["two is gone"]);
+    assert!(!two.exists());
+}
+
+#[test]
+fn the_list_tells_what_is_merged_and_how_to_clean_it() {
+    let one = Repository::new();
+    let root = &one.root;
+    // Git goes on naming the old place of a folder that was moved and left a link.
+    let (old, new) = (root.with_file_name("old"), root.with_file_name("new"));
+    fs::create_dir(&old).unwrap();
+    good(root, "git", &["worktree", "add", "-qb", "merged", "../old/merged"]);
+    let open = finished(root, "open");
+    for (tree, file) in [(&old.join("merged"), "note.txt"), (&open, "other.txt")] {
+        write(tree, file, &format!("note\n{}more\n", "line\n".repeat(9)));
+        commit(tree);
+    }
+    write(&old.join("merged"), "target/debug/.cargo-lock", "lock");
+    write(&old.join("merged"), "target/scratch/log", "a log");
+    age(&old.join("merged/target"));
+    fs::rename(&old, &new).unwrap();
+    std::os::unix::fs::symlink(&new, &old).unwrap();
+    let list = || -> Vec<serde_json::Value> {
+        let value: serde_json::Value = serde_json::from_str(&tool(root, &["worktree", "--json"])).unwrap();
+        value["worktrees"].as_array().unwrap().clone()
+    };
+    let find = |name: &str| list().into_iter().find(|row| row["folder"].as_str().unwrap().ends_with(name)).unwrap();
+    assert_eq!((find("/merged")["merged"].as_bool(), find("/open")["merged"].as_bool()), (Some(false), Some(false)));
+    good(root, "git", &["merge", "-q", "--squash", "merged"]);
+    commit(root);
+    // The main checkout changes the same file again, and the squash is still found.
+    write(root, "note.txt", "again");
+    commit(root);
+    let (merged, open) = (find("/merged"), find("/open"));
+    assert_eq!((merged["merged"].as_bool(), open["merged"].as_bool()), (Some(true), Some(false)));
+    assert_eq!((merged["build"].as_u64(), merged["scratch"].as_u64()), (Some(4), Some(5)));
+    assert_eq!(merged["clean"], "agentengine worktree --clean merged");
+    assert!(open["clean"].is_null() && open["why"].as_str().unwrap().contains("merged into main"));
+    says(&tool(root, &["worktree"]), &["3 worktrees", "1 build can be cleaned", "the main checkout"]);
+    says(&tool(root, &["doctor"]), &["1 build with", "can be cleaned"]);
+    says(&tool(root, &["worktree", "--clean", "merged"]), &["removed"]);
+    assert!(find("/merged")["clean"].is_null());
+}
+
+#[test]
+fn a_squash_counts_after_others_changed_the_same_file_but_not_without_a_part() {
+    let one = Repository::new();
+    let root = &one.root;
+    let lines = |change: &[(usize, &str)]| {
+        let text = |i| change.iter().find(|(at, _)| *at == i).map_or(format!("line {i}"), |(_, text)| (*text).into());
+        (0..30).map(text).collect::<Vec<_>>().join("\n")
+    };
+    write(root, "note.txt", &lines(&[]));
+    commit(root);
+    let two = finished(root, "two");
+    write(&two, "note.txt", &lines(&[(2, "ours"), (20, "also ours")]));
+    commit(&two);
+    write(root, "note.txt", &lines(&[(10, "theirs")]));
+    commit(root);
+    // Somebody takes over a part of it.
+    write(root, "note.txt", &lines(&[(10, "theirs"), (2, "ours")]));
+    commit(root);
+    says(&refused(root, CLEAN), &["merged into main"]);
+    good(root, "git", &["merge", "-q", "--squash", "two"]);
+    commit(root);
+    write(root, "note.txt", "all new");
+    commit(root);
+    says(&tool(root, CLEAN), &["removed"]);
 }
 
 #[test]
