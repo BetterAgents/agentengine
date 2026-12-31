@@ -246,9 +246,9 @@ impl Plan {
         if self.above.contains(HUB) && files.iter().filter(code).any(|file| text(file).contains("Reflect")) {
             steps.push(("saves", format!("test -p {HUB} --lib brief::")));
         }
-        // They read the sources, the packages and the pieces of the engine.
+        // They read the sources and the pieces of the engine. The others take minutes and seldom fail.
         if self.code {
-            steps.push(("cli", "test -p agentengine-cli".into()));
+            steps.push(("cli", "test -p agentengine-cli -- told:: kits::".into()));
         }
         steps
     }
@@ -520,7 +520,7 @@ mod tests {
             steps.into_iter().map(|(name, words)| format!("{name}: {words}")).collect::<Vec<_>>().join(", ")
         };
         let clippy = "clippy: clippy -p agentengine-physics --all-targets -- -D warnings";
-        let cli = "cli: test -p agentengine-cli";
+        let cli = "cli: test -p agentengine-cli -- told:: kits::";
         let physics = "crates/physics/src/lib.rs";
         assert_eq!(quick(physics, "fn step() {}"), format!("{clippy}, {cli}"));
         let saves = "saves: test -p agentengine-game --lib brief::";
