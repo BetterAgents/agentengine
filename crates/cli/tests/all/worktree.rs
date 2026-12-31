@@ -1031,7 +1031,14 @@ fn an_agent_cleans_its_own_build_with_clones_and_trials_at_once() {
     fs::copy(env!("CARGO_BIN_EXE_agentengine"), &program).unwrap();
     // As `cargo run` does, with a relative path.
     let mut game = command(&two, "target/scratch/game/program", &["mcp"]);
-    let mut game = game.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
+    game.stdin(Stdio::piped()).stdout(Stdio::null());
+    // Linux refuses it while a child of another test still holds the file that was just written.
+    let mut game = loop {
+        match game.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => std::thread::yield_now(),
+            game => break game.unwrap(),
+        }
+    };
     let said = refused(&two, &["worktree", "--clean", "."]);
     assert!(game.try_wait().unwrap().is_none());
     game.kill().unwrap();

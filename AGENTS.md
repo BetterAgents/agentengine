@@ -42,7 +42,6 @@ command with [a hook](tools/no-long-sleep.py).
 
 Do not set `CARGO_INCREMENTAL=0` or other profile variables for a build on this computer. After an edit the tests of
 `game` are then built in 40 seconds in place of 6, to save 2.5 GB, and everything is built once more beside the first.
-To save disk, clean finished worktrees with `agentengine worktree --clean NAME`.
 A new worktree can be without the models, pictures and sounds of `kits`, see [the hook](tools/worktrees/post-checkout).
 Before you change or build anything in `kits`, run `git sparse-checkout disable`: Git else leaves them out of a commit.
 Use only two sets of features, the default and `--features mods,voice,p2p`. Each other one is a build of its own.

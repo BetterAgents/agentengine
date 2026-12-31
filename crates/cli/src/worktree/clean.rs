@@ -8,6 +8,7 @@ pub(super) mod scratch;
 use super::{GIT, Git, Worktree, all, common, git, kept, last, meant, real, resolve, top};
 use crate::out::Context;
 use crate::problem::{Problem, Result};
+#[cfg(not(target_os = "linux"))]
 use crate::process::ask;
 use agentengine_turns::{Job, snapshot};
 use inventory::Inventory;
