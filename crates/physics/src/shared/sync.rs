@@ -3,7 +3,7 @@
 use super::crowd::notices;
 use super::dim::*;
 use super::events::is_limb;
-use super::physics::{Link, Outfit, Physics, State};
+use super::physics::{Link, Origin, Outfit, Physics, State};
 use super::shape::{build, is_near, scaled};
 use super::{Body, Character, Collider, Joint, PreparedColliders, Shape};
 use crate::common::BodyKind;
@@ -523,7 +523,8 @@ impl Physics {
             Some(old) if old.glance == glance && !careful => old.shape,
             _ => self.full_figure(&collider.shape),
         };
-        let mut outfit = Outfit { glance, shape, look: look(collider), scale, carrier: carrier_bits, handle: None };
+        let mut outfit =
+            Outfit { glance, shape, look: look(collider), scale, carrier: carrier_bits, handle: None, origin: None };
         let known = |handle: &ColliderHandle| self.state.colliders.contains(*handle);
         let handle = old.as_ref().and_then(|old| old.handle).filter(known);
         // A collider cannot go over to another body.
@@ -556,6 +557,13 @@ impl Physics {
                 refuse(self, link, cause, fix, later);
                 return outfit;
             }
+        };
+        let origin = match (&collider.shape, &old) {
+            (_, Some(old)) if made.is_none() => old.origin.clone(),
+            (Shape::Model { name, hull }, _) => self.state.models.get(name).map(|model| {
+                Origin { name: name.clone(), hull: *hull, model: std::sync::Arc::downgrade(model) }.into()
+            }),
+            _ => None,
         };
         let kind = rigid.map_or(RigidBodyType::Fixed, |rigid| self.state.bodies[rigid].body_type());
         if kind == RigidBodyType::Dynamic && !is_hollow(&collider.shape) {
@@ -605,7 +613,7 @@ impl Physics {
                 None => state.colliders.insert(solid.position(pose)),
             }
         });
-        outfit.handle = Some(handle);
+        (outfit.handle, outfit.origin) = (Some(handle), origin);
         let changed = fresh || !shaped || old.as_ref().is_none_or(|old| old.look != outfit.look);
         let solid = state.colliders.get_mut(handle).expect("it was just found or made");
         let place = solid.position_wrt_parent().unwrap_or(solid.position());

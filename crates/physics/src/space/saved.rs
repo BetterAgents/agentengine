@@ -2,13 +2,14 @@
 //! Keep all the state around the shape, including the arena slots and pending changes.
 use super::dim::*;
 use super::look::{Packed, damaged};
-use super::physics::State;
+use super::physics::{Origin, Outfit, State};
 use super::prepared::Key;
-use super::shape::same_model;
-use super::{Body, Physics, PreparedColliders};
+use super::shape::{build, same_model};
+use super::sync::figure;
+use super::{Body, Physics, PreparedColliders, Shape};
 use crate::codec;
 use crate::common::{BodyKind, Model, Models};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, jobs};
 use agentengine_reflect::{Reader, StateHash, closest};
 use agentengine_world::Entity;
 use rapier::geometry::Collider as Solid;
@@ -210,6 +211,19 @@ impl ModelTable {
         }
         self.sources.insert(key, batch);
     }
+
+    /// What a save can name for a shape that no worker has prepared, but that was built from a model with a source.
+    fn origin<'a>(&self, id: &Key, origin: Option<&'a Origin>) -> Option<&'a str> {
+        let origin = origin.filter(|origin| self.owners.contains_key(&origin.name))?;
+        let known = self.all.get(&origin.name)?;
+        (std::ptr::eq(Arc::as_ptr(known), origin.model.as_ptr())
+            && id.0 == figure_of(&origin.name, origin.hull) ^ known.hash)
+            .then_some(origin.name.as_str())
+    }
+}
+
+fn figure_of(name: &str, hull: bool) -> u64 {
+    figure(&Shape::Model { name: name.to_owned(), hull }, false)
 }
 
 impl PreparedColliders {
@@ -236,6 +250,11 @@ impl Physics {
     /// Active keys of [`PreparedColliders::install_models_from`], once each, in sorted order.
     pub fn model_sources(&self) -> impl Iterator<Item = &str> {
         self.state.models.sources.keys().map(AsRef::as_ref)
+    }
+
+    /// Whether a save has a key of [`PreparedColliders::install_models_from`] for this model.
+    pub fn has_source(&self, model: &str) -> bool {
+        self.state.models.owners.contains_key(model)
     }
 
     /// Release this batch when its colliders leave. Identical models supplied by a
@@ -302,12 +321,14 @@ struct Reference {
 }
 
 impl State {
-    fn shape_key(&self, handle: ColliderHandle, solid: &Solid) -> Option<Key> {
+    fn outfit(&self, solid: &Solid) -> Option<&Outfit> {
         let entity = solid.user_data as u64;
         let link = self.links.get(Entity::from_bits(entity).index())?.as_ref()?;
-        let outfit = link.collider.as_ref()?;
-        (link.entity == entity && outfit.handle == Some(handle))
-            .then(|| (outfit.shape, outfit.scale.to_array().map(f32::to_bits)))
+        link.collider.as_ref().filter(|_| link.entity == entity)
+    }
+    fn shape_key(&self, handle: ColliderHandle, solid: &Solid) -> Option<Key> {
+        let outfit = self.outfit(solid).filter(|outfit| outfit.handle == Some(handle))?;
+        Some((outfit.shape, outfit.scale.to_array().map(f32::to_bits)))
     }
 }
 
@@ -319,7 +340,13 @@ impl Packed for State {
         }
         let reference = |(handle, solid): (ColliderHandle, &Solid)| {
             let id = self.shape_key(handle, solid)?;
-            let built = table.shapes.get(&id)?;
+            let origin = || {
+                let outfit = self.outfit(solid)?;
+                Some(table.origin(&id, outfit.origin.as_deref())?.to_owned())
+            };
+            let Some(built) = table.shapes.get(&id) else {
+                return Some(Reference { handle, id, name: origin()? });
+            };
             let actual = solid.shared_shape();
             // A hash finds a candidate, never proof. An ordinary sync may have built
             // the same shape separately. A changed or not-yet-synced one stays inline.
@@ -341,7 +368,7 @@ impl Packed for State {
         }
     }
 
-    fn resolve(count: usize, mut bytes: &[u8], reader: &Reader) -> Result<Self> {
+    fn resolve(count: usize, mut bytes: &[u8], reader: &mut Reader) -> Result<Self> {
         let packed = bytes;
         let saved: Saved = codec::prefix(&mut bytes).map_err(|_| damaged())?;
         // A map would otherwise silently discard duplicate names or keys.
@@ -351,16 +378,23 @@ impl Packed for State {
         {
             return Err(damaged());
         }
-        let mut table = ModelTable::from_sources(saved.sources, reader)?;
-        let mut encoded = BTreeMap::new();
+        let (mut table, before) = ModelTable::from_sources(saved.sources, reader)?;
+        let (mut encoded, mut todo) = (BTreeMap::new(), BTreeMap::new());
         for reference in saved.shapes.iter().flatten() {
             let name = &reference.name;
-            let shape =
-                table.shapes.get(&reference.id).filter(|shape| shape.names.first() == Some(name)).ok_or_else(|| {
-                    Fault::new(format!("the prepared collider for model `{name}` at its saved scale is missing"))
-                        .fix("prepare the same models, compound parts and scales as when saving")
-                })?;
-            encoded.entry(reference.id).or_insert_with(|| codec::encode(&shape.made));
+            match table.shapes.get(&reference.id).filter(|shape| shape.names.first() == Some(name)) {
+                Some(shape) => drop(encoded.entry(reference.id).or_insert_with(|| codec::encode(&shape.made))),
+                None => drop(todo.entry(reference.id).or_insert(name)),
+            }
+        }
+        // Nobody has prepared these. Large ones take long.
+        let todo: Vec<_> = todo.into_iter().collect();
+        let origins = jobs::map(&todo, |(id, name)| rebuild(id, name, &before, &table.all));
+        let mut rebuilt = BTreeMap::new();
+        for ((id, _), result) in todo.iter().zip(origins) {
+            let (origin, shape) = result?;
+            encoded.insert(*id, shape);
+            rebuilt.insert(*id, origin);
         }
         let shapes: Vec<_> =
             saved.shapes.iter().map(|entry| entry.as_ref().map(|r| encoded[&r.id].as_slice())).collect();
@@ -368,13 +402,21 @@ impl Packed for State {
         if state.colliders.len() != saved.shapes.len() || state.models.keys().any(|name| table.all.contains_key(name)) {
             return Err(damaged());
         }
+        let mut origins = Vec::new();
         for ((handle, solid), entry) in state.colliders.iter().zip(saved.shapes) {
             let Some(reference) = entry else { continue };
             if handle != reference.handle || state.shape_key(handle, solid) != Some(reference.id) {
                 return Err(damaged());
             }
             // Keep the copy that Rapier just read, so a save after a load shares it too.
-            table.shapes.get_mut(&reference.id).ok_or_else(damaged)?.made = solid.shared_shape().clone();
+            match table.shapes.get_mut(&reference.id) {
+                Some(shape) if !rebuilt.contains_key(&reference.id) => shape.made = solid.shared_shape().clone(),
+                _ => origins.push((solid.user_data as u64, rebuilt.get(&reference.id).cloned().flatten())),
+            }
+        }
+        for (entity, origin) in origins {
+            let link = state.links.get_mut(Entity::from_bits(entity).index()).and_then(Option::as_mut);
+            link.and_then(|link| link.collider.as_mut()).ok_or_else(damaged)?.origin = origin;
         }
         table.all.append(&mut state.models.all);
         state.models = table;
@@ -382,28 +424,62 @@ impl Packed for State {
     }
 }
 
+/// The hash that each model had in the save, and whether another one may stand there now.
+type Before = BTreeMap<String, (u64, bool)>;
+
+/// Build a shape that a save only names.
+fn rebuild(id: &Key, name: &str, before: &Before, models: &Models<Point>) -> Result<(Option<Arc<Origin>>, Vec<u8>)> {
+    let missing = || {
+        Fault::new(format!("the prepared collider for model `{name}` at its saved scale is missing"))
+            .fix("prepare the same models, compound parts and scales as when saving")
+    };
+    let &(old, may_change) = before.get(name).ok_or_else(missing)?;
+    let hull = [false, true].into_iter().find(|hull| id.0 == figure_of(name, *hull) ^ old).ok_or_else(missing)?;
+    let made =
+        build(&Shape::Model { name: name.to_owned(), hull }, Vector::from_array(id.1.map(f32::from_bits)), models);
+    match (made, models.get(name)) {
+        (Ok(made), Some(model)) => {
+            let origin = Origin { name: name.to_owned(), hull, model: Arc::downgrade(model) };
+            Ok((Some(origin.into()), codec::encode(&made)))
+        }
+        // The next sync takes it away, and says what is wrong if somebody still wants it.
+        _ if may_change => Ok((None, codec::encode(&SharedShape::ball(1e-3)))),
+        _ => Err(missing()),
+    }
+}
+
 impl ModelTable {
-    fn from_sources(sources: Sources, reader: &Reader) -> Result<Self> {
+    fn from_sources(sources: Sources, reader: &mut Reader) -> Result<(Self, Before)> {
         let resolver = reader.context::<ColliderResolver>();
         let mut table = Self::default();
-        for (key, batch) in sources {
-            if batch.values().all(Option::is_none) {
-                table.sources.insert(key, batch);
-                continue;
-            }
-            let resolver = resolver.as_ref().ok_or_else(|| {
-                Fault::new(format!("the save needs prepared colliders for `{key}`, but has no ColliderResolver"))
-                    .fix("give the save reader an Arc<ColliderResolver> with Reader::give")
-            })?;
-            let ready = (resolver.0)(&key).map_err(|mut fault| {
+        let (mut before, mut others) = (Before::new(), BTreeSet::new());
+        let (edited, sources): (Vec<_>, Vec<_>) =
+            sources.into_iter().partition(|(_, batch)| batch.values().all(Option::is_none));
+        table.sources.extend(edited);
+        // Each can be a whole cell, or a function of the game.
+        let all = resolver.as_ref().map(|resolver| jobs::map(&sources, |(key, _)| (resolver.0)(key)));
+        if let (None, Some((key, _))) = (&all, sources.first()) {
+            return Err(Fault::new(format!(
+                "the save needs prepared colliders for `{key}`, but has no ColliderResolver"
+            ))
+            .fix("give the save reader an Arc<ColliderResolver> with Reader::give"));
+        }
+        for ((key, mut batch), ready) in sources.into_iter().zip(all.into_iter().flatten()) {
+            let ready = ready.map_err(|mut fault| {
                 fault.cause = format!("prepared colliders for `{key}`: {}", fault.cause);
                 if fault.fix.is_empty() {
                     fault.fix = "prepare the same inputs as when saving".into();
                 }
                 fault
             })?;
-            for (name, hash) in &batch {
-                let Some(hash) = hash else { continue };
+            for (name, saved) in &mut batch {
+                let Some(hash) = saved else { continue };
+                before.insert(name.clone(), (*hash, ready.may_change));
+                if ready.may_change && ready.models.get(name).is_none_or(|model| model.hash != *hash) {
+                    others.insert(name.clone());
+                    *saved = ready.models.get(name).map(|model| model.hash);
+                }
+                let Some(hash) = saved else { continue };
                 let model = ready.models.get(name).ok_or_else(|| {
                     let near = closest(name, ready.models.keys().map(String::as_str));
                     Fault::new(format!("prepared colliders for `{key}` have no model `{name}`"))
@@ -415,9 +491,17 @@ impl ModelTable {
                 }
                 table.all.entry(name.clone()).or_insert_with(|| model.clone());
             }
-            table.remember(key, batch, &ready);
+            if !ready.may_change || batch.values().any(Option::is_some) {
+                table.remember(key, batch, &ready);
+            }
         }
-        Ok(table)
+        if let Some(first) = others.first() {
+            let count = others.len();
+            reader.note(format!(
+                "{count} models, such as `{first}`, are others than when this was saved: their colliders take the new shape"
+            ));
+        }
+        Ok((table, before))
     }
 }
 
@@ -469,9 +553,9 @@ mod tests {
         let ready = batch();
         ready.install_models_from(&mut physics, "source");
         physics.sync_prepared(&mut world, &ready);
-        let reader = Reader::tolerant().give(Arc::new(ColliderResolver::new(|_| Ok(batch()))));
+        let mut reader = Reader::tolerant().give(Arc::new(ColliderResolver::new(|_| Ok(batch()))));
         let (count, bytes) = physics.state.prepared().unwrap();
-        let state = State::resolve(count, &bytes, &reader).unwrap();
+        let state = State::resolve(count, &bytes, &mut reader).unwrap();
         assert!(!codec::encode(&state.groups).is_empty());
         assert_eq!(codec::encode(&state), codec::encode(&*physics.state));
     }
@@ -484,17 +568,17 @@ mod tests {
         let ready = batch();
         ready.install_models_from(&mut physics, "source");
         physics.sync_prepared(&mut world, &ready);
-        let reader = Reader::tolerant().give(Arc::new(ColliderResolver::new(|_| Ok(batch()))));
+        let mut reader = Reader::tolerant().give(Arc::new(ColliderResolver::new(|_| Ok(batch()))));
         let (count, bytes) = physics.state.prepared().unwrap();
-        let state = State::resolve(count, &bytes, &reader).unwrap();
+        let state = State::resolve(count, &bytes, &mut reader).unwrap();
         assert_eq!(codec::encode(&state), codec::encode(&*physics.state));
-        let check = |break_it: fn(&mut Saved)| {
+        let mut check = |break_it: fn(&mut Saved)| {
             let mut rest = bytes.as_slice();
             let mut saved: Saved = codec::prefix(&mut rest).unwrap();
             break_it(&mut saved);
             let mut changed = codec::encode(&saved);
             changed.extend_from_slice(rest);
-            let fault = State::resolve(count, &changed, &reader).err().unwrap();
+            let fault = State::resolve(count, &changed, &mut reader).err().unwrap();
             assert!(!fault.cause.is_empty() && !fault.fix.is_empty());
         };
         check(|saved| saved.shapes[0].as_mut().unwrap().handle = ColliderHandle::from_raw_parts(0, 8));
@@ -511,6 +595,82 @@ mod tests {
         let duplicate = Saved { sources: BTreeMap::from([("source", models)]), shapes: saved.shapes };
         let mut changed = codec::encode(&duplicate);
         changed.extend_from_slice(rest);
-        assert!(State::resolve(count, &changed, &reader).is_err());
+        assert!(State::resolve(count, &changed, &mut reader).is_err());
+    }
+
+    /// Models as a game gives them: without any shape that a worker has built.
+    fn slab(height: f32) -> PreparedColliders {
+        let points = [[-2., 0., -2.], [-2., 0., 2.], [2., 0., 2.], [2., 0., -2.]];
+        let points = points.map(|[x, y, z]| Point::new(x, y + height, z)).into();
+        let mut ready = PreparedColliders::default();
+        ready.add_model("slab", points, vec![[0, 1, 2], [0, 2, 3]]);
+        ready
+    }
+    /// A slab in two sizes, a hull of it that moves, and a ball that lies on the large one.
+    fn yard() -> (World, Physics, [Entity; 4]) {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let all = ["small", "large", "toy", "ball"].map(|name| world.spawn(name));
+        let [small, large, toy, ball] = all;
+        let place = |x: f32, y: f32| Place::at(Vec3::new(x, y, 0.));
+        world.with(small, place(9., 0.)).with(small, Collider::model("slab"));
+        world.with(large, place(0., 0.).scaled(Vec3::splat(2.))).with(large, Collider::model("slab"));
+        let hull = Collider { shape: Shape::Model { name: "slab".into(), hull: true }, ..Collider::default() };
+        world.with(toy, place(-20., 5.)).with(toy, Body::dynamic()).with(toy, hull);
+        world.with(ball, place(0., 1.)).with(ball, Body::dynamic()).with(ball, Collider::ball(0.5));
+        slab(0.).install_models_from(&mut physics, "slab of 0");
+        (0..60).for_each(|_| physics.step(&mut world));
+        (world, physics, all)
+    }
+    fn load(physics: &Physics, now: Option<f32>) -> (Physics, Vec<String>) {
+        let answer = move |_: &str| Ok(now.map_or_else(PreparedColliders::default, slab).may_change());
+        let reader = Reader::tolerant().give(Arc::new(ColliderResolver::new(answer)));
+        agentengine_reflect::load_with(&agentengine_reflect::save(physics), reader).unwrap()
+    }
+
+    #[test]
+    fn what_a_step_has_built_from_a_source_is_saved_as_its_key() {
+        let (mut world, mut physics, _) = yard();
+        let (_, bytes) = physics.state.prepared().unwrap();
+        assert!(bytes.len() + 600 < codec::encode(&*physics.state).len(), "no shape is in it");
+        let (mut other, notes) = load(&physics, Some(0.));
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(agentengine_reflect::save(&other), agentengine_reflect::save(&physics), "again the same save");
+        let mut copy = world.clone();
+        for _ in 0..60 {
+            physics.step(&mut world);
+            other.step(&mut copy);
+        }
+        assert_eq!(agentengine_reflect::state_hash(&other), agentengine_reflect::state_hash(&physics));
+        assert!(physics.has_source("slab"));
+    }
+
+    #[test]
+    fn a_source_that_gives_another_model_now_changes_the_colliders_at_the_next_step() {
+        let (world, physics, [_, _, _, ball]) = yard();
+        let height = |world: &World| world.get::<Place>(ball).unwrap().position.y;
+        assert!((height(&world) - 0.5).abs() < 0.02);
+        for (now, wanted) in [(Some(0.1), 0.7), (Some(-1.), -1.5)] {
+            let (mut other, notes) = load(&physics, now);
+            assert!(notes.len() == 1 && notes[0].contains("1 models, such as `slab`"), "{notes:?}");
+            let mut copy = world.clone();
+            // A save before the next step is no lie about the shapes either.
+            let (mut again, _) = load(&other, now);
+            let mut second = copy.clone();
+            for _ in 0..120 {
+                other.step(&mut copy);
+                again.step(&mut second);
+            }
+            assert!((height(&copy) - wanted).abs() < 0.03, "{now:?}: {}", height(&copy));
+            assert_eq!(height(&copy), height(&second));
+            assert_eq!(load(&other, now).1, Vec::<String>::new(), "the next save has the new one");
+        }
+        // It gives none any more. Nobody stands on something that is not there.
+        let (mut other, notes) = load(&physics, None);
+        assert_eq!(notes.len(), 1);
+        let mut copy = world.clone();
+        (0..60).for_each(|_| other.step(&mut copy));
+        assert!(height(&copy) < -1.);
+        assert!(other.problems().iter().any(|problem| problem.cause.contains("no model `slab`")));
+        assert_eq!(other.model_sources().count(), 0);
     }
 }

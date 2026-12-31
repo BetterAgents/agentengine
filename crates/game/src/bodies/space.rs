@@ -70,13 +70,16 @@ pub fn give_models(
     physics.use_shapes(library.shapes());
     crate::ground::give(world, physics, library, prepared, active);
     let (mut done, mut made) = (BTreeSet::new(), BTreeSet::new());
-    for (_, collider) in world.all::<Collider>() {
+    for (entity, collider) in world.all::<Collider>() {
         let Shape::Model { name, .. } = &collider.shape else { continue };
         if crate::ground::is_land(name) {
             continue;
         }
         if crate::made::is_made(name) {
             made.insert(name.as_str());
+            // Nothing that only the library remembers: another computer has not seen it.
+            crate::made::give(world, entity, name, physics, library);
+            continue;
         }
         if (physics.has_model(name) && library.gave(name)) || !done.insert(name) {
             #[cfg(feature = "mods")]
@@ -91,7 +94,7 @@ pub fn give_models(
     }
     if !world.mesh_types().is_empty() {
         let is_old = |name: &str| crate::made::is_made(name) && !made.contains(name);
-        physics.keep_models(|name| !is_old(name) || active.is_some_and(|cells| cells.keeps(name)));
+        physics.keep_models(|name| !is_old(name));
         library.take_back(is_old);
     }
 }

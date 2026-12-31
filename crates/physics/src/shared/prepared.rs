@@ -3,7 +3,7 @@ use super::dim::*;
 use super::shape::{is_near, same_model, scaled};
 use super::sync::{global, relative};
 use super::{Body, Character, Collider, Physics, Shape};
-use crate::common::Models;
+use crate::common::{Model, Models};
 use agentengine_core::Fault;
 use agentengine_world::World;
 use std::collections::BTreeMap;
@@ -18,6 +18,8 @@ pub struct PreparedColliders {
     pub(super) shapes: BTreeMap<Key, Arc<Prepared>>,
     /// The last version of each name, in the order that the caller combined the cells.
     pub(super) models: Models<Point>,
+    /// See [`may_change`](Self::may_change).
+    pub(super) may_change: bool,
 }
 
 #[derive(Debug)]
@@ -78,6 +80,25 @@ impl PreparedColliders {
         }
         self.models.extend(used);
         Ok(())
+    }
+
+    /// The points and triangles of a model without any collider. Those that use it are built when they are needed.
+    pub fn add_model(&mut self, name: &str, points: Vec<Point>, triangles: Vec<[u32; 3]>) {
+        self.models.insert(name.to_owned(), Model::new(points, triangles).into());
+    }
+
+    /// For the answer of a [`ColliderResolver`](super::ColliderResolver) that calls a function of the game, which can be
+    /// another one than when the save was made. Then the models of now count, or none, the reader has a note in place of
+    /// a fault, and the next sync gives their colliders the new shape.
+    pub fn may_change(mut self) -> Self {
+        self.may_change = true;
+        self
+    }
+
+    /// The same without some of its models, for which another batch is the source.
+    pub fn without(mut self, is_other: impl Fn(&str) -> bool) -> Self {
+        self.models.retain(|name, _| !is_other(name));
+        self
     }
 
     /// Whether both batches supply the same named points and triangles.

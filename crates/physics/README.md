@@ -65,8 +65,8 @@ physics.step(&mut world);
   with `PreparedColliders::extend`. Install components and `batch.install_models(&mut physics)` on the chosen tick.
   `physics.sync_prepared(&mut world, &batch)` assigns handles as in `sync` and rebuilds missing or changed shapes.
 - For small 3D saves, use `batch.install_models_from(&mut physics, key)` as the install step before combining.
-  Load with `reader.give(Arc::new(ColliderResolver::new(resolve)))`. Rebuild the same batch per key or return a fault.
-  Repeating an active key preserves edits. List keys with `model_sources()` and free them with `release_models_from(key)`.
+  Load with `reader.give(Arc::new(ColliderResolver::new(resolve)))`. Rebuild the same batch per key, return a fault,
+  or allow others with `may_change()`. An active key preserves edits: see `model_sources()`, `release_models_from(key)`.
 - A collider attached below a body belongs to it, however deep. A body stays where it is in the world when an
   entity above it moves. The scale counts for shapes. A round shape takes the largest one.
 - Copies share prepared shapes. Ordinary saves of another version restart from components with a note.

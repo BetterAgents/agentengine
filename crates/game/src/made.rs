@@ -6,6 +6,10 @@
 use crate::library::Library;
 use crate::look::Mesh;
 use agentengine_core::{Fault, jobs};
+#[cfg(feature = "physics")]
+use agentengine_reflect::{Reader, Value, serde_json};
+#[cfg(feature = "physics")]
+use agentengine_world::Types;
 use agentengine_world::{Entity, MadeMesh, MeshType, World};
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -324,6 +328,56 @@ pub(crate) fn fit(world: &mut World, library: &Library) {
         }
     }
     library.made().fitted = versions(world);
+}
+
+/// The key by which a save names the triangles of a mesh: the name of the model, the type and its fields.
+#[cfg(feature = "physics")]
+fn key_of(world: &World, entity: Entity, made: &Made) -> Option<String> {
+    let kind = world.mesh_source(entity)?;
+    let fields = kind.save(world, entity)?;
+    Some(format!("{PREFIX}{}", serde_json::json!([made.name(), kind.name, fields])))
+}
+
+/// Give the physics the triangles that a collider of this entity names. The save has only the fields in their place.
+/// Nothing happens if the component describes others by now.
+#[cfg(feature = "physics")]
+pub(crate) fn give(
+    world: &World,
+    entity: Entity,
+    model: &str,
+    physics: &mut crate::physics::Physics,
+    library: &Library,
+) {
+    if physics.has_source(model) {
+        return;
+    }
+    let made = of(world, entity, library).filter(|made| made.name() == model);
+    let Some((made, shape)) = made.as_ref().and_then(|made| Some((made, made.shape.as_ref()?))) else { return };
+    let Some(key) = key_of(world, entity, made) else { return };
+    let (points, triangles) = triangles(shape);
+    let mut ready = crate::physics::PreparedColliders::default();
+    ready.add_model(model, points, triangles);
+    ready.install_models_from(physics, &key);
+}
+
+/// What the function of the game makes now of a key in a save. It can be another one than when the save was made, or the
+/// type is gone: then the physics takes what there is.
+#[cfg(feature = "physics")]
+pub(crate) fn again(types: &std::sync::Arc<Types>, key: &str) -> Option<crate::physics::PreparedColliders> {
+    let mut ready = crate::physics::PreparedColliders::default().may_change();
+    let [model, kind, fields]: [Value; 3] = serde_json::from_str(key.strip_prefix(PREFIX)?).ok()?;
+    let (model, kind) = (model.as_str()?, kind.as_str()?);
+    if let Some(kind) = types.mesh_types().iter().find(|own| own.name == kind) {
+        let mut world = World::with_types(Types::clone(types));
+        let entity = world.spawn_unnamed();
+        let mut reader = Reader::tolerant().give(types.clone());
+        world.set_component(entity, kind.name, &[], &fields, &mut reader);
+        if let Some(made) = kind.make(&world, entity).ok().filter(|made| !made.parts.is_empty()) {
+            let (points, triangles) = triangles(&made);
+            ready.add_model(model, points, triangles);
+        }
+    }
+    Some(ready)
 }
 
 /// The points and triangles for the physics, in one piece.
