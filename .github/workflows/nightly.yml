@@ -57,6 +57,12 @@ jobs:
         run: tools/check-features.sh
       - if: matrix.part == 'cli'
         run: cargo test -p agentengine-cli --test all -- restart_checks_the_old_commands
+      # Each arrival on a map against one that was loaded as a whole. The one left out crashes lavapipe after 10 minutes.
+      # It runs in its small form above, and whole on a real card.
+      - if: ${{ !cancelled() && matrix.part == 'crates' }}
+        env:
+          AGENTENGINE_ARRIVALS: all
+        run: "cargo test -p agentengine-game --lib -- map_shaders:: --skip what_may_come_changes_no_picture"
 
   # What needs no card, `gpu` and `cli`. The tests of `render` fail on WARP.
   windows:
