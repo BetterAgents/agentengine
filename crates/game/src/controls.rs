@@ -12,9 +12,11 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(not(feature = "packaged"))]
 pub(crate) mod acts;
+#[cfg(test)]
+mod couch;
 mod places;
 pub(crate) use places::split;
-use places::{Hand, Places, Shared};
+use places::{Hand, NAMED, Places, Shared};
 
 /// Something that is up or down.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -871,7 +873,7 @@ impl Controls {
     fn takes(&mut self, pad: Option<u8>) {
         self.device = if pad.is_some() { Device::Pad } else { Device::Keyboard };
         // One that is only a name says nothing of its buttons.
-        self.pad = pad.filter(|pad| *pad != 0).unwrap_or(self.pad);
+        self.pad = pad.filter(|pad| (1..NAMED).contains(pad)).unwrap_or(self.pad);
     }
     /// What the player uses, also when the interface takes it and the game never hears of it.
     pub(crate) fn notice(&mut self, event: &Input) {

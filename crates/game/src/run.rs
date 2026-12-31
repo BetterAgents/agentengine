@@ -813,7 +813,7 @@ impl<G: Game> Screen<G> {
         output.acquire(self.host.size)
     }
 
-    fn input(&mut self, mut event: Input) {
+    pub(crate) fn input(&mut self, mut event: Input) {
         if let Input::Move { delta, .. } = &mut event
             && self.socket.as_ref().is_some_and(Socket::is_held)
         {

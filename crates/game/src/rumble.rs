@@ -106,6 +106,14 @@ fn shakes_follow_their_curves_add_up_and_end() {
     // Too short for the drivers, and nonsense.
     assert_eq!(shaker.go_on([one(1., 0.001, RumbleCurve::Steady)], 0.)[0], 1.);
     assert_eq!(shaker.go_on([one(f32::NAN, 1., RumbleCurve::Steady)], 0.05)[0], 1.);
+    let own = Rumble { player: Some(2), ..one(0.5, 0.2, RumbleCurve::Steady) };
+    shaker.0.stop();
+    shaker.0.go_on([own, one(0.5, 0.2, RumbleCurve::Steady)], 0.);
+    assert_eq!(
+        [None, Some(1), Some(2)].map(|who| shaker.0.of(who)[0]),
+        [0.5, 0.5, 0.75],
+        "one of them is for player 2"
+    );
     shaker.0.stop();
     assert_eq!(shaker.go_on([one(9., 1., RumbleCurve::Steady)], 0.)[0], 1.);
 }

@@ -40,7 +40,7 @@ ui.anchor(Anchor::Bottom).id("hint").panel(|ui| {
 
 The hints show keys, and after `press 'pad west'` the buttons of the gamepad. In code `input.device()` tells what is
 held. Menus of `ui` work with a gamepad by themselves, and `ui.keys()` lets the player change its buttons. All gamepads
-count as one.
+are those of one player until the game lets a second one in: `agentengine recipes two-gamepads`.
 
 ```sh
 agentengine run "step 2; press e; expect used == 1; press 'pad west'; expect used == 2; step 3; ui; controls; shot"

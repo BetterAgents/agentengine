@@ -65,6 +65,7 @@ Use `agentengine describe Step sound` for the full call.
   `start.kept("best")` in the next game.
 - `World`: `find("door")`, `first::<Door>()`, `all::<Coin>()`, `get`, `get_mut`, `insert`, `remove`, `despawn`, `each`.
 - `Controls`: `pressed`, `held`, `released`, `axis`, `vector`, with the names of `settings.bindings`, keys and gamepad alike.
+  Several people: `input.join("jump", 2)`, then the same of `input.player(2)`.
 - `Ui`: `panel`, `column`, `row`, `hud`, `modal` hold `title`, `label`, `progress`, `button("Play").clicked()`. What is said
   before is for the next one: `ui.anchor(Anchor::Top).width(300).id("menu").panel(|ui| ..)`.
 - `Tuning<T>`: a table in `assets`, which the running game reads again: `agentengine recipes data table`.

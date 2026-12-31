@@ -46,5 +46,5 @@ a key does nothing, `motion` for what trembles, `critic` for what players would 
 own movement and receive the parts of the world it can see. Try `agentengine recipes multiplayer` or
 `agentengine new glow --multiplayer`.
 
-The engine still lacks an editor, split screen and support for several gamepads. A script change takes a build,
+The engine still lacks an editor and split screen. A script change takes a build,
 then `restart` goes on where the game was.

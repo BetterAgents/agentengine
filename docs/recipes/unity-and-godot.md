@@ -102,7 +102,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Begin with a whole game | A template of the Hub | A template project | `agentengine new NAME --start shooter` | `new-game-from-a-start` |
 | Packages | Asset Store, Package Manager | Asset Library, addons | `agentengine kits`, `agentengine add NAME`: copied, and yours | `sword-fight` |
 | Give it to players | Build Settings | Export templates | `cargo run -- --export dist` | `export` |
-| Several players on one screen | `PlayerInputManager` | Input Map per player | Two axes and two entities; one gamepad only | `two-players` |
+| Several players on one screen | `PlayerInputManager` | Input Map per player | `input.join("jump", 2)`, `input.player(2)` | `two-gamepads`, `two-players` |
 | Several players over a network | Netcode, Mirror | `MultiplayerSpawner`, RPC | `net::Plan`, `request`, `event`, `net::lobby` | `multiplayer` |
 | Responsive network movement | Client anticipation | `MultiplayerSynchronizer`, prediction | `plan.predict`, `predict2`, `character`, `character2` | `prediction` |
 

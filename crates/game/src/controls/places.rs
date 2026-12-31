@@ -3,7 +3,7 @@
 //! A place belongs to a person, so it stays theirs while the battery of their gamepad is changed. Keyboard and mouse
 //! are the hands of one person, and each gamepad is those of another. A script has no hands, and says whose it speaks
 //! for: `press 'player 2 jump'`.
-use super::{Controls, Device, Pad, Range, Source};
+use super::{Controls, Device, Range, Source};
 use crate::grip::Gamepad;
 use agentengine_core::{Fault, Result, Vec2};
 use agentengine_platform::Input;
@@ -26,7 +26,7 @@ impl Hand {
 
 /// More places than that nobody can have. The numbers from here on are the gamepads of those who only have a name:
 /// `player 2` is 102. A real one never has such a number.
-const NAMED: u8 = 100;
+pub(super) const NAMED: u8 = 100;
 /// The gamepad of `player 2` in a script.
 fn named(who: usize) -> u8 {
     u8::try_from(who).map_or(u8::MAX, |who| who.saturating_add(NAMED))
@@ -130,7 +130,7 @@ impl Controls {
         let next = (1..=count).find(|who| !all.hands.contains_key(who));
         drop(all);
         if let Some(who) = next {
-            self.hear(|heard| drop(heard.actions.insert(format!("player {who} {action}"))));
+            self.hear(|heard| heard.actions.extend([format!("player {who} {action}")]));
         }
     }
 
@@ -222,8 +222,8 @@ impl Controls {
         }
     }
     /// Whether an action, by its name, is among these, whoever does it.
-    pub(super) fn is_named<'a>(&self, action: &str, mut all: impl Iterator<Item = &'a String>) -> bool {
-        all.any(|name| self.whose(name).1 == action)
+    pub(super) fn is_named<'a>(&self, action: &str, all: impl IntoIterator<Item = &'a String>) -> bool {
+        all.into_iter().any(|name| self.whose(name).1 == action)
     }
     /// How this one has to be called so that only this player does it, for a bot. `None` if they cannot do it.
     pub(super) fn called(&self, name: &str) -> Option<String> {
@@ -491,6 +491,7 @@ mod tests {
         assert_eq!(tick(&mut c, &[]), [(true, -1.), (false, 0.5)]);
         assert!(c.player(1).here() && c.player(2).here());
         c.hold("player 2 jump", None).unwrap();
+        tick(&mut c, &[]);
         c.release("player 2").unwrap();
         assert_eq!(tick(&mut c, &[]), [(false, -1.), (false, 0.)], "their gamepad is away");
         assert!(!c.player(2).here());

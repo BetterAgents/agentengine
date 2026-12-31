@@ -52,6 +52,9 @@ pub struct Prompts {
     /// Always show the keyboard or always the gamepad, for example beside each other on a page. Without it, it is
     /// what the player used last.
     pub device: Option<Device>,
+    /// Of several people, the one whose keys or buttons these are: `Prompts { player: Some(2), ..HINTS }`, by the number
+    /// of [`Controls::player`].
+    pub player: Option<usize>,
     /// What is written on the buttons of the gamepad, if the player shall choose it. Without it a window asks the
     /// gamepad.
     pub gamepad: Option<Gamepad>,
@@ -67,7 +70,7 @@ impl Default for Prompts {
 
 impl Prompts {
     pub const fn new(size: f32) -> Self {
-        Self { size, device: None, gamepad: None, text: None }
+        Self { size, device: None, player: None, gamepad: None, text: None }
     }
 
     /// The pictures alone, in an interface.
@@ -166,7 +169,7 @@ impl Prompts {
             // Only words: a door that is locked, a name.
             return Vec::new();
         }
-        let mut grip = grip.clone();
+        let mut grip = self.player.map_or_else(|| grip.clone(), |player| grip.player(player));
         grip.device = self.device.unwrap_or(grip.device);
         grip.gamepad = self.gamepad.unwrap_or(grip.gamepad);
         // An axis has two keys, `a/d`, or is one half of a stick, `pad left x`.

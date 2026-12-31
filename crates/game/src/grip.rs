@@ -93,6 +93,10 @@ fn a_hint_follows_the_player() {
     assert_eq!((grip.first("jump"), grip.first("walk")), (Some("pad south"), Some("pad left x")));
     assert_eq!((grip.first("map"), grip.first("fly")), (Some("m"), None), "better a key than nothing");
     assert_eq!((grip.written("space"), grip.written("y")), ("Space".into(), "Y".into()));
+    grip.players = [(1, (Device::Keyboard, Gamepad::Letters)), (2, (Device::Pad, Gamepad::Shapes))].into();
+    let of = |who| (grip.player(who).device, grip.player(who).gamepad);
+    assert_eq!((of(1).0, of(2)), (Device::Keyboard, (Device::Pad, Gamepad::Shapes)));
+    assert_eq!(grip.player(3).device, grip.device, "nobody has that place");
     grip.labels = Arc::new([("y".to_owned(), "z".to_owned())].into());
     assert_eq!(grip.written("y"), "Z");
     assert_eq!(

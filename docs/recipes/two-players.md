@@ -9,7 +9,7 @@ to the first player have to be shared out.
 ```toml
 [entities.player-2]
 at = [5, 3]
-character2 = { corner = 0.25 }
+character2 = { corner = 0.25, gravity = 42 }
 shape2 = { form.capsule = { radius = 0.36, height = 0.96 }, fill = "#4d8de8", layer = 2 }
 solid = {}
 sounds = {}
@@ -46,7 +46,7 @@ Command::Second { walk, jump } => {
 ```
 
 A and D move the red one, the arrows the blue one. `agentengine recipes camera-two-players` keeps both in the picture.
-All gamepads count as one, so two people with two gamepads are not possible yet.
+Two people with a gamepad each, or one of them with the keyboard, are in `agentengine recipes two-gamepads`.
 
 ```sh
 agentengine run "step 20; hold d; press right --for 30; step 30; release d; expect world/player/transform2/position/x > 5; expect world/player-2/transform2/position/x > 7; press up; step 12; expect world/player-2/character2/on_ground == false; shot"
