@@ -6,6 +6,7 @@ GitHub does this for each pull request, see [AGENTS.md](../../AGENTS.md). This i
 ```sh
 target/debug/agentengine-gate check          # the last commit of this branch, joined with `main`
 target/debug/agentengine-gate check --full   # all of `main`
+target/debug/agentengine-gate quick          # before a push: format, clippy and the tests that most often fail
 target/debug/agentengine-gate jobs HEAD^1    # what GitHub has to run for the last commit
 ```
 

@@ -37,15 +37,16 @@ A [turn](crates/turns) shares the processors with others. Use `--long` for what 
 wait only for a quiet measurement. `agentengine worktree NAME` reuses what is already built here.
 
 Run what takes more than a minute in the background, all steps in one command. Then do other work or end your turn:
-your tool wakes you when it ends. Do not sleep, poll its log or write a loop that waits.
+your tool wakes you when it ends. Do not sleep, poll its log or write a loop that waits. Claude Code refuses such a
+command with [a hook](tools/no-long-sleep.py).
 
 Do not set `CARGO_INCREMENTAL=0` or other profile variables for a build on this computer. After an edit the tests of
 `game` are then built in 40 seconds in place of 6, to save 2.5 GB, and everything is built once more beside the first.
 To save disk, clean finished worktrees with `agentengine worktree --clean NAME`.
 Use only two sets of features, the default and `--features mods,voice,p2p`. Each other one is a build of its own.
 
-Before a push run `turn -- cargo clippy -p CRATE --all-targets -- -D warnings` for the crates you changed. It takes
-seconds, and a round on GitHub takes minutes.
+Before a push run `cargo run -q -p agentengine-gate -- quick`. It checks the format, clippy for the crates you changed
+and the few tests that most often fail on GitHub, in this folder as it is. A round on GitHub takes longer.
 
 ## Benchmarks
 
@@ -65,7 +66,8 @@ nobody waits for them. Open it as a draft if you still want to push something, b
 GitHub checks it on its own computers and at no cost, so run no full check here. You need no rebase unless there is a
 conflict. To hear of a failure, let your tool watch the pull request, or run `gh pr checks --watch --fail-fast` in the
 background. Then read `gh run view --log-failed`, run that one test here, push the repair and run `gh pr merge` again.
-Add no further checks, and write no script around it.
+Add no further checks, and write no script around it. `python3 tools/measure-merges.py` tells how long the last
+changes took from the prompt to `main`.
 
 [The checks](.github/workflows/ci.yml) run what your files reach, as [the gate](crates/gate) works it out: a report only
 the format, a document its examples, a crate the tests of those that use it and clippy for Linux and Windows. The tests

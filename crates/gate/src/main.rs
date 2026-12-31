@@ -12,6 +12,10 @@ const HELP: &str = "agentengine-gate check [--full]
   Before a merge: check the last commit of this branch together with `main`, as far as its files reach.
   --full checks all of `main` and remembers that it passed. One for several merges is enough.
 
+agentengine-gate quick
+  Before a push: the format, clippy for the changed crates, and the few tests that most often fail on GitHub. It takes
+  this folder as it is, with what is not committed.
+
 agentengine-gate jobs BEFORE [--queue | --main] [--tested COMMIT]
   For GitHub: what the files since the commit BEFORE reach, as the outputs of a step.
   --queue leaves the tests of packages that only use a changed one to --main, which runs after the merge.
@@ -73,6 +77,7 @@ fn gate() -> Result<i32> {
                 }
                 return check::jobs(&before, when, tested.as_deref());
             }
+            Some("quick") => return check::quick(),
             Some("check") => {
                 return match words.next().as_ref().map(|word| word.to_string_lossy()) {
                     None => check::run(false),
@@ -82,7 +87,7 @@ fn gate() -> Result<i32> {
             }
             _ => {
                 let word = word.to_string_lossy();
-                let fix = closest(&word, ["check", "jobs", "--list", "--help", "--package", "-p"].into_iter());
+                let fix = closest(&word, ["check", "quick", "jobs", "--list", "--help", "--package", "-p"].into_iter());
                 return Err(Fault::new(format!("no option `{word}`")).fix(fix));
             }
         }
