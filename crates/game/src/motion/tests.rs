@@ -560,3 +560,15 @@ fn hands_before_the_eyes_are_no_figure() {
     world.attach(hands, Some(eye)).unwrap();
     assert_eq!(super::record::figures(&world), [(hero, hero)]);
 }
+
+/// Each foot once bent every figure anew to find the ground below it, so this took five minutes, and now half a second.
+#[test]
+fn a_crowd_does_not_take_long() {
+    let crowd = "[entities.crowd]\nat = { grid = [20, 10], step = [1.5, 1.5], from = [-14, 5] }\n\
+                 animator = { model = \"mannequin\", graph = \"person\" }\n";
+    let (_folder, mut play) = begin::<Yard>("in step", &format!("{SCENE}{crowd}"));
+    let began = std::time::Instant::now();
+    let motion = play.motion(|play| act(play, "step 60")).unwrap();
+    is_quiet(&motion, "a crowd");
+    assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
+}

@@ -100,6 +100,8 @@ pub struct Game {
     pub root: PathBuf,
     /// `None` when somebody else started it.
     pub record: Option<Record>,
+    /// Which of the [`TOOLS`] watches the steps that are asked for now.
+    pub watched: Option<&'static str>,
 }
 
 /// Folders with a `.x/run`: the nearest one above, or else those below.
@@ -147,7 +149,7 @@ pub fn all(folder: &Path) -> (Vec<Game>, Vec<Shut>) {
         for entry in entries(&root) {
             let record = Record::read(&root, entry.pid);
             match entry.connect() {
-                Ok(Some(client)) => games.push(Game { entry, client, root: root.clone(), record }),
+                Ok(Some(client)) => games.push(Game { entry, client, root: root.clone(), record, watched: None }),
                 Ok(None) => {}
                 Err(failure) => {
                     let ours = record.is_some_and(|record| process::is_program(entry.pid, &record.exe));
@@ -258,6 +260,9 @@ pub fn ago(seconds: u64) -> String {
     }
 }
 
+/// What looks at a whole game for long, and can be slow itself.
+const TOOLS: [&str; 4] = ["critic", "motion", "trace", "check"];
+
 impl Game {
     /// Ask one thing. A refusal of the game is a problem of the kind `No`, and everything else has
     /// a reason that can be acted on.
@@ -267,7 +272,7 @@ impl Game {
         // The critic, `motion`, `trace` and a film compute everything once more, `check` makes every scene, and nobody
         // asks for that by the way.
         let film = verb == "film" && args["file"].is_string();
-        let long = film || ["critic", "motion", "trace", "check"].contains(&verb);
+        let long = film || TOOLS.contains(&verb);
         let usual = if long {
             LONG
         } else if heavy {
@@ -278,7 +283,7 @@ impl Game {
         // Somebody who gives a time wants it for a single slow answer too. The least is enough to say no.
         self.client.timeout = context.one(usual);
         let answer = self.client.call(verb, args).or_else(|failure| self.wait_on(context, verb, failure));
-        answer.map_err(|failure| self.explain(failure.into()))
+        answer.map_err(|failure| self.explain(verb, failure.into()))
     }
 
     /// A game that works is not stuck, however long an answer takes on a busy computer. Without a time of somebody's own
@@ -318,7 +323,7 @@ impl Game {
         })
     }
 
-    fn explain(&self, problem: Problem) -> Problem {
+    fn explain(&self, verb: &str, problem: Problem) -> Problem {
         if let Some(crash) = &self.client.crash {
             return crashed(crash);
         }
@@ -331,11 +336,11 @@ impl Game {
                 }
                 Problem::new(Kind::Lost, cause).fix("`agentengine run` starts it again")
             }
-            Some(Lost::Silent) => self.stuck(),
+            Some(Lost::Silent) => self.stuck(self.watched.unwrap_or(verb)),
         }
     }
 
-    fn stuck(&self) -> Problem {
+    fn stuck(&self, verb: &str) -> Problem {
         let state = self.state();
         let seconds = self.client.timeout.as_secs();
         let name = &self.entry.name;
@@ -355,6 +360,16 @@ impl Game {
         }
         for place in process::busy(self.entry.pid) {
             cause += &format!("\n  busy in {place}");
+        }
+        if TOOLS.contains(&verb) {
+            // It looks at everything in every tick, so with much in the scene a single one can take that long.
+            cause += &format!("\n  `{verb}` itself may be that slow here, and the game may be well");
+            let fewer = if verb == "check" { "" } else { "ask for fewer ticks, or " };
+            return Problem::new(Kind::Lost, cause).fix(format!(
+                "{fewer}give it more time with `--timeout {}`. `agentengine quit` ends it. If the game also gets stuck \
+                 without `{verb}`, look for a loop without an end",
+                seconds * 5
+            ));
         }
         Problem::new(Kind::Lost, cause)
             .fix("`agentengine quit` ends it; then look for a loop without an end in what the last request does")

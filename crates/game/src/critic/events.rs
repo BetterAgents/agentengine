@@ -597,13 +597,13 @@ impl Events {
                     .what(format!(
                         "in {seconds:.0} s there is no music and nothing that sounds all the time, such as wind"
                     ))
-                    .fix("give an entity of the scene `music.file`, and another one a `sound` that goes on")
+                    .fix("give an entity of the scene `music.name`, and another one a `sound` that goes on")
                     .seek("music"),
             ),
             (true, false) => flaws.add(
                 Flaw::new(Topic::Sound, "no music", 0.2, 0.7)
                     .what("there is no music, only what sounds all the time")
-                    .fix("if the quiet is not meant, give an entity `music.file`, or call `step.music(NAME)`")
+                    .fix("if the quiet is not meant, give an entity `music.name`, or call `step.music(NAME)`")
                     .seek("music"),
             ),
             _ => {}

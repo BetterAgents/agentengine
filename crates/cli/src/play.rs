@@ -951,8 +951,11 @@ impl<'a> Player<'a> {
     }
 
     /// Play steps while the game looks at something, which `verb` has begun and ends.
-    fn watched(&mut self, verb: &str, steps: &[Step]) -> Result<()> {
-        let Err(mut problem) = self.steps(steps, false) else { return Ok(()) };
+    fn watched(&mut self, verb: &'static str, steps: &[Step]) -> Result<()> {
+        self.game.watched = Some(verb);
+        let done = self.steps(steps, false);
+        self.game.watched = None;
+        let Err(mut problem) = done else { return Ok(()) };
         // What was seen until then is still worth reading. It also ends the watch, which would cost time.
         let seen = self.call(verb, json!({})).map(|answer| answer.value).unwrap_or_default();
         if let (Kind::No, Some(text)) = (problem.kind, seen["text"].as_str()) {

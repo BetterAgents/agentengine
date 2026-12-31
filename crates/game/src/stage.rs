@@ -1478,14 +1478,18 @@ impl Stage {
     }
     /// The same with what is scattered near another place.
     pub fn surfaces_near(&self, at: Vec3) -> Vec<Shell<'_>> {
-        self.shells(at, false)
+        self.shells(at, false, &|_| true)
+    }
+    /// The same with only those figures that are `wanted`, by their place in `items`. To bend one is slow.
+    pub fn surfaces_with(&self, wanted: &dyn Fn(usize) -> bool) -> Vec<Shell<'_>> {
+        self.shells(self.scenery.eye, false, wanted)
     }
     /// A roof between the camera and a player still stops light. Use the same opaque
     /// parts as the baker, independent of the camera used to inspect this place.
     pub(crate) fn probe_surfaces(&self, at: Vec3) -> Vec<Shell<'_>> {
-        self.shells(at, true)
+        self.shells(at, true, &|_| true)
     }
-    fn shells(&self, at: Vec3, still: bool) -> Vec<Shell<'_>> {
+    fn shells(&self, at: Vec3, still: bool, bent: &dyn Fn(usize) -> bool) -> Vec<Shell<'_>> {
         let mut all = Vec::new();
         for group in self.groups.iter().filter(|group| still || !group.unseen) {
             if group.owners.is_empty() {
@@ -1522,7 +1526,7 @@ impl Stage {
                 glass: true,
             }));
         }
-        for one in self.figures.values().filter(|one| !one.unseen) {
+        for one in self.figures.values().filter(|one| !one.unseen && bent(one.owner)) {
             let own = one.whole.as_ref().map(|own| own.finish.transparent());
             let glass = |surface: &Surface| surface.material.as_ref().is_some_and(|m| m.shader() == "soft_model_blend");
             all.extend(one.mesh.surfaces().iter().enumerate().map(|(i, surface)| Shell {
