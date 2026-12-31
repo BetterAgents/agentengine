@@ -428,6 +428,24 @@ fn searches_are_spread_over_ticks() {
 }
 
 #[test]
+fn a_large_group_begins_to_walk_at_once() {
+    let pillars = (0..36).map(|i| block(18. + (i % 6) as f32 * 12., 0., 18. + (i / 6) as f32 * 12., 3., 3., 3.));
+    let floor = block(0., -1., 0., 100., 1., 100.);
+    let pieces = std::iter::once(floor).chain(pillars).enumerate().map(|(i, piece)| (i.to_string(), piece));
+    let mesh = NavMesh::build(NavSettings::default(), pieces).unwrap();
+    let mut world = world();
+    for i in 0..1000 {
+        let place = |x: f32, z: f32| v(x + (i % 40) as f32, 0., z + (i / 40) as f32);
+        add(&mut world, "one", place(2., 2.), Walker::default().with_goal(place(58., 73.)));
+    }
+    for _ in 0..10 {
+        navigate(&mut world, &mesh, TICK);
+    }
+    let waiting = world.all::<Walker>().filter(|(_, walker)| walker.state == WalkerState::Planning).count();
+    assert_eq!(waiting, 0);
+}
+
+#[test]
 fn those_above_and_those_who_stand_are_not_in_the_way() {
     // One on a bridge and one below it, at the same time at the same place on the map.
     let mesh = hall(&[block(0., 3., 4., 20., 0.2, 2.)]);

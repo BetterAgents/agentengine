@@ -122,9 +122,14 @@ pub trait Ground: Sync {
     fn nearest(&self, point: Vec3) -> Option<Vec3>;
     /// The way between two points. Adds the number of places that the search looked at to `work`.
     fn find_path(&self, from: Vec3, to: Vec3, radius: f32, costs: &Costs, work: &mut u32) -> Result<Path, NoPath>;
+    /// Whether [`find_paths`](Self::find_paths) finds the ways of so many walkers to one goal in one search. If not, each
+    /// of them is a search of its own, and several can run at the same time.
+    fn shares(&self, _walkers: usize) -> bool {
+        false
+    }
     /// Ways to one goal from many places, each with the radius of a walker. The same as many calls of
     /// [`find_path`](Self::find_path), or faster. Stops when `work` gets to `most`, so there can be fewer ways than
-    /// places, but at least one.
+    /// places, but at least one. Walkers use it for a group that [`shares`](Self::shares) a search.
     fn find_paths(
         &self,
         from: &[(Vec3, f32)],
@@ -236,6 +241,9 @@ impl Ground for Grid {
         let goal = self.nearest_free(self.in_cells(to), self.search()).ok_or(NoPath::NoGoal)?;
         Ok(self.stops(&self.counted_path(start, goal, work)?, from, to, radius))
     }
+    fn shares(&self, walkers: usize) -> bool {
+        walkers >= 8
+    }
     fn find_paths(
         &self,
         from: &[(Vec3, f32)],
@@ -245,7 +253,7 @@ impl Ground for Grid {
         most: u32,
     ) -> Vec<Result<Path, NoPath>> {
         let goal = self.nearest_free(self.in_cells(to), self.search());
-        let (Some(goal), true) = (goal, from.len() >= 8) else {
+        let (Some(goal), true) = (goal, self.shares(from.len())) else {
             let mut paths = Vec::with_capacity(from.len());
             for (from, radius) in from {
                 paths.push(self.find_path(*from, to, *radius, costs, work));

@@ -1275,7 +1275,7 @@ impl<C> Step<'_, C> {
         }
         crate::walking::prepare(world, crate::walking::feet);
         let passing = crate::walking::passing(world, physics);
-        let events = self.walk(world, &navigation.mesh, &passing);
+        let events = self.walk(world, &navigation.mesh, navigation.work, &passing);
         crate::walking::lead(world);
         events
     }
@@ -1297,7 +1297,7 @@ impl<C> Step<'_, C> {
         let passing = crate::walking::passing2(world);
         #[cfg(not(feature = "physics-flat"))]
         let passing = [];
-        let events = self.walk(world, &navigation.grid, &passing);
+        let events = self.walk(world, &navigation.grid, navigation.work, &passing);
         #[cfg(feature = "physics-flat")]
         crate::walking::lead2(world);
         events
@@ -1307,6 +1307,7 @@ impl<C> Step<'_, C> {
         &mut self,
         world: &mut World,
         ground: &dyn agentengine_nav::Ground,
+        work: u32,
         passing: &[agentengine_nav::Passing],
     ) -> Vec<agentengine_nav::Event> {
         let flat = ground.is_flat();
@@ -1324,7 +1325,7 @@ impl<C> Step<'_, C> {
             .map(|(entity, _)| entity)
             .collect();
         let only = |entity: Entity, _: &agentengine_nav::Walker| !others.contains(&entity);
-        let mut options = agentengine_nav::Options { passing, ..agentengine_nav::Options::default() };
+        let mut options = agentengine_nav::Options { work, only: None, passing };
         if !others.is_empty() {
             options.only = Some(&only);
         }

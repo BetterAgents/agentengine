@@ -553,6 +553,25 @@ fn a_walker_finds_its_way_around_the_scenery_by_itself() {
     assert!(host.session.state.game.navigation.mesh.version() > version);
 }
 
+#[test]
+fn a_game_says_how_many_paths_are_found_in_a_tick() {
+    let crowd = "[entities.floor]\nmesh.plane.size = [30, 30]\nsolid = {}\n\
+                 [entities.crowd]\nat = { grid = [5, 4], step = [1, 1] }\nwalker = { goal.point = [9, 0, 9] }\n";
+    let waiting = |work: Option<u32>| {
+        let (_folder, mut host) = game(crowd);
+        let game = &mut host.session.state.game;
+        let usual = agentengine_reflect::state_hash(&game.navigation);
+        if let Some(work) = work {
+            game.navigation.work = work;
+            assert_ne!(agentengine_reflect::state_hash(&game.navigation), usual, "a recording knows of it");
+        }
+        step(&mut host, 1);
+        let all = host.session.state.game.world.all::<agentengine_nav::Walker>();
+        all.filter(|(_, walker)| walker.state == agentengine_nav::WalkerState::Planning).count()
+    };
+    assert_eq!((waiting(None), waiting(Some(0))), (0, 19));
+}
+
 /// A level at the origin holds its floor, its walker and its goal. The door shuts nobody out: it is told to be no ground.
 const HALL: &str = r##"
 [entities.camera]

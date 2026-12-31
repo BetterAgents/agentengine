@@ -1,7 +1,7 @@
 # How does somebody go where I click, around everything in the way?
 
 <!-- world: space -->
-<!-- words: NavMeshAgent, SetDestination, NavigationAgent3D, NavMesh, navmesh, navigation, pathfinding, path finding, path, A*, AStar, AStarGrid2D, MoveToLocation, point and click, isometric camera, click to move, RTS, strategy, go to, walk to, around obstacles, NavMeshObstacle, NavigationObstacle3D, carve, loose crates, gate, slow ticks -->
+<!-- words: NavMeshAgent, SetDestination, NavigationAgent3D, NavMesh, navmesh, navigation, pathfinding, path finding, path, A*, AStar, AStarGrid2D, MoveToLocation, point and click, isometric camera, click to move, RTS, strategy, go to, walk to, around obstacles, NavMeshObstacle, NavigationObstacle3D, carve, loose crates, gate, slow ticks, army, group order, many units, crowd -->
 
 Whoever has a `walker` goes to its `goal` around all that is solid and around others. Nothing has to be baked: the
 ground to walk on is found from the colliders, and again when they change. `input.ground(0.)` is the place under the
@@ -44,6 +44,10 @@ What stands still is ground or wall, and each change of it makes the ways around
 noticed after a quarter of a second. For a pile of crates that fall and come to rest again and again that is too much
 work, and ticks get slow. Give each of them `obstacle = { radius = 0.4, height = 0.8 }`: walkers go around it then, and
 the ways stay as they are. A gate that somebody has to open first gets a `link` through it with `wait = true`.
+
+An order to a whole army is a loop over its walkers. A thousand of them all walk within ten ticks. For larger ones set
+`self.navigation.work = 40_000`: so many places the searches of one tick may look at, 15,000 by itself. Who gets no way
+yet waits for the next tick. Less keeps the ticks shorter on a slow computer.
 
 `walker.go(entity)` follows somebody, `walker.stop()` stands still, `walker.has_arrived()` asks. In a flat game it is
 `step.navigate2`, with walls from the tiles.
