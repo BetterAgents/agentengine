@@ -156,10 +156,10 @@ name = "agentengine-canvas"
 version = "0.1.0"
 dependencies = [
  "agentengine-core",
+ "agentengine-freetype",
  "agentengine-platform",
  "agentengine-testkit",
  "bytemuck",
- "freetype-rs",
  "harfbuzz_rs",
  "harfrust",
  "image",
@@ -204,6 +204,15 @@ dependencies = [
  "serde_json",
  "toml",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "agentengine-freetype"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "cc",
+ "libc",
 ]
 
 [[package]]
@@ -2123,24 +2132,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "freetype-rs"
-version = "0.39.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d56cbac9b787983f04f7d940c5c750f744e378f937478bad0f65a6f7bf498b61"
-dependencies = [
- "bitflags 2.13.2",
- "freetype-sys",
- "libc",
-]
-
-[[package]]
-name = "freetype-sys"
-version = "0.24.0"
-dependencies = [
- "cc",
 ]
 
 [[package]]

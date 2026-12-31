@@ -9,7 +9,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/BetterAgents/agentengine"
-publish = false
+publish = true
 
 [workspace.lints.rust]
 unsafe_code = "deny"
@@ -30,37 +30,39 @@ excessive_precision = "allow"
 approx_constant = "allow"
 chunks_exact_to_as_chunks = "allow"
 
+# The version is for crates.io, where a path means nothing. It has to be the one at the top. See docs/Publishing.md.
 [workspace.dependencies]
-agentengine = { path = "crates/agentengine" }
-agentengine-core = { path = "crates/core" }
-agentengine-sim = { path = "crates/sim" }
-agentengine-net = { path = "crates/net" }
-agentengine-gpu = { path = "crates/gpu" }
-agentengine-render = { path = "crates/render" }
-agentengine-canvas = { path = "crates/canvas" }
-agentengine-audio = { path = "crates/audio" }
-agentengine-voice = { path = "crates/voice" }
-agentengine-mods = { path = "crates/mods" }
-agentengine-mod = { path = "crates/mod-guest" }
-agentengine-platform = { path = "crates/platform" }
-agentengine-assets = { path = "crates/assets" }
-agentengine-remote = { path = "crates/remote" }
-agentengine-reflect = { path = "crates/reflect" }
-agentengine-reflect-derive = { path = "crates/reflect-derive" }
-agentengine-world = { path = "crates/world" }
-agentengine-physics = { path = "crates/physics" }
-agentengine-land = { path = "crates/land" }
-agentengine-nav = { path = "crates/nav" }
-agentengine-ui = { path = "crates/ui" }
-agentengine-sprite = { path = "crates/sprite" }
-agentengine-particles = { path = "crates/particles" }
-agentengine-animation = { path = "crates/animation" }
-agentengine-scene = { path = "crates/scene" }
-agentengine-game = { path = "crates/game", default-features = false }
-agentengine-testkit = { path = "crates/testkit" }
-agentengine-turns = { path = "crates/turns" }
-agentengine-mouth = { path = "crates/mouth" }
-agentengine-video = { path = "crates/video" }
+agentengine = { path = "crates/agentengine", version = "0.1.0" }
+agentengine-core = { path = "crates/core", version = "0.1.0" }
+agentengine-sim = { path = "crates/sim", version = "0.1.0" }
+agentengine-net = { path = "crates/net", version = "0.1.0" }
+agentengine-gpu = { path = "crates/gpu", version = "0.1.0" }
+agentengine-render = { path = "crates/render", version = "0.1.0" }
+agentengine-canvas = { path = "crates/canvas", version = "0.1.0" }
+agentengine-audio = { path = "crates/audio", version = "0.1.0" }
+agentengine-voice = { path = "crates/voice", version = "0.1.0" }
+agentengine-mods = { path = "crates/mods", version = "0.1.0" }
+agentengine-mod = { path = "crates/mod-guest", version = "0.1.0" }
+agentengine-platform = { path = "crates/platform", version = "0.1.0" }
+agentengine-assets = { path = "crates/assets", version = "0.1.0" }
+agentengine-remote = { path = "crates/remote", version = "0.1.0" }
+agentengine-reflect = { path = "crates/reflect", version = "0.1.0" }
+agentengine-reflect-derive = { path = "crates/reflect-derive", version = "0.1.0" }
+agentengine-world = { path = "crates/world", version = "0.1.0" }
+agentengine-physics = { path = "crates/physics", version = "0.1.0" }
+agentengine-land = { path = "crates/land", version = "0.1.0" }
+agentengine-nav = { path = "crates/nav", version = "0.1.0" }
+agentengine-ui = { path = "crates/ui", version = "0.1.0" }
+agentengine-sprite = { path = "crates/sprite", version = "0.1.0" }
+agentengine-particles = { path = "crates/particles", version = "0.1.0" }
+agentengine-animation = { path = "crates/animation", version = "0.1.0" }
+agentengine-scene = { path = "crates/scene", version = "0.1.0" }
+agentengine-game = { path = "crates/game", version = "0.1.0", default-features = false }
+agentengine-testkit = { path = "crates/testkit", version = "0.1.0" }
+agentengine-turns = { path = "crates/turns", version = "0.1.0" }
+agentengine-mouth = { path = "crates/mouth", version = "0.1.0" }
+agentengine-video = { path = "crates/video", version = "0.1.0" }
+agentengine-freetype = { path = "vendor/freetype", version = "0.1.0" }
 
 arboard = { version = "=3.7.0", default-features = false }
 blake3 = "=1.8.9"
@@ -69,7 +71,6 @@ bytemuck = { version = "1.25", features = ["derive"] }
 concurrent-queue = "=2.5.0"
 cpal = "0.18"
 dirs-sys = "=0.5.0"
-freetype-rs = { version = "=0.39.0", features = ["bundled"] }
 getrandom = "0.4"
 gilrs = "0.11"
 iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
@@ -171,8 +172,3 @@ inherits = "release"
 lto = false
 incremental = true
 codegen-units = 16
-
-# FreeType with the options that text needs. An application must repeat this patch, because
-# Cargo reads patches only from the workspace that is built. See vendor/freetype-sys/README.md.
-[patch.crates-io]
-freetype-sys = { path = "vendor/freetype-sys" }

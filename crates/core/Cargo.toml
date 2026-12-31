@@ -38,4 +38,5 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 [dev-dependencies]
 bytemuck.workspace = true
 agentengine-core = { path = ".", features = ["bytemuck", "system-math"] }
-agentengine-testkit.workspace = true
+# Without a version, or neither of the two could be published first.
+agentengine-testkit = { path = "../testkit" }

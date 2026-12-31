@@ -1,9 +1,9 @@
 //! Finds the engine that a game uses, whether that is a folder, a submodule or an address of Git, because its pieces
-//! lie beside its crates.
+//! lie beside its crates. A crate of crates.io has none beside it, so there they come from the commit that it was made of.
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use crate::process::ask;
-use crate::{compile, new};
+use crate::{calls, compile, new};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
@@ -70,8 +70,8 @@ pub fn find(context: &Context) -> Result<(Engine, Result<Game>)> {
     let mut why = "there is no game here";
     if near.is_some() {
         let all = metadata(context)?;
-        if let Some(folder) = folder_of(&all) {
-            return Ok((Engine { folder }, game(context, &all)));
+        if let Some(engine) = of(context, &all) {
+            return Ok((engine?, game(context, &all)));
         }
         why = "the program here does not use Agent Engine";
     }
@@ -79,8 +79,11 @@ pub fn find(context: &Context) -> Result<(Engine, Result<Game>)> {
         .fix("go to the folder of a game, name it with `-C FOLDER`, or make one with `agentengine new NAME`"));
     match new::found(&context.folder.join("game")) {
         new::Engine::Path(folder) => Ok((Engine { folder }, none)),
-        new::Engine::Git { .. } => Err(Problem::no(format!("{why}, and this program knows no other engine"))
-            .fix("the pieces belong to an engine: go to the folder of a game")),
+        // The one that `new` would take.
+        engine @ new::Engine::Git { .. } => {
+            calls::tell(|| "cargo is fetching the engine, for its pieces and recipes. Only the first time".into());
+            Ok((fetch(context, &new::source(&engine, Path::new(""), "crates/game"))?, none))
+        }
     }
 }
 
@@ -122,10 +125,10 @@ pub fn for_add(context: &Context, preview: bool) -> Result<(Engine, Game)> {
         return Ok((Engine { folder: folder.to_owned() }, files(package, &need, &manifest["features"])));
     }
     let source = if preview { locked(false)? } else { metadata(context)? };
-    let folder = folder_of(&source).ok_or_else(|| {
+    let engine = of(context, &source).ok_or_else(|| {
         Problem::no("no folder for the engine dependency").fix("check the dependency on agentengine-game in Cargo.toml")
     })?;
-    Ok((Engine { folder }, files(package, &need, engine_features(&source))))
+    Ok((engine?, files(package, &need, engine_features(&source))))
 }
 
 /// The folder of an engine at an address: cargo fetches it, and keeps the whole repository.
@@ -158,7 +161,7 @@ pub fn address(context: &Context) -> Result<new::Engine> {
             new::Engine::Git { url: url.into(), rev: rev.into() }
         }
         (None, Some(folder)) if source.is_none() => new::Engine::Path(folder),
-        _ => new::public(),
+        (None, _) => published(&all).unwrap_or_else(new::public),
     })
 }
 
@@ -177,6 +180,24 @@ fn metadata(context: &Context) -> Result<Value> {
 
 fn packages(all: &Value) -> impl Iterator<Item = &Value> {
     all["packages"].as_array().into_iter().flatten()
+}
+
+/// The engine with its pieces that belongs to these packages, if they have one.
+fn of(context: &Context, all: &Value) -> Option<Result<Engine>> {
+    match published(all) {
+        Some(engine) => Some(fetch(context, &new::source(&engine, Path::new(""), "crates/game"))),
+        None => folder_of(all).map(|folder| Ok(Engine { folder })),
+    }
+}
+
+/// The commit from which the crate in these packages was published, if it is one of crates.io.
+fn published(all: &Value) -> Option<new::Engine> {
+    let package = packages(all).find(|package| package["name"] == CRATE)?;
+    package["source"].as_str().filter(|source| source.starts_with("registry+") || source.starts_with("sparse+"))?;
+    let file = Path::new(package["manifest_path"].as_str()?).with_file_name(".cargo_vcs_info.json");
+    let origin: Value = serde_json::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    let rev = origin["git"]["sha1"].as_str()?.to_owned();
+    Some(new::Engine::Git { url: new::REPOSITORY.into(), rev })
 }
 
 /// `crates/game/Cargo.toml` lies two folders below the engine.
@@ -278,6 +299,22 @@ fn features(known: &Value, package: &Value, need: &Value) -> BTreeSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_crate_of_crates_io_knows_the_commit_with_its_pieces() {
+        let folder = tempfile::tempdir().unwrap();
+        let origin = "{\n  \"git\": {\n    \"sha1\": \"0123abcd\"\n  },\n  \"path_in_vcs\": \"crates/game\"\n}";
+        fs::write(folder.path().join(".cargo_vcs_info.json"), origin).unwrap();
+        let from = |source: Value| {
+            let manifest = folder.path().join("Cargo.toml");
+            published(&json!({"packages": [{"name": CRATE, "source": source, "manifest_path": manifest}]}))
+        };
+        let engine = from(json!("registry+https://github.com/rust-lang/crates.io-index"));
+        assert_eq!(engine, Some(new::Engine::Git { url: new::REPOSITORY.into(), rev: "0123abcd".into() }));
+        assert_eq!(from(json!("git+https://example.com/engine?rev=1#1")), None);
+        assert_eq!(from(Value::Null), None);
+    }
 
     #[test]
     fn looking_for_kits_leaves_out_dependencies_for_other_platforms() {

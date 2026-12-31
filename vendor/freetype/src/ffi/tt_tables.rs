@@ -1,4 +1,4 @@
-use crate::FT_UShort;
+use super::FT_UShort;
 
 pub const TT_PLATFORM_APPLE_UNICODE: FT_UShort = 0;
 pub const TT_PLATFORM_MACINTOSH: FT_UShort = 1;

@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The loop of a game: window or none, state, scenes, pictures and the socket for agents"
+keywords = ["gamedev", "game-engine", "agents", "3d", "2d"]
+categories = ["game-engines"]
 
 [lints]
 workspace = true
@@ -57,7 +59,7 @@ agentengine-sprite.workspace = true
 agentengine-nav.workspace = true
 agentengine-land.workspace = true
 # Not from the workspace, which would take both dimensions.
-agentengine-physics = { path = "../physics", optional = true, default-features = false }
+agentengine-physics = { path = "../physics", version = "0.1.0", optional = true, default-features = false }
 agentengine-remote = { workspace = true, optional = true, features = ["server"] }
 agentengine-testkit.workspace = true
 blake3 = { workspace = true, optional = true }

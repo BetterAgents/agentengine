@@ -1,0 +1,31 @@
+[package]
+name = "agentengine-freetype"
+version.workspace = true
+edition = "2021"
+publish.workspace = true
+license = "MIT AND FTL"
+repository.workspace = true
+description = "FreeType with the options that Agent Engine needs, and its Rust bindings"
+links = "freetype"
+
+# Code of others, kept close to theirs.
+[lints.clippy]
+all = "allow"
+[lints.rust]
+mismatched_lifetime_syntaxes = "allow"
+static_mut_refs = "allow"
+unpredictable_function_pointer_comparisons = "allow"
+unused = "allow"
+
+[lib]
+name = "freetype"
+# Alone it does not link: FreeType calls HarfBuzz, which `agentengine-canvas` brings.
+test = false
+doctest = false
+
+[dependencies]
+bitflags = "2.4"
+libc = "0.2"
+
+[build-dependencies]
+cc = { version = "1", features = ["parallel"] }

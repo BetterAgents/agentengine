@@ -23,14 +23,21 @@ fn main() {
     let toolchain = here.join("../../rust-toolchain.toml");
     println!("cargo::rerun-if-changed={}", toolchain.display());
     let text = std::fs::read_to_string(toolchain).unwrap_or_default();
-    let channel = text.lines().find_map(|line| line.strip_prefix("channel = ")).unwrap_or("\"stable\"");
-    println!("cargo::rustc-env=AGENTENGINE_RUST={}", channel.trim_matches('"'));
+    let channel = text.lines().find_map(|line| line.strip_prefix("channel = ")).map(|name| name.trim_matches('"'));
+    // On crates.io the package has only its own files.
+    println!("cargo::rustc-env=AGENTENGINE_RUST={}", channel.unwrap_or(env!("CARGO_PKG_RUST_VERSION")));
     // Cargo has a setting for each target with a program that starts its tests, see `src/turn.rs`.
     println!("cargo::rustc-env=AGENTENGINE_TARGET={}", std::env::var("TARGET").unwrap());
     let git = |args: &[&str]| {
         let out = Command::new("git").args(args).current_dir(&here).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
+    // Cargo writes this file into a package. A repository around it, such as that of a home folder, is not the engine.
+    if let Ok(origin) = std::fs::read_to_string(here.join(".cargo_vcs_info.json")) {
+        let commit = origin.split_once("\"sha1\": \"").and_then(|(_, rest)| rest.split('"').next()).unwrap_or_default();
+        println!("cargo::rustc-env=AGENTENGINE_COMMIT={commit}");
+        return;
+    }
     println!("cargo::rustc-env=AGENTENGINE_COMMIT={}", git(&["rev-parse", "HEAD"]).unwrap_or_default());
     // Moves with every commit.
     if let Some(log) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {

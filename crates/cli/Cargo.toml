@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "The program with which agents make, run, inspect and test games"
+keywords = ["gamedev", "game-engine", "agents", "3d", "2d"]
+categories = ["game-engines"]
 # The game that the tests build and start is a workspace of its own.
 exclude = ["tests/ball"]
 
