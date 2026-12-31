@@ -8,6 +8,8 @@ on:
   merge_group:
   push:
     branches: [main]
+  # To try a change of the caches: `gh workflow run ci.yml --ref BRANCH`, twice. The second run goes on from the first.
+  workflow_dispatch:
 
 # A new push to a pull request ends the run before it. On `main` one run at a time goes to its end, and of those that wait
 # GitHub keeps only the last. It checks all since the last commit that has passed, so nothing is left out.
@@ -46,6 +48,7 @@ jobs:
       code: ${{ steps.jobs.outputs.code }}
       threads: ${{ steps.jobs.outputs.threads }}
       linux: ${{ steps.jobs.outputs.linux }}
+      keep: ${{ steps.jobs.outputs.keep }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 2 }
@@ -108,13 +111,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          key: ${{ matrix.system }}
-          workspaces: ". -> target/${{ matrix.system }}"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
+      - uses: ./.github/actions/prepare
+        with: { part: "lint-${{ matrix.system }}" }
       - run: sh tools/check-${{ matrix.system }}.sh
 
   # Another set of features, so nothing of it is of use to the other jobs.
@@ -151,28 +149,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
-      # The servers of Ubuntu sometimes need minutes for these. `changes` keeps them for each image of the runners.
-      - id: image
-        run: echo "version=$ImageVersion" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/prepare
         with:
-          path: debs
-          key: debs-${{ steps.image.outputs.version }}-${{ env.DEBS }}
-      - run: |
-          mkdir -p debs/partial
-          if ! sudo apt-get install -qy --no-install-recommends -o Dir::Cache::archives="$PWD/debs" ./debs/*.deb; then
-            sudo apt-get update -q
-            sudo apt-get install -qy --no-install-recommends $DEBS
-          fi
-          # Part of it belongs to root now, and the next cache fails without a word if it cannot read all folders here.
-          sudo rm -rf debs
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          # Not the shaders of Mesa: they are code for one processor, and the next runner can have an older one.
-          key: ${{ contains(fromJSON('["docs", "game 1", "game 2", "uses"]'), matrix.part) && 'game' || matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part != 'game 2' && matrix.part != 'uses' }}
-          cache-on-failure: true
+          part: ${{ matrix.build }}
+          debs: ${{ env.DEBS }}
+          keep: ${{ github.event_name == 'push' && matrix.part == 'kits' }}
       # The tests build new games without the network.
       - run: cargo fetch --locked
       # The bots of `demos::start_` play whole games, and other tests that take long say so with `at_night!`. Both run
@@ -184,6 +165,39 @@ jobs:
             cargo test $packages --no-fail-fast -- $ONLY --skip demos::start_ < /dev/null || failed=1
           done <<< "$PACKAGES"
           exit $failed
+
+  # What the next runs go on from. Nothing else saves a build, because only what `main` keeps can be used by all.
+  keep:
+    needs: changes
+    if: needs.changes.outputs.keep != '[]'
+    name: keep ${{ matrix.build }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.changes.outputs.keep) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      COMMANDS: ${{ matrix.commands }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/prepare
+        id: prepare
+        with:
+          part: ${{ matrix.build }}
+          debs: ${{ !startsWith(matrix.build, 'lint-') && env.DEBS || '' }}
+          keep: true
+      - run: |
+          set -f
+          while read -r command; do
+            $command < /dev/null
+          done <<< "$COMMANDS"
+      - run: tools/kept-crates.sh keep "${{ matrix.build }}"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.prepare.outputs.own }}
+          key: own-${{ matrix.build }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.sha }}
 
   # The one check that a rule for `main` has to name. No Mac is in it: GitHub is often short of them.
   passed:

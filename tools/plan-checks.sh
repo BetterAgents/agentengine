@@ -47,6 +47,8 @@ merge_group)
     echo "The check of the pull request was not found, so nothing is left out for it" >&2
   fi
   ;;
+# To try the builds that `main` keeps.
+workflow_dispatch) set -- HEAD^1 --main ;;
 *) set -- HEAD^1 ;;
 esac
 echo "$@" >&2

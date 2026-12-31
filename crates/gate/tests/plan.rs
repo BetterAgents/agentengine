@@ -93,6 +93,7 @@ impl Repository {
 #[test]
 fn a_pull_request_is_checked_against_main() {
     assert_eq!(Repository::new().asks("pull_request"), "jobs HEAD^1");
+    assert_eq!(Repository::new().asks("workflow_dispatch"), "jobs HEAD^1 --main");
 }
 
 #[test]

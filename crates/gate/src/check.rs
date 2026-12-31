@@ -179,15 +179,19 @@ pub fn jobs(before: &str, when: When, tested: Option<&str>) -> Result<i32> {
     let mut all = plan(&here, &changed, false)?;
     // A pull request that changes the checks has checked itself by its own rules.
     let own = |file: &String| [".github/", "crates/gate/", "tools/plan-checks"].iter().any(|at| file.starts_with(at));
-    // Only `main` can keep new libraries for all, so there they are built again.
-    let caches = when == When::Main && all.everything();
+    // `main` builds everything for the next runs, whatever it has to test.
+    let keep = if when == When::Main && all.builds() {
+        plan(&here, &["Cargo.lock".into()], false)?.keep()
+    } else {
+        "[]".into()
+    };
     if when == When::Queue {
         all = all.queue();
     }
-    if let Some(tested) = tested.filter(|_| !caches && !changed.iter().any(own)) {
+    if let Some(tested) = tested.filter(|_| !changed.iter().any(own)) {
         all = all.both(&plan(&here, &since(tested)?, false)?);
     }
-    print!("{}", all.jobs(when));
+    println!("{}keep={keep}", all.jobs(when));
     Ok(0)
 }
 
