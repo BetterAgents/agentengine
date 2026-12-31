@@ -2,7 +2,7 @@
 //!
 //! Both work on a commit in a folder of their own beside the main worktree. So the one who asks can go on editing, a
 //! branch need not be rebased, and what was built stays warm for the next check, from whichever worktree it comes.
-use crate::plan::{Plan, Workspace};
+use crate::plan::{Plan, When, Workspace};
 use agentengine_core::{Fault, Result};
 use agentengine_turns::{Line, Turn, free, inside};
 use std::fs::{self, File};
@@ -169,7 +169,7 @@ impl Tree {
 }
 
 /// What GitHub has to run for the last commit of this folder. `tested` is the commit that has passed as a pull request.
-pub fn jobs(before: &str, main: bool, tested: Option<&str>) -> Result<i32> {
+pub fn jobs(before: &str, when: When, tested: Option<&str>) -> Result<i32> {
     let here = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
     let since = |commit: &str| -> Result<Vec<String>> {
         let changed = git(&here, &["diff", "--name-only", "--no-renames", commit, "HEAD"])?;
@@ -178,11 +178,16 @@ pub fn jobs(before: &str, main: bool, tested: Option<&str>) -> Result<i32> {
     let changed = since(before)?;
     let mut all = plan(&here, &changed, false)?;
     // A pull request that changes the checks has checked itself by its own rules.
-    let own = |file: &String| file.starts_with(".github/") || file.starts_with("crates/gate/");
-    if let Some(tested) = tested.filter(|_| !changed.iter().any(own)) {
+    let own = |file: &String| [".github/", "crates/gate/", "tools/plan-checks"].iter().any(|at| file.starts_with(at));
+    // Only `main` can keep new libraries for all, so there they are built again.
+    let caches = when == When::Main && all.everything();
+    if when == When::Queue {
+        all = all.queue();
+    }
+    if let Some(tested) = tested.filter(|_| !caches && !changed.iter().any(own)) {
         all = all.both(&plan(&here, &since(tested)?, false)?);
     }
-    print!("{}", all.jobs(main));
+    print!("{}", all.jobs(when));
     Ok(0)
 }
 

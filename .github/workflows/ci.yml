@@ -1,5 +1,6 @@
 # Free for a public repository: only the standard runners, never a larger one, and no uploads.
-# A pull request is checked as it will be on `main`, because GitHub checks out the merge of both.
+# A pull request is checked as it will be on `main`, because GitHub checks out the merge of both. The merge queue only
+# compiles everything and tests what was changed itself. The rest runs on `main` right after the merge.
 name: CI
 
 on:
@@ -8,10 +9,10 @@ on:
   push:
     branches: [main]
 
-# A new push to a pull request ends the run before it. Each entry of the merge queue and each commit on `main` has a
-# group of its own, because a commit that changes a dependency has to save the caches.
+# A new push to a pull request ends the run before it. On `main` one run at a time goes to its end, and of those that wait
+# GitHub keeps only the last. It checks all since the last commit that has passed, so nothing is left out.
 concurrency:
-  group: ci-${{ github.event_name == 'push' && github.sha || github.ref }}
+  group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -30,10 +31,8 @@ env:
   DEBS: libasound2-dev libudev-dev libvulkan1 mesa-vulkan-drivers
 
 jobs:
-  # The gate knows which tests a file reaches, and every other job follows what it says. The queue has tested the commit
-  # that comes to `main`, which only runs everything to save new caches. The first parent of what GitHub checks out is
-  # the commit before it, but the queue can bring several commits to `main` at once.
-  # The name of this job tells the queue which commit a pull request was checked as. The queue then leaves out what has
+  # The gate knows which tests a file reaches, and every other job follows what it says. See tools/plan-checks.sh.
+  # The name of this job tells the queue and `main` which commit a pull request was checked as. They leave out what has
   # passed there with the same files. If `main` has not moved since, that is everything.
   changes:
     name: changes ${{ github.sha }}
@@ -47,7 +46,6 @@ jobs:
       code: ${{ steps.jobs.outputs.code }}
       threads: ${{ steps.jobs.outputs.threads }}
       linux: ${{ steps.jobs.outputs.linux }}
-      windows: ${{ steps.jobs.outputs.windows }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 2 }
@@ -67,29 +65,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           # To list the packages any version will do, and this one is there.
           RUSTUP_TOOLCHAIN: stable
-        run: |
-          here=repos/$GITHUB_REPOSITORY
-          case $GITHUB_EVENT_NAME in
-          push)
-            git fetch -q --depth=1 origin "$BEFORE"
-            set -- "$BEFORE" --main ;;
-          merge_group)
-            set -- HEAD^1
-            number=${GITHUB_REF##*/pr-}
-            head=$(gh api "$here/pulls/${number%%-*}" --jq .head.sha) &&
-              run=$(gh api "$here/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" \
-                --jq '.workflow_runs[0].id // empty') &&
-              [ -n "$run" ] &&
-              tested=$(gh api "$here/actions/runs/$run/jobs?per_page=100" \
-                --jq '.jobs[].name | select(startswith("changes ")) | ltrimstr("changes ")') &&
-              [ -n "$tested" ] &&
-              git fetch -q --depth=1 origin "$tested" &&
-              set -- HEAD^1 --tested "$tested" ||
-              echo "The check of the pull request was not found, so everything runs" >&2 ;;
-          *) set -- HEAD^1 ;;
-          esac
-          echo "$@" >&2
-          ./gate jobs "$@" | tee -a "$GITHUB_OUTPUT"
+        run: tools/plan-checks.sh | tee -a "$GITHUB_OUTPUT"
       # Only what `main` keeps can be used by all.
       - if: github.event_name == 'push'
         id: image
@@ -209,32 +185,38 @@ jobs:
           done <<< "$PACKAGES"
           exit $failed
 
-  # Only changed crates with code for one system, and only those that need no card, or `gpu`. The tests of `render` fail
-  # on WARP. All that can run there does so every night: in its first 140 runs here it found nothing that Linux had not.
-  windows:
-    needs: changes
-    if: needs.changes.outputs.windows != ''
-    runs-on: windows-2025
-    timeout-minutes: 60
-    env:
-      AGENTENGINE_GPU: software
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld
-      PACKAGES: ${{ needs.changes.outputs.windows }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-      - run: rustup toolchain install
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-          cache-on-failure: true
-      - run: cargo test $PACKAGES --no-fail-fast
-
   # The one check that a rule for `main` has to name. No Mac is in it: GitHub is often short of them.
   passed:
     if: always()
-    needs: [changes, format, lint, threads, linux, windows]
+    needs: [changes, format, lint, threads, linux]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
       - run: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+
+  # Nobody waits for `main`, so a failure there becomes an issue. The first run that passes closes it.
+  tell:
+    if: always() && github.event_name == 'push' && needs.passed.result != 'cancelled'
+    needs: passed
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PASSED: ${{ needs.passed.result == 'success' }}
+      RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      TITLE: The tests on main fail
+    steps:
+      - run: |
+          open=$(gh issue list --author app/github-actions --state open --limit 100 --json number,title \
+            --jq '[.[] | select(.title == env.TITLE)][0].number // empty')
+          if [ "$PASSED" = true ]; then
+            [ -z "$open" ] || gh issue close "$open" --comment "\`main\` passes again at $GITHUB_SHA: $RUN"
+          elif [ -z "$open" ]; then
+            gh issue create --title "$TITLE" --body "At $GITHUB_SHA: $RUN
+
+          Repair this before other work. Each run on \`main\` checks everything since the last commit that has passed, so it
+          stays red until then, and pull requests that reach the same tests fail too. This closes by itself."
+          fi

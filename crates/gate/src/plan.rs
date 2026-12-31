@@ -1,5 +1,4 @@
 //! What a small check has to run for the files that a pull request changes.
-use crate::cargo::draws;
 use agentengine_core::{Fault, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +19,18 @@ const DRAW: [&str; 4] = ["agentengine-gpu", "agentengine-particles", "agentengin
 const HALF: [&str; 5] = ["critic::", "map_shaders::", "parts::", "picture::", "sound::"];
 
 /// What GitHub runs. A change of it tries everything.
-const CHECKS: &str = ".github/workflows/ci.yml";
+const CHECKS: [&str; 2] = [".github/workflows/ci.yml", "tools/plan-checks.sh"];
+
+/// When GitHub asks what to run.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum When {
+    /// A pull request: all that it reaches.
+    Branch,
+    /// Before the merge: that everything compiles, and the tests of what has changed itself.
+    Queue,
+    /// After the merge: all that was reached since `main` last passed.
+    Main,
+}
 
 #[derive(Default)]
 struct Package {
@@ -48,8 +58,8 @@ pub struct Plan {
     pub pieces: BTreeSet<String>,
     /// Type check the other systems too.
     pub systems: bool,
-    /// The changed packages with code for one system, which are tested on Windows too.
-    differ: BTreeSet<String>,
+    /// The changed packages, without those that only use them.
+    changed: BTreeSet<String>,
     /// Test the physics once more, without threads.
     pub threads: bool,
     /// Those of `tests` that use the game crate.
@@ -148,11 +158,10 @@ impl Workspace {
                 changed.insert(name);
                 if file.ends_with(".rs") && other_systems(&text(file)) {
                     plan.systems = true;
-                    plan.differ.insert(name.to_owned());
                 }
             } else if file.starts_with("tools/check-") {
                 plan.systems = true;
-            } else if file == CHECKS {
+            } else if CHECKS.contains(&file.as_str()) {
                 changed.extend(HEAVY);
                 (plan.everything, plan.threads) = (true, true);
             } else if !file.contains('/') && !file.starts_with("LICENSE") && !file.starts_with(".git")
@@ -164,6 +173,7 @@ impl Workspace {
         }
         plan.threads |= changed.contains("agentengine-physics");
         plan.code |= plan.everything || !changed.is_empty();
+        plan.changed = changed.iter().map(|&name| name.to_owned()).collect();
         let mut reached = self.users(&changed);
         if plan.everything || fixed && reached.contains(HUB) {
             reached = self.packages.keys().map(String::as_str).collect();
@@ -198,7 +208,7 @@ impl Plan {
         self.tests = common(&self.tests, &other.tests);
         self.docs.retain(|name| !self.tests.contains(name));
         self.above = common(&self.above, &other.above);
-        self.differ = common(&self.differ, &other.differ);
+        self.changed = common(&self.changed, &other.changed);
         self.code &= other.code;
         self.systems &= other.systems;
         self.threads &= other.threads;
@@ -206,14 +216,29 @@ impl Plan {
         self
     }
 
-    /// The outputs of the first job in `ci.yml`, one in a line. The merge queue has tested the same commit as `main`,
-    /// which only runs everything to make new caches.
-    pub fn jobs(&self, main: bool) -> String {
-        let again = !main || self.everything;
+    /// Without the tests of packages that only use a changed one. They run on `main` after the merge.
+    pub fn queue(mut self) -> Self {
+        if self.everything {
+            return self;
+        }
+        // Those that use `game` stay together: another selection builds the libraries of others once more.
+        let above = !self.above.is_disjoint(&self.changed);
+        self.tests.retain(|name| self.changed.contains(name) || above && self.above.contains(name));
+        self.above.retain(|name| self.tests.contains(name));
+        self
+    }
+
+    /// Whether a dependency or the checks may have changed.
+    pub fn everything(&self) -> bool {
+        self.everything
+    }
+
+    /// The outputs of the first job in `ci.yml`, one in a line.
+    pub fn jobs(&self, when: When) -> String {
         fn packages<'a>(names: impl Iterator<Item = &'a str>) -> String {
             names.map(|name| format!("-p {name}")).collect::<Vec<_>>().join(" ")
         }
-        let tests = || self.tests.iter().map(String::as_str).filter(|_| again);
+        let tests = || self.tests.iter().map(String::as_str);
         let light = |above| tests().filter(move |n| !HEAVY.contains(n) && self.above.contains(*n) == above);
         // One selection of packages for all parts of `game`, or cargo builds the engine with other features. `uses` has
         // what is not in the one large program of `game`.
@@ -226,8 +251,9 @@ impl Plan {
             draw.insert("agentengine-gpu");
         }
         // The tests of `cli` read the sources of the engine, so any code can break them, and they take 3 minutes.
-        let cli = if self.code && again { "-p agentengine-cli" } else { "" };
-        let heavy = |name: &&str| main && self.everything || self.tests.contains(*name);
+        let cli = if self.code { "-p agentengine-cli" } else { "" };
+        // New caches for all.
+        let heavy = |name: &&str| when == When::Main && self.everything || self.tests.contains(*name);
         let mut jobs = vec![
             ("game 1", part("--lib"), HALF.join(" ")),
             ("game 2", part("--lib"), HALF.map(|name| format!("--skip {name}")).join(" ")),
@@ -236,7 +262,7 @@ impl Plan {
             ("crates", packages(low.into_iter()), String::new()),
             (
                 "docs",
-                if self.docs.is_empty() || !again {
+                if self.docs.is_empty() {
                     String::new()
                 } else {
                     format!("--doc {}", packages(self.docs.iter().map(String::as_str)))
@@ -247,7 +273,7 @@ impl Plan {
             ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
         ];
         let kits = jobs.len() - 1;
-        if jobs[kits].1.is_empty() && !self.pieces.is_empty() && again {
+        if jobs[kits].1.is_empty() && !self.pieces.is_empty() {
             let pieces: String = self.pieces.iter().map(|piece| format!(" pieces::{piece}")).collect();
             jobs[kits] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
         }
@@ -256,10 +282,7 @@ impl Plan {
             .iter()
             .map(|(part, packages, only)| json!({"part": part, "packages": packages, "only": only}))
             .collect();
-        let differ = self.differ.iter().map(String::as_str).filter(|_| again);
-        let windows = packages(differ.filter(|name| !draws(name) || *name == "agentengine-gpu"));
-        let (code, threads, linux) = (self.code && again, self.threads && again, Value::Array(linux));
-        format!("code={code}\nthreads={threads}\nlinux={linux}\nwindows={windows}\n")
+        format!("code={}\nthreads={}\nlinux={}\n", self.code, self.threads, Value::Array(linux))
     }
 }
 
@@ -379,55 +402,70 @@ mod tests {
 
     #[test]
     fn github_runs_only_what_a_file_reaches() {
-        let jobs = |file: &str, main| planned(&[file], false).jobs(main);
-        let nothing = "code=false\nthreads=false\nlinux=[]\nwindows=\n";
+        let jobs = |file: &str, when| match when {
+            When::Queue => planned(&[file], false).queue().jobs(when),
+            _ => planned(&[file], false).jobs(when),
+        };
+        let nothing = "code=false\nthreads=false\nlinux=[]\n";
         for file in ["docs/Design.md", "AGENTS.md", ".github/workflows/nightly.yml"] {
-            assert_eq!((jobs(file, false), jobs(file, true)), (nothing.into(), nothing.into()), "{file}");
+            for when in [When::Branch, When::Queue, When::Main] {
+                assert_eq!(jobs(file, when), nothing, "{file}");
+            }
         }
         let parts = |jobs: &str| {
             let line = jobs.lines().find_map(|line| line.strip_prefix("linux=")).unwrap();
             let all: Vec<Value> = serde_json::from_str(line).unwrap();
             all.iter().map(|job| job["part"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
         };
-        for (file, branch, main) in [
-            ("docs/Interface.md", "docs", ""),
-            ("crates/cli/src/main.rs", "cli", ""),
-            ("kits/move/car/src/car.rs", "cli kits", ""),
-            ("crates/physics/src/lib.rs", "game 1 game 2 uses crates cli", ""),
-            ("crates/game/src/lib.rs", "game 1 game 2 uses cli", ""),
-            ("crates/render/src/lib.rs", "game 1 game 2 uses draw cli", ""),
-            (
-                "crates/video/Cargo.toml",
-                "game 1 game 2 uses draw crates cli",
-                "game 1 game 2 uses draw crates cli kits",
-            ),
-            ("Cargo.lock", "game 1 game 2 uses draw crates cli", "game 1 game 2 uses draw crates cli kits"),
-            (CHECKS, "game 1 game 2 uses draw crates cli kits", "game 1 game 2 uses draw crates cli kits"),
+        let all = "game 1 game 2 uses draw crates cli";
+        for (file, branch, queue) in [
+            ("docs/Interface.md", "docs", "docs"),
+            ("crates/cli/src/main.rs", "cli", "cli"),
+            ("kits/move/car/src/car.rs", "cli kits", "cli kits"),
+            ("crates/physics/src/lib.rs", "game 1 game 2 uses crates cli", "crates cli"),
+            ("crates/game/src/lib.rs", "game 1 game 2 uses cli", "game 1 game 2 uses cli"),
+            ("crates/render/src/lib.rs", "game 1 game 2 uses draw cli", "draw cli"),
+            ("games/ember/src/main.rs", "game 1 game 2 uses cli", "game 1 game 2 uses cli"),
+            ("Cargo.lock", all, all),
         ] {
-            assert_eq!((&*parts(&jobs(file, false)), &*parts(&jobs(file, true))), (branch, main), "{file}");
+            let ran = [When::Branch, When::Queue, When::Main].map(|when| parts(&jobs(file, when)));
+            let main = if file == "Cargo.lock" { format!("{all} kits") } else { branch.to_owned() };
+            assert_eq!(ran, [branch.to_owned(), queue.to_owned(), main], "{file}");
         }
-        let video = jobs("crates/video/src/lib.rs", false);
-        assert!(video.contains(r#""packages":"-p agentengine-video""#), "{video}");
-        assert!(video.contains("threads=false") && video.ends_with("windows=\n"), "{video}");
-        assert!(jobs("crates/video/src/window.rs", false).ends_with("windows=-p agentengine-video\n"));
-        let car = jobs("kits/move/car/src/car.rs", false);
-        assert!(car.contains("tests:: pieces::move_car") && car.ends_with("windows=\n"), "{car}");
-        let physics = jobs("crates/physics/src/lib.rs", false);
-        assert!(physics.contains("threads=true") && physics.contains(r#""-p agentengine-physics""#), "{physics}");
-        // The queue has checked the rest of the same commit.
-        assert!(jobs("crates/physics/src/lib.rs", true).starts_with("code=false\nthreads=false\n"));
+        for file in CHECKS {
+            assert_eq!(parts(&jobs(file, When::Branch)), format!("{all} kits"), "{file}");
+        }
+        let video = jobs("crates/video/src/lib.rs", When::Branch);
+        assert!(video.contains(r#""packages":"-p agentengine-video""#) && video.contains("threads=false"), "{video}");
+        let car = jobs("kits/move/car/src/car.rs", When::Branch);
+        assert!(car.contains("tests:: pieces::move_car"), "{car}");
+        let physics = jobs("crates/physics/src/lib.rs", When::Queue);
+        assert!(physics.starts_with("code=true\nthreads=true\n"), "{physics}");
+        assert!(physics.contains(r#""-p agentengine-physics""#), "{physics}");
+        // One selection of packages, whether `game` was changed or only reached.
+        let game = |jobs: String| {
+            jobs.split("\"packages\":").find(|part| part.contains("agentengine-game")).map(|part| part.to_owned())
+        };
+        assert_eq!(
+            game(jobs("crates/game/src/lib.rs", When::Queue)),
+            game(jobs("crates/physics/src/lib.rs", When::Branch))
+        );
     }
 
     #[test]
     fn the_queue_tests_only_what_two_changes_reach_together() {
         let both = |mine: &[&str], since: &[&str]| planned(mine, false).both(&planned(since, false));
-        let nothing = Plan::default().jobs(false);
+        let nothing = Plan::default().jobs(When::Queue);
         // `main` stands where it stood, or has got only a report.
-        assert_eq!(both(&["crates/physics/src/lib.rs"], &[]).jobs(false), nothing);
-        assert_eq!(both(&["Cargo.lock"], &["docs/Design.md"]).jobs(false), nothing);
+        assert_eq!(both(&["crates/physics/src/lib.rs"], &[]).jobs(When::Queue), nothing);
+        assert_eq!(both(&["Cargo.lock"], &["docs/Design.md"]).jobs(When::Queue), nothing);
         // `game` meets both. Physics was tested as it is, and so was `video`.
         let met = both(&["crates/physics/src/lib.rs"], &["crates/game/src/lib.rs", "crates/video/src/lib.rs"]);
         assert_eq!((met.tests, met.code, met.threads), (names(&["agentengine-game", "ember"]), true, false));
+        // The queue leaves `game` to `main`, because only what it uses was changed here. Both changed `video`.
+        let since = planned(&["crates/game/src/lib.rs", "crates/video/src/lib.rs"], false);
+        let queued = planned(&["crates/physics/src/lib.rs", "crates/video/src/lib.rs"], false).queue().both(&since);
+        assert_eq!((queued.tests, queued.code), (names(&["agentengine-video"]), true));
         // Any code can break the tests that read the sources.
         assert!(both(&["crates/video/src/lib.rs"], &["crates/turns/src/lib.rs"]).code);
         // All of the kits, and one piece of them.
