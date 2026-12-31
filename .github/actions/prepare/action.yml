@@ -50,8 +50,9 @@ runs:
         # Not the shaders of Mesa: they are code for one processor, and the next runner can have an older one.
         shared-key: ${{ inputs.part }}
         workspaces: ${{ startsWith(inputs.part, 'lint-') && format('. -> target/{0}', inputs.part == 'lint-linux' && 'linux' || 'windows') || '. -> target' }}
+        # Only a whole build: a part of one would keep its name until Cargo.lock changes.
         save-if: ${{ inputs.keep }}
-        cache-on-failure: true
+        cache-on-failure: false
     - id: own
       shell: bash
       run: tools/kept-crates.sh files "${{ inputs.part }}" >> "$GITHUB_OUTPUT"
