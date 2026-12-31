@@ -1,6 +1,6 @@
 //! All worktrees with what they hold, and the command that cleans each finished one.
 use super::super::each;
-use super::{GIT, Problem, Result, Worktree, all, busy, changed, merged, plain, ready, scratch, size, top};
+use super::{GIT, Result, Worktree, all, busy, changed, idle, merged, plain, ready, scratch, size, top};
 use crate::compile::many;
 use crate::out::Context;
 use crate::show;
@@ -48,10 +48,10 @@ pub fn list(context: &mut Context) -> Result<()> {
         let is_main = one.place == *main;
         let mut value = json!({
             "folder": one.place, "branch": one.branch, "build": build, "scratch": scratch,
-            "merged": null, "uncommitted": null, "clean": null, "why": null,
+            "merged": null, "uncommitted": null, "used": idle(one, &busy).is_err(), "clean": null, "why": null,
         });
         if !one.place.is_dir() {
-            value["why"] = "its folder is gone: git worktree prune".into();
+            value["why"] = "its folder is gone, or on a drive that is not there".into();
             return value;
         }
         let is_branch = !is_main && one.branch.is_some();
@@ -67,7 +67,11 @@ pub fn list(context: &mut Context) -> Result<()> {
                     let command = format!("agentengine worktree --clean {}", called(&here, &trees, one));
                     value["clean"] = command.into();
                 }
-                Err(Problem { cause, .. }) => value["why"] = cause.into(),
+                // The folder has a column of its own.
+                Err(problem) => {
+                    let own = format!("{}{}", one.place.display(), std::path::MAIN_SEPARATOR);
+                    value["why"] = problem.cause.replace(&own, "").into();
+                }
             }
         }
         value
@@ -92,26 +96,34 @@ pub fn list(context: &mut Context) -> Result<()> {
         };
         // A reason can hold a whole command of somebody else.
         let mut next: String = row["clean"].as_str().or(row["why"].as_str()).unwrap_or_default().to_owned();
-        if row["clean"].is_null() && next.chars().count() > 100 {
-            next = next.chars().take(99).chain(['…']).collect();
+        if row["clean"].is_null() && next.chars().count() > 120 {
+            next = next.chars().take(119).chain(['…']).collect();
         }
-        let open = if row["uncommitted"] == true { "yes" } else { "-" };
+        let is = |key: &str| row[key].as_bool().map_or("?", |is| if is { "yes" } else { "-" }).to_owned();
         let folder = row["folder"].as_str().unwrap_or_default().to_owned();
-        vec![folder, state.into(), open.into(), part("build"), part("scratch"), next]
+        vec![folder, state.into(), is("uncommitted"), is("used"), part("build"), part("scratch"), next]
     };
     let lines: Vec<Vec<String>> = rows.iter().map(line).collect();
-    text.extend(show::table(&["folder", "in-main", "uncommitted", "build", "scratch", "command or why not"], &lines));
+    text.extend(show::table(
+        &["folder", "in-main", "uncommitted", "in-use", "build", "scratch", "command or why not"],
+        &lines,
+    ));
     let advice = "`git fetch origin main` first shows what was merged since. `--remove NAME` takes a whole worktree";
     context.answer(text, &json!({"worktrees": rows}), advice);
     Ok(())
 }
 
-/// How many worktrees are finished and what they hold, for `doctor`. `None` when there is nothing to clean.
+/// How many others are finished and what they hold, for `doctor`. `None` when there is nothing to clean.
 pub fn told(folder: &Path) -> Option<String> {
     let here = top(folder).ok()?;
     let trees = all(&here).ok().filter(|trees| trees.len() > 1)?;
     let busy = busy(folder).ok()?;
-    let held = each(&trees[1..], |one| ready(&here, &trees[0].place, one, &busy).ok().map(|build| build.bytes));
+    // The one that asks may just have begun.
+    let look = |one: &Worktree| {
+        let ready = || ready(&here, &trees[0].place, one, &busy).ok();
+        (!here.starts_with(&one.place)).then(ready).flatten().map(|build| build.bytes)
+    };
+    let held = each(&trees[1..], look);
     let held: Vec<u64> = held.into_iter().flatten().filter(|bytes| *bytes > 0).collect();
     let (count, bytes) = (held.len(), size(held.iter().sum()));
     (count > 0)

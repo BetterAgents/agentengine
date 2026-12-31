@@ -36,24 +36,51 @@ struct Build {
 /// Who can still need a build.
 struct Busy {
     jobs: Vec<Job>,
-    /// The number and the command of each program that runs.
-    programs: Vec<(u32, String)>,
+    /// The number of each process of this user, with its program or the folder in which it runs.
+    programs: Vec<(u32, PathBuf)>,
+}
+
+/// How a program was called says little: `cargo run` starts one with a relative path.
+#[cfg(target_os = "linux")]
+fn programs() -> Option<Vec<(u32, PathBuf)>> {
+    let mut all = Vec::new();
+    for process in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(number) = process.file_name().to_str().and_then(|name| name.parse().ok()) else { continue };
+        // Those of others cannot be read, and they do not work here.
+        let paths = ["exe", "cwd"].into_iter().filter_map(|link| fs::read_link(process.path().join(link)).ok());
+        all.extend(paths.map(|path| (number, path)));
+    }
+    Some(all)
+}
+
+#[cfg(windows)]
+fn programs() -> Option<Vec<(u32, PathBuf)>> {
+    let query = "Get-Process | ForEach-Object { \"$($_.Id) $($_.Path)\" }";
+    let list = ask("powershell", &["-NoProfile", "-Command", query])?;
+    let read = |line: &str| line.trim().split_once(' ').and_then(|(id, path)| Some((id.parse().ok()?, path.into())));
+    Some(list.lines().filter_map(read).collect())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn programs() -> Option<Vec<(u32, PathBuf)>> {
+    // A line with `p` and the number, and one with `n` for each program, library and folder of it.
+    let list = ask("/usr/sbin/lsof", &["-w", "-d", "txt,cwd", "-Fpn"])?;
+    let mut number = 0;
+    let mut all = Vec::new();
+    for line in list.lines() {
+        if let Some(process) = line.strip_prefix('p') {
+            number = process.parse().ok()?;
+        } else if let Some(path) = line.strip_prefix('n') {
+            all.push((number, path.into()));
+        }
+    }
+    Some(all)
 }
 
 fn busy(folder: &Path) -> Result<Busy> {
     let jobs = line(folder)?;
-    let list = if cfg!(windows) {
-        let query = "Get-Process | ForEach-Object { \"$($_.Id) $($_.Path)\" }";
-        ask("powershell", &["-NoProfile", "-Command", query])
-    } else {
-        ask("ps", &["-axww", "-o", "pid=,command="])
-    };
-    let list = list.ok_or_else(|| Problem::no("cannot see which programs run").fix("try again"))?;
-    let read = |line: &str| {
-        let (number, command) = line.trim().split_once(' ')?;
-        Some((number.parse().ok()?, command.trim_start().to_owned()))
-    };
-    Ok(Busy { jobs, programs: list.lines().filter_map(read).collect() })
+    let programs = programs().ok_or_else(|| Problem::no("cannot see which programs run").fix("try again"))?;
+    Ok(Busy { jobs, programs })
 }
 
 fn line(folder: &Path) -> Result<Vec<Job>> {
@@ -73,15 +100,13 @@ fn idle(one: &Worktree, busy: &Busy) -> Result<()> {
             return Err(Problem::no(format!("{job} still uses this worktree")).fix("let the job finish first"));
         }
     }
-    let targets = [&one.place, &one.named].map(|place| place.join("target").to_string_lossy().into_owned());
-    let own = std::process::id();
-    for (number, command) in &busy.programs {
-        let below = |target: &String| command.strip_prefix(target).is_some_and(|rest| rest.starts_with(['/', '\\']));
+    let target = one.place.join("target");
+    for (number, path) in &busy.programs {
         // Windows keeps the file of a program that runs. Elsewhere this one can take itself away.
-        if targets.iter().any(below) && (*number != own || cfg!(windows)) {
-            let fix = if *number == own { "call an `agentengine` from elsewhere" } else { "let it end first" };
-            let name = command.get(..160).unwrap_or(command);
-            return Err(Problem::no(format!("process {number} runs from this build: {name}")).fix(fix));
+        let is_own = *number == std::process::id();
+        if path.starts_with(&target) && (!is_own || cfg!(windows)) {
+            let fix = if is_own { "call an `agentengine` from elsewhere" } else { "let it end first" };
+            return Err(Problem::no(format!("process {number} still uses {}", path.display())).fix(fix));
         }
     }
     Ok(())
@@ -282,7 +307,7 @@ fn found(path: &Path) -> Result<Metadata> {
 
 fn special(path: &Path) -> Problem {
     Problem::no(format!("{} is a link or special file", path.display()))
-        .fix("choose a build with only ordinary files and folders")
+        .fix("look at it, and delete it if it is yours and nothing needs it")
 }
 
 #[cfg(unix)]
@@ -388,11 +413,14 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
         },
     };
     let mut open = vec![target.to_owned()];
-    let mut tagged = false;
+    // A lock in a trial says nothing about the rest. The folder can also hold nothing but trials.
+    let mut is_known = false;
+    let mut is_other = false;
     while let Some(path) = open.pop() {
         let fail = |e| Problem::file(&path, &e);
         let data = build.entry(&path, now)?;
         let is_scratch = build.is_scratch(&path);
+        is_other |= !is_scratch && path != target && path != build.folder;
         if !is_scratch && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(Problem::no(format!("{} belongs to a repository", path.display())).fix("choose another build"));
         }
@@ -423,16 +451,17 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
                     Problem::no(format!("a build holds {}", path.display())).fix("let Cargo finish first")
                 })?;
                 build.locks.push(lock);
+                is_known |= !is_scratch;
             } else if path == target.join("CACHEDIR.TAG") && data.len() < 4096 {
                 let file = open_entry(&path, &data, false)?;
-                tagged = std::io::read_to_string(file).map_err(fail)?.lines().next() == kept::TAG.lines().next();
+                is_known |= std::io::read_to_string(file).map_err(fail)?.lines().next() == kept::TAG.lines().next();
             }
         }
         if let Some(entries) = &mut inventory {
             entries.record(path, data)?;
         }
     }
-    if !tagged && build.locks.is_empty() {
+    if is_other && !is_known {
         return Err(Problem::no("no Cargo build lock or cache tag identifies this target")
             .fix("check that the directory belongs to a finished build"));
     }
@@ -441,17 +470,19 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
 
 /// Others can only guess from its age that nobody goes on with a build.
 fn rests(here: &Path, one: &Worktree) -> bool {
-    !here.starts_with(&one.place)
+    here != one.place
 }
 
 fn finished(here: &Path, main: &Path, one: &Worktree, busy: &Busy, git: Git<'_>) -> Result<()> {
     let place = &one.place;
     let other = "choose another finished worktree";
-    if one.locked
+    // One that lies in another is no reason to clean that.
+    if here != place && here.starts_with(place)
+        || one.locked
         || one.branch.as_deref().is_none_or(|branch| branch == "main")
         || ["check", "full"].iter().any(|end| main.with_file_name(format!("{}-{end}", last(main))) == *place)
     {
-        return Err(Problem::no("this worktree is locked, detached or reserved").fix(other));
+        return Err(Problem::no("this worktree is locked, detached or reserved, or holds the current one").fix(other));
     }
     let target = place.join("target");
     if !checked(place)?.is_dir()
@@ -600,7 +631,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
 fn ready(here: &Path, main: &Path, one: &Worktree, busy: &Busy) -> Result<Build> {
     finished(here, main, one, busy, GIT)?;
     if !guard::available(here, &one.place) {
-        return Err(Problem::no("git works in it"));
+        return Err(Problem::no("git works in it, or its index is elsewhere"));
     }
     drop(exclusive(&one.place)?);
     let target = one.place.join("target");

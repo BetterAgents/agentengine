@@ -42,6 +42,7 @@ command with [a hook](tools/no-long-sleep.py).
 
 Do not set `CARGO_INCREMENTAL=0` or other profile variables for a build on this computer. After an edit the tests of
 `game` are then built in 40 seconds in place of 6, to save 2.5 GB, and everything is built once more beside the first.
+To save disk, clean finished worktrees with `agentengine worktree --clean NAME`.
 Use only two sets of features, the default and `--features mods,voice,p2p`. Each other one is a build of its own.
 
 Before a push run `cargo run -q -p agentengine-gate -- quick`. It checks the format, clippy for the crates you changed
@@ -51,6 +52,7 @@ and the few tests that most often fail on GitHub, in this folder as it is. A rou
 
 - Clones, trial games, logs and pictures go into `target/scratch` of your worktree. Never put them at the top of a
   drive, in `/tmp` or in the home folder: no tool finds them there, and your client may refuse to delete them.
+  `cargo clean` deletes this folder too, and asks nobody.
 - Delete there what you no longer need as soon as your pull request is open.
 - When all is merged, clean your build, or remove the worktree if you made it:
   `git fetch origin main && cargo run -q -p agentengine-cli -- worktree --clean .`

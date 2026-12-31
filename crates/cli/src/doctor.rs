@@ -219,7 +219,11 @@ pub fn free(folder: &Path) -> Option<f64> {
 
 fn space(folder: &Path) -> Vec<Check> {
     let Some(free) = free(folder) else { return Vec::new() };
-    let fix = if free < SPACE { "`cargo clean` in projects that rest gives space back" } else { "" };
+    let fix = if free < SPACE {
+        "see `agentengine worktree`. `cargo clean` in projects that rest gives space back, and deletes `target/scratch`"
+    } else {
+        ""
+    };
     let mut checks = vec![check("disk", format!("{free:.0} GB free"), fix)];
     checks.extend(Kept::place().map(|place| check("kept builds", Kept::told(&place), "")));
     checks

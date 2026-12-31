@@ -92,9 +92,8 @@ Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGE
 ## Limits and tests
 
 - As a submodule the engine has to say the same in both games, to the last letter.
-- `worktree NAME` reuses builds on APFS and [Linux](../../docs/Linux.md#reuse-a-build-in-another-worktree). It misses
-  paths read by macros without `env!` and skips the incremental cache. `worktree` lists all with what each still holds.
-  `--clean NAME` removes only `target`, and with it `target/scratch`, the place for clones and trials.
+- `worktree NAME` reuses builds on APFS and [Linux](../../docs/Linux.md#reuse-a-build-in-another-worktree), without
+  paths that macros read and the incremental cache. `--clean NAME` removes `target`, with trials in `target/scratch`.
 - A cargo without `agentengine turn --` waits for the build that runs ahead. In a script, it sees what `caller.rs` removes.
 - See [Linux](../../docs/Linux.md) for Vulkan and `doctor`. [Windows](../../docs/Windows.md) is only type checked.
 - Where a stuck game is busy is only told on macOS with the developer mode (`DevToolsSecurity -status`).

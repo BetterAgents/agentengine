@@ -62,8 +62,6 @@ struct Warm {
 #[derive(PartialEq, Eq)]
 struct Worktree {
     place: PathBuf,
-    /// The same as git has written it down, which can lead through a link.
-    named: PathBuf,
     commit: String,
     branch: Option<String>,
     locked: bool,
@@ -267,10 +265,9 @@ fn all(here: &Path) -> Result<Vec<Worktree>> {
     for part in list.split("\0\0").filter(|part| !part.is_empty()) {
         let of = |key: &str| part.split('\0').find_map(|line| line.strip_prefix(key)).map(str::to_owned);
         let place = of("worktree ").ok_or_else(|| Problem::no("git did not name a worktree"))?;
-        let named = PathBuf::from(place);
         trees.push(Worktree {
-            place: real(&named).unwrap_or_else(|| named.clone()),
-            named,
+            // Git goes on naming the old place of one that was moved and left a link.
+            place: real(Path::new(&place)).unwrap_or_else(|| place.into()),
             commit: of("HEAD ").unwrap_or_default(),
             branch: of("branch refs/heads/"),
             locked: of("locked").is_some() || of("prunable").is_some(),

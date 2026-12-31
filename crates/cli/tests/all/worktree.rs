@@ -1029,13 +1029,14 @@ fn an_agent_cleans_its_own_build_with_clones_and_trials_at_once() {
     // Any program that waits. Of its own, a Mac ends a copy.
     let program = scratch.join("game/program");
     fs::copy(env!("CARGO_BIN_EXE_agentengine"), &program).unwrap();
-    let mut game = command(&scratch.join("game"), program.to_str().unwrap(), &["mcp"]);
+    // As `cargo run` does, with a relative path.
+    let mut game = command(&two, "target/scratch/game/program", &["mcp"]);
     let mut game = game.stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
     let said = refused(&two, &["worktree", "--clean", "."]);
     assert!(game.try_wait().unwrap().is_none());
     game.kill().unwrap();
     game.wait().unwrap();
-    says(&said, &["kept", "runs from this build"]);
+    says(&said, &["kept", "still uses", "game/program"]);
     assert!(scratch.join("clone/note.txt").is_file());
     says(&tool(&two.join("parts"), &["worktree", "--clean", "."]), &["removed", "two/target", "branch stay"]);
     assert!(!two.join("target").exists() && two.join("note.txt").is_file());
@@ -1065,10 +1066,51 @@ fn work_in_the_scratch_folder_that_is_nowhere_else_stays() {
     kept("1 commit that is on no remote");
     good(&scratch.join("beside"), "git", &["push", "-q", "origin", "HEAD:refs/heads/pushed"]);
     good(root, "git", &["worktree", "add", "-q", "--detach", scratch.join("own").to_str().unwrap()]);
-    kept("is a worktree of");
+    kept("belongs to the repository");
     good(root, "git", &["worktree", "remove", scratch.join("own").to_str().unwrap()]);
+    // A worktree elsewhere would lose its index.
+    good(&clone, "git", &["worktree", "add", "-q", "--detach", "../../../../away"]);
+    kept("has the worktree");
+    good(&clone, "git", &["worktree", "remove", "../../../../away"]);
+    // A submodule that was given up leaves its commits in the repository around it.
+    let inner = Repository::new();
+    let url = inner.root.to_str().unwrap();
+    good(&clone, "git", &["-c", "protocol.file.allow=always", "submodule", "add", "-q", url, "inner"]);
+    good(&clone.join("inner"), "git", &["switch", "-qc", "idea"]);
+    write(&clone.join("inner"), "idea", "work");
+    commit(&clone.join("inner"));
+    good(&clone, "git", &["submodule", "--quiet", "deinit", "-f", "inner"]);
+    good(&clone, "git", &["reset", "-q", "--hard"]);
+    kept("modules/inner has 1 commit that is on no remote");
+    fs::remove_dir_all(clone.join(".git/modules")).unwrap();
     says(&tool(root, &["worktree", "--remove", "two"]), &["two is gone"]);
     assert!(!two.exists());
+}
+
+#[test]
+fn a_cleanup_that_was_stopped_goes_on_and_one_inside_another_never_reaches_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let one = Repository::new();
+    let root = &one.root;
+    let two = tried(&one, "two");
+    // A clone of one tag knows no branch of its remote.
+    good(root, "git", &["tag", "v1"]);
+    let (url, scratch) = (format!("file://{}", root.display()), two.join("target/scratch"));
+    good(&scratch, "git", &["clone", "-q", "--depth", "1", "--branch", "v1", &url, "shallow"]);
+    good(root, "git", &["worktree", "add", "-qb", "three", "../two/target/three"]);
+    let said = refused(&two.join("target/three"), &["worktree", "--clean", two.to_str().unwrap()]);
+    says(&said, &["kept", "holds the current one"]);
+    good(root, "git", &["worktree", "remove", "../two/target/three"]);
+    let shut = |mode| fs::set_permissions(scratch.join("game/src"), fs::Permissions::from_mode(mode)).unwrap();
+    shut(0o555);
+    says(&refused(&two, &["worktree", "--clean", "."]), &["main.rs"]);
+    assert!(two.join("target/debug/.cargo-lock").is_file());
+    shut(0o755);
+    says(&tool(&two, &["worktree", "--clean", "."]), &["removed"]);
+    // Whoever has built nothing can still have trials.
+    write(&two, "target/scratch/log", "a log");
+    says(&tool(&two, &["worktree", "--clean", "."]), &["removed"]);
+    assert!(!two.join("target").exists());
 }
 
 #[test]
@@ -1106,7 +1148,9 @@ fn the_list_tells_what_is_merged_and_how_to_clean_it() {
     assert_eq!(merged["clean"], "agentengine worktree --clean merged");
     assert!(open["clean"].is_null() && open["why"].as_str().unwrap().contains("merged into main"));
     says(&tool(root, &["worktree"]), &["3 worktrees", "1 build can be cleaned", "the main checkout"]);
-    says(&tool(root, &["doctor"]), &["1 build with", "can be cleaned"]);
+    // Whether this computer has a card and all else is not the question.
+    let (_, said) = call(root, env!("CARGO_BIN_EXE_agentengine"), &["doctor"]);
+    says(&said, &["1 build with", "can be cleaned"]);
     says(&tool(root, &["worktree", "--clean", "merged"]), &["removed"]);
     assert!(find("/merged")["clean"].is_null());
 }

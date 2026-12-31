@@ -234,7 +234,11 @@ impl Inventory {
     pub(super) fn remove(&self, build: &Build, mut reserved: Reservations) -> Result<()> {
         let mut parents: Vec<Directory<'_>> = Vec::new();
         let mut unlinked = Unlinked::new();
-        for (path, before) in &self.entries {
+        // The trials first. What tells that this is a build stays until they are gone, so one can go on after a stop.
+        let scratch = super::scratch::folder(&self.target);
+        let is_first = |path: &PathBuf| *path == self.target || path.starts_with(&scratch);
+        let first = self.entries.iter().filter(|(path, _)| is_first(path));
+        for (path, before) in first.chain(self.entries.iter().filter(|(path, _)| !is_first(path))) {
             while parents.last().is_some_and(|dir| Some(dir.path) != path.parent()) {
                 self.finish_directory(&mut parents, build, &mut unlinked, &mut reserved)?;
             }
