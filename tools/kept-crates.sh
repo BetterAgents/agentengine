@@ -60,7 +60,8 @@ keep)
     find "$folder"/build -name '*.rcgu.o' -delete
   done
   git rev-parse HEAD > "$commit"
+  # No part has built all of them, and `du` fails for a folder that is not there.
   # shellcheck disable=SC2046
-  du -shc $(own) 2> /dev/null | tail -1
+  { du -shc $(own) 2> /dev/null || true; } | tail -1
   ;;
 esac
