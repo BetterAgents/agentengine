@@ -1,7 +1,7 @@
 //! Walkers in a flat world: a grid around the tiles, colliders and areas that are in their way.
 use super::{OFTEN, WalkArea, WalkLink};
 use agentengine_core::{Fault, Rect2, Vec2, Vec2i};
-use agentengine_nav::{Goal, Grid, MAX_COST, Walker};
+use agentengine_nav::{Goal, Grid, MAX_COST, Options, Walker};
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_sprite::{Art, Tilemap, global2};
 use agentengine_world::{Entity, Transform2, World};
@@ -12,10 +12,15 @@ use agentengine_world::{Entity, Transform2, World};
 /// With tile maps the ground is as large as they are, and a cell is a tile, or a third of one if there are colliders or
 /// areas too. Without any it lies around everybody who walks, and a cell is half of the radius of the slimmest one.
 /// Maps so far from each other that this takes more than 67,108,864 cells have no ground: nobody finds a way.
-#[derive(Clone, Debug, Default, Reflect)]
+#[derive(Clone, Debug, Reflect)]
 #[reflect(default)]
 pub struct Navigation2 {
     pub grid: Grid,
+    /// How many places the searches for paths of all walkers may look at in one tick, see
+    /// [`Options::work`](agentengine_nav::Options::work). Who gets no path yet stands and waits for the next tick. More lets
+    /// a large army begin to walk sooner, less keeps each tick short.
+    #[reflect(added)]
+    pub work: u32,
     /// The hash of what it was made of. 0 is none.
     #[reflect(memory)]
     made: u64,
@@ -242,6 +247,12 @@ impl Layout {
             }
         }
         costs
+    }
+}
+
+impl Default for Navigation2 {
+    fn default() -> Self {
+        Self { grid: Grid::default(), work: Options::default().work, made: 0 }
     }
 }
 

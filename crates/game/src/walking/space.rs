@@ -5,7 +5,7 @@ use super::others::goes;
 use super::{OFTEN, WalkArea, WalkLink};
 use crate::physics::{Character, Collider, Heights, Physics, Shape};
 use agentengine_core::{Aabb, Fault, Result, Vec3};
-use agentengine_nav::{Link, NavMesh, NavSettings, Piece, Walker};
+use agentengine_nav::{Link, NavMesh, NavSettings, Options, Piece, Walker};
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_world::{Entity, Transform, World};
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,10 +15,15 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Links and pieces of your own can be put into `mesh`. A piece of scenery has the name of its entity, and so has a
 /// [`WalkLink`].
-#[derive(Clone, Debug, Default, Reflect)]
+#[derive(Clone, Debug, Reflect)]
 #[reflect(default)]
 pub struct Navigation {
     pub mesh: NavMesh,
+    /// How many places the searches for paths of all walkers may look at in one tick, see
+    /// [`Options::work`](agentengine_nav::Options::work). Who gets no path yet stands and waits for the next tick. More lets
+    /// a large army begin to walk sooner, less keeps each tick short.
+    #[reflect(added)]
+    pub work: u32,
     /// Which scenery it was made of, by name, and the hash of each.
     #[reflect(memory)]
     made: BTreeMap<String, u64>,
@@ -27,6 +32,13 @@ pub struct Navigation {
     /// What has arrived or left. It says something between two ticks only after a failed edit, and is saved only then.
     #[reflect(added, default, memory)]
     arriving: stream::Arriving,
+}
+
+impl Default for Navigation {
+    fn default() -> Self {
+        let (made, links, arriving) = Default::default();
+        Self { mesh: NavMesh::default(), work: Options::default().work, made, links, arriving }
+    }
 }
 
 impl Navigation {
