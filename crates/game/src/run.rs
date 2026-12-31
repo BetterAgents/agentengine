@@ -838,6 +838,7 @@ impl<G: Game> Screen<G> {
             return;
         }
         if used && !matches!(event, Input::Focus(_) | Input::Resize { .. } | Input::Quit) {
+            self.host.session.controls.lets_go(event);
             return;
         }
         match event {

@@ -586,6 +586,10 @@ impl<A: App> ApplicationHandler for Runner<A> {
             self.app.ready(&mut desktop)?;
             self.app.input(desktop.resize());
             self.desktop = Some(desktop);
+            // Not every driver tells of those that were there before. One of them must not take the number of another.
+            for (_, pad) in self.driver.iter().flat_map(Gilrs::gamepads) {
+                pad_event(&mut self.pads, &pad, EventType::Connected, |input| self.app.input(input));
+            }
             Ok(())
         });
         if let Err(e) = setup {
@@ -957,7 +961,6 @@ fn pad_event(pads: &mut Pads, pad: &gilrs::Gamepad<'_>, event: EventType, mut em
     if event == Disconnected {
         return pads.go(id, emit);
     }
-    // One that was there from the start is known when it is first used.
     if event == Connected || pads.number(id).is_none() {
         // With a cable in place of its battery the driver tells another of its numbers.
         let kind = match (pad.vendor_id(), pad.product_id()) {
