@@ -15,6 +15,7 @@ mod functions;
 mod land;
 mod layers;
 mod leaves;
+mod made;
 mod materials;
 #[cfg(feature = "remote")]
 mod measured;

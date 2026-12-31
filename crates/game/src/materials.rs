@@ -228,6 +228,13 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
     for (entity, own) in world.all::<Material>() {
         names(own).for_each(|name| look(entity, "material", name));
     }
+    for (entity, mesh) in crate::made::described(world, library) {
+        let crate::look::Mesh::Model { file, .. } = mesh else { continue };
+        let made = crate::made::named(&file, library);
+        for part in made.iter().filter_map(|made| made.shape.as_ref()).flat_map(|shape| &shape.parts) {
+            part.material.iter().for_each(|name| look(entity, "mesh", name));
+        }
+    }
     for (entity, own) in world.all::<TerrainLook>() {
         for layer in [&own.ground, &own.path, &own.shore, &own.cliff, &own.peak] {
             layer.like.iter().for_each(|name| look(entity, "terrain_look", name));
@@ -256,7 +263,7 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
     for (entity, own) in world.all::<TerrainLook>() {
         if own.mesh_tint.is_some()
             && (own.bank.is_none()
-                || world.get::<crate::look::Mesh>(entity).is_none()
+                || !crate::made::has_mesh(world, entity)
                 || world.get::<Material>(entity).is_some()
                 || world.get::<crate::surface::Sway>(entity).is_some())
         {

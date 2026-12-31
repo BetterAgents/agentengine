@@ -7,6 +7,7 @@ use crate::any::AnyGame;
 use crate::bot::position;
 use crate::controls::Heard;
 use crate::game::Game;
+use crate::library::Library;
 use crate::rig::Rig;
 use crate::sprite::{Camera2, Tilemap};
 use crate::{Camera, look::Mesh};
@@ -228,7 +229,7 @@ fn reach(mesh: &Mesh) -> Vec3 {
 }
 
 /// Where the things of a world are. Whoever is far outside has left the level.
-pub fn bounds(world: &World) -> Option<Aabb> {
+pub fn bounds(world: &World, library: &Library) -> Option<Aabb> {
     let mut all: Option<Aabb> = None;
     let mut take = |at: Vec3| {
         if at.is_finite() {
@@ -239,6 +240,11 @@ pub fn bounds(world: &World) -> Option<Aabb> {
     for entity in world.entities() {
         if let Some(at) = position(world, entity) {
             take(at);
+        }
+        if let Some(made) = crate::made::of(world, entity, library) {
+            let whole = crate::stage::around(world.global(entity), crate::stage::box_of(&made.mesh, library));
+            take(whole.position);
+            take(whole.end());
         }
         if let Some(mesh) = world.get::<Mesh>(entity) {
             let place = world.global(entity);

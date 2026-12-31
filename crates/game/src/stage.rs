@@ -1,6 +1,7 @@
 //! Keeps the scene of the renderer like the world. Needs no graphics card.
 mod blockers;
 pub(crate) mod lighting;
+mod made;
 mod pages;
 mod rooms;
 use crate::dye;
@@ -98,6 +99,8 @@ enum Form {
     Whole(String, u32, u32),
     /// A range in the cooked page directory, once for each model node.
     Pages(String, usize, usize),
+    /// A part of a mesh that a component describes, and how often a texture repeats along a metre.
+    Made(String, u32, u32),
     /// In place of a missing model.
     Missing,
 }
@@ -399,6 +402,11 @@ pub struct Stage {
     keys: HashMap<Key, usize>,
     /// Groups with a rich material that nobody uses at the moment.
     spare: Vec<usize>,
+    /// Groups of [`Form::Made`] that have lost their last user, and those that are free to become another one.
+    stale: Vec<usize>,
+    holes: Vec<usize>,
+    /// What a component describes, as long as no version changes.
+    described: Vec<(Entity, Mesh)>,
     seen: Vec<Option<Seen>>,
     versions: [u64; 5],
     library: u32,
@@ -461,6 +469,9 @@ impl Default for Stage {
             groups: Vec::new(),
             keys: HashMap::new(),
             spare: Vec::new(),
+            stale: Vec::new(),
+            holes: Vec::new(),
+            described: Vec::new(),
             seen: Vec::new(),
             versions: [u64::MAX; 5],
             library: 0,
@@ -497,7 +508,7 @@ impl Default for Stage {
 
 /// Whether anything in this world needs the renderer.
 pub fn has_scene(world: &World) -> bool {
-    world.first::<Mesh>().is_some()
+    made::any(world)
         || world.first::<crate::Camera>().is_some()
         || world.first::<Light>().is_some()
         || world.first::<crate::Sky>().is_some()
@@ -538,7 +549,7 @@ impl Stage {
             self.library = library.version();
         }
         let versions = [
-            world.version::<Mesh>(),
+            crate::made::version(world),
             world.version::<Material>(),
             world.version::<Look>(),
             world.version::<Sway>(),
@@ -546,6 +557,9 @@ impl Stage {
         ];
         // The versions of another world could be the same.
         let compare = exact || self.versions != versions;
+        if compare {
+            self.described = crate::made::described(world, library);
+        }
         let repainted = exact || versions[1] != self.versions[1];
         crate::look::lighting::check(world, sky, repainted.then_some(library), &mut self.faults);
         if map.is_some() && compare {
@@ -575,7 +589,9 @@ impl Stage {
         let water = self.waters.resolve(world, places, weight, library, sky.water_contact == Some(true));
         let mut faded = Vec::new();
         let mut labels = BTreeMap::new();
-        for (entity, mesh) in world.all::<Mesh>() {
+        let described = std::mem::take(&mut self.described);
+        let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
+        for (entity, mesh) in world.all::<Mesh>().chain(made) {
             if hides && hidden(world, entity) {
                 continue;
             }
@@ -723,6 +739,7 @@ impl Stage {
                 }
             }
         }
+        self.described = described;
         self.dress(world, places, weight, figures, library, [hides, flashes]);
         for (known, lacks) in self.shared.values_mut() {
             for (color, mut fault) in std::mem::take(lacks) {
@@ -732,6 +749,7 @@ impl Stage {
             }
         }
         self.commit(exact, library, (world, map), selective, channels);
+        self.sweep();
         let rooms = cull_rooms.then(|| self.rooms(world, map, places, weight)).flatten();
         self.scene.set_rooms(rooms);
         let mut changed = None;
@@ -777,13 +795,16 @@ impl Stage {
         if self.fading.is_none() || world.first::<Fades>().is_none() {
             return all;
         }
-        for (entity, mesh) in world.all::<Mesh>() {
+        let described = std::mem::take(&mut self.described);
+        let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
+        for (entity, mesh) in world.all::<Mesh>().chain(made) {
             let Some((holder, _)) = veil::holder(world, entity) else { continue };
             let one = around(places.global(world, entity, weight), self.box_of(entity, mesh, library));
             if one.is_finite() {
                 all.entry(holder).and_modify(|all| *all = all.merge(one)).or_insert(one);
             }
         }
+        self.described = described;
         for (holder, whole) in &all {
             let (Some((line, _)), Some(own)) = (self.fading, world.get::<Fades>(*holder)) else { continue };
             let left = line.left_of(*own, *whole);
@@ -847,7 +868,9 @@ impl Stage {
         if let Some(seen) = known.filter(|seen| seen.entity == entity && seen.mesh == *mesh) {
             return seen.item.bounds;
         }
-        if let Mesh::Model { file, part } = mesh {
+        if let Mesh::Model { file, part } = mesh
+            && !crate::made::is_made(file)
+        {
             let pieces = self.model(file, part, library);
             return pieces
                 .iter()
@@ -1131,7 +1154,7 @@ impl Stage {
     fn departed(&mut self, world: &World) {
         for own in &mut self.seen {
             if let Some(seen) = own
-                && world.get::<Mesh>(seen.entity).is_none()
+                && !crate::made::has_mesh(world, seen.entity)
             {
                 for part in &*seen.parts {
                     self.groups[part.group].users -= 1;
@@ -1162,6 +1185,8 @@ impl Stage {
             }
         }
         self.spare.clear();
+        self.stale.clear();
+        self.holes.clear();
         self.keys.clear();
         self.keys.extend(self.groups.iter().enumerate().map(|(i, g)| (g.key.clone(), i)));
     }
@@ -1553,6 +1578,9 @@ impl Stage {
             if group.users == 0 && (group.key.skin.rich.is_some() || group.key.skin.band.is_some()) {
                 self.spare.push(part.group);
             }
+            if group.users == 0 && matches!(group.key.form, Form::Made(..)) {
+                self.stale.push(part.group);
+            }
         }
     }
 
@@ -1592,6 +1620,11 @@ impl Stage {
             self.skins.insert(skin.clone(), material);
             skin
         });
+        if let Mesh::Model { file, .. } = mesh
+            && crate::made::is_made(file)
+        {
+            return self.arrange_made(entity, file, (own, sway, bank.as_ref()), place, library);
+        }
         if let Mesh::Model { file, part } = mesh {
             let eligible = stationary
                 && !self.is_fading
@@ -1681,12 +1714,8 @@ impl Stage {
         let side = |v: f32| if v.is_finite() { v.abs().max(1e-5) } else { 1e-5 };
         let size = Vec3::new(side(size.x), side(size.y), side(size.z));
         // From three sides, all sizes of a shape can share one mesh.
-        let textured =
-            match Rich::new(own, None) {
-                Some(rich) => rich.needs_uv(),
-                None => own.texture.is_some() || own.normal.is_some() || own.shader.is_some(),
-            } || (self.weather.current.is_some() && own.height.is_some() && own.mapping == crate::look::Mapping::Mesh);
-        let repeat = if textured { 1. / own.tile.max(1e-3) } else { 1. };
+        let repeat = self.repeat(own);
+        let (textured, repeat) = (repeat.is_some(), repeat.unwrap_or(1.));
         let bounds = Aabb::new(-size * 0.5, size);
         let unit = !textured && !matches!(kind, Kind::Rounded | Kind::Capsule | Kind::Torus);
         let (form, scale) = if unit {
@@ -1837,10 +1866,11 @@ impl Stage {
             Finish::Lit => Mix::Light,
             Finish::Glass | Finish::Tinted | Finish::Film | Finish::Unshaded => Mix::Color,
         };
-        let (index, first) = (self.groups.len(), (0, 0));
+        let (hole, first) = (self.holes.pop(), (0, 0));
+        let index = hole.unwrap_or(self.groups.len());
         let levels = has_levels(&key.form, &mesh);
         self.keys.insert(key.clone(), index);
-        self.groups.push(Group {
+        let group = Group {
             blocker: blockers::interior(&key, &mesh, library),
             key,
             users: 0,
@@ -1857,8 +1887,12 @@ impl Stage {
             next,
             first,
             apart: self.apart,
-        });
-        self.groups.len() - 1
+        };
+        match hole {
+            Some(hole) => self.groups[hole] = group,
+            None => self.groups.push(group),
+        }
+        index
     }
 
     fn skin(&mut self, skin: &Skin, library: &Library) -> render::Material {
@@ -1963,11 +1997,12 @@ impl Stage {
             }
         }
         if pieces.is_empty() {
+            let (bounds, look) = made::missing();
             pieces.push(Piece {
                 form: Form::Missing,
                 place: Transform3D::IDENTITY,
-                bounds: Aabb::new(Vec3::splat(-0.5), Vec3::ONE),
-                look: Material::unshaded(Color::rgb(1., 0., 0.8)),
+                bounds,
+                look,
                 material: None,
                 opaque: false,
                 own: None,
@@ -2388,6 +2423,9 @@ pub fn box_of(mesh: &Mesh, library: &Library) -> Aabb {
         let (_, size) = extent(mesh);
         return Aabb::new(-size * 0.5, size);
     };
+    if let Some(made) = Stage::made_box(file, library) {
+        return made;
+    }
     let Some(model) = library.model(file) else { return Aabb::default() };
     let all = shown_nodes(&model, part).into_iter();
     let all = all.filter_map(|(mesh, place)| Some(around(place, model.meshes.get(mesh as usize)?.bounds)));

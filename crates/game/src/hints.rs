@@ -55,6 +55,7 @@ pub fn look(game: &mut dyn AnyGame, ran: Ran, tick: u64, library: &Library, warn
         warnings.extend(crate::ground::inside(world, library));
         warnings.extend(lost_in_space(world));
         warnings.extend(flat_trail(world));
+        crate::made::hints(world, library, warnings);
     }
     let moves = has::<Animator>(world) || has::<SpriteAnimation>(world) || has::<Camera2>(world) || has::<Rig>(world);
     if moves && game.world_mut().is_none() {

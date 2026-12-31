@@ -103,10 +103,11 @@ pub(super) fn size(world: &World, library: &Library, root: Entity, is_root: impl
     let mut all: Option<Aabb> = None;
     let mut left = vec![(root, Transform3D::IDENTITY)];
     while let Some((one, place)) = left.pop() {
-        let model = world.get::<Mesh>(one).map(|mesh| crate::stage::box_of(mesh, library)).or_else(|| {
-            let file = world.get::<Animator>(one)?.model.clone();
-            Some(crate::stage::box_of(&Mesh::Model { file, part: String::new() }, library))
-        });
+        let model =
+            crate::made::mesh_of(world, one, library).map(|mesh| crate::stage::box_of(&mesh, library)).or_else(|| {
+                let file = world.get::<Animator>(one)?.model.clone();
+                Some(crate::stage::box_of(&Mesh::Model { file, part: String::new() }, library))
+            });
         #[cfg_attr(not(any(feature = "physics", feature = "physics-flat")), allow(unused_mut))]
         let mut boxes = vec![model];
         #[cfg(feature = "physics")]

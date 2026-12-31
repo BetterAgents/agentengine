@@ -27,7 +27,7 @@ fn layout(
                 let mut widest = 0.;
                 let ground = |item: &Item| {
                     let entity = item.entity;
-                    if !world.has::<crate::Mesh>(entity) || world.has::<crate::Light>(entity) || !still(item) {
+                    if !crate::made::has_mesh(world, entity) || world.has::<crate::Light>(entity) || !still(item) {
                         return None;
                     }
                     let area = item.around();

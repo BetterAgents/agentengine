@@ -59,6 +59,7 @@ mod inspect;
 mod last;
 mod library;
 mod look;
+mod made;
 mod map_shaders;
 mod matching;
 #[cfg(not(feature = "packaged"))]
@@ -244,7 +245,7 @@ pub mod prelude {
         Ambient2, Camera2, Light2, Parallax, Shape2, Sprite, SpriteAnimation, Text2, Tilemap,
     };
     pub use agentengine_ui::{Anchor, Theme, Ui};
-    pub use agentengine_world::{Entity, Random, Transform, Transform2, Types, World};
+    pub use agentengine_world::{Entity, MeshBuilder, MeshSource, Random, Transform, Transform2, Types, World};
 }
 
 /// The page with the calls of a game has to compile.

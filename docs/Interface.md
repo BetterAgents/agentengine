@@ -50,6 +50,7 @@ impl Game for State {
         types.add::<Ghost>();
         // Files of a kind of your own: `types.files::<Curse>("curses")` reads `assets/curses/*.toml`, each one a `Curse`
         // that derives `Reflect`, and `world.files::<Curse>().get("fog")` has it. `describe curses` tells of them.
+        // `types.add_mesh::<Tower>()` is for a component that a mesh is made of: the recipe `building-from-numbers`.
         // For levels in files of your own add `.scenes_in("levels")`: `start.scene` and `--scene` have their names.
     }
     /// Names for `--scene`, next to those of the files.

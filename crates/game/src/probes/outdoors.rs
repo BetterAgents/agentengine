@@ -3,7 +3,7 @@ use super::{LAYER, Probes, suggest};
 use crate::geometry::Walls;
 use crate::library::Library;
 use crate::stage::Stage;
-use crate::{Light, Mesh, Sky, scenery};
+use crate::{Light, Sky, scenery};
 use agentengine_core::{Aabb, Fault, Result, Vec3};
 use agentengine_render::{self as render, Content, Environment, MultiMesh, Node, NodeId, Scene, Uniform};
 use agentengine_world::World;
@@ -153,7 +153,7 @@ pub(super) fn place(stage: &Stage, world: &World, library: &Library) -> Result<O
             let b = item.around();
             (!woods.contains(&index)
                 && b.size.x.min(b.size.z) >= 0.75
-                && (land || world.has::<Mesh>(entity))
+                && (land || crate::made::has_mesh(world, entity))
                 && !world.has::<Light>(entity)
                 && !scenery::is_mover(world, entity))
             .then_some((b, entity, land))

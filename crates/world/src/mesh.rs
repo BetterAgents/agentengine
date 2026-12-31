@@ -448,6 +448,7 @@ pub struct MeshType {
     pub name: &'static str,
     pub(crate) id: TypeId,
     version: fn(&World) -> u64,
+    any: fn(&World) -> bool,
     each: fn(&World, &mut dyn FnMut(Entity, u64)),
     of: fn(&World, Entity) -> Option<&dyn Reflect>,
     make: fn(&World, Entity, &mut MeshBuilder),
@@ -465,6 +466,7 @@ impl MeshType {
             name: T::NAME,
             id: TypeId::of::<T>(),
             version: World::version::<T>,
+            any: |world| world.first::<T>().is_some(),
             each: |world, visit| world.all::<T>().for_each(|(entity, item)| visit(entity, content(item))),
             of: |world, entity| world.get::<T>(entity).map(|item| item as &dyn Reflect),
             make: |world, entity, mesh| world.get::<T>(entity).into_iter().for_each(|source| source.mesh(mesh)),
@@ -473,6 +475,10 @@ impl MeshType {
     /// See [`World::version`].
     pub fn version(&self, world: &World) -> u64 {
         (self.version)(world)
+    }
+    /// Whether an entity has it.
+    pub fn any(&self, world: &World) -> bool {
+        (self.any)(world)
     }
     /// All entities that have it, by index, with a hash of its fields.
     pub fn each(&self, world: &World, visit: &mut dyn FnMut(Entity, u64)) {

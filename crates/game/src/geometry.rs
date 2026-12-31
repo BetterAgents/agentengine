@@ -223,10 +223,11 @@ impl<'a> Walls<'a> {
             let owner = item.entity;
             let ground = terrain.as_ref().map_or_else(|| world.has::<Terrain>(owner), |ids| ids.contains(&shell.owner));
             let mesh = world.get::<Mesh>(owner);
+            let has_mesh = crate::made::has_mesh(world, owner);
             let scattered = probes.is_some() && woods.contains(&shell.owner);
             if shell.glass
                 || !include(owner, item.around())
-                || mesh.is_none() && !ground && !scattered
+                || !has_mesh && !ground && !scattered
                 || world.has::<Light>(owner)
                 || crate::scenery::is_mover(world, owner)
             {
@@ -288,7 +289,7 @@ impl<'a> Walls<'a> {
             reserve(Tree::bytes(1) + size_of::<Instance>())?;
             // Imported sheets have slightly padded bounds. A thickness ray can start beyond a thin sheet.
             let width = |i: usize| f64::from(item.bounds.size[i]) * item.place.basis.column(i).length();
-            let plane = mesh.is_some() && (item.flat || (0..3).any(|i| width(i) <= 0.001));
+            let plane = has_mesh && (item.flat || (0..3).any(|i| width(i) <= 0.001));
             let place = shell.place;
             let det = place.basis.determinant();
             let inverse = (det != 0.).then(|| place.basis.inverse()).filter(Basis::is_finite);

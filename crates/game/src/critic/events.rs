@@ -310,7 +310,9 @@ impl Events {
             let life = self.life(world, *walks);
             let skin = skin(world, *walks);
             let Some(old) = self.figures.get_mut(walks) else {
-                let model = drawn().any(|one| matches!(world.get::<Mesh>(one), Some(Mesh::Model { .. })));
+                let model = drawn().any(|one| {
+                    matches!(world.get::<Mesh>(one), Some(Mesh::Model { .. })) || world.mesh_source(one).is_some()
+                });
                 self.states.extend(states.iter().cloned());
                 let past = Past {
                     name: world.label(*walks),
@@ -419,7 +421,10 @@ impl Events {
     fn gone(&mut self, world: &World, tick: u64, player: Option<Entity>, figures: &BTreeSet<Entity>) {
         let mut next: BTreeMap<Entity, Thing> = BTreeMap::new();
         let is_seen = |one: Entity| {
-            world.has::<Mesh>(one) || world.has::<Sprite>(one) || world.has::<Animator>(one) || figures.contains(&one)
+            crate::made::has_mesh(world, one)
+                || world.has::<Sprite>(one)
+                || world.has::<Animator>(one)
+                || figures.contains(&one)
         };
         let mut new: Vec<(Vec3, String)> = Vec::new();
         let known = std::mem::take(&mut self.known);
@@ -780,7 +785,7 @@ fn picture(world: &World, entity: Entity) -> Option<String> {
             any = true;
             all += &format!("{} {:?} {:?} ", sprite.image, sprite.frame, sprite.region);
         }
-        any |= matches!(world.get::<Mesh>(one), Some(Mesh::Model { .. }));
+        any |= matches!(world.get::<Mesh>(one), Some(Mesh::Model { .. })) || world.mesh_source(one).is_some();
         if world.has::<Emitter>(one) {
             all += "particles ";
         }
