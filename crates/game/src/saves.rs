@@ -245,6 +245,15 @@ impl Saves {
         let (known, pictures) = (BTreeMap::new(), BTreeMap::new());
         Self { place, known, pictures, looked: None, pen: Pen::default(), faults: Vec::new() }
     }
+    /// For a room of this player. Its games have a folder of their own, because it saves for all who are in it, and under
+    /// the same names as the game alone.
+    #[cfg(feature = "p2p")]
+    pub fn of_room(&self) -> Self {
+        match &self.place {
+            Place::Folder(folder) => Self::folder(folder.join("room")),
+            Place::Memory(_) => Self::memory(),
+        }
+    }
     /// For a copy of the game that looks into the future: it shows the same page, and writes nothing.
     pub fn branch(&self) -> Self {
         let looked = Some(Instant::now() + Duration::from_secs(3600));

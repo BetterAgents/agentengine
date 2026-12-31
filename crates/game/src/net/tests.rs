@@ -44,9 +44,12 @@ pub(super) enum Command {
 impl Game for Line {
     const NAME: &str = "line";
     type Command = Command;
-    #[cfg(feature = "mods")]
     fn settings(settings: &mut crate::Settings) {
-        settings.mods.files = true;
+        settings.bindings.action("hop", ["space"]);
+        #[cfg(feature = "mods")]
+        {
+            settings.mods.files = true;
+        }
     }
     fn new(_: &mut Start) -> Result<Self> {
         Ok(Self { local: HOST, ..Self::default() })
@@ -57,6 +60,7 @@ impl Game for Line {
     fn step(&mut self, step: &mut Step<Command>) {
         assert_eq!(self.local, HOST, "a replica ran gameplay");
         self.steps += 1;
+        step.keep("steps", self.steps);
         let mut previous = 0;
         for command in step.commands {
             match *command {
@@ -81,7 +85,7 @@ impl Multiplayer for Line {
     type View = Positions;
     fn input(&self, peer: PeerId, c: &Controls) -> Drive {
         assert_eq!(self.local, peer);
-        Drive { axis: i8::from(c.held("right")) - i8::from(c.held("left")), edge: c.pressed("space") }
+        Drive { axis: i8::from(c.held("right")) - i8::from(c.held("left")), edge: c.pressed("hop") }
     }
     fn validate(input: &Drive) -> Result {
         if (-1..=1).contains(&input.axis) { Ok(()) } else { Err(Fault::new("bad axis").fix("stay between -1 and 1")) }

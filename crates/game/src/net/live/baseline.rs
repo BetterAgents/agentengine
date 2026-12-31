@@ -117,6 +117,7 @@ pub(super) fn open<G: Multiplayer>(
     session.files = Files::none();
     session.seed = seed;
     session.begins(scene);
+    session.keep_apart();
     session.controls.resize(session.settings.size, session.settings.canvas.into());
     session.read_bindings();
     plan.check(&session)?;
