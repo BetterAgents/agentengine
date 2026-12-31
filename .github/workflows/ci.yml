@@ -192,8 +192,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # Not the shaders of Mesa: they are code for one processor, and the next runner can have an older one.
-          key: ${{ (matrix.part == 'docs' || matrix.part == 'uses') && 'game' || matrix.part }}
-          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part != 'uses' }}
+          key: ${{ contains(fromJSON('["docs", "game 1", "game 2", "uses"]'), matrix.part) && 'game' || matrix.part }}
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.part != 'game 2' && matrix.part != 'uses' }}
           cache-on-failure: true
       # The tests build new games without the network.
       - run: cargo fetch --locked
