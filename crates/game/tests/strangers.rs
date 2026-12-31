@@ -84,6 +84,9 @@ fn a_short_text_becomes_nothing_large() {
         ("names of frames", read::<sprite::Frames>("names of frames", &json!("a,".repeat(9000)))),
         ("cells", read::<sprite::Cells>("cells", &json!(["6000*1"]))),
         ("cells far apart", read::<sprite::Cells>("cells far apart", &json!({ "rows": vec!["1 31*."; 200] }))),
+        // Cells without a tile take no memory, however many there are.
+        ("empty cells", read::<sprite::Cells>("empty cells", &json!({ "rows": some("1000000*."), "at": [-9, -9] }))),
+        ("empty rows", read::<sprite::Cells>("empty rows", &json!({ "rows": ".\n".repeat(100_000) + "1" }))),
         // By a derive: what is not named takes its default.
         ("sprite", read::<Vec<sprite::Sprite>>("sprite", &many(json!({})))),
         ("nothing", read::<Vec<Option<u32>>>("nothing", &many(Value::Null))),
@@ -96,8 +99,6 @@ fn a_short_text_becomes_nothing_large() {
         ("frames", read::<sprite::Frames>("frames", &json!("0-100000,".repeat(2000)))),
         ("a list of frames", read::<Vec<sprite::Frames>>("a list of frames", &some("0-100000"))),
         ("cells", read::<sprite::Cells>("cells", &some("1000000*1"))),
-        ("cells", read::<sprite::Cells>("cells", &json!({ "rows": some("1000000*."), "at": [-9, -9] }))),
-        ("cells", read::<sprite::Cells>("cells", &json!({ "rows": ".\n".repeat(100_000) + "1" }))),
         ("a terrain", read::<sprite::Cells>("a terrain", &json!({ "rows": ["#"], "legend": { "#": long } }))),
         ("points", read::<particles::Curve>("points", &many(json!([0, 1])))),
         ("a grid", read::<nav::Grid>("a grid", &json!({ "rows": rows }))),
