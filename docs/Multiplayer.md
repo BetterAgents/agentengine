@@ -371,8 +371,9 @@ out of the executable.
 
 For a custom lobby, pass a function drawing `&net::Lobby` with `&mut Ui` and returning
 `Option<net::LobbyAction>`. Use `ui.no_focus()` for visible in-game controls so the game still gets movement
-keys. The engine owns the pending join, clipboard and sessions. For full control over connection management,
-use `Room` directly as below.
+keys. The engine owns the pending join, clipboard and sessions. A room has the settings and keys of its player, and
+[what they change in it stays](Player.md#in-a-room). For full control over connection management, use `Room` directly
+as below. Such a room begins with a new player, whose settings end with it.
 
 Enable `p2p` on `agentengine-game`. This includes `multiplayer`. Keep the game's normal `Game` and
 `Multiplayer` implementations. Only hosting and joining start network workers. Use `Route::local()`

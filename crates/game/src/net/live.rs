@@ -340,9 +340,10 @@ impl<G: Multiplayer> Room<G> {
         let base = modded.transpose()?.unwrap_or(plain);
         let settings = identity::settings::<G>(&base);
         let note = same_mods::for_host(&identity::mods(&base))?;
-        // Without the player nothing in the room can change what they have chosen or allowed.
+        // The window brings the settings of the player along, and never what they have chosen or allowed of the mods.
         let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
+        session.keep_apart();
         #[cfg(feature = "mods")]
         {
             session.mods.borrow_mut().shown = player.and_then(|file| file.parent()).map(Into::into);

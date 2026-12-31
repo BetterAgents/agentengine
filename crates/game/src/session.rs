@@ -436,8 +436,8 @@ pub(crate) struct Session<G: ?Sized> {
     pub unseen: Vec<String>,
     /// The settings of whoever plays, and what the game keeps for them.
     pub player: Player,
-    /// A recording or a loaded state has brought along what was kept. The file of the player stays as it is until the
-    /// game begins anew.
+    /// What was kept is not that of the player: a recording or a loaded state has brought it along, or it is that of a
+    /// room. The file of the player stays as it is until the game begins anew.
     borrowed: bool,
     /// The keys as the game has them, without those that the player has changed.
     usual: Arc<Bindings>,
@@ -919,6 +919,7 @@ impl Session<dyn AnyGame> {
     #[cfg(feature = "multiplayer")]
     pub(crate) fn presented(&mut self, tick: Tick) {
         self.tick = tick;
+        self.answer_controls();
         #[cfg(feature = "mods")]
         if self.trial.as_mut().is_some_and(|trial| trial.pass(false)) {
             self.trial = None;
@@ -1450,13 +1451,7 @@ impl Session<dyn AnyGame> {
         self.motion_history.cut(&told.cuts);
         told.cuts.iter().for_each(|entity| self.past.forget(*entity));
         self.cuts = told.cuts;
-        let asks = std::mem::take(self.controls.asks.get_mut());
-        for name in asks.unknown {
-            self.once(&self.controls.unknown(&name));
-        }
-        if !asks.rebind.is_empty() {
-            self.rebind(asks.rebind);
-        }
+        self.answer_controls();
         #[cfg(feature = "mods")]
         if let Some(broken) = self.state.mods_broken() {
             self.mods.borrow_mut().tell(broken);
@@ -1482,7 +1477,7 @@ impl Session<dyn AnyGame> {
                 // A recording chooses nothing for whoever looks at it.
                 #[cfg(feature = "mods")]
                 Ask::Mods(_) | Ask::ModCode { .. } if self.script.is_some() || self.played => Ok(()),
-                // A room does not know its player, so it could keep nothing. A guest may have sent it, too.
+                // All in a room have the same mods, and a guest may have sent it.
                 #[cfg(feature = "mods")]
                 Ask::Mods(_) | Ask::ModCode { .. } if !can_load => {
                     let fix = "leave the room, choose them in a solo game, and start the game again";
@@ -2398,6 +2393,29 @@ impl Session<dyn AnyGame> {
         }
     }
 
+    /// `next` is another game for the same player: with their settings, their keys and their saved games.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn hand_over(&mut self, next: &mut Self) {
+        std::mem::swap(&mut self.player, &mut next.player);
+        std::mem::swap(&mut self.saves, &mut next.saves);
+        next.take_keys(next.player.profile.keys.clone());
+    }
+    /// For a room. It begins without what its player has kept, so nothing that it keeps may replace that.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn keep_apart(&mut self) {
+        self.borrowed = true;
+    }
+
+    /// What the game has asked of the keys while it looked at them.
+    fn answer_controls(&mut self) {
+        let asks = std::mem::take(self.controls.asks.get_mut());
+        for name in asks.unknown {
+            self.once(&self.controls.unknown(&name));
+        }
+        if !asks.rebind.is_empty() {
+            self.rebind(asks.rebind);
+        }
+    }
     fn rebind(&mut self, changes: Vec<(String, Vec<String>)>) {
         match self.controls.rebound(changes) {
             Ok(bindings) => self.want_keys(&bindings),

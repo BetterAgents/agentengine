@@ -1,6 +1,8 @@
 use super::*;
 use crate::net::tests::{Line, live::wait};
+use crate::player::{self, Player};
 use crate::session::Session;
+use agentengine_reflect::json;
 
 #[derive(Default)]
 struct Memory {
@@ -39,8 +41,11 @@ struct Window {
 }
 impl Window {
     fn new(folder: &std::path::Path) -> Result<Self> {
+        Self::of(folder, Player::default())
+    }
+    fn of(folder: &std::path::Path, player: Player) -> Result<Self> {
         let args = Args { files: Some(folder.to_path_buf()), ..Args::default() };
-        let mut host = Host::new(Session::new(7, None, folder.to_owned())?);
+        let mut host = Host::new(Session::begin(7, None, folder.to_owned(), player)?);
         let driver = Driver::new(&mut host, &args, None, draw);
         Ok(Self { host, driver })
     }
@@ -178,6 +183,97 @@ fn the_menu_can_host_join_play_and_return_after_host_loss() -> Result {
     Ok(())
 }
 
+#[test]
+fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result {
+    let folder = tempfile::tempdir()?;
+    let homes = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let files = homes.each_ref().map(|home| home.path().join(player::FILE));
+    let open = |file: &PathBuf| -> Result<Window> {
+        let mut window = Window::of(folder.path(), Player::open(file.clone()))?;
+        for (path, value) in [("keys/hop", json!(["h"])), ("preferences/volume", json!(0.5)), ("kept/steps", json!(7))]
+        {
+            window.host.session.change_player(path, &value)?;
+        }
+        Ok(window)
+    };
+    let has = |window: &Window, volume: f32, key: &str| {
+        let session = &window.host.session;
+        assert_eq!(session.preferences().volume, volume);
+        assert_eq!(session.controls.bindings().sources_of("hop"), Some(&vec![key.to_owned()]));
+    };
+    let (mut a, mut b, mut new) = (open(&files[0])?, open(&files[1])?, Window::new(folder.path())?);
+    let saves = [&a, &b].map(|w| w.host.session.saves.clone());
+    let mut clip = Memory::default();
+
+    // The state and the recording of a room are the same for everybody.
+    let [known, unknown] = [&mut a, &mut new].map(|w| -> Result<_> {
+        w.go(Action::Host, &mut clip)?;
+        w.host.session.record()?;
+        (0..5).try_for_each(|_| w.tick(&mut clip))?;
+        Ok((w.host.session.hash(), w.host.session.finish()?.to_bytes()))
+    });
+    assert!(known? == unknown?);
+
+    wait(|| {
+        a.tick(&mut clip)?;
+        Ok(a.info().can_invite.then_some(()))
+    })?;
+    a.go(Action::Copy, &mut clip)?;
+    b.go(Action::Join, &mut clip)?;
+    wait(|| {
+        a.tick(&mut clip)?;
+        b.tick(&mut clip)?;
+        assert_ne!(b.info().stage, Stage::Menu, "{:?}", b.info());
+        Ok((b.info().players == [1, 2]).then_some(()))
+    })?;
+    for (w, saves) in [&a, &b].into_iter().zip(&saves) {
+        has(w, 0.5, "h");
+        assert!(std::rc::Rc::ptr_eq(&w.host.session.saves, saves));
+    }
+    // Both hop with the key that they have chosen, and then with another one from inside of the room.
+    let mut hops = 0;
+    for key in ["h", "j"] {
+        if key == "j" {
+            for w in [&mut a, &mut b] {
+                w.host.session.controls.rebind("hop", &["j"]);
+                w.host.session.change_player("preferences/volume", &json!(0.25))?;
+            }
+            wait(|| {
+                a.tick(&mut clip)?;
+                b.tick(&mut clip)?;
+                let ready = |w: &Window| w.host.session.player.profile.keys["hop"] == ["j"];
+                Ok((ready(&a) && ready(&b)).then_some(()))
+            })?;
+        }
+        for guest in [false, true] {
+            hops += 1;
+            let w = if guest { &mut b } else { &mut a };
+            w.host.key(key, true, None)?;
+            wait(|| {
+                a.tick(&mut clip)?;
+                b.tick(&mut clip)?;
+                Ok((a.host.session.state.game.view_for(HOST).edges == hops).then_some(()))
+            })?;
+        }
+    }
+    // One leaves, and the other one loses the room.
+    a.go(Action::Leave, &mut clip)?;
+    wait(|| {
+        b.tick(&mut clip)?;
+        Ok((b.info().stage == Stage::Menu).then_some(()))
+    })?;
+    for w in [&a, &b] {
+        has(w, 0.25, "j");
+    }
+    drop((a, b));
+    for file in files {
+        let profile = Player::open(file).profile.clone();
+        assert_eq!((profile.preferences.volume, &profile.keys["hop"]), (0.25, &vec!["j".to_owned()]));
+        assert_eq!(profile.kept["steps"], json!(7), "a room keeps nothing for one of its players");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "mods")]
 #[test]
 fn a_room_after_a_room_still_has_the_mods_of_the_menu() -> Result {
@@ -192,12 +288,7 @@ fn a_room_after_a_room_still_has_the_mods_of_the_menu() -> Result {
         std::fs::write(of_mod.join("mod.toml"), "name = 'loud'\nversion = '1.0.0'\ngame = 'line'")?;
         std::fs::write(of_mod.join("tuning/points.toml"), "points = 9")?;
         choices.save(home, "line")?;
-        let mut window = Window::new(folder.path())?;
-        let page = window.host.menu.lobby.take();
-        let player = crate::player::Player::open(home.join("player.json"));
-        window.host = Host::new(Session::begin(7, None, folder.path().to_owned(), player)?);
-        window.host.menu.lobby = page;
-        Ok(window)
+        Window::of(folder.path(), Player::open(home.join("player.json")))
     };
     let (mut a, mut b) = (open(homes[0].path())?, open(homes[1].path())?);
     let trials = homes.each_ref().map(|home| Selection::path(home.path(), "line").with_extension("trial"));
@@ -259,7 +350,7 @@ mod with_code {
             let yes = Consent::Folder(std::fs::canonicalize(&folder)?);
             let choice = Choice { code: Some(yes), ..Choice::files("loud") };
             Selection { active: vec![choice] }.save(dir.path(), Coded::NAME)?;
-            let player = crate::player::Player::open(dir.path().join("player.json"));
+            let player = Player::open(dir.path().join("player.json"));
             let mut host = Host::new(Session::begin(1, None, dir.path().to_owned(), player)?);
             let args = Args { files: Some(dir.path().to_owned()), ..Args::default() };
             let driver = Driver::new(&mut host, &args, None, draw);
