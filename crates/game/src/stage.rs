@@ -558,7 +558,9 @@ impl Stage {
         // The versions of another world could be the same.
         let compare = exact || self.versions != versions;
         if compare {
+            crate::made::check(world, library);
             self.described = crate::made::described(world, library);
+            self.let_go(world);
         }
         let repainted = exact || versions[1] != self.versions[1];
         crate::look::lighting::check(world, sky, repainted.then_some(library), &mut self.faults);
@@ -1165,6 +1167,7 @@ impl Stage {
         if !self.groups.iter().any(|g| g.users == 0) {
             return;
         }
+        self.sweep();
         let mut kept = 0;
         let mut next = Vec::with_capacity(self.groups.len());
         self.groups.retain(|g| {
@@ -1844,12 +1847,7 @@ impl Stage {
                 return index;
             }
         }
-        let mesh = self.meshes.get(&key.form).or_else(|| self.meshes.get(&Form::Missing)).cloned();
-        let mesh = mesh.unwrap_or_else(|| {
-            let made = shapes::cuboid(Vec3::ONE, 1.).expect("a box is a mesh");
-            self.meshes.insert(Form::Missing, made.clone());
-            made
-        });
+        let mesh = self.meshes.get(&key.form).cloned().unwrap_or_else(|| self.missing());
         let mesh = if key.skin.rich.as_ref().is_some_and(Rich::has_weather) {
             self.weather.masked(&mesh).unwrap_or_else(|fault| {
                 self.faults.push(fault);

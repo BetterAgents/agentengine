@@ -15,6 +15,8 @@ use std::rc::Rc;
 const PREFIX: &str = "made:";
 /// Changes after which one that nobody has any more is forgotten. Rooms and replays go back by a few ticks.
 const KEEP: u64 = 64;
+/// So many triangles are kept of those that nobody has any more.
+const SPARE: usize = 200_000;
 
 /// Whether the name of a model is that of a mesh that a component describes.
 pub(crate) fn is_made(model: &str) -> bool {
@@ -27,6 +29,8 @@ pub(crate) struct Made {
     pub mesh: Mesh,
     /// Nothing after a mistake. It is told when it is made.
     pub shape: Option<MadeMesh>,
+    /// It had a mistake, even if there is a shape.
+    is_wrong: bool,
     used: Cell<u64>,
 }
 
@@ -48,21 +52,68 @@ pub(crate) struct Store {
     /// Of the types in the world that was looked through last.
     versions: Vec<u64>,
     turn: u64,
+    /// Of the world that [`check`] and [`fit`] have looked through last.
+    checked: Vec<u64>,
+    #[cfg(feature = "physics")]
+    fitted: Vec<u64>,
     told: BTreeSet<String>,
+    /// Whose mistake has been told and is still there. One that changes in every tick would fill the log.
+    wrong: HashSet<(&'static str, Entity)>,
 }
 
 impl Store {
-    fn add(&mut self, key: (&'static str, u64), shape: Option<MadeMesh>) -> Rc<Made> {
+    #[cfg(test)]
+    pub fn triangles(&self) -> usize {
+        self.all.values().filter_map(|made| made.shape.as_ref()).map(MadeMesh::triangles).sum()
+    }
+    /// Take what was made for an entity. Answers with a mistake that has to be told.
+    fn add(&mut self, key: (&'static str, u64), entity: Entity, made: Making) -> (Rc<Made>, Option<Fault>) {
+        let (shape, fault) = made;
         let file = format!("{PREFIX}{}/{:016x}", key.0, key.1);
         let mesh = Mesh::Model { file: file.clone(), part: String::new() };
-        let made = Rc::new(Made { mesh, shape, used: Cell::new(self.turn) });
+        let made = Rc::new(Made { mesh, shape, is_wrong: fault.is_some(), used: Cell::new(self.turn) });
         self.all.insert(key, made.clone());
         self.names.insert(file, made.clone());
-        made
+        let is_new = self.is_wrong(key.0, entity, fault.is_some());
+        (made, fault.filter(|_| is_new))
+    }
+    /// Whether an entity has a mistake now and had none.
+    fn is_wrong(&mut self, kind: &'static str, entity: Entity, wrong: bool) -> bool {
+        if wrong {
+            return self.wrong.insert((kind, entity));
+        }
+        if !self.wrong.is_empty() {
+            self.wrong.remove(&(kind, entity));
+        }
+        false
+    }
+    /// Forget what nobody has had for long, and the oldest of it if it is much.
+    fn forget(&mut self) {
+        // The world before this one can be that of another room.
+        let is_spare = |made: &Made| made.used.get() + 1 < self.turn;
+        let mut spare: Vec<(u64, String, usize)> = Vec::new();
+        for made in self.all.values().filter(|made| is_spare(made)) {
+            let size = made.shape.as_ref().map_or(0, MadeMesh::triangles);
+            spare.push((made.used.get(), made.name().to_owned(), size));
+        }
+        spare.sort_unstable_by(|a, b| b.cmp(a));
+        let mut sum = 0;
+        for (used, name, size) in spare {
+            sum += size;
+            if used + KEEP < self.turn || sum > SPARE {
+                self.names.remove(&name);
+            }
+        }
+        if self.names.len() < self.all.len() {
+            self.all.retain(|_, made| self.names.contains_key(made.name()));
+        }
     }
 }
 
-fn make(world: &World, kind: &MeshType, entity: Entity) -> (Option<MadeMesh>, Option<Fault>) {
+/// A mesh, a mistake, or both.
+type Making = (Option<MadeMesh>, Option<Fault>);
+
+fn make(world: &World, kind: &MeshType, entity: Entity) -> Making {
     let made = match kind.make(world, entity) {
         Ok(made) => made,
         Err(fault) => return (None, Some(fault)),
@@ -84,7 +135,7 @@ pub(crate) fn prepare(world: &World, library: &Library) {
     if kinds.is_empty() {
         return;
     }
-    let versions: Vec<u64> = kinds.iter().map(|kind| kind.version(world)).chain([world.version::<Mesh>()]).collect();
+    let versions = versions(world);
     let mut wanted = Vec::new();
     let mut faults = Vec::new();
     {
@@ -98,42 +149,65 @@ pub(crate) fn prepare(world: &World, library: &Library) {
         let mut asked = HashSet::new();
         for kind in kinds {
             kind.each(world, &mut |entity, hash| {
-                let other = if world.has::<Mesh>(entity) {
-                    "mesh"
-                } else {
-                    let first = world.mesh_source(entity).map_or(kind.name, |first| first.name);
-                    if first == kind.name { "" } else { first }
-                };
-                if !other.is_empty() {
-                    let cause = format!("`{}` has two meshes, `{other}` and `{}`", world.label(entity), kind.name);
-                    if store.told.insert(cause.clone()) {
-                        let fix =
-                            format!("only `{other}` is used: remove it, or give the other one an entity of its own");
-                        faults.push(Fault::new(cause).fix(fix));
-                    }
+                if other(world, kind, entity).is_some() {
                     return;
                 }
-                match store.all.get(&(kind.name, hash)) {
-                    Some(known) => known.used.set(store.turn),
+                match store.all.get(&(kind.name, hash)).cloned() {
+                    Some(known) => {
+                        known.used.set(store.turn);
+                        store.is_wrong(kind.name, entity, known.is_wrong);
+                    }
                     None if asked.insert((kind.name, hash)) => wanted.push((kind, hash, entity)),
                     None => {}
                 }
             });
         }
-        let old = |made: &Rc<Made>| made.used.get() + KEEP >= store.turn;
-        store.all.retain(|_, made| old(made));
-        store.names.retain(|_, made| old(made));
+        store.forget();
+        store.wrong.retain(|(_, entity)| world.contains(*entity));
     }
     let made = match &wanted[..] {
         [] => Vec::new(),
         [(kind, _, entity)] => vec![make(world, kind, *entity)],
         all => jobs::map(all, |(kind, _, entity)| make(world, kind, *entity)),
     };
-    for ((kind, hash, _), (shape, fault)) in wanted.iter().zip(made) {
-        library.made().add((kind.name, *hash), shape);
-        faults.extend(fault);
+    for ((kind, hash, entity), made) in wanted.iter().zip(made) {
+        faults.extend(library.made().add((kind.name, *hash), *entity, made).1);
     }
     faults.into_iter().for_each(|fault| library.fault(fault));
+}
+
+/// The mesh that counts, if an entity has this one and another one.
+fn other(world: &World, kind: &MeshType, entity: Entity) -> Option<&'static str> {
+    if world.has::<Mesh>(entity) {
+        return Some("mesh");
+    }
+    world.mesh_source(entity).map(|first| first.name).filter(|first| *first != kind.name)
+}
+
+/// Tell about entities with two meshes. Not on a worker: there is something to draw.
+pub(crate) fn check(world: &World, library: &Library) {
+    let kinds = world.mesh_types();
+    if kinds.is_empty() {
+        return;
+    }
+    let versions = versions(world);
+    if library.made().checked == versions {
+        return;
+    }
+    for kind in kinds {
+        kind.entities(world, &mut |entity| {
+            let Some(other) = other(world, kind, entity) else { return };
+            let cause = format!("`{}` has two meshes, `{other}` and `{}`", world.label(entity), kind.name);
+            if library.made().told.insert(cause.clone()) {
+                let fix = format!("only `{other}` is used: remove it, or give the other one an entity of its own");
+                library.fault(Fault::new(cause).fix(fix));
+            }
+        });
+    }
+    library.made().checked = versions;
+}
+fn versions(world: &World) -> Vec<u64> {
+    world.mesh_types().iter().map(|kind| kind.version(world)).chain([world.version::<Mesh>()]).collect()
 }
 
 /// What a component of this entity describes, if it has one and no `mesh`.
@@ -147,9 +221,9 @@ pub(crate) fn of(world: &World, entity: Entity, library: &Library) -> Option<Rc<
         return Some(known.clone());
     }
     // Somebody asks between two ticks.
-    let (shape, fault) = make(world, kind, entity);
+    let (made, fault) = library.made().add(key, entity, make(world, kind, entity));
     fault.into_iter().for_each(|fault| library.fault(fault));
-    Some(library.made().add(key, shape))
+    Some(made)
 }
 
 /// By the name of the model.
@@ -170,7 +244,7 @@ pub(crate) fn described(world: &World, library: &Library) -> Vec<(Entity, Mesh)>
     prepare(world, library);
     let mut all = BTreeMap::new();
     for kind in world.mesh_types() {
-        kind.each(world, &mut |entity, _| {
+        kind.entities(world, &mut |entity| {
             all.insert(entity.index(), entity);
         });
     }
@@ -189,8 +263,9 @@ pub(crate) fn version(world: &World) -> u64 {
 pub(crate) fn hints(world: &World, library: &Library, warnings: &mut Vec<Fault>) {
     let mut told = BTreeSet::new();
     for kind in world.mesh_types() {
-        kind.each(world, &mut |entity, _| {
-            if told.contains(kind.name) || world.mesh_source(entity).is_none_or(|first| first.name != kind.name) {
+        let mut seen = HashSet::new();
+        kind.each(world, &mut |entity, hash| {
+            if !seen.insert(hash) || told.contains(kind.name) || world.mesh_source(entity).is_none_or(|first| first.name != kind.name) {
                 return;
             }
             let made = of(world, entity, library);
@@ -212,6 +287,14 @@ pub(crate) fn fit(world: &mut World, library: &Library) {
     if world.mesh_types().is_empty() {
         return;
     }
+    let versions = |world: &World| {
+        let mut all = versions(world);
+        all.extend([world.version::<crate::Solid>(), world.version::<Body>(), world.version::<Collider>()]);
+        all
+    };
+    if library.made().fitted == versions(world) {
+        return;
+    }
     prepare(world, library);
     let mut news = Vec::new();
     for (entity, _) in world.all::<crate::Solid>() {
@@ -221,8 +304,9 @@ pub(crate) fn fit(world: &mut World, library: &Library) {
             _ => None,
         });
         let Some(made) = of(world, entity, library).filter(|made| !made.is_empty()) else {
-            // It had one, or a mistake has just come into it. Nobody runs into something that is not there.
-            if own.is_some() && !world.has::<Mesh>(entity) {
+            // It had one, also of a `mesh`, or a mistake has just come into it. Nobody runs into what is not there.
+            let is_source = known.is_some() && world.mesh_source(entity).is_some();
+            if (own.is_some() || is_source) && !world.has::<Mesh>(entity) {
                 news.push((entity, None));
             }
             continue;
@@ -239,6 +323,7 @@ pub(crate) fn fit(world: &mut World, library: &Library) {
             None => drop(world.remove::<Collider>(entity)),
         }
     }
+    library.made().fitted = versions(world);
 }
 
 /// The points and triangles for the physics, in one piece.

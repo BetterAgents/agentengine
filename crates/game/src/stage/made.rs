@@ -33,6 +33,12 @@ fn mesh_of(part: &MeshPart, repeat: f32) -> agentengine_core::Result<render::Mes
 }
 
 impl Stage {
+    /// The box in place of what cannot be drawn.
+    pub(super) fn missing(&mut self) -> render::Mesh {
+        let make = || super::shapes::cuboid(Vec3::ONE, 1.).expect("a box is a mesh");
+        self.meshes.entry(Form::Missing).or_insert_with(make).clone()
+    }
+
     /// How often a texture repeats along a metre, if this material has one that lies on the mesh.
     pub(super) fn repeat(&self, own: &Material) -> Option<f32> {
         let textured =
@@ -90,6 +96,22 @@ impl Stage {
         (parts.into(), whole)
     }
 
+    /// What has shown such a mesh and is gone, or has none any more. Others wait until somebody takes their place.
+    pub(super) fn let_go(&mut self, world: &World) {
+        if world.mesh_types().is_empty() {
+            return;
+        }
+        for index in 0..self.seen.len() {
+            let is_gone = |seen: &super::Seen| {
+                matches!(&seen.mesh, super::Mesh::Model { file, .. } if made::is_made(file))
+                    && !made::has_mesh(world, seen.entity)
+            };
+            if let Some(old) = self.seen[index].take_if(|seen| is_gone(seen)) {
+                self.release(&old.parts);
+            }
+        }
+    }
+
     /// Let go of the meshes that nobody has any more. One that changes in every tick would fill the memory.
     pub(super) fn sweep(&mut self) {
         if self.stale.is_empty() {
@@ -105,6 +127,23 @@ impl Stage {
             self.spare.retain(|spare| *spare != index);
             gone.insert(group.key.form.clone());
             self.holes.push(index);
+        }
+        if gone.is_empty() {
+            return;
+        }
+        // Nothing of them is left on the card, also if nobody takes their place.
+        let empty = self.missing();
+        for &index in &self.holes {
+            let group = &mut self.groups[index];
+            (group.mesh, group.inspected) = (empty.clone(), None);
+            if let Some(node) = group.node.take() {
+                self.scene.remove(node);
+            }
+        }
+        self.holes.sort_unstable();
+        while self.holes.last().is_some_and(|last| last + 1 == self.groups.len()) {
+            self.holes.pop();
+            self.groups.pop();
         }
         let kept: HashSet<&Form> =
             self.groups.iter().filter(|group| group.users > 0).map(|group| &group.key.form).collect();

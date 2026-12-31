@@ -22,6 +22,12 @@ impl MeshSource for Tower {
             "" => {}
             "empty" => return,
             "panic" => panic!("no such floor"),
+            "wide" => {
+                for i in 0..self.floors {
+                    mesh.cuboid(Vec3::UP * f64::from(i), Vec3::ONE);
+                }
+                return;
+            }
             "clock" => {
                 let now = CALLS.fetch_add(1, Ordering::Relaxed) as f32;
                 mesh.cuboid(Vec3::ZERO, Vec3::splat(1. + now));
@@ -71,6 +77,8 @@ struct Town {
     navigation: Navigation,
     /// Grow each tower by a floor in every tick.
     grows: bool,
+    /// Take one away and put another one there in every tick.
+    swaps: u32,
 }
 impl Game for Town {
     const NAME: &str = "town";
@@ -80,11 +88,19 @@ impl Game for Town {
     }
     fn new(start: &mut Start) -> Result<Self> {
         let world = start.load("main")?;
-        Ok(Self { world, physics: Physics::new(), navigation: Navigation::default(), grows: false })
+        Ok(Self { world, physics: Physics::new(), navigation: Navigation::default(), grows: false, swaps: 0 })
     }
     fn step(&mut self, step: &mut Step<()>) {
         if self.grows {
             self.world.each::<&mut Tower>(|_, tower| tower.floors = tower.floors % 200 + 1);
+        }
+        if self.swaps > 0 {
+            self.swaps += 1;
+            self.world.find("swap").map(|old| self.world.despawn(old));
+            if self.swaps.is_multiple_of(2) {
+                let one = self.world.spawn("swap");
+                self.world.insert(one, Tower { floors: 1, width: 1. + self.swaps as f32 / 64., ..Tower::default() });
+            }
         }
         step.navigate(&mut self.world, &mut self.navigation, &mut self.physics);
         step.physics(&mut self.world, &mut self.physics);
@@ -308,4 +324,72 @@ fn the_same_state_comes_from_one_thread_and_from_many() {
     let many = play();
     let alone = agentengine_core::jobs::alone(play);
     assert_eq!(many, alone);
+}
+
+#[test]
+fn what_is_despawned_leaves_nothing() {
+    let (_folder, mut host) = town("");
+    game_of(&mut host).swaps = 1;
+    let mut most = 0;
+    for _ in 0..80 {
+        run(&mut host, 1);
+        host.take(&with(&[])).unwrap();
+        most = most.max(host.composer.stage.shapes());
+    }
+    assert!(most < 12, "{most} meshes or groups");
+}
+
+#[test]
+fn a_mistake_that_changes_in_every_tick_is_told_once_until_it_is_repaired() {
+    let (_folder, mut host) = town("");
+    change(&mut host, "left", |tower| tower.trouble = "panic".into());
+    game_of(&mut host).grows = true;
+    run(&mut host, 50);
+    assert_eq!(told(&host).len(), 1);
+    change(&mut host, "left", |tower| tower.trouble = String::new());
+    run(&mut host, 2);
+    change(&mut host, "left", |tower| tower.trouble = "panic".into());
+    run(&mut host, 40);
+    assert_eq!(told(&host).len(), 2);
+}
+
+#[test]
+fn the_collider_of_an_earlier_mesh_does_not_stay() {
+    for trouble in ["empty", "panic"] {
+        let (_folder, mut host) = town("[entities.one]\nat = [0, 0, 0]\nmesh.box.size = [2, 4, 2]\nsolid = {}\n");
+        run(&mut host, 2);
+        assert_eq!(height(&host, 0.), 2.);
+        let world = &mut game_of(&mut host).world;
+        let one = world.find("one").unwrap();
+        world.remove::<Mesh>(one);
+        world.insert(one, Tower { floors: 1, width: 1., trouble: trouble.into() });
+        run(&mut host, 1);
+        assert_eq!(height(&host, 0.), 0., "{trouble}");
+    }
+}
+
+#[test]
+fn large_ones_that_nobody_has_any_more_are_forgotten_soon() {
+    let (_folder, mut host) = town("");
+    let mut most = 0;
+    for floors in 5000..5020 {
+        change(&mut host, "left", |tower| (tower.trouble, tower.floors) = ("wide".into(), floors));
+        let game = &host.session.state.game;
+        let library = &host.session.state.base.library;
+        made::prepare(&game.world, library);
+        most = most.max(library.made().triangles());
+    }
+    assert!((200_000..400_000).contains(&most), "{most} triangles are kept");
+}
+
+#[test]
+fn a_worker_does_not_give_up_a_cell_because_of_two_meshes() {
+    let (_folder, mut host) =
+        town("[entities.both]\nat = [0, 0, 9]\ntower.floors = 1\nmesh.ball.radius = 1\nsolid = {}\n");
+    let library = crate::library::Library::with(host.session.state.base.library.common());
+    let world = &mut game_of(&mut host).world;
+    made::fit(world, &library);
+    assert_eq!((made::described(world, &library).len(), library.take_faults().len()), (2, 0));
+    made::check(world, &library);
+    assert_eq!(library.take_faults().len(), 1);
 }

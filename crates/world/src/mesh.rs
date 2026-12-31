@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 /// More triangles than this are a mistake, such as a number of floors that somebody has mistyped.
 const MOST: usize = 1_000_000;
+const NUMBERS: &str = "a division by zero or the root of a negative number gives such numbers";
 /// The sides of something round are smooth up to this angle, also without [`MeshBuilder::smooth`].
 const ROUND: f32 = 50.;
 
@@ -18,7 +19,8 @@ const ROUND: f32 = 50.;
 /// same tick. Only the fields are saved and sent.
 ///
 /// Add it with [`Types::add_mesh`](crate::Types::add_mesh). The same fields have to give the same mesh at all times, on every
-/// computer: so no clock, no `HashMap` that is walked through, and sines from `math::real`, as in a step.
+/// computer: so no clock, no `HashMap` that is walked through, and sines from `math::real`, as in a step. A field that no save
+/// has, with `#[reflect(transient)]`, is none of them: a change of it alone changes no mesh.
 pub trait MeshSource: Component {
     fn mesh(&self, mesh: &mut MeshBuilder);
 }
@@ -38,7 +40,9 @@ pub struct MeshBuilder {
     color: Color,
     smooth: f32,
     /// What is wrong with what it was given.
-    wrong: Option<String>,
+    wrong: Option<Fault>,
+    /// How many triangles somebody has asked for, also those that are too thin to be seen.
+    asked: usize,
     is_full: bool,
 }
 
@@ -84,6 +88,7 @@ impl Default for MeshBuilder {
             color: Color::WHITE,
             smooth: 0.,
             wrong: None,
+            asked: 0,
             is_full: false,
         }
     }
@@ -108,11 +113,17 @@ impl MeshBuilder {
     /// Where all that follows is put, turned and scaled: a plank between two posts. `Transform::default()` ends that.
     pub fn at(&mut self, place: Transform) -> &mut Self {
         (self.place, self.scale) = (place.matrix(), place.scale);
+        if !self.place.is_finite() {
+            self.is_wrong(|| format!("`at` was given {place:?}"), NUMBERS);
+        }
         self
     }
     /// The color of all that follows, multiplied with that of the material.
     pub fn color(&mut self, color: Color) -> &mut Self {
         self.color = color;
+        if ![color.r, color.g, color.b, color.a].iter().all(|part| part.is_finite()) {
+            self.is_wrong(|| format!("`color` was given {color:?}"), NUMBERS);
+        }
         self
     }
     /// Light goes on smoothly over edges with at most so many degrees between their faces, for all that follows. 0 is flat, as
@@ -134,12 +145,18 @@ impl MeshBuilder {
     }
     /// Any triangles: points, and which three of them belong together.
     pub fn points(&mut self, points: &[Vec3], triangles: &[[u32; 3]]) -> &mut Self {
+        self.ask();
         for corners in triangles {
             match corners.map(|i| points.get(i as usize).copied()) {
                 [Some(a), Some(b), Some(c)] => {
                     self.triangle(a, b, c);
                 }
-                _ => self.is_wrong(|| format!("the triangle {corners:?} needs more than {} points", points.len())),
+                _ => {
+                    let count = points.len();
+                    let cause =
+                        || format!("the triangle {corners:?} needs more than the {count} points that there are");
+                    self.is_wrong(cause, "count the points from 0, anew for each call of `points`");
+                }
             }
         }
         self
@@ -170,10 +187,11 @@ impl MeshBuilder {
     }
     /// A rope, a pipe or a rail along these points, closed at both ends.
     pub fn tube(&mut self, points: &[Vec3], radius: f32) -> &mut Self {
+        self.ask();
         let mut way: Vec<Vec3> = Vec::with_capacity(points.len());
         for point in points {
             if !point.is_finite() {
-                self.is_wrong(|| format!("a tube goes through {point:?}"));
+                self.is_wrong(|| format!("a tube goes through {point:?}"), NUMBERS);
                 return self;
             }
             if way.last().is_none_or(|last| (*point - *last).length() > 1e-6) {
@@ -246,10 +264,11 @@ impl MeshBuilder {
     }
     /// A ground plan that is pulled up: the corners as `x` and `z`, all around in any direction, from the height 0 to `height`.
     pub fn extrude(&mut self, outline: &[Vec2], height: f32) -> &mut Self {
+        self.ask();
         let mut plan: Vec<Vec2> = Vec::with_capacity(outline.len());
         for corner in outline {
             if !corner.is_finite() {
-                self.is_wrong(|| format!("a ground plan has the corner {corner:?}"));
+                self.is_wrong(|| format!("a ground plan has the corner {corner:?}"), NUMBERS);
                 return self;
             }
             if plan.last().is_none_or(|last| last != corner) {
@@ -278,15 +297,24 @@ impl MeshBuilder {
         self
     }
 
-    fn is_wrong(&mut self, cause: impl FnOnce() -> String) {
-        self.wrong.get_or_insert_with(cause);
+    fn is_wrong(&mut self, cause: impl FnOnce() -> String, fix: &str) {
+        self.wrong.get_or_insert_with(|| Fault::new(cause()).fix(fix));
+    }
+    /// Nobody waits until a loop over four billion floors has ended, also if none of them can be seen.
+    fn ask(&mut self) {
+        self.asked += 1;
+        if self.asked > MOST {
+            self.is_full = true;
+            std::panic::resume_unwind(Box::new("too many triangles"));
+        }
     }
     fn face(&mut self, local: [Vec3; 3], uv: [Vec2; 3], smooth: f32) {
+        self.ask();
         let mut at = local.map(|point| self.place * point);
         let mut uv = uv;
         if let Some(bad) = local.iter().zip(&at).find(|(own, at)| !own.is_finite() || !at.is_finite()) {
             let bad = *bad.0;
-            return self.is_wrong(|| format!("it has a corner at {bad:?}"));
+            return self.is_wrong(|| format!("it has a corner at {bad:?}"), NUMBERS);
         }
         if self.place.basis.determinant() < 0. {
             at.swap(1, 2);
@@ -296,17 +324,17 @@ impl MeshBuilder {
         if normal.length() < 1e-12 {
             return;
         }
-        if self.faces.len() >= MOST {
-            // Nobody waits until a loop over four billion floors has ended.
-            self.is_full = true;
-            std::panic::resume_unwind(Box::new("too many triangles"));
+        let normal = normal.normalized();
+        if !(normal.is_finite() && uv.iter().all(|at| at.is_finite())) {
+            let cause = || format!("the triangle {at:?} is too large");
+            return self.is_wrong(cause, "a mesh is in metres: make it smaller");
         }
         let (color, part) = (self.color, self.now);
-        self.faces.push(Face { at, uv, normal: normal.normalized(), color, smooth, part });
+        self.faces.push(Face { at, uv, normal, color, smooth, part });
     }
 
     /// What has been made.
-    pub fn finish(self) -> Result<MadeMesh, String> {
+    pub fn finish(self) -> Result<MadeMesh, Fault> {
         if let Some(wrong) = self.wrong {
             return Err(wrong);
         }
@@ -358,6 +386,13 @@ impl MeshBuilder {
                 })
             });
             part.triangles.push(triangle);
+        }
+        for part in &mut parts {
+            part.points.shrink_to_fit();
+            part.normals.shrink_to_fit();
+            part.uv.shrink_to_fit();
+            part.colors.shrink_to_fit();
+            part.triangles.shrink_to_fit();
         }
         Ok(MadeMesh { parts })
     }
@@ -450,6 +485,7 @@ pub struct MeshType {
     version: fn(&World) -> u64,
     any: fn(&World) -> bool,
     each: fn(&World, &mut dyn FnMut(Entity, u64)),
+    entities: fn(&World, &mut dyn FnMut(Entity)),
     of: fn(&World, Entity) -> Option<&dyn Reflect>,
     make: fn(&World, Entity, &mut MeshBuilder),
 }
@@ -468,6 +504,7 @@ impl MeshType {
             version: World::version::<T>,
             any: |world| world.first::<T>().is_some(),
             each: |world, visit| world.all::<T>().for_each(|(entity, item)| visit(entity, content(item))),
+            entities: |world, visit| world.all::<T>().for_each(|(entity, _)| visit(entity)),
             of: |world, entity| world.get::<T>(entity).map(|item| item as &dyn Reflect),
             make: |world, entity, mesh| world.get::<T>(entity).into_iter().for_each(|source| source.mesh(mesh)),
         }
@@ -484,6 +521,10 @@ impl MeshType {
     pub fn each(&self, world: &World, visit: &mut dyn FnMut(Entity, u64)) {
         (self.each)(world, visit);
     }
+    /// The same without the hash, which takes time.
+    pub fn entities(&self, world: &World, visit: &mut dyn FnMut(Entity)) {
+        (self.entities)(world, visit);
+    }
     pub fn is_on(&self, world: &World, entity: Entity) -> bool {
         (self.of)(world, entity).is_some()
     }
@@ -495,27 +536,36 @@ impl MeshType {
     pub fn make(&self, world: &World, entity: Entity) -> Result<MadeMesh, Fault> {
         let mut builder = MeshBuilder::default();
         let made = jobs::watched(|| (self.make)(world, entity, &mut builder));
-        let mut fields = (self.of)(world, entity).map(|item| item.to_value().to_string()).unwrap_or_default();
-        if let Some((end, _)) = fields.char_indices().nth(200) {
-            fields.truncate(end);
-            fields.push('…');
+        // Not before something is wrong: the fields can be large.
+        let who = || {
+            let mut fields = (self.of)(world, entity).map(|item| item.to_value().to_string()).unwrap_or_default();
+            if let Some((end, _)) = fields.char_indices().nth(200) {
+                fields.truncate(end);
+                fields.push('…');
+            }
+            format!("the mesh of `{}` with `{} = {fields}`", world.label(entity), self.name)
+        };
+        let wrong = |fault: Fault| {
+            let fix = format!("look at `fn mesh` of `{}`: {}", self.name, fault.fix);
+            Fault::new(format!("{} cannot be drawn: {}", who(), fault.cause)).fix(fix)
+        };
+        if let Some(fault) = builder.wrong.take() {
+            return Err(wrong(fault));
         }
-        let who = format!("the mesh of `{}` with `{} = {fields}`", world.label(entity), self.name);
         if builder.is_full {
-            let cause = format!("{who} has more than {MOST} triangles");
+            let cause = format!("{} has more than {MOST} triangles", who());
             return Err(Fault::new(cause).fix("make the numbers smaller, or divide it into several entities"));
         }
-        let place = format!("look at `fn mesh` of `{}`", self.name);
         match made {
-            Ok(()) => builder.finish().map_err(|wrong| {
-                Fault::new(format!("{who} cannot be drawn: {wrong}"))
-                    .fix(format!("{place}: a division by zero or the root of a negative number gives such places"))
-            }),
+            Ok(()) => builder.finish().map_err(wrong),
             Err(told) => {
                 let told = told.unwrap_or_else(|| Fault::new("it panicked"));
                 let cause = told.cause.strip_prefix("the game panicked: ").unwrap_or(&told.cause).to_owned();
-                let fix = format!("{place}. It has to work for all numbers that the fields can have");
-                Err(Fault::new(format!("{who} could not be made: {cause}")).at(told.file, told.line).fix(fix))
+                let fix = format!(
+                    "look at `fn mesh` of `{}`. It has to work for all numbers that the fields can have",
+                    self.name
+                );
+                Err(Fault::new(format!("{} could not be made: {cause}", who())).at(told.file, told.line).fix(fix))
             }
         }
     }
@@ -697,6 +747,34 @@ mod tests {
         assert_ne!(kind.hash(&world, fence), before);
         world.with(fence, Fence { posts: 0, gap: 1. });
         assert_eq!(kind.make(&world, fence), Ok(MadeMesh::default()), "nothing is allowed");
+    }
+
+    #[test]
+    fn what_a_mesh_is_given_has_to_be_numbers() {
+        type Make = fn(&mut MeshBuilder) -> &mut MeshBuilder;
+        const NO: f32 = f32::NAN;
+        let all: [(Make, &str, &str); 4] = [
+            (|m| m.color(Color::rgb(f64::NAN, 0., 0.)).cuboid(Vec3::ZERO, Vec3::ONE), "`color`", "zero"),
+            (|m| m.at(Transform::at(Vec3::new(NO, 0., 0.))).cuboid(Vec3::ZERO, Vec3::ONE), "NaN", "zero"),
+            (|m| m.points(&[Vec3::ZERO, Vec3::UP], &[[0, 1, 2]]), "the 2 points", "from 0"),
+            (|m| m.cuboid(Vec3::ZERO, Vec3::splat(1e25)), "too large", "smaller"),
+        ];
+        for (make, cause, fix) in all {
+            let mut mesh = MeshBuilder::default();
+            make(&mut mesh);
+            let fault = mesh.finish().unwrap_err();
+            assert!(fault.cause.contains(cause) && fault.fix.contains(fix), "{fault:?}");
+        }
+        // A loop ends, whether anything can be seen of it or not.
+        for size in [0., NO] {
+            let mut mesh = MeshBuilder::default();
+            let ended = jobs::watched(|| {
+                for _ in 0..u32::MAX {
+                    mesh.cuboid(Vec3::ZERO, Vec3::splat(size));
+                }
+            });
+            assert!(ended.is_err() && mesh.is_full);
+        }
     }
 
     #[test]
