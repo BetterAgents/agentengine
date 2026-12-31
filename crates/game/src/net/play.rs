@@ -244,6 +244,11 @@ impl<G: Multiplayer> NetPlay<G> {
         }
         self.guests.get(&peer)?.client.replica.local.get(&id).copied()
     }
+    /// The tick of the host from which this guest has the sampled fields of a root.
+    #[cfg(test)]
+    pub(crate) fn sampled(&self, peer: PeerId, id: NetId) -> Option<Tick> {
+        self.guests.get(&peer)?.client.replica.last.get(&id).copied()
+    }
     pub fn describe(&self) -> String {
         self.authority.plan.describe()
     }
@@ -381,6 +386,13 @@ impl<G: Multiplayer> NetPlay<G> {
     pub(crate) fn narrow(&mut self, id: PeerId, line: Option<(usize, usize)>) -> Result<&mut Self> {
         let line = line.map(|(waiting, free)| Line { waiting, free, queued: 0 });
         self.guests.get_mut(&id).ok_or_else(|| absent(id))?.line = line;
+        Ok(self)
+    }
+    /// From now on the stream of this guest takes so long, and its datagrams take what they took.
+    #[cfg(test)]
+    pub(crate) fn late_stream(&mut self, id: PeerId, delay_ms: u32) -> Result<&mut Self> {
+        let guest = self.guests.get_mut(&id).ok_or_else(|| absent(id))?;
+        guest.changes.set(Conditions { delay_ms, ..Conditions::default() })?;
         Ok(self)
     }
     fn once(&mut self) -> Result {

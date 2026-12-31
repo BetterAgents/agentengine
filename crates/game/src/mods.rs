@@ -541,13 +541,13 @@ impl Layers {
         Self::new(self.layers.clone(), self.selection.clone(), &self.game, self.permissions, &self.root)
     }
 
-    /// What a player reads in a room, where only the files of a mod count.
+    /// Each mod with whether it has files, and code with a yes of the player.
     #[cfg(feature = "p2p")]
-    pub(crate) fn without_code(&self) -> Option<Fault> {
-        let names: Vec<_> = self.with_code().map(|(layer, _)| layer.active.manifest.name.as_str()).collect();
-        (self.permissions.code && !names.is_empty()).then(|| {
-            Fault::new(format!("warning: no code of mods runs in a room, so that of `{}` rests", names.join("`, `")))
-                .fix("leave the room to play with it")
+    pub(crate) fn shared(&self) -> impl Iterator<Item = (&Identity, bool, bool)> {
+        self.layers.iter().map(move |layer| {
+            let Active { manifest, identity } = &layer.active;
+            let has_yes = self.with_code().any(|(own, _)| own.active.manifest.name == manifest.name);
+            (identity, layer.files, self.permissions.code && manifest.code.is_some() && has_yes)
         })
     }
 

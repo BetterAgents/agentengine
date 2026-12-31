@@ -3,7 +3,8 @@
 A mod is a folder with files that go over those of a game: scenes, prefabs, tables, pictures, models, sounds, fonts and
 the look of surfaces. It can move one object in a scene without a copy of the scene. It can also bring [code](#code)
 that acts in the game, in a sandbox. The game decides what it accepts. Each player chooses which mods to use, and says
-yes to the code of each one. Without that yes no code runs, and none runs in a room of a multiplayer game.
+yes to the code of each one. Without that yes no code runs. In a room of a multiplayer game only the code of the
+[host](#in-a-room) runs.
 
 - [From a new game to a player](#from-a-new-game-to-a-player) is the whole way, step by step.
 - [Which file wins](#which-file-wins) has the rules for files, and [Surfaces](#surfaces) those for the look of a
@@ -259,8 +260,9 @@ end. A run says so if mods are installed. Name them with `--with-mods A,B`, or g
 If a mod that is switched on cannot be used at the start, the game starts without mods, shows the fault for ten seconds
 and keeps it in the log. The choices stay as they are. It does the same once if the last start with mods did not last a
 second, because the game stopped, hung or could not show its picture. A game that waits in a lobby or for its player has
-lasted after ten seconds, but not before the code of its mods has run once. A game that still runs has not failed. If it
-stops later, the message names the mods that are on and the file with the choice.
+lasted after ten seconds, but not before the code of its mods has run once. If mods with code are on, only time in which
+the code runs counts for that second: alone or as the [host of a room](#in-a-room), and not as a guest. A game that still
+runs has not failed. If it stops later, the message names the mods that are on and the file with the choice.
 A mod that was broken at the start is not watched: start again after the repair.
 
 ### In a room
@@ -271,9 +273,17 @@ A room of a [multiplayer game](Multiplayer.md) has the mods that are on in the g
   not join, and the room menu names each difference and the order to choose. No file is sent between the players.
 - Use the same `.mod` pack on all computers. A folder can differ from its pack, because compressed pictures are cooked
   quickly for edits there.
-- If the host has no mods, a guest plays without its own and is told so.
-- No code of a mod runs there, also not that of the host, and whoever has some on is told so. The files of such a mod
-  count as those of any other. One with code alone does nothing in a room, so a guest does not need it.
+- If the host has no mods with files, a guest plays without its own and is told so.
+- Code runs on the computer of the host alone, with the yes of the host. A guest needs no yes and runs none, also if its
+  player has allowed the same code. It reads whose code the host has allowed, also if that has stopped since.
+- A mod with code alone needs nothing from a guest. The files of one that has both count as those of any other.
+- A guest sees what the game [replicates](Multiplayer.md). A sound that a mod plays is heard at the host alone.
+- What a mod adds is built at a guest from the prefab that the game names for its marker, also if the mod has a prefab of
+  its own. Another shape or a joint of that one stays at the host, if the game does not replicate it.
+- How many bodies are left for a mod is counted at the host. A guest gets the state after a whole tick, so it never sees
+  what was too much and is undone.
+- If an answer of a mod changes how something moves that a guest predicts, write the answer into the predicted component.
+  Otherwise the guest moves by the value of the game and is corrected.
 - Choose mods in a solo game before you open a room. An open room refuses each choice with a fault, also one that the
   command of a guest asks for.
 - A program that opens a room itself takes the mods of its last game on the same thread. A dedicated host has none.
@@ -937,7 +947,7 @@ What happens when the share is over:
   still needed for them: name it with `--with-mods`, or the player who has it with `--player FILE`. The same is true of a
   rewind and a crash report. A copy of the game that looks ahead gets its own values as answers.
 - A save has what each mod has kept. Without the mod, the save asks as it does for files.
-- In a room of a multiplayer game no code of a mod runs.
+- In a room of a multiplayer game only the code of the host's mods runs, see [In a room](#in-a-room).
 
 ## Surfaces
 

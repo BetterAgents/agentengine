@@ -187,6 +187,20 @@ impl<G: Multiplayer> Plan<G> {
     }
 }
 
+/// Whether this is the motor of a root that the guest moves. [`OwnerMotion::finish`] ends the room for any other.
+pub(super) fn fits<G: Multiplayer>(
+    plan: &Plan<G>,
+    replica: &Replica,
+    world: Option<&World>,
+    peer: PeerId,
+    packet: &[u8],
+) -> bool {
+    let Ok((_, motor)) = decode::<Checkpoint>(OWNER, packet) else { return false };
+    let (Some(e), Some(world)) = (replica.local.get(&motor.id), world) else { return false };
+    let marker = plan.kinds[replica.kinds[&motor.id] as usize].marker;
+    world.get::<Owner>(*e) == Some(&Owner(peer)) && plan.rules.iter().any(|rule| rule.marker == marker)
+}
+
 struct Checkpoint {
     revision: u64,
     grant: u32,

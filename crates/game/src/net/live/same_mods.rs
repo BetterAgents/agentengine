@@ -10,8 +10,10 @@ const MOST: usize = 256;
 const SHOWN: usize = 6;
 /// So many names at most stand in the order to choose. They come from the host.
 const ORDER: usize = 32;
-/// Stands before each mod: it has files, which both sides need. A guest refuses any other.
+/// Stands before each mod: it has files, which both sides need, or code, which runs at the host, or both. A guest refuses
+/// any other.
 const FILES: u8 = 1;
+const CODE: u8 = 2;
 
 /// One mod of a side, in the order in which they apply.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,12 +22,16 @@ pub(super) struct Shared {
     pub version: String,
     /// Of its files.
     pub digest: [u8; 32],
+    /// Whether it has files.
+    pub files: bool,
+    /// Whether it has code that its player has allowed.
+    pub code: bool,
 }
 
 pub(super) fn write(list: &[Shared], out: &mut Vec<u8>) -> Result {
     (list.len() as u16).write(out)?;
     for one in list {
-        FILES.write(out)?;
+        ((u8::from(one.files) * FILES) | (u8::from(one.code) * CODE)).write(out)?;
         for text in [&one.name, &one.version] {
             (text.len() as u8).write(out)?;
             out.extend_from_slice(text.as_bytes());
@@ -42,13 +48,14 @@ pub(super) fn read(bytes: &mut &[u8]) -> Result<Vec<Shared>> {
     }
     let mut list = Vec::new();
     for _ in 0..count {
-        if u8::read(bytes)? != FILES {
+        let has = u8::read(bytes)?;
+        if !(FILES..=FILES | CODE).contains(&has) {
             return Err(malformed());
         }
         let (name, version) = (word(bytes, 64, b"-_")?, word(bytes, 128, b".-+")?);
         let mut digest = [0; 32];
         digest.copy_from_slice(take(bytes, 32)?);
-        list.push(Shared { name, version, digest });
+        list.push(Shared { name, version, digest, files: has & FILES != 0, code: has & CODE != 0 });
     }
     Ok(list)
 }
@@ -68,14 +75,16 @@ fn some(all: &[String], most: usize) -> String {
     if all.len() > most { format!("{shown} and {} more", all.len() - most) } else { shown }
 }
 
-fn quoted(all: &[Shared]) -> Vec<String> {
-    all.iter().map(|one| format!("`{}`", one.name)).collect()
+fn quoted<'a>(all: impl Iterator<Item = &'a Shared>) -> Vec<String> {
+    all.map(|one| format!("`{}`", one.name)).collect()
 }
 
-/// Whether both have the same files in the same order. `folder` is where the mods of this player lie.
+/// Whether both have the same files in the same order. Code alone does not count. `folder` is where the mods of this
+/// player lie.
 pub(super) fn compare(host: &[Shared], own: &[Shared], folder: &Path) -> Result {
+    let [host, own] = [host, own].map(|list| list.iter().filter(|one| one.files).collect::<Vec<_>>());
     let (mut other, mut wanted, mut replaces) = (Vec::new(), Vec::new(), false);
-    for Shared { name, version, digest } in host {
+    for Shared { name, version, digest, .. } in host.iter().copied() {
         let known = own.iter().find(|one| one.name == *name);
         other.push(match known {
             None => format!("`{name}` {version} is not on here"),
@@ -89,7 +98,7 @@ pub(super) fn compare(host: &[Shared], own: &[Shared], folder: &Path) -> Result 
     let only_here = own.iter().filter(|one| !host.iter().any(|there| there.name == one.name));
     other.extend(only_here.map(|one| format!("`{}` {} is on only here", one.name, one.version)));
     if other.is_empty() {
-        let mut places = own.iter().zip(host).enumerate();
+        let mut places = own.iter().zip(&host).enumerate();
         other.push(match places.find(|(_, (here, there))| here.name != there.name) {
             Some((at, (here, there))) => {
                 format!("the order differs at place {}: `{}` is here and `{}` there", at + 1, here.name, there.name)
@@ -131,8 +140,17 @@ pub(super) fn for_host(list: &[Shared]) -> Result<Option<String>> {
         return Err(Fault::new(format!("a room has at most {MOST} mods, and {} are on", list.len()))
             .fix("switch some of them off and start the game again"));
     }
-    let names = quoted(list);
+    let names = quoted(list.iter().filter(|one| one.files));
     Ok((!names.is_empty()).then(|| format!("Guests need the same files of {}.", some(&names, SHOWN))))
+}
+
+/// What a guest reads about the mods of the host.
+pub(super) fn for_guest(list: &[Shared]) -> Option<String> {
+    let names = quoted(list.iter().filter(|one| one.code));
+    (!names.is_empty()).then(|| {
+        let names = some(&names, SHOWN);
+        format!("The host's mods {names} run code on the host's computer. None of it runs on yours.")
+    })
 }
 
 #[cfg(test)]
@@ -140,7 +158,7 @@ mod tests {
     use super::*;
 
     fn one(name: &str, version: &str, digest: u8) -> Shared {
-        Shared { name: name.into(), version: version.into(), digest: [digest; 32] }
+        Shared { name: name.into(), version: version.into(), digest: [digest; 32], files: true, code: false }
     }
     fn bytes(list: &[Shared]) -> Vec<u8> {
         let mut out = Vec::new();
@@ -150,7 +168,11 @@ mod tests {
 
     #[test]
     fn a_list_is_read_whole_or_not_at_all() {
-        let list = [one("lamps", "1.2.0-a.1+b", 1), one("d-i_m", "1.0.0", 2)];
+        let list = [
+            one("lamps", "1.2.0-a.1+b", 1),
+            Shared { files: false, code: true, ..one("d-i_m", "1.0.0", 2) },
+            Shared { code: true, ..one("both", "1.0.0", 3) },
+        ];
         let sent = bytes(&list);
         assert_eq!(read(&mut sent.as_slice()).unwrap(), list);
         for cut in 0..sent.len() {
@@ -164,6 +186,7 @@ mod tests {
         for wrong in [
             vec![],
             vec![longest; MOST + 1],
+            vec![Shared { files: false, ..one("lamps", "1.0.0", 1) }],
             vec![one("", "1.0.0", 1)],
             vec![one("lamps", "", 1)],
             vec![one("see example.com", "1.0.0", 1)],
@@ -174,8 +197,11 @@ mod tests {
         ] {
             assert!(read(&mut bytes(&wrong).as_slice()).is_err(), "{:?}", wrong.first());
         }
-        for flag in [0, 2, 3] {
-            let mut other = bytes(&[one("lamps", "1.0.0", 1)]);
+        // A list of files alone has the bytes that it always had.
+        let mut other = bytes(&[one("lamps", "1.0.0", 1)]);
+        let before = [&[1, 0, 1, 5][..], b"lamps", &[5], b"1.0.0", &[1; 32]].concat();
+        assert_eq!(other, before);
+        for flag in [0, 4, 5, 255] {
             other[2] = flag;
             assert!(read(&mut other.as_slice()).is_err(), "{flag}");
         }
@@ -222,5 +248,22 @@ mod tests {
         assert!(compare(&[a.clone(), a.clone()], std::slice::from_ref(&a), folder).is_err());
         assert_eq!(for_host(&[]).unwrap(), None);
         assert_eq!(for_host(&[a]).unwrap().unwrap(), "Guests need the same files of `a`.");
+    }
+
+    #[test]
+    fn code_alone_needs_nothing_from_a_guest_who_reads_of_it() {
+        let folder = Path::new("mods");
+        let [a, b] = [one("a", "1.0.0", 1), one("b", "1.0.0", 2)];
+        let code = Shared { files: false, code: true, ..one("dim", "1.0.0", 3) };
+        let runs = Shared { code: true, ..b.clone() };
+        compare(&[a.clone(), code.clone(), runs.clone()], &[a.clone(), b.clone()], folder).unwrap();
+        compare(std::slice::from_ref(&code), &[], folder).unwrap();
+        // The own code of a guest does not count either.
+        compare(&[a.clone(), b], &[code.clone(), a.clone(), runs.clone()], folder).unwrap();
+        assert_eq!(for_guest(std::slice::from_ref(&a)), None);
+        assert_eq!(for_host(std::slice::from_ref(&code)).unwrap(), None);
+        assert_eq!(for_host(&[code.clone(), a]).unwrap().unwrap(), "Guests need the same files of `a`.");
+        let line = "The host's mods `dim`, `b` run code on the host's computer. None of it runs on yours.";
+        assert_eq!(for_guest(&[code, runs]).unwrap(), line);
     }
 }

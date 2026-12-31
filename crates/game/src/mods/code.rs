@@ -115,6 +115,12 @@ pub(crate) trait Live: Send {
     fn restore(&mut self, keeps: &Keeps);
 }
 
+/// How long this work of a mod has taken. In a test of this crate it takes no time, so that none depends on how busy the
+/// computer is. One about slow mods gives the times itself, with [`Live::took`].
+pub(super) fn lasted(began: Instant) -> Duration {
+    if cfg!(test) { Duration::ZERO } else { began.elapsed() }
+}
+
 /// What became of a mod in a tick.
 #[cfg(not(feature = "packaged"))]
 pub(crate) struct Seen<'a> {
@@ -543,7 +549,7 @@ impl Code {
                         live.grew(who, Grown { at: Some(one), now, ..Grown::default() });
                     }
                 }
-                live.took(who, began.elapsed());
+                live.took(who, lasted(began));
             }
             let Err(fault) = done else { continue };
             // It has done nothing wrong now, so this does not count as a mistake.
@@ -1112,7 +1118,7 @@ impl<G: ?Sized> State<G> {
     }
 
     /// A clock drives the game now, and somebody plays it. In a build for its authors nothing is switched off for its
-    /// time, so that a tick can be computed again.
+    /// time, so that a tick can be computed again. In a test only the times count that it gives, see [`lasted`].
     pub(crate) fn mods_watch(&mut self) {
         if let Some((_, live)) =
             self.mods.as_mut().and_then(|code| code.live.as_mut()).filter(|_| !FOR_AUTHORS || cfg!(test))
@@ -1206,11 +1212,11 @@ impl<G: ?Sized> State<G> {
 }
 
 impl Session<dyn AnyGame> {
-    /// Let the code of the mods run that the player has allowed.
-    pub(crate) fn start_code(&mut self) {
+    /// Let the code of the mods run that the player has allowed. `again` reads that of a folder anew.
+    pub(crate) fn start_code(&mut self, again: bool) {
         let base = self.base().clone();
         let Some(layers) = &base.layers else { return };
-        let (runner, faults) = Runner::new(layers, false, &self.state.game, &base);
+        let (runner, faults) = Runner::new(layers, again, &self.state.game, &base);
         faults.iter().for_each(|fault| self.once(&shown(fault.clone())));
         if !runner.names().is_empty() {
             self.run_mods(&runner.names().iter().map(|name| (*name).to_owned()).collect::<Vec<_>>(), Box::new(runner));

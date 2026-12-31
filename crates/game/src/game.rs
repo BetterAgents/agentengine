@@ -940,7 +940,8 @@ impl<'a> Step<'a, ()> {
 }
 
 impl<C> Step<'_, C> {
-    /// Ask enabled mods a question. Without an answer the original value comes back unchanged, as always in a room.
+    /// Ask enabled mods a question. Without an answer the original value comes back unchanged. In a room
+    /// only the mods of the host answer. What a guest predicts with has to be in the component that moves.
     #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
     pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
         #[cfg(all(feature = "mods", not(feature = "packaged")))]

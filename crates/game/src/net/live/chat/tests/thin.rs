@@ -1,10 +1,10 @@
 //! Whole rooms over a link that is too thin: a host that speaks and shows 200 roots that move, one guest, and a relay
 //! on this computer between them.
 use super::*;
+use crate::net::tests::relay::{Link, Relay};
 use crate::net::{Audience, Owner, Plan, Room, tests::live::ticket};
 use crate::prelude::*;
 use agentengine_net::peer::Invitation;
-use relay::{Link, Relay};
 use std::net::Ipv6Addr;
 use std::sync::atomic::Ordering::Relaxed;
 use std::{
@@ -12,9 +12,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-#[path = "../../../../../../net/src/peer/tests/relay.rs"]
-mod relay;
 
 const STALLS: usize = 200;
 const TICK: Duration = Duration::from_nanos(1_000_000_000 / Tick::RATE as u64);

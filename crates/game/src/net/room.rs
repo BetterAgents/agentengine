@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 pub(super) const SAMPLE: u8 = 3;
 use agentengine_net::Arrival;
 
+mod early;
 mod scenery;
 
 pub(super) fn absent(id: PeerId) -> Fault {
@@ -455,6 +456,7 @@ pub(super) struct Client<G: Multiplayer> {
     pub obsolete: u64,
     pub replica: Replica,
     pub motion: OwnerMotion<G::Input>,
+    pub early: early::Early,
     pub vis: Presentation,
     scenery: scenery::Scenery,
     effects: super::cue::Effects,
@@ -473,6 +475,7 @@ impl<G: Multiplayer> Client<G> {
             obsolete: 0,
             replica: Replica::default(),
             motion: OwnerMotion::default(),
+            early: early::Early::default(),
             vis: Presentation::default(),
             scenery: scenery::Scenery::default(),
             effects: super::cue::Effects::default(),
@@ -559,6 +562,7 @@ impl<G: Multiplayer> Client<G> {
                 self.motion.reset(session.state.game.world_mut());
                 self.history = History::new(grant);
                 self.grant = grant;
+                self.early.clear();
                 Ok(())
             }
             messages::CHANGES => {
@@ -571,30 +575,47 @@ impl<G: Multiplayer> Client<G> {
                         self.vis.forget(entity);
                     }
                 }
-                Ok(())
+                self.catch_up(session, plan)
             }
             _ => Err(malformed()),
         }
     }
-    pub fn receive(&mut self, session: &mut Session<G>, plan: &Plan<G>, packet: &[u8]) -> Result {
-        if packet.get(1) == Some(&motion::OWNER) {
-            if !self.motion.receive(&self.replica, self.grant, packet)? {
-                self.obsolete += 1;
+    /// Read what has come before the revision that the guest has now. What was sent before a cut has an older one and goes.
+    /// What makes no sense is left out. It puts nobody out of the room.
+    fn catch_up(&mut self, session: &mut Session<G>, plan: &Plan<G>) -> Result {
+        let later = self.early.split_off(&(self.replica.revision.saturating_add(1), Tick(0), Vec::new()));
+        for (revision, _, packet) in std::mem::replace(&mut self.early, later) {
+            let is_motor = packet[1] == motion::OWNER;
+            let fits = !is_motor || motion::fits(plan, &self.replica, session.state.game.world(), self.id, &packet);
+            match (fits && revision == self.replica.revision).then(|| self.moved(session, plan, &packet)) {
+                Some(Ok(())) => {}
+                // A room in one process compares what it reads.
+                Some(Err(fault)) if self.replica.verify.is_some() => return Err(fault),
+                _ => self.obsolete += 1,
             }
-            return Ok(());
         }
-        if packet.get(1) == Some(&SAMPLE) {
+        Ok(())
+    }
+    /// A motor or places of the revision that the guest has.
+    fn moved(&mut self, session: &mut Session<G>, plan: &Plan<G>, packet: &[u8]) -> Result {
+        let is_new = if packet[1] == motion::OWNER {
+            self.motion.receive(&self.replica, self.grant, packet)?
+        } else {
             let (tick, value) = decode::<Sample>(SAMPLE, packet)?;
-            if self.replica.revision != value.revision
-                || !self.replica.sample(
-                    session.state.game.world_mut().ok_or_else(malformed)?,
-                    plan,
-                    tick,
-                    &value.bytes,
-                )?
-            {
-                self.obsolete += 1;
+            let world = session.state.game.world_mut().ok_or_else(malformed)?;
+            value.revision == self.replica.revision && self.replica.sample(world, plan, tick, &value.bytes)?
+        };
+        self.obsolete += u64::from(!is_new);
+        Ok(())
+    }
+    pub fn receive(&mut self, session: &mut Session<G>, plan: &Plan<G>, packet: &[u8]) -> Result {
+        if let Some(&(motion::OWNER | SAMPLE)) = packet.get(1) {
+            let mut head = &packet[2..];
+            let (tick, revision) = (Tick(u64::read(&mut head)?), u64::read(&mut head)?);
+            if revision <= self.replica.revision || packet.len() > DATAGRAM {
+                return self.moved(session, plan, packet);
             }
+            self.obsolete += early::keep(&mut self.early, revision, tick, packet);
             return Ok(());
         }
         let (tick, snapshot) = decode::<Snapshot<G::View>>(SNAPSHOT, packet)?;
@@ -609,6 +630,8 @@ impl<G: Multiplayer> Client<G> {
         }
         session.tick = tick;
         self.confirmed = Some(tick);
+        // The host had no later revision in this tick, so one that was said to be of this tick or before never comes.
+        self.early.retain(|(_, at, _)| *at > tick);
         Ok(())
     }
 }

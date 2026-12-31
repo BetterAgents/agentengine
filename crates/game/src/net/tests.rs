@@ -1,6 +1,8 @@
 #[cfg(feature = "p2p")]
 use super::Room;
 use super::*;
+#[cfg(feature = "mods")]
+pub(super) mod coded;
 mod crowds;
 mod figures;
 #[cfg(feature = "p2p")]
@@ -9,6 +11,10 @@ mod maps;
 #[cfg(all(feature = "p2p", feature = "mods"))]
 mod mods;
 mod prediction;
+#[cfg(all(feature = "p2p", any(feature = "mods", feature = "voice")))]
+#[allow(dead_code, reason = "with voice alone or mods alone some of it has no use")]
+#[path = "../../../net/src/peer/tests/relay.rs"]
+pub(super) mod relay;
 mod replication;
 use crate::prelude::*;
 

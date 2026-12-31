@@ -16,6 +16,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(feature = "multiplayer")]
+mod room;
+
 /// After these rounds, each with the next kind of value for the next component, all is by chance.
 const PASSES: usize = 13;
 /// Something hangs that takes longer for one tick, one picture or one save.
@@ -397,50 +400,31 @@ fn parts(shape: &Shape, at: &str, shapes: &Shapes, deep: usize, found: &mut Vec<
     }
 }
 
-/// What the thread with the game does now, since when, and how long it may take.
-type Now = Arc<Mutex<(Instant, Duration, String)>>;
-
-struct Rounds {
+/// What there is to write in each round.
+struct Values {
     seed: u64,
-    now: Now,
-    play: Play<Stage>,
-    /// Before anybody has written anything.
-    start: Vec<u8>,
     shapes: Shapes,
     all: BTreeMap<&'static str, Shape>,
     /// The components, and then the parts of the state.
     names: Vec<(&'static str, Vec<&'static str>)>,
     with: With,
     entities: Vec<String>,
-    ready: usize,
-    slow: Vec<(Duration, String)>,
-    _root: TempDir,
+}
+/// Those of one round, each with its path below an entity.
+struct Acts {
+    /// First whole components with only what has to be there, then parts of them.
+    all: Vec<(String, Value)>,
+    with: With,
+    /// After so many of them the whole components come once more.
+    by_part: usize,
+    /// After so many of them they are taken away.
+    whole: usize,
 }
 
-impl Rounds {
-    fn new(seed: u64, now: Now, with: With) -> Self {
-        WITH.set(with);
-        let root = folder();
-        let base = format!("{BASE}{}", if with.full { FULL } else { "" });
-        for (path, text) in [
-            ("maps/stage.toml", "cell = 100\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'grid/*'"),
-            ("scenes/base.toml", &base),
-            ("hill.toml", "grid = { size = [16, 16] }\ntags.solid = [0]\nslopes = { 1 = [1, 0] }"),
-            ("scenes/grid/0_0.toml", "[entities.remote]\nat = [8, 1, 6]"),
-        ] {
-            let file = root.path().join("assets").join(path);
-            fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(file, text).unwrap();
-        }
-        let tiles = agentengine_testkit::Image { width: 32, height: 16, rgba: vec![200; 4 * 32 * 16] };
-        tiles.write_png(root.path().join("assets/hill.png")).unwrap();
-        install(root.path(), "lamps", "", &fixed(json!([]), json!(1)));
-        let active = vec![Choice::with_code("lamps")];
-        let mut play = Play::<Stage>::with_mods(root.path(), 1, None, &Selection { active }).unwrap();
-        play.host.session.loud = false;
-        play.step(1);
+impl Values {
+    fn new(seed: u64, base: &Base, world: &World, with: With) -> Self {
         let mut shapes = Shapes::default();
-        let mut all = play.host.session.base().types.shapes(&mut shapes);
+        let mut all = base.types.shapes(&mut shapes);
         all.insert("parent", Shape::Handle("parent"));
         let written = table::written().filter(|(name, is_named, _)| with.has(name, *is_named));
         let mut names: Vec<_> = written.map(|(name, _, kept)| (name, kept)).collect();
@@ -454,35 +438,23 @@ impl Rounds {
                 names.push((part, Vec::new()));
             }
         }
-        let entities = {
-            let world = &play.game().map.world;
-            with.targets().map(|name| world.find(name).unwrap().to_string()).collect()
-        };
-        let start = play.save_bytes();
-        let slow = Vec::new();
-        let mut own = Self { seed, now, play, start, shapes, all, names, with, entities, ready: 0, slow, _root: root };
-        own.play.host.take(&Self::shot()).unwrap();
-        own.ready = own.play.host.painter().unwrap().gpu.pipelines_made();
-        own
-    }
-    fn shot() -> Shot {
-        Shot { grain: false, ..Shot::new([96, 64]) }
+        let entities = with.targets().map(|name| world.find(name).unwrap().to_string()).collect();
+        Self { seed, shapes, all, names, with, entities }
     }
 
-    /// Do something that can hang, with a word for whoever has to find out.
-    fn try_out<T>(&mut self, what: &str, act: impl FnOnce(&mut Self) -> T) -> T {
-        let began = Instant::now();
-        *self.now.lock().unwrap() = (began, LIMIT, what.to_owned());
-        let result = act(self);
-        self.slow.push((began.elapsed(), what.to_owned()));
-        self.slow.sort_by_key(|one| std::cmp::Reverse(one.0));
-        self.slow.truncate(5);
-        result
+    /// How a failure names what came last.
+    fn said(&self, round: usize, path: &str, value: &Value) -> String {
+        let mut text = value.to_string();
+        if text.len() > 300 {
+            text.truncate(text.floor_char_boundary(300));
+            text += "..";
+        }
+        format!("SEED={} WITH={:?} ROUND={round}: `{path}` = {text}", self.seed, self.with)
     }
 
     /// The first `PASSES` rounds of each component go through all kinds of values. After them one or two components get what
     /// the seed and the number of the round say, so each round can be done alone.
-    fn round(&mut self, round: usize, draws: bool) {
+    fn acts(&self, round: usize) -> Acts {
         let count = self.names.len();
         let mut dice = Random::new(self.seed.wrapping_mul(1 << 32).wrapping_add(round as u64));
         let is_next = round < count * PASSES;
@@ -523,39 +495,105 @@ impl Rounds {
         acts.extend(
             names.iter().filter(|(name, _)| !PARTS.contains(name)).map(|(name, _)| ((*name).into(), Value::Null)),
         );
+        Acts { all: acts, with: self.with, by_part, whole }
+    }
+}
 
-        // The game has made one tick already, and after the last act nobody writes any more.
-        let with = self.with;
+impl Acts {
+    /// One of them in each tick for all targets, in the world that is at this path. The first tick is without any, and
+    /// after the last act nobody writes any more.
+    fn script(&self, world: &str) -> Script {
         let write = |(path, value): &(String, Value)| -> Vec<Value> {
             if PARTS.iter().any(|part| path.starts_with(part)) {
                 return vec![json!(["write", path, value])];
             }
-            with.targets().map(|one| json!(["write", format!("map/world/{one}/{path}"), value])).collect()
+            self.with.targets().map(|one| json!(["write", format!("{world}/{one}/{path}"), value])).collect()
         };
-        let ticks = [vec![]].into_iter().chain(acts.iter().map(write)).chain([vec![]]).collect();
+        Script(vec![[vec![]].into_iter().chain(self.all.iter().map(write)).chain([vec![]]).collect()])
+    }
+}
+
+/// What the thread with the game does now, since when, and how long it may take.
+type Now = Arc<Mutex<(Instant, Duration, String)>>;
+
+struct Rounds {
+    values: Values,
+    now: Now,
+    play: Play<Stage>,
+    /// Before anybody has written anything.
+    start: Vec<u8>,
+    ready: usize,
+    slow: Vec<(Duration, String)>,
+    _root: TempDir,
+}
+
+impl Rounds {
+    fn new(seed: u64, now: Now, with: With) -> Self {
+        WITH.set(with);
+        let root = folder();
+        let base = format!("{BASE}{}", if with.full { FULL } else { "" });
+        for (path, text) in [
+            ("maps/stage.toml", "cell = 100\nnear = 1\nahead = 1\nalways = ['base']\ncells = 'grid/*'"),
+            ("scenes/base.toml", &base),
+            ("hill.toml", "grid = { size = [16, 16] }\ntags.solid = [0]\nslopes = { 1 = [1, 0] }"),
+            ("scenes/grid/0_0.toml", "[entities.remote]\nat = [8, 1, 6]"),
+        ] {
+            let file = root.path().join("assets").join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, text).unwrap();
+        }
+        let tiles = agentengine_testkit::Image { width: 32, height: 16, rgba: vec![200; 4 * 32 * 16] };
+        tiles.write_png(root.path().join("assets/hill.png")).unwrap();
+        install(root.path(), "lamps", "", &fixed(json!([]), json!(1)));
+        let active = vec![Choice::with_code("lamps")];
+        let mut play = Play::<Stage>::with_mods(root.path(), 1, None, &Selection { active }).unwrap();
+        play.host.session.loud = false;
+        play.step(1);
+        let values = Values::new(seed, play.host.session.base(), &play.game().map.world, with);
+        let start = play.save_bytes();
+        let slow = Vec::new();
+        let mut own = Self { values, now, play, start, ready: 0, slow, _root: root };
+        own.play.host.take(&Self::shot()).unwrap();
+        own.ready = own.play.host.painter().unwrap().gpu.pipelines_made();
+        own
+    }
+    fn shot() -> Shot {
+        Shot { grain: false, ..Shot::new([96, 64]) }
+    }
+
+    /// Do something that can hang, with a word for whoever has to find out.
+    fn try_out<T>(&mut self, what: &str, act: impl FnOnce(&mut Self) -> T) -> T {
+        let began = Instant::now();
+        *self.now.lock().unwrap() = (began, LIMIT, what.to_owned());
+        let result = act(self);
+        self.slow.push((began.elapsed(), what.to_owned()));
+        self.slow.sort_by_key(|one| std::cmp::Reverse(one.0));
+        self.slow.truncate(5);
+        result
+    }
+
+    /// See [`Values::acts`].
+    fn round(&mut self, round: usize, draws: bool) {
+        let acts = self.values.acts(round);
         self.play.load_bytes(&self.start).unwrap();
-        self.play.host.session.run_mods(&["lamps".to_owned()], Box::new(Script(vec![ticks])));
-        for (at, (path, value)) in acts.iter().enumerate() {
-            let mut text = value.to_string();
-            if text.len() > 300 {
-                text.truncate(text.floor_char_boundary(300));
-                text += "..";
-            }
-            let what = format!("SEED={} WITH={with:?} ROUND={round}: `{path}` = {text}", self.seed);
+        // The game has made one tick already.
+        self.play.host.session.run_mods(&["lamps".to_owned()], Box::new(acts.script("map/world")));
+        for (at, (path, value)) in acts.all.iter().enumerate() {
+            let what = self.values.said(round, path, value);
             self.try_out(&what, |own| {
                 own.play.step(1);
                 assert!(own.play.host.session.broken.is_none(), "{:?}", own.play.host.session.broken);
             });
             // Beside the first one a second one may find no room below the limits.
-            if at == 0 && !PARTS.contains(&names[at].0) {
+            if at == 0 && !PARTS.contains(&path.as_str()) {
                 let world = &self.play.game().map.world;
                 let has = |one: &str| {
                     let one = world.find(one).unwrap();
                     if path == "parent" { world.parent(one).is_some() } else { world.component(one, path).is_some() }
                 };
-                assert!(with.targets().any(has), "nobody has got `{path}`: {:?}", self.play.log());
+                assert!(self.values.with.targets().any(has), "nobody has got `{path}`: {:?}", self.play.log());
             }
-            if [by_part, whole, acts.len()].contains(&(at + 1)) {
+            if [acts.by_part, acts.whole, acts.all.len()].contains(&(at + 1)) {
                 self.look(&what, draws);
             }
         }
@@ -567,7 +605,7 @@ impl Rounds {
             self.try_out(&format!("a picture after {what}"), |own| own.play.host.take(&Self::shot()).unwrap());
             let made = self.play.host.painter().unwrap().gpu.pipelines_made();
             // Nobody can make ready all that a sky can be.
-            assert!(made == self.ready || self.with.sky, "it compiles in play");
+            assert!(made == self.ready || self.values.with.sky, "it compiles in play");
         }
         self.try_out(&format!("a save and a load after {what}"), |own| {
             let save = own.play.save_bytes();
@@ -578,20 +616,23 @@ impl Rounds {
     }
 }
 
-/// One of the threads has the game and the other one looks at the clock.
 fn all(seed: u64, with: With, rounds: impl FnOnce(usize) -> Vec<usize> + Send + 'static, draws: usize) {
     let _alone = software_world();
     let now: Now = Arc::new(Mutex::new((Instant::now(), LOADS, "the first picture".into())));
     let own = now.clone();
-    let work = move || {
+    watched(&now, move || {
         let mut all = Rounds::new(seed, own, with);
-        let rounds = rounds(all.names.len());
+        let rounds = rounds(all.values.names.len());
         for (at, round) in rounds.iter().enumerate() {
             all.round(*round, at % draws == 0);
         }
         eprintln!("{} rounds. The slowest:", rounds.len());
         all.slow.iter().for_each(|(time, what)| eprintln!("{time:?} {}", what.chars().take(200).collect::<String>()));
-    };
+    });
+}
+
+/// One of the threads has the game and the other one looks at the clock.
+fn watched(now: &Now, work: impl FnOnce() + Send + 'static) {
     let work = std::thread::Builder::new().stack_size(8 << 20).spawn(work).unwrap();
     let doing = || now.lock().unwrap().clone();
     while !work.is_finished() {
@@ -633,11 +674,9 @@ fn whatever_fits_the_sky_too_the_game_goes_on() {
     once(With::ALL[4]);
 }
 
-/// All of them, and then by chance up to `ROUNDS`. `SEED` gives others, `FROM` leaves out those before it, and `ROUND` is
-/// one of them alone. `WITH` is one of [`With::ALL`].
-#[test]
-#[ignore = "it takes minutes"]
-fn whatever_fits_a_component_the_game_goes_on_for_long() {
+/// `SEED`, and the rounds that somebody has asked for: all of them and then by chance up to `ROUNDS`, without those before
+/// `FROM`, or `ROUND` alone.
+fn asked() -> (u64, impl FnOnce(usize) -> Vec<usize> + Send + 'static) {
     let number = |name: &str| std::env::var(name).ok().map(|text| text.parse::<u64>().expect("a number"));
     let (first, last, only) = (number("FROM").unwrap_or(0), number("ROUNDS"), number("ROUND"));
     let rounds = move |count: usize| -> Vec<usize> {
@@ -646,7 +685,17 @@ fn whatever_fits_a_component_the_game_goes_on_for_long() {
             None => (first as usize..last.map_or(2 * PASSES * count, |last| last as usize)).collect(),
         }
     };
-    all(number("SEED").unwrap_or(1), With::ALL[number("WITH").unwrap_or(0) as usize], rounds, 1);
+    (number("SEED").unwrap_or(1), rounds)
+}
+
+/// All of them, and then by chance up to `ROUNDS`. `SEED` gives others, `FROM` leaves out those before it, and `ROUND` is
+/// one of them alone. `WITH` is one of [`With::ALL`].
+#[test]
+#[ignore = "it takes minutes"]
+fn whatever_fits_a_component_the_game_goes_on_for_long() {
+    let with = std::env::var("WITH").map_or(0, |text| text.parse::<usize>().expect("a number"));
+    let (seed, rounds) = asked();
+    all(seed, With::ALL[with], rounds, 1);
 }
 
 /// The shaders of a map are loaded before it begins. So they are also for what a mod can bring to the light and the lens,

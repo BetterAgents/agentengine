@@ -11,7 +11,7 @@ pub struct Joining<G: Multiplayer> {
     own: identity::Own,
     plan: Option<Plan<G>>,
     pipe: Option<Pipe>,
-    staged: Option<(u32, Client<G>, Session<G>)>,
+    staged: Option<(u32, Client<G>, Session<G>, Option<String>)>,
     since: Instant,
     #[cfg(feature = "voice")]
     profile: Option<Result<profile::Profile>>,
@@ -70,20 +70,20 @@ impl<G: Multiplayer> Joining<G> {
         let Some(pipe) = &mut self.pipe else { return Ok(None) };
         let stats = pipe.poll()?;
         if let Some(bytes) = pipe.read_baseline() {
-            let (serial, client, session) = baseline::open(&bytes, plan, &self.own, self.scene.as_deref())?;
+            let (serial, client, session, note) = baseline::open(&bytes, plan, &self.own, self.scene.as_deref())?;
             if self
                 .staged
                 .as_ref()
-                .is_some_and(|(old, c, s)| client.id != c.id || session.seed != s.seed || serial <= *old)
+                .is_some_and(|(old, c, s, _)| client.id != c.id || session.seed != s.seed || serial <= *old)
             {
                 return Err(malformed());
             }
-            self.staged = Some((serial, client, session));
+            self.staged = Some((serial, client, session, note));
             let mut ready = vec![READY];
             serial.write(&mut ready)?;
             pipe.control(ready)?;
         }
-        let Some((serial, client, session)) = &mut self.staged else { return Ok(None) };
+        let Some((serial, client, session, _)) = &mut self.staged else { return Ok(None) };
         #[cfg(feature = "mods")]
         let _tables = session.base().tables();
         for _ in 0..messages::LIMIT {
@@ -108,7 +108,7 @@ impl<G: Multiplayer> Joining<G> {
             {
                 return Err(malformed());
             }
-            let (_, mut client, session) = self.staged.take().ok_or_else(malformed)?;
+            let (_, mut client, session, note) = self.staged.take().ok_or_else(malformed)?;
             client.timing = Timing::with_lead(lead);
             #[cfg(feature = "voice")]
             let voice = self
@@ -128,7 +128,7 @@ impl<G: Multiplayer> Joining<G> {
                 #[cfg(feature = "voice")]
                 voice,
             };
-            let live = Connection::new(self.node.take().ok_or_else(malformed)?, Role::Guest(Box::new(guest)), None);
+            let live = Connection::new(self.node.take().ok_or_else(malformed)?, Role::Guest(Box::new(guest)), note);
             return Ok(Some(Room { host: Host::new(session), connection: live }));
         }
         Ok(None)

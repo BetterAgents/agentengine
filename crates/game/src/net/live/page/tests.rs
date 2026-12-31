@@ -246,6 +246,7 @@ mod with_code {
         dir: tempfile::TempDir,
         host: Host<Coded>,
         driver: Driver<Coded>,
+        clip: Memory,
     }
     impl Menu {
         fn new() -> Result<Self> {
@@ -253,7 +254,7 @@ mod with_code {
             let folder = dir.path().join("mods/loud");
             std::fs::create_dir_all(&folder)?;
             std::fs::write(folder.join("mod.toml"), MANIFEST)?;
-            std::fs::write(folder.join("mod.wasm"), code())?;
+            std::fs::write(folder.join("mod.wasm"), code(7))?;
             std::fs::write(folder.join("words.txt"), "loud")?;
             let yes = Consent::Folder(std::fs::canonicalize(&folder)?);
             let choice = Choice { code: Some(yes), ..Choice::files("loud") };
@@ -262,15 +263,24 @@ mod with_code {
             let mut host = Host::new(Session::begin(1, None, dir.path().to_owned(), player)?);
             let args = Args { files: Some(dir.path().to_owned()), ..Args::default() };
             let driver = Driver::new(&mut host, &args, None, draw);
-            Ok(Self { dir, host, driver })
+            Ok(Self { dir, host, driver, clip: Memory::default() })
         }
         fn go(&mut self, action: Action) -> Result<Stage> {
             self.host.menu.lobby.as_mut().unwrap().action = Some(action);
             self.tick()
         }
         fn tick(&mut self) -> Result<Stage> {
-            self.driver.tick(&mut self.host, &mut Memory::default())?;
+            self.driver.tick(&mut self.host, &mut self.clip)?;
             Ok(self.host.menu.lobby.as_ref().unwrap().info.stage)
+        }
+        fn ticks(&mut self, count: u32) -> Result {
+            (0..count).try_for_each(|_| self.tick().map(drop))
+        }
+        fn has_trial(&self) -> bool {
+            self.host.session.trial.is_some()
+        }
+        fn runs_code(&self) -> bool {
+            self.host.session.state.mods_live_here()
         }
         /// Whether the next start would doubt the mods if the system ended this program now.
         fn is_marked(&self) -> bool {
@@ -288,48 +298,77 @@ mod with_code {
             menu.host.session.pictured(0.25, false);
         }
         assert!(menu.is_marked(), "after a while in the menu");
-        // In a room the files of the mod are on and its code is not.
-        let mut room = || -> Result {
-            assert_eq!(menu.go(Action::Host)?, Stage::Hosting);
-            assert_eq!(menu.host.session.base().mod_names(), ["loud"]);
-            wait(|| {
-                menu.tick()?;
-                Ok((menu.host.session.tick.0 > 70).then_some(()))
-            })?;
-            assert!(menu.is_marked() && menu.host.session.trial.is_none(), "after a second in a room");
+        // Alone and in an own room the code runs, and the ticks of both count. Each action makes the first one.
+        for action in [Action::Solo, Action::Host] {
+            menu.go(action)?;
+            assert!(menu.runs_code() && menu.host.session.state.game.score == 1007);
+            menu.ticks(19)?;
+            assert!(menu.is_marked() && menu.has_trial(), "{action:?}");
             assert_eq!(menu.go(Action::Leave)?, Stage::Menu);
-            assert!(menu.is_marked() && menu.host.session.trial.is_some());
-            // Alone the code runs, but not yet for a second.
-            menu.go(Action::Solo)?;
-            assert_eq!(menu.host.session.state.game.score % 1000, 7);
-            (0..19).try_for_each(|_| menu.tick().map(drop))?;
-            assert!(menu.is_marked());
-            menu.go(Action::Leave).map(drop)
-        };
-        room()?;
-        room()?;
-        menu.go(Action::Solo)?;
-        (0..18).try_for_each(|_| menu.tick().map(drop))?;
+            assert!(menu.is_marked() && menu.has_trial(), "after {action:?}");
+        }
+        assert_eq!(menu.go(Action::Host)?, Stage::Hosting);
+        menu.ticks(18)?;
         assert!(menu.is_marked());
         menu.tick()?;
-        assert!(!menu.is_marked());
+        assert!(!menu.is_marked() && !menu.has_trial());
+        menu.go(Action::Leave)?;
+        assert!(!menu.is_marked() && !menu.has_trial());
+        Ok(())
+    }
+
+    /// The same mod with the same yes is on at both, and a guest runs none of it.
+    #[test]
+    fn a_guest_learns_nothing_about_its_own_code() -> Result {
+        let (mut host, mut guest) = (Menu::new()?, Menu::new()?);
+        host.go(Action::Host)?;
+        wait(|| {
+            host.tick()?;
+            Ok(host.host.menu.lobby.as_ref().unwrap().info.can_invite.then_some(()))
+        })?;
+        host.go(Action::Copy)?;
+        guest.clip.pass = host.clip.pass.clone();
+        guest.go(Action::Join)?;
+        let mut first = None;
+        wait(|| {
+            host.tick()?;
+            let stage = guest.tick()?;
+            assert_ne!(stage, Stage::Menu, "{:?}", guest.host.menu.lobby.as_ref().unwrap().info);
+            if stage != Stage::Guest {
+                return Ok(None);
+            }
+            let now = guest.host.session.tick.0;
+            Ok((now > *first.get_or_insert(now) + 70).then_some(()))
+        })?;
+        assert!(host.runs_code() && !host.is_marked(), "the host has played for a second with its code");
+        assert!(!guest.runs_code() && guest.host.session.state.game.score == 1007, "it only sees what the code does");
+        assert!(guest.is_marked() && !guest.has_trial(), "after a second as a guest");
+        guest.go(Action::Leave)?;
+        assert!(guest.runs_code() && guest.is_marked() && guest.has_trial());
+        guest.go(Action::Solo)?;
+        guest.ticks(58)?;
+        assert!(guest.is_marked(), "nothing of the room counts");
+        guest.tick()?;
+        assert!(!guest.is_marked());
         Ok(())
     }
 
     #[test]
-    fn a_slow_mod_goes_off_in_a_game_with_a_menu_for_rooms() -> Result {
-        let mut menu = Menu::new()?;
-        menu.go(Action::Solo)?;
+    fn a_slow_mod_goes_off_alone_and_in_the_room_of_its_player() -> Result {
         let runs = |menu: &mut Menu| {
             menu.host.session.state.game.score = 0;
             menu.tick().map(|_| menu.host.session.state.game.score > 0)
         };
-        assert!(runs(&mut menu)?);
-        for _ in 0..40 {
-            menu.host.session.state.mods_took(Duration::from_millis(100));
-            menu.tick()?;
+        for action in [Action::Solo, Action::Host] {
+            let mut menu = Menu::new()?;
+            menu.go(action)?;
+            assert!(runs(&mut menu)?, "{action:?}");
+            for _ in 0..40 {
+                menu.host.session.state.mods_took(Duration::from_millis(100));
+                menu.tick()?;
+            }
+            assert!(!runs(&mut menu)?, "{action:?}");
         }
-        assert!(!runs(&mut menu)?);
         Ok(())
     }
 }

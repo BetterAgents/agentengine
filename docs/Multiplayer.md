@@ -19,8 +19,8 @@ Open two copies with `cargo run`. On **This computer**, choose **Host a room** i
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
-A room has the [files of the mods](Mods.md#in-a-room) of its host, and each guest needs the same ones. No code of a mod
-runs in it.
+A room has the [mods](Mods.md#in-a-room) of its host. Each guest needs the same files of them, and their code runs at the
+host alone.
 
 For LAN play each player chooses their private interface. Cycling from **This computer** checks the
 current interfaces, so you can connect to a LAN with the menu already open. For internet play set

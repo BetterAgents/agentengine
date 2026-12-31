@@ -558,7 +558,7 @@ impl<G: Game> Session<G> {
         current.mods = settings.mods;
         current.tables = settings.tables;
         let mut session = Self::from_base(seed, scene, player, current, base, files, faults)?;
-        (&mut session as &mut Session<dyn AnyGame>).start_code();
+        (&mut session as &mut Session<dyn AnyGame>).start_code(false);
         Ok(session)
     }
 
@@ -2234,7 +2234,7 @@ impl Session<dyn AnyGame> {
         let Some(fault) = &self.broken else {
             #[cfg(feature = "mods")]
             return self.without_mods.as_ref().filter(|_| self.shown < 10.).map(|fault| {
-                // In a room the files of mods can be on, and only their code is not.
+                // In a room the files of mods can be on, and only the code of a guest is not.
                 let head = if self.base().layers.is_none() { "The game runs without mods.\n\n" } else { "" };
                 format!("{head}{fault}")
             });
