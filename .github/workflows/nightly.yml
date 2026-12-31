@@ -53,7 +53,7 @@ jobs:
       - if: matrix.part == 'cli'
         run: cargo test -p agentengine-cli --test all -- restart_checks_the_old_commands
 
-  # What needs no card, and `gpu`. The tests of `render` fail on WARP.
+  # What needs no card, `gpu` and `cli`. The tests of `render` fail on WARP.
   windows:
     name: all of windows
     runs-on: windows-2025
@@ -69,9 +69,10 @@ jobs:
           cargo test --workspace --no-fail-fast
           --exclude agentengine --exclude agentengine-cli --exclude agentengine-game --exclude agentengine-particles
           --exclude agentengine-render --exclude agentengine-sprite --exclude kits --exclude recipes
-          --exclude agentengine-mod --exclude agentengine-mod-derive --exclude agentengine-mods
-          --exclude agentengine-mouth --exclude agentengine-voice
           --exclude ember --exclude lantern --exclude skirmish --exclude valley
+      # Most of the code that only Windows runs. No pull request runs a test there.
+      - if: ${{ !cancelled() }}
+        run: cargo test -p agentengine-cli --no-fail-fast
 
   # What needs no card. The virtual one of GitHub's Macs draws some pictures wrong.
   macos:

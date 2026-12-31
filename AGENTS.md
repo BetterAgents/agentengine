@@ -60,23 +60,26 @@ descriptive filename. Keep earlier reports for comparison.
 
 ## Before a merge
 
-Push the branch and open the pull request. GitHub checks it on its own computers and at no cost, so run no full check
-here. Wait with `gh pr checks --watch --fail-fast` in the background. When `passed` is green, `gh pr merge` puts it into
-the merge queue. The queue checks it again together with `main` and those before it, and merges it. So you need no
-rebase unless there is a conflict. After a failure read `gh run view --log-failed`, run that one test here, push the
-repair and put it into the queue again. Add no further checks, and write no script around it.
+Push the branch, open the pull request and run `gh pr merge` at once. It then merges by itself when its checks pass, so
+nobody waits for them. Open it as a draft if you still want to push something, because it may merge in between.
+GitHub checks it on its own computers and at no cost, so run no full check here. You need no rebase unless there is a
+conflict. To hear of a failure, let your tool watch the pull request, or run `gh pr checks --watch --fail-fast` in the
+background. Then read `gh run view --log-failed`, run that one test here, push the repair and run `gh pr merge` again.
+Add no further checks, and write no script around it.
 
 [The checks](.github/workflows/ci.yml) run what your files reach, as [the gate](crates/gate) works it out: a report only
 the format, a document its examples, a crate the tests of those that use it and clippy for Linux and Windows. The tests
-run on Linux with pictures from lavapipe. Those of `cli` run for any code, because they read the sources. A crate with
-code for one system runs its tests on Windows too, if they need no card. The tests of `kits` and the recipes run when a
-pull request changes them. A changed `Cargo.toml` or `Cargo.lock` runs everything but these.
-The queue leaves out what has passed in the pull request with the same files. If `main` has not moved since, it takes
-seconds, and otherwise it tests what both changes reach.
+run on Linux with pictures from lavapipe. Those of `cli` run for any code, because they read the sources. The tests of
+`kits` and the recipes run when a pull request changes them. A changed `Cargo.toml` or `Cargo.lock` runs everything but
+these. The queue compiles everything, and runs the tests of the crates that were changed themselves. It leaves out what
+has passed in the pull request with the same files. If `main` has not moved since, it takes seconds.
+After the merge, `main` runs all that was reached since it last passed. Two pull requests that only fail together can so
+break it. The issue "The tests on main fail" is open as long as that lasts. Look for it before you search a failure
+that you did not cause, and repair it before other work.
 [Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, all
-kits and recipes, a game from every start, and what needs no card on a Mac and on Windows. So a mistake can reach `main`
-and show later. Then repair it in a new pull request, before other work. No Mac there draws, so look at pictures on a
-real one when you change `gpu` or `render`.
+kits and recipes, a game from every start, and what needs no card on a Mac and on Windows. No pull request runs a test
+on these two, only clippy for Windows. So a mistake can reach `main` and show later. Then repair it in a new pull
+request, before other work. No Mac there draws, so look at pictures on a real one when you change `gpu` or `render`.
 
 [The gate](crates/gate) checks the same on this computer, for when GitHub cannot. Use it only then:
 

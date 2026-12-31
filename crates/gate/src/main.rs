@@ -12,8 +12,9 @@ const HELP: &str = "agentengine-gate check [--full]
   Before a merge: check the last commit of this branch together with `main`, as far as its files reach.
   --full checks all of `main` and remembers that it passed. One for several merges is enough.
 
-agentengine-gate jobs BEFORE [--main | --tested COMMIT]
+agentengine-gate jobs BEFORE [--queue | --main] [--tested COMMIT]
   For GitHub: what the files since the commit BEFORE reach, as the outputs of a step.
+  --queue leaves the tests of packages that only use a changed one to --main, which runs after the merge.
   --tested leaves out what the pull request has run with the same files, when it passed as COMMIT.
 
 agentengine-gate [--list] [-p PACKAGE]...
@@ -57,13 +58,20 @@ fn gate() -> Result<i32> {
             Some("jobs") => {
                 let before = words.next().and_then(|word| word.into_string().ok());
                 let before = before.ok_or_else(|| Fault::new("missing commit").fix("try `jobs HEAD^1`"))?;
-                let (word, tested) = (words.next(), words.next().and_then(|word| word.into_string().ok()));
-                return match word.as_ref().map(|word| word.to_string_lossy()).as_deref() {
-                    None => check::jobs(&before, false, None),
-                    Some("--main") => check::jobs(&before, true, None),
-                    Some("--tested") if tested.is_some() => check::jobs(&before, false, tested.as_deref()),
-                    Some(word) => Err(Fault::new(format!("`jobs` cannot use `{word}`")).fix("see `--help`")),
-                };
+                let (mut when, mut tested) = (plan::When::Branch, None);
+                while let Some(word) = words.next() {
+                    match word.to_string_lossy().as_ref() {
+                        "--queue" => when = plan::When::Queue,
+                        "--main" => when = plan::When::Main,
+                        "--tested" => {
+                            let commit = words.next().and_then(|word| word.into_string().ok());
+                            let commit = commit.filter(|commit| !commit.is_empty());
+                            tested = Some(commit.ok_or_else(|| Fault::new("missing commit").fix("see `--help`"))?);
+                        }
+                        word => return Err(Fault::new(format!("`jobs` cannot use `{word}`")).fix("see `--help`")),
+                    }
+                }
+                return check::jobs(&before, when, tested.as_deref());
             }
             Some("check") => {
                 return match words.next().as_ref().map(|word| word.to_string_lossy()) {
