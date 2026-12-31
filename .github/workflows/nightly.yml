@@ -36,6 +36,8 @@ jobs:
           # tests run on `main`, because builds beside them make them too slow.
           - part: cli
             tests: -p agentengine-cli --test all -- --ignored --test-threads=1
+          # Rooms over the network, voice and mods.
+          - part: features
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -49,7 +51,10 @@ jobs:
       - run: rustup toolchain install
       # The tests build new games without the network.
       - run: cargo fetch --locked
-      - run: cargo test ${{ matrix.tests }}
+      - if: matrix.part != 'features'
+        run: cargo test ${{ matrix.tests }}
+      - if: matrix.part == 'features'
+        run: tools/check-features.sh
       - if: matrix.part == 'cli'
         run: cargo test -p agentengine-cli --test all -- restart_checks_the_old_commands
 

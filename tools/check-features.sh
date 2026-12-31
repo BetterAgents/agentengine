@@ -4,6 +4,9 @@
 set -euo pipefail
 game="-p agentengine-game --lib"
 all=mods,voice,p2p
+tests="mods:: net:: sound:: speak:: voice::"
+# These seven take four times as long as all others together, so they wait for the night like `at_night!`.
+[ "${AGENTENGINE_TESTS:-}" = all ] || tests="$tests --skip mods::runner::tests::extreme::"
 failed=0
 # Alone too, because each one can hide that another lacks something.
 for features in p2p $all; do
@@ -14,6 +17,6 @@ done
 if [ "${1:-}" = --no-run ]; then
   cargo test $game --features $all --no-run || failed=1
 else
-  cargo test $game --features $all --no-fail-fast -- mods:: net:: sound:: speak:: voice:: || failed=1
+  cargo test $game --features $all --no-fail-fast -- $tests || failed=1
 fi
 exit $failed
