@@ -1,9 +1,10 @@
 //! What belongs to the player and to no saved game: how loud, how large, which keys, and what a game keeps for them.
-use crate::Smoothing;
+use crate::saves::{Pen, Written};
+use crate::{Smoothing, disk};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Reader, Reflect, Value, serde_json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -164,6 +165,8 @@ pub(crate) struct Player {
     pub known: bool,
     changed: bool,
     tried: Option<Instant>,
+    /// Writes beside the game, for a disk can take longer than a picture.
+    pen: Pen,
     /// What was wrong with the file.
     pub faults: Vec<Fault>,
 }
@@ -171,26 +174,40 @@ pub(crate) struct Player {
 impl Player {
     pub fn open(file: PathBuf) -> Self {
         let mut player = Self::default();
-        match std::fs::read(&file) {
-            Ok(bytes) => {
-                player.known = true;
-                match Self::read(&bytes) {
-                    Ok(profile) => player.profile = profile,
-                    Err(fault) => {
-                        // Whatever can still be saved from it is worth more than an empty profile.
-                        let beside = file.with_extension("damaged.json");
-                        let kept = std::fs::rename(&file, &beside).is_ok();
-                        let fix = if kept { format!("it lies in {} now", beside.display()) } else { String::new() };
-                        let cause = format!("the settings of the player cannot be read: {}", fault.cause);
-                        player.faults.push(Fault::new(cause).at(file.display().to_string(), 0).fix(fix));
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => player.faults.push(Fault::from(e).at(file.display().to_string(), 0)),
+        let read = match std::fs::read(&file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            read => Some(read.map_err(Fault::from).and_then(|bytes| Self::read(&bytes))),
+        };
+        player.known = read.is_some();
+        match read {
+            None => {}
+            Some(Ok(profile)) => player.profile = profile,
+            Some(Err(fault)) => player.recover(&file, &fault),
         }
         player.file = Some(file);
         player
+    }
+    /// Go on with the file from before a damaged one.
+    fn recover(&mut self, file: &Path, fault: &Fault) {
+        // Whatever can still be saved from it is worth more than an empty profile.
+        let beside = file.with_extension("damaged.json");
+        let kept = disk::keep_as(file, &beside).is_ok();
+        let mut fix = if kept { format!("it lies in {} now", beside.display()) } else { String::new() };
+        let older = std::fs::read(disk::before(file)).ok();
+        let older = older.and_then(|bytes| Some((Self::read(&bytes).ok()?, bytes)));
+        // At once, so that the next start is as good, whatever becomes of this one.
+        if kept {
+            let _ = match &older {
+                Some((_, bytes)) => disk::replace_json(file, bytes),
+                None => std::fs::remove_file(file),
+            };
+        }
+        if let Some((profile, _)) = older {
+            fix += if kept { ", and those from before are used" } else { "those from before are used" };
+            self.profile = profile;
+        }
+        let cause = format!("the settings of the player cannot be read: {}", fault.cause);
+        self.faults.push(Fault::new(cause).at(file.display().to_string(), 0).fix(fix));
     }
     fn read(bytes: &[u8]) -> Result<Profile> {
         let value: Value = serde_json::from_slice(bytes).map_err(|e| Fault::new(e.to_string()))?;
@@ -226,25 +243,32 @@ impl Player {
         }
     }
 
-    /// Bring what has changed into the file, if the last time is long enough ago.
+    /// Bring what has changed into the file, if the last time is long enough ago. It is written beside the game, and the
+    /// next call tells what has become of it.
     pub fn write(&mut self) -> Result<()> {
-        if !self.changed || self.tried.is_some_and(|tried| tried.elapsed() < PAUSE) {
-            return Ok(());
+        let failed = self.pen.take(false).into_iter().find_map(|done| done.stamp.err());
+        self.changed |= failed.is_some();
+        // While the disk is busy, all that changes waits for one more file.
+        let rests = self.pen.waiting > 0 || self.tried.is_some_and(|tried| tried.elapsed() < PAUSE);
+        if self.changed && !rests {
+            self.tried = Some(Instant::now());
+            self.write_now()?;
         }
-        self.tried = Some(Instant::now());
-        self.write_now()
+        failed.map_or(Ok(()), Err)
     }
     fn write_now(&mut self) -> Result<()> {
-        let Some(file) = self.file.as_ref().filter(|_| self.changed) else { return Ok(()) };
-        let text = serde_json::to_string_pretty(&self.profile.to_save()).map_err(|e| Fault::new(e.to_string()))?;
-        if let Some(folder) = file.parent() {
-            std::fs::create_dir_all(folder)?;
-        }
-        // A crash while writing leaves the old one.
-        let new = file.with_extension("tmp");
-        std::fs::write(&new, text)
-            .and_then(|()| std::fs::rename(&new, file))
-            .map_err(|e| Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions"))?;
+        let Some(file) = self.file.clone().filter(|_| self.changed) else { return Ok(()) };
+        let profile = self.profile.clone();
+        self.pen.write(String::new(), false, move || {
+            let text = serde_json::to_string_pretty(&profile.to_save()).map_err(|e| Fault::new(e.to_string()))?;
+            if let Some(folder) = file.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            disk::replace_and_keep(&file, text.as_bytes(), None).map_err(|e| {
+                Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions")
+            })?;
+            Ok(Written::default())
+        })?;
         self.changed = false;
         Ok(())
     }
@@ -255,8 +279,11 @@ impl Player {
         copy
     }
 }
+/// The pen goes after this, and waits until everything is written.
 impl Drop for Player {
     fn drop(&mut self) {
+        // One that has failed is tried once more.
+        self.changed |= self.pen.take(true).iter().any(|done| done.stamp.is_err());
         if let Err(fault) = self.write_now() {
             eprintln!("{fault}");
         }
@@ -294,17 +321,76 @@ mod tests {
         // The second change comes too early, and is written at the end.
         player.keep(&Kept::from_json(&json!({"levels": 2})).unwrap());
         player.write().unwrap();
+        assert!(player.pen.take(true).iter().all(|done| done.stamp.is_ok()));
         assert_eq!(Player::open(file.clone()).profile.kept, BTreeMap::new());
         drop(player);
         let player = Player::open(file.clone());
         assert_eq!((player.profile.preferences.music, player.kept().read("levels").unwrap()), (0.25, Some(2)));
         assert_eq!(player.profile.preferences.volume, 1.);
 
-        std::fs::write(&file, "{\"preferences\": {\"music\"").unwrap();
+        drop(player);
+
+        // The one before it is still good.
+        let damage = || std::fs::write(&file, "{\"preferences\": {\"music\"").unwrap();
+        damage();
         let player = Player::open(file.clone());
         assert!(player.faults[0].cause.contains("cannot be read"), "{}", player.faults[0]);
-        assert_eq!(player.profile, Profile::default());
-        assert!(!file.exists() && folder.join("player.profile.damaged.json").exists());
+        assert!(player.faults[0].fix.contains("from before"), "{}", player.faults[0]);
+        assert_eq!((player.profile.preferences.music, player.kept().is_empty()), (0.25, true));
+        let aside = std::fs::read_to_string(folder.join("player.profile.damaged.json")).unwrap();
+        assert!(aside.ends_with("{\"music\""), "{aside}");
+        // If the program ends before it writes anything, the next one finds the same.
+        std::mem::forget(player);
+        let player = Player::open(file.clone());
+        assert!(player.faults.is_empty() && disk::before(&file).exists());
+        assert_eq!(player.profile.preferences.music, 0.25);
+
+        // JSON of something else is no profile either.
+        std::fs::write(&file, "{\"preferences\": 3}").unwrap();
+        assert_eq!(Player::open(file.clone()).profile.preferences.music, 0.25);
+        // A file that cannot be read at all is not one that is not there.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let player = Player::open(file.clone());
+        assert_eq!((player.profile.preferences.music, player.faults.len()), (0.25, 1));
+        assert!(disk::before(&file).exists());
+        std::fs::remove_dir(&file).unwrap();
+
+        std::fs::remove_file(disk::before(&file)).unwrap();
+        damage();
+        assert_eq!(Player::open(file.clone()).profile, Profile::default());
+        assert!(!file.exists());
+        // Whoever deletes the file is new.
+        drop(Player::open(file));
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_last_of_many_quick_changes_is_in_the_file() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join(FILE);
+        let mut player = Player::open(file.clone());
+        for n in 1..=200 {
+            player.change(|profile| profile.kept = BTreeMap::from([("n".into(), json!(n))]));
+            // As if each of them came a second after the other, to a slow disk.
+            player.tried = None;
+            player.write().unwrap();
+        }
+        drop(player);
+        assert_eq!(Player::open(file.clone()).kept().read("n").unwrap(), Some(200));
+
+        // What could not be written is told, and is tried again.
+        let way = file.with_extension("tmp");
+        std::fs::create_dir(&way).unwrap();
+        let mut player = Player::open(file.clone());
+        player.change(|profile| profile.preferences.volume = 0.5);
+        player.write().unwrap();
+        while player.pen.waiting > 0 && player.write().is_ok() {
+            std::thread::yield_now();
+        }
+        assert!(player.changed);
+        std::fs::remove_dir(way).unwrap();
+        drop(player);
+        assert_eq!(Player::open(file).profile.preferences.volume, 0.5);
     }
 }
