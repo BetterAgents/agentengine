@@ -55,6 +55,9 @@ impl Reflect for Group<'_> {
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.parts.iter().for_each(|part| visit(*part));
     }
+    fn is_transient(&self, key: &str) -> bool {
+        self.parts.iter().any(|part| part.key == key && !part.saved)
+    }
     fn set_at(&mut self, _: &[&str], _: &Value, reader: &mut Reader) {
         reader.problem("this is only a view", "");
     }

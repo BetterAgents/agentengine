@@ -59,7 +59,7 @@ fn a_short_text_makes_no_large_map() {
     // 4 GB, and what would lie behind the last cell that a number can name.
     let rows = vec!["1000000*1"; 1024];
     let fault = read::<Cells>(&json!({ "rows": rows }), Reader::strict()).unwrap_err();
-    assert!(fault.contains("this takes 3922 MB, and there is room for 512 MB"), "{fault}");
+    assert!(fault.contains("this takes 4899 MB, and there is room for 512 MB"), "{fault}");
     for value in [
         json!({ "rows": [vec!["1000000*."; 2200].join(" ")] }),
         json!({ "at": [i32::MAX, 0], "rows": ["1 1"] }),
@@ -71,8 +71,9 @@ fn a_short_text_makes_no_large_map() {
     // What a game holds has room.
     let (large, made) =
         read::<Cells>(&json!({ "at": [-3, -3], "rows": vec!["1000*7"; 200] }), Reader::strict()).unwrap();
-    // 33 by 8 chunks, each with 4 bytes a cell and 16 more.
-    assert_eq!((large.count(), made), (200_000, 33 * 8 * (4 * 1024 + 16)));
+    // 33 by 8 chunks, each with 4 bytes a cell and 16 more, and one for each cell that somebody goes through. A run has 8
+    // bytes and its text.
+    assert_eq!((large.count(), made), (200_000, 33 * 8 * (5 * 1024 + 16) + 200 * (8 + 6)));
     assert_eq!(read::<Cells>(&large.to_save(), Reader::tolerant()).unwrap().0, large);
 }
 
@@ -94,12 +95,17 @@ fn a_mod_makes_no_large_map() {
         Err(fault) => vec![fault],
     };
     let refused = faults("'1'", &wide, 32 << 20);
-    assert!(refused.iter().any(|f| f.cause.contains("this takes 123 MB, and there is room for 32 MB")), "{refused:?}");
+    assert!(refused.iter().any(|f| f.cause.contains("this takes 154 MB, and there is room for 32 MB")), "{refused:?}");
     assert!(refused.iter().all(|f| f.file == "mods/wide/scenes/main.toml" && f.line == 2), "{refused:?}");
+    // The game itself has much room, but a long name comes again with each run.
+    let long = scene(&format!("'4*1 4*{}'", "a".repeat(65)));
+    let refused = Scenes::from_texts([("scenes/main.toml", long)]).check(&types());
+    assert!(refused.iter().any(|f| f.cause.contains("`aaaaaaaaaaaaaaaaaaaa..` is too long")), "{refused:?}");
+    assert!(refused.iter().all(|f| f.file == "scenes/main.toml" && f.line == 2), "{refused:?}");
     // Several share the room, and what is of the game itself takes nothing from it.
     let half = scene("'100000*1'") + "\n" + &scene("'100000*1'").replace("ground]", "hill]");
     let both = modded("'1'", half, 20 << 20).unwrap().check(&types());
-    assert!(both.iter().any(|f| f.cause.contains("this takes 13 MB")), "{both:?}");
+    assert!(both.iter().any(|f| f.cause.contains("this takes 16 MB")), "{both:?}");
     let same = faults("'100000*1'", "'100000*2'", 1 << 20);
     assert!(same.is_empty(), "{same:?}");
     let mut world = World::with_types(types());

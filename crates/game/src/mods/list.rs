@@ -2,6 +2,7 @@
 //! chosen here.
 use super::manifest::Selection;
 use super::{Choosing, Layers, is_surface, package, tables};
+use crate::any::GameKind;
 use crate::crash::guard;
 use crate::library::Library;
 use crate::session::Session;
@@ -42,7 +43,7 @@ pub(super) fn list<G: Game>(folder: &Path, home: Option<&Path>) -> Result<Value>
         let mut known = BTreeSet::new();
         notes.retain(|note| known.insert(note.to_string()));
     }
-    let mut all = Choosing::new(folder, home, G::NAME, settings.mods, Selection::default()).list();
+    let mut all = Choosing::new(folder, home, GameKind::of::<G>(), settings.mods, Selection::default()).list();
     // The order in which they apply: one that another needs comes before that.
     all.sort_by_key(|one| order.iter().position(|name| one.on && *name == one.name).unwrap_or(order.len()));
     let mods = all.into_iter().map(|one| {
@@ -54,6 +55,17 @@ pub(super) fn list<G: Game>(folder: &Path, home: Option<&Path>) -> Result<Value>
         }
         if !one.fault.is_empty() {
             entry["fault"] = one.fault.into();
+            // The files of all are in, so it can only be the code.
+            if one.on && layers.is_some() {
+                entry["code"] = "does not run until that is repaired, and its files work without it".into();
+            }
+        } else if one.manifest.as_ref().is_some_and(|own| own.code.is_some()) {
+            entry["code"] = match (settings.mods.code, one.allowed) {
+                (false, _) => "does not run, because this game runs no code of mods",
+                (_, true) if one.on => "runs, because the player has allowed it. Nobody has looked here what it does",
+                _ => "waits until the player allows it in the game. Nobody has looked here what it does",
+            }
+            .into();
         }
         if let Some((base, layers)) = layers.filter(|_| one.on) {
             let added = layers.added(&one.name, &base.library);

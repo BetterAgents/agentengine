@@ -308,7 +308,7 @@ fn recordings_and_scripts_are_tests() {
     // One without a picture leaves the graphics card closed. What it was told is only seen when it fails.
     for (picture, late) in [("", "late_card = true"), ("; shot", "late_card = false")] {
         game.write("tests/told.play", &format!("call where; expect clicks == 9{picture}\n"));
-        says(&game.bad(1, &["test", "told"]), &["FAILED tests/told.play", late]);
+        says(&game.bad(1, &["test", "told"]), &["FAILED tests/told.play", "aside = true", late]);
     }
     std::fs::remove_file(game.root.join("tests/told.play")).unwrap();
 

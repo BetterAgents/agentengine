@@ -258,6 +258,10 @@ impl Reflect for Map {
     }
 
     fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
+        if reader.is_finite() {
+            reader.problem("only a save has a whole map", "change what is in its world");
+            return None;
+        }
         let result = agentengine_reflect::parse::<Saved>(value).and_then(|saved| Self::restore(saved, reader));
         match result {
             Ok(map) => Some(map),

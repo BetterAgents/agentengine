@@ -89,17 +89,36 @@ pub(super) fn settings<G: Multiplayer>(_base: &Base) -> Settings {
     plain
 }
 
-/// Its mods in the order in which they apply.
+/// Its mods with files in the order in which they apply. One with code alone does nothing in a room.
 pub(super) fn mods(_base: &Base) -> Vec<Shared> {
     #[cfg(feature = "mods")]
-    let all = _base.file_mods().into_iter().map(|id| Shared {
+    let all = _base.layers.iter().flat_map(|layers| layers.of_files()).map(|id| Shared {
         digest: blake3::Hash::from_hex(&id.digest).expect("a digest made here").into(),
-        name: id.name,
-        version: id.version,
+        name: id.name.clone(),
+        version: id.version.clone(),
     });
     #[cfg(not(feature = "mods"))]
     let all = std::iter::empty();
     all.collect()
+}
+
+/// What a player reads whose mods have code, because none of it runs in a room.
+pub(super) fn resting(_base: &Base) -> Option<Fault> {
+    #[cfg(feature = "mods")]
+    return _base.layers.as_ref()?.without_code();
+    #[cfg(not(feature = "mods"))]
+    None
+}
+
+/// Tell it once, in the log and to whoever plays.
+pub(super) fn tell<G: Multiplayer>(session: &mut crate::session::Session<G>, fault: Option<Fault>) {
+    if let Some(fault) = fault {
+        session.fault(&fault);
+        #[cfg(feature = "mods")]
+        {
+            session.without_mods = Some(fault);
+        }
+    }
 }
 
 /// What a guest can show. Only the first state says whether the host plays with mods.
@@ -110,7 +129,7 @@ pub(super) struct Own {
     pub folder: PathBuf,
 }
 impl Own {
-    /// The base for a host with these mods, and a word if the own ones stay outside.
+    /// The base for a host with these mods, and a word if the own ones or their code stay outside.
     pub fn pick(&self, host: &[Shared]) -> Result<(&Base, Option<Fault>)> {
         if host.is_empty() {
             let outside = self.modded.is_some().then(|| {
@@ -121,7 +140,8 @@ impl Own {
         }
         let modded = self.modded.as_ref().map(Result::as_ref).transpose().map_err(Clone::clone)?;
         same_mods::compare(host, &modded.map_or_else(Vec::new, mods), &self.folder)?;
-        Ok((modded.unwrap_or(&self.plain), None))
+        let base = modded.unwrap_or(&self.plain);
+        Ok((base, resting(base)))
     }
 }
 

@@ -161,9 +161,12 @@ impl Way<'_> {
         }
     }
     fn try_to_go(&mut self, motion: Vector, without: Option<RigidBodyHandle>) -> Option<Stop> {
-        if motion.length_squared() < 1e-12 * self.unit * self.unit {
+        // Numbers as large as they can be make one that is none.
+        if !motion.is_finite() || motion.length_squared() < 1e-12 * self.unit * self.unit {
             return None;
         }
+        // No thing is looked for farther away than this in one step.
+        let motion = motion.clamp_length_max(1e4 * self.unit);
         let mut open = Vec::new();
         loop {
             let fits = |handle: ColliderHandle, solid: &Solid| {

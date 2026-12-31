@@ -81,8 +81,10 @@ pub(crate) fn autofocus(lens: &Camera, sky: Option<bool>) -> Option<agentengine_
 }
 
 fn at(lens: &Camera, distance: f32) -> agentengine_render::Focus {
-    let opening = lens.millimetres() / 1000. / lens.aperture.max(0.01);
-    agentengine_render::Focus { distance, opening, part: 1. }
+    // The widest that the renderer takes.
+    #[expect(clippy::manual_clamp, reason = "`clamp` lets through a number that is none")]
+    let opening = (lens.millimetres() / 1000. / lens.aperture.max(0.01)).max(0.).min(10.);
+    agentengine_render::Focus { distance: distance.max(1e-4), opening, part: 1. }
 }
 
 /// The lens of this eye for the renderer, if it blurs anything. It depends on this state alone, so a cut to somebody

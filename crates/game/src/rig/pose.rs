@@ -107,6 +107,10 @@ impl Blend {
         let t = (f64::from(self.past) / all).min(1.);
         let (far, fast) = ((2. * t - 3.) * t * t + 1., ((t - 2.) * t + 1.) * t * all);
         let left = |rest: f64, speed: f64| {
+            // From a place that is too far away for a number there is no way.
+            if !rest.is_finite() || !speed.is_finite() {
+                return 0.;
+            }
             // It never goes back farther than it has come.
             let most = 3. * rest.abs() / all;
             rest * far + speed.clamp(-most, most) * fast
@@ -142,4 +146,17 @@ pub fn spring3(at: &mut Vec3, speed: &mut Vec3, goal: Vec3, [flat, up]: [f64; 2]
 pub fn smooth(t: f64) -> f64 {
     let t = t.clamp(0., 1.);
     t * t * (3. - 2. * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_somewhere_beyond_all_numbers_it_is_there_at_once() {
+        let to = Pose { arm: 4., lens: 60., ..Pose::default() };
+        let rest = Pose { arm: f32::INFINITY, side: f32::NAN, ..Pose::default() };
+        let blend = Blend { rest, speed: rest, past: 0.1, all: 0.5, through: false };
+        assert_eq!(blend.on(to), to);
+    }
 }

@@ -16,7 +16,7 @@ mod terrain;
 mod tile;
 pub use bank::{Bank, LandSample, Waterline};
 pub use decal::{Decal, MOST_PLAYED, Mark, NAMES as DECALS, Paints, Played, play, pose, sweep};
-pub use field::{Field, MOST, PIECE, Placed, Spot};
+pub use field::{Field, MOST, PIECE, Placed, Spot, cells};
 pub use grounds::{
     Around, Cover, Ground, Grounds, Grown, MOST_PREFABS, OnGround, Planted, Prepared, Standing, Store, blocks, plant,
     stand,

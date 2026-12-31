@@ -429,6 +429,10 @@ impl<'a> Tagged<'a> {
     pub fn border(&self, (cy, cx): ChunkPlace) -> Vec<[[i32; 2]; 2]> {
         const COUNT: usize = SIDE as usize;
         let own: [u32; COUNT] = std::array::from_fn(|row| self.row((cy, cx), row));
+        // Also one beside the last chunk of all, whose cells have no numbers.
+        if own == [0; COUNT] {
+            return Vec::new();
+        }
         let (above, below) = (self.row((cy + 1, cx), 0), self.row((cy - 1, cx), COUNT - 1));
         let column = |chunk: i32, bit: usize| {
             (0..COUNT).fold(0_u32, |bits, row| bits | (self.row((cy, chunk), row) >> bit & 1) << row)
@@ -602,7 +606,9 @@ mod tests {
             assert_eq!(tiles.at(x, y), tiles.chunk(chunk)[within]);
         }
         let tagged = Tagged::new(&map, &art, "solid");
-        assert_eq!(tagged.border(place_of(LAST, LAST).0).len(), 4);
+        let (y, x) = place_of(LAST, LAST).0;
+        assert_eq!(tagged.border((y, x)).len(), 4);
+        assert!([(y, x + 1), (y + 1, x)].into_iter().all(|beside| tagged.border(beside).is_empty()));
     }
     #[test]
     fn tiles_that_do_not_exist() {

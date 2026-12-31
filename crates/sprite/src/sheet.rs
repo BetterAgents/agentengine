@@ -1,7 +1,7 @@
 //! What is in an image: frames, clips, tiles and their tags, and terrains.
 use crate::file::File;
 use agentengine_core::{Result, Vec2};
-use agentengine_reflect::{Problem, Reader, Reflect, Shape, Shapes, StateHash, Value, closest};
+use agentengine_reflect::{Cost, Problem, Reader, Reflect, Shape, Shapes, StateHash, Value, closest};
 use std::collections::BTreeMap;
 
 /// How an image looks when it is enlarged. When it gets smaller, both are averaged.
@@ -373,6 +373,9 @@ impl Frames {
 }
 
 impl Reflect for Frames {
+    fn more_bytes(&self, cost: Cost) -> usize {
+        self.0.iter().map(|frame| size_of::<Frame>() + frame.more_bytes(cost)).sum()
+    }
     fn to_value(&self) -> Value {
         self.0.iter().map(Reflect::to_value).collect()
     }

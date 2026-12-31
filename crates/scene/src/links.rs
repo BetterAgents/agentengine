@@ -83,7 +83,7 @@ fn search(value: &Value, path: &mut Vec<String>, later: &Later, found: &mut Vec<
 }
 
 /// Every text that looks like an entity, also as a key.
-pub(crate) fn for_each_entity(value: &Value, visit: &mut dyn FnMut(Entity)) {
+pub fn for_each_entity(value: &Value, visit: &mut dyn FnMut(Entity)) {
     match value {
         Value::String(text) => Entity::parse(text).into_iter().for_each(visit),
         Value::Object(map) => {

@@ -329,6 +329,42 @@ fn a_refused_value_changes_nothing() {
     }
 }
 
+#[derive(Clone, Reflect)]
+enum Haul {
+    Heavy {
+        weight: f32,
+        #[reflect(transient)]
+        shine: f32,
+    },
+}
+#[derive(Clone, Default, Reflect)]
+#[reflect(default)]
+struct Ship {
+    crew: Crew,
+    haul: Option<Box<Haul>>,
+    #[reflect(added)]
+    flag: u8,
+    #[reflect(transient)]
+    wake: Vec<f32>,
+}
+
+#[test]
+fn what_a_stranger_reads_has_no_transient_fields() {
+    let haul = Some(Box::new(Haul::Heavy { weight: 2., shine: 3. }));
+    let ship = Ship { crew: Crew { shout: 7., size: 1, ..Default::default() }, haul, flag: 0, wake: vec![1.] };
+    let found = |path: &str| find_within(&ship, path, &mut 1000).unwrap().unwrap();
+    let whole = found("").remove(0).1;
+    // A field that came later has its default, which a save leaves out.
+    assert_eq!((&whole["flag"], &whole["haul"]), (&json!(0), &json!({"heavy": {"weight": 2.}})));
+    assert!(whole.get("wake").is_none() && whole["crew"].get("shout").is_none());
+    assert_eq!(whole["crew"]["size"], 1);
+    assert_eq!(found("flag"), [("flag".to_owned(), json!(0))]);
+    for path in ["wake", "wake/0", "w*", "crew/shout", "*/shout", "*/sh*", "haul/heavy/shine", "haul/*/s*"] {
+        assert!(found(path).is_empty(), "{path}: {:?}", found(path));
+    }
+    assert_eq!(find(&ship, "crew/shout").unwrap()[0].1, 7., "the game itself sees them");
+}
+
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Reflect, Key)]
 enum Version {
@@ -492,6 +528,12 @@ fn a_field_that_came_later_does_not_count_before_it_is_used() {
     let shown = New { picture: Some("a".into()), ..new.clone() };
     let hashes = [&new, &turned, &shown].map(|value| state_hash(value));
     assert!(hashes[0] != hashes[1] && hashes[0] != hashes[2] && hashes[1] != hashes[2]);
+    // A mistake after it changes nothing, also in a list, although a save would not have it.
+    let mut all = vec![new];
+    let before = all.clone();
+    write_value(&mut all, "0", &json!({"turn": 1, "picture": "a", "energy": "much"})).unwrap_err();
+    write_value(&mut all, "", &json!([{"turn": 1, "picture": "a", "color": -1}])).unwrap_err();
+    assert_eq!(all, before);
 }
 
 #[test]
@@ -659,4 +701,76 @@ fn a_field_can_be_written_in_another_way() {
     let text = shapes.text();
     assert!(text.contains("Two are one metre a second.") && text.contains("instead of `speed`"), "{text}");
     assert_eq!(shapes.json_schema(&shape)["$defs"]["Ship"]["properties"]["knots"]["maximum"], 80.0);
+}
+
+/// Somebody else can write many mistakes, long names and long texts.
+#[test]
+fn a_reader_for_strangers_keeps_few_problems() {
+    let many: Map<String, Value> = (0..5000).map(|n| (format!("nam{n}"), json!(1))).collect();
+    let read = |value: &Value, mut reader: Reader| {
+        assert!(Creature::from_value(value, &mut reader).is_none() || !reader.problems().is_empty());
+        reader.take_problems()
+    };
+    assert_eq!(read(&json!(many), Reader::strict()).len(), 5000);
+    let few = read(&json!(many), Reader::strict().finite());
+    assert!(few.len() == 8 && few.iter().all(|problem| problem.fix.contains("name")), "{few:?}");
+    let long = "k".repeat(100_000);
+    let mut reader = Reader::strict().finite();
+    assert!(<BTreeMap<String, Vec<f32>>>::from_value(&json!({ &long: vec!["x"; 5000] }), &mut reader).is_none());
+    assert_eq!(reader.problems().len(), 8);
+    // What comes after the last one that is kept changes none of them.
+    let before = reader.problems().to_vec();
+    Creature::from_value(&json!(3), &mut reader);
+    reader.no_variant("Mood", "clam", &["calm"]);
+    assert_eq!(reader.problems(), before);
+    let mut steps = Steps { heights: vec![1., 2.], label: String::new() };
+    steps.set_at(&["heights", "0"], &json!(3), &mut reader);
+    assert!(reader.problems() == before && steps.heights == [1., 2.], "the check of the whole tells of nothing more");
+    let long = read(&json!({ long: 1 }), Reader::strict().finite());
+    assert!(long[0].fix.is_empty(), "nobody has mistyped it");
+}
+
+#[test]
+fn a_stranger_has_no_transient_fields() {
+    let own = || HealthPoints { now: 5, most: 100, flash: 0., cache: None };
+    for (path, value) in [("flash", json!(1)), ("", json!({ "now": 3, "flash": 1 }))] {
+        let (mut mine, mut theirs) = (own(), own());
+        write_with(&mut mine, path, &value, Reader::strict()).unwrap();
+        assert_eq!(mine.flash, 1.);
+        let fault = write_with(&mut theirs, path, &value, Reader::strict().finite()).unwrap_err();
+        assert!(fault.cause.contains("has no `flash`") && theirs == own(), "{fault}");
+    }
+    let new = |value: Value| HealthPoints::from_value(&value, &mut Reader::strict().finite());
+    assert!(new(json!({ "now": 3 })).is_some());
+    let mut reader = Reader::strict().finite();
+    <Vec<HealthPoints>>::from_value(&json!([{ "now": 3, "flash": 1 }]), &mut reader);
+    assert_eq!(reader.problems().len(), 1);
+}
+
+#[test]
+fn a_long_text_weighs_more_than_one_part() {
+    #[derive(Reflect)]
+    struct Label(String);
+    #[derive(Reflect)]
+    enum Said {
+        Word(String),
+    }
+    let weight = |item: &dyn Reflect| {
+        let mut left = 100_000;
+        assert!(weigh(item, "", Cost::Copy, &mut left));
+        100_000 - left
+    };
+    let text = "x".repeat(6400);
+    assert_eq!((weight(&String::new()), weight(&text)), (1, 101));
+    assert_eq!(
+        (weight(&Some(text.clone())), weight(&Box::new(text.clone())), weight(&Label(text.clone()))),
+        (101, 101, 101)
+    );
+    assert_eq!(weight(&Said::Word(text.clone())), 102);
+    assert_eq!(weight(&BTreeMap::from([(text.clone(), 1_u32)])), 102);
+    assert!(weight(&BTreeSet::from([text.clone()])) > 100);
+    assert!(weight(&json!([{ "deep": text }])) > 100 && weight(&json!(vec![0; 6400])) > 100);
+    // A read takes the same before anything is copied.
+    assert!(find_within(&Label(text.clone()), "", &mut 100).unwrap().is_none());
+    assert_eq!(find_within(&Label(text), "", &mut 102).unwrap().unwrap().len(), 1);
 }

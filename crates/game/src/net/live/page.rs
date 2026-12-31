@@ -245,7 +245,11 @@ impl<G: Multiplayer> Driver<G> {
     fn step(&mut self, host: &mut Host<G>) -> Result {
         match &mut self.mode {
             Mode::Menu => host.session.controls.end_tick(),
-            Mode::Solo => host.step(),
+            Mode::Solo => {
+                #[cfg(feature = "mods")]
+                host.session.state.mods_watch();
+                host.step();
+            }
             Mode::Joining(joining) => {
                 host.session.controls.end_tick();
                 if let Some(room) = joining.poll()? {

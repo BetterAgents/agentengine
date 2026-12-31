@@ -1,8 +1,10 @@
 //! `{"do": "check"}`: play the game with a mod, and tell what goes wrong that goes well without it. It can say that it
-//! does not know, and why. It never calls a mod good of which it has not seen that.
+//! does not know, and why. It never calls a mod good of which it has not seen that. So no mod with code is, because the
+//! code does not run here.
 use super::choose::{Choosing, Listed};
 use super::list::{ADDS, REPLACES, SAME, told};
 use super::manifest::{Choice, Selection};
+use crate::any::GameKind;
 use crate::base::Base;
 use crate::crash::guard;
 use crate::files::Files;
@@ -76,7 +78,7 @@ impl Heard {
 pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
     let name = asked["name"].as_str().unwrap_or_default();
     let settings = Settings::of::<G>();
-    let all = Choosing::new(folder, None, G::NAME, settings.mods, Selection::default()).list();
+    let all = Choosing::new(folder, None, GameKind::of::<G>(), settings.mods, Selection::default()).list();
     let on = with_all_it_needs(&all, name)?;
     let (scene, ticks) = (asked["scene"].as_str(), asked["ticks"].as_u64().unwrap_or(0));
     if ticks == 0 {
@@ -133,6 +135,16 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
         let cause = format!("the game has ended by itself in tick {end} of {ticks}, and nobody saw what comes later");
         unsure.push(Fault::new(cause).fix(format!("if it should end there, play only so long: `--ticks {end}`")));
     }
+    let has_code = |name: &str| {
+        all.iter().any(|one| one.name == name && one.manifest.as_ref().is_some_and(|manifest| manifest.code.is_some()))
+    };
+    for name in on.iter().filter(|name| has_code(name)) {
+        let cause = format!("`{name}` has code. `check` plays only with its files, so nobody saw what its code does");
+        unsure.push(Fault::new(cause).fix(format!(
+            "play with it and read the log: `cargo run -- --with-mods {name} --headless --ticks 600`. `check` says this \
+             of each mod with code"
+        )));
+    }
     let base = session.base();
     let (mut files, mut added) = (Vec::new(), BTreeMap::new());
     if let Some(layers) = &base.layers {
@@ -144,7 +156,9 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
             heard.add(0, true, full.to_string().replacen("warning: ", "", 1));
         }
     }
-    if files.iter().all(|(_, how)| *how == SAME) {
+    if files.is_empty() && has_code(name) {
+        // It has only code, and that stands there already.
+    } else if files.iter().all(|(_, how)| *how == SAME) {
         unsure.push(Fault::new("it changes nothing in the game").fix(format!(
             "give a file in mods/{name} the path that it has below assets in the game, and write into it what is to be \
              different"

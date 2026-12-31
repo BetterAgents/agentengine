@@ -32,7 +32,7 @@ pub fn fit(world: &mut World) {
     }
 }
 
-fn shape_of(mesh: &Mesh, moves: bool) -> Shape {
+pub(crate) fn shape_of(mesh: &Mesh, moves: bool) -> Shape {
     match mesh {
         Mesh::Box { size } | Mesh::RoundedBox { size, .. } => Shape::Box { size: *size },
         Mesh::Ball { radius } => Shape::Ball { radius: *radius },

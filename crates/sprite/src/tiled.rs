@@ -2,9 +2,10 @@
 use crate::cells::MISSING_SET;
 use crate::file::{At, File, beside};
 use crate::sheet::{Clip, Frame, Grid, Sheet};
-use crate::{Art, Form, Tile, TileLayer, Tilemap};
+use crate::{Art, Cells, Form, Tile, TileLayer, Tilemap};
 use agentengine_core::{Color, Fault, Result, Vec2};
-use agentengine_reflect::{Map, Value};
+use agentengine_reflect::{Map, Reader, Value};
+use std::collections::BTreeSet;
 
 /// What is in a map of Tiled. Places count in units of the world from the lower left corner of the map,
 /// or, for one without end, from the corner between its cells 0 and -1.
@@ -73,6 +74,7 @@ pub fn load_tiled(art: &Art, path: &str) -> Result<TiledMap> {
         rows: if endless { 0 } else { height },
         cell,
         per_unit: art.default_pixels_per_unit(),
+        room: Reader::strict(),
     };
     let per_unit = reading.per_unit;
     reading.map.tilemap.tile_size = Vec2::new(cell[0] as f32 / per_unit, cell[1] as f32 / per_unit);
@@ -140,6 +142,7 @@ fn tile_set(at: &At<'_>, path: &str, notes: &mut Vec<String>) -> Result<(String,
         notes.push(format!("{path}: terrains stay as they were drawn; for new ones add them to the sheet of {image}"));
     }
     let tiles = at.get("tiles").map_or(Ok(Vec::new()), |tiles| tiles.items())?;
+    let mut tagged = BTreeSet::new();
     for tile in tiles {
         let id = tile.need("id")?.whole()? as u32;
         let mut tags = Vec::new();
@@ -151,9 +154,8 @@ fn tile_set(at: &At<'_>, path: &str, notes: &mut Vec<String>) -> Result<(String,
             tags.push("solid".into());
         }
         for tag in tags.into_iter().filter(|tag| !tag.is_empty()) {
-            let tiles = &mut sheet.tags.entry(tag).or_default().0;
-            if !tiles.contains(&Frame::Number(id)) {
-                tiles.push(Frame::Number(id));
+            if tagged.insert((tag.clone(), id)) {
+                sheet.tags.entry(tag).or_default().0.push(Frame::Number(id));
             }
         }
         let Some(moving) = tile.get("animation") else { continue };
@@ -178,6 +180,8 @@ struct Reading {
     rows: i32,
     cell: [i32; 2],
     per_unit: f32,
+    /// For the cells of all layers.
+    room: Reader,
 }
 
 impl Reading {
@@ -221,11 +225,18 @@ impl Reading {
             let data = block.need("data")?;
             for (i, id) in numbers(at, &data)?.into_iter().enumerate() {
                 if let Some(tile) = self.tile(id, &data)? {
-                    let (x, row) = (left + i as i32 % width, top + i as i32 / width);
-                    made.cells.set([x, self.rows - 1 - row], tile);
+                    let (x, row) = (left.checked_add(i as i32 % width), top.checked_add(i as i32 / width));
+                    let y = row.and_then(|row| (self.rows - 1).checked_sub(row)).filter(|y| *y < i32::MAX);
+                    let far = || block.fault("this lies too far away", "move the map nearer to its middle");
+                    let cell = [x.filter(|x| *x < i32::MAX).ok_or_else(far)?, y.ok_or_else(far)?];
+                    if !made.cells.has_chunk(cell) && !self.room.make(Cells::CHUNK) {
+                        break;
+                    }
+                    made.cells.set(cell, tile);
                 }
             }
         }
+        self.room.check().map_err(|fault| at.fault(fault.cause, fault.fix))?;
         self.map.tilemap.layers.push(made);
         Ok(())
     }
@@ -250,7 +261,7 @@ impl Reading {
         let text = |key: &str| at.get(key).and_then(|v| v.value.as_str()).unwrap_or_default().to_owned();
         let per_unit = f64::from(self.per_unit);
         let units = |x: f64, y: f64| Vec2::new((x / per_unit) as f32, (y / per_unit) as f32);
-        let bottom = f64::from(self.rows * self.cell[1]);
+        let bottom = f64::from(self.rows) * f64::from(self.cell[1]);
         let corner = units(number("x")?, bottom - number("y")?);
         let size = units(number("width")?, number("height")?);
         let has = |key: &str| at.get(key).is_some_and(|v| v.value != &Value::Bool(false));
@@ -428,6 +439,15 @@ mod tests {
         let chunk = json!({ "chunks": [{ "x": -16, "y": 0, "width": 2, "height": 1, "data": [1, 2] }] });
         let map = load_tiled(&art(layer(chunk)), "maps/a.tmj").unwrap();
         assert_eq!(map.tilemap.get(0, [-15, -1]), Some(Tile::new(1)));
+
+        for (x, y, fits) in [(1_000_000, -i32::MAX, true), (i32::MAX, 0, false)] {
+            let near = json!({ "x": 0, "y": 0, "width": 1, "height": 1, "data": [1] });
+            let far = json!({ "x": x, "y": y, "width": 2, "height": 1, "data": [1, 2] });
+            match load_tiled(&art(layer(json!({ "chunks": [near, far] }))), "maps/a.tmj") {
+                Ok(map) => assert!(fits && map.tilemap.layers[0].cells.count() == 3),
+                Err(fault) => assert!(!fits && fault.cause.contains("too far away") && fault.line > 1, "{fault}"),
+            }
+        }
 
         let packed = json!({ "encoding": "base64", "compression": "zlib", "data": "eJw=" });
         let fault = load_tiled(&art(layer(packed)), "maps/a.tmj").unwrap_err();

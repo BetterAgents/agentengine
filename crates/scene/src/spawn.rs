@@ -5,9 +5,10 @@ use crate::layers::is_copy_of;
 use crate::links::{Link, Target, replace_entities};
 use crate::{Scenes, one};
 use agentengine_core::{Fault, Result, Vec2, Vec3};
-use agentengine_reflect::{Component, Reader, Reflect, Value};
-use agentengine_world::{Entity, Transform, Transform2, World};
+use agentengine_reflect::{Component, Cost, Reader, Reflect, Value, weigh};
+use agentengine_world::{Entity, Transform, Transform2, Types, World};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 /// Where an entity comes from. `load` and `spawn` give it to everything they make. With it a
 /// changed file finds its entities again, also in a world that was saved.
@@ -103,6 +104,45 @@ impl Scenes {
         });
         let renamed = renamed.collect();
         Ok(Loaded { scene, entities, renamed })
+    }
+
+    /// Whether a prefab stands in a flat world, by its own transform. `None` if it has no place, or if there is none of
+    /// this name.
+    pub fn is_flat(&self, types: &Types, prefab: &str) -> Option<bool> {
+        self.template(types, &Kind::Prefab.path(prefab)).ok()?.pieces.first()?.is_flat()
+    }
+
+    /// How many entities [`spawn`](Self::spawn) makes of a prefab. `None` if there is none of this name, or if it has a
+    /// mistake. Their components take from `left` what they [`weigh`].
+    pub fn entities_of(&self, types: &Types, prefab: &str, left: &mut usize) -> Option<usize> {
+        let template = self.template(types, &Kind::Prefab.path(prefab)).ok()?;
+        for component in template.pieces.iter().flat_map(|piece| &piece.components) {
+            if *left > 0 {
+                weigh(component.item(), "", Cost::Copy, left);
+            }
+        }
+        Some(template.pieces.len())
+    }
+
+    /// The names of the entities that the world has to have before [`spawn`](Self::spawn) can make this prefab.
+    pub fn outside(&self, types: &Types, prefab: &str) -> Result<BTreeSet<String>> {
+        let template = self.template(types, &Kind::Prefab.path(prefab))?;
+        let mut names = BTreeSet::new();
+        for piece in &template.pieces {
+            let linked = piece.links.iter().flat_map(|link| &link.targets).map(|(_, target)| target);
+            for target in linked.chain(piece.parent.as_ref().map(|(_, target)| target)) {
+                if let Target::Outside(name) = target {
+                    names.insert(name.clone());
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Whether a layer has written something of this prefab, or of what it uses.
+    pub fn is_of_layers(&self, types: &Types, prefab: &str) -> bool {
+        let own = self.own_template(types, &Kind::Prefab.path(prefab), false);
+        self.stock(types).is_some() && !own.is_some_and(|own| self.is_unchanged(&own))
     }
 
     /// Add one prefab to a world. With an empty name it has none, which is best for bullets and

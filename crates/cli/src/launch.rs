@@ -284,7 +284,7 @@ pub fn aside(context: &Context, built: &Built, args: &[String], script: Option<&
     std::fs::create_dir_all(&own).map_err(|e| Problem::file(&own, &e))?;
     let log = own.join("output.log");
     let mut command = Command::new(&program.path);
-    command.args(args).arg("--root").arg(&own).current_dir(&built.root);
+    command.args(args).arg("--root").arg(&own).current_dir(&built.root).env(agentengine_remote::ASIDE, "1");
     if script.is_some_and(|steps| !step::draw(steps)) {
         // When a picture is wanted all the same, the game opens the card then.
         command.env(agentengine_remote::LATE_CARD, "1");

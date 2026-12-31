@@ -22,6 +22,7 @@ const ASKED: &[&str] =
 /// `{"do": "list"}` tells which mods there are and what they do to the game, for the player whose folder `home` is.
 /// `{"do": "check"}` plays the game with a mod, see `check.rs`.
 /// `{"do": "pack", "folder": .., "file": ..}` makes one file of the mod in that folder, if this game would take it.
+/// None of them runs the code of a mod.
 /// Only this reads the folder of a mod in the program for players. A start of it still finds nothing but packs.
 pub fn run<G: Game>(asked: &str, folder: &Path, home: impl Fn() -> Result<Option<PathBuf>>) -> Result<Value> {
     let asked: Value = serde_json::from_str(asked)
@@ -32,7 +33,9 @@ pub fn run<G: Game>(asked: &str, folder: &Path, home: impl Fn() -> Result<Option
         return Err(fault.fix(closest(what, ASKED.iter().copied())));
     }
     let allowed = Settings::of::<G>().mods;
-    if !allowed.files {
+    // To list or pack one that has only code no files have to be allowed.
+    let fits = if ["list", "pack"].contains(&what) { allowed.any() } else { allowed.files };
+    if !fits {
         return Err(Fault::new("this game takes no files of mods").fix(if cfg!(feature = "packaged") {
             "only whoever makes the game can allow them"
         } else {
@@ -75,27 +78,35 @@ fn made(folder: &Path, file: &Path, game: &str, allowed: Mods, home: Option<Path
     package::has_room(file)?;
     let text = package::read_file(&folder.join("mod.toml"), package::MANIFEST)?;
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
-    taken(&name, &String::from_utf8_lossy(&text), game, allowed)
+    let manifest = taken(&name, &String::from_utf8_lossy(&text), game, allowed)
         .map_err(|fault| Fault { file: "mod.toml".to_owned(), ..fault })?;
     let unread = author::unread(folder, author::stamps(folder)?.iter().map(|(path, _)| path));
-    let files: Vec<_> = ["mod.toml".to_owned()].into_iter().chain(author::names(folder)?).collect();
+    let code = manifest.code.map(|code| code.file);
+    let files = ["mod.toml".to_owned()].into_iter().chain(code.clone()).chain(author::names(folder)?);
+    let files: Vec<_> = files.collect();
+    let unseen = code.map(|file| {
+        Fault::new("nobody has looked at this code, neither whether it runs nor what it does")
+            .at(file, 0)
+            .fix(format!("play with it before you give it away: `--with-mods {name}` runs it in the game of its maker"))
+    });
     let identity = package::pack(folder, file)?;
     Ok(json!({
         "name": identity.name, "version": identity.version, "digest": identity.digest, "file": file,
         "bytes": std::fs::metadata(file)?.len(), "files": files,
         "install": home.map(|home| home.join("mods").display().to_string()),
-        "notes": unread.iter().map(note).collect::<Vec<_>>(),
+        "notes": unread.iter().chain(&unseen).map(note).collect::<Vec<_>>(),
     }))
 }
 
 /// Whether this game would take the mod in the folder `name`, as far as its mod.toml says.
-fn taken(name: &str, text: &str, game: &str, allowed: Mods) -> Result<()> {
+fn taken(name: &str, text: &str, game: &str, allowed: Mods) -> Result<Manifest> {
     let manifest = Manifest::parse(text)?;
     if manifest.name != name {
         let fault = Fault::new(format!("the mod in the folder `{name}` calls itself `{}`", manifest.name));
         return Err(fault.fix("give both the same name"));
     }
-    manifest.accepts(game, allowed.version)
+    manifest.accepts(game, allowed.version)?;
+    Ok(manifest)
 }
 
 /// What gives a thing its color, and the field with the color.

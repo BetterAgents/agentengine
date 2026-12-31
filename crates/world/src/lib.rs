@@ -75,11 +75,18 @@ pub struct World {
     sparse: bool,
     /// Shared with a `Reader`, so that what is written can name them.
     names: Arc<Names>,
-    /// For `box`: every name from `box-2` to below this number is taken. It only saves the search.
-    numbers: BTreeMap<String, u32>,
+    /// For names that were wanted twice. They only save the search.
+    numbers: BTreeMap<String, Numbers>,
     /// `None` only while [`each`](Self::each) has it.
     columns: Vec<Option<Box<dyn AnyColumn>>>,
     by_type: HashMap<TypeId, usize, BuildHasherDefault<Same>>,
+}
+
+/// For `box`: each name from `box-2` to below `next` is taken, except for those that became free.
+#[derive(Clone)]
+struct Numbers {
+    next: u32,
+    free: BTreeSet<u32>,
 }
 
 impl Clone for World {
@@ -301,15 +308,18 @@ impl World {
         }
         let mut unique = wanted.clone();
         if self.names.0.contains_key(&unique) {
-            let mut number = self.numbers.get(&wanted).copied().unwrap_or(2);
-            loop {
-                unique = format!("{wanted}-{number}");
-                number += 1;
-                if !self.names.0.contains_key(&unique) {
-                    break;
-                }
+            let base = wanted.len();
+            let numbers = self.numbers.entry(wanted).or_insert_with(|| Numbers { next: 2, free: BTreeSet::new() });
+            while self.names.0.contains_key(&unique) {
+                let number = numbers.free.pop_first().unwrap_or_else(|| {
+                    numbers.next += 1;
+                    numbers.next - 1
+                });
+                unique.truncate(base);
+                unique += &format!("-{number}");
             }
-            self.numbers.insert(wanted, number);
+        } else if let Some((numbers, number)) = self.numbers_of(&unique) {
+            numbers.free.remove(&number);
         }
         Arc::make_mut(&mut self.names).0.insert(unique.clone(), entity);
         self.slots[entity.index as usize].name = Some(unique.clone());
@@ -319,11 +329,18 @@ impl World {
     fn free_name(&mut self, name: Option<String>) {
         let Some(name) = name else { return };
         Arc::make_mut(&mut self.names).0.remove(&name);
-        if let Some((base, number)) = name.rsplit_once('-') {
-            if let (Some(next), Ok(number)) = (self.numbers.get_mut(base), number.parse::<u32>()) {
-                *next = number.clamp(2, *next);
+        if let Some((numbers, number)) = self.numbers_of(&name).filter(|(all, number)| (2..all.next).contains(number)) {
+            numbers.free.insert(number);
+            if numbers.free.len() as u32 == numbers.next - 2 {
+                name.rsplit_once('-').map(|(base, _)| self.numbers.remove(base));
             }
         }
+    }
+    /// The numbers that `box-3` belongs to, and its own.
+    fn numbers_of(&mut self, name: &str) -> Option<(&mut Numbers, u32)> {
+        let (base, text) = name.rsplit_once('-')?;
+        let number = text.parse().ok().filter(|number: &u32| number.to_string() == text)?;
+        Some((self.numbers.get_mut(base)?, number))
     }
 
     /// Attach to another entity, or to nothing. The transform then counts from the parent, and
@@ -500,4 +517,21 @@ impl World {
         }
         place
     }
+}
+
+#[test]
+fn a_name_that_became_free_starts_no_new_search() {
+    let mut world = World::new();
+    (0..1000).for_each(|_| _ = world.spawn("box"));
+    for _ in 0..5 {
+        world.despawn(world.find("box-2").unwrap());
+        let numbers = &world.numbers["box"];
+        assert!(numbers.next >= 1001 && numbers.free.first() == Some(&2), "the search goes on from {}", numbers.next);
+        let new = [(); 2].map(|()| world.spawn("box"));
+        assert_eq!(new.map(|one| world.label(one))[0], "box-2");
+        world.despawn(new[1]);
+    }
+    let all: Vec<Entity> = world.entities().collect();
+    all.into_iter().for_each(|one| _ = world.despawn(one));
+    assert!(world.numbers.is_empty(), "nothing is left of a name that nobody has");
 }

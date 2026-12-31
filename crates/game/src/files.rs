@@ -22,6 +22,9 @@ pub struct Files {
     /// A rejected addition may need a stock file that has not been created yet.
     #[cfg(all(feature = "mods", not(feature = "packaged")))]
     pub(crate) retry: Option<crate::mods::Watch>,
+    /// The code of a mod is another one.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) code_changed: bool,
     looked: Instant,
     /// The end of the last look or tick.
     seen: Instant,
@@ -132,6 +135,8 @@ impl Files {
             mods: None,
             #[cfg(all(feature = "mods", not(feature = "packaged")))]
             retry: None,
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            code_changed: false,
             looked: now.checked_sub(OFTEN).unwrap_or(now),
             seen: now,
             sure: now,
@@ -166,6 +171,8 @@ impl Files {
             mods: None,
             #[cfg(all(feature = "mods", not(feature = "packaged")))]
             retry: None,
+            #[cfg(all(feature = "mods", not(feature = "packaged")))]
+            code_changed: false,
             looked: now,
             seen: now,
             sure: now,
@@ -235,6 +242,7 @@ impl Files {
             // All sources go through the same transaction, including changes below an addition.
             let retry = self.retry.as_mut().is_some_and(crate::mods::Watch::changed);
             self.scenes_changed |= watch.changed() || retry || self.texts_changed;
+            self.code_changed |= watch.code_changed();
             self.texts_changed = false;
         }
         for one in &mut self.watched {

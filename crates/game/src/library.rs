@@ -66,6 +66,11 @@ struct Shelf {
     /// Land that was made, and the pictures of heights behind it.
     land: RefCell<agentengine_land::Store>,
     heights: RefCell<BTreeMap<String, crate::ground::Heights>>,
+    /// See [`Library::solid`].
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    solids: RefCell<BTreeMap<String, Arc<crate::mods::Solid>>>,
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    meshes: RefCell<crate::mods::Meshes>,
     luts: RefCell<BTreeMap<String, Lut>>,
     /// The materials with a name, and the version of the files that they were read from.
     materials: RefCell<(Option<u32>, Rc<Materials>)>,
@@ -78,6 +83,13 @@ struct Shelf {
     handed: RefCell<BTreeMap<String, u64>>,
     /// The model files whose triangles the game has replaced with its own meanwhile.
     own_models: RefCell<BTreeSet<String>>,
+}
+
+/// The number of a file that is one of several for the same sound.
+fn take(name: &str, path: &str) -> Option<u32> {
+    let (own, number) = path.rsplit_once('.')?.0.rsplit_once('-')?;
+    let fits = own.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
+    number.parse().ok().filter(|_| fits)
 }
 
 /// A table of colors and how many it has along a side. Nothing after a fault.
@@ -473,6 +485,10 @@ impl Library {
             began: Cell::new(0),
             land: RefCell::new(land),
             heights: RefCell::default(),
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            solids: RefCell::default(),
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            meshes: RefCell::default(),
             luts: RefCell::default(),
             materials: RefCell::default(),
             functions: RefCell::default(),
@@ -695,6 +711,8 @@ impl Library {
         *self.0.figures.borrow_mut() = None;
         *self.0.graphs.borrow_mut() = None;
         self.0.heights.borrow_mut().clear();
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        self.0.solids.borrow_mut().clear();
         self.0.luts.borrow_mut().clear();
         self.0.version.set(self.0.version.get().wrapping_add(1));
     }
@@ -747,6 +765,23 @@ impl Library {
     pub fn is_sound(&self, name: &str) -> bool {
         self.0.stock.lookup(Kind::Sound, name, true).is_some_and(|found| !found.paths.is_empty())
     }
+    /// Whether somebody can play this, for a name that a mod has made up. Only one that is known is remembered.
+    #[cfg(feature = "mods")]
+    pub(crate) fn plays(&self, name: &str) -> bool {
+        if self.0.takes.borrow().get(name).is_some_and(|takes| !takes.is_empty()) {
+            return true;
+        }
+        let made = crate::sound::SOUNDS.iter().chain(&crate::sound::LOOPS).any(|(own, _)| *own == name);
+        let known = made || self.0.stock.lookup(Kind::Sound, name, false).is_some_and(|found| !found.paths.is_empty());
+        if known || name.is_empty() || name.contains('.') {
+            return known;
+        }
+        let has_takes = |assets: &Assets| assets.list(Kind::Sound, "").iter().any(|path| take(name, path).is_some());
+        let layers = self.mods();
+        let known = layers.iter().flat_map(|layers| layers.assets()).any(has_takes)
+            || self.0.stock.assets().is_some_and(|assets| has_takes(&assets));
+        known && !self.takes(name).is_empty()
+    }
     /// The files `hit-1.ogg`, `hit-2.ogg` and so on for `hit`, by their numbers. A folder in the name has to fit.
     pub fn takes(&self, name: &str) -> Rc<[String]> {
         self.sync_layers();
@@ -755,15 +790,9 @@ impl Library {
         }
         let mut found = Vec::new();
         if !name.is_empty() && !name.contains('.') {
-            let number = |path: &str| {
-                let (stem, _) = path.rsplit_once('.')?;
-                let (own, number) = stem.rsplit_once('-')?;
-                let fits = own.strip_suffix(name).is_some_and(|rest| rest.is_empty() || rest.ends_with('/'));
-                number.parse::<u32>().ok().filter(|_| fits)
-            };
             let variants = |assets: &Assets| {
                 let all = assets.list(Kind::Sound, "").into_iter();
-                let mut list: Vec<_> = all.filter_map(|path| Some((number(&path)?, path))).collect();
+                let mut list: Vec<_> = all.filter_map(|path| Some((take(name, &path)?, path))).collect();
                 list.sort();
                 list
             };
@@ -888,6 +917,27 @@ impl Library {
     /// What remembers the land of all worlds that use these files.
     pub(crate) fn land(&self) -> std::cell::RefMut<'_, agentengine_land::Store> {
         self.0.land.borrow_mut()
+    }
+    /// What bodies touch of a model.
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    pub(crate) fn solid(&self, model: &str) -> Arc<crate::mods::Solid> {
+        self.sync_layers();
+        if let Some(known) = self.0.solids.borrow().get(model) {
+            return known.clone();
+        }
+        let made = Arc::new(crate::mods::Solid::of(crate::bodies::triangles(model, self)));
+        self.0.solids.borrow_mut().insert(model.to_owned(), made.clone());
+        made
+    }
+    /// The same of a mesh that is in no file.
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    pub(crate) fn mesh(&self, points: &[agentengine_core::Vec3], triangles: &[[u32; 3]]) -> Arc<crate::mods::Solid> {
+        self.0.meshes.borrow_mut().get(points, triangles)
+    }
+    /// Forget meshes that nobody has asked for in a while.
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    pub(crate) fn turn_meshes(&self) {
+        self.0.meshes.borrow_mut().turn();
     }
     pub(crate) fn heights(&self) -> std::cell::RefMut<'_, BTreeMap<String, crate::ground::Heights>> {
         self.sync_layers();

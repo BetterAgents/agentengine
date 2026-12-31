@@ -423,6 +423,8 @@ pub struct Stage {
     pub scenery: Scenery,
     pub(crate) backdrop: scenery::backdrop::Backdrop,
     pub faults: Vec<Fault>,
+    /// What is drawn inside out. Light, sound and rays go on with it, so it is no fault for them.
+    pub mirrored: Vec<Fault>,
     /// The first is so near to the camera that only its shadow is drawn, with all that belongs to it but the second.
     pub unseen: Option<[Entity; 2]>,
     /// The same for one that is near, but not that near, and how much of it is left.
@@ -478,6 +480,7 @@ impl Default for Stage {
             scenery: Scenery::default(),
             backdrop: scenery::backdrop::Backdrop::default(),
             faults: Vec::new(),
+            mirrored: Vec::new(),
             unseen: None,
             thin: None,
             is_unseen: false,
@@ -631,6 +634,13 @@ impl Stage {
                 let fault = Fault::new(format!("the transform of `{}` is not finite", world.label(entity)));
                 self.faults.push(fault.fix("look for a division by zero in `step`"));
                 continue;
+            }
+            // Whoever makes the game has to know, and a player sees one thing inside out.
+            if cfg!(debug_assertions) && place.basis.determinant() < 0. {
+                let cause =
+                    format!("the scale of `{}` mirrors it, so its mesh is drawn inside out", world.label(entity));
+                let fault = Fault::new(cause);
+                self.mirrored.push(fault.fix("give it a scale above 0, and mirror the vertices of the mesh"));
             }
             if !known {
                 self.fixtures = None;

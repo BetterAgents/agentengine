@@ -13,7 +13,7 @@ use crate::sound::Hearing;
 use crate::tuning::Tuning;
 use crate::view::View;
 use agentengine_core::{Color, Fault, Reload, Result, Tick, Vec2, Vec3};
-use agentengine_reflect::{Reflect, Value, closest};
+use agentengine_reflect::{Reflect, Shape, Shapes, Value, closest};
 use agentengine_scene::map::{Batch, Event};
 use agentengine_scene::{Changes, Map, Scenes};
 use agentengine_sprite::AnimationEvent;
@@ -204,29 +204,71 @@ pub enum Mouse {
 }
 
 /// What a game allows mods to supply.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub struct Mods {
     /// The game's version for `needs` in mod.toml. Set this to `env!("CARGO_PKG_VERSION")` in the game.
     /// An empty version accepts only mods with no version requirement.
     pub version: &'static str,
     /// Load files from enabled mods.
     pub files: bool,
-    /// Has no effect: the engine does not run the code of mods.
+    /// Let enabled mods run code, once the player has allowed it.
     pub code: bool,
-    /// Has no effect: the engine does not run the code of mods.
+    /// State paths they can read.
     pub reads: &'static [&'static str],
-    /// Has no effect: the engine does not run the code of mods.
+    /// Commands they can send.
     pub sends: &'static [&'static str],
-    /// Has no effect: the engine does not run the code of mods.
+    /// Actions they can request, such as `play` or `spawn:lamp`.
     pub does: &'static [&'static str],
-    /// Has no effect: the engine does not run the code of mods.
-    pub answers: &'static [&'static str],
+    /// Questions they can answer in [`Step::ask`], each with the type of its value: `("damage", f32::describe)`.
+    pub answers: &'static [(&'static str, fn(&mut Shapes) -> Shape)],
+    /// How many bodies all mods together can have in play: those that they have made, and those of the game that they
+    /// have moved or changed, until they are gone. Each collider counts, and 16 for somebody who walks. A game with
+    /// little else in a tick can allow more.
+    pub bodies: usize,
+    /// What [`Step::physics`] and [`Step::physics2`] set as `crowd_limit` of the physics before each step, if the game
+    /// allows `code`: also a mod without bodies can put those of the game into one place. If the game has set a lower one
+    /// there, that stays. It counts whether a mod is on or not, so a game goes on the same on every computer, after each
+    /// load and in a recording. With 0 the game decides alone, and a mod can then make one tick take seconds.
+    pub crowd_limit: u32,
 }
+
+impl Default for Mods {
+    fn default() -> Self {
+        Self {
+            version: "",
+            files: false,
+            code: false,
+            reads: &[],
+            sends: &[],
+            does: &[],
+            answers: &[],
+            bodies: 192,
+            crowd_limit: 24,
+        }
+    }
+}
+
+/// A question counts by its name.
+impl PartialEq for Mods {
+    fn eq(&self, other: &Self) -> bool {
+        fn all(mods: &Mods) -> impl PartialEq {
+            (mods.version, mods.files, mods.code, mods.reads, mods.sends, mods.does, mods.bodies, mods.crowd_limit)
+        }
+        let names = |mods: &Self| mods.answers.iter().map(|(name, _)| *name);
+        all(self) == all(other) && names(self).eq(names(other))
+    }
+}
+impl Eq for Mods {}
 
 impl Mods {
     /// Nothing.
     pub fn off() -> Self {
         Self::default()
+    }
+    /// Whether a player can choose mods at all.
+    #[cfg(feature = "mods")]
+    pub(crate) fn any(&self) -> bool {
+        self.files || self.code
     }
 }
 
@@ -688,6 +730,11 @@ pub(crate) enum Ask {
     },
     #[cfg(feature = "mods")]
     Mods(Vec<String>),
+    #[cfg(feature = "mods")]
+    ModCode {
+        name: String,
+        digest: String,
+    },
     Quit,
 }
 
@@ -893,9 +940,11 @@ impl<'a> Step<'a, ()> {
 }
 
 impl<C> Step<'_, C> {
-    /// Gives back `asked`, because the engine does not run the code of mods.
+    /// Ask enabled mods a question. Without an answer the original value comes back unchanged, as always in a room.
     #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
     pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
+        #[cfg(all(feature = "mods", not(feature = "packaged")))]
+        self.told.faults.extend(crate::mods::check_question::<T>(name, self.base.kind));
         #[cfg(feature = "mods")]
         if let Some(code) = &mut self.mods {
             return code.ask(name, asked, self.base, self.told);
@@ -1164,6 +1213,7 @@ impl<C> Step<'_, C> {
         }
         colliders(world, physics, self.base, self.told.active.as_deref(), !self.told.ran.navigate);
         let before = crate::sound::standing(world);
+        self.base.limit_crowd(&mut physics.crowd_limit);
         self.step_bodies(world, physics);
         crate::sound::heard(world, physics, &before, (self.tick.0, &self.base.library), &mut self.told.sounds);
         crate::bodies::turn(world, &self.base.library.figures());
@@ -1183,6 +1233,7 @@ impl<C> Step<'_, C> {
         }
         crate::bodies::fit2(world, &self.base.library);
         let before = crate::sound::standing2(world);
+        self.base.limit_crowd(&mut physics.crowd_limit);
         physics.step(world);
         crate::sound::heard2(world, physics, &before, (self.tick.0, &self.base.library), &mut self.told.sounds);
     }
@@ -1396,6 +1447,13 @@ impl<C> Step<'_, C> {
     #[cfg(feature = "mods")]
     pub fn choose_mods(&mut self, names: &[String]) {
         self.told.asks.push(Ask::Mods(names.to_vec()));
+    }
+    /// The player says yes to the code of a mod, from the next start on. `digest` is that of
+    /// [`Listed`](crate::mods::Listed), so the yes is for what its page has shown and for nothing that came later. The mod
+    /// is switched on with it. An empty `digest` takes the yes back, and the files of the mod stay on.
+    #[cfg(feature = "mods")]
+    pub fn allow_mod_code(&mut self, name: &str, digest: &str) {
+        self.told.asks.push(Ask::ModCode { name: name.into(), digest: digest.into() });
     }
     /// End the program after this tick.
     pub fn quit(&mut self) {

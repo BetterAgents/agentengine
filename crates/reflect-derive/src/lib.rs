@@ -227,10 +227,20 @@ impl Shape {
         quote!({ #(#pairs),* })
     }
 
-    fn known(&self) -> TokenStream {
-        let keys = self.seen().map(|f| &f.key);
-        let also = self.also().map(|(_, also)| also);
-        quote!(&[#(#keys,)* #((#also).key),*])
+    /// The names of its fields, with the old ones for a new value. For a stranger there is no `transient` one.
+    fn known(&self, old: bool) -> TokenStream {
+        let names = |with: fn(&Options) -> bool| {
+            let fields = || self.seen().filter(move |f| with(&f.options));
+            let keys = fields().flat_map(|f| std::iter::once(&f.key).chain(f.options.was.iter().filter(|_| old)));
+            let also = fields().filter_map(|f| f.options.also.as_ref());
+            quote!([#(#keys,)* #((#also).key),*])
+        };
+        let all = names(|_| true);
+        if !self.seen().any(|f| f.options.transient) {
+            return quote!(&#all);
+        }
+        let lasting = names(|options| !options.transient);
+        quote!(if reader.is_finite() { &#lasting as &[&str] } else { &#all })
     }
     /// The fields that can be written in another way.
     fn also(&self) -> impl Iterator<Item = (&Field, &Expr)> {
@@ -279,10 +289,11 @@ impl Shape {
             let (held, range) = (&self.fields[0].held, self.range(root, &self.fields[0]));
             return quote!(#root::Reflect::set_at(#held, path, value, reader); #range;);
         }
-        let (known, list) = (self.known(), self.list);
+        let (known, list) = (self.known(false), self.list);
+        let open = |f: &Field| f.options.transient.then(|| quote!(if !reader.is_finite()));
         let arms = self.seen().map(|f| {
-            let (key, held, range) = (&f.key, &f.held, self.range(root, f));
-            quote!(#key => {
+            let (key, held, range, open) = (&f.key, &f.held, self.range(root, f), open(f));
+            quote!(#key #open => {
                 reader.within(#key, |reader| {
                     #root::Reflect::set_at(#held, path, value, reader);
                     #range;
@@ -295,8 +306,8 @@ impl Shape {
             quote!(if path.is_empty() && !(#also).alone(#key, value, reader) { return; })
         });
         let others = self.also().map(|(f, also)| {
-            let held = &f.held;
-            quote!(key if key == (#also).key => { (#also).set(#held, path, value, reader); true })
+            let (held, open) = (&f.held, f.options.transient.then(|| quote!(&&!reader.is_finite())));
+            quote!(key if key == (#also).key #open => { (#also).set(#held, path, value, reader); true })
         });
         quote! {
             #(#twice)*
@@ -339,8 +350,7 @@ impl Shape {
             return quote!(<#kind as #root::Reflect>::from_value(value, reader)#check.map(|#held| #make { #member: #held }));
         }
         let whole = self.whole_default.then(|| quote!(let whole = <Self as ::core::default::Default>::default();));
-        let known = self.seen().flat_map(|f| std::iter::once(&f.key).chain(&f.options.was));
-        let also = self.also().map(|(_, also)| also);
+        let known = self.known(true);
         let twice = self.also().map(|(f, also)| {
             let key = &f.key;
             quote!(if !(#also).alone(#key, value, reader) { return None; })
@@ -367,7 +377,7 @@ impl Shape {
         });
         quote!({
             #(#twice)*
-            let map = reader.map(#name, &[#(#known,)* #((#also).key),*], #list, value)?;
+            let map = reader.map(#name, #known, #list, value)?;
             #[allow(unused_variables)]
             let strict = reader.is_strict();
             #whole
@@ -570,6 +580,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         return Ok(quote! {
             #common
             fn part_kind(&self) -> #root::Kind { #of_self #root::Reflect::part_kind(#held) }
+            fn more_bytes(&self, cost: #root::Cost) -> usize { #of_self #root::Reflect::more_bytes(#held, cost) }
             fn to_value(&self) -> #root::Value { #of_self #root::Reflect::to_value(#held) }
             fn to_save(&self) -> #root::Value { #of_self #root::Reflect::to_save(#held) }
             fn hash_state(&self, hash: &mut #root::StateHash) { #of_self #root::Reflect::hash_state(#held, hash) }
@@ -579,6 +590,8 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
             fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn #root::Reflect)) -> bool {
                 #of_self #root::Reflect::with_part(#held, key, visit)
             }
+            fn is_cheap(&self, key: &str) -> bool { #of_self #root::Reflect::is_cheap(#held, key) }
+            fn is_transient(&self, key: &str) -> bool { #of_self #root::Reflect::is_transient(#held, key) }
             fn when_absent(strict: bool) -> Option<Self> {
                 <#kind as #root::Reflect>::when_absent(strict).map(|v| Self { 0: v })
             }
@@ -603,6 +616,12 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         .also()
         .next()
         .map(|_| quote!(fn other_name(&self, key: &str) -> Option<&'static str> { #(#pairs)* None }));
+    let transient = shape.seen().filter(|f| f.options.transient).map(|f| {
+        let (key, also) = (&f.key, f.options.also.iter());
+        quote!(key == #key #(|| key == (#also).key)*)
+    });
+    let transient = transient.reduce(|all, one| quote!(#all || #one));
+    let transient = transient.map(|any| quote!(fn is_transient(&self, key: &str) -> bool { #any }));
     let ways = shape.also().map(|(f, also)| {
         let key = &f.key;
         quote!(shapes.also(::core::any::type_name::<Self>(), #key, #also);)
@@ -610,6 +629,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
     Ok(quote! {
         #common
         #hash
+        fn more_bytes(&self, _: #root::Cost) -> usize { 0 }
         fn part_kind(&self) -> #root::Kind { if #list { #root::Kind::List } else { #root::Kind::Object } }
         fn each_part(&self, visit: &mut dyn FnMut(#root::Part<'_>)) { #of_self #each }
         fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn #root::Reflect)) -> bool {
@@ -617,6 +637,7 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
             match key { #(#arms)* #(#others)* _ => false }
         }
         #other_name
+        #transient
         fn when_absent(strict: bool) -> Option<Self> { #absent }
         fn describe(shapes: &mut #root::Shapes) -> #root::Shape {
             shapes.named(::core::any::type_name::<Self>(), #title, #about, |shapes| {
@@ -693,6 +714,8 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
     };
     let roles = say_roles(roles);
     Ok(quote! {
+        fn more_bytes(&self, _: #root::Cost) -> usize { 0 }
+        fn is_cheap(&self, _: &str) -> bool { true }
         fn part_kind(&self) -> #root::Kind {
             let unit = match self { #(#kinds)* };
             if unit { #root::Kind::Leaf } else { #root::Kind::Object }

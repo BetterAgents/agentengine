@@ -2,8 +2,10 @@
 //! Stage just the assets in a fresh directory. In particular source trees, local settings and private keys never
 //! reach the cooker.
 use super::{
-    bad, named,
-    package::{self, LIMIT, MANIFEST, plain, read_file},
+    bad,
+    manifest::Code,
+    named,
+    package::{self, CODE, LIMIT, MANIFEST, Wasm, plain, read_file},
 };
 use agentengine_assets::Assets;
 use agentengine_core::{Fault, Result};
@@ -166,20 +168,28 @@ pub(crate) struct Watch {
     folders: Vec<PathBuf>,
     bases: Vec<PathBuf>,
     last: Result<Stamps>,
+    /// The code of mods in folders, apart from the files: a new one changes nothing that the game has read.
+    code: Vec<PathBuf>,
+    /// `None` until the first look, which comes after they were read.
+    built: Option<Stamps>,
 }
 
 #[cfg(not(feature = "packaged"))]
 impl Watch {
     /// The folders were already cooked. Use the stamps taken before each read, including
     /// when an edit lands while a large layer is cooking or the candidate is being checked.
-    pub(super) fn new<'a>(sources: impl Iterator<Item = (&'a PathBuf, &'a Stamps)>, bases: Vec<PathBuf>) -> Self {
+    pub(super) fn new<'a>(
+        sources: impl Iterator<Item = (&'a PathBuf, &'a Stamps)>,
+        bases: Vec<PathBuf>,
+        code: Vec<PathBuf>,
+    ) -> Self {
         let mut folders = Vec::new();
         let mut last = Self::bases(&bases);
         for (folder, stamps) in sources {
             folders.push(folder.clone());
             last.extend_from_slice(stamps);
         }
-        Self { folders, bases, last: Ok(last) }
+        Self { folders, bases, last: Ok(last), code, built: None }
     }
 
     fn bases(paths: &[PathBuf]) -> Stamps {
@@ -198,6 +208,17 @@ impl Watch {
             all.append(&mut stamps(folder)?);
         }
         Ok(all)
+    }
+
+    /// Whether a tool has built the code of a mod anew.
+    pub(crate) fn code_changed(&mut self) -> bool {
+        if self.code.is_empty() {
+            return false;
+        }
+        let now = Some(Self::bases(&self.code));
+        let changed = now != self.built;
+        self.built = now;
+        changed
     }
 
     pub(crate) fn changed(&mut self) -> bool {
@@ -248,6 +269,15 @@ pub(super) fn stamps(folder: &Path) -> Result<Stamps> {
     let mut all = vec![manifest_stamp(folder)?];
     all.extend(scan(folder)?.into_values());
     Ok(all)
+}
+
+/// What a tool has built from the sources of the mod.
+pub(super) fn code(folder: &Path, code: &Code) -> Result<Wasm> {
+    let path = folder.join(&code.file);
+    read_file(&path, CODE).and_then(|bytes| Wasm::new(&bytes)).map_err(|fault| {
+        let fix = "build the mod for `wasm32-unknown-unknown` and put the file beside mod.toml";
+        named(fault.fix(fix), &path)
+    })
 }
 
 /// `kept` is a folder for the cooked files of all mods. Then the next edit only cooks what is new, and pictures with the

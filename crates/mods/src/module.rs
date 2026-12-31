@@ -15,6 +15,12 @@ fn invalid(error: impl std::fmt::Display) -> Fault {
         .fix("build an ABI 1 module for wasm32-unknown-unknown without threads, SIMD or WASI")
 }
 
+/// A compiler may use what is called multi-value, and the author has to know how to switch it off.
+fn one_value(error: impl std::fmt::Display) -> Fault {
+    Fault::new(format!("a jump or a function of the mod gives more than one value: {error}"))
+        .fix("build it with RUSTFLAGS=\"-C target-feature=-multivalue\"")
+}
+
 fn bound(what: &str, count: u64, limit: u64) -> Result<()> {
     if count > limit {
         return Err(Fault::new(format!("mod has {count} {what}, limit {limit}"))
@@ -44,7 +50,7 @@ pub(crate) fn check(wasm: &[u8], limits: Limits) -> Result<String> {
                 for ty in types.into_iter_err_on_gc_types() {
                     let ty = ty.map_err(invalid)?;
                     bound("function parameters", ty.params().len() as u64, 64)?;
-                    bound("function results", ty.results().len() as u64, 16)?;
+                    bound("results", ty.results().len() as u64, 1).map_err(|fault| one_value(fault.cause))?;
                 }
             }
             Payload::ImportSection(imports) => {
@@ -129,8 +135,14 @@ pub(crate) fn check(wasm: &[u8], limits: Limits) -> Result<String> {
             _ => {}
         }
     }
-    let features = (WasmFeatures::WASM2 - WasmFeatures::SIMD - WasmFeatures::GC_TYPES) | WasmFeatures::EXTENDED_CONST;
-    Validator::new_with_features(features).validate_all(wasm).map_err(invalid)?;
+    // A jump takes one unit of fuel. Without `MULTI_VALUE` it carries one value at most, and not 64.
+    let left_out = WasmFeatures::SIMD | WasmFeatures::GC_TYPES | WasmFeatures::MULTI_VALUE;
+    let features = (WasmFeatures::WASM2 - left_out) | WasmFeatures::EXTENDED_CONST;
+    let check = |features| Validator::new_with_features(features).validate_all(wasm);
+    if let Err(error) = check(features) {
+        let is_other = check(features | WasmFeatures::MULTI_VALUE).is_err();
+        return Err(if is_other { invalid(error) } else { one_value(error) });
+    }
 
     let mut labels = Vec::new();
     for name in EXPORTS {

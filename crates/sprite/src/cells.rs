@@ -1,6 +1,8 @@
 //! The cells of a tile map: which tile lies where, in chunks that copies of a world share.
-use agentengine_reflect::{FieldShape, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, TypeKind, Value, json};
-use std::collections::BTreeMap;
+use agentengine_reflect::{
+    Cost, FieldShape, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, TypeKind, Value, json,
+};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -143,6 +145,8 @@ pub(crate) fn place_of(x: i32, y: i32) -> (ChunkPlace, usize) {
 /// legend = { "#" = "grass", "o" = 12 }      # A dot and a space are empty.
 /// ```
 ///
+/// The name of a terrain has at most 64 bytes.
+///
 /// A letter can stand for an entity instead: write `o = "."` here and `at = { letter = "o", rows = "$plan" }` there,
 /// with the rows as one of the `values` of the scene.
 ///
@@ -161,6 +165,9 @@ pub struct Cells {
     chunks: BTreeMap<ChunkPlace, Arc<Chunk>>,
     /// Names, and what they add to the sum. The order depends on the past, so nobody may see it.
     terrains: Vec<(String, u64)>,
+    /// About how long the text of all runs is, as `rows` writes them. Kept up to date, so that nobody goes through the
+    /// cells to know what a map holds.
+    text: usize,
 }
 
 impl Cells {
@@ -230,10 +237,17 @@ impl Cells {
     }
 
     fn encode(&mut self, tile: &Tile) -> Code {
+        let known = match &tile.kind {
+            TileKind::Terrain(name) => self.terrains.iter().position(|(known, _)| known == name),
+            TileKind::Number(_) => None,
+        };
+        self.encode_as(tile, known)
+    }
+    /// `known` is the number of its terrain, if the map has that already.
+    fn encode_as(&mut self, tile: &Tile, known: Option<usize>) -> Code {
         let number = match &tile.kind {
             TileKind::Number(number) => (*number).min(LAST) + 1,
             TileKind::Terrain(name) => {
-                let known = self.terrains.iter().position(|(known, _)| known == name);
                 let number = known.unwrap_or_else(|| {
                     let mut hash = StateHash::new();
                     hash.bytes(name.as_bytes());
@@ -261,10 +275,20 @@ impl Cells {
 
     fn put(&mut self, [x, y]: [i32; 2], code: Code) {
         let (place, within) = place_of(x, y);
-        let old = self.chunks.get(&place).map_or(0, |chunk| chunk.cells[within]);
+        let there = self.chunks.get(&place);
+        let old = there.map_or(0, |chunk| chunk.cells[within]);
         if old == code {
             return;
         }
+        // Those beside it can lie in other chunks.
+        let beside = |by: i32| match (there, x.rem_euclid(SIDE) + by) {
+            (Some(chunk), 0..SIDE) => chunk.cells[within.wrapping_add_signed(by as isize)],
+            (None, 0..SIDE) => 0,
+            _ => x.checked_add(by).map_or(0, |x| self.code(x, y)),
+        };
+        let (left, right) = (beside(-1), beside(1));
+        let runs = |code: Code| self.run_from(left, code) + self.run_from(code, right);
+        let text = self.text + runs(code) - runs(old);
         let part = |code: Code| self.part_of_sum(within, code);
         let change = part(old) ^ part(code);
         let empty = || Arc::new(Chunk { cells: [0; (SIDE * SIDE) as usize], sum: 0, used: 0 });
@@ -275,6 +299,12 @@ impl Cells {
         if chunk.used == 0 {
             self.chunks.remove(&place);
         }
+        self.text = text;
+    }
+    /// The text of the run that begins with this cell, if one does.
+    fn run_from(&self, left: Code, code: Code) -> usize {
+        let name = |code: Code| if code & TERRAIN == 0 { 0 } else { self.terrains[number_of(code)].0.len() };
+        if code == 0 || code == left { 0 } else { RUN + name(code) }
     }
     /// The same for two maps with the same tiles, also when their terrains have other numbers.
     fn part_of_sum(&self, within: usize, code: Code) -> u64 {
@@ -349,6 +379,17 @@ impl Cells {
         legend: Option<&Legend>,
         problem: &mut dyn FnMut(usize, String, String),
     ) {
+        // A file can name many terrains, and each stands there often.
+        let mut numbers: BTreeMap<String, usize> =
+            self.terrains.iter().map(|(name, _)| name.clone()).zip(0..).collect();
+        let mut encode = |cells: &mut Self, tile: &Tile| {
+            let TileKind::Terrain(name) = &tile.kind else { return cells.encode_as(tile, None) };
+            let known = numbers.get(name).copied();
+            if known.is_none() {
+                numbers.insert(name.clone(), cells.terrains.len());
+            }
+            cells.encode_as(tile, known)
+        };
         let mut y = above(low, rows, legend.is_some());
         for (i, row) in rows.iter().enumerate() {
             let high = height(row, legend.is_some());
@@ -357,7 +398,10 @@ impl Cells {
             if let Some(legend) = legend {
                 for letter in row.chars() {
                     match meaning(legend, letter) {
-                        Some(Some(tile)) => self.lay([x, y], 1, tile),
+                        Some(Some(tile)) => {
+                            let code = encode(self, tile);
+                            self.lay([x, y], 1, code);
+                        }
                         None if !matches!(letter, '.' | ' ') => {
                             problem(
                                 i,
@@ -386,15 +430,15 @@ impl Cells {
                     continue;
                 };
                 if let Some(tile) = tile {
-                    self.lay([x, y], count, &tile);
+                    let code = encode(self, &tile);
+                    self.lay([x, y], count, code);
                 }
                 x += count;
             }
         }
     }
     /// Cells beside each other. What lies outside of all numbers is left out.
-    fn lay(&mut self, [x, y]: [i64; 2], count: i64, tile: &Tile) {
-        let code = self.encode(tile);
+    fn lay(&mut self, [x, y]: [i64; 2], count: i64, code: Code) {
         let Ok(y) = i32::try_from(y) else { return };
         for x in (x..x + count).map_while(|x| i32::try_from(x).ok()) {
             self.put([x, y], code);
@@ -421,6 +465,65 @@ impl fmt::Debug for Cells {
     }
 }
 
+/// So many bytes at most has the name of a terrain in a file: each run of cells is written with it.
+const NAME: usize = 64;
+/// So many terrains have a number, and so many can a stranger name, as all are compared with each other.
+const TERRAINS: usize = LAST as usize;
+const FEW: usize = 1024;
+/// About what the text of a run takes besides the name of a terrain.
+const RUN: usize = 8;
+/// What the rows of a chunk take in the text, also the empty ones, of which few are written below each other.
+const SHOWN: usize = (SIDE * SIDE) as usize;
+
+/// Whether the map can have these terrains too, asked before anybody makes something of them. `known` says which ones it
+/// has.
+fn have_place<'a>(new: impl Iterator<Item = &'a str>, known: usize, reader: &mut Reader) -> bool {
+    if !reader.is_strict() {
+        return true;
+    }
+    let most = if reader.is_finite() { FEW } else { TERRAINS };
+    let (new, mut bytes) = (new.collect::<BTreeSet<_>>(), 0);
+    for name in &new {
+        if name.len() > NAME {
+            let begin = &name[..name.floor_char_boundary(20)];
+            reader.problem(
+                format!("`{begin}..` is too long: the name of a terrain has at most {NAME} bytes"),
+                "give it a shorter one, here and in the file of the tiles",
+            );
+            return false;
+        }
+        bytes += size_of::<(String, u64)>() + name.len();
+    }
+    if !new.is_empty() && known + new.len() > most {
+        reader.problem(format!("a map has at most {most} terrains here"), "name fewer, or divide the map");
+        return false;
+    }
+    reader.make(bytes)
+}
+/// The name of the terrain in the text of a tile, without a look at the rest.
+fn terrain_in(token: &str) -> Option<&str> {
+    let tile = token.split_once('*').map_or(token, |(_, tile)| tile);
+    let name = tile.split_once(':').map_or(tile, |(_, name)| name);
+    is_terrain_name(name).then_some(name)
+}
+
+impl Cells {
+    /// Bytes of a square of cells, for a reader that makes the map in another way.
+    pub(crate) const CHUNK: usize = size_of::<Chunk>() + SHOWN;
+    pub(crate) fn has_chunk(&self, [x, y]: [i32; 2]) -> bool {
+        self.chunks.contains_key(&place_of(x, y).0)
+    }
+    /// The same question for one cell.
+    fn may_set(&self, cell: [i32; 2], tile: &Tile, reader: &mut Reader) -> bool {
+        let new = match &tile.kind {
+            TileKind::Terrain(name) if self.terrain_names().all(|known| known != name) => Some(name.as_str()),
+            _ => None,
+        };
+        have_place(new.into_iter(), self.terrains.len(), reader)
+            && reader.make(if self.has_chunk(cell) { 0 } else { Self::CHUNK })
+    }
+}
+
 pub(crate) type Legend = BTreeMap<char, Option<Tile>>;
 
 /// So many tiles can stand in a file as one, such as `1000000*grass`.
@@ -430,7 +533,7 @@ const EVERY: i64 = 1 << 32;
 /// Stands behind a number for so many empty rows, which have no other text.
 const GAP: &str = "*-";
 /// So many empty rows below each other are written one by one.
-const MOST_EMPTY: i64 = 4096;
+const MOST_EMPTY: i64 = 64;
 
 /// What a letter stands for, if the legend knows it.
 fn meaning(legend: &Legend, letter: char) -> Option<&Option<Tile>> {
@@ -450,6 +553,22 @@ fn height(row: &str, letters: bool) -> Option<i64> {
 /// The row above the highest one.
 fn above(low: i32, rows: &[&str], letters: bool) -> i64 {
     i64::from(low) + rows.iter().map(|row| height(row, letters).unwrap_or(1)).sum::<i64>()
+}
+
+/// About the length of all runs in the text, as [`Cells::text`] counts it.
+fn text(rows: &[&str], legend: Option<&Legend>) -> usize {
+    let name = |letter: char| match legend.and_then(|legend| meaning(legend, letter)) {
+        Some(Some(Tile { kind: TileKind::Terrain(name), .. })) => name.len(),
+        _ => 0,
+    };
+    let long = |row: &&str| -> usize {
+        if legend.is_none() {
+            return row.split_whitespace().map(|token| RUN + token.len()).sum();
+        }
+        let mut last = None;
+        row.chars().filter(|letter| last.replace(*letter) != Some(*letter)).map(|letter| RUN + name(letter)).sum()
+    };
+    rows.iter().map(long).sum()
 }
 
 /// The bytes for the chunks that these rows fill. Nothing if a tile lies outside of all numbers.
@@ -507,7 +626,7 @@ fn bytes([left, low]: [i32; 2], rows: &[&str], legend: Option<&Legend>) -> Optio
             done = (cy, to);
         }
     }
-    Some((chunks as usize).saturating_mul(size_of::<Chunk>()))
+    Some((chunks as usize).saturating_mul(Cells::CHUNK))
 }
 
 const PARTS: [&str; 3] = ["at", "rows", "legend"];
@@ -519,6 +638,15 @@ impl Reflect for Cells {
     fn to_value(&self) -> Value {
         let (at, rows) = self.rows();
         json!({ "at": at, "rows": rows })
+    }
+    fn more_bytes(&self, cost: Cost) -> usize {
+        let names: usize = self.terrain_names().map(|name| size_of::<(String, u64)>() + name.len()).sum();
+        names.saturating_add(match cost {
+            // Copies share the chunks.
+            Cost::Copy => self.chunks.len() * size_of::<(ChunkPlace, Arc<Chunk>)>(),
+            Cost::Show => self.chunks.len() * SHOWN + self.text,
+            Cost::Hold => self.chunks.len() * Self::CHUNK + self.text,
+        })
     }
     fn to_save(&self) -> Value {
         self.to_value()
@@ -535,6 +663,9 @@ impl Reflect for Cells {
         let (at, rows) = self.rows();
         visit(Part { key: "at", item: &at, saved: true });
         visit(Part { key: "rows", item: &rows, saved: true });
+    }
+    fn is_cheap(&self, key: &str) -> bool {
+        cell(key).is_some()
     }
     fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn Reflect)) -> bool {
         if let Some(cell) = cell(key) {
@@ -560,7 +691,11 @@ impl Reflect for Cells {
             [key] if cell(key).is_some() => {
                 let place = cell(key).expect("it was just one");
                 match tile_from(value) {
-                    Some(Some(tile)) => self.set(place, tile),
+                    Some(Some(tile)) => {
+                        if self.may_set(place, &tile, reader) {
+                            self.set(place, tile);
+                        }
+                    }
                     Some(None) => self.clear(place),
                     None => reader.expected("a tile such as 12, \"1:12x\" or \"grass\", or \".\"", value),
                 }
@@ -602,7 +737,14 @@ impl Reflect for Cells {
                 .problem("the last cell lies too far away", "begin with a lower number in `at`, or write fewer cells");
             return None;
         };
-        if !reader.make(bytes) {
+        let drawn = legend.iter().flat_map(BTreeMap::values).flatten().filter_map(|tile| match &tile.kind {
+            TileKind::Terrain(name) => Some(name.as_str()),
+            TileKind::Number(_) => None,
+        });
+        let written = rows.iter().filter(|_| legend.is_none()).flat_map(|row| row.split_whitespace());
+        if !have_place(drawn.chain(written.filter_map(terrain_in)), 0, reader)
+            || !reader.make(bytes.saturating_add(text(&rows, legend.as_ref())))
+        {
             return None;
         }
         cells.read_rows(at, &rows, legend.as_ref(), &mut |row, cause, fix| {
@@ -685,6 +827,120 @@ mod tests {
     use super::*;
     use agentengine_reflect::{parse, state_hash, write};
 
+    fn from_stranger(value: &Value, room: usize) -> Result<(Cells, usize), String> {
+        let mut reader = Reader::strict().finite().room(room);
+        let read = Cells::from_value(value, &mut reader);
+        let made = reader.made();
+        reader.finish().map_err(|fault| fault.to_string()).map(|()| (read.unwrap(), made))
+    }
+
+    /// `1000000*12` is short, and one tile far away costs no more than one nearby.
+    #[test]
+    fn one_cell_pays_for_what_the_map_grows_by() {
+        let set = |cells: &mut Cells, path: &str, value: &str, room: usize| {
+            let mut reader = Reader::strict().room(room);
+            cells.set_at(&[path], &json!(value), &mut reader);
+            (reader.made(), reader.finish().map_err(|fault| fault.to_string()))
+        };
+        let mut cells = Cells::default();
+        let chunk = Cells::CHUNK;
+        assert_eq!(set(&mut cells, "3,3", "1", chunk), (chunk, Ok(())));
+        assert_eq!(set(&mut cells, "4,3", "2", 0), (0, Ok(())));
+        for far in ["70,70", "2147483647,0", "0,2147483647", "-2147483648,0", "2147483646,-2147483648"] {
+            let before = cells.clone();
+            let (made, fault) = set(&mut cells, far, "1", chunk - 1);
+            assert!(made == 0 && fault.is_err() && cells == before, "{far}");
+            assert_eq!(set(&mut cells, far, "1", chunk), (chunk, Ok(())));
+        }
+        // To take one away needs no room.
+        assert_eq!(set(&mut cells, "70,70", ".", 0), (0, Ok(())));
+        assert_eq!(cells.count(), 6);
+        let (_, fault) = set(&mut cells, "5,3", &"a".repeat(65), 1 << 20);
+        assert!(fault.unwrap_err().contains("at most 64 bytes") && cells.terrains.is_empty());
+    }
+
+    #[test]
+    fn a_text_names_no_end_of_terrains() {
+        let names = |count: usize| (0..count).map(|n| format!("t{n}")).collect::<Vec<_>>();
+        for (count, fits) in [(FEW, true), (FEW + 1, false), (70_000, false)] {
+            let read = from_stranger(&json!([names(count).join(" ")]), 512 << 20);
+            assert_eq!(read.is_ok(), fits, "{count}");
+            let letters = ('\u{4e00}'..).take(count.min(20_000));
+            let legend: BTreeMap<_, _> = letters.map(String::from).zip(names(count)).collect();
+            let read = from_stranger(&json!({ "rows": ["."], "legend": legend }), 512 << 20);
+            assert_eq!(read.is_ok(), fits, "{count}");
+        }
+        // The game itself has more, and none is compared with all others.
+        let many: Cells = parse(&json!([names(TERRAINS).join(" ")])).unwrap();
+        assert_eq!((many.terrains.len(), many.get([0, 0])), (TERRAINS, Some(Tile::terrain("t0"))));
+        let fault = parse::<Cells>(&json!([names(TERRAINS + 1).join(" ")])).unwrap_err();
+        assert!(fault.cause.contains("at most 65534 terrains"), "{}", &fault.cause[..80]);
+        let mut full = from_stranger(&json!([names(FEW).join(" ")]), 1 << 20).unwrap().0;
+        full.set([1, 1], "of the game");
+        for (name, fits) in [("t7", true), ("more", false)] {
+            let mut reader = Reader::strict().finite();
+            full.set_at(&["0,0"], &json!(name), &mut reader);
+            assert_eq!(reader.finish().is_ok(), fits);
+        }
+    }
+
+    fn text_of(cells: &Cells) -> usize {
+        cells.codes().map(|([x, y], code)| cells.run_from(cells.code(x - 1, y), code)).sum()
+    }
+    /// Also when tiles come and go in any order, and at the edges of the chunks.
+    #[test]
+    fn the_length_of_the_text_stays_right() {
+        let mut cells = Cells::default();
+        let mut seed = 1_u32;
+        for step in 0..20_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let [x, y] = [seed >> 8 & 127, seed >> 16 & 3].map(|at| at as i32 - 50);
+            match seed >> 24 & 3 {
+                0 => cells.clear([x, y]),
+                1 => cells.set([x, y], "grass"),
+                number => cells.set([x, y], number),
+            }
+            if step % 1000 == 0 {
+                assert_eq!(cells.text, text_of(&cells));
+            }
+        }
+        cells.fill([-50, -50, 128, 4], 1);
+        assert_eq!(cells.text, 4 * RUN);
+        for x in [i32::MIN, i32::MAX] {
+            cells.set([x, 0], 1);
+            cells.clear([x, 0]);
+        }
+        (-50..78).for_each(|x| (-50..-46).for_each(|y| cells.clear([x, y])));
+        assert_eq!((cells.text, cells.is_empty()), (0, true));
+    }
+
+    /// Whoever counts for a limit must not find less than there is.
+    #[test]
+    fn a_map_is_counted_for_what_it_holds_and_shows() {
+        let long = "a".repeat(NAME);
+        let checkered =
+            |n: usize| (0..64).map(|x| if (x + n).is_multiple_of(2) { '#' } else { 'o' }).collect::<String>();
+        let rows: Vec<String> = (0..64).map(checkered).collect();
+        for value in [
+            json!({ "rows": rows, "legend": { "#": long, "o": 1 } }),
+            json!({ "rows": rows, "legend": { "*": long } }),
+            json!({ "rows": vec!["1 31*. 2"; 40] }),
+            json!({ "rows": vec!["2000*7"; 9], "at": [-5, -5] }),
+            json!([(0..500).map(|n| format!("name{n}")).collect::<Vec<_>>().join(" ")]),
+            json!({ "rows": ["1", "", "2"] }),
+            json!({ "rows": vec!["1"].into_iter().chain(vec!["."; 95]).cycle().take(960).collect::<Vec<_>>() }),
+        ] {
+            let (cells, made) = from_stranger(&value, 512 << 20).unwrap();
+            let memory = cells.chunks.len() * size_of::<Chunk>();
+            let text = cells.to_value().to_string().len();
+            let held = cells.more_bytes(Cost::Hold);
+            assert_eq!(cells.text, text_of(&cells));
+            assert!(held >= memory + text / 2 && made >= held, "{made}, {held}, {memory}, {text}");
+            assert!(2 * cells.more_bytes(Cost::Show) >= text, "{} {text}", cells.more_bytes(Cost::Show));
+            assert!(from_stranger(&value, made - 1).is_err());
+        }
+    }
+
     #[test]
     fn tiles_are_text_and_back() {
         for text in ["0", "12", "1:12xy", "7t", "grass", "2:cave_wall"] {
@@ -737,7 +993,7 @@ mod tests {
         assert_eq!(cells.to_value()["rows"].as_array().unwrap().len(), 4 + MOST_EMPTY as usize);
         cells.set([5, high + 3], 1);
         cells.clear([5, high + 2]);
-        assert_eq!(cells.to_value()["rows"], json!(["1", "4097*-", "1", ".", "1"]));
+        assert_eq!(cells.to_value()["rows"], json!(["1", format!("{}*-", MOST_EMPTY + 1), "1", ".", "1"]));
     }
 
     #[test]

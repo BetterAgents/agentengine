@@ -1,4 +1,4 @@
-use agentengine_reflect::{Key, Reader, Reflect, Shape, Shapes, StateHash, Value};
+use agentengine_reflect::{Cost, Key, Reader, Reflect, Shape, Shapes, StateHash, Value};
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Mutex, PoisonError};
@@ -50,6 +50,9 @@ impl Key for Entity {
 
 /// Where a scene is loaded, a name can stand for an entity: see [`Names`].
 impl Reflect for Entity {
+    fn more_bytes(&self, _: Cost) -> usize {
+        0
+    }
     fn to_value(&self) -> Value {
         self.to_string().into()
     }

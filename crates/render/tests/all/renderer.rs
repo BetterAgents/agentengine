@@ -2100,6 +2100,7 @@ fn optional_light_maps_and_air_are_ready_at_the_end_of_loading() -> Result<()> {
             },
             screen: true,
             fine: false,
+            tolerant: false,
         });
         let mut renderer = renderer(&gpu)?;
         renderer.load(&gpu, &scene, &view)?;

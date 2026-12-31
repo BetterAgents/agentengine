@@ -54,7 +54,7 @@ pub struct Reflections {
 
 impl From<Reflections> for render::Mirrors {
     fn from(own: Reflections) -> Self {
-        Self { rooms: Vec::new(), screen: own.screen, fine: own.fine }
+        Self { rooms: Vec::new(), screen: own.screen, fine: own.fine, tolerant: true }
     }
 }
 

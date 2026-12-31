@@ -232,6 +232,8 @@ mod pack NAME [--out FOLDER]    make the one file that players get: .x/mods/NAME
   which ones change nothing or are named nowhere, and which surfaces have no room in the game. Exit code 0 only if
   nothing is wrong and it has seen that: the mod changes the game, which was played to the end, and each scene and
   prefab of the mod was in it. Otherwise it says what it does not know. --scene begins in another scene.
+  None of these runs the code of a mod. So check never calls a mod with code good, and says that nobody has seen
+  what the code does. To see it: cargo run -- --with-mods NAME --headless --ticks 600
   list is about the player of a window of `cargo run`, and with --program about the one of the installed game. It
   has exit code 1 for a broken mod that is on, and not for one that is off.
   pack makes the same bytes each time, and refuses a mod that is not for this game. It names the files in it, and

@@ -11,15 +11,16 @@ pub use numbers::{NumericChanges, same};
 
 /// Limit both the wire size and the expanded UTF-8 in a single value.
 pub const MAX_BYTES: usize = 1024 * 1024;
-/// Default limit on the complete Tick or Answer reply, including its save.
+/// Default limit on the reply to one call, for a Tick with its save.
 pub const DEFAULT_REPLY: usize = 256 * 1024;
 /// Maximum independent save, in bytes.
 pub const MAX_KEEP: usize = 64 * 1024;
 /// Maximum paths in one permitted snapshot.
 pub const MAX_READS: usize = 10_000;
-/// Total calls in one host tick, including any recovery Begin.
-pub const MAX_CALLS: usize = 258;
-const MAX_NODES: usize = 65_536;
+/// Total calls in one host tick: 1,024 questions, a Tick and any recovery Begin. The last Keep does not count.
+pub const MAX_CALLS: usize = 1026;
+/// Maximum values and keys in one packet.
+pub const MAX_NODES: usize = 65_536;
 const MAX_DEPTH: usize = 64;
 const DICTIONARY: usize = 16_384;
 const SHORT: usize = 128;
@@ -51,6 +52,7 @@ impl std::error::Error for Error {}
 
 const TOO_BIG: Error = Error("a packed value or its expanded text exceeds 1 MiB");
 const TOO_MANY: Error = Error("more than 65536 values and keys in a packet");
+const TOO_MANY_LEFT: Error = Error("more values and keys than are left for this tick");
 const SHORT_PACKET: Error = Error("a packed value ends too soon");
 
 /// Pack a self-contained value, for instance a save.
@@ -224,16 +226,26 @@ impl Encoder {
     /// Allow fallback only if the message would fit without recovery. Count
     /// earlier requests in this tick even when they were successful.
     pub fn encode_after_begin(&mut self, value: &Value, begin: usize, sent: usize) -> Result<Option<Vec<u8>>, Error> {
+        let available = MAX_BYTES.saturating_sub(sent);
+        let mut size = 0;
+        let bytes = self.encode_if(value, |len| {
+            size = len;
+            len <= available.saturating_sub(begin)
+        })?;
+        if size > available {
+            return Err(Error("more than 1 MiB of requests this tick"));
+        }
+        Ok(bytes)
+    }
+
+    /// Pack a message if somebody has room for so many bytes. Otherwise the sender learns no words from it.
+    pub fn encode_if(&mut self, value: &Value, fits: impl FnOnce(usize) -> bool) -> Result<Option<Vec<u8>>, Error> {
         let before = self.texts.len();
         let bytes = self.encode(value)?;
-        let available = MAX_BYTES.saturating_sub(sent);
-        if bytes.len() <= available.saturating_sub(begin) {
+        if fits(bytes.len()) {
             return Ok(Some(bytes));
         }
         self.texts.retain(|_, index| (*index as usize) < before);
-        if bytes.len() > available {
-            return Err(Error("more than 1 MiB of requests this tick"));
-        }
         Ok(None)
     }
 
@@ -326,21 +338,29 @@ pub struct Decoder {
 impl Decoder {
     /// Read one message. Reject trailing bytes and leave the dictionary untouched on error.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<Value, Error> {
+        self.decode_within(bytes, &mut MAX_NODES.clone())
+    }
+
+    /// Like [`Self::decode`]. Each value and key takes one from `left`, and a message with more is an error.
+    pub fn decode_within(&mut self, bytes: &[u8], left: &mut usize) -> Result<Value, Error> {
         if bytes.len() > MAX_BYTES {
             return Err(TOO_BIG);
         }
         let before = self.texts.len();
         let mut reader = Reader { bytes, texts: &mut self.texts, budget: Budget::new() };
+        let most = MAX_NODES.min(*left);
+        reader.budget.nodes = most;
         let result = reader.value(0).and_then(|value| {
             if !reader.bytes.is_empty() {
                 return Err(Error("unexpected bytes after a packed value"));
             }
             Ok(value)
         });
+        *left -= most - reader.budget.nodes;
         if result.is_err() {
             self.texts.truncate(before);
         }
-        result
+        result.map_err(|error| if error == TOO_MANY && most < MAX_NODES { TOO_MANY_LEFT } else { error })
     }
 }
 

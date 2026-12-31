@@ -131,7 +131,8 @@ impl Grid {
             let cause = format!("a grid of {width} x {} cells is not possible", rows.len());
             return Err(Fault::new(cause).fix(format!("give it 1 to {MAX_SIDE} rows and columns")));
         }
-        let mut cells = Vec::with_capacity(width * rows.len());
+        // Not `width` times the rows: they can be shorter.
+        let mut cells = Vec::with_capacity(rows.iter().map(|row| row.as_ref().len()).sum());
         for (number, row) in rows.iter().enumerate().rev() {
             let row = row.as_ref();
             for (column, letter) in row.chars().enumerate() {

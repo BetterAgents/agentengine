@@ -327,6 +327,7 @@ impl<G: Multiplayer> Room<G> {
         let base = modded.transpose()?.unwrap_or(plain);
         let settings = identity::settings::<G>(&base);
         let note = same_mods::for_host(&identity::mods(&base))?;
+        let resting = identity::resting(&base);
         // Without the player nothing in the room can change what they have chosen.
         let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
@@ -337,6 +338,7 @@ impl<G: Multiplayer> Room<G> {
         if let Some(note) = &note {
             session.note(note);
         }
+        identity::tell(&mut session, resting);
         let mut room = Authority::new(&session)?;
         if !play {
             room.dedicated();
@@ -581,3 +583,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(all(test, feature = "mods"))]
+mod coded_room;

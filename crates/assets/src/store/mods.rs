@@ -105,12 +105,17 @@ impl Assets {
             return Err(too_large(&files));
         }
         let mut out = Vec::with_capacity(LIMIT - left + 12 + index.len());
-        out.extend(MAGIC);
-        out.extend((index.len() as u64).to_le_bytes());
-        out.extend(index);
+        begin_pack(&mut out, &index);
         for bytes in blobs.into_values() {
             out.extend_from_slice(&bytes);
         }
+        Ok(out)
+    }
+
+    /// The same for a mod without any files.
+    pub fn pack_empty_mod() -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        begin_pack(&mut out, &manifest_text(&Manifest::default())?);
         Ok(out)
     }
 
@@ -192,6 +197,12 @@ fn visible(path: &str) -> Result<()> {
 fn picture_inside(path: &str) -> Option<(&str, &str)> {
     let mut parts = path.match_indices('#').map(|(at, _)| (&path[..at], &path[at + 1..]));
     parts.find(|(model, _)| model.ends_with(".glb") || model.ends_with(".gltf"))
+}
+
+fn begin_pack(out: &mut Vec<u8>, index: &[u8]) {
+    out.extend(MAGIC);
+    out.extend((index.len() as u64).to_le_bytes());
+    out.extend(index);
 }
 
 fn read_pack(bytes: Vec<u8>, allowance: &mut usize) -> Result<Assets> {

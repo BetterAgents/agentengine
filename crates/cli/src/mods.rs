@@ -281,6 +281,9 @@ fn list(context: &mut Context, args: &mut Args) -> Result<()> {
         if one["fault"].is_string() {
             lines.push(format!("   fault: {}", text(&one["fault"])));
         }
+        if one["code"].is_string() {
+            lines.push(format!("   its code {}", text(&one["code"])));
+        }
         lines.extend(all(one, "files").flat_map(|file| changed(file, "   ")));
     }
     if lines.is_empty() {
@@ -293,7 +296,11 @@ fn list(context: &mut Context, args: &mut Args) -> Result<()> {
     let is_broken = |one: &Value| one["on"] == true && !one["fault"].is_null();
     let is_good = all(&says, "faults").next().is_none() && !all(&says, "mods").any(is_broken);
     if !is_good {
-        lines.push("the game starts without any mod until this is repaired".into());
+        // A mod whose code alone is broken says so in its own lines.
+        let of_code = |one: &Value| !is_broken(one) || one["code"].is_string();
+        if all(&says, "faults").next().is_some() || !all(&says, "mods").all(of_code) {
+            lines.push("the game starts without any mod until this is repaired".into());
+        }
         lines.push("next: repair that or switch the mod off in the game, and then again: agentengine mod list".into());
     }
     context.answer(lines, &says, "`--all` shows all");

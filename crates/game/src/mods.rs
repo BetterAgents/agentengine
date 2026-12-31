@@ -1,5 +1,6 @@
 //! Files that mods put over those of a game. Installing one does nothing: the game has to allow it with
 //! `settings.mods.files`, and the player has to choose it in a [Selection]. `docs/Mods.md` has the guide.
+//! Their code needs `settings.mods.code` and a [Consent] of its own, and runs in a sandbox.
 //!
 //! ```no_run
 //! # use agentengine_game::mods::{Choice, Selection};
@@ -12,17 +13,28 @@
 //! another set, and only one that is right as a whole takes its place. A reference to a value of a table that somebody
 //! still has keeps its value. Rules between several tables belong in `Table::checked`, which sees all of them.
 mod author;
+mod bodies;
+mod cells;
 #[cfg(not(feature = "packaged"))]
 mod check;
 mod choose;
 pub(crate) mod code;
+#[cfg(feature = "physics")]
+mod inside;
 mod list;
 mod log;
 mod manifest;
 mod package;
+mod paid;
+mod reads;
 pub(crate) mod record;
+mod rights;
+mod runner;
 mod saves;
+mod shapes;
+mod share;
 mod surfaces;
+mod table;
 mod tables;
 mod tool;
 
@@ -33,9 +45,13 @@ mod tests;
 pub(crate) use author::Watch;
 pub use choose::Listed;
 pub(crate) use choose::{Choosing, Trial};
-pub use manifest::{Choice, Identity, Manifest, Selection};
+#[cfg(feature = "physics")]
+pub(crate) use inside::{Meshes, Solid};
+pub use manifest::{Choice, Code, Consent, Identity, Manifest, Selection};
 pub(crate) use package::any_installed;
 pub use package::pack;
+#[cfg(not(feature = "packaged"))]
+pub(crate) use rights::check_question;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub(crate) use saves::start_physics_over;
 pub(crate) use saves::{omit_models, omit_unknown, requirements};
@@ -75,6 +91,31 @@ fn named(mut fault: Fault, path: &Path) -> Fault {
     fault
 }
 
+/// What the code of mods can bring into the world while a game runs, so that a picture has it ready before.
+pub(crate) struct Brings {
+    known: table::Known,
+    does: &'static [&'static str],
+}
+
+impl Brings {
+    pub fn new(kind: crate::any::GameKind, permissions: &Mods) -> Self {
+        Self { known: table::Known::of(kind), does: permissions.does }
+    }
+    /// Whether it can have this component of the engine. One of a prefab of the game is not meant.
+    pub fn has(&self, component: &str) -> bool {
+        self.known.brings(self.does, component)
+    }
+    /// Whether it can take away something of the game.
+    pub fn removes(&self) -> bool {
+        self.does.iter().any(|right| right.starts_with("remove:"))
+    }
+    /// The prefabs that it may spawn, also those that nobody else does.
+    pub fn prefabs(&self, scenes: &Scenes) -> Vec<String> {
+        let may = |name: &&str| self.does.iter().any(|right| rights::covers(right, &format!("spawn:{name}")));
+        scenes.prefabs().filter(may).map(str::to_owned).collect()
+    }
+}
+
 /// A selected layer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Active {
@@ -87,6 +128,9 @@ pub struct Active {
 struct Layer {
     active: Active,
     assets: Assets,
+    /// Whether it has files. One with code alone changes nothing that a playback needs.
+    files: bool,
+    code: Option<Result<package::Wasm>>,
     functions: Vec<Function>,
     /// What it takes of its [`package::LIMIT`].
     bytes: usize,
@@ -274,7 +318,9 @@ impl Selection {
     /// order and assets. A disabled or unrelated installation is never opened.
     pub(crate) fn resolve(&self, root: &Path, player: Option<&Path>, game: &str, permissions: Mods) -> Result<Layers> {
         self.check()?;
-        if !permissions.files && self.active.iter().any(|c| c.files) {
+        // Code can run without its files.
+        let runs = |choice: &Choice| permissions.code && choice.code.is_some();
+        if !permissions.files && self.active.iter().any(|choice| choice.files && !runs(choice)) {
             return Err(bad("this game has not enabled mod files"));
         }
         let (found, faults) =
@@ -300,7 +346,8 @@ impl Selection {
 
 impl Layer {
     fn open(choice: &Choice, path: &Path, root: &Path, game: &str, permissions: Mods) -> Result<Arc<Self>> {
-        let opened = package::open(path, root).map_err(|fault| named(fault, path))?;
+        let opened =
+            package::open(path, root, choice.files && permissions.files).map_err(|fault| named(fault, path))?;
         let manifest = opened.manifest;
         if manifest.name != choice.name {
             return Err(named(bad(format!("expected mod `{}`, found `{}`", choice.name, manifest.name)), path));
@@ -310,12 +357,36 @@ impl Layer {
         Ok(Arc::new(Self {
             active,
             assets: opened.assets,
+            files: opened.files,
+            code: opened.code,
             functions: opened.functions,
             bytes: opened.bytes,
             path: path.into(),
             #[cfg(not(feature = "packaged"))]
             stamps: opened.stamps,
         }))
+    }
+
+    /// The code as it was read with the files, or of a folder as it is now.
+    fn wasm(&self, again: bool) -> Result<Arc<[u8]>> {
+        #[cfg(not(feature = "packaged"))]
+        if let Some(code) = self.active.manifest.code.as_ref().filter(|_| again && self.stamps.is_some()) {
+            return author::code(&self.path, code).map(|wasm| wasm.0);
+        }
+        let _ = again;
+        self.code.clone().unwrap_or_else(|| Err(bad("the mod has no code"))).map(|wasm| wasm.0)
+    }
+
+    /// Whether the player has allowed this code. Whoever runs it has got these very bytes.
+    fn check(&self, consent: &Consent, digest: &str) -> Result<()> {
+        if consent.is_for(digest, &self.path) {
+            return Ok(());
+        }
+        let mut fix = "allow it again where the game lists its mods".to_owned();
+        if cfg!(not(feature = "packaged")) {
+            fix += &format!(", or run it once with `--with-mods {}`", self.active.manifest.name);
+        }
+        Err(Fault::new("its code or what it asks for is new").fix(fix))
     }
 
     /// A pack stays as it was, and a folder until one of its files is another one.
@@ -420,6 +491,11 @@ impl Layers {
         let mut hints = overrides(&layers);
         #[cfg(not(feature = "packaged"))]
         for layer in &layers {
+            // Nobody misses a file of a mod that runs without its files.
+            let name = &layer.active.manifest.name;
+            if !permissions.files || !selection.active.iter().any(|choice| choice.files && choice.name == *name) {
+                continue;
+            }
             hints.extend(author::unread(&layer.path, layer.stamps.iter().flatten().map(|(path, _)| path)));
         }
         Ok(Self {
@@ -446,10 +522,32 @@ impl Layers {
         self.layers.iter().map(|layer| &layer.active)
     }
 
+    /// The mods with files alone, as a recording names them. A playback needs no code.
+    pub(crate) fn of_files(&self) -> impl Iterator<Item = &Identity> {
+        self.layers.iter().filter(|layer| layer.files).map(|layer| &layer.active.identity)
+    }
+
+    /// Those that have a yes to their code.
+    fn with_code(&self) -> impl Iterator<Item = (&Layer, &Choice)> {
+        let choice =
+            |name: &str| self.selection.active.iter().find(|choice| choice.name == name && choice.code.is_some());
+        self.layers.iter().filter_map(move |layer| Some((&**layer, choice(&layer.active.manifest.name)?)))
+    }
+
     /// The same mods for a room, whose files of the game are those of now. Nothing of a mod is read again.
     #[cfg(feature = "p2p")]
     pub(crate) fn again(&self) -> Result<Self> {
         Self::new(self.layers.clone(), self.selection.clone(), &self.game, self.permissions, &self.root)
+    }
+
+    /// What a player reads in a room, where only the files of a mod count.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn without_code(&self) -> Option<Fault> {
+        let names: Vec<_> = self.with_code().map(|(layer, _)| layer.active.manifest.name.as_str()).collect();
+        (self.permissions.code && !names.is_empty()).then(|| {
+            Fault::new(format!("warning: no code of mods runs in a room, so that of `{}` rests", names.join("`, `")))
+                .fix("leave the room to play with it")
+        })
     }
 
     pub(crate) fn selection(&self) -> &Selection {
@@ -478,14 +576,12 @@ impl Layers {
 
     /// The digest of the ordered file requirements. No active layers have no digest.
     pub(crate) fn digest(&self) -> Option<[u8; 32]> {
-        if self.layers.is_empty() {
-            return None;
-        }
+        self.of_files().next()?;
         let mut hash = blake3::Hasher::new();
         hash.update(b"AMOD1-order");
-        for layer in self.active() {
+        for identity in self.of_files() {
             // Fixed length, and already covers name and version.
-            hash.update(layer.identity.digest.as_bytes());
+            hash.update(identity.digest.as_bytes());
         }
         Some(*hash.finalize().as_bytes())
     }
@@ -581,7 +677,10 @@ impl Layers {
                 (key != first && !Scenes::owns(key)).then(|| root.join("assets").join(key))
             })
             .collect();
-        Watch::new(folders, bases)
+        let code = self.with_code().filter(|(layer, _)| layer.stamps.is_some());
+        let code = code.filter_map(|(layer, _)| Some(layer.path.join(&layer.active.manifest.code.as_ref()?.file)));
+        let code = code.collect();
+        Watch::new(folders, bases, code)
     }
 
     /// The same mods with their files of now. Those that nobody has edited are not read again: their files have the times

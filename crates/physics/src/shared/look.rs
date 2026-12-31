@@ -7,7 +7,7 @@ use super::physics::{Link, Physics, State};
 use crate::codec;
 use crate::common::{BodyKind, Problem};
 use agentengine_core::{Color, Fault, Vec3};
-use agentengine_reflect::{Hit, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value, Wall, json, whole};
+use agentengine_reflect::{Cost, Hit, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value, Wall, json, whole};
 use agentengine_world::Entity;
 use std::collections::BTreeMap;
 
@@ -155,6 +155,10 @@ impl Physics {
     }
 
     fn restore(&mut self, value: &Value, reader: &mut Reader) -> Option<()> {
+        if reader.is_finite() {
+            reader.problem("the state of the physics is only for a save", "write its gravity, unit or iterations");
+            return None;
+        }
         let again =
             "the bodies start again from their components: joints from where they are now, and nothing touches yet";
         let format = value.get("format").and_then(Value::as_str);
@@ -241,6 +245,17 @@ impl Reflect for Physics {
         }
         codec::hash(&*self.state, hash);
         self.state.hash_models(hash);
+    }
+    /// All bodies are looked at to show it, and each contact gets names.
+    fn more_bytes(&self, _: Cost) -> usize {
+        64 * (self.state.links.len() + self.state.touching.len() + self.events().len())
+    }
+    fn is_cheap(&self, key: &str) -> bool {
+        FIELDS.contains(&key)
+    }
+    /// No save has them by these names.
+    fn is_transient(&self, key: &str) -> bool {
+        VIEWS.contains(&key)
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         let mut part = |key, item: &dyn Reflect, saved| visit(Part { key, item, saved });

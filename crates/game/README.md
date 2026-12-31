@@ -67,7 +67,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 - Files are `assets/{scenes,prefabs,effects,decals,animations}/*.toml`, `assets/values.toml`, art below `assets`,
   `input.toml` for keys, and those of `Tuning` values. The running game takes a change of any of them over.
 - With the `mods` feature, set `settings.mods.files = true` and `settings.mods.version = env!("CARGO_PKG_VERSION")`.
-  [File mods](../../docs/Mods.md) explains them. The engine does not run the code of mods.
+  `mods.code` lets them run code, `mods` in a recording and `mod_keeps` in a save. [Guide](../../docs/Mods.md).
 
 ## What agents ask
 

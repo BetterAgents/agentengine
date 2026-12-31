@@ -23,7 +23,10 @@ pub use diff::{Change, brief, diff};
 pub use fields::{Group, same_name, whole};
 #[doc(hidden)]
 pub use fields::{hash_added, says_something};
-pub use look::{find, fits, meant, outline, state_hash, variant, write, write_value};
+pub use look::{
+    find, find_within, fits, held, held_within, is_open, meant, outline, state_hash, variant, weigh, write, write_by,
+    write_value, write_with,
+};
 pub use reader::{Problem, Reader, exact};
 pub use roles::{LeftOut, Marked};
 pub use serde_json::{self, Map, Value, json};
@@ -49,6 +52,17 @@ pub struct Part<'a> {
     pub item: &'a dyn Reflect,
     /// Belongs to the state: it is hashed and saved. `transient` fields do not.
     pub saved: bool,
+}
+
+/// What [`Reflect::more_bytes`] is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cost {
+    /// To copy the value.
+    Copy,
+    /// To make JSON or text of it.
+    Show,
+    /// To keep it in memory and in a save.
+    Hold,
 }
 
 /// State that can be read, changed, hashed, saved and described by the names of its parts.
@@ -87,6 +101,13 @@ pub trait Reflect: Send + Sync {
     /// Visit every part, always in the same order.
     fn each_part(&self, _visit: &mut dyn FnMut(Part<'_>)) {}
 
+    /// How many bytes a value without parts takes besides itself, such as the letters of a text. Whoever counts parts for
+    /// a limit, as [`weigh`] does, counts them too. Without an implementation of its own it is what it shows as JSON. A
+    /// type whose copies share something, or that holds more or less than it shows, has to tell the three apart.
+    fn more_bytes(&self, cost: Cost) -> usize {
+        if self.part_kind() == Kind::Leaf { self.to_value().more_bytes(cost) } else { 0 }
+    }
+
     /// Visit what shows itself as a whole, such as the worlds of a game, to connect them to other files.
     /// Derives and containers go through their fields in order, also the transient ones. An implementation
     /// by hand visits itself or its parts.
@@ -115,6 +136,18 @@ pub trait Reflect: Send + Sync {
             }
         });
         found
+    }
+
+    /// Whether the part with this key is there without making the whole. A stranger goes down to no other part, because a
+    /// short path would make the engine do much work. A key with a `*` asks for [`each_part`](Self::each_part). A type
+    /// that makes its parts only to show them says no, and tells in `more_bytes` how much that is.
+    fn is_cheap(&self, _key: &str) -> bool {
+        self.part_kind() != Kind::Leaf
+    }
+
+    /// Whether the field with this key is `transient`. An `added` one is not, also while a save leaves it out.
+    fn is_transient(&self, _key: &str) -> bool {
+        false
     }
 
     /// The other name of a field that can be written in two ways, see [`Also`]: `lens` for `fov`, and `fov` for `lens`.

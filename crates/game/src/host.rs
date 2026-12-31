@@ -151,8 +151,12 @@ impl<G: Game> Host<G> {
         next.session.controls.end_tick();
         next.menu = Menu::default();
         // The one that is shown tells whether the game lives with its mods, if it has them.
+        // A trial of code goes only to a session that runs it.
         #[cfg(feature = "mods")]
-        if next.session.base().layers.is_some() == self.session.base().layers.is_some() {
+        if next.session.base().layers.is_some() == self.session.base().layers.is_some()
+            && next.session.trial.as_ref().is_none_or(|trial| trial.fits(self.session.state.mods_live_here()))
+            && self.session.trial.as_ref().is_none_or(|trial| trial.fits(next.session.state.mods_live_here()))
+        {
             std::mem::swap(&mut next.session.trial, &mut self.session.trial);
         }
         if let Graphics::Open(painter) = &mut next.graphics {
@@ -398,6 +402,7 @@ impl Host<dyn AnyGame> {
         if let Some(warning) = painter.take_upscale_warning() {
             self.session.once(&warning);
         }
+        painter.take_mirror_faults().iter().for_each(|fault| self.session.once(fault));
         let recorded = began.elapsed() - composed;
         let pixels = painter.read(&painted, size)?;
         self.spent = vec![("compose (processor)".into(), composed), ("record (processor)".into(), recorded)];
@@ -502,6 +507,7 @@ impl Host<dyn AnyGame> {
         if let Some(warning) = painter.take_upscale_warning() {
             self.session.once(&warning);
         }
+        painter.take_mirror_faults().iter().for_each(|fault| self.session.once(fault));
         self.spent = painter.latest().to_vec();
         painter.output(&painted)
     }

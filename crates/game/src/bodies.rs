@@ -8,6 +8,10 @@ mod space;
 
 #[cfg(feature = "physics-flat")]
 pub use flat::fit2;
+#[cfg(all(feature = "physics-flat", feature = "mods"))]
+pub(crate) use flat::is_convex;
+#[cfg(all(feature = "physics", feature = "mods"))]
+pub(crate) use space::shape_of;
 #[cfg(feature = "physics")]
 pub use space::{carriers, fit, give_models, hold, step, tell, triangles, turn, walks, wish, wishes};
 #[cfg(feature = "physics")]

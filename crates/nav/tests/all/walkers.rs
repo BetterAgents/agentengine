@@ -643,3 +643,17 @@ fn a_walker_keeps_beside_somebody_behind_a_fence() {
     let path = far.find_nearest(v(0.5, 0., -0.5), v(299., 0., -0.5), 0., &Costs::new(), &mut 0).unwrap();
     assert!(path.stops.last().unwrap().at.x < 1.);
 }
+
+/// Two of them meet, because only then does anybody look for walls.
+#[test]
+fn whoever_is_as_wide_or_as_fast_as_a_number_can_be_does_not_look_for_ever() {
+    for (speed, radius) in [(2., f32::MAX), (f32::MAX, 0.4), (f32::MAX, f32::MAX), (2., f32::INFINITY)] {
+        let (mut world, grid) = (world(), Grid::new(20, 20));
+        for x in [4., 5.] {
+            let goal = Some(Goal::Point(v(9. - x, 0., 4.)));
+            add(&mut world, "", v(x, 0., 4.), Walker { goal, ..Walker::new(speed, radius) });
+        }
+        (0..5).for_each(|_| drop(navigate(&mut world, &grid, TICK)));
+        assert!(world.all::<Transform>().all(|(_, place)| place.position.is_finite()));
+    }
+}

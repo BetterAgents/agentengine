@@ -136,13 +136,13 @@ fn settings_from_code_reach_the_view_and_report_the_same_problems() {
     let eye = Eye::looking(Vec3::BACK, Vec3::ZERO, Camera::default());
     let mut env = Weather::default().light(&sky, &eye, None, true, Tick(0), false, &library).environment;
     let places = Places::default();
-    crate::stage::lighting::boxes(&mut env, &world, &places, 1.);
+    crate::stage::lighting::boxes(&mut env, &world, &places, 1., &mut faults);
     let grid = world.spawn("grid");
     world.with(grid, crate::Probes::default());
     env.probes = crate::probes::wanted(&world, &places, 1., &mut faults);
     let stage = crate::stage::Stage::default();
     crate::probes::blockers::add(&mut env, &world, &places, 1., &library, &stage, &mut faults);
-    crate::sky::add_air(&mut env, &world, &places, 1., true);
+    crate::sky::add_air(&mut env, &world, &places, 1., true, &mut faults);
     assert!(env.cloud_shadows);
     let air = env.air.as_ref().unwrap();
     assert_eq!((air.sun, air.clouds[0].shadow), (0.75, 0.5));

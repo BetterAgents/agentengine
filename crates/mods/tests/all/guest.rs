@@ -66,6 +66,7 @@ fn rust_guest_keeps_its_memory_and_only_saves_its_fields() {
         assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
         assert!(run.spent().fuel > cost.fuel);
         assert_eq!(run.answer("answers", Value::Null).unwrap(), 2);
+        run.settle().unwrap();
         assert_eq!(pack::decode(run.kept()).unwrap(), json!({"made":1, "answers":2, "sample":null}));
         let mut restored =
             Running::open(engine, "counter", &wasm, Limits::default(), run.kept(), settings.clone()).unwrap();
@@ -99,7 +100,7 @@ fn changes_preserve_signed_zero_and_object_order_inside_a_path() {
 fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
     let wasm = guest("counter");
     for engine in engines() {
-        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({})).unwrap();
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({"count":1})).unwrap();
         run.skip_tick().unwrap();
         assert_eq!(run.answer("initial_score", Value::Null).unwrap(), Value::Null);
         assert_eq!(run.answer("score", Value::Null).unwrap(), Value::Null);
@@ -121,7 +122,8 @@ fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
 
         // A save file may store the paths in a different order.
         let mut loaded =
-            Running::restore(engine, "counter", &wasm, Limits::default(), run.kept(), json!({}), &reads).unwrap();
+            Running::restore(engine, "counter", &wasm, Limits::default(), run.kept(), json!({"count":1}), &reads)
+                .unwrap();
         loaded.skip_tick().unwrap();
         assert_eq!(loaded.answer("initial_score", Value::Null).unwrap(), 11);
         assert_eq!(loaded.answer("score", Value::Null).unwrap(), 11);
@@ -143,7 +145,7 @@ fn scheduled_reads_have_the_same_order_after_changes_reload_and_recovery() {
 fn a_nonfinite_derived_field_discards_the_call_and_keeps_the_last_good_snapshot() {
     let wasm = guest("counter");
     for engine in engines() {
-        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({})).unwrap();
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({"count":1})).unwrap();
         let mut reads = Map::new();
         reads.insert("sample".into(), 4.into());
         run.tick(&reads).unwrap();
@@ -175,6 +177,8 @@ fn a_custom_integer_save_survives_an_answer_before_the_next_scheduled_tick() {
         for count in [2, 3] {
             assert_eq!(run.answer("increment", Value::Null).unwrap(), count);
             assert_eq!(loaded.answer("increment", Value::Null).unwrap(), count);
+            run.settle().unwrap();
+            loaded.settle().unwrap();
             assert_eq!(pack::decode(run.kept()).unwrap(), count);
             assert_eq!(loaded.kept(), run.kept());
         }
@@ -202,6 +206,7 @@ fn an_explicit_nonfinite_save_cannot_clear_the_last_good_state() {
         run.skip_tick().unwrap();
         assert_eq!(run.answer("score", Value::Null).unwrap(), 11);
         assert_eq!(run.answer("increment", Value::Null).unwrap(), 2);
+        run.settle().unwrap();
         assert_eq!(pack::decode(run.kept()).unwrap(), 2);
     }
 }
@@ -215,6 +220,7 @@ fn a_trap_discards_the_call_and_recreates_the_guest_from_the_last_good_keep() {
         reads.insert("score".into(), 11.into());
         assert_eq!(run.tick(&reads).unwrap().len(), 1);
         assert_eq!(run.answer("answers", Value::Null).unwrap(), 1);
+        run.settle().unwrap();
         let saved = run.kept().to_vec();
         reads.insert("fail".into(), true.into());
         let fault = run.tick(&reads).unwrap_err();
@@ -317,7 +323,7 @@ fn numbered_ticks_use_less_fuel_for_identical_packets_and_replies() {
             let reply = quick.call(Call::Answer, &question).unwrap();
             assert_eq!(reply, general.call(Call::Answer, &question).unwrap());
             let answer = receive.decode(&reply).unwrap();
-            assert!(answer[0].as_object().unwrap().iter().eq(next.iter()));
+            assert!(answer.as_object().unwrap().iter().eq(next.iter()));
         }
     }
 }
@@ -399,7 +405,7 @@ fn an_unsorted_legacy_delta_falls_back_and_a_duplicate_still_traps() {
         let reverse = send.encode(&json!([{"b":20, "a":10}, []])).unwrap();
         guest.call(Call::Tick, &reverse).unwrap();
         let reply = guest.call(Call::Answer, &send.encode(&json!(["snapshot", null])).unwrap()).unwrap();
-        assert_eq!(pack::decode(&reply).unwrap(), json!([{"a":10,"b":20}, null]));
+        assert_eq!(pack::decode(&reply).unwrap(), json!({"a":10,"b":20}));
         let duplicate = [8, 2, 9, 2, 7, 0, 3, 30, 7, 0, 3, 40, 8, 0];
         assert!(guest.call(Call::Tick, &duplicate).is_err());
         assert!(guest.log().contains("duplicate object key"));
@@ -428,6 +434,7 @@ fn an_empty_rust_mod_accepts_a_hundred_changed_values() {
 #[ignore = "measure in a quiet turn in release mode"]
 fn hundred_changes() {
     use std::time::Instant;
+    let guest_code = guest("empty");
     let (mut guest, mut reads) = hundred();
     let mut times = Vec::with_capacity(10_000);
     for n in 0..10_100 {
@@ -444,12 +451,13 @@ fn hundred_changes() {
     }
     times.sort_by(f64::total_cmp);
     println!(
-        "Wasmi, 100 changes, 10000 ticks: mean {:.2} us, median {:.2} us, p95 {:.2} us, {} fuel, {} bytes",
+        "Wasmi, 100 changes, 10000 ticks: mean {:.2} us, median {:.2} us, p95 {:.2} us, {} fuel, {} bytes; a start takes {}",
         times.iter().sum::<f64>() / times.len() as f64,
         times[5000],
         times[9500],
         guest.spent().fuel,
-        guest.spent().memory
+        guest.spent().memory,
+        Running::open(&Wasmi, "empty", &guest_code, Limits::default(), &[], json!({})).unwrap().spent().fuel
     );
 }
 
@@ -506,5 +514,84 @@ fn hundred_components() {
         measure(label, |n| {
             black_box(instance.call(Call::Tick, &requests[n % 2]).unwrap());
         });
+    }
+}
+
+/// `many` things in a world, as a mod sees them that asks where all are.
+fn places(many: usize) -> Map<String, Value> {
+    let place = |n: usize| (format!("world/village:bush-{n}/transform/position"), vec3(n as f32 + 0.3, 0.4, -2.));
+    (0..many).map(place).collect()
+}
+
+/// Each kind of value, so that no price is too low. The mod has nearly nothing for itself.
+#[test]
+fn the_fuel_to_read_what_is_sent_comes_with_a_load() {
+    let wasm = guest("empty");
+    let kinds: [fn(usize) -> (String, Value); 6] = [
+        |n| (format!("a{n}"), (n as f64 + 0.5).into()),
+        |n| (format!("world/{}{n}/life/now", "x".repeat(200)), n.into()),
+        |n| (format!("world/{n}/name"), format!("{n}{}", "x".repeat(200)).into()),
+        |n| (format!("world/{n}/way"), json!([n, 1.5, 2.5, 3, 4, 5, 6, 7, 8, 9.5])),
+        |n| (format!("world/{n}/on"), json!([[[[true]]], n])),
+        |n| (format!("world/{n}/lamp"), json!({"a_long_name": {"power": n, "is_on": true}, "another_long_name": null})),
+    ];
+    for engine in engines() {
+        let limits = Limits { fuel: 500_000, ..Limits::default() };
+        let all = kinds.iter().map(|kind| (0..800).map(kind).collect()).chain([places(800)]);
+        for reads in all {
+            let reads: Map<String, Value> = reads;
+            let what = reads.keys().next().unwrap().clone();
+            let none = Map::new();
+            let start = |kept: &[u8], reads| Running::restore(engine, "empty", &wasm, limits, kept, json!({}), reads);
+            let mut run = start(&[], &none).unwrap();
+            // It can be asked before it sees something.
+            run.skip_tick().unwrap();
+            run.tick(&reads).unwrap_or_else(|fault| panic!("{what}: {fault}"));
+            run.tick(&reads).unwrap();
+            assert!(run.spent().fuel < 100_000);
+            // With what it has seen before.
+            start(run.kept(), &reads).unwrap_or_else(|fault| panic!("{what}: {fault}")).tick(&reads).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_mod_goes_on_after_a_failure_and_has_more_fuel_only_in_that_tick() {
+    let wasm = guest("counter");
+    for engine in engines() {
+        let limits = Limits { fuel: 2_000_000, ..Limits::default() };
+        let mut run = Running::open(engine, "counter", &wasm, limits, &[], json!({"count": 1})).unwrap();
+        run.tick(&places(100)).unwrap();
+        // So many new ones at once are too much in an ordinary tick.
+        assert!(run.tick(&places(200)).unwrap_err().cause.contains("fuel"));
+        run.tick(&places(200)).unwrap();
+        let mut reads = places(201);
+        run.tick(&reads).unwrap();
+        reads.insert("fail".into(), true.into());
+        assert!(run.tick(&reads).unwrap_err().cause.contains("counter.tick"));
+        run.tick(&places(201)).unwrap();
+        // It has seen something in the tick before, so this is an ordinary one.
+        assert!(run.tick(&places(400)).is_err());
+    }
+}
+
+#[test]
+fn new_paths_come_between_the_others_whether_few_or_many() {
+    let wasm = guest("counter");
+    for engine in engines() {
+        let mut run = Running::open(engine, "counter", &wasm, Limits::default(), &[], json!({"count": 1})).unwrap();
+        // 7919 has no common factor with 101, so each comes once and in no order.
+        let path = |n: usize| format!("{}/a", n * 7919 % 101);
+        let mut reads = Map::new();
+        for (from, to) in [(0, 1), (1, 3), (3, 4), (4, 40), (40, 42), (42, 101)] {
+            reads.extend((from..to).map(|n| (path(n), n.into())));
+            // One changes in the same tick, and one goes away.
+            reads.insert(path(0), json!([from]));
+            reads.shift_remove(&path(from + 1));
+            run.tick(&reads).unwrap();
+            let mut sorted: Vec<_> = reads.keys().cloned().collect();
+            sorted.sort();
+            assert_eq!(run.answer("paths", Value::Null).unwrap(), json!(sorted));
+        }
     }
 }

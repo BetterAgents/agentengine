@@ -762,3 +762,32 @@ fn the_last_bit_of_the_mask_reaches_the_mark() -> Result<()> {
 }
 
 mod cover;
+
+/// A game goes on when something stands where a room is seen from, or when it has too many of them.
+#[test]
+fn a_tolerant_picture_leaves_out_what_is_wrong_and_says_why() -> Result<()> {
+    let gpu = Gpu::headless()?;
+    let mut graph = Graph::new(&gpu, 0)?;
+    let mut hall = Hall::new()?;
+    let normal = *hall.room();
+    let mut r = renderer(&gpu, 1)?;
+    r.load(&gpu, &hall.scene, &hall.view)?;
+    r.finish_loading();
+    let mut see = |rooms: Vec<RoomMirror>| -> Result<_> {
+        hall.view.environment.mirrors = Some(Mirrors { rooms, tolerant: true, ..Default::default() });
+        hall.draw(&gpu, &mut graph, &mut r)?;
+        Ok((r.mirrors().unwrap(), r.take_mirror_faults()))
+    };
+    let wall = RoomMirror { key: 5, eye: [1.8, 0., 3.95], ..normal };
+    let wide = RoomMirror { key: 6, bounds: [normal.bounds[0], [21., 3., 4.]], ..normal };
+    for turn in 0..2 {
+        let (report, faults) = see(vec![wall, normal, wide])?;
+        assert_eq!((report.rooms, report.captured), (1, [1, 0][turn]), "{report:?}");
+        assert!(faults.len() == 2 && faults.iter().any(|fault| fault.cause.contains("against a wall")), "{faults:?}");
+    }
+    let (report, faults) = see((0..17).map(|key| RoomMirror { key, ..normal }).collect())?;
+    assert!(report.rooms == 16 && faults.len() == 1 && faults[0].cause.contains("at most 16"), "{faults:?}");
+    let (report, faults) = see(vec![normal])?;
+    assert!(report.rooms == 1 && faults.is_empty(), "{faults:?}");
+    Ok(())
+}

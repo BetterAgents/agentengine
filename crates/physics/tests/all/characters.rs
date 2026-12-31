@@ -1,6 +1,6 @@
 //! Characters in space.
 use crate::common::{Scene, at, near};
-use agentengine_core::{Quat, Vec3};
+use agentengine_core::{Quat, Vec2, Vec3};
 use agentengine_physics::{Body, Character, Collider, Shape};
 use agentengine_world::{Entity, Transform};
 
@@ -422,4 +422,22 @@ fn flying_and_sensors() {
     near(scene.place(hero).x, -5., 0.05);
     scene.world.insert(hero, Body::dynamic());
     scene.problem("a character and a body");
+}
+
+/// It goes to where numbers end, and the step ends too.
+#[test]
+fn the_largest_numbers_do_not_stop_a_step() {
+    for far in [1e30, f32::MAX] {
+        let mut scene = Scene::with_floor();
+        scene.add("wall", at(3., 1., 0.), None, Collider::cuboid(Vec3::new(1., 2., 4.)));
+        let hills = Shape::Heights { size: Vec2::new(24., 24.), columns: 25, heights: vec![0.2; 25 * 25] };
+        scene.add("hills", at(0., 0., 20.), None, Collider::from(hills));
+        for (nth, way) in [Vec3::new(far, far, 0.), Vec3::new(0., -far, far), Vec3::splat(-far)].into_iter().enumerate()
+        {
+            let hero = character(&mut scene, 0., 1. + 2. * nth as f32, 0.);
+            let own = of(&mut scene, hero);
+            (own.velocity, own.walk, own.jump, own.gravity) = (way, way, far, Some(far));
+        }
+        scene.run(5);
+    }
 }

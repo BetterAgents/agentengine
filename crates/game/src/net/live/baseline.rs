@@ -132,12 +132,6 @@ pub(super) fn open<G: Multiplayer>(
         return Err(malformed());
     }
     client.finish(&mut session, plan, tick, 0)?;
-    if let Some(fault) = outside {
-        session.fault(&fault);
-        #[cfg(feature = "mods")]
-        {
-            session.without_mods = Some(fault);
-        }
-    }
+    identity::tell(&mut session, outside);
     Ok((serial, client, session))
 }

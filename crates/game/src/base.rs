@@ -29,6 +29,8 @@ pub(crate) struct Base {
     /// Of the active mods. Without any the game is the plain one.
     #[cfg(feature = "mods")]
     pub(crate) layers: Option<Arc<crate::mods::Layers>>,
+    /// The largest `crowd_limit` of the physics, or 0 if the game decides alone. Of the settings.
+    crowd: u32,
 }
 
 /// What bases on several threads have in common.
@@ -44,6 +46,7 @@ pub(crate) struct Common {
     assets: bool,
     #[cfg(feature = "mods")]
     layers: Option<Arc<crate::mods::Layers>>,
+    crowd: u32,
 }
 
 thread_local! {
@@ -138,6 +141,7 @@ impl Base {
             library,
             title: settings.title.into(),
             assets: folder.join("assets").is_dir(),
+            crowd: if cfg!(feature = "mods") && settings.mods.code { settings.mods.crowd_limit } else { 0 },
             #[cfg(feature = "mods")]
             layers,
         };
@@ -302,6 +306,7 @@ impl Base {
             library: self.library.common(),
             title: self.title.clone(),
             assets: self.assets,
+            crowd: self.crowd,
             cells: self.cells.clone(),
             #[cfg(feature = "mods")]
             layers: self.layers.clone(),
@@ -316,6 +321,7 @@ impl Base {
             library: Library::with(common.library),
             title: common.title,
             assets: common.assets,
+            crowd: common.crowd,
             cells: common.cells,
             #[cfg(feature = "mods")]
             layers: common.layers,
@@ -327,6 +333,14 @@ impl Base {
     #[cfg(feature = "mods")]
     pub(crate) fn tables(&self) -> agentengine_core::table::Entered {
         Scope::enter(self.layers.as_deref().map(|layer| &layer.tables))
+    }
+
+    /// A save has only what is not 0, and one of a game without mods has nothing. So this is done before each step.
+    #[cfg(any(feature = "physics", feature = "physics-flat"))]
+    pub(crate) fn limit_crowd(&self, own: &mut u32) {
+        if self.crowd > 0 && (*own == 0 || *own > self.crowd) {
+            *own = self.crowd;
+        }
     }
 
     pub(crate) fn mod_names(&self) -> Vec<String> {

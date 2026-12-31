@@ -1,5 +1,5 @@
 //! `Reflect` for numbers, text, collections and the types of `agentengine-core`.
-use crate::{Key, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
+use crate::{Cost, Key, Kind, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
 use agentengine_core::{
     Aabb, Basis, Color, Plane, Quat, Rect2, Rect2i, Tick, Transform2D, Transform3D, Vec2, Vec2i, Vec3, Vec3i, Vec4,
     Vec4i,
@@ -16,6 +16,15 @@ macro_rules! leaf {
             if let Some(new) = Self::from_value(value, reader) {
                 *self = new;
             }
+        }
+    };
+}
+
+/// It holds nothing besides itself, so nobody has to make a value of it to know that.
+macro_rules! small {
+    () => {
+        fn more_bytes(&self, _: Cost) -> usize {
+            0
         }
     };
 }
@@ -61,6 +70,7 @@ macro_rules! integers {
             fn hash_state(&self, hash: &mut StateHash) { hash.word(*self as u64) }
             fn copy_state(&self, _: &mut Reader) -> Option<Self> { Some(*self) }
             leaf!();
+            small!();
             fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
                 let whole = whole_number(value);
                 let read = whole.and_then(|n| $kind::try_from(n).ok());
@@ -83,6 +93,7 @@ macro_rules! integers {
 integers!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
 
 impl Reflect for f64 {
+    small!();
     fn to_value(&self) -> Value {
         match *self {
             n if n.is_finite() => Value::from(n),
@@ -100,7 +111,7 @@ impl Reflect for f64 {
     cloned!();
     leaf!();
     fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
-        let read = number(value);
+        let read = number(value).filter(|n| n.is_finite() || !reader.is_finite());
         if read.is_none() {
             reader.expected("a number", value);
         }
@@ -115,6 +126,7 @@ impl Reflect for f64 {
 }
 
 impl Reflect for f32 {
+    small!();
     /// The shortest number that is this one again, so `0.1` and not `0.10000000149011612`.
     fn to_value(&self) -> Value {
         if !self.is_finite() || (self.fract() == 0. && self.abs() < 1e7) {
@@ -148,6 +160,7 @@ impl Reflect for f32 {
 }
 
 impl Reflect for bool {
+    small!();
     fn to_value(&self) -> Value {
         Value::Bool(*self)
     }
@@ -174,6 +187,9 @@ impl Reflect for bool {
 }
 
 impl Reflect for String {
+    fn more_bytes(&self, _: Cost) -> usize {
+        self.len()
+    }
     fn to_value(&self) -> Value {
         Value::String(self.clone())
     }
@@ -208,6 +224,7 @@ impl Key for String {
 }
 
 impl Reflect for char {
+    small!();
     fn to_value(&self) -> Value {
         self.to_string().into()
     }
@@ -233,6 +250,7 @@ impl Reflect for char {
 }
 
 impl Reflect for () {
+    small!();
     fn to_value(&self) -> Value {
         Value::Null
     }
@@ -254,6 +272,18 @@ impl Reflect for () {
 
 /// Any JSON, for data that only the game understands.
 impl Reflect for Value {
+    fn more_bytes(&self, _: Cost) -> usize {
+        const ONE: usize = size_of::<Value>();
+        fn more(value: &Value) -> usize {
+            match value {
+                Value::String(text) => text.len(),
+                Value::Array(list) => list.iter().map(|one| ONE + more(one)).sum(),
+                Value::Object(map) => map.iter().map(|(key, one)| ONE + key.len() + more(one)).sum(),
+                _ => 0,
+            }
+        }
+        more(self)
+    }
     fn to_value(&self) -> Value {
         self.clone()
     }
@@ -295,6 +325,15 @@ impl<T: Reflect> Reflect for Option<T> {
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         self.as_ref().and_then(Reflect::as_any)
+    }
+    fn more_bytes(&self, cost: Cost) -> usize {
+        self.as_ref().map_or(0, |item| item.more_bytes(cost))
+    }
+    fn is_cheap(&self, key: &str) -> bool {
+        self.as_ref().is_none_or(|item| item.is_cheap(key))
+    }
+    fn is_transient(&self, key: &str) -> bool {
+        self.as_ref().is_some_and(|item| item.is_transient(key))
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.iter().for_each(|item| item.each_part(visit));
@@ -348,6 +387,15 @@ impl<T: Reflect> Reflect for Box<T> {
     }
     fn as_any(&self) -> Option<&dyn std::any::Any> {
         (**self).as_any()
+    }
+    fn more_bytes(&self, cost: Cost) -> usize {
+        (**self).more_bytes(cost)
+    }
+    fn is_cheap(&self, key: &str) -> bool {
+        (**self).is_cheap(key)
+    }
+    fn is_transient(&self, key: &str) -> bool {
+        (**self).is_transient(key)
     }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         (**self).each_part(visit)
@@ -575,6 +623,9 @@ impl<K: Key, T: Reflect> Reflect for BTreeMap<K, T> {
 
 /// Shown as a list of its keys.
 impl<K: Key> Reflect for BTreeSet<K> {
+    fn more_bytes(&self, _: Cost) -> usize {
+        self.iter().map(|key| size_of::<K>() + key.text().len()).sum()
+    }
     fn to_value(&self) -> Value {
         self.iter().map(Key::text).collect()
     }
@@ -646,6 +697,7 @@ tuples!((A 0) (A 0, B 1) (A 0, B 1, C 2) (A 0, B 1, C 2, D 3));
 macro_rules! vectors {
     ($($kind:ident $part:ident $n:literal: $($f:ident),+;)*) => {$(
         impl Reflect for $kind {
+            small!();
             fn to_value(&self) -> Value { Value::Array(vec![$(self.$f.to_value()),+]) }
             fn to_save(&self) -> Value { self.to_value() }
             fn hash_state(&self, hash: &mut StateHash) { $(self.$f.hash_state(hash);)+ }
@@ -764,6 +816,7 @@ records! {
 }
 
 impl Reflect for Tick {
+    small!();
     fn to_value(&self) -> Value {
         self.0.into()
     }

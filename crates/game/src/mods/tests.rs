@@ -1,5 +1,6 @@
 //! Small file layers installed in a game's folder and in a separate player profile.
 use super::*;
+use crate::any::GameKind;
 use crate::player::Player;
 use crate::session::Session;
 use crate::{Settings, Start, Step, Tuning, glb};
@@ -10,6 +11,7 @@ use serde_json::json;
 use std::fs;
 use tempfile::tempdir;
 
+mod code;
 mod edits;
 mod fonts;
 mod player;
@@ -45,7 +47,7 @@ fn selected(names: &[&str]) -> Selection {
 
 /// What the page of a player lists who has chosen nothing.
 fn found(root: &Path, player: Option<&Path>) -> Vec<Listed> {
-    Choosing::new(root, player, "sample", allow(), Selection::default()).list()
+    Choosing::new(root, player, GameKind::of::<Sample>(), allow(), Selection::default()).list()
 }
 
 fn allow() -> Mods {
@@ -721,7 +723,7 @@ fn a_mod_can_carry_the_echo_of_a_room() -> Result<()> {
     let library = play.host.session.base().library.clone();
     let first = library.echo("stone")?;
     assert_ne!(first, plain);
-    let packed = package::from_bytes(fs::read(dest)?)?;
+    let packed = package::from_bytes(fs::read(dest)?, true)?;
     assert_eq!(packed.assets.get::<agentengine_assets::Echo>("echo/stone.wav")?, first);
     // The speaker asks again whenever the version is another one.
     let version = library.version();
@@ -2111,7 +2113,7 @@ fn game_versions_and_names_are_checked() -> Result<()> {
         assert!(Manifest::parse(&declaration("m", extra)).is_err(), "{extra}");
     }
     // A mod for a later version is refused, and not loaded in part.
-    for (table, line) in [("code", "file='go.wasm'"), ("settings", "size=2")] {
+    for (table, line) in [("later", "file='go.wasm'"), ("sizes", "size=2")] {
         let fault = text_failure(Manifest::parse(&declaration("m", &format!("[{table}]\n{line}"))));
         assert!(fault.contains(&format!("`{table}`")), "{fault}");
     }
@@ -2259,7 +2261,7 @@ fn example_pack() -> Result<Vec<u8>> {
 }
 
 fn open_bytes(bytes: Vec<u8>) -> Result<()> {
-    let layer = package::from_bytes(bytes)?;
+    let layer = package::from_bytes(bytes, true)?;
     let mut limit = package::LIMIT;
     for path in layer.assets.list(Kind::Text, "") {
         let text = layer.assets.get::<Text>(&path)?;

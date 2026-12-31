@@ -221,7 +221,7 @@ pub struct Renderer {
     drawn: u64,
     rebuilds: u64,
     baker: super::probes::Baker,
-    rooms: Option<Box<super::mirrors::Cache>>,
+    pub(super) rooms: Option<Box<super::mirrors::Cache>>,
     pub width: u32,
     pub height: u32,
     /// Omit one pass or shader when profiling.

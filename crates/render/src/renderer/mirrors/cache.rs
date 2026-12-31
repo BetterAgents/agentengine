@@ -132,6 +132,21 @@ pub(in crate::renderer) struct Cache {
     stamp: Option<(Name, Name)>,
     set: Option<Set>,
     saved: VecDeque<Bake>,
+    /// Eyes that see no room, so nobody looks from there again until something has changed.
+    wrong: VecDeque<(Key, Fault)>,
+    /// Why rooms were left out, for whoever asks.
+    pub(super) faults: Vec<Fault>,
+}
+impl Cache {
+    pub(in crate::renderer) fn take_faults(&mut self) -> Vec<Fault> {
+        std::mem::take(&mut self.faults)
+    }
+    pub(super) fn leave_out(&mut self, fault: Fault) {
+        if !self.faults.contains(&fault) {
+            self.faults.push(fault);
+            self.faults.truncate(Mirrors::MAX_ROOMS);
+        }
+    }
 }
 
 pub(super) struct From<'a> {
@@ -189,6 +204,7 @@ impl Cache {
         Ok(self.set.as_ref().expect("made above"))
     }
 
+    /// The inner fault is about this room alone.
     pub(super) fn get(
         &mut self,
         from: &From,
@@ -197,13 +213,16 @@ impl Cache {
         job: &Job,
         mask_key: u64,
         report: &mut MirrorReport,
-    ) -> Result<&Bake> {
+    ) -> Result<Result<&Bake>> {
         let gpu = from.gpu;
         let mut eye = Name::new(hash(MAGIC));
         for n in room.eye {
             eye.add(n.to_bits());
         }
         let name = Key(eye, self.stamp.expect("scene prepared").1);
+        if let Some((_, fault)) = self.wrong.iter().find(|(key, _)| *key == name) {
+            return Ok(Err(fault.clone()));
+        }
         let mut known = self.saved.iter().position(|b| b.name == name).and_then(|at| self.saved.remove(at));
         if known.is_none()
             && let Some(bytes) = from.store.and_then(|store| store.load(&name.file()))
@@ -212,7 +231,6 @@ impl Cache {
             report.loaded += usize::from(known.is_some());
         }
         let bake = if let Some(mut bake) = known {
-            bake.walls.check(room)?;
             if bake.masked != mask_key {
                 let set = self.set(from, cache, room)?;
                 (bake.mask, _) = set.mask(gpu, from.pass, tools(cache)?, room, job, &bake.seen, false)?;
@@ -224,8 +242,14 @@ impl Cache {
             let set = self.set(from, cache, room)?;
             let tools = tools(cache)?;
             let words = set.capture(gpu, from.pass, tools, room)?;
-            let walls = Walls::measure(room, &words)?;
-            walls.check(room)?;
+            let walls = match Walls::measure(room, &words) {
+                Ok(walls) => walls,
+                Err(fault) => {
+                    self.wrong.push_front((name, fault.clone()));
+                    self.wrong.truncate(Mirrors::MAX_ROOMS);
+                    return Ok(Err(fault));
+                }
+            };
             let seen = initialized(gpu, "room surfaces", bytemuck::cast_slice(&words), BufferUsages::STORAGE)?;
             let (mask, bytes) = set.mask(gpu, from.pass, tools, room, job, &seen, from.store.is_some())?;
             if let Some(store) = from.store {
@@ -238,7 +262,7 @@ impl Cache {
         };
         self.saved.push_front(bake);
         self.saved.truncate(Mirrors::MAX_ROOMS);
-        Ok(&self.saved[0])
+        Ok(self.saved[0].walls.check(room).map(|()| &self.saved[0]))
     }
 }
 

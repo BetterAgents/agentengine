@@ -26,6 +26,7 @@ impl Game for Trap {
 
     fn settings(settings: &mut Settings) {
         settings.bindings.action("add", ["space"]);
+        settings.mods.files = std::env::var_os("MODS").is_some();
     }
     fn scenes() -> Vec<String> {
         vec!["armed".into()]
@@ -331,6 +332,74 @@ fn arguments_decide_how_it_ends(root: &Path) {
     assert!(String::from_utf8_lossy(&output.stderr).contains(fix));
 }
 
+/// A start that did not last leaves the mods out of the next one. One that somebody else has ended is no such start.
+#[cfg(feature = "mods")]
+fn only_a_game_that_failed_loses_its_mods(root: &Path) {
+    use agentengine_game::mods::{Choice, Selection};
+    let folder = root.join("mods/loud");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("mod.toml"), "name = 'loud'\nversion = '1.0.0'\ngame = 'trap'").unwrap();
+    std::fs::write(folder.join("words.txt"), "loud").unwrap();
+    let home = tempfile::tempdir().unwrap();
+    Selection { active: vec![Choice::files("loud")] }.save(home.path(), "trap").unwrap();
+    let player = home.path().join("player.json").display().to_string();
+    let begin = |aside: bool| {
+        let mut process = game(root, &["--headless", "--player", &player]);
+        process.env("MODS", "1").current_dir(root).stderr(std::process::Stdio::piped());
+        if aside {
+            process.env(agentengine_remote::ASIDE, "1");
+        }
+        let child = Running(process.spawn().unwrap());
+        let began = Instant::now();
+        let client = loop {
+            let own = entries(root).into_iter().find(|entry| entry.pid == child.0.id());
+            if let Some(Ok(Some(client))) = own.map(|entry| entry.connect()) {
+                break client;
+            }
+            assert!(began.elapsed() < Duration::from_secs(20), "the game does not answer");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        (child, client)
+    };
+    // Whether it had its mods.
+    let had = |mut child: Running| {
+        let mut said = String::new();
+        std::io::Read::read_to_string(&mut child.0.stderr.take().unwrap(), &mut said).unwrap();
+        let failed = said.contains("the game runs without mods");
+        assert!(!failed || said.contains("did not last a second"), "{said}");
+        !failed
+    };
+    let quit = |(mut child, mut client): (Running, Client)| {
+        client.call("quit", json!({})).unwrap();
+        child.0.wait().unwrap();
+        had(child)
+    };
+    let kill = |(mut child, _): (Running, Client)| {
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        had(child)
+    };
+
+    // One takes the place of another that has not played a tick.
+    let old = begin(false);
+    let new = begin(false);
+    assert_eq!((quit(old), quit(new), quit(begin(false))), (true, true, true));
+    // A tool ends its games for a moment by force, and looks itself how they went.
+    assert_eq!((kill(begin(true)), quit(begin(false))), (true, true));
+    // It hung, and somebody has ended it. A game for a moment does not take that away from the next start.
+    assert!(kill(begin(false)));
+    assert_eq!((kill(begin(true)), quit(begin(false)), quit(begin(false))), (true, false, true));
+    assert_eq!(
+        std::fs::read_dir(home.path())
+            .unwrap()
+            .filter(|one| { one.as_ref().unwrap().path().extension().is_some_and(|ending| ending == "trial") })
+            .count(),
+        0
+    );
+}
+#[cfg(not(feature = "mods"))]
+fn only_a_game_that_failed_loses_its_mods(_: &Path) {}
+
 fn a_test_sees_a_panic_of_the_game(_: &Path) {
     let play = std::panic::catch_unwind(|| {
         std::panic::set_hook(Box::new(|_| {}));
@@ -369,13 +438,14 @@ fn main() {
     if std::env::args().any(|arg| arg == "--root") {
         return agentengine_game::run::<Trap>();
     }
-    let tests: [(&str, fn(&Path)); 7] = [
+    let tests: [(&str, fn(&Path)); 8] = [
         ("agents_steer_a_game_without_a_window", agents_steer_a_game_without_a_window),
         ("without_a_graphics_card_all_else_is_the_same", without_a_graphics_card_all_else_is_the_same),
         ("without_a_window_everybody_is_new", without_a_window_everybody_is_new),
         ("a_panic_leaves_what_is_needed_to_repair_it", a_panic_leaves_what_is_needed_to_repair_it),
         ("a_recording_is_played_again_in_the_game_of_now", a_recording_is_played_again_in_the_game_of_now),
         ("arguments_decide_how_it_ends", arguments_decide_how_it_ends),
+        ("only_a_game_that_failed_loses_its_mods", only_a_game_that_failed_loses_its_mods),
         ("a_test_sees_a_panic_of_the_game", a_test_sees_a_panic_of_the_game),
     ];
     // As the test programs of Rust do: a part of a name, and `-Z unstable-options --format json` for tools.

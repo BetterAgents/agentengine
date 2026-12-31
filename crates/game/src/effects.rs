@@ -315,13 +315,13 @@ impl Effects {
         if lights.iter().any(|light| light.focus.is_some()) {
             particles.for_focus(gpu)?;
         }
-        if let Some(is_lit) = flat {
-            particles.for_flat(gpu, FlatTarget { format, samples: 1, depth: None })?;
-            if is_lit {
-                particles.for_flat_lit(gpu)?;
-            }
-        }
-        Ok(())
+        flat.map_or(Ok(()), |is_lit| self.load_flat(gpu, is_lit, format))
+    }
+    /// The same for a flat world alone.
+    pub fn load_flat(&mut self, gpu: &Gpu, is_lit: bool, format: wgpu::TextureFormat) -> Result<()> {
+        let Some(particles) = &mut self.particles else { return Ok(()) };
+        particles.for_flat(gpu, FlatTarget { format, samples: 1, depth: None })?;
+        if is_lit { particles.for_flat_lit(gpu) } else { Ok(()) }
     }
 
     /// For a scene, in the range of the view and in its air. `None` if there are no particles.

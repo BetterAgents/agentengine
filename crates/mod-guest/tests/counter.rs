@@ -120,7 +120,7 @@ fn native_ticks_reset_the_call_budget_and_a_rejected_question_cannot_run() {
     let mut test = Try::new(Count::default());
     for _ in 0..2 {
         test.tick();
-        for _ in 0..257 {
+        for _ in 1..pack::MAX_CALLS {
             assert_eq!(test.answer("unchanged", 7.into()), 7);
         }
         assert!(test.kept().is_ok());
@@ -172,7 +172,7 @@ fn a_failed_save_hides_actions_and_blocks_changes_until_a_good_reload() {
 
 #[test]
 fn derived_saves_guard_actions_and_mutating_answers_too() {
-    let mut test = Try::new(Counter::default()).set("score", 11).set("sample", -1);
+    let mut test = Try::new(Counter::default()).setting("count", 1).set("score", 11).set("sample", -1);
     assert!(test.tick().all().is_empty());
     assert!(test.kept().unwrap_err().contains("finite f32"));
     assert_eq!(test.answer("answers", 42.into()), 42);
@@ -318,11 +318,11 @@ fn native_reply_size_uses_the_live_dictionary_until_reload() {
     let word = Value::from("x".repeat(128));
     let mut test = Try::new(Stored::default());
     test.answer("echo", word.clone());
-    // Two array headers, a text reference, a long string header and null.
-    let answer = json!([word, "y".repeat(pack::DEFAULT_REPLY - 11)]);
+    // An array header, a text reference and a long string header.
+    let answer = json!([word, "y".repeat(pack::DEFAULT_REPLY - 8)]);
     let mut encoder = pack::Encoder::default();
-    encoder.encode(&json!([word, null])).unwrap();
-    assert_eq!(encoder.encode(&json!([answer, null])).unwrap().len(), pack::DEFAULT_REPLY);
+    encoder.encode(&word).unwrap();
+    assert_eq!(encoder.encode(&answer).unwrap().len(), pack::DEFAULT_REPLY);
     test.answer("echo", answer.clone());
     assert!(test.kept().is_ok());
     test.load(Value::Null).unwrap();
@@ -353,7 +353,7 @@ fn a_failed_answer_drops_staged_edits_and_rejects_more_until_a_successful_load()
 
 #[test]
 fn only_after_ten_points() {
-    let mut test = Try::new(Counter::default()).set("score", 11);
+    let mut test = Try::new(Counter::default()).setting("count", 1).set("score", 11);
     assert_eq!(test.tick().spawned(), ["light-0"]);
     assert_eq!(test.answer("initial_score", Value::Null), Value::Null);
     assert!(test.tick().all().is_empty());
@@ -361,7 +361,7 @@ fn only_after_ten_points() {
 
 #[test]
 fn begin_and_questions_see_only_the_last_scheduled_snapshot() {
-    let mut test = Try::new(Counter::default()).set("score", 11);
+    let mut test = Try::new(Counter::default()).setting("count", 1).set("score", 11);
     assert_eq!(test.answer("initial_score", Value::Null), Value::Null);
     assert_eq!(test.answer("score", Value::Null), Value::Null);
     test.tick();
@@ -408,7 +408,7 @@ fn a_new_field_gets_its_default_and_a_bad_save_names_the_field() {
 
 #[test]
 fn read_order_is_independent_of_insertions_before_and_after_loading() {
-    let mut test = Try::new(Counter::default()).set("b", 2);
+    let mut test = Try::new(Counter::default()).setting("count", 1).set("b", 2);
     test.tick();
     test.put("a", 1);
     test.put("score", 11);

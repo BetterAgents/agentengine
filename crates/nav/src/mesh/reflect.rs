@@ -4,7 +4,7 @@ use super::piece::Grid;
 use super::stream::{Saved, Stream};
 use super::{Link, NavMesh, NavSettings, Piece, plan};
 use agentengine_core::{Color, Fault, Vec3};
-use agentengine_reflect::{Kind, Map, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
+use agentengine_reflect::{Cost, Kind, Map, Part, Reader, Reflect, Shape, Shapes, StateHash, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -61,6 +61,13 @@ struct View {
 }
 
 impl NavMesh {
+    fn settings_now(&self) -> NavSettings {
+        let mut settings = self.settings.clone();
+        if let Some(stream) = &self.stream {
+            settings.areas.extend(stream.costs.clone());
+        }
+        settings
+    }
     fn view(&self) -> View {
         let piece = |piece: &Piece| {
             let (from, to) = piece.bounds().unwrap_or_default();
@@ -73,12 +80,8 @@ impl NavMesh {
         }
         let mut islands: Vec<f32> = sizes.into_values().collect();
         islands.sort_by(|a, b| b.total_cmp(a));
-        let mut settings = self.settings.clone();
-        if let Some(stream) = &self.stream {
-            settings.areas.extend(stream.costs.clone());
-        }
         View {
-            settings,
+            settings: self.settings_now(),
             pieces: self.pieces.iter().map(|(name, p)| (name.clone(), piece(p))).collect(),
             links: self.links().clone(),
             version: self.version,
@@ -163,8 +166,24 @@ impl Reflect for NavMesh {
     fn hash_state(&self, hash: &mut StateHash) {
         hash.word(self.hash);
     }
+    /// Each polygon and each piece is looked at to show it.
+    fn more_bytes(&self, _: Cost) -> usize {
+        8 * self.polygon_count() + 64 * self.pieces.len()
+    }
+    fn is_cheap(&self, key: &str) -> bool {
+        ["settings", "links", "version"].contains(&key)
+    }
     fn each_part(&self, visit: &mut dyn FnMut(Part<'_>)) {
         self.view().each_part(visit);
+    }
+    fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn Reflect)) -> bool {
+        match key {
+            "settings" => visit(&self.settings_now()),
+            "links" => visit(self.links()),
+            "version" => visit(&self.version),
+            _ => return self.view().with_part(key, visit),
+        }
+        true
     }
     fn overlay_lines(&self, overlay: &str, draw: &mut dyn FnMut(Vec3, Vec3, Color)) {
         if overlay == "nav" {
@@ -208,6 +227,11 @@ impl Reflect for NavMesh {
         }
     }
     fn from_value(value: &Value, reader: &mut Reader) -> Option<Self> {
+        // A few numbers can stand for a ground of any size.
+        if reader.is_finite() {
+            reader.problem("only the game builds a mesh", "write its `links/...` or `settings/areas/...`");
+            return None;
+        }
         let file = file::NavMesh::from_value(value, reader)?;
         Self::from_file(file, reader)
     }

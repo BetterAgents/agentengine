@@ -3,7 +3,7 @@ use super::{Composed, Painter, Shot, Sight, View, scene_size};
 use crate::Upscale;
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Value, json};
-use agentengine_render::{Method, Target, Temporal, Texture, UpscaleReport};
+use agentengine_render::{Method, Renderer, Target, Temporal, Texture, UpscaleReport};
 use std::time::{Duration, Instant};
 
 impl Shot {
@@ -117,6 +117,10 @@ impl Painter {
 
     pub(crate) fn take_upscale_warning(&mut self) -> Option<Fault> {
         self.upscaling.warning.take()
+    }
+    /// Rooms that surfaces cannot reflect.
+    pub(crate) fn take_mirror_faults(&mut self) -> Vec<Fault> {
+        self.renderer.as_mut().map(Renderer::take_mirror_faults).unwrap_or_default()
     }
 }
 

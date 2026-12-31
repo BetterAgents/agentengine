@@ -412,3 +412,104 @@ fn a_wrong_question_says_what_to_ask() {
     let closed = told::<Closed>("{\"do\": \"list\"}", root.path(), || Ok(None)).unwrap_err();
     assert!(closed.fix.contains("settings.mods.files = true"), "{closed}");
 }
+
+/// Allows code too, so that its mods could do something.
+#[derive(Clone, Reflect)]
+struct Coded {
+    score: u32,
+}
+impl Game for Coded {
+    const NAME: &str = "sample";
+    type Command = bool;
+    fn settings(settings: &mut Settings) {
+        settings.mods = Mods { code: true, does: &["write:score"], ..allow() };
+    }
+    fn types(types: &mut Types) {
+        Sample::types(types);
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { score: start.read("assets/words.txt")?.len() as u32 })
+    }
+    fn step(&mut self, step: &mut Step<bool>) {
+        assert_ne!(self.score, 7, "the code runs, in tick {}", step.tick.0);
+    }
+}
+
+/// It writes 7 into the score in each tick.
+fn seven() -> Vec<u8> {
+    let acts = agentengine_mods::pack::encode(&json!([[["write", "score", 7]], null])).unwrap();
+    let bytes: String = acts.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let text = format!(
+        r#"(module (memory (export "memory") 24) (data (i32.const 1024) "{bytes}")
+        (func (export "mod_abi") (result i32) i32.const 1)
+        (func (export "mod_space") (param i32) (result i32) i32.const 1310720)
+        (func (export "mod_call") (param $what i32) (param i32) (param i32) (result i64)
+            local.get $what i32.const 1 i32.eq if i64.const {} return end
+            i64.const 1))"#,
+        (1024_usize << 32) | acts.len()
+    );
+    wat::parse_str(&text).unwrap()
+}
+
+#[test]
+fn the_tools_run_no_code_and_say_so() -> Result<()> {
+    let root = tempdir()?;
+    let root = root.path();
+    stock(root);
+    let home = root.join("home");
+    let folder = install(root, "one", "[code]\nfile = 'mod.wasm'\ndoes = ['write:score']");
+    write(&folder, "mod.wasm", seven());
+    let ask = |asked: Value| told::<Coded>(&asked.to_string(), root, || Ok(Some(home.clone())));
+    let choose = |choice: Choice| Selection { active: vec![choice] }.save(&home, "sample");
+    let of_list = |says: &Value, key: &str| says["mods"][0][key].as_str().unwrap_or_default().to_owned();
+
+    // First the proof that it would run: the game breaks then.
+    let mut play = Play::<Coded>::with_mods(root, 1, None, &Selection { active: vec![Choice::with_code("one")] })?;
+    let fault = crate::crash::guard(|| play.step(3).tick()).err().map(|fault| fault.to_string());
+    let broken = play.host.session.broken.as_ref().map(Fault::to_string).or(fault).unwrap_or_default();
+    assert!(broken.contains("the code runs"), "{broken}");
+    drop(play);
+
+    assert!(of_list(&ask(json!({"do": "list"}))?, "code").contains("waits until the player allows it"));
+    choose(Choice::files("one"))?;
+    assert!(of_list(&ask(json!({"do": "list"}))?, "code").contains("waits until the player allows it"));
+    // Also with a yes for just this folder nothing runs here.
+    let yes = Consent::Folder(fs::canonicalize(&folder)?);
+    choose(Choice { code: Some(yes), ..Choice::files("one") })?;
+    let says = ask(json!({"do": "list"}))?;
+    assert!(of_list(&says, "code").contains("the player has allowed it. Nobody has looked"), "{says}");
+    assert_eq!((&says["mods"][0]["on"], &says["faults"]), (&true.into(), &json!([])), "{says}");
+    ask(json!({"do": "new"}))?;
+
+    let look = || ask(json!({"do": "check", "name": "one", "ticks": 60}));
+    let says = look()?;
+    let words = unsure(&says);
+    assert!(words.contains("`one` has code") && words.contains("--with-mods one"), "{says}");
+    assert!(!words.contains("it changes nothing"), "{says}");
+    assert_eq!(says["ticks"], 60);
+    // Files that are good do not make the code good.
+    write(&folder, "words.txt", "mine");
+    assert!(unsure(&look()?).contains("`one` has code"));
+    // The same for one that is on only because another needs it.
+    write(&install(root, "two", "after = ['one']"), "words.txt", "yours");
+    let says = ask(json!({"do": "check", "name": "two", "ticks": 60}))?;
+    assert!(unsure(&says).contains("`one` has code"), "{says}");
+
+    let file = root.join("one.mod");
+    let pack = || ask(json!({"do": "pack", "folder": folder, "file": file}));
+    let says = pack()?;
+    assert_eq!(says["files"], json!(["mod.toml", "mod.wasm", "words.txt"]));
+    assert!(says["notes"].to_string().contains("nobody has looked at this code"), "{says}");
+    assert_eq!(&fs::read(&file)?[..5], b"AMOD2");
+    pack()?;
+
+    // One that cannot run stands there as what it is, and the files of the mod still work.
+    fs::remove_file(folder.join("mod.wasm"))?;
+    let says = ask(json!({"do": "list"}))?;
+    assert!(of_list(&says, "fault").contains("mod.wasm"), "{says}");
+    assert!(of_list(&says, "code").starts_with("does not run until that is repaired"), "{says}");
+    assert_eq!(says["faults"], json!([]), "{says}");
+    assert_eq!(&fs::read(&file)?[..5], b"AMOD2");
+    assert!(pack().is_err());
+    Ok(())
+}

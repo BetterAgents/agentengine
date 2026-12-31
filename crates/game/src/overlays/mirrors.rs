@@ -5,7 +5,7 @@ use agentengine_world::Entity;
 
 pub(super) fn draw(world: &World, places: &Places, weight: f64, _stage: &Stage, marks: &mut Marks) {
     let mut env = agentengine_render::Environment::default();
-    crate::stage::lighting::boxes(&mut env, world, places, weight);
+    crate::stage::lighting::boxes(&mut env, world, places, weight, &mut Vec::new());
     let Some(mirrors) = env.mirrors else { return };
     let edge = Color::rgb(0.15, 0.9, 1.);
     let center = Color::rgb(1., 0.76, 0.2);

@@ -344,8 +344,10 @@ impl Assemblies {
     pub(in crate::renderer) fn identity(&self, id: NodeId) -> Option<u64> {
         self.banks.get(&id).map(|source| source.bank().identity)
     }
+    /// None of one that is not loaded here. The pictures of a mirror room leave them out, as the stored light does.
     pub fn groups(&self, id: NodeId) -> impl Iterator<Item = &Group> {
-        self.banks[&id].bank().groups.iter().filter(|g| !g.slots.is_empty())
+        let bank = self.banks.get(&id).map(Source::bank);
+        bank.into_iter().flat_map(|bank| &bank.groups).filter(|g| !g.slots.is_empty())
     }
     /// Whether an assembly is known as it is now, and has no part that could be drawn.
     pub fn is_vacant(&self, id: NodeId, a: &Assembly) -> bool {

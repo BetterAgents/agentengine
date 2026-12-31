@@ -4,7 +4,9 @@
 //! "ticks":[[12,[["lights",["write","power",2]]],[[8234,5.5]],[["lights","02ff"]]]],"ends":{"lights":"03ff"}}`. A tick has
 //! its number, the acts, the answers with the hash of each question, and what a mod keeps from then on. That is left out
 //! where it would be too much. `keeps` is what they keep at the start, and `ends` after the last whole tick. `asks` has
-//! the questions with the ticks from which mods answer them, answer them no more, answer them again and so on.
+//! the questions with the ticks from which mods answer them, answer them no more, answer them again and so on. `bodies` has
+//! the entities that each has in play at the start, as numbers.
+use super::bodies::InPlay;
 use super::code::{Done, Keeps, Memory, Names, Table};
 use crate::recording::set_mods;
 use agentengine_core::{Fault, Result};
@@ -54,8 +56,12 @@ pub(crate) fn keeps(all: &Keeps) -> Value {
     Value::Object(all.iter().map(|(name, bytes)| (name.clone(), hex(bytes).into())).collect())
 }
 
-pub(crate) fn start(start: &[u8], all: &Keeps) -> Vec<u8> {
-    set_mods(start, |_| json!({"keeps": keeps(all)}).to_string().into_bytes())
+pub(crate) fn start(start: &[u8], memory: &Memory) -> Vec<u8> {
+    let mut all = json!({"keeps": keeps(&memory.keeps)});
+    if !memory.bodies.is_empty() {
+        all["bodies"] = memory.bodies.to_value();
+    }
+    set_mods(start, |_| all.to_string().into_bytes())
 }
 
 /// One tick of a table. `shares` counts how much of it comes from each mod.
@@ -104,7 +110,7 @@ pub(crate) fn finish(replay: &mut Replay, memory: &Memory, log: &[(u64, String)]
     });
 }
 
-fn damaged(what: &str) -> Fault {
+pub(super) fn damaged(what: &str) -> Fault {
     Fault::new(format!("what the mods did is damaged in this file: {what}")).fix("use the file as it was written")
 }
 
@@ -121,6 +127,9 @@ pub(crate) fn read(text: &[u8]) -> Result<Memory> {
     let mut memory = Memory::default();
     if let Some(keeps) = all.get("keeps") {
         memory.keeps = read_keeps(keeps)?;
+    }
+    if let Some(bodies) = all.get("bodies") {
+        memory.bodies = InPlay::read(bodies)?;
     }
     let Some(ticks) = all.remove("ticks") else { return Ok(memory) };
     let until = all.get("until").and_then(Value::as_u64).ok_or_else(|| damaged("`until` is no tick"))?;
@@ -230,10 +239,11 @@ mod tests {
         let seven: Arc<[u8]> = Arc::from([7]);
         let kept = Keeps::from([("b\"é".to_owned(), seven)]);
         let plain = wrap(7, &Kept::default(), b"{\"a\":1}");
-        let from = start(&plain, &kept);
+        let from = start(&plain, &Memory { keeps: kept.clone(), ..Memory::default() });
         let mut replay = Replay { start: from, from: Tick(4), until: Tick(9), ..Replay::default() };
         let ends = Keeps::from([("a".to_owned(), Arc::from([])), ("b\"é".to_owned(), Arc::from([0, 15, 255]))]);
-        let end = Memory { keeps: ends.clone(), asks: [("damage".into(), vec![2, 5, 9, 12])].into(), table: None };
+        let end =
+            Memory { keeps: ends.clone(), asks: [("damage".into(), vec![2, 5, 9, 12])].into(), ..Memory::default() };
         // What came before its start or after its end is not a part of it.
         let mut shares = Shares::default();
         let log = [3, 6, 8, 10].map(|at| (at, tick(at, Some(&done(did.clone())), &ends, &mut shares)));

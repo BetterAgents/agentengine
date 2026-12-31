@@ -89,7 +89,7 @@ impl Reflect for Parameter {
         }
         let number = value.as_f64().or_else(|| value.as_str()?.parse().ok());
         // A game can have divided by 0, and what it has saved must load.
-        let number = number.filter(|n| !n.is_nan() || !reader.is_strict());
+        let number = number.filter(|n| n.is_finite() || !reader.is_finite() && !(n.is_nan() && reader.is_strict()));
         if number.is_none() {
             reader.expected("a number, true or false", value);
         }

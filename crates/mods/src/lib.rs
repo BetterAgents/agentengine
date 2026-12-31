@@ -7,11 +7,22 @@ mod runtime;
 use agentengine_core::{Fault, Result};
 pub use agentengine_mod::{ABI, Act, Call, Map, Value, pack};
 pub use running::{Running, action};
+use std::sync::Arc;
 
 /// A runtime that opens a guest module with explicit limits.
 pub trait Sandbox {
-    /// Validate the module and allocate a fresh instance.
-    fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>>;
+    /// Validate and compile a module. Nothing of it runs. Start it with the same limit of memory.
+    fn compile(&self, wasm: &[u8], limits: Limits) -> Result<Arc<dyn Module>>;
+    /// Compile the module and start a fresh instance.
+    fn open(&self, wasm: &[u8], limits: Limits) -> Result<Box<dyn Instance>> {
+        self.compile(wasm, limits)?.start(limits)
+    }
+}
+
+/// A compiled module, to start as often as needed.
+pub trait Module: Send + Sync {
+    /// Allocate a fresh instance.
+    fn start(&self, limits: Limits) -> Result<Box<dyn Instance>>;
 }
 
 /// Raw ABI 1 calls. Use [`Running`] for checked requests, saves and recovery.
@@ -24,9 +35,18 @@ pub trait Instance: Send {
     fn log(&self) -> &str {
         ""
     }
+    /// Whether one more question of so many bytes has place in this tick: in the calls, in the bytes and in the fuel,
+    /// as far as the earlier questions of the tick tell what one takes.
+    fn has_room(&self, _bytes: usize) -> bool {
+        true
+    }
     /// Start accounting before the host checks a scheduled tick's inputs.
     /// The subsequent [`Call::Tick`] uses this same budget.
     fn prepare_tick(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Add fuel to what is left of this tick, to read what the host is about to send. The next tick has none of it.
+    fn grant(&mut self, _fuel: u64) -> Result<()> {
         Ok(())
     }
     /// Start an answer-only tick when a mod's tick interval skips this one.
@@ -65,11 +85,24 @@ pub struct Limits {
     pub fuel: u64,
     /// Largest answer in bytes.
     pub answer: usize,
+    /// Calls per tick: a tick, a new beginning and the questions.
+    pub calls: usize,
+    /// Bytes of all answers in a tick. A question has no room either if there were more bytes of requests.
+    pub bytes: usize,
+    /// Values and keys in all answers of a tick. What a mod keeps after them may have as many once more.
+    pub values: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { memory: 16 * 1024 * 1024, fuel: 2_000_000, answer: pack::DEFAULT_REPLY }
+        Self {
+            memory: 16 * 1024 * 1024,
+            fuel: 8_000_000,
+            answer: pack::DEFAULT_REPLY,
+            calls: pack::MAX_CALLS,
+            bytes: pack::MAX_BYTES,
+            values: pack::MAX_NODES,
+        }
     }
 }
 

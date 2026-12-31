@@ -8,7 +8,7 @@ use crate::framing::{self, Framed};
 use crate::game::Mouse;
 use crate::library::Library;
 use crate::look::{Camera, Light, Sky, Smoothing};
-use crate::map_shaders::{Own, Reach};
+use crate::map_shaders::{Brings, Own, Reach};
 use crate::menu::{Menu, append};
 use crate::plane;
 use crate::portrait::{self, Second};
@@ -302,6 +302,23 @@ struct MapShaders {
     skins: Skins,
     pieces: bool,
     budget: agentengine_render::StreamBudget,
+    /// Whether mods are among those who bring something.
+    has_code: bool,
+    /// A mod can write any sky, and no list can hold them all. Then a new one compiles what it needs when it comes.
+    any_sky: bool,
+}
+
+/// What mods can bring into a game without a map.
+struct Brought {
+    names: Vec<String>,
+    reach: Reach,
+}
+impl Brought {
+    fn new(brings: &Brings) -> Self {
+        let mut reach = Reach::default();
+        reach.open(brings);
+        Self { names: crate::map_shaders::brought(brings), reach }
+    }
 }
 
 /// Does all of the work that needs no graphics card.
@@ -309,6 +326,7 @@ pub struct Composer {
     pub library: Library,
     pub stage: Stage,
     map: Option<MapShaders>,
+    brought: Option<Brought>,
     fonts: Option<Fonts>,
     pub(crate) weather: Weather,
 }
@@ -343,7 +361,7 @@ pub(crate) fn blind() -> Fault {
 
 impl Composer {
     pub fn new(library: Library) -> Self {
-        Self { library, stage: Stage::default(), map: None, fonts: None, weather: Weather::default() }
+        Self { library, stage: Stage::default(), map: None, brought: None, fonts: None, weather: Weather::default() }
     }
 
     /// A run recorded before a file edit has its own models, textures and
@@ -422,23 +440,34 @@ impl Composer {
                 known.files != map.files_hash()
                     || known.name != map.name()
                     || known.version != version
+                    || known.has_code != session.has_code()
                     || !Arc::ptr_eq(&known.scenes, &session.base().scenes)
             }) {
+                let brings = session.brings();
+                let brings = brings.as_ref();
                 self.map = Some(MapShaders {
                     name: map.name().to_owned(),
                     files: map.files_hash(),
                     scenes: session.base().scenes.clone(),
-                    reach: Reach::of(session.base(), map)?.into(),
+                    reach: Reach::of(session.base(), map, brings)?.into(),
                     version,
-                    names: crate::map_shaders::names(session.base(), map)?.into(),
+                    names: crate::map_shaders::names(session.base(), map, brings)?.into(),
                     skins: figures::skins(&self.library),
                     pieces: !session.base().library.list(agentengine_assets::Kind::Pieces, "").is_empty(),
                     budget: session.settings.streaming,
+                    has_code: brings.is_some(),
+                    any_sky: brings
+                        .is_some_and(|brings| brings.has(<crate::Sky as agentengine_reflect::Component>::NAME)),
                 });
             }
         } else {
             self.map = None;
             crate::distant::Distant::clear(&mut self.stage);
+        }
+        if map.is_some() || !session.has_code() {
+            self.brought = None;
+        } else if self.brought.is_none() {
+            self.brought = session.brings().as_ref().map(Brought::new);
         }
         // A camera that follows somebody, for the player. Whoever looks from elsewhere sees it where the tick put it.
         let captured = game.mouse() == Mouse::Captured;
@@ -560,6 +589,7 @@ impl Composer {
         }
         let mut faults = self.library.take_faults();
         faults.append(&mut self.stage.faults);
+        faults.append(&mut self.stage.mirrored);
         faults.extend(told);
         if let (Sight::Free { eye, .. }, Some(world)) = (&shot.sight, scene) {
             faults.extend(crate::ground::below_ground(world, *eye, &self.library));
@@ -789,14 +819,15 @@ impl Composer {
                 self.stage.backdrop.haze(&sky, &mut lit.environment, far || eye.lens.ortho.is_some(), eye.lens.far);
             }
             lit.environment.probes = probes::wanted(world, &session.places, shot.weight, &mut faults);
-            crate::stage::lighting::boxes(&mut lit.environment, world, &session.places, shot.weight);
+            crate::stage::lighting::boxes(&mut lit.environment, world, &session.places, shot.weight, &mut faults);
         }
         if let Some(lit) = &lit {
             let [radius, strength] = lit.contact;
             self.stage.contact(radius, strength);
         }
         if let (Some(lit), Some(world), false) = (&mut lit, scene, far) {
-            crate::sky::add_air(&mut lit.environment, world, &session.places, shot.weight, session.settings.fine);
+            let (env, fine) = (&mut lit.environment, session.settings.fine);
+            crate::sky::add_air(env, world, &session.places, shot.weight, fine, &mut faults);
         }
         if let Some(eye) = &eye {
             self.stage.look(eye, size);
@@ -832,6 +863,7 @@ impl Composer {
                     shot.exact,
                 );
                 self.stage.faults.clear();
+                self.stage.mirrored.clear();
                 if let Some(eye) = &eye {
                     self.stage.look(eye, size);
                 }
@@ -1187,6 +1219,8 @@ pub struct Painter {
     names_rays: bool,
     /// What the light of the map was loaded for, for the game and for pictures from far away.
     reach: Option<(Arc<Reach>, [bool; 2])>,
+    /// Whether the renderer knows what mods can bring without a map.
+    has_brought: bool,
     pass: CanvasPass,
     tessellator: Tessellator,
     images: HashMap<String, Option<Image>>,
@@ -1249,6 +1283,7 @@ impl Painter {
             upscaling: Default::default(),
             names_rays: false,
             reach: None,
+            has_brought: false,
             pass: CanvasPass::new(&gpu, OUTPUT, 1)?,
             tessellator: Tessellator::default(),
             images: HashMap::new(),
@@ -1329,7 +1364,9 @@ impl Painter {
     ) -> Result<Painted> {
         let request = self.upscaling.choose(&picture, window)?;
         self.register(&mut picture, &composer.library)?;
-        self.effects.expected = composer.map.as_ref().is_some_and(|map| map.reach.emitters);
+        let brought = composer.brought.as_ref();
+        let reach = composer.map.as_ref().map(|map| &*map.reach).or(brought.map(|all| &all.reach));
+        self.effects.expected = reach.is_some_and(|reach| reach.emitters);
         self.effects.follow(&self.gpu, live.trail, &composer.library, picture.weight)?;
         if let Some(particles) = &mut self.effects.particles {
             particles.hide(composer.stage.gone.clone());
@@ -1423,6 +1460,7 @@ impl Painter {
                     Some(renderer) => renderer,
                     None => {
                         self.functions = None;
+                        self.has_brought = false;
                         let mut new = renderer(&self.gpu, &self.shaders, quality)?;
                         // A figure can come later also without a map, which prepares its own below.
                         if composer.map.is_none() {
@@ -1449,6 +1487,13 @@ impl Painter {
                 }
                 if self.effects.decals {
                     renderer.anticipate(&self.gpu, "decal")?;
+                }
+                if let Some(brought) = &composer.brought
+                    && !std::mem::replace(&mut self.has_brought, true)
+                {
+                    for name in &brought.names {
+                        renderer.anticipate(&self.gpu, name)?;
+                    }
                 }
                 for texture in &lit.prepared {
                     renderer.texture(&self.gpu, texture)?;
@@ -1514,7 +1559,7 @@ impl Painter {
                             renderer.resize(scene_size[0], scene_size[1]);
                             loaded
                         });
-                        if more || loaded.is_ok() {
+                        if (more || loaded.is_ok()) && !map.any_sky {
                             renderer.finish_loading();
                         }
                         loaded?;
@@ -1613,6 +1658,12 @@ impl Painter {
             && self.renderer.as_ref().and_then(Renderer::astc_bytes).is_some()
         {
             self.warn_astc(&composer.library);
+        }
+        if let Some(is_lit) =
+            composer.brought.as_ref().and_then(|all| all.reach.flat).filter(|_| self.sprites.is_none())
+        {
+            self.sprites = Some(SpriteRenderer::new(&self.gpu, OUTPUT)?);
+            self.effects.load_flat(&self.gpu, is_lit, OUTPUT)?;
         }
         let art = composer.library.art();
         let shot = picture.plane(live, &art);
@@ -2146,12 +2197,13 @@ fn renderer(gpu: &Gpu, shaders: &std::path::Path, quality: Quality) -> Result<Re
 }
 
 fn seen(eye: &Eye, lit: &Lit, time: f64, target: Target) -> View {
-    let near = f64::from(eye.lens.near).max(1e-4);
+    #[expect(clippy::manual_clamp, reason = "`clamp` lets through a number that is none")]
+    let near = f64::from(eye.lens.near).max(1e-4).min(1e30);
     View {
         camera: eye.pose(),
         projection: eye.projection(),
         near,
-        far: f64::from(eye.lens.far).max(near * 2.),
+        far: f64::from(eye.lens.far).min(1e35).max(near * 2.),
         environment: lit.environment.clone(),
         target,
         time: time as f32,
@@ -3033,6 +3085,86 @@ mod tests {
         };
         assert_eq!(right(&closed), right(&open));
         assert_eq!(seen(0.).mismatches(&closed).unwrap(), 0);
+    }
+
+    /// It is told by its name, also when the numbers go beyond what can be multiplied.
+    #[test]
+    fn a_mirrored_thing_does_not_stop_the_picture() {
+        let mut host = host("post");
+        let world = &mut host.session.state.game.world;
+        let thing = world.spawn("turned");
+        world.with(thing, Mesh::cuboid(1., 1., 1.));
+        let eye = world.spawn("eye");
+        world.with(eye, Camera::default()).with(eye, Transform::at(Vec3::new(0., 1., 6.)));
+        for scale in [Vec3::new(-1., 1., 1.), Vec3::new(-1e30, 1e30, 1e30), Vec3::splat(-1e-30)] {
+            host.session.state.game.world.with(thing, Transform::at(Vec3::UP).scaled(scale));
+            host.take(&Shot::new([64, 64])).unwrap();
+        }
+        let log = format!("{:?}", host.session.log(Default::default()));
+        assert_eq!(log.contains("the scale of `turned` mirrors it"), cfg!(debug_assertions), "{log}");
+    }
+
+    /// The nearest lens and light that there can be are shown in place of one that there cannot.
+    #[test]
+    fn no_number_of_a_lens_or_of_the_light_stops_the_picture() {
+        let mut host = host("post");
+        let world = &mut host.session.state.game.world;
+        let eye = world.spawn("eye");
+        world.with(eye, Transform::at(Vec3::new(0., 1., 6.)));
+        let sky = world.spawn("sky");
+        let usual = Camera { focus: Some(crate::Focus::At(3.)), ..Camera::default() };
+        let wide = |number: f32| {
+            let one = [usual, Camera { focus: None, autofocus: Some(true), ..usual }];
+            let lens = move |own: Camera| {
+                [
+                    Camera { fov: number, ..own },
+                    Camera { near: number, ..own },
+                    Camera { far: number, ..own },
+                    Camera { aperture: number, fov: 1., ..own },
+                    Camera { focus: Some(crate::Focus::At(number)), ..own },
+                    Camera { ortho: Some(number), focus: None, autofocus: None, ..own },
+                ]
+            };
+            one.into_iter().flat_map(lens)
+        };
+        for number in [0., -1., 1e-45, 180., f32::MAX, f32::MIN] {
+            let light = Sky { exposure: number, tone: Some(crate::Tone::Neutral), ..Sky::new(Mood::Day) };
+            host.session.state.game.world.with(sky, light);
+            for lens in wide(number) {
+                host.session.state.game.world.with(eye, lens);
+                host.take(&Shot::new([32, 32])).unwrap_or_else(|fault| panic!("{lens:?}: {fault}"));
+            }
+        }
+    }
+
+    #[test]
+    fn air_beyond_all_numbers_is_left_out_and_told() {
+        let mut host = host("post");
+        let world = &mut host.session.state.game.world;
+        let [eye, mist] = ["eye", "mist"].map(|name| world.spawn(name));
+        world.with(eye, Camera::default()).with(eye, Transform::at(Vec3::new(0., 1., 6.)));
+        // Such as after a step that divides by zero.
+        world.with(mist, Transform::at(Vec3::splat(f32::INFINITY)));
+        world.with(mist, crate::Air { density: 1., ..Default::default() });
+        host.take(&Shot::new([32, 32])).unwrap();
+        let log = format!("{:?}", host.session.log(Default::default()));
+        assert!(log.contains("the air of `mist` is too large"), "{log}");
+    }
+
+    /// The walls of a room are seen before anything is loaded that is only for the eye.
+    #[test]
+    fn a_room_with_mirrors_and_stored_light_can_have_things_that_grow() {
+        let mut host = host("post");
+        let world = &mut host.session.state.game.world;
+        let [eye, hall, yard] = ["eye", "hall", "yard"].map(|name| world.spawn(name));
+        world.with(eye, Camera::default()).with(eye, Transform::at(Vec3::new(0., 1., 6.)));
+        let size = Vec3::new(12., 6., 12.);
+        world.with(hall, Transform::at(Vec3::new(0., 2., 0.))).with(hall, crate::MirrorRoom { size });
+        world.with(hall, crate::Probes { size: Vec3::new(6., 4., 6.), spacing: 2. });
+        let rocks =
+            agentengine_land::Scatter { plant: agentengine_land::Plant::Rock, radius: Some(8.), ..Default::default() };
+        world.with(yard, Transform::at(Vec3::new(30., 0., 0.))).with(yard, rocks);
+        host.take(&Shot::new([32, 32])).unwrap();
     }
 
     /// Eight lamps are enough for one thing, and more need `Sky::lamps`.

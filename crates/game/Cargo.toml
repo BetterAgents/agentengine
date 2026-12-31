@@ -114,6 +114,8 @@ required-features = ["remote"]
 [dev-dependencies]
 tempfile.workspace = true
 zstd.workspace = true
+agentengine-mod.workspace = true
+wat = { version = "=1.264.0", default-features = false }
 
 [[example]]
 name = "world_walk"

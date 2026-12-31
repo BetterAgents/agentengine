@@ -203,6 +203,10 @@ impl Heeded {
             Ask::Load { name, .. } => format!("loads the saved game `{name}`"),
             #[cfg(feature = "mods")]
             Ask::Mods(names) => format!("chooses the mods `{}`", names.join("`, `")),
+            #[cfg(feature = "mods")]
+            Ask::ModCode { name, digest } if digest.is_empty() => format!("stops the code of the mod `{name}`"),
+            #[cfg(feature = "mods")]
+            Ask::ModCode { name, .. } => format!("allows the code of the mod `{name}`"),
             Ask::Quit => "ends the program".into(),
         };
         self.asks = told.asks.iter().map(ask).collect();

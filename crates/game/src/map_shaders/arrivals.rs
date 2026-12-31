@@ -260,7 +260,7 @@ fn a_flat_sprite() -> Result<()> {
 #[test]
 fn a_wall_that_blocks_light() -> Result<()> {
     let probes = format!("[entities.hall]\nat = [8, 1.3, 6]\n{PROBES}");
-    travel("blocker", files(&probes, "mesh = 'box'\nblocks_light = {}\nmovable = {}").path())
+    travel("blocker", files(&probes, "mesh = 'box'\nblocks_light = { size = [1, 1, 1] }\nmovable = {}").path())
 }
 
 #[test]
@@ -392,7 +392,7 @@ const SKIES: [&str; 2] =
 fn coming(host: &Host<Field>, sky: &str) -> Result<[bool; 2]> {
     let style = (sky == SKIES[1]).then_some(crate::Style::Naturalistic);
     let sky = crate::Sky { style, ..Default::default() };
-    let coming = super::Reach::of(host.session.base(), &host.session.state.game.map)?.coming(&sky.styled());
+    let coming = super::Reach::of(host.session.base(), &host.session.state.game.map, None)?.coming(&sky.styled());
     Ok([coming.rooms, coming.grids])
 }
 

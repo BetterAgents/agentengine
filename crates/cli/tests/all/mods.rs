@@ -257,6 +257,17 @@ fn list_tells_the_order_and_who_wins() {
         &project.bad(1, &["mod", "list"]),
         &["1. bad", "versoin", "the game starts without any mod until", "next: repair that or switch"],
     );
+    // Only its code is broken, and the game starts with its files.
+    bad["fault"] = "mods/bad/mod.wasm: No such file".into();
+    bad["code"] = "does not run until that is repaired".into();
+    let mut code = json!({"name": "dim", "on": true, "code": "waits until the player allows it"});
+    answer(&project, json!({"mods": [bad, code], "faults": []}));
+    let said = project.bad(1, &["mod", "list"]);
+    says(&said, &["1. bad", "its code does not run until", "2. dim", "its code waits until", "next: repair that"]);
+    assert!(!said.contains("without any mod"), "{said}");
+    code["code"] = "\u{1b}[2Jruns".into();
+    answer(&project, json!({"mods": [code]}));
+    assert!(!project.good(&["mod", "list"]).contains('\u{1b}'));
     answer(&project, json!({"mods": []}));
     says(&project.good(&["mod", "list"]), &["there are no mods here", "`agentengine mod new NAME` begins one"]);
 }

@@ -60,6 +60,7 @@ pub fn set_checked<T: Reflect>(
                 if own.problems().is_empty() {
                     let found = wrong(&trial, reader, &check);
                     if !found.is_empty() && copy(item).is_some_and(|old| wrong(&old, reader, &check).is_empty()) {
+                        reader.pay(&own);
                         return reader.add_all(found);
                     }
                     reader.checks = Checks::Passed;
