@@ -2,6 +2,7 @@
 //!
 //! A press is kept until a tick has seen it, so a tap between two ticks is not lost. Whoever plays
 //! through the socket presses the same actions by name.
+use crate::grip::Gamepad;
 use agentengine_core::{Fault, Result, Vec2, Vec3};
 use agentengine_platform::{Input, KEYS};
 use agentengine_reflect::{Value, closest, json};
@@ -18,9 +19,10 @@ pub(crate) mod acts;
 pub(crate) enum Source {
     Key(u32),
     Mouse(u8),
-    Pad(u8),
+    /// Which gamepad, and its button. 0 is any of them: what a binding means, and one that is only pressed by its name.
+    Pad(u8, u8),
     /// A trigger as a button, from half of its way.
-    Trigger(u8),
+    Trigger(u8, u8),
 }
 
 /// Something with a value from -1 to 1.
@@ -107,8 +109,8 @@ pub(crate) fn sources() -> &'static BTreeMap<String, Source> {
     static ALL: OnceLock<BTreeMap<String, Source>> = OnceLock::new();
     ALL.get_or_init(|| {
         let mouse = MOUSE.iter().map(|(name, n)| (format!("mouse {name}"), Source::Mouse(*n)));
-        let pad = PAD.iter().map(|(name, n)| (format!("pad {name}"), Source::Pad(*n)));
-        let triggers = TRIGGERS.iter().map(|(name, n)| (format!("pad {name}"), Source::Trigger(*n)));
+        let pad = PAD.iter().map(|(name, n)| (format!("pad {name}"), Source::Pad(0, *n)));
+        let triggers = TRIGGERS.iter().map(|(name, n)| (format!("pad {name}"), Source::Trigger(0, *n)));
         key_names().map(|(name, code)| (name, Source::Key(code))).chain(mouse).chain(pad).chain(triggers).collect()
     })
 }
@@ -133,9 +135,28 @@ impl Source {
     pub(crate) fn find(name: &str) -> Option<Self> {
         sources().get(&*plain(name)).copied()
     }
+    /// The gamepad that it belongs to.
+    fn pad(self) -> Option<u8> {
+        match self {
+            Self::Pad(pad, _) | Self::Trigger(pad, _) => Some(pad),
+            Self::Key(_) | Self::Mouse(_) => None,
+        }
+    }
+    /// The same on any gamepad, as a binding has it.
+    fn of_any(self) -> Self {
+        match self {
+            Self::Pad(_, button) => Self::Pad(0, button),
+            Self::Trigger(_, axis) => Self::Trigger(0, axis),
+            other => other,
+        }
+    }
+    /// Whether it is among these, on whatever gamepad.
+    fn is_in(self, all: &BTreeSet<Self>) -> bool {
+        all.contains(&self) || self.pad() == Some(0) && all.iter().any(|own| own.of_any() == self)
+    }
 
     pub(crate) fn name(self) -> String {
-        sources().iter().find(|(_, own)| **own == self).map(|(name, _)| name.clone()).unwrap_or_default()
+        sources().iter().find(|(_, own)| **own == self.of_any()).map(|(name, _)| name.clone()).unwrap_or_default()
     }
 }
 
@@ -401,6 +422,13 @@ pub enum Device {
     Pad,
 }
 
+/// A gamepad that has done something, or that is only known by a name.
+#[derive(Clone, Copy, Debug, Default)]
+struct Pad {
+    maker: Option<u16>,
+    sticks: [f64; 6],
+}
+
 /// An action that somebody holds without a key.
 #[derive(Clone, Debug)]
 struct Hold {
@@ -468,7 +496,10 @@ pub struct Controls {
     tapped: BTreeSet<String>,
     lifted: BTreeSet<String>,
     axes: BTreeMap<String, f64>,
-    sticks: [f64; 6],
+    /// By their numbers. That of the name `pad left x` is 0.
+    pads: BTreeMap<u8, Pad>,
+    /// The one that was used last.
+    pad: u8,
     pointer: Vec2,
     motion: Vec2,
     /// The motion that the last tick has seen.
@@ -508,7 +539,8 @@ impl Controls {
             tapped: BTreeSet::new(),
             lifted: BTreeSet::new(),
             axes: BTreeMap::new(),
-            sticks: [0.; 6],
+            pads: BTreeMap::new(),
+            pad: 0,
             pointer: Vec2::ZERO,
             motion: Vec2::ZERO,
             turned: Vec2::ZERO,
@@ -534,7 +566,7 @@ impl Controls {
         self.hear(|heard| {
             heard.actions.insert(action.into());
         });
-        self.tapped.contains(action) || self.any(action, |source| self.pressed.contains(&source))
+        self.tapped.contains(action) || self.any(action, |source| source.is_in(&self.pressed))
     }
     /// Is down. Also true for a tap that began and ended since the last tick.
     pub fn held(&self, action: &str) -> bool {
@@ -543,14 +575,14 @@ impl Controls {
         });
         self.held.contains_key(action)
             || self.tapped.contains(action)
-            || self.any(action, |source| self.down.contains(&source) || self.pressed.contains(&source))
+            || self.any(action, |source| source.is_in(&self.down) || source.is_in(&self.pressed))
     }
     /// Went up since the last tick.
     pub fn released(&self, action: &str) -> bool {
         self.hear(|heard| {
             heard.actions.insert(action.into());
         });
-        self.lifted.contains(action) || self.any(action, |source| self.released.contains(&source))
+        self.lifted.contains(action) || self.any(action, |source| source.is_in(&self.released))
     }
 
     /// Write down for a bot what the game looks at.
@@ -595,18 +627,22 @@ impl Controls {
                 }
             },
         };
-        let is_down =
-            |source: &Source| f64::from(u8::from(self.down.contains(source) || self.pressed.contains(source)));
+        let is_down = |source: &Source| f64::from(u8::from(source.is_in(&self.down) || source.is_in(&self.pressed)));
         let side = |source: &Option<Source>| source.as_ref().map_or(0., is_down);
         let value = |range: &Range| match range {
             Range::Pair(minus, plus) => side(plus) - side(minus),
             Range::Stick(axis, sign) => {
-                let value = self.sticks[usize::from(*axis)] * sign;
+                let value = self.stick_at(usize::from(*axis)) * sign;
                 let dead = self.bindings.dead;
                 ((value.abs() - dead) / (1. - dead)).clamp(0., 1.) * value.signum()
             }
         };
         ranges.iter().map(value).fold(0., |a: f64, b| if b.abs() > a.abs() { b } else { a }) as f32
+    }
+
+    /// How far a stick is moved, of the gamepad that moves it most.
+    fn stick_at(&self, axis: usize) -> f64 {
+        self.pads.values().map(|pad| pad.sticks[axis]).fold(0., |a: f64, b| if b.abs() > a.abs() { b } else { a })
     }
 
     /// Two axes as a direction, never longer than 1.
@@ -667,6 +703,16 @@ impl Controls {
     /// To show `Space` or the button of a gamepad in a hint.
     pub fn device(&self) -> Device {
         self.device
+    }
+    /// What is written on the buttons of the gamepad that was used last.
+    pub(crate) fn gamepad(&self) -> Gamepad {
+        Gamepad::of(self.pads.get(&self.pad).and_then(|pad| pad.maker))
+    }
+    /// The same gamepads lie in front of the player as in another game, and nothing is held on them yet.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn take_pads(&mut self, other: &Self) {
+        self.pads = other.pads.iter().map(|(n, pad)| (*n, Pad { maker: pad.maker, ..Pad::default() })).collect();
+        self.pad = other.pad;
     }
     /// The player looks at the window. Without focus no key is down.
     pub fn focused(&self) -> bool {
@@ -788,30 +834,35 @@ impl Controls {
                 self.pressed.insert(source);
                 self.last = Some(source);
                 // Also for one that nobody really pressed: `press "pad south"` of a script.
-                let pad = matches!(source, Source::Pad(_) | Source::Trigger(_));
-                self.device = if pad { Device::Pad } else { Device::Keyboard };
+                self.takes(source.pad());
             }
         } else if self.down.remove(&source) {
             self.released.insert(source);
         }
     }
 
+    /// The player uses this gamepad, or the keyboard.
+    fn takes(&mut self, pad: Option<u8>) {
+        self.device = if pad.is_some() { Device::Pad } else { Device::Keyboard };
+        self.pad = pad.unwrap_or(self.pad);
+    }
     /// What the player uses, also when the interface takes it and the game never hears of it.
     pub(crate) fn notice(&mut self, event: &Input) {
-        self.device = match event {
-            Input::Key { repeat: false, .. } | Input::Button { .. } => Device::Keyboard,
-            Input::PadButton { .. } => Device::Pad,
-            Input::PadAxis { value, .. } if f64::from(value.abs()) > self.bindings.dead => Device::Pad,
-            _ => return,
+        match event {
+            Input::Key { repeat: false, .. } | Input::Button { .. } => self.takes(None),
+            // What is held on one that goes away comes up. Nobody has used it.
+            Input::PadButton { pad, down: true, .. } => self.takes(Some(*pad)),
+            Input::PadAxis { pad, value, .. } if f64::from(value.abs()) > self.bindings.dead => self.takes(Some(*pad)),
+            Input::Pad { pad, there: true, maker } => self.pads.entry(*pad).or_default().maker = *maker,
+            _ => {}
         }
     }
     /// The same for the name of a key, a button or a stick. That of an action tells nothing.
     pub(crate) fn notice_name(&mut self, name: &str) {
-        self.device = match Source::find(name) {
-            Some(Source::Key(_) | Source::Mouse(_)) => Device::Keyboard,
-            Some(Source::Pad(_) | Source::Trigger(_)) => Device::Pad,
-            None if name.starts_with("pad ") => Device::Pad,
-            None => return,
+        match Source::find(name) {
+            Some(source) => self.takes(source.pad()),
+            None if name.starts_with("pad ") => self.takes(Some(0)),
+            None => {}
         }
     }
 
@@ -832,18 +883,18 @@ impl Controls {
             Input::Wheel { delta, .. } => self.wheel += *delta,
             // A touchpad tells pixels.
             Input::Pan(delta) => self.wheel += *delta * 0.05,
-            Input::PadButton { button, down } => self.set(Source::Pad(*button), *down),
-            Input::PadAxis { axis, value } if usize::from(*axis) < self.sticks.len() => {
-                self.sticks[usize::from(*axis)] = f64::from(*value);
+            Input::PadButton { pad, button, down } => self.set(Source::Pad(*pad, *button), *down),
+            Input::PadAxis { pad, axis, value } if *axis < 6 => {
+                self.pads.entry(*pad).or_default().sticks[usize::from(*axis)] = f64::from(*value);
                 if TRIGGERS.iter().any(|(_, trigger)| trigger == axis) {
-                    self.set(Source::Trigger(*axis), *value > 0.5);
+                    self.set(Source::Trigger(*pad, *axis), *value > 0.5);
                 }
             }
             Input::Focus(focused) => {
                 self.focused = *focused;
                 if !focused {
                     self.released.extend(std::mem::take(&mut self.down));
-                    self.sticks = [0.; 6];
+                    self.pads.values_mut().for_each(|pad| pad.sticks = [0.; 6]);
                 }
             }
             _ => {}
@@ -852,10 +903,9 @@ impl Controls {
 
     /// A key, a button or a trigger, as if somebody had a finger on it.
     fn finger(&mut self, source: Source, down: bool) {
-        self.device =
-            if matches!(source, Source::Pad(_) | Source::Trigger(_)) { Device::Pad } else { Device::Keyboard };
-        if let Source::Trigger(axis) = source {
-            self.sticks[usize::from(axis)] = f64::from(u8::from(down));
+        self.takes(source.pad());
+        if let Source::Trigger(pad, axis) = source {
+            self.pads.entry(pad).or_default().sticks[usize::from(axis)] = f64::from(u8::from(down));
         }
         self.set(source, down);
     }
@@ -864,7 +914,7 @@ impl Controls {
         if !self.parsed.axes.contains_key(name)
             && let Ok(Range::Stick(axis, sign)) = Range::parse(name)
         {
-            self.input(&Input::PadAxis { axis, value: (value * sign) as f32 });
+            self.input(&Input::PadAxis { pad: 0, axis, value: (value * sign) as f32 });
         }
     }
 
@@ -987,7 +1037,7 @@ impl Controls {
         let mut all: BTreeMap<String, f64> = self.down.iter().map(|source| (source.name(), 1.)).collect();
         all.extend(self.held.keys().chain(&self.tapped).map(|name| (name.clone(), 1.)));
         all.extend(self.axes.iter().map(|(name, value)| (name.clone(), *value)));
-        let stick = |(name, axis, _): &(&str, u8, f64)| (format!("pad {name}"), self.sticks[usize::from(*axis)]);
+        let stick = |(name, axis, _): &(&str, u8, f64)| (format!("pad {name}"), self.stick_at(usize::from(*axis)));
         all.extend(STICKS.iter().map(stick).filter(|(_, value)| value.abs() > self.bindings.dead));
         all
     }
@@ -1091,17 +1141,46 @@ mod tests {
     #[test]
     fn sticks_have_a_dead_zone_and_lose_against_a_key() {
         let mut c = controls();
-        c.input(&Input::PadAxis { axis: 0, value: 0.15 });
+        c.input(&Input::PadAxis { pad: 1, axis: 0, value: 0.15 });
         assert_eq!((c.axis("walk"), c.device()), (0., Device::Keyboard));
-        c.input(&Input::PadAxis { axis: 0, value: -0.6 });
+        c.input(&Input::PadAxis { pad: 1, axis: 0, value: -0.6 });
         assert!((c.axis("walk") + 0.5).abs() < 1e-6 && c.device() == Device::Pad);
         c.input(&key("d", true));
         assert_eq!(c.axis("walk"), 1.);
-        c.input(&Input::PadAxis { axis: 1, value: 1. });
+        c.input(&Input::PadAxis { pad: 1, axis: 1, value: 1. });
         assert_eq!(c.axis("pad left y"), -1., "down is negative");
         c.input(&Input::Focus(false));
         c.end_tick();
         assert_eq!(c.axis("walk"), 0.);
+    }
+
+    #[test]
+    fn two_gamepads_do_not_undo_each_other() {
+        let mut c = controls();
+        let south = |pad, down| Input::PadButton { pad, button: 0, down };
+        let walk = |pad, value| Input::PadAxis { pad, axis: 0, value };
+        [south(1, true), south(2, true), south(2, false)].iter().for_each(|event| c.input(event));
+        assert!(c.held("jump"), "the first one still holds it");
+        c.end_tick();
+        [walk(1, -1.), walk(2, 0.01)].iter().for_each(|event| c.input(event));
+        assert_eq!((c.axis("walk"), c.held("jump")), (-1., true), "one that lies on the table tells of its stick too");
+        [south(1, false), walk(1, 0.)].iter().for_each(|event| c.input(event));
+        assert_eq!((c.axis("walk"), c.released("jump"), c.held("jump")), (0., true, false));
+    }
+
+    #[test]
+    fn the_buttons_are_those_of_the_gamepad_that_was_used_last() {
+        let mut c = controls();
+        c.notice(&Input::Pad { pad: 1, there: true, maker: None });
+        c.notice(&Input::Pad { pad: 2, there: true, maker: Some(0x054c) });
+        assert_eq!((c.device(), c.gamepad()), (Device::Keyboard, Gamepad::Letters), "nobody has touched them");
+        c.notice(&Input::PadButton { pad: 2, button: 0, down: true });
+        assert_eq!((c.device(), c.gamepad()), (Device::Pad, Gamepad::Shapes));
+        c.notice(&Input::PadAxis { pad: 1, axis: 0, value: 1. });
+        assert_eq!(c.gamepad(), Gamepad::Letters);
+        c.notice(&key("d", true));
+        c.notice(&Input::PadButton { pad: 2, button: 0, down: false });
+        assert_eq!(c.device(), Device::Keyboard, "a battery that dies is no hand");
     }
 
     #[test]

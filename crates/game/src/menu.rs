@@ -15,6 +15,7 @@ pub(crate) use agentengine_platform::KEY_NONE;
 use agentengine_platform::*;
 use agentengine_reflect::{Reader, Reflect, Value, json};
 use agentengine_ui::{Act, Button, Cue, Cursor, Device, Event, Faces, Key, Mods, Pad, Screen, Theme, Ui};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 #[derive(Default)]
@@ -28,7 +29,8 @@ pub struct Menu {
     /// To notice that the file was read again.
     theme: Option<&'static Theme>,
     mods: Mods,
-    sticks: [Vec2; 2],
+    /// The left and the right one of each gamepad.
+    sticks: BTreeMap<u8, [Vec2; 2]>,
     /// The key that has ended the wait of a binding. It comes up as it went down.
     bound: Option<u32>,
     /// What is written on the keys that were pressed, by their place.
@@ -225,17 +227,21 @@ impl Menu {
             Input::Wheel { delta, .. } => Event::Wheel(*delta),
             // A touchpad tells pixels.
             Input::Pan(delta) => Event::Wheel(*delta * 0.05),
-            Input::PadButton { button, down } => Event::Pad { button: pad_of(*button), down: *down },
-            Input::PadAxis { axis: axis @ 0..=3, value } => {
-                let stick = &mut self.sticks[usize::from(*axis / 2)];
+            Input::PadButton { button, down, .. } => Event::Pad { button: pad_of(*button), down: *down },
+            Input::PadAxis { pad, axis: axis @ 0..=3, value } => {
+                let side = usize::from(*axis / 2);
+                let stick = &mut self.sticks.entry(*pad).or_default()[side];
                 if axis % 2 == 0 {
                     stick.x = *value;
                 } else {
                     stick.y = *value;
                 }
-                if *axis < 2 { Event::Stick(*stick) } else { Event::RightStick(*stick) }
+                // One that lies on the table does not hold back the one in the hands.
+                let far = |a: &Vec2, b: &Vec2| a.length().total_cmp(&b.length());
+                let stick = self.sticks.values().map(|sticks| sticks[side]).max_by(far).unwrap_or_default();
+                if side == 0 { Event::Stick(stick) } else { Event::RightStick(stick) }
             }
-            Input::PadAxis { axis, value } => {
+            Input::PadAxis { axis, value, .. } => {
                 let button = if *axis == 4 { Pad::LeftTrigger } else { Pad::RightTrigger };
                 Event::Pad { button, down: *value > 0.5 }
             }
@@ -250,9 +256,9 @@ impl Menu {
         Some(match Source::parse(name).ok()? {
             Source::Key(code) => Event::Key { key: key_of(code, KEY_NONE), down, repeat: false, mods: Mods::default() },
             Source::Mouse(button) => Event::Button { button: button_of(button), down },
-            Source::Pad(button) => Event::Pad { button: pad_of(button), down },
-            Source::Trigger(4) => Event::Pad { button: Pad::LeftTrigger, down },
-            Source::Trigger(_) => Event::Pad { button: Pad::RightTrigger, down },
+            Source::Pad(_, button) => Event::Pad { button: pad_of(button), down },
+            Source::Trigger(_, 4) => Event::Pad { button: Pad::LeftTrigger, down },
+            Source::Trigger(..) => Event::Pad { button: Pad::RightTrigger, down },
         })
     }
 

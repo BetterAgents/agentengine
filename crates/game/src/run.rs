@@ -968,7 +968,6 @@ impl<G: Game> Screen<G> {
         if self.proof.is_none() && full != desktop.window.fullscreen().is_some() {
             desktop.fullscreen(full);
         }
-        self.host.session.gamepad = crate::Gamepad::of(desktop.gamepad);
         self.rumble(held, elapsed, desktop);
         self.present(held, &desktop.window)?;
         #[cfg(all(feature = "voice", feature = "p2p"))]
@@ -1000,7 +999,7 @@ impl<G: Game> Screen<G> {
         }
         let share = session.preferences().rumble;
         let [strong, weak] = self.shaker.go_on(new, elapsed.as_secs_f64()).map(|motor| motor * share);
-        desktop.rumble(strong, weak);
+        desktop.rumble(None, [strong, weak]);
     }
 
     /// The ticks that are due.

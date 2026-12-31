@@ -28,8 +28,12 @@ The window, input and folders of a desktop game, and runs without a window.
 - `KEY_*` and `key_name` preserve Godot bindings. Both sides of a modifier
   share a code. `Held` clears on focus loss. Pad events use Godot button and
   axis numbers, with positive Y down. Pads share the menu input stream.
-  `Clipboard` supports text. `Desktop::rumble(strong, weak)` moves the motors of all
-  pads until the next call. `can_rumble()` is false on macOS. There is no file dialog.
+  `Clipboard` supports text. `Desktop::rumble(pad, motors)` moves the motors of one pad, or of
+  all with `None`, until the next call. `can_rumble()` is false on macOS. There is no file dialog.
+- Each gamepad has a number from 1 to 99 while the program runs. One that comes back gets its number again, also
+  with a cable in place of its battery, as far as its maker and model tell. Of two equal ones that are both away, the
+  first to return gets the lower number. What was held comes up before `Input::Pad { there: false }`.
+  `src/pads.rs` does it without a driver, so its tests need no gamepad.
 - On Linux the window uses Wayland or X11. Clipboard text needs Wayland data control or an X server.
   Keep the owner alive on X11. The window does this for the menus. Fontconfig supplies system fonts
   through `fc-match`. See [Linux.md](../../docs/Linux.md) for the packages and virtual desktop check.

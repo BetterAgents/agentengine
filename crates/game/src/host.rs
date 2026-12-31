@@ -148,6 +148,7 @@ impl<G: Game> Host<G> {
         next.session.threads = self.session.threads.take();
         self.session.hand_over(&mut next.session);
         next.session.controls.resize(next.size, next.session.settings.canvas.into());
+        next.session.controls.take_pads(&self.session.controls);
         next.session.controls.input(&agentengine_platform::Input::Focus(false));
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();

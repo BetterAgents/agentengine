@@ -699,9 +699,9 @@ pub(crate) fn shown(source: &str, labels: &BTreeMap<String, String>) -> String {
             key => key.to_string(),
         },
         Ok(Source::Mouse(_)) => words(&source),
-        Ok(Source::Pad(button)) => pad_of(button).to_string(),
-        Ok(Source::Trigger(4)) => Pad::LeftTrigger.to_string(),
-        Ok(Source::Trigger(_)) => Pad::RightTrigger.to_string(),
+        Ok(Source::Pad(_, button)) => pad_of(button).to_string(),
+        Ok(Source::Trigger(_, 4)) => Pad::LeftTrigger.to_string(),
+        Ok(Source::Trigger(..)) => Pad::RightTrigger.to_string(),
         Err(_) => words(&source),
     }
 }

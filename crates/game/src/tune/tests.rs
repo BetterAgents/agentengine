@@ -457,7 +457,7 @@ fn mouse_and_keys_go_to_whom_they_are_meant_for() {
     assert!(!key(&mut host, "w") && host.panel.menu.caret().is_none());
     // With F2 everything is for the panel, and Escape gives it back.
     assert!(key(&mut host, "f2") && key(&mut host, "down") && key(&mut host, "w"));
-    assert!(host.panel_window(&Input::PadButton { button: 0, down: true }));
+    assert!(host.panel_window(&Input::PadButton { pad: 1, button: 0, down: true }));
     let size = host.size;
     host.describe_panel(size, true).unwrap();
     assert!(key(&mut host, "escape"));
@@ -467,7 +467,7 @@ fn mouse_and_keys_go_to_whom_they_are_meant_for() {
     // Both sticks of a gamepad open and close it.
     for open in [false, true] {
         for button in [7, 8] {
-            host.panel_window(&Input::PadButton { button, down: true });
+            host.panel_window(&Input::PadButton { pad: 1, button, down: true });
         }
         assert_eq!(host.panel.open, open);
     }

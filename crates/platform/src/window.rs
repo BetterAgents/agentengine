@@ -1,9 +1,11 @@
 use super::*;
+use crate::pads::{Pads, Shaking};
 use gilrs::{
     Axis, Button, EventType, Gilrs,
     ff::{BaseEffect, BaseEffectType, Effect, EffectBuilder},
 };
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -104,7 +106,7 @@ impl Mouse {
 /// and real repeats (also macOS). Only repeat a press we actually received.
 #[derive(Default)]
 struct Keyboard {
-    pressed: std::collections::BTreeMap<PhysicalKey, u32>,
+    pressed: BTreeMap<PhysicalKey, u32>,
     editing: bool,
     composing: bool,
 }
@@ -167,18 +169,15 @@ pub struct Desktop {
     /// The left button went down with Control, on a Mac.
     secondary: bool,
     last_click: Option<(u8, Vec2, Instant)>,
-    /// How hard the gamepads shall rumble: the strong and the weak motor.
-    rumble: [f32; 2],
-    /// Who has made the gamepad that was used last, as a number of the USB.
-    pub gamepad: Option<u16>,
+    shaking: Shaking,
 }
 
 impl Desktop {
-    /// Let all gamepads rumble from now on, until told otherwise: the slow strong motor and the fast weak one, from 0
-    /// to 1. The drivers hear of it twenty times a second. Without the focus of the window they rest. Nothing happens
-    /// where [`can_rumble`] is false.
-    pub fn rumble(&mut self, strong: f32, weak: f32) {
-        self.rumble = [strong, weak].map(|motor| if motor.is_finite() { motor.clamp(0., 1.) } else { 0. });
+    /// Let a gamepad rumble from now on, or all of them with `None`, until told otherwise: the slow strong motor and the
+    /// fast weak one, from 0 to 1. The drivers hear of it twenty times a second. Without the focus of the window they
+    /// rest. Nothing happens where [`can_rumble`] is false.
+    pub fn rumble(&mut self, pad: Option<u8>, motors: [f32; 2]) {
+        self.shaking.set(pad, motors);
     }
     /// Physical window coordinates of the active text field's caret.
     pub fn text_field(&mut self, caret: Option<Vec2>) {
@@ -399,7 +398,8 @@ struct Runner<A> {
     app: A,
     attrs: WindowAttributes,
     desktop: Option<Desktop>,
-    pads: Option<Gilrs>,
+    driver: Option<Gilrs>,
+    pads: Pads,
     motors: Motors,
     error: Option<Fault>,
     next: Next,
@@ -410,40 +410,45 @@ pub const fn can_rumble() -> bool {
     cfg!(not(target_os = "macos"))
 }
 
-/// The strong and the weak motor of all gamepads. Each has one effect without an end, and only its strength changes.
+/// The strong and the weak motor of each gamepad. Both have one effect without an end, and only its strength changes.
 #[derive(Default)]
-struct Motors {
+struct Motors(BTreeMap<usize, Motor>);
+struct Motor {
+    /// `None` if it cannot rumble.
     effects: Option<[Effect; 2]>,
-    /// The gamepads that the effects know.
-    pads: Vec<gilrs::GamepadId>,
     now: [f32; 2],
 }
 impl Motors {
-    fn turn(&mut self, pads: &mut Gilrs, wanted: [f32; 2]) {
-        if wanted == self.now || !can_rumble() {
+    fn turn(&mut self, driver: &mut Gilrs, wanted: impl Fn(usize) -> [f32; 2]) {
+        if !can_rumble() {
             return;
         }
-        self.now = wanted;
-        let able: Vec<_> = pads.gamepads().filter(|(_, pad)| pad.is_ff_supported()).map(|(id, _)| id).collect();
-        if able.is_empty() {
-            return;
-        }
-        // A gamepad that went away or cannot rumble is no mistake of the game.
-        if self.effects.is_none() || self.pads != able {
-            self.effects = Self::make(pads, &able).ok();
-            self.pads = able;
-        }
-        for (effect, wanted) in self.effects.iter().flatten().zip(wanted) {
-            let _ = effect.set_gain(wanted);
+        let there: Vec<_> = driver.gamepads().map(|(id, pad)| (id, pad.is_ff_supported())).collect();
+        self.0.retain(|id, _| there.iter().any(|(own, _)| usize::from(*own) == *id));
+        for (id, able) in there {
+            let wanted = wanted(id.into());
+            // One that nobody lets rumble needs no effect.
+            if wanted == self.0.get(&id.into()).map_or([0.; 2], |motor| motor.now) {
+                continue;
+            }
+            // A gamepad that went away or cannot rumble is no mistake of the game.
+            let motor = self.0.entry(id.into()).or_insert_with(|| Motor {
+                effects: able.then(|| Self::make(driver, id).ok()).flatten(),
+                now: [0.; 2],
+            });
+            motor.now = wanted;
+            for (effect, wanted) in motor.effects.iter().flatten().zip(wanted) {
+                let _ = effect.set_gain(wanted);
+            }
         }
     }
-    fn make(pads: &mut Gilrs, able: &[gilrs::GamepadId]) -> Result<[Effect; 2]> {
+    fn make(driver: &mut Gilrs, pad: gilrs::GamepadId) -> Result<[Effect; 2]> {
         let mut one = |kind| {
             let effect = EffectBuilder::new()
                 .add_effect(BaseEffect { kind, ..BaseEffect::default() })
-                .gamepads(able)
+                .gamepads(&[pad])
                 .gain(0.)
-                .finish(pads)
+                .finish(driver)
                 .map_err(fault)?;
             effect.play().map_err(fault)?;
             Ok::<_, Fault>(effect)
@@ -514,13 +519,14 @@ pub fn run(attrs: WindowAttributes, app: impl App) -> Result<()> {
         app,
         attrs,
         desktop: None,
-        pads: Gilrs::new().ok(),
+        driver: Gilrs::new().ok(),
+        pads: Pads::default(),
         motors: Motors::default(),
         error: None,
         next: Next::Wait,
     };
     #[cfg(target_os = "linux")]
-    if let Some(pads) = &mut runner.pads {
+    if let Some(pads) = &mut runner.driver {
         for id in pads.gamepads().map(|(id, _)| id).collect::<Vec<_>>() {
             prepare_triggers(pads, id);
         }
@@ -575,8 +581,7 @@ impl<A: App> ApplicationHandler for Runner<A> {
                 modifiers: ModifiersState::empty(),
                 secondary: false,
                 last_click: None,
-                rumble: [0.; 2],
-                gamepad: None,
+                shaking: Shaking::default(),
             };
             self.app.ready(&mut desktop)?;
             self.app.input(desktop.resize());
@@ -626,21 +631,18 @@ impl<A: App> ApplicationHandler for Runner<A> {
             }
             self.next = Next::Input(Instant::now() + SETTLE);
         }
-        if let Some(pads) = &mut self.pads {
-            while let Some(event) = pads.next_event() {
+        if let Some(driver) = &mut self.driver {
+            while let Some(event) = driver.next_event() {
                 #[cfg(target_os = "linux")]
                 if event.event == EventType::Connected {
-                    prepare_triggers(pads, event.id);
+                    prepare_triggers(driver, event.id);
                 }
-                if let Some(input) = pad_event(event.event) {
-                    if let Some(desktop) = &mut self.desktop {
-                        desktop.gamepad = pads.gamepad(event.id).vendor_id();
-                    }
-                    self.app.input(input);
-                }
+                let app = &mut self.app;
+                pad_event(&mut self.pads, &driver.gamepad(event.id), event.event, |input| app.input(input));
             }
-            let wanted = self.desktop.as_ref().filter(|desktop| desktop.focused).map_or([0.; 2], |d| d.rumble);
-            self.motors.turn(pads, wanted);
+            let shaking = self.desktop.as_ref().filter(|desktop| desktop.focused).map(|desktop| &desktop.shaking);
+            let pads = &self.pads;
+            self.motors.turn(driver, |id| shaking.map_or([0.; 2], |shaking| shaking.of(pads.number(id))));
         }
         // Continue polling controllers when the window is occluded.
         let mut wake = Instant::now() + Duration::from_millis(16);
@@ -924,9 +926,9 @@ fn pad_button(button: Button) -> Option<u8> {
     })
 }
 
-fn pad_axis(axis: Axis, value: f32) -> Option<Input> {
+fn pad_axis(axis: Axis, value: f32) -> Option<(u8, f32)> {
     use Axis::*;
-    let (axis, value) = match axis {
+    Some(match axis {
         LeftStickX => (0, value),
         LeftStickY => (1, -value),
         RightStickX => (2, value),
@@ -934,8 +936,7 @@ fn pad_axis(axis: Axis, value: f32) -> Option<Input> {
         LeftZ => (4, (value + 1.) / 2.),
         RightZ => (5, (value + 1.) / 2.),
         _ => return None,
-    };
-    Some(Input::PadAxis { axis, value })
+    })
 }
 
 // On Linux a trigger can arrive as ButtonPressed followed by ButtonChanged. With no previous
@@ -950,25 +951,39 @@ fn prepare_triggers(pads: &mut Gilrs, id: gilrs::GamepadId) {
     }
 }
 
-fn pad_event(event: EventType) -> Option<Input> {
+fn pad_event(pads: &mut Pads, pad: &gilrs::Gamepad<'_>, event: EventType, mut emit: impl FnMut(Input)) {
     use EventType::*;
-    Some(match event {
+    let id = pad.id().into();
+    if event == Disconnected {
+        return pads.go(id, emit);
+    }
+    // One that was there from the start is known when it is first used.
+    if event == Connected || pads.number(id).is_none() {
+        // With a cable in place of its battery the driver tells another of its numbers.
+        let kind = match (pad.vendor_id(), pad.product_id()) {
+            (Some(maker), Some(product)) => format!("{maker:04x}:{product:04x}"),
+            _ => pad.os_name().to_owned(),
+        };
+        pads.come(id, &kind, pad.vendor_id(), &mut emit);
+    }
+    let input = match event {
         ButtonPressed(b, _) | ButtonReleased(b, _) => {
-            Input::PadButton { button: pad_button(b)?, down: matches!(event, ButtonPressed(..)) }
+            pad_button(b).and_then(|button| pads.button(id, button, matches!(event, ButtonPressed(..))))
         }
-        AxisChanged(axis, value, _) => return pad_axis(axis, value),
-        ButtonChanged(Button::LeftTrigger2, value, _) => Input::PadAxis { axis: 4, value },
-        ButtonChanged(Button::RightTrigger2, value, _) => Input::PadAxis { axis: 5, value },
-        _ => return None,
-    })
+        AxisChanged(axis, value, _) => pad_axis(axis, value).and_then(|(axis, value)| pads.axis(id, axis, value)),
+        ButtonChanged(Button::LeftTrigger2, value, _) => pads.axis(id, 4, value),
+        ButtonChanged(Button::RightTrigger2, value, _) => pads.axis(id, 5, value),
+        _ => None,
+    };
+    input.into_iter().for_each(emit);
 }
 
 #[test]
 fn menu_and_sticks() {
     assert_eq!(pad_button(Button::West), Some(2));
     assert_eq!(pad_button(Button::DPadLeft), Some(13));
-    assert_eq!(pad_axis(Axis::LeftStickY, 1.), Some(Input::PadAxis { axis: 1, value: -1. }));
-    assert_eq!(pad_axis(Axis::RightZ, -1.), Some(Input::PadAxis { axis: 5, value: 0. }));
+    assert_eq!(pad_axis(Axis::LeftStickY, 1.), Some((1, -1.)));
+    assert_eq!(pad_axis(Axis::RightZ, -1.), Some((5, 0.)));
 }
 
 #[test]
@@ -991,7 +1006,8 @@ fn close_waits_for_the_application_to_finish_saving() -> Result<()> {
         app: Saving(0),
         attrs: WindowAttributes::default(),
         desktop: None,
-        pads: None,
+        driver: None,
+        pads: Pads::default(),
         motors: Motors::default(),
         error: None,
         next: Next::Wait,
