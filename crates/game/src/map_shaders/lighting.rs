@@ -70,7 +70,7 @@ impl Reach {
             if let Some(scene) = map.scene(cell) {
                 let always = matches!(cell, Cell::Always(_));
                 let path = format!("scenes/{scene}.toml");
-                let visit = |own: &AnyComponent| found.add(own, always, &mut prefabs);
+                let visit = |own: &AnyComponent| found.add(base, own, always, &mut prefabs);
                 base.scenes.visit_components(&base.types, &path, visit).map_err(shown)?;
             }
         }
@@ -87,7 +87,7 @@ impl Reach {
             let mut planted = BTreeSet::new();
             let mut grids = [0; 2];
             let visit = |own: &AnyComponent| {
-                found.add(own, false, &mut planted);
+                found.add(base, own, false, &mut planted);
                 grids[0] += usize::from(own.get::<Probes>().is_some());
             };
             let seen = base.scenes.visit_components(&base.types, &format!("prefabs/{name}.toml"), visit);
@@ -139,7 +139,7 @@ impl Reach {
         }
     }
 
-    fn add(&mut self, own: &AnyComponent, always: bool, prefabs: &mut BTreeSet<String>) {
+    fn add(&mut self, base: &Base, own: &AnyComponent, always: bool, prefabs: &mut BTreeSet<String>) {
         if let Some(sky) = own.get::<Sky>() {
             self.sky.note(always);
             let sky = sky.styled();
@@ -154,7 +154,8 @@ impl Reach {
         if own.get::<Air>().is_some() {
             self.air.note(always);
         }
-        if own.get::<Mesh>().is_some() || own.get::<Terrain>().is_some() {
+        let described = || base.types.mesh_types().iter().any(|kind| kind.name == own.name());
+        if own.get::<Mesh>().is_some() || own.get::<Terrain>().is_some() || described() {
             self.floors.note(always);
         }
         if let Some(scatter) = own.get::<agentengine_land::Scatter>() {

@@ -138,6 +138,10 @@ fn collect(base: &Base, map: &Map, brings: Option<&Brings>) -> Result<(Vec<Strin
         base.scenes
             .visit_components(&base.types, path, |component| {
                 kinds.insert(component.name());
+                // Its parts can have any material.
+                if base.types.mesh_types().iter().any(|kind| kind.name == component.name()) {
+                    kinds.extend([Mesh::NAME, Material::NAME]);
+                }
                 if matches!(component.get::<Mesh>(), Some(Mesh::Model { .. })) {
                     shaders.extend(MODEL.iter().copied());
                 }

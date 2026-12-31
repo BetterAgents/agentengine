@@ -66,6 +66,8 @@ struct Shelf {
     /// Land that was made, and the pictures of heights behind it.
     land: RefCell<agentengine_land::Store>,
     heights: RefCell<BTreeMap<String, crate::ground::Heights>>,
+    /// The meshes that components describe.
+    made: RefCell<crate::made::Store>,
     /// See [`Library::solid`].
     #[cfg(all(feature = "mods", feature = "physics"))]
     solids: RefCell<BTreeMap<String, Arc<crate::mods::Solid>>>,
@@ -485,6 +487,7 @@ impl Library {
             began: Cell::new(0),
             land: RefCell::new(land),
             heights: RefCell::default(),
+            made: RefCell::default(),
             #[cfg(all(feature = "mods", feature = "physics"))]
             solids: RefCell::default(),
             #[cfg(all(feature = "mods", feature = "physics"))]
@@ -546,6 +549,11 @@ impl Library {
     #[cfg(feature = "physics")]
     pub fn give(&self, model: &str) {
         self.1.borrow_mut().insert(model.into(), self.version());
+    }
+    /// The physics has these no more.
+    #[cfg(feature = "physics")]
+    pub(crate) fn take_back(&self, is_old: impl Fn(&str) -> bool) {
+        self.1.borrow_mut().retain(|name, _| !is_old(name));
     }
     /// The same for the triangles of a file. Their hash tells later whether the game has put its own there.
     #[cfg(feature = "physics")]
@@ -917,6 +925,10 @@ impl Library {
     /// What remembers the land of all worlds that use these files.
     pub(crate) fn land(&self) -> std::cell::RefMut<'_, agentengine_land::Store> {
         self.0.land.borrow_mut()
+    }
+    /// The meshes that components describe. See [`crate::made`].
+    pub(crate) fn made(&self) -> std::cell::RefMut<'_, crate::made::Store> {
+        self.0.made.borrow_mut()
     }
     /// What bodies touch of a model.
     #[cfg(all(feature = "mods", feature = "physics"))]

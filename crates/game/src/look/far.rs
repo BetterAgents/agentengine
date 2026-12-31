@@ -20,6 +20,17 @@ struct Geometry {
     indices: Vec<u32>,
 }
 
+impl Geometry {
+    fn of(part: &agentengine_world::MeshPart) -> Self {
+        Self {
+            positions: part.points.clone(),
+            normals: part.normals.clone(),
+            colors: part.colors.iter().map(|color| color.to_rgba32().to_be_bytes()).collect(),
+            indices: part.triangles.iter().flat_map(|[a, b, c]| [*a, *c, *b]).collect(),
+        }
+    }
+}
+
 // A cache is local to the cell or to one model. The parts keep only the streams they use.
 fn shared<K: Eq + std::hash::Hash>(
     cache: &mut HashMap<K, Arc<Geometry>>,
@@ -97,8 +108,11 @@ pub(crate) fn collect(
     // Load even a large file only once for all its copies, then let go of its original streams.
     let mut models = BTreeMap::<&str, Vec<_>>::new();
     let mut shapes = HashMap::new();
+    let mut described_shapes = HashMap::new();
     let materials = library.materials();
-    for (entity, mesh) in world.all::<Mesh>() {
+    let described = crate::made::described(world, library);
+    let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
+    for (entity, mesh) in world.all::<Mesh>().chain(made) {
         if stage::hidden(world, entity)
             || scenery::is_mover(world, entity)
             || stage::marked::<agentengine_animation::Attached>(world, entity)
@@ -108,7 +122,7 @@ pub(crate) fn collect(
         {
             continue;
         }
-        let paint = if let Some(own) = world.get::<Material>(entity) {
+        let paint_of = |own: &Material| {
             if let Some(name) = &own.like
                 && !materials.names().any(|known| known == name)
             {
@@ -119,7 +133,7 @@ pub(crate) fn collect(
             }
             let look = materials.whole(own);
             if look.finish.transparent() || look.cut > 0. || look.color.a < 1. || look.flow != Vec2::ZERO {
-                continue;
+                return Ok(None);
             }
             let material = match (&own.like, &look.texture, look.finish) {
                 (Some(name), _, _) => format!("material/{name}"),
@@ -128,9 +142,33 @@ pub(crate) fn collect(
                 _ => "lit".into(),
             };
             let color = swatch(library, look.color, look.texture.as_deref());
-            Some(Paint { material, color })
-        } else {
-            None
+            Ok(Some(Paint { material, color }))
+        };
+        if let Mesh::Model { file, .. } = mesh
+            && crate::made::is_made(file)
+        {
+            let Some(made) = crate::made::named(file, library) else { continue };
+            let name = world.label(entity);
+            let bounds = stage::box_of(mesh, library);
+            let place = world.global(entity).translated(-origin);
+            let mut drawn = Vec::new();
+            for (nth, part) in made.shape.iter().flat_map(|shape| shape.parts.iter().enumerate()) {
+                let named = part.material.as_deref().map(Material::like);
+                let own = named.as_ref().or(world.get::<Material>(entity)).cloned().unwrap_or_default();
+                let Some(paint) = paint_of(&own)? else { continue };
+                drawn.push((paint, shared(&mut described_shapes, (file.as_str(), nth), || Ok(Geometry::of(part)))?));
+            }
+            if drawn.is_empty() {
+                continue;
+            }
+            let Some((transform, parts)) = out.target(entity, place, bounds, &name) else { continue };
+            let part = |(paint, geometry)| Part { name: name.clone(), paint, transform, geometry, edge: 0. };
+            parts.extend(drawn.into_iter().map(part));
+            continue;
+        }
+        let paint = match world.get::<Material>(entity).map(paint_of).transpose()? {
+            Some(None) => continue,
+            painted => painted.flatten(),
         };
         if let Mesh::Model { file, part } = mesh {
             models.entry(file).or_default().push((entity, part.as_str(), paint));

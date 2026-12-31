@@ -52,6 +52,16 @@ impl Masks {
         known.push((mesh.clone(), made.clone()));
         Ok(made)
     }
+    /// Nobody draws this mesh any more.
+    pub fn forget(&mut self, mesh: &Mesh) {
+        let identity = mesh.surfaces().as_ptr() as usize;
+        if self.copies.remove(&identity).is_some() {
+            self.shapes.retain(|_, known| {
+                known.retain(|(own, _)| own.surfaces().as_ptr() as usize != identity);
+                !known.is_empty()
+            });
+        }
+    }
 }
 
 /// The renderer accepts indexed and unindexed triangles. The finest level describes the shape.

@@ -111,6 +111,7 @@ pub(crate) fn lowest(world: &World, entity: Entity) -> f32 {
         Some(Mesh::Torus { thickness, .. }) => *thickness,
         // A model stands on its own zero.
         Some(Mesh::Plane { .. } | Mesh::Model { .. }) => 0.,
+        None if world.mesh_source(entity).is_some() => 0.,
         None => below(world, entity),
     };
     // A body that begins inside the ground is pushed away.
@@ -370,7 +371,7 @@ pub fn below_ground(world: &World, eye: Vec3, library: &Library) -> Option<Fault
 pub(crate) fn scatter_material<'a>(world: &'a World, entity: Entity, scatter: &Scatter) -> Option<&'a crate::Material> {
     if scatter.models.is_empty()
         || !scatter.prefabs.is_empty()
-        || world.has::<Mesh>(entity)
+        || crate::made::has_mesh(world, entity)
         || world.has::<agentengine_animation::Animator>(entity)
     {
         return None;

@@ -32,6 +32,9 @@ impl Weather {
         Climate { world, places, weight, automatic, sheets: OnceCell::new() }
     }
 
+    pub fn forget(&mut self, mesh: &Mesh) {
+        self.masks.forget(mesh);
+    }
     pub fn masked(&mut self, mesh: &Mesh) -> Result<Mesh> {
         self.masks.on(mesh)
     }

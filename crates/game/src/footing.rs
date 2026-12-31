@@ -114,7 +114,7 @@ impl Pieces {
             let label = world.label(owner);
             let mesh = world.get::<Mesh>(owner);
             if shell.glass
-                || mesh.is_none()
+                || !crate::made::has_mesh(world, owner)
                 || crate::scenery::is_mover(world, owner)
                 || world.has::<Sway>(owner)
                 || world.get::<Material>(owner).is_some_and(|m| materials.whole(m).cut > 0.)
