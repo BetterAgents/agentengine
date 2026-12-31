@@ -112,6 +112,10 @@ impl Args {
         (!self.words.is_empty()).then(|| self.words.remove(0))
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
     /// The next word, which cannot be an option.
     pub fn maybe(&mut self) -> Result<Option<Word>> {
         self.known_only()?;
