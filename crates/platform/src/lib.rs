@@ -45,7 +45,7 @@ pub enum Input {
         delta: Vec2,
         at: Vec2,
     },
-    /// `pad` is which gamepad, from 1 on. It is the same one until the program ends, also after its battery has died.
+    /// `pad` is which gamepad, from 1 on. One that goes away and comes back has its number again.
     PadButton {
         pad: u8,
         button: u8,

@@ -844,7 +844,8 @@ impl Controls {
     /// The player uses this gamepad, or the keyboard.
     fn takes(&mut self, pad: Option<u8>) {
         self.device = if pad.is_some() { Device::Pad } else { Device::Keyboard };
-        self.pad = pad.unwrap_or(self.pad);
+        // One that is only a name says nothing of its buttons.
+        self.pad = pad.filter(|pad| *pad != 0).unwrap_or(self.pad);
     }
     /// What the player uses, also when the interface takes it and the game never hears of it.
     pub(crate) fn notice(&mut self, event: &Input) {
@@ -890,11 +891,32 @@ impl Controls {
                     self.set(Source::Trigger(*pad, *axis), *value > 0.5);
                 }
             }
+            // The interface can have used some of the events with which it has let go.
+            Input::Pad { pad, there: false, .. } => {
+                let held: Vec<Source> = self.down.iter().copied().filter(|own| own.pad() == Some(*pad)).collect();
+                held.into_iter().for_each(|source| self.set(source, false));
+                self.pads.entry(*pad).or_default().sticks = [0.; 6];
+            }
             Input::Focus(focused) => {
                 self.focused = *focused;
                 if !focused {
                     self.released.extend(std::mem::take(&mut self.down));
                     self.pads.values_mut().for_each(|pad| pad.sticks = [0.; 6]);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The interface has used this event of a gamepad. If it ends something that was held before, it has to end for the
+    /// game too, or it would go on when the menu closes.
+    pub(crate) fn lets_go(&mut self, event: &Input) {
+        match event {
+            Input::PadButton { down: false, .. } => self.input(event),
+            Input::PadAxis { pad, axis, value } if *axis < 6 => {
+                let before = self.pads.get(pad).map_or(0., |pad| pad.sticks[usize::from(*axis)]);
+                if f64::from(value.abs()) < before.abs() {
+                    self.input(event);
                 }
             }
             _ => {}
@@ -1169,6 +1191,24 @@ mod tests {
     }
 
     #[test]
+    fn what_ends_in_a_menu_ends_in_the_game() {
+        let mut c = controls();
+        let south = |down| Input::PadButton { pad: 1, button: 0, down };
+        let walk = |value| Input::PadAxis { pad: 1, axis: 0, value };
+        [south(true), walk(0.8)].iter().for_each(|event| c.input(event));
+        c.end_tick();
+        [walk(1.), walk(0.6), south(true)].iter().for_each(|event| c.lets_go(event));
+        assert!((c.axis("walk") - 0.5).abs() < 1e-6 && c.held("jump"), "it only takes away");
+        [walk(0.), south(false)].iter().for_each(|event| c.lets_go(event));
+        assert_eq!((c.axis("walk"), c.held("jump")), (0., false));
+        [south(true), walk(0.8), Input::Pad { pad: 1, there: false, maker: None }]
+            .iter()
+            .for_each(|event| c.input(event));
+        c.end_tick();
+        assert_eq!((c.axis("walk"), c.held("jump")), (0., false), "a battery that dies in a menu");
+    }
+
+    #[test]
     fn the_buttons_are_those_of_the_gamepad_that_was_used_last() {
         let mut c = controls();
         c.notice(&Input::Pad { pad: 1, there: true, maker: None });
@@ -1176,6 +1216,8 @@ mod tests {
         assert_eq!((c.device(), c.gamepad()), (Device::Keyboard, Gamepad::Letters), "nobody has touched them");
         c.notice(&Input::PadButton { pad: 2, button: 0, down: true });
         assert_eq!((c.device(), c.gamepad()), (Device::Pad, Gamepad::Shapes));
+        c.hold("pad south", None).unwrap();
+        assert_eq!(c.gamepad(), Gamepad::Shapes, "a name has no other buttons");
         c.notice(&Input::PadAxis { pad: 1, axis: 0, value: 1. });
         assert_eq!(c.gamepad(), Gamepad::Letters);
         c.notice(&key("d", true));

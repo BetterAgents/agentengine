@@ -54,9 +54,9 @@ impl Pads {
         emit(Input::Pad { pad, there: false, maker: None });
     }
 
-    /// Remember what is down on one that is there.
+    /// Remember what is down. A driver can still tell something of one that has gone, and that would stay down.
     pub fn button(&mut self, id: usize, button: u8, down: bool) -> Option<Input> {
-        let at = self.0.iter().position(|pad| pad.id == id)?;
+        let at = self.0.iter().position(|pad| pad.id == id && pad.there)?;
         if down {
             self.0[at].down.insert(button);
         } else {
@@ -65,7 +65,7 @@ impl Pads {
         Some(Input::PadButton { pad: number(at), button, down })
     }
     pub fn axis(&mut self, id: usize, axis: u8, value: f32) -> Option<Input> {
-        let at = self.0.iter().position(|pad| pad.id == id)?;
+        let at = self.0.iter().position(|pad| pad.id == id && pad.there)?;
         self.0[at].axes.insert(axis, value);
         Some(Input::PadAxis { pad: number(at), axis, value })
     }
@@ -142,6 +142,7 @@ fn what_was_held_comes_up_when_the_battery_dies() {
         Input::Pad { pad: 1, there: false, maker: None },
     ];
     assert_eq!(told(|emit| pads.go(5, emit)), up);
+    assert_eq!((pads.button(5, 0, true), pads.axis(5, 0, 1.)), (None, None), "the last words of a driver");
     pads.come(5, "one", None, |_| {});
     assert_eq!(told(|emit| pads.go(5, emit)).len(), 1, "it comes back with nothing down");
 }
