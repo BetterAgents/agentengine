@@ -36,7 +36,7 @@ pub struct Options<'a> {
     /// for the next one. It is never a time, because then two computers would not do the same.
     ///
     /// The default lets a group of 1,000 begin to walk 80 m within 10 ticks, so an order seems to be obeyed at once. Such
-    /// a tick takes up to 3 ms longer on one thread and about 1 ms on four. Where nobody needs a path it costs nothing.
+    /// a tick takes up to 3 ms longer on one thread and less than 1 ms on four. Where nobody needs a path it costs nothing.
     pub work: u32,
     /// Which walkers to move. The others are only in the way. For a game that has one mesh for people and another one
     /// for giants, and calls this once for each.
