@@ -20,10 +20,12 @@ A program that contains the engine also contains crates from `Cargo.lock`. Ship 
 
 ## In the finished pieces
 
-The folder `kits` is in no crate, and a program that takes nothing from it contains none of this. All files of others there
-are CC0 1.0: their authors gave up all rights and ask for nothing, and are named with thanks. A game that takes a piece gets
-the same lines in its `CREDITS.md`. Tallbeard Studios add a wish that does not bind: no use of the music for NFTs or for
-training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell unchanged copies or to claim them as one's own.
+The folder `kits` is in no crate, and a program that takes nothing from it contains none of this. Almost all files of
+others there are CC0 1.0: their authors gave up all rights and ask for nothing, and are named with thanks. The
+recordings of `animation/walks` are under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/): whoever passes them
+on, also in a game, names their makers. A game that takes a piece gets the same lines in its `CREDITS.md`. Tallbeard
+Studios add a wish that does not bind: no use of the music for NFTs or for training a machine, and no sale of it
+unchanged. Kay Lousberg asks not to sell unchanged copies or to claim them as one's own.
 
 <!-- <kits> `cargo run -p kits -- --third-party` writes these lines. -->
 
@@ -169,6 +171,11 @@ training a machine, and no sale of it unchanged. Kay Lousberg asks not to sell u
 
 - [SFX Pack - Rolling Dice](https://halfwitsfailedcrits.itch.io/sfx-pack-rolling-dice), CC0-1.0, read on 2026-12-24
   - sound/world: `sounds/world`. Changed: cut, cleaned, brought to one loudness, and some layered with others. `art/make.py` names the take behind each file
+
+**Ian Mason, Sebastian Starke, Taku Komura**
+
+- [The 100STYLE Dataset](https://zenodo.org/record/8127870), CC-BY-4.0, read on 2026-12-29
+  - animation/walks: `motions/walks.motion`. Changed: six recordings of the style Neutral, cut, mirrored, fitted to another skeleton, 30 frames a second
 
 **Isa Lousberg**
 

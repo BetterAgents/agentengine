@@ -2,6 +2,7 @@
 
 A state with `match` has no clip of its own. It looks through a set of recordings for the frame that fits the pose of
 the figure and its wished path best, plays on from there and looks again. Nobody draws transitions between clips.
+`agentengine add animation/walks` brings such a set of five minutes and a graph for it.
 
 ## Is it for your figure?
 

@@ -51,7 +51,8 @@ How a piece is built, what its `kit.toml` says and how to work on one is in [Mak
   `0xRRGGBBAA`, with the last two for how opaque it is.
 - **Small.** Only finished, compressed files: Ogg for sound, WebP or JPEG for pictures, one GLB for a model. Never a
   whole pack. The folder stays below 150 MB for good, because Git keeps every version.
-- **Free.** Files of others are CC0. Read the licence on the page of the author, and write down where, who and when.
+- **Free.** Files of others are CC0. Where nothing of that kind is as good, CC BY 4.0 will do: a game may use and sell them,
+  but has to name the makers. Say so in `use`. Read the licence on the page of the author, and write down where, who and when.
 - **Proven.** `cargo test -p kits` compiles every piece, loads its scenes, plays them and looks for faults.
 
 ## Test

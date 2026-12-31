@@ -155,6 +155,20 @@ fn preview_install_and_revert_use_the_same_files() {
 }
 
 #[test]
+fn a_work_that_asks_for_its_makers_is_credited_in_full() {
+    let (place, engine) = engine();
+    let (game, _) = game(&place, &["engine", "--flat"]);
+    let file = engine.join("kits/prop/barrel/kit.toml");
+    write(&file, &fs::read_to_string(&file).unwrap().replace("CC0-1.0", "CC-BY-4.0"));
+    says(&game.good(&["add", "barrel"]), &["prop/barrel has works under CC-BY-4.0: ship CREDITS.md, which names them"]);
+    let credit =
+        "\"Woods\" by Somebody, CC-BY-4.0 (<https://creativecommons.org/licenses/by/4.0/>, keep this line), <https";
+    says(&read(&game, "CREDITS.md"), &[credit]);
+    // Told once, not with every other piece.
+    assert!(!game.good(&["add"]).contains("CC-BY-4.0"));
+}
+
+#[test]
 fn a_piece_belongs_to_the_game_that_added_it() {
     let (place, engine) = engine();
     let (game, _) = game(&place, &["engine", "--flat"]);

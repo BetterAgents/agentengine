@@ -537,7 +537,7 @@ mod tests {
     fn every_mistake_has_a_place_and_advice() {
         let folder = tempfile::tempdir().unwrap();
         let from = "\n[[from]]\nfiles = [\"assets/a.glb\", \"assets/b.glb\"]\ntitle = \"T\"\nauthor = \"A\"\n\
-            licence = \"CC-BY-4.0\"\nsource = \"a page\"\ndate = \"today\"\n";
+            licence = \"CC-BY-NC-4.0\"\nsource = \"a page\"\ndate = \"today\"\n";
         write(
             folder.path(),
             &[
@@ -558,7 +558,7 @@ mod tests {
             "kits/a/one/kit.toml:3: there is no world `spice`\n  fix: did you mean `space`?",
             "kit.toml: `use` is missing",
             "there is no file assets/b.glb",
-            "`CC-BY-4.0` is no licence for a piece",
+            "`CC-BY-NC-4.0` is no licence for a piece",
             "`a page` is no address",
             "`today` is no date",
             "nobody uses src/other.rs\n  fix: the code of a piece is one file: src/one.rs",

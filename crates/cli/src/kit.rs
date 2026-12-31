@@ -379,8 +379,8 @@ impl Kit {
             if own.files.is_empty() {
                 reader.flaw("files", format!("nobody knows which files `{}` is", own.title), "files = [\"assets/..\"]");
             }
-            if !own.licence.is_empty() && own.licence != "CC0-1.0" {
-                let fix = "files of others are CC0-1.0 here, so that a game can do what it wants with them";
+            if !own.licence.is_empty() && own.licence != "CC0-1.0" && own.licence != ATTRIBUTION {
+                let fix = "files of others are CC0-1.0 here, or CC-BY-4.0 where nothing free of conditions is as good";
                 reader.flaw("licence", format!("`{}` is no licence for a piece", own.licence), fix);
             }
             if !own.source.is_empty() && !own.source.starts_with("https://") {
@@ -570,11 +570,19 @@ fn keys(value: &Value, out: &mut BTreeSet<String>) {
     }
 }
 
+/// The one licence with a condition that a piece may have: whoever passes the files on names their makers, the
+/// licence with its address, and what was changed. `CREDITS.md` does all of that.
+pub const ATTRIBUTION: &str = "CC-BY-4.0";
+
 /// One line of `CREDITS.md`.
 pub fn credit(name: &str, from: &From) -> String {
     let changed = if from.changed.is_empty() { String::new() } else { format!(" Changed: {}.", from.changed) };
+    let terms = match from.licence.as_str() {
+        ATTRIBUTION => " (<https://creativecommons.org/licenses/by/4.0/>, keep this line)",
+        _ => "",
+    };
     format!(
-        "- {name}: \"{}\" by {}, {}, <{}>, taken {}.{changed}",
+        "- {name}: \"{}\" by {}, {}{terms}, <{}>, taken {}.{changed}",
         from.title, from.author, from.licence, from.source, from.date
     )
 }

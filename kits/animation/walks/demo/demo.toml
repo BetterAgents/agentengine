@@ -1,0 +1,49 @@
+# A yard with a paved round. `demo.rs` sends three persons over it.
+[entities.sky]
+prefab = "light-day"
+[entities.camera]
+camera = { fov = 34 }
+at = [0.4, 2.1, 8.6]
+transform.rotation = [-9.5, 0, 0]
+
+[entities.floor]
+at = [0, -0.25, 0]
+mesh.box.size = [200, 0.5, 200]
+material = "lawn"
+solid = {}
+surface = "grass"
+[entities.yard]
+at = [0, 0.01, 0]
+clearing = { size = [15, 11] }
+[entities.paving]
+at = [0, 0.005, 0]
+mesh.box.size = [12, 0.03, 8]
+material = "concrete-floor"
+[entities.trees]
+parent = "floor"
+scatter = { plant = "tree", density = 1.2, spacing = 4, seed = 5 }
+[entities.bushes]
+parent = "floor"
+scatter = { plant = "bush", density = 1, spacing = 1.6, seed = 7 }
+
+# Goes round by itself,
+[entities.walker]
+at = [-3.5, 0.03, 2]
+character = {}
+animator = { model = "mannequin", graph = "recorded" }
+turns = { ease = 0.15 }
+feet = { stay = true }
+# goes to and fro with a rest at each end,
+[entities.waiter]
+at = [-2, 0.03, 0]
+character = {}
+animator = { model = "mannequin", graph = "recorded" }
+turns = { ease = 0.15 }
+feet = { stay = true }
+# and runs the round the other way.
+[entities.runner]
+at = [4.5, 0.03, -2.5]
+character = {}
+animator = { model = "mannequin", graph = "recorded" }
+turns = { ease = 0.15 }
+feet = { stay = true }
