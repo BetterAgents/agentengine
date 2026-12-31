@@ -14,13 +14,14 @@ target/debug/agentengine-gate jobs HEAD^1    # what GitHub has to run for the la
   `cli`, `kits` and the recipes only run when they are changed. A document runs the examples of the crates that include
   it. Clippy compiles the whole workspace whenever code changes. For GitHub, `jobs` names only the crates that a file
   really reaches, because nothing there stays built, and `cli` for any code, because its tests read the sources.
-  Those that use `game` are three jobs, two halves of its own large program and the rest, and those that draw are
+  Those that use `game` are five jobs, four for its own large program and the rest, and those that draw are
   another. In the merge queue `--queue` keeps the tests of what was changed itself, and `--main` runs the others after
   the merge, for all files since the last commit of `main` that has passed. `--tested COMMIT` names what has passed as a
   pull request. A test runs again only if files changed since `main` and files changed since that commit both reach it.
   [plan-checks.sh](../../tools/plan-checks.sh) finds these commits.
 - **`main` keeps its builds for all.** The jobs `keep` save them, and the others go on from there, so a pull request
-  builds only what it changes and what uses that. [kept-crates.sh](../../tools/kept-crates.sh) tells cargo which files differ.
+  builds only what it changes and what uses that. [kept-crates.sh](../../tools/kept-crates.sh) tells cargo which files
+  differ.
 - **The commit, not the folder, is checked.** It lies in a worktree beside the main one, `NAME-check` or `NAME-full`, which
   the program makes and keeps. One check at a time uses it. What it has built stays warm for the next one.
 - **Run a check directly.** It remembers the requested commit and registers a [turn](../turns)
