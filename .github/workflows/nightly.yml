@@ -72,7 +72,8 @@ jobs:
           --exclude ember --exclude lantern --exclude skirmish --exclude valley
       # Most of the code that only Windows runs. No pull request runs a test there.
       - if: ${{ !cancelled() }}
-        run: cargo test -p agentengine-cli --no-fail-fast
+        # This one first builds a whole game, for which a computer with Windows needs 20 minutes here. Linux plays it.
+        run: cargo test -p agentengine-cli --no-fail-fast -- --skip restart_checks_the_old_commands
 
   # What needs no card. The virtual one of GitHub's Macs draws some pictures wrong.
   macos:

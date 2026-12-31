@@ -143,7 +143,10 @@ fn inspect_tells_which_response_plays_and_not_the_kind_of_the_room() {
     assert!(told["seconds"].as_f64() < Some(0.5) && told.get("size").is_none(), "{told}");
     picture(&mut stage, 0.);
     let told = echo(&mut stage);
-    assert_eq!((&told["plays"], &told["because"]), (&"fitted".into(), &"preparing".into()));
+    // The worker can be done by now. `response/tests.rs` decides itself when it is.
+    if told["plays"] != "recording" {
+        assert_eq!((&told["plays"], &told["because"]), (&"fitted".into(), &"preparing".into()));
+    }
     stage.speaker.space.responses.finish();
     picture(&mut stage, 0.);
     assert_eq!(echo(&mut stage)["plays"], "recording");

@@ -187,9 +187,14 @@ fn copy_at(from: &Path, to: &Path, time: Option<SystemTime>) {
                 copy_at(&path, &to.join(name), time);
             }
         } else {
+            let bytes = match fs::read(path) {
+                // Windows lets nobody read a file that a game has locked.
+                Err(e) if cfg!(windows) && e.raw_os_error() == Some(33) => continue,
+                read => read.unwrap(),
+            };
             // Not `fs::copy`: the file has to be newer than what the last run of this test has built.
             let mut file = fs::File::create(to.join(name)).unwrap();
-            file.write_all(&fs::read(path).unwrap()).unwrap();
+            file.write_all(&bytes).unwrap();
             if let Some(time) = time {
                 file.set_modified(time).unwrap();
             }
