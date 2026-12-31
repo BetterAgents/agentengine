@@ -589,6 +589,7 @@ impl Composer {
         }
         let mut faults = self.library.take_faults();
         faults.append(&mut self.stage.faults);
+        faults.append(&mut self.stage.mirrored);
         faults.extend(told);
         if let (Sight::Free { eye, .. }, Some(world)) = (&shot.sight, scene) {
             faults.extend(crate::ground::below_ground(world, *eye, &self.library));
@@ -862,6 +863,7 @@ impl Composer {
                     shot.exact,
                 );
                 self.stage.faults.clear();
+                self.stage.mirrored.clear();
                 if let Some(eye) = &eye {
                     self.stage.look(eye, size);
                 }
