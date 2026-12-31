@@ -654,6 +654,12 @@ fn lamp(&super::batch::Lamp { pose, layers: mask, light: l, .. }: &super::batch:
     }
 }
 
+/// The same in scene axes, for rays.
+pub(super) fn lamp_at(source: &super::batch::Lamp) -> Light {
+    let Lamp { pose, data, .. } = lamp(source);
+    Light { position: pose.origin.map(|v| v as f32), direction: pose.axes[2].map(|v| -v as f32), ..data }
+}
+
 impl Loaded {
     /// Keep the index ranges identical for a mapped buffer and a sequence of smaller copies.
     fn ranges(&mut self) -> (Triangles, Vec<Lod>, Vec<u32>) {
@@ -1100,15 +1106,6 @@ impl World {
                 range: source.range,
             });
         }
-        // A player would rather see one thing inside out than lose the game.
-        if cfg!(debug_assertions)
-            && let Some(i) = nodes.iter().position(|n| n.pose.mirrored())
-        {
-            return Err(Fault::new("Mirrored objects need pipelines with the other winding")
-                .at(format!("{:?}", scene.instances[i].id), 0)
-                .fix("Give the node a scale above 0 on every axis, and mirror the vertices of its mesh instead"));
-        }
-
         let buffer = |label, contents: &[u8], usage| agentengine_gpu::initialized(gpu, label, contents, usage);
         let bends = |(i, o): (usize, &super::batch::Object)| Some((i, scene.meshes[o.mesh].bent()?.now().revision));
         let figures = scene.instances.iter().enumerate().filter_map(bends).collect();

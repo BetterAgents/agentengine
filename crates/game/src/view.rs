@@ -29,10 +29,12 @@ impl Eye {
         Self { place: Transform3D { basis: Basis::from(view.rotation()), origin: from }, lens }
     }
 
+    /// Code can write any number into a lens, and there is a picture all the same.
+    #[expect(clippy::manual_clamp, reason = "`clamp` lets through a number that is none")]
     pub(crate) fn projection(&self) -> Projection {
         match self.lens.ortho {
-            Some(height) => Projection::Orthographic { height: f64::from(height) },
-            None => Projection::Perspective { fov_y: f64::from(self.lens.fov) },
+            Some(height) => Projection::Orthographic { height: f64::from(height).max(1e-6).min(1e30) },
+            None => Projection::Perspective { fov_y: f64::from(self.lens.fov).max(1e-3).min(179.99) },
         }
     }
 

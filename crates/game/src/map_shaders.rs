@@ -51,18 +51,47 @@ const FAMILIES: &[(&str, &[&str])] = &[
     (Water::NAME, &["water", "water_fall", "water_contact", "water_optics", "submerged"]),
 ];
 
+#[cfg(feature = "mods")]
+pub(crate) use crate::mods::Brings;
+/// Without mods nothing comes that no file of the game tells.
+#[cfg(not(feature = "mods"))]
+pub(crate) enum Brings {}
+#[cfg(not(feature = "mods"))]
+impl Brings {
+    pub fn has(&self, _: &str) -> bool {
+        match *self {}
+    }
+    pub fn removes(&self) -> bool {
+        match *self {}
+    }
+    pub fn prefabs(&self, _: &agentengine_scene::Scenes) -> Vec<String> {
+        match *self {}
+    }
+}
+
+/// Of a game without a map, where nobody has looked for what will come: the shaders of all that mods can bring.
+pub(crate) fn brought(brings: &Brings) -> Vec<String> {
+    let mut shaders = BTreeSet::new();
+    add(&BTreeSet::new(), Some(brings), &mut shaders);
+    shaders.into_iter().map(str::to_owned).collect()
+}
+
 /// Ask once on loading a map and again after a change to its files. A development
 /// session can use ordinary files or a fixed set of cooked files in a live room.
-pub(crate) fn names(base: &Base, map: &Map) -> Result<Vec<String>> {
+pub(crate) fn names(base: &Base, map: &Map, brings: Option<&Brings>) -> Result<Vec<String>> {
+    // Whoever has written the files does not know what a mod brings.
+    if brings.is_some() {
+        return collect(base, map, brings).map(|(shaders, _)| shaders);
+    }
     // The exported list describes stock files. Collect the resolved prefabs while loading.
     #[cfg(feature = "mods")]
     if base.layers.is_some() {
-        return collect(base, map).map(|(shaders, _)| shaders);
+        return collect(base, map, None).map(|(shaders, _)| shaders);
     }
     if cfg!(feature = "packaged") {
         return read(base, map);
     }
-    let (shaders, _) = collect(base, map)?;
+    let (shaders, _) = collect(base, map, None)?;
     Ok(shaders)
 }
 
@@ -80,7 +109,27 @@ pub(crate) fn late(fault: Fault) -> Fault {
     Fault { fix: fix.into(), ..fault }
 }
 
-fn collect(base: &Base, map: &Map) -> Result<(Vec<String>, Vec<String>)> {
+/// The shaders that these components can need, and those of what mods bring.
+fn add(kinds: &BTreeSet<&str>, brings: Option<&Brings>, shaders: &mut BTreeSet<&'static str>) {
+    let comes = |kind: &str| brings.is_some_and(|brings| brings.has(kind));
+    for &(kind, family) in FAMILIES {
+        if kinds.contains(kind) || comes(kind) {
+            shaders.extend(family.iter().copied());
+        }
+    }
+    // Of any file, and with any sky.
+    if comes(Mesh::NAME) || comes(Sky::NAME) {
+        shaders.extend(MODEL.iter().copied());
+    }
+    if kinds.contains(Mesh::NAME) || kinds.contains(Terrain::NAME) {
+        shaders.insert("soft_model");
+    }
+    if !shaders.is_empty() {
+        shaders.extend(VIEW.iter().copied());
+    }
+}
+
+fn collect(base: &Base, map: &Map, brings: Option<&Brings>) -> Result<(Vec<String>, Vec<String>)> {
     let mut kinds = BTreeSet::new();
     let mut shaders = BTreeSet::new();
     let mut prefabs = BTreeSet::new();
@@ -109,23 +158,19 @@ fn collect(base: &Base, map: &Map) -> Result<(Vec<String>, Vec<String>)> {
     for scene in map.cells().filter_map(|cell| map.scene(cell)) {
         visit(&format!("scenes/{scene}.toml"), &mut prefabs)?;
     }
+    // Whoever spawns one gets its fault there.
+    let spawned: BTreeSet<_> = brings.into_iter().flat_map(|brings| brings.prefabs(&base.scenes)).collect();
+    prefabs.extend(spawned.iter().cloned());
     // These are planted later. Ordinary prefab instances are already in the scene template.
     while let Some(name) = prefabs.pop_first() {
         if visited.insert(name.clone()) {
-            visit(&format!("prefabs/{name}.toml"), &mut prefabs)?;
+            let seen = visit(&format!("prefabs/{name}.toml"), &mut prefabs);
+            if !spawned.contains(&name) {
+                seen?;
+            }
         }
     }
-    for &(kind, family) in FAMILIES {
-        if kinds.contains(kind) {
-            shaders.extend(family.iter().copied());
-        }
-    }
-    if kinds.contains(Mesh::NAME) || kinds.contains(Terrain::NAME) {
-        shaders.insert("soft_model");
-    }
-    if !shaders.is_empty() {
-        shaders.extend(VIEW.iter().copied());
-    }
+    add(&kinds, brings, &mut shaders);
     Ok((shaders.into_iter().map(str::to_owned).collect(), visited.into_iter().collect()))
 }
 
@@ -169,7 +214,7 @@ pub(crate) fn write(base: &Base, folder: &Path) -> Result<()> {
     let mut index = Index { version: VERSION, maps: BTreeMap::new() };
     for name in base.scenes.maps() {
         let map = base.scenes.map(&base.types, name).map_err(shown)?;
-        let (shaders, planted) = collect(base, &map)?;
+        let (shaders, planted) = collect(base, &map, None)?;
         let check = check(base, &map, &shaders, &planted).map_err(shown)?;
         let entry = Entry { files: map.files_hash(), shaders, planted, check };
         index.maps.insert(name.to_owned(), entry);

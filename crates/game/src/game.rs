@@ -203,15 +203,15 @@ pub enum Mouse {
     Captured,
 }
 
-/// Which files and actions a game allows mods to supply.
-#[derive(Clone, Copy, Debug, Default)]
+/// What a game allows mods to supply.
+#[derive(Clone, Copy, Debug)]
 pub struct Mods {
     /// The game's version for `needs` in mod.toml. Set this to `env!("CARGO_PKG_VERSION")` in the game.
     /// An empty version accepts only mods with no version requirement.
     pub version: &'static str,
     /// Load files from enabled mods.
     pub files: bool,
-    /// Let enabled mods run code.
+    /// Let enabled mods run code, once the player has allowed it.
     pub code: bool,
     /// State paths they can read.
     pub reads: &'static [&'static str],
@@ -221,13 +221,38 @@ pub struct Mods {
     pub does: &'static [&'static str],
     /// Questions they can answer in [`Step::ask`], each with the type of its value: `("damage", f32::describe)`.
     pub answers: &'static [(&'static str, fn(&mut Shapes) -> Shape)],
+    /// How many bodies all mods together can have in play: those that they have made, and those of the game that they
+    /// have moved or changed, until they are gone. Each collider counts, and 16 for somebody who walks. A game with
+    /// little else in a tick can allow more.
+    pub bodies: usize,
+    /// What [`Step::physics`] and [`Step::physics2`] set as `crowd_limit` of the physics before each step, if the game
+    /// allows `code`: also a mod without bodies can put those of the game into one place. If the game has set a lower one
+    /// there, that stays. It counts whether a mod is on or not, so a game goes on the same on every computer, after each
+    /// load and in a recording. With 0 the game decides alone, and a mod can then make one tick take seconds.
+    pub crowd_limit: u32,
+}
+
+impl Default for Mods {
+    fn default() -> Self {
+        Self {
+            version: "",
+            files: false,
+            code: false,
+            reads: &[],
+            sends: &[],
+            does: &[],
+            answers: &[],
+            bodies: 192,
+            crowd_limit: 24,
+        }
+    }
 }
 
 /// A question counts by its name.
 impl PartialEq for Mods {
     fn eq(&self, other: &Self) -> bool {
         fn all(mods: &Mods) -> impl PartialEq {
-            (mods.version, mods.files, mods.code, mods.reads, mods.sends, mods.does)
+            (mods.version, mods.files, mods.code, mods.reads, mods.sends, mods.does, mods.bodies, mods.crowd_limit)
         }
         let names = |mods: &Self| mods.answers.iter().map(|(name, _)| *name);
         all(self) == all(other) && names(self).eq(names(other))
@@ -236,7 +261,7 @@ impl PartialEq for Mods {
 impl Eq for Mods {}
 
 impl Mods {
-    /// No files, code or permissions.
+    /// Nothing.
     pub fn off() -> Self {
         Self::default()
     }
@@ -815,6 +840,7 @@ impl Told {
                 }
             },
         );
+        self.warnings.append(&mut map.take_warnings());
         // Prepared data becomes visible only after applying the batches.
         for (cell, ms, lead) in waits {
             let prepare = if events.is_ok() { crate::cell_jobs::preparation_ms(map, &cell) } else { None };
@@ -914,7 +940,7 @@ impl<'a> Step<'a, ()> {
 }
 
 impl<C> Step<'_, C> {
-    /// Ask enabled mods a question. Without an answer the original value comes back unchanged.
+    /// Ask enabled mods a question. Without an answer the original value comes back unchanged, as always in a room.
     #[cfg_attr(not(feature = "mods"), expect(unused_variables))]
     pub fn ask<T: Reflect>(&mut self, name: &str, asked: T) -> T {
         #[cfg(all(feature = "mods", not(feature = "packaged")))]
@@ -1187,6 +1213,7 @@ impl<C> Step<'_, C> {
         }
         colliders(world, physics, self.base, self.told.active.as_deref(), !self.told.ran.navigate);
         let before = crate::sound::standing(world);
+        self.base.limit_crowd(&mut physics.crowd_limit);
         self.step_bodies(world, physics);
         crate::sound::heard(world, physics, &before, (self.tick.0, &self.base.library), &mut self.told.sounds);
         crate::bodies::turn(world, &self.base.library.figures());
@@ -1206,6 +1233,7 @@ impl<C> Step<'_, C> {
         }
         crate::bodies::fit2(world, &self.base.library);
         let before = crate::sound::standing2(world);
+        self.base.limit_crowd(&mut physics.crowd_limit);
         physics.step(world);
         crate::sound::heard2(world, physics, &before, (self.tick.0, &self.base.library), &mut self.told.sounds);
     }
@@ -1278,10 +1306,18 @@ impl<C> Step<'_, C> {
         passing: &[agentengine_nav::Passing],
     ) -> Vec<agentengine_nav::Event> {
         let flat = ground.is_flat();
+        #[cfg(feature = "physics")]
+        let down = |entity: Entity| crate::bodies::is_down(world, entity);
+        #[cfg(not(feature = "physics"))]
+        let down = |_: Entity| false;
+        // Who fell or gets up goes on when it stands. One that something else moves is left alone in any case.
+        let waits = |entity: Entity, walker: &agentengine_nav::Walker| {
+            world.has::<agentengine_world::Transform>(entity) == flat || walker.moves && down(entity)
+        };
         let others: Vec<Entity> = world
             .all::<agentengine_nav::Walker>()
+            .filter(|(entity, walker)| waits(*entity, walker))
             .map(|(entity, _)| entity)
-            .filter(|entity| world.has::<agentengine_world::Transform>(*entity) == flat)
             .collect();
         let only = |entity: Entity, _: &agentengine_nav::Walker| !others.contains(&entity);
         let mut options = agentengine_nav::Options { passing, ..agentengine_nav::Options::default() };
@@ -1305,8 +1341,11 @@ impl<C> Step<'_, C> {
     pub fn plant_feet(&mut self, world: &mut World, physics: &crate::physics::Physics) {
         self.animate(world);
         let library = self.base.library.figures();
+        let carriers = crate::bodies::carriers(world, &library);
         agentengine_animation::plant_feet_on(world, &library, Tick::DT, |entity, from, depth| {
-            let hit = physics.ray(from, Vec3::DOWN, depth as f32, &crate::physics::Filter::all().without(entity))?;
+            let mut filter = crate::physics::Filter::all().without(entity);
+            filter.without.extend(carriers.get(&entity));
+            let hit = physics.ray(from, Vec3::DOWN, depth as f32, &filter)?;
             let moved = physics.velocity_at(hit.entity, hit.point) * Tick::DT;
             Some(agentengine_animation::Floor { point: hit.point, normal: hit.normal, moved })
         });

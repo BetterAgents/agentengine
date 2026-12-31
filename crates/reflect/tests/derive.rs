@@ -528,6 +528,12 @@ fn a_field_that_came_later_does_not_count_before_it_is_used() {
     let shown = New { picture: Some("a".into()), ..new.clone() };
     let hashes = [&new, &turned, &shown].map(|value| state_hash(value));
     assert!(hashes[0] != hashes[1] && hashes[0] != hashes[2] && hashes[1] != hashes[2]);
+    // A mistake after it changes nothing, also in a list, although a save would not have it.
+    let mut all = vec![new];
+    let before = all.clone();
+    write_value(&mut all, "0", &json!({"turn": 1, "picture": "a", "energy": "much"})).unwrap_err();
+    write_value(&mut all, "", &json!([{"turn": 1, "picture": "a", "color": -1}])).unwrap_err();
+    assert_eq!(all, before);
 }
 
 #[test]
@@ -564,6 +570,73 @@ fn a_text_alone_can_stand_for_a_field_and_the_whole_can_be_checked() {
     let shape = Wood::describe(&mut shapes);
     assert!(shapes.text().contains("// A text alone is its `like`."), "{}", shapes.text());
     assert_eq!(shapes.json_schema(&shape)["$defs"]["Wood"]["anyOf"][0]["type"], "string");
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(default, check = Self::rises)]
+struct Steps {
+    heights: Vec<f32>,
+    label: String,
+}
+impl Steps {
+    fn rises(&self, _: &Value, reader: &mut Reader) {
+        if !self.heights.is_sorted() {
+            reader.within("heights", |r| r.problem("the steps do not rise", "give the lowest first"));
+        }
+    }
+}
+/// It must not have more than three steps, whatever they are made of.
+#[derive(Clone, Debug, Default, PartialEq, Reflect, Component)]
+#[reflect(default, check = Self::is_short)]
+struct Stairs {
+    steps: Steps,
+    by_name: BTreeMap<String, Steps>,
+}
+impl Stairs {
+    fn is_short(&self, _: &Value, reader: &mut Reader) {
+        if self.steps.heights.len() > 3 {
+            reader.problem("the stairs are too long", "take 3 steps");
+        }
+    }
+}
+
+#[test]
+fn a_change_of_a_part_is_checked_with_all_that_is_around_it() {
+    let steps = |heights: &[f32]| Steps { heights: heights.into(), label: String::new() };
+    let mut stairs = Stairs { steps: steps(&[1., 2.]), by_name: [("back".into(), steps(&[1., 2.]))].into() };
+    let write = |stairs: &mut Stairs, path: &[&str], value: Value| {
+        let mut reader = Reader::strict();
+        stairs.set_at(path, &value, &mut reader);
+        reader.take_problems().iter().map(|p| format!("{}: {}", p.path, p.cause)).collect::<Vec<_>>().join("; ")
+    };
+    let before = stairs.clone();
+    // At every depth, and also what is added to a list is not there afterwards.
+    assert_eq!(write(&mut stairs, &["steps", "heights", "0"], json!(5)), "steps/heights: the steps do not rise");
+    assert_eq!(write(&mut stairs, &["steps", "heights", "2"], json!(0)), "steps/heights: the steps do not rise");
+    assert_eq!(
+        write(&mut stairs, &["by_name", "back", "heights"], json!([3, 2])),
+        "by_name/back/heights: the steps do not rise"
+    );
+    assert_eq!(write(&mut stairs, &["steps", "heights"], json!([1, 2, 3, 4])), ": the stairs are too long");
+    // Only one of them is told for a mistake in the value itself.
+    assert_eq!(write(&mut stairs, &["steps", "label"], json!(3)).matches("label").count(), 1);
+    assert_eq!(stairs, before);
+    // What is right is written once.
+    assert_eq!(write(&mut stairs, &["steps", "heights", "2"], json!(3)), "");
+    assert_eq!(stairs.steps.heights, [1., 2., 3.]);
+
+    // What code has made wrong already does not stand in the way of the other fields.
+    stairs.steps.heights = vec![2., 1.];
+    assert_eq!(write(&mut stairs, &["steps", "label"], json!("old")), "");
+    assert_eq!(write(&mut stairs, &["steps", "heights", "0"], json!(0)), "");
+    assert_eq!((stairs.steps.heights[0], stairs.steps.label.as_str()), (0., "old"));
+
+    // Whoever reads a scene goes on, and can tell of it.
+    let mut reader = Reader::strict().only_tell();
+    stairs.set_at(&["steps", "heights", "0"], &json!(7), &mut reader);
+    assert_eq!((stairs.steps.heights[0], reader.take_problems().len()), (7., 0));
+    let told = reader.take_told();
+    assert_eq!(told.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(), ["steps/heights"]);
 }
 
 #[test]
@@ -650,6 +723,9 @@ fn a_reader_for_strangers_keeps_few_problems() {
     Creature::from_value(&json!(3), &mut reader);
     reader.no_variant("Mood", "clam", &["calm"]);
     assert_eq!(reader.problems(), before);
+    let mut steps = Steps { heights: vec![1., 2.], label: String::new() };
+    steps.set_at(&["heights", "0"], &json!(3), &mut reader);
+    assert!(reader.problems() == before && steps.heights == [1., 2.], "the check of the whole tells of nothing more");
     let long = read(&json!({ long: 1 }), Reader::strict().finite());
     assert!(long[0].fix.is_empty(), "nobody has mistyped it");
 }

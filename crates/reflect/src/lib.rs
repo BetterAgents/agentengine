@@ -2,6 +2,7 @@
 extern crate self as agentengine_reflect;
 
 mod also;
+mod checked;
 mod copy;
 mod diff;
 mod fields;
@@ -15,6 +16,8 @@ pub use agentengine_core::closest;
 pub use agentengine_reflect_derive::{Component, Key, Reflect};
 pub use agentengine_sim::StateHash;
 pub use also::Also;
+#[doc(hidden)]
+pub use checked::set_checked;
 pub use copy::copy_with;
 pub use diff::{Change, brief, diff};
 pub use fields::{Group, same_name, whole};

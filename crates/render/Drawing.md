@@ -28,8 +28,15 @@ and `Guest::cast` draws into the maps of `include/smoke_map.wgsl` for each light
 
 A shader with `size=half` is drawn into a picture of half the size, which is then enlarged along the edges of the
 scene. It can bring entry points of its own for the two steps: `fs_half` draws the small picture, and `fs_over`
-finds it as `scene_color_texture`. `fs` stays the one that works in place, for `Quality::exact` and for scenes with
-two such materials. `contact.wgsl` is an example.
+finds it as `scene_color_texture`. A step between them, `fs_between`, draws a second small picture from the first, and
+`fs_over` then finds that. `fs` stays the one that works in place, for `Quality::exact` and for scenes with two such
+materials. `contact.wgsl` is an example.
+
+`reads=depth` in place of `reads=scene` says that it needs the depth of the scene and not its color. `fs_half` then finds
+one pixel of four in each direction, (4x + 2, 4y + 2), in the red of `scene_color_texture`. Points far away are cheaper to
+look up there than in `scene_depth_texture`, because they lie closer together in memory. Add `covers=picture` to a shader
+with these three steps if `fs_over` does the same to all samples of a pixel and the mesh covers the whole picture. If
+nothing else blends, the renderer then draws it over the resolved picture and need not keep the samples.
 
 `lit()`, `soft_lit()` and `unlit()` end in `surface_exit` of `include/exit.wgsl`, also in the shaders of a game. A shader
 that goes on with the color takes `lit_surface()`, `soft_surface(glow)` or `unlit_surface()`, changes that and gives it
@@ -59,6 +66,27 @@ passes are `polish blur` and `polish`, and `renderer.skip = Some("polish".into()
 Load a view with `screen` and a visible polished material before `finish_loading`. With cells, `anticipate` and
 `load_cell_targets` prepare those that come later. `fine` needs a load of its own. `Mirrors::rooms` are pictures of
 whole rooms, which fill in where the screen has no answer.
+
+### Reflections of what the screen does not show
+
+Add `rays: Some(Rays { mirrors: true, .. })` to a view with `screen`. On a card opened with `Gpu::with_rays` that has ray
+queries, each polished pixel sends one ray to the scene, and its light fills the share that the screen leaves open.
+Rooms, probes and the sky come after it. Every other card draws the same bytes as without the setting.
+
+A ray finds the meshes on the layers of the view, with holes and both sides as the camera sees them. What it hits gets
+the sun with its shadow, the fill, the eight lamps nearest to the eye, probes, `ambient`, and the fog on the way. Metal
+there shows the sky or the probes, but no mirror in a mirror. A ray does not find figures with bones, blended surfaces,
+particles or water. A material has one mean color there instead of its picture, a `Function` its plain color. Lamps
+throw no shadow there, and mist and the shade of clouds are missing. So a figure in a floor ends where the search of the
+screen ends.
+
+A picture without a polished surface builds no ray scene and has none of the textures. A scene that has one keeps the
+meshes for when the camera turns back. While nothing moves, the scene of the picture before is used again.
+
+`Renderer::ray_mirror_report()` has the draws, the bytes and a fault when a view sends no rays, and `ray_report()` tells
+why there is no ray scene. Load such a view before `finish_loading`. Without that the screen alone answers. A shader that
+changes what `lit()` returns also keeps the screen alone. The passes are `ray mirror surface` and `ray mirror`. The
+textures take 8 bytes a pixel for each sample and 8 more, so 83 MB at 1920x1080 with four samples.
 
 ## Changing a live view
 

@@ -45,6 +45,10 @@ pub trait Instance: Send {
     fn prepare_tick(&mut self) -> Result<()> {
         Ok(())
     }
+    /// Add fuel to what is left of this tick, to read what the host is about to send. The next tick has none of it.
+    fn grant(&mut self, _fuel: u64) -> Result<()> {
+        Ok(())
+    }
     /// Start an answer-only tick when a mod's tick interval skips this one.
     fn skip_tick(&mut self) -> Result<()> {
         Ok(())

@@ -205,3 +205,75 @@ fn natural_changes_no_placement_or_collision() {
         assert_eq!(places(&wood, &rules), before);
     }
 }
+
+#[test]
+fn the_widest_spacing_looks_only_at_the_squares_that_are_there() {
+    let spot = Spot { height: 0., normal: Vec3::UP, paint: [0.; 4] };
+    let good = [[0, 5], [1, 0], [1, 4], [1, 5], [1, 6], [1, i32::MAX - 1], [2, 9], [1 << 30, 5]].map(|at| (at, spot));
+    let seen = |at, reach| near(&good, at, reach).map(|(at, _)| *at).collect::<Vec<_>>();
+    assert_eq!(seen([1, 5], i32::MAX), good.map(|(at, _)| at));
+    assert_eq!(seen([1, 5], 1), [[0, 5], [1, 4], [1, 5], [1, 6]]);
+    assert_eq!(seen([1, 5], 0), [[1, 5]]);
+    let limits = Limits::default();
+    let floor = Floor::Level(Vec2::splat(20.));
+    let rules = Rules { floor, limits: &limits, seed: 0, zone: None, clearings: &[] };
+    let made = |spacing| places(&Scatter { density: 100., spacing, ..Scatter::default() }, &rules);
+    assert!(made(2.).len() > 10);
+    // Only one has room, and more than all of the ground is no more than that.
+    assert_eq!(made(60.).len(), 1);
+    assert_eq!(made(60.), made(1e30));
+}
+
+#[test]
+fn a_long_and_narrow_area_has_no_more_squares_than_anybody_can_look_at() {
+    let scatter = Scatter::default();
+    let size = Vec2::new(1e30, 1e-3);
+    let many = Squares::wanted(&scatter, size, None).unwrap();
+    assert!(many.count() > MOST_SQUARES);
+    let fewer = many.bounded(size, None);
+    assert!((1..=MOST_SQUARES).contains(&fewer.count()));
+    // An ordinary one keeps its grid.
+    let size = Vec2::new(300., 200.);
+    let own = Squares::wanted(&scatter, size, None).unwrap();
+    let (side, count) = (own.side, own.count());
+    let same = own.bounded(size, None);
+    assert_eq!((same.side, same.count()), (side, count));
+}
+
+#[test]
+fn an_area_below_nothing_has_no_squares_for_a_zone() {
+    let limits = Limits::default();
+    let to = [[1., 0.], [0., 1.], [0., 0.]];
+    let zone = Some(Zone { to, middle: [0.; 2], reach: 5., radius: 5., half: None, soft: 1. });
+    let scatter = Scatter { density: 100., ..Scatter::default() };
+    for size in [Vec2::new(-20., 20.), Vec2::new(-20., -20.), Vec2::new(f32::NAN, 20.)] {
+        let floor = Floor::Level(size);
+        assert!(places(&scatter, &Rules { floor, limits: &limits, seed: 0, zone, clearings: &[] }).is_empty());
+    }
+}
+
+#[test]
+fn an_area_that_nothing_can_fill_is_empty_and_told() {
+    let mut types = Types::new();
+    crate::types(&mut types);
+    let mut world = World::with_types(types);
+    let wood = world.spawn("wood");
+    let meadow = world.spawn("meadow");
+    let mut store = Store::default();
+    for (area, said) in [
+        (Vec2::new(-100., 100.), "area = [100, 100]"),
+        (Vec2::new(-3., -4.), "area = [3, 4]"),
+        (Vec2::new(f32::NAN, 5.), "area = [0, 5]"),
+        (Vec2::new(f32::INFINITY, 5.), "finite"),
+    ] {
+        world.insert(wood, Scatter { area: Some(area), density: 100., ..Scatter::default() });
+        world.insert(meadow, Grass { area: Some(area), ..Grass::default() });
+        let grounds = store.grounds(&world, &Files);
+        assert!(store.things(&world, wood, &grounds, &Files).unwrap().what.is_empty());
+        let faults = store.problems(&world, &Files);
+        assert_eq!(faults.len(), 2, "{faults:?}");
+        for (fault, name) in faults.iter().zip(["`wood`", "`meadow`"]) {
+            assert!(fault.cause.contains(name) && fault.fix.contains(said), "{fault:?}");
+        }
+    }
+}

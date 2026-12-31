@@ -43,6 +43,10 @@ pub struct ShaderState {
     pub cull: Cull,
     pub depth: Depth,
     pub reads_scene: bool,
+    /// Of the scene only the depth. `fs_half` finds every fourth pixel of it in place of the color.
+    pub reads_depth: bool,
+    /// It does the same to all samples of a pixel, everywhere, so it can be drawn over the resolved picture.
+    pub covers: bool,
     pub half: bool,
     pub early: bool,
     /// Numbers of a `pass=post`. Only while one of them is above zero it reads the smaller levels of the picture and what
@@ -106,6 +110,8 @@ impl ShaderState {
             cull: if matches!(pass, Pass::Opaque | Pass::Transparent) { Cull::Back } else { Cull::None },
             depth: if transparent { Depth::Read } else { Depth::Write },
             reads_scene: false,
+            reads_depth: false,
+            covers: false,
             half: false,
             early: false,
             levels: vec![],
@@ -140,6 +146,8 @@ impl ShaderState {
                 ("depth", "none") => s.depth = Depth::None,
                 ("depth", "prepass") => s.depth = Depth::Prepass,
                 ("reads", "scene") => s.reads_scene = true,
+                ("reads", "depth") => (s.reads_scene, s.reads_depth) = (true, true),
+                ("covers", "picture") => s.covers = true,
                 ("size", "half") => s.half = true,
                 ("early", "half") => s.early = true,
                 ("levels", names) if pass == Pass::Post && names.split(',').all(|n| !n.is_empty()) => {

@@ -34,8 +34,18 @@ Run only the tests of the module or crate you changed. For example, use
 
 Define `turn() { cargo run -q -p agentengine-cli -- turn "$@"; }` or use an installed `agentengine turn`.
 A [turn](crates/turns) shares the processors with others. Use `--long` for what takes minutes. Short turns
-wait only for a quiet measurement. Run a waiting command in the background. Do not write loops that wait.
-`agentengine worktree NAME` reuses what is already built here.
+wait only for a quiet measurement. `agentengine worktree NAME` reuses what is already built here.
+
+Run what takes more than a minute in the background, all steps in one command. Then do other work or end your turn:
+your tool wakes you when it ends. Do not sleep, poll its log or write a loop that waits.
+
+Do not set `CARGO_INCREMENTAL=0` or other profile variables for a build on this computer. After an edit the tests of
+`game` are then built in 40 seconds in place of 6, to save 2.5 GB, and everything is built once more beside the first.
+To save disk, clean finished worktrees with `agentengine worktree --clean NAME`.
+Use only two sets of features, the default and `--features mods,voice,p2p`. Each other one is a build of its own.
+
+Before a push run `turn -- cargo clippy -p CRATE --all-targets -- -D warnings` for the crates you changed. It takes
+seconds, and a round on GitHub takes minutes.
 
 ## Benchmarks
 
@@ -58,13 +68,15 @@ repair and put it into the queue again. Add no further checks, and write no scri
 
 [The checks](.github/workflows/ci.yml) run what your files reach, as [the gate](crates/gate) works it out: a report only
 the format, a document its examples, a crate the tests of those that use it and clippy for Linux and Windows. The tests
-run on Linux with pictures from lavapipe. Those of `cli` run for any code, because they read the sources. The queue adds
-those on Windows that need no card. The tests of `kits` and the recipes run when a pull request changes them, and on
-`main` after each change of code. A changed `Cargo.toml` or `Cargo.lock` runs everything but these.
-[Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, a
-game from every start, and what needs no card on a Mac. So a mistake can reach `main` and show later. Then repair it in
-a new pull request, before other work. No Mac there draws, so look at pictures on a real one when you change `gpu` or
-`render`.
+run on Linux with pictures from lavapipe. Those of `cli` run for any code, because they read the sources. A crate with
+code for one system runs its tests on Windows too, if they need no card. The tests of `kits` and the recipes run when a
+pull request changes them. A changed `Cargo.toml` or `Cargo.lock` runs everything but these.
+The queue leaves out what has passed in the pull request with the same files. If `main` has not moved since, it takes
+seconds, and otherwise it tests what both changes reach.
+[Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, all
+kits and recipes, a game from every start, and what needs no card on a Mac and on Windows. So a mistake can reach `main`
+and show later. Then repair it in a new pull request, before other work. No Mac there draws, so look at pictures on a
+real one when you change `gpu` or `render`.
 
 [The gate](crates/gate) checks the same on this computer, for when GitHub cannot. Use it only then:
 

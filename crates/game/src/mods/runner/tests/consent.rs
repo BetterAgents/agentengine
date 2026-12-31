@@ -1,5 +1,6 @@
 //! What the player sees before a yes, and what that yes is for.
 use super::*;
+use crate::any::GameKind;
 use crate::mods::{Choosing, Listed, pack};
 
 struct Page {
@@ -22,7 +23,13 @@ impl Page {
     }
     fn all(&self) -> Choosing {
         let now = Selection::default();
-        Choosing::new(self.root.path(), Some(self.player.path()), Town::NAME, Settings::of::<Town>().mods, now)
+        Choosing::new(
+            self.root.path(),
+            Some(self.player.path()),
+            GameKind::of::<Town>(),
+            Settings::of::<Town>().mods,
+            now,
+        )
     }
     fn look(&self) -> Listed {
         self.all().list().remove(0)
@@ -164,6 +171,52 @@ fn what_a_mod_asks_for_cannot_speak_to_the_player() {
     assert!(wants.iter().any(|line| line.ends_with(" (new), and 212 more, 12 of them new.")), "{wants:?}");
 }
 
+/// The strongest right can be the last one, and whoever says yes has to have seen it.
+#[test]
+fn every_right_that_changes_something_is_shown_before_a_yes() {
+    let nine = |verb: &str| (0..8).map(|n| format!("'{verb}world/lamp-{n}/lamp', ")).collect::<String>();
+    let of_game = |last: &str| (0..8).map(|n| format!("'Small{n}', ")).collect::<String>() + last;
+    let does =
+        nine("write:") + "'write:score', " + &nine("spawn:") + "'spawn:owl', " + &nine("remove:") + "'remove:gate'";
+    let wants = format!("sends = [{}]\nanswers = [{}]\ndoes = [{does}]", of_game("'Hit'"), of_game("'price'"));
+    let page = Page::new(&wants, &counting());
+    let shown = page.look().wants;
+    for last in ["`Hit`.", "`score`.", "`owl`.", "`gate`.", "`price`."] {
+        assert!(shown.iter().any(|line| line.matches('`').count() == 18 && line.ends_with(last)), "{last} {shown:?}");
+    }
+}
+
+/// Nobody but its author knows that `lamps:` means what the mod has made.
+#[test]
+fn what_a_mod_does_to_its_own_things_is_said_without_a_path() {
+    let page = |does: &str| Page::new(&format!("reads = ['#bodies']\ndoes = [{does}]"), &counting());
+    let own = page("'write:world/lamps:*/lamp/**', 'write:world/lamps:a/fog/**', 'spawn:owl', 'remove:lamps:*'");
+    let no_way_out = "It cannot reach your files, the network or other programs.";
+    let wants = own.look().wants;
+    assert_eq!(wants, [no_way_out, "It changes its own things.", "It adds `owl`.", "It removes its own things."]);
+    // Another mod can have such a name too, and a star can stand for anybody.
+    let wants = page("'write:world/lamps:*/lamp/**', 'write:world/lamp*/lamp/**', 'remove:lamps*'").look().wants;
+    assert_eq!(wants[1..], ["It changes its own things, `world/lamp*/lamp/**`.", "It removes `lamps*`."]);
+    own.all().allow_code("lamps", &own.look().digest).unwrap();
+    own.pack("does = ['write:world/lamps:*/lamp/**', 'write:score']", &counting());
+    assert_eq!(own.look().wants[2..], ["It changes `score` (new), its own things."]);
+}
+
+/// Which of two mods wins follows from their order, so that is a choice too.
+#[test]
+fn another_order_of_the_mods_is_not_less() {
+    let root = folder();
+    let active = ["a", "b", "c"].map(Choice::with_code).into();
+    let permissions = Settings::of::<Town>().mods;
+    let mut all = Choosing::new(root.path(), None, GameKind::of::<Town>(), permissions, Selection { active });
+    for (names, is_less) in
+        [("a b c", true), ("a c", true), ("c", true), ("", true), ("b a c", false), ("c a", false), ("a d", false)]
+    {
+        let ask = crate::game::Ask::Mods(names.split_whitespace().map(str::to_owned).collect());
+        assert_eq!(all.is_less(&ask), is_less, "{names}");
+    }
+}
+
 #[test]
 fn a_mod_cannot_say_yes_for_the_player() {
     let next = Page::new("sends = ['Allow']\ndoes = ['write:score']", &counting()).look().digest;
@@ -238,4 +291,20 @@ fn each_mistake_is_told_when_it_is_made_and_gone_when_it_is_repaired() {
             assert_eq!((told, shown), (String::new(), String::new()), "after {what}");
         }
     }
+}
+
+/// A path does not say that a camera takes the picture away, so the page does.
+#[test]
+fn a_page_says_what_a_right_does_beyond_its_path() {
+    let page = Page::new("does = ['write:score', 'write:world/*/camera/**']", &counting());
+    let shown = page.look();
+    let camera = "It can take over the picture: `world/*/camera/**`.";
+    assert_eq!(shown.wants[1..], [camera, "It changes `score`."]);
+    page.all().allow_code("lamps", &shown.digest).unwrap();
+    page.pack("does = ['write:world/*/camera/**', 'write:world/eye/rig', 'write:world/*/sky/**']", &counting());
+    let wants = [
+        "It can take over the picture: `world/eye/rig` (new), `world/*/camera/**`.",
+        "It can change the light and the air of the whole picture: `world/*/sky/**` (new).",
+    ];
+    assert_eq!(page.look().wants[2..], wants);
 }

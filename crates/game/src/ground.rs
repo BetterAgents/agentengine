@@ -31,11 +31,16 @@ impl Around for Library {
         made
     }
     fn top(&self, world: &World, entity: Entity) -> Option<(Vec2, f32)> {
-        match world.get::<Mesh>(entity)? {
-            Mesh::Plane { size } => Some((*size, 0.)),
-            Mesh::Box { size } | Mesh::RoundedBox { size, .. } => Some((Vec2::new(size.x, size.z), size.y / 2.)),
-            _ => None,
-        }
+        top(world, entity)
+    }
+}
+
+/// The level ground that a mesh has: its size, and how high it lies.
+pub fn top(world: &World, entity: Entity) -> Option<(Vec2, f32)> {
+    match world.get::<Mesh>(entity)? {
+        Mesh::Plane { size } => Some((*size, 0.)),
+        Mesh::Box { size } | Mesh::RoundedBox { size, .. } => Some((Vec2::new(size.x, size.z), size.y / 2.)),
+        _ => None,
     }
 }
 

@@ -141,7 +141,7 @@ pub enum Action {
         size: Value,
         view: Value,
         overlays: Vec<String>,
-        /// Which part of it, how large and how finely: `around`, `crop`, `zoom` and `fine`.
+        /// Which part of it, how large and how finely: `around`, `crop`, `zoom`, `fine` and `settled`.
         part: Map<String, Value>,
         /// What it is made of, instead of the picture itself.
         passes: Vec<String>,
@@ -180,6 +180,8 @@ pub enum Action {
         every_frame: bool,
         /// Fail when something is bad.
         check: bool,
+        /// Only tell why this figure plays the frame of a recording that it plays, up to a tick.
+        why: Option<(String, Option<u64>)>,
     },
     /// Tell what came of each input of these steps, or of what has happened already.
     Trace {
@@ -282,6 +284,8 @@ impl Step {
 /// Whether one of the steps takes a picture, or measures how long one takes.
 pub fn draw(steps: &[Step]) -> bool {
     steps.iter().any(|step| match &step.action {
+        // It only tells.
+        Action::Motion { steps, why: Some(_), .. } => draw(steps),
         Action::Shot { .. } | Action::Sheet { .. } | Action::Film { .. } => true,
         Action::Motion { .. } | Action::Stats { .. } => true,
         Action::Call { verb, .. } => {
@@ -426,12 +430,23 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
             let (plot, rate) = (optional_path(args, "--plot")?, args.number("--rate")?);
             let check = args.flag("--check");
             let every_frame = args.flag("--every-frame");
+            let (why, at) = (args.text("--why")?, args.number("--at")?);
+            if why.is_none() && at.is_some() {
+                return Err(args
+                    .wrong("`--at` needs a figure".into())
+                    .fix("such as `motion --why player --at 90 { step 120 }`"));
+            }
+            if why.is_some() && (plot.is_some() || rate.is_some() || check || every_frame) {
+                let cause = "`--why` tells of one choice and measures nothing".into();
+                return Err(args.wrong(cause).fix("leave out all options but `--at`"));
+            }
+            let why = why.map(|name| (name, at));
             // As a command of its own it has a script in quotes.
             let text = joined(args)?.ok_or_else(|| {
                 args.wrong("`motion` needs steps to play".into()).fix("such as `motion { hold right; step 60 }`")
             })?;
             let steps = block_of(args, inside(&text.text).unwrap_or(&text.text), line)?;
-            Action::Motion { steps, plot, rate, check, every_frame }
+            Action::Motion { steps, plot, rate, check, every_frame, why }
         }
         "trace" => {
             let past = crate::wish::past(args)?;
@@ -460,7 +475,8 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
             let passes = if name == "passes" { vec!["all".to_owned()] } else { passes(args)? };
             // `--size` of a camera that has to find its place is a word, and that of the picture two numbers.
             let (overlays, view, size) = (overlays(args)?, view(args)?, args.text("--size")?);
-            let part = crate::wish::part(args)?;
+            let mut part = crate::wish::part(args)?;
+            crate::wish::settled(args, &mut part, &passes)?;
             Action::Shot {
                 full: name == "shot" && args.flag("--full"),
                 file: args.maybe()?.map(|word| word.text),
@@ -891,6 +907,8 @@ mod tests {
     fn a_script_without_pictures_is_known() {
         let draws = |text: &str| draw(&script(text, 1).unwrap());
         assert!(!draws("step 60; press jump; repeat 3 { inspect; step 2 }; expect a/b > 5; save a; quit"));
+        // It only tells why.
+        assert!(!draws("motion --why hero { step 60 }") && draws("motion --why hero { step; shot }"));
         for text in
             ["shot", "sheet front,top", "repeat 2 { step; shot }", "motion { step 60 }", "call particles", "stats"]
         {
@@ -1079,7 +1097,9 @@ mod tests {
     #[test]
     fn a_motion_has_steps_in_it() {
         let read = |text: &str| match one(text) {
-            Ok(Action::Motion { steps, plot, rate, check, every_frame: false }) => (steps.len(), plot, rate, check),
+            Ok(Action::Motion { steps, plot, rate, check, every_frame: false, why: None }) => {
+                (steps.len(), plot, rate, check)
+            }
             other => panic!("{other:?}"),
         };
         assert_eq!(read("motion { hold right; step 60 }"), (2, None, None, false));
@@ -1089,6 +1109,12 @@ mod tests {
         ));
         assert_eq!(read("motion --plot a.png --rate 120 { step }"), (1, Some("a.png".into()), Some(120), false));
         assert_eq!(read("motion { press jump; step 9 } --check --plot"), (2, Some(String::new()), None, true));
+        for (text, tick) in [("motion --why hero { step }", None), ("motion --why hero --at 90 { step }", Some(90))] {
+            let Ok(Action::Motion { why: Some(why), .. }) = one(text) else { panic!("{text}") };
+            assert_eq!(why, ("hero".to_owned(), tick));
+        }
+        assert!(one("motion --at 90 { step }").unwrap_err().fix.contains("--why"));
+        assert!(one("motion --why hero --check { step }").is_err());
         // As a command of its own.
         let words = vec!["--plot".into(), "hold right; step 60".into()];
         let steps = |action| if let Ok(Action::Motion { steps, .. }) = action { steps.len() } else { 0 };
@@ -1160,6 +1186,18 @@ mod tests {
         assert_eq!(part("shot --around player/head --zoom 3"), json!({"around": "player/head", "zoom": 3.0}));
         assert_eq!(part("shot --crop 40,8,320,180 a.png"), json!({"crop": [40.0, 8.0, 320.0, 180.0]}));
         assert_eq!(part("shot --fine 16"), json!({"fine": 16}));
+        assert_eq!(part("shot --settled 16"), json!({"settled":16}));
+        assert_eq!(part("shot --settled 64 --crop 1,2,3,4")["settled"], 64);
+        for bad in [
+            "shot --settled 0",
+            "shot --settled 65",
+            "shot --settled 3.5",
+            "shot --settled 1 --fine 1",
+            "shot --settled 16 --pass normal",
+            "passes --settled 1",
+        ] {
+            assert!(one(bad).is_err(), "{bad}");
+        }
         for line in ["sheet front,top a.png", "sheet front,top --out a.png", "sheet --out a.png front,top"] {
             assert!(matches!(one(line).unwrap(), Action::Sheet { file: Some(file), .. } if file == "a.png"), "{line}");
         }

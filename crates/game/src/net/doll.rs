@@ -3,7 +3,7 @@
 //!
 //! The start, the pose in which the body comes to rest and the end are reliable. While it moves, each sample
 //! of the root carries a complete pose, so that no packet depends on another one that can be lost. This goes on
-//! until the figure has got up, because a guest advances no clips.
+//! until the figure has got up.
 use super::plan::{Local, NetId};
 use crate::library::Library;
 use agentengine_animation::doll::MAX_LIMBS;
@@ -29,6 +29,9 @@ const REST: u8 = 2;
 // resting one less than 0.2.
 const MOVING: u32 = 7;
 const RESTING: u32 = 10;
+
+/// So many bytes of the name of a part are sent. With a longer one a guest finds no such part, and says so.
+const NAME: usize = 1024;
 
 /// Ticks in which a guest goes over to its own clip when the figure stands again.
 const FADE: u64 = 9;
@@ -142,7 +145,7 @@ impl Body {
         }
         let mut out = vec![if sent.is_some() { REST } else { START }];
         if sent.is_none() {
-            put(&mut out, self.fall.part.as_bytes())?;
+            put(&mut out, &self.fall.part.as_bytes()[..self.fall.part.floor_char_boundary(NAME)])?;
             self.fall.plan.write(&mut out)?;
             (self.pose.turns.len() as u8).write(&mut out)?;
             for &anchor in &self.fall.anchors {

@@ -9,6 +9,10 @@ pub struct Mirrors {
     /// Search single pixels near the surface. Otherwise take two-pixel steps after the first contact.
     /// Each choice has pipelines of its own. Load a view with both if it can change after `finish_loading`.
     pub fine: bool,
+    /// Leave out a room whose box does not fit the walls around its eye, and the largest of too many in view. The renderer
+    /// then says why in [`Renderer::take_mirror_faults`](crate::Renderer::take_mirror_faults). Otherwise there is no
+    /// picture.
+    pub tolerant: bool,
 }
 
 /// A room seen from one point, for reflections inside its box. The capture sees

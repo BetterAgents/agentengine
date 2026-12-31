@@ -236,8 +236,6 @@ impl Reading {
                 }
             }
         }
-        // Two blocks can lie far from each other, and whoever saves the map goes through all between them.
-        self.room.reserve(made.cells.rectangle());
         self.room.check().map_err(|fault| at.fault(fault.cause, fault.fix))?;
         self.map.tilemap.layers.push(made);
         Ok(())
@@ -442,11 +440,13 @@ mod tests {
         let map = load_tiled(&art(layer(chunk)), "maps/a.tmj").unwrap();
         assert_eq!(map.tilemap.get(0, [-15, -1]), Some(Tile::new(1)));
 
-        for (x, y) in [(i32::MAX, 0), (0, -i32::MAX), (1_000_000, 1_000_000)] {
+        for (x, y, fits) in [(1_000_000, -i32::MAX, true), (i32::MAX, 0, false)] {
             let near = json!({ "x": 0, "y": 0, "width": 1, "height": 1, "data": [1] });
             let far = json!({ "x": x, "y": y, "width": 2, "height": 1, "data": [1, 2] });
-            let fault = load_tiled(&art(layer(json!({ "chunks": [near, far] }))), "maps/a.tmj").unwrap_err();
-            assert!(fault.line > 1 && !fault.fix.is_empty(), "{fault}");
+            match load_tiled(&art(layer(json!({ "chunks": [near, far] }))), "maps/a.tmj") {
+                Ok(map) => assert!(fits && map.tilemap.layers[0].cells.count() == 3),
+                Err(fault) => assert!(!fits && fault.cause.contains("too far away") && fault.line > 1, "{fault}"),
+            }
         }
 
         let packed = json!({ "encoding": "base64", "compression": "zlib", "data": "eJw=" });

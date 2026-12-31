@@ -40,6 +40,11 @@ fn why<G: Game>(play: &Play<G>) -> Option<String> {
     play.host.session.without_mods.as_ref().map(Fault::to_string)
 }
 
+/// Nobody has taken the mark away, and nobody holds it any more. `tests/program.rs` does it with a real program.
+fn ended_by_the_system<G: Game>(mut play: Play<G>) {
+    play.host.session.trial.take().unwrap().leave();
+}
+
 #[test]
 fn a_start_that_did_not_last_a_second_leads_to_one_without_mods() -> Result<()> {
     let home = Home::new()?;
@@ -61,7 +66,7 @@ fn a_start_that_did_not_last_a_second_leads_to_one_without_mods() -> Result<()> 
     // The system has ended one that hung, so nobody took the mark away.
     let play = home.begin()?;
     assert_eq!(play.game().greeting, "one");
-    std::mem::forget(play);
+    ended_by_the_system(play);
     assert!(why(&home.begin()?).is_some());
 
     // After a second a stop has another reason, and so it has after an orderly end.
@@ -89,6 +94,29 @@ fn a_start_that_did_not_last_a_second_leads_to_one_without_mods() -> Result<()> 
     let mut test = Play::<Sample>::with_mods(home.root.path(), 1, None, &selected(&["one"]))?;
     test.step(1).send("choose one".into()).step(1);
     assert_eq!(fs::read_dir(home.player.path())?.count(), 1);
+    Ok(())
+}
+
+/// `agentengine run` and `restart` start the next game while the old one still runs.
+#[test]
+fn a_game_that_still_runs_did_not_fail() -> Result<()> {
+    let home = Home::new()?;
+    home.choose(&["one"])?;
+    let mut old = home.begin()?;
+    old.step(3);
+    let new = home.begin()?;
+    assert!(why(&new).is_none(), "{:?}", why(&new));
+    assert_eq!(new.game().greeting, "one");
+    // The end of the old one says nothing about the new one, and the other way round.
+    drop(old);
+    let third = home.begin()?;
+    assert!(why(&third).is_none());
+    ended_by_the_system(new);
+    assert!(why(&home.begin()?).is_some());
+    assert!(why(&home.begin()?).is_none(), "once for each");
+    assert!(third.host.session.trial.is_some());
+    drop(third);
+    assert_eq!(fs::read_dir(home.player.path())?.count(), 1, "only the choices are left");
     Ok(())
 }
 
@@ -206,6 +234,10 @@ fn a_player_sees_what_is_installed_and_chooses_for_the_next_start() -> Result<()
     assert!(why(&play).is_some());
     let gone = list(&play).remove(1);
     assert!(gone.on && gone.name == "two" && gone.fault.contains("not installed"), "{gone:?}");
+    // Without the folder of the player it can lie there.
+    let unknown =
+        Choosing::new(home.root.path(), None, GameKind::of::<Sample>(), allow(), selected(&["two"])).list().remove(0);
+    assert!(unknown.on && unknown.name == "two" && unknown.fault.is_empty(), "{unknown:?}");
     play.send("choose one".into()).step(1);
     drop(play);
     assert!(why(&home.begin()?).is_none());

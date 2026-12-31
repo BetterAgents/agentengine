@@ -63,6 +63,7 @@ struct Row {
     pad: [u32; 2],
 }
 const CELLS: usize = 64 * 36;
+const FEWER: &str = "lower `rate`, `lifetime` or the `count` of bursts, or show fewer effects at the same time";
 
 pub(crate) struct Measure {
     pipeline: ComputePipeline,
@@ -175,7 +176,9 @@ impl Particles {
             };
             for part in &baked.sources {
                 let spawned = part.timing.total(&run.track.moment(now));
-                let why = if now <= run.track.begin {
+                let why = if run.short.is_some() {
+                    format!("the emitters before it have all places: {FEWER}")
+                } else if now <= run.track.begin {
                     format!("it starts at tick {} and now it is {now}", emitter.since)
                 } else if !emitter.on {
                     "it is off: set `on` to true".into()
@@ -207,6 +210,10 @@ impl Particles {
         }
         if let Some(fault) = baked.faults.iter().find(|f| f.cause.contains(&format!("emitters.{}.", part.name))) {
             return Some(format!("{}: {}", fault.cause, fault.fix));
+        }
+        if run.short.is_some() {
+            let places = report.places;
+            return Some(format!("it has only {places} places, because all emitters together need too many: {FEWER}"));
         }
         if part.parent.is_none() {
             let step = run.track.step(now);

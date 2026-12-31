@@ -35,6 +35,8 @@ type TextFile = (String, String, String);
 type Given = Rc<RefCell<BTreeMap<String, u32>>>;
 
 struct Shelf {
+    /// For [`Library::lacks`].
+    lacks: RefCell<crate::hints::Lacks>,
     stock: Arc<Stock>,
     textures: RefCell<HashMap<String, Option<Texture>>>,
     means: RefCell<HashMap<String, Color>>,
@@ -64,6 +66,11 @@ struct Shelf {
     /// Land that was made, and the pictures of heights behind it.
     land: RefCell<agentengine_land::Store>,
     heights: RefCell<BTreeMap<String, crate::ground::Heights>>,
+    /// See [`Library::solid`].
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    solids: RefCell<BTreeMap<String, Arc<crate::mods::Solid>>>,
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    meshes: RefCell<crate::mods::Meshes>,
     luts: RefCell<BTreeMap<String, Lut>>,
     /// The materials with a name, and the version of the files that they were read from.
     materials: RefCell<(Option<u32>, Rc<Materials>)>,
@@ -478,6 +485,10 @@ impl Library {
             began: Cell::new(0),
             land: RefCell::new(land),
             heights: RefCell::default(),
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            solids: RefCell::default(),
+            #[cfg(all(feature = "mods", feature = "physics"))]
+            meshes: RefCell::default(),
             luts: RefCell::default(),
             materials: RefCell::default(),
             functions: RefCell::default(),
@@ -485,6 +496,7 @@ impl Library {
             #[cfg(all(feature = "mods", feature = "physics"))]
             handed: RefCell::default(),
             own_models: RefCell::default(),
+            lacks: RefCell::default(),
         };
         Self(
             Rc::new(shelf),
@@ -569,6 +581,11 @@ impl Library {
     /// The names that [`notice_own`](Self::notice_own) has told of. None without mods.
     pub(crate) fn own_models(&self) -> Vec<String> {
         self.0.own_models.borrow().iter().cloned().collect()
+    }
+
+    /// What the hints know of figures with recordings.
+    pub(crate) fn lacks(&self) -> std::cell::RefMut<'_, crate::hints::Lacks> {
+        self.0.lacks.borrow_mut()
     }
 
     pub fn fault(&self, fault: Fault) {
@@ -694,6 +711,8 @@ impl Library {
         *self.0.figures.borrow_mut() = None;
         *self.0.graphs.borrow_mut() = None;
         self.0.heights.borrow_mut().clear();
+        #[cfg(all(feature = "mods", feature = "physics"))]
+        self.0.solids.borrow_mut().clear();
         self.0.luts.borrow_mut().clear();
         self.0.version.set(self.0.version.get().wrapping_add(1));
     }
@@ -898,6 +917,27 @@ impl Library {
     /// What remembers the land of all worlds that use these files.
     pub(crate) fn land(&self) -> std::cell::RefMut<'_, agentengine_land::Store> {
         self.0.land.borrow_mut()
+    }
+    /// What bodies touch of a model.
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    pub(crate) fn solid(&self, model: &str) -> Arc<crate::mods::Solid> {
+        self.sync_layers();
+        if let Some(known) = self.0.solids.borrow().get(model) {
+            return known.clone();
+        }
+        let made = Arc::new(crate::mods::Solid::of(crate::bodies::triangles(model, self)));
+        self.0.solids.borrow_mut().insert(model.to_owned(), made.clone());
+        made
+    }
+    /// The same of a mesh that is in no file.
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    pub(crate) fn mesh(&self, points: &[agentengine_core::Vec3], triangles: &[[u32; 3]]) -> Arc<crate::mods::Solid> {
+        self.0.meshes.borrow_mut().get(points, triangles)
+    }
+    /// Forget meshes that nobody has asked for in a while.
+    #[cfg(all(feature = "mods", feature = "physics"))]
+    pub(crate) fn turn_meshes(&self) {
+        self.0.meshes.borrow_mut().turn();
     }
     pub(crate) fn heights(&self) -> std::cell::RefMut<'_, BTreeMap<String, crate::ground::Heights>> {
         self.sync_layers();

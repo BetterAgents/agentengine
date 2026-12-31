@@ -221,7 +221,7 @@ fn layered_models_and_scene_edits_replace_exported_tiles_only_in_memory() -> Res
     };
     let (base, same, packed) = open(&["paint"])?;
     assert_eq!(same.files_hash(), map.files_hash());
-    assert!(crate::map_shaders::names(&base, &same)?.iter().any(|s| s == "soft_model_double"));
+    assert!(crate::map_shaders::names(&base, &same, None)?.iter().any(|s| s == "soft_model_double"));
     let changed = &packed.requests[west(&packed)];
     assert_ne!(request.key, changed.key);
     let (cached, bytes) = packed.tile(changed)?;

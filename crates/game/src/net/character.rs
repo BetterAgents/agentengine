@@ -99,10 +99,12 @@ macro_rules! dimension{
                 self.rules.push(Rule{
                     marker:P::NAME,pose:$place::NAME,cut:1.,
                     name:concat!(stringify!($character)," v1 on named static ground. Interpolate moving supports, interactions and unsupported shapes").into(),
-                    capture:Box::new(move|game,e|{
+                    capture:Box::new(move|game,e,_|{
                         let world=game.world().ok_or_else(malformed)?;
                         let Ok(stride)=physics(game).stride(world,e) else{return Ok(None)};
-                        encode(&stride)
+                        // On a floor with a very long name, or faster than any number, it is not predicted, like a
+                        // shape that has no format. The room goes on.
+                        Ok(encode(&stride).unwrap_or_default())
                     }),
                     mount:Box::new(move|game,e|{
                         let world=game.world().ok_or_else(malformed)?;
@@ -111,6 +113,7 @@ macro_rules! dimension{
                         let mut query=physics(game).walking(world,e)?;
                         Ok(Driver{
                             clear:|world,e|{world.remove::<$character>(e);},
+                            ground:|world,e|world.get::<$character>(e).map(|c|c.on_ground||c.gravity_scale==0.),
                             step:Box::new(move |bytes,input,tick|{
                                 let mut stride=decode(bytes,&template)?;
                                 drive(&mut stride.character,input,tick);

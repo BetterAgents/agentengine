@@ -132,6 +132,39 @@ fn the_worst_ticks_of_a_hostile_mod() {
     }
 }
 
+/// The first tick after a load, and those after a failure, of mods that see as much as they may and burn all their fuel.
+#[test]
+#[ignore = "a measurement"]
+fn the_first_ticks_of_mods_that_burn_all_their_fuel() {
+    for mods in [1, 4, 16] {
+        let (share, root) = (Share::of(mods), folder());
+        let round = "local.get $f f64.nearest f64.floor local.set $f ".repeat(16);
+        let burns = large_module(share.limits.memory, 1, &format!("loop {round} br 0 end"));
+        let names: Vec<String> = (0..mods).map(|n| format!("lamps{n}")).collect();
+        names.iter().for_each(|name| install(root.path(), name, "reads = ['world/*/lamp']", &burns));
+        let mut play = play(&root, &names.iter().map(String::as_str).collect::<Vec<_>>());
+        let lamps = share.parts * 9 / 10 / 3;
+        for at in 0..lamps {
+            let one = play.game_mut().world.spawn(&format!("lamp-{at}"));
+            play.game_mut().world.insert(one, Lamp { power: 1.5 });
+        }
+        let saved = play.save_bytes();
+        let time = |act: &mut dyn FnMut()| {
+            let began = Instant::now();
+            act();
+            began.elapsed().as_secs_f64() * 1e3
+        };
+        let load = time(&mut || play.load_bytes(&saved).unwrap());
+        let first = time(&mut || _ = play.step(1));
+        let mut later: Vec<_> = (0..57 * mods).map(|_| time(&mut || _ = play.step(1))).collect();
+        later.sort_by(f64::total_cmp);
+        let (middle, longest) = (later[later.len() / 2], later[later.len() - 1]);
+        println!("{mods} mods, {lamps} lamps: load {load:.1} ms, first {first:.1}, later {middle:.1} and {longest:.1}");
+        let log = play.log();
+        println!("{} lines, {}", log.len(), log.last().map_or("", |line| &line[..line.floor_char_boundary(300)]));
+    }
+}
+
 /// What mods cost for ever that stay just below one of their limits or below all, in a game in which everything moves.
 /// The same game without them is taken off. Name one kind of work in `ONLY` to measure that alone.
 #[test]
@@ -246,7 +279,7 @@ fn lasting(what: &str, mods: usize) -> String {
             root.path(),
             &name,
             wants,
-            &if what == "starts" { large_module(share.limits.memory) } else { wasm(rounds) },
+            &if what == "starts" { large_module(share.limits.memory, 3, "unreachable") } else { wasm(rounds) },
         );
     }
     let names: Vec<String> = (0..mods).map(|n| format!("lamps{n}")).collect();
@@ -303,7 +336,7 @@ fn lasting(what: &str, mods: usize) -> String {
 
 /// The pages of a memory, a way through it that is in each line once in an order that nobody can guess, and where it
 /// begins.
-fn a_way(memory: usize) -> (usize, String, usize) {
+pub(super) fn a_way(memory: usize) -> (usize, String, usize) {
     // The replies are before it, and what the engine writes has 200 KB in the middle.
     let (middle, after) = (1_310_720, 1_507_328);
     let is_free = |line: &usize| *line >= 200_000 && (*line < middle || *line >= after) && *line < 7 << 20;
@@ -327,7 +360,7 @@ fn a_way(memory: usize) -> (usize, String, usize) {
 }
 
 /// The fuel of a tick that reads nothing.
-fn spent(wasm: &[u8]) -> u64 {
+pub(super) fn spent(wasm: &[u8]) -> u64 {
     let limits = Limits { memory: 16 << 20, ..Share::of(1).limits };
     let module = SANDBOX.compile(wasm, limits).unwrap();
     let mut running = Running::start(&*module, "lamps", limits, &[], json!({}), &Map::new()).unwrap();
@@ -335,8 +368,9 @@ fn spent(wasm: &[u8]) -> u64 {
     running.spent().fuel
 }
 
-/// A module about as large as one may be. All of it goes into the memory again at each start, and each third tick fails.
-fn large_module(memory: usize) -> Vec<u8> {
+/// A module about as large as one may be. All of it goes into the memory again at each start, and the tick of this
+/// number does this.
+fn large_module(memory: usize, number: usize, does: &str) -> Vec<u8> {
     let data = format!("(data (i32.const 65536) \"{}\")\n", "x".repeat(memory - (3 << 16)));
     let functions = "(func)\n".repeat(16_000);
     let text = format!(
@@ -344,10 +378,10 @@ fn large_module(memory: usize) -> Vec<u8> {
         (data (i32.const 1024) "\08\02\08\00\00")
         (func (export "mod_abi") (result i32) i32.const 1)
         (func (export "mod_space") (param i32) (result i32) i32.const {})
-        (func (export "mod_call") (param $what i32) (param i32 i32) (result i64)
+        (func (export "mod_call") (param $what i32) (param i32 i32) (result i64) (local $f f64)
             local.get $what i32.eqz if i64.const 4398046511105 return end
             global.get $n i32.const 1 i32.add global.set $n
-            global.get $n i32.const 3 i32.eq if unreachable end
+            global.get $n i32.const {number} i32.eq if {does} end
             i64.const {}))"#,
         memory >> 16,
         memory - (2 << 16),

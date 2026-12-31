@@ -1,4 +1,5 @@
 //! How agents see the physics, and how it is saved.
+use super::crowd::DEFAULT;
 use super::dim::*;
 use super::events::{Event, Touch};
 use super::overlay::Show;
@@ -13,7 +14,7 @@ use std::collections::BTreeMap;
 /// What the packed state is made for. Another version of Rapier has another state.
 const FORMAT: &str = "1, rapier 0.36.1";
 const PREPARED: &str = "1, rapier 0.36.1, prepared models";
-const FIELDS: [&str; 4] = ["gravity", "unit", "iterations", "state"];
+const FIELDS: [&str; 5] = ["gravity", "unit", "iterations", "crowd_limit", "state"];
 /// The first one is long, so it is only there for those who ask for it.
 const VIEWS: [&str; 6] = ["bodies", "counts", "layers", "contacts", "events", "problems"];
 
@@ -43,6 +44,8 @@ struct Counts {
     characters: usize,
     joints: usize,
     contacts: usize,
+    /// Colliders that pass through each other, because too many are in one place.
+    crowded: usize,
 }
 
 /// A [`Touch`] with names, because agents do not know an entity by its number.
@@ -106,6 +109,7 @@ impl Physics {
             characters: links().filter(|link| link.walks).count(),
             joints: links().filter(|link| link.held().is_some()).count(),
             contacts: self.state.touching.len(),
+            crowded: self.crowded(),
         }
     }
 
@@ -220,17 +224,25 @@ impl Reflect for Physics {
             let bytes = codec::encode(&*self.state);
             json!({ "format": FORMAT, "sum": checksum(&bytes), "data": codec::pack(&bytes) })
         };
-        json!({
+        let mut save = json!({
             "gravity": self.gravity.to_save(),
             "unit": self.unit.to_save(),
             "iterations": self.iterations,
             "state": state,
-        })
+        });
+        // Only what a game has changed, so that all others keep their saves and hashes.
+        if self.crowd_limit != DEFAULT {
+            save["crowd_limit"] = self.crowd_limit.into();
+        }
+        save
     }
     fn hash_state(&self, hash: &mut StateHash) {
         self.gravity.hash_state(hash);
         self.unit.hash_state(hash);
         self.iterations.hash_state(hash);
+        if self.crowd_limit != DEFAULT {
+            self.crowd_limit.hash_state(hash);
+        }
         codec::hash(&*self.state, hash);
         self.state.hash_models(hash);
     }
@@ -250,6 +262,7 @@ impl Reflect for Physics {
         part("gravity", &self.gravity, true);
         part("unit", &self.unit, true);
         part("iterations", &self.iterations, true);
+        part("crowd_limit", &self.crowd_limit, true);
         for key in &VIEWS[1..] {
             self.view(key, &mut |item| part(key, item, false));
         }
@@ -259,6 +272,7 @@ impl Reflect for Physics {
             "gravity" => visit(&self.gravity),
             "unit" => visit(&self.unit),
             "iterations" => visit(&self.iterations),
+            "crowd_limit" => visit(&self.crowd_limit),
             _ => return self.view(key, visit),
         }
         true
@@ -306,12 +320,13 @@ impl Reflect for Physics {
                     reader.range(&self.unit, Some(1e-3), Some(1e6));
                 }
                 "iterations" => self.iterations.set_at(rest, value, reader),
+                "crowd_limit" => self.crowd_limit.set_at(rest, value, reader),
                 "state" => {
                     self.restore(value, reader);
                 }
                 key if VIEWS.contains(&key) => {
-                    let fix =
-                        "change the components in the world instead; only gravity, unit and iterations can be set";
+                    let fix = "change the components in the world instead; only gravity, unit, iterations and \
+                               crowd_limit can be set";
                     reader.problem("this only shows how things are", fix);
                 }
                 _ => {}
@@ -326,6 +341,7 @@ impl Reflect for Physics {
         let gravity = Self::with_unit(new.unit).gravity;
         new.gravity = reader.field(&map, "gravity", &[], || Some(gravity))?;
         new.iterations = reader.field(&map, "iterations", &[], || Some(new.iterations))?;
+        new.crowd_limit = reader.field(&map, "crowd_limit", &[], || Some(new.crowd_limit))?;
         if let Some(state) = map.get("state") {
             reader.within("state", |reader| new.restore(state, reader))?;
         }
@@ -355,6 +371,8 @@ fn settings(shapes: &mut Shapes) -> Shape {
         unit: f32,
         #[reflect(default)]
         iterations: u32,
+        #[reflect(added)]
+        crowd_limit: u32,
     }
     <Physics as Reflect>::describe(shapes)
 }

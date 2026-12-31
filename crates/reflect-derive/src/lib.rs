@@ -25,6 +25,16 @@ pub fn key(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
     expand_key(&input).unwrap_or_else(Error::into_compile_error).into()
 }
 
+/// A number that no other compilation gets, for `agentengine-shared`. Only a macro runs at each of them.
+#[doc(hidden)]
+#[proc_macro]
+pub fn nonce(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    // The clock of a Mac counts microseconds, and two builds can go on at the same time.
+    let time = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_nanos());
+    let nonce = proc_macro::Literal::u128_suffixed(time << 32 | u128::from(std::process::id()));
+    proc_macro::TokenTree::from(nonce).into()
+}
+
 /// The crate as the caller can reach it: directly, or through `agentengine` or `agentengine-game`.
 fn root() -> TokenStream {
     let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
@@ -505,6 +515,8 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
 fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &Options) -> Result<TokenStream> {
     let braces = shape.braces();
     let mut set = shape.set(root, title);
+    // With a check the change is made twice, so it stands in a closure.
+    let this = if own.check.is_some() { quote!(this) } else { quote!(self) };
     let mut read = shape.read(root, title, &quote!(Self));
     if let Some(check) = &own.check {
         read = quote!({
@@ -528,16 +540,25 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
         set = quote!(
             if path.is_empty() && value.is_string() {
                 if let Some(new) = <Self as #root::Reflect>::from_value(value, reader) {
-                    *self = new;
+                    *#this = new;
                 }
                 return;
             }
-            let Self #braces = self;
+            let Self #braces = #this;
             #set
         );
         about_text = quote!(shapes.text_is(::core::any::type_name::<Self>(), #key););
     } else {
-        set = quote!(let Self #braces = self; #set);
+        set = quote!(let Self #braces = #this; #set);
+    }
+    if let Some(check) = &own.check {
+        // What was written is only a part, which says nothing about the rest, so the check sees no value.
+        set = quote!(#root::set_checked(
+            self,
+            reader,
+            |this: &mut Self, reader: &mut #root::Reader| { #set },
+            |made: &Self, reader: &mut #root::Reader| { (#check)(made, &#root::Value::Null, reader) },
+        ));
     }
     let of_self = quote!(#[allow(unused_variables)] let Self #braces = self;);
     let absent = if shape.whole_default {

@@ -455,12 +455,28 @@ fn around(air: SkyAir, fine: bool) -> agentengine_render::Air {
     }
 }
 /// Add the entities with [`Air`] to that of the sky.
-pub fn add_air(environment: &mut Environment, world: &World, places: &Places, weight: f64, fine: bool) {
+pub(crate) fn add_air(
+    environment: &mut Environment,
+    world: &World,
+    places: &Places,
+    weight: f64,
+    fine: bool,
+    faults: &mut Vec<Fault>,
+) {
     let clouds: Vec<_> = world
         .all::<Air>()
         .filter(|(entity, air)| air.density > 0. && !hidden(world, *entity))
-        .map(|(entity, air)| Cloud {
-            place: places.global(world, entity, weight).into(),
+        .map(|(entity, air)| (entity, places.global(world, entity, weight), air))
+        .filter(|(entity, place, air)| {
+            let ok = place.is_finite() && air.size.is_finite();
+            if !ok {
+                let cause = format!("the air of `{}` is too large or too far away for a number", world.label(*entity));
+                faults.push(Fault::new(cause).fix("give it a smaller `size`, `scale` or `at`"));
+            }
+            ok
+        })
+        .map(|(_, place, air)| Cloud {
+            place: place.into(),
             size: air.size,
             round: air.round,
             density: air.density,
@@ -725,10 +741,10 @@ impl Weather {
                 cloud_shadows: sky.air.is_some_and(|air| air.shadows),
                 cover: sky.cover.map(|cover| cover.at_tick(tick)),
                 mirrors: sky.reflections.map(Into::into),
-                rays: sky.rays.map(Into::into),
+                rays: crate::look::lighting::rays(sky.rays, sky.reflections),
                 range: match sky.tone {
                     None => Range::Display,
-                    Some(tone) => Range::Scene { tone: curve(tone), exposure: sky.exposure },
+                    Some(tone) => Range::Scene { tone: curve(tone), exposure: sky.exposure.clamp(-24., 24.) },
                 },
                 halo: shines && sky.halo > 0.,
                 bloom: (sky.bloom > 0. || sky.halation > 0.).then(|| Bloom {
@@ -988,7 +1004,7 @@ mod tests {
         let (mut world, mut environment) = (World::new(), Environment::default());
         let mut clouds = |world: &World| {
             environment.air = None;
-            add_air(&mut environment, world, &Places::default(), 1., true);
+            add_air(&mut environment, world, &Places::default(), 1., true, &mut Vec::new());
             environment.air.as_ref().map(|air| (air.density, air.clouds.len()))
         };
         assert_eq!(clouds(&world), None);

@@ -69,6 +69,7 @@ fn passes(stage: &mut Stage, particles: &mut Particles) -> Result<Vec<&'static s
 
 #[test]
 fn smoke_darkens_only_what_is_behind_it() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = yard()?;
     low_sun(&mut stage);
     let at = [-3., 3., 0.];
@@ -177,6 +178,7 @@ fn all_that_can_be_drawn_casts_a_shadow() -> Result<()> {
 
 #[test]
 fn lamps_shine_through_smoke_and_keep_their_maps() -> Result<()> {
+    agentengine_testkit::at_night!();
     let round = Light { energy: 3., range: 9., ..Default::default() };
     let spot = Light { spot: Some(Spot { angle: 40., shadow: true, attenuation: 1. }), ..round };
     for (name, light, casts) in
@@ -210,6 +212,7 @@ fn lamps_shine_through_smoke_and_keep_their_maps() -> Result<()> {
 /// A game gives the light of its sun to `fill`, and the sun has only the shadow.
 #[test]
 fn lit_smoke_in_a_game_is_dark_on_its_far_side() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = yard()?;
     low_sun(&mut stage);
     let sun = stage.view.environment.sun.unwrap();
@@ -261,6 +264,7 @@ fn smoke_takes_only_what_it_needs_of_the_budget() -> Result<()> {
 
 #[test]
 fn the_air_behind_smoke_gets_less_light() -> Result<()> {
+    agentengine_testkit::at_night!();
     let mut stage = Stage::new(SMALL, 1)?;
     low_sun(&mut stage);
     let environment = &mut stage.view.environment;

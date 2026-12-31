@@ -412,6 +412,7 @@ fn a_beginner_with_a_plan_thinks_of_where_it_will_be() {
 
 #[test]
 fn each_mistake_is_found() {
+    agentengine_testkit::at_night!();
     let expected = [
         ("pit", "no way out"),
         ("wall", "never won"),

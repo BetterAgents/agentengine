@@ -1,3 +1,4 @@
+use crate::checked::Checks;
 use crate::implement::number;
 use crate::{Map, Reflect, Value, look::advice, same_name};
 use agentengine_core::{Fault, Result};
@@ -44,9 +45,10 @@ pub struct Reader {
     context: Vec<Arc<dyn Any + Send + Sync>>,
     room: usize,
     made: usize,
-    place: usize,
-    reserved: usize,
     lacks_room: bool,
+    pub(crate) checks: Checks,
+    /// What a check has found, for a reader that only tells it.
+    pub(crate) told: Vec<Problem>,
 }
 
 impl Reader {
@@ -63,9 +65,9 @@ impl Reader {
             // What the program has saved fits again.
             room: if strict { ROOM } else { usize::MAX },
             made: 0,
-            place: if strict { ROOM } else { usize::MAX },
-            reserved: 0,
             lacks_room: false,
+            checks: Checks::Refuse,
+            told: Vec::new(),
         }
     }
     /// For what somebody has written: unknown and missing fields are problems.
@@ -110,45 +112,64 @@ impl Reader {
     fn advice(&self, key: &str, known: &[&str]) -> String {
         if self.finite && key.len() > NAME { String::new() } else { advice(key, known.iter().copied()) }
     }
-    /// Allow less than usual for what a short text stands for, see [`make`](Self::make).
-    pub fn room(mut self, bytes: usize) -> Self {
-        (self.room, self.place) = (self.room.min(bytes), self.place.min(bytes));
+    /// For one file that changes what another has made, such as a scene with a prefab. A change to a part after which the
+    /// `check` of the whole fails is made then, and [`take_told`](Self::take_told) has what is wrong. Without this it is a
+    /// problem, and the old value stays.
+    pub fn only_tell(mut self) -> Self {
+        self.checks = Checks::Tell;
         self
     }
-    /// Allow another amount than [`room`](Self::room) for what is only reserved.
-    pub fn place(mut self, bytes: usize) -> Self {
-        self.place = bytes;
+    pub fn take_told(&mut self) -> Vec<Problem> {
+        std::mem::take(&mut self.told)
+    }
+    /// One for the same place and with the same knowledge, whose problems are its own.
+    pub(crate) fn aside(&self, checks: Checks) -> Self {
+        Self {
+            finite: self.finite,
+            brief: self.brief,
+            path: self.path.clone(),
+            context: self.context.clone(),
+            room: self.room,
+            checks,
+            ..Self::new(self.strict, self.quiet)
+        }
+    }
+    /// The same, for a copy of what is there.
+    pub(crate) fn saved(&self) -> Self {
+        Self { context: self.context.clone(), ..Self::tolerant() }
+    }
+    /// What another one has made that is thrown away. It was work all the same.
+    pub(crate) fn pay(&mut self, other: &Self) {
+        self.room = self.room.saturating_sub(other.made);
+        self.made = self.made.saturating_add(other.made);
+    }
+    pub(crate) fn add_all(&mut self, problems: Vec<Problem>) {
+        let left = if self.finite { KEPT.saturating_sub(self.problems.len()) } else { usize::MAX };
+        self.problems.extend(problems.into_iter().take(left));
+    }
+    /// Allow less than usual for what a short text stands for, see [`make`](Self::make).
+    pub fn room(mut self, bytes: usize) -> Self {
+        self.room = self.room.min(bytes);
         self
     }
     /// A type whose text can stand for more than it says asks before it makes so many bytes. Without room this is a
     /// problem, and it must make nothing.
     pub fn make(&mut self, bytes: usize) -> bool {
-        let Some(left) = self.room.checked_sub(bytes) else { return self.lack(bytes, self.room) };
+        let Some(left) = self.room.checked_sub(bytes) else {
+            self.lacks_room = true;
+            self.problem(
+                format!("this takes {}, and there is room for {}", size(bytes), size(self.room)),
+                "write less, or divide it into several",
+            );
+            return false;
+        };
         self.room = left;
         self.made += bytes;
         true
     }
-    /// The same for what takes no work now and counts as long as it is there, such as the empty place between two tiles.
-    pub fn reserve(&mut self, bytes: usize) -> bool {
-        let Some(left) = self.place.checked_sub(bytes) else { return self.lack(bytes, self.place) };
-        self.place = left;
-        self.reserved += bytes;
-        true
-    }
-    fn lack(&mut self, bytes: usize, room: usize) -> bool {
-        self.lacks_room = true;
-        self.problem(
-            format!("this takes {}, and there is room for {}", size(bytes), size(room)),
-            "write less, or divide it into several",
-        );
-        false
-    }
     /// What all has asked for.
     pub fn made(&self) -> usize {
         self.made
-    }
-    pub fn reserved(&self) -> usize {
-        self.reserved
     }
     /// Whether something was not made because there was no room.
     pub fn lacks_room(&self) -> bool {

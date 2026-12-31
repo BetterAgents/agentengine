@@ -4,6 +4,7 @@ use crate::launch::{self, Start};
 use crate::out::Context;
 use crate::play;
 use crate::problem::{Kind, Problem, Result};
+use crate::shared;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -12,9 +13,17 @@ pub fn run(context: &mut Context, start: &Start, types_only: bool) -> Result<()>
     // and its tests are built, which `run` and `test` need anyway, also when only the types are asked for. With a
     // program of many named, that would be all others.
     let named = start.build.iter().any(|word| matches!(word.as_str(), "--package" | "--bin" | "--example"));
-    let mut args = vec![if named { "check" } else { "build" }, "--all-targets"];
-    args.extend(start.build.iter().map(String::as_str));
-    let output = compile::cargo(context, &args)?;
+    let target: Vec<&str> = start.build.iter().map(String::as_str).collect();
+    let others = if named { &["--all-targets"] } else { shared::others(&context.folder, &target) };
+    let args = [&[if named { "check" } else { "build" }], others, &target].concat();
+    let mut output = compile::cargo(context, &args)?;
+    if !others.contains(&"--all-targets") {
+        // The program too, with the words that `run` uses for it.
+        let program = compile::cargo(context, &[&["build"], &target[..]].concat())?;
+        output.success &= program.success;
+        output.messages.extend(program.messages);
+        output.errors += &program.errors;
+    }
     let found = compile::diagnostics(&output.messages);
     let (errors, warnings): (Vec<_>, Vec<_>) = found.iter().cloned().partition(|d| d.is_error);
     // The syntax of files can be checked also when the code does not compile.

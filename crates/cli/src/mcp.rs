@@ -342,15 +342,21 @@ fn checked(name: &str, args: &Value) -> Result<()> {
     if given(&args["files"]) {
         clash(
             "files",
-            &["views", "view", "eye", "target", "overlays", "size", "around", "crop", "zoom", "fine", "passes"],
+            &[
+                "views", "view", "eye", "target", "overlays", "size", "around", "crop", "zoom", "fine", "settled",
+                "passes",
+            ],
         )?;
     }
     if several {
-        clash("views", &["view", "eye", "target", "size", "fine"])?;
+        clash("views", &["view", "eye", "target", "size", "fine", "settled"])?;
     }
     let mut views = args["views"].as_array().into_iter().flatten().chain([&args["view"]]).filter_map(Value::as_str);
+    if name == "picture" && given(&args["settled"]) {
+        clash("settled", &["fine", "passes"])?;
+    }
     if name == "picture" && views.any(is_orbit) {
-        clash("orbit", &["eye", "target", "size"])?;
+        clash("orbit", &["eye", "target", "size", "settled"])?;
     }
     if name == "kits" {
         if (args["preview"] == true || given(&args["patch"]) || args["force"] == true)
@@ -584,6 +590,7 @@ fn command(name: &str, args: &Value) -> Result<(String, Vec<Word>)> {
                 part.into_iter().for_each(|(name, value)| option(&mut words, name, value));
                 option(&mut words, "--size", size.or(usual));
                 option(&mut words, "--fine", text("fine"));
+                option(&mut words, "--settled", text("settled"));
                 option(&mut words, "--overlay", numbers("overlays").filter(|names| !names.is_empty()));
                 option(&mut words, "--pass", numbers("passes").filter(|names| !names.is_empty()));
                 words.extend((args["full"] == true).then(|| "--full".into()));
@@ -842,6 +849,7 @@ fn tools(commands: &str) -> Value {
             "crop": list("number", "Only this part, large and sharp: left, top, width and height in a picture of 1280x720, as in `rect` of `inspect`"),
             "zoom": number("So many times as large, for a part"),
             "fine": number("Smoother edges for a picture to show: the mean of so many, such as 16"),
+            "settled": number("Reconstruct one 3D instant with fresh history. Use 1 to 64 samples, such as 16, and render_height below display height"),
             "size": text("1024x576 without it. With `frame`: close, medium, full or wide"),
         })),
         tool("kits", "Finished pieces for a game: characters, cameras, movements, materials, levels, sounds, systems, starting points. One line each; a name tells all about one with its picture and how to use it; `add` copies pieces into the game, where they can be changed.".into(), false, &[], json!({
@@ -1068,6 +1076,7 @@ mod tests {
         assert_eq!(line("picture", json!({"files": ["shots/*.png"]})), "sheet|--out=sheet|shots/*.png");
         assert_eq!(line("picture", json!({"around": "hero", "zoom": 2})), "shot|--around|hero|--zoom|2");
         assert_eq!(line("picture", json!({"size": "8x8", "fine": 16})), "shot|--size|8x8|--fine|16");
+        assert_eq!(line("picture", json!({"size": "8x8", "settled": 16})), "shot|--size|8x8|--settled|16");
         assert_eq!(line("picture", json!({"crop": [4, 8, 32, 18]})), "shot|--crop|4,8,32,18");
         assert_eq!(line("kits", json!({"words": "sword fight", "sheet": true})), "kits|--sheet|sword|fight");
         assert_eq!(line("kits", json!({"add": ["a/b", "c"], "force": true})), "add|--force|a/b|c");

@@ -26,6 +26,7 @@ fn file(start: u64, path: &Path) -> io::Result<u64> {
     }
 }
 
+/// With the engine in a library beside it, the program still holds the number of that one library.
 pub(super) fn program(path: &Path) -> Option<String> {
     if !path.symlink_metadata().ok()?.is_file() {
         return None;

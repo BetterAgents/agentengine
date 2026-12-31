@@ -2,6 +2,8 @@
 #[cfg(target_os = "macos")]
 mod copies;
 #[cfg(target_os = "macos")]
+pub mod identity;
+#[cfg(target_os = "macos")]
 pub use copies::program;
 
 use crate::args::{Args, duration};
@@ -12,6 +14,7 @@ use crate::games::{self, Game, Record, crashed, folder, last_words, prune};
 use crate::out::{Context, PATIENCE};
 use crate::problem::{Kind, Problem, Result};
 use crate::process;
+use crate::shared;
 use crate::step::{self, Step};
 use agentengine_remote::{crashes, entries};
 use serde_json::{Value, json};
@@ -102,11 +105,15 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     context.is_built();
     let time = took(began);
     let old = if start.beside { Vec::new() } else { same(&built) };
+    #[cfg(target_os = "macos")]
+    if old.is_empty() {
+        identity::tidy(&identity::Identity::of(&built.root, &built.name).id);
+    }
     let mut start = start.clone();
     absolute(&mut start.args, &context.folder);
     let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
     let (ours, others): (Vec<Game>, Vec<Game>) = old.into_iter().partition(|game| game.record.is_some());
-    let mut note = String::new();
+    let mut note = without_mods(&game);
     for old in ours {
         // It may have been the game of somebody else who works here.
         let pid = old.entry.pid;
@@ -149,7 +156,7 @@ fn same(built: &Built) -> Vec<Game> {
 /// A kept copy of `ship-room` must never be mistaken for a copy of `ship`.
 pub fn program_name(exe: &Path) -> &std::ffi::OsStr {
     #[cfg(target_os = "macos")]
-    if let Some((name, _)) = copies::parts(exe) {
+    if let Some((name, ..)) = copies::parts(exe) {
         return name.as_ref();
     }
     exe.file_stem().unwrap_or_default()
@@ -277,7 +284,7 @@ pub fn aside(context: &Context, built: &Built, args: &[String], script: Option<&
     std::fs::create_dir_all(&own).map_err(|e| Problem::file(&own, &e))?;
     let log = own.join("output.log");
     let mut command = Command::new(&program.path);
-    command.args(args).arg("--root").arg(&own).current_dir(&built.root);
+    command.args(args).arg("--root").arg(&own).current_dir(&built.root).env(agentengine_remote::ASIDE, "1");
     if script.is_some_and(|steps| !step::draw(steps)) {
         // When a picture is wanted all the same, the game opens the card then.
         command.env(agentengine_remote::LATE_CARD, "1");
@@ -363,6 +370,9 @@ pub fn wait(context: &Context, child: &mut Child, root: &Path, record: &Record) 
         if let Some(status) = ended {
             if let Some(crash) = crashes(root).into_iter().find(|crash| crash.pid == record.pid) {
                 return Err(crashed(&crash));
+            }
+            if let Some(problem) = shared::unloadable(&record.output(40).join("\n")) {
+                return Err(problem);
             }
             let words = last_words(&record.output(12));
             let cause = format!("the game ended before it answered ({status}){words}");
@@ -465,6 +475,13 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
         crate::eager::begin(&game, &built.exe);
     }
     Ok(game)
+}
+
+/// That the game has left out the mods which its player has on. Nobody sees that in a picture of it.
+fn without_mods(game: &Game) -> String {
+    let lines = game.record.as_ref().map(|record| record.output(40)).unwrap_or_default();
+    let line = lines.iter().find(|line| line.contains("the game runs without mods: "));
+    line.map(|line| format!("\n  {line}")).unwrap_or_default()
 }
 
 /// What a game says about an old state that it had to adapt.

@@ -282,6 +282,7 @@ fn cutout_holes_and_both_sides_of_the_card_use_the_drawn_coverage() -> Result<()
 #[cfg(feature = "models")]
 #[test]
 fn cutout_coverage_follows_winding_two_sided_materials_and_mirrored_copies() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::with_rays()?;
     if let Err(fault) = gpu.can_trace() {
         eprintln!("Skipping the cutout comparison. {fault}");
@@ -343,7 +344,7 @@ fn the_meshes_of_the_probes_go_when_their_rays_do() -> Result<()> {
     Ok(())
 }
 
-/// The closed room of `tests/ray_probes.rs`, as boxes with a middle and half a size.
+/// The closed room of `tests/all/ray_probes.rs`, as boxes with a middle and half a size.
 type Block = [[f32; 3]; 2];
 
 fn put(scene: &mut Scene, [at, half]: Block, paint: &Material) -> Result<crate::NodeId> {
@@ -366,6 +367,7 @@ fn faces(blocks: &[Block], place: [f64; 3]) -> usize {
 /// ray ends on an edge, between two faces at the same distance, and it may choose otherwise with other copies around.
 #[test]
 fn a_kept_ray_differs_from_a_fresh_one_only_where_two_faces_meet() -> Result<()> {
+    agentengine_testkit::at_night!();
     let gpu = Gpu::with_rays()?;
     if let Err(fault) = gpu.can_trace() {
         eprintln!("Skipping the rays of a window. {fault}");

@@ -581,7 +581,7 @@ impl<'a> Writer<'a> {
             }
             let new = replace_entities(&new, &|entity| handles.get(&entity).cloned().flatten());
             let steps: Vec<&str> = path.iter().map(String::as_str).collect();
-            component.item_mut().set_at(&steps, &new, &mut Reader::strict());
+            component.item_mut().set_at(&steps, &new, &mut Reader::strict().only_tell());
         }
         Some(component)
     }
@@ -626,7 +626,8 @@ impl<'a> Writer<'a> {
     }
 
     fn read(&self, base: Option<AnyComponent>, name: &str, body: &Value, remove: &[String]) -> Option<AnyComponent> {
-        let mut reader = Reader::strict().give(self.scenes.later.clone());
+        // As when a scene is read.
+        let mut reader = Reader::strict().give(self.scenes.later.clone()).only_tell();
         let component = match base.filter(|_| !remove.iter().any(|path| path == name)) {
             Some(mut component) => {
                 component.item_mut().set_at(&[], body, &mut reader);
@@ -642,7 +643,7 @@ impl<'a> Writer<'a> {
         for path in remove {
             let Some(inside) = path.strip_prefix(name).and_then(|rest| rest.strip_prefix('.')) else { continue };
             let steps: Vec<&str> = inside.split('.').collect();
-            let mut reader = Reader::strict();
+            let mut reader = Reader::strict().only_tell();
             component.item_mut().set_at(&steps, &Value::Null, &mut reader);
         }
         Some(component)
@@ -885,7 +886,7 @@ fn entity_paths(value: &Value, path: &mut Vec<String>, found: &mut Vec<Vec<Strin
 fn reference(component: &AnyComponent, save: &Value, mut path: Vec<String>) -> Option<(Vec<String>, Value)> {
     let sets = |path: &[String], value: &Value| {
         let steps: Vec<&str> = path.iter().map(String::as_str).collect();
-        let mut reader = Reader::strict();
+        let mut reader = Reader::strict().only_tell();
         component.clone().item_mut().set_at(&steps, value, &mut reader);
         reader.problems().is_empty()
     };

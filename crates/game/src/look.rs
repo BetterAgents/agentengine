@@ -547,10 +547,10 @@ impl Flash {
         }
         let mut over = Vec::new();
         world.each::<&mut Self>(|entity, flash| {
-            flash.passed += 1;
-            if flash.passed > flash.ticks {
+            if flash.passed >= flash.ticks {
                 over.push(entity);
             }
+            flash.passed = flash.passed.saturating_add(1);
         });
         for entity in over {
             world.remove::<Self>(entity);
@@ -936,15 +936,17 @@ pub struct Sky {
     /// shade = 0.7, seed = 3, draw = true }`. Inspect the shade on the ground with `shot --overlay soft-shadows`.
     #[reflect(added)]
     pub cover: Option<Cover>,
-    /// Reflections in polished surfaces.
+    /// Reflections in polished surfaces. On a card with ray queries `screen` also shows what the camera cannot see.
     #[reflect(added)]
     pub reflections: Option<Reflections>,
-    /// Set `rays = {}` before opening the game to request experimental ray queries.
-    /// Use `shot --overlay rays` to see the scene. A card without them keeps the ordinary picture.
+    /// Ray queries, on a card that has them. `reflections = { screen = true }` uses them by itself, and
+    /// `rays = { mirrors = false }` switches that off. Choose them before opening the game.
+    /// Use `shot --overlay rays` with `rays = {}` to see the scene. A card without them keeps the ordinary picture.
     #[reflect(added)]
     pub rays: Option<Rays>,
-    /// Reconstruct the player's picture at display size with `render_height`.
-    /// `sky.upscale` is not built yet: leave it out.
+    /// How the player's picture is enlarged when `render_height` is below the height of the window: `off`, the default,
+    /// from one picture, `fsr` or `metalfx` from several. Those cost more than drawing at full size in the scenes
+    /// measured, and are not a way to make a game faster.
     #[reflect(added)]
     pub upscale: Upscale,
 }
@@ -1216,4 +1218,20 @@ pub fn types(types: &mut Types) {
     types.offer::<crate::Fades>().offer::<crate::Trail>().offer::<Air>();
     types.offer::<crate::Probes>().offer::<crate::Movable>();
     types.offer::<MirrorRoom>().offer::<BlocksLight>();
+}
+
+#[test]
+fn a_flash_that_was_nearly_over_for_ever_ends() {
+    let mut world = World::new();
+    let flash = |ticks: u32, passed: u32| Flash { ticks, passed, ..Flash::default() };
+    let [short, long, over] = [flash(1, 0), flash(u32::MAX, u32::MAX - 1), flash(8, u32::MAX)].map(|flash| {
+        let entity = world.spawn_unnamed();
+        world.insert(entity, flash);
+        entity
+    });
+    let there = |world: &World| [short, long, over].map(|entity| world.get::<Flash>(entity).is_some());
+    Flash::pass(&mut world);
+    assert_eq!(there(&world), [true, true, false]);
+    Flash::pass(&mut world);
+    assert_eq!(there(&world), [false; 3]);
 }

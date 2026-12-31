@@ -1,7 +1,7 @@
 # agentengine-physics
 
 Bodies, colliders, joints and characters are components of a [`World`](../world). Save, hash and replay
-`Physics` with it. The same steps give the same bits in space and in the plane, also with several threads.
+`Physics` with it. The same steps give the same bits in space and in the plane, with any number of threads.
 
 ```rust
 use agentengine_core::{Vec2, Vec3};
@@ -56,8 +56,7 @@ physics.step(&mut world);
 - Use `ray`, `ray_all`, `cast`, `overlap`, `closest` for shapes and `events`, `entered`, `left`, `contacts`, `touching` for contacts.
   Also `is_asleep`, `mass`, `depths`, `joint_position`, `joint_force`, `joint_anchors`. For sound, `wall` checks a ray, `sound_walls` visits obstacles in a box and `buried` names the scenery that a place is in or under.
   Paths use `scenery` with `surface` for fixed obstacles and `moving` for others. In the plane use `scenery2`, `block2`, `moving2`.
-- `types(&mut types)` registers the components. Agents read `physics/counts`, `physics/contacts`,
-  `physics/problems` and `physics/bodies/<name>`, and write `physics/gravity`.
+- `types(&mut types)` registers the components. Agents read `physics/counts`, `physics/contacts`, `physics/problems` and `physics/bodies/<name>`, and write `physics/gravity` or `physics/crowd_limit`.
 
 ## Rules
 
@@ -75,25 +74,26 @@ physics.step(&mut world);
 
 ## What goes wrong
 
-- **Units.** In pixels use `Physics2::with_unit` and `Character2::with_unit`, or everything floats and sinks.
-  `Vec2::UP` is up on a screen: here up is `Vec2::new(0., 1.)`. Sizes and places go up to 10,000,000.
+- **Units.** In pixels use `Physics2::with_unit` and `Character2::with_unit`, or everything floats and sinks. `Vec2::UP` is up on a screen: here up is `Vec2::new(0., 1.)`. Sizes and places go up to 10,000,000, and what moves and is thin up to 100 km.
 - **Mass** is 1 kg unless given. Something 100 times heavier on top of something light sinks in a little, 1,000 times heavier squeezes it out.
 - **Moving scenery** by its transform carries nobody. Give it `Body::kinematic()` and a velocity or a place in each step.
-- **Hollow shapes** (mesh, heights, line) are for scenery, bodies need a hull. Cut up triangles as long as a kilometre.
-- **Speed.** Scenery stops fast bodies. Other bodies only do with `continuous`, and 400 metres per second is the
-  most: use `ray` for bullets. Characters never go through.
+- **Hollow shapes** (mesh, heights, line) are for scenery, bodies need a hull. Cut up triangles as long as a kilometre. A moving body that covers 40,000 triangles costs 10 to 100 ms a step.
+- **Speed.** Scenery stops fast bodies. Other bodies only do with `continuous`, and 400 metres per second is the most: use `ray` for bullets. Characters never go through.
 - **A ray** hits what it starts in: leave out who asks. A layer has to be wanted by both sides.
 - **A pile on steep ground** can creep for a long time, and one body that moves keeps awake all that it touches.
+- **Many bodies in one place**, such as all crates spawned at one point, are slow: each touches all others. Put back there in each step, 96 cost 1.5 ms a step, 250 cost 15 and 500 cost 123. With 2,000 one step took over a minute and 10 GB. Spawn them apart. If others put things into your world, set `physics.crowd_limit = 24`, which is off (0) by default. A body with more than 24 others of about its size as deep in it as half of that size is then **crowded**. Crowded ones pass through each other until they are apart. The ground, walls and all others hold them. If the pairs of a step still cost more than 3,000 and 8 for each deep body, fewer others are enough in the heaps that cost the most. The first four of a crowd stay solid if the step can take it. What fills little of its own box, such as a cup or a plate askew in it, has to be deeper, and what is inside of a hollow thing is not deep in it. Ordinary heaps stay as they are, but 300 slices of a round pane, which all meet in its middle, count as a crowd and fall differently. `problems` tells of a crowd, and `physics/counts/crowded` how large it is. After a change to 0 a crowd that sleeps stays one until it wakes.
+- **What the limit costs and leaves**, middle / longest in ms. Active heaps without a crowd take up to 8 % longer, and piles of thin things 16 to 21 %. 500 put back to one point in each step take 4.2 / 13, 1,000 15 / 31, 2,000 53 / 100, 5,000 304 / 763, because Rapier lists all pairs of boxes. Of 2,000 one fell through the ground. 1,000 with two colliders each 79 / 135, and 1,000 hulls of 200 points 364 in the first step. 500 thin rods crossed in a star 12 / 32, and 24 characters 18 / 29, but 64 only 0.9 / 1.0, as 24 are no crowd yet. Fixed ones and sensors in one place have no limit, because a body may need each of them: 250 bodies on 250 fixed ones 32 / 165, on 1,000 288 / 1,905, and 500 moving sensors 7 / 125. Up to 64 can hide on a corner of the grid that looks for crowds, and no corner is at a whole or half number.
+- **`iterations` of a body** hold for all that touches it or is joined to it, so one body with 100 can make a large heap 25 times as slow. Only with a `crowd_limit` there is a limit for that too: 600,000 a step, times one contact or joint. 100 get fewer from 6,000 contacts on, 50 from 12,000, 20 from 30,000, and 8 never. A crowd anywhere counts as if it wanted the most. `problems` tells of it.
 
 ## How fast
 
-Milliseconds on an Apple M5 Pro with one thread, from `cargo run --release -p agentengine-physics --example physics_times`:
+Milliseconds on an Apple M5 Pro, from `cargo run --release -p agentengine-physics --example physics_times`. There four threads share a step with much to do. By default all steps have one thread: only a `jobs::Chooser` shares them out, as the window of `agentengine-game` does while that saves time. A small game pays up to about 15 µs a tick for the feature `threads`, if it draws between the ticks: about half to make a pool of one thread for each step, and the rest in Rapier's code for several threads, both with cold caches. With warm ones it is 1 to 2 µs. While other programs keep every core busy, a shared step takes 5 to 8 times as long as one on one thread:
 | | |
 |---|---|
-| 1,000 / 5,000 active boxes in a heap | 1.0 / 6.9 (3.0 with the feature `threads`) |
-| 5,000 boxes in a settled pile, asleep / kept awake | 0.24 / 6.8 |
+| 1,000 / 5,000 active boxes in a heap | 0.53 / 2.6, with one thread 1.0 / 6.4 |
+| 5,000 boxes in a settled pile, asleep / kept awake | 0.14 / 2.4, with one thread 0.14 / 6.4 |
 | 100 characters on a floor / on hills | 0.7 / 2.8 |
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 
-The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also with `--features threads`.
+The features `space` and `flat` build one dimension each. Test with `cargo test -p agentengine-physics`, also without `threads`: `--no-default-features --features space,flat`. There bodies moved the same way in all scenes tried, but the bytes of `Physics` can differ. So compare hashes and recordings only between builds with the same choice. Without `agentengine-game`, a panic in Rapier's solver on several threads hangs: see `jobs::never_returns`. With it the program ends, also after a panic while the solver prepares, and in a stripped build after any panic on a thread of the team, although those would come back.

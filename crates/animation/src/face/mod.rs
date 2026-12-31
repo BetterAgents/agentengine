@@ -262,7 +262,7 @@ mod tests {
             *world.get::<Face>(actor).unwrap()
         );
         assert_eq!(Poses::current_at(&world, &library, tick)[0].1.morphs, closed.morphs);
-        assert!(overlay_named(&world, &library, "faces").unwrap().labels[0].1.contains("word"));
+        assert!(overlay_named(&world, &library, &Default::default(), "faces").unwrap().labels[0].1.contains("word"));
     }
 
     #[test]

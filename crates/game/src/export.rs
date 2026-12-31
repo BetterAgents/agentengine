@@ -379,7 +379,7 @@ fn map_shaders_follow_the_pack_without_the_source_folder() -> Result<()> {
     let map = cooked.scenes.map(&cooked.types, "field")?;
     assert_ne!(map.files_hash(), base.scenes.map(&base.types, "field")?.files_hash());
     let shaders = crate::map_shaders::read(&cooked, &map)?;
-    assert_eq!(shaders, crate::map_shaders::names(&cooked, &map)?);
+    assert_eq!(shaders, crate::map_shaders::names(&cooked, &map, None)?);
     assert!(shaders.iter().any(|name| name == "water"));
     assert!(shaders.iter().any(|name| name == "soft"));
     assert!(!shaders.iter().any(|name| name == "grass"));

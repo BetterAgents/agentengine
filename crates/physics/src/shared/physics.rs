@@ -4,12 +4,12 @@ use super::events::{Event, Listener, Rules};
 use super::push::Push;
 use super::{Body, Character, Collider, Joint, ModelTable, PreparedColliders};
 use crate::common::{BodyKind, LayerTable, Layers, Model, Problem};
-use agentengine_core::Tick;
+use agentengine_core::{Tick, jobs::Team};
 use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, World};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[path = "unchanged.rs"]
 mod unchanged;
@@ -23,6 +23,14 @@ pub struct Physics {
     pub unit: f32,
     /// More make tall stacks and long chains stiffer, and cost time.
     pub iterations: u32,
+    /// How many others of about its size may be in one place with a body, as deep in it as half of its size. 0 to begin
+    /// with, which is no limit: a few hundred in one place can then take half a second for each step. 24 is recommended
+    /// for a game that lets others put things into its world. With more than that a body is crowded: all that are crowded pass
+    /// through each other until they are apart. If far too many still touch there, fewer are enough. The ground, the
+    /// walls and whoever is not crowded hold them as always. In an ordinary scene it can change how hundreds of slices
+    /// fall that meet in one point, such as a pane that breaks, because they count as a crowd. It also limits what extra
+    /// iterations may cost in a step.
+    pub crowd_limit: u32,
     pub(super) state: Box<State>,
     pub(super) work: Workspace,
     /// The version of the colliders that the state has seen. Only saves time.
@@ -66,6 +74,9 @@ pub(super) struct State {
     /// Whether there is any limb. `None` after a load and when one came or went: look again.
     #[serde(skip)]
     pub limbs: Option<bool>,
+    /// `Some(false)` if nobody is crowded, and else look. Only saves time.
+    #[serde(skip)]
+    pub crowds: Option<bool>,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -133,6 +144,56 @@ pub(super) struct Workspace {
     ccd: CCDSolver,
     pub multibodies: MultibodyJointSet,
     pub soft: SoftBodySet,
+    /// The threads that a test has chosen.
+    team: Option<Arc<Team>>,
+}
+
+/// Take a step of Rapier. A large one, which has a size, may get several threads: see [`jobs::together`]. The state after
+/// it is the same with any number.
+///
+/// [`jobs::together`]: agentengine_core::jobs::together
+#[cfg(feature = "threads")]
+fn share(team: Option<Arc<Team>>, large: Option<usize>, step: impl FnOnce() + Send) {
+    use agentengine_core::jobs;
+
+    match (team, large) {
+        (Some(team), _) => team.together(step),
+        (None, Some(size)) => jobs::together(size, step),
+        (None, None) => jobs::alone(step),
+    }
+}
+/// Rapier is another one here: it puts what has changed into its tree in another order. Everything has moved the same way
+/// in all scenes that were tried, but the bytes of the state can differ from those of the build above.
+#[cfg(not(feature = "threads"))]
+fn share(_: Option<Arc<Team>>, _: Option<usize>, step: impl FnOnce()) {
+    step();
+}
+
+impl State {
+    /// How large the next step is, if several threads do it sooner. The work is in what the moving bodies touch and what
+    /// joints hold them, and little is in the bodies themselves. What sleeps does not count, however much it is.
+    ///
+    /// Measured on a quiet computer with six fast cores: several threads are faster from some 350 boxes in a heap on, from
+    /// 100 limbs of figures and from 2,000 balls that touch nothing.
+    fn large(&self) -> Option<usize> {
+        const LEAST: usize = 80;
+        const MUCH: usize = 2200;
+        /// Counting costs time too, so not more bodies than these are asked, evenly from all.
+        const ASKED: usize = 64;
+
+        let moving = self.islands.num_active_bodies();
+        if !cfg!(feature = "threads") || moving < LEAST {
+            return None;
+        }
+        let (mut asked, mut work) = (0, 0);
+        for body in self.islands.active_bodies().step_by(moving.div_ceil(ASKED)) {
+            let solids = self.bodies.get(body).map_or(&[][..], RigidBody::colliders);
+            let pairs: usize = solids.iter().map(|&solid| self.narrow.contact_pairs_with(solid).count()).sum();
+            asked += 1;
+            work += 1 + pairs + 3 * self.joints.attached_joints(body).count();
+        }
+        Some(work * moving / asked.max(1)).filter(|&size| size >= MUCH)
+    }
 }
 
 impl Clone for Physics {
@@ -141,6 +202,7 @@ impl Clone for Physics {
             gravity: self.gravity,
             unit: self.unit,
             iterations: self.iterations,
+            crowd_limit: self.crowd_limit,
             state: self.state.clone(),
             work: Workspace { shapes: self.work.shapes.clone(), ..Workspace::default() },
             colliders_seen: None,
@@ -172,6 +234,7 @@ impl Physics {
             gravity: UP * (-9.81 * f64::from(unit)),
             unit,
             iterations: 4,
+            crowd_limit: super::crowd::DEFAULT,
             state: Box::default(),
             work: Workspace::default(),
             colliders_seen: None,
@@ -188,6 +251,13 @@ impl Physics {
         self.work = Workspace { shapes: self.work.shapes.take(), ..Workspace::default() };
         self.colliders_seen = None;
         self.most_extra = 0;
+    }
+
+    /// Only for tests: take every step with these threads, whatever moves. `None` leaves the choice to `jobs` again. It is
+    /// no part of the state: a save or a clone does not have it. Without the feature `threads` it changes nothing.
+    #[doc(hidden)]
+    pub fn step_with(&mut self, team: Option<&Arc<Team>>) {
+        self.work.team = team.cloned();
     }
 
     /// The step of the simulation: 1/60 of a second.
@@ -217,6 +287,8 @@ impl Physics {
         let fastened = self.fasten(world);
         self.apply_pushes(world);
         self.drive(world);
+        let crowd = self.part_crowds();
+        self.limit_extra(crowd);
         self.walk(world);
         self.steer();
         let listener = self.solve();
@@ -248,21 +320,27 @@ impl Physics {
                 }
             }
         }
-        self.work.pipeline.step(
-            inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO }),
-            &parameters,
-            &mut state.islands,
-            &mut state.broad,
-            &mut state.narrow,
-            &mut state.bodies,
-            &mut state.colliders,
-            &mut state.joints,
-            &mut self.work.multibodies,
-            &mut self.work.soft,
-            &mut self.work.ccd,
-            &Rules { step: parameters, groups: &state.groups, through: Mutex::default() },
-            &listener,
-        );
+        // Those that are new or that wake in this step count from the next one on.
+        let large = state.large();
+        let gravity = inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO });
+        let step = || {
+            self.work.pipeline.step(
+                gravity,
+                &parameters,
+                &mut state.islands,
+                &mut state.broad,
+                &mut state.narrow,
+                &mut state.bodies,
+                &mut state.colliders,
+                &mut state.joints,
+                &mut self.work.multibodies,
+                &mut self.work.soft,
+                &mut self.work.ccd,
+                &Rules { step: parameters, groups: &state.groups, through: Mutex::default() },
+                &listener,
+            );
+        };
+        share(self.work.team.clone(), large, step);
         if !pending.is_empty() {
             // An island that has lost a contact or a joint is split before it can rest, which takes a step or two.
             // All of it wants to rest unless one is not ready, so ask again then. The others go on.
@@ -442,6 +520,8 @@ impl Physics {
         let state = &self.state;
         let mut all: Vec<_> = state.links.iter().flatten().flat_map(|link| link.problems.iter().cloned()).collect();
         all.extend(state.problems.iter().cloned());
+        all.extend(self.crowd_problem());
+        all.extend(self.extra_problem());
         for name in state.layers.unused() {
             let others = state.layers.names.iter().map(String::as_str).filter(|other| *other != name);
             all.push(Problem {
@@ -488,6 +568,100 @@ impl Link {
     pub fn problem(&self, cause: impl Into<String>, fix: impl Into<String>) -> Problem {
         Problem { entity: self.name.clone(), cause: cause.into(), fix: fix.into() }
     }
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn a_step_is_shared_out_if_what_moves_touches_or_holds_much() {
+    use super::{Joint, JointKind};
+    use agentengine_core::jobs;
+    use std::rc::Rc;
+
+    // Balls beside each other, so far apart, and more of them asleep that touch each other.
+    let is_large = |count: usize, gap: f64, held: bool, asleep: usize| {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        physics.gravity = Point::ZERO;
+        let mut last = None;
+        for i in 0..count + asleep {
+            let (gap, column) = if i < count { (gap, 0) } else { (0.99, 200) };
+            let at = Point::RIGHT * ((i % 20 + column) as f64 * gap) + Point::UP * ((i / 20) as f64 * gap);
+            let ball = world.spawn("");
+            let body = Body { can_sleep: i >= count, ..Body::dynamic() };
+            world.with(ball, Place::at(at)).with(ball, Collider::ball(0.5)).with(ball, body);
+            if let Some(last) = last.replace(ball).filter(|_| held) {
+                world.insert(ball, Joint::new(JointKind::Fixed, last).at(Point::ZERO));
+            }
+        }
+        physics.step(&mut world);
+        for ball in world.entities().skip(count).collect::<Vec<_>>() {
+            physics.sleep(&mut world, ball);
+        }
+        // They rest after the next step.
+        physics.step(&mut world);
+        physics.state.large().is_some()
+    };
+    // What they touch counts.
+    assert_eq!([200, 400].map(|count| is_large(count, 0.99, false, 0)), [false, true]);
+    assert_eq!([1000, 2500].map(|count| is_large(count, 3., false, 0)), [false, true]);
+    assert_eq!([200, 400].map(|count| is_large(count, 3., true, 0)), [false, true]);
+    // What sleeps does not.
+    assert!(!is_large(100, 3., false, 1000) && !is_large(0, 3., false, 1000));
+
+    let threads = |large| {
+        let mut threads = 0;
+        share(None, large, || threads = rayon::current_num_threads());
+        threads
+    };
+    let large = Some(5000);
+    // Nobody has chosen the team, so there is one thread.
+    assert_eq!([None, large].map(threads), [1, 1]);
+    let all = jobs::choosing(Rc::new(true), || jobs::together(1, rayon::current_num_threads));
+    assert_eq!(jobs::choosing(Rc::new(true), || [None, large].map(threads)), [1, all]);
+}
+
+#[cfg(feature = "threads")]
+#[test]
+fn many_bodies_may_go_between_two_large_steps() {
+    use agentengine_reflect::state_hash;
+
+    let run = |team: Option<Arc<Team>>| {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        physics.step_with(team.as_ref());
+        let mut balls = Vec::new();
+        for i in 0..1200 {
+            let at = Point::RIGHT * ((i % 30) as f64 * 0.99) + Point::UP * ((i / 30) as f64 * 0.99);
+            let ball = world.spawn("");
+            let body = Body { can_sleep: false, ..Body::dynamic() };
+            world.with(ball, Place::at(at)).with(ball, Collider::ball(0.5)).with(ball, body);
+            balls.push(ball);
+        }
+        let mut hashes = Vec::new();
+        // The second of so many each stays, and in the end none.
+        for each in [2, 7, 0] {
+            (0..5).for_each(|_| physics.step(&mut world));
+            hashes.push(state_hash(&physics));
+            let (stay, go): (Vec<_>, Vec<_>) =
+                balls.into_iter().enumerate().partition(|(i, _)| each > 0 && i % each == 1);
+            for (_, ball) in go {
+                world.despawn(ball);
+            }
+            balls = stay.into_iter().map(|(_, ball)| ball).collect();
+            // As the next step does before it looks how large it is. Rapier takes them out of its list at once.
+            physics.sync(&mut world);
+            physics.clear_away();
+            let state = &physics.state;
+            assert_eq!(state.islands.active_bodies().filter(|&body| state.bodies.contains(body)).count(), balls.len());
+            assert_eq!(state.islands.num_active_bodies(), balls.len());
+        }
+        physics.step(&mut world);
+        hashes.push(state_hash(&physics));
+        hashes
+    };
+    let one = run(Some(Arc::new(Team::new(1))));
+    for threads in [2, 3, 6] {
+        assert_eq!(run(Some(Arc::new(Team::new(threads)))), one, "{threads} threads");
+    }
+    assert_eq!(run(None), one);
 }
 
 #[test]

@@ -5,6 +5,7 @@
 //! are not: their rounding errors come close to the gap. The ground on which somebody walks then stops them without end,
 //! or lets them sink in. Where that is seen, `look_closely` takes the place of the cast.
 use super::Character;
+use super::crowd::is_crowded;
 use super::dim::*;
 use super::events::one_way;
 use super::physics::{Physics, State};
@@ -58,6 +59,7 @@ struct Way<'a> {
     unit: f32,
     step_height: f32,
     through: Option<ColliderHandle>,
+    crowded: bool,
     /// The casts have failed in this step, so `look_closely` instead.
     careful: bool,
 }
@@ -114,6 +116,13 @@ impl Way<'_> {
     fn ask<R>(&self, fits: &dyn Fn(ColliderHandle, &Solid) -> bool, ask: impl FnOnce(QueryPipeline) -> R) -> R {
         let State { bodies, colliders, broad, narrow, .. } = self.state;
         let query = QueryFilter::new().exclude_sensors().exclude_rigid_body(self.body).groups(self.groups);
+        // Somebody in a crowd goes through all others in it. No other character sees that one either: a cast that begins
+        // deep in something takes long.
+        let passes = |solid: &Solid| {
+            let crowded = (self.crowded, is_crowded(solid));
+            crowded == (true, true) || (crowded != (false, false) && self.state.walks(solid))
+        };
+        let fits = &|handle: ColliderHandle, solid: &Solid| !passes(solid) && fits(handle, solid);
         ask(broad.as_query_pipeline(narrow.query_dispatcher(), bodies, colliders, query.predicate(&fits)))
     }
 
@@ -152,9 +161,12 @@ impl Way<'_> {
         }
     }
     fn try_to_go(&mut self, motion: Vector, without: Option<RigidBodyHandle>) -> Option<Stop> {
-        if motion.length_squared() < 1e-12 * self.unit * self.unit {
+        // Numbers as large as they can be make one that is none.
+        if !motion.is_finite() || motion.length_squared() < 1e-12 * self.unit * self.unit {
             return None;
         }
+        // No thing is looked for farther away than this in one step.
+        let motion = motion.clamp_length_max(1e4 * self.unit);
         let mut open = Vec::new();
         loop {
             let fits = |handle: ColliderHandle, solid: &Solid| {
@@ -504,6 +516,7 @@ impl Physics {
             unit,
             step_height: character.step_height.max(0.),
             through: walker.through,
+            crowded: is_crowded(solid),
             careful: false,
         };
         let mut blows = Vec::new();

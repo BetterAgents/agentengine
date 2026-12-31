@@ -12,10 +12,16 @@
 //! A session and its copies have one accepted set of files and tables, which nothing changes. An edit of a file makes
 //! another set, and only one that is right as a whole takes its place. A reference to a value of a table that somebody
 //! still has keeps its value. Rules between several tables belong in `Table::checked`, which sees all of them.
-#[cfg(not(feature = "packaged"))]
 mod author;
+mod bodies;
+mod cells;
+#[cfg(not(feature = "packaged"))]
+mod check;
 mod choose;
 pub(crate) mod code;
+#[cfg(feature = "physics")]
+mod inside;
+mod list;
 mod log;
 mod manifest;
 mod package;
@@ -25,9 +31,12 @@ pub(crate) mod record;
 mod rights;
 mod runner;
 mod saves;
+mod shapes;
 mod share;
 mod surfaces;
+mod table;
 mod tables;
+mod tool;
 
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;
@@ -36,15 +45,18 @@ mod tests;
 pub(crate) use author::Watch;
 pub use choose::Listed;
 pub(crate) use choose::{Choosing, Trial};
+#[cfg(feature = "physics")]
+pub(crate) use inside::{Meshes, Solid};
 pub use manifest::{Choice, Code, Consent, Identity, Manifest, Selection};
 pub(crate) use package::any_installed;
-#[cfg(not(feature = "packaged"))]
 pub use package::pack;
 #[cfg(not(feature = "packaged"))]
 pub(crate) use rights::check_question;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub(crate) use saves::start_physics_over;
 pub(crate) use saves::{omit_models, omit_unknown, requirements};
+#[doc(hidden)]
+pub use tool::run as told;
 
 use crate::library::{Library, Origin};
 use crate::{Game, Mods, Play};
@@ -64,8 +76,10 @@ fn bad(cause: impl Into<String>) -> Fault {
 fn named(mut fault: Fault, path: &Path) -> Fault {
     if fault.file.is_empty() {
         fault.file = path.display().to_string();
-    } else {
-        fault.file = format!("{} / {}", path.display(), fault.file);
+    } else if Path::new(&fault.file).is_relative() && !fault.file.starts_with("mods/") {
+        // The same path as in a fault about what stands in the file.
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        fault.file = format!("mods/{}/{}", name.trim_end_matches(".mod"), fault.file);
     }
     if fault.fix.is_empty() {
         fault.fix = "repair the mod installation or disable it".into();
@@ -75,6 +89,31 @@ fn named(mut fault: Fault, path: &Path) -> Fault {
         *text = agentengine_assets::shown(text);
     }
     fault
+}
+
+/// What the code of mods can bring into the world while a game runs, so that a picture has it ready before.
+pub(crate) struct Brings {
+    known: table::Known,
+    does: &'static [&'static str],
+}
+
+impl Brings {
+    pub fn new(kind: crate::any::GameKind, permissions: &Mods) -> Self {
+        Self { known: table::Known::of(kind), does: permissions.does }
+    }
+    /// Whether it can have this component of the engine. One of a prefab of the game is not meant.
+    pub fn has(&self, component: &str) -> bool {
+        self.known.brings(self.does, component)
+    }
+    /// Whether it can take away something of the game.
+    pub fn removes(&self) -> bool {
+        self.does.iter().any(|right| right.starts_with("remove:"))
+    }
+    /// The prefabs that it may spawn, also those that nobody else does.
+    pub fn prefabs(&self, scenes: &Scenes) -> Vec<String> {
+        let may = |name: &&str| self.does.iter().any(|right| rights::covers(right, &format!("spawn:{name}")));
+        scenes.prefabs().filter(may).map(str::to_owned).collect()
+    }
 }
 
 /// A selected layer.
@@ -293,7 +332,7 @@ impl Selection {
             let own = own.ok_or_else(|| {
                 let help = agentengine_core::closest(&choice.name, found.values().map(|one| one.name.as_str()));
                 let missing = Fault::new(format!("enabled mod `{}` is not installed", choice.name))
-                    .fix(format!("install it in mods/ or disable it. {help}"));
+                    .fix(format!("put its pack `{0}.mod` into `mods`, or switch it off. {help}", choice.name).trim());
                 // It may lie in a directory that cannot be read.
                 faults.first().cloned().unwrap_or(missing)
             })?;
@@ -457,7 +496,7 @@ impl Layers {
             if !permissions.files || !selection.active.iter().any(|choice| choice.files && choice.name == *name) {
                 continue;
             }
-            hints.extend(layer.stamps.iter().flatten().filter_map(|(path, _)| author::unread(&layer.path, path)));
+            hints.extend(author::unread(&layer.path, layer.stamps.iter().flatten().map(|(path, _)| path)));
         }
         Ok(Self {
             layers,
@@ -493,6 +532,22 @@ impl Layers {
         let choice =
             |name: &str| self.selection.active.iter().find(|choice| choice.name == name && choice.code.is_some());
         self.layers.iter().filter_map(move |layer| Some((&**layer, choice(&layer.active.manifest.name)?)))
+    }
+
+    /// The same mods for a room, whose files of the game are those of now. Nothing of a mod is read again.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn again(&self) -> Result<Self> {
+        Self::new(self.layers.clone(), self.selection.clone(), &self.game, self.permissions, &self.root)
+    }
+
+    /// What a player reads in a room, where only the files of a mod count.
+    #[cfg(feature = "p2p")]
+    pub(crate) fn without_code(&self) -> Option<Fault> {
+        let names: Vec<_> = self.with_code().map(|(layer, _)| layer.active.manifest.name.as_str()).collect();
+        (self.permissions.code && !names.is_empty()).then(|| {
+            Fault::new(format!("warning: no code of mods runs in a room, so that of `{}` rests", names.join("`, `")))
+                .fix("leave the room to play with it")
+        })
     }
 
     pub(crate) fn selection(&self) -> &Selection {

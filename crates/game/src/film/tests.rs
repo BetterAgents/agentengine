@@ -71,6 +71,7 @@ fn host(scene: Option<&str>) -> (tempfile::TempDir, Host<Court>) {
 
 #[test]
 fn a_strip_shows_what_moves_and_leaves_the_game_alone() {
+    agentengine_testkit::at_night!();
     for scene in [None, Some("flat")] {
         let ((_a, mut host), (_b, mut other)) = (self::host(scene), self::host(scene));
         host.film(Filming::default()).unwrap();
@@ -139,6 +140,7 @@ fn whoever_looks_for_a_place_tells_it() {
 /// Each tick has another grain, and nothing moves for that.
 #[test]
 fn grain_is_no_movement() {
+    agentengine_testkit::at_night!();
     let film = |grain| {
         let (_root, mut host) = host(None);
         let world = &mut host.session.state.game.world;

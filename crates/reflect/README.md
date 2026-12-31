@@ -43,7 +43,7 @@ assert!(notes.is_empty());
 |---|---|---|
 | `#[reflect(default)]` | type | A file may leave out any field; `Default` of the type fills it |
 | `#[reflect(text = "like")]` | struct | A text alone is this field, with the default for all others: `"oak"` is `{"like": "oak"}` |
-| `#[reflect(check = function)]` | struct | `fn(&Self, &Value, &mut Reader)` sees what was read, and tells what is wrong with it as a whole |
+| `#[reflect(check = function)]` | struct | `fn(&Self, &Value, &mut Reader)` sees what was read, and tells what is wrong with it as a whole. After a change to a part it sees the whole and `null`; if something is wrong then that was not before, the old value stays |
 | `#[reflect(default = 3.0)]`, `#[reflect(default)]` | field | The same for one field |
 | `#[reflect(min = 0, max = 100)]` | field | Checked in what people and agents write. A save is not: what a game has done must load |
 | `#[reflect(was = "hp")]` | field, variant | The name in older saves |
@@ -74,8 +74,7 @@ enum without data be the key of a `BTreeMap`.
   problem, and all problems are told at once. A save is read by a tolerant one, so it survives new and
   removed fields.
 - A type written by hand whose text can stand for more than it says, such as `1000*7`, asks `reader.make(bytes)` first and
-  makes nothing if that is `false`. A strict reader has room for 512 MB, and `room` gives it less. `reserve` asks for what
-  takes no memory, but work later, such as the empty place between two tiles.
+  makes nothing if that is `false`. A strict reader has room for 512 MB, and `room` gives it less.
 - `weigh` and `held` count what a value takes, for whoever has a limit: one for each part, and one for 64 bytes of its text. A
   type that holds more than it shows as JSON tells it in `more_bytes`.
 - A rotation can be written as `[x, y, z]` in degrees, a colour as `"#ff8800"` or `"orange"`.

@@ -83,6 +83,7 @@ impl Pending {
             .arg(&built.exe)
             .arg(&built.name)
             .arg(&private.0)
+            .args(built.voice.then_some("voice"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -189,6 +190,7 @@ fn run() -> Result<String> {
     let exe = PathBuf::from(args.next().ok_or_else(bad)?);
     let name = args.next().and_then(|s| s.into_string().ok()).ok_or_else(bad)?;
     let folder = PathBuf::from(args.next().ok_or_else(bad)?);
+    let voice = args.next().is_some_and(|word| word == "voice");
     let root = std::env::current_dir().map_err(|e| Problem::no(e.to_string()))?;
     let context = Context::new(root.clone(), None, PATIENCE);
     let stop = context.cancelled.clone();
@@ -217,7 +219,7 @@ fn run() -> Result<String> {
     let file = folder.join("last.replay");
     fs::hard_link(&pending, &file).map_err(|e| Problem::file(&file, &e))?;
     let output = Private::new(&root)?;
-    let built = Built { exe, root, name, warnings: 0 };
+    let built = Built { exe, root, name, warnings: 0, voice };
     compare(&context, &built, &file, &output)
 }
 

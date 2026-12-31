@@ -33,7 +33,7 @@ pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
 mod range;
 mod rays;
-pub use rays::RayReport;
+pub use rays::{RayReport, mirrors::RayMirrorReport};
 mod rows;
 mod shadows;
 mod skin;
@@ -41,6 +41,7 @@ mod smoke;
 mod smooth;
 mod steps;
 mod temporal;
+pub use temporal::UpscaleReport;
 #[doc(hidden)]
 pub mod reference {
     pub use super::packing::{color, half, normal, tangent};
@@ -105,6 +106,8 @@ fn sampler(device: &Device, smooth: bool, mips: bool, repeat: bool, anisotropy_c
 const SPOT_SIZE: u32 = 1024;
 /// Edge of the cube of sky that polished metal reflects, if nobody asks for more.
 const REFLECTION: u32 = 32;
+/// One pixel of so many in each direction, as in `copy_depth.wgsl`.
+const SPARSE: u32 = 4;
 /// Main camera, two sun cascades, spotlight and half-size camera.
 const CAMERAS: usize = 5;
 /// Levels of the blurred picture behind the glow of the lens.
@@ -125,8 +128,10 @@ fn reflection(env: &crate::Environment) -> (u32, u32) {
     (size, if size == REFLECTION { 4 } else { 6 })
 }
 /// What a frame has to share with its targets: another format or another cube needs new ones.
-fn targets(quality: &Quality, env: &crate::Environment) -> (materials::TargetKey, u32, Option<bool>) {
-    (materials::target(quality, env), reflection(env).0, polish::quality(env))
+type Targets = (materials::TargetKey, u32, Option<bool>, bool, Option<(crate::Method, [u32; 2])>);
+fn targets(quality: &Quality, env: &crate::Environment) -> Targets {
+    let temporal = env.temporal.map(|t| (t.method, t.output));
+    (materials::target(quality, env), reflection(env).0, polish::quality(env), rays::mirrors::wanted(env), temporal)
 }
 /// Three colors with a flag that says whether there is anything in them.
 fn along<const N: usize>(axes: [agentengine_core::Vec3; N]) -> [[f32; 4]; N] {
@@ -321,7 +326,7 @@ struct ScenePass {
     lamps: Lamps,
     /// For the groups 0 and 2.
     layouts: [BindGroupLayout; 2],
-    frame_groups: [BindGroup; CAMERAS],
+    frame_groups: Vec<BindGroup>,
     light_group: BindGroup,
     /// Only surface and sky passes that see room mirrors or cloud cover need this layout.
     mapped_light: Option<(BindGroupLayout, BindGroup)>,
@@ -339,9 +344,19 @@ struct ScenePass {
     behind: TextureView,
     behind_depth: TextureView,
     screen: Vec<TextureView>,
+    temporal: Option<Box<temporal::Reconstruction>>,
     depth_group: BindGroup,
     half: TextureView,
     half_group: BindGroup,
+    /// Of every [`SPARSE`]th pixel, for what reads only the depth of the scene, and what it is made from.
+    sparse_depth: TextureView,
+    sparse_from: BindGroup,
+    sparse_group: BindGroup,
+    /// For the second step at half size of a shader that reads the depth.
+    mean_group: BindGroup,
+    /// After the second step at half size, and the same for [`ScenePass::paint`].
+    between_group: BindGroup,
+    paint_group: BindGroup,
     halves: Option<halves::Halves>,
     /// The second picture and the depth of the early parts.
     early: [TextureView; 2],
@@ -420,10 +435,12 @@ impl ScenePass {
         lamps: &Lamps,
         samplers: &[Sampler; 10],
         world: &mut World,
-    ) -> [BindGroup; CAMERAS] {
+    ) -> Vec<BindGroup> {
         world.upload(gpu);
         let stride = lamps::stride(&gpu.device);
-        std::array::from_fn(|i| Self::group(&gpu.device, layout, frames, i * stride, lamps, samplers, world))
+        (0..frames.size() as usize / stride)
+            .map(|i| Self::group(&gpu.device, layout, frames, i * stride, lamps, samplers, world))
+            .collect()
     }
     /// The map of the single spotlight.
     fn lamp_map(device: &Device, enabled: bool) -> Option<TextureView> {
@@ -586,7 +603,9 @@ impl ScenePass {
         let mut world = World::new(gpu, &batch, &materials, &mut cache.pages, None, &cache.layouts)?;
         drop(upload);
         let copy = cache.copy.clone();
-        let levels = BLUR_LEVELS.min(width.max(height).ilog2() + 1);
+        let temporal = batch.environment.temporal;
+        let display @ [dw, dh] = temporal.map_or(quality.size, |t| t.output);
+        let levels = BLUR_LEVELS.min(dw.max(dh).ilog2() + 1);
         let make = |label, width, height, format, samples, mips, layers, usage| {
             device.create_texture(&TextureDescriptor {
                 label: Some(label),
@@ -610,7 +629,9 @@ impl ScenePass {
         let depth = whole(&make("depth", width, height, DEPTH, samples, 1, 1, drawn | read));
         let behind = whole(&make("behind", width, height, format, 1, 1, 1, drawn | read | TextureUsages::COPY_SRC));
         let behind_depth = whole(&make("depth behind", width, height, TextureFormat::R32Float, 1, 1, 1, drawn | read));
-        let pyramid = make("screen", width, height, format, 1, levels, 1, drawn | read | TextureUsages::COPY_DST);
+        let [w, h] = [width, height].map(|side| side.div_ceil(SPARSE));
+        let sparse_depth = whole(&make("sparse depth", w, h, TextureFormat::R32Float, 1, 1, 1, drawn | read));
+        let pyramid = make("screen", dw, dh, format, 1, levels, 1, drawn | read | TextureUsages::COPY_DST);
         let screen: Vec<_> = (0..levels)
             .map(|base_mip_level| {
                 pyramid.create_view(&TextureViewDescriptor {
@@ -620,7 +641,7 @@ impl ScenePass {
                 })
             })
             .collect();
-        let output = make("output", width, height, OUTPUT, 1, 1, 1, drawn | read | TextureUsages::COPY_SRC);
+        let output = make("output", dw, dh, OUTPUT, 1, 1, 1, drawn | read | TextureUsages::COPY_SRC);
 
         let anisotropy = batch.environment.anisotropy;
         let samplers = [
@@ -644,7 +665,8 @@ impl ScenePass {
             })
         };
         // One upload, with a fixed binding for each camera. No dynamic offset in the draw loop.
-        let frames = buffer("frames", lamps::stride(device) * CAMERAS, BufferUsages::UNIFORM);
+        let count = CAMERAS + 2 * usize::from(temporal.is_some());
+        let frames = buffer("frames", lamps::stride(device) * count, BufferUsages::UNIFORM);
         let lamps = Lamps::new(device);
         let frame_groups = Self::groups(gpu, &layouts.frame, &frames, &lamps, &samplers, &mut world);
 
@@ -686,7 +708,7 @@ impl ScenePass {
             let layout = layouts.light(extra);
             (layout.clone(), Self::light_group(device, layout, &compare, views, &nothing, &light_maps))
         });
-        let smooth = smooth::Smooth::new(gpu, &mut cache.programs, shaders, quality)?;
+        let smooth = smooth::Smooth::new(gpu, &mut cache.programs, shaders, Quality { size: display, ..quality })?;
         let behind_group = bind("behind", &layouts.scene, &[View(&behind), View(&behind_depth)]);
         // The first lens pass needs only the pyramid. Bind its base level
         // again in the unused color slot so it does not depend on scene depth.
@@ -706,12 +728,41 @@ impl ScenePass {
             small("early", HALF, drawn | read),
             small("early depth", DEPTH, drawn | TextureUsages::TRANSIENT_ATTACHMENT),
         ];
+        let between_group = bind("between", &layouts.scene, &[View(&early[0]), View(&behind_depth)]);
+        // With one sample a shader can read the depth itself, but not where it is a target.
+        let solid_depth = if samples == 1 { &depth } else { &behind_depth };
+        let mean_group = bind("half mean", &layouts.scene, &[View(&half), View(solid_depth)]);
+        let paint_group = bind("paint", &layouts.scene, &[View(&early[0]), View(solid_depth)]);
+        let sparse_from = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("sparse depth"),
+            layout: &layouts.sparse,
+            entries: &[at(2, solid_depth)],
+        });
+        let sparse_group = bind("depths", &layouts.depths, &[View(&sparse_depth), View(solid_depth)]);
         let early_group = bind("early", &layouts.early, &[View(&half), View(&early[0])]);
-        let lens_group = bind("lens", &layouts.early, &[View(&whole(&pyramid)), View(&half)]);
+        let post_half =
+            temporal.map(|_| whole(&make("lens light", dw.div_ceil(2), dh.div_ceil(2), HALF, 1, 1, 1, drawn | read)));
+        let lens_group =
+            bind("lens", &layouts.early, &[View(&whole(&pyramid)), View(post_half.as_ref().unwrap_or(&half))]);
         let blur_groups = (1..screen.len())
             .map(|i| bind("blur", &layouts.blur, &[View(&screen[i - 1]), Sampler(&samplers[2])]))
             .collect();
 
+        let (temporal, screen) = if let Some((request, post_half)) = temporal.zip(post_half) {
+            let post = temporal::Reconstruction::new(
+                gpu,
+                &cache.temporal,
+                request.method,
+                quality.size,
+                screen,
+                post_half,
+                cache.programs.sealed,
+            )?;
+            let scene = whole(&make("scene", width, height, format, 1, 1, 1, drawn | read | TextureUsages::COPY_DST));
+            (Some(post), vec![scene])
+        } else {
+            (None, screen)
+        };
         let reflection = materials
             .cube
             .iter()
@@ -798,9 +849,16 @@ impl ScenePass {
             behind,
             behind_depth,
             screen,
+            temporal,
             depth_group,
             half,
             half_group,
+            sparse_depth,
+            sparse_from,
+            sparse_group,
+            between_group,
+            mean_group,
+            paint_group,
             halves: None,
             early,
             early_group,
@@ -986,11 +1044,12 @@ impl ScenePass {
         bloom: Option<&Arc<bloom::Tools>>,
         focus: Option<focus::Wanted>,
         reflection: Option<MirrorPass<'_>>,
+        rays: Option<&mut rays::Cache>,
     ) -> Result<Stats> {
         camera.check()?;
         self.world.directional(gpu, &camera.environment);
         self.batch.environment = camera.environment.clone();
-        let view = &View::new(camera, self.quality.size);
+        let view = &View::new(camera, self.display_size());
         self.world.follow(gpu, &self.batch);
         let limit = self.lamps.limit(&self.batch);
         match limit {
@@ -1046,6 +1105,20 @@ impl ScenePass {
         self.smoke_maps(gpu, &mut lights, &boxes, &mut frames[0]);
         self.prepare_motion(gpu, graph, view, &mut frames[0])?;
         {
+            let post = self.temporal.as_ref().map(|_| {
+                let viewport = self.display_size().map(|s| s as f32);
+                let pixel = viewport.map(|n| 1. / n);
+                let display = Frame {
+                    viewport,
+                    pixel,
+                    clip: main.clip,
+                    projection: main.projection,
+                    inv_projection: main.inv_projection,
+                    ..frames[0]
+                };
+                frames[0].sharper = -1.;
+                [display, Frame { pixel: pixel.map(|p| p * 2.), shown: focus::SHOWN, ..display }]
+            });
             let pixel = frames[0].pixel.map(|p| p * 2.0);
             let half = Frame { pixel, shown: focus::SHOWN, ..frames[0] };
             let size = BufferSize::new(self.frames.size()).expect("five frames");
@@ -1053,8 +1126,8 @@ impl ScenePass {
                 .queue
                 .write_buffer_with(&self.frames, 0, size)
                 .ok_or_else(|| agentengine_core::Fault::new("Cannot stage the frame uniforms"))?;
-            let stride = upload.len() / CAMERAS;
-            for (i, frame) in frames.iter().chain([&half]).enumerate() {
+            let stride = upload.len() / self.frame_groups.len();
+            for (i, frame) in frames.iter().chain([&half]).chain(post.iter().flatten()).enumerate() {
                 let start = stride * i;
                 upload.slice(start..start + size_of::<Frame>()).copy_from_slice(bytemuck::bytes_of(frame));
             }
@@ -1148,6 +1221,10 @@ impl ScenePass {
             }
         }
         self.select_polish(&plan);
+        if let Some(rays) = rays {
+            self.step_mirror_rays(gpu, graph, rays, camera)?;
+        }
+        self.select_ray_mirrors(gpu, view, &frames[0]);
         if let Some(sent) = lamps.sent.take() {
             graph.encoder.on_submitted_work_done(sent);
         }
@@ -1170,10 +1247,10 @@ impl ScenePass {
             let light = MirrorPass::Lit { source: &frames[0], to_source };
             let mut reflected = camera.clone();
             reflected.camera = reflected.camera.relative(pass.batch.origin);
-            *stats = pass.encode(gpu, graph, &reflected, None, None, None, None, Some(light))?;
+            *stats = pass.encode(gpu, graph, &reflected, None, None, None, None, Some(light), None)?;
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), image.as_image_copy(), image.size());
         }
-        self.record(graph, &plan, &lamps, &visit, merge);
+        self.record(gpu, graph, view, &plan, &lamps, &visit, merge)?;
         self.world.finish_rows();
         let shadows = || plan.shadow.iter().chain(&lamps.calls);
         let sun_triangles = [0, 1].map(|i| triangles(&plan.shadow[i]));
@@ -1248,13 +1325,15 @@ impl ScenePass {
     }
 
     fn record(
-        &self,
+        &mut self,
+        gpu: &Gpu,
         graph: &mut Graph,
+        view: &View,
         plan: &Plan,
         lamps: &Drawn,
         visit: &guest::Visit,
         merge: Option<&halves::Merge>,
-    ) {
+    ) -> Result<()> {
         if let Some(map) = &self.spot {
             let mut pass = graph.render("suit lamp", &[], Some(depth(map, LoadOp::Clear(0.), StoreOp::Store)));
             pass.set_bind_group(0, &self.frame_groups[3], &[]);
@@ -1312,6 +1391,7 @@ impl ScenePass {
             kind.is_some_and(|k| k.state.reads_scene || k.state.half)
         }) || visit.apart()
             || self.polished().is_some();
+        let painted = self.paint(plan, visit).is_some();
         {
             let env = &self.batch.environment;
             let mut background = env.background.to_array();
@@ -1323,7 +1403,7 @@ impl ScenePass {
             let clear = Color { r, g, b, a };
             // With multiple samples the originals stay in color. Resolve straight into the
             // pyramid for the second draw, which then resolves into behind for transparency.
-            let (resolved, store) = if !apart {
+            let (resolved, store) = if !apart || painted {
                 (&self.screen[0], StoreOp::Discard)
             } else if self.quality.samples > 1 && self.polished().is_some() {
                 (&self.screen[0], StoreOp::Store)
@@ -1339,7 +1419,7 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.lens_depth() || self.motion_active() { StoreOp::Store } else { store };
+            let kept = if painted || self.lens_depth() || self.motion_active() { StoreOp::Store } else { store };
             let depth = depth(&self.depth, LoadOp::Clear(0.0), kept);
             let label = if env.mirror.is_some() { "mirror" } else { "solid" };
             let mut pass = graph.render(label, &[Some(attachment)], Some(depth));
@@ -1359,13 +1439,13 @@ impl ScenePass {
         if self.batch.environment.mirror.is_some() {
             // It only feeds a material on the next view. No blurred levels or lens will read this picture.
             self.lens(graph, &self.output());
-            return;
+            return Ok(());
         }
         self.step_motion(graph, plan, visit);
-        self.step_temporal(graph);
+        self.step_temporal(gpu, graph, view)?;
         self.take_picture(graph);
         self.blur_by_distance(graph, plan, visit);
-        for (view, group) in self.screen[1..].iter().zip(&self.blur_groups) {
+        for (view, group) in self.display()[1..].iter().zip(&self.blur_groups) {
             if !self.reads_levels() || self.skips("blur") {
                 break;
             }
@@ -1384,6 +1464,7 @@ impl ScenePass {
         }
         self.show_motion(graph, &finished);
         self.show_rays(graph);
+        Ok(())
     }
 
     /// Whether the last step reads the smaller levels of the picture. Nothing else does after this. Bloom takes the place
@@ -1398,7 +1479,7 @@ impl ScenePass {
         let post = self.batch.post.filter(|_| !self.skips_material(self.batch.post));
         let lens = self.full_screen(post);
         if lens.is_none() {
-            self.copy.copy(&self.device, &mut graph.encoder, &self.screen[0], output);
+            self.copy.copy(&self.device, &mut graph.encoder, &self.display()[0], output);
             return;
         }
         let kind = post.and_then(|m| Some(self.materials.bound[m].as_ref()?.kind));
@@ -1407,13 +1488,13 @@ impl ScenePass {
         let screen = bloom.or(self.halo.as_ref().map(|halo| &halo.lens)).unwrap_or(&self.screen_group);
         let draw = |pass: &mut RenderPass, pipeline, (group, row): (_, &[u32]), picture| {
             pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, &self.frame_groups[0], &[]);
+            pass.set_bind_group(0, self.frame_groups.get(CAMERAS).unwrap_or(&self.frame_groups[0]), &[]);
             pass.set_bind_group(1, group, row);
             pass.set_bind_group(3, picture, &[]);
             pass.draw(0..3, 0..1);
         };
         if let (Some((_, group)), Some([small, _]), true) = (lens, early, self.reads_levels()) {
-            let targets = [Some(target(&self.half, LoadOp::Clear(Color::BLACK)))];
+            let targets = [Some(target(self.post_half(), LoadOp::Clear(Color::BLACK)))];
             let mut pass = graph.render("lens light", &targets, None);
             draw(&mut pass, small, group, screen);
         }
@@ -1429,7 +1510,8 @@ impl ScenePass {
 
     /// Copy the solid scene, then draw what reads that copy and the rest that blends.
     fn over(&self, graph: &mut Graph, plan: &Plan, visit: &guest::Visit, merge: Option<&halves::Merge>) {
-        {
+        let paint = self.paint(plan, visit);
+        if paint.is_none() || self.quality.samples > 1 || self.motion_active() {
             let mut pass =
                 graph.render("copy depth", &[Some(target(&self.behind_depth, LoadOp::Clear(Color::BLACK)))], None);
             pass.set_pipeline(&self.materials.copy_depth);
@@ -1440,14 +1522,41 @@ impl ScenePass {
         if let Some(call) = self.single_half(&plan.transparent)
             && let Some(pipeline) = &self.materials.half[call.kind]
         {
+            let depths = self.materials.kinds[call.kind].state.reads_depth;
+            if depths && let Some(pipeline) = &self.materials.sparse_depth {
+                let targets = [Some(target(&self.sparse_depth, LoadOp::Clear(Color::BLACK)))];
+                let mut pass = graph.render("half depth", &targets, None);
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.sparse_from, &[]);
+                pass.draw(0..3, 0..1);
+            }
             let mut pass = graph.render("half", &[Some(target(&self.half, LoadOp::Clear(Color::TRANSPARENT)))], None);
             self.shared(&mut pass);
             pass.set_bind_group(0, &self.frame_groups[4], &[]);
             self.material(&mut pass, call);
-            pass.set_bind_group(3, &self.behind_group, &[]);
+            pass.set_bind_group(3, if depths { &self.sparse_group } else { &self.behind_group }, &[]);
             pass.set_pipeline(pipeline);
             self.world.bind(&mut pass, call.page);
             self.issue(&mut pass, call);
+            drop(pass);
+            if let Some(pipeline) = &self.materials.between[call.kind] {
+                let targets = [Some(target(&self.early[0], LoadOp::Clear(Color::TRANSPARENT)))];
+                let mut pass = graph.render("half mean", &targets, None);
+                self.shared(&mut pass);
+                pass.set_bind_group(0, &self.frame_groups[4], &[]);
+                self.material(&mut pass, call);
+                // `behind_depth` has not been filled if nobody else needs it.
+                pass.set_bind_group(3, if depths { &self.mean_group } else { &self.half_group }, &[]);
+                pass.set_pipeline(pipeline);
+                self.world.bind(&mut pass, call.page);
+                self.issue(&mut pass, call);
+            }
+        }
+        if let Some((call, pipeline)) = paint {
+            let mut pass = graph.render("transparent", &[Some(target(&self.screen[0], LoadOp::Load))], None);
+            self.shared(&mut pass);
+            self.over_whole(&mut pass, call, pipeline, &self.paint_group);
+            return;
         }
         if !self.skips("second pass") {
             if let (Some(guest), Some(merge)) = (visit.guest, merge) {
@@ -1476,6 +1585,26 @@ impl ScenePass {
         }
     }
 
+    /// What blends, if it is one thing that covers every pixel alike and reads only the depth of the scene. It does the
+    /// same to each sample, so the picture can be resolved before it, and nobody has to keep the samples.
+    fn paint<'a>(&'a self, plan: &'a Plan, visit: &guest::Visit) -> Option<(&'a Call, &'a RenderPipeline)> {
+        let [call] = &plan.transparent[..] else { return None };
+        if !visit.steps.is_empty() || self.polished().is_some() || self.skips("second pass") {
+            return None;
+        }
+        self.single_half(&plan.transparent)?;
+        self.materials.between[call.kind].as_ref()?;
+        Some((call, self.materials.paint[call.kind].as_ref()?))
+    }
+    /// The way back of a shader from half the size.
+    fn over_whole(&self, pass: &mut RenderPass, call: &Call, pipeline: &RenderPipeline, group: &BindGroup) {
+        pass.set_pipeline(pipeline);
+        self.material(pass, call);
+        pass.set_bind_group(3, group, &[]);
+        self.world.bind(pass, call.page);
+        self.issue(pass, call);
+    }
+
     /// Pipeline and textures of a material that covers the whole screen.
     fn full_screen(&self, material: Option<usize>) -> Option<(&RenderPipeline, (&BindGroup, &[u32]))> {
         let bound = self.materials.bound.get(material?)?.as_ref()?;
@@ -1498,6 +1627,7 @@ impl ScenePass {
             ("air", self.air.is_some()),
             ("smoothing", self.smooth.is_some()),
             ("rays", self.rays().is_some()),
+            ("ray mirror", self.polish.as_ref().is_some_and(|p| matches!(p.mirrors, Some(Ok(_))))),
             ("halo", self.halo.is_some()),
             ("bloom", self.bloom.is_some()),
             ("smoke", self.smoke.sun.is_some() || self.smoke.lamps.is_some()),
@@ -1580,11 +1710,9 @@ impl ScenePass {
             if half.is_some_and(|c| std::ptr::eq(c, call)) {
                 // Its picture is ready. Blend it in where it belongs in the order.
                 if let Some(over) = &self.materials.over[call.kind] {
-                    pass.set_pipeline(over);
-                    self.material(pass, call);
-                    pass.set_bind_group(3, &self.half_group, &[]);
-                    self.world.bind(pass, call.page);
-                    self.issue(pass, call);
+                    let between = self.materials.between[call.kind].is_some();
+                    let small = if between { &self.between_group } else { &self.half_group };
+                    self.over_whole(pass, call, over, small);
                     pass.set_bind_group(3, &self.behind_group, &[]);
                     page = Some(call.page);
                 } else {

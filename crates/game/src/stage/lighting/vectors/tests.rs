@@ -202,6 +202,7 @@ impl Game for Field {
 
 #[test]
 fn a_streamed_cell_can_switch_between_motion_and_play_after_loading() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir().unwrap();
     let put = |file: &str, data: &str| {
         let path = root.path().join("assets").join(file);
@@ -405,10 +406,7 @@ fn a_load_a_rewind_and_a_new_level_keep_no_pose() -> Result<()> {
     let root = tempfile::tempdir()?;
     let mut host = runner(root.path())?;
     let moment = host.session.moment();
-    // A save cannot ask for a larger picture yet.
-    enlarge(&mut host, false);
     let save = host.session.save();
-    enlarge(&mut host, true);
     for way in 0..3 {
         present(&mut host, 0.5)?;
         assert!(kept(&host, "body").is_some());

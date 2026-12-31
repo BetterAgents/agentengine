@@ -171,6 +171,8 @@ mod pages;
 mod polish;
 #[cfg(not(feature = "packaged"))]
 mod rooms;
+#[cfg(not(feature = "packaged"))]
+mod upscale;
 
 #[cfg(not(feature = "packaged"))]
 mod raw {
@@ -241,6 +243,7 @@ mod raw {
 
     #[test]
     fn a_cell_arrives_after_loading_without_compiling_a_material() -> Result {
+        agentengine_testkit::at_night!();
         let root = files();
         write(root.path(), ROW, &format!("{CELL}\nmesh = 'box'\n"));
         let mut host = Host::new(open(root.path())?);

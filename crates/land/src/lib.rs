@@ -16,7 +16,7 @@ mod terrain;
 mod tile;
 pub use bank::{Bank, LandSample, Waterline};
 pub use decal::{Decal, MOST_PLAYED, Mark, NAMES as DECALS, Paints, Played, play, pose, sweep};
-pub use field::{Field, MOST, PIECE, Placed, Spot};
+pub use field::{Field, MOST, PIECE, Placed, Spot, cells};
 pub use grounds::{
     Around, Cover, Ground, Grounds, Grown, MOST_PREFABS, OnGround, Planted, Prepared, Standing, Store, blocks, plant,
     stand,
@@ -25,7 +25,8 @@ pub use looks::{Grain, Layer, Material, MeshTint, TerrainLook, Theme};
 pub use plants::{Block, FORMS, Form, Palette, Plant, block, form, wrap};
 pub use road::{PathLine, PathPoint, PathStrip, Road};
 pub use scatter::{
-    Blade, Clearing, Floor, Grass, Habitat, Limits, MOST_THINGS, Rules, Scatter, Thing, Wind, Zone, places,
+    Blade, Clearing, Floor, Grass, Habitat, Limits, MOST_SQUARES, MOST_THINGS, Rules, Scatter, Thing, Wind, Zone,
+    places, squares,
 };
 pub use shape::Picture;
 pub use support::Footprint;

@@ -50,7 +50,7 @@ fn all_cells_and_their_prefabs_are_known_before_the_first_arrival() -> Result<()
     let folder = tempfile::tempdir()?;
     let (base, map) = files(folder.path(), "mesh.model.file = 'unopened.glb'", "decal = {}")?;
     assert_eq!(map.live().cloned().collect::<Vec<_>>(), [Cell::Always("base".into())]);
-    let found = names(&base, &map)?;
+    let found = names(&base, &map, None)?;
     assert!(found.is_sorted_by(|a, b| a < b));
     for name in [
         "stars",
@@ -87,14 +87,14 @@ fn an_edit_to_an_away_or_planted_prefab_invalidates_the_index() -> Result<()> {
     let (base, map) = files(root, "mesh = 'box'", "decal = {}")?;
     write(&base, root)?;
     let (edited, same) = from_files(root, "mesh = 'box'", "decal = {}", "grass = {}")?;
-    assert_eq!(read(&edited, &same)?, names(&base, &map)?);
+    assert_eq!(read(&edited, &same)?, names(&base, &map, None)?);
     let (edited, changed) = files(root, "mesh = 'ball'", "decal = {}")?;
     assert_ne!(map.files_hash(), changed.files_hash());
     assert!(read(&edited, &changed).unwrap_err().cause.contains("changed"));
     let (edited, changed) = files(root, "mesh = 'box'", "trail = {}")?;
     assert_eq!(map.files_hash(), changed.files_hash());
     assert!(read(&edited, &changed).unwrap_err().cause.contains("out of date"));
-    assert!(names(&edited, &changed)?.iter().any(|s| s == "trail"));
+    assert!(names(&edited, &changed, None)?.iter().any(|s| s == "trail"));
     Ok(())
 }
 
@@ -224,6 +224,7 @@ fn a_figure_that_a_cell_brings_compiles_nothing() -> Result<()> {
 
 #[test]
 fn a_figure_without_a_graph_file_is_refused_until_somebody_writes_it() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir()?;
     let mut host = field(root.path(), PLAIN)?;
     let [ready, _] = arrive(&mut host)?;
@@ -249,6 +250,7 @@ fn a_figure_without_a_graph_file_is_refused_until_somebody_writes_it() -> Result
 
 #[test]
 fn an_edit_during_a_recording_does_not_change_the_skin_of_a_cell_to_come() -> Result<()> {
+    agentengine_testkit::at_night!();
     let root = tempfile::tempdir()?;
     let mut host = field(root.path(), PLAIN)?;
     host.take(&Shot::new(SHOT))?;

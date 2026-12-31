@@ -261,7 +261,6 @@ fn what_a_short_text_stands_for_has_to_have_room() {
     for (act, cause) in [
         (json!(["write", "world/hall/sign/cells", ["1000000*1"]]), "this takes"),
         (json!(["write", "world/hall/sign/cells", vec!["1 31*. ".repeat(40); 300]]), "this takes"),
-        (json!(["write", "world/hall/sign/cells/2147483647,0", 1]), "too far away"),
         (json!(["write", "world/hall/sign/cells/3,3", long]), "at most 64 bytes"),
         (json!(["write", "world/hall/sign/frames", "0-100000"]), "this takes"),
         (json!(["write", "world/hall/sign", { "size": 1, "frames": "0-100000" }]), "this takes"),
@@ -276,13 +275,13 @@ fn what_a_short_text_stands_for_has_to_have_room() {
         // Whoever computes it again does not know how much room there was.
         play.check().unwrap();
     }
-    // One far cell makes the map as large as the way to it.
-    let far = json!([["write", "world/hall/sign/cells/0,0", 1], ["write", "world/hall/sign/cells/900000,900000", 1]]);
+    // One far away costs no more than one nearby.
+    let far = json!([["write", "world/hall/sign/cells/0,0", 1], ["write", "world/hall/sign/cells/2147483647,0", 1]]);
     let (_root, mut play) = yard(wants, far, MUCH);
     play.step(1);
     let hall = play.game().world.find("hall").unwrap();
-    assert_eq!(play.game().world.get::<Sign>(hall).unwrap().cells.count(), 1);
-    assert!(log(&play).contains("this takes"), "{}", log(&play));
+    assert_eq!(play.game().world.get::<Sign>(hall).unwrap().cells.count(), 2);
+    assert!(play.log().is_empty(), "{}", log(&play));
     // 4,096 parts are 256 KB. What is made of the first write leaves too little for the second.
     let cells = |x: i32| json!(["write", format!("world/{}/sign/cells", ["hall", "gate"][x as usize]), ["900*1"]]);
     let (_root, mut play) = yard(wants, json!([cells(0), cells(1)]), MUCH);

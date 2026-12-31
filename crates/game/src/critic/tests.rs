@@ -502,6 +502,7 @@ fn a_good_game_is_left_alone() {
 
 #[test]
 fn a_judged_game_goes_on_as_if_nobody_had_looked() {
+    agentengine_testkit::at_night!();
     let go = |play: &mut Play<Court>| {
         play.axis("ahead", 1.).step(40).press("jump").step(30);
     };
@@ -524,6 +525,7 @@ fn a_judged_game_goes_on_as_if_nobody_had_looked() {
 
 #[test]
 fn placeholders_are_found() {
+    agentengine_testkit::at_night!();
     finds(&[
         ("box hero", Topic::Art, "placeholder", "hero"),
         ("mannequin", Topic::Art, "mannequin", "hero"),
@@ -534,18 +536,21 @@ fn placeholders_are_found() {
 
 #[test]
 fn walls_of_another_level_do_not_move_through_the_scene() {
+    agentengine_testkit::at_night!();
     let critique = judge("another level", &[Part::Look]);
     assert!(critique.flaws.iter().all(|one| !one.what.contains("moves through")), "{critique}");
 }
 
 #[test]
 fn whoever_another_world_does_not_have_has_not_died() {
+    agentengine_testkit::at_night!();
     let critique = judge("another world", &[Part::Look]);
     assert!(critique.flaws.iter().all(|one| !one.what.contains("cell-") || !one.what.contains("dies")), "{critique}");
 }
 
 #[test]
 fn texts_that_cannot_be_read_are_found() {
+    agentengine_testkit::at_night!();
     finds(&[
         ("tiny", Topic::Text, "too small", "Take all"),
         ("faint", Topic::Text, "faint", "Take all"),
@@ -558,6 +563,7 @@ fn texts_that_cannot_be_read_are_found() {
 
 #[test]
 fn texts_that_nobody_has_to_read_are_left_alone() {
+    agentengine_testkit::at_night!();
     for how in ["looked at", "closed"] {
         let critique = judge(how, &[Part::Look]);
         assert!(critique.flaws.iter().all(|one| one.about != Topic::Text), "{how}\n{critique}");
@@ -566,6 +572,7 @@ fn texts_that_nobody_has_to_read_are_left_alone() {
 
 #[test]
 fn silence_is_found() {
+    agentengine_testkit::at_night!();
     finds(&[
         ("silent jump", Topic::Sound, "silent", "hero"),
         ("silent jump", Topic::Sound, "silent key", "jump"),
@@ -578,6 +585,7 @@ fn silence_is_found() {
 
 #[test]
 fn figures_that_do_not_move_as_they_should_are_found() {
+    agentengine_testkit::at_night!();
     finds(&[
         ("stiff", Topic::Animation, "stiff", "hero"),
         ("never plays", Topic::Animation, "never plays", "hero"),
@@ -589,6 +597,7 @@ fn figures_that_do_not_move_as_they_should_are_found() {
 
 #[test]
 fn cameras_and_pictures_are_judged() {
+    agentengine_testkit::at_night!();
     finds(&[
         ("camera inside", Topic::Camera, "camera inside", "wrong"),
         ("hidden", Topic::Camera, "hidden player", "hero"),
@@ -604,6 +613,7 @@ fn cameras_and_pictures_are_judged() {
 
 #[test]
 fn things_in_wrong_places_are_found() {
+    agentengine_testkit::at_night!();
     finds(&[
         ("floats", Topic::World, "floats", "wrong"),
         ("sinks", Topic::World, "sinks", "wrong"),
@@ -617,6 +627,7 @@ fn things_in_wrong_places_are_found() {
 
 #[test]
 fn menus_and_keys_are_tried() {
+    agentengine_testkit::at_night!();
     finds(&[
         ("no title", Topic::Menu, "no title", ""),
         ("no pause", Topic::Menu, "no pause", ""),

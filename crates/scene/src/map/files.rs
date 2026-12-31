@@ -433,7 +433,7 @@ impl Index {
                         continue;
                     }
                     let Some(mut component) = piece.get(link.component).cloned() else { continue };
-                    let mut reader = Reader::strict();
+                    let mut reader = Reader::strict().only_tell();
                     let path: Vec<_> = link.path.iter().map(String::as_str).collect();
                     component.item_mut().set_at(&path, &Value::Null, &mut reader);
                     if !reader.problems().is_empty() || link.value.as_str().is_none() {

@@ -286,6 +286,46 @@ values.toml:2: warning: the value `wide` is not used (column 1) (fix: write `"$w
     assert_eq!(told(&scenes, false), "");
 }
 
+/// Opens and closes at these hours.
+#[derive(Clone, Debug, PartialEq, Reflect, Component)]
+#[reflect(check = Self::is_open)]
+struct Shop {
+    opens: u32,
+    closes: u32,
+}
+impl Shop {
+    fn is_open(&self, _: &Value, reader: &mut Reader) {
+        if self.opens >= self.closes {
+            reader.within("closes", |r| r.problem("it closes before it opens", "give a later hour"));
+        }
+    }
+}
+
+/// It has always been read, so it is still there after an update of the engine.
+#[test]
+fn a_prefab_changed_into_what_its_check_does_not_like_loads_and_is_told() {
+    let scenes = more(&[
+        ("prefabs/shop.toml", "shop = { opens = 8, closes = 18 }"),
+        ("scenes/level.toml", "[entities.bakery]\nprefab = \"shop\"\nshop.closes = 6"),
+    ]);
+    let mut types = types();
+    types.add::<Shop>();
+    let faults = scenes.check(&types);
+    assert!(faults.iter().all(is_warning), "{faults:?}");
+    let closes = faults.iter().find(|fault| fault.cause.contains("bakery/shop/closes: it closes before")).unwrap();
+    assert_eq!((closes.file.as_str(), closes.line, closes.fix.as_str()), ("scenes/level.toml", 3, "give a later hour"));
+    let mut world = World::with_types(types);
+    scenes.load(&mut world, "level").unwrap();
+    assert_eq!(get::<Shop>(&world, "bakery"), Shop { opens: 8, closes: 6 });
+    // While the game runs, a change that makes it wrong is refused.
+    let bakery = world.find("bakery").unwrap();
+    world.insert(bakery, Shop { opens: 8, closes: 18 });
+    let mut reader = Reader::strict();
+    world.set_component(bakery, "shop", &["opens"], &json!(20), &mut reader);
+    assert!(reader.finish().is_err());
+    assert_eq!(get::<Shop>(&world, "bakery"), Shop { opens: 8, closes: 18 });
+}
+
 /// It would be a world with holes, and each hole a mistake of its own.
 #[test]
 fn no_scene_is_made_with_a_prefab_that_cannot_be_read() {

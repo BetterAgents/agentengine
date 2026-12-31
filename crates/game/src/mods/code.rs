@@ -2,6 +2,8 @@
 //!
 //! At the start of a tick each act happens in its order. During the tick the game asks, and the answers come from the
 //! mods. Both are written down as [`Done`]. A copy, a recording and a rewind take them from there, so no mod runs twice.
+use super::bodies::{InPlay, NOBODY, Touched, tried};
+use super::cells::Ground;
 use super::log::Log;
 use super::paid::{self, PART, Room, paid};
 use super::reads;
@@ -9,6 +11,7 @@ use super::record::{self, Question};
 use super::rights::{Site, world_at};
 use super::runner::{Runner, refused_much};
 use super::share::Share;
+use super::table::{PARENT, Wish, unreached};
 use crate::any::AnyGame;
 use crate::base::{Base, shown};
 use crate::game::{Game, Place, Sound, Told};
@@ -18,6 +21,7 @@ use agentengine_mods::{Act, Answer, Did};
 use agentengine_reflect::{
     Cost, Kind, Reader, Reflect, StateHash, Value, closest, held, is_open, json, weigh, write_by,
 };
+use agentengine_scene::Changes;
 use agentengine_sim::Replay;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -86,9 +90,15 @@ pub(crate) trait Live: Send {
     }
     /// What this one has written or made had so many parts, and now it has so many.
     fn grew(&mut self, _who: u8, _what: Grown) {}
+    /// How many bodies each may still bring into play, before the next `tick`.
+    fn leaves(&mut self, _bodies: Vec<usize>) {}
     /// What each of them may cost.
     fn share(&self) -> Share {
         Share::of(1)
+    }
+    /// Whether this one may, which nobody can tell from its act alone.
+    fn grants(&self, _who: u8, _wish: &Wish<'_>) -> bool {
+        true
     }
     /// Whether one of them has the right to answer this question. It stays so from the end of a `tick` to the next one.
     fn answers(&mut self, name: &str) -> bool;
@@ -154,12 +164,14 @@ pub(crate) struct Memory {
     pub asks: BTreeMap<Question, Vec<u64>>,
     /// A recording is played.
     pub table: Option<Arc<Table>>,
+    pub bodies: InPlay,
 }
 
 impl Memory {
     /// What a saved game has of it.
-    pub fn saved(keeps: &Value) -> Result<Self> {
-        Ok(Self { keeps: record::read_keeps(keeps)?, ..Self::default() })
+    pub fn saved(keeps: Option<&Value>, bodies: Option<&Value>) -> Result<Self> {
+        let keeps = keeps.map(record::read_keeps).transpose()?.unwrap_or_default();
+        Ok(Self { keeps, bodies: bodies.map(InPlay::read).transpose()?.unwrap_or_default(), ..Self::default() })
     }
     fn answers(&self, name: &str, tick: u64) -> bool {
         self.asks.get(name).is_some_and(|turns| turns.partition_point(|at| *at <= tick) % 2 == 1)
@@ -212,6 +224,9 @@ pub(crate) struct Code {
     heard: Heard,
     /// A mod has sent a command in the last tick.
     sent: bool,
+    /// Parts and entities that each mod had left in the last tick, its mistakes, and its acts up to the last of them.
+    #[cfg(test)]
+    pub(super) left: Vec<[usize; 4]>,
 }
 
 /// The faults of each mod that were told in the last ticks.
@@ -282,6 +297,11 @@ fn words(text: &str) -> String {
 }
 
 impl Code {
+    /// What is left in the store of a mod.
+    #[cfg(test)]
+    pub fn left(&self, who: u8) -> i64 {
+        self.live.as_ref().map_or(0, |(_, live)| live.store(who))
+    }
     /// Do what comes before the step of the game.
     fn begin(&mut self, tick: Tick, game: &mut dyn AnyGame, base: &Base, told: &mut Told) {
         if self.memory.table.as_ref().is_some_and(|table| table.until < tick.0) {
@@ -309,10 +329,23 @@ impl Code {
         // From here on a panic leaves behind what was done before it.
         let work = self.work.insert(work);
         self.stale |= played;
-        if let Some((_, live)) = self.live.as_mut().filter(|_| !played) {
+        // Where the world is, once somebody writes.
+        let mut site = None;
+        let most = base.layers.as_ref().map_or_else(crate::Mods::off, |layers| layers.permissions).bodies;
+        // It is looked for before the first act that can bring a body into play.
+        let mut ground: Option<Ground> = None;
+        if !self.memory.bodies.is_empty() {
+            let site = site.get_or_insert_with(|| world_at(game));
+            in_world(game, site, &mut |world| {
+                self.memory.bodies.refresh(world, base, ground.insert(Ground::of(world, base)));
+            });
+        }
+        if let Some((names, live)) = self.live.as_mut().filter(|_| !played) {
             if take(&mut self.stale) {
                 live.restore(&self.memory.keeps);
             }
+            let names: &[String] = names;
+            live.leaves(names.iter().map(|name| self.memory.bodies.left(name, names, most)).collect());
             acts = live.tick(tick, game, base);
             self.heard.wrong(tick.0, &work.done.names, live.wrong(), told);
         }
@@ -329,26 +362,75 @@ impl Code {
         }
         let mut spent = Vec::new();
         spent.resize_with(work.done.names.len(), || Spent::new(&share));
-        // Where the world is, once somebody writes.
-        let mut site = None;
         for (who, act) in acts {
             let began = Instant::now();
             let name = work.done.names.get(usize::from(who)).map_or("", String::as_str);
             // What is in a recording was checked before it came there.
             let mut spent = spent.get_mut(usize::from(who)).filter(|_| !played);
+            if played && name.is_empty() {
+                // The act before this one was too much, and this has undone it.
+                let site = site.get_or_insert_with(|| world_at(game));
+                if undone(act, game, base, told, site).is_ok_and(|counted| counted) {
+                    self.memory.bodies.untouch(ground.get_or_insert_default());
+                }
+                continue;
+            }
+            let removes = matches!(act, Act::Remove { .. });
+            let mut touched = None;
+            if let Act::Write { .. } = act {
+                touched = Touched::by(&act, game, site.get_or_insert_with(|| world_at(game)));
+            }
+            let counts = matches!(act, Act::Spawn { .. }) || touched.as_ref().is_some_and(|touched| touched.row.counts);
+            if counts && ground.is_none() {
+                let site = site.get_or_insert_with(|| world_at(game));
+                in_world(game, site, &mut |world| ground = Some(Ground::of(world, base)));
+            }
+            let live = self.live.as_ref().map(|(_, live)| live).filter(|_| !played);
+            let mut asks = |wish: Wish<'_>| {
+                let is_own = matches!(wish, Wish::Reaches { label, .. } if is_made_by(name, label));
+                is_own || live.is_some_and(|live| live.grants(who, &wish))
+            };
+            let mut undo = None;
             let right = match &mut spent {
                 Some(spent) if spent.refused == REFUSED => continue,
                 Some(spent) => {
+                    #[cfg(test)]
+                    {
+                        spent.acts += 1;
+                    }
                     let advise = FOR_AUTHORS && self.heard.is_quiet(tick.0, name);
                     let store = self.live.as_ref().map_or(0, |(_, live)| live.store(who));
-                    spent.check(&act, game, base, &mut site, store, advise)
+                    let mut right = spent.check(&act, game, base, &mut site, store, advise, touched.as_ref());
+                    let site = site.get_or_insert_with(|| world_at(game));
+                    if let (Some(touched), Ok(_)) = (&mut touched, &right) {
+                        let mut may = Ok(());
+                        in_world(game, site, &mut |world| {
+                            may = touched.may(world, &mut asks);
+                            undo = touched.row.is_watched().then(|| touched.undo(world));
+                        });
+                        right = may.and(right);
+                    }
+                    if let (Act::Spawn { prefab, name: called, at: there }, Ok(_), Some(world)) =
+                        (&act, &right, game.world())
+                    {
+                        let at = (world, site.keys().unwrap_or_default());
+                        let known = (base, &self.memory.bodies, ground.get_or_insert_default());
+                        let count = place(world, base, prefab, there)
+                            .and_then(|place| tried((prefab, &own_name(name, called), place), at, known, &mut asks));
+                        right = count.and_then(|count| {
+                            spent.parts = spent.parts.saturating_sub(count.parts());
+                            let room = self.memory.bodies.has_room(count, name, &work.done.names, most);
+                            room.map(|()| None).or_else(|fault| spent.is_full(fault))
+                        });
+                    }
+                    right
                 }
                 None => Ok(None),
             };
             let mut free = usize::MAX;
             let (left, room) =
                 spent.as_deref_mut().map_or((&mut free, Room::ALL), |spent| (&mut spent.parts, spent.room));
-            let (done, reader) = paid(base, left, room, |reader| {
+            let (mut done, reader) = paid(base, left, room, |reader| {
                 let written = right?;
                 work.done.did.acts.push((who, act.clone()));
                 let made = match act {
@@ -363,14 +445,66 @@ impl Code {
             if let Some(spent) = spent.as_mut().filter(|_| reader.lacks_room()) {
                 // It has changed nothing, and whoever computes the tick again does not know how much room there was.
                 work.done.did.acts.pop();
-                spent.is_full = spent.is_short && reader.made() == 0;
+                if spent.is_short && reader.made() == 0 {
+                    spent.full = Some(full());
+                }
+            }
+            let made = done.as_ref().ok().and_then(|(_, made)| *made);
+            // What a write says about a name must not tell whether somebody has it.
+            if let (Some(touched), Err(fault)) = (&touched, &mut done as &mut Result<_>)
+                && fault.cause.contains("expected an entity")
+            {
+                *fault = unreached(touched.row);
+            }
+            let written = touched.filter(|_| done.is_ok());
+            let changed = made.or(written.as_ref().filter(|touched| touched.row.counts).map(|touched| touched.one));
+            if changed.is_some() || removes && !self.memory.bodies.is_empty() {
+                let (bodies, ground) = (&mut self.memory.bodies, ground.get_or_insert_default());
+                let mut looked = 0;
+                in_world(game, site.get_or_insert_with(|| world_at(game)), &mut |world| match changed {
+                    Some(one) => looked = bodies.touch(name, one, world, base, ground),
+                    None => {
+                        bodies.sweep(world);
+                        ground.sweep(world);
+                    }
+                });
+                if let Some(spent) = &mut spent {
+                    spent.parts = spent.parts.saturating_sub(looked);
+                }
+            }
+            // A prefab was tried before.
+            if let (Some(spent), Some(touched), Some(undo)) = (&mut spent, written, undo) {
+                let site = site.get_or_insert_with(|| world_at(game));
+                let mut right = Ok(());
+                in_world(game, site, &mut |world| right = touched.is_right(world, &undo, &mut asks));
+                let is_right = right.is_ok();
+                if touched.row.counts {
+                    right = right.and_then(|()| self.memory.bodies.check(name, &work.done.names, most));
+                }
+                if let Err(fault) = right {
+                    work.done.did.acts.push((NOBODY, undo.clone()));
+                    match undone(undo, game, base, told, site) {
+                        Ok(true) => self.memory.bodies.untouch(ground.get_or_insert_default()),
+                        Ok(false) => {}
+                        Err(fault) => {
+                            self.heard.tell(tick.0, name, fault, told);
+                            // A mod that has more than its rights does nothing more.
+                            if !is_right {
+                                spent.refused = REFUSED - 1;
+                            }
+                        }
+                    }
+                    // To have no room is no mistake of the mod.
+                    spent.full = is_right.then(|| fault.clone());
+                    done = Err(fault);
+                }
             }
             if let Some((_, live)) = self.live.as_mut().filter(|_| !played) {
                 if let Ok((written, made)) = &done {
                     if let (Some(written), Some(spent)) = (written, &mut spent) {
                         let now = held(game, &written.path);
                         // What was not there when the parts of the act were counted, nor made by the reader.
-                        let known = written.before + (reader.reserved() + reader.made()) / PART;
+                        let known = written.before + reader.made() / PART;
                         spent.parts = spent.parts.saturating_sub(now.saturating_sub(known));
                         live.grew(who, Grown { now, ..written.clone() });
                     }
@@ -386,14 +520,19 @@ impl Code {
             }
             let Err(fault) = done else { continue };
             // It has done nothing wrong now, so this does not count as a mistake.
-            let is_full = spent.as_mut().is_some_and(|spent| take(&mut spent.is_full));
-            self.heard.tell(tick.0, name, if is_full { full() } else { fault }, told);
+            let full = spent.as_mut().and_then(|spent| spent.full.take());
+            let is_full = full.is_some();
+            self.heard.tell(tick.0, name, full.unwrap_or(fault), told);
             let Some(spent) = spent.filter(|_| !is_full) else { continue };
             spent.refused += 1;
             if let Some((names, live)) = self.live.as_mut().filter(|_| spent.refused == REFUSED) {
                 live.fail(who, refused_much());
                 self.heard.wrong(tick.0, names, live.wrong(), told);
             }
+        }
+        #[cfg(test)]
+        {
+            self.left = spent.iter().map(|one| [one.parts, one.entities, one.refused, one.acts]).collect();
         }
     }
 
@@ -420,7 +559,7 @@ impl Code {
         let value = match live {
             Some((names, live)) => {
                 let most = live.share().limits.answer / PART;
-                let room = Room { make: most, place: most, advise: false };
+                let room = Room { make: most, advise: false };
                 let fits = |value: &Value, left: &mut usize| paid::value::<T>(value, base, left, room).map(drop);
                 let answer = live.answer(Tick(work.tick), name, &own, &fits);
                 self.heard.wrong(work.tick, names, live.wrong(), told);
@@ -503,11 +642,14 @@ struct Spent {
     parts: usize,
     entities: usize,
     refused: usize,
+    #[cfg(test)]
+    acts: usize,
     /// What the act that comes now may make beyond its text.
     room: Room,
     /// The store has less room than the tick, so it is the one that is full.
     is_short: bool,
-    is_full: bool,
+    /// Why there is no room for more. That is no mistake of the mod.
+    full: Option<Fault>,
 }
 
 /// Deeper in a tree of entities a mod hangs nothing. Whoever asks where an entity is goes the whole way up.
@@ -550,13 +692,16 @@ impl Spent {
             parts: share.changed,
             entities: share.entities,
             refused: 0,
+            #[cfg(test)]
+            acts: 0,
             room: Room::ALL,
             is_short: false,
-            is_full: false,
+            full: None,
         }
     }
 
     /// Whether this can be done, before anything of it is done. `advise` says what was meant instead.
+    #[expect(clippy::too_many_arguments, reason = "each is another part of the tick")]
     fn check(
         &mut self,
         act: &Act,
@@ -565,6 +710,7 @@ impl Spent {
         site: &mut Option<Site>,
         store: i64,
         advise: bool,
+        touched: Option<&Touched>,
     ) -> Result<Option<Grown>> {
         self.room = Room::ALL;
         match act {
@@ -578,18 +724,24 @@ impl Spent {
                 let site = site.get_or_insert_with(|| world_at(game));
                 let written = self.write(path.trim_matches('/'), value, game, site, advise)?;
                 let size = parts(value);
-                self.is_full = store <= 0 && size > held(game, path) || store < OWED && size > 1;
-                if self.is_full {
-                    return Err(full());
+                if store <= 0 && size > held(game, path) || store < OWED && size > 1 {
+                    return self.is_full(full());
+                }
+                if let Some(touched) = touched {
+                    // All of it is written again if it has to be undone.
+                    let mut left = self.parts;
+                    weigh(game, &written.path, Cost::Show, &mut left);
+                    in_world(game, site, &mut |world| touched.look(world, &mut left));
+                    self.parts = left;
+                    self.has_parts()?;
                 }
                 let store = usize::try_from(store).unwrap_or(0);
-                (self.room, self.is_short) = (Room { make: store, place: store, advise }, store < self.parts);
+                (self.room, self.is_short) = (Room { make: store, advise }, store < self.parts);
                 return Ok(Some(written));
             }
             Act::Spawn { prefab, .. } => {
-                self.is_full = store <= 0;
-                if self.is_full {
-                    return Err(full());
+                if store <= 0 {
+                    return self.is_full(full());
                 }
                 let world = world(game)?;
                 // Whoever makes it says what is wrong with it.
@@ -624,6 +776,11 @@ impl Spent {
         Ok(None)
     }
 
+    fn is_full(&mut self, fault: Fault) -> Result<Option<Grown>> {
+        self.full = Some(fault.clone());
+        Err(fault)
+    }
+
     fn moves(&mut self, count: usize) -> Result<()> {
         self.entities = self.entities.checked_sub(count).ok_or_else(|| {
             Fault::new(format!("it adds or removes more than {} entities in this tick", self.entities))
@@ -652,7 +809,7 @@ impl Spent {
                 reads::at(game, own, &mut |world| {
                     found = called(world, name).ok_or_else(|| missing(world, name, advise));
                     if let (Ok(one), "parent") = (&found, keys[own.len() + 1])
-                        && let Err(fault) = self.hangs(world, *one, value, advise)
+                        && let Err(fault) = self.hangs(world, *one, value)
                     {
                         found = Err(fault);
                     }
@@ -670,9 +827,10 @@ impl Spent {
     }
 
     /// To move an entity takes a look at those beside it, at all below it and at the way up from its new place.
-    fn hangs(&mut self, world: &World, one: Entity, value: &Value, advise: bool) -> Result<()> {
+    fn hangs(&mut self, world: &World, one: Entity, value: &Value) -> Result<()> {
         let parent = match value.as_str() {
-            Some(name) => Some(called(world, name).ok_or_else(|| missing(world, name, advise))?),
+            // Nobody hears whether somebody has this name.
+            Some(name) => Some(called(world, name).ok_or_else(|| unreached(&PARENT))?),
             None => None,
         };
         let beside = |parent: Option<Entity>| parent.map_or(0, |parent| world.children(parent).len()) / BESIDE;
@@ -722,8 +880,15 @@ fn has_world(item: &dyn Reflect, keys: &[&str], left: &mut usize) -> bool {
     found
 }
 
+/// The world to which the paths of a write lead.
+fn in_world(game: &dyn AnyGame, site: &Site, look: &mut dyn FnMut(&World)) {
+    if let Some(own) = site.keys() {
+        reads::at(game, own, look);
+    }
+}
+
 /// The entity that a mod means. Its rights were compared with this name, so one with a name has no other one for it.
-fn called(world: &World, name: &str) -> Option<Entity> {
+pub(super) fn called(world: &World, name: &str) -> Option<Entity> {
     world.find(name).filter(|found| world.label(*found) == name)
 }
 
@@ -763,6 +928,11 @@ fn own_name(who: &str, name: &str) -> String {
     if short.is_empty() { String::new() } else { format!("{who}:{short}") }
 }
 
+/// Whether this is a name that [`own_name`] gives.
+pub(super) fn is_made_by(who: &str, label: &str) -> bool {
+    label.strip_prefix(who).is_some_and(|rest| rest.starts_with(':'))
+}
+
 /// `who` is the name of the mod, and `reader` reads what it writes. The entity that it has made comes back.
 fn apply(
     act: Act,
@@ -778,13 +948,8 @@ fn apply(
         Act::Write { path, value } => write_by(game, &path, &value, reader)?,
         Act::Spawn { prefab, name, at } => {
             let world = world(game)?;
-            let (at, name): (Vec3, _) = (read(&at, base)?, own_name(who, &name));
-            let made = if base.scenes.is_flat(world.types(), &prefab).unwrap_or_else(|| is_flat(world)) {
-                base.scenes.spawn(world, &prefab, &name, Vec2::new(at.x, at.y))
-            } else {
-                base.scenes.spawn(world, &prefab, &name, at)
-            };
-            return made.map(Some);
+            let place = place(world, base, &prefab, &at)?;
+            return base.scenes.spawn(world, &prefab, &own_name(who, &name), place).map(Some);
         }
         Act::Remove { entity } => {
             let world = world(game)?;
@@ -806,6 +971,41 @@ fn apply(
         Act::Tell(_) => {}
     }
     Ok(None)
+}
+
+/// Where a mod wants to make this prefab.
+fn place(world: &World, base: &Base, prefab: &str, at: &Value) -> Result<Changes> {
+    let at: Vec3 = read(at, base)?;
+    let is_flat = base.scenes.is_flat(world.types(), prefab).unwrap_or_else(|| is_flat(world));
+    Ok(if is_flat { Vec2::new(at.x, at.y).into() } else { at.into() })
+}
+
+/// Take back what a write has done, and say whether it counted among the bodies. The value was there before, so it fits. If
+/// it does not, then what was written stays, and whoever counts has to go on with it.
+fn undone(act: Act, game: &mut dyn AnyGame, base: &Base, told: &mut Told, site: &Site) -> Result<bool> {
+    let touched = Touched::by(&act, game, site);
+    let mut reader = Reader::tolerant().give(base.types.clone());
+    let mut write = |act: Act, game: &mut dyn AnyGame| apply(act, "", game, base, &mut reader, told, &mut Vec::new());
+    write(act.clone(), game)?;
+    let is_whole = |game: &mut dyn AnyGame| {
+        let mut whole = false;
+        in_world(game, site, &mut |world| whole = touched.as_ref().is_some_and(|own| own.is_undone(&act, world)));
+        whole
+    };
+    let mut whole = is_whole(game);
+    if let Act::Write { path, value } = &act
+        && !whole
+        && !value.is_null()
+    {
+        // A save leaves out what has its default, and a table does not touch what it leaves out.
+        write(Act::Write { path: path.clone(), value: Value::Null }, game)?;
+        write(act.clone(), game)?;
+        whole = is_whole(game);
+    }
+    match touched {
+        Some(touched) if whole => Ok(touched.row.counts),
+        _ => Err(Fault::new("a write that was refused could not be undone, so it stands and counts")),
+    }
 }
 
 fn world(game: &mut dyn AnyGame) -> Result<&mut World> {
@@ -875,10 +1075,21 @@ impl<G: ?Sized> State<G> {
         }
     }
 
+    /// Whether code of mods belongs to this session.
+    pub(crate) fn mods_live_here(&self) -> bool {
+        self.mods.as_ref().is_some_and(|code| code.live.is_some())
+    }
+    /// Whether it has run, and since then without a break.
+    pub(crate) fn mods_run(&self) -> bool {
+        self.mods.as_ref().is_some_and(|code| code.since.is_some())
+    }
+
     /// A clock drives the game now, and somebody plays it. In a build for its authors nothing is switched off for its
     /// time, so that a tick can be computed again.
     pub(crate) fn mods_watch(&mut self) {
-        if let Some((_, live)) = self.mods.as_mut().and_then(|code| code.live.as_mut()).filter(|_| !FOR_AUTHORS) {
+        if let Some((_, live)) =
+            self.mods.as_mut().and_then(|code| code.live.as_mut()).filter(|_| !FOR_AUTHORS || cfg!(test))
+        {
             live.watch();
         }
     }
@@ -886,6 +1097,11 @@ impl<G: ?Sized> State<G> {
     #[cfg(all(test, not(feature = "packaged")))]
     pub(super) fn mods_live(&mut self) -> &mut dyn Live {
         &mut *self.mods.as_mut().unwrap().live.as_mut().unwrap().1
+    }
+    /// As if the first mod had taken so long in the last tick.
+    #[cfg(all(test, not(feature = "packaged"), feature = "p2p"))]
+    pub(crate) fn mods_took(&mut self, time: Duration) {
+        self.mods_live().took(0, time);
     }
 
     /// Where the work of the next tick will be.
@@ -921,7 +1137,9 @@ impl<G: ?Sized> State<G> {
     /// The start of a recording with what the mods keep.
     pub(crate) fn mods_start(&self, start: Vec<u8>) -> Vec<u8> {
         match &self.mods {
-            Some(code) if !code.memory.keeps.is_empty() => record::start(&start, &code.memory.keeps),
+            Some(code) if !(code.memory.keeps.is_empty() && code.memory.bodies.is_empty()) => {
+                record::start(&start, &code.memory)
+            }
             _ => start,
         }
     }
@@ -929,6 +1147,11 @@ impl<G: ?Sized> State<G> {
     pub(crate) fn mods_keeps(&self) -> Option<Value> {
         let keeps = &self.mods.as_ref()?.memory.keeps;
         (!keeps.is_empty()).then(|| record::keeps(keeps))
+    }
+    /// The bodies that they have in play. `None` without any.
+    pub(crate) fn mods_bodies(&self) -> Option<Value> {
+        let bodies = &self.mods.as_ref()?.memory.bodies;
+        (!bodies.is_empty()).then(|| bodies.to_value())
     }
     pub(crate) fn mods_check_end(&self, until: Tick) -> Result<()> {
         self.mods.as_ref().map_or(Ok(()), |code| code.memory.check_end(until))
@@ -940,6 +1163,10 @@ impl<G: ?Sized> State<G> {
     /// Whether a command of a mod was in the last tick. Then nobody knows who has asked for something.
     pub(crate) fn mods_sent(&self) -> bool {
         self.mods.as_ref().is_some_and(|code| code.sent)
+    }
+    /// Whether mods run here, or have run in the recording that is played.
+    pub(crate) fn has_mods(&self) -> bool {
+        self.mods.is_some()
     }
     pub(crate) fn mods_unanswered(&self) -> u64 {
         self.mods.as_ref().map_or(0, |code| code.unanswered)

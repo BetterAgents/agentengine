@@ -189,7 +189,12 @@ pub struct Map {
     prepared: BTreeMap<Cell, Product>,
     /// Derived from the final batches. A step need only inspect the schedule for its own tick.
     deadlines: BTreeMap<Cell, [Option<Tick>; 2]>,
+    /// What went wrong and did not stop the map, outside the save and the state hash.
+    warnings: Vec<Fault>,
 }
+
+/// So many warnings wait for somebody who takes them.
+const WARNINGS: usize = 64;
 
 /// Offer the components of maps for tools that describe them. A map does this automatically.
 pub fn types(types: &mut Types) {
@@ -244,7 +249,17 @@ impl Map {
             worker: None,
             prepared: BTreeMap::new(),
             deadlines: BTreeMap::new(),
+            warnings: Vec::new(),
         }
+    }
+    fn warn(&mut self, warning: Fault) {
+        if self.warnings.len() < WARNINGS {
+            self.warnings.push(warning);
+        }
+    }
+    /// What went wrong since the last call and did not stop the map. Sessions of a game put it in their log.
+    pub fn take_warnings(&mut self) -> Vec<Fault> {
+        std::mem::take(&mut self.warnings)
     }
     pub fn name(&self) -> &str {
         &self.index.name

@@ -632,6 +632,12 @@ impl Stage {
                 self.faults.push(fault.fix("look for a division by zero in `step`"));
                 continue;
             }
+            // Whoever makes the game has to know, and a player sees one thing inside out.
+            if cfg!(debug_assertions) && place.basis.determinant() < 0. {
+                let cause =
+                    format!("the scale of `{}` mirrors it, so its mesh is drawn inside out", world.label(entity));
+                self.faults.push(Fault::new(cause).fix("give it a scale above 0, and mirror the vertices of the mesh"));
+            }
             if !known {
                 self.fixtures = None;
                 let (material, look) = (world.get::<Material>(entity), world.get::<Look>(entity));

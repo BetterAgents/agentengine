@@ -83,7 +83,7 @@ pub struct Field {
 }
 
 /// How many cells a side gets.
-pub(crate) fn cells(size: f32, cell: f32) -> u32 {
+pub fn cells(size: f32, cell: f32) -> u32 {
     let wanted = (f64::from(size) / f64::from(cell.max(0.01)) / f64::from(PIECE)).ceil();
     (wanted.clamp(1., f64::from(MOST / PIECE)) as u32) * PIECE
 }

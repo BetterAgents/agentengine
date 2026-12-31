@@ -176,7 +176,7 @@ impl Grid {
 
     /// Count on from another grid whose place this one takes, so that walkers notice the change.
     pub fn after(mut self, other: &Grid) -> Self {
-        self.version += other.version + 1;
+        self.version = self.version.wrapping_add(other.version).wrapping_add(1);
         self
     }
     /// How wide a cell is.
@@ -272,7 +272,7 @@ impl Grid {
         }
         let index = self.index(cell);
         let old = std::mem::replace(&mut self.cells[index], cost);
-        self.version += 1;
+        self.version = self.version.wrapping_add(1);
         self.rough = self.rough + usize::from(cost > 1) - usize::from(old > 1);
         if (old == 0) != (cost == 0) {
             self.solid.set(cell.x, cell.y, cost == 0);
@@ -298,7 +298,7 @@ impl Grid {
         } else {
             changes.iter().for_each(|index| self.cells[*index] = costs[*index].min(MAX_COST));
             self.rough = self.cells.iter().filter(|cost| **cost > 1).count();
-            self.version += 1;
+            self.version = self.version.wrapping_add(1);
             self.refresh();
         }
         !changes.is_empty()

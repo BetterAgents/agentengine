@@ -66,6 +66,8 @@ const ALL: Mods = Mods {
     sends: &["Say"],
     does: &["write:world/*/lamp/**", "write:score", "spawn:*", "remove:lamp-*", "play", "tell"],
     answers: &[("damage", f32::describe), ("price-*", u32::describe)],
+    bodies: 128,
+    crowd_limit: 24,
 };
 
 fn house() -> (TempDir, Session<House>) {
@@ -99,6 +101,10 @@ fn a_right_lies_within_one_of_the_game() {
         ("**", "**"),
         ("lamp-*", "lamp-*"),
         ("*a*", "b*a"),
+        ("spawn:**", "spawn:village/*"),
+        ("spawn:**", "spawn:**"),
+        ("spawn:village/**", "spawn:village/house"),
+        ("write:**", "write:world/*/lamp/**"),
     ];
     for (outer, inner) in within {
         assert!(covers(outer, inner), "{inner} is in {outer}");
@@ -112,6 +118,10 @@ fn a_right_lies_within_one_of_the_game() {
         ("lamp-*", "lamp*"),
         ("a*", "*"),
         ("score", "scor"),
+        ("spawn:*", "spawn:village/*"),
+        ("spawn:*", "spawn:**"),
+        ("spawn:village/**", "spawn:town/house"),
+        ("spawn:**", "remove:lamp"),
     ];
     for (outer, inner) in beyond {
         assert!(!covers(outer, inner), "{inner} is not in {outer}");
@@ -195,7 +205,7 @@ fn each_request_is_checked_against_the_rights() {
         Act::Send(json!({"say": "a"})),
     ];
     for act in fine {
-        assert_eq!(own.allow(&act, world, true), Ok(()), "{act:?}");
+        assert_eq!(own.allow(&act, world), Ok(()), "{act:?}");
     }
     let refused = [
         write("score"),
@@ -218,14 +228,14 @@ fn each_request_is_checked_against_the_rights() {
         Act::Send(json!(null)),
     ];
     for act in refused {
-        assert!(own.allow(&act, world, true).is_err(), "{act:?}");
+        assert!(own.allow(&act, world).is_err(), "{act:?}");
     }
     let nothing = rights(&session, [&[], &[], &[], &[]]).unwrap();
-    assert!(nothing.allow(&Act::Tell("a".into()), None, true).is_err() && !nothing.may_answer(""));
+    assert!(nothing.allow(&Act::Tell("a".into()), None).is_err() && !nothing.may_answer(""));
     // A right for everything below still names a component.
     let own = Rights { does: vec!["write:**".into()], ..own };
-    assert!(own.allow(&write("world/hall"), world, true).is_err() && own.allow(&write("world"), world, true).is_err());
-    assert_eq!(own.allow(&write("world/hall/lamp"), world, true), Ok(()));
+    assert!(own.allow(&write("world/hall"), world).is_err() && own.allow(&write("world"), world).is_err());
+    assert_eq!(own.allow(&write("world/hall/lamp"), world), Ok(()));
 }
 
 #[test]
@@ -238,7 +248,7 @@ fn the_check_at_the_start_and_each_tick_know_the_same_world() {
     assert_eq!((place.site(), place.keys().is_some()), (&world_at(&session.state.game), true));
     let own = Rights { does: vec!["write:**".into()], ..Rights::default() };
     let write = |path: &str| Act::Write { path: path.into(), value: json!(null) };
-    assert!(own.allow(&write("world/hall"), place.keys(), true).is_err());
+    assert!(own.allow(&write("world/hall"), place.keys()).is_err());
 }
 
 #[test]
@@ -246,7 +256,7 @@ fn what_hangs_on_another_thing_has_to_be_named() {
     let act = Act::Write { path: "world/hall/parent".into(), value: json!("gate") };
     for right in ["write:world/*/*", "write:world/**", "write:**", "write:world/*/par*", "write:world/*/parent"] {
         let own = Rights { does: vec![right.into()], ..Rights::default() };
-        let may = own.allow(&act, Some(&["world".to_owned()]), true).is_ok();
+        let may = own.allow(&act, Some(&["world".to_owned()])).is_ok();
         assert_eq!(may, right.ends_with("/parent"), "{right}");
     }
 }

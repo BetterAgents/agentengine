@@ -54,7 +54,7 @@ pub(crate) fn find_links(component: &AnyComponent, later: &Later) -> Vec<Link> {
 
 fn can_set(component: &AnyComponent, path: &[String], value: &Value) -> bool {
     let steps: Vec<&str> = path.iter().map(String::as_str).collect();
-    let mut reader = Reader::strict();
+    let mut reader = Reader::strict().only_tell();
     component.clone().item_mut().set_at(&steps, value, &mut reader);
     reader.problems().is_empty()
 }
@@ -83,7 +83,7 @@ fn search(value: &Value, path: &mut Vec<String>, later: &Later, found: &mut Vec<
 }
 
 /// Every text that looks like an entity, also as a key.
-pub(crate) fn for_each_entity(value: &Value, visit: &mut dyn FnMut(Entity)) {
+pub fn for_each_entity(value: &Value, visit: &mut dyn FnMut(Entity)) {
     match value {
         Value::String(text) => Entity::parse(text).into_iter().for_each(visit),
         Value::Object(map) => {

@@ -1,7 +1,10 @@
 //! How long the physics takes. Run it in release:
 //! `cargo run --release -p agentengine-physics --example physics_times`
-//! Repeat with `--features threads` and compare the hashes as well as the times.
-use agentengine_core::{Vec2, Vec3};
+//! Repeat with `--no-default-features --features space`, which leaves out the threads, and compare the hashes as well as
+//! the times. Several threads share the large steps, and `RAYON_NUM_THREADS=1` in the environment takes one.
+//! With `-- crowd 500` it only puts so many boxes in one place, with a `crowd_limit` of 24, and with `-- crowd 100 0` with
+//! that one in place of 24. All else has the default, which is no limit.
+use agentengine_core::{Vec2, Vec3, jobs};
 use agentengine_physics::{Body, Character, Collider, Filter, Physics, Shape};
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_world::{Transform, World};
@@ -87,7 +90,47 @@ fn sync_time(count: usize) {
     println!("  100 colliders among {count:5} entities: sync {:7.3} ms", times[50]);
 }
 
+/// So many boxes in one place, all put back there before each step.
+fn crowd(count: usize, limit: u32) {
+    // All touch all others then. With 2,000 one step took over a minute and 10 GB.
+    if limit == 0 && count > 500 {
+        println!("  {count} boxes in one place without a limit take gigabytes: use 500 at most, or a limit above 0");
+        return;
+    }
+    let mut scene = Scene::on_a_floor();
+    scene.physics.crowd_limit = limit;
+    let place = Transform::at(Vec3::new(0., 5., 0.));
+    let all: Vec<_> = (0..count).map(|_| scene.world.spawn_unnamed()).collect();
+    let mut times: Vec<f64> = (0..60)
+        .map(|step| {
+            for &one in &all {
+                scene.world.insert(one, place);
+                if step == 0 {
+                    scene.world.with(one, Body::dynamic()).with(one, Collider::cuboid(Vec3::ONE));
+                }
+            }
+            once(|| scene.physics.step(&mut scene.world)).0
+        })
+        .collect();
+    times.sort_by(f64::total_cmp);
+    let (middle, most, crowded) = (times[30], times[59], scene.physics.crowded());
+    println!(
+        "  {count:4} boxes in one place, limit {limit:2}: {middle:7.2} ms, at most {most:7.2} ms ({crowded} crowded)"
+    );
+}
+
 fn main() {
+    let words: Vec<_> = std::env::args().skip(1).collect();
+    if let [what, numbers @ ..] = &words[..]
+        && what == "crowd"
+    {
+        let number = |at: usize, usual| numbers.get(at).map_or(usual, |word| word.parse().expect("a whole number"));
+        return crowd(number(0, 500) as usize, number(1, 24));
+    }
+    jobs::choosing(std::rc::Rc::new(true), times);
+}
+
+fn times() {
     for (side, layers) in [(10, 10), (25, 8)] {
         let mut scene = Scene::on_hills();
         scene.boxes(side, layers, &Body { can_sleep: false, ..Body::dynamic() });
@@ -141,6 +184,9 @@ fn main() {
             crowd.world.despawn(hero);
         }
         println!("      the same without them: {}", crowd.time(120));
+    }
+    for (count, limit) in [(100, 0), (100, 24), (500, 24)] {
+        crowd(count, limit);
     }
     for count in [100, 10_000, 50_000] {
         sync_time(count);

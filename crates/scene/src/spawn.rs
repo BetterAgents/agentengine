@@ -8,6 +8,7 @@ use agentengine_core::{Fault, Result, Vec2, Vec3};
 use agentengine_reflect::{Component, Cost, Reader, Reflect, Value, weigh};
 use agentengine_world::{Entity, Transform, Transform2, Types, World};
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 
 /// Where an entity comes from. `load` and `spawn` give it to everything they make. With it a
 /// changed file finds its entities again, also in a world that was saved.
@@ -121,6 +122,27 @@ impl Scenes {
             }
         }
         Some(template.pieces.len())
+    }
+
+    /// The names of the entities that the world has to have before [`spawn`](Self::spawn) can make this prefab.
+    pub fn outside(&self, types: &Types, prefab: &str) -> Result<BTreeSet<String>> {
+        let template = self.template(types, &Kind::Prefab.path(prefab))?;
+        let mut names = BTreeSet::new();
+        for piece in &template.pieces {
+            let linked = piece.links.iter().flat_map(|link| &link.targets).map(|(_, target)| target);
+            for target in linked.chain(piece.parent.as_ref().map(|(_, target)| target)) {
+                if let Target::Outside(name) = target {
+                    names.insert(name.clone());
+                }
+            }
+        }
+        Ok(names)
+    }
+
+    /// Whether a layer has written something of this prefab, or of what it uses.
+    pub fn is_of_layers(&self, types: &Types, prefab: &str) -> bool {
+        let own = self.own_template(types, &Kind::Prefab.path(prefab), false);
+        self.stock(types).is_some() && !own.is_some_and(|own| self.is_unchanged(&own))
     }
 
     /// Add one prefab to a world. With an empty name it has none, which is best for bullets and
@@ -242,7 +264,7 @@ pub(crate) fn connect(
     for link in &piece.links {
         let value = linked(world, link, &link.value, of);
         let path: Vec<&str> = link.path.iter().map(String::as_str).collect();
-        let mut reader = Reader::strict();
+        let mut reader = Reader::strict().only_tell();
         world.set_component(entity, link.component, &path, &value, &mut reader);
         reader.finish()?;
     }

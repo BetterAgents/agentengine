@@ -516,6 +516,7 @@ mod tests {
 
     #[test]
     fn a_loaded_rich_shader_can_weather_a_mesh_in_play() -> Result<()> {
+        agentengine_testkit::at_night!();
         use crate::{places::Places, stage::Stage};
         use agentengine_gpu::{Gpu, Graph};
 
@@ -618,6 +619,7 @@ mod tests {
 
     #[test]
     fn a_surface_has_what_its_material_asks_for() {
+        agentengine_testkit::at_night!();
         let root = folder();
         let floor = Mesh::plane(4., 4.);
         let picture = |file: &str| Some(file.to_owned());

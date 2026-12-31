@@ -17,12 +17,15 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
 - `predict::Prediction` retains at most 128 inputs and replays at most 32 steps. Feed it only complete,
   canonical owner checkpoints. `Timing` adjusts the lead from the host's first arrival for each target.
 - The `world` feature adds fixed-width `Wire` formats for `Transform` and `Transform2`.
+- A `Quat` of another length goes out with a length of one, and as no turn if it has no direction. A receiver
+  refuses every other one.
 
 - Only the `p2p` feature has a clock or sockets. `peer::Node` runs one worker per room. A connection
   gives the game a bounded control stream, separate one-way baseline stream and lossy datagrams.
   Each game receive queue holds the last 64 datagrams in arrival order. Overflow evicts the oldest
   and increments `RouteStats::dropped`, without touching the reliable streams.
-  QUIC takes 32 KiB of a stream before the guest reads it. `RouteStats::queued` counts what waits behind that.
+  QUIC takes 32 to 256 KiB before the guest reads it, as much as the link carries in two round trips.
+  `RouteStats::queued` counts what waits behind that. Baselines share it, so they go before any control.
   A full queue ends the pipe at once. After admission a stream may be slow, but if a frame stands
   still for 10 seconds, that ends the pipe too.
   Register a private interface or a configured HTTPS relay. An invitation is single-use and expires

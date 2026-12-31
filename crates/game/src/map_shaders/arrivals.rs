@@ -7,7 +7,7 @@ use crate::view::Sight;
 use crate::{Hidden, Smoothing};
 use agentengine_core::{Result, Vec3};
 use agentengine_scene::Cell;
-use agentengine_testkit::software_world;
+use agentengine_testkit::{at_night, software_world};
 use std::io::Write;
 use std::path::Path;
 
@@ -149,8 +149,10 @@ fn does_all<T>(software: &Option<T>) -> bool {
     software.is_none() || std::env::var("AGENTENGINE_ARRIVALS").as_deref() == Ok("all")
 }
 
-/// Let the cell come and go with nothing compiled. On a software card `a_room_with_air` alone does all of [`compare`].
+/// Let the cell come and go with nothing compiled. On a software card `a_room_with_air` alone does all of [`compare`], and
+/// the others run at night.
 fn travel(name: &str, root: &Path) -> Result<()> {
+    at_night!();
     let software = software_world();
     let all = does_all(&software);
     if !all {
@@ -258,7 +260,7 @@ fn a_flat_sprite() -> Result<()> {
 #[test]
 fn a_wall_that_blocks_light() -> Result<()> {
     let probes = format!("[entities.hall]\nat = [8, 1.3, 6]\n{PROBES}");
-    travel("blocker", files(&probes, "mesh = 'box'\nblocks_light = {}\nmovable = {}").path())
+    travel("blocker", files(&probes, "mesh = 'box'\nblocks_light = { size = [1, 1, 1] }\nmovable = {}").path())
 }
 
 #[test]
@@ -275,6 +277,7 @@ fn clouds_in_water() -> Result<()> {
 
 #[test]
 fn a_prefab_of_the_program() -> Result<()> {
+    at_night!();
     let software = software_world();
     let all = does_all(&software);
     if !all {
@@ -295,6 +298,7 @@ fn a_prefab_of_the_program() -> Result<()> {
 
 #[test]
 fn a_far_view_first() -> Result<()> {
+    at_night!();
     let _alone = software_world();
     let root = files(DAY, "air = { size = [5, 3, 4], density = 0.4, shadow = 1 }\nemitter.effect = 'puff'");
     write(root.path(), "effects/puff.toml", PUFF);
@@ -310,6 +314,7 @@ fn a_far_view_first() -> Result<()> {
 
 #[test]
 fn a_hidden_room() -> Result<()> {
+    at_night!();
     let software = software_world();
     let all = does_all(&software);
     if !all {
@@ -387,7 +392,7 @@ const SKIES: [&str; 2] =
 fn coming(host: &Host<Field>, sky: &str) -> Result<[bool; 2]> {
     let style = (sky == SKIES[1]).then_some(crate::Style::Naturalistic);
     let sky = crate::Sky { style, ..Default::default() };
-    let coming = super::Reach::of(host.session.base(), &host.session.state.game.map)?.coming(&sky.styled());
+    let coming = super::Reach::of(host.session.base(), &host.session.state.game.map, None)?.coming(&sky.styled());
     Ok([coming.rooms, coming.grids])
 }
 
@@ -396,6 +401,7 @@ fn coming(host: &Host<Field>, sky: &str) -> Result<[bool; 2]> {
 /// needs half a minute and gigabytes for the whole garden, draws a part of it once with what is away.
 #[test]
 fn what_may_come_changes_no_picture() -> Result<()> {
+    at_night!();
     let software = software_world();
     let all = does_all(&software);
     if !all {
@@ -433,6 +439,7 @@ fn what_may_come_changes_no_picture() -> Result<()> {
 
 /// Ordinary maps for comparison, and one with all of it.
 fn load(name: &str, base: &str, cell: &str) -> Result<()> {
+    at_night!();
     let software = software_world();
     let all = does_all(&software);
     if !all {
@@ -524,6 +531,7 @@ fn an_edit_of_what_is_still_away() -> Result<()> {
 
 #[test]
 fn what_no_file_tells_says_where_to_write_it() -> Result<()> {
+    at_night!();
     let _alone = software_world();
     let root = files("", "");
     let mut host = open(root.path())?;
@@ -541,6 +549,7 @@ fn what_no_file_tells_says_where_to_write_it() -> Result<()> {
 
 #[test]
 fn shaders_are_read_again_while_a_map_streams() -> Result<()> {
+    at_night!();
     let _alone = software_world();
     let root = files("", "mesh.ball.radius = 0.4");
     let mut host = open(root.path())?;
@@ -575,6 +584,7 @@ fn a_surface_function() -> Result<()> {
 
 #[test]
 fn a_surface_function_that_code_gives_and_an_edit_brings() -> Result<()> {
+    at_night!();
     let _alone = software_world();
     let root = files("", "mesh.ball.radius = 0.4");
     shader(root.path(), "green", GREEN);

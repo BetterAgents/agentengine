@@ -214,8 +214,10 @@ impl Grid {
         best.2
     }
 
-    /// Every blocked cell near a point, with its nearest point and how far that is.
+    /// Every blocked cell near a point, with its nearest point and how far that is. Nobody is so wide or so fast that it
+    /// looks farther than 128 cells.
     pub(crate) fn walls(&self, point: Vec2, within: f32, visit: &mut dyn FnMut(Vec2, f32)) {
+        let within = within.min(128.);
         let low = (point - Vec2::splat(within)).floor();
         let high = (point + Vec2::splat(within)).floor();
         for y in low.y as i32..=high.y as i32 {

@@ -1,6 +1,9 @@
 //! A private, atomic baseline. Only a fully built replica can acknowledge a revision.
-use super::{Client, HOST, Multiplayer, Outgoing, PeerId, Plan, Session, Wire, malformed};
-use crate::{Settings, Start, base::Base, files::Files};
+use super::{
+    Client, HOST, Multiplayer, Outgoing, PeerId, Plan, Session, Wire, identity, malformed,
+    same_mods::{self, Shared},
+};
+use crate::{Start, files::Files};
 use agentengine_core::{Result, Tick};
 use agentengine_net::{DATAGRAM, SNAPSHOT, stream::FRAME, take};
 
@@ -21,7 +24,14 @@ fn part<'a>(bytes: &mut &'a [u8], max: usize) -> Result<&'a [u8]> {
     take(bytes, n)
 }
 
-pub(super) fn encode(id: PeerId, serial: u32, seed: u64, tick: Tick, view: Outgoing) -> Result<Vec<u8>> {
+pub(super) fn encode(
+    id: PeerId,
+    serial: u32,
+    seed: u64,
+    tick: Tick,
+    mods: &[Shared],
+    view: Outgoing,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     id.write(&mut out)?;
     serial.write(&mut out)?;
@@ -30,8 +40,12 @@ pub(super) fn encode(id: PeerId, serial: u32, seed: u64, tick: Tick, view: Outgo
     if view.reliable.len() > 1 || !(1..=2).contains(&view.datagrams.len()) {
         return Err(malformed());
     }
-    // Bit zero is the original changes flag. Rooms without a map keep the same bytes.
-    (u8::from(!view.reliable.is_empty()) | (u8::from(view.map.is_some()) << 1)).write(&mut out)?;
+    // Bit zero is the original changes flag. Rooms without a map or mods keep the same bytes.
+    let flags = u8::from(!view.reliable.is_empty()) | (u8::from(view.map.is_some()) << 1);
+    (flags | (u8::from(!mods.is_empty()) << 2)).write(&mut out)?;
+    if !mods.is_empty() {
+        same_mods::write(mods, &mut out)?;
+    }
     if let Some(hash) = view.map {
         hash.write(&mut out)?;
     }
@@ -45,7 +59,7 @@ pub(super) fn encode(id: PeerId, serial: u32, seed: u64, tick: Tick, view: Outgo
 pub(super) fn open<G: Multiplayer>(
     mut bytes: &[u8],
     plan: &Plan<G>,
-    base: &Base,
+    own: &identity::Own,
     scene: Option<&str>,
 ) -> Result<(u32, Client<G>, Session<G>)> {
     let id = PeerId::read(&mut bytes)?;
@@ -56,9 +70,13 @@ pub(super) fn open<G: Multiplayer>(
         return Err(malformed());
     }
     let flags = u8::read(&mut bytes)?;
-    if flags > 3 {
+    if flags > 7 {
         return Err(malformed());
     }
+    let mods = if flags & 4 != 0 { same_mods::read(&mut bytes)? } else { Vec::new() };
+    let (base, outside) = own.pick(&mods)?;
+    #[cfg(feature = "mods")]
+    let _tables = base.tables();
     let map = (flags & 2 != 0).then(|| u64::read(&mut bytes)).transpose()?;
     let changes = if flags & 1 != 0 {
         let ops = part(&mut bytes, FRAME)?;
@@ -93,7 +111,7 @@ pub(super) fn open<G: Multiplayer>(
         return Err(fault);
     }
     plan.check_replica(&mut game)?;
-    let mut session = Session::around(game, base.clone(), Settings::of::<G>())?;
+    let mut session = Session::around(game, base.clone(), identity::settings::<G>(base))?;
     session.root = base.folder.clone();
     session.files = Files::none();
     session.seed = seed;
@@ -114,5 +132,6 @@ pub(super) fn open<G: Multiplayer>(
         return Err(malformed());
     }
     client.finish(&mut session, plan, tick, 0)?;
+    identity::tell(&mut session, outside);
     Ok((serial, client, session))
 }

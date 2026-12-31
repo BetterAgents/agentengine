@@ -8,10 +8,20 @@ mod space;
 
 #[cfg(feature = "physics-flat")]
 pub use flat::fit2;
+#[cfg(all(feature = "physics-flat", feature = "mods"))]
+pub(crate) use flat::is_convex;
+#[cfg(all(feature = "physics", feature = "mods"))]
+pub(crate) use space::shape_of;
 #[cfg(feature = "physics")]
-pub use space::{fit, give_models, hold, step, tell, triangles, turn};
+pub use space::{carriers, fit, give_models, hold, step, tell, triangles, turn, walks, wish, wishes};
 #[cfg(feature = "physics")]
 use {agentengine_core::Vec3, agentengine_world::Entity};
+
+/// Whether its limbs decide where it is, or the clip with which it gets up. Then nobody else moves or turns it.
+#[cfg(feature = "physics")]
+pub(crate) fn is_down(world: &agentengine_world::World, entity: Entity) -> bool {
+    doll::controls(world, entity) || doll::rises(world, entity)
+}
 
 /// The entity stops others where it can be seen: its collider gets the shape of its [`Mesh`](crate::Mesh), or in a flat
 /// world that of its [`Shape2`](crate::sprite::Shape2). `solid = {}` in a scene file. With a `body` too it falls and

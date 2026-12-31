@@ -13,11 +13,11 @@ agentengine_net::message! {
     pub(super) struct Seen { score: u32 }
 }
 #[derive(Clone, Default, Reflect)]
-struct Coded {
-    score: u32,
+pub(super) struct Coded {
+    pub score: u32,
 }
 #[derive(Clone, Reflect)]
-enum Command {
+pub(super) enum Command {
     Pushed(PeerId),
 }
 impl Game for Coded {
@@ -37,6 +37,9 @@ impl Game for Coded {
         Ok(Self::default())
     }
     fn step(&mut self, step: &mut Step<Command>) {
+        for Command::Pushed(_) in step.commands {
+            step.allow_mod_code("loud", &"0".repeat(64));
+        }
         // Whoever asks gets what stands here if no mod runs.
         if step.ask("price", 1_u32) != 1 {
             self.score += 1000;
@@ -74,7 +77,7 @@ impl Multiplayer for Coded {
 }
 
 /// In each tick it writes 7 into the score and tells it, and it answers each question with 7.
-fn code() -> Vec<u8> {
+pub(super) fn code() -> Vec<u8> {
     let acts = encode(&json!([[["write", "score", 7], ["tell", "the code runs"]], null])).unwrap();
     let answer = encode(&json!(7)).unwrap();
     let bytes = |all: &[u8]| all.iter().map(|byte| format!("\\{byte:02x}")).collect::<String>();
@@ -97,45 +100,68 @@ fn code() -> Vec<u8> {
     wat::parse_str(&text).unwrap()
 }
 
+pub(super) const MANIFEST: &str = "name = 'loud'\nversion = '1.0.0'\ngame = 'coded'\n[code]\nfile = 'mod.wasm'\nreads = ['score']\n\
+    does = ['write:score', 'tell']\nanswers = ['price']";
+
 #[test]
 fn no_code_of_a_mod_runs_in_a_room_and_both_players_are_told() -> Result {
-    let dir = tempfile::tempdir()?;
-    let folder = dir.path().join("mods/loud");
-    std::fs::create_dir_all(&folder)?;
-    let manifest = "name = 'loud'\nversion = '1.0.0'\ngame = 'coded'\n[code]\nfile = 'mod.wasm'\nreads = ['score']\n\
-        does = ['write:score', 'tell']\nanswers = ['price']";
-    std::fs::write(folder.join("mod.toml"), manifest)?;
-    std::fs::write(folder.join("mod.wasm"), code())?;
-    let choices = Selection { active: vec![Choice::with_code("loud")] };
-    // First the proof that it runs where it may.
-    let mut menu = crate::Play::<Coded>::with_mods(dir.path(), 1, None, &choices)?;
-    menu.step(5);
-    assert!(menu.host.session.state.mods.is_some());
-    assert_eq!(menu.game().score % 1000, 7, "{:?}", menu.log());
-    assert!(menu.game().score >= 1000, "it answers: {}", menu.game().score);
-    assert!(menu.log().join("\n").contains("the code runs"), "{:?}", menu.log());
+    for has_files in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let folder = dir.path().join("mods/loud");
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("mod.toml"), MANIFEST)?;
+        std::fs::write(folder.join("mod.wasm"), code())?;
+        if has_files {
+            std::fs::write(folder.join("words.txt"), "loud")?;
+        }
+        let menu =
+            |choice: Choice| crate::Play::<Coded>::with_mods(dir.path(), 1, None, &Selection { active: vec![choice] });
+        // First the proof that it runs where it may.
+        let mut solo = menu(Choice::with_code("loud"))?;
+        solo.step(5);
+        assert_eq!(solo.game().score % 1000, 7, "{:?}", solo.log());
+        assert!(solo.game().score >= 1000, "it answers: {}", solo.game().score);
+        assert!(solo.log().join("\n").contains("the code runs"), "{:?}", solo.log());
 
-    let mut room = Room::<Coded>::host_in(dir.path(), 7, None, Route::local(), true)?;
-    // The page of the guest has its mods running as well.
-    let mut other = crate::Play::<Coded>::with_mods(dir.path(), 2, None, &choices)?;
-    other.step(5);
-    let mut guest = crate::net::tests::live::pair(&mut room, dir.path())?;
-    for _ in 0..80 {
-        guest.step()?;
-        room.step()?;
-        menu.step(1);
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        let mut room = Room::<Coded>::host_in(dir.path(), 7, None, Route::local(), true)?;
+        // The page of the guest has its mods running as well.
+        let mut other = menu(Choice::with_code("loud"))?;
+        other.step(5);
+        let mut guest = crate::net::tests::live::pair(&mut room, dir.path())?;
+        for _ in 0..80 {
+            guest.step()?;
+            room.step()?;
+            solo.step(1);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(room.tick() > Tick(80), "{:?}", room.tick());
+        // Without files the mod is nothing that a guest needs.
+        let outside = if has_files { "no code of mods runs in a room" } else { "stay outside" };
+        for (who, one, words) in [("host", &room, "no code of mods runs in a room"), ("guest", &guest, outside)] {
+            let session = &one.host.session;
+            assert!(session.state.mods.is_none(), "{who}");
+            assert_eq!(one.game().score, 0, "{who}");
+            let texts = session.base().layers.as_ref().and_then(|layers| layers.text("words.txt").cloned());
+            assert_eq!(texts.as_deref(), has_files.then_some("loud"), "{who}");
+            let log = session.log(Tick(0)).iter().map(|(_, line)| line.to_string()).collect::<Vec<_>>().join("\n");
+            assert!(!log.contains("the code runs") && log.contains(words), "{who}: {log}");
+            let notice = session.notice().unwrap_or_default();
+            assert!(notice.contains(words), "{who}: {notice}");
+            assert_eq!(notice.contains("runs without mods"), words == "stay outside", "{who}: {notice}");
+        }
+        // Each input of the guest asks for a yes to code, and the host has not got it.
+        let log = room.host.session.log(Tick(0)).iter().map(|(_, line)| line.to_string()).collect::<String>();
+        assert!(log.contains("an open room keeps its mods"), "{log}");
+
+        // Whoever has only the files on joins too, and has nothing to be told.
+        if has_files {
+            let _files = menu(Choice::files("loud"))?;
+            let guest = crate::net::tests::live::pair(&mut room, dir.path())?;
+            assert_eq!(
+                (guest.host.session.base().mod_names(), guest.host.session.notice()),
+                (vec!["loud".into()], None)
+            );
+        }
     }
-    for (who, one) in [("host", &room), ("guest", &guest)] {
-        let session = &one.host.session;
-        assert!(session.state.mods.is_none(), "{who}");
-        assert!(session.base().layers.is_none(), "{who}");
-        assert_eq!(one.game().score, 0, "{who}");
-        let log = session.log(Tick(0)).iter().map(|(_, line)| line.to_string()).collect::<Vec<_>>().join("\n");
-        assert!(!log.contains("the code runs"), "{who}: {log}");
-        assert!(log.contains("plain game"), "{who}: {log}");
-        assert!(session.notice().is_some_and(|text| text.contains("plain game")), "{who}");
-    }
-    assert!(room.tick() > Tick(80), "{:?}", room.tick());
     Ok(())
 }

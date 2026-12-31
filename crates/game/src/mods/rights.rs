@@ -4,6 +4,7 @@
 //! the right is for what stands before it and for everything below that.
 use super::manifest::Code;
 use super::share::weight;
+use super::table::{Known, Wish, no_mod, unnamed};
 use crate::Mods;
 use crate::any::AnyGame;
 use crate::base::Base;
@@ -23,7 +24,9 @@ const LONGEST: usize = 512;
 /// So many keys of a right at most. In a type that contains itself each two of them can take several times as long.
 const KEYS: usize = 16;
 /// Nobody looks for the closest one to a longer name while the game runs.
-const SHORT: usize = 64;
+const SHORT: usize = 128;
+/// Among `reads`: how many bodies the mod may still bring into play. It is no path of the state, and no game has to allow it.
+pub(super) const BODIES: &str = "#bodies";
 const VERBS: [&str; 5] = ["write", "spawn", "remove", "play", "tell"];
 
 /// What a mod asks for and the game allows, checked against the game as it is.
@@ -35,6 +38,8 @@ pub(super) struct Rights {
     answers: Vec<String>,
     /// The names of the commands of the game. None if they have no names.
     commands: Vec<&'static str>,
+    /// What the engine does because of the paths.
+    known: Known,
 }
 
 impl Rights {
@@ -53,10 +58,11 @@ impl Rights {
             does: asks.does.clone(),
             answers: asks.answers.clone(),
             commands: commands.clone(),
+            known: Known::of(base.kind),
         };
         let mut faults = Vec::new();
         let mut look = Look { base, state, shapes, world };
-        for path in &rights.reads {
+        for path in rights.reads.iter().filter(|path| *path != BODIES) {
             let whole = || Fault::new("nobody can read the whole state").fix("name the parts, such as `world/*/NAME`");
             let known = if path == "**" { Err(whole()) } else { look.path(path, false) };
             let right = known.and_then(|()| allow("read", path, allowed.reads.iter().copied()));
@@ -74,9 +80,12 @@ impl Rights {
             faults.extend(right.err().map(|fault| about("sends", fault)));
         }
         for right in &rights.does {
-            let known = look.act(right);
-            let named = allowed.does.iter().copied().filter(|own| names_parent(own, right, world));
-            let right = known.and_then(|()| allow("do", right, named));
+            let known = look.act(right).and_then(|()| rights.may_ask(right, world));
+            let named = allowed.does.iter().copied().filter(|own| rights.names(own, right, world));
+            let right = known.and_then(|()| allow("do", right, named.clone())).and_then(|()| {
+                let Some(path) = right.strip_prefix("write:") else { return Ok(()) };
+                rights.known.check_right(path, named.filter_map(|own| own.strip_prefix("write:")))
+            });
             faults.extend(right.err().map(|fault| about("does", fault)));
         }
         for name in &rights.answers {
@@ -125,12 +134,73 @@ impl Rights {
         }
     }
 
-    /// Whether it may do this. The game still says whether it can be done. `world` has the keys to that of the game.
-    /// `advise` looks for the name that was meant, which takes its time.
-    pub fn allow(&self, act: &Act, world: Option<&[String]>, advise: bool) -> Result<()> {
-        let near = |name: &str, own: &mut dyn Iterator<Item = &str>| {
-            if advise && name.len() <= SHORT { closest(name, own) } else { String::new() }
+    fn writes(&self) -> impl Iterator<Item = &str> + Clone {
+        self.does.iter().filter_map(|right| right.strip_prefix("write:"))
+    }
+
+    /// Whether this right is enough for a component that a right has to name.
+    fn names(&self, right: &str, path: &str, world: Option<&[String]>) -> bool {
+        // `**` can stand for a component too.
+        let one = component(path, world).filter(|one| self.known.is_named(one));
+        one.is_none_or(|one| component(right, world) == Some(one))
+    }
+
+    /// Whether any mod can have a right for just this.
+    fn may_ask(&self, right: &str, world: Option<&[String]>) -> Result<()> {
+        let Some(path) = right.strip_prefix("write:") else { return Ok(()) };
+        match component(path, world).and_then(|one| Some((one, self.known.is_refused(one)?))) {
+            Some((one, why)) => Err(no_mod(one, why)),
+            None => Ok(()),
+        }
+    }
+
+    /// What somebody asks who looks at what a write does. The path itself was allowed before.
+    pub fn grants(&self, wish: &Wish<'_>, world: Option<&[String]>) -> bool {
+        match wish {
+            Wish::Plays => self.does.iter().any(|right| right == "play"),
+            Wish::Names(path) => {
+                let keys: Vec<_> = path.split('/').collect();
+                self.writes().any(|own| fit(own, &keys, false) && self.names(own, path, world))
+            }
+            Wish::Reaches { label, moves } => {
+                let Some(world) = world else { return false };
+                let has_part = |own: &str| {
+                    let (keys, deep) = split(own);
+                    let mut wanted = world.iter().map(String::as_str).chain([*label]);
+                    (deep || keys.len() > world.len()) && keys.iter().zip(&mut wanted).all(|(own, key)| fits(own, key))
+                };
+                self.writes().any(has_part) || !moves && self.reads.iter().any(|own| has_part(own))
+            }
+        }
+    }
+
+    /// What to say if [`allow`](Self::allow) has refused this. A right helps nobody who has written a name that the game does
+    /// not have, so then it says which name was meant. That takes its time.
+    pub fn advise(&self, act: &Act, refused: Fault, game: &dyn AnyGame, base: &Base) -> Fault {
+        let right = match act {
+            Act::Write { path, .. } => format!("write:{}", path.trim_matches('/')),
+            Act::Spawn { prefab, .. } => format!("spawn:{prefab}"),
+            Act::Send(command) => {
+                let name = command_name(command);
+                if self.commands.is_empty() || name.len() > SHORT || exact(&self.commands, name).is_some() {
+                    return refused;
+                }
+                let fix = closest(name, self.commands.iter().copied());
+                return Fault::new(format!("there is no command `{name}`")).fix(fix);
+            }
+            _ => return refused,
         };
+        if right.len() > SHORT {
+            return refused;
+        }
+        let mut shapes = Shapes::default();
+        let state = (base.kind.shape)(&mut shapes);
+        let world = world_at(game);
+        Look { base, state, shapes, world: world.keys() }.act(&right).err().unwrap_or(refused)
+    }
+
+    /// Whether it may do this. The game still says whether it can be done. `world` has the keys to that of the game.
+    pub fn allow(&self, act: &Act, world: Option<&[String]>) -> Result<()> {
         let one = |verb: &str, name: &str| {
             if name.len() > LONGEST {
                 return Err(
@@ -139,13 +209,16 @@ impl Rights {
             }
             let own = self.does.iter().filter_map(|right| right.strip_prefix(verb)?.strip_prefix(':'));
             let keys: Vec<_> = name.split('/').collect();
-            let fits = |own: &str| fit(own, &keys, false) && (verb != "write" || names_parent(own, name, world));
-            if own.clone().any(fits) {
+            let mut own_fits = own.clone().filter(|own| fit(own, &keys, false)).peekable();
+            let is_there = own_fits.peek().is_some();
+            if verb != "write" && is_there || own_fits.any(|own| verb == "write" && self.names(own, name, world)) {
                 return Ok(());
             }
+            if is_there {
+                return Err(unnamed(name, component(name, world).unwrap_or_default()));
+            }
             let fault = Fault::new(format!("it may not {verb} `{name}`"));
-            Err(fault
-                .fix(or(near(name, &mut own.clone()), &format!("write `{verb}:{name}` into `does` of its mod.toml"))))
+            Err(fault.fix(format!("write `{verb}:{name}` into `does` of its mod.toml, if the game allows that")))
         };
         let word = |verb: &str, what: &str| {
             if self.does.iter().any(|right| right == verb) {
@@ -155,11 +228,7 @@ impl Rights {
         };
         match act {
             Act::Send(command) => {
-                let name = match command {
-                    Value::String(name) => name,
-                    Value::Object(one) if one.len() == 1 => one.keys().next().map_or("", String::as_str),
-                    _ => "",
-                };
+                let name = command_name(command);
                 if name.len() > LONGEST {
                     let fault = Fault::new(format!("the name of a command has at most {LONGEST} bytes"));
                     return Err(fault.fix("send one of the commands of the game"));
@@ -168,14 +237,18 @@ impl Rights {
                 if self.sends.iter().any(|own| fits(own, name)) {
                     return Ok(());
                 }
-                let mut known = self.sends.iter().map(String::as_str);
                 let fault = Fault::new(format!("it may not send the command `{name}`"));
-                Err(fault.fix(or(near(name, &mut known), "write its name into `sends` of the mod.toml")))
+                Err(fault.fix(format!("write `{name}` into `sends` of its mod.toml, if the game allows that")))
             }
             Act::Write { path, .. } => {
                 let path = path.trim_matches('/');
                 one("write", path)?;
-                is_part(path, world)
+                is_part(path, world)?;
+                if component(path, world).is_some() {
+                    return Ok(());
+                }
+                let keys: Vec<_> = path.split('/').collect();
+                self.known.check(&keys, self.writes().filter(|own| fit(own, &keys, false)))
             }
             Act::Spawn { prefab, .. } => one("spawn", prefab),
             Act::Remove { entity } => one("remove", entity),
@@ -193,6 +266,14 @@ impl Rights {
 
 fn or(text: String, other: &str) -> String {
     if text.is_empty() { other.to_owned() } else { text }
+}
+
+fn command_name(command: &Value) -> &str {
+    match command {
+        Value::String(name) => name,
+        Value::Object(one) if one.len() == 1 => one.keys().next().map_or("", String::as_str),
+        _ => "",
+    }
 }
 
 fn about(list: &str, fault: Fault) -> Fault {
@@ -233,7 +314,12 @@ fn split(right: &str) -> (Vec<&str>, bool) {
 }
 
 /// Whether everything that `inner` stands for is in `outer`. A `*` takes a `*` of the other like any character.
-fn covers(outer: &str, inner: &str) -> bool {
+pub(super) fn covers(outer: &str, inner: &str) -> bool {
+    // Of what is done only the part behind the verb has keys, so there `**` can be the only one.
+    let (outer, inner) = match (outer.split_once(':'), inner.split_once(':')) {
+        (Some((verb, outer)), Some((own, inner))) if verb == own && VERBS.contains(&verb) => (outer, inner),
+        _ => (outer, inner),
+    };
     let (inner, all) = split(inner);
     fit(outer, &inner, all)
 }
@@ -277,12 +363,12 @@ fn is_part(path: &str, world: Option<&[String]>) -> Result<()> {
     Err(Fault::new(format!("`{path}` is no part of an entity")).fix(fix))
 }
 
-/// `*` does not stand for `parent` in what a mod may write. Whoever hangs one entity on another can remove both.
-fn names_parent(right: &str, path: &str, world: Option<&[String]>) -> bool {
-    let Some(world) = world else { return true };
-    let part = |text: &str| text.split('/').nth(world.len() + 1).map(str::to_owned);
-    let is_parent = |text: &str| part(text).as_deref() == Some("parent");
-    !is_parent(path) || is_parent(right)
+/// The key of the component in a path into the world, or in a right for one.
+fn component<'a>(path: &'a str, world: Option<&[String]>) -> Option<&'a str> {
+    let world = world?;
+    let mut keys = path.trim_start_matches("write:").split('/');
+    let inside = world.iter().all(|own| keys.next().is_some_and(|key| fits(key, own)));
+    keys.nth(1).filter(|_| inside)
 }
 
 /// Where the world of a game is.
@@ -388,8 +474,12 @@ impl Look<'_> {
             if write {
                 is_part(path, self.world)?;
                 let mut wrong = false;
-                ends(&self.state, &self.shapes, &keys, &mut |shape| {
-                    wrong |= may_be_world(shape, &self.shapes, &mut BTreeSet::new());
+                ends(&self.state, &self.shapes, &keys, &mut |shape, rest| {
+                    // Nobody knows what a type without a description is.
+                    let is_unknown = matches!(shape, Shape::Named(name) if self.shapes.get(name).is_none());
+                    let ends = rest.is_empty() || is_unknown;
+                    wrong |= ends && may_be_world(shape, &self.shapes, &mut BTreeSet::new());
+                    !ends
                 });
                 if wrong {
                     let fault = Fault::new(format!("`{path}` can have a world in it, and the rights know only one"));
@@ -451,9 +541,12 @@ impl Look<'_> {
     }
 }
 
-/// Visit the shapes that such a path can end at.
-fn ends(shape: &Shape, shapes: &Shapes, keys: &[&str], visit: &mut dyn FnMut(&Shape)) {
-    let Some((key, rest)) = keys.split_first() else { return visit(shape) };
+/// Visit the shapes on the way of such a path, each with the keys that are left. The way ends where `visit` says so.
+pub(super) fn ends(shape: &Shape, shapes: &Shapes, keys: &[&str], visit: &mut dyn FnMut(&Shape, &[&str]) -> bool) {
+    if !visit(shape, keys) {
+        return;
+    }
+    let Some((key, rest)) = keys.split_first() else { return };
     match shape {
         Shape::Optional(inner) => ends(inner, shapes, keys, visit),
         Shape::Map(inner) | Shape::List(inner) | Shape::Array(inner, _) => ends(inner, shapes, rest, visit),
@@ -474,7 +567,7 @@ fn ends(shape: &Shape, shapes: &Shapes, keys: &[&str], visit: &mut dyn FnMut(&Sh
                 for variant in variants.iter().filter(|variant| fits(key, variant.name)) {
                     match (&variant.fields[..], variant.bare, rest.split_first()) {
                         ([only], true, _) => ends(&only.shape, shapes, rest, visit),
-                        (fields, _, None) => fields.iter().for_each(|field| visit(&field.shape)),
+                        (fields, _, None) => fields.iter().for_each(|field| _ = visit(&field.shape, &[])),
                         (fields, _, Some((key, rest))) => {
                             let named = fields.iter().filter(|field| fits(key, field.name));
                             named.for_each(|field| ends(&field.shape, shapes, rest, visit));
@@ -482,7 +575,24 @@ fn ends(shape: &Shape, shapes: &Shapes, keys: &[&str], visit: &mut dyn FnMut(&Sh
                     }
                 }
             }
-            None => visit(shape),
+            None => {}
+        },
+        _ => {}
+    }
+}
+
+/// Visit the shapes of which this one consists.
+pub(super) fn inside(shape: &Shape, shapes: &Shapes, visit: &mut dyn FnMut(&Shape)) {
+    match shape {
+        Shape::Map(inner) | Shape::Optional(inner) | Shape::List(inner) | Shape::Array(inner, _) => visit(inner),
+        Shape::Tuple(all) | Shape::Either(all) => all.iter().for_each(visit),
+        Shape::Record(_, all) => all.iter().for_each(|(_, inner)| visit(inner)),
+        Shape::Named(name) => match shapes.get(name).map(|shape| &shape.kind) {
+            Some(TypeKind::Struct { fields, .. }) => fields.iter().for_each(|field| visit(&field.shape)),
+            Some(TypeKind::Enum { variants }) => {
+                variants.iter().flat_map(|variant| &variant.fields).for_each(|field| visit(&field.shape));
+            }
+            None => {}
         },
         _ => {}
     }
@@ -490,26 +600,16 @@ fn ends(shape: &Shape, shapes: &Shapes, keys: &[&str], visit: &mut dyn FnMut(&Sh
 
 /// Whether there can be a world in this, also one that is not there yet. It looks like any table without a known type.
 fn may_be_world(shape: &Shape, shapes: &Shapes, seen: &mut BTreeSet<String>) -> bool {
-    let mut any = |shape: &Shape| may_be_world(shape, shapes, seen);
     match shape {
-        Shape::Map(inner) => **inner == Shape::Any || any(inner),
-        Shape::Optional(inner) | Shape::List(inner) | Shape::Array(inner, _) => any(inner),
-        Shape::Tuple(all) | Shape::Either(all) => all.iter().any(any),
-        Shape::Record(_, all) => all.iter().any(|(_, inner)| any(inner)),
-        Shape::Named(name) if !seen.insert(name.clone()) => false,
-        Shape::Named(name) => match shapes.get(name).map(|shape| &shape.kind) {
-            // Nobody knows what that is.
-            None => true,
-            Some(TypeKind::Struct { fields, .. }) => {
-                fields.iter().any(|field| may_be_world(&field.shape, shapes, seen))
-            }
-            Some(TypeKind::Enum { variants }) => {
-                let mut fields = variants.iter().flat_map(|variant| &variant.fields);
-                fields.any(|field| may_be_world(&field.shape, shapes, seen))
-            }
-        },
-        _ => false,
+        Shape::Map(inner) if **inner == Shape::Any => return true,
+        Shape::Named(name) if !seen.insert(name.clone()) => return false,
+        // Nobody knows what that is.
+        Shape::Named(name) if shapes.get(name).is_none() => return true,
+        _ => {}
     }
+    let mut found = false;
+    inside(shape, shapes, &mut |inner| found = found || may_be_world(inner, shapes, seen));
+    found
 }
 
 /// Whether a value of this shape can have such a part. A field that is named and that no save has comes into `unsaved`.

@@ -19,7 +19,8 @@ Open two copies with `cargo run`. On **This computer**, choose **Host a room** i
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
 The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
-A room has the plain game for everybody: [mods](Mods.md) stay outside, and a player who has any on is told so.
+A room has the [files of the mods](Mods.md#in-a-room) of its host, and each guest needs the same ones. No code of a mod
+runs in it.
 
 For LAN play each player chooses their private interface. Cycling from **This computer** checks the
 current interfaces, so you can connect to a LAN with the menu already open. For internet play set
@@ -165,7 +166,9 @@ presentation, even across dropped snapshots. Guest scenery never runs
 `Game::step` or replays the history of the host.
 
 Keep file scenery static. A network marker on a file entity would create
-two copies, so the room rejects it. Spawn changing objects separately on
+two copies, so a room does not begin with it, and one that runs leaves
+the entity out and says so once in the log of the host. The same holds
+for a root with the markers of two kinds. Spawn changing objects separately on
 the host and replicate just the fields the player may see. Use an absolute
 view for small changes such as whether a door is open. Streaming edited
 files, saved worlds or arbitrary cell changes over the connection is
@@ -262,6 +265,11 @@ belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
   the samples take about half of what the link has taken lately. The own roots go first, then what has waited longest.
   There a root of another player counts as a minute older, so it goes before nearly everything and yet keeps nobody
   waiting for ever. A larger root goes alone. A guest gets the newest state, not each step to it.
+- What the link carries in two round trips may be on its way to a guest, from 32 to 256 KiB. An event stands behind no
+  more. The guest measures this and starts with 32 KiB, so the first large changes can come two round trips later. After
+  that an event needs no longer than its way, measured with up to 20 kB in every tick at 150 ms. When a link fell to
+  600 kbit/s in the middle of a game, an event took up to 1.5 s with 5 kB of changes in every tick, and up to 8 s with 84 kB.
+  About 3 and 9 seconds after the change it was 1 s again, and the guest stayed.
 - Each root arrives whole. But two that change in the same tick can arrive in different ticks when that tick is too
   large. If a thing goes from one chest into another, a guest can see it in both or in neither for a while, and then in
   exactly one. Keep what must agree in one root.
@@ -275,8 +283,57 @@ belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
   than five seconds. It names the kind that takes the most, and says it again only after a calm time.
   `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.
 - One root with more than 64 KiB of fields never arrives. The host names its kind.
+- A number that is not finite cannot be sent, and neither can the sampled fields of one root if they need more than one
+  packet. Then nobody has to leave. Guests keep what they last heard of these fields, and who joins does not get the
+  root. The host names the root and the field once, and the root goes again as soon as the value is right.
 
 QUIC sends datagrams before the reliable stream, so what waits hardly delays [voice](#voice-chat).
+
+### Figures of others
+
+Animate a figure on the host as in a game for one, and do nothing else. Every guest sees the others stand, walk,
+turn, jump and wave. This works for the `Animator` on a replicated root, or on the first of its children that has one.
+Give the guest the same prefab, with the same model, clips and graph, and sample the `Transform` of the root.
+
+- In each update a guest works out from the places that it shows how fast the figure goes and turns. It sets `speed`, and
+  `ahead`, `side`, `rising` and `turning` if the graph says `"told"`. Then it lets the clips go on. Root motion moves
+  nobody on a guest, because the place comes from the host.
+- `speed` is in metres per second, whatever the game sets on the host. So use that there too. With a measure such as 0 to
+  1 a guest shows the wrong clip.
+- The host sends the rest reliably and only when it changes: `grounded` and `crouched` if the graph has them, the state
+  and the layers, up to 32 at once and with names of up to 256 bytes. Standing and walking at any speed cost nothing if
+  one state blends them. With a state for each, every change between them is sent. The changes count and wait like those
+  of the registered fields.
+- A figure that leaves the ground is told after 8 ticks, with the tick in which that was. Whoever is back by then, as
+  after a bump, costs nothing. What else begins in these ticks can show up to 7 ticks early.
+- The host decides when a figure leaves the state that the host shows. Whoever joins late sees a wave from its middle.
+  Which foot is in front can differ. If a change comes late, the figure fades from now on into the state where it is by
+  then, within 0.2 seconds if the change has no fade. An arm that is up by then rises faster than on the host.
+- **After a break in the line a figure jumps to its new place.** It stays where it was last seen, and with the next
+  packet it is where the host has it. After one second without a packet somebody who walks jumped 1.3 m, and a body that
+  falls or gets up 1.0 to 1.6 m. After 0.3 seconds it was 0.2 to 0.5 m.
+- The own figure takes its speed from the predicted place, and with `plan.character` also the ground, so it runs and
+  jumps at once. Its layers, and states that depend on what only the host knows, come after a round trip. To show a wave
+  at once, begin it in `plan.cue`. The guest does not begin it again when the host confirms it, unless the
+  game begins three within one round trip.
+- A game can begin a clip in `Multiplayer::present`, and the walk goes on below it. If the game itself writes the times
+  of the clips, the engine leaves that figure alone in this update, and takes it back in the first one without a change.
+  `inspect` lists under `figures` who moves the clips of each, `engine` or `game`.
+- Remove code that moves the clips on a guest by the way that a figure goes. The engine does it now. When such a figure
+  stands, that code changes nothing, so the engine takes over and the clip runs on in place.
+- A fall goes before all this until the figure has risen.
+
+These stay on the host: sounds and events of the clips, `aim` and the parameters of the game, pauses, the sway after a
+blow, and hands that reach or hold. To let guests hear steps, send an event. A figure that stands on a moving platform
+walks on a guest, because its place moves. Further figures below one root get its speed, and their graph does the rest. A
+figure that only the guest has, such as one of the scenery, stands still. In a state with
+[`match`](../crates/animation/Matching.md#limits) a guest chooses the frame of the recording itself, by how it sees the
+figure go and turn. So a foot can be at another point of the step than on the host.
+
+**A guest plants no feet.** `feet = {}` puts them onto slopes and stairs only on the host, in `step.physics`. A guest runs
+no step, and its physics does not hold the ground. On level ground nobody sees it. On a slope of 15 degrees the soles are
+2.5 to 3.1 cm in or above the ground, and the hips 3 cm higher than on the host. With `feet.stay` no foot is held either,
+and a figure from recordings shows its head and hips up to 13 cm higher for 0.4 seconds after it sets off.
 
 ### Figures that go limp
 
@@ -293,13 +350,13 @@ its prefab, one figure for each root.
   its pose less often. On a thin link their poses and the places of other roots become rarer in turn. The own figure
   and its fall keep coming. Roots that sample hundreds of bytes wait longer while something falls.
 - The fall is not predicted, not even for the player who owns the figure, who sees it as late as every other guest
-  does. Prediction stays paused until the game removes the `Doll` from the figure. Until then the body lies there.
-- After that a guest goes over to what its own animator shows, within 0.15 seconds. The engine advances no clips on
-  a guest.
+  does. Prediction stays paused until the figure stands again.
+- Guests also see the figure get up, because the host sends its pose until it has risen. Then a guest goes over to its
+  own clips within 0.15 seconds. They have gone on below the fall.
 - Only the limbs of the doll follow the host. Other bones, such as fingers, keep the pose of the guest.
-- Without a character on the root, a part stays where it fell when its `Doll` is gone. Somebody who joins after that
-  sees it where the prefab has it, because only the root has a place on the network. So does a guest whose connection
-  stalls through the whole fall.
+- Without a character on the root, a part stands up where it fell. Somebody who joins after that sees it where the
+  prefab has it, because only the root has a place on the network. So does a guest whose connection stalls through the
+  whole fall.
 - Somebody who joins gets the lying bodies in the first frame of 64 KiB, in a test 219 of them with 24 limbs. More come
   in the ticks after it.
 - A root with more than 888 bytes of sampled fields has no room for a pose. Its figure goes from the start of the fall
@@ -390,9 +447,14 @@ movement function, permission check or other simulation rule changes. The engine
 name, tick rate, scene, registered wire schemas, movement settings, table contents and the names and
 content hashes of cooked assets. That includes models, collision data, animation and cosmetic files.
 The development build cooks into `.x/assets` once when opening a room. The player build reads its pack.
+Mods are compared apart from this, by name, version, content and order. The room menu names each difference.
 Both peers keep the asset index they compared, including scenes, prefabs and sounds first used later.
 Playing a sound cannot start a file watcher during a tick. To use an asset edit, leave and open a new
 room with matching content. Ordinary development play keeps live reload.
+
+The number of threads of the physics does not have to match, and neither does its feature `threads`. The engine steps
+the physics only on the host. A guest shows what it receives, and for its own character it only asks its physics what is
+in the way.
 
 A development peer reads each table file once per admission. A table can refer to a name in a later
 file, or select another table. The engine retries pending references as tables load, derives the settings
@@ -521,7 +583,7 @@ which is more than any of these links takes. The age of a view stands for that o
 | 300 kbit/s | 5 to 8 % | 250 and 320 ms | 0.2 and 0.3 s | 3.5 and 4.0 s |
 | 600 kbit/s | 2 to 3 % | 170 and 220 ms | 0.15 and 0.3 s | 0.9 and 1.3 s |
 | 1,300 kbit/s | 1 to 2 % | 150 and 170 ms | 0.13 and 0.2 s | 0.4 and 0.7 s |
-| Free | below 1 % | 50 and 70 ms | 0.07 and 0.07 s | 0.3 and 0.35 s |
+| Free | below 1 % | 50 and 70 ms | 0.07 and 0.07 s | 0.07 and 0.09 s |
 
 Nobody lost the connection.
 

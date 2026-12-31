@@ -86,6 +86,7 @@ trait Machine: Send + Sized + 'static {
     type Module: Clone + Send + Sync;
     fn start(module: &Self::Module, limits: Limits) -> Result<Self>;
     fn reset(&mut self, fuel: u64) -> Result<()>;
+    fn add(&mut self, fuel: u64) -> Result<()>;
     fn spent(&self, fuel: u64) -> Spent;
     fn log(&self) -> &str;
     fn space(&mut self, len: i32) -> Result<i32>;
@@ -112,6 +113,8 @@ struct Budget {
     received: usize,
     /// The fuel of the dearest answer.
     dearest: u64,
+    /// Fuel beside that of [`Limits`], from [`Instance::grant`].
+    granted: u64,
 }
 
 /// So much of the fuel stays for what the mod keeps after its answers.
@@ -165,7 +168,8 @@ impl<M: Machine> Loaded<M> {
             self.budget.calls += 1;
             self.budget.sent += bytes.len();
         }
-        let before = live.spent(self.limits.fuel).fuel;
+        let most = self.limits.fuel.saturating_add(self.budget.granted);
+        let before = live.spent(most).fuel;
         let len = bytes.len() as i32;
         let ptr = live.space(len)?;
         let memory = live.memory();
@@ -182,7 +186,7 @@ impl<M: Machine> Loaded<M> {
             self.budget.received += count;
         }
         if what == Call::Answer {
-            let cost = live.spent(self.limits.fuel).fuel.saturating_sub(before);
+            let cost = live.spent(most).fuel.saturating_sub(before);
             self.budget.dearest = self.budget.dearest.max(cost);
         }
         // A call may have grown memory, invalidating the previous slice.
@@ -206,7 +210,8 @@ impl<M: Machine> Instance for Loaded<M> {
     }
 
     fn spent(&self) -> Spent {
-        self.live.as_ref().map_or_else(Spent::default, |live| live.spent(self.limits.fuel))
+        let most = self.limits.fuel.saturating_add(self.budget.granted);
+        self.live.as_ref().map_or_else(Spent::default, |live| live.spent(most))
     }
 
     fn log(&self) -> &str {
@@ -214,8 +219,8 @@ impl<M: Machine> Instance for Loaded<M> {
     }
 
     fn has_room(&self, bytes: usize) -> bool {
-        let Budget { calls, sent, received, dearest } = self.budget;
-        let left = self.limits.fuel.saturating_sub(self.spent().fuel);
+        let Budget { calls, sent, received, dearest, granted } = self.budget;
+        let left = self.limits.fuel.saturating_add(granted).saturating_sub(self.spent().fuel);
         calls < self.limits.calls
             && sent.saturating_add(bytes) <= self.limits.bytes
             && received.saturating_add(self.longest()) <= self.limits.bytes
@@ -235,6 +240,12 @@ impl<M: Machine> Instance for Loaded<M> {
             self.live.as_mut().ok_or_else(stopped)?.reset(self.limits.fuel)?;
             self.prepared = true;
         }
+        Ok(())
+    }
+
+    fn grant(&mut self, fuel: u64) -> Result<()> {
+        self.live.as_mut().ok_or_else(stopped)?.add(fuel)?;
+        self.budget.granted = self.budget.granted.saturating_add(fuel);
         Ok(())
     }
 
@@ -329,6 +340,11 @@ macro_rules! adapter {
                 self.store.data_mut().log.clear();
                 self.store.data_mut().writes = 0;
                 self.store.set_fuel(fuel).map_err(|e| fault("tick fuel", e))
+            }
+
+            fn add(&mut self, fuel: u64) -> Result<()> {
+                let left = self.store.get_fuel().unwrap_or(0);
+                self.store.set_fuel(left.saturating_add(fuel)).map_err(|e| fault("fuel to read", e))
             }
 
             fn spent(&self, fuel: u64) -> Spent {

@@ -127,7 +127,7 @@ impl Emitter {
     }
     /// Give `count` particles more, now.
     pub fn burst(&mut self, tick: u64, count: u32) {
-        let before = self.bursts.last().map_or(0, |last| last.before + u64::from(last.count));
+        let before = self.bursts.last().map_or(0, |last| last.before.saturating_add(last.count.into()));
         self.bursts.push(Extra { tick, count, before });
         if self.bursts.len() > REMEMBERED {
             self.bursts.remove(0);

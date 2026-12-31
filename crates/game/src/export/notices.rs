@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// The engine and what is built into it.
-const ENGINE: [(&str, &str); 10] = [
+const ENGINE: [(&str, &str); 11] = [
     ("Agent Engine", include_str!("../../../../LICENSE-MIT")),
     // The published 0.2.1 crate omits the licence at the root of image_dds.
     ("bcdec_rs", include_str!("../../../assets/BCDEC-LICENSE.txt")),
@@ -26,6 +26,7 @@ const ENGINE: [(&str, &str); 10] = [
         "Khronos PBR Neutral Tone Mapper, copyright The Khronos Group Inc., changed: a step that darkens is left out",
         include_str!("../../../../LICENSE-APACHE"),
     ),
+    ("FidelityFX Super Resolution 2, a port to Rust and WGSL", include_str!("../../../render/FSR-LICENSE.txt")),
 ];
 
 /// A game can enable peers only for players, even when the exporter itself has no network.
@@ -179,4 +180,6 @@ fn packages_of_others_are_named_with_their_terms() {
     assert_eq!(text.matches("Be kind.").count(), 1, "the same text for both");
     assert!(text.contains("Copyright (c) 2023 SMG") && text.contains("And their contributors."));
     assert!(text.contains("bytes 1.2.3, deep 1.2.3\n"));
+    // The renderer of every game has FSR 2 in it, whether a game asks for it or not.
+    assert!(text.contains("FidelityFX Super Resolution 2") && text.contains("Advanced Micro Devices, Inc."));
 }

@@ -144,11 +144,24 @@ impl<G: Game> Host<G> {
         std::mem::swap(&mut next.graphics, &mut self.graphics);
         next.size = self.size;
         next.session.smooth = self.session.smooth;
+        next.session.threads = self.session.threads.take();
         next.session.controls.resize(next.size, next.session.settings.canvas.into());
         next.session.controls.input(&agentengine_platform::Input::Focus(false));
         next.session.controls.input(&agentengine_platform::Input::Focus(self.session.controls.focused()));
         next.session.controls.end_tick();
         next.menu = Menu::default();
+        // The one that is shown tells whether the game lives with its mods, if it has them.
+        // A trial of code goes only to a session that runs it.
+        #[cfg(feature = "mods")]
+        if next.session.base().layers.is_some() == self.session.base().layers.is_some()
+            && next.session.trial.as_ref().is_none_or(|trial| trial.fits(self.session.state.mods_live_here()))
+            && self.session.trial.as_ref().is_none_or(|trial| trial.fits(next.session.state.mods_live_here()))
+        {
+            std::mem::swap(&mut next.session.trial, &mut self.session.trial);
+        }
+        if let Graphics::Open(painter) = &mut next.graphics {
+            painter.enter(&next.composer.library);
+        }
         std::mem::replace(self, next)
     }
 }
@@ -351,6 +364,7 @@ impl Host<dyn AnyGame> {
 
     /// Take a picture and bring it into main memory.
     pub fn take(&mut self, shot: &Shot) -> Result<Pixels> {
+        shot.check_settled()?;
         self.can_draw()?;
         if let Sight::Alone(what) = &shot.sight {
             if shot.fine != 1 {
@@ -385,6 +399,10 @@ impl Host<dyn AnyGame> {
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), false)?;
+        if let Some(warning) = painter.take_upscale_warning() {
+            self.session.once(&warning);
+        }
+        painter.take_mirror_faults().iter().for_each(|fault| self.session.once(fault));
         let recorded = began.elapsed() - composed;
         let pixels = painter.read(&painted, size)?;
         self.spent = vec![("compose (processor)".into(), composed), ("record (processor)".into(), recorded)];
@@ -486,6 +504,10 @@ impl Host<dyn AnyGame> {
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), true)?;
+        if let Some(warning) = painter.take_upscale_warning() {
+            self.session.once(&warning);
+        }
+        painter.take_mirror_faults().iter().for_each(|fault| self.session.once(fault));
         self.spent = painter.latest().to_vec();
         painter.output(&painted)
     }
@@ -595,6 +617,16 @@ impl Host<dyn AnyGame> {
                     seen[key] = list.into();
                 }
             }
+        }
+        #[cfg(feature = "multiplayer")]
+        if let Some((display, world)) = session.places.display.as_ref().zip(session.live().world)
+            && !display.figures.is_empty()
+        {
+            let told = display.figures.iter().map(|&(figure, by_game)| {
+                let who = if by_game { "game" } else { "engine" };
+                json!({"entity": world.label(figure), "clips_moved_by": who})
+            });
+            seen["figures"] = told.collect::<Vec<_>>().into();
         }
         if let Some(framed) = picture.framed {
             seen["frame"] = framed.told;

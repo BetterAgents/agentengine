@@ -3,8 +3,9 @@
 use super::code::{Broken, ENTITY, FOR_AUTHORS, Fits, Grown, Keeps, Live, REFUSED, Wrong};
 use super::paid::PART;
 use super::reads::{Place, at, gather};
-use super::rights::{Rights, Site, digest, world_at};
+use super::rights::{BODIES, Rights, Site, digest, world_at};
 use super::share::{Share, WINDOW};
+use super::table::Wish;
 use super::{Choice, Layer, Layers};
 use crate::any::AnyGame;
 use crate::base::Base;
@@ -43,6 +44,8 @@ pub(crate) struct Runner {
     /// Why the code of a mod does not run, by its name.
     broken: BTreeMap<String, Broken>,
     net: Net,
+    /// How many bodies each may still bring into play.
+    bodies: Vec<usize>,
     /// Of which one it was told that it takes the most time.
     slow: Option<String>,
 }
@@ -243,6 +246,10 @@ impl Runner {
         for (turn, one) in mods.iter_mut().filter(|one| one.program.is_some()).enumerate() {
             one.turn = turn;
         }
+        // To look at large meshes for the first time takes long, and nobody waits for it here.
+        if let Some(world) = game.world().filter(|_| on > 0 && layers.permissions.bodies > 0) {
+            _ = super::cells::Ground::of(world, base);
+        }
         let net = Net { took: vec![Default::default(); mods.len()], ..Net::default() };
         (
             Self {
@@ -255,6 +262,7 @@ impl Runner {
                 said: Vec::new(),
                 broken,
                 net,
+                bodies: Vec::new(),
                 slow: None,
             },
             faults,
@@ -299,7 +307,8 @@ impl Live for Runner {
             let began = Instant::now();
             one.sweep(self.place.keys(), game);
             one.store = (one.store + one.share.filled).min(one.share.store);
-            let wanted = one.tick(tick, &self.place, game).unwrap_or_else(|fault| {
+            let bodies = self.bodies.get(usize::from(who)).copied().unwrap_or(0);
+            let wanted = one.tick(tick, &self.place, game, bodies).unwrap_or_else(|fault| {
                 self.wrong.push(one.wrong(who, fault));
                 Vec::new()
             });
@@ -312,13 +321,16 @@ impl Live for Runner {
                 };
                 left = rest;
                 let advise = FOR_AUTHORS && one.advised != tick.0 / WINDOW + 1;
-                match program.rights.allow(&act, self.place.keys(), advise) {
+                match program.rights.allow(&act, self.place.keys()) {
                     Ok(()) if one.spend(tick, text(&(&one.name, act.clone().into_value()))) => acts.push((who, act)),
                     Ok(()) => {
                         self.wrong.push(one.wrong(who, too_much()));
                         break;
                     }
-                    Err(fault) => {
+                    Err(mut fault) => {
+                        if let Some(program) = one.program.as_ref().filter(|_| advise) {
+                            fault = program.rights.advise(&act, fault, game, base);
+                        }
                         one.advised = tick.0 / WINDOW + 1;
                         refused += 1;
                         self.wrong.push(one.wrong(who, fault));
@@ -338,6 +350,10 @@ impl Live for Runner {
         if let Some(one) = self.mods.get_mut(usize::from(who)) {
             self.wrong.extend(one.fail(who, fault));
         }
+    }
+
+    fn leaves(&mut self, bodies: Vec<usize>) {
+        self.bodies = bodies;
     }
 
     fn share(&self) -> Share {
@@ -374,6 +390,11 @@ impl Live for Runner {
 
     fn store(&self, who: u8) -> i64 {
         self.mods.get(usize::from(who)).map_or(0, |one| one.store)
+    }
+
+    fn grants(&self, who: u8, wish: &Wish<'_>) -> bool {
+        let program = self.mods.get(usize::from(who)).and_then(|one| one.program.as_ref());
+        program.is_some_and(|program| program.rights.grants(wish, self.place.keys()))
     }
 
     fn grew(&mut self, who: u8, what: Grown) {
@@ -617,7 +638,7 @@ impl One {
         Some(self.wrong(who, fault))
     }
 
-    fn tick(&mut self, tick: Tick, place: &Place, game: &dyn AnyGame) -> Result<Vec<Act>> {
+    fn tick(&mut self, tick: Tick, place: &Place, game: &dyn AnyGame, bodies: usize) -> Result<Vec<Act>> {
         let mut rests = self.used.0 == tick.0 / WINDOW && self.used.1 > self.share.text;
         let is_new = self.running.as_ref().is_some_and(Running::starts_anew);
         rests |= is_new && !self.share.may_start(self.turn, tick.0);
@@ -629,7 +650,12 @@ impl One {
         let reads = match self.pending.take() {
             Some(pending) => Ok(Some(pending)),
             None if tick.0.is_multiple_of(program.every.into()) => {
-                gather(&program.rights.reads, place, game, &self.share).map(Some)
+                gather(&program.rights.reads, place, game, &self.share).map(|mut reads| {
+                    if program.rights.reads.iter().any(|path| path == BODIES) {
+                        reads.insert(BODIES.to_owned(), bodies.into());
+                    }
+                    Some(reads)
+                })
             }
             None => Ok(None),
         };

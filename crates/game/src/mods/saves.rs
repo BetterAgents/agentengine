@@ -168,8 +168,12 @@ pub(crate) fn requirements(saved: &mut Value, active: &[Identity], allow_missing
 impl Recovery {
     /// What the mods had kept, without that of a missing one.
     pub(crate) fn keeps(&mut self, saved: &Value) -> Result<Option<Memory>> {
-        let Some(keeps) = saved.get("mod_keeps") else { return Ok(None) };
-        let mut memory = Memory::saved(keeps)?;
+        let (keeps, bodies) = (saved.get("mod_keeps"), saved.get("mod_bodies"));
+        if keeps.is_none() && bodies.is_none() {
+            return Ok(None);
+        }
+        // What a missing mod has brought into play is still there.
+        let mut memory = Memory::saved(keeps, bodies)?;
         for name in &self.missing {
             if memory.keeps.remove(name).is_some() {
                 self.omissions.push(format!("omitted what mod `{name}` had kept"));

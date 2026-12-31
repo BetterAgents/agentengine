@@ -7,6 +7,7 @@ use agentengine_core::math::real;
 use agentengine_core::{Basis, Color, Quat, Transform3D, Vec2, Vec3};
 use agentengine_reflect::{Component, Reflect};
 use agentengine_world::Entity;
+use std::ops::Range;
 
 #[cfg(test)]
 mod tests;
@@ -550,26 +551,100 @@ pub fn expected(scatter: &Scatter, size: Vec2) -> f64 {
     own.map_or(all, |own| own.min(all)) * f64::from(scatter.density) / 100.
 }
 
+/// The most squares of a grid that one scatter looks at. Only a long and narrow one has many more than things. So many
+/// take 0.2 to 0.3 seconds on the 18 cores of an M5 Pro, for a strip of 2 metres across a terrain of 2 kilometres. Only
+/// good places are kept, so they need no memory: all of that trial, with the terrain, stayed below 90 MB.
+pub const MOST_SQUARES: u64 = 1 << 27;
+
+/// A grid with one thing somewhere in each square.
+struct Squares {
+    side: f64,
+    /// Only those that a zone can reach.
+    across: Range<i32>,
+    lines: Range<i32>,
+}
+
+impl Squares {
+    fn new(side: f64, size: Vec2, zone: Option<&Zone>) -> Self {
+        let range = |n: usize, long: f32| {
+            let count = (f64::from(long) / side).ceil() as i32;
+            let Some(zone) = zone else { return 0..count };
+            let corner = -f64::from(long) / 2.;
+            let square = |way: f64| (zone.middle[n] + way * (zone.reach + zone.soft) - corner) / side;
+            (square(-1.).floor() as i32).clamp(0, count)..(square(1.).ceil() as i32).clamp(0, count)
+        };
+        Self { side, across: range(0, size.x), lines: range(1, size.y) }
+    }
+    /// Lines and squares in them, in order, for one thread each.
+    fn parts(&self) -> Vec<[Range<i32>; 2]> {
+        let cut = |all: &Range<i32>, long: usize| -> Vec<Range<i32>> {
+            all.clone().step_by(long).map(|from| from..all.end.min(from.saturating_add(long as i32))).collect()
+        };
+        let long = self.lines.len().div_ceil(4096).max(1);
+        // Several lines stay whole, or their places would not be in order.
+        let across = if long == 1 { cut(&self.across, 1 << 16) } else { vec![self.across.clone()] };
+        cut(&self.lines, long).into_iter().flat_map(|j| across.iter().map(move |i| [j.clone(), i.clone()])).collect()
+    }
+    fn count(&self) -> u64 {
+        self.across.len() as u64 * self.lines.len() as u64
+    }
+    /// For so many things as the scatter asks for. `None` where nothing can stand.
+    fn wanted(scatter: &Scatter, size: Vec2, zone: Option<&Zone>) -> Option<Self> {
+        // An area can have a side below 0, and there is no land without an end.
+        if !(size.is_finite() && size.x > 0. && size.y > 0.) {
+            return None;
+        }
+        let share = (MOST_THINGS as f64 * 0.9 / expected(scatter, size).max(1.)).min(1.);
+        let density = f64::from(scatter.density) / 100. * share;
+        (density > 0.).then(|| Self::new(1. / density.sqrt(), size, zone))
+    }
+    /// Wider squares until there are not too many. A long and narrow area has few things in many squares.
+    fn bounded(mut self, size: Vec2, zone: Option<&Zone>) -> Self {
+        while self.count() > MOST_SQUARES {
+            self = Self::new(self.side * 1.5, size, zone);
+        }
+        self
+    }
+}
+
+/// How many squares the grid of a scatter would have. Above [`MOST_SQUARES`] its things are further apart.
+pub fn squares(scatter: &Scatter, rules: &Rules) -> u64 {
+    Squares::wanted(scatter, rules.floor.size(), rules.zone.as_ref()).map_or(0, |squares| squares.count())
+}
+
+/// A square with a good place, by its line and its number there.
+type Place = ([i32; 2], Spot);
+
+/// The places at most `reach` squares away to each side, of all in their order. It goes from place to place and not from
+/// square to square, so the widest reach finds each of them once.
+fn near(good: &[Place], [j, i]: [i32; 2], reach: i32) -> impl Iterator<Item = &Place> {
+    let (first, last) = (i.saturating_sub(reach), i.saturating_add(reach));
+    let from = move |line: i32| good.partition_point(|(square, _)| *square < [line, first]);
+    let mut next = from(j.saturating_sub(reach));
+    std::iter::from_fn(move || {
+        loop {
+            let place = good.get(next).filter(|([line, _], _)| *line <= j.saturating_add(reach))?;
+            let [line, at] = place.0;
+            if at < first {
+                next = from(line);
+            } else if at > last {
+                next = from(line + 1);
+            } else {
+                next += 1;
+                return Some(place);
+            }
+        }
+    })
+}
+
 /// The places of all things, row after row.
 pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
-    let size = rules.floor.size();
-    let share = (MOST_THINGS as f64 * 0.9 / expected(scatter, size).max(1.)).min(1.);
-    let density = f64::from(scatter.density) / 100. * share;
-    if density <= 0. {
-        return Vec::new();
-    }
-    // Each square of a grid has one thing somewhere in it.
-    let side = 1. / density.sqrt();
-    let (columns, rows) = ((f64::from(size.x) / side).ceil() as i32, (f64::from(size.y) / side).ceil() as i32);
+    let (size, zone) = (rules.floor.size(), rules.zone.as_ref());
+    let Some(squares) = Squares::wanted(scatter, size, zone) else { return Vec::new() };
+    let squares = squares.bounded(size, zone);
+    let side = squares.side;
     let seed = scatter.seed.wrapping_mul(7919).wrapping_add(17);
     let corner = [-f64::from(size.x) / 2., -f64::from(size.y) / 2.];
-    // Only the squares that a zone can reach.
-    let range = |n: usize, count: i32| {
-        let Some(zone) = &rules.zone else { return 0..count };
-        let square = |way: f64| (zone.middle[n] + way * (zone.reach + zone.soft) - corner[n]) / side;
-        (square(-1.).floor() as i32).clamp(0, count)..(square(1.).ceil() as i32).clamp(0, count)
-    };
-    let (across, lines) = (range(0, columns), range(1, rows));
     let at = |i: i32, j: i32| {
         [
             corner[0] + (f64::from(i) + unit(seed, i, j, 1)) * side,
@@ -592,51 +667,45 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
             Vec3::UP
         }
     };
-    let lines: Vec<i32> = lines.collect();
-    let good: Vec<Vec<Option<Spot>>> = crate::grounds::rows(&lines, |j| {
-        let one = |i: i32| {
-            let [x, z] = at(i, *j);
+    // Only the good ones are kept, so the memory follows the things and not the squares.
+    let good = crate::grounds::rows(&squares.parts(), |[lines, across]| {
+        let one = |j: i32, i: i32| {
+            let [x, z] = at(i, j);
             let (good, spot) = rules.good(x, z);
-            let mut spot = spot.filter(|_| good > unit(seed, i, *j, 3))?;
+            let mut spot = spot.filter(|_| good > unit(seed, i, j, 3))?;
             // An unsupported candidate must not crowd out a neighbour that has good footing.
             if let Some(foot) = scatter.support {
-                let size = size_at(i, *j, x, z);
+                let size = size_at(i, j, x, z);
                 spot.height = foot.base(spot.height, up(spot.normal), size, |dx, dz| {
                     let (share, spot) = rules.good(x + dx, z + dz);
                     spot.filter(|_| share > 0.).map(|spot| spot.height)
                 })?;
             }
-            Some(spot)
+            Some(([j, i], spot))
         };
-        across.clone().map(one).collect()
+        lines.clone().flat_map(|j| across.clone().filter_map(move |i| one(j, i))).collect::<Vec<Place>>()
     });
-    let found = |i: i32, j: i32| {
-        let line = good.get(usize::try_from(j - lines.first()?).ok()?)?;
-        line.get(usize::try_from(i - across.start).ok()?)?.as_ref()
-    };
+    let good = good.concat();
     let spacing = f64::from(scatter.spacing);
-    let reach = (spacing / side).ceil() as i32;
+    let reach = ((spacing / side).ceil() as i32).max(0);
     let kinds = scatter.kinds().max(1);
-    let made = crate::grounds::rows(&lines, |j| {
+    let parts: Vec<&[Place]> = good.chunks(256).collect();
+    let made = crate::grounds::rows(&parts, |part| {
         let mut line = Vec::new();
-        for i in across.clone() {
-            let Some(spot) = found(i, *j) else { continue };
-            let [x, z] = at(i, *j);
-            let rank = (hash(seed.wrapping_add(4), i, *j), i, *j);
+        for &([j, i], spot) in *part {
+            let [x, z] = at(i, j);
+            let rank = (hash(seed.wrapping_add(4), i, j), i, j);
             // Of two that are too close the one with the higher number stays.
-            let crowded = (-reach..=reach).any(|dj| {
-                (-reach..=reach).any(|di| {
-                    let (a, b) = (i + di, *j + dj);
-                    (di, dj) != (0, 0) && found(a, b).is_some() && (hash(seed.wrapping_add(4), a, b), a, b) > rank && {
-                        let [u, v] = at(a, b);
-                        (u - x) * (u - x) + (v - z) * (v - z) < spacing * spacing
-                    }
-                })
+            let crowded = near(&good, [j, i], reach).any(|&([b, a], _)| {
+                (hash(seed.wrapping_add(4), a, b), a, b) > rank && {
+                    let [u, v] = at(a, b);
+                    (u - x) * (u - x) + (v - z) * (v - z) < spacing * spacing
+                }
             });
             if crowded {
                 continue;
             }
-            let chance = |which: u32| unit(seed, i, *j, 10 + which);
+            let chance = |which: u32| unit(seed, i, j, 10 + which);
             let turn = Quat::from_axis_angle(Vec3::UP, chance(0) * f64::from(scatter.turn).to_radians());
             let lean = if scatter.lean > 0. && spot.normal.y < 0.9999 {
                 Quat::from_vectors(Vec3::UP, up(spot.normal))
@@ -646,7 +715,7 @@ pub fn places(scatter: &Scatter, rules: &Rules) -> Vec<Thing> {
             line.push(Thing {
                 at: Vec3::new(x as f32, spot.height - scatter.sink, z as f32),
                 rotation: (lean * turn).normalized(),
-                size: size_at(i, *j, x, z),
+                size: size_at(i, j, x, z),
                 kind: (chance(2) * f64::from(kinds)) as u32 % kinds,
                 chance: [chance(3) as f32, chance(5) as f32],
             });

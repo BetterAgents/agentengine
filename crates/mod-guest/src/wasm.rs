@@ -1,7 +1,7 @@
 //! The host only sees offsets in the guest's own memory. No host pointer
 //! comes back into Rust. Keep the reply alive until the next mod_space.
 
-use crate::{Act, Call, Game, Mod, Try, Value, pack};
+use crate::{Act, Call, Game, Map, Mod, Try, Value, pack};
 
 #[allow(unsafe_code)]
 pub(crate) fn log(text: &str) {
@@ -108,17 +108,54 @@ impl<T: Mod + Default> Guest<T> {
             for path in removed {
                 reads.shift_remove(path.as_str().ok_or("expected a removed path")?);
             }
-            let before = reads.len();
-            reads.extend(changes);
-            if reads.len() != before {
-                reads.sort_keys();
-            }
+            put(reads, changes);
             Self::tick(running)
         } else if what == Call::Answer as i32 {
             running.run_answer(first.as_str().ok_or("expected a question name")?, second)
         } else {
             Err("unknown mod_call number".into())
         }
+    }
+}
+
+/// Change the paths that are there and put new ones where they belong, in lexical order. To sort all anew each time would
+/// cost most of the fuel of a mod that sees a large world.
+fn put(reads: &mut Map<String, Value>, mut changes: Map<String, Value>) {
+    if reads.is_empty() {
+        changes.sort_keys();
+        *reads = changes;
+        return;
+    }
+    let mut new = Vec::new();
+    for (path, value) in changes {
+        match reads.get_mut(&path) {
+            Some(slot) => *slot = value,
+            None => new.push((path, value)),
+        }
+    }
+    if new.is_empty() {
+        return;
+    }
+    new.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    // From about here a new map is cheaper, however many there are.
+    if new.len() > 32 {
+        let mut all = Map::with_capacity(reads.len() + new.len());
+        let mut new = new.into_iter().peekable();
+        for (path, value) in std::mem::take(reads) {
+            while let Some((path, value)) = new.next_if(|(new, _)| *new < path) {
+                all.insert(path, value);
+            }
+            all.insert(path, value);
+        }
+        all.extend(new);
+        *reads = all;
+        return;
+    }
+    let paths: Vec<_> = reads.keys().collect();
+    let places: Vec<_> = new.iter().map(|(path, _)| paths.partition_point(|old| *old < path)).collect();
+    // The last one first, so that the places before it stay.
+    for ((path, value), at) in new.into_iter().zip(places).rev() {
+        reads.shift_insert(at, path, value);
     }
 }
 

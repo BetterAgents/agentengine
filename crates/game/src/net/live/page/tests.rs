@@ -177,3 +177,159 @@ fn the_menu_can_host_join_play_and_return_after_host_loss() -> Result {
     }
     Ok(())
 }
+
+#[cfg(feature = "mods")]
+#[test]
+fn a_room_after_a_room_still_has_the_mods_of_the_menu() -> Result {
+    use crate::mods::{Choice, Selection};
+    let folder = tempfile::tempdir()?;
+    let choices = Selection { active: vec![Choice::files("loud")] };
+    let homes = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let open = |home: &std::path::Path| -> Result<Window> {
+        // Each player has it in their own folder.
+        let of_mod = home.join("mods/loud");
+        std::fs::create_dir_all(of_mod.join("tuning"))?;
+        std::fs::write(of_mod.join("mod.toml"), "name = 'loud'\nversion = '1.0.0'\ngame = 'line'")?;
+        std::fs::write(of_mod.join("tuning/points.toml"), "points = 9")?;
+        choices.save(home, "line")?;
+        let mut window = Window::new(folder.path())?;
+        let page = window.host.menu.lobby.take();
+        let player = crate::player::Player::open(home.join("player.json"));
+        window.host = Host::new(Session::begin(7, None, folder.path().to_owned(), player)?);
+        window.host.menu.lobby = page;
+        Ok(window)
+    };
+    let (mut a, mut b) = (open(homes[0].path())?, open(homes[1].path())?);
+    let trials = homes.each_ref().map(|home| Selection::path(home.path(), "line").with_extension("trial"));
+    assert!(trials.iter().all(|file| file.exists()));
+    let mut clip = Memory::default();
+    // The last game on this thread has no mods, and each window still has its own.
+    let plain = || Session::<Line>::new(1, None, folder.path().to_owned());
+    for _ in 0..2 {
+        let _other = plain()?;
+        a.go(Action::Host, &mut clip)?;
+        assert_eq!(a.info().stage, Stage::Hosting, "{:?}", a.info());
+        assert_eq!(a.host.session.base().mod_names(), ["loud"]);
+        let listed = a.host.session.mods.borrow_mut().list();
+        assert!(listed.len() == 1 && listed[0].on && listed[0].fault.is_empty(), "{listed:?}");
+        assert_eq!(a.info().notice, "Guests need the same files of `loud`.");
+        wait(|| {
+            a.tick(&mut clip)?;
+            Ok(a.info().can_invite.then_some(()))
+        })?;
+        a.go(Action::Copy, &mut clip)?;
+        let _other = plain()?;
+        b.go(Action::Join, &mut clip)?;
+        wait(|| {
+            a.tick(&mut clip)?;
+            b.tick(&mut clip)?;
+            assert_ne!(b.info().stage, Stage::Menu, "{:?}", b.info());
+            Ok((b.info().stage == Stage::Guest && !trials.iter().any(|file| file.exists())).then_some(()))
+        })?;
+        assert_eq!(b.host.session.base().mod_names(), ["loud"]);
+        b.go(Action::Leave, &mut clip)?;
+        a.go(Action::Leave, &mut clip)?;
+        assert_eq!(a.host.session.base().mod_names(), ["loud"]);
+    }
+    Ok(())
+}
+
+/// A game with a menu for rooms, whose player has allowed the code of a mod.
+#[cfg(feature = "mods")]
+mod with_code {
+    use super::super::super::coded_room::{Coded, MANIFEST, code};
+    use super::*;
+    use crate::Game;
+    use crate::mods::{Choice, Consent, Selection};
+
+    struct Menu {
+        dir: tempfile::TempDir,
+        host: Host<Coded>,
+        driver: Driver<Coded>,
+    }
+    impl Menu {
+        fn new() -> Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let folder = dir.path().join("mods/loud");
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(folder.join("mod.toml"), MANIFEST)?;
+            std::fs::write(folder.join("mod.wasm"), code())?;
+            std::fs::write(folder.join("words.txt"), "loud")?;
+            let yes = Consent::Folder(std::fs::canonicalize(&folder)?);
+            let choice = Choice { code: Some(yes), ..Choice::files("loud") };
+            Selection { active: vec![choice] }.save(dir.path(), Coded::NAME)?;
+            let player = crate::player::Player::open(dir.path().join("player.json"));
+            let mut host = Host::new(Session::begin(1, None, dir.path().to_owned(), player)?);
+            let args = Args { files: Some(dir.path().to_owned()), ..Args::default() };
+            let driver = Driver::new(&mut host, &args, None, draw);
+            Ok(Self { dir, host, driver })
+        }
+        fn go(&mut self, action: Action) -> Result<Stage> {
+            self.host.menu.lobby.as_mut().unwrap().action = Some(action);
+            self.tick()
+        }
+        fn tick(&mut self) -> Result<Stage> {
+            self.driver.tick(&mut self.host, &mut Memory::default())?;
+            Ok(self.host.menu.lobby.as_ref().unwrap().info.stage)
+        }
+        /// Whether the next start would doubt the mods if the system ended this program now.
+        fn is_marked(&self) -> bool {
+            Selection::path(self.dir.path(), Coded::NAME).with_extension("trial").exists()
+        }
+    }
+
+    /// Otherwise code that ends the game in its first tick is on again at the next start, and nobody gets to the page
+    /// that switches it off.
+    #[test]
+    fn code_that_has_not_run_has_not_passed() -> Result {
+        let mut menu = Menu::new()?;
+        for _ in 0..100 {
+            assert_eq!(menu.tick()?, Stage::Menu);
+            menu.host.session.pictured(0.25, false);
+        }
+        assert!(menu.is_marked(), "after a while in the menu");
+        // In a room the files of the mod are on and its code is not.
+        let mut room = || -> Result {
+            assert_eq!(menu.go(Action::Host)?, Stage::Hosting);
+            assert_eq!(menu.host.session.base().mod_names(), ["loud"]);
+            wait(|| {
+                menu.tick()?;
+                Ok((menu.host.session.tick.0 > 70).then_some(()))
+            })?;
+            assert!(menu.is_marked() && menu.host.session.trial.is_none(), "after a second in a room");
+            assert_eq!(menu.go(Action::Leave)?, Stage::Menu);
+            assert!(menu.is_marked() && menu.host.session.trial.is_some());
+            // Alone the code runs, but not yet for a second.
+            menu.go(Action::Solo)?;
+            assert_eq!(menu.host.session.state.game.score % 1000, 7);
+            (0..19).try_for_each(|_| menu.tick().map(drop))?;
+            assert!(menu.is_marked());
+            menu.go(Action::Leave).map(drop)
+        };
+        room()?;
+        room()?;
+        menu.go(Action::Solo)?;
+        (0..18).try_for_each(|_| menu.tick().map(drop))?;
+        assert!(menu.is_marked());
+        menu.tick()?;
+        assert!(!menu.is_marked());
+        Ok(())
+    }
+
+    #[test]
+    fn a_slow_mod_goes_off_in_a_game_with_a_menu_for_rooms() -> Result {
+        let mut menu = Menu::new()?;
+        menu.go(Action::Solo)?;
+        let runs = |menu: &mut Menu| {
+            menu.host.session.state.game.score = 0;
+            menu.tick().map(|_| menu.host.session.state.game.score > 0)
+        };
+        assert!(runs(&mut menu)?);
+        for _ in 0..40 {
+            menu.host.session.state.mods_took(Duration::from_millis(100));
+            menu.tick()?;
+        }
+        assert!(!runs(&mut menu)?);
+        Ok(())
+    }
+}

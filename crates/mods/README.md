@@ -1,8 +1,9 @@
 # agentengine-mods
 
-The host for [agentengine-mod](../mod-guest). A mod runs beside the game. Only the game knows
-the permissions on paths, commands, actions and questions. It checks the requests before applying
-them and can record the accepted actions, answers and saved values together in `Did`.
+The host for [agentengine-mod](../mod-guest). It runs the code of a mod beside the game, once the player has allowed
+it: `mods/runner.rs` of [agentengine-game](../game) calls it, and [the guide](../../docs/Mods.md#code) is for mods.
+Only the game knows the permissions on paths, commands, actions and questions. It checks the requests
+before applying them and can record the accepted actions, answers and saved values together in `Did`.
 
 ```rust
 use agentengine_mods::{Act, Limits, Map, Running, Value, Wasmi};
@@ -65,6 +66,9 @@ No WASI, filesystem, network, clock, randomness, shared memory, threads or SIMD 
   load 50, a call 5 to 10, a copy 12 and rounding 3, the same in both engines. `the_time_of_fuel` measures why.
   Startup, including any start function, ABI check and begin, runs on fuel. Recovery shares
   the new tick's budget. Fuel units are specific to each engine.
+- Begin and the first tick after it send everything at once, so they add the fuel that a Rust guest needs to read
+  those keys, values and bytes. After a failure it is only for that tick and at most 16,000,000. The next tick has
+  none of it.
   A `memory.grow` beyond the Wasm32 address space or a `table.grow` beyond the 32-bit
   table length returns -1. A representable size above the module or host limit traps.
   `calls`, `bytes` and `values` of `Limits` lower what a tick allows below, for a host with several mods.
@@ -81,7 +85,7 @@ Rust guests built for `wasm32-unknown-unknown`. Omit the feature flag to test Wa
 
 The ignored `hundred_changes` test measures the whole host tick with an empty Rust mod and
 100 changed values. In a quiet turn, run
-`cargo test --release -p agentengine-mods --test guest -- --ignored --exact hundred_changes --nocapture`.
+`cargo test --release -p agentengine-mods --test all -- --ignored --exact guest::hundred_changes --nocapture`.
 For a breakdown, substitute `hundred_components`. It measures host packing and slot updates,
 then the same prepacked requests with a constant Wasmi reply and with both Rust decoders.
 The ordinary test `numbered_ticks_use_less_fuel_for_identical_packets_and_replies` compares

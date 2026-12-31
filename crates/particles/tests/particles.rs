@@ -681,6 +681,7 @@ fn a_changed_mesh_reaches_what_uses_it() -> Result<()> {
 
 #[test]
 fn half_the_pixels_look_the_same() -> Result<()> {
+    agentengine_testkit::at_night!();
     // Posts and a fire between columns of smoke, near and far, in a picture with an odd size.
     let picture = |samples: u32, halves: bool| -> Result<(Image, bool)> {
         let mut stage = Stage::new([641, 361], samples)?;
@@ -812,6 +813,7 @@ fn particles_stand_in_the_air() -> Result<()> {
 /// The first half of its picture is empty, a quarter only shines, and the last one covers half of what is behind it.
 #[test]
 fn air_shows_nothing_of_an_empty_part_of_a_flame() -> Result<()> {
+    agentengine_testkit::at_night!();
     let texel = |x: u32| match x {
         0..32 => [0; 4],
         32..48 => [160, 80, 40, 0],
@@ -853,6 +855,7 @@ fn air_shows_nothing_of_an_empty_part_of_a_flame() -> Result<()> {
 /// They write no depth, and still a lens knows how far away they are and not only what is behind them.
 #[test]
 fn a_lens_is_sharp_at_particles() -> Result<()> {
+    agentengine_testkit::at_night!();
     for (blend, half) in [("Alpha", false), ("Add", false), ("Alpha", true)] {
         let text = format!(
             "[emitters.a]\nburst = 1\nspeed = 0\nlifetime = 9\nsize = 1\nblend = \"{blend}\"\ncolor = \"#d0a060\"\n\

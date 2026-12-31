@@ -1,6 +1,7 @@
 # agentengine-core
 
-The foundation of every crate: maths, fixed-step time (`time`), jobs (`jobs`), errors a user can act on (`fault`)
+The foundation of every crate: maths, fixed-step time (`time`), jobs (`jobs`), errors a user can act on (`fault`),
+names of files that every system can have (`portable`)
 and several versions of one piece of code (`variant!`, see [docs/Faster.md](../../docs/Faster.md)).
 The rest of this file is about `math`, which gives the same bits as Godot 4.6.3.
 

@@ -5,6 +5,7 @@
 | Code and constants adapted from Godot Engine: maths, canvas, text, lighting, mixing | `crates/core`, `crates/canvas`, `crates/gpu/shaders`, `crates/audio`, `crates/platform`, `crates/render`, `crates/assets` | MIT, [text](crates/canvas/GODOT-LICENSE.txt) |
 | [Minimal AgX](https://iolite-engine.com/blog_posts/minimal_agx_implementation) by Benjamin Wrensch, a fit of [AgX](https://github.com/sobotka/AgX) by Troy Sobotka | `crates/gpu/shaders/include/tone.wgsl` | MIT, [text](crates/gpu/AGX-LICENSE.txt) |
 | [Khronos PBR Neutral Tone Mapper](https://github.com/KhronosGroup/ToneMapping). Changed: written in WGSL, the step that takes away 4 % is left out | `crates/gpu/shaders/include/tone.wgsl` | Apache 2.0, [text](LICENSE-APACHE) |
+| [FidelityFX Super Resolution 2](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) by AMD, in the WGSL of the crate [sp-fidelity](https://github.com/stevepryde/sp-fidelity) by Steve Pryde | built into programs from `crates/render/src/renderer/temporal` | MIT, [text](crates/render/FSR-LICENSE.txt) |
 | FreeType 2.14.3 | `vendor/freetype-sys/freetype` | FreeType License, [text](vendor/freetype-sys/freetype/docs/FTL.TXT) |
 | Rust bindings of freetype-sys 0.24.0 | `vendor/freetype-sys` | MIT, [text](vendor/freetype-sys/LICENSE) |
 | Subset of DejaVu Sans, compiled into the canvas | `crates/canvas/assets` | Bitstream Vera and Arev, [text](crates/canvas/assets/DejaVu-LICENSE) |

@@ -310,7 +310,8 @@ impl SimSide for Game {
             }
             "where" => {
                 let late = std::env::var_os(agentengine_remote::LATE_CARD).is_some();
-                Ok(json!({"root": self.root, "given": args, "late_card": late}))
+                let aside = std::env::var_os(agentengine_remote::ASIDE).is_some();
+                Ok(json!({"root": self.root, "given": args, "aside": aside, "late_card": late}))
             }
             _ => return None,
         })

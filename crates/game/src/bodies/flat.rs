@@ -77,7 +77,7 @@ fn bend(a: Vec2, b: Vec2, c: Vec2) -> f64 {
     (b - a).cross(c - b)
 }
 
-fn is_convex(points: &[Vec2]) -> bool {
+pub(crate) fn is_convex(points: &[Vec2]) -> bool {
     let n = points.len();
     let turns = (0..n).map(|i| bend(points[i], points[(i + 1) % n], points[(i + 2) % n]));
     let (mut left, mut right) = (false, false);

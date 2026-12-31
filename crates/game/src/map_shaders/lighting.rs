@@ -1,7 +1,8 @@
 //! What the cells of a map can change about its pictures without a new material: the light, the air, the clouds,
 //! particles and the flat world. A list of shaders does not tell it, so it is never a part of the exported index.
+use super::Brings;
 use crate::base::{Base, shown};
-use crate::{Air, Camera, Mesh, MirrorRoom, Probes, Sky};
+use crate::{Air, BlocksLight, Camera, Mesh, MirrorRoom, Probes, Sky};
 use agentengine_core::{Result, Vec3};
 use agentengine_land::Terrain;
 use agentengine_particles::Emitter;
@@ -43,6 +44,10 @@ pub(crate) struct Reach {
     /// What the light of a sky with `bounce` looks for.
     floors: Comes,
     pub emitters: bool,
+    /// Whether something can stand in the light of the probes.
+    blockers: bool,
+    /// Whether mods can change the lens of a camera.
+    lens: bool,
     /// No flat world, one without light or one with it.
     pub flat: Option<bool>,
 }
@@ -57,7 +62,8 @@ pub(crate) struct Own {
 }
 
 impl Reach {
-    pub fn of(base: &Base, map: &Map) -> Result<Self> {
+    /// `brings` is what comes from mods beside that.
+    pub fn of(base: &Base, map: &Map, brings: Option<&Brings>) -> Result<Self> {
         let mut found = Self::default();
         let mut prefabs = BTreeSet::new();
         for cell in map.cells() {
@@ -71,7 +77,8 @@ impl Reach {
         // Nobody knows how many of these there will be.
         let mut visited = BTreeSet::new();
         let mut next = prefabs.clone();
-        let program: BTreeSet<_> = base.scenes.spawned().map(str::to_owned).collect();
+        let mut program: BTreeSet<_> = base.scenes.spawned().map(str::to_owned).collect();
+        program.extend(brings.into_iter().flat_map(|brings| brings.prefabs(&base.scenes)));
         next.extend(program.iter().cloned());
         while let Some(name) = next.pop_first() {
             if !visited.insert(name.clone()) {
@@ -93,7 +100,43 @@ impl Reach {
             }
             next.extend(planted);
         }
+        if let Some(brings) = brings {
+            found.open(brings);
+        }
         Ok(found)
+    }
+
+    /// All that mods can bring, as if it were in a cell. What they can bring they can also take away, and nothing stays
+    /// that they can remove as a whole.
+    pub fn open(&mut self, brings: &Brings) {
+        let goes = |name: &str| brings.has(name) || brings.removes();
+        for (own, comes, goes) in [
+            (&mut self.sky, brings.has(Sky::NAME), goes(Sky::NAME)),
+            (&mut self.rooms, brings.has(MirrorRoom::NAME), goes(MirrorRoom::NAME)),
+            (&mut self.air, brings.has(Air::NAME), goes(Air::NAME)),
+            (
+                &mut self.floors,
+                brings.has(Mesh::NAME) || brings.has(Terrain::NAME),
+                goes(Mesh::NAME) || goes(Terrain::NAME),
+            ),
+        ] {
+            *own = Comes { stays: own.stays && !goes, comes: comes || own.comes || own.stays && goes };
+        }
+        if goes(Probes::NAME) {
+            self.probes[0] = 0;
+        }
+        if brings.has(Probes::NAME) {
+            self.probes[1] = 2;
+        }
+        self.emitters |= brings.has(Emitter::NAME);
+        self.blockers |= brings.has(BlocksLight::NAME);
+        self.lens |= brings.has(Camera::NAME);
+        let has = |names: &[&str]| names.iter().any(|name| brings.has(name));
+        if has(&[Light2::NAME, Ambient2::NAME]) {
+            self.flat = Some(true);
+        } else if has(&[Sprite::NAME, Shape2::NAME, Text2::NAME, Tilemap::NAME, Camera2::NAME]) {
+            self.flat.get_or_insert(false);
+        }
     }
 
     fn add(&mut self, own: &AnyComponent, always: bool, prefabs: &mut BTreeSet<String>) {
@@ -121,6 +164,7 @@ impl Reach {
             self.rooms.note(always);
         }
         self.emitters |= own.get::<Emitter>().is_some();
+        self.blockers |= own.get::<BlocksLight>().is_some();
         // The same as in `plane::has_plane`.
         match own.name() {
             Light2::NAME | Ambient2::NAME => self.flat = Some(true),
@@ -143,7 +187,14 @@ impl Reach {
     ) -> Vec<Environment> {
         let far = own.is_some_and(|own| own.far);
         let mut all = vec![now.clone()];
-        let mut add = |env: Environment, sky: &Sky, is_now: bool| {
+        let mut add = |mut env: Environment, sky: &Sky, is_now: bool| {
+            if self.blockers {
+                env.blockers.get_or_insert_default();
+            }
+            if self.lens && !far {
+                env.focus.get_or_insert_default();
+                env.autofocus = true;
+            }
             let counts = self.grids(sky, is_now.then_some(&env));
             for air in self.airs(sky, far) {
                 for cover in covers(&env) {

@@ -13,6 +13,7 @@ use crate::{
     Mirrors, RoomMirror, Scene, View,
     pose::{Bounds, sub},
 };
+use agentengine_core::Fault;
 use agentengine_gpu::{Submission, initialized, wgpu::*};
 use bytemuck::{Pod, Zeroable};
 pub(super) use cache::Cache;
@@ -62,6 +63,10 @@ impl Renderer {
     pub fn mirrors(&self) -> Option<MirrorReport> {
         self.last().ok()?.mirrors.as_ref().map(|picture| picture.report)
     }
+    /// Why rooms were left out since the last call, with [`Mirrors::tolerant`].
+    pub fn take_mirror_faults(&mut self) -> Vec<Fault> {
+        self.rooms.as_mut().map(|rooms| rooms.take_faults()).unwrap_or_default()
+    }
 }
 
 fn layers(view: &View) -> u32 {
@@ -81,7 +86,8 @@ fn materials(gpu: &Gpu, batch: &Batch, quality: Quality, cache: &mut Resources) 
     Materials::new(gpu, batch, &cache.shaders, &cache.layouts, &quality, &mut cache.programs, &mut cache.textures, None)
 }
 
-fn visible(view: &View, size: [u32; 2], mirrors: &Mirrors) -> Result<Vec<RoomMirror>> {
+/// The smallest first. The fault is about those that were left out.
+fn visible(view: &View, size: [u32; 2], mirrors: &Mirrors) -> Result<(Vec<RoomMirror>, Option<Fault>)> {
     let camera = super::View::new(view, size);
     let frustum = camera.frustum(camera.near, camera.far);
     let mut rooms = mirrors
@@ -94,11 +100,13 @@ fn visible(view: &View, size: [u32; 2], mirrors: &Mirrors) -> Result<Vec<RoomMir
             Bounds { min: low.map(|v| v - margin), max: high.map(|v| v + margin) }.inside(&frustum.planes)
         })
         .collect::<Vec<_>>();
-    if rooms.len() > Mirrors::IN_VIEW {
-        return Err(Mirrors::too_many(&rooms, Mirrors::IN_VIEW));
+    let fault = (rooms.len() > Mirrors::IN_VIEW).then(|| Mirrors::too_many(&rooms, Mirrors::IN_VIEW));
+    if let Some(fault) = fault.clone().filter(|_| !mirrors.tolerant) {
+        return Err(fault);
     }
     rooms.sort_by(RoomMirror::order);
-    Ok(rooms)
+    rooms.truncate(Mirrors::IN_VIEW);
+    Ok((rooms, fault))
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Pod, Zeroable)]
@@ -302,9 +310,10 @@ impl ScenePass {
             }
             return Ok(());
         };
-        let mut selected = visible(view, self.quality.size, mirrors)?;
+        let (mut selected, fault) = visible(view, self.quality.size, mirrors)?;
         let ready = if let Some(room) = selected.first() {
             let saved = rooms.get_or_insert_with(Default::default);
+            fault.into_iter().for_each(|fault| saved.leave_out(fault));
             let from = From { gpu, scene, view, pass: self, store };
             saved.follow(&from, cache, cells, room)?.map(|still| (saved, still))
         } else {
@@ -322,32 +331,44 @@ impl ScenePass {
         {
             selected.clear();
         }
+        let mut report = MirrorReport { side: SIDE, ..Default::default() };
+        let lamps = |still: super::probes::Still| {
+            if layers(view) == view.layers {
+                return still.lamps;
+            }
+            let lamps = self.batch.lamps.iter().map(|lamp| {
+                let mut pose = lamp.pose;
+                pose.origin = crate::pose::add(pose.origin, self.batch.origin);
+                (pose, lamp.light, lamp.casts.map_or(0., |shadow| shadow.near))
+            });
+            lamps.collect()
+        };
+        let mut ready = ready.map(|(saved, still)| (saved, lamps(still)));
+        if let Some((saved, lamps)) = ready.as_mut().filter(|_| mirrors.tolerant) {
+            let from = From { gpu, scene, view, pass: self, store };
+            let mut right = Vec::new();
+            for room in selected {
+                let job = Job::new(&room, env, lamps);
+                match saved.get(&from, cache, &room, &job, job.keys().0, &mut report)?.err() {
+                    Some(fault) => saved.leave_out(fault),
+                    None => right.push(room),
+                }
+            }
+            selected = right;
+        }
         let count = selected.len();
-        let mut report = MirrorReport { rooms: count, side: SIDE, bytes: BYTES * count, ..Default::default() };
+        (report.rooms, report.bytes) = (count, BYTES * count);
         let mut numbers = Rooms { count: count as u32, strength: env.background_energy, ..Default::default() };
         let mut picture = match self.mirrors.take() {
             Some(old) if old.layers.len() == count => old,
             _ => Box::new(Picture::new(gpu, self, tools(cache)?, count)),
         };
-        if let Some((saved, still)) = ready {
+        if let Some((saved, lamps)) = ready {
             let from = From { gpu, scene, view, pass: self, store };
-            let lamps = if layers(view) == view.layers {
-                still.lamps
-            } else {
-                self.batch
-                    .lamps
-                    .iter()
-                    .map(|lamp| {
-                        let mut pose = lamp.pose;
-                        pose.origin = crate::pose::add(pose.origin, self.batch.origin);
-                        (pose, lamp.light, lamp.casts.map_or(0., |shadow| shadow.near))
-                    })
-                    .collect()
-            };
             for (layer, room) in selected.iter().enumerate() {
                 let job = Job::new(room, env, &lamps);
                 let (mask_key, lights) = job.keys();
-                let bake = saved.get(&from, cache, room, &job, mask_key, &mut report)?;
+                let bake = saved.get(&from, cache, room, &job, mask_key, &mut report)??;
                 let stamp = Stamp {
                     name: bake.name,
                     lights,

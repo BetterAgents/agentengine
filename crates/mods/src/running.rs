@@ -38,12 +38,34 @@ pub struct Running {
     outcome: Outcome,
     /// The bytes of the begin that has come before in this tick. Only its overhead can trigger fallback.
     recovery: Option<usize>,
+    /// No tick has shown it anything since [`Self::start`].
+    is_new: bool,
+    /// So much fuel may still come in this tick for what it is sent.
+    extra: u64,
     /// It has answered since it last said what it keeps.
     asked: bool,
     missed: Vec<String>,
     /// One bit for each of the last ticks, the newest in the lowest place.
     failed: u128,
     last_log: String,
+}
+
+/// What a mod in Rust needs to read a key or a path, a value and a byte.
+/// `the_fuel_to_read_what_is_sent_comes_with_a_load` has each kind of value.
+const KEY: u64 = 22_000;
+const VALUE: u64 = 9_000;
+const BYTE: u64 = 110;
+/// The most of it after a failure, as that can come again and again.
+const AGAIN: u64 = 16_000_000;
+
+/// For this value and all in it.
+fn reading(value: &Value) -> u64 {
+    VALUE
+        + match value {
+            Value::Array(items) => items.iter().map(reading).sum(),
+            Value::Object(map) => map.values().map(|value| KEY + reading(value)).sum(),
+            _ => 0,
+        }
 }
 
 fn protocol(reason: impl std::fmt::Display) -> Fault {
@@ -133,6 +155,8 @@ impl Running {
             numbers: pack::NumericChanges::default(),
             outcome: Outcome::Idle,
             recovery: None,
+            is_new: true,
+            extra: u64::MAX,
             asked: false,
             missed: Vec::new(),
             failed: 0,
@@ -146,6 +170,7 @@ impl Running {
         let begin = Value::Array(vec![kept, self.settings.clone(), Value::Object(self.reads.clone())]);
         let bytes = self.send.encode(&begin).map_err(restore_error)?;
         pack::check_begin_size(bytes.len()).map_err(restore_error)?;
+        self.grant(&begin, bytes.len())?;
         if !self.invoke(Call::Begin, &bytes)?.is_null() {
             return Err(protocol("begin must return null"));
         }
@@ -156,6 +181,7 @@ impl Running {
         self.recovery = None;
         self.asked = false;
         self.values.0 = self.values.1;
+        self.extra = if self.is_new { u64::MAX } else { 0 };
         let is_idle = matches!(self.outcome, Outcome::Idle | Outcome::RecoveryOnly);
         if !is_idle || self.failed & 1 == 1 {
             self.failed = self.failed << 1 & ((1 << LAST) - 1);
@@ -165,6 +191,7 @@ impl Running {
         }
         if self.outcome == Outcome::Failed {
             self.guest.restart()?;
+            (self.is_new, self.extra) = (false, AGAIN);
             self.send = pack::Encoder::default();
             self.receive = pack::Decoder::default();
             self.recovery = Some(self.begin(saved(&self.kept)?)?);
@@ -188,6 +215,7 @@ impl Running {
         self.next()?;
         self.guest.prepare_tick()?;
         let budget = self.settings_budget.with_reads(reads).map_err(restore_error)?;
+        self.is_new = false;
         // Recovery has an additional aggregate allowance check. Use the
         // general codec there, including its dictionary rollback.
         if self.recovery.is_none()
@@ -305,7 +333,20 @@ impl Running {
         } else {
             self.send.encode(request).map_err(protocol)?
         };
+        self.grant(request, bytes.len())?;
         self.invoke(Call::Tick, &bytes)
+    }
+
+    /// A mod that begins gets everything at once that it otherwise gets bit by bit, so it has fuel to read that beside
+    /// its own. Without it one that sees a large world would fail after each load, and again after each failure.
+    fn grant(&mut self, sent: &Value, bytes: usize) -> Result<()> {
+        if self.extra == 0 {
+            return Ok(());
+        }
+        // Both what it has kept and what it may read are maps, and each path is a key.
+        let fuel = (reading(sent) + bytes as u64 * BYTE).min(self.extra);
+        self.extra -= fuel;
+        self.guest.grant(fuel)
     }
 
     fn invoke(&mut self, what: Call, bytes: &[u8]) -> Result<Value> {

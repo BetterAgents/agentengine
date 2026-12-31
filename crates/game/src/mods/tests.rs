@@ -1,5 +1,6 @@
 //! Small file layers installed in a game's folder and in a separate player profile.
 use super::*;
+use crate::any::GameKind;
 use crate::player::Player;
 use crate::session::Session;
 use crate::{Settings, Start, Step, Tuning, glb};
@@ -16,6 +17,7 @@ mod fonts;
 mod player;
 mod snapshots;
 mod surfaces;
+mod tool;
 
 fn write(root: &Path, path: &str, text: impl AsRef<[u8]>) {
     let path = root.join(path);
@@ -45,7 +47,7 @@ fn selected(names: &[&str]) -> Selection {
 
 /// What the page of a player lists who has chosen nothing.
 fn found(root: &Path, player: Option<&Path>) -> Vec<Listed> {
-    Choosing::new(root, player, "sample", allow(), Selection::default()).list()
+    Choosing::new(root, player, GameKind::of::<Sample>(), allow(), Selection::default()).list()
 }
 
 fn allow() -> Mods {
@@ -2236,14 +2238,15 @@ fn every_kind_of_asset_in_a_folder_is_read_or_refused_by_name() -> Result<()> {
     }
     let layers = selected(&["one"]).resolve(root.path(), None, "sample", allow())?;
     assert_eq!(layers.layers[0].assets.list(Kind::Text, "").len(), 6);
-    // Formats that people try are named with what to use, but not if that is there already.
-    for file in ["sounds/step.MP3", "notes.md", "doll.blend"] {
+    // Formats that people try are named once with what to use, but not if that is there already.
+    for file in ["sounds/step.MP3", "sounds/stop.mp3", "notes.md", "doll.blend"] {
         write(&folder, file, "unread");
     }
     write(&folder, "doll.glb", agentengine_animation::MANNEQUIN);
     let hints = selected(&["one"]).resolve(root.path(), None, "sample", allow())?.hints;
     let [step] = &hints[..] else { panic!("{hints:?}") };
     assert_eq!((step.file.as_str(), step.fix.as_str()), ("sounds/step.MP3", "convert it to .ogg or .wav"));
+    assert!(step.cause.ends_with("without this file and 1 more"), "{step}");
     Ok(())
 }
 

@@ -52,6 +52,7 @@ fn main() {
 
 #[test]
 fn restart_checks_the_old_commands_without_accepting_any_recordings() {
+    agentengine_testkit::at_night!();
     let place = Project::empty();
     let engine = Path::new(CRATES).join("..");
     place.good(&["new", "hop", "--flat", "--engine", &engine.to_string_lossy()]);

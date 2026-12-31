@@ -27,6 +27,9 @@ pub const KEEP: &str = "AGENTENGINE_KEEP";
 /// Whoever starts a game and expects no picture sets this variable. The game may then open the graphics card only for the
 /// first one. Its answers are the same.
 pub const LATE_CARD: &str = "AGENTENGINE_LATE_CARD";
+/// Whoever starts a game for a moment, looks how it goes and ends it by force sets this variable. The game then draws no
+/// conclusion from how an earlier one ended, and leaves none.
+pub const ASIDE: &str = "AGENTENGINE_ASIDE";
 
 /// Raised with every change that an older client or game would misunderstand.
 pub const PROTOCOL: u64 = 1;

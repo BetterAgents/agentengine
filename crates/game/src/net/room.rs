@@ -299,6 +299,7 @@ impl<G: Multiplayer> Authority<G> {
                 }
             }
         }
+        self.objects.faults.drain(..).for_each(|fault| host.session.once(&fault));
         // What the guests got after the last tick.
         let load = |(&peer, player): (&PeerId, &Player<G>)| {
             let load = player.projection.load;
@@ -372,12 +373,14 @@ impl<G: Multiplayer> Authority<G> {
                 }
             }
         }
+        self.objects.faults.append(&mut view.faults);
         if !baseline && !peer.active {
             return Ok(out);
         }
         out.datagrams.push(snapshot(session, id, view.revision, peer.inputs.stats().arrival)?);
-        if (sample_now || baseline || before != view.revision)
-            && let Some(packet) = self.plan.checkpoint(
+        if sample_now || baseline || before != view.revision {
+            let mut fails = None;
+            out.datagrams.extend(self.plan.checkpoint(
                 game,
                 &self.objects,
                 id,
@@ -386,9 +389,10 @@ impl<G: Multiplayer> Authority<G> {
                 view.revision,
                 peer.grant,
                 |root| view.is_behind_a_cut(root),
-            )?
-        {
-            out.datagrams.push(packet);
+                &mut fails,
+            )?);
+            let told = std::mem::replace(&mut view.is_motor_unsent, fails.is_some());
+            view.faults.extend(fails.filter(|_| !told));
         }
         if !baseline && sample_now {
             let most = if line.queued > 0 { peer.pace.half() } else { usize::MAX };
@@ -396,6 +400,7 @@ impl<G: Multiplayer> Authority<G> {
                 out.datagrams.push(encode(SAMPLE, session.tick, &Sample { revision: view.revision, bytes })?);
             }
         }
+        self.objects.faults.append(&mut view.faults);
         peer.pace.sent += out.datagrams.iter().map(Vec::len).sum::<usize>();
         Ok(out)
     }
@@ -489,7 +494,8 @@ impl<G: Multiplayer> Client<G> {
         self.motion.finish(session, plan, self.id, &self.replica, &mut self.vis)?;
         session.state.game.present(self.id);
         if !plan.kinds.is_empty() {
-            self.vis.show(session, plan, &mut self.replica, self.motion.entity(), now, delay);
+            let ground = self.motion.ground(session.state.game.world());
+            self.vis.show(session, plan, &mut self.replica, (self.motion.entity(), ground), now, delay);
         }
         self.scenery.present(session, self.id)?;
         self.effects.play(plan, &mut session.state.game, self.id, &self.replica, self.vis.shown)?;

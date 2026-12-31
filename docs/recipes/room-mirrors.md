@@ -61,7 +61,8 @@ capture can look as far away as the wall behind it.
 
 Use screen reflections for nearby objects the camera can see, such as a chair and its feet on a
 polished floor. The recipe [wet-floor](wet-floor.md) shows how. Keep the room for the walls and ceiling.
-No metal or floor reflects a moving object outside the picture, such as a ball that rolls past behind the camera.
+Neither shows a moving object outside the picture, such as a ball that rolls past behind the camera. On a card with ray
+queries, [mirrors with rays](ray-mirrors.md) add it to surfaces with `polish`.
 
 Use `agentengine shot --overlay mirrors` to see the eye, the edges of the box and where the blend
 with the next room begins. Up to 16 of the 32 rooms can be in view. In `call drawn`, look under

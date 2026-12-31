@@ -1,3 +1,6 @@
+mod rise;
+mod starts;
+
 use super::*;
 use crate::animation::{Attached, Feet};
 use agentengine_core::Tick;
@@ -29,7 +32,7 @@ impl Scene {
         entity
     }
     fn animate(&mut self, figures: &animation::Library) {
-        let ready = figures.animate_collect(&mut self.world, Tick::DT, 0);
+        let ready = figures.animate_collect(&mut self.world, Tick::DT, 0, &Default::default());
         after_animation(&mut self.world, figures, ready);
     }
     fn tick(&mut self, figures: &animation::Library) {
@@ -69,6 +72,12 @@ impl crate::Game for Scene {
             let blow = Blow { at: Vec3::UP, way: Vec3::LEFT * 12. };
             step.limp(&mut self.world, figure, blow);
             if step.commands.contains(&true) {
+                step.animate(&mut self.world);
+            }
+        } else if let Some(&early) = step.commands.first() {
+            let figure = self.world.first::<Animator>().unwrap().0;
+            step.rise(&mut self.world, figure);
+            if early {
                 step.animate(&mut self.world);
             }
         }
@@ -150,6 +159,42 @@ fn walking_and_a_changed_second_grip_reach_both_orders_of_the_handover() {
             assert_ne!(animated, plain);
         }
         assert!(animated == sample(false, Some(holding)), "second grip enabled: {holding}");
+    }
+}
+
+#[test]
+#[cfg(not(feature = "packaged"))]
+fn a_figure_that_walks_from_recordings_falls_out_of_the_same_step_in_both_orders() {
+    let folder = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = folder.path().join("assets").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write("motions/steps.toml", "from = ['mannequin#idle', 'mannequin#walk', 'mannequin#run']\n");
+    crate::matching::cook_motions(folder.path(), "steps").unwrap();
+    for lead in ["game", "clip"] {
+        write("animations/move.toml", &format!("[states.go]\nmatch = 'steps'\nlead = '{lead}'\n[doll]"));
+        let sample = |early, walk| {
+            let mut session = crate::session::Session::<Scene>::new(1, None, folder.path().into()).unwrap();
+            let world = &mut session.state.game.world;
+            let figure = world.first::<Animator>().unwrap().0;
+            world.get_mut::<Character>(figure).unwrap().walk = walk;
+            session.step();
+            session.send(early);
+            session.step();
+            let world = &session.state.game.world;
+            let doll = world.get::<Doll>(figure).unwrap();
+            assert!(doll.physical());
+            let limb = |&e: &Entity| {
+                let body = world.get::<Body>(e).unwrap();
+                (*world.get::<Transform>(e).unwrap(), body.velocity, body.spin)
+            };
+            doll.limbs.iter().map(limb).collect::<Vec<_>>()
+        };
+        let walks = sample(true, Vec3::FORWARD * 1.4);
+        assert!(walks == sample(false, Vec3::FORWARD * 1.4), "lead = {lead}");
+        assert_ne!(walks, sample(true, Vec3::ZERO), "lead = {lead}");
     }
 }
 
@@ -612,7 +657,8 @@ fn only_the_carriers_own_colliders_are_sensors_during_the_solve() {
 }
 
 fn single() -> animation::Library {
-    let mut figures = ready("move", "[states.wait]\nclip = 'idle'\n[doll]\nlimit = 1");
+    let mut figures =
+        ready("move", "[states.wait]\nclip = 'idle'\n[states.wounded]\nclip = 'idle'\nstays = true\n[doll]\nlimit = 1");
     let mut plan = figures.doll_plan("mannequin", "move").unwrap().clone();
     plan.limbs.truncate(1);
     plan.apart.clear();

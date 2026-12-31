@@ -92,6 +92,8 @@ pub(crate) const TRAIL: u32 = 7;
 
 /// Bytes of a `Particle`, and as many of them as one workgroup takes.
 pub(crate) const PARTICLE: u64 = 64;
+/// Bytes of a point of a tail.
+pub(crate) const POINT: u64 = 16;
 pub(crate) const BLOCK: u32 = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Pod, Zeroable)]

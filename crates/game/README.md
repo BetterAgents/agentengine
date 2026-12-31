@@ -53,8 +53,8 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 - `camera.lens = 35`, in millimetres, or `fov`. `focus = "player"` and `aperture = 2.8` blur the rest. `shot --frame NAME`
   finds a place for it. `rig = { kind = "behind", target = "player" }` follows and stays out of walls, `rig.frame =
   "full"` finds how far away: `describe rig` has all kinds.
-- `solid = {}` follows the mesh. For `body`, `character` and `joint` call `step.physics` or `step.physics2`. With thousands
-  of active bodies try the feature `physics-threads` alongside `physics` or `physics-flat`. Small scenes can slow down.
+- `solid = {}` follows the mesh. For `body`, `character` and `joint` call `step.physics` or `step.physics2`. In
+  a window a step with many bodies gets several threads while they save time. The result is the same as with one.
 - A `walker` with a goal needs `step.navigate` before that, or `step.navigate2` in a flat world seen from above. It goes
   around whatever is solid, and around bodies that move. `link = { to = [0, 3, -1] }` is a ladder, a jump or a door, and
   `area = { size = [6, 2, 3], cost = 5 }` is mud, or a road below 1, or closed with `inf`. Flat worlds take no `link`.
@@ -67,7 +67,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 - Files are `assets/{scenes,prefabs,effects,decals,animations}/*.toml`, `assets/values.toml`, art below `assets`,
   `input.toml` for keys, and those of `Tuning` values. The running game takes a change of any of them over.
 - With the `mods` feature, set `settings.mods.files = true` and `settings.mods.version = env!("CARGO_PKG_VERSION")`.
-  `mods.code` lets them run code, which is `mods` in a recording and `mod_keeps` in a save. [Mods](../../docs/Mods.md).
+  `mods.code` lets them run code, `mods` in a recording and `mod_keeps` in a save. [Guide](../../docs/Mods.md).
 
 ## What agents ask
 
@@ -83,7 +83,7 @@ All verbs of `agentengine-remote`, `ui` and `act`, `inspect` (what is seen and h
 - You changed how maps load? GitHub tests it in part. With a card: `cargo test -p agentengine-game --lib map_shaders::`
 - `impl<G: Game>` is compiled again for each game. What can do without `G` takes a [`dyn AnyGame`](src/any.rs).
 - The state changes only in `step`, by commands. `controls`, `ui` and `draw` borrow it, so a recording holds all. A
-  `press` of an agent goes the way of a key. A panic leaves a recording and the state before it in `.x/crash`.
+  `press` of an agent goes the way of a key. A panic leaves a recording and the state before it in `.x/crash`, but only a report if it was in the solver of the physics on several threads.
 - A picture depends on the state, and on the settings of the player, who is new without a window. So equal ticks give
   equal pixels, in a window too. Particles also need the way of their emitters, of which 600 ticks are kept. Sounds,
   rumble, the log and marks are told by a step and in no state. `--no-gpu` draws nothing. States and pages are equal.

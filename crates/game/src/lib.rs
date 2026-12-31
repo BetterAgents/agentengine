@@ -107,6 +107,7 @@ mod style;
 mod surface;
 mod tape;
 mod textures;
+mod threads;
 #[cfg(not(feature = "packaged"))]
 pub mod trace;
 mod trail;

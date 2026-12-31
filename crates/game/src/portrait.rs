@@ -283,7 +283,7 @@ mod tests {
         let mut seen = |down: f32| {
             let goal = world.get_mut::<Animator>(one).unwrap().look_at("spine", Vec3::new(3., 1. - down, -1.));
             goal.fade = 0.;
-            crate::figures::animate(&mut world, &library, agentengine_core::Tick(0));
+            crate::figures::animate(&mut world, &library, agentengine_core::Tick(0), &Default::default());
             follow(eye, "face:one#102030", &world, &Poses::new(), 1., &library).place.origin - eye.place.origin
         };
         assert!(seen(0.).length() < 0.03);
@@ -332,7 +332,7 @@ mod tests {
         library.prepare(&world);
         let bow = world.get_mut::<Animator>(figure).unwrap().look_at("spine", Vec3::new(3., -19., 1.));
         bow.fade = 0.;
-        crate::figures::animate(&mut world, &library, agentengine_core::Tick(0));
+        crate::figures::animate(&mut world, &library, agentengine_core::Tick(0), &Default::default());
         let places = Places::default();
         let portrait = |name: &str| eye((name, [256; 2]), &world, &places, 1., &[], &library).unwrap();
         let followed = |name: &str| follow(portrait(name), name, &world, &Poses::new(), 1., &library).place;

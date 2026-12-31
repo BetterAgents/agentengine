@@ -1067,6 +1067,10 @@ impl<'a> Builder<'a> {
             false => usize::MAX,
         };
         let mut reader = Reader::strict().give(later.clone()).room(room);
+        // A scene goes on loading. What a game gives to a spawn can still be refused.
+        if !file.path.is_empty() {
+            reader = reader.only_tell();
+        }
         let piece = &mut self.out.pieces[at];
         if piece.broken.iter().any(|broken| broken == key) {
             return;
@@ -1085,6 +1089,7 @@ impl<'a> Builder<'a> {
         }
         let made = reader.made();
         let problems = reader.take_problems();
+        let told = reader.take_told();
         if problems.is_empty() && (had_links || later.count() != asked) {
             let links = piece.get(key).map(|component| find_links(component, later)).unwrap_or_default();
             piece.links.retain(|link| link.component != key);
@@ -1115,6 +1120,10 @@ impl<'a> Builder<'a> {
                 fix = format!("to take a component away, write `remove = [\"{key}\"]`");
             }
             self.fault_at(file, field, place, cause, fix);
+        }
+        for problem in if self.advise { told } else { Vec::new() } {
+            let (_, place) = node.problem(&problem.path, None);
+            self.warn(file, place, format!("{}: {}", join_path(&[&name, &problem.path]), problem.cause), problem.fix);
         }
         if let (Some(before), Some(after)) = (before, after) {
             self.idle_change(file, &name, node, &before, &after);
@@ -1180,7 +1189,7 @@ impl<'a> Builder<'a> {
             }
             return self.fault(file, place, format!("there is no `{key}` to remove `{path}` from"), fix);
         };
-        let mut reader = Reader::strict();
+        let mut reader = Reader::strict().only_tell();
         let there = !steps.is_empty() && value_at(&component.item().to_save(), &steps).is_some_and(|v| !v.is_null());
         if cleared && !there {
             return;

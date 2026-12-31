@@ -61,9 +61,14 @@ pub fn ground_edge(field: &HeightField, ray: &Ray, length: f32) -> Option<RayInt
     let (a, b) = field.triangles_at(row, column);
     [a, b].into_iter().flatten().find_map(|face| face.cast_local_ray_and_get_normal(ray, length, true))
 }
+pub type Sides = [Vector; 3];
 /// Half of the box around a shape, by its sides.
-pub fn sides(half: Vector) -> [Vector; 3] {
+pub fn sides(half: Vector) -> Sides {
     [Vector::X * half.x, Vector::Y * half.y, Vector::Z * half.z]
+}
+/// Where two boxes can pass each other beside the directions of their sides.
+pub fn between(a: &Sides, b: &Sides) -> impl Iterator<Item = Vector> {
+    a.iter().flat_map(move |a| b.iter().map(move |b| a.cross(*b)))
 }
 /// Newton metres have no degrees.
 pub fn torque_inward(torque: Spin) -> AngVector {

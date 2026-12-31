@@ -176,6 +176,7 @@ dependencies = [
  "agentengine-mouth",
  "agentengine-remote",
  "agentengine-sim",
+ "agentengine-testkit",
  "agentengine-turns",
  "agentengine-video",
  "notify",
@@ -196,11 +197,13 @@ dependencies = [
  "agentengine-core",
  "agentengine-testkit",
  "bytemuck",
+ "libc",
  "libm",
  "rayon",
  "serde",
  "serde_json",
  "toml",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -441,6 +444,7 @@ dependencies = [
  "agentengine-world",
  "bytemuck",
  "image",
+ "sp-fidelity",
  "wgpu",
 ]
 
@@ -456,6 +460,14 @@ dependencies = [
  "tempfile",
  "toml",
  "toml_edit",
+]
+
+[[package]]
+name = "agentengine-shared"
+version = "0.1.0"
+dependencies = [
+ "agentengine-game",
+ "agentengine-reflect-derive",
 ]
 
 [[package]]
@@ -6237,6 +6249,12 @@ checksum = "f939d8e63a2a0baa7555294d7b09c5e3d382f28358755b920e13ad527658c8fa"
 dependencies = [
  "cpufeatures 0.3.2",
 ]
+
+[[package]]
+name = "sp-fidelity"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "84c4e64f76caff8e13fd1449f7fd9632d05414bbd32d8a85f1775ee1d160c284"
 
 [[package]]
 name = "spade"

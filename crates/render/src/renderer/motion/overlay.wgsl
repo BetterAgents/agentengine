@@ -1,11 +1,18 @@
 @group(0) @binding(0) var picture: texture_2d<f32>;
 @group(0) @binding(1) var motion: texture_2d<f32>;
 @group(0) @binding(2) var reactive: texture_2d<f32>;
-@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
-    return vec4f(f32((i << 1u) & 2u) * 2.0 - 1.0, f32(i & 2u) * 2.0 - 1.0, 0.0, 1.0);
+struct Vertex {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
 }
-@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {
-    let i = vec2i(at.xy);
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Vertex {
+    let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+    return Vertex(vec4f(p * 2.0 - 1.0, 0.0, 1.0), vec2f(p.x, 1.0 - p.y));
+}
+@fragment fn fs(@location(0) uv: vec2f) -> @location(0) vec4f {
+    // Interpolate at display pixel centres, then read the corresponding scene texel.
+    let size = textureDimensions(motion);
+    let i = min(vec2u(uv * vec2f(size)), size - 1u);
     let v = textureLoad(motion, i, 0).xy * vec2f(textureDimensions(motion));
     let mask = textureLoad(reactive, i, 0).r;
     let scene = textureLoad(picture, i, 0).rgb;

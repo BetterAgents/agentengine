@@ -1,8 +1,8 @@
 # agentengine-mod
 
-Write a mod as a Rust library with `crate-type = ["cdylib"]` under `[lib]`. The only engine
-dependency it needs is this crate. Run `cargo test` on the host, then build the mod with
-`cargo build --release --target wasm32-unknown-unknown`.
+The code of a mod, for the sandbox of [agentengine-mods](../mods). [The guide](../../docs/Mods.md#code) has the way to a game.
+Write a Rust library with `crate-type = ["cdylib"]` under `[lib]`. The only engine dependency it needs is this crate.
+Run `cargo test` on the host, then build with `cargo build --release --target wasm32-unknown-unknown`.
 
 ```rust
 use agentengine_mod::*;

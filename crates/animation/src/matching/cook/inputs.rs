@@ -2,7 +2,7 @@
 //! by name, so detect collisions while the original exported names are still available.
 use super::{Input, LIMIT, Model, Rules, too_long};
 use crate::{Rig, skeleton::plain};
-use agentengine_core::{Fault, Result, closest};
+use agentengine_core::{Fault, Result, closest, table::Problems};
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
@@ -43,8 +43,51 @@ pub(super) fn idle(model: &Model) -> Result<Option<&str>> {
 }
 
 pub(super) enum Source<'a> {
-    Bvh { name: String, text: String },
+    Bvh { name: String, text: String, pattern: &'a str },
     Model(Selection<'a>),
+}
+
+impl Source<'_> {
+    fn label(&self) -> String {
+        match self {
+            Self::Bvh { name, .. } => name.clone(),
+            Self::Model(m) => format!("{}#{}", m.name, m.clip),
+        }
+    }
+
+    fn matches(&self, label: &str) -> bool {
+        match self {
+            Self::Bvh { name, pattern, .. } => *pattern == label || name == label,
+            Self::Model(m) => m.matches(label),
+        }
+    }
+}
+
+/// The seconds to keep of each source. An entry of `from` with a wildcard stands for all that it finds.
+pub(super) fn cuts(path: &str, text: &str, rules: &Rules, sources: &[Source<'_>]) -> Result<Vec<Option<[f64; 2]>>> {
+    let mut cuts = vec![None; sources.len()];
+    let mut problems = Problems::default();
+    for (label, &[from, to]) in &rules.cut {
+        let key = format!("cut.{label}");
+        if !(from >= 0. && from < to && to.is_finite()) {
+            let fix = "give the first and the last second to keep, such as [1.5, 9.0]";
+            problems.at(&key, format!("nothing of `{label}` lies from second {from} to {to}"), fix);
+        }
+        let mut found = false;
+        for (source, cut) in sources.iter().zip(&mut cuts).filter(|(source, _)| source.matches(label)) {
+            found = true;
+            if cut.replace([from, to]).is_some() {
+                let cause = format!("`cut` names `{}` twice", source.label());
+                problems.at(&key, cause, "give each recording one part, by its entry in `from` or by its own name");
+            }
+        }
+        if !found {
+            let labels: Vec<_> = sources.iter().map(Source::label).collect();
+            let known = rules.from.iter().chain(&labels).map(String::as_str);
+            problems.at(&key, format!("no recording `{label}` in `from`"), closest(label, known));
+        }
+    }
+    problems.faults(path, text).into_iter().next().map_or(Ok(cuts), Err)
 }
 
 /// A selection keeps its identity, without keeping every decoded mesh and key stream alive.
@@ -126,7 +169,7 @@ pub(super) fn resolve<'a>(
         }
         for (index, input) in batch.into_iter().enumerate() {
             let source = match input {
-                Input::Bvh { name, text } => Source::Bvh { name, text },
+                Input::Bvh { name, text } => Source::Bvh { name, text, pattern },
                 Input::Model { name, model, clip, blob } => {
                     let clip = exported(&model, &clip).map_err(|f| f.at(&name, 0))?.to_owned();
                     Source::Model(Selection { name, clip, blob, pattern, index, model: Arc::downgrade(&model) })

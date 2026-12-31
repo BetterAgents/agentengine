@@ -3,7 +3,7 @@
 mod packaged {
     use agentengine_assets::{Assets, cook_mod};
     use agentengine_game::Args;
-    use agentengine_game::mods::{Choice, Consent, Listed, Selection};
+    use agentengine_game::mods::{Choice, Consent, Listed, Selection, told};
     use agentengine_game::prelude::*;
     use std::cell::RefCell;
     use std::fs;
@@ -94,6 +94,36 @@ mod packaged {
         fs::write(mods.join("sample.mod"), pack)?;
         assert!(Play::<Sample>::with_mods(root.path(), 3, None, &choice).is_err());
         assert_eq!(play.step(1).game().count, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_is_only_packed_when_somebody_asks_and_no_start_takes_it() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let folder = root.path().join("mods/sample");
+        fs::create_dir_all(folder.join("scenes"))?;
+        fs::write(folder.join("mod.toml"), "name='sample'\nversion='1.0.0'\ngame='test'")?;
+        fs::write(folder.join("sample.txt"), "ready")?;
+        fs::write(folder.join("scenes/menu.toml"), "entities.entry.at = [0, 0]")?;
+        let choice = Selection { active: vec![Choice::files("sample")] };
+        let ask = |asked: serde_json::Value| told::<Sample>(&asked.to_string(), root.path(), || Ok(None));
+        let refused = || -> Result<()> {
+            let fault = Play::<Sample>::with_mods(root.path(), 1, None, &choice).err().unwrap();
+            assert!(fault.cause.contains("not installed"), "{fault}");
+            assert_eq!(ask(serde_json::json!({"do": "list"}))?["mods"], serde_json::json!([]));
+            Ok(())
+        };
+        refused()?;
+        let file = root.path().join("sample.mod");
+        let says = ask(serde_json::json!({"do": "pack", "folder": folder, "file": file}))?;
+        assert_eq!(says["files"], serde_json::json!(["mod.toml", "sample.txt", "scenes/menu.toml"]));
+        refused()?;
+        let check = ask(serde_json::json!({"do": "check", "name": "sample"}));
+        assert!(check.is_err_and(|fault| fault.cause.contains("does not know `check`")));
+        // The folder is still there, and only the pack counts.
+        fs::rename(&file, root.path().join("mods/sample.mod"))?;
+        let play = Play::<Sample>::with_mods(root.path(), 1, None, &choice)?;
+        assert_eq!((play.game().greeting.as_str(), play.game().count), ("ready", 1));
         Ok(())
     }
 
@@ -264,11 +294,11 @@ mod packaged {
 /// Code of a mod that was written in Rust, in a game that knows nothing of it.
 #[cfg(all(feature = "mods", not(feature = "packaged")))]
 mod code {
-    use agentengine_core::Result;
+    use agentengine_core::{Result, Vec3};
     use agentengine_game::mods::{Choice, Selection};
     use agentengine_game::{Game, Play, Settings, Start, Step};
     use agentengine_reflect::Reflect;
-    use agentengine_world::World;
+    use agentengine_world::{Transform, World};
     use std::path::Path;
     use std::{fs, process::Command};
 
@@ -285,7 +315,7 @@ mod code {
         fn settings(settings: &mut Settings) {
             settings.mods.files = true;
             settings.mods.code = true;
-            settings.mods.reads = &["score"];
+            settings.mods.reads = &["score", "world/*/transform/position"];
             settings.mods.does = &["spawn:light"];
             settings.mods.answers = &[("score", u32::describe)];
         }
@@ -351,6 +381,115 @@ mod code {
         let mut play = Play::<House>::with_mods(root.path(), 3, None, &two)?;
         play.step(30);
         assert_eq!(play.game().world.len(), 2);
+        Ok(())
+    }
+
+    /// After a load each is told of everything at once, which takes more fuel than it has for a tick.
+    #[test]
+    fn two_mods_that_see_a_large_world_go_on_after_a_load() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let wasm = counter();
+        for name in ["one", "two"] {
+            let folder = root.path().join("mods").join(name);
+            fs::create_dir_all(&folder)?;
+            fs::write(folder.join("code.wasm"), &wasm)?;
+            let code = "file = 'code.wasm'\nreads = ['score', 'world/*/transform/position']\nanswers = ['score']";
+            let text =
+                format!("name = '{name}'\nversion = '1.0.0'\ngame = 'house'\n[settings]\ncount = 0\n[code]\n{code}");
+            fs::write(folder.join("mod.toml"), text)?;
+        }
+        let choices = Selection { active: ["one", "two"].map(Choice::with_code).into() };
+        let mut play = Play::<House>::with_mods(root.path(), 3, None, &choices)?;
+        // As a mod builds a village, some things in each tick.
+        for at in 0..110 {
+            let world = &mut play.game_mut().world;
+            let house = world.spawn(&format!("village:house-{at}"));
+            world.insert(house, Transform::at(Vec3::new(at as f32, 0.5, 2.)));
+            if at % 3 == 0 {
+                play.step(1);
+            }
+        }
+        play.step(60);
+        let save = play.save_bytes();
+        for _ in 0..2 {
+            play.load_bytes(&save)?;
+            play.step(60);
+        }
+        let log = play.log();
+        assert!(log.iter().all(|line| line.contains("it looks for `")), "{log:?}");
+        assert_eq!(play.game().shown, play.tick().0 as u32 - 1);
+        Ok(())
+    }
+}
+
+/// What `agentengine mod` asks the program of a game, also one for players.
+#[cfg(feature = "mods")]
+mod tool {
+    use agentengine_game::mods::told;
+    use agentengine_game::prelude::*;
+
+    #[derive(Clone, Reflect)]
+    struct Mill {}
+
+    impl Game for Mill {
+        const NAME: &str = "mill";
+        type Command = u32;
+        fn settings(settings: &mut Settings) {
+            settings.mods.files = true;
+        }
+        fn new(_: &mut Start) -> Result<Self> {
+            Ok(Self {})
+        }
+        fn step(&mut self, _: &mut Step<u32>) {}
+    }
+
+    #[test]
+    fn each_build_of_a_game_packs_a_mod_that_it_would_take_and_the_same_each_time() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let (folder, file) = (root.path().join("up"), root.path().join("up.mod"));
+        std::fs::create_dir_all(folder.join("src"))?;
+        std::fs::write(folder.join("src/plan.txt"), "the drafts stay here")?;
+        let pack = |name: &str, more: &str| {
+            let text = format!("name = '{name}'\nversion = '1.0.0'\ngame = 'mill'\n{more}");
+            std::fs::write(folder.join("mod.toml"), text)?;
+            let asked = json!({"do": "pack", "folder": folder, "file": file}).to_string();
+            told::<Mill>(&asked, root.path(), || Ok(None))
+        };
+        for (name, more, wrong, right) in [
+            ("up", "abuot = 'x'", "abuot", "about"),
+            ("up", "needs = '9'", "needs", "settings.mods.version"),
+            ("down", "", "the folder `up` calls itself `down`", "the same name"),
+            ("../up", "", "invalid mod name", "ASCII letters"),
+        ] {
+            let faults = pack(name, more)?["faults"].take();
+            let said = faults[0].to_string();
+            assert!(said.contains(wrong) && said.contains(right) && said.contains("mod.toml"), "{more}: {said}");
+            assert!(!file.exists(), "{more}");
+        }
+        for name in ["own.txt", "notes.md", "hum.mp3", "hem.mp3"] {
+            std::fs::write(folder.join(name), "mine")?;
+        }
+        let says = pack("up", "")?;
+        // Whoever has put it there by mistake sees it.
+        assert_eq!(says["files"], json!(["mod.toml", "own.txt"]));
+        assert_eq!(says["notes"].as_array().map(Vec::len), Some(1), "{says}");
+        let first = std::fs::read(&file)?;
+        assert_eq!((says["bytes"].as_u64(), says["version"].as_str()), (Some(first.len() as u64), Some("1.0.0")));
+        assert!(!first.windows(6).any(|part| part == b"drafts"), "nobody gets the drafts with it");
+        std::fs::remove_file(&file)?;
+        assert_eq!(pack("up", "")?["digest"], says["digest"]);
+        assert_eq!(std::fs::read(&file)?, first);
+        // Never over something of somebody else.
+        for (name, wrong) in [("up.txt", "ends in .mod"), ("mine.mod", "something else than a pack")] {
+            let other = root.path().join(name);
+            std::fs::write(&other, "mine")?;
+            let asked = json!({"do": "pack", "folder": folder, "file": other}).to_string();
+            let refused = told::<Mill>(&asked, root.path(), || Ok(None)).unwrap_err();
+            assert!(refused.cause.contains(wrong), "{refused}");
+            assert_eq!(std::fs::read(&other)?, b"mine");
+        }
+        let near = told::<Mill>(r#"{"do": "pack", "folder": "up", "file": "up.mod"}"#, root.path(), || Ok(None));
+        assert!(near.is_err_and(|fault| fault.fix.contains("whole path")));
         Ok(())
     }
 }

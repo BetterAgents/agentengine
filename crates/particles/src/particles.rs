@@ -1,12 +1,12 @@
 //! The particles of a world: they follow its emitters, and draw themselves inside a scene or a flat game.
-use crate::bake::{Baked, BakedSource, Reach, Surroundings, Walls};
+use crate::bake::{Baked, BakedSource, MOST, Reach, Surroundings, Walls};
 use crate::draw::{DEPTH, FLAT_LIT, FlatTarget, Holds, Look, Pipelines, SHADOW, flat_name};
 use crate::emitters::{Emitters, Emitting};
 use crate::layout::{BLOCK, Eye, RIBBON, Seen, Show, Step, TRAIL};
 use crate::meshes::Models;
 use crate::simulate::{Behind, Simulation};
 use crate::stage::{Cast, Drawn, Item, Shape, Stages};
-use crate::store::{Store, Stream};
+use crate::store::{Need, Store, Stream};
 use crate::textures::{self, Detail, Picture};
 use crate::timing::Moment;
 use crate::track::{Places, Track, blend};
@@ -27,6 +27,8 @@ pub(crate) struct Run {
     done: Option<i64>,
     /// The zero of the simulation in the world.
     anchor: [f64; 3],
+    /// The particles that it needs and their bytes, while there is no room for all of them.
+    pub short: Option<(u64, u64)>,
 }
 
 /// All particles of a world. See the crate for how to use it.
@@ -49,6 +51,8 @@ pub struct Particles {
     pub(crate) measure: crate::report::Measure,
     pub(crate) runs: Vec<Run>,
     pub(crate) now: Option<i64>,
+    /// The first emitter that got fewer particles than it needs. One is enough to tell.
+    full: Option<Fault>,
     weight: f32,
     /// Emitters that a scene does not show.
     hidden: BTreeSet<Entity>,
@@ -141,6 +145,7 @@ impl Particles {
             measure: crate::report::Measure::new(gpu)?,
             runs: Vec::new(),
             now: None,
+            full: None,
             weight: 1.,
             hidden: BTreeSet::new(),
             scene: None,
@@ -244,6 +249,7 @@ impl Particles {
         let baked = Baked::new(name, effect, &self.models, &self.sheets);
         self.effects.insert(name.into(), baked);
         self.tables_changed = true;
+        self.full = None;
         for run in self.runs.iter_mut().filter(|run| run.track.emitter.effect == name) {
             run.streams.drain(..).for_each(|stream| self.store.give(stream));
             run.done = None;
@@ -354,7 +360,7 @@ impl Particles {
             }
             let warm_up = self.effect(&emitter.effect).map_or(0., |e| e.warm_up);
             let track = Track::new(entity, emitter.clone(), warm_up, *pose, flat, now, self.tick);
-            self.runs.push(Run { track, streams: Vec::new(), done: None, anchor: [0.; 3] });
+            self.runs.push(Run { track, streams: Vec::new(), done: None, anchor: [0.; 3], short: None });
         }
         for i in (0..seen.len()).filter(|i| !seen[*i]) {
             if !self.runs[i].track.gone {
@@ -389,6 +395,7 @@ impl Particles {
                 next.streams = old.streams;
                 next.done = old.done;
                 next.anchor = old.anchor;
+                next.short = old.short;
             } else {
                 old.streams.into_iter().for_each(|stream| self.store.give(stream));
             }
@@ -435,11 +442,15 @@ impl Particles {
         if std::mem::take(&mut self.tables_changed) {
             self.write_tables(gpu, waits)?;
         }
-        let Self { runs, effects, store, simulation, tick, .. } = self;
+        let Self { runs, effects, store, simulation, tick, full, .. } = self;
         let (mut clear, mut behind, mut which) = (Vec::new(), Vec::new(), Vec::new());
         for (i, run) in runs.iter_mut().enumerate() {
             let baked = effects.get(&run.track.emitter.effect);
-            let Some(from) = baked.and_then(|baked| run.arrange(baked, store, now, *tick, &mut clear)) else {
+            let from = baked.and_then(|baked| run.arrange(baked, store, now, *tick, &mut clear));
+            if full.is_none() {
+                *full = run.shortage(store.space.most);
+            }
+            let Some(from) = from else {
                 run.streams.drain(..).for_each(|stream| store.give(stream));
                 run.done = None;
                 continue;
@@ -661,7 +672,8 @@ impl Particles {
         self.draw_item(&self.flat, Some((FLAT_LIT, 1)), pass, item);
     }
 
-    /// What is wrong with the effects in use, for a log: names that do not exist, with the closest one that does.
+    /// What is wrong with the effects in use, for a log: names that do not exist, with the closest one that does, and the
+    /// first emitter that got too few places.
     pub fn problems(&self) -> Vec<Fault> {
         let mut faults: Vec<Fault> = Vec::new();
         for run in self.runs.iter().filter(|run| !run.track.gone) {
@@ -674,6 +686,7 @@ impl Particles {
                 }
             }
         }
+        faults.extend(self.full.iter().cloned());
         let mut said = std::collections::BTreeSet::new();
         faults.retain(|fault| said.insert(fault.to_string()));
         faults
@@ -718,8 +731,24 @@ impl Run {
         let late = (baked.memory / step * f64::from(f32::EPSILON)).min(1.) * baked.memory;
         self.track.when(self.track.time(now) - baked.memory - late, now).saturating_sub(2).max(self.track.begin)
     }
+    /// What to tell when it got fewer places than it needs.
+    fn shortage(&self, most: u64) -> Option<Fault> {
+        let (count, bytes) = self.short?;
+        let (effect, entity) = (&self.track.emitter.effect, self.track.entity.index());
+        let shows = if self.streams.is_empty() { "nothing" } else { "fewer" };
+        let cause = format!(
+            "warning: the effect `{effect}` of `#{entity}` needs {} MB for {count} particles, and all emitters together \
+             have {} MB, so it shows {shows}",
+            bytes.div_ceil(1 << 20),
+            most >> 20
+        );
+        Some(Fault::new(cause).fix(
+            "ask for a smaller `count`, `rate` or `lifetime`, give the emitters of the effect a `limit`, or show fewer \
+             effects at the same time",
+        ))
+    }
     /// Find places for its particles. The result is the tick from which they have to be simulated, or nothing if none
-    /// of them lives.
+    /// of them lives or has a place.
     fn arrange(
         &mut self,
         baked: &Baked,
@@ -728,6 +757,7 @@ impl Run {
         tick: f64,
         clear: &mut Vec<Range<u32>>,
     ) -> Option<i64> {
+        self.short = None;
         let oldest = self.oldest(baked, now);
         let before = self.total(baked, oldest);
         if now <= self.track.begin || self.total(baked, now) == before {
@@ -740,24 +770,32 @@ impl Run {
         let bursts = &self.track.emitter.bursts;
         let extra: u64 = bursts.iter().filter(|b| b.tick as i64 >= oldest - 1).map(|b| u64::from(b.count)).sum();
         let step = self.track.step(now).max(self.track.step(now - 1)).max(tick * 1e-3);
-        let mut needs: Vec<(u32, u32)> = Vec::with_capacity(baked.sources.len());
-        for source in &baked.sources {
-            let parent = source.parent.map(|p| needs[p].0);
-            needs.push(source.capacity(step, speed, extra, parent));
-        }
+        let wanted = |s: &BakedSource| if s.parent.is_none() { s.wanted(step, speed, extra) } else { 0 };
+        let wanted: Vec<u64> = baked.sources.iter().map(wanted).collect();
         let tail = |s: &BakedSource| s.tail(tick * f64::from(self.track.emitter.speed.max(0.01)));
-        let fits = self.streams.len() == needs.len()
-            && self.streams.iter().zip(&needs).all(|(s, (capacity, laps))| s.capacity >= *capacity && s.laps >= *laps)
+        let tails: Vec<u32> = baked.sources.iter().map(|s| tail(s).0).collect();
+        let needs = baked.needs(&wanted, &tails, MOST);
+        // Whether it can go on with what it has, and whether that is all it needs.
+        let holds = self.streams.len() == needs.len()
             && self
                 .streams
                 .iter()
-                .zip(&baked.sources)
-                .all(|(s, b)| s.points.end - s.points.start >= tail(b).0 * (s.places.end - s.places.start));
+                .zip(&tails)
+                .all(|(s, tail)| s.points.end - s.points.start >= tail * (s.places.end - s.places.start));
+        let fits = holds && self.streams.iter().zip(&needs).all(|(s, n)| s.capacity >= n.capacity && s.laps >= n.laps);
         if !fits {
-            self.streams.drain(..).for_each(|stream| store.give(stream));
-            self.done = None;
-            self.streams =
-                needs.iter().zip(&baked.sources).map(|((c, laps), b)| store.take(*c, *laps, tail(b).0)).collect();
+            let all = store.space.has_room(&self.streams, &needs);
+            if !all {
+                let count = needs.iter().map(|need| u64::from(need.capacity)).sum();
+                self.short = Some((count, needs.iter().map(Need::bytes).sum()));
+            }
+            // Without room for all, whoever has places keeps them, or it would begin again in every picture.
+            if all || !holds {
+                let given = if all { Some(needs) } else { baked.fewer(&store.space, &self.streams, &wanted, &tails) };
+                self.streams.drain(..).for_each(|stream| store.give(stream));
+                self.done = None;
+                self.streams = given?.iter().map(|need| store.take(need)).collect();
+            }
         }
         let from = match self.done {
             Some(done) if (oldest..=now).contains(&done) => done,
@@ -1181,8 +1219,42 @@ fn shadows(all: &[(Item, Source)], sight: &Sight) -> Vec<Cast> {
 mod tests {
     use super::*;
     use crate::Emitter;
+    use crate::store::{MOST_BYTES, Space};
     use agentengine_core::Vec3;
     use agentengine_world::Transform;
+
+    /// As ten explosions with a `count` of 4,294,967,295 ask for it. Nothing here takes the memory.
+    #[test]
+    fn who_comes_later_gets_fewer_places_or_none() {
+        let effect = crate::file::read("explosion.toml", library::source("explosion").unwrap()).unwrap();
+        let baked = Baked::new("explosion", effect, &Models::new(), &BTreeMap::new());
+        let tails: Vec<u32> = baked.sources.iter().map(|s| s.tail(1. / 60.).0).collect();
+        let wanted =
+            |count: u32| -> Vec<u64> { baked.sources.iter().map(|s| s.wanted(1. / 60., 10., count.into())).collect() };
+        let places = |needs: &[Need]| needs.iter().map(|need| u64::from(need.capacity)).sum::<u64>();
+        let given = || {
+            let mut space = Space::new(MOST_BYTES);
+            let mut given = Vec::new();
+            for _ in 0..10 {
+                assert!(!space.has_room(&[], &baked.needs(&wanted(u32::MAX), &tails, MOST)));
+                let needs = baked.fewer(&space, &[], &wanted(u32::MAX), &tails).unwrap_or_default();
+                assert!(space.has_room(&[], &needs));
+                for need in &needs {
+                    let _ = space.take(need);
+                }
+                given.push(needs);
+            }
+            given
+        };
+        let all = given();
+        assert!(all.iter().flatten().map(Need::bytes).sum::<u64>() <= MOST_BYTES);
+        assert!(all.is_sorted_by_key(|needs| std::cmp::Reverse(places(needs))));
+        assert!(places(&all[0]) > 100_000 && places(&all[9]) < places(&all[0]));
+        assert_eq!(all, given());
+        // A hundred ordinary ones are far below the limit.
+        let usual = baked.needs(&wanted(0), &tails, MOST);
+        assert!(usual.iter().map(Need::bytes).sum::<u64>() * 100 < MOST_BYTES / 4);
+    }
 
     #[test]
     fn a_jump_reuses_only_the_work_of_stationary_sources_independent_of_the_last_picture() -> Result<()> {

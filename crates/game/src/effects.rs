@@ -127,7 +127,8 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
         }
         let files = files.get_or_insert_with(|| library.texts(FOLDER).unwrap_or_default());
         // `step.effect` lets it go after ten seconds, and until then it goes on.
-        let once = emitter.until.is_none() && emitter.on && emitter.remove_at == Some(emitter.since + 600);
+        let once =
+            emitter.until.is_none() && emitter.on && emitter.remove_at == Some(emitter.since.saturating_add(600));
         if once && looped.insert(&emitter.effect) {
             if is_endless(&emitter.effect, library) {
                 faults.push(endless(&emitter.effect));
@@ -314,13 +315,13 @@ impl Effects {
         if lights.iter().any(|light| light.focus.is_some()) {
             particles.for_focus(gpu)?;
         }
-        if let Some(is_lit) = flat {
-            particles.for_flat(gpu, FlatTarget { format, samples: 1, depth: None })?;
-            if is_lit {
-                particles.for_flat_lit(gpu)?;
-            }
-        }
-        Ok(())
+        flat.map_or(Ok(()), |is_lit| self.load_flat(gpu, is_lit, format))
+    }
+    /// The same for a flat world alone.
+    pub fn load_flat(&mut self, gpu: &Gpu, is_lit: bool, format: wgpu::TextureFormat) -> Result<()> {
+        let Some(particles) = &mut self.particles else { return Ok(()) };
+        particles.for_flat(gpu, FlatTarget { format, samples: 1, depth: None })?;
+        if is_lit { particles.for_flat_lit(gpu) } else { Ok(()) }
     }
 
     /// For a scene, in the range of the view and in its air. `None` if there are no particles.
@@ -365,6 +366,9 @@ mod tests {
         let magic = place(&mut world, "magic");
         let told = problems(&world, &library);
         assert!(told.len() == 1 && told[0].cause.contains("`magic` has no end"), "{told:?}");
+        // A file can hold any tick.
+        world.get_mut::<Emitter>(magic).unwrap().since = u64::MAX;
+        assert_eq!(problems(&world, &library), []);
         // As `step.effect_for` does it.
         world.get_mut::<Emitter>(magic).unwrap().until = Some(30);
         assert_eq!(problems(&world, &library), []);
@@ -477,6 +481,7 @@ mod tests {
 
     #[test]
     fn a_file_with_a_shadow_changes_the_picture() {
+        agentengine_testkit::at_night!();
         let root = tempfile::tempdir().unwrap();
         let shot = Shot::new([320, 180]);
         let take = |text: &str| yard(root.path(), text).take(&shot).unwrap();

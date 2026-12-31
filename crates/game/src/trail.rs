@@ -100,7 +100,10 @@ impl Trail {
         let carried = carrier.affine_inverse() * to;
         let before = std::mem::replace(&mut self.carried, carried);
         self.held = false;
-        self.ticks += 1;
+        // After the last number it begins anew. A file can hold any number, also an edge that is still to come.
+        let cut = cut || self.ticks == u32::MAX;
+        self.ticks = self.ticks.wrapping_add(1);
+        self.past.retain(|edge| edge.at < self.ticks);
         if cut || self.past.is_empty() {
             self.past.clear();
             self.past.push(Edge { at: self.ticks, from: place * self.from, to, strength: 0. });
@@ -134,12 +137,12 @@ impl Trail {
         let next = self.past.partition_point(|edge| f64::from(edge.at) <= time);
         let Some(b) = self.past.get(next) else { return self.past.last().copied().unwrap_or_default() };
         let Some(a) = next.checked_sub(1).map(|i| self.past[i]) else { return Edge { strength: 0., ..*b } };
-        let long = f64::from(b.at - a.at);
+        let long = f64::from(b.at.saturating_sub(a.at).max(1));
         let t = (time - f64::from(a.at)) / long;
         // The way into a place and out of it goes from the one before to the one after.
         let slope = |i: usize, end: fn(&Edge) -> Vec3| {
             let (one, two) = (self.past[i.saturating_sub(1)], self.past[(i + 1).min(self.past.len() - 1)]);
-            (end(&two) - end(&one)) * (long / f64::from((two.at - one.at).max(1)))
+            (end(&two) - end(&one)) * (long / f64::from(two.at.saturating_sub(one.at).max(1)))
         };
         let round = |end: fn(&Edge) -> Vec3| {
             let (p, q) = (slope(next - 1, end), slope(next, end));
@@ -369,6 +372,24 @@ mod tests {
         world.get_mut::<Trail>(sword).unwrap().on = false;
         swing(&mut world, 14., 9, &[]);
         assert!(!trail(&world).is_seen());
+    }
+
+    #[test]
+    fn a_count_at_its_end_or_an_edge_still_to_come_begins_the_line_anew() {
+        let (mut world, sword) = armed(Trail { speed: 0., ..Trail::default() });
+        swing(&mut world, 14., 5, &[]);
+        let trail = world.get_mut::<Trail>(sword).unwrap();
+        trail.ticks = u32::MAX;
+        swing(&mut world, 14., 1, &[]);
+        let trail = world.get::<Trail>(sword).unwrap();
+        assert_eq!((trail.ticks, trail.past.len()), (0, 1));
+        let trail = world.get_mut::<Trail>(sword).unwrap();
+        trail.past = [900, 7, 3].map(|at| Edge { at, ..Edge::default() }).into();
+        // Whatever the order is, it can be drawn.
+        trail.at(5.);
+        swing(&mut world, 14., 1, &[]);
+        let trail = world.get::<Trail>(sword).unwrap();
+        assert_eq!((trail.ticks, trail.past.len()), (1, 1));
     }
 
     #[test]

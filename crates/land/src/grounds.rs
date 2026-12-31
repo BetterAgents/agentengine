@@ -3,7 +3,8 @@ mod cache;
 use crate::field::{Field, Placed, Spot, problem};
 use crate::plants::Block;
 use crate::scatter::{
-    Clearing, Floor, Grass, Limits, MOST_THINGS, Rules, Scatter, Thing, Zone, cover, expected, places,
+    Clearing, Floor, Grass, Limits, MOST_SQUARES, MOST_THINGS, Rules, Scatter, Thing, Zone, cover, expected, places,
+    squares,
 };
 use crate::shape::Picture;
 use crate::terrain::{Stamp, Terrain};
@@ -522,6 +523,25 @@ impl Store {
                 faults.push(bare(&label, "a scatter"));
                 continue;
             };
+            if let Some(fault) = endless(&label, "scatter", scatter.area, &grown) {
+                faults.push(fault);
+                continue;
+            }
+            let own = (scatter.radius, scatter.area, &scatter.limits, scatter.seed);
+            let looked = self.grow(world, entity, &grounds, around, scatter, own, |rules, _| {
+                // Only their number.
+                Arc::new(squares(scatter, rules))
+            });
+            let looked = looked.map_or(0, |grown| *grown.what);
+            if looked > MOST_SQUARES {
+                let fault = Fault::new(format!(
+                    "`{label}` looks at {looked} places for its things, and {MOST_SQUARES} is the most, so they stand \
+                     further apart"
+                ));
+                faults.push(
+                    fault.fix("give a smaller `density`, or a `radius` or `area` that is not so long and narrow"),
+                );
+            }
             let wanted = expected(scatter, grown.size);
             if wanted > MOST_THINGS as f64 * 0.9 {
                 let fault = Fault::new(format!("`{label}` asks for {wanted:.0} things, and {MOST_THINGS} is the most"));
@@ -539,10 +559,12 @@ impl Store {
                     .push(fault.fix("look at its `limits`: `slope`, `height`, `paths` and `clumps`, and at clearings"));
             }
         }
-        for (entity, _) in world.all::<Grass>() {
-            if self.cover(world, entity, &grounds, around).is_none() {
-                faults.push(bare(&world.label(entity), "grass"));
-            }
+        for (entity, grass) in world.all::<Grass>() {
+            let label = world.label(entity);
+            faults.extend(match self.cover(world, entity, &grounds, around) {
+                Some(grown) => endless(&label, "grass", grass.area, &grown),
+                None => Some(bare(&label, "grass")),
+            });
         }
         for (entity, clearing) in world.all::<Clearing>() {
             for name in &clearing.of {
@@ -561,6 +583,21 @@ impl Store {
         }
         faults
     }
+}
+
+/// What is wrong with an `area` that cannot be filled. On a terrain a very large one is all of it.
+fn endless<T>(label: &str, what: &str, area: Option<Vec2>, grown: &Grown<T>) -> Option<Fault> {
+    let sides = area.map_or([0.; 2], |area| area.to_array());
+    if sides.iter().any(|side| side.is_nan() || *side < 0.) {
+        let near = sides.map(|side| if side.is_finite() { side.abs() } else { 0. });
+        let cause = format!("`{label}` has a {what} with an area of {} x {} metres", sides[0], sides[1]);
+        let fix = format!("give two lengths that are not below 0, such as `area = [{}, {}]`", near[0], near[1]);
+        return Some(Fault::new(cause).fix(fix));
+    }
+    (grown.ground.is_none() && !grown.size.is_finite()).then(|| {
+        Fault::new(format!("`{label}` has a {what} without an end and no ground below it, so nothing grows"))
+            .fix("give a finite `radius` or `area`, or put it on a terrain, where a very large one is all of it")
+    })
 }
 
 /// What decides where grass grows.

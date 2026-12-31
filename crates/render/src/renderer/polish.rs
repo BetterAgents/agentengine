@@ -2,7 +2,8 @@
 use super::{
     Batch, Call, Gpu, Graph, Materials, Plan, Renderer, Result, ScenePass, at, depth,
     device::Resources,
-    materials::{self, Extra, Kind},
+    materials::{self, Extra, Kind, TargetKey},
+    rays::mirrors::{self, Mirrors},
     target, triangles,
 };
 use crate::{Blend, Depth, Environment, Pass};
@@ -38,6 +39,14 @@ pub(super) fn extra(first: Extra, fine: bool) -> Extra {
     Extra { motion: false, polish: true, polish_fine: fine, ..first }
 }
 
+/// What a view with polished surfaces draws after the first drawing, see `RAYS` in `include/exit.wgsl`.
+pub(super) fn redraws(gpu: &Gpu, env: &Environment, first: Extra) -> Vec<Extra> {
+    let Some(fine) = quality(env) else { return Vec::new() };
+    let second = extra(first, fine);
+    let rays = if mirrors::wanted(env) && gpu.can_trace().is_ok() { 2 } else { 0 };
+    (0..=rays).map(|rays| Extra { rays, ..second }).collect()
+}
+
 /// A preloaded scene can also contain walls visible only to a room. Only the camera needs a second draw.
 pub(super) fn marked(batch: &Batch, layers: u32) -> impl Iterator<Item = &crate::Material> {
     let mut visible = vec![false; batch.materials.len()];
@@ -60,32 +69,35 @@ pub(super) fn eligible(kind: &Kind) -> bool {
         && kind.module.overrides.iter().any(|(_, o)| o.name.as_deref() == Some("POLISH_FINE"))
 }
 
-struct Second {
+pub(super) struct Second {
     color: RenderPipeline,
     plain: Option<RenderPipeline>,
 }
+/// Indexed like the first drawing. The second target has fewer shaders, in a different order.
+pub(super) type Pipelines = Vec<Option<Second>>;
 
 /// The nearest depth in blocks of 2, 4, 8 and more pixels, to tell what a blurred level of the picture has in it.
 #[derive(Clone)]
-struct Nearest {
-    group: BindGroup,
+pub(super) struct Nearest {
+    pub(super) blocks: TextureView,
     /// Each level with what it is made from.
     levels: Vec<(TextureView, BindGroup)>,
 }
 
 pub(super) struct Picture {
-    /// Indexed like the first drawing. The second target has fewer shaders, in a different order.
-    pipelines: Vec<Option<Second>>,
-    nearest: Nearest,
+    pipelines: Pipelines,
+    pub(super) nearest: Nearest,
+    pub(super) group: BindGroup,
     calls: Vec<usize>,
+    pub(super) mirrors: Option<Result<Mirrors>>,
+    /// Why this picture alone has no ray reflections.
+    pub(super) ray_fault: Option<Fault>,
     pub(super) report: PolishReport,
 }
 
-impl Picture {
-    fn pipeline(&self, call: &Call) -> Option<&RenderPipeline> {
-        let second = self.pipelines.get(call.kind)?.as_ref()?;
-        Some(second.plain.as_ref().filter(|_| call.plain).unwrap_or(&second.color))
-    }
+fn pipeline<'a>(pipelines: &'a Pipelines, call: &Call) -> Option<&'a RenderPipeline> {
+    let second = pipelines.get(call.kind)?.as_ref()?;
+    Some(second.plain.as_ref().filter(|_| call.plain).unwrap_or(&second.color))
 }
 
 impl ScenePass {
@@ -98,7 +110,9 @@ impl ScenePass {
         materials: &Materials,
     ) -> Result<Option<Box<Picture>>> {
         let env = &batch.environment;
-        let Some(fine) = quality(env) else { return Ok(None) };
+        if quality(env).is_none() {
+            return Ok(None);
+        }
         let mut bases = batch
             .materials
             .iter()
@@ -114,7 +128,45 @@ impl ScenePass {
         bases.sort_unstable();
         bases.dedup();
         let (samples, format, first) = materials::target(&self.quality, env);
-        let key = (samples, format, extra(first, fine));
+        let mut keys = redraws(gpu, env, first).into_iter().map(|extra| (samples, format, extra));
+        let screen = keys.next().map(|key| Self::seconds(gpu, cache, materials, &bases, key)).transpose()?;
+        let (pipelines, _) = screen.unwrap_or_default();
+        let old = self.polish.as_ref();
+        let (nearest, group) = match old {
+            Some(old) => (old.nearest.clone(), old.group.clone()),
+            None => {
+                let nearest = self.nearest(gpu, cache)?;
+                let group = self.polish_group(gpu, &cache.layouts.polish, &self.white, &nearest.blocks)?;
+                (nearest, group)
+            }
+        };
+        // Without them the picture still has its search of the screen.
+        let mirrors = keys.next().zip(keys.next()).map(|(asking, using)| {
+            cache.rays.prepare_mirrors(gpu, &cache.shaders, cache.programs.sealed);
+            let asking = Self::seconds(gpu, cache, materials, &bases, asking)?;
+            let (using, _) = Self::seconds(gpu, cache, materials, &bases, using)?;
+            let old = old.and_then(|old| old.mirrors.as_ref()?.as_ref().ok());
+            Mirrors::new(&cache.rays, &cache.layouts.polish, asking, using, old)
+        });
+        Ok(Some(Box::new(Picture {
+            pipelines,
+            nearest,
+            group,
+            calls: Vec::new(),
+            mirrors,
+            ray_fault: None,
+            report: PolishReport::default(),
+        })))
+    }
+
+    /// The pipelines of one more drawing, and why a shader has none that asks for rays.
+    fn seconds(
+        gpu: &Gpu,
+        cache: &mut Resources,
+        materials: &Materials,
+        bases: &[usize],
+        key: TargetKey,
+    ) -> Result<(Pipelines, Option<Fault>)> {
         if !cache.programs.sealed {
             let requested = bases
                 .iter()
@@ -127,12 +179,24 @@ impl ScenePass {
         }
         let loaded = cache.programs.loaded.get(&key);
         let missing = |name: &str| {
+            if key.2.rays != 0 {
+                return Fault::new(format!("Unloaded ray reflection for shader `{name}`"))
+                    .fix("Load a scene with this material's polish on and with rays.mirrors before finish_loading");
+            }
             Fault::new(format!("Unloaded screen reflection for shader `{name}`"))
                 .fix("Load a scene with this material's polish on and the same screen and fine settings before finish_loading")
         };
+        let mut fault = None;
         let mut pipelines = (0..materials.kinds.len()).map(|_| None).collect::<Vec<_>>();
-        for base in bases {
+        for &base in bases {
             let Kind { name, constants, state, .. } = &materials.kinds[base];
+            if key.2.rays == 1 && !super::passes::exits(&materials.kinds[base], true) {
+                fault = Some(
+                    Fault::new(format!("Shader `{name}` changes what `lit` returns, so it cannot ask for rays"))
+                        .fix("Return the color of `lit` or `soft_lit` as it is, or keep the reflections of the screen"),
+                );
+                continue;
+            }
             // As in the first drawing, take the general pipelines where nobody loaded these constants. A later
             // cell can polish what was only there without polish. The vertices are invariant in all of them.
             let known = loaded.and_then(|l| Some((l, l.base(name, constants).ok()?)));
@@ -145,11 +209,7 @@ impl ScenePass {
                 *slot = Some(Second { color, plain: loaded.plain[j].clone() });
             }
         }
-        let nearest = match &self.polish {
-            Some(previous) => previous.nearest.clone(),
-            None => self.nearest(gpu, cache)?,
-        };
-        Ok(Some(Box::new(Picture { pipelines, nearest, calls: Vec::new(), report: PolishReport::default() })))
+        Ok((pipelines, fault))
     }
 
     fn nearest(&self, gpu: &Gpu, cache: &Resources) -> Result<Nearest> {
@@ -181,22 +241,28 @@ impl ScenePass {
             levels.push((view.clone(), group));
             source = view;
         }
+        gpu.check()?;
+        Ok(Nearest { blocks: blocks.create_view(&Default::default()), levels })
+    }
+
+    /// `answer` is what the rays found, or white for a drawing that does not ask.
+    pub(super) fn polish_group(
+        &self,
+        gpu: &Gpu,
+        layout: &BindGroupLayout,
+        answer: &TextureView,
+        nearest: &TextureView,
+    ) -> Result<BindGroup> {
         // The screen pyramid is free until transparency is resolved. While we read it we write
         // only to the multisampled colour and its separate resolve, or directly to that resolve.
         let pyramid = self.screen[0].texture().create_view(&Default::default());
-        // The slot of the ray mirror is unused. Reuse the ordinary one-texel binding.
         let group = gpu.device.create_bind_group(&BindGroupDescriptor {
             label: Some("solid picture for polished surfaces"),
-            layout: &cache.layouts.polish,
-            entries: &[
-                at(2, &self.white),
-                at(3, &pyramid),
-                at(4, &self.behind_depth),
-                at(5, &blocks.create_view(&Default::default())),
-            ],
+            layout,
+            entries: &[at(2, answer), at(3, &pyramid), at(4, &self.behind_depth), at(5, nearest)],
         });
         gpu.check()?;
-        Ok(Nearest { group, levels })
+        Ok(group)
     }
 
     pub(super) fn select_polish(&mut self, plan: &Plan) {
@@ -211,7 +277,7 @@ impl ScenePass {
             ..Default::default()
         };
         for (i, call) in plan.opaque.iter().enumerate() {
-            if call.polish && picture.pipeline(call).is_some() {
+            if call.polish && pipeline(&picture.pipelines, call).is_some() {
                 picture.calls.push(i);
                 report.draws += 1;
                 if call.commands.is_empty() {
@@ -249,6 +315,10 @@ impl ScenePass {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
+        self.trace_mirrors(graph, plan, picture);
+        let mirrors = picture.mirrors.as_ref().and_then(|m| m.as_ref().ok());
+        let rays = mirrors.and_then(|m| Some((&m.using, m.group()?)));
+        let (pipelines, group) = rays.unwrap_or((&picture.pipelines, &picture.group));
         let attachment = if self.quality.samples == 1 {
             target(&self.behind, LoadOp::Load)
         } else {
@@ -256,15 +326,26 @@ impl ScenePass {
         };
         let depth = depth(&self.depth, LoadOp::Load, StoreOp::Store);
         let mut pass = graph.render("polish", &[Some(attachment)], Some(depth));
-        self.shared(&mut pass);
-        pass.set_bind_group(3, &picture.nearest.group, &[]);
+        self.draw_polish(&mut pass, plan, picture, pipelines, group);
+    }
+
+    pub(super) fn draw_polish(
+        &self,
+        pass: &mut RenderPass<'_>,
+        plan: &Plan,
+        picture: &Picture,
+        pipelines: &Pipelines,
+        group: &BindGroup,
+    ) {
+        self.shared(pass);
+        pass.set_bind_group(3, group, &[]);
         for &i in &picture.calls {
             let call = &plan.opaque[i];
-            let Some(pipeline) = picture.pipeline(call) else { continue };
+            let Some(pipeline) = pipeline(pipelines, call) else { continue };
             pass.set_pipeline(pipeline);
-            self.material(&mut pass, call);
-            self.world.bind(&mut pass, call.page);
-            self.issue(&mut pass, call);
+            self.material(pass, call);
+            self.world.bind(pass, call.page);
+            self.issue(pass, call);
         }
     }
 }

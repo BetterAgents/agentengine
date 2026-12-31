@@ -135,6 +135,10 @@ impl Function {
     pub fn file(&self) -> &str {
         &self.file
     }
+    /// What its author has written.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
     /// The names of its numbers with their usual values, in the order of the first line.
     pub fn numbers(&self) -> &[(String, f32)] {
         &self.numbers

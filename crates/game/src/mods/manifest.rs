@@ -1,6 +1,6 @@
 //! What a mod asks for, what the player chose and what is actually mounted are three different things.
 use super::{bad, named, package};
-use agentengine_core::{Fault, Result};
+use agentengine_core::{Fault, Result, portable::mod_name};
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -166,18 +166,6 @@ pub struct Identity {
     pub digest: String,
 }
 
-pub(super) fn check_name(name: &str) -> Result<()> {
-    if name.len() > 64
-        || !name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        || agentengine_assets::Assets::check_mod_path(&format!("{name}.mod")).is_err()
-    {
-        return Err(Fault::new(format!("invalid mod name `{name}`"))
-            .fix("use 1 to 64 ASCII letters, digits, '-' and '_', starting with a letter or digit"));
-    }
-    Ok(())
-}
-
 fn version(text: &str) -> Result<Version> {
     if text.len() > 128 {
         return Err(bad("a mod version exceeds 128 bytes"));
@@ -258,7 +246,7 @@ impl Manifest {
         Ok(manifest)
     }
     fn check(&self) -> Result<()> {
-        check_name(&self.name)?;
+        mod_name(&self.name)?;
         version(&self.version)?;
         if self.game.is_empty() || self.game.len() > 256 || self.game.contains(agentengine_assets::hidden) {
             return Err(bad("expected the exact game name in `game`"));
@@ -268,7 +256,7 @@ impl Manifest {
         }
         let mut names = BTreeSet::new();
         for name in &self.after {
-            check_name(name)?;
+            mod_name(name)?;
             if name == &self.name || !names.insert(name.to_ascii_lowercase()) {
                 return Err(bad(format!("duplicate or circular `after` entry `{name}` in `{}`", self.name)));
             }
@@ -322,7 +310,7 @@ impl Manifest {
 
 impl Identity {
     pub(super) fn check(&self) -> Result<()> {
-        check_name(&self.name)?;
+        mod_name(&self.name)?;
         version(&self.version)?;
         if self.digest.len() != 64 || !self.digest.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
             return Err(bad(format!("invalid file digest for `{}`", self.name)));
@@ -369,7 +357,7 @@ impl Selection {
         }
         let mut names = BTreeSet::new();
         for choice in &self.active {
-            check_name(&choice.name)?;
+            mod_name(&choice.name)?;
             if !names.insert(choice.name.to_ascii_lowercase()) {
                 return Err(bad(format!("mod `{}` is enabled twice", choice.name)));
             }

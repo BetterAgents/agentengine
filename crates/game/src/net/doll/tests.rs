@@ -270,6 +270,50 @@ fn guests_see_the_fall_and_its_last_pose_through_an_outage_and_the_owner_walks_a
     room.check()
 }
 
+/// The walk goes on below the fall, and shows as soon as the body is up.
+#[test]
+fn a_fall_goes_over_into_the_walk() -> Result {
+    let dir = folder(
+        "start = 'ground'\n[doll]\n[parameters]\nspeed = 0.0\n[states.ground]\nblend = 'speed'\n\
+        clips = { idle = 0, walk = 1.4 }\npace = 'speed'",
+    )?;
+    let mut room = NetPlay::from_play(Play::<Stage>::in_folder(dir.path(), 7, None)?, 3, Network::default())?;
+    room.step(30)?.press(1, "f")?.step(30)?.press(1, "s")?.step(30)?.hold(2, "right")?.step(5)?;
+    // Where the head is in the figure of another player.
+    let head = |room: &NetPlay<Stage>| -> Result<_> {
+        let guest = room.peer(3)?;
+        let (world, figure) = (&guest.game().world, guest.game().figure());
+        let figures = guest.host.session.base().library.figures_of(world);
+        let skeleton = &figures.rig("mannequin").unwrap().skeleton;
+        Ok(figures.pose(world, figure).unwrap().place(skeleton, skeleton.find("head").unwrap()).origin)
+    };
+    let mut path = vec![head(&room)?];
+    assert_eq!(room.peer(3)?.game().world.first::<Doll>().unwrap().1.phase, DollPhase::Lying);
+    room.press(1, "r")?;
+    let mut up = None;
+    let mut phases = Vec::new();
+    for tick in 0..60 {
+        room.step(1)?;
+        path.push(head(&room)?);
+        let game = room.peer(3)?.game();
+        if game.world.first::<Doll>().is_none() {
+            up = up.or(Some(tick));
+            phases.push(game.world.get::<Animator>(game.figure()).unwrap().current().unwrap().phase);
+        }
+    }
+    let way = path[0].distance_to(path[60]);
+    let steps: Vec<_> = path.windows(2).map(|pair| pair[0].distance_to(pair[1])).collect();
+    let largest = steps.iter().copied().fold(0., f64::max);
+    eprintln!("up after {up:?} ticks, the head goes {way:.2} m, at most {largest:.2} m in a tick");
+    assert!(way > 0.3 && largest < 0.35 * way, "{steps:?}");
+    // From the first tick on it walks, as fast as its place goes.
+    assert!(phases.len() > 40 && phases[20..].windows(2).all(|pair| pair[0] != pair[1]), "{phases:?}");
+    let game = room.peer(3)?.game();
+    let speed = game.world.get::<Animator>(game.figure()).unwrap().parameters["speed"].number();
+    assert!((speed - 0.6).abs() < 0.03, "{speed}");
+    room.check()
+}
+
 #[test]
 fn a_body_that_sleeps_costs_as_much_as_one_that_stands() -> Result {
     let dir = folder(GRAPH)?;
@@ -284,6 +328,8 @@ fn a_body_that_sleeps_costs_as_much_as_one_that_stands() -> Result {
             after.reliable_to_guest - before.reliable_to_guest,
         ))
     };
+    // The guests hear once what the figure does at the start.
+    room.step(6)?;
     let standing = second(&mut room)?;
     room.press(1, "f")?.step(30)?;
     let falling = second(&mut room)?;
@@ -749,7 +795,7 @@ impl Pair {
 
     fn show(&mut self, at: u64) {
         let session = &mut self.guest.host.session;
-        self.display.show(session, &self.plan, &mut self.replica, None, Tick(at + 6), 0);
+        self.display.show(session, &self.plan, &mut self.replica, (None, None), Tick(at + 6), 0);
         session.presented(Tick(at + 6));
     }
 
@@ -867,6 +913,20 @@ fn a_guest_without_the_part_or_its_animator_says_so_once_and_stays_in_the_room()
         pair.show(15);
         assert!(pair.replica.down.is_empty());
     }
+    Ok(())
+}
+
+/// A name can have any length. A guest does not find such a part, and says so as for any other one.
+#[test]
+fn a_part_with_a_very_long_name_fits_into_a_message() -> Result {
+    let one = World::new().spawn_unnamed();
+    let fall = Fall { part: "\u{e9}".repeat(40_000), plan: 1, anchors: Vec::new() };
+    let pose = Pose { lying: false, hips: Vec3::ZERO, turns: vec![[0., 0., 0., 1.]], place: None };
+    let body = Body { limbs: (one, one), fall, pose, moves: 0, still: false };
+    let (bytes, ..) = body.reliable(None, true, &[])?.expect("a fall begins");
+    let mut track = Track::default();
+    assert!(track.reliable(Tick(1), &bytes, true)?);
+    assert_eq!(track.last().unwrap().0.part, "\u{e9}".repeat(NAME / 2));
     Ok(())
 }
 
@@ -1001,7 +1061,7 @@ fn the_picture_reaches_the_rest_in_its_own_time_and_a_cut_at_once() -> Result {
     Ok(())
 }
 
-/// A guest advances no clips. So the host sends the pose until the figure has got up.
+/// The host sends the pose until the figure has got up. Below it the clips go on, here one that the game has begun.
 #[test]
 fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() -> Result {
     let mut pair = Pair::new()?;
@@ -1021,7 +1081,7 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
     pair.host.world.get_mut::<Animator>(figure).unwrap().stand_up("rise", 0.);
     let limbs = |world: &World, figure| library.figures_of(world).limbs_shown(world, figure).unwrap();
     for tick in 3..=33 {
-        library.figures_of(&pair.host.world).animate_collect(&mut pair.host.world, Tick::DT, tick);
+        library.figures_of(&pair.host.world).animate_collect(&mut pair.host.world, Tick::DT, tick, &Default::default());
         pair.send(tick, &[])?;
         pair.show(tick);
         if tick % 3 == 0 {
@@ -1034,6 +1094,7 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
         }
     }
     pair.host.stand();
+    pair.world().get_mut::<Animator>(copy).unwrap().play("rest", 0.);
     let mut before = limbs(pair.world(), copy);
     pair.world().remove::<Doll>(copy);
     pair.world().insert(copy, stands);
@@ -1050,7 +1111,8 @@ fn guests_see_how_the_figure_gets_up_and_then_their_own_clip_without_a_jump() ->
     }
     assert!(pair.hips().is_none() && pair.replica.down.is_empty());
     assert_eq!(pair.world().get::<Transform>(copy).unwrap().position, stands.position);
-    assert_eq!(before, last);
+    let rest = before.iter().zip(&last).map(|(a, b)| a.rotation.angle_to(b.rotation)).fold(0., f64::max);
+    assert!(rest < whole / 20., "{rest} of {whole}");
     Ok(())
 }
 
@@ -1283,6 +1345,7 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
                     2 if owner.is_none() && peer > 1 => drop(self.world.insert(root, Owner(peer))),
                     3 if owner == Some(Owner(peer)) => drop(self.world.remove::<Owner>(root)),
                     4 if peer == 1 => drop(self.world.remove::<Animator>(figure)),
+                    5 if peer == 1 => step.rise(&mut self.world, figure),
                     0 | 1 if owner == Some(Owner(peer)) => {
                         drive(self.world.get_mut::<Character>(root).unwrap(), &key, step.tick);
                     }
@@ -1310,7 +1373,11 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
             Ok(Self { world, physics: Physics::new() })
         }
         fn input(&self, _: PeerId, controls: &Controls) -> u8 {
-            if controls.pressed("r") { 4 } else { u8::from(controls.held("right")) }
+            match () {
+                () if controls.pressed("r") => 4,
+                () if controls.pressed("t") => 5,
+                () => u8::from(controls.held("right")),
+            }
         }
         fn command(peer: PeerId, input: u8) -> Self::Command {
             (peer, input)
@@ -1368,6 +1435,66 @@ fn a_real_fall_lies_in_the_same_place_for_everybody_who_joins_and_rejoins() -> R
     let world = &room.peer(owner)?.game().world;
     assert!(world.first::<Doll>().is_none());
     assert!(world.first::<Character>().is_some_and(|(_, character)| character.walk.x > 0.));
+    room.check()?;
+
+    // Every guest sees it get up as it does on the host, and then walk on.
+    let even = Conditions { delay_ms: 50, ..Default::default() };
+    let link = Network { to_host: even, to_guest: even, lead: None };
+    let able = folder(
+        "clips_from = 'animations/extras.glb'\nstart = 'ground'\n[doll]\n[parameters]\nspeed = 0.0\n[states.ground]\n\
+        blend = 'speed'\nclips = { idle = 0, walk = 1.4 }\npace = 'speed'",
+    )?;
+    // A clip of the mannequin under a name of the same length.
+    let mut clips = agentengine_animation::MANNEQUIN.to_vec();
+    let at = clips.windows(6).position(|w| w == br#""wave""#).unwrap();
+    clips[at + 1..at + 5].copy_from_slice(b"rise");
+    std::fs::write(able.path().join("assets/animations/extras.glb"), clips)?;
+    let mut room = NetPlay::from_play(Play::<Fall>::in_folder(able.path(), 5, None)?, 3, link)?;
+    room.until(1, 420, |g| g.world.first::<Doll>().is_some_and(|(_, d)| d.phase == DollPhase::Lying))?;
+    room.step(30)?.hold(2, "right")?.press(1, "t")?;
+    let limbs = |play: &Play<Fall>| {
+        let world = &play.game().world;
+        let figure = world.first::<Animator>().unwrap().0;
+        play.host.session.base().library.figures_of(world).limbs_shown(world, figure).unwrap()
+    };
+    let (mut poses, mut worst, mut same) = (BTreeMap::new(), 0.0_f64, 0);
+    let (mut seen, mut walk) = (Vec::new(), Vec::new());
+    for _ in 0..300 {
+        room.step(1)?;
+        let guest = room.peer(3)?;
+        let world = &guest.game().world;
+        seen.push(limbs(guest));
+        if world.first::<Doll>().is_none() {
+            let animator = world.first::<Animator>().unwrap().1;
+            let clip = animator.current().unwrap();
+            walk.push((clip.state.clone(), clip.phase, animator.parameters["speed"].number()));
+        }
+        let host = room.peer(1)?;
+        if host.game().world.first::<Doll>().is_some_and(|(_, doll)| doll.phase == DollPhase::Rising) {
+            poses.insert(host.host.session.tick.0, limbs(host));
+        }
+        let shown = room.stats(3)?.remote_tick.0;
+        let Some(there) = poses.get(&shown).filter(|_| shown.is_multiple_of(3)) else { continue };
+        for (there, here) in there.iter().zip(limbs(room.peer(3)?)) {
+            worst = worst.max(there.rotation.angle_to(here.rotation).to_degrees());
+        }
+        same += 1;
+    }
+    eprintln!("rising: {} ticks on the host, {same} poses compared, {worst} degrees apart", poses.len());
+    assert!(same > 5 && worst < 1.6);
+    let turns = |from: usize, to: usize| {
+        let pairs = seen[from].iter().zip(&seen[to]);
+        pairs.map(|(a, b)| a.rotation.angle_to(b.rotation).to_degrees()).fold(0., f64::max)
+    };
+    // The limbs go on as fast as they got up, and from the first tick on it walks as its place does.
+    let up = seen.len() - walk.len();
+    let (whole, steps) = (turns(up - 10, up), (up - 10..up + 6).map(|at| turns(at - 1, at)));
+    let largest = steps.fold(0., f64::max);
+    eprintln!("into the walk: {whole} degrees in ten ticks, at most {largest} in one, then {} ticks", walk.len());
+    assert!(whole > 15. && largest < 7.);
+    assert!(walk.len() > 30 && walk.iter().all(|(state, _, speed)| state == "ground" && (speed - 1.).abs() < 0.03));
+    assert!(walk.windows(2).all(|pair| pair[0].1 != pair[1].1), "{walk:?}");
+    assert!([1, 2, 3].iter().all(|&peer| room.peer(peer).unwrap().game().world.first::<Doll>().is_none()));
     room.check()?;
 
     // The solver keeps the body in motion until it lies, so the pose at rest is sent once.

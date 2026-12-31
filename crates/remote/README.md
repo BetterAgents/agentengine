@@ -82,8 +82,8 @@ game: first to its simulation, then to its renderer (`other` in the traits).
   given up within 100 ms.
 - `step` and `until` hold the world and leave it held, also after the client is gone, until `resume`. They run in
   slices of 20 ms, so the loop of the game still sees its own orders and other clients are answered in between.
-- With the variable `AGENTENGINE_KEEP=<seconds>` a game to which nobody was connected for so long ends itself. With
-  `AGENTENGINE_LATE_CARD=1` it opens the graphics card only for the first picture: `test` has none in most scripts.
+- `AGENTENGINE_KEEP=<seconds>` ends a game to which nobody was connected for so long. `AGENTENGINE_LATE_CARD=1` opens the
+  graphics card only for the first picture. `AGENTENGINE_ASIDE=1` says that a tool will end it, which is then no failure.
 - The hook for panics comes after the one of the game, never waits for a lock and ends nothing.
 - `set`, `load` and `scenario` are no commands. A replay recorded across one is true
   only up to there, so `record` writes `<file>.edited` beside it.

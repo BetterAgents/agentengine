@@ -695,6 +695,7 @@ fn music_gives_way_to_speech() {
 
 /// What a game with everything on costs: 64 positional voices behind walls, all sent to two rooms.
 #[test]
+#[ignore = "it measures: AGENTENGINE_MIX_SECONDS=10, a release build in a quiet turn"]
 fn sixty_four_voices_in_two_rooms() {
     let (mut c, mut mixer) = Mixer::new(48000);
     let time = |mixer: &mut Mixer| {

@@ -4,7 +4,8 @@ Every crate of Agent Engine under one name: `agentengine::render` is `agentengin
 Each is behind a feature of the same name. `remote` and `testkit` are off by default, because a build
 for players needs neither. `net` enables the multiplayer protocol. Add `p2p` for peer connections.
 Use `game` together with either for the [game API](../../docs/Multiplayer.md).
-The interfaces for `voice` and `mods` are optional. `mods-fast` also selects Wasmtime. All three are off by default.
+The interfaces for `voice` and `mods` are optional. `mods-fast` runs the code of mods
+with Wasmtime. All three are off by default.
 
 ## A first simulation
 

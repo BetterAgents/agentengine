@@ -1,11 +1,11 @@
 //! Where the time of ticks or pictures goes, as text for whoever has no window to look at. Another thread looks many
 //! times a second where this one is, and each look weighs what the thread has run since the one before, so other
-//! programs on the computer change nothing. How often it did not run is told beside that, and why. `atos` of the system knows the names and the lines.
+//! programs on the computer change nothing. In a window the threads that share a large step of the physics are looked at too. How often it did not run is told beside that, and why. `atos` of the system knows the names and the lines.
 use crate::game::Game;
 use crate::host::{Host, known, size};
 use crate::work::WARM;
-use agentengine_core::{Fault, Result};
-use agentengine_platform::{Sample, Samples, sample};
+use agentengine_core::{Fault, Result, jobs};
+use agentengine_platform::{Helper, Origin, Sample, Samples, sample};
 use agentengine_reflect::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{ErrorKind, Read, Write};
@@ -45,7 +45,11 @@ impl<G: Game> Host<G> {
         }
         let size = size(args)?.unwrap_or(self.size);
         let long = Duration::from_secs_f64(seconds);
+        // What a window does, but the copy has its own choice. Without a window there are no helpers.
+        let threads = self.session.threads.as_ref().map(|threads| threads.anew());
+        let helpers = threads.iter().flat_map(|_| jobs::each_of_team(Helper::here)).flatten().collect::<Vec<_>>();
         let (count, samples) = self.as_played(|host, live| {
+            host.session.threads.clone_from(&threads);
             if is_picture {
                 // The first ones compile shaders, which can take longer than all looks.
                 for _ in 0..WARM {
@@ -54,10 +58,11 @@ impl<G: Game> Host<G> {
                     host.drawn_in()?;
                 }
             }
-            let (done, samples) = sample(long * 2, |switch| -> Result<usize> {
+            let (done, samples) = sample(long * 2, &helpers, |switch| -> Result<usize> {
                 let (began, mut count) = (Instant::now(), 0);
                 while count == 0 || began.elapsed() < long {
                     host.again(live)?;
+                    host.session.threads.clone_from(&threads);
                     // The first ones make what the later ones use.
                     for i in 0..if is_picture { PICTURES } else { TICKS } {
                         switch.set(!is_picture && i >= WARM);
@@ -105,13 +110,13 @@ fn addresses(one: &Sample) -> impl Iterator<Item = u64> {
 }
 
 fn names(samples: &Samples, game: &str) -> Result<HashMap<u64, Place>> {
-    let all: BTreeSet<u64> = samples.all.iter().flat_map(addresses).collect();
+    let all: BTreeSet<u64> = samples.all.iter().chain(&samples.helpers).flat_map(addresses).collect();
     let mut found = HashMap::new();
-    let (mut own, mut system) = (Vec::new(), Vec::new());
+    let (mut own, mut system) = (vec![Vec::new(); samples.files.len()], Vec::new());
     for address in all {
-        match samples.of_system(address) {
-            Some(name) => system.push((address, name)),
-            None => own.push(address),
+        match samples.origin(address) {
+            Origin::System(name) => system.push((address, name)),
+            Origin::File(i) => own.get_mut(i).into_iter().for_each(|own| own.push(address)),
         }
     }
     let list: String = system.iter().map(|(_, name)| format!("{name}\n")).collect();
@@ -120,19 +125,15 @@ fn names(samples: &Samples, game: &str) -> Result<HashMap<u64, Place>> {
         let name = name.split('(').next().unwrap_or_default().chars().take(50).collect();
         (*address, Place { name, is_system: true, ..Place::default() })
     }));
-    let list: String = own.iter().map(|address| format!("{address:#x}\n")).collect();
-    let program = std::env::current_exe()?;
-    let text = tool(
-        Command::new("atos")
-            .arg("-o")
-            .arg(program)
-            .args(["-arch", "arm64", "-i", "-fullPath", "-l"])
-            .arg(format!("{:#x}", samples.base)),
-        &list,
-    )?;
-    let text = tool(&mut Command::new("c++filt"), &text)?;
-    // An empty line follows each address.
-    found.extend(own.into_iter().zip(text.split("\n\n").map(|text| of_code(text, game))));
+    for (own, (file, base)) in own.into_iter().zip(&samples.files).filter(|(own, _)| !own.is_empty()) {
+        let list: String = own.iter().map(|address| format!("{address:#x}\n")).collect();
+        let mut atos = Command::new("atos");
+        atos.arg("-o").arg(file).args(["-arch", "arm64", "-i", "-fullPath", "-l"]).arg(format!("{base:#x}"));
+        let text = tool(&mut atos, &list)?;
+        let text = tool(&mut Command::new("c++filt"), &text)?;
+        // An empty line follows each address.
+        found.extend(own.into_iter().zip(text.split("\n\n").map(|text| of_code(text, game))));
+    }
     Ok(found)
 }
 
@@ -227,14 +228,24 @@ fn crate_of(name: &str) -> String {
     name.split("::").next().filter(|_| name.contains("::")).unwrap_or("other").to_owned()
 }
 
+/// Whether a thread of Rayon was given something. If not, it turned around in search of work.
+fn is_given(stack: &[&Place]) -> bool {
+    stack.iter().any(|place| place.name.starts_with("rayon_core::job::") && place.name.ends_with("::execute"))
+}
+
 /// The report. `count` is how many ticks or pictures there were.
 fn told(samples: &Samples, names: &HashMap<u64, Place>, count: usize, what: &str) -> String {
-    let total: u64 = samples.all.iter().map(|one| one.instructions).sum();
-    let part = |sum: u64| sum as f64 / total.max(1) as f64 * 100.;
     let nowhere = Place::default();
+    let stack = |one| -> Vec<&Place> { addresses(one).map(|at| names.get(&at).unwrap_or(&nowhere)).collect() };
+    let helpers: Vec<_> = samples.helpers.iter().filter(|one| is_given(&stack(one))).collect();
+    let sum = |all: &[&Sample]| all.iter().map(|one| one.instructions).sum::<u64>();
+    let here: Vec<_> = samples.all.iter().collect();
+    let (seen, helped) = (sum(&here), sum(&helpers));
+    let total = seen + helped;
+    let part = |sum: u64| sum as f64 / total.max(1) as f64 * 100.;
     let (mut crates, mut own, mut with) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    for one in &samples.all {
-        let mut stack: Vec<&Place> = addresses(one).map(|at| names.get(&at).unwrap_or(&nowhere)).collect();
+    for one in here.iter().chain(&helpers) {
+        let mut stack = stack(one);
         // The link leads to the caller only if the function has no frame. Otherwise it lies in the function itself, or is
         // what the first frame says too.
         let is_known = |i: usize| stack.get(i).is_some_and(|other| other.name == stack[1].name);
@@ -269,19 +280,29 @@ fn told(samples: &Samples, names: &HashMap<u64, Place>, count: usize, what: &str
     let mut out = format!(
         "{looks} looks at this thread in {count} {what}s, {:.0} thousand instructions each. It ran in {ran:.0} % of the \
          time, waited in {waited:.0} %, and in {:.0} % others had the processor.\nThe looks have seen {:.0} % of what it \
-         ran{}\nby crate: ",
+         ran{}{}\nby crate: ",
         all.instructions as f64 / count.max(1) as f64 / 1e3,
         (100. - ran - waited).max(0.),
-        total as f64 / all.instructions.max(1) as f64 * 100.,
+        seen as f64 / all.instructions.max(1) as f64 * 100.,
         match samples.early {
             false => ", and miss what comes after the last one of a stretch.".to_owned(),
             true => {
                 // Either there are as many as there can be, or a single round took longer than the time for all.
-                let other = if looks >= Samples::MOST { "fewer" } else { "more" };
+                let is_full = looks.max(samples.helpers.len()) >= Samples::MOST;
+                let other = if is_full { "fewer" } else { "more" };
                 format!(
                     ". THEY ENDED BEFORE THE WORK DID, and miss all that came later: ask `hot` with {other} `seconds`"
                 )
             }
+        },
+        match helpers.len() {
+            0 => String::new(),
+            looks => format!(
+                "\n{looks} looks at the threads that share its large steps, {:.0} thousand instructions each {what}: {:.0} \
+                 % of all below. Those of waiting for each other count too. They stand alone, not with who has asked.",
+                helped as f64 / count.max(1) as f64 / 1e3,
+                part(helped)
+            ),
         },
     );
     if looks < FEW {
@@ -362,11 +383,40 @@ mod tests {
         let text = answer.as_str().unwrap();
         let first = text.lines().skip_while(|line| !line.starts_with("its own work")).nth(1).unwrap();
         assert!(first.contains("hot::tests::the_hot_one"), "{text}");
-        // `atos` has no lines of a program that was built with `--profile measure`.
-        assert!(first.contains("src/hot.rs:") || !cfg!(debug_assertions), "{text}");
+        // `atos` knows no lines of a program without line tables, such as one with `--profile measure`.
+        assert!(first.contains("src/hot.rs:") || !text.contains(".rs:"), "{text}");
         assert!(first.trim().split('.').next().unwrap().parse::<u32>().unwrap() > 80, "{text}");
         assert!(text.lines().count() <= 40, "{text}");
         assert_eq!(host.session.tick.0, 0, "it goes on as before");
+    }
+
+    #[cfg(feature = "physics")]
+    #[test]
+    fn physics_on_several_threads_is_seen_and_counted() {
+        use crate::threads::tests::Heap;
+
+        let folder = tempfile::tempdir().unwrap();
+        let mut host = Host::new(Session::<Heap>::new(1, None, folder.path().into()).unwrap());
+        let is_shared = |text: &str| text.contains("looks at the threads that share its large steps");
+        for in_window in [false, true] {
+            // A window measures, and on a full computer it would keep to one thread.
+            host.session.threads = in_window.then(|| std::rc::Rc::new(true) as _);
+            let answer = host.other("hot", &json!({"seconds": 0.5})).unwrap();
+            if !agentengine_platform::can_test(answer.is_ok()) {
+                return;
+            }
+            let answer = answer.unwrap();
+            let text = answer.as_str().unwrap();
+            assert!(text.contains("\nby crate: rapier3d") && text.lines().count() <= 40, "{text}");
+            assert_eq!(is_shared(text), in_window && !jobs::each_of_team(|| ()).is_empty(), "{text}");
+        }
+        // All of it is on one thread there, also in a window, and the same again.
+        let mut count = || {
+            let work = host.other("work", &json!({"ticks": 20, "pictures": 0, "again": 3})).unwrap().unwrap();
+            work["tick"]["instructions"].as_f64().unwrap()
+        };
+        let (a, b) = (count(), count());
+        assert!(a > 5e6 && (a / b - 1.).abs() < 0.005, "{a} and {b}");
     }
 
     #[test]
@@ -375,7 +425,8 @@ mod tests {
         let of = |looks, early| {
             let ms = Duration::from_millis;
             let own = Own { time: ms(100), ran: ms(80), instructions: 200_000 };
-            let samples = Samples { all: vec![one.clone(); looks], looks: 200, waited: 30, early, own, base: 0 };
+            let samples =
+                Samples { all: vec![one.clone(); looks], looks: 200, waited: 30, early, own, ..Samples::default() };
             told(&samples, &HashMap::new(), 10, "tick")
         };
         assert!(of(20, false).contains("ONLY 20 LOOKS") && !of(FEW, false).contains("ONLY"));
@@ -392,6 +443,30 @@ mod tests {
             );
             assert!(!text.contains("of a stretch"), "{text}");
         }
+    }
+
+    #[test]
+    fn threads_that_help_count_while_they_have_work() {
+        let one = |at, back, instructions| Sample { instructions, at, link: 0, frames: vec![back] };
+        // One is given something by Rayon at 104, the other turns around there at 204.
+        let helpers = vec![one(10, 104, 30_000), one(20, 204, 500_000), one(10, 104, 30_000)];
+        let own = Own { instructions: 40_000, ..Own::default() };
+        let samples = Samples { all: vec![one(30, 304, 40_000)], helpers, own, ..Samples::default() };
+        let place = |name: &str| Place { name: name.into(), ..Place::default() };
+        let names = HashMap::from([
+            (10, place("solver::solve")),
+            (20, place("rayon_core::sleep::Sleep::look")),
+            (30, place("game::step")),
+            (100, place("rayon_core::job::StackJob::execute")),
+            (200, place("rayon_core::registry::WorkerThread::wait_until_cold")),
+            (300, place("game::main")),
+        ]);
+        let text = told(&samples, &names, 10, "tick");
+        assert!(
+            text.contains("2 looks at the threads that share its large steps, 6 thousand instructions each tick: 60 %")
+        );
+        assert!(text.contains("by crate: solver 60 %, game 40 %\n") && text.contains("seen 100 % of"), "{text}");
+        assert!(!told(&Samples { helpers: Vec::new(), ..samples }, &names, 10, "tick").contains("large steps"));
     }
 
     #[test]

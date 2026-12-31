@@ -15,11 +15,22 @@ use tempfile::TempDir;
 mod consent;
 #[cfg(feature = "mods-fast")]
 mod engines;
+#[cfg(all(feature = "physics", feature = "physics-flat"))]
+mod extreme;
+#[cfg(feature = "physics")]
+mod grows;
 mod honest;
 mod hostile;
+#[cfg(feature = "physics")]
+mod in_play;
 mod order;
 mod pace;
+mod page;
 mod places;
+#[cfg(all(feature = "physics", feature = "physics-flat", feature = "multiplayer"))]
+mod reach;
+#[cfg(all(feature = "physics", feature = "remote"))]
+mod search;
 mod shares;
 mod store;
 
@@ -134,8 +145,11 @@ fn guest(on_begin: &str, on_tick: &str, on_answer: &str, replies: &[Vec<u8>]) ->
 }
 /// After the pages of its memory and a bracket `pages` may have more parts of a module.
 fn guest_that_keeps(pages: &str, begin: &str, tick: &str, answer: &str, keep: &str, replies: &[Vec<u8>]) -> Vec<u8> {
-    let (mut data, mut text, mut at) = (String::new(), [begin, tick, answer, keep].map(str::to_owned), 1024);
-    for (number, reply) in replies.iter().enumerate() {
+    let (mut data, mut text) = (String::new(), [begin, tick, answer, keep].map(str::to_owned));
+    let mut at = 1024 + replies.iter().map(Vec::len).sum::<usize>();
+    // From the last one down, as the name of the first is the beginning of others.
+    for (number, reply) in replies.iter().enumerate().rev() {
+        at -= reply.len();
         write!(data, "(data (i32.const {at}) \"").unwrap();
         reply.iter().for_each(|byte| write!(data, "\\{byte:02x}").unwrap());
         data.push_str("\")\n");
@@ -143,7 +157,6 @@ fn guest_that_keeps(pages: &str, begin: &str, tick: &str, answer: &str, keep: &s
             *text = text.replace(&format!("REPLY{number}"), &format!("i64.const {}", (at << 32) | reply.len()));
             *text = text.replace(&format!("PLACE{number}"), &format!("i32.const {}", at));
         }
-        at += reply.len();
     }
     let [on_begin, on_tick, on_answer, on_keep] = text;
     let text = format!(
@@ -487,6 +500,22 @@ fn a_save_asks_for_a_mod_with_code_alone_and_a_recording_does_not() {
     assert_eq!((plain.tick(), plain.game().score), (Tick(50), play.game().score));
     plain.step(10);
     assert_eq!(plain.game().score, play.game().score, "nobody writes it any more");
+}
+
+/// No game has to allow it, and it stands beside the paths of the state.
+#[test]
+fn a_mod_reads_how_many_bodies_are_left_for_it() {
+    let (_root, play) = with("reads = ['#bodies']", &fixed(json!([]), json!(1)));
+    let session = &play.host.session;
+    let base = session.base();
+    let mut runner = Runner::new(base.layers.as_ref().unwrap(), false, &session.state.game, base).0;
+    runner.restore(&Keeps::default());
+    for left in [24, 7] {
+        runner.leaves(vec![left]);
+        runner.tick(Tick(1), &session.state.game, base);
+        let reads = runner.mods[0].running.as_ref().unwrap().reads();
+        assert_eq!(json!(reads), json!({"#bodies": left}));
+    }
 }
 
 #[test]

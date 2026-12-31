@@ -10,7 +10,11 @@ pub use pipe::{Path, Pipe, RouteStats};
 #[cfg(feature = "voice")]
 pub use voice::{Switch, VoiceEnd, VoiceGrant, VoiceRoster};
 
-use crate::{Wire, stream::malformed};
+use crate::{
+    Wire,
+    stream::malformed,
+    window::{LEAST, MOST},
+};
 use agentengine_core::{Fault, Result};
 use invite::{Book, bad, local_address};
 use iroh::{
@@ -24,9 +28,6 @@ use tokio::sync::{mpsc, oneshot, watch};
 const PROTOCOL: &[u8] = b"agentengine/play/1";
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const VOICE_CHAT: &[u8] = &[crate::VOICE, 1];
-/// What QUIC takes of a stream before the other side has read it. It stands before every later event, and
-/// `RouteStats::queued` does not count it. So it is as small as a good line allows.
-const WINDOW: u32 = 32 * 1024;
 const GAME_SEND: usize = 16 * crate::DATAGRAM;
 
 // A plain room keeps the original hello and reply, including in a build with voice.
@@ -49,15 +50,18 @@ impl Chat {
 }
 
 /// Only the guest opens the control stream. Only the host may start a baseline stream.
-/// Bound QUIC buffering as well as the channels feeding the game.
+/// Bound QUIC buffering as well as the channels feeding the game. QUIC takes a window of a stream before the other side
+/// has read it. That stands before every later event, and `RouteStats::queued` does not count it. The host takes the
+/// least. The guest starts with it, over both streams together, and its pipe changes it to what the link carries.
 fn transport(host: bool, chat: &Chat) -> QuicTransportConfig {
-    let budget = crate::stream::BACKLOG as u32;
+    let budget = 2 * crate::stream::BACKLOG as u32;
+    let (stream, both) = if host { (LEAST, budget) } else { (MOST, LEAST) };
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(u32::from(host).into())
         .max_concurrent_uni_streams(u32::from(!host).into())
-        .stream_receive_window(WINDOW.into())
-        .receive_window((2 * budget).into())
-        .send_window(2 * u64::from(budget))
+        .stream_receive_window(stream.into())
+        .receive_window(both.into())
+        .send_window(budget.into())
         .datagram_receive_buffer_size(Some(64 * crate::DATAGRAM))
         .datagram_send_buffer_size(chat.send_capacity())
         .build()
