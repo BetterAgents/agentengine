@@ -3,7 +3,7 @@
 `agentengine` makes, builds, runs, inspects and tests a game. A coding agent can play a whole round in one call.
 
 ```sh
-cargo install --path crates/cli      # or: cargo install --git <address of this repository> agentengine-cli
+cargo install agentengine-cli        # from a checkout: --path crates/cli
 agentengine new comet --flat && cd comet
 agentengine run "until world/player/character2/on_ground; state world/player/transform2/position; shot"
 agentengine restart "step 20; shot"                 # compare the last 5 s and go on from the present state

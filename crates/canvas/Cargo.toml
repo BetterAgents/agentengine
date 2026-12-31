@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 agentengine-core = { workspace = true, features = ["bytemuck"] }
 bytemuck.workspace = true
-freetype-rs.workspace = true
+agentengine-freetype.workspace = true
 harfbuzz_rs.workspace = true
 harfrust.workspace = true
 skrifa.workspace = true

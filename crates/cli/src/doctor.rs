@@ -234,9 +234,9 @@ fn project(context: &Context) -> Check {
     match text.parse::<toml::Table>() {
         Err(e) => check("project", format!("{place}: {}", e.message()), "correct the file"),
         Ok(_) if !text.contains("agentengine") => check("project", format!("{place} does not name agentengine"), ""),
-        Ok(table) if lacks_patch(&table) => {
-            let fix = "repeat the `[patch.crates-io]` of the engine for freetype-sys, as `agentengine new` writes it";
-            check("project", format!("{place} has no patch for freetype-sys, which text on the screen needs"), fix)
+        Ok(table) if has_old_patch(&manifest, &table) => {
+            let found = format!("{place}. The engine no longer needs its patch for freetype-sys: delete those lines");
+            check("project", found, "")
         }
         Ok(_) => check("project", place, ""),
     }
@@ -256,19 +256,11 @@ fn library(context: &Context) -> Option<Check> {
     Some(check("faster edits", found, ""))
 }
 
-/// Whether this file is the top of a game that uses the whole engine, but not its build of FreeType.
-fn lacks_patch(table: &toml::Table) -> bool {
-    let at = |path: &[&str]| {
-        path.iter().try_fold(None, |found: Option<&toml::Value>, key| {
-            Some(Some(found.map_or_else(|| table.get(*key), |value| value.get(*key))?))
-        })
-    };
-    let whole = at(&["dependencies", "agentengine"]).flatten();
-    let whole =
-        whole.is_some_and(|engine| engine.get("default-features").and_then(toml::Value::as_bool) != Some(false));
-    // The framework writes texts whatever its features are.
-    let whole = whole || at(&["dependencies", "agentengine-game"]).flatten().is_some();
-    whole && table.contains_key("workspace") && at(&["patch", "crates-io", "freetype-sys"]).is_none()
+/// Whether a game still replaces freetype-sys, though its engine has a FreeType of its own. An older one needs that.
+fn has_old_patch(manifest: &Path, table: &toml::Table) -> bool {
+    let patch = |key: &str| table.get("patch")?.get("crates-io")?.get("freetype-sys")?.get(key)?.as_str();
+    let near = patch("path").and_then(|path| Some(manifest.parent()?.join(path).with_file_name("freetype")));
+    near.is_some_and(|own| own.join("Cargo.toml").is_file())
 }
 
 #[cfg(test)]
@@ -288,13 +280,15 @@ mod tests {
     }
 
     #[test]
-    fn a_game_needs_the_patch_when_it_draws_text() {
-        let lacks = |text: &str| lacks_patch(&text.parse().unwrap());
-        let game = "[workspace]\n[dependencies]\nagentengine = { path = \"a\"";
-        assert!(lacks(&format!("{game} }}")));
-        assert!(lacks(&format!("{game}, default-features = false }}").replace("agentengine", "agentengine-game")));
-        assert!(!lacks(&format!("{game}, default-features = false }}")));
-        assert!(!lacks(&format!("{game} }}\n[patch.crates-io]\nfreetype-sys = {{ path = \"b\" }}")));
-        assert!(!lacks("[dependencies]\nagentengine = \"1\""));
+    fn a_patch_that_nothing_needs_is_told() {
+        let top = tempfile::tempdir().unwrap();
+        let old = |text: &str| has_old_patch(&top.path().join("game/Cargo.toml"), &text.parse().unwrap());
+        let patch = "[patch.crates-io]\nfreetype-sys = { path = \"../engine/vendor/freetype-sys\" }";
+        std::fs::create_dir_all(top.path().join("game")).unwrap();
+        std::fs::create_dir_all(top.path().join("engine/vendor/freetype")).unwrap();
+        assert!(!old(patch), "an older engine needs it");
+        std::fs::write(top.path().join("engine/vendor/freetype/Cargo.toml"), "").unwrap();
+        assert!(old(patch));
+        assert!(!old("[workspace]"));
     }
 }

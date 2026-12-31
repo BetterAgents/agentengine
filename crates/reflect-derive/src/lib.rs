@@ -39,11 +39,29 @@ pub fn nonce(_: proc_macro::TokenStream) -> proc_macro::TokenStream {
 fn root() -> TokenStream {
     let folder = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
     let manifest = std::fs::read_to_string(std::path::Path::new(&folder).join("Cargo.toml")).unwrap_or_default();
+    match umbrella(&manifest) {
+        Some(name) => {
+            let name = format_ident!("{name}");
+            quote!(::#name::reflect)
+        }
+        None => quote!(::agentengine_reflect),
+    }
+}
+
+/// The crate through which this manifest has `agentengine-reflect`, or none if it names that itself.
+fn umbrella(manifest: &str) -> Option<String> {
     let mut umbrella = None;
+    let mut table = "";
     for line in manifest.lines().map(str::trim) {
-        let key = line.split(['=', '.']).next().unwrap_or_default().trim().trim_matches('"');
+        // Also `[dependencies.agentengine-game]`, as cargo writes it into every package.
+        let header = line.strip_prefix('[').and_then(|line| line.split_once("dependencies."));
+        if line.starts_with('[') {
+            table = header.map_or("", |(_, name)| name.trim_end_matches(']').trim_matches('"'));
+        }
+        let own = line.split(['=', '.']).next().unwrap_or_default().trim().trim_matches('"');
+        let key = if header.is_some() || own == "package" { table } else { own };
         if key == "agentengine-reflect" || line == "name = \"agentengine-reflect\"" {
-            return quote!(::agentengine_reflect);
+            return None;
         }
         if key == "agentengine" || line.contains("package = \"agentengine\"") {
             umbrella = Some(key.replace('-', "_"));
@@ -52,8 +70,30 @@ fn root() -> TokenStream {
             umbrella = Some("agentengine_game".into());
         }
     }
-    let name = format_ident!("{}", umbrella.unwrap_or_else(|| "agentengine".into()));
-    quote!(::#name::reflect)
+    Some(umbrella.unwrap_or_else(|| "agentengine".into()))
+}
+
+#[test]
+fn the_crate_is_found_however_a_manifest_names_it() {
+    let of = |manifest: &str| umbrella(manifest);
+    for direct in [
+        "[dependencies]\nagentengine-reflect.workspace = true\nagentengine-game = \"1\"",
+        "[dependencies.agentengine-core]\nversion = \"1\"\n\n[dependencies.agentengine-reflect]\nversion = \"1\"",
+        "[package]\nname = \"agentengine-reflect\"",
+    ] {
+        assert_eq!(of(direct), None, "{direct}");
+    }
+    for (manifest, name) in [
+        ("[dependencies]\nagentengine-game = { path = \"a\" }", "agentengine_game"),
+        ("[dependencies.agentengine-game]\nversion = \"1\"", "agentengine_game"),
+        ("[target.'cfg(unix)'.dependencies.agentengine]\nversion = \"1\"", "agentengine"),
+        ("[dependencies]\nmy-engine = { package = \"agentengine\", version = \"1\" }", "my_engine"),
+        ("[dependencies.my-engine]\nversion = \"1\"\npackage = \"agentengine\"", "my_engine"),
+        ("[dependencies]\nagentengine = \"1\"\nagentengine-game = \"1\"", "agentengine"),
+        ("", "agentengine"),
+    ] {
+        assert_eq!(of(manifest).as_deref(), Some(name), "{manifest}");
+    }
 }
 
 fn snake(name: &str) -> String {

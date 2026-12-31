@@ -17,7 +17,7 @@ use std::path::{Component, Path, PathBuf};
 
 include!(concat!(env!("OUT_DIR"), "/templates.rs"));
 
-const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 /// The commit that this program was built from.
 const COMMIT: &str = env!("AGENTENGINE_COMMIT");
 /// Where it was built. The engine is still there when nobody has moved it.
@@ -515,7 +515,6 @@ fn values(name: &str, folder: &Path, engine: &Engine) -> Vec<(&'static str, Stri
         ("crate", name.replace('-', "_")),
         ("engine", source(engine, folder, "crates/game")),
         ("shared", source(engine, folder, "crates/shared")),
-        ("freetype", source(engine, folder, "vendor/freetype-sys")),
         ("exclude", inside.unwrap_or_default()),
         ("rust", env!("AGENTENGINE_RUST").to_owned()),
     ]

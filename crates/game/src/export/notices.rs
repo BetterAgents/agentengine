@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::Command;
 
 /// The engine and what is built into it.
-const ENGINE: [(&str, &str); 11] = [
+const ENGINE: [(&str, &str); 12] = [
     ("Agent Engine", include_str!("../../../../LICENSE-MIT")),
     // The published 0.2.1 crate omits the licence at the root of image_dds.
     ("bcdec_rs", include_str!("../../../assets/BCDEC-LICENSE.txt")),
@@ -15,9 +15,10 @@ const ENGINE: [(&str, &str); 11] = [
     (
         "FreeType. Portions of this software are copyright (c) 2026 The FreeType Project (https://freetype.org). All \
          rights reserved",
-        include_str!("../../../../vendor/freetype-sys/freetype/docs/FTL.TXT"),
+        include_str!("../../../../vendor/freetype/freetype/docs/FTL.TXT"),
     ),
-    ("freetype-sys", include_str!("../../../../vendor/freetype-sys/LICENSE")),
+    ("freetype-rs", include_str!("../../../../vendor/freetype/LICENSE-freetype-rs")),
+    ("freetype-sys", include_str!("../../../../vendor/freetype/LICENSE-freetype-sys")),
     ("The font Inter", include_str!("../../../canvas/fonts/inter-license.txt")),
     ("The font Space Grotesk", include_str!("../../../canvas/fonts/space-grotesk-license.txt")),
     ("The font DejaVu Sans", include_str!("../../../canvas/assets/DejaVu-LICENSE")),

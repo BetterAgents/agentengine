@@ -6,8 +6,9 @@
 | [Minimal AgX](https://iolite-engine.com/blog_posts/minimal_agx_implementation) by Benjamin Wrensch, a fit of [AgX](https://github.com/sobotka/AgX) by Troy Sobotka | `crates/gpu/shaders/include/tone.wgsl` | MIT, [text](crates/gpu/AGX-LICENSE.txt) |
 | [Khronos PBR Neutral Tone Mapper](https://github.com/KhronosGroup/ToneMapping). Changed: written in WGSL, the step that takes away 4 % is left out | `crates/gpu/shaders/include/tone.wgsl` | Apache 2.0, [text](LICENSE-APACHE) |
 | [FidelityFX Super Resolution 2](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) by AMD, in the WGSL of the crate [sp-fidelity](https://github.com/stevepryde/sp-fidelity) by Steve Pryde | built into programs from `crates/render/src/renderer/temporal` | MIT, [text](crates/render/FSR-LICENSE.txt) |
-| FreeType 2.14.3 | `vendor/freetype-sys/freetype` | FreeType License, [text](vendor/freetype-sys/freetype/docs/FTL.TXT) |
-| Rust bindings of freetype-sys 0.24.0 | `vendor/freetype-sys` | MIT, [text](vendor/freetype-sys/LICENSE) |
+| FreeType 2.14.3 | `vendor/freetype/freetype` | FreeType License, [text](vendor/freetype/freetype/docs/FTL.TXT) |
+| Rust bindings of freetype-sys 0.24.0 | `vendor/freetype/src/ffi` | MIT, [text](vendor/freetype/LICENSE-freetype-sys) |
+| Rust bindings of freetype-rs 0.39.0 | `vendor/freetype/src` | MIT, [text](vendor/freetype/LICENSE-freetype-rs) |
 | Subset of DejaVu Sans, compiled into the canvas | `crates/canvas/assets` | Bitstream Vera and Arev, [text](crates/canvas/assets/DejaVu-LICENSE) |
 | Inter, the text of interfaces and worlds, compiled into every game that uses them | `crates/canvas/fonts` | SIL Open Font License 1.1, [text](crates/canvas/fonts/inter-license.txt) |
 | Space Grotesk, the titles of interfaces, compiled in too | `crates/canvas/fonts` | SIL Open Font License 1.1, [text](crates/canvas/fonts/space-grotesk-license.txt) |

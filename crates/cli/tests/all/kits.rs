@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// An engine with nothing in it but what `new` and `add` look at, and three pieces.
-const ENGINE: [(&str, &str); 19] = [
+const ENGINE: [(&str, &str); 17] = [
     (
         "Cargo.toml",
         "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n[workspace.package]\nversion = \"0.7.0\"\n",
@@ -21,11 +21,6 @@ const ENGINE: [(&str, &str); 19] = [
          [features]\nphysics = []\nphysics-flat = []\nremote = []\npackaged = []\n",
     ),
     ("crates/game/src/lib.rs", ""),
-    (
-        "vendor/freetype-sys/Cargo.toml",
-        "[package]\nname = \"freetype-sys\"\nversion = \"0.23.0\"\nedition = \"2024\"\n",
-    ),
-    ("vendor/freetype-sys/src/lib.rs", ""),
     ("kits/README.md", ""),
     ("docs/recipes/README.md", "# Recipes\n"),
     (
@@ -361,8 +356,7 @@ fn address(folder: &Path) -> String {
     format!("file:///{}", path.trim_start_matches('/'))
 }
 
-/// The engine's lock names local packages without a source. Here all of them, including the
-/// patch for FreeType, come from the same Git commit. Otherwise Cargo can ask the registry
+/// The engine's lock names local packages without a source. Here all of them come from the same Git commit. Otherwise Cargo can ask the registry
 /// for a crate the workspace only ever builds from its own copy.
 fn git_sources(game: &Project, address: &str, rev: &str) {
     let source = format!("git+{address}?rev={rev}#{rev}");

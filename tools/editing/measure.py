@@ -24,9 +24,10 @@ def build(engine, templates, place, start):
     if templates != engine:
         # Keep the same starting content when the new engine changes a preset or its menu.
         manifest = cargo.read_text()
-        for path in ["crates/game", "vendor/freetype-sys"]:
+        # Older engines had a patch for FreeType too.
+        for path, fewest in [("crates/game", 1), ("vendor/freetype-sys", 0)]:
             old = json.dumps(str(templates / path), ensure_ascii=False)
-            if manifest.count(old) != 1:
+            if not fewest <= manifest.count(old) <= 1:
                 raise RuntimeError(f"Expected one local {path} dependency in {cargo}. Check the template.")
             manifest = manifest.replace(old, json.dumps(str(engine / path), ensure_ascii=False))
         cargo.write_text(manifest)
