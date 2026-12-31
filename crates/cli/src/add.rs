@@ -542,6 +542,12 @@ fn credits(root: &Path, list: &List, kits: &[Kit], done: &mut Done) -> Result<()
     if old.as_deref() != Some(&new) {
         done.edits.insert(file, new.into_bytes());
         done.notes.push(format!("{CREDITS} names {}", many(lines.len(), "work") + " of others"));
+        // Without the line in what the players get, nobody may pass such a work on.
+        let asks = |kit: &&Kit| kit.from.iter().any(|from| from.licence == kit::ATTRIBUTION);
+        for kit in kits.iter().filter(|kit| list.0.contains_key(&kit.name)).filter(asks) {
+            let (name, licence) = (&kit.name, kit::ATTRIBUTION);
+            done.notes.push(format!("{name} has works under {licence}: ship {CREDITS}, which names them"));
+        }
     }
     Ok(())
 }

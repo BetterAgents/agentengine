@@ -1,0 +1,33 @@
+about = "A person who stands, walks, turns and stops as a real one was recorded, instead of with clips that are mixed, and runs with a clip. Five minutes, searched ten times a second for the step that fits. For bodies built like people."
+tags = ["person", "human", "walk", "run", "turn", "stop", "recorded", "motion-capture", "motion-matching", "realistic"]
+world = "space"
+use = """
+# In a scene or prefab. Whatever moves the `character` moves the figure: a player, a `walker`, your own code.
+[entities.hero]
+character = {}
+animator = { model = "mannequin", graph = "recorded" }
+turns = { ease = 0.15 }                         # Looks where it goes.
+feet = { stay = true }
+
+# Good speeds are 0.8 to 1.6 metres per second for a walk, and 3 to 4 for the run, which is the clip `run` of the model.
+# Take your own model with bones like a person's, and a clip of that name or a graph without that state. On a stocky
+# figure, such as those of `character/..`, the steps look no better than with `animation/person`, and feet stand askew.
+# The set has no jumps, blows or falls. Copy the state `move` of assets/animations/recorded.toml into the graph of your
+# figure, and give it states with clips for those. Matching.md of the crate `animation` says how, and what it costs.
+# `agentengine motion --why hero "step 60"` tells which second of the recordings plays and why.
+
+# The recordings are under CC BY 4.0: a game may use, change and sell them, and has to name their makers. The line in
+# CREDITS.md does that. The export puts the file beside the game. Keep it there, or show the line in your credits.
+"""
+
+[picture]
+script = "step 200"
+
+[[from]]
+files = ["assets/motions/walks.motion"]
+title = "The 100STYLE Dataset"
+author = "Ian Mason, Sebastian Starke, Taku Komura"
+licence = "CC-BY-4.0"
+source = "https://zenodo.org/record/8127870"
+date = "2026-12-29"
+changed = "six recordings of the style Neutral, cut, mirrored, fitted to another skeleton, 30 frames a second"

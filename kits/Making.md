@@ -42,7 +42,7 @@ view = "game"                           # As in `shot --view`. "game" is what th
 files = ["assets/models/knight.glb"]    # A folder stands for all that is in it.
 title = "Name of the pack"
 author = "Who made it"
-licence = "CC0-1.0"
+licence = "CC0-1.0"                     # Or "CC-BY-4.0", which every game then has to credit. See the README.
 source = "https://the page where the licence stands"
 date = "2026-12-24"                     # When it was taken and the licence was read.
 changed = "fewer bones, one texture"
@@ -139,7 +139,7 @@ cargo test -p kits health                                    # one piece, and `c
 Edit the files of the piece and not the copies in `kits/assets`. After a new folder the first `run` says that the
 program does not know it yet: call it again.
 
-The tests want: every `kit.toml` is valid and what it needs exists, every file of others is named with its CC0 licence,
+The tests want: every `kit.toml` is valid and what it needs exists, every file of others is named with its licence,
 no path is taken twice, the pictures are there and small, all together is below the limit, every scene and demo plays
 120 ticks without a fault and the same twice, every level of a starting point plays a second with its systems in order,
 each `step` says its name and knows the names in its rules, every scene file and prefab passes the checks, and the code is

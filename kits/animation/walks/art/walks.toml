@@ -1,0 +1,14 @@
+# The set in ../assets/motions. The recordings are in 100STYLE.zip on the page that kit.toml names, in the folder of the
+# style Neutral. To make it again put this file and them into assets/motions of a game, then:
+#   agentengine motions walks
+#   zstd --check -19 walks.motion -o small.motion      # And give it the name walks.motion.
+# The people in them spread their arms at both ends to measure the body: `cut` leaves that out.
+from = ["Neutral_BW.bvh", "Neutral_FR.bvh", "Neutral_FW.bvh", "Neutral_ID.bvh", "Neutral_SW.bvh", "Neutral_TR1.bvh"]
+mirror = true
+[cut]
+"Neutral_BW.bvh" = [6.5, 32]
+"Neutral_FR.bvh" = [7, 25]
+"Neutral_FW.bvh" = [6.5, 40]
+"Neutral_ID.bvh" = [9, 17]
+"Neutral_SW.bvh" = [6.5, 40]
+"Neutral_TR1.bvh" = [6, 40]

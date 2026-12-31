@@ -1,0 +1,24 @@
+# A person who stands, walks and turns as somebody was recorded, and runs with a clip of the model. The recordings are
+# assets/motions/walks.motion. There are no jumps, blows or falls: add states with clips for those, as in any graph.
+[parameters]
+speed = 0.0
+
+[states.move]           # Up to 1.8 metres per second, the fastest that was recorded.
+match = "walks"
+lead = "game"           # The character moves as the game says. "clip": as fast and as slowly as whoever was recorded.
+
+[states.run]            # Without a clip `run` in your model take away this state and both transitions.
+blend = "speed"
+pace = "speed"
+clips = { run = 3.4 }   # At this speed it plays as it was made.
+
+[[transitions]]
+from = "move"
+to = "run"
+when = "speed > 2.2"
+fade = 0.2
+[[transitions]]
+from = "run"
+to = "move"
+when = "speed < 2"
+fade = 0.2
