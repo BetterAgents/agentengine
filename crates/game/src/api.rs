@@ -17,8 +17,8 @@ const PARTS: &[Part] = &[
     (
         "",
         sources![
-            "game.rs" "bot.rs" "frame.rs" "controls.rs" "play.rs" "walking.rs" "walking/space.rs" "tuning.rs" "view.rs" "rig.rs"
-            "sound/parts.rs" "look.rs" "player.rs" "pages.rs" "rumble.rs" "water.rs"
+            "game.rs" "bot.rs" "frame.rs" "controls.rs" "controls/places.rs" "play.rs" "walking.rs" "walking/space.rs" "tuning.rs"
+            "view.rs" "rig.rs" "sound/parts.rs" "look.rs" "player.rs" "pages.rs" "rumble.rs" "water.rs"
         ],
     ),
     (

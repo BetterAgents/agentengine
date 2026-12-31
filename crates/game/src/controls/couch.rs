@@ -177,3 +177,11 @@ fn bots_find_both_players() {
     };
     assert_eq!((&told["end"], play.game().here[1]), (&json!("won"), true), "{told}");
 }
+
+#[test]
+fn an_agent_finds_the_methods_for_several_people() {
+    let told = crate::api::one("Controls", false).unwrap();
+    for method in ["pub fn pressed(", "pub fn join(", "pub fn player(", "pub fn here("] {
+        assert!(told.contains(method.trim_start_matches("pub fn ")), "{told}");
+    }
+}
