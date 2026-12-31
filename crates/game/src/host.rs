@@ -151,7 +151,7 @@ impl<G: Game> Host<G> {
         next.session.controls.end_tick();
         next.menu = Menu::default();
         // The one that is shown tells whether the game lives with its mods, if it has them.
-        // A trial of code goes only to a session that runs it.
+        // A trial of code goes only to a session that runs it, so to that of a host and never to that of a guest.
         #[cfg(feature = "mods")]
         if next.session.base().layers.is_some() == self.session.base().layers.is_some()
             && next.session.trial.as_ref().is_none_or(|trial| trial.fits(self.session.state.mods_live_here()))

@@ -124,7 +124,7 @@ pub struct Connection<G: Multiplayer> {
     role: Role<G>,
     events: Events,
     leaving: bool,
-    /// What the host reads about its mods, until the room menu shows it.
+    /// What the player reads about the mods of the host, until the room menu shows it.
     note: Option<String>,
 }
 impl<G: Multiplayer> Connection<G> {
@@ -206,6 +206,14 @@ impl<G: Multiplayer> Connection<G> {
             Role::Guest(g) => g.client.replica.local.get(&id).copied(),
         }
     }
+    /// The tick of the host from which a guest has the sampled fields of a root.
+    #[cfg(all(test, feature = "mods"))]
+    pub(in crate::net) fn sampled(&self, id: NetId) -> Option<Tick> {
+        match &self.role {
+            Role::Host(_) => None,
+            Role::Guest(g) => g.client.replica.last.get(&id).copied(),
+        }
+    }
     /// Ask a host about one guest, or a guest about its connection to the host.
     pub fn stats(&self, peer: PeerId) -> Result<LiveStats> {
         match &self.role {
@@ -267,7 +275,12 @@ impl<G: Multiplayer> Connection<G> {
             return Ok(());
         }
         match &mut self.role {
-            Role::Host(server) => server.step(host, &mut self.node, &mut self.events),
+            Role::Host(server) => {
+                // A clock drives every room, also one without a window.
+                #[cfg(feature = "mods")]
+                session.state.mods_watch();
+                server.step(host, &mut self.node, &mut self.events)
+            }
             Role::Guest(guest) => guest.step(session, &mut self.events),
         }
     }
@@ -327,18 +340,19 @@ impl<G: Multiplayer> Room<G> {
         let base = modded.transpose()?.unwrap_or(plain);
         let settings = identity::settings::<G>(&base);
         let note = same_mods::for_host(&identity::mods(&base))?;
-        let resting = identity::resting(&base);
-        // Without the player nothing in the room can change what they have chosen.
+        // Without the player nothing in the room can change what they have chosen or allowed.
         let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
         #[cfg(feature = "mods")]
         {
             session.mods.borrow_mut().shown = player.and_then(|file| file.parent()).map(Into::into);
+            // Here alone. A guest is built around what it gets, and starts none.
+            let _tables = session.base().tables();
+            (&mut session as &mut Session<dyn crate::any::AnyGame>).start_code(true);
         }
         if let Some(note) = &note {
             session.note(note);
         }
-        identity::tell(&mut session, resting);
         let mut room = Authority::new(&session)?;
         if !play {
             room.dedicated();

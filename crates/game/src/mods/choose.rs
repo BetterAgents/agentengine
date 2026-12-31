@@ -397,7 +397,7 @@ pub(crate) struct Trial {
     ticks: u64,
     /// The seconds of pictures for which the game made no step, as in a lobby.
     still: f64,
-    /// It is about code too, so only the ticks in which that runs tell something. The menu of rooms has none.
+    /// It is about code too, so only the ticks in which that runs tell something. In a room it runs at the host alone.
     of_code: bool,
 }
 

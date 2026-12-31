@@ -632,27 +632,8 @@ pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Box<
     };
     #[cfg(all(target_os = "linux", feature = "packaged"))]
     let attrs = linux::window(attrs, &args.folder());
-    let mut screen = Screen {
-        socket: if live.is_none() { Some(Socket::open(&host, args.hold)?) } else { None },
-        live,
-        speaker: (!args.mute).then(Speaker::new),
-        host,
-        shaker: Shaker::default(),
-        surface: None,
-        clock: Clock::default(),
-        last: Instant::now(),
-        beat: Beat::default(),
-        screen: None,
-        speed: args.speed,
-        slow: false,
-        once: false,
-        overlays: 0,
-        photo: false,
-        end: args.ticks,
-        frame_log: args.frame_log.as_deref().map(FrameLog::new).transpose()?,
-        proof: args.proof.clone().map(Proof::new).transpose()?,
-        failed: false,
-    };
+    let socket = if live.is_none() { Some(Socket::open(&host, args.hold)?) } else { None };
+    let mut screen = Screen { socket, live, ..Screen::new(host, args)? };
     screen.host.session.smooth = true;
     screen.host.session.threads = Some(crate::threads::Threads::new());
     // A tick comes with every picture, and an agent waits longer than one.
@@ -705,12 +686,12 @@ impl Output {
 /// A game in its window. Everything happens on this thread, one after the other: wait until the window takes a
 /// picture, read the input, answer agents, compute the ticks that are due, draw. So a key that goes down is in the
 /// very next picture.
-struct Screen<G: Game> {
+pub(crate) struct Screen<G: Game> {
     socket: Option<Socket>,
     live: Option<Box<dyn LiveStep<G>>>,
     speaker: Option<Speaker>,
     shaker: Shaker,
-    host: Host<G>,
+    pub(crate) host: Host<G>,
     surface: Option<Output>,
     clock: Clock,
     /// The moment that the last picture was drawn for.
@@ -754,6 +735,31 @@ impl<G: Game> App for Outer<G> {
 }
 
 impl<G: Game> Screen<G> {
+    /// Before its window is open, and without a socket or a room.
+    pub(crate) fn new(host: Host<G>, args: &Args) -> Result<Self> {
+        Ok(Self {
+            socket: None,
+            live: None,
+            speaker: (!args.mute).then(Speaker::new),
+            host,
+            shaker: Shaker::default(),
+            surface: None,
+            clock: Clock::default(),
+            last: Instant::now(),
+            beat: Beat::default(),
+            screen: None,
+            speed: args.speed,
+            slow: false,
+            once: false,
+            overlays: 0,
+            photo: false,
+            end: args.ticks,
+            frame_log: args.frame_log.as_deref().map(FrameLog::new).transpose()?,
+            proof: args.proof.clone().map(Proof::new).transpose()?,
+            failed: false,
+        })
+    }
+
     fn open(&mut self, window: &Arc<Window>) -> Result<()> {
         let (gpu, surface) = if crate::overlays::rays::requested(self.host.session.state.game.world()) {
             Gpu::for_window_with_rays(window.clone())?
@@ -998,7 +1004,7 @@ impl<G: Game> Screen<G> {
     }
 
     /// The ticks that are due.
-    fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
+    pub(crate) fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
         let host = &mut self.host;
         let waits = host.session.settings.pauses && !host.session.controls.focused();
         // What spoken lines keep time with.

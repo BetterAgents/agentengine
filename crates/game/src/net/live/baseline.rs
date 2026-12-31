@@ -55,13 +55,14 @@ pub(super) fn encode(
     Ok(out)
 }
 
-/// Keep this session private until all fields, references and owner data have been applied.
+/// Keep this session private until all fields, references and owner data have been applied. The text tells the player of
+/// the code that runs at the host.
 pub(super) fn open<G: Multiplayer>(
     mut bytes: &[u8],
     plan: &Plan<G>,
     own: &identity::Own,
     scene: Option<&str>,
-) -> Result<(u32, Client<G>, Session<G>)> {
+) -> Result<(u32, Client<G>, Session<G>, Option<String>)> {
     let id = PeerId::read(&mut bytes)?;
     let serial = u32::read(&mut bytes)?;
     let seed = u64::read(&mut bytes)?;
@@ -128,10 +129,14 @@ pub(super) fn open<G: Multiplayer>(
     if let Some(packet) = motor {
         client.receive(&mut session, plan, packet)?;
     }
-    if client.confirmed != Some(tick) || client.obsolete != 0 {
+    if client.confirmed != Some(tick) || client.obsolete != 0 || !client.early.is_empty() {
         return Err(malformed());
     }
     client.finish(&mut session, plan, tick, 0)?;
     identity::tell(&mut session, outside);
-    Ok((serial, client, session))
+    let note = same_mods::for_guest(&mods);
+    if let Some(note) = &note {
+        session.note(note);
+    }
+    Ok((serial, client, session, note))
 }

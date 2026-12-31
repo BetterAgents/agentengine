@@ -2,7 +2,7 @@
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
 #[cfg(not(feature = "packaged"))]
 use super::code::Seen;
-use super::code::{Broken, ENTITY, FOR_AUTHORS, Fits, Grown, Keeps, Live, REFUSED, Wrong};
+use super::code::{Broken, ENTITY, FOR_AUTHORS, Fits, Grown, Keeps, Live, REFUSED, Wrong, lasted};
 use super::paid::PART;
 use super::reads::{Place, at, gather};
 use super::rights::{BODIES, Rights, Site, digest, world_at};
@@ -347,7 +347,7 @@ impl Live for Runner {
                     }
                 }
             }
-            self.net.took[usize::from(who)][0] += began.elapsed();
+            self.net.took[usize::from(who)][0] += lasted(began);
         }
         acts
     }
@@ -473,7 +473,7 @@ impl Live for Runner {
                     }
                 }
             }
-            self.net.took[usize::from(who)][0] += began.elapsed();
+            self.net.took[usize::from(who)][0] += lasted(began);
         }
         value
     }
@@ -496,7 +496,7 @@ impl Live for Runner {
             if ran && one.keep() {
                 all.push((who, one.kept.clone()));
             }
-            self.net.took[usize::from(who)][0] += began.elapsed();
+            self.net.took[usize::from(who)][0] += lasted(began);
         }
         all
     }

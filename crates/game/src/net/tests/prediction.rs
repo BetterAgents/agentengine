@@ -1,4 +1,5 @@
 use super::*;
+use agentengine_net::predict::INTERVAL;
 #[derive(Clone, Default, Reflect, Component)]
 struct Pawn;
 message! {
@@ -899,4 +900,129 @@ fn a_root_that_gets_two_markers_in_a_running_room_is_left_out_until_it_has_one()
     both[0].1 = room.id(stone).unwrap();
     assert_eq!(known(&room, 2, both)?, [Some(1.); 2]);
     room.check()
+}
+
+/// Motors and places go every few ticks. If a root comes or goes in each of these ticks, they arrive before the stream has
+/// told the guest of it. If it is only a tick late, the views between them are in time, and nothing shows what is missing.
+#[test]
+fn motor_and_places_follow_a_stream_that_is_late_while_roots_come_and_go() -> Result {
+    // A tick later, and later than the next root.
+    for delay_ms in [10, 80] {
+        let mut room = NetPlay::<Track>::new(7, 2)?;
+        let world = &mut room.player(HOST)?.game_mut().world;
+        let stone = world.spawn("stone");
+        world.with(stone, Pawn).with(stone, Transform::default());
+        room.step(6)?.late_stream(2, delay_ms)?.hold(2, "right")?;
+        let id = room.id(stone).unwrap();
+        let most = INTERVAL + Conditions { delay_ms, ..Conditions::default() }.ticks();
+        let mut other = None;
+        for _ in 0..300 {
+            let tick = room.tick().next();
+            let world = &mut room.player(HOST)?.game_mut().world;
+            world.get_mut::<Transform>(stone).unwrap().position.x = tick.0 as f32;
+            if tick.0.is_multiple_of(INTERVAL) {
+                other = match other.take() {
+                    Some(old) => {
+                        world.despawn(old);
+                        None
+                    }
+                    None => {
+                        let new = world.spawn_unnamed();
+                        world.with(new, Pawn).with(new, Transform::default());
+                        Some(new)
+                    }
+                };
+            }
+            room.step(1)?;
+            if tick.0 < 6 + 2 * most {
+                continue;
+            }
+            let checked = room.stats(2)?.prediction.confirmed.unwrap();
+            assert!(tick.0 - checked.0 < most, "{delay_ms} ms: at tick {} the motor is of tick {}", tick.0, checked.0);
+            assert_eq!(motor(&room, 2).x, motor(&room, HOST).x, "{delay_ms} ms: at tick {}", tick.0);
+            let sampled = room.sampled(2, id).unwrap();
+            assert!(tick.0 - sampled.0 < most, "{delay_ms} ms: at tick {} a place is of {}", tick.0, sampled.0);
+            let place = room.peer(2)?.game().world.get::<Transform>(room.entity(2, id).unwrap()).unwrap().position;
+            assert_eq!(place.x, sampled.0 as f32, "{delay_ms} ms: at tick {}", tick.0);
+        }
+        assert_eq!(motor(&room, HOST).x, 300);
+    }
+    Ok(())
+}
+
+/// Motors and places of revisions that never come, and some that make no sense for the one that comes next.
+#[test]
+fn a_guest_keeps_little_of_what_has_no_revision_and_stays() -> Result {
+    use crate::net::motion::OWNER;
+    use crate::net::room::{Authority, Client, SAMPLE};
+
+    let (mut host, mut guest) = (Play::<Track>::new(7)?, Play::<Track>::new(7)?);
+    guest.game_mut().world = World::new();
+    let mut authority = Authority::new(&host.host.session)?;
+    authority.admit(2, Tick(1))?;
+    let mut client = Client::new(2);
+    let session = &mut guest.host.session;
+    let baseline = authority.outgoing(&host.host.session, 2, true)?;
+    for packet in baseline.reliable {
+        client.control(session, &authority.plan, &packet)?;
+    }
+    for packet in baseline.datagrams {
+        client.receive(session, &authority.plan, &packet)?;
+    }
+    for _ in 0..INTERVAL {
+        authority.step(&mut host.host)?;
+    }
+    let real = authority.outgoing(&host.host.session, 2, false)?.datagrams;
+    let of = |kind: u8| real.iter().find(|packet| packet[1] == kind).unwrap();
+    let forged = |kind: u8, tick: u64, revision: u64| {
+        let mut packet = of(kind).clone();
+        packet[2..10].copy_from_slice(&tick.to_le_bytes());
+        packet[10..18].copy_from_slice(&revision.to_le_bytes());
+        packet
+    };
+    let now = client.replica.revision;
+    for n in 0..1000 {
+        for kind in [OWNER, SAMPLE] {
+            client.receive(session, &authority.plan, &forged(kind, 1000 + n, now + 2 + n))?;
+            client.receive(session, &authority.plan, &forged(kind, 1000 + n, u64::MAX - n))?;
+        }
+        let bytes: usize = client.early.iter().map(|(.., packet)| packet.len()).sum();
+        assert!(client.early.len() <= 64 && bytes <= agentengine_net::stream::FRAME);
+    }
+    // The motor of a root that nobody has, places that end too soon, and an older motor with nothing in it.
+    let mut lost = forged(OWNER, 1003, now + 1);
+    // Behind the header come the revision, the grant and the number of the root.
+    lost[22..30].copy_from_slice(&999_u64.to_le_bytes());
+    let mut half = forged(SAMPLE, 1002, now + 1);
+    half.pop();
+    for packet in [&lost, &half, &forged(OWNER, 1001, now + 1)[..18].to_vec()] {
+        client.receive(session, &authority.plan, packet)?;
+    }
+    assert_eq!(client.early.iter().filter(|one| one.0 == now + 1).count(), 3);
+
+    // The next revision comes, and what was sent with it has come before.
+    let world = &mut host.game_mut().world;
+    let stone = world.spawn("stone");
+    world.with(stone, Pawn).with(stone, Transform::at(vec3(4., 0., 0.)));
+    for _ in 0..INTERVAL {
+        authority.step(&mut host.host)?;
+    }
+    let sent = authority.outgoing(&host.host.session, 2, false)?;
+    for packet in sent.datagrams.iter().filter(|packet| [OWNER, SAMPLE].contains(&packet[1])) {
+        client.receive(session, &authority.plan, packet)?;
+    }
+    for packet in &sent.reliable {
+        client.control(session, &authority.plan, packet)?;
+    }
+    assert_eq!(client.replica.revision, now + 1);
+    client.finish(session, &authority.plan, Tick(2 * INTERVAL), 0)?;
+    assert_eq!(client.motion.stats().confirmed, Some(Tick(2 * INTERVAL)));
+    // A view that is newer than all of the others shows that these never come.
+    assert!(!client.early.is_empty());
+    let view = sent.datagrams.iter().find(|packet| packet[1] == agentengine_net::SNAPSHOT).unwrap();
+    let mut late = view.clone();
+    late[2..10].copy_from_slice(&5000_u64.to_le_bytes());
+    client.receive(session, &authority.plan, &late)?;
+    assert!(client.early.is_empty());
+    Ok(())
 }

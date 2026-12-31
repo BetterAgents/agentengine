@@ -260,3 +260,18 @@ fn a_mod_that_went_off_for_its_time_is_the_same_in_a_recording() {
     play.check().unwrap();
     assert_eq!(play.hash(), hash);
 }
+
+/// `net/live/page/tests.rs` has the same for a game with a menu for rooms.
+#[test]
+fn a_slow_mod_goes_off_in_a_window() -> Result<()> {
+    let (_root, play) = with(WANTS, &counting());
+    let args = crate::args::Args { mute: true, ..Default::default() };
+    let mut screen = crate::run::Screen::new(play.host, &args)?;
+    for _ in 0..40 {
+        screen.host.session.state.mods_live().took(0, Duration::from_millis(100));
+        screen.advance(false, Duration::from_millis(20))?;
+    }
+    let log: String = screen.host.session.log(Tick(0)).iter().map(|(_, event)| event.to_string()).collect();
+    assert!(log.contains("in a tick for too long, so its code is off"), "{log}");
+    Ok(())
+}

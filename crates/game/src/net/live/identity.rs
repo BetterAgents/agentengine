@@ -89,25 +89,21 @@ pub(super) fn settings<G: Multiplayer>(_base: &Base) -> Settings {
     plain
 }
 
-/// Its mods with files in the order in which they apply. One with code alone does nothing in a room.
+/// Its mods with files, or with code that the player has allowed, in the order in which they apply.
 pub(super) fn mods(_base: &Base) -> Vec<Shared> {
     #[cfg(feature = "mods")]
-    let all = _base.layers.iter().flat_map(|layers| layers.of_files()).map(|id| Shared {
+    let all = _base.layers.iter().flat_map(|layers| layers.shared()).filter(|(_, files, code)| *files || *code);
+    #[cfg(feature = "mods")]
+    let all = all.map(|(id, files, code)| Shared {
         digest: blake3::Hash::from_hex(&id.digest).expect("a digest made here").into(),
         name: id.name.clone(),
         version: id.version.clone(),
+        files,
+        code,
     });
     #[cfg(not(feature = "mods"))]
     let all = std::iter::empty();
     all.collect()
-}
-
-/// What a player reads whose mods have code, because none of it runs in a room.
-pub(super) fn resting(_base: &Base) -> Option<Fault> {
-    #[cfg(feature = "mods")]
-    return _base.layers.as_ref()?.without_code();
-    #[cfg(not(feature = "mods"))]
-    None
 }
 
 /// Tell it once, in the log and to whoever plays.
@@ -131,17 +127,30 @@ pub(super) struct Own {
 impl Own {
     /// The base for a host with these mods, and a word if the own ones or their code stay outside.
     pub fn pick(&self, host: &[Shared]) -> Result<(&Base, Option<Fault>)> {
-        if host.is_empty() {
-            let outside = self.modded.is_some().then(|| {
-                Fault::new("warning: the host plays without mods, so those that are on here stay outside")
+        let runs = |name: &str| host.iter().any(|there| there.code && there.name == name);
+        if !host.iter().any(|one| one.files) {
+            let has_others = match &self.modded {
+                None => false,
+                Some(Err(_)) => true,
+                Some(Ok(base)) => mods(base).iter().any(|one| one.files || !runs(&one.name)),
+            };
+            let outside = has_others.then(|| {
+                let without = if host.is_empty() { "mods" } else { "files of mods" };
+                Fault::new(format!("warning: the host plays without {without}, so those that are on here stay outside"))
                     .fix("leave the room to play with them")
             });
             return Ok((&self.plain, outside));
         }
         let modded = self.modded.as_ref().map(Result::as_ref).transpose().map_err(Clone::clone)?;
-        same_mods::compare(host, &modded.map_or_else(Vec::new, mods), &self.folder)?;
-        let base = modded.unwrap_or(&self.plain);
-        Ok((base, resting(base)))
+        let own = modded.map_or_else(Vec::new, mods);
+        same_mods::compare(host, &own, &self.folder)?;
+        // Whoever has allowed the same code as the host sees what it does.
+        let rests: Vec<_> = own.iter().filter(|one| one.code && !runs(&one.name)).map(|one| &*one.name).collect();
+        let resting = (!rests.is_empty()).then(|| {
+            let cause = format!("warning: only the host runs code of mods, so that of `{}` rests", rests.join("`, `"));
+            Fault::new(cause).fix("leave the room to play with it")
+        });
+        Ok((modded.unwrap_or(&self.plain), resting))
     }
 }
 
@@ -253,7 +262,7 @@ fn source<'a>(
 
 /// Increase it when the engine sends something else than before. A build with another number is told that it has another
 /// protocol version.
-const ENGINE: u32 = 2;
+const ENGINE: u32 = 3;
 
 /// The number of the game and that of the engine.
 fn protocol(game: u32) -> u32 {
