@@ -47,6 +47,7 @@ jobs:
     outputs:
       code: ${{ steps.jobs.outputs.code }}
       threads: ${{ steps.jobs.outputs.threads }}
+      features: ${{ steps.jobs.outputs.features }}
       linux: ${{ steps.jobs.outputs.linux }}
       keep: ${{ steps.jobs.outputs.keep }}
     steps:
@@ -131,6 +132,21 @@ jobs:
           cache-on-failure: true
       - run: cargo test -p agentengine-physics --features threads
 
+  # The crate `game` with rooms over the network, voice and mods, which all other jobs build without.
+  features:
+    needs: changes
+    if: needs.changes.outputs.features == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      AGENTENGINE_GPU: software
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: ./.github/actions/prepare
+        with: { part: features, debs: "${{ env.DEBS }}" }
+      - run: tools/check-features.sh
+
   # With pictures from Mesa's lavapipe.
   linux:
     needs: changes
@@ -202,7 +218,7 @@ jobs:
   # The one check that a rule for `main` has to name. No Mac is in it: GitHub is often short of them.
   passed:
     if: always()
-    needs: [changes, format, lint, threads, linux]
+    needs: [changes, format, lint, threads, features, linux]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:
