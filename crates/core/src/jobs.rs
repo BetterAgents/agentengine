@@ -16,6 +16,11 @@ mod watch;
 pub use team::{Chooser, Team, alone, choosing, each_of_team, never_returns, together};
 pub use watch::{tell, watched, watching};
 
+/// How many threads share what this one gives to [`map`]: one within [`alone`]. No result may depend on it.
+pub fn threads() -> usize {
+    rayon::current_num_threads()
+}
+
 /// Run `work` for each item on the pool. Results come back in item order.
 pub fn map<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     // Also a panic on another thread is told to who watches this one.

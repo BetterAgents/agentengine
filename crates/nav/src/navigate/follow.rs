@@ -186,10 +186,10 @@ impl Member {
     }
 }
 
-/// A search looks at about so many places. It only decides how many run side by side.
+/// A search looks at about so many places. It only tells about how much there is to do.
 const USUAL: u32 = 100;
 /// At most so many run side by side, before it is known whether there is work left for all of them.
-const AHEAD: u32 = 32;
+const AHEAD: usize = 32;
 /// Fewer searches than these are done as soon by one thread.
 const FEW: usize = 8;
 
@@ -302,35 +302,48 @@ pub(super) fn plan(
     let all = Search::all(members, goals, &queue, ground);
     // A place takes about as long as one and a half units.
     let size = most.min(all.len() as u32 * USUAL) as usize * 3 / 2;
-    let mut search = |many| search(&all, members, ground, most, many, events);
+    let mut search = |threads| search(&all, members, ground, most, threads, events);
     match team {
-        Some(team) => team.together(|| search(true)),
-        None if all.len() < FEW => search(false),
-        None => jobs::together(size, || search(true)),
+        Some(team) => team.together(|| search(jobs::threads())),
+        None if all.len() < FEW => search(1),
+        None => jobs::together(size, || search(jobs::threads())),
     }
 }
 
-/// Search for one after the other in this order, or for `many` at the same time.
-fn search(all: &[Search], members: &mut [Member], ground: &dyn Ground, most: u32, many: bool, events: &mut Vec<Event>) {
-    let (mut work, mut left, mut any) = (0u32, all, false);
-    while !left.is_empty() {
-        let ahead = if many { (most.saturating_sub(work) / USUAL).clamp(1, AHEAD) as usize } else { 1 };
+/// Search for one after the other in this order. With several threads a few are searched for at the same time, about as
+/// many as there is work left for. What is too much is thrown away.
+fn search(
+    all: &[Search],
+    members: &mut [Member],
+    ground: &dyn Ground,
+    most: u32,
+    threads: usize,
+    events: &mut Vec<Event>,
+) {
+    let (mut work, mut done, mut left) = (0u32, 0u32, all);
+    // One search in each tick, or nobody would ever get anywhere.
+    while !left.is_empty() && (work < most || done == 0) {
+        let ahead = match threads {
+            1 => 1,
+            // Nobody knows yet how long one takes.
+            _ if done == 0 => threads,
+            _ => (u64::from(most - work) * u64::from(done) / u64::from(work.max(1))).clamp(1, AHEAD as u64) as usize,
+        };
         let (now, later) = left.split_at(ahead.min(left.len()));
         left = later;
         let run = |search: &Search| search.run(members, ground, most);
-        let found = if many { jobs::map(now, run) } else { now.iter().map(run).collect() };
+        let found = if threads > 1 { jobs::map(now, run) } else { now.iter().map(run).collect() };
         for (search, found) in now.iter().zip(found) {
-            // One search in each tick, or nobody would ever get anywhere.
-            if work >= most && any {
+            if work >= most && done > 0 {
                 return;
             }
             for (i, found) in search.members.iter().zip(found) {
                 work = work.saturating_add(found.work[0]);
-                if found.further && work >= most && any {
+                if found.further && work >= most && done > 0 {
                     continue; // It stays in the queue.
                 }
                 work = work.saturating_add(found.work[1]);
-                any = true;
+                done += 1;
                 members[*i].take(found.path, found.near, search.goal, ground, events);
             }
         }

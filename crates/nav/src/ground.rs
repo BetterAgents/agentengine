@@ -129,7 +129,7 @@ pub trait Ground: Sync {
     }
     /// Ways to one goal from many places, each with the radius of a walker. The same as many calls of
     /// [`find_path`](Self::find_path), or faster. Stops when `work` gets to `most`, so there can be fewer ways than
-    /// places, but at least one.
+    /// places, but at least one. Walkers use it for a group that [`shares`](Self::shares) a search.
     fn find_paths(
         &self,
         from: &[(Vec3, f32)],

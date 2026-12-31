@@ -328,8 +328,8 @@ fn a_crowd_walks_the_same_way_with_any_number_of_threads() {
             let near = [v(a, 0., b), v(a, 0., 38. - b), v(b, 0., a), v(38. - b, 0., a)];
             let mut walker = Walker::default();
             if i % 9 == 0 {
-                // In a pillar, so these search twice: for the way there and to the nearest place.
-                walker = walker.with_goal(v(12.5, 1., 12.5));
+                // Beside the floor, so these search twice: for the way there and for the nearest place.
+                walker = walker.with_goal(v(-9., 0., 20.));
                 walker.approach = true;
             } else if i % 10 != 0 {
                 walker = walker.with_goal(near[[1, 0, 3, 2][i % 4]]);
@@ -343,7 +343,9 @@ fn a_crowd_walks_the_same_way_with_any_number_of_threads() {
         (state_hash(&world), events)
     };
     let one = walk(None);
-    assert!(one.1.iter().any(|event| event.happened == Happened::Arrived), "{:?}", one.1);
+    for happened in [Happened::Arrived, Happened::Stuck(Stuck::NoPath(NoPath::NoGoal))] {
+        assert!(one.1.iter().any(|event| event.happened == happened), "{:?}", one.1);
+    }
     for threads in [1, 2, 3, 5, 8] {
         let team = Team::new(threads);
         assert!(team.threads() == threads && walk(Some(&team)) == one, "{threads} threads walk another way");
