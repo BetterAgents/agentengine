@@ -40,6 +40,9 @@ impl Game for Couch {
             send.extend(own.pressed("jump").then_some(Command::Jump { who }));
         }
     }
+    fn playtest(&self, bot: &mut Bot) {
+        bot.won(self.here == [true, true]);
+    }
     fn step(&mut self, step: &mut Step<Command>) {
         for command in step.commands {
             match command {
@@ -94,6 +97,15 @@ fn a_script_plays_for_two_and_a_newcomer_starts_nothing() {
 
 #[test]
 fn a_trace_says_which_player_it_was() {
+    let mut play = Play::<Couch>::new(1).unwrap();
+    play.step(2);
+    let trace = play
+        .trace(|play| {
+            play.press("player 1 jump").step(10);
+        })
+        .unwrap();
+    let text = trace.to_string();
+    assert!(text.contains("tick 3: here/0 false -> true") && text.contains("still so"), "it brings them in: {text}");
     let mut play = Play::<Couch>::new(1).unwrap();
     play.set("lobby", false).unwrap();
     play.press("player 1 jump").step(1).press("player 2 jump").step(5);
@@ -153,4 +165,15 @@ fn bots_find_both_players() {
     let all = ["player 1 jump", "player 1 right", "player 2 jump", "player 2 right"];
     assert_eq!(names.into_iter().collect::<Vec<_>>(), all);
     assert_eq!(controls.players(), [1, 2]);
+
+    let mut play = play;
+    let mut ask = json!({"ticks": 600});
+    let told = loop {
+        let told = play.host.other("bot", &ask).unwrap().unwrap();
+        if told["unfinished"] != true {
+            break told;
+        }
+        ask = json!({});
+    };
+    assert_eq!((&told["end"], play.game().here[1]), (&json!("won"), true), "{told}");
 }

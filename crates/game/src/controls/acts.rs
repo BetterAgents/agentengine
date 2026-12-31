@@ -207,16 +207,23 @@ impl Controls {
         }
     }
 
-    /// Whether an action or an axis, or a key by which the game asks, has this in it.
-    fn has_act(&self, name: &str, act: &Act) -> bool {
-        let (who, name) = self.whose(name);
-        let pad = match act {
+    /// The gamepad that has done it, or the keyboard with its mouse.
+    pub(super) fn pad_of_act(&self, act: &Act) -> Option<u8> {
+        match act {
             Act::Key(source) | Act::Up(source) | Act::Again(source) => source.pad(),
             Act::Name(own) | Act::NameUp(own) | Act::Axis(own) => self.pad_of(own),
             Act::Stick(pad, _) => Some(*pad),
             Act::Mouse | Act::Wheel | Act::Text => None,
-        };
-        if !self.is_by(who, pad) {
+        }
+    }
+    /// Take the place away that somebody only got by this. `before` are the hands of the tick before it.
+    pub(crate) fn undo_place(&self, act: &Act, before: &Self) {
+        before.entered_by(act).into_iter().for_each(|hand| self.gets_up(hand));
+    }
+    /// Whether an action or an axis, or a key by which the game asks, has this in it.
+    pub(super) fn has_act(&self, name: &str, act: &Act) -> bool {
+        let (who, name) = self.whose(name);
+        if !self.is_by(who, self.pad_of_act(act)) {
             return false;
         }
         let keys = |source: &Source| match self.parsed.actions.get(name) {

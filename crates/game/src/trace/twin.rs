@@ -209,6 +209,9 @@ impl Found {
             Some(act) if i == self.last + 1 => controls.undo_end(act),
             _ => {}
         }
+        if let Some(act) = &self.act {
+            controls.undo_place(act, before);
+        }
         if self.typed.contains(&i) {
             controls.undo(&Act::Text, before);
         }

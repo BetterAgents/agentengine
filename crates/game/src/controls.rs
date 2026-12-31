@@ -1101,6 +1101,10 @@ impl Controls {
                 return Fault::new(format!("the game asks for {name}, and nobody can have a place"))
                     .fix("call `input.join(\"jump\", 2)` before it: whoever presses that action gets the next place");
             }
+            (who @ 1.., plain) => {
+                return Fault::new(format!("the game asks for `{name}`, which is only a name for scripts"))
+                    .fix(format!("ask `input.player({who})` for `{plain}`"));
+            }
             _ if name == "player 0" => {
                 return Fault::new("there is no player 0").fix("players count from 1: `for who in 1..=2`");
             }

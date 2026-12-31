@@ -5,7 +5,8 @@
 
 `input.join("jump", 2)` gives whoever presses that action a place: the first one is player 1, the next one player 2. A
 gamepad is one person, and the keyboard with the mouse is one too. `input.player(2)` then has the same methods as
-`input`, and the same names, for what this person does. All share one set of bindings.
+`input`, and the same names, for what this person does. All share one set of bindings. Until somebody has a place, player
+1 is everybody, so one person alone just plays.
 
 ```toml
 [entities.player-2]
@@ -58,14 +59,15 @@ Command::Second { here, walk, jump } => {
 }
 // In `ui`:
 if !self.second {
-    ui.anchor(Anchor::TopRight).id("join").panel(|ui| ui.label("Player 2: press jump"));
+    ui.anchor(Anchor::TopRight).id("join").panel(|ui| ui.label("Press jump to join: first red, then blue"));
 }
 ```
 
-A place belongs to a person. When a battery dies, `here()` is false and what was held comes up. The same gamepad has its
-place again as soon as it is back, and nobody moves up meanwhile. If somebody takes another gamepad, their press of
-`jump` gives them the place that is empty. `input.leave(2)` frees it. `input.pressed("menu")` is still a press of anybody,
-and anybody can use a menu.
+A place belongs to a person, and is in no saved game. When a battery dies, `here()` is false and what was held comes up.
+The same gamepad has its place again as soon as it is back, and nobody moves up meanwhile. Only two of the same model
+that go away together can come back exchanged. If somebody takes another gamepad, their press of `jump` gives them the
+place that is empty. `input.leave(2)` frees it. `input.pressed("menu")` is still a press of anybody, and anybody can use
+a menu.
 
 In a script `player 2` stands before a name, for a player without a gamepad, and `release 'player 2'` is the battery that
 dies. For hints `ui.grip().player(2)` knows the buttons, as does `player: Some(2)` of the piece `ui/prompts`. Two people
@@ -73,5 +75,5 @@ at one keyboard are in `agentengine recipes two-players`, and `agentengine recip
 picture.
 
 ```sh
-agentengine run "press 'player 1 jump'; step 30; expect second == false; press 'player 2 jump'; expect second == true; step 60; axis 'player 1 right' -1; axis 'player 2 right' 1; step 20; expect world/player/transform2/position/x < 3; expect world/player-2/transform2/position/x > 6; controls; release 'player 2'; step 2; expect second == false; hold 'player 2'; step 2; expect second == true; shot"
+agentengine run "hold d; step 5; release d; expect world/player/transform2/position/x > 3; press space; step 30; expect second == false; press 'player 2 jump'; expect second == true; step 60; axis 'player 1 right' -1; axis 'player 2 right' 1; step 20; expect world/player/transform2/position/x < 3; expect world/player-2/transform2/position/x > 6; controls; release 'player 2'; step 2; expect second == false; hold 'player 2'; step 2; expect second == true; shot"
 ```

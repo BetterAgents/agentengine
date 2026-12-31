@@ -3,6 +3,8 @@
 //! A place belongs to a person, so it stays theirs while the battery of their gamepad is changed. Keyboard and mouse
 //! are the hands of one person, and each gamepad is those of another. A script has no hands, and says whose it speaks
 //! for: `press 'player 2 jump'`.
+#[cfg(not(feature = "packaged"))]
+use super::acts::Act;
 use super::{Controls, Device, Range, Source};
 use crate::grip::Gamepad;
 use agentengine_core::{Fault, Result, Vec2};
@@ -103,7 +105,11 @@ impl Controls {
     ///
     /// Two gamepads are two people, and so are a gamepad and the keyboard with its mouse. A gamepad that goes away keeps
     /// its place, and has it again when it comes back: [`here`](Self::here) tells. If it stays away, whoever comes in
-    /// next goes on in its place. While somebody can come in, the press of a newcomer is for this and not for a menu.
+    /// next goes on in its place, because that is mostly the same person with a cable or another gamepad. While somebody
+    /// can come in, the press of a newcomer is for this and not for a menu.
+    ///
+    /// Places are in no state. After a new build or in a saved game of yesterday all of them are empty, so ask for a press
+    /// not only in a lobby, but wherever somebody plays who is not [`here`](Self::here).
     pub fn join(&self, action: &str, places: usize) {
         let count = places.min(usize::from(NAMED) - 1);
         let mut new: Vec<Hand> = Vec::new();
@@ -130,8 +136,13 @@ impl Controls {
         let next = (1..=count).find(|who| !all.hands.contains_key(who));
         drop(all);
         if let Some(who) = next {
-            self.hear(|heard| heard.actions.extend([format!("player {who} {action}")]));
+            self.hear(|heard| heard.actions.extend([self.entry(who, action)]));
         }
+    }
+    /// What a script presses so that this player comes in. A key is only on the keyboard.
+    fn entry(&self, who: usize, action: &str) -> String {
+        let is_key = !self.parsed.actions.contains_key(action) && !action.starts_with("pad ");
+        if is_key { action.to_owned() } else { format!("player {who} {action}") }
     }
 
     /// The place that this hand gets: that of somebody whose gamepad has gone, or else the first that nobody has.
@@ -153,27 +164,33 @@ impl Controls {
     }
 
     /// What one person does, by the number of their place from 1 on: the same methods, and the same names of actions.
-    /// While nobody has the place, nothing is pressed. All have the same [`Bindings`](crate::Bindings), so `jump` is on
-    /// the same button of each gamepad. Without this, `input.pressed("jump")` is a press of anybody.
+    /// As long as nobody has a place, player 1 is everybody, so one person alone can play at once. Every other place that is
+    /// empty presses nothing. All have the same [`Bindings`](crate::Bindings), so `jump` is on the same button of each
+    /// gamepad. Without this, `input.pressed("jump")` is a press of anybody.
     pub fn player(&self, number: usize) -> Self {
-        let hand = {
+        let (hand, alone) = {
             let all = self.places.get();
             if !all.used || number == 0 {
                 self.asks.get().unknown.insert(format!("player {number}"));
             }
-            all.hands.get(&number).copied()
+            (all.hands.get(&number).copied(), number == 1 && all.hands.is_empty())
         };
         let script = named(number);
-        let has = |source: &Source| source.pad() == Some(script) || hand == Some(Hand::of(*source));
+        let is_own = |own: Hand| match own {
+            Hand::Pad(pad) if pad > NAMED => pad == script,
+            own => alone || hand == Some(own),
+        };
+        let has = |source: &Source| is_own(Hand::of(*source));
         // An action without a player is one of the keyboard.
         let own = |name: &str| match self.whose(name) {
-            (0, plain) => (hand == Some(hand_of(plain))).then(|| plain.to_owned()),
+            (0, plain) => is_own(hand_of(plain)).then(|| plain.to_owned()),
             (who, plain) => (who == number).then(|| plain.to_owned()),
         };
         let names = |all: &BTreeSet<String>| all.iter().filter_map(|name| own(name)).collect();
         let mut one = Self {
             who: number,
-            hand,
+            // Whoever is alone has the mouse too.
+            hand: hand.or(alone.then_some(Hand::Keyboard)),
             asks: self.asks.share(),
             places: self.places.share(),
             down: self.down.iter().copied().filter(has).collect(),
@@ -186,13 +203,13 @@ impl Controls {
             last: self.last.filter(has),
             ..self.clone()
         };
-        one.pads.retain(|pad, _| *pad == script || hand == Some(Hand::Pad(*pad)));
+        one.pads.retain(|pad, _| is_own(Hand::Pad(*pad)));
         match hand {
             Some(Hand::Pad(pad)) => (one.device, one.pad) = (Device::Pad, pad),
             Some(Hand::Keyboard) => one.device = Device::Keyboard,
             None => {}
         }
-        if hand != Some(Hand::Keyboard) {
+        if !one.has_mouse() {
             (one.motion, one.turned, one.wheel) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
             one.text.clear();
         }
@@ -352,12 +369,18 @@ impl Controls {
         *self.places.get() = Places::default();
         self.pads.values_mut().for_each(|pad| pad.away = false);
     }
-    /// The only person here plays the game for several people as the first one.
+    /// The hand that got a place by this, if these are the hands of the tick before.
     #[cfg(not(feature = "packaged"))]
-    pub(crate) fn sit_alone(&mut self, game: &Self) {
-        let used = game.places.get().used;
-        let hands = used.then_some((1, Hand::Keyboard)).into_iter().collect();
-        *self.places.get() = Places { hands, used, ..Places::default() };
+    pub(super) fn entered_by(&self, act: &Act) -> Option<Hand> {
+        let all = self.places.get().clone();
+        let (action, count) = all.open.as_ref()?;
+        let hand = self.pad_of_act(act).map_or(Hand::Keyboard, Hand::Pad);
+        let is_it = matches!(act, Act::Key(_) | Act::Name(_)) && self.has_act(action, act);
+        (is_it && all.of(hand).is_none() && self.free(&all, hand, *count).is_some()).then_some(hand)
+    }
+    #[cfg(not(feature = "packaged"))]
+    pub(super) fn gets_up(&self, hand: Hand) {
+        self.places.get().hands.retain(|_, own| *own != hand);
     }
 
     /// What each player holds, for hints.
@@ -389,7 +412,7 @@ impl Controls {
         if let Some((action, count)) = &places.open
             && let Some(who) = (1..=*count).find(|who| !places.hands.contains_key(who))
         {
-            all["join"] = format!("player {who} {action}").into();
+            all["join"] = self.entry(who, action).into();
         }
     }
 }
@@ -479,6 +502,34 @@ mod tests {
     }
 
     #[test]
+    fn whoever_is_alone_plays_at_once() {
+        let mut c = table();
+        let walk = |value| Input::PadAxis { pad: 3, axis: 0, value };
+        c.push("player 2 walk", Some(1.)).unwrap();
+        assert_eq!(tick(&mut c, &[walk(-1.)]), [(false, -1.), (false, 1.)], "with whatever they have in the hands");
+        assert!(!c.player(1).here());
+        assert_eq!(tick(&mut c, &[space(true)]), [(true, 0.), (false, 1.)], "until somebody comes in");
+        assert_eq!(c.players(), [1]);
+    }
+
+    #[test]
+    fn an_empty_place_is_that_of_the_one_who_is_away() {
+        let mut c = table();
+        let mut enter = |events: &[Input]| {
+            events.iter().for_each(|event| c.input(event));
+            c.join("jump", 4);
+            c.end_tick();
+            [1, 2, 3, 4].map(|who| c.player(who).here())
+        };
+        enter(&[south(1, true)]);
+        enter(&[south(2, true)]);
+        assert_eq!(enter(&[gone(1, true)]), [false, true, false, false]);
+        // With its cable it can be another model for the driver.
+        assert_eq!(enter(&[south(3, true)]), [true, true, false, false]);
+        assert_eq!(enter(&[gone(1, false), south(1, false), south(1, true)]), [true, true, true, false]);
+    }
+
+    #[test]
     fn a_script_speaks_for_a_player() {
         let mut c = table();
         c.hold("player 2 jump", Some(1)).unwrap();
@@ -510,6 +561,7 @@ mod tests {
     #[test]
     fn names_and_mistakes_say_who_is_meant() {
         let mut c = table();
+        assert!(c.unknown("player 2 jump").fix.contains("`input.player(2)`"));
         [space(true), south(7, true)].iter().for_each(|event| c.input(event));
         c.join("jump", 2);
         assert_eq!(c.fingers().into_keys().collect::<Vec<_>>(), ["player 2 pad south", "space"]);
@@ -570,7 +622,12 @@ mod tests {
         let heard = c.asks.get().heard.take().unwrap();
         assert_eq!(heard.actions.into_iter().collect::<Vec<_>>(), ["player 1 jump"]);
         assert_eq!(heard.axes.into_iter().collect::<Vec<_>>(), ["player 1 walk", "player 2 walk"]);
-        assert!(!heard.pointer, "nobody has the mouse");
+        assert!(heard.pointer, "whoever is alone has the mouse");
+        let c = Controls::new(Bindings::default()).unwrap();
+        c.asks.get().heard = Some(Default::default());
+        c.join("space", 2);
+        let heard = c.asks.get().heard.take().unwrap();
+        assert_eq!(heard.actions.into_iter().collect::<Vec<_>>(), ["space"], "a script can press this one");
     }
 
     #[test]
