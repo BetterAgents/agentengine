@@ -2,6 +2,8 @@
 //! to be quiet.
 use super::{Critique, Part, Topic};
 use crate::prelude::*;
+use agentengine_reflect::{FieldShape, Shape, Shapes, TypeKind};
+use agentengine_world::Types;
 
 /// A yard with a person, somebody to strike, things to take and menus. `how` says what is wrong with it.
 #[derive(Clone, Reflect)]
@@ -639,4 +641,62 @@ fn menus_and_keys_are_tried() {
     // What turns a camera is not to blame for one that is missing.
     let critique = judge("no camera", &[Part::Hands]);
     assert!(!critique.flaws.iter().any(|one| one.about == Topic::Keys), "{critique}");
+}
+
+/// A field below a component, as a scene writes it: `mesh.model.file`.
+fn is_there(shape: &Shape, shapes: &Shapes, path: &[&str]) -> bool {
+    let [first, rest @ ..] = path else { return true };
+    let in_one = |fields: &[FieldShape], path: &[&str]| {
+        let field = path.first().and_then(|name| fields.iter().find(|field| field.name == *name));
+        path.is_empty() || field.is_some_and(|field| is_there(&field.shape, shapes, &path[1..]))
+    };
+    match shape {
+        Shape::Named(name) => match &shapes.get(name).unwrap().kind {
+            TypeKind::Struct { fields, .. } => in_one(fields, path),
+            TypeKind::Enum { variants } => variants.iter().any(|variant| {
+                let own = variant.name == *first;
+                own && (in_one(&variant.fields, rest)
+                    || variant.bare && is_there(&variant.fields[0].shape, shapes, rest))
+            }),
+        },
+        Shape::Optional(inner) => is_there(inner, shapes, path),
+        Shape::Either(all) => all.iter().any(|one| is_there(one, shapes, path)),
+        Shape::Any => true,
+        _ => false,
+    }
+}
+
+/// It once said `music.file`, which no scene knows.
+#[test]
+fn every_field_that_the_critic_names_is_there() {
+    let mut types = Types::new();
+    crate::look::types(&mut types);
+    let mut found = Vec::new();
+    let folder = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/critic")).unwrap();
+    let files = folder.map(|file| file.unwrap().path()).filter(|file| file.is_file() && !file.ends_with("tests.rs"));
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        let code: Vec<&str> = text.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
+        let code = code.join(" ");
+        let parts: Vec<&str> = code.split('`').collect();
+        for (before, part) in parts.iter().zip(&parts[1..]) {
+            let path = part.split(" = ").next().unwrap();
+            let plain = path.contains('.')
+                && path.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._".contains(c));
+            let names: Vec<&str> = path.split('.').collect();
+            let mut shapes = Shapes::default();
+            // `animator.play` is a function.
+            if plain
+                && !before.ends_with("call ")
+                && let Some(shape) = types.shape(names[0], &mut shapes)
+            {
+                assert!(is_there(&shape, &shapes, &names[1..]), "{}: there is no `{path}`", file.display());
+                found.push(path.to_owned());
+            }
+        }
+    }
+    assert!(
+        ["music.name", "sky.ambient", "mesh.model.file"].iter().all(|path| found.iter().any(|one| one == path)),
+        "{found:?}"
+    );
 }
