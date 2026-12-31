@@ -4,7 +4,7 @@ mod follow;
 
 use crate::walker::{from_map, on_map};
 use crate::{Goal, Ground, NoPath, Obstacle, Stuck, Walker, WalkerState};
-use agentengine_core::{Fault, Quat, Vec3, math::real};
+use agentengine_core::{Fault, Quat, Vec3, jobs::Team, math::real};
 use agentengine_world::{Entity, Transform, Transform2, World};
 use crowd::Body;
 use follow::Member;
@@ -72,6 +72,17 @@ pub fn navigate(world: &mut World, ground: &dyn Ground, seconds: f64) -> Vec<Eve
 
 /// The same with more to choose.
 pub fn navigate_with(world: &mut World, ground: &dyn Ground, seconds: f64, options: &Options) -> Vec<Event> {
+    navigate_on(world, ground, seconds, options, None)
+}
+
+/// With the threads that a test has chosen, or with those of the program.
+fn navigate_on(
+    world: &mut World,
+    ground: &dyn Ground,
+    seconds: f64,
+    options: &Options,
+    team: Option<&Team>,
+) -> Vec<Event> {
     if !(seconds > 0. && seconds.is_finite()) {
         return Vec::new();
     }
@@ -83,7 +94,7 @@ pub fn navigate_with(world: &mut World, ground: &dyn Ground, seconds: f64, optio
     for member in &members {
         bodies[member.body].join(member);
     }
-    crowd::walk(&mut members, &mut bodies, ground, seconds);
+    crowd::walk(&mut members, &mut bodies, ground, seconds, team);
     give_back(world, members, ground.is_flat(), seconds);
     events
 }
@@ -290,4 +301,43 @@ pub fn explain(world: &World, ground: &dyn Ground) -> Vec<Fault> {
         }
     }
     faults
+}
+
+/// Four groups that all have to get through each other between pillars, and some who stand there.
+#[test]
+fn a_crowd_walks_the_same_way_with_any_number_of_threads() {
+    use crate::{NavMesh, NavSettings, Piece};
+    use agentengine_core::Aabb;
+    use agentengine_reflect::state_hash;
+
+    let v = Vec3::new;
+    let block = |x, y, z, wide, high| Piece::block(Aabb::new(v(x, y, z), v(wide, high, wide)));
+    let pillar = |i: usize| {
+        let (x, z) = (12. + 7. * (i % 3) as f32, 12. + 7. * (i / 3) as f32);
+        (format!("pillar {i}"), block(x, 0., z, 1., 3.))
+    };
+    let floor = ("floor".to_owned(), block(0., -1., 0., 40., 1.));
+    let mesh = NavMesh::build(NavSettings::default(), [floor].into_iter().chain((0..9).map(pillar))).unwrap();
+    let walk = |team: Option<&Team>| {
+        let mut world = World::new();
+        for i in 0..320 {
+            let (a, b) = (2. + (i / 4 % 16) as f32 * 2.3, 2. + (i / 64) as f32 * 1.2);
+            let near = [v(a, 0., b), v(a, 0., 38. - b), v(b, 0., a), v(38. - b, 0., a)];
+            let mut walker = Walker::default();
+            if i % 10 != 0 {
+                walker = walker.with_goal(near[[1, 0, 3, 2][i % 4]]);
+            }
+            let one = world.spawn_unnamed();
+            world.with(one, Transform::at(near[i % 4])).with(one, walker);
+        }
+        let options = Options { work: 100_000, ..Options::default() };
+        let events: Vec<_> = (0..300).flat_map(|_| navigate_on(&mut world, &mesh, 1. / 30., &options, team)).collect();
+        (state_hash(&world), events)
+    };
+    let one = walk(None);
+    assert!(one.1.iter().any(|event| event.happened == Happened::Arrived), "{:?}", one.1);
+    for threads in [1, 2, 3, 5, 8] {
+        let team = Team::new(threads);
+        assert!(team.threads() == threads && walk(Some(&team)) == one, "{threads} threads walk another way");
+    }
 }

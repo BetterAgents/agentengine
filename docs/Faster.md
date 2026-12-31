@@ -94,8 +94,8 @@ clear win, because nobody has to be woken up. What the counts are good for is th
 | Instructions of all threads, a tick; all times | 10 % and much more: only a hint |
 
 - The column `noise` tells how far five starts of one program are apart. What is not clearly more says nothing.
-- The main thread does all steps of the physics alone, as in every game without a window. In a window several threads
-  share the large ones while that saves time. How often those look for work and wait for each other is another number
+- The main thread does all steps of the physics and of crowds alone, as in every game without a window. In a window
+  several threads share the large ones while that saves time. How often those look for work and wait for each other is another number
   each time, so they are not counted.
 - Work that goes from the main thread to others makes its count smaller, and nothing has become cheaper. So look at the
   line of all threads too. `--grow` shows both, and says so where it happens.
@@ -113,7 +113,7 @@ clear win, because nobody has to be woken up. What the counts are good for is th
 
 ## What `--hot` can see
 
-- The main thread. In a window also those that share the large steps of the physics, while they have a part of one, and
+- The main thread. In a window also those that share the large steps of the physics and of crowds, while they have a part of one, and
   as often as the window lets them: on a full computer it goes back to one thread. A line tells how
   much of all shares is theirs. While they work the main thread waits. They run also when they wait for each other, and
   that is told as its own function, such as `StageSync::sync`. No other threads.
