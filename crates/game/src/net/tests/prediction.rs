@@ -180,6 +180,11 @@ fn over_a_link(rate: usize, tells: bool, changes: usize) -> Result<(Vec<Vec<u8>>
     let mut queue = std::collections::VecDeque::<Vec<u8>>::new();
     let (mut sent, mut heard, mut room) = (Vec::new(), Heard::new(), 0);
     for now in 1..=300 {
+        // What stands goes seldom, so all of them move.
+        let world = &mut host.game_mut().world;
+        for pawn in world.all::<Pawn>().map(|(pawn, _)| pawn).collect::<Vec<_>>() {
+            world.get_mut::<Transform>(pawn).unwrap().position.z = now as f32;
+        }
         authority.step(&mut host.host)?;
         let waiting: usize = if tells { queue.iter().map(Vec::len).sum() } else { 0 };
         let line = crate::net::room::Line::new(waiting, (changes, 1));
@@ -262,6 +267,18 @@ fn samples_leave_space_on_a_thin_link_for_the_changes_that_wait() -> Result {
         assert!((2..=201).all(|id| heard[&(3, id)].len() > 3), "{rate}");
     }
     Ok(())
+}
+
+/// The guest has gone on alone, and nothing on the host has moved. Only a sample can bring it back.
+#[test]
+fn without_prediction_the_own_figure_is_at_once_where_the_host_has_it() -> Result {
+    let mut room = NetPlay::<Track>::new(7, 2)?;
+    let (clean, lost) = (Conditions::default(), Conditions { loss: 1., ..Default::default() });
+    room.step(300)?.link(2, lost, clean)?.hold(2, "right")?.step(2)?;
+    assert_ne!(x(&room, 2), x(&room, 1));
+    room.predict(2, false)?.step(3)?;
+    assert_eq!(x(&room, 2), x(&room, 1));
+    room.check()
 }
 
 #[test]

@@ -7,6 +7,7 @@ use super::{Multiplayer, PLAYERS, PeerId, Wire};
 use crate::library::Library;
 use crate::session::Session;
 use agentengine_core::{Aabb, Fault, Result, Tick, Vec3};
+use agentengine_net::predict::INTERVAL;
 use agentengine_net::stream::{FRAME, get, malformed, put};
 use agentengine_world::{Entity, World};
 use std::cell::OnceCell;
@@ -26,6 +27,9 @@ const CHOICE: u64 = 15;
 const MINUTE: u64 = 3600;
 /// Samples until each root had its turn, no matter how many of them move. That is 1.8 seconds.
 const TURNS: usize = 36;
+/// How often the last place of what has stopped goes before it only has its turn. The first three go one sample after
+/// the other, because with two lost in a row a guest would show the thing too far. From then on the wait doubles.
+const REPEATS: u8 = 7;
 const REMOVE: u8 = 0;
 const CREATE: u8 = 1;
 const UPDATE: u8 = 2;
@@ -237,13 +241,28 @@ struct Sent {
     entity: Entity,
     owner: PeerId,
     values: BTreeMap<u8, Vec<u8>>,
+    /// When its last place went, in a sample or with a reliable change.
     sampled: Tick,
     /// The sampled fields that this guest got last. When they differ, the root has moved for this guest.
     last: Arc<[u8]>,
-    /// How often the last place still goes again soon, because a packet can be lost.
-    again: u8,
+    /// How often the last place has gone again, because a packet can be lost.
+    repeats: u8,
     /// The guest may not see it any more, but does not know that yet. It comes back only as a new one.
     leaves: bool,
+}
+
+impl Sent {
+    /// Whether what stands goes again in this sample. After it has stopped that is soon and then more and more seldom, so
+    /// a guest that has heard nothing for a while is right again after about as long, and after [`TURNS`] at the latest.
+    /// These turns are spread over the numbers, or all that has come together would go together each time.
+    fn is_due(&self, id: NetId, tick: Tick) -> bool {
+        let (turns, waited) = (TURNS as u64, tick.0 / INTERVAL - self.sampled.0 / INTERVAL);
+        if self.repeats < REPEATS {
+            waited >= 1 << self.repeats.saturating_sub(2)
+        } else {
+            waited >= turns || (tick.0 / INTERVAL + id).is_multiple_of(turns)
+        }
+    }
 }
 
 /// A change that did not fit. The fields are not kept, because later ones replace them, but a cut is.
@@ -614,7 +633,7 @@ impl Projection {
         plan: &Plan<G>,
         peer: PeerId,
         cuts: &[Entity],
-        space: Space,
+        (tick, space): (Tick, Space),
     ) -> Result<Option<Vec<u8>>> {
         self.turn += 1;
         crowd::look(objects, game, peer, &mut self.eyes);
@@ -725,14 +744,15 @@ impl Projection {
                 values: BTreeMap::new(),
                 sampled: Tick(0),
                 last: Arc::default(),
-                again: 0,
+                repeats: 0,
                 leaves: false,
             });
             sent.owner = op.owner;
             sent.values.extend(op.values);
             if let Some(sample) = op.sample {
+                // It cannot be lost, so it need not pass what moves. A second place soon tells the guest that it stands.
                 sent.last = sample.into();
-                sent.again = 0;
+                (sent.sampled, sent.repeats) = (tick, 2);
             }
             if let Some(down) = op.down {
                 self.down.remove(&op.id);
@@ -774,8 +794,8 @@ impl Projection {
         Ok(Some(ops))
     }
 
-    /// Pack complete objects. Reserve the first bytes for the owner's roots and rotate the rest
-    /// by the last tick on which they fit. No delta depends on a lost packet.
+    /// Pack complete objects that have moved or are due, see [`Sent::is_due`]. Reserve the first bytes for the owner's
+    /// roots and rotate the rest by the last tick on which they fit. No delta depends on a lost packet.
     /// A link that still has `waiting` bytes to send gets fewer packets, or its full queue would push
     /// out the oldest, which are always the view, the motor and the owner's roots. The owner's roots always
     /// go in up to half of what is left, or in one packet, and what they own beyond that takes turns
@@ -831,7 +851,7 @@ impl Projection {
         }
         let packets = PACKETS + usize::from(!poses.is_empty());
         let mut most = packets.saturating_sub(behind).min(limit);
-        let mut places = Vec::new();
+        let (mut places, mut rests) = (Vec::new(), 0);
         for (&id, sent) in self.sent.iter().filter(|(_, sent)| !sent.leaves) {
             let entity = sent.entity;
             let root = &objects.roots[&entity];
@@ -852,17 +872,25 @@ impl Projection {
                     continue;
                 }
             };
+            let other = sent.owner != peer;
+            let moved = *fields != *sent.last;
+            // Without prediction the guest shows the root of its motor by its samples, and it may have moved it before.
+            let is_motor = !other && plan.rules.iter().any(|rule| rule.marker == kind.marker);
+            if !moved && !posed && !is_motor && !sent.is_due(id, tick) {
+                rests += usize::from(other);
+                continue;
+            }
             // A root whose fields fill a packet has to wait for the pose in which its figure comes to rest. That pose
             // is not sent, but it has had its turn, or it would stand in the way of all others.
             let pose = poses.remove(&id).filter(|(pose, _)| 13 + fields.len() + pose.len() <= BYTES);
             places.push(Place {
                 id,
-                other: sent.owner != peer,
+                other,
                 posed,
                 player: sent.owner != 0,
                 sampled: sent.sampled,
-                moved: *fields != *sent.last,
-                again: sent.again > 0,
+                moved,
+                again: sent.repeats < 2,
                 fields,
                 pose,
             });
@@ -898,13 +926,13 @@ impl Projection {
                 opens = opens.map(|_| own);
             }
             let others = places.split_off(own);
-            places.extend(crowded(others, falls > 0, most * BYTES / 2));
+            places.extend(crowded(others, rests, falls > 0, most * BYTES / 2));
             (result, count) = pack(&places, packets, most, opens)?;
         }
         for place in places.into_iter().take(count) {
             let sent = self.sent.get_mut(&place.id).expect("visible");
             sent.sampled = tick;
-            sent.again = if place.moved { 2 } else { sent.again.saturating_sub(1) };
+            sent.repeats = if place.moved { 0 } else { (sent.repeats + 1).min(REPEATS) };
             sent.last = place.fields;
             if let Some((_, now)) = place.pose {
                 self.down.insert(place.id, now);
@@ -933,7 +961,8 @@ fn take_turns(others: &mut [Place], falls: usize) {
 /// players that have moved for this guest go next, then the poses, and then all others that have moved. The last place
 /// of what has stopped goes twice more. The players get at most `reserve` bytes. A part of the space, but at most half
 /// of that, stays for those that have waited longest, moved or not. So a guest that has lost a packet is right again soon.
-fn crowded(mut first: Vec<Place>, falls: bool, reserve: usize) -> Vec<Place> {
+/// That part is as large as if the `rests` that are not due had come as well, because their turn comes too.
+fn crowded(mut first: Vec<Place>, rests: usize, falls: bool, reserve: usize) -> Vec<Place> {
     let others = first.split_off(if falls { first.len().min(2) } else { 0 });
     let moves = |place: &Place| place.moved || place.again;
     let (mut left, mut bytes) = (PLAYERS, 0);
@@ -947,7 +976,7 @@ fn crowded(mut first: Vec<Place>, falls: bool, reserve: usize) -> Vec<Place> {
         ahead
     });
     let (posed, mut places): (Vec<_>, Vec<_>) = others.into_iter().partition(|place| place.posed);
-    let (turns, mut bytes) = (places.len().div_ceil(TURNS), 0);
+    let (turns, mut bytes) = ((places.len() + rests).div_ceil(TURNS), 0);
     let kept = places.iter().take(turns).take_while(|place| {
         bytes += place.size();
         bytes <= reserve / 2
@@ -1198,11 +1227,13 @@ impl Replica {
         *self = next;
         Ok(())
     }
+    /// `old` ones are of a revision before this one. A root that has gone since then and the poses of falls mean nothing
+    /// any more. The places count, because those from before a cut are older than `last`, and the next can be long in coming.
     pub fn sample<G: Multiplayer>(
         &mut self,
         world: &mut World,
         plan: &Plan<G>,
-        tick: Tick,
+        (tick, old): (Tick, bool),
         mut bytes: &[u8],
     ) -> Result<bool> {
         if bytes.is_empty() {
@@ -1219,9 +1250,17 @@ impl Replica {
             if self.last.get(&id).is_some_and(|at| *at >= tick) {
                 continue;
             }
-            let entity = self.local.get(&id).copied().ok_or_else(malformed)?;
+            let entity = match self.local.get(&id) {
+                Some(&entity) => entity,
+                None if old => continue,
+                None => return Err(malformed()),
+            };
             let key = self.kinds[&id];
             let (updates, pose) = fields(plan, key, data, Mode::Sample, false)?;
+            let pose = pose.filter(|_| !old);
+            if old && updates.is_empty() {
+                continue;
+            }
             if updates.is_empty() && pose.is_none() {
                 return Err(malformed());
             }
@@ -1268,7 +1307,7 @@ mod tests {
     fn neither_players_with_many_roots_nor_what_stands_can_take_the_whole_sample() {
         let order = |reserve| -> Vec<_> {
             let all = [places(0..1000, false, false), places(1000..1020, false, true), places(1020..1040, true, true)];
-            crowded(all.into_iter().flatten().collect(), false, reserve).iter().map(|p| p.id).collect()
+            crowded(all.into_iter().flatten().collect(), 0, false, reserve).iter().map(|p| p.id).collect()
         };
         // Eight for the players, four by age, and then what moves.
         let all = order(4200);

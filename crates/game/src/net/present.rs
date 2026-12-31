@@ -51,9 +51,6 @@ impl Pose {
     }
 }
 
-/// With a longer gap than this between two places something stood still or waited for its turn.
-const REPEATED: u64 = 5 * INTERVAL;
-
 #[derive(Default)]
 struct Track {
     history: VecDeque<(Tick, Pose)>,
@@ -77,9 +74,9 @@ impl Track {
         let index = self.history.partition_point(|(t, _)| t.0 < tick).min(self.history.len() - 1);
         let (mut a, from) = self.history[index - 1];
         let (b, to) = self.history[index];
-        // The host seldom repeats where something stands when there is much to send. It has moved just before this one.
+        // The host seldom repeats where something stands. So it has moved just before this one.
         let stood = index > 1 && self.history[index - 2].1 == from;
-        if stood && b.0 - a.0 > REPEATED {
+        if stood && b.0 - a.0 > INTERVAL {
             a = Tick(b.0 - INTERVAL);
         }
         Some([(a, from), (b, to)])
@@ -91,10 +88,10 @@ impl Track {
         // What stands still is where it should be, however old its place is.
         (from.between(to, weight), tick > bound && from != to)
     }
-    /// How it moves at this tick, for its figure. What waits for the next sample stands.
+    /// How it moves at this tick, for its figure. What waits for the next sample stands, and so does what moves later.
     fn way(&self, tick: u64, way: Move) -> Move {
         match self.around(tick) {
-            Some([(a, from), (b, to)]) if tick <= b.0.saturating_add(INTERVAL) => {
+            Some([(a, from), (b, to)]) if a.0 < tick && tick <= b.0.saturating_add(INTERVAL) => {
                 way.between(from.turned(), to.turned(), b.0 - a.0)
             }
             _ => way,
@@ -345,6 +342,9 @@ mod tests {
         assert_eq!(x(&still, 80), (1., false));
         let begins = path(&[(3, 1.), (39, 1.), (75, 4.)]);
         assert_eq!([60, 72, 73, 75].map(|tick| x(&begins, tick)), [1., 1., 2., 4.].map(|x| (x, false)));
+        // Its figure stands as long as its place does.
+        let speed = |tick| begins.way(tick, Move::new(1, Quat::IDENTITY)).velocity.x;
+        assert_eq!([60, 72, 73, 75].map(|tick| speed(tick) > 0.), [false, false, true, true]);
         // What moves all the time and waits for its turn goes evenly, and is late when nothing comes.
         let moves = path(&[(3, 0.), (33, 30.), (63, 60.)]);
         assert_eq!([48, 66, 67].map(|tick| x(&moves, tick)), [(45., false), (63., false), (63., true)]);

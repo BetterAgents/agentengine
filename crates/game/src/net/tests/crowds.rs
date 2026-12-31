@@ -8,6 +8,8 @@ use crate::net::room::Line;
 use agentengine_net::stream::{BACKLOG, FRAME, MESSAGES, get};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod rest;
+
 #[derive(Clone, Default, Reflect, Component)]
 struct Stroller;
 #[derive(Clone, Default, Reflect, Component)]
@@ -469,7 +471,7 @@ impl Pair {
         self.objects.sync(&self.yard, &self.plan, &self.guest.host.session.base().library)?;
         self.replica.cuts.clear();
         let space = Space { all, alone: all, late };
-        let ops = self.view.changes(&self.objects, &self.yard, &self.plan, 2, cuts, space)?;
+        let ops = self.view.changes(&self.objects, &self.yard, &self.plan, 2, cuts, (Tick(self.tick), space))?;
         self.ops = ops.unwrap_or_default();
         assert!(self.ops.len() <= all);
         if !self.ops.is_empty() {
@@ -1017,6 +1019,7 @@ fn behind_400_that_move_every_other_root_is_confirmed_within_two_seconds() -> Re
             pair.put(pair.parcels[i], x + Vec3::BACK * i as f64);
         }
         pair.put(other, x);
+        pair.put(pair.walker, x);
         assert_eq!(pair.step(WHOLE, PART, &[])?, 0);
         if !pair.tick.is_multiple_of(3) {
             continue;
@@ -1056,7 +1059,7 @@ fn what_stops_stands_in_the_right_place_soon_even_with_loss() -> Result {
                 // Five in a hundred, without a pattern.
                 if (packets.wrapping_mul(0x9e37_79b9) >> 16) % 100 >= 5 {
                     let world = &mut pair.guest.host.session.state.game.world;
-                    pair.replica.sample(world, &pair.plan, Tick(tick), &packet)?;
+                    pair.replica.sample(world, &pair.plan, (Tick(tick), false), &packet)?;
                 }
             }
         }
@@ -1238,6 +1241,7 @@ fn own_roots_that_always_change_leave_a_tick_to_what_has_waited_long() -> Result
             // Whoever waits for a tick keeps its place in the samples and its motor.
             assert!(tick - last <= 3, "the own root waits since tick {last}");
             assert!(!pair.view.is_behind_a_cut(pair.id(own)) && !pair.view.is_behind_a_cut(pair.id(large)));
+            pair.put(own, Vec3::UP * f64::from(tick));
             let sampled = pair.samples(0)?;
             assert!(sampled[0].0.contains(&pair.id(own)));
         }
@@ -1309,7 +1313,9 @@ fn what_has_waited_takes_only_its_part_of_a_tick() -> Result {
 fn where_all_fit_nothing_goes_ahead_in_a_sample() -> Result {
     let mut pair = Pair::settled(5)?;
     pair.samples(0)?;
-    pair.put(pair.parcels[3], Vec3::UP);
+    for root in [pair.walker].into_iter().chain(pair.parcels.clone()) {
+        pair.put(root, Vec3::UP);
+    }
     pair.step(WHOLE, PART, &[])?;
     let wanted: Vec<_> = [pair.walker].iter().chain(&pair.parcels).map(|&root| pair.id(root)).collect();
     let [(ids, _)] = &pair.samples(0)?[..] else { panic!("one packet") };
