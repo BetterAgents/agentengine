@@ -100,6 +100,8 @@ pub struct Game {
     pub root: PathBuf,
     /// `None` when somebody else started it.
     pub record: Option<Record>,
+    /// Which of the [`TOOLS`] watches the steps that are asked for now.
+    pub watched: Option<&'static str>,
 }
 
 /// Folders with a `.x/run`: the nearest one above, or else those below.
@@ -147,7 +149,7 @@ pub fn all(folder: &Path) -> (Vec<Game>, Vec<Shut>) {
         for entry in entries(&root) {
             let record = Record::read(&root, entry.pid);
             match entry.connect() {
-                Ok(Some(client)) => games.push(Game { entry, client, root: root.clone(), record }),
+                Ok(Some(client)) => games.push(Game { entry, client, root: root.clone(), record, watched: None }),
                 Ok(None) => {}
                 Err(failure) => {
                     let ours = record.is_some_and(|record| process::is_program(entry.pid, &record.exe));
@@ -334,7 +336,7 @@ impl Game {
                 }
                 Problem::new(Kind::Lost, cause).fix("`agentengine run` starts it again")
             }
-            Some(Lost::Silent) => self.stuck(verb),
+            Some(Lost::Silent) => self.stuck(self.watched.unwrap_or(verb)),
         }
     }
 
@@ -362,9 +364,10 @@ impl Game {
         if TOOLS.contains(&verb) {
             // It looks at everything in every tick, so with much in the scene a single one can take that long.
             cause += &format!("\n  `{verb}` itself may be that slow here, and the game may be well");
+            let fewer = if verb == "check" { "" } else { "ask for fewer ticks, or " };
             return Problem::new(Kind::Lost, cause).fix(format!(
-                "ask for fewer ticks, or give `{verb}` more time with `--timeout {}`. `agentengine quit` ends it. If \
-                 `step` alone gets stuck too, look for a loop without an end",
+                "{fewer}give it more time with `--timeout {}`. `agentengine quit` ends it. If the game also gets stuck \
+                 without `{verb}`, look for a loop without an end",
                 seconds * 5
             ));
         }

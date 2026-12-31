@@ -1480,12 +1480,9 @@ impl Stage {
     pub fn surfaces_near(&self, at: Vec3) -> Vec<Shell<'_>> {
         self.shells(at, false, &|_| true)
     }
-    /// Only those of the items that are `wanted`, by their place in `items`. No other figure is bent for it, which is
-    /// slow.
-    pub fn surfaces_of(&self, wanted: &dyn Fn(usize) -> bool) -> Vec<Shell<'_>> {
-        let mut all = self.shells(self.scenery.eye, false, wanted);
-        all.retain(|shell| wanted(shell.owner));
-        all
+    /// The same with only those figures that are `wanted`, by their place in `items`. To bend one is slow.
+    pub fn surfaces_with(&self, wanted: &dyn Fn(usize) -> bool) -> Vec<Shell<'_>> {
+        self.shells(self.scenery.eye, false, wanted)
     }
     /// A roof between the camera and a player still stops light. Use the same opaque
     /// parts as the baker, independent of the camera used to inspect this place.

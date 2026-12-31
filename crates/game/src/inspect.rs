@@ -439,7 +439,7 @@ pub fn pick(stage: &Stage, world: &World, eye: &Eye, size: [u32; 2], at: Vec2) -
     let (from, way) = eye.ray(at, Vec2::new(size[0] as f32, size[1] as f32));
     let mut nearest: Vec<Option<f64>> = vec![None; stage.items.len()];
     let meets = |item: usize| stage.items[item].around().grow(0.01).intersects_ray(from, way).is_some();
-    for shell in stage.surfaces_of(&meets) {
+    for shell in stage.surfaces_with(&meets) {
         // In the space of the mesh, where lengths along the ray stay as they are.
         let back = shell.place.affine_inverse();
         let (start, way) = (back * from, back.basis * way);

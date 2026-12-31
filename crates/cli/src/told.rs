@@ -335,7 +335,12 @@ fn unknown(engine: &Path, files: &[File], about: &str) -> Problem {
         );
     }
     // A kind of file that the game or a piece reads: `types.texts::<Talk>("dialogues", ..)`.
-    if files.iter().any(|file| file.text.contains(&format!(">(\"{about}\""))) {
+    let named = format!(">(\"{about}\"");
+    let reads = |file: &File| {
+        let mut before = file.text.match_indices(&named).filter_map(|(at, _)| file.text[..at].rsplit_once("::<"));
+        !file.shown.is_empty() && before.any(|(code, _)| code.ends_with(".files") || code.ends_with(".texts"))
+    };
+    if files.iter().any(reads) {
         return Problem::no(format!("only a game that runs can tell how its files in `assets/{about}` are written"))
             .fix(format!("`agentengine run` starts it, then ask `agentengine describe {about}` again"));
     }
@@ -503,11 +508,14 @@ const RAW: &str = r##"a "b""##;
         let talks = File {
             path: "crate::kit::story".into(),
             shown: "src/kit/story.rs".into(),
-            text: "types.texts::<Talk>(\"dialogues\", \"txt\", ABOUT, Talk::read);".into(),
+            text: "types.texts::<Talk>(\"dialogues\", \"txt\", ABOUT, Talk::read); step.kept::<u32>(\"camp\");".into(),
             seen: None,
         };
         assert!(!unknown(engine, &files, "dialogues").to_string().contains("agentengine run"));
-        assert!(unknown(engine, &[talks], "dialogues").to_string().contains("agentengine run"));
+        assert!(unknown(engine, std::slice::from_ref(&talks), "dialogues").to_string().contains("agentengine run"));
+        assert!(!unknown(engine, &[talks], "camp").to_string().contains("agentengine run"));
+        // The tests of the engine read some of their own.
+        assert!(!unknown(engine, &files, "cakes").to_string().contains("agentengine run"));
         assert!(unknown(engine, &files, "enemy_flat").to_string().contains("agentengine add system/enemy-flat"));
     }
 

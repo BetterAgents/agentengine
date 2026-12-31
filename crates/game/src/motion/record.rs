@@ -853,7 +853,7 @@ impl<G: Game> Watch<G> {
         let mut stands: Vec<Stand> = all.iter().enumerate().map(one).collect();
         // Many feet can be near the same figure, which is bent only once.
         let wanted: BTreeSet<usize> = grounds.iter().flat_map(|(_, feet)| feet).flatten().copied().collect();
-        let shells = if wanted.is_empty() { Vec::new() } else { stage.surfaces_of(&|item| wanted.contains(&item)) };
+        let shells = if wanted.is_empty() { Vec::new() } else { stage.surfaces_with(&|item| wanted.contains(&item)) };
         for (number, near) in &grounds {
             let gap = |(foot, near): (&Footing, &Vec<usize>)| {
                 ground(&shells, near, foot.sole, UP, DOWN).map(|below| foot.sole.y() - below)

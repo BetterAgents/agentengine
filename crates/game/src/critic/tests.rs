@@ -672,9 +672,16 @@ fn every_field_that_the_critic_names_is_there() {
     let mut types = Types::new();
     crate::look::types(&mut types);
     let mut found = Vec::new();
-    let folder = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src/critic")).unwrap();
-    let files = folder.map(|file| file.unwrap().path()).filter(|file| file.is_file() && !file.ends_with("tests.rs"));
-    for file in files {
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut left = ["critic", "critic.rs", "motion", "motion.rs"].map(|name| source.join(name)).to_vec();
+    while let Some(file) = left.pop() {
+        if file.is_dir() {
+            left.extend(std::fs::read_dir(&file).unwrap().map(|file| file.unwrap().path()));
+            continue;
+        }
+        if file.ends_with("tests.rs") {
+            continue;
+        }
         let text = std::fs::read_to_string(&file).unwrap();
         let code: Vec<&str> = text.lines().filter(|line| !line.trim_start().starts_with("//")).collect();
         let code = code.join(" ");

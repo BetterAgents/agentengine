@@ -361,7 +361,7 @@ pub fn wait(context: &Context, child: &mut Child, root: &Path, record: &Record) 
         if let Some(entry) = entry
             && let Ok(Some(client)) = entry.connect()
         {
-            let mut game = Game { entry, client, root: root.to_owned(), record: Some(record.clone()) };
+            let mut game = Game { entry, client, root: root.to_owned(), record: Some(record.clone()), watched: None };
             let asking = context.part(root.to_owned(), Some(until.saturating_duration_since(Instant::now())));
             game.call(&asking, "stats", Value::Null)?;
             return Ok(game);
