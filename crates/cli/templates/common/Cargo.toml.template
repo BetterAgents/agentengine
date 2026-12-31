@@ -34,13 +34,23 @@ lto = "off"
 [profile.dev.package."*"]
 debug = false
 codegen-units = 1
+# But not the largest: in one part a single processor works on it long after all others are done.
+[profile.dev.package.agentengine-game]
+codegen-units = 16
 # Otherwise the encoder fits every block a second time to check its SIMD code.
 [profile.dev.package.pnblock]
 opt-level = 3
 debug-assertions = false
 
-# As fast as `--release`, with names and lines for `agentengine call hot`, and an edit is built in less time.
+# What players get, built as the engine is when it is timed. A game with mods cannot have `lto = "off"` here.
+[profile.release]
+lto = "thin"
+codegen-units = 8
+
+# Nearly as fast as `--release`, with names and lines for `agentengine call hot`, and an edit is built in less time.
 [profile.measure]
 inherits = "release"
 debug = "line-tables-only"
+lto = false
 incremental = true
+codegen-units = 16

@@ -25,6 +25,7 @@ mod crash;
 pub mod critic;
 mod cursor;
 mod describe;
+mod disk;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 mod distance;
 mod distant;

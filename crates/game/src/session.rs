@@ -416,6 +416,8 @@ pub(crate) struct Session<G: ?Sized> {
     pub quit: bool,
     /// Why the game cannot go on.
     pub broken: Option<Fault>,
+    /// What the player reads over the picture, until this tick.
+    tells: Option<(String, Tick)>,
     /// Why this is the plain game although mods are switched on.
     #[cfg(feature = "mods")]
     pub without_mods: Option<Fault>,
@@ -730,6 +732,7 @@ impl<G: Game> Session<G> {
             edited_at: None,
             quit: false,
             broken: None,
+            tells: None,
             #[cfg(feature = "mods")]
             without_mods: None,
             #[cfg(feature = "mods")]
@@ -1502,7 +1505,7 @@ impl Session<dyn AnyGame> {
                         .fix("load it after the end of the recording"))
                 }
                 Ask::Load { name, allow_missing } => match self.read_save(&name) {
-                    Some(bytes) => {
+                    Some((bytes, earlier)) => {
                         let done = self.load_files(&bytes, allow_missing);
                         let mut saves = self.saves.borrow_mut();
                         match &done {
@@ -1511,6 +1514,9 @@ impl Session<dyn AnyGame> {
                             Ok(_) => {}
                         }
                         drop(saves);
+                        if earlier && done.is_ok() {
+                            self.goes_on_earlier(&name);
+                        }
                         done.map(drop)
                     }
                     None => {
@@ -1533,8 +1539,15 @@ impl Session<dyn AnyGame> {
         }
         None
     }
-    fn read_save(&self, name: &str) -> Option<Vec<u8>> {
+    fn read_save(&self, name: &str) -> Option<(Vec<u8>, bool)> {
         self.saves.borrow_mut().read(name)
+    }
+    /// The player finds less than they have saved, so they hear why.
+    fn goes_on_earlier(&mut self, name: &str) {
+        let cause = format!("warning: the saved game `{name}` is damaged, so the one before it was loaded");
+        self.fault(&Fault::new(cause).fix("save again, and check the disk if it comes back"));
+        let text = "The last saved game is damaged. This is the one that was saved before it.";
+        self.tells = Some((text.into(), Tick(self.tick.0 + 10 * u64::from(Tick::RATE))));
     }
     /// Tell which saved games could not be written. They are written beside the ticks, and with `wait` all are done.
     pub fn look_at_saves(&mut self, wait: bool) {
@@ -1614,6 +1627,7 @@ impl Session<dyn AnyGame> {
         }
         self.edits += 1;
         self.edited_at = Some(self.tick);
+        self.tells = None;
         self.begun = Begun::Later;
         // Changing a value cannot complete a missing batch.
         self.broken = self.state.map_fault().cloned();
@@ -2221,9 +2235,15 @@ impl Session<dyn AnyGame> {
         }
     }
 
-    /// What stands over the picture: why the game cannot go on, or for ten seconds why it has no mods.
+    /// What stands over the picture: why the game cannot go on, or for ten seconds why it has no mods or goes on from an
+    /// earlier saved game.
     pub(crate) fn notice(&self) -> Option<String> {
         let Some(fault) = &self.broken else {
+            if let Some((text, until)) = &self.tells
+                && self.tick < *until
+            {
+                return Some(text.clone());
+            }
             #[cfg(feature = "mods")]
             return self.without_mods.as_ref().filter(|_| self.shown < 10.).map(|fault| {
                 // In a room the files of mods can be on, and only the code of a guest is not.
@@ -2613,6 +2633,7 @@ impl<G: Game> Session<G> {
             edited_at: None,
             quit: false,
             broken: other.broken.clone(),
+            tells: None,
             #[cfg(feature = "mods")]
             without_mods: other.without_mods.clone(),
             #[cfg(feature = "mods")]

@@ -318,13 +318,15 @@ fn an_old_save_with_a_mod_that_is_off_stays_when_its_slot_is_written() -> Result
     plain.host.session.look_at_saves(true);
     assert_eq!(fs::read(slot("here"))?, old);
     assert_eq!(fs::read(slot("here").with_extension("png"))?, b"its picture");
-    assert!(!other.exists());
+    assert!(!other.exists() && slot("here").with_extension("old.json").exists());
     fs::remove_dir(slot("here").with_extension("tmp"))?;
 
     plain.send("save".into()).step(1);
     plain.host.session.look_at_saves(true);
     assert_eq!(fs::read(&other)?, old);
     assert_eq!(fs::read(other.with_extension("png"))?, b"its picture");
+    // The one before it needs the mod too, and is not the one before the new one.
+    assert!(!slot("here").with_extension("old.json").exists() && other.with_extension("old.json").exists());
     let told = plain.log().into_iter().filter(|line| line.contains("here with mods") && line.contains("`one`"));
     assert_eq!(told.count(), 1);
     // The next one replaces a plain save.

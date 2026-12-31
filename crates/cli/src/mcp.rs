@@ -214,7 +214,7 @@ impl Session {
                 let record = Record::read(&root, pid);
                 if let Ok(Some(client)) = entry.connect() {
                     // The game ends by itself later if it does not work now.
-                    let _ = launch::end(games::Game { entry, client, root: root.clone(), record });
+                    let _ = launch::end(games::Game { entry, client, root: root.clone(), record, watched: None });
                 }
             }
         }

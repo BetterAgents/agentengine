@@ -81,8 +81,9 @@ picture: a click becomes a command, and only the command changes the state.
 - Libraries offer `fn types(&mut Types)`, which adds their components.
 - Trigonometry comes from `core::math::real`. Collections have a fixed order.
   The same commands from the same state give the same bits as the order written in the step, on any number of
-  threads. So a step uses threads only through `core::jobs`, and so does the physics when many bodies move and
-  a window [measures](../crates/game/src/threads.rs) that it saves time. All else has one thread for it. For the
+  threads. So a step uses threads only through `core::jobs`, and so do the physics when many bodies move and
+  the navigation when a crowd walks, if a window [measures](../crates/game/src/threads.rs) that it saves time. All
+  else has one thread for them. A [test](../crates/nav/src/navigate.rs) compares the threads for a crowd. For the
   physics [`threads.rs`](../crates/physics/tests/all/threads.rs) proves it on macOS and [Linux](Linux.md) on ARM64. On
   Windows run that test as well as the steps in [Windows.md](Windows.md). That holds within one build: without the
   feature `threads` of the physics the bodies moved the same in all scenes tried, but not each byte is the same.

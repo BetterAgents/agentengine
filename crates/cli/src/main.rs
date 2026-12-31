@@ -82,7 +82,7 @@ impl From<agentengine_core::Fault> for Problem {
 const COMMANDS: &[&str] = &[
     "new", "run", "restart", "do", "try", "check", "cook", "critic", "test", "record", "replay", "compare", "playtest",
     "sweep", "watch", "net", "list", "log", "quit", "kits", "add", "recipes", "turn", "worktree", "doctor", "mcp",
-    "hook", "help", "echo", "voice", "mod",
+    "hook", "help", "echo", "voice", "mod", "motions", "mouths",
 ];
 
 fn main() -> ExitCode {

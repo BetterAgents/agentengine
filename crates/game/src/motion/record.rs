@@ -7,7 +7,7 @@ use crate::look::{Camera, Hidden};
 use crate::menu::Menu;
 use crate::picture::{Composed, Composer, Shot};
 use crate::session::Session;
-use crate::stage::{Stage, around};
+use crate::stage::{Item, Shell, Stage, around};
 use crate::surface::Sway;
 use crate::tape::Hands;
 use crate::view::Eye;
@@ -26,6 +26,9 @@ const END: f64 = 1. - 1e-6;
 const MOST: usize = 200;
 /// So many ticks lie between two looks that cost more: at the ground below the feet, and on the graphics card.
 const SELDOM: u64 = 6;
+/// So far above and below a sole the ground is looked for.
+const UP: f64 = 0.5;
+const DOWN: f64 = 0.5;
 /// So long the graphics card may take altogether, so that the answer comes soon.
 const PATIENCE: Duration = Duration::from_millis(2500);
 
@@ -316,23 +319,21 @@ pub fn flat_place(session: &Session<impl Game>, world: &World, entity: Entity, w
     place
 }
 
-/// Where the ground is that can be seen below a point, looked for from `up` above it to `down` below.
-pub fn ground(stage: &Stage, at: Vec3, up: f64, down: f64, without: &dyn Fn(Entity) -> bool) -> Option<f64> {
-    let near: Vec<bool> = stage
-        .items
-        .iter()
-        .map(|item| {
-            let (all, reach) = (item.around().grow(0.01), Vec3::UP * up);
-            let inside = at.x >= all.position.x && at.z >= all.position.z && at.x <= all.end().x && at.z <= all.end().z;
-            inside && all.position.y <= (at + reach).y && all.end().y >= at.y - down as f32 && !without(item.entity)
-        })
-        .collect();
-    if !near.contains(&true) {
-        return None;
-    }
+/// What could be the ground below a point, looked for from `up` above it to `down` below: places in the items.
+fn below(stage: &Stage, at: Vec3, up: f64, down: f64, without: &dyn Fn(Entity) -> bool) -> Vec<usize> {
+    let near = |(_, item): &(usize, &Item)| {
+        let (all, reach) = (item.around().grow(0.01), Vec3::UP * up);
+        let inside = at.x >= all.position.x && at.z >= all.position.z && at.x <= all.end().x && at.z <= all.end().z;
+        inside && all.position.y <= (at + reach).y && all.end().y >= at.y - down as f32 && !without(item.entity)
+    };
+    stage.items.iter().enumerate().filter(near).map(|(i, _)| i).collect()
+}
+
+/// Where the ground is that can be seen there, on these `near` ones.
+fn ground(shells: &[Shell], near: &[usize], at: Vec3, up: f64, down: f64) -> Option<f64> {
     let from = at + Vec3::UP * up;
     let mut best: Option<f64> = None;
-    for shell in stage.surfaces().into_iter().filter(|shell| near[shell.owner]) {
+    for shell in shells.iter().filter(|shell| near.contains(&shell.owner)) {
         let get = |i: u32| shell.points.get(i as usize).map(|point| shell.place * *point).unwrap_or_default();
         let mut triangle = |a: Vec3, b: Vec3, c: Vec3| {
             // Seen from above it is a triangle in the plane.
@@ -554,6 +555,7 @@ impl<G: Game> Watch<G> {
             if ticks < 0. {
                 continue;
             }
+            crate::works();
             let shot = self.shot(ticks);
             let picture = host.composer.compose(&host.session, &shot, &[])?;
             self.keep(host, &picture, (passed as f64 + ticks) * Tick::DT);
@@ -574,6 +576,7 @@ impl<G: Game> Watch<G> {
             scene,
             ..Beat::default()
         };
+        crate::works();
         if let Some(world) = session.world() {
             beat.stands = self.stands(host, world, passed.is_multiple_of(SELDOM));
             #[cfg(feature = "physics")]
@@ -760,7 +763,10 @@ impl<G: Game> Watch<G> {
         let session = &host.session;
         let library = host.composer.library.figures();
         let all = figures(world);
-        let one = |(entity, walks): &(Entity, Entity)| {
+        let stage = &host.composer.stage;
+        // For those who stand: what is near each foot.
+        let mut grounds: Vec<(usize, Vec<Vec<usize>>)> = Vec::new();
+        let one = |(number, (entity, walks)): (usize, &(Entity, Entity))| {
             let is_flat = world.has::<Transform2>(*entity);
             let place = match is_flat {
                 true => space(flat_place(session, world, *entity, 1.)),
@@ -839,15 +845,22 @@ impl<G: Game> Watch<G> {
                     }
                     false
                 };
-                let gaps = stand.feet.iter().map(|foot| {
-                    let below = ground(&host.composer.stage, foot.sole, 0.5, 0.5, &own);
-                    below.map(|below| foot.sole.y() - below)
-                });
-                stand.gaps = gaps.collect();
+                let near = stand.feet.iter().map(|foot| below(stage, foot.sole, UP, DOWN, &own));
+                grounds.push((number, near.collect()));
             }
             stand
         };
-        all.iter().map(one).collect()
+        let mut stands: Vec<Stand> = all.iter().enumerate().map(one).collect();
+        // Many feet can be near the same figure, which is bent only once.
+        let wanted: BTreeSet<usize> = grounds.iter().flat_map(|(_, feet)| feet).flatten().copied().collect();
+        let shells = if wanted.is_empty() { Vec::new() } else { stage.surfaces_with(&|item| wanted.contains(&item)) };
+        for (number, near) in &grounds {
+            let gap = |(foot, near): (&Footing, &Vec<usize>)| {
+                ground(&shells, near, foot.sole, UP, DOWN).map(|below| foot.sole.y() - below)
+            };
+            stands[*number].gaps = stands[*number].feet.iter().zip(near).map(gap).collect();
+        }
+        stands
     }
 }
 

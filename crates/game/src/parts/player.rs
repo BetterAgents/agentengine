@@ -282,6 +282,8 @@ fn keys_are_kept_for_the_player_and_new_ones_of_the_game_arrive() {
     assert!(session.change_player("keys/uses", &json!(["e"])).unwrap_err().fix.contains("`use`"));
     session.change_player("keys/up", &json!(null)).unwrap();
     assert_eq!(keys(&session), ["i", "e f q pad west", "c"]);
+    // It waits for the file of the player.
+    drop(session);
     std::fs::remove_dir_all(folder).unwrap();
 }
 

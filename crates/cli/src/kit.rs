@@ -199,6 +199,19 @@ pub fn files_in(folder: &Path) -> Vec<(String, PathBuf)> {
     out
 }
 
+/// What to say when Git has left the models, pictures and sounds of the pieces out of this worktree. A piece would lose
+/// them on the way into a game. Each piece has a picture, so without most of them the rest is not here either. Git itself
+/// is not asked, because it can refuse to answer.
+pub fn left_out(kits: &Path, all: &[Kit]) -> Option<Flaw> {
+    let missing = all.iter().filter(|kit| !kit.picture_file().is_file()).count();
+    let kits = kits.canonicalize().unwrap_or_else(|_| kits.to_owned());
+    (missing * 2 > all.len()).then(|| Flaw {
+        place: "kits".into(),
+        cause: "this worktree is without the models, pictures and sounds of the pieces".into(),
+        fix: format!("bring them back with `git -C {} sparse-checkout disable`", kits.display()),
+    })
+}
+
 /// Whether a file is text. A licence or a source of others matters for the rest.
 fn is_text(path: &str) -> bool {
     let ending = path.rsplit_once('.').map_or("", |(_, ending)| ending);

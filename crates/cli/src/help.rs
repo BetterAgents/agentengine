@@ -17,6 +17,7 @@ A round is one call: agentengine restart \"until player/on_floor; send jump; ste
   check [--types]              compiler errors, mistakes in scenes, data and models; --model FILE: all about one
   cook --far                   build the game's cache of distant map geometry without opening a window
   echo --at X,Y,Z, voice --from A.wav   how a place sounds and why; what a bad line does to speech. mod: make mods
+  motions [NAME], mouths [FILE ..]   prepare the search tables of motion sets, mouths for recorded speech
   test [NAME]                  tests of cargo, tests/*.play (scripts) and tests/*.replay (recordings)
   record FILE SCRIPT           save commands and hashes. replay FILE checks them. record --again accepts changes
   compare A B [--out PNG]      two recordings, pictures or saves: where they differ
@@ -692,6 +693,16 @@ player [PATH VALUE]
   `player kept/level 3`, and null for what it was. The game finds what is kept when it starts, so `scenario
   start` comes after. In a window it is written into .x/saves/player.profile.json; without one it is forgotten
   at the end, unless the game runs with --player FILE. `describe profile` tells how a game uses it."),
+    ("motions", "\
+motions [NAME]
+  Builds the game, and writes the search table assets/motions/NAME.motion for assets/motions/NAME.toml, or one for
+  each such file. Do it after a change of the file or of the animations in its `from`, and commit the table."),
+    ("mouths", "\
+mouths [FILE | FOLDER ..] [--text \"WORDS\"] [--language NAME] [--sheet [FILE.png]]
+  Writes NAME.mouth.toml beside each recording (.wav, .ogg or .qoa), so that a mouth follows what is said. Without
+  a FILE it takes all in assets/sounds that have their words in a .txt beside them. --text gives the words of one
+  file, --sheet draws the fit over the time. A file that was edited by hand is kept. --licenses shows the
+  licenses of what it uses. See `agentengine recipes speak`."),
     ("reload", "reload\n  Reads shaders, tables and scenes again. What has a mistake keeps its old contents, and the mistake is told."),
     ("stats", "\
 stats [PICTURES] [--size WxH]
@@ -798,6 +809,21 @@ mod tests {
         }
         for name in crate::COMMANDS {
             assert!(ALL.contains(name), "{name}");
+        }
+    }
+
+    /// `mouths` ran, and `help mouths` said that there is no such command.
+    #[test]
+    fn it_knows_every_command_that_is_run() {
+        let main = include_str!("main.rs");
+        let run = main.split_once("fn execute(").and_then(|(_, rest)| rest.split_once("\n}\n")).unwrap().0;
+        let arms = run.lines().filter_map(|line| line.strip_prefix("        \"")?.split_once(" =>"));
+        let names = arms.flat_map(|(names, _)| names.split(" if ").next().unwrap().split(" | "));
+        let names: Vec<&str> = names.map(|name| name.trim_matches('"')).collect();
+        assert!(names.contains(&"mouths"), "{names:?}");
+        // `build` is for the tool itself.
+        for name in names.into_iter().filter(|name| !name.starts_with('-') && !["version", "build"].contains(name)) {
+            assert!(crate::COMMANDS.contains(&name) || crate::step::NAMES.contains(&name), "{name}");
         }
     }
 }

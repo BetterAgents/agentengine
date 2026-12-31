@@ -1,7 +1,7 @@
 //! `list` and `doctor`: what runs, and whether this computer has what a game needs.
 use crate::compile::{many, program_of};
 use crate::games::{self, Game, age, ago};
-use crate::kept::Kept;
+use crate::kept::{self, Kept};
 use crate::out::Context;
 use crate::problem::Result;
 use crate::process::ask;
@@ -85,6 +85,7 @@ pub fn doctor(context: &mut Context) -> Result<()> {
     let mut checks: Vec<Check> = [rust, tools, graphics, space].concat();
     checks.push(project(context));
     checks.extend(library(context));
+    checks.extend(profiles(context));
     #[cfg(target_os = "macos")]
     {
         let shaders = games::roots(&context.folder).into_iter().filter_map(|root| crate::launch::identity::told(&root));
@@ -256,6 +257,53 @@ fn library(context: &Context) -> Option<Check> {
     Some(check("faster edits", found, ""))
 }
 
+/// What the profiles of a game that was made before lack. It works as well without, so this is no problem either.
+fn profiles(context: &Context) -> Option<Check> {
+    let read = |folder: &Path| -> Option<toml::Table> {
+        std::fs::read_to_string(folder.join("Cargo.toml")).ok()?.parse().ok()
+    };
+    context.folder.ancestors().find_map(read)?.get("dependencies")?.get("agentengine-game")?;
+    // Cargo reads profiles only at the top of a workspace.
+    let top = kept::root(&context.folder)?;
+    let lines = settings(&read(&top)?);
+    let found = format!(
+        "new games have more of them, for a shorter first build and the build for players in which the engine is \
+         timed. Put into {}, each into its table, which can be there already\n  {}",
+        top.join("Cargo.toml").display(),
+        lines.join("\n  ")
+    );
+    (!lines.is_empty()).then(|| check("build settings", found, ""))
+}
+
+/// The lines of the template that a manifest lacks. What a game has chosen itself stays its choice.
+fn settings(manifest: &toml::Table) -> Vec<&'static str> {
+    fn at<'a>(manifest: &'a toml::Table, path: &str) -> Option<&'a toml::Value> {
+        path.split('.').try_fold(manifest.get("profile")?, |from, key| from.get(key))
+    }
+    let has = |path| at(manifest, path).is_some();
+    let text = |path| at(manifest, path).and_then(toml::Value::as_str);
+    let mut lines = Vec::new();
+    // Without the first of them cargo takes 16 by itself.
+    let one = at(manifest, "dev.package.*.codegen-units").and_then(toml::Value::as_integer) == Some(1);
+    if one && !has("dev.package.agentengine-game.codegen-units") {
+        lines.push("[profile.dev.package.agentengine-game]  codegen-units = 16");
+    }
+    if !has("release") {
+        lines.push("[profile.release]  lto = \"thin\"");
+        lines.push("[profile.release]  codegen-units = 8");
+    }
+    // It would inherit both, and an edit would take longer.
+    if text("measure.inherits") == Some("release") && (!has("release") || text("release.lto") == Some("thin")) {
+        if !has("measure.lto") {
+            lines.push("[profile.measure]  lto = false");
+        }
+        if !has("measure.codegen-units") {
+            lines.push("[profile.measure]  codegen-units = 16");
+        }
+    }
+    lines
+}
+
 /// Whether a game still replaces freetype-sys, though its engine has a FreeType of its own. An older one needs that.
 fn has_old_patch(manifest: &Path, table: &toml::Table) -> bool {
     let patch = |key: &str| table.get("patch")?.get("crates-io")?.get("freetype-sys")?.get(key)?.as_str();
@@ -277,6 +325,24 @@ mod tests {
         assert!(lacks_guest(&top.path().join("usr")).unwrap().contains("https://rustup.rs"));
         std::fs::create_dir(rust.join("lib/rustlib").join(GUEST)).unwrap();
         assert_eq!(lacks_guest(&rust), None);
+    }
+
+    #[test]
+    fn a_game_hears_which_build_settings_it_lacks_and_a_new_one_lacks_none() {
+        let lacks = |text: &str| settings(&text.parse().unwrap());
+        let new = include_str!("../templates/common/Cargo.toml.template");
+        let new = &new[new.find("[profile.dev]").unwrap()..];
+        assert!(lacks(new).is_empty());
+        let one = "[profile.dev.package.\"*\"]\ncodegen-units = 1\n";
+        let measure = "[profile.measure]\ninherits = \"release\"\n";
+        assert_eq!(lacks(&format!("{one}{measure}")).len(), 5);
+        assert_eq!(lacks(one).len(), 3);
+        // Whoever has added only a part of it still hears about the rest.
+        let release = "[profile.release]\nlto = \"thin\"\ncodegen-units = 8\n";
+        let rest = ["[profile.measure]  lto = false", "[profile.measure]  codegen-units = 16"];
+        assert_eq!(lacks(&format!("{release}{measure}")), rest);
+        assert_eq!(lacks(&format!("{release}{measure}codegen-units = 64\n")), rest[..1]);
+        assert!(lacks("[profile.release]\nopt-level = 2\n").is_empty());
     }
 
     #[test]

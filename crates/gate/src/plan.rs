@@ -23,8 +23,13 @@ const QUARTERS: [&[&str]; 3] = [
 ];
 
 /// What GitHub runs. A change of it tries everything.
-const CHECKS: [&str; 4] =
-    [".github/workflows/ci.yml", ".github/actions/prepare/action.yml", "tools/plan-checks.sh", "tools/kept-crates.sh"];
+const CHECKS: [&str; 5] = [
+    ".github/workflows/ci.yml",
+    ".github/actions/prepare/action.yml",
+    "tools/plan-checks.sh",
+    "tools/kept-crates.sh",
+    "tools/check-features.sh",
+];
 
 /// When GitHub asks what to run.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -164,11 +169,11 @@ impl Workspace {
                 if file.ends_with(".rs") && other_systems(&text(file)) {
                     plan.systems = true;
                 }
-            } else if file.starts_with("tools/check-") {
-                plan.systems = true;
             } else if CHECKS.contains(&file.as_str()) {
                 changed.extend(HEAVY);
                 (plan.everything, plan.threads) = (true, true);
+            } else if file.starts_with("tools/check-") {
+                plan.systems = true;
             } else if !file.contains('/') && !file.starts_with("LICENSE") && !file.starts_with(".git")
                 || file.starts_with("vendor/")
                 || file.starts_with(".cargo/")
@@ -274,6 +279,7 @@ impl Plan {
         for (name, system) in [("lint-linux", "linux"), ("lint-windows", "windows")] {
             builds.insert(name, vec![format!("sh tools/check-{system}.sh")]);
         }
+        builds.insert("features", vec!["tools/check-features.sh keep".into()]);
         let all = builds.iter().map(|(build, commands)| json!({"build": build, "commands": commands.join("\n")}));
         Value::Array(all.collect()).to_string()
     }
@@ -284,7 +290,10 @@ impl Plan {
         let linux = parts.iter().map(
             |(part, packages, only)| json!({"part": part, "build": build(part), "packages": packages, "only": only}),
         );
-        format!("code={}\nthreads={}\nlinux={}\n", self.code, self.threads, Value::Array(linux.collect()))
+        // Rooms, voice and mods, which the other jobs build without. Any crate below `game` can break them.
+        let features = self.tests.contains(HUB);
+        let linux = Value::Array(linux.collect());
+        format!("code={}\nthreads={}\nfeatures={features}\nlinux={linux}\n", self.code, self.threads)
     }
 
     /// The jobs on Linux with their packages, a line for each call of cargo, and the names of the tests to run.
@@ -467,7 +476,7 @@ mod tests {
             When::Queue => planned(&[file], false).queue().jobs(when),
             _ => planned(&[file], false).jobs(when),
         };
-        let nothing = "code=false\nthreads=false\nlinux=[]\n";
+        let nothing = "code=false\nthreads=false\nfeatures=false\nlinux=[]\n";
         for file in ["docs/Design.md", "AGENTS.md", ".github/workflows/nightly.yml"] {
             for when in [When::Branch, When::Queue, When::Main] {
                 assert_eq!(jobs(file, when), nothing, "{file}");
@@ -501,8 +510,13 @@ mod tests {
         let car = jobs("kits/move/car/src/car.rs", When::Branch);
         assert!(car.contains("tests:: pieces::move_car"), "{car}");
         let physics = jobs("crates/physics/src/lib.rs", When::Queue);
-        assert!(physics.starts_with("code=true\nthreads=true\n"), "{physics}");
+        assert!(physics.starts_with("code=true\nthreads=true\nfeatures=false\n"), "{physics}");
         assert!(physics.contains(r#""-p agentengine-physics""#), "{physics}");
+        let features = |file: &str, when| jobs(file, when).contains("features=true");
+        assert!(features("crates/physics/src/lib.rs", When::Branch) && features("Cargo.lock", When::Main));
+        assert!(
+            !features("crates/cli/src/main.rs", When::Branch) && !features("games/ember/src/main.rs", When::Branch)
+        );
         // One selection of packages, whether `game` was changed or only reached.
         let game = |jobs: String| {
             jobs.split("\"packages\":").find(|part| part.contains("agentengine-game")).map(|part| part.to_owned())
@@ -533,8 +547,8 @@ mod tests {
     fn main_keeps_each_build_once_and_with_the_packages_of_the_jobs() {
         let kept: Vec<Value> = serde_json::from_str(&planned(&["Cargo.lock"], false).keep()).unwrap();
         let names: Vec<_> = kept.iter().map(|build| build["build"].as_str().unwrap()).collect();
-        assert_eq!(names, ["cli", "crates", "draw", "game", "lint-linux", "lint-windows"]);
-        let game: Vec<_> = kept[3]["commands"].as_str().unwrap().lines().collect();
+        assert_eq!(names, ["cli", "crates", "draw", "features", "game", "lint-linux", "lint-windows"]);
+        let game: Vec<_> = kept[4]["commands"].as_str().unwrap().lines().collect();
         assert!(game.len() == 2 && game.iter().all(|command| command.ends_with(" --no-run")), "{game:?}");
         // The same selection as in the job, or cargo would choose other features.
         let jobs = planned(&["crates/game/src/lib.rs"], false).jobs(When::Branch);

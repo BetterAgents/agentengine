@@ -303,6 +303,9 @@ fn describe(ui: &mut Ui, name: &str, saved: Option<&Saved>, words: &Words) {
     if let Some(played) = saved.about["played"].as_f64().filter(|played| *played >= 1.) {
         ui.color(soft).caption(words.played.replace("{time}", &words.lasts(played)));
     }
+    if saved.earlier {
+        ui.color(ink).caption(&words.earlier);
+    }
 }
 
 /// The saved game with which a player goes on: the newest that can be loaded.
@@ -341,6 +344,8 @@ pub struct Words {
     /// There is no saved game at all.
     pub none: String,
     pub damaged: String,
+    /// The one before a damaged one, which is there in its place.
+    pub earlier: String,
     pub played: String,
     /// On the sign.
     pub saved: String,
@@ -379,6 +384,7 @@ impl Default for Words {
             empty: own("empty"),
             none: own("There is no saved game yet."),
             damaged: own("This saved game cannot be loaded"),
+            earlier: own("The last one is damaged. This is the one before it."),
             played: own("{time} played"),
             saved: own("Saved"),
             save: own("Save"),
