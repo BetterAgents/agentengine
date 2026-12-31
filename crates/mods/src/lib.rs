@@ -74,6 +74,15 @@ pub struct Spent {
     pub memory: usize,
     /// Units of execution used.
     pub fuel: u64,
+    /// How many units it had beside [`Limits::fuel`], to read what came at once after its start or a failure.
+    pub granted: u64,
+}
+
+impl Spent {
+    /// The fuel that counts against [`Limits::fuel`].
+    pub fn own(&self) -> u64 {
+        self.fuel.saturating_sub(self.granted)
+    }
 }
 
 /// Upper bounds for one guest.

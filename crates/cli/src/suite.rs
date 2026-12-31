@@ -83,14 +83,14 @@ pub fn accept(file: &str) -> String {
 /// So many lines that a test has printed before it failed are shown. The last ones tell most.
 const PRINTED: usize = 6;
 
-struct Unit {
-    passed: usize,
-    failures: Vec<String>,
+pub struct Unit {
+    pub passed: usize,
+    pub failures: Vec<String>,
     /// What the tests have printed that passed, if somebody has named them.
     said: Vec<String>,
 }
 
-fn unit_tests(context: &Context, target: &[String], filter: Option<&str>) -> Result<Unit> {
+pub fn unit_tests(context: &Context, target: &[String], filter: Option<&str>) -> Result<Unit> {
     // `cargo test` has no use for the name of an example to start.
     let mut args = vec!["test", "--no-fail-fast"];
     args.extend(target.iter().map(String::as_str));

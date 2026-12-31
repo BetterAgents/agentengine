@@ -398,6 +398,11 @@ impl Known {
         }
     }
 
+    /// What stands here of this component, see [`row`].
+    pub fn row(&self, component: &str) -> Option<&'static Row> {
+        row(&self.0.as_ref()?.types, component)
+    }
+
     /// Whether code with these rights of the game can bring this component of the engine into the world. A prefab of a mod
     /// can have each one that needs no name.
     pub fn brings(&self, does: &[&str], name: &str) -> bool {
@@ -446,9 +451,57 @@ impl Known {
         let keys: Vec<_> = right.split('/').filter(|key| *key != "**").collect();
         self.reached(&keys).into_iter().try_for_each(|one| match one {
             Reached::Refused(why) if !right.contains('*') => Err(no_mod(right, why)),
-            Reached::Named(_, place) if !has_star(&keys[place.clone()]) => is_named(&keys, place, rights.clone()),
+            Reached::Named(_, place) if !has_star(&keys[place.clone()]) => {
+                is_named(&keys, place, rights.clone()).map_err(|fault| fault.fix(GAME))
+            }
             _ => Ok(()),
         })
+    }
+
+    /// Whether a mod can write at this path outside of the world because of one right of the game.
+    pub fn gives(&self, path: &str, right: &str) -> bool {
+        let keys: Vec<_> = path.split('/').collect();
+        self.reached(&keys).into_iter().all(|one| match one {
+            Reached::Refused(_) => false,
+            Reached::Named(_, place) => {
+                !has_star(&keys[place.clone()]) && is_named(&keys, place, std::iter::once(right)).is_ok()
+            }
+        })
+    }
+
+    /// Whether anything can come of a right for this path. A mod can have one of which each write is refused: for a field
+    /// that belongs to the engine, for what is heard without `plays`, and for a resource whose parts it has to name.
+    /// `field` is the component with the key behind it, if the path leads to one.
+    pub fn check_use(&self, path: &str, field: Option<(&str, Option<&str>)>, plays: bool) -> Result<()> {
+        let Some(parts) = &self.0 else { return Ok(()) };
+        if let Some((row, key)) = field.and_then(|(component, key)| Some((self.row(component)?, key))) {
+            if row.heard && !plays {
+                return Err(unheard(row));
+            }
+            let kept = row.kept.iter().find(|own| Some(own.trim_end_matches('?')) == key);
+            let note = row.notes().iter().find(|(own, _)| Some(*own) == key);
+            return match (kept, note) {
+                (Some(own), _) => Err(keeps(row, own)),
+                (None, Some((own, _))) => Err(remembers(row, own)),
+                (None, None) => Ok(()),
+            };
+        }
+        let keys: Vec<_> = path.split('/').filter(|key| *key != "**").collect();
+        if has_star(&keys) {
+            return Ok(());
+        }
+        let mut whole = None;
+        super::rights::ends(&parts.state, &parts.shapes, &keys, &mut |shape, rest| {
+            whole = whole.or_else(|| parts.resource(shape).filter(|_| rest.is_empty()));
+            true
+        });
+        let names = |one: &Resource| one.parts.iter().map(|(own, _)| own.join("/")).collect::<Vec<_>>();
+        match whole.map(|one| (one.why, names(one))) {
+            Some((why, names)) if names.is_empty() => Err(no_mod(path, why)),
+            // The whole is a part.
+            Some((_, names)) if !names.contains(&String::new()) => Err(unnamed(path, &names.join("` or `"))),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this right for a path is only for what the mod itself makes.
@@ -573,12 +626,14 @@ pub(super) fn may(row: &Row, path: &str, asks: &mut dyn FnMut(Wish<'_>) -> bool)
     match row.hold {
         Hold::Refused(why) => Err(no_mod(row.name, why)),
         Hold::Named(_) if !asks(Wish::Names(path)) => Err(unnamed(path, row.name)),
-        _ if row.heard && !asks(Wish::Plays) => {
-            let fault = Fault::new(format!("`{}` is heard, so it needs the right `play`", row.name));
-            Err(fault.fix("write `play` into `does` of its mod.toml"))
-        }
+        _ if row.heard && !asks(Wish::Plays) => Err(unheard(row)),
         _ => Ok(()),
     }
+}
+
+fn unheard(row: &Row) -> Fault {
+    Fault::new(format!("`{}` is heard, so it needs the right `play`", row.name))
+        .fix("write `play` into `does` of its mod.toml")
 }
 
 /// Whether the fields that belong to the engine are as they were, and no number is too large. Without a component they
@@ -603,8 +658,7 @@ pub(super) fn is_kept(row: &Row, before: &Value, now: &Value) -> Result<()> {
         None => now.is_null() || before.get(key).is_none_or(|before| is_new(before, new)),
     };
     if let Some((key, _)) = row.notes().iter().find(|note| !is_note_kept(note)) {
-        let fault = Fault::new(format!("no mod writes `{}/{key}`: the engine remembers something there", row.name));
-        return Err(fault.fix("write the other fields alone, each by its own path"));
+        return Err(remembers(row, key));
     }
     let Some((key, most)) = row.most else { return Ok(()) };
     let number = |value: &Value| value.get(key).and_then(Value::as_f64);
@@ -613,6 +667,10 @@ pub(super) fn is_kept(row: &Row, before: &Value, now: &Value) -> Result<()> {
         return Err(fault.fix("write a smaller number"));
     }
     Ok(())
+}
+fn remembers(row: &Row, key: &str) -> Fault {
+    let fault = Fault::new(format!("no mod writes `{}/{key}`: the engine remembers something there", row.name));
+    fault.fix("write the other fields alone, each by its own path")
 }
 fn keeps(row: &Row, key: &str) -> Fault {
     let key = key.trim_end_matches('?');
@@ -662,6 +720,8 @@ pub(super) fn moves(what: &str, row: &Row) -> Fault {
 pub(super) fn no_mod(name: &str, why: &str) -> Fault {
     Fault::new(format!("no mod writes `{name}`: {why}")).fix("let the game do it, with a command of its own")
 }
+/// If only the game has not named it.
+pub(super) const GAME: &str = "the game has to name it in `settings.mods.does` too, because `*` does not stand for it";
 pub(super) fn unnamed(path: &str, name: &str) -> Fault {
     Fault::new(format!("`{path}` needs a right that names `{name}`, and `*` does not"))
         .fix(format!("write `{name}` in place of `*` into `does` of its mod.toml, if the game allows that"))

@@ -166,6 +166,12 @@ pub struct Identity {
     pub digest: String,
 }
 
+/// Whether a right can have it. The player reads rights in a question. So they are no sentences and look like nothing
+/// else.
+pub(super) fn in_right(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_.*#:/".contains(c)
+}
+
 fn version(text: &str) -> Result<Version> {
     if text.len() > 128 {
         return Err(bad("a mod version exceeds 128 bytes"));
@@ -204,10 +210,8 @@ impl Code {
         }
         for list in [&self.reads, &self.sends, &self.does, &self.answers] {
             let mut known = BTreeSet::new();
-            // The player reads them in a question. So they are no sentences and look like nothing else.
-            let fits = |c: char| c.is_ascii_alphanumeric() || "-_.*#:/".contains(c);
             if let Some(right) =
-                list.iter().find(|right| !right.contains(agentengine_assets::hidden) && !right.chars().all(fits))
+                list.iter().find(|right| !right.contains(agentengine_assets::hidden) && !right.chars().all(in_right))
             {
                 let short = &right[..right.floor_char_boundary(64)];
                 return Err(Fault::new(format!(
@@ -222,7 +226,7 @@ impl Code {
                 return Err(Fault::new(format!("`{short}` in `[code]` has more than {STARS} `*` between two `/`"))
                     .fix("write one `*` for several parts of a name"));
             }
-            let wrong = |right: &String| right.is_empty() || right.len() > 512 || !right.chars().all(fits);
+            let wrong = |right: &String| right.is_empty() || right.len() > 512 || !right.chars().all(in_right);
             if list.len() > 256 || list.iter().any(|right| wrong(right) || !known.insert(right)) {
                 return Err(bad("a list in `[code]` has at most 256 different texts of 1 to 512 visible bytes"));
             }

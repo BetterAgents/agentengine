@@ -210,8 +210,9 @@ impl<M: Machine> Instance for Loaded<M> {
     }
 
     fn spent(&self) -> Spent {
-        let most = self.limits.fuel.saturating_add(self.budget.granted);
-        self.live.as_ref().map_or_else(Spent::default, |live| live.spent(most))
+        let granted = self.budget.granted;
+        let most = self.limits.fuel.saturating_add(granted);
+        self.live.as_ref().map_or_else(Spent::default, |live| Spent { granted, ..live.spent(most) })
     }
 
     fn log(&self) -> &str {
@@ -351,6 +352,7 @@ macro_rules! adapter {
                 Spent {
                     memory: self.memory.data_size(&self.store),
                     fuel: fuel.saturating_sub(self.store.get_fuel().unwrap_or(0)),
+                    granted: 0,
                 }
             }
 

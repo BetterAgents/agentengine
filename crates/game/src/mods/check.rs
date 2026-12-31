@@ -1,14 +1,17 @@
 //! `{"do": "check"}`: play the game with a mod, and tell what goes wrong that goes well without it. It can say that it
-//! does not know, and why. It never calls a mod good of which it has not seen that. So no mod with code is, because the
-//! code does not run here.
+//! does not know, and why. It never calls a mod good of which it has not seen that.
+//!
+//! Code runs here only if it lies in a folder in `mods` beside the assets of a game in development. Whoever makes the
+//! game has put it there, as they have its own code. A pack is from somebody else, and waits for the yes of a player.
+use super::api::judge;
 use super::choose::{Choosing, Listed};
 use super::list::{ADDS, REPLACES, SAME, told};
 use super::manifest::{Choice, Selection};
+use super::package;
 use crate::any::GameKind;
 use crate::base::Base;
 use crate::crash::guard;
 use crate::files::Files;
-use crate::player::Player;
 use crate::saves::{Saves, shared};
 use crate::session::Session;
 use crate::{Game, Settings};
@@ -17,6 +20,9 @@ use agentengine_reflect::{Value, json};
 use agentengine_scene::{Origin, target};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+
+mod code;
+use code::{Hands, Watched};
 
 /// So many faults, notes and files are told.
 const TOLD: usize = 16;
@@ -74,19 +80,42 @@ impl Heard {
     }
 }
 
-/// `name` is the mod, and `ticks` is how long it plays, in `scene` if there is one. On are also the mods that it needs.
+/// `name` is the mod, and `ticks` is how long it plays, in `scene` if there is one. `play` can be the file of a recording:
+/// then the game gets its commands, and is played at least to its end. On are also the mods that it needs.
 pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
     let name = asked["name"].as_str().unwrap_or_default();
     let settings = Settings::of::<G>();
     let all = Choosing::new(folder, None, GameKind::of::<G>(), settings.mods, Selection::default()).list();
     let on = with_all_it_needs(&all, name)?;
-    let (scene, ticks) = (asked["scene"].as_str(), asked["ticks"].as_u64().unwrap_or(0));
+    let ticks = asked["ticks"].as_u64().unwrap_or(0);
     if ticks == 0 {
         return Err(Fault::new("`check` has to play the game").fix("give it a tick or more, such as `--ticks 600`"));
     }
-    let play = |on: &[String]| {
-        let choices = Selection { active: on.iter().map(Choice::files).collect() };
-        played::<G>(folder, scene, &choices, ticks)
+    let scene = asked["scene"].as_str();
+    let mut hands = asked["play"].as_str().map_or_else(|| Ok(Hands::none(scene)), Hands::read)?;
+    let ticks = hands.replay.as_ref().map_or(ticks, |replay| ticks.max(replay.until.0));
+    let has_code = |name: &str| {
+        all.iter().any(|one| one.name == name && one.manifest.as_ref().is_some_and(|manifest| manifest.code.is_some()))
+    };
+    let (found, _) = package::candidates(folder, None, None);
+    let is_own =
+        |name: &str| found.get(&name.to_ascii_lowercase()).is_some_and(|one| one.name == name && one.path.is_dir());
+    let runs = |name: &str| settings.mods.code && has_code(name) && is_own(name);
+    if hands.replay.is_some() || on.iter().any(|name| runs(name)) {
+        hands.hold(ticks);
+    }
+    let begin = |on: &[String]| -> Result<Session<G>> {
+        let choice = |name: &String| if runs(name) { Choice::with_code(name) } else { Choice::files(name) };
+        let choices = Selection { active: on.iter().map(choice).collect() };
+        let (seed, scene) = (hands.seed, hands.scene.as_deref());
+        let mut session =
+            guard(|| Session::<G>::selected(seed, scene, folder.to_owned(), hands.player.clone(), &choices))??;
+        // Nobody edits, saves or wants to know more of it afterwards.
+        (session.files, session.saves, session.keeps) = (Files::none(), shared(Saves::memory()), false);
+        if let Some(replay) = &hands.replay {
+            session.follow(replay.clone());
+        }
+        Ok(session)
     };
     // Then nobody can tell what the mod does.
     let own = |fault: Fault, more: &str| {
@@ -94,7 +123,7 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
         Fault { cause, ..fault }
     };
     let others: Vec<_> = on.iter().filter(|other| *other != name).cloned().collect();
-    let (session, before) = play(&others).map_err(|fault| own(fault, ""))?;
+    let (session, before) = begin(&others).map(|new| played(new, ticks, None)).map_err(|fault| own(fault, ""))?;
     if let Some(fault) = session.broken.clone() {
         return Err(own(fault, ""));
     }
@@ -102,8 +131,10 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
     let said = |all: Vec<(u64, String)>| -> Value {
         all.into_iter().take(TOLD).map(|(tick, text)| json!({"tick": tick, "text": text})).collect()
     };
-    let (session, mut heard) = match play(&on) {
-        Ok(played) => played,
+    let anew = || begin(&on);
+    let mut watched = hands.replay.as_ref().filter(|_| runs(name)).map(|replay| Watched::new(name, &anew, replay));
+    let (session, mut heard) = match begin(&on) {
+        Ok(new) => played(new, ticks, watched.as_mut()),
         // It does not even start.
         Err(fault) => {
             // With a mod the game refuses mistakes that it only tells without one.
@@ -127,6 +158,16 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
                 .fix("repair it in the game first. Then all that is told comes from the mod"),
         );
     }
+    let code = all.iter().find(|one| one.name == name && settings.mods.code);
+    let code = code.and_then(|one| one.manifest.as_ref()?.code.as_ref());
+    let judged =
+        code.map_or_else(Vec::new, |code| judge(code, &[], session.base(), &session.state.game, settings.mods));
+    // The game tells some of them too when it starts the code, and with other advice.
+    heard.faults.retain(|(_, text)| !judged.iter().any(|fault| text.contains(&fault.cause)));
+    for fault in judged {
+        let file = format!("mods/{name}/{}", fault.file);
+        heard.add(0, true, Fault { file, ..fault }.to_string());
+    }
     let end = session.tick.0;
     if let Some(fault) = &session.broken {
         // It breaks only with the mod, whatever was heard before in the same words.
@@ -135,15 +176,17 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
         let cause = format!("the game has ended by itself in tick {end} of {ticks}, and nobody saw what comes later");
         unsure.push(Fault::new(cause).fix(format!("if it should end there, play only so long: `--ticks {end}`")));
     }
-    let has_code = |name: &str| {
-        all.iter().any(|one| one.name == name && one.manifest.as_ref().is_some_and(|manifest| manifest.code.is_some()))
-    };
-    for name in on.iter().filter(|name| has_code(name)) {
-        let cause = format!("`{name}` has code. `check` plays only with its files, so nobody saw what its code does");
-        unsure.push(Fault::new(cause).fix(format!(
-            "play with it and read the log: `cargo run -- --with-mods {name} --headless --ticks 600`. `check` says this \
-             of each mod with code"
-        )));
+    for name in on.iter().filter(|name| has_code(name) && !runs(name)) {
+        unsure.push(if settings.mods.code {
+            Fault::new(format!("`{name}` is a pack with code, and that did not run here, so nobody saw what it does"))
+                .fix(format!(
+                    "whoever makes it can check it in its folder. If you trust it, play with it: `cargo run -- \
+                     --with-mods {name} --headless --ticks 600`"
+                ))
+        } else {
+            Fault::new(format!("`{name}` has code, and this game runs no code of mods"))
+                .fix("write `settings.mods.code = true;` into `Game::settings`, or take `[code]` out of its mod.toml")
+        });
     }
     let base = session.base();
     let (mut files, mut added) = (Vec::new(), BTreeMap::new());
@@ -163,7 +206,9 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
             "give a file in mods/{name} the path that it has below assets in the game, and write into it what is to be \
              different"
         )));
-    } else if !files.iter().any(|(_, how)| [ADDS, REPLACES].contains(how)) {
+    } else if !files.iter().any(|(_, how)| [ADDS, REPLACES].contains(how))
+        && !watched.as_ref().is_some_and(Watched::is_proven)
+    {
         let cause = "it has only new files. The code of the game can ask for them, and nobody sees that here";
         let fix = format!("switch {name} on in the game and look, or name them in a scene or prefab of the game");
         unsure.push(Fault::new(cause).fix(fix));
@@ -171,7 +216,7 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
     heard.add_parts(base);
     let is_made = |file: &str| ["scenes/", "prefabs/"].iter().any(|folder| file.starts_with(folder));
     let own = files.iter().filter(|(file, how)| *how != SAME && is_made(file)).map(|(file, _)| target(file));
-    let scene = scene.map(|name| format!("scenes/{name}.toml"));
+    let scene = hands.scene.as_ref().map(|name| format!("scenes/{name}.toml"));
     let missed: BTreeSet<_> = own.chain(scene.clone()).filter(|file| !heard.played.contains(file)).collect();
     if !missed.is_empty() {
         let mut names: Vec<_> = missed.iter().take(TOLD).map(String::as_str).collect();
@@ -185,13 +230,21 @@ pub(super) fn check<G: Game>(asked: &Value, folder: &Path) -> Result<Value> {
             None => unsure.push(fault),
         }
     }
+    let mut of_code = json!({});
+    if let Some(watched) = watched {
+        watched.tell(&session, &mut of_code, &mut heard, &mut unsure);
+    }
     // The session also names one that was asked for and never came.
     let seen = session.seen().filter(|name| heard.played.contains(&format!("scenes/{name}.toml")));
     let unsure: Vec<_> = unsure.iter().map(|one| json!({"cause": one.cause, "fix": one.fix})).collect();
-    Ok(json!({
+    let mut says = json!({
         "mod": name, "good": heard.faults.is_empty() && unsure.is_empty(), "scene": seen, "ticks": end,
         "files": told(&files, &added), "faults": said(heard.faults), "notes": said(heard.notes), "unsure": unsure,
-    }))
+    });
+    if let (Some(says), Value::Object(mut more)) = (says.as_object_mut(), of_code) {
+        says.append(&mut more);
+    }
+    Ok(says)
 }
 
 /// The mod with those in its `after`, and in theirs. The game puts them in order.
@@ -218,12 +271,16 @@ fn with_all_it_needs(all: &[Listed], name: &str) -> Result<Vec<String>> {
     Ok(on)
 }
 
-/// Start the game with these mods, and let time pass. A fault is why it does not start.
-fn played<G: Game>(folder: &Path, scene: Option<&str>, choices: &Selection, ticks: u64) -> Result<(Session<G>, Heard)> {
-    let mut session = guard(|| Session::<G>::selected(1, scene, folder.to_owned(), Player::default(), choices))??;
-    // Nobody edits, saves or wants to know more of it afterwards.
-    (session.files, session.saves, session.keeps) = (Files::none(), shared(Saves::memory()), false);
+/// Let time pass, while somebody looks at the code of a mod or not.
+fn played<G: Game>(
+    mut session: Session<G>,
+    ticks: u64,
+    mut watched: Option<&mut Watched<'_, G>>,
+) -> (Session<G>, Heard) {
     let mut heard = Heard::default();
+    if let Some(watched) = &mut watched {
+        watched.begin(&session);
+    }
     let (errors, warnings) = crate::absent::mistakes(session.base());
     errors.iter().for_each(|fault| heard.add(0, true, fault.to_string()));
     warnings.iter().for_each(|fault| heard.add(0, false, fault.to_string()));
@@ -240,10 +297,14 @@ fn played<G: Game>(folder: &Path, scene: Option<&str>, choices: &Selection, tick
             }
         }
         if is_end {
-            return Ok((session, heard));
+            return (session, heard);
         }
-        session.step();
-        session.forget_told();
+        if let Some(watched) = &mut watched {
+            watched.step(&mut session, &mut heard);
+        } else {
+            session.step();
+            session.forget_told();
+        }
     }
 }
 

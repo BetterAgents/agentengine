@@ -12,6 +12,7 @@
 //! A session and its copies have one accepted set of files and tables, which nothing changes. An edit of a file makes
 //! another set, and only one that is right as a whole takes its place. A reference to a value of a table that somebody
 //! still has keeps its value. Rules between several tables belong in `Table::checked`, which sees all of them.
+mod api;
 mod author;
 mod bodies;
 mod cells;

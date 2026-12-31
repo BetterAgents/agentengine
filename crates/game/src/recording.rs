@@ -217,6 +217,11 @@ pub(crate) fn own_reason(models: &[String]) -> Option<Fault> {
     (!models.is_empty()).then(|| own_triangles(&models.join("`, `")))
 }
 
+/// Where a recording begins.
+pub(crate) fn begun(replay: &Replay) -> Begun {
+    more(replay).get("scene").map_or(Begun::Later, |scene| Begun::Anew(scene.as_str().map(str::to_owned)))
+}
+
 fn more(replay: &Replay) -> Value {
     unwrap(&replay.start).and_then(|opened| from_slice(opened.more).ok()).unwrap_or_default()
 }
@@ -290,7 +295,7 @@ pub(crate) fn again<G: Game>(old: &Replay, base: Base, out: &Path) -> Result<Val
     #[cfg(feature = "mods")]
     let mods = opened.mods()?;
     let more: Value = from_slice(opened.more).unwrap_or_default();
-    let begun = more.get("scene").map_or(Begun::Later, |scene| Begun::Anew(scene.as_str().map(str::to_owned)));
+    let begun = begun(old);
     let scenes_changed = !same_scenes(old, &base);
     let types = base.types.clone();
     let scenes = base.scenes.clone();

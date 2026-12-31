@@ -215,9 +215,11 @@ voice --test
   It runs only while you wait for it, and ends with code 1 if it heard only zeros or could not play.
   The game needs the feature \"voice\" of agentengine-game: --features agentengine-game/voice builds it with it."),
     ("mod", "\
-mod new NAME              begin a mod for this game in mods/NAME, with a small file that changes something
+mod new NAME [--code]     begin a mod for this game in mods/NAME, with a small file that changes something
+mod api [NAME]            what this game lets the code of a mod do. With NAME: write it into mods/NAME/src/api.rs
 mod list                  which mods there are, which are on and in which order, and what their files do
-mod check NAME [--scene NAME] [--ticks 600]    play the game with it, and tell what it does and what is wrong
+mod check NAME [SCRIPT | FILE] [--scene NAME] [--ticks 600]    play the game with it, and tell what it does
+mod test NAME [as check]  run the tests of its crate, and then check it for 200 ticks
 mod pack NAME [--out FOLDER]    make the one file that players get: .x/mods/NAME.mod
       [--program FILE | -p PACKAGE] [--bin NAME | --example NAME] [--release] [--features A,B]
   A mod is a folder with a mod.toml and files that go over those of the game: scenes, prefabs, tables, pictures,
@@ -225,15 +227,21 @@ mod pack NAME [--out FOLDER]    make the one file that players get: .x/mods/NAME
   replaces that one. NAME.add.toml only changes what it names. The game has to allow mods first, and shows a page
   on which the player switches them on. The guide for all of it is docs/Mods.md of the engine.
   All ask the game itself. In its folder they build it first. --program names the program of an installed game (or
-  its .app), and then mods/NAME is in the present folder. check needs the folder of the game.
+  its .app), and then mods/NAME is in the present folder. check and test need the folder of the game.
   new gives the first thing in the start scene that has a color another one, so that the mod can be seen at once.
   check plays without a window, once with the mod and once without it, and tells only the faults that come with
   the mod, each with its file and fix. On are NAME and the mods in its `after`. It also tells what each file does,
   which ones change nothing or are named nowhere, and which surfaces have no room in the game. Exit code 0 only if
   nothing is wrong and it has seen that: the mod changes the game, which was played to the end, and each scene and
   prefab of the mod was in it. Otherwise it says what it does not know. --scene begins in another scene.
-  None of these runs the code of a mod. So check never calls a mod with code good, and says that nobody has seen
-  what the code does. To see it: cargo run -- --with-mods NAME --headless --ticks 600
+  Code: new --code makes a crate instead, that builds and passes its test. api tells each value that the game lets
+  a mod read or write, its commands, prefabs and questions, and with NAME makes a function of each.
+  check, test and pack build the code of NAME and put the module beside mod.toml. Cargo runs what a crate brings
+  for its build, such as a build.rs, outside of the sandbox: only for a mod that you trust.
+  check runs the code of the folders in mods of this game, never that of a pack. A SCRIPT, a FILE with one or a
+  FILE.replay plays the game meanwhile. In the middle it saves, loads that into a new game and compares the two: a
+  value that the code forgot to `keep` makes a difference. It tells acts, fuel, memory, the log and what of [code]
+  was not used. Code that has done nothing is not called good. new, api, list and pack run no code of a mod.
   list is about the player of a window of `cargo run`, and with --program about the one of the installed game. It
   has exit code 1 for a broken mod that is on, and not for one that is off.
   pack makes the same bytes each time, and refuses a mod that is not for this game. It names the files in it, and

@@ -1,5 +1,7 @@
 //! The code of mods, run beside a game. Each mod has a sandbox of its own and sees the state as it was before all acts of
 //! the tick. What it wants is checked against its rights here, and happens in `code.rs`.
+#[cfg(not(feature = "packaged"))]
+use super::code::Seen;
 use super::code::{Broken, ENTITY, FOR_AUTHORS, Fits, Grown, Keeps, Live, REFUSED, Wrong};
 use super::paid::PART;
 use super::reads::{Place, at, gather};
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 mod tests;
 
 /// So many mods with code at most.
-const MOST: usize = 16;
+pub(super) const MOST: usize = 16;
 
 #[cfg(not(feature = "mods-fast"))]
 const SANDBOX: &dyn Sandbox = &agentengine_mods::Wasmi;
@@ -156,6 +158,9 @@ struct One {
     weighed: Option<Made>,
     /// The window after the last one in which somebody has looked for a name that it could have meant.
     advised: u64,
+    /// In this tick it ran or was asked something, and so many of its answers were another value.
+    called: bool,
+    changed: usize,
 }
 
 enum Found {
@@ -305,6 +310,7 @@ impl Live for Runner {
         let mut acts = Vec::new();
         for (who, one) in (0..).zip(&mut self.mods) {
             let began = Instant::now();
+            (one.called, one.changed) = (false, 0);
             one.sweep(self.place.keys(), game);
             one.store = (one.store + one.share.filled).min(one.share.store);
             let bodies = self.bodies.get(usize::from(who)).copied().unwrap_or(0);
@@ -403,6 +409,21 @@ impl Live for Runner {
         }
     }
 
+    #[cfg(not(feature = "packaged"))]
+    fn seen(&self) -> Vec<Seen<'_>> {
+        fn seen(one: &One) -> Seen<'_> {
+            let running = one.running.as_ref();
+            Seen {
+                name: &one.name,
+                called: one.called,
+                spent: running.filter(|_| one.called).map(Running::spent).unwrap_or_default(),
+                reads: running.map(Running::reads),
+                changed: one.changed,
+            }
+        }
+        self.mods.iter().map(seen).collect()
+    }
+
     fn answers(&mut self, name: &str) -> bool {
         self.answering(name).iter().any(|who| self.mods[usize::from(*who)].open)
     }
@@ -435,7 +456,10 @@ impl Live for Runner {
                     let made = (had - left) * PART;
                     match done {
                         _ if made > 0 && !one.spend(tick, made) => self.wrong.push(one.wrong(who, too_much())),
-                        Ok(()) => value = answer,
+                        Ok(()) => {
+                            one.changed += 1;
+                            value = answer;
+                        }
                         Err(fault) => {
                             let cause = format!("its answer to `{name}`: {}", fault.cause);
                             self.wrong.push(one.wrong(who, Fault { cause, ..fault }));
@@ -458,6 +482,7 @@ impl Live for Runner {
         let mut all = Vec::new();
         for (who, one) in (0..).zip(&mut self.mods) {
             let ran = std::mem::take(&mut one.ran);
+            one.called = ran;
             let began = Instant::now();
             if let Some(running) = one.running.as_mut().filter(|_| ran)
                 && let Err(fault) = running.settle()
@@ -611,6 +636,8 @@ impl One {
             swept: None,
             weighed: None,
             advised: 0,
+            called: false,
+            changed: 0,
         }
     }
 

@@ -452,7 +452,7 @@ fn seven() -> Vec<u8> {
 }
 
 #[test]
-fn the_tools_run_no_code_and_say_so() -> Result<()> {
+fn only_check_runs_code_and_the_others_say_so() -> Result<()> {
     let root = tempdir()?;
     let root = root.path();
     stock(root);
@@ -481,25 +481,20 @@ fn the_tools_run_no_code_and_say_so() -> Result<()> {
     assert_eq!((&says["mods"][0]["on"], &says["faults"]), (&true.into(), &json!([])), "{says}");
     ask(json!({"do": "new"}))?;
 
-    let look = || ask(json!({"do": "check", "name": "one", "ticks": 60}));
-    let says = look()?;
-    let words = unsure(&says);
-    assert!(words.contains("`one` has code") && words.contains("--with-mods one"), "{says}");
-    assert!(!words.contains("it changes nothing"), "{says}");
-    assert_eq!(says["ticks"], 60);
-    // Files that are good do not make the code good.
-    write(&folder, "words.txt", "mine");
-    assert!(unsure(&look()?).contains("`one` has code"));
-    // The same for one that is on only because another needs it.
+    // In a folder of the game it is that of whoever makes the game, so only `check` runs it, also if another one needs it.
+    let look = |name: &str| ask(json!({"do": "check", "name": name, "ticks": 60}));
     write(&install(root, "two", "after = ['one']"), "words.txt", "yours");
-    let says = ask(json!({"do": "check", "name": "two", "ticks": 60}))?;
-    assert!(unsure(&says).contains("`one` has code"), "{says}");
+    let says = look("one")?;
+    assert!(texts(&says["faults"]).iter().any(|text| text.contains("the code runs")), "{says}");
+    let fault = look("two").unwrap_err();
+    assert!(fault.cause.contains("also without `two`") && fault.cause.contains("the code runs"), "{fault}");
+    write(&folder, "words.txt", "mine");
 
     let file = root.join("one.mod");
     let pack = || ask(json!({"do": "pack", "folder": folder, "file": file}));
     let says = pack()?;
     assert_eq!(says["files"], json!(["mod.toml", "mod.wasm", "words.txt"]));
-    assert!(says["notes"].to_string().contains("nobody has looked at this code"), "{says}");
+    assert!(says["notes"].to_string().contains("nobody has looked here what it does"), "{says}");
     assert_eq!(&fs::read(&file)?[..5], b"AMOD2");
     pack()?;
 

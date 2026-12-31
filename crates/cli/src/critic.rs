@@ -38,7 +38,7 @@ struct Wish {
 }
 
 /// How the game is played.
-enum How {
+pub enum How {
     /// The game tries by itself what can be done.
     Alone(u64),
     Script(Vec<Step>),
@@ -84,7 +84,7 @@ fn is_recording(file: &Path) -> bool {
 
 /// What somebody wants to be played: a recording, a file with a script, or its words. A script can say how the game
 /// starts.
-fn played(context: &Context, words: Vec<Word>, args: &mut Vec<String>) -> Result<How> {
+pub fn played(context: &Context, words: Vec<Word>, args: &mut Vec<String>) -> Result<How> {
     if let Some(file) = named(context, &words).filter(|file| is_recording(file)) {
         return Ok(How::Recording(file));
     }
@@ -271,7 +271,7 @@ fn tell(
 }
 
 /// Without what only looks at the game: all copies would write the same pictures.
-fn silent(steps: Vec<Step>) -> Vec<Step> {
+pub fn silent(steps: Vec<Step>) -> Vec<Step> {
     let only_looks = |action: &Action| {
         matches!(action, Action::Quit | Action::Shot { .. } | Action::Sheet { .. } | Action::State { .. })
     };

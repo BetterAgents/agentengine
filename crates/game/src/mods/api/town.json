@@ -1,0 +1,62 @@
+{
+  "abi": 1,
+  "game": "town",
+  "version": "1.5.0",
+  "files": true,
+  "code": true,
+  "world": "world",
+  "reads": ["world/*/lamp/**","world/*/transform/position","hero/**","score","world/*/transform/position/x","torch","pet/health","pet/bag/axe/count","pet/bag/sword/count","luck","pair/0","small","way/run/speed","gone"],
+  "sends": ["Hit","leave","build","big*","small*"],
+  "does": ["write:world/h*/lamp/power","write:world/*/transform/position","write:world/*/parent","write:hero/bag/*/count","spawn:fire*","remove:*","tell","write:torch/power","write:torch","write:pair/1","spawn:old*lamp","spawn:fog*","play","write:world/*/freeze/**","write:world/*/animator/fired"],
+  "answers": ["damage","trade","price*"],
+  "commands": {
+    "hit": {"about":"Take health from the hero.","takes":{"type":"number"}},
+    "leave": {},
+    "build": {"takes":{"type":"object","properties":{"what":{"type":"string"},"at":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}},"required":["what","at"],"additionalProperties":false}},
+    "big_hit": {"takes":{"type":"number"}}
+  },
+  "paths": {
+    "world/*/parent": {"schema":{"type":"string","description":"The entity on which it hangs, by its name."},"write":["world/*/parent"],"body":true,"named":"It can hang one thing on another, which moves and removes it with that"},
+    "world/*/lamp/power": {"schema":{"type":"number","description":"How bright it is.","minimum":0.0,"maximum":5.0},"read":["world/*/lamp/power"],"write":["world/h*/lamp/power"],"seen":["hall"]},
+    "world/*/lamp/mood": {"schema":{"$ref":"#/$defs/Mood","default":"calm"},"read":["world/*/lamp/mood"],"seen":["hall"]},
+    "world/*/transform/position": {"schema":{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"In metres. Y is up, and -Z is forward.","default":[0.0,0.0,0.0]},"read":["world/*/transform/position"],"write":["world/*/transform/position"],"seen":["hall"],"engine":true,"body":true},
+    "hero/health": {"schema":{"type":"number","description":"Without any the game is lost.","minimum":0.0,"maximum":100.0},"read":["hero/health"]},
+    "hero/name": {"schema":{"type":"string"},"read":["hero/name"]},
+    "hero/bag": {"schema":{"type":"object","additionalProperties":{"$ref":"#/$defs/Thing"},"default":{}},"read":["hero/bag"]},
+    "hero/bag/*/count": {"schema":{"type":"integer","minimum":0},"read":["hero/bag/*/count"],"write":["hero/bag/*/count"]},
+    "score": {"schema":{"type":"integer","minimum":0},"read":["score"]},
+    "torch/power": {"schema":{"type":"number","description":"How bright it is.","minimum":0.0,"maximum":5.0},"read":["torch"],"write":["torch/power"]},
+    "torch/mood": {"schema":{"$ref":"#/$defs/Mood","default":"calm"},"read":["torch"]},
+    "torch": {"schema":{"$ref":"#/$defs/Lamp"},"read":["torch"],"write":["torch"]},
+    "pet/health": {"schema":{"type":"number","description":"Without any the game is lost.","minimum":0.0,"maximum":100.0},"read":["pet/health"]},
+    "pet/bag/*/count": {"schema":{"type":"integer","minimum":0},"read":["pet/bag/axe/count","pet/bag/sword/count"]},
+    "luck": {"schema":{"anyOf":[{"type":"number"},{"type":"null"}]},"read":["luck"]},
+    "small": {"schema":{"type":"integer","minimum":0.0,"maximum":255.0},"read":["small"]},
+    "#bodies": {"schema":{"type":"integer","description":"How many more bodies it can bring into play.","minimum":0,"maximum":96.0},"read":["#bodies"],"engine":true}
+  },
+  "prefabs": {
+    "firefly": {"right":"spawn:firefly"},
+    "old lamp": {"right":"spawn:old*lamp"}
+  },
+  "questions": {
+    "damage": {"type":"number"},
+    "trade": {"$ref":"#/$defs/Trade"},
+    "price*": {"type":"integer","minimum":0}
+  },
+  "others": [{"in":"reads","right":"world/*/transform/position/x","why":"a part without a name of its own: `game.get(\"world/*/transform/position/x\")`"},{"in":"reads","right":"pair/0","why":"a part without a name of its own: `game.get(\"pair/0\")`"},{"in":"reads","right":"way/run/speed","why":"a part without a name of its own: `game.get(\"way/run/speed\")`"},{"in":"reads","right":"gone","why":"there is no `gone`"},{"in":"sends","right":"small*","why":"the game has no such command"},{"in":"does","right":"remove:*","why":"`act.remove(name)`"},{"in":"does","right":"tell","why":"`act.tell(text)`"},{"in":"does","right":"write:pair/1","why":"a part without a name of its own: `act.write(\"pair/1\", value)`"},{"in":"does","right":"spawn:fog*","why":"there is no such prefab"},{"in":"does","right":"play","why":"`act.play(sound, at)`"},{"in":"does","right":"write:world/*/freeze/**","why":"no mod writes `freeze`: it stops the whole world, and removes its entity in the end"},{"in":"does","right":"write:world/*/animator/fired","why":"no mod writes `animator/fired`: the game and the engine do things because of it"},{"in":"answers","right":"price*","why":"the name that the game asks with stands in `question` of `answer`"}],
+  "limits": {
+    "fuel": 8000000,
+    "memory": 8388608,
+    "parts": 8192,
+    "bytes": 1048576,
+    "bodies": 96,
+    "kept": 65536
+  },
+  "$defs": {
+    "Mood": {"oneOf":[{"const":"calm"},{"const":"angry"}]},
+    "Lamp": {"type":"object","properties":{"power":{"type":"number","description":"How bright it is.","minimum":0.0,"maximum":5.0},"mood":{"$ref":"#/$defs/Mood","default":"calm"}},"required":["power"],"additionalProperties":false,"description":"It gives light."},
+    "Thing": {"type":"object","properties":{"count":{"type":"integer","minimum":0}},"required":["count"],"additionalProperties":false},
+    "Trade": {"type":"object","properties":{"price":{"type":"integer","minimum":0}},"required":["price"],"additionalProperties":false,"description":"Only a question has it."}
+  },
+  "format": 1
+}

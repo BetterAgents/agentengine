@@ -62,6 +62,11 @@ pub(crate) trait Live: Send {
     fn tick(&mut self, tick: Tick, game: &dyn AnyGame, base: &Base) -> Vec<(u8, Act)>;
     /// This tick counts as a failed one of this mod.
     fn fail(&mut self, _who: u8, _fault: Fault) {}
+    /// What became of each of them in the last tick, for whoever writes one.
+    #[cfg(not(feature = "packaged"))]
+    fn seen(&self) -> Vec<Seen<'_>> {
+        Vec::new()
+    }
     /// What went wrong since somebody asked for it.
     fn wrong(&mut self) -> Vec<Wrong> {
         Vec::new()
@@ -110,6 +115,20 @@ pub(crate) trait Live: Send {
     fn restore(&mut self, keeps: &Keeps);
 }
 
+/// What became of a mod in a tick.
+#[cfg(not(feature = "packaged"))]
+pub(crate) struct Seen<'a> {
+    pub name: &'a str,
+    /// It ran, or it was asked something.
+    pub called: bool,
+    /// Nothing if it was not called.
+    pub spent: agentengine_mods::Spent,
+    /// What it has read last.
+    pub reads: Option<&'a agentengine_reflect::Map<String, Value>>,
+    /// So many of its answers were another value than the one that it got.
+    pub changed: usize,
+}
+
 /// Why the code of a mod does not run.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Broken {
@@ -146,6 +165,14 @@ pub(crate) struct Done {
 /// Where the work of a tick will be when that has been computed. Whoever notes the hands before a tick holds it.
 #[derive(Clone, Debug, Default)]
 pub struct Slot(Arc<OnceLock<Arc<Done>>>);
+
+impl Slot {
+    /// Nothing before the tick is computed, and nothing if mods did nothing in it.
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn done(&self) -> Option<Arc<Done>> {
+        self.0.get().cloned()
+    }
+}
 
 /// The work of all ticks of a recording.
 #[derive(Debug, Default, PartialEq)]
@@ -1155,6 +1182,11 @@ impl<G: ?Sized> State<G> {
     }
     pub(crate) fn mods_check_end(&self, until: Tick) -> Result<()> {
         self.mods.as_ref().map_or(Ok(()), |code| code.memory.check_end(until))
+    }
+    /// See [`Live::seen`].
+    #[cfg(not(feature = "packaged"))]
+    pub(crate) fn mods_seen(&self) -> Vec<Seen<'_>> {
+        self.mods.as_ref().and_then(|code| code.live.as_ref()).map_or_else(Vec::new, |(_, live)| live.seen())
     }
     /// See [`Live::broken`].
     pub(crate) fn mods_broken(&self) -> Option<&BTreeMap<String, Broken>> {

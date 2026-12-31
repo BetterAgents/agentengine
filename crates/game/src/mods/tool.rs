@@ -1,7 +1,7 @@
 //! What `agentengine mod` asks a game, with `--mod JSON`: the game prints one line of JSON and ends. The program for
 //! players answers too, because whoever makes a mod may have nothing else of the game.
 use super::list::{list, note};
-use super::{Manifest, author, package};
+use super::{Code, Manifest, api, author, package};
 use crate::base::Base;
 use crate::crash::guard;
 use crate::player::Player;
@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 const FORMAT: u32 = 1;
 /// The program for players takes no folder, so there is nothing to check in it.
 const ASKED: &[&str] =
-    if cfg!(feature = "packaged") { &["list", "new", "pack"] } else { &["check", "list", "new", "pack"] };
+    if cfg!(feature = "packaged") { &["api", "list", "new", "pack"] } else { &["api", "check", "list", "new", "pack"] };
 
 /// `{"do": "new"}` tells what a new mod begins with: the name and the version of the game, and a first file.
+/// `{"do": "api"}` tells what the code of a mod can do here, see `api.rs`.
 /// `{"do": "list"}` tells which mods there are and what they do to the game, for the player whose folder `home` is.
 /// `{"do": "check"}` plays the game with a mod, see `check.rs`.
 /// `{"do": "pack", "folder": .., "file": ..}` makes one file of the mod in that folder, if this game would take it.
-/// None of them runs the code of a mod.
+/// Only `check` runs code, and only that of whoever makes the game.
 /// Only this reads the folder of a mod in the program for players. A start of it still finds nothing but packs.
 pub fn run<G: Game>(asked: &str, folder: &Path, home: impl Fn() -> Result<Option<PathBuf>>) -> Result<Value> {
     let asked: Value = serde_json::from_str(asked)
@@ -33,25 +34,38 @@ pub fn run<G: Game>(asked: &str, folder: &Path, home: impl Fn() -> Result<Option
         return Err(fault.fix(closest(what, ASKED.iter().copied())));
     }
     let allowed = Settings::of::<G>().mods;
-    // To list or pack one that has only code no files have to be allowed.
-    let fits = if ["list", "pack"].contains(&what) { allowed.any() } else { allowed.files };
+    // One can have only code, and then no files have to be allowed.
+    let (fits, wanted, setting) = match what {
+        "api" => (allowed.code, "runs no code", "code"),
+        "new" => (allowed.files, "takes no files", "files"),
+        _ => (allowed.any(), "takes no files", "files"),
+    };
     if !fits {
-        return Err(Fault::new("this game takes no files of mods").fix(if cfg!(feature = "packaged") {
-            "only whoever makes the game can allow them"
+        return Err(Fault::new(format!("this game {wanted} of mods")).fix(if cfg!(feature = "packaged") {
+            "only whoever makes the game can allow them".to_owned()
         } else {
-            "write `settings.mods.files = true;` into `Game::settings`, as docs/Mods.md says"
+            format!("write `settings.mods.{setting} = true;` into `Game::settings`, as docs/Mods.md says")
         }));
     }
+    let begin = || -> Result<Session<G>> { guard(|| Session::<G>::begin(1, None, folder.into(), Player::default()))? };
     let mut says = match what {
         "list" => list::<G>(folder, home()?.as_deref())?,
         #[cfg(not(feature = "packaged"))]
         "check" => super::check::check::<G>(&asked, folder)?,
         "pack" => {
             let place = agentengine_platform::GameFolders { name: G::NAME, old: None }.place();
-            packed(&asked, G::NAME, allowed, place.ok().flatten())?
+            let judge = |code: &Code, files: &[String]| -> Result<Vec<Fault>> {
+                let session = begin()?;
+                Ok(api::judge(code, files, session.base(), &session.state.game, allowed))
+            };
+            packed(&asked, G::NAME, allowed, &judge, place.ok().flatten())?
+        }
+        "api" => {
+            let session = begin()?;
+            api::api(&asked, session.base(), &session.state.game, allowed)
         }
         _ => {
-            let session = guard(|| Session::<G>::begin(1, None, folder.into(), Player::default()))??;
+            let session = begin()?;
             let first = first(session.base(), session.state.game.world());
             json!({"game": G::NAME, "version": allowed.version, "first": first})
         }
@@ -60,34 +74,53 @@ pub fn run<G: Game>(asked: &str, folder: &Path, home: impl Fn() -> Result<Option
     Ok(says)
 }
 
+/// What is wrong with the rights that some code asks for, in a mod with these files.
+type Judge<'a> = &'a dyn Fn(&Code, &[String]) -> Result<Vec<Fault>>;
+
 /// `home` is the folder of a player of the game for players.
-fn packed(asked: &Value, game: &str, allowed: Mods, home: Option<PathBuf>) -> Result<Value> {
+fn packed(asked: &Value, game: &str, allowed: Mods, judge: Judge<'_>, home: Option<PathBuf>) -> Result<Value> {
     let path = |key: &str| {
         let path = asked[key].as_str().map(PathBuf::from).filter(|path| path.is_absolute());
         path.ok_or_else(|| Fault::new(format!("`pack` needs `{key}`")).fix("give the whole path"))
     };
     let (folder, file) = (path("folder")?, path("file")?);
-    made(&folder, &file, game, allowed, home).or_else(|fault| {
+    made(&folder, &file, game, allowed, judge, home).or_else(|fault| {
         // One in a file of the mod has the same form as those of `check`.
         let is_inside = !fault.file.is_empty() && Path::new(&fault.file).is_relative();
         if is_inside { Ok(json!({"faults": [note(&fault)]})) } else { Err(fault) }
     })
 }
 
-fn made(folder: &Path, file: &Path, game: &str, allowed: Mods, home: Option<PathBuf>) -> Result<Value> {
+fn made(
+    folder: &Path,
+    file: &Path,
+    game: &str,
+    allowed: Mods,
+    judge: Judge<'_>,
+    home: Option<PathBuf>,
+) -> Result<Value> {
     package::has_room(file)?;
     let text = package::read_file(&folder.join("mod.toml"), package::MANIFEST)?;
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
     let manifest = taken(&name, &String::from_utf8_lossy(&text), game, allowed)
         .map_err(|fault| Fault { file: "mod.toml".to_owned(), ..fault })?;
+    if let Some(code) = &manifest.code {
+        if !allowed.code {
+            return Err(Fault::new("this game runs no code of mods").at("mod.toml", 0).fix("take out `[code]`"));
+        }
+        let faults = judge(code, &author::names(folder)?)?;
+        if !faults.is_empty() {
+            return Ok(json!({"faults": faults.iter().map(note).collect::<Vec<_>>()}));
+        }
+    }
     let unread = author::unread(folder, author::stamps(folder)?.iter().map(|(path, _)| path));
     let code = manifest.code.map(|code| code.file);
     let files = ["mod.toml".to_owned()].into_iter().chain(code.clone()).chain(author::names(folder)?);
     let files: Vec<_> = files.collect();
     let unseen = code.map(|file| {
-        Fault::new("nobody has looked at this code, neither whether it runs nor what it does")
+        Fault::new("a pack is made without running this code, so nobody has looked here what it does")
             .at(file, 0)
-            .fix(format!("play with it before you give it away: `--with-mods {name}` runs it in the game of its maker"))
+            .fix(format!("`agentengine mod check {name}` in the folder of the game plays with it and tells that"))
     });
     let identity = package::pack(folder, file)?;
     Ok(json!({
@@ -99,7 +132,7 @@ fn made(folder: &Path, file: &Path, game: &str, allowed: Mods, home: Option<Path
 }
 
 /// Whether this game would take the mod in the folder `name`, as far as its mod.toml says.
-fn taken(name: &str, text: &str, game: &str, allowed: Mods) -> Result<Manifest> {
+pub(super) fn taken(name: &str, text: &str, game: &str, allowed: Mods) -> Result<Manifest> {
     let manifest = Manifest::parse(text)?;
     if manifest.name != name {
         let fault = Fault::new(format!("the mod in the folder `{name}` calls itself `{}`", manifest.name));

@@ -7,6 +7,8 @@ use crate::problem::Result;
 use crate::process::ask;
 use crate::{setup, shared, show, turn};
 use serde_json::{Value, json};
+use std::path::Path;
+use std::process::Command;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -119,17 +121,53 @@ fn check(what: &'static str, found: impl Into<String>, fix: &str) -> Check {
     Check { what, found: found.into(), fix: fix.into() }
 }
 
-fn rust(folder: &std::path::Path) -> Vec<Check> {
+fn rust(folder: &Path) -> Vec<Check> {
     let version = |name: &str| {
         // In the folder of the game, since it can ask for a version of its own.
-        let out = std::process::Command::new(program_of(name)).arg("--version").current_dir(folder).output().ok()?;
+        let out = Command::new(program_of(name)).arg("--version").current_dir(folder).output().ok()?;
         out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
     };
     let get = |name: &'static str| match version(name) {
         Some(found) => check(name, found, ""),
         None => check(name, "not there, or it does not start", "install Rust from https://rustup.rs"),
     };
-    vec![get("rustc"), get("cargo")]
+    vec![get("rustc"), get("cargo"), guest(folder)]
+}
+
+/// What the code of a mod is built for.
+pub const GUEST: &str = "wasm32-unknown-unknown";
+
+/// The line that makes the Rust of this folder able to build the code of mods. None if it can already, or if there is no
+/// Rust at all.
+pub fn no_guest(folder: &Path) -> Option<String> {
+    let out = Command::new(program_of("rustc")).args(["--print", "sysroot"]).current_dir(folder).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    out.status.success().then(|| lacks_guest(Path::new(text.trim())))?
+}
+
+fn lacks_guest(root: &Path) -> Option<String> {
+    if root.join("lib").join("rustlib").join(GUEST).is_dir() {
+        return None;
+    }
+    // rustup calls the folder like the version that is in it.
+    let version = root.file_name().filter(|_| root.parent().is_some_and(|all| all.ends_with("toolchains")));
+    Some(version.map_or_else(
+        || format!("install Rust from https://rustup.rs, and then `rustup target add {GUEST}`"),
+        |version| format!("rustup target add --toolchain {} {GUEST}", version.to_string_lossy()),
+    ))
+}
+
+/// Only who writes the code of a mod needs it, so for all others it is no problem.
+fn guest(folder: &Path) -> Check {
+    let game = folder.ancestors().find(|folder| folder.join("mods").is_dir()).unwrap_or(folder);
+    let mut mods = std::fs::read_dir(game.join("mods")).into_iter().flatten().flatten();
+    match no_guest(folder) {
+        None => check("code of mods", format!("Rust can build for {GUEST}"), ""),
+        Some(fix) if mods.any(|one| one.path().join("Cargo.toml").is_file()) => {
+            check("code of mods", format!("Rust cannot build for {GUEST}"), &fix)
+        }
+        Some(fix) => check("code of mods", format!("to write some, first {fix}"), ""),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -165,7 +203,7 @@ fn graphics() -> Vec<Check> {
 }
 
 /// Gigabytes on the disk of a folder.
-pub fn free(folder: &std::path::Path) -> Option<f64> {
+pub fn free(folder: &Path) -> Option<f64> {
     let free = if cfg!(windows) {
         let drive = folder.to_string_lossy().chars().next().unwrap_or('C');
         ask("powershell", &["-NoProfile", "-Command", &format!("(Get-PSDrive {drive}).Free / 1KB")])
@@ -177,7 +215,7 @@ pub fn free(folder: &std::path::Path) -> Option<f64> {
     free.map(|kilobytes| kilobytes / 1_048_576.0)
 }
 
-fn space(folder: &std::path::Path) -> Vec<Check> {
+fn space(folder: &Path) -> Vec<Check> {
     let Some(free) = free(folder) else { return Vec::new() };
     let fix = if free < SPACE { "`cargo clean` in projects that rest gives space back" } else { "" };
     let mut checks = vec![check("disk", format!("{free:.0} GB free"), fix)];
@@ -236,6 +274,18 @@ fn lacks_patch(table: &toml::Table) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn who_lacks_the_target_for_mods_gets_the_line_to_type() {
+        let top = tempfile::tempdir().unwrap();
+        let rust = top.path().join("toolchains/1.100.1-x86_64-unknown-linux-gnu");
+        std::fs::create_dir_all(rust.join("lib/rustlib/x86_64-unknown-linux-gnu")).unwrap();
+        let line = "rustup target add --toolchain 1.100.1-x86_64-unknown-linux-gnu wasm32-unknown-unknown";
+        assert_eq!(lacks_guest(&rust).as_deref(), Some(line));
+        assert!(lacks_guest(&top.path().join("usr")).unwrap().contains("https://rustup.rs"));
+        std::fs::create_dir(rust.join("lib/rustlib").join(GUEST)).unwrap();
+        assert_eq!(lacks_guest(&rust), None);
+    }
 
     #[test]
     fn a_game_needs_the_patch_when_it_draws_text() {

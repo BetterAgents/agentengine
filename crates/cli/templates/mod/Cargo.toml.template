@@ -1,0 +1,18 @@
+[package]
+name = "mod-{{name}}"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+agentengine-mod = { {{guest}} }
+
+[profile.release]
+opt-level = "s"
+strip = "debuginfo"
+
+# A workspace of its own, also in the folder of a game.
+[workspace]

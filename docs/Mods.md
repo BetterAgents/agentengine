@@ -162,8 +162,7 @@ The exit code is 0 only if nothing is wrong and `check` has seen it: a file of t
 played to the end, and each scene and prefab of the mod was in it. Otherwise it says what it does not know. For a mod
 with another scene, `agentengine mod check glow --scene cave` begins there.
 
-Of a mod with [code](#code) it plays only the files, says so, and never calls it good. To see what the code does, play
-with it: `cargo run -- --with-mods glow --headless --ticks 600`.
+Of a mod with [code](#code) it builds the code and runs it too.
 
 **6. Look at it.** Start the game with `cargo run`, open the menu with Escape, switch `glow` on, quit and start again.
 Now the figure has another color and the coins are large. While the game runs, edit a file of the mod: the game checks
@@ -187,7 +186,7 @@ then, and the start after that has them again.
 agentengine mod pack glow
 ```
 
-It writes `.x/mods/glow.mod`, names all files in it, also the code, and says in which folder of this computer a player
+It writes `.x/mods/glow.mod`, names all files in it, and says in which folder of this computer a player
 of the game puts it. The table in [Install and choose](#install-and-choose) has that folder for each system. `pack`
 refuses a file that cannot be read, and leaves the pack that was there. Only `check` tells whether the files fit the
 game.
@@ -203,8 +202,8 @@ open the menu, switch `glow` on, quit and start it again. Give other players the
 folder.
 
 `agentengine mod list` tells which mods are on in the game of `cargo run`, in which order, what their files do, where
-two change the same, and whether the player has allowed their code. `new`, `list`, `check` and `pack` run no code of a
-mod. `agentengine help mod` has all options.
+two change the same, and whether the player has allowed their code. Only `check` and `test` run code of a mod.
+`agentengine help mod` has all options.
 
 **With only the installed game** somebody can make a mod too. Name its program, on a Mac the application. This starts
 the program, so name only one that you trust. The mod is then in `mods` of the present folder.
@@ -215,8 +214,9 @@ agentengine mod pack glow --program /Applications/Hop.app
 agentengine mod list --program /Applications/Hop.app
 ```
 
-`check` needs the folder of the game. Without it, install the pack, switch it on, and `list` tells what is wrong. Pack a
-mod with ASTC pictures in the folder of the game: a program for players cannot make them.
+`mod new NAME --code` and `mod api` work the same way, and `pack` builds the code. `check` and `test` need the folder of
+the game. Without it, install the pack, switch it on, and `list` tells what is wrong. Pack a mod with ASTC pictures in
+the folder of the game: a program for players cannot make them.
 
 ## In a test
 
@@ -286,10 +286,108 @@ the network, the clock or other programs.
 
 The game says what mods may do at most. All of it is off until then.
 
-To follow this page to a mod that runs, make a game with `agentengine new`. Add `"mods"` to the features of
-`agentengine-game` in its Cargo.toml. Remove `assets/prefabs/*.toml` and `assets/scenes/main.toml`, because they name
-what only the code of the template knows. Then replace all of `src/main.rs` with `House` as it stands here, up to the
-end of `impl Game for House`, and with `fn main() { agentengine_game::run::<House>(); }`.
+### From the game to a mod with code
+
+This goes on with the game of [the first part](#from-a-new-game-to-a-player), after its steps 1 and 2. The mod lets the
+figure jump higher with each coin that it has.
+
+**1. Let the game run code.** Add these lines to `Game::settings`. They name all that a mod may read and do.
+
+```rust
+# use agentengine_game::Settings;
+# fn settings(settings: &mut Settings) {
+settings.mods.code = true;
+settings.mods.reads = &["taken", "world/*/player/jump"];
+settings.mods.does = &["write:world/*/player/jump", "tell"];
+# }
+```
+
+**2. Let the player say yes.** Without that no code runs in a window or in the game for players. [The player says
+yes](#the-player-says-yes) has three lines and a function for the page.
+
+**3. Begin the mod.** Rust has to know what the code is built for. `agentengine doctor` says whether it does, and what
+to type if not, such as `rustup target add wasm32-unknown-unknown`.
+
+```sh
+agentengine mod new spring --code
+```
+
+`mods/spring` is a crate now, with a test that passes. `src/api.rs` has a function for each thing that this game lets a
+mod do, and `agentengine mod api` prints them all. Both say what needs [a right that names
+it](#what-a-value-makes-the-engine-do), what needs `play` too, and what can bring bodies into play. The crate takes
+`agentengine-mod` from the engine of the game.
+
+**4. Write the code.** In `mod.toml` these two lines replace those with the same name.
+
+```toml
+reads = ["taken", "world/*/player/jump"]
+does = ["write:world/*/player/jump", "tell"]
+```
+
+In `src/lib.rs` call `_game` just `game`, and put this below `self.ticks += 1;`.
+
+```rust
+# use agentengine_mod::{Acts, Game, Value};
+# mod api {
+#     use super::*;
+#     pub fn taken(game: &Game) -> Option<u64> {
+#         game.get("taken").and_then(Value::as_u64)
+#     }
+#     pub fn player_jump(game: &Game, entity: &str) -> Option<f64> {
+#         game.get(&format!("world/{entity}/player/jump")).and_then(Value::as_f64)
+#     }
+#     pub fn set_player_jump(act: &mut Acts, entity: &str, value: f64) {
+#         act.write(&format!("world/{entity}/player/jump"), value);
+#     }
+# }
+# struct State;
+# impl State {
+# fn tick(&mut self, game: &Game, act: &mut Acts) {
+let high = 4. + api::taken(game).unwrap_or(0) as f64;
+if api::player_jump(game, "player").is_some_and(|now| now != high) {
+    api::set_player_jump(act, "player", high);
+}
+# }
+# }
+# fn main() {}
+```
+
+After a change of `[code]` or of the game, `agentengine mod api spring` writes `src/api.rs` anew. It tells a name that
+the game does not have, with the closest one, and a right that no mod gets, or none in this game. `check` and `pack` tell
+the same.
+
+**5. Try it.**
+
+```sh
+agentengine mod test spring
+agentengine mod check spring "hold right; step 200"
+```
+
+`test` runs the tests of the crate, and then does what `check` does for 200 ticks. `check` builds the code, plays with
+it and tells what it did, what it cost, and what of `[code]` it did not use. The words behind the name are a script, or a
+file with one or with a recording. Without them nobody presses a key. In the middle it saves, loads that into a new
+game, and compares the two: a value that the code forgot to keep makes a difference. The exit code is 0 only if the
+code did something, without a fault, and does the same after a load.
+
+A test with `Try` knows neither the game nor `mod.toml`, so it checks no right and no limit. A right that is missing shows
+in `check`, once the code comes to that line.
+
+Both run the code of folders in `mods` of the game that you make, because that is your own. They run no pack: that is
+from somebody else, and nobody has said yes. `check`, `test` and `pack` also let cargo build the code, and a crate can
+run anything on your computer while it is built. Do that only with a mod that you trust.
+
+**6. Pack it.**
+
+```sh
+agentengine mod pack spring
+```
+
+This builds the code and packs it without its sources. A player puts the file where the first part says, switches the
+mod on, reads what it wants and lets it run. It counts from the next start on.
+
+### What a game can allow
+
+This game has more of it: commands, prefabs, sounds and a question. A mod has at most what stands in its settings.
 
 ```rust
 use agentengine_game::prelude::*;
@@ -358,26 +456,8 @@ assert_eq!(play.game().life, 98.);
 
 Each question stands there with the type of its value. If `ask` gets another one, the log says so while you develop.
 
-A mod is a Rust library in its folder. For `mods/dim/Cargo.toml`, take the engine from the line of `agentengine-game` in
-the Cargo.toml of the game: the same `git` and `rev`, or the same `path` with `mod-guest` in place of `game`, and with
-`../../` in front if it does not begin with `/`. `[workspace]` keeps it apart from the game.
-
-```toml
-[package]
-name = "dim"
-version = "1.0.0"
-edition = "2024"
-
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-agentengine-mod = { path = "../../../engine/crates/mod-guest" }
-
-[workspace]
-```
-
-This is `mods/dim/src/lib.rs`, without the last two lines. They belong into a test: `Try` runs the mod without the game.
+This is `src/lib.rs` of a mod for it, without the last two lines. They belong into a test: `Try` runs the mod without
+the game.
 
 ```rust
 use agentengine_mod::*;
@@ -423,19 +503,9 @@ answers = ["damage"]
 every = 1
 ```
 
-Then build it, put the module beside `mod.toml`, and run the game with it, here for ten seconds without a window:
-
-```sh
-rustup target add wasm32-unknown-unknown
-cd mods/dim
-cargo build --release --target wasm32-unknown-unknown
-cp target/wasm32-unknown-unknown/release/dim.wasm .
-cd ../..
-cargo run -- --with-mods dim --headless --ticks 600
-```
-
-`--with-mods A,B` switches on these mods with their code for one run, also with `--window` or `--replay`. Nobody is asked,
-nothing is kept, and a program for players refuses it. In a test `Choice::with_code("dim")` does the same.
+`cargo run -- --with-mods A,B` switches on these mods with their code for one run, also with `--window` or `--replay`.
+Nobody is asked, nothing is kept, and a program for players refuses it. In a test `Choice::with_code("dim")` does the
+same.
 
 | In `[code]` | What it asks for |
 | --- | --- |
@@ -466,8 +536,9 @@ mod, and each gets what the one before has made of it. What does not fit the typ
 
 What a mod adds has the name of the mod in front: `act.spawn("firefly", "fly", ..)` of `dim` makes `dim:fly`, and
 `remove:dim:*` is the right to remove it again. So it never takes a name that the game looks for. The parts of a prefab
-come behind a point, as in `dim:fly.wing`. Without a name, `act.spawn("firefly", "", ..)`, it has only a number, and a right
-for `dim:*` is not for it. So give a name to a prefab with a component that needs a right of its own. A thing can be written in the tick in which it is spawned, after the spawn.
+come behind a point, as in `dim:fly.wing`. Without a name, `act.spawn("firefly", "", ..)`, it has only a number, and a
+right for `dim:*` is not for it. So give a name to a prefab with a component that needs a right of its own. A thing can be
+written in the tick in which it is spawned, after the spawn.
 
 A value is written as in a save. A command is its name in small letters with its fields in it, or only the name if it has
 none. So is a value with several forms. An entity is its name.
@@ -485,8 +556,8 @@ act.write("world/dim:guest/walker/goal", json!({"entity": "player"}));
 `agentengine describe emitter` the fields of one. What the game allows stands only in its `Game::settings`. A game that
 others make mods for should list it for them, with its commands and questions.
 
-**What tells of a mistake.** `Try` runs a mod in a test, but knows no rights and no limits. `agentengine mod check` runs no
-code. So a right that is missing shows only in the game: play with `--with-mods` and read the log.
+**What tells of a mistake.** `agentengine mod check` plays the game with the mod and tells each act that is refused, once the
+code comes to it. `Try` runs a mod in a test, but knows no rights and no limits.
 
 **What needs no code.** What the file of a scene adds needs no right and counts for no limit. If a village only has to stand
 there, put its houses, its pond and its hollow in the ground into `scenes/main.add.toml`, and let the code do only what moves.
@@ -672,22 +743,30 @@ something is in there, so the list can be long, and the page has to scroll. Of w
 says how many more there are. For a right to change or remove only what the mod itself makes, such as
 `write:world/dim:*/light/**`, it says "its own things". Of the files of a mod no sentence tells. The button sends the
 `digest` to `step.allow_mod_code`. The code runs from the next start on.
+In the new game these lines go into `src/state.rs`, beside those of [the page for the mods](#from-a-new-game-to-a-player).
+
+| Where | The line |
+| --- | --- |
+| at the end of `enum Command` | `Allow { name: String, digest: String },` |
+| in `step`, a line of `match command` | `Command::Allow { name, digest } => step.allow_mod_code(name, digest),` |
+| in `ui`, below `mods(ui, send);` | `allow(ui, send);` |
 
 ```rust
-use agentengine_game::prelude::*;
-
-enum Command {
-    Allow { name: String, digest: String },
-}
-
-fn page(ui: &mut Ui, send: &mut Vec<Command>) {
-    ui.max_height(480).scroll(|ui| {
+# use agentengine_game::prelude::*;
+#
+# enum Command {
+#     Allow { name: String, digest: String },
+# }
+#
+/// What the code of each mod wants, and a switch that lets it run.
+fn allow(ui: &mut Ui, send: &mut Vec<Command>) {
+    ui.max_height(240).scroll(|ui| {
         for one in ui.mods().into_iter().filter(|one| !one.wants.is_empty()) {
             for line in &one.wants {
                 ui.label(line);
             }
-            let mut allowed = one.allowed;
-            if ui.id(&one.name).toggle("Let its code run", &mut allowed).changed() {
+            let (mut allowed, label) = (one.allowed, format!("Let the code of {} run", one.name));
+            if ui.id(format!("{} code", one.name)).toggle(label, &mut allowed).changed() {
                 // Without a digest the player takes the yes back.
                 let digest = if allowed { one.digest } else { String::new() };
                 send.push(Command::Allow { name: one.name, digest });
@@ -695,12 +774,14 @@ fn page(ui: &mut Ui, send: &mut Vec<Command>) {
         }
     });
 }
-
-fn step(step: &mut Step<Command>) {
-    for Command::Allow { name, digest } in step.commands {
-        step.allow_mod_code(name, digest);
-    }
-}
+#
+# fn step(step: &mut Step<Command>) {
+#     for command in step.commands {
+#         match command {
+#             Command::Allow { name, digest } => step.allow_mod_code(name, digest),
+#         }
+#     }
+# }
 ```
 
 The yes is for just this code with just these rights. After an update that changes one of them the files go on to work and
@@ -748,6 +829,7 @@ What it means for a mod in Rust:
   position is a list, so one `game.get(HOOK)` has all three numbers.
 - After a load a mod is told of everything at once. For that first tick it has as much more fuel as it takes to read it, and
   after a failure too, but then at most 16 million, which is enough for about 250 positions. Nothing of it stays for the next tick.
+  `check` leaves it out of the fuel that it tells.
 - Each name that a path goes past is a part. `world/*/lamp/power` looks at each entity, so it costs more in a larger
   world, also if another mod has made it larger. Name what you read: `world/*/*` looks at everything.
 - A part is one value, or 64 bytes of a text or a tile map. What a short text stands for counts as if it were written out:

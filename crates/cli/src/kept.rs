@@ -317,6 +317,12 @@ impl Site {
 fn manifest(folder: &Path) -> Option<toml::Table> {
     fs::read_to_string(folder.join("Cargo.toml")).ok()?.parse().ok()
 }
+/// The crate of the engine that a manifest names by its path, as that stands there.
+pub fn engine_crate(folder: &Path) -> Option<PathBuf> {
+    let root = root(folder)?;
+    let (place, from) = dependency(folder, &root)?;
+    Some(place.join(from.get("path")?.as_str()?))
+}
 /// The folder to watch when the engine is next to the game or a submodule of it.
 pub fn local_engine(game: &Path) -> Option<PathBuf> {
     let root = root(game)?;
