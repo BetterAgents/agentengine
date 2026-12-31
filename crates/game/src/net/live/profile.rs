@@ -5,7 +5,7 @@ use super::{Fault, Result};
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Once,
 };
@@ -41,7 +41,9 @@ fn read(file: &Path, max: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn create(path: &Path, data: &[u8]) -> Result {
+/// The old file or the new one, never a part of it. Nobody else on this computer may read it.
+fn replace(path: &Path, data: &[u8]) -> Result<()> {
+    let temp = path.with_extension(blake3::hash(&random()?).to_hex().as_str());
     let mut options = File::options();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -49,23 +51,7 @@ fn create(path: &Path, data: &[u8]) -> Result {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|_| problem())?;
-    if file.write_all(data).and_then(|()| file.sync_all()).is_err() {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(problem());
-    }
-    Ok(())
-}
-
-/// The old file or the new one, never a part of it.
-fn replace(path: &Path, data: &[u8]) -> Result {
-    let temp = path.with_extension(blake3::hash(&random()?).to_hex().as_str());
-    create(&temp, data)?;
-    fs::rename(&temp, path).map_err(|_| {
-        let _ = fs::remove_file(&temp);
-        problem()
-    })
+    crate::disk::replace(&options, &temp, path, data).map_err(|_| problem())
 }
 
 fn blocks(file: &Path) -> Result<BTreeSet<Key>> {

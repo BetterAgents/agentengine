@@ -811,7 +811,7 @@ fn lost_layers_need_a_separate_choice_for_bytes_and_for_a_player_slot() -> Resul
     let bytes = play.save_bytes();
     play.send("save".into()).step(1);
     let slots = play.host.session.saves.clone();
-    let slot: Value = serde_json::from_slice(&slots.borrow_mut().read("here").unwrap()).unwrap();
+    let slot: Value = serde_json::from_slice(&slots.borrow_mut().read("here").unwrap().0).unwrap();
     assert_eq!(slot["file_mods"], json!(play.file_mods()));
     drop(play);
     let mut plain = Play::<Sample>::in_folder(root.path(), 2, None)?;

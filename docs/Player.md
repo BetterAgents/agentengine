@@ -159,6 +159,10 @@ A tick that saves only copies the game, a few milliseconds for a large one. The 
 next ticks, one file after the other. `ui.saved()` lists it at once, and `step.load` and the end of the program wait for
 a file that is not yet written. Save when a level begins or at a checkpoint, not in every tick.
 
+A file has its name only when all of it is on the disk, so a power cut leaves the old game or the new one. The game that
+was saved before under the same name stays beside it as `NAME.old.json`. If the newer one is damaged, `step.load` and
+`ui.saved()` take the older one: `saved.earlier` tells a page, and the player reads it over the picture for ten seconds.
+
 `kits system/saves` has the page, the places, a sign for what was saved by itself, and the progress of a player.
 
 ## Where it lies
@@ -169,7 +173,8 @@ a file that is not yet written. Save when a level begins or at a checkpoint, not
 | A window of `cargo run` | `.x/saves/player.profile.json` |
 | Without a window, and in tests | Nowhere: everybody is new. `--player FILE` takes a file, and writes it |
 
-A damaged file is kept as `player.profile.damaged.json`, and the player begins with the usual settings.
+A damaged file is kept as `player.profile.damaged.json`, and the player goes on with the settings from before it, in
+`player.profile.old.json`. Without these they begin with the usual ones.
 
 ## Recordings and saved games
 

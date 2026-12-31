@@ -8,7 +8,7 @@ use agentengine_render::Function;
 use agentengine_scene::{Overlay, target};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,15 +53,8 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let temp =
         path.with_file_name(format!(".mod-{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    let mut file = OpenOptions::new().write(true).create_new(true).open(&temp).map_err(|e| named(e.into(), &temp))?;
-    let done = file.write_all(bytes).and_then(|()| file.sync_all()).and_then(|()| {
-        drop(file);
-        fs::rename(&temp, path)
-    });
-    if done.is_err() {
-        let _ = fs::remove_file(temp);
-    }
-    done.map_err(|e| named(e.into(), path))
+    crate::disk::replace(OpenOptions::new().write(true).create_new(true), &temp, path, bytes)
+        .map_err(|e| named(e.into(), path))
 }
 
 /// Whether a pack may be written there: over nothing but another pack.
