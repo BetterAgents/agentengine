@@ -193,7 +193,8 @@ impl<G: Game> Host<G> {
                 // Every key needs a copy for every moment, and a large world takes long.
                 wanted = [part(0.6)].into();
             }
-            let hands = crate::controls::Controls::new(copy.controls.bindings().clone())?;
+            let mut hands = crate::controls::Controls::new(copy.controls.bindings().clone())?;
+            hands.sit_alone(&copy.controls);
             let mut one = copy.copy_with(hands)?;
             one.set_free();
             moments.push(one);

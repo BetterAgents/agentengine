@@ -328,7 +328,7 @@ fn an_agent_sees_and_changes_the_player() {
 fn a_shake_is_told_and_changes_no_state() {
     let mut play = climb();
     (0..10).for_each(|_| _ = play.send(Command::Up).step(1).tick());
-    let expected = Rumble { strong: 0.5, weak: 0.5, seconds: 0.2, curve: RumbleCurve::Fade };
+    let expected = Rumble { strong: 0.5, weak: 0.5, seconds: 0.2, curve: RumbleCurve::Fade, player: None };
     assert_eq!(play.rumbles(), [(Tick(10), expected)]);
     play.check().unwrap();
 }

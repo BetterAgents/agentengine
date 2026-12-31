@@ -766,14 +766,19 @@ impl Host<dyn AnyGame> {
     /// Press or release an action or a key. The interface gets a key first, as in a window. An action goes to the
     /// game at once.
     pub fn key(&mut self, name: &str, down: bool, ticks: Option<u32>) -> Result<Value> {
-        let is_action = self.session.controls.bindings().actions().contains_key(name);
+        let plain = self.session.controls.plain(name);
+        let is_action = self.session.controls.bindings().actions().contains_key(plain);
         if !is_action {
             self.session.controls.notice_name(name);
         }
-        if !is_action && let Some(event) = Menu::named(name, down) {
+        let is_new = down && self.session.controls.comes_by_name(name) && !self.menu.writes();
+        if !is_action
+            && !is_new
+            && let Some(event) = Menu::named(plain, down)
+        {
             if self.panel_event(event.clone()) {
                 if ticks.is_some()
-                    && let Some(up) = Menu::named(name, false)
+                    && let Some(up) = Menu::named(plain, false)
                 {
                     self.panel_event(up);
                 }
@@ -784,7 +789,7 @@ impl Host<dyn AnyGame> {
             if self.menu.input(event) {
                 commands.extend(self.describe_ui(self.size, false)?);
                 if ticks.is_some()
-                    && let Some(up) = Menu::named(name, false)
+                    && let Some(up) = Menu::named(plain, false)
                 {
                     self.menu.input(up);
                     commands.extend(self.describe_ui(self.size, false)?);

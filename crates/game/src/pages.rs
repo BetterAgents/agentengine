@@ -148,6 +148,7 @@ pub(crate) struct Lent {
     pub labels: Arc<BTreeMap<String, String>>,
     pub device: Device,
     pub gamepad: Gamepad,
+    pub players: BTreeMap<usize, (Device, Gamepad)>,
     pub preferences: Preferences,
     pub kept: Kept,
     /// Looking into the folder takes a moment, so only a page that asks for them does it.
@@ -303,6 +304,7 @@ impl Pages for Ui {
         lent.map_or_else(Grip::default, |lent| Grip {
             device: lent.device,
             gamepad: lent.gamepad,
+            players: lent.players.clone(),
             bindings: lent.now.clone(),
             labels: lent.labels.clone(),
         })

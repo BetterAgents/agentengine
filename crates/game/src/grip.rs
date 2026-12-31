@@ -48,9 +48,17 @@ pub struct Grip {
     pub gamepad: Gamepad,
     pub(crate) bindings: Arc<Bindings>,
     pub(crate) labels: Arc<BTreeMap<String, String>>,
+    pub(crate) players: BTreeMap<usize, (Device, Gamepad)>,
 }
 
 impl Grip {
+    /// The same for one of several people at this computer, by the number of [`Controls::player`](crate::Controls::player):
+    /// the buttons of the gamepad that they hold. Before somebody has the place it is what was used last.
+    #[must_use]
+    pub fn player(&self, number: usize) -> Self {
+        let (device, gamepad) = self.players.get(&number).copied().unwrap_or((self.device, self.gamepad));
+        Self { device, gamepad, ..self.clone() }
+    }
     /// All keys, buttons and sticks of an action or an axis as the player has them now: `["space", "pad south"]`, or
     /// `["a/d", "pad left x"]`. Nothing if there is no such action.
     pub fn bound(&self, name: &str) -> &[String] {
