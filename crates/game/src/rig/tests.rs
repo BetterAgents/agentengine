@@ -779,10 +779,10 @@ fn the_player_turns_it_with_whatever_there_is() {
     assert_eq!(yaw(&host).1, -30.);
     mouse(&mut host, 0., -9000.);
     assert_eq!(yaw(&host).1, 40.);
-    host.session.controls.input(&Input::PadAxis { axis: 2, value: 1. });
+    host.session.controls.input(&Input::PadAxis { pad: 1, axis: 2, value: 1. });
     step(&mut host, 60);
     assert!((yaw(&host).0 + 7. + 120.).abs() < 0.01, "{:?}", yaw(&host));
-    host.session.controls.input(&Input::PadAxis { axis: 2, value: 0. });
+    host.session.controls.input(&Input::PadAxis { pad: 1, axis: 2, value: 0. });
     // With a zoom the hand is as calm as the picture.
     let camera = host.session.state.game.world.find("camera").unwrap();
     let change = |host: &mut Host<Stroll>, change: &dyn Fn(&mut Rig)| {

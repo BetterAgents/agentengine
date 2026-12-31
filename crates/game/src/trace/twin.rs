@@ -739,7 +739,7 @@ impl<G: Game> Twin<G> {
 }
 
 fn has_key(act: &Act) -> bool {
-    matches!(act, Act::Key(_) | Act::Up(_) | Act::Stick(_) | Act::Axis(_))
+    matches!(act, Act::Key(_) | Act::Up(_) | Act::Stick(..) | Act::Axis(_))
 }
 
 /// Compute the ticks of a stretch from `from` to `to` once more, and tell what came of all that the hands did. `before` are

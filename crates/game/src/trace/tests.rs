@@ -627,7 +627,7 @@ fn a_stick_is_judged_by_how_far_it_goes() {
         host.session.state.game.paused = paused;
         host.step();
         for value in way {
-            host.session.controls.input(&Event::PadAxis { axis: 0, value: *value });
+            host.session.controls.input(&Event::PadAxis { pad: 1, axis: 0, value: *value });
             host.step();
         }
         steps(&mut host, 5);

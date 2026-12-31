@@ -45,13 +45,23 @@ pub enum Input {
         delta: Vec2,
         at: Vec2,
     },
+    /// `pad` is which gamepad, from 1 on. One that goes away and comes back has its number again.
     PadButton {
+        pad: u8,
         button: u8,
         down: bool,
     },
     PadAxis {
+        pad: u8,
         axis: u8,
         value: f32,
+    },
+    /// A gamepad has come, or has gone for now. What was held on it has come up before that. Its `maker` is a number of
+    /// the USB.
+    Pad {
+        pad: u8,
+        there: bool,
+        maker: Option<u16>,
     },
     Focus(bool),
     Resize {
@@ -70,6 +80,7 @@ mod clock;
 mod counters;
 pub mod fonts;
 pub mod keys;
+mod pads;
 pub mod profile;
 #[cfg(feature = "counters")]
 mod samples;

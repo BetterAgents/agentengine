@@ -30,21 +30,24 @@ pub(crate) enum Act {
     NameUp(String),
     /// An axis or a stick by its name.
     Axis(String),
-    /// A stick of a gamepad: left, right, and the two triggers.
-    Stick(usize),
+    /// A stick of one of the gamepads: left, right, and the two triggers.
+    Stick(u8, usize),
     Mouse,
     Wheel,
     Text,
 }
 
-/// The parts of `sticks` that belong to a [`Act::Stick`].
+/// The parts of the sticks of a gamepad that belong to a [`Act::Stick`].
 fn parts(stick: usize) -> std::ops::Range<usize> {
     if stick < 2 { stick * 2..stick * 2 + 2 } else { stick + 2..stick + 3 }
 }
 
 impl Controls {
-    fn is_moved(&self, stick: usize) -> bool {
-        self.sticks[parts(stick)].iter().any(|value| value.abs() >= REST)
+    fn sticks(&self, pad: u8) -> [f64; 6] {
+        self.pads.get(&pad).map_or([0.; 6], |pad| pad.sticks)
+    }
+    fn is_moved(&self, pad: u8, stick: usize) -> bool {
+        self.sticks(pad)[parts(stick)].iter().any(|value| value.abs() >= REST)
     }
 
     /// What begins in the tick that these hands are for. `before` are those of the tick before.
@@ -58,18 +61,20 @@ impl Controls {
         acts.extend(changed.map(|(name, _)| Act::Axis(name.clone())));
         let gone = before.axes.keys().filter(|name| !self.axes.contains_key(*name));
         acts.extend(gone.map(|name| Act::Axis(name.clone())));
-        let by_name = |stick: usize| {
+        let by_name = |pad: u8, stick: usize| {
             let is_it = |act: &Act| match act {
-                Act::Axis(name) => {
+                Act::Axis(name) if pad == 0 => {
                     matches!(Range::parse(name), Ok(Range::Stick(axis, _)) if parts(stick).contains(&usize::from(axis)))
                 }
-                Act::Key(Source::Trigger(axis)) => parts(stick).contains(&usize::from(*axis)),
+                Act::Key(Source::Trigger(own, axis)) => *own == pad && parts(stick).contains(&usize::from(*axis)),
                 _ => false,
             };
             acts.iter().any(is_it)
         };
-        let sticks = (0..4).filter(|stick| self.is_moved(*stick) && !before.is_moved(*stick) && !by_name(*stick));
-        let sticks: Vec<Act> = sticks.map(Act::Stick).collect();
+        let all = self.pads.keys().flat_map(|pad| (0..4).map(|stick| (*pad, stick)));
+        let new = all.filter(|(pad, stick)| self.is_moved(*pad, *stick) && !before.is_moved(*pad, *stick));
+        let sticks: Vec<Act> =
+            new.filter(|(pad, stick)| !by_name(*pad, *stick)).map(|(pad, stick)| Act::Stick(pad, stick)).collect();
         acts.extend(sticks);
         // Whoever clicks somewhere has moved the pointer only for that.
         let clicks = self.pressed.iter().any(|source| matches!(source, Source::Mouse(_)));
@@ -91,7 +96,7 @@ impl Controls {
             }
             Act::NameUp(name) => !self.held.contains_key(name) && !self.tapped.contains(name),
             Act::Axis(name) => self.axes.get(name) == start.axes.get(name),
-            Act::Stick(stick) => self.is_moved(*stick),
+            Act::Stick(pad, stick) => self.is_moved(*pad, *stick),
             Act::Mouse => true,
             Act::Wheel | Act::Text | Act::Again(_) => false,
         }
@@ -131,8 +136,8 @@ impl Controls {
                 }
                 self.keys.remove(source);
                 self.last = self.last.filter(|last| last != source);
-                if let Source::Trigger(axis) = source {
-                    self.sticks[usize::from(*axis)] = 0.;
+                if let Source::Trigger(pad, axis) = source {
+                    self.pads.entry(*pad).or_default().sticks[usize::from(*axis)] = 0.;
                 }
             }
             Act::Up(source) => {
@@ -156,10 +161,11 @@ impl Controls {
                     None => self.axes.remove(name),
                 };
                 if let Ok(Range::Stick(axis, _)) = Range::parse(name) {
-                    self.input(&Input::PadAxis { axis, value: before.sticks[usize::from(axis)] as f32 });
+                    self.input(&Input::PadAxis { pad: 0, axis, value: before.sticks(0)[usize::from(axis)] as f32 });
                 }
             }
-            Act::Stick(stick) => self.sticks[parts(*stick)].copy_from_slice(&before.sticks[parts(*stick)]),
+            Act::Stick(pad, stick) => self.pads.entry(*pad).or_default().sticks[parts(*stick)]
+                .copy_from_slice(&before.sticks(*pad)[parts(*stick)]),
             Act::Mouse => (self.motion, self.turned, self.pointer) = (Vec2::ZERO, Vec2::ZERO, before.pointer),
             Act::Wheel => self.wheel = Vec2::ZERO,
             Act::Text => self.text.clear(),
@@ -188,8 +194,8 @@ impl Controls {
                 Some(value) => format!("axis {name} {value}"),
                 None => format!("axis {name} off"),
             },
-            Act::Stick(stick) => {
-                let moved = |axis: usize| self.sticks[axis].abs() >= REST;
+            Act::Stick(pad, stick) => {
+                let moved = |axis: usize| self.sticks(*pad)[axis].abs() >= REST;
                 let named = |axis: usize| STICKS.iter().find(|(_, own, _)| usize::from(*own) == axis);
                 let names = parts(*stick).filter(|axis| moved(*axis)).filter_map(named).map(|(name, ..)| *name);
                 format!("pad {}", names.collect::<Vec<_>>().join(", "))
@@ -203,8 +209,8 @@ impl Controls {
     /// Whether an action or an axis, or a key by which the game asks, has this in it.
     fn has_act(&self, name: &str, act: &Act) -> bool {
         let keys = |source: &Source| match self.parsed.actions.get(name) {
-            Some(all) => all.contains(source),
-            None => Source::parse(name).is_ok_and(|own| own == *source),
+            Some(all) => all.contains(&source.of_any()),
+            None => Source::parse(name).is_ok_and(|own| own == source.of_any()),
         };
         let axes = |is: &dyn Fn(&Range) -> bool| match self.parsed.axes.get(name) {
             Some(all) => all.iter().any(is),
@@ -213,8 +219,9 @@ impl Controls {
         let stick = |range: &Range, wanted: std::ops::Range<usize>| matches!(range, Range::Stick(axis, _) if wanted.contains(&usize::from(*axis)));
         match act {
             Act::Key(source) | Act::Up(source) | Act::Again(source) => {
-                let trigger = |range: &Range| matches!((source, range), (Source::Trigger(own), Range::Stick(axis, _)) if own == axis);
-                let pair = |range: &Range| matches!(range, Range::Pair(a, b) if [a, b].contains(&&Some(*source)));
+                let trigger = |range: &Range| matches!((source, range), (Source::Trigger(_, own), Range::Stick(axis, _)) if own == axis);
+                let pair =
+                    |range: &Range| matches!(range, Range::Pair(a, b) if [a, b].contains(&&Some(source.of_any())));
                 keys(source) || axes(&|range| pair(range) || trigger(range))
             }
             Act::Name(own) | Act::NameUp(own) => own == name,
@@ -223,7 +230,7 @@ impl Controls {
                 let named = Range::parse(own).ok().filter(|_| !self.parsed.axes.contains_key(own));
                 own == name || matches!(named, Some(Range::Stick(axis, _)) if axes(&|range| stick(range, is_it(axis))))
             }
-            Act::Stick(own) => axes(&|range| stick(range, parts(*own))),
+            Act::Stick(_, own) => axes(&|range| stick(range, parts(*own))),
             Act::Mouse | Act::Wheel | Act::Text => false,
         }
     }
@@ -249,10 +256,12 @@ impl Controls {
     /// How far a stick is moved, and how far it has to be, if that is not enough.
     pub(crate) fn too_little(&self, act: &Act) -> Option<[f64; 2]> {
         let moved = match act {
-            Act::Stick(stick) => self.sticks[parts(*stick)].iter().fold(0., |most: f64, one| most.max(one.abs())),
+            Act::Stick(pad, stick) => {
+                self.sticks(*pad)[parts(*stick)].iter().fold(0., |most: f64, one| most.max(one.abs()))
+            }
             // The game gets that of an axis as it is, and a stick is only a name for one.
             Act::Axis(name) if !self.parsed.axes.contains_key(name) => match Range::parse(name) {
-                Ok(Range::Stick(axis, _)) => self.sticks[usize::from(axis)].abs(),
+                Ok(Range::Stick(axis, _)) => self.stick_at(usize::from(axis)).abs(),
                 _ => return None,
             },
             _ => return None,

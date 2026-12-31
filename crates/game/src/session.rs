@@ -11,7 +11,7 @@ use crate::files::Files;
 use crate::frame::Marks;
 use crate::freeze;
 use crate::game::{Ask, Game, Ran, Settings, Start, Step, Told};
-use crate::grip::{Gamepad, Grip};
+use crate::grip::Grip;
 use crate::hints;
 use crate::look::Flash;
 use crate::order::Order;
@@ -404,8 +404,6 @@ pub(crate) struct Session<G: ?Sized> {
     pub stingers: Vec<String>,
     /// New shakes of the gamepad.
     pub rumbles: Vec<Rumble>,
-    /// The one that the player used last, for the pictures of its buttons.
-    pub gamepad: Gamepad,
     /// What can be heard at the moment.
     pub now: Now,
     pub marks: Marks,
@@ -727,7 +725,6 @@ impl<G: Game> Session<G> {
             effects: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
-            gamepad: Gamepad::default(),
             now: Now::default(),
             marks: Marks::default(),
             cuts: Vec::new(),
@@ -2453,7 +2450,7 @@ impl Session<dyn AnyGame> {
     pub fn grip(&self) -> Grip {
         Grip {
             device: self.controls.device(),
-            gamepad: self.gamepad,
+            gamepad: self.controls.gamepad(),
             bindings: self.controls.share_bindings(),
             labels: Arc::new(self.player.profile.labels.clone()),
         }
@@ -2466,7 +2463,7 @@ impl Session<dyn AnyGame> {
             usual: self.usual.clone(),
             labels: Arc::new(self.player.profile.labels.clone()),
             device: self.controls.device(),
-            gamepad: self.gamepad,
+            gamepad: self.controls.gamepad(),
             preferences: self.player.profile.preferences,
             kept: self.state.kept.clone(),
             saves: self.saves.clone(),
@@ -2620,7 +2617,6 @@ impl<G: Game> Session<G> {
             effects: Vec::new(),
             stingers: Vec::new(),
             rumbles: Vec::new(),
-            gamepad: other.gamepad,
             now: Now::default(),
             marks: other.marks.clone(),
             cuts: Vec::new(),
