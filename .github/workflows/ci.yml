@@ -188,6 +188,8 @@ jobs:
             sudo apt-get update -q
             sudo apt-get install -qy --no-install-recommends $DEBS
           fi
+          # Part of it belongs to root now, and the next cache fails without a word if it cannot read all folders here.
+          sudo rm -rf debs
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
