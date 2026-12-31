@@ -368,6 +368,7 @@ fn find_start(context: &Context, engine: &Engine, wish: &Wish) -> Result<Start> 
         Engine::Git { .. } => engine::fetch(context, &source(engine, Path::new(""), "crates/game"))?,
     };
     let (all, flaws) = kit::all(&engine.kits()?);
+    engine.whole(&all)?;
     let (starts, others): (Vec<Kit>, Vec<Kit>) = all.into_iter().partition(Kit::is_start);
     let name = match (wish.start.as_deref(), wish.style.as_deref()) {
         (Some(name), _) => name,

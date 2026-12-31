@@ -258,6 +258,7 @@ pub fn plan(
     every: bool,
     force: bool,
 ) -> Result<Done> {
+    engine.whole(kits)?;
     let root = &game.root;
     let mut list = List::read(root)?;
     let wanted = kit::with_needs(kits, asked);

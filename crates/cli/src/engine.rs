@@ -1,5 +1,6 @@
 //! Finds the engine that a game uses, whether that is a folder, a submodule or an address of Git, because its pieces
 //! lie beside its crates. A crate of crates.io has none beside it, so there they come from the commit that it was made of.
+use crate::kit::{self, Kit};
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 use crate::process::ask;
@@ -37,6 +38,11 @@ impl Engine {
         }
         Err(Problem::no(format!("the engine in {} has no folder `kits`", self.folder.display()))
             .fix("it is older than the pieces: take a newer engine in Cargo.toml"))
+    }
+
+    /// Before pieces are copied or shown: whether all their files are here.
+    pub fn whole(&self, kits: &[Kit]) -> Result<()> {
+        kit::left_out(&self.kits()?, kits).map_or(Ok(()), |flaw| Err(Problem::no(flaw.cause).fix(flaw.fix)))
     }
 
     pub fn recipes(&self) -> Result<PathBuf> {

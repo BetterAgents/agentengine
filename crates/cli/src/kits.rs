@@ -39,6 +39,13 @@ fn shelf(context: &Context) -> Result<Shelf> {
     Ok(Shelf { engine, kits: kit::all(&folder).0, folder, root, list })
 }
 
+impl Shelf {
+    /// That files of the pieces are not here, and how to get them.
+    fn left_out(&self) -> Option<String> {
+        kit::left_out(&self.folder, &self.kits).map(|flaw| format!("{}: {}", flaw.cause, flaw.fix))
+    }
+}
+
 pub fn run(context: &mut Context, words: &[String]) -> Result<()> {
     let shelf = shelf(context)?;
     if let [word] = words
@@ -124,6 +131,7 @@ fn starts(context: &mut Context, shelf: &Shelf) -> Result<()> {
     let shown = pictures(&all);
     let sheet =
         (!shown.is_empty()).then(|| draw(context, shelf, &shown[..shown.len().min(CELLS)], None)).transpose()?;
+    text.extend(shelf.left_out());
     text.extend(sheet.as_ref().map(|file| format!("{}  their pictures", crate::pictures::named(file))));
     context.pictures.extend(sheet.clone());
     let values: Vec<Value> = all.iter().map(|kit| value(shelf, kit)).collect();
@@ -321,6 +329,7 @@ fn details(context: &mut Context, shelf: &Shelf, kit: &Kit) -> Result<()> {
         "files",
         if files.is_empty() { String::new() } else { short(files.iter().map(|file| file.to.as_str()), whole_size) },
     );
+    line("not here", shelf.left_out().unwrap_or_default());
     if let Some(cost) = &kit.cost {
         let count = |count: Option<u64>, what: &str| count.map(|count| format!("{}, ", many(count as usize, what)));
         let (triangles, draws) = (count(cost.triangles, "triangle"), count(cost.draws, "draw call"));
@@ -411,6 +420,7 @@ fn draw(context: &Context, shelf: &Shelf, shown: &[(&str, PathBuf)], out: Option
 /// The pictures of a group, or of what fits the words, in one.
 pub fn sheet(context: &mut Context, words: &[String], out: Option<&str>) -> Result<()> {
     let shelf = shelf(context)?;
+    shelf.engine.whole(&shelf.kits)?;
     let named = |word: &String| shelf.kits.iter().find(|kit| kit.name == *word);
     // Some names, or words as for the list.
     let all = if !words.is_empty() && words.iter().all(|word| named(word).is_some()) {
