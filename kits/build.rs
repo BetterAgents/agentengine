@@ -24,6 +24,10 @@ fn main() {
     groups.iter().for_each(|group| println!("cargo::rerun-if-changed={group}"));
 
     let (all, flaws) = kit::all(kits);
+    if let Some(flaw) = kit::left_out(kits, &all) {
+        println!("cargo::error={}", flaw.to_string().replace('\n', " "));
+        return;
+    }
     for flaw in &flaws {
         println!("cargo::error={}", flaw.to_string().replace('\n', " "));
     }

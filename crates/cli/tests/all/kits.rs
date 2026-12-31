@@ -276,6 +276,43 @@ fn a_starting_point_is_a_game_with_its_pieces() {
     says(&game.good(&["kits", "start"]), &["start/yard (space): ", "take it: agentengine new NAME --start yard"]);
 }
 
+/// A worktree in which somebody works on the engine, made by the hook in `tools/worktrees`.
+#[test]
+#[cfg(unix)]
+fn a_worktree_without_the_models_and_pictures_gives_no_half_piece() {
+    let (place, engine) = engine();
+    let own = Path::new(CRATES).join("../tools/worktrees");
+    copy(&own, &engine.join("tools/worktrees"));
+    commit(&engine);
+    let git = |folder: &str, words: &[&str]| {
+        let out = Command::new("git").arg("-C").arg(place.root.join(folder)).args(words).output().unwrap();
+        assert!(out.status.success(), "{words:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    fs::create_dir_all(engine.join(".git/hooks")).unwrap();
+    fs::copy(own.join("post-checkout"), engine.join(".git/hooks/post-checkout")).unwrap();
+    git("engine", &["worktree", "add", "-q", "-b", "work", "../lean"]);
+    git("lean", &["worktree", "add", "-q", "--detach", "../check"]);
+    let has = |folder: &str| {
+        let piece = place.root.join(folder).join("kits/prop/barrel");
+        assert!(piece.join("assets/prefabs/barrel.toml").is_file() && piece.join("kit.toml").is_file());
+        ["assets/textures/barrel.webp", "picture.jpg"].map(|file| piece.join(file).is_file())
+    };
+    assert_eq!([has("engine"), has("lean"), has("check")], [[true; 2], [false; 2], [true; 2]]);
+
+    let why = ["this worktree is without the models, pictures and sounds", "lean/kits sparse-checkout disable`"];
+    says(&place.bad(1, &["new", "yard", "--engine", "lean", "--start", "yard"]), &why);
+    assert!(!place.root.join("yard").exists());
+    let (game, _) = game(&place, &["lean"]);
+    for words in [&["add", "barrel"][..], &["add", "barrel", "--preview"], &["kits", "--sheet"]] {
+        says(&game.bad(1, words), &why);
+    }
+    assert!(!game.root.join("assets/prefabs/barrel.toml").exists() && !game.root.join("kits.toml").exists());
+    says(&game.good(&["kits", "barrel"]), &["not here: this worktree is without "]);
+    says(&game.good(&["kits", "start"]), &["start/yard", why[0]]);
+    git("lean/kits", &["sparse-checkout", "disable"]);
+    says(&game.good(&["add", "barrel"]), &["the game has prop/barrel", "barrel.webp"]);
+}
+
 #[test]
 fn recipes_come_with_the_engine() {
     let (place, _engine) = engine();
