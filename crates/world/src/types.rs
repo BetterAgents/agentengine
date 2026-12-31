@@ -1,5 +1,5 @@
 use crate::files::Shelf;
-use crate::{AnyComponent, Component, Entity, Maker, Parts, World};
+use crate::{AnyComponent, Component, Entity, Maker, MeshSource, MeshType, Parts, World};
 use agentengine_reflect::{Reader, Shape, Shapes, TypeKind, Value, closest};
 use std::any::TypeId;
 use std::collections::BTreeMap;
@@ -38,6 +38,8 @@ pub struct Types {
     taken: BTreeMap<&'static str, [&'static str; 2]>,
     /// By their folder, see [`files`](Self::files).
     pub(crate) shelves: BTreeMap<&'static str, Shelf>,
+    /// By their names. Most games have none, and whoever asks for the mesh of an entity looks here.
+    meshes: Vec<MeshType>,
     registration: Registration,
 }
 
@@ -65,6 +67,7 @@ impl Types {
                 old.path
             );
         }
+        self.meshes.retain(|own| own.name != T::NAME || own.id == id);
         // A world adds what is inserted once more.
         let make = old.filter(|old| old.id == id).and_then(|old| old.make);
         self.parts.entry(T::NAME).and_modify(|kind| kind.make = make);
@@ -114,6 +117,23 @@ impl Types {
         self.parts.iter().filter(|(_, kind)| kind.make.is_some()).map(|(name, _)| *name)
     }
 
+    /// Like [`add`](Self::add), for a component that a mesh is made of.
+    pub fn add_mesh<T: MeshSource>(&mut self) -> &mut Self {
+        self.add::<T>();
+        if let Err(at) = self.meshes.binary_search_by_key(&T::NAME, |own| own.name) {
+            self.meshes.insert(at, MeshType::new::<T>());
+            self.registration = Registration::default();
+        }
+        self
+    }
+    /// Those that were added with [`add_mesh`](Self::add_mesh), by their names.
+    pub fn mesh_types(&self) -> &[MeshType] {
+        &self.meshes
+    }
+    fn is_mesh(&self, name: &str) -> bool {
+        self.meshes.binary_search_by_key(&name, |own| own.name).is_ok()
+    }
+
     fn kind<T: Component>() -> Type {
         let taken = ["id", "parent"].contains(&T::NAME);
         assert!(!taken, "a component cannot be called `{0}`: use `#[component(name = \"my_{0}\")]`", T::NAME);
@@ -136,19 +156,23 @@ impl Types {
     pub fn registration(&self) -> &Registration {
         &self.registration
     }
-    /// Whether both have the same components, and the same of them bring parts.
+    /// Whether both have the same components, and the same of them bring parts or a mesh.
     pub fn same(&self, other: &Self) -> bool {
         self.registration == other.registration
             || self.parts.len() == other.parts.len()
-                && self.parts.iter().zip(&other.parts).all(|((name, one), (other, two))| {
-                    name == other && one.id == two.id && one.make.is_some() == two.make.is_some()
+                && self.parts.iter().zip(&other.parts).all(|((name, one), (also, two))| {
+                    name == also
+                        && one.id == two.id
+                        && one.make.is_some() == two.make.is_some()
+                        && self.is_mesh(name) == other.is_mesh(name)
                 })
     }
-    /// Whether it knows every component of the other, and the same of them bring parts.
+    /// Whether it knows every component of the other, and the same of them bring parts or a mesh.
     pub fn covers(&self, other: &Self) -> bool {
         self.registration == other.registration
             || other.parts.iter().all(|(name, kind)| {
                 self.parts.get(name).is_some_and(|own| own.id == kind.id && own.make.is_some() == kind.make.is_some())
+                    && self.is_mesh(name) == other.is_mesh(name)
             })
     }
     /// Whether both know the same type by this name.
