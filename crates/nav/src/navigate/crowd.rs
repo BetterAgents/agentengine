@@ -218,13 +218,33 @@ fn order(body: &Body, other: &Body) -> f64 {
     (0.5 + order * strong).clamp(0., 1.)
 }
 
-/// Choose a velocity for each member and move it.
-pub(super) fn walk(members: &mut [Member], bodies: &mut [Body], ground: &dyn Ground, seconds: f64) {
+/// Fewer walkers than these are done as soon by one thread, for less of the processor.
+const FEW: usize = 256;
+/// What a walker costs in the unit of [`jobs::together`].
+const SIZE: usize = 24;
+
+/// Choose a velocity for each member and move it. Many may get several threads for all passes at once, see
+/// [`jobs::together`], or those of `team`. The result is the same with any number of them.
+pub(super) fn walk(
+    members: &mut [Member],
+    bodies: &mut [Body],
+    ground: &dyn Ground,
+    seconds: f64,
+    team: Option<&jobs::Team>,
+) {
+    match team {
+        Some(team) => team.together(|| step(members, bodies, ground, seconds, true)),
+        None if members.len() < FEW => step(members, bodies, ground, seconds, false),
+        None => jobs::together(members.len() * SIZE, || step(members, bodies, ground, seconds, true)),
+    }
+}
+
+fn step(members: &mut [Member], bodies: &mut [Body], ground: &dyn Ground, seconds: f64, many: bool) {
     let fold = |by: fn(&Body) -> f32| f64::from(bodies.iter().map(by).fold(0., f32::max));
     // A fast vehicle must not make everybody a neighbour of everybody.
     let (radius, speed) = (fold(|body| body.radius), fold(|body| body.speed).max(1.));
     let squares = Squares::new(bodies, (radius * 2. + speed * 2. * HORIZON).max(0.01));
-    let around = each(members, |member| {
+    let around = each(many, members, |member| {
         let near = if member.crossing { Vec::new() } else { neighbours(bodies, &squares, member) };
         let walls = if near.is_empty() { Vec::new() } else { walls(member, ground) };
         (near, walls)
@@ -255,7 +275,7 @@ pub(super) fn walk(members: &mut [Member], bodies: &mut [Body], ground: &dyn Gro
     }
     let bodies = &*bodies;
     let numbers: Vec<usize> = (0..members.len()).collect();
-    let chosen = each(&numbers, |i| velocity(&members[*i], bodies, &around[*i].0, &around[*i].1, seconds));
+    let chosen = each(many, &numbers, |i| velocity(&members[*i], bodies, &around[*i].0, &around[*i].1, seconds));
     // Where they come to if nobody is in the way, by the number of their body.
     let mut places: Vec<Vec3> = bodies.iter().map(|body| body.at + space(body.velocity) * seconds).collect();
     for (member, velocity) in members.iter().zip(&chosen) {
@@ -266,29 +286,29 @@ pub(super) fn walk(members: &mut [Member], bodies: &mut [Body], ground: &dyn Gro
         };
     }
     for _ in 0..PUSHES {
-        let pushed = each(&numbers, |i| push(members[*i].body, bodies, &around[*i].0, &places));
+        // So little for each that more threads save no time.
+        let push = |(member, (near, _)): (&Member, &(Vec<u32>, _))| push(member.body, bodies, near, &places);
+        let pushed: Vec<Vec2> = members.iter().zip(&around).map(push).collect();
         for (member, push) in members.iter().zip(pushed) {
             places[member.body] += space(push);
         }
     }
-    let squeezes = each(&numbers, |i| {
-        let own = members[*i].body;
-        bodies[own].slim > 0.
+    let version = ground.version();
+    let ends = each(many, &numbers, |i| {
+        let member = &members[*i];
+        let (own, to) = (&bodies[member.body], places[member.body]);
+        let squeezes = own.slim > 0.
             && around[*i].0.iter().any(|j| {
                 let other = &bodies[*j as usize];
-                flat(places[own] - places[*j as usize]).length() < f64::from(bodies[own].radius + other.radius) * 0.97
-            })
-    });
-    let version = ground.version();
-    let ends = each(members, |member| {
-        let to = places[member.body];
+                flat(to - places[*j as usize]).length() < f64::from(own.radius + other.radius) * 0.97
+            });
         let still = to == member.at && (member.walker.memory.version == version || member.walker.goal.is_some());
         if member.crossing || !member.walker.moves || still {
-            return member.to;
+            return (squeezes, member.to);
         }
-        ground.slide(member.at, to, member.walker.radius)
+        (squeezes, ground.slide(member.at, to, member.walker.radius))
     });
-    for (((member, velocity), end), squeezes) in members.iter_mut().zip(chosen).zip(ends).zip(squeezes) {
+    for ((member, velocity), (squeezes, end)) in members.iter_mut().zip(chosen).zip(ends) {
         member.walker.memory.squeezes = squeezes;
         if member.walker.goal.is_none() {
             member.walker.memory.version = version;
@@ -310,9 +330,8 @@ pub(super) fn walk(members: &mut [Member], bodies: &mut [Body], ground: &dyn Gro
     }
 }
 
-/// A few members are not worth waking other threads up for.
-fn each<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
-    if items.len() < 64 { items.iter().map(work).collect() } else { jobs::map(items, work) }
+fn each<T: Sync, R: Send>(many: bool, items: &[T], work: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    if many { jobs::map(items, work) } else { items.iter().map(work).collect() }
 }
 
 fn space(map: Vec2) -> Vec3 {

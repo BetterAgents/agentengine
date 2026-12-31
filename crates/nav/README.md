@@ -92,7 +92,7 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 | a flow field for that grid; where one gets in 20 moves | 8 ms; 0.1 ms |
 | a mesh of 200x200 m from 100,000 triangles; one crate more | 25 ms; 5 ms |
 | 1,000 paths of 105 m across it | 21 ms |
-| a tick with 1,000 walkers | 1.1 ms, at most 3 ms |
+| a tick with 1,000 walkers on one thread; on four, which a game in a window can use | 2.7 ms; 1.2 ms |
 
 The examples `pictures` and `crowds` draw to a folder. `crowds` also prints arrivals, times and overlap.
 

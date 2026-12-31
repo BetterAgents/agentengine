@@ -119,7 +119,8 @@ fn chosen_by<R>(chooser: Option<Rc<dyn Chooser>>, work: impl FnOnce() -> R) -> R
 
 /// Run a large `work` on the threads of the program for it if the [`Chooser`] of this thread says so, and else
 /// [`alone`]. So it does when somebody else has them. Whatever it does with Rayon is shared out between them. `size` is
-/// how much there is to do, in any unit that stays the same from call to call.
+/// how much there is to do. One is about a seventh of a microsecond of one thread, because a chooser may judge all work
+/// of a tick together.
 ///
 /// The threads start with the first work that is shared out. A computer with up to 4 processors has none, one with up to
 /// 8 has 2, and a larger one two thirds as many as it has fast cores, at most 8. `RAYON_NUM_THREADS` can only make them
