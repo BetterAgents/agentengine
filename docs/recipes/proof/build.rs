@@ -27,12 +27,16 @@ fn main() {
     ] {
         println!("cargo::rerun-if-changed={path}");
     }
+    let kits = kit::all(&engine.join("kits")).0;
+    if let Some(flaw) = kit::left_out(&engine.join("kits"), &kits) {
+        println!("cargo::error={}", flaw.to_string().replace('\n', " "));
+        return;
+    }
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets it"));
     let (all, flaws) = recipe::all(&engine.join("docs/recipes"));
     for flaw in flaws {
         println!("cargo::error={flaw}");
     }
-    let kits = kit::all(&engine.join("kits")).0;
     let mut code = pieces(&kits, &out);
     let mut tests = String::new();
     for recipe in all.iter().filter(|recipe| !recipe.is_page()) {

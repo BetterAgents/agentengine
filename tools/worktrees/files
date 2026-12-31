@@ -1,0 +1,12 @@
+/*
+!/kits/**/*.glb
+!/kits/**/*.jpg
+!/kits/**/*.motion
+!/kits/**/*.ogg
+!/kits/**/*.png
+!/kits/**/*.webp
+# Tests of the engine read these.
+/kits/animation/person/assets/animations/person.glb
+/kits/character/knight/assets/models/knight.glb
+/kits/character/skeleton/assets/models/skeleton-hood.glb
+/kits/feel/transition/picture.jpg

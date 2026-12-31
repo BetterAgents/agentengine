@@ -1,0 +1,16 @@
+#!/bin/sh
+# A hook of Git: a new worktree on a branch begins without the models, pictures and sounds of the kits, 60 MB and not
+# 197. A detached one, such as that of a check, and those that exist already stay whole. To install it once, unless
+# there is another hook of this name: cp -n tools/worktrees/post-checkout "$(git rev-parse --git-path hooks)/"
+# To add, change, move or delete anything in `kits`, first bring the files back: git sparse-checkout disable
+# Without them Git leaves such changes of models and pictures out of a commit, and says nothing.
+case $1 in *[!0]*) exit 0 ;; esac
+[ -f .git ] && [ -f tools/worktrees/files ] || exit 0
+if git symbolic-ref -q HEAD >/dev/null; then
+    git sparse-checkout set --no-cone --stdin <tools/worktrees/files
+elif [ "$(git config core.sparseCheckout)" = true ]; then
+    # It was made from a worktree without them, and has inherited that.
+    git sparse-checkout disable
+fi
+# Whatever happened, the worktree is there and can be used.
+exit 0

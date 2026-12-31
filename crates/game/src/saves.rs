@@ -2,7 +2,7 @@
 //!
 //! The text of a large game takes many times as long as a tick. So a tick only copies the game, and a [`Pen`] beside it
 //! makes the text and writes the files.
-use crate::crash::guard;
+use crate::{crash::guard, disk};
 use agentengine_core::{Fault, Result};
 use agentengine_reflect::{Reflect, Value, serde_json};
 use agentengine_render::{Format, Pixels, Texture, TextureKind};
@@ -39,6 +39,9 @@ pub struct Saved {
     pub picture: String,
     /// Why it cannot be loaded. Empty if nothing is known to be wrong.
     pub fault: String,
+    /// The newest file of it is damaged, so this is the one that was saved before. It can be loaded.
+    #[reflect(added)]
+    pub earlier: bool,
     /// What was left out when it was loaded without its missing mods, for the player to read. See
     /// `Step::load_without_missing_mods`.
     pub omitted: Vec<String>,
@@ -66,13 +69,13 @@ enum Place {
 type Stamp = (Option<SystemTime>, u64);
 
 /// What became of a file that a pen has written.
-struct Done {
+pub(crate) struct Done {
     name: String,
-    stamp: Result<Written>,
+    pub stamp: Result<Written>,
 }
 
 #[derive(Default)]
-struct Written {
+pub(crate) struct Written {
     /// That of the saved game. A picture has none.
     stamp: Option<Stamp>,
     /// Where the one before it has gone, if that was needed.
@@ -82,15 +85,15 @@ struct Written {
 /// Writes one file after the other on a thread beside the game. Whoever drops it waits for that, so a game that ends has
 /// all its files.
 #[derive(Default)]
-struct Pen {
+pub(crate) struct Pen {
     /// The last one waits for the one before it, and has what became of all.
     last: Option<JoinHandle<Vec<Done>>>,
-    waiting: usize,
+    pub waiting: usize,
 }
 
 impl Pen {
     /// `write` does not begin before everything else is written. One that is `beside` a file does not come without it.
-    fn write(
+    pub fn write(
         &mut self,
         name: String,
         beside: bool,
@@ -110,7 +113,7 @@ impl Pen {
         Ok(())
     }
     /// What has become of everything, or nothing if it still writes and nobody wants to `wait`.
-    fn take(&mut self, wait: bool) -> Vec<Done> {
+    pub fn take(&mut self, wait: bool) -> Vec<Done> {
         if !wait && self.last.as_ref().is_some_and(|last| !last.is_finished()) {
             return Vec::new();
         }
@@ -130,27 +133,32 @@ impl Clone for Pen {
     }
 }
 
-/// Write the file of a saved game, whose picture is then that of the game before it. That one goes to the file in `old`
-/// first, if there is one, and its fault tells it.
+/// Write the file of a saved game, whose picture is then that of the game before it. That one stays as
+/// [`disk::before`], or goes to the file in `old`, if there is one, and its fault tells it.
 fn put(file: &Path, bytes: &[u8], old: Option<(PathBuf, Fault)>) -> Result<Written> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    // A crash or a full disk while writing leaves the old one.
-    let new = file.with_extension("tmp");
-    let place = || {
-        std::fs::write(&new, bytes)?;
-        let Some((other, _)) = &old else { return std::fs::rename(&new, file) };
-        std::fs::rename(file, other)?;
-        std::fs::rename(&new, file).inspect_err(|_| drop(std::fs::rename(other, file)))
+    let other = old.as_ref().map(|(other, _)| other.as_path());
+    let named = |e: std::io::Error| Fault::from(e).at(file.display().to_string(), 0);
+    let stays =
+        disk::replace_and_keep(file, bytes, other).map_err(|e| named(e).fix("check the disk and its permissions"))?;
+    // A game may have no picture.
+    let picture = |file: &Path| file.with_extension("png");
+    let follow = |from: &Path, to: &Path| {
+        let _ = std::fs::remove_file(to);
+        let _ = std::fs::rename(from, to);
     };
-    place().map_err(|e| Fault::from(e).at(file.display().to_string(), 0).fix("check the disk and its permissions"))?;
-    // The old one may have none.
-    let picture = file.with_extension("png");
-    drop(match &old {
-        Some((other, _)) => std::fs::rename(picture, other.with_extension("png")),
-        None => std::fs::remove_file(picture),
-    });
+    if let Some(other) = other {
+        // The one before it goes along, for it is none of the new game.
+        let (from, to) = (disk::before(file), disk::before(other));
+        follow(&from, &to);
+        follow(&picture(&from), &picture(&to));
+    }
+    if let Some(stays) = stays {
+        follow(&picture(file), &picture(&stays));
+    }
+    let _ = std::fs::remove_file(picture(file));
     Ok(Written { stamp: Some(stamp_of(file)), kept: old.map(|(_, fault)| fault) })
 }
 
@@ -337,12 +345,12 @@ impl Saves {
         self.settle(wait);
         std::mem::take(&mut self.faults)
     }
-    /// It waits for a file that is still being written.
-    pub fn read(&mut self, name: &str) -> Option<Vec<u8>> {
+    /// It waits for a file that is still being written. `true` if that is damaged and this is the one before it.
+    pub fn read(&mut self, name: &str) -> Option<(Vec<u8>, bool)> {
         self.settle(true);
         match &self.place {
-            Place::Memory(all) => all.get(&plain(name)).map(|bytes| bytes.to_vec()),
-            Place::Folder(folder) => std::fs::read(Self::file(folder, name)).ok(),
+            Place::Memory(all) => all.get(&plain(name)).map(|bytes| (bytes.to_vec(), false)),
+            Place::Folder(folder) => disk::newest(&Self::file(folder, name)),
         }
     }
     pub fn delete(&mut self, name: &str) -> Result<()> {
@@ -354,7 +362,11 @@ impl Saves {
             Place::Memory(all) => drop(all.remove(&name)),
             Place::Folder(folder) => {
                 let file = Self::file(folder, &name);
-                drop(std::fs::remove_file(file.with_extension("png")));
+                for other in
+                    [disk::before(&file), disk::before(&file).with_extension("png"), file.with_extension("png")]
+                {
+                    let _ = std::fs::remove_file(other);
+                }
                 match std::fs::remove_file(&file) {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                         return Err(Fault::from(e).at(file.display().to_string(), 0));
@@ -410,20 +422,21 @@ impl Saves {
         let mut found = BTreeMap::new();
         for item in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let file = item.path();
-            // The settings of the player lie here too, and have a dot in their name.
+            // The settings of the player lie here too, and the games before these. They have a dot in their name.
             let name = file.file_name().and_then(|name| name.to_str()).and_then(|name| name.strip_suffix(".json"));
             let Some(name) = name.filter(|name| !name.contains('.')) else { continue };
             let stamp = stamp_of(&file);
             let known = self.known.remove(name).filter(|known| known.stamp == stamp);
             let known = known.unwrap_or_else(|| {
-                let bytes = std::fs::read(&file).unwrap_or_default();
-                Known { stamp, saved: read(name, &bytes) }
+                let (bytes, earlier) = disk::newest(&file).unwrap_or_default();
+                Known { stamp, saved: Saved { earlier, ..read(name, &bytes) } }
             });
             found.insert(name.to_owned(), known);
         }
         self.known = found;
         for (name, known) in &mut self.known {
-            let picture = Self::file(folder, name).with_extension("png");
+            let file = Self::file(folder, name);
+            let picture = if known.saved.earlier { disk::before(&file) } else { file }.with_extension("png");
             let is_file = picture.is_file();
             if is_file {
                 self.pictures.insert(name.clone(), Shown::File(picture));
@@ -522,7 +535,7 @@ mod tests {
         save(&mut saves, "auto", "roof");
         assert!(saves.list()[0].picture.is_empty());
         // Whoever reads it waits for it.
-        assert!(String::from_utf8(saves.read("auto").unwrap()).unwrap().contains("roof"));
+        assert!(String::from_utf8(saves.read("auto").unwrap().0).unwrap().contains("roof"));
         assert!(!folder.path().join("saves/auto.png").exists());
         saves.fail("auto", "too old");
         assert_eq!(saves.list()[0].fault, "too old");
@@ -543,7 +556,7 @@ mod tests {
         assert!(!folder.path().join("auto.tmp").exists());
         saves.write_picture("auto", Some(&picture(255)));
         assert!(saves.take_faults(true).is_empty());
-        let before = std::fs::read(folder.path().join("auto.png")).unwrap();
+        let shown = std::fs::read(folder.path().join("auto.png")).unwrap();
         // Something is in the way of the new one.
         std::fs::create_dir(folder.path().join("auto.tmp")).unwrap();
         save(&mut saves, "auto", "never");
@@ -554,12 +567,80 @@ mod tests {
             "{faults:?}"
         );
         assert!(saves.take_faults(true).is_empty());
+        // The one before it is still another one.
+        let before = std::fs::read_to_string(folder.path().join("auto.old.json")).unwrap();
+        assert!(before.contains(&format!("\"level\":\"{}\"", 2 * MOST - 1)), "{before}");
         let old = &saves.list()[0];
         assert_eq!((&old.about["level"], old.picture.is_empty()), (&json!((2 * MOST).to_string()), false));
-        assert_eq!(std::fs::read(folder.path().join("auto.png")).unwrap(), before);
+        assert_eq!(std::fs::read(folder.path().join("auto.png")).unwrap(), shown);
         // A game that cannot say what it is does not take the program with it.
         saves.write(Saved { name: "b".into(), ..Saved::default() }, Box::new(|| panic!("no words")), None);
         assert!(saves.take_faults(true)[0].cause.contains("no words"));
+    }
+
+    #[test]
+    fn a_damaged_saved_game_gives_way_to_the_one_before_it() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("auto.json");
+        let mut saves = Saves::folder(folder.path().to_owned());
+        for (part, level) in ["cellar", "roof"].into_iter().enumerate() {
+            save(&mut saves, "auto", level);
+            saves.write_picture("auto", Some(&picture(part as u8)));
+        }
+        drop(saves);
+        let whole = std::fs::read(&file).unwrap();
+        let open = || Saves::folder(folder.path().to_owned());
+        let seen = |saves: &mut Saves| {
+            let all = saves.list();
+            assert_eq!(all.len(), 1, "{all:?}");
+            let one = &all[0];
+            (one.about["level"].as_str().unwrap_or_default().to_owned(), one.earlier, one.fault.is_empty())
+        };
+        assert_eq!(seen(&mut open()), ("roof".into(), false, true));
+        // What a power cut leaves: a part of it, or as many zeros.
+        for damaged in [whole[..whole.len() / 2].to_vec(), vec![0; whole.len()], Vec::new()] {
+            std::fs::write(&file, damaged).unwrap();
+            let mut saves = open();
+            assert_eq!(seen(&mut saves), ("cellar".into(), true, true));
+            let (bytes, earlier) = saves.read("auto").unwrap();
+            assert!(earlier && String::from_utf8(bytes).unwrap().contains("cellar"));
+            let shown = saves.pictures().into_values().next();
+            let Some(Shown::File(picture)) = shown else { panic!("{shown:?}") };
+            assert_eq!(crate::picture::Pixels::read_png(&picture).unwrap().rgba, [0; 8]);
+        }
+        // Neither does one that cannot be read at all hide it.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(open().read("auto").unwrap().1);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "{").unwrap();
+        // The next one does not push the good one out for the damaged one.
+        let mut saves = open();
+        save(&mut saves, "auto", "garden");
+        assert_eq!(seen(&mut saves), ("garden".into(), false, true));
+        drop(saves);
+        std::fs::write(&file, "{").unwrap();
+        assert_eq!(seen(&mut open()).0, "cellar");
+        // What is deleted is gone, and comes back with no other game of this name.
+        open().delete("auto").unwrap();
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+        for by_hand in [false, true] {
+            let mut saves = open();
+            save(&mut saves, "auto", "one");
+            save(&mut saves, "auto", "two");
+            drop(saves);
+            if by_hand {
+                std::fs::remove_file(&file).unwrap()
+            } else {
+                open().delete("auto").unwrap()
+            }
+            assert!(open().list().is_empty());
+            let mut saves = open();
+            save(&mut saves, "auto", "three");
+            drop(saves);
+            std::fs::write(&file, "{").unwrap();
+            assert_eq!(seen(&mut open()), (String::new(), false, false));
+        }
     }
 
     /// A game with a page, as a player uses it.
@@ -642,6 +723,21 @@ mod tests {
         let file = std::fs::read(folder.path().join(".x/saves/two.json"))?;
         let text: Value = serde_json::from_slice(&file).unwrap();
         assert_eq!((&text["state"], &text["about"]["pages"]), (&session.state.game.to_save(), &json!(2)));
+        // The last one is damaged. The player goes on from the one before it, and reads why.
+        session.send(Command::Write);
+        session.send(Command::Save("two".into()));
+        session.step();
+        assert_eq!(session.state.game.pages, 3);
+        session.look_at_saves(true);
+        std::fs::write(folder.path().join(".x/saves/two.json"), "{\"game\":\"dia")?;
+        session.send(Command::Load("two".into()));
+        session.step();
+        assert_eq!(session.state.game.pages, 2);
+        let notice = session.notice().unwrap();
+        assert!(notice.contains("damaged") && notice.contains("before"), "{notice}");
+        assert!(session.log(session.tick).iter().any(|(_, event)| event["level"] == "warn"));
+        (0..600).for_each(|_| session.step());
+        assert_eq!(session.notice(), None);
         // One that cannot be written is told, soon or to whoever asks for the log.
         std::fs::create_dir(folder.path().join(".x/saves/two.tmp"))?;
         session.send(Command::Save("two".into()));
