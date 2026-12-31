@@ -279,7 +279,7 @@ impl Plan {
         for (name, system) in [("lint-linux", "linux"), ("lint-windows", "windows")] {
             builds.insert(name, vec![format!("sh tools/check-{system}.sh")]);
         }
-        builds.insert("features", vec!["tools/check-features.sh --no-run".into()]);
+        builds.insert("features", vec!["tools/check-features.sh keep".into()]);
         let all = builds.iter().map(|(build, commands)| json!({"build": build, "commands": commands.join("\n")}));
         Value::Array(all.collect()).to_string()
     }

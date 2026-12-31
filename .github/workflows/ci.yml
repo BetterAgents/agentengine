@@ -136,6 +136,11 @@ jobs:
   features:
     needs: changes
     if: needs.changes.outputs.features == 'true'
+    name: features ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, test]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -145,7 +150,7 @@ jobs:
         with: { persist-credentials: false }
       - uses: ./.github/actions/prepare
         with: { part: features, debs: "${{ env.DEBS }}" }
-      - run: tools/check-features.sh
+      - run: tools/check-features.sh ${{ matrix.part }}
 
   # With pictures from Mesa's lavapipe.
   linux:
