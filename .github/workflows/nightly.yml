@@ -36,6 +36,8 @@ jobs:
           # tests run on `main`, because builds beside them make them too slow.
           - part: cli
             tests: -p agentengine-cli --test all -- --ignored --test-threads=1
+          # Rooms over the network, voice and mods.
+          - part: features
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     env:
@@ -49,9 +51,18 @@ jobs:
       - run: rustup toolchain install
       # The tests build new games without the network.
       - run: cargo fetch --locked
-      - run: cargo test ${{ matrix.tests }}
+      - if: matrix.part != 'features'
+        run: cargo test ${{ matrix.tests }}
+      - if: matrix.part == 'features'
+        run: tools/check-features.sh
       - if: matrix.part == 'cli'
         run: cargo test -p agentengine-cli --test all -- restart_checks_the_old_commands
+      # Each arrival on a map against one that was loaded as a whole. The one left out crashes lavapipe after 10 minutes.
+      # It runs in its small form above, and whole on a real card.
+      - if: ${{ !cancelled() && matrix.part == 'crates' }}
+        env:
+          AGENTENGINE_ARRIVALS: all
+        run: "cargo test -p agentengine-game --lib -- map_shaders:: --skip what_may_come_changes_no_picture"
 
   # What needs no card, `gpu` and `cli`. The tests of `render` fail on WARP.
   windows:
