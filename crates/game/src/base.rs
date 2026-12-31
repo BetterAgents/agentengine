@@ -675,6 +675,12 @@ impl Base {
     pub fn world(&self) -> World {
         World::with_types((*self.types).clone())
     }
+
+    /// The types of components that every game has.
+    #[cfg(feature = "mods")]
+    pub(crate) fn engine_types(&self) -> Arc<Types> {
+        types(GameKind { types: |_| (), ..self.kind }, &self.scenes)
+    }
 }
 
 fn types(kind: GameKind, scenes: &Scenes) -> Arc<Types> {

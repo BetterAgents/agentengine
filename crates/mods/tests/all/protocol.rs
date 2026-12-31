@@ -39,6 +39,11 @@ fn near_limit(kept: &Value, settings: &Value, remaining: usize) -> Map<String, V
     reads
 }
 
+/// What a start took. After a failure it gets less fuel to read what comes, and takes the same.
+fn cost(run: &Running) -> (usize, u64) {
+    (run.spent().memory, run.spent().fuel)
+}
+
 #[test]
 fn a_tick_sends_only_changed_paths_and_numbers_earlier_names() {
     // The guest returns a single Send with the number of bytes it received.
@@ -238,7 +243,7 @@ fn a_deferred_tick_retries_once_with_the_same_dictionary_as_a_reload() {
         let restore =
             || Running::restore(engine, "test", &wasm, Limits::default(), &saved, settings.clone(), &reads).unwrap();
         let mut run = restore();
-        let startup = run.spent();
+        let startup = cost(&run);
         assert!(run.tick(&invalid).is_err());
         assert!(!run.recovery_only());
         let error = run.tick(&pending).unwrap_err();
@@ -246,9 +251,9 @@ fn a_deferred_tick_retries_once_with_the_same_dictionary_as_a_reload() {
         assert!(run.recovery_only());
         assert_eq!(run.kept(), saved);
         assert_eq!(run.reads(), &reads);
-        assert_eq!(run.spent(), startup);
+        assert_eq!(cost(&run), startup);
         assert!(run.answer("blocked", Value::Null).is_err());
-        assert_eq!(run.spent(), startup);
+        assert_eq!(cost(&run), startup);
 
         let mut loaded =
             Running::restore(engine, "test", &wasm, Limits::default(), run.kept(), settings.clone(), run.reads())
@@ -257,7 +262,7 @@ fn a_deferred_tick_retries_once_with_the_same_dictionary_as_a_reload() {
         // path was in Begin's dictionary.
         assert_eq!(run.tick(&pending).unwrap(), [Act::Send(19.into())]);
         assert_eq!(loaded.tick(&pending).unwrap(), [Act::Send(19.into())]);
-        assert_eq!(run.spent(), loaded.spent());
+        assert_eq!(cost(&run), cost(&loaded));
         assert!(!run.recovery_only());
         assert_eq!(run.reads(), &pending);
         assert_eq!(pack::decode(run.kept()).unwrap(), 42);
@@ -268,7 +273,7 @@ fn a_deferred_tick_retries_once_with_the_same_dictionary_as_a_reload() {
         assert!(small.tick(&invalid).is_err());
         assert_eq!(small.tick(&Map::new()).unwrap(), [Act::Send(8.into())]);
         assert!(!small.recovery_only());
-        assert!(small.spent().fuel > startup.fuel);
+        assert!(small.spent().fuel > startup.1);
         assert!(small.reads().is_empty());
     }
 }
@@ -283,13 +288,13 @@ fn an_answer_only_recovery_preserves_the_budget_and_does_not_restart_again() {
     for engine in engines() {
         let mut run =
             Running::restore(engine, "test", &wasm, Limits::default(), &saved, settings.clone(), &reads).unwrap();
-        let startup = run.spent();
+        let startup = cost(&run);
         run.skip_tick().unwrap();
         assert!(run.tick(&invalid).is_err());
         run.skip_tick().unwrap();
         assert!(run.answer("long", Value::Null).unwrap_err().cause.contains("recovery-only"));
         assert!(run.recovery_only());
-        assert_eq!(run.spent(), startup);
+        assert_eq!(cost(&run), startup);
         assert_eq!(run.kept(), saved);
         assert_eq!(run.reads(), &reads);
         assert!(run.answer("q", Value::Null).is_err());

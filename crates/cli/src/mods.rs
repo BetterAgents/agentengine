@@ -2,17 +2,20 @@
 //! The game itself knows all of that, and says it when it is started with `--mod`: see `crates/game/src/mods/tool.rs`.
 use crate::args::Args;
 use crate::compile::{self, Built, many};
+use crate::critic::{self, How};
 use crate::new::relative;
 use crate::out::{Context, LONG};
 use crate::problem::{Kind, Problem, Result, closest};
-use crate::{games, kept, suite};
+use crate::{again, doctor, games, kept, suite};
 use agentengine_core::portable;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-const COMMANDS: &[&str] = &["new", "list", "check", "pack"];
+mod code;
+
+const COMMANDS: &[&str] = &["new", "api", "list", "check", "test", "pack"];
 /// Of what the game says. Another one is of another version.
 const FORMAT: u32 = 1;
 /// So long a program may take that is only said to be a game, and so many bytes it may print.
@@ -22,6 +25,8 @@ const MOST: u64 = 8 << 20;
 const REASON: usize = 2000;
 /// Ticks that `check` plays.
 const TICKS: u64 = 600;
+/// Those of `test`, after the tests of the crate.
+const FEWER: u64 = 200;
 /// So many files of a pack are named.
 const NAMED: usize = 20;
 
@@ -29,8 +34,10 @@ pub fn run(context: &mut Context, args: &mut Args) -> Result<()> {
     let what = args.next().map(|word| word.text).unwrap_or_default();
     match what.as_str() {
         "new" => new(context, args),
+        "api" => code::api(context, args),
         "list" => list(context, args),
-        "check" => check(context, args),
+        "check" => check(context, args, false),
+        "test" => check(context, args, true),
         "pack" => pack(context, args),
         "" => Err(Problem::usage("`mod` needs to know what to do").fix(closest("", COMMANDS))),
         _ => Err(Problem::usage(format!("`mod` has no `{what}`")).fix(closest(&what, COMMANDS))),
@@ -144,7 +151,7 @@ fn heard(code: Option<i32>, out: &str, reason: &str) -> Result<Option<Value>> {
 }
 
 /// A text of somebody else in one line, without characters that nobody sees or that turn the others round.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.replace(portable::hidden, " ")
 }
 
@@ -160,10 +167,15 @@ fn all<'a>(value: &'a Value, key: &str) -> impl Iterator<Item = &'a Value> {
     value[key].as_array().into_iter().flatten()
 }
 
-/// The name of a mod among the arguments. The game refuses the same names.
+/// The name of a mod, and nothing else.
 fn name(args: &mut Args) -> Result<String> {
     let name = args.need("the name of a mod")?.text;
     args.end()?;
+    named(name)
+}
+
+/// The game refuses the same names.
+fn named(name: String) -> Result<String> {
     portable::mod_name(&name).map_err(|fault| Problem::usage(fault.cause).fix(fault.fix))?;
     Ok(name)
 }
@@ -205,6 +217,7 @@ fn changed(one: &Value, before: &str) -> Vec<String> {
 }
 
 fn new(context: &mut Context, args: &mut Args) -> Result<()> {
+    let with_code = args.flag("--code");
     let which = Which::read(args)?;
     let name = name(args)?;
     let game = which.find(context)?;
@@ -213,8 +226,16 @@ fn new(context: &mut Context, args: &mut Args) -> Result<()> {
     if folder.exists() {
         return Err(Problem::no(format!("{here} is there already")).fix("choose another name"));
     }
-    let says = game.ask(context, &json!({"do": "new"}))?;
+    let asked = if with_code { json!({"do": "api", "engine": false}) } else { json!({"do": "new"}) };
+    let says = game.ask(context, &asked)?;
     let mut files = vec![("mod.toml".to_owned(), manifest(&name, &says))];
+    let mut from = String::new();
+    if with_code {
+        files[0].1 += &code::rights(&name, &says);
+        let (own, source) = code::begun(context, &game, &name, &says)?;
+        files.extend(own);
+        from = source;
+    }
     let first = &says["first"];
     if let (Some(file), Some(text)) = (first["file"].as_str(), first["text"].as_str()) {
         let is_scene = file.starts_with("scenes/") && file.ends_with(".toml");
@@ -235,6 +256,26 @@ fn new(context: &mut Context, args: &mut Args) -> Result<()> {
     }
     let names: Vec<&str> = files.iter().map(|(path, _)| path.as_str()).collect();
     let mut lines = vec![format!("made {here}: {}", names.join(", "))];
+    let mut value = json!({"folder": folder, "files": names, "first": first});
+    if with_code {
+        lines.push(format!("its code uses agentengine-mod from {from}"));
+        lines.push(format!(
+            "src/api.rs has what this game lets it do. mod.toml asks for it in `[code]`, and after a change there: \
+             agentengine mod api {name}"
+        ));
+        lines.push(match &game.runs {
+            Runs::Built(_) => format!("next: agentengine mod test {name}    (builds it, and plays the game with it)"),
+            Runs::Installed(_) => {
+                format!("next: agentengine mod pack {name} --program FILE    (builds it, and makes one file of it)")
+            }
+        });
+        if let Some(fix) = doctor::no_guest(&folder) {
+            lines.push(format!("fix: Rust cannot build for {} here: {fix}", doctor::GUEST));
+            value["fix"] = fix.into();
+        }
+        context.answer(lines, &value, "");
+        return Ok(());
+    }
     lines.push(if first["file"].is_string() {
         let [file, entity, scene] = ["file", "entity", "scene"].map(|key| text(&first[key]));
         format!("{file} gives `{entity}` in the scene `{scene}` another color, for a start")
@@ -248,7 +289,7 @@ fn new(context: &mut Context, args: &mut Args) -> Result<()> {
             format!("next: agentengine mod pack {name} --program FILE    (makes the file that the game takes)")
         }
     });
-    context.answer(lines, &json!({"folder": folder, "files": names, "first": first}), "");
+    context.answer(lines, &value, "");
     Ok(())
 }
 
@@ -307,21 +348,61 @@ fn list(context: &mut Context, args: &mut Args) -> Result<()> {
     if is_good { Ok(()) } else { Err(Problem::told(Kind::No)) }
 }
 
-fn check(context: &mut Context, args: &mut Args) -> Result<()> {
+/// Whoever makes a game runs the code of a mod here without a yes, but only of one whose folder lies in `mods` of the
+/// game. The game itself looks at that once more, see `crates/game/src/mods/check.rs`.
+fn check(context: &mut Context, args: &mut Args, with_tests: bool) -> Result<()> {
+    let what = if with_tests { "test" } else { "check" };
     if args.text("--program")?.is_some() {
-        let cause = "`mod check` plays the game as whoever makes it does, and not the one for players";
+        let cause = format!("`mod {what}` plays the game as whoever makes it does, and not the one for players");
         return Err(Problem::usage(cause)
             .fix("go to the folder of the game and leave out `--program`. `mod pack` needs only the program"));
     }
-    let ticks = args.number("--ticks")?.unwrap_or(TICKS);
+    let ticks = args.number("--ticks")?.unwrap_or(if with_tests { FEWER } else { TICKS });
     let scene = args.text("--scene")?;
     let which = Which::read(args)?;
-    let name = name(args)?;
+    let name = named(args.need("the name of a mod")?.text)?;
+    let words = args.rest()?;
+    let mut start = vec!["--headless".to_owned()];
+    start.extend(scene.iter().flat_map(|scene| ["--scene".to_owned(), scene.clone()]));
+    let how = if words.is_empty() { None } else { Some(critic::played(context, words, &mut start)?) };
+    if scene.is_some() && matches!(how, Some(How::Recording(_))) {
+        let problem = Problem::usage("a recording brings its own start, so `--scene` does not go with it");
+        return Err(problem.fix("leave out `--scene`, or play a script"));
+    }
     let game = which.find(context)?;
-    folder_of(&game, &name)?;
+    let folder = folder_of(&game, &name)?;
+    if how.is_some() && !code::is_in(&folder) {
+        let problem = Problem::usage(format!("a script is for the code of a mod, and `{name}` has none"));
+        return Err(problem.fix("leave it out. `--scene NAME` and `--ticks` show more of the files"));
+    }
     context.be_patient();
-    let says = game.ask(context, &json!({"do": "check", "name": name, "ticks": ticks, "scene": scene}))?;
-    let mut lines = Vec::new();
+    let tests = if with_tests { Some(code::tests(context, &folder, &name)?) } else { None };
+    code::build(context, &folder)?;
+    let (play, failed) = match (how, &game.runs) {
+        (Some(How::Script(steps)), Runs::Built(built)) => {
+            let (file, failed) = code::record(context, &game, built, &name, &start, &critic::silent(steps))?;
+            (Some(file), failed)
+        }
+        (Some(How::Recording(file)), _) => (Some(file), None),
+        _ => (None, None),
+    };
+    let mut asked = json!({"do": "check", "name": name, "ticks": ticks, "scene": scene});
+    if let Some(file) = &play {
+        again::unedited(file)?;
+        asked["play"] = json!(std::path::absolute(file).map_err(|e| Problem::file(file, &e))?);
+        // It has its own.
+        asked["scene"] = Value::Null;
+    }
+    let mut says = game.ask(context, &asked)?;
+    let mut lines: Vec<_> = tests.iter().cloned().collect();
+    if let Some(tests) = tests {
+        says["tests"] = tests.into();
+    }
+    if let Some(problem) = &failed {
+        says["failed"] = problem.to_value();
+        says["good"] = false.into();
+        lines.push("the script failed, and only what was played until then is checked".into());
+    }
     let played = says["ticks"].as_u64().unwrap_or(0);
     let place = says["scene"].as_str().map_or_else(String::new, |scene| format!(" in the scene `{}`", plain(scene)));
     lines.push(if played > 0 {
@@ -337,6 +418,7 @@ fn check(context: &mut Context, args: &mut Args) -> Result<()> {
         }
     }
     lines.extend(all(&says, "files").flat_map(|file| changed(file, "")));
+    lines.extend(code::did(&says));
     for one in all(&says, "unsure") {
         lines.push(format!("not known: {}", text(&one["cause"])));
         lines.push(format!("  fix: {}", text(&one["fix"])));
@@ -345,15 +427,21 @@ fn check(context: &mut Context, args: &mut Args) -> Result<()> {
     lines.push(if is_good {
         format!("next: switch {name} on in the game to see it, or: agentengine mod pack {name}    (for players)")
     } else if all(&says, "faults").next().is_some() {
-        format!("next: repair that, and then again: agentengine mod check {name}")
+        format!("next: repair that, and then again: agentengine mod {what} {name}")
     } else {
         format!(
-            "next: nobody knows yet whether {name} is good. Do what stands there, and then again: agentengine mod check \
-             {name}"
+            "next: nobody knows yet whether {name} is good. Do what stands there, and then again: agentengine mod \
+             {what} {name}"
         )
     });
     context.answer(lines, &says, "`--all` shows all");
-    if is_good { Ok(()) } else { Err(Problem::told(Kind::No)) }
+    match failed {
+        Some(problem) => {
+            Err(Problem { cause: format!("the script did not come to its end: {}", problem.cause), ..problem })
+        }
+        None if is_good => Ok(()),
+        None => Err(Problem::told(Kind::No)),
+    }
 }
 
 fn pack(context: &mut Context, args: &mut Args) -> Result<()> {
@@ -377,6 +465,8 @@ fn pack(context: &mut Context, args: &mut Args) -> Result<()> {
         ))
         .fix("leave out `--out`, or name another folder"));
     }
+    code::build(context, &folder)?;
+    code::names_nobody(context, &folder)?;
     fs::create_dir_all(&place).map_err(|e| Problem::file(&place, &e))?;
     let whole = |path: &Path| std::path::absolute(path).map_err(|e| Problem::file(path, &e));
     let file = whole(&place.join(format!("{name}.mod")))?;
@@ -400,6 +490,9 @@ fn pack(context: &mut Context, args: &mut Args) -> Result<()> {
         Some(home) => format!("next: a player puts it into {}, starts the game and switches it on", plain(home)),
         None => "next: a player puts it into `mods` beside the files of the game, and switches it on".into(),
     });
+    if is_good && code::is_in(&folder) {
+        lines.push("its code runs only after the player has said yes to it there".into());
+    }
     context.answer(lines, &says, "`--all` shows all");
     if is_good { Ok(()) } else { Err(Problem::told(Kind::No)) }
 }

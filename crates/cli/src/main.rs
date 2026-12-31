@@ -3,6 +3,7 @@ mod add;
 mod again;
 mod ahead;
 mod args;
+mod bindings;
 mod brief;
 mod caller;
 mod calls;
@@ -574,7 +575,9 @@ fn a_graph_check_needs_the_model_it_will_fit() {
 #[test]
 fn mod_says_what_it_can_do() {
     let mut context = Context::new(PathBuf::new(), None, out::PATIENCE);
-    for (words, fix) in [(&[][..], "use one of: new, list, check, pack"), (&["nwe"][..], "did you mean `new`?")] {
+    for (words, fix) in
+        [(&[][..], "use one of: new, api, list, check, test, pack"), (&["nwe"][..], "did you mean `new`?")]
+    {
         let problem = execute(&mut context, "mod", words.iter().map(|word| Word::from(*word)).collect()).unwrap_err();
         assert_eq!((problem.kind, problem.fix.as_str()), (Kind::Usage, fix));
     }

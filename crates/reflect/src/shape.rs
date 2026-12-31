@@ -262,7 +262,8 @@ impl Shapes {
         json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false})
     }
 
-    fn field_schema(&self, field: &FieldShape) -> Value {
+    /// The JSON Schema of one field. Its named types are references to the `$defs` of [`json_schema`](Self::json_schema).
+    pub fn field_schema(&self, field: &FieldShape) -> Value {
         let mut schema = self.schema(&field.shape);
         describe(&mut schema, field.doc);
         if let Some(map) = schema.as_object_mut() {

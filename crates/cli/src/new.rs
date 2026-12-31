@@ -100,7 +100,7 @@ fn fill_in(context: &mut Context, name: &str, folder: &Path, wish: &Wish) -> Res
     }
     let engine = match wish.engine.as_deref() {
         None => found(folder),
-        Some("git") => Engine::Git { url: REPOSITORY.into(), rev: COMMIT.into() },
+        Some("git") => public(),
         Some("submodule") => submodule(folder, REPOSITORY)?,
         Some(from) => match from.strip_prefix("submodule=") {
             Some(url) => submodule(folder, url)?,
@@ -468,8 +468,13 @@ pub fn found(folder: &Path) -> Engine {
     let passing = HERE.replace('\\', "/").contains("/git/checkouts/");
     match real(&built) {
         Some(built) if is_engine(&built) && !passing => Engine::Path(built),
-        _ => Engine::Git { url: REPOSITORY.into(), rev: COMMIT.into() },
+        _ => public(),
     }
+}
+
+/// The public repository at the commit of this program.
+pub fn public() -> Engine {
+    Engine::Git { url: REPOSITORY.into(), rev: COMMIT.into() }
 }
 
 fn submodule(folder: &Path, url: &str) -> Result<Engine> {
@@ -484,7 +489,7 @@ fn submodule(folder: &Path, url: &str) -> Result<Engine> {
 }
 
 /// How `Cargo.toml` of a game names a crate of the engine.
-fn source(engine: &Engine, folder: &Path, inside: &str) -> String {
+pub fn source(engine: &Engine, folder: &Path, inside: &str) -> String {
     match engine {
         Engine::Path(path) => format!("path = {:?}", format!("{}/{inside}", relative(folder, path))),
         Engine::Git { url, rev } if rev.is_empty() => format!("git = {url:?}"),
@@ -516,7 +521,7 @@ fn values(name: &str, folder: &Path, engine: &Engine) -> Vec<(&'static str, Stri
     ]
 }
 
-fn fill(text: &str, values: &[(&str, String)]) -> String {
+pub fn fill(text: &str, values: &[(&str, String)]) -> String {
     values.iter().fold(text.to_owned(), |text, (key, value)| text.replace(&format!("{{{{{key}}}}}"), value))
 }
 

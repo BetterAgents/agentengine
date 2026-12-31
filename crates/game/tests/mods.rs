@@ -429,18 +429,55 @@ mod tool {
     use agentengine_game::prelude::*;
 
     #[derive(Clone, Reflect)]
-    struct Mill {}
+    struct Mill {
+        speed: f32,
+        gold: u32,
+    }
 
     impl Game for Mill {
         const NAME: &str = "mill";
         type Command = u32;
         fn settings(settings: &mut Settings) {
             settings.mods.files = true;
+            settings.mods.code = true;
+            settings.mods.reads = &["speed"];
+            settings.mods.does = &["write:speed", "tell"];
         }
         fn new(_: &mut Start) -> Result<Self> {
-            Ok(Self {})
+            Ok(Self { speed: 1., gold: 0 })
         }
         fn step(&mut self, _: &mut Step<u32>) {}
+    }
+
+    #[test]
+    fn each_build_of_a_game_tells_what_code_can_do_and_judges_what_it_asks_for() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let ask = |asked: Value| told::<Mill>(&asked.to_string(), root.path(), || Ok(None));
+        let says = ask(json!({"do": "api"}))?;
+        assert_eq!((says["game"].as_str(), says["code"].as_bool()), (Some("mill"), Some(true)));
+        assert_eq!(says["paths"]["speed"]["write"][0], "speed");
+        assert!(!says.to_string().contains("gold"), "{says}");
+        let text =
+            |rights: &str| format!("name = 'up'\nversion = '1.0.0'\ngame = 'mill'\n[code]\nfile = 'up.wasm'\n{rights}");
+        let says = ask(json!({"do": "api", "mod": {"name": "up", "text": text("reads = ['sped']")}}))?;
+        let fix = says["faults"][0]["fix"].as_str().unwrap_or_default();
+        assert!(fix.contains("`speed`") && says["faults"][0]["place"] == "mod.toml", "{says}");
+        assert_eq!(std::fs::read_dir(root.path())?.count(), 0, "it only answers");
+
+        let (folder, file) = (root.path().join("up"), root.path().join("up.mod"));
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("up.wasm"), b"\0asm\x01\0\0\0")?;
+        let pack = |rights: &str| {
+            std::fs::write(folder.join("mod.toml"), text(rights))?;
+            ask(json!({"do": "pack", "folder": folder, "file": file}))
+        };
+        let says = pack("reads = ['sped']")?;
+        assert!(says["faults"][0].to_string().contains("`speed`") && !file.exists(), "{says}");
+        let says = pack("reads = ['speed']")?;
+        assert_eq!(says["files"], json!(["mod.toml", "up.wasm"]));
+        assert!(says["notes"].to_string().contains("nobody has looked here"), "{says}");
+        assert!(file.is_file());
+        Ok(())
     }
 
     #[test]

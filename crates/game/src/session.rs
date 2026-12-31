@@ -2165,6 +2165,13 @@ impl Session<dyn AnyGame> {
         self.script = Some(Script { replay, next: 0, differs: false });
         Ok(())
     }
+    /// Give the game the commands of a recording from this tick on. Unlike in [`play`](Self::play) all else is as it is
+    /// here: the state, and the mods, which run.
+    #[cfg(all(feature = "mods", not(feature = "packaged")))]
+    pub(crate) fn follow(&mut self, replay: Replay) {
+        let next = replay.commands.partition_point(|(at, _)| *at <= self.tick);
+        self.script = Some(Script { replay, next, differs: true });
+    }
     /// The step of `tick` did not come back. Leave everything that helps to find out why.
     fn stop(&mut self, fault: Fault, tick: Tick, commands: &Commands) {
         #[cfg(feature = "mods")]

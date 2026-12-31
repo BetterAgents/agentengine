@@ -3,8 +3,11 @@
 use crate::helper::{CRATES, Project, copy, real, says};
 use serde_json::{Value, json};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+mod code;
 
 const GAME: &str = r#"
 fn main() {
@@ -310,12 +313,25 @@ pub fn choose() -> bool {
 }
 "##;
 
-/// From nothing to a player who sees the mod, with the words of the guide and no step beside its commands.
-#[test]
-#[ignore = "builds whole games. Part of `agentengine-gate check --full`"]
-fn a_mod_goes_all_the_way_to_a_player() {
-    // Near the engine, or the game would take it from the network.
-    let place = Project::empty_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+fn is_told(words: &str) {
+    assert!(GUIDE.contains(words), "the guide has no {words}");
+}
+
+/// A command that stands in the guide, without a time, as the guide has it. A build takes longer than one call waits,
+/// and `wait` brings the answer.
+fn call(words: &str) -> Vec<&str> {
+    is_told(&format!("agentengine {words}"));
+    words.split(' ').collect()
+}
+
+/// For as long as somebody builds a `hop`. All of them build in one folder, where cargo takes two for the same.
+fn alone() -> MutexGuard<'static, ()> {
+    static ALONE: Mutex<()> = Mutex::new(());
+    ALONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// `hop` of the guide after its steps 1 and 2: it takes mods, and has a page for them. `home` is the folder of its player.
+fn hop(place: &Project, home: &Path) -> Project {
     let engine = real(Path::new(CRATES).join("..")).to_string_lossy().into_owned();
     let words = of_the_guide("agentengine new hop", "\n");
     let words = words.split_whitespace().skip(1).chain(["--engine", &engine]);
@@ -324,39 +340,80 @@ fn a_mod_goes_all_the_way_to_a_player() {
     game.root = place.root.join("hop");
     game.builds = "new-games";
     game.lock();
-    let home = place.root.join("home");
     game.more = vec![("HOP_PROFILE", home.to_string_lossy().into_owned())];
-    let is_told = |words: &str| assert!(GUIDE.contains(words), "the guide has no {words}");
-    // Without a time, as the guide has it. A build takes longer than one call waits, and `wait` brings the answer.
     is_told("`agentengine wait`");
-    let call = |words: &'static str| {
-        is_told(&format!("agentengine {words}"));
-        words.split(' ').collect::<Vec<_>>()
-    };
-    let good = |words: &'static str| game.good(&call(words));
-
-    // The game takes mods, and has a page for them.
     game.edit(
         "Cargo.toml",
         "default-features = false, features = [",
         "default-features = false, features = [\"mods\", ",
     );
     says(&game.bad(1, &["mod", "new", "glow"]), &["settings.mods.files = true", "docs/Mods.md"]);
-    let state = "src/state.rs";
     let title = "        settings.title = ";
-    game.edit(state, title, &format!("{}{title}", of_the_guide("settings.mods.files = true;", "```")));
-    for (line, before) in [
-        ("Mods(Vec<String>),", "}\n\n/// Whom the player moves."),
-        ("Command::Mods(names) => step.choose_mods(names),", "                Command::Quit => step.quit(),"),
-        ("mods(ui, send);", "                if ui.button(\"Begin again\")"),
-    ] {
-        is_told(&format!("| `{line}` |"));
-        game.edit(state, before, &format!("{line}\n{before}"));
+    game.edit(STATE, title, &format!("{}{title}", of_the_guide("settings.mods.files = true;", "```")));
+    put(&game, "Mods(Vec<String>),", "}\n\n/// Whom the player moves.");
+    put(&game, "Command::Mods(names) => step.choose_mods(names),", "                Command::Quit => step.quit(),");
+    put(&game, "mods(ui, send);", "                if ui.button(\"Begin again\")");
+    game.edit(STATE, TESTS, &format!("{}\n{TESTS}", of_the_guide("/// A switch for each mod.", "```")));
+    game
+}
+
+const STATE: &str = "src/state.rs";
+const TESTS: &str = "#[cfg(test)]\nmod tests {";
+
+/// Write a line that stands in a table of the guide before another one.
+fn put(game: &Project, line: &str, before: &str) {
+    is_told(&format!("| `{line}` |"));
+    game.edit(STATE, before, &format!("{line}\n{before}"));
+}
+
+/// The game as players get it: what they are given, the program in that, and the folder of its files.
+fn exported(game: &Project) -> (PathBuf, PathBuf, PathBuf) {
+    is_told("cargo run -- --export dist");
+    let mut export = Command::new("cargo");
+    crate::folders::build_in(&mut export, game.builds);
+    let out = export.args(["run", "--offline", "--", "--export", "dist"]).current_dir(&game.root).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let dist = game.root.join("dist");
+    let files = fs::read_dir(&dist).unwrap().flatten().map(|one| one.path());
+    let app = files.into_iter().find(|one| one.extension() == Some("app".as_ref()));
+    assert_eq!(app.is_some(), cfg!(target_os = "macos"));
+    // An application for the Mac has its files in a folder of its own.
+    match app {
+        Some(app) => {
+            let inside = app.join("Contents");
+            let program = fs::read_dir(inside.join("MacOS")).unwrap().flatten().next().unwrap().path();
+            (app, program, inside.join("Resources"))
+        }
+        None => {
+            let program = dist.join(format!("hop{}", std::env::consts::EXE_SUFFIX));
+            (program.clone(), program, dist)
+        }
     }
-    let page = of_the_guide("/// A switch for each mod.", "```");
-    let tests = "#[cfg(test)]\nmod tests {";
-    game.edit(state, tests, &format!("{page}{SEEN}\n{tests}"));
-    game.edit(state, "        self.fall(step);", "        seen(&self.world);\n        self.fall(step);");
+}
+
+/// What the game for players has said last with `seen`.
+fn last_seen(program: &Path, home: &Path, args: &[&str]) -> String {
+    let mut run = Command::new(program);
+    let out = run.args(args).env("HOP_PROFILE", home).current_dir(home.parent().unwrap()).output().unwrap();
+    let said = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "{said}");
+    said.lines().rfind(|line| line.starts_with("seen ")).unwrap_or_default().to_owned()
+}
+
+const PLAY: &[&str] = &["--headless", "--no-gpu", "--ticks", "120"];
+
+/// From nothing to a player who sees the mod, with the words of the guide and no step beside its commands.
+#[test]
+#[ignore = "builds whole games. Part of `agentengine-gate check --full`"]
+fn a_mod_goes_all_the_way_to_a_player() {
+    let _alone = alone();
+    // Near the engine, or the game would take it from the network.
+    let place = Project::empty_in(Path::new(env!("CARGO_TARGET_TMPDIR")));
+    let home = place.root.join("home");
+    let game = hop(&place, &home);
+    let good = |words: &'static str| game.good(&call(words));
+    game.edit(STATE, TESTS, &format!("{SEEN}\n{TESTS}"));
+    game.edit(STATE, "        self.fall(step);", "        seen(&self.world);\n        self.fall(step);");
     game.edit("src/main.rs", "fn main() {", "fn main() {\n    if state::choose() {\n        return;\n    }");
 
     // The mod.
@@ -387,11 +444,14 @@ fn a_mod_goes_all_the_way_to_a_player() {
     let said = run(runs[1]);
     assert!(!said.contains("without mods"), "{said}");
     says(&said, &[".png"]);
-    // The next start finds one that has not played for a second yet, and says what that means.
+    // One that `run` replaces was no failure. One that somebody ends by force in its first second is, once.
     let without = "the game runs without mods: the last start with the mods `glow` did not last a second";
-    for is_without in [false, true, false] {
+    for (is_without, is_killed) in [(false, false), (false, true), (true, false), (false, false)] {
         let said = run((runs[1].0, "step 1"));
         assert_eq!(said.contains(without), is_without, "{said}");
+        let process = said.split_once("; process ").unwrap().1.split(';').next().unwrap();
+        let end = if cfg!(windows) { ["taskkill", "/F", "/PID"] } else { ["kill", "-s", "KILL"] };
+        assert!(!is_killed || Command::new(end[0]).args(&end[1..]).arg(process).status().unwrap().success());
     }
     let said = good("mod pack glow");
     let install = home.join("mods");
@@ -399,28 +459,7 @@ fn a_mod_goes_all_the_way_to_a_player() {
     let pack = fs::read(game.root.join(".x/mods/glow.mod")).unwrap();
     says(&good("mod list"), &["1. glow 0.1.0", "new in it: `moon`"]);
 
-    // The game as players get it.
-    is_told("cargo run -- --export dist");
-    let mut export = Command::new("cargo");
-    crate::folders::build_in(&mut export, game.builds);
-    let out = export.args(["run", "--offline", "--", "--export", "dist"]).current_dir(&game.root).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let dist = game.root.join("dist");
-    let files = fs::read_dir(&dist).unwrap().flatten().map(|one| one.path());
-    let app = files.into_iter().find(|one| one.extension() == Some("app".as_ref()));
-    assert_eq!(app.is_some(), cfg!(target_os = "macos"));
-    // An application for the Mac has its files in a folder of its own.
-    let (given, program, beside) = match app {
-        Some(app) => {
-            let inside = app.join("Contents");
-            let program = fs::read_dir(inside.join("MacOS")).unwrap().flatten().next().unwrap().path();
-            (app, program, inside.join("Resources"))
-        }
-        None => {
-            let program = dist.join(format!("hop{}", std::env::consts::EXE_SUFFIX));
-            (program.clone(), program, dist)
-        }
-    };
+    let (given, program, beside) = exported(&game);
 
     // Whoever has only that makes the same file.
     let mut other = Project::empty();
@@ -434,14 +473,8 @@ fn a_mod_goes_all_the_way_to_a_player() {
     assert!(fs::read(other.root.join(".x/mods/glow.mod")).unwrap() == pack, "both programs make the same file");
 
     // The player.
-    let run = |args: &[&str]| {
-        let mut run = Command::new(&program);
-        let out = run.args(args).env("HOP_PROFILE", &home).current_dir(&place.root).output().unwrap();
-        let said = String::from_utf8_lossy(&out.stderr).into_owned();
-        assert!(out.status.success(), "{said}");
-        said.lines().rfind(|line| line.starts_with("seen ")).unwrap_or_default().to_owned()
-    };
-    let play = || run(&["--headless", "--no-gpu", "--ticks", "120"]);
+    let run = |args: &[&str]| last_seen(&program, &home, args);
+    let play = || run(PLAY);
     let (plain, glowing) = ("seen false Circle { radius: 0.28 }", "seen true Circle { radius: 0.5 }");
     fs::create_dir_all(&install).unwrap();
     fs::copy(game.root.join(".x/mods/glow.mod"), install.join("glow.mod")).unwrap();

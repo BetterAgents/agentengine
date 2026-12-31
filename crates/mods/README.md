@@ -26,7 +26,7 @@ fn tick(wasm: &[u8], saved: &[u8]) -> agentengine_core::Result<Vec<Act>> {
 - Call `answer` for each permitted question, passing the previous answer along. On error,
   use the game's original value or the last successful answer. After the last question of a tick call
   `settle`, which asks once what the mod keeps now. `spent` reports current linear
-  memory and total fuel since the tick started, including all questions.
+  memory and total fuel since the tick started, including all questions. Its `own()` leaves out what was added to read.
 - Save `kept()` and `reads()` together. On load, rewind or replacement, pass both to
   `Running::restore` after removing any read paths no longer permitted. This lets questions
   see the last scheduled snapshot even before the first tick. Paths iterate in lexical order.

@@ -146,6 +146,22 @@ pub fn fetch(context: &Context, dependency: &str) -> Result<Engine> {
     folder_of(&found?).map(|folder| Engine { folder }).ok_or_else(|| Problem::no("cargo does not say where it is"))
 }
 
+/// Where the game here has its engine from, for the manifest of something that goes to other people. With an address it
+/// is the commit that cargo has chosen.
+pub fn address(context: &Context) -> Result<new::Engine> {
+    let all = metadata(context)?;
+    let source = packages(&all).find(|package| package["name"] == CRATE).and_then(|own| own["source"].as_str());
+    let git = source.and_then(|source| source.strip_prefix("git+")?.split_once('#'));
+    Ok(match (git, folder_of(&all)) {
+        (Some((address, rev)), _) => {
+            let url = address.split('?').next().unwrap_or(address);
+            new::Engine::Git { url: url.into(), rev: rev.into() }
+        }
+        (None, Some(folder)) if source.is_none() => new::Engine::Path(folder),
+        _ => new::public(),
+    })
+}
+
 fn metadata(context: &Context) -> Result<Value> {
     let ask = |more: &[&str]| compile::cargo(context, &[METADATA, more].concat());
     // Without a question to the network it takes a third of a second.

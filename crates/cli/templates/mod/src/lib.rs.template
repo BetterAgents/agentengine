@@ -1,0 +1,34 @@
+//! The code of the mod `{{name}}`. `api.rs` has what the game lets it read and do: `agentengine mod api {{name}}`.
+use agentengine_mod::*;
+
+#[rustfmt::skip]
+mod api;
+
+/// All that the mod has to know in the next tick. It is kept in a save, and when the code is built again.
+#[derive(Default, Keep)]
+struct State {
+    ticks: u32,
+}
+
+impl Mod for State {
+    fn tick(&mut self, _game: &Game, {{act}}: &mut Acts) {
+        self.ticks += 1;{{tell}}
+    }
+}
+
+export!(State);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn it_goes_on_after_a_load() {
+        let mut test = Try::new(State::default());
+        (0..59).for_each(|_| _ = test.tick());
+        let kept = test.kept().unwrap();
+        let mut test = Try::new(State::default());
+        test.load(kept).unwrap();
+        {{proof}}
+    }
+}

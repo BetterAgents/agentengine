@@ -222,7 +222,7 @@ pub struct Mods {
     /// Questions they can answer in [`Step::ask`], each with the type of its value: `("damage", f32::describe)`.
     pub answers: &'static [(&'static str, fn(&mut Shapes) -> Shape)],
     /// How many bodies all mods together can have in play: those that they have made, and those of the game that they
-    /// have moved or changed, until they are gone. Each collider counts, and 16 for somebody who walks. A game with
+    /// have moved or changed, until they are gone. Each collider counts, and 24 for somebody who walks. A game with
     /// little else in a tick can allow more.
     pub bodies: usize,
     /// What [`Step::physics`] and [`Step::physics2`] set as `crowd_limit` of the physics before each step, if the game
