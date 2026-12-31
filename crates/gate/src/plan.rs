@@ -14,12 +14,17 @@ const HUB: &str = "agentengine-game";
 /// Their tests take minutes on a software card, below the crate `game`.
 const DRAW: [&str; 4] = ["agentengine-gpu", "agentengine-particles", "agentengine-render", "agentengine-sprite"];
 
-/// About half of the time that the tests in the library of `game` take, as the names of tests begin. They are a job of
-/// their own, and another one runs whatever is not here.
-const HALF: [&str; 5] = ["critic::", "map_shaders::", "parts::", "picture::", "sound::"];
+/// Each about a quarter of the time that the tests in the library of `game` take, as the names of tests begin. The last
+/// quarter is whatever is not here, so a new module is never left out.
+const QUARTERS: [&[&str]; 3] = [
+    &["parts::", "probes::"],
+    &["picture::", "net::", "sound::"],
+    &["water::", "map_shaders::", "bodies::", "critic::", "tune::", "playtest::", "effects::"],
+];
 
 /// What GitHub runs. A change of it tries everything.
-const CHECKS: [&str; 2] = [".github/workflows/ci.yml", "tools/plan-checks.sh"];
+const CHECKS: [&str; 4] =
+    [".github/workflows/ci.yml", ".github/actions/prepare/action.yml", "tools/plan-checks.sh", "tools/kept-crates.sh"];
 
 /// When GitHub asks what to run.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,13 +233,42 @@ impl Plan {
         self
     }
 
-    /// Whether a dependency or the checks may have changed.
-    pub fn everything(&self) -> bool {
-        self.everything
+    /// Whether anything that is built has changed.
+    pub fn builds(&self) -> bool {
+        self.code
+    }
+
+    /// The builds that `main` keeps for all, with the commands that make them. For a plan of the whole workspace.
+    pub fn keep(&self) -> String {
+        let mut builds: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        let parts = self.parts(When::Main);
+        for (part, packages, _) in parts.iter().filter(|(part, ..)| *part != "kits") {
+            for packages in packages.lines().filter(|packages| !packages.ends_with("--doc")) {
+                let (commands, command) =
+                    (builds.entry(build(part)).or_default(), format!("cargo test {packages} --no-run"));
+                if !commands.contains(&command) {
+                    commands.push(command);
+                }
+            }
+        }
+        for (name, system) in [("lint-linux", "linux"), ("lint-windows", "windows")] {
+            builds.insert(name, vec![format!("sh tools/check-{system}.sh")]);
+        }
+        let all = builds.iter().map(|(build, commands)| json!({"build": build, "commands": commands.join("\n")}));
+        Value::Array(all.collect()).to_string()
     }
 
     /// The outputs of the first job in `ci.yml`, one in a line.
     pub fn jobs(&self, when: When) -> String {
+        let parts = self.parts(when);
+        let linux = parts.iter().map(
+            |(part, packages, only)| json!({"part": part, "build": build(part), "packages": packages, "only": only}),
+        );
+        format!("code={}\nthreads={}\nlinux={}\n", self.code, self.threads, Value::Array(linux.collect()))
+    }
+
+    /// The jobs on Linux with their packages, a line for each call of cargo, and the names of the tests to run.
+    fn parts(&self, when: When) -> Vec<(&'static str, String, String)> {
         fn packages<'a>(names: impl Iterator<Item = &'a str>) -> String {
             names.map(|name| format!("-p {name}")).collect::<Vec<_>>().join(" ")
         }
@@ -255,8 +289,14 @@ impl Plan {
         // New caches for all.
         let heavy = |name: &&str| when == When::Main && self.everything || self.tests.contains(*name);
         let mut jobs = vec![
-            ("game 1", part("--lib"), HALF.join(" ")),
-            ("game 2", part("--lib"), HALF.map(|name| format!("--skip {name}")).join(" ")),
+            ("game 1", part("--lib"), QUARTERS[0].join(" ")),
+            ("game 2", part("--lib"), QUARTERS[1].join(" ")),
+            ("game 3", part("--lib"), QUARTERS[2].join(" ")),
+            (
+                "game 4",
+                part("--lib"),
+                QUARTERS.concat().iter().map(|name| format!("--skip {name}")).collect::<Vec<_>>().join(" "),
+            ),
             ("uses", uses, String::new()),
             ("draw", packages(draw.into_iter()), String::new()),
             ("crates", packages(low.into_iter()), String::new()),
@@ -278,12 +318,13 @@ impl Plan {
             jobs[kits] = ("kits", "-p kits".into(), format!("tests::{pieces}"));
         }
         jobs.retain(|(_, packages, _)| !packages.is_empty());
-        let linux: Vec<Value> = jobs
-            .iter()
-            .map(|(part, packages, only)| json!({"part": part, "packages": packages, "only": only}))
-            .collect();
-        format!("code={}\nthreads={}\nlinux={}\n", self.code, self.threads, Value::Array(linux))
+        jobs
     }
+}
+
+/// The parts with the same packages go on from one build.
+fn build(part: &str) -> &str {
+    if part.starts_with("game") || part == "uses" || part == "docs" { "game" } else { part }
 }
 
 /// `kits/move/car/src/car.rs` belongs to the piece that the tests call `move_car`.
@@ -417,15 +458,15 @@ mod tests {
             let all: Vec<Value> = serde_json::from_str(line).unwrap();
             all.iter().map(|job| job["part"].as_str().unwrap().to_owned()).collect::<Vec<_>>().join(" ")
         };
-        let all = "game 1 game 2 uses draw crates cli";
+        let all = "game 1 game 2 game 3 game 4 uses draw crates cli";
         for (file, branch, queue) in [
             ("docs/Interface.md", "docs", "docs"),
             ("crates/cli/src/main.rs", "cli", "cli"),
             ("kits/move/car/src/car.rs", "cli kits", "cli kits"),
-            ("crates/physics/src/lib.rs", "game 1 game 2 uses crates cli", "crates cli"),
-            ("crates/game/src/lib.rs", "game 1 game 2 uses cli", "game 1 game 2 uses cli"),
-            ("crates/render/src/lib.rs", "game 1 game 2 uses draw cli", "draw cli"),
-            ("games/ember/src/main.rs", "game 1 game 2 uses cli", "game 1 game 2 uses cli"),
+            ("crates/physics/src/lib.rs", "game 1 game 2 game 3 game 4 uses crates cli", "crates cli"),
+            ("crates/game/src/lib.rs", "game 1 game 2 game 3 game 4 uses cli", "game 1 game 2 game 3 game 4 uses cli"),
+            ("crates/render/src/lib.rs", "game 1 game 2 game 3 game 4 uses draw cli", "draw cli"),
+            ("games/ember/src/main.rs", "game 1 game 2 game 3 game 4 uses cli", "game 1 game 2 game 3 game 4 uses cli"),
             ("Cargo.lock", all, all),
         ] {
             let ran = [When::Branch, When::Queue, When::Main].map(|when| parts(&jobs(file, when)));
@@ -450,6 +491,18 @@ mod tests {
             game(jobs("crates/game/src/lib.rs", When::Queue)),
             game(jobs("crates/physics/src/lib.rs", When::Branch))
         );
+    }
+
+    #[test]
+    fn main_keeps_each_build_once_and_with_the_packages_of_the_jobs() {
+        let kept: Vec<Value> = serde_json::from_str(&planned(&["Cargo.lock"], false).keep()).unwrap();
+        let names: Vec<_> = kept.iter().map(|build| build["build"].as_str().unwrap()).collect();
+        assert_eq!(names, ["cli", "crates", "draw", "game", "lint-linux", "lint-windows"]);
+        let game: Vec<_> = kept[3]["commands"].as_str().unwrap().lines().collect();
+        assert!(game.len() == 2 && game.iter().all(|command| command.ends_with(" --no-run")), "{game:?}");
+        // The same selection as in the job, or cargo would choose other features.
+        let jobs = planned(&["crates/game/src/lib.rs"], false).jobs(When::Branch);
+        assert!(jobs.contains(game[0].trim_start_matches("cargo test ").trim_end_matches(" --no-run")), "{jobs}");
     }
 
     #[test]
