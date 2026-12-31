@@ -233,6 +233,26 @@ impl Plan {
         self
     }
 
+    /// The names and the words for cargo of a short check before a push: clippy for what was changed, and the tests that
+    /// most often fail on GitHub because nobody thinks of them after a change somewhere else.
+    pub fn quick(&self, files: &[String], text: impl Fn(&str) -> String) -> Vec<(&'static str, String)> {
+        let mut steps = Vec::new();
+        let changed: Vec<_> = self.changed.iter().map(|name| format!("-p {name}")).collect();
+        if !changed.is_empty() {
+            steps.push(("clippy", format!("clippy {} --all-targets -- -D warnings", changed.join(" "))));
+        }
+        // A new field of a component can make old saves unreadable.
+        let code = |file: &&String| file.starts_with("crates/") && file.ends_with(".rs");
+        if self.above.contains(HUB) && files.iter().filter(code).any(|file| text(file).contains("Reflect")) {
+            steps.push(("saves", format!("test -p {HUB} --lib brief::")));
+        }
+        // They read the sources, the packages and the pieces of the engine.
+        if self.code {
+            steps.push(("cli", "test -p agentengine-cli".into()));
+        }
+        steps
+    }
+
     /// Whether anything that is built has changed.
     pub fn builds(&self) -> bool {
         self.code
@@ -491,6 +511,22 @@ mod tests {
             game(jobs("crates/game/src/lib.rs", When::Queue)),
             game(jobs("crates/physics/src/lib.rs", When::Branch))
         );
+    }
+
+    #[test]
+    fn a_quick_check_has_clippy_and_the_tests_that_nobody_thinks_of() {
+        let quick = |file: &str, text: &str| {
+            let steps = planned(&[file], false).quick(&[file.to_owned()], |_| text.to_owned());
+            steps.into_iter().map(|(name, words)| format!("{name}: {words}")).collect::<Vec<_>>().join(", ")
+        };
+        let clippy = "clippy: clippy -p agentengine-physics --all-targets -- -D warnings";
+        let cli = "cli: test -p agentengine-cli";
+        let physics = "crates/physics/src/lib.rs";
+        assert_eq!(quick(physics, "fn step() {}"), format!("{clippy}, {cli}"));
+        let saves = "saves: test -p agentengine-game --lib brief::";
+        assert_eq!(quick(physics, "#[derive(Reflect)]"), format!("{clippy}, {saves}, {cli}"));
+        assert_eq!(quick("kits/move/car/src/car.rs", "Reflect"), cli);
+        assert_eq!(quick("docs/Design.md", "Reflect"), "");
     }
 
     #[test]

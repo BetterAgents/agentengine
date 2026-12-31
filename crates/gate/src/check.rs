@@ -168,6 +168,32 @@ impl Tree {
     }
 }
 
+/// Before a push: the mistakes that most often cost a round on GitHub, in the folder as it is and with its warm build.
+pub fn quick() -> Result<i32> {
+    let began = Instant::now();
+    let here = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
+    let base = git(&here, &["merge-base", "HEAD", MAIN]).map_err(|fault| fault.fix("`git fetch origin main`"))?;
+    let changed = git(&here, &["diff", "--name-only", "--no-renames", &base])?;
+    let new = git(&here, &["ls-files", "--others", "--exclude-standard"])?;
+    let changed: Vec<String> = changed.lines().chain(new.lines()).map(str::to_owned).collect();
+    let words =
+        plan(&here, &changed, false)?.quick(&changed, |file| fs::read_to_string(here.join(file)).unwrap_or_default());
+    let build = words.into_iter().map(|(name, words)| cargo(name, &words)).collect();
+    let _active = agentengine_turns::using(&here)?;
+    let turn = Line::here().filter(|_| !inside()).map(|line| line.short("agentengine-gate quick"));
+    let turn = turn.transpose().map_err(|e| Fault::new(format!("cannot take a turn: {e}")))?;
+    let logs = here.join("target/check");
+    fs::create_dir_all(&logs)?;
+    let failed = steps(&[format(&here), build], &here, &logs, turn.as_ref())?;
+    let seconds = began.elapsed().as_secs();
+    if failed.is_empty() {
+        println!("Ready to push after {seconds} s. GitHub runs the tests");
+    } else {
+        println!("Failed after {seconds} s: {}", failed.join(", "));
+    }
+    Ok(i32::from(!failed.is_empty()))
+}
+
 /// What GitHub has to run for the last commit of this folder. `tested` is the commit that has passed as a pull request.
 pub fn jobs(before: &str, when: When, tested: Option<&str>) -> Result<i32> {
     let here = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?);
