@@ -2,7 +2,7 @@
 use super::{
     PLAY, STATE, TESTS, alone, answer, asked, call, exported, game, hop, is_told, last_seen, of_the_guide, put, read,
 };
-use crate::helper::{CRATES, Project, copy, real, says};
+use crate::helper::{CRATES, Project, copy, real, says, slashes};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
@@ -391,14 +391,14 @@ fn a_pack_does_not_name_who_has_made_it() {
     let mut project = played();
     let home = project.root.parent().unwrap().to_owned();
     at_home(&mut project, &home);
-    let home = home.to_string_lossy().into_owned();
+    let home = slashes(&home.to_string_lossy());
     that_panics(&project.root.with_file_name("near"), "near");
     let needs = "[dependencies]\nnear = { path = \"../../../near\" }\n[workspace]";
     project.edit("mods/dim/Cargo.toml", "[workspace]", needs);
     let own = "    2\n}\n#[unsafe(no_mangle)]\npub extern \"C\" fn half(of: i32) -> i32 {\n    near::half(of)\n}\n";
     project.edit("mods/dim/src/lib.rs", "    2\n}\n", own);
     let file = project.root.join("mods/dim/dim.wasm");
-    let module = || String::from_utf8_lossy(&fs::read(&file).unwrap()).into_owned();
+    let module = || slashes(&String::from_utf8_lossy(&fs::read(&file).unwrap()));
     project.good(&["mod", "pack", "dim"]);
     assert!(module().contains("~/near") && !module().contains(&home));
 

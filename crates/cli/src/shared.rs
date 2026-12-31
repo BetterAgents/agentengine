@@ -249,7 +249,7 @@ pub fn lacks(root: &Path, manifest: &toml::Table) -> Option<String> {
     let from = if let Some(path) = text("path") {
         let crates = Path::new(path).parent()?;
         let path = crates.join("shared");
-        is_in(root.join(crates).parent()?).then(|| format!("path = {:?}", path.to_string_lossy()))?
+        is_in(root.join(crates).parent()?).then(|| format!("path = {:?}", path.to_string_lossy().replace('\\', "/")))?
     } else {
         let url = text("git")?;
         let more = ["rev", "tag", "branch"].iter().find_map(|key| Some(format!(", {key} = {:?}", text(key)?)));
