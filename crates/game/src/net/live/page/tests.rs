@@ -1,6 +1,7 @@
 use super::*;
 use crate::net::tests::{Line, live::wait};
 use crate::player::{self, Player};
+use crate::saves::{Saved, Saves, shared};
 use crate::session::Session;
 use agentengine_reflect::json;
 
@@ -183,6 +184,12 @@ fn the_menu_can_host_join_play_and_return_after_host_loss() -> Result {
     Ok(())
 }
 
+fn save(window: &Window, level: &str) {
+    let saved = Saved { name: "auto".into(), about: json!(level), ..Saved::default() };
+    let text = json!({"about": level, "state": {}}).to_string();
+    window.host.session.saves.borrow_mut().write(saved, Box::new(move || text.into_bytes()), None);
+}
+
 #[test]
 fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result {
     let folder = tempfile::tempdir()?;
@@ -194,15 +201,19 @@ fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result 
         {
             window.host.session.change_player(path, &value)?;
         }
+        // The game has this axis only with a mod that is not on.
+        window.host.session.player.change(|profile| drop(profile.keys.insert("fly".into(), vec!["a/d".into()])));
+        window.host.session.saves = shared(Saves::folder(file.with_file_name("saves")));
+        save(&window, "alone");
         Ok(window)
     };
+    let level = |window: &Window| window.host.session.saves.borrow_mut().list()[0].about.clone();
     let has = |window: &Window, volume: f32, key: &str| {
         let session = &window.host.session;
         assert_eq!(session.preferences().volume, volume);
         assert_eq!(session.controls.bindings().sources_of("hop"), Some(&vec![key.to_owned()]));
     };
     let (mut a, mut b, mut new) = (open(&files[0])?, open(&files[1])?, Window::new(folder.path())?);
-    let saves = [&a, &b].map(|w| w.host.session.saves.clone());
     let mut clip = Memory::default();
 
     // The state and the recording of a room are the same for everybody.
@@ -226,9 +237,12 @@ fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result 
         assert_ne!(b.info().stage, Stage::Menu, "{:?}", b.info());
         Ok((b.info().players == [1, 2]).then_some(()))
     })?;
-    for (w, saves) in [&a, &b].into_iter().zip(&saves) {
+    for w in [&a, &b] {
         has(w, 0.5, "h");
-        assert!(std::rc::Rc::ptr_eq(&w.host.session.saves, saves));
+        // The same name in a room is another game.
+        assert!(w.host.session.saves.borrow_mut().list().is_empty());
+        save(w, "together");
+        assert_eq!(level(w), json!("together"));
     }
     // Both hop with the key that they have chosen, and then with another one from inside of the room.
     let mut hops = 0;
@@ -236,7 +250,7 @@ fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result 
         if key == "j" {
             for w in [&mut a, &mut b] {
                 w.host.session.controls.rebind("hop", &["j"]);
-                w.host.session.change_player("preferences/volume", &json!(0.25))?;
+                w.host.session.player.change(|profile| profile.preferences.volume = 0.25);
             }
             wait(|| {
                 a.tick(&mut clip)?;
@@ -264,11 +278,14 @@ fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result 
     })?;
     for w in [&a, &b] {
         has(w, 0.25, "j");
+        assert_eq!(level(w), json!("alone"));
     }
     drop((a, b));
     for file in files {
+        assert!(file.with_file_name("saves/room/auto.json").is_file());
         let profile = Player::open(file).profile.clone();
         assert_eq!((profile.preferences.volume, &profile.keys["hop"]), (0.25, &vec!["j".to_owned()]));
+        assert_eq!(profile.keys["fly"], ["a/d"]);
         assert_eq!(profile.kept["steps"], json!(7), "a room keeps nothing for one of its players");
     }
     Ok(())

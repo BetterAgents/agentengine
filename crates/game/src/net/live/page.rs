@@ -162,6 +162,8 @@ impl<G: Multiplayer> Driver<G> {
         Ok(())
     }
     fn begin(&mut self, host: &mut Host<G>, room: Room<G>) {
+        let saves = host.session.saves.borrow().of_room();
+        *room.host.session.saves.borrow_mut() = saves;
         let saved = Box::new(host.exchange(room.host));
         self.mode = Mode::Online { connection: Box::new(room.connection), saved };
     }

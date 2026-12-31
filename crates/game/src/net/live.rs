@@ -270,6 +270,8 @@ impl<G: Multiplayer> Connection<G> {
         }
         let actions = session.local_actions();
         session.state.game.local(&session.controls, &actions, self)?;
+        // Before it leaves, and a guest runs no step that does it.
+        session.answer_controls();
         if self.leaving {
             session.quit = true;
             return Ok(());

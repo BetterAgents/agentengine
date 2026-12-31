@@ -182,6 +182,7 @@ changes something. `scenario start` then begins the game with it.
 
 ## In a room
 
-A room of `net::lobby` has the settings, the keys and the folder with the saved games of its player, for the host and for
-a guest. What they change there stays when the room ends. None of it goes to another computer. What the game keeps is of
-the solo game alone: a room begins without it, and `step.keep` in a room writes nothing for the player.
+A room of `net::lobby` has the settings and the keys of its player, for the host and for a guest. What they change there
+stays when the room ends. None of it goes to another computer. What the game keeps is of the solo game alone: a room
+begins without it, and `step.keep` in a room writes nothing for the player. What a room saves lies in the folder `room`
+beside the saved games of its host, so it replaces none of them, and `ui.saved()` lists only these there.

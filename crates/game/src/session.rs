@@ -919,7 +919,6 @@ impl Session<dyn AnyGame> {
     #[cfg(feature = "multiplayer")]
     pub(crate) fn presented(&mut self, tick: Tick) {
         self.tick = tick;
-        self.answer_controls();
         #[cfg(feature = "mods")]
         if self.trial.as_mut().is_some_and(|trial| trial.pass(false)) {
             self.trial = None;
@@ -2374,9 +2373,17 @@ impl Session<dyn AnyGame> {
             self.fault(&fault);
         }
     }
-    /// The player wants these from now on.
+    /// The player wants these from now on. What they do not change now stays in their file as it is: with other mods, as
+    /// in the room of somebody else, the game can have other keys or none for it.
     fn want_keys(&mut self, bindings: &Bindings) {
-        let keys = self.usual.changes(bindings);
+        let mut own = self.usual.changes(bindings);
+        let mut keys = self.player.profile.keys.clone();
+        for name in self.controls.bindings().changes(bindings).into_keys() {
+            match own.remove(&name) {
+                Some(sources) => drop(keys.insert(name, sources)),
+                None => drop(keys.remove(&name)),
+            }
+        }
         self.player.change(|profile| profile.keys.clone_from(&keys));
         self.take_keys(keys);
     }
@@ -2393,11 +2400,10 @@ impl Session<dyn AnyGame> {
         }
     }
 
-    /// `next` is another game for the same player: with their settings, their keys and their saved games.
+    /// `next` is another game for the same player, with their settings and their keys.
     #[cfg(feature = "p2p")]
     pub(crate) fn hand_over(&mut self, next: &mut Self) {
         std::mem::swap(&mut self.player, &mut next.player);
-        std::mem::swap(&mut self.saves, &mut next.saves);
         next.take_keys(next.player.profile.keys.clone());
     }
     /// For a room. It begins without what its player has kept, so nothing that it keeps may replace that.
@@ -2407,7 +2413,7 @@ impl Session<dyn AnyGame> {
     }
 
     /// What the game has asked of the keys while it looked at them.
-    fn answer_controls(&mut self) {
+    pub(crate) fn answer_controls(&mut self) {
         let asks = std::mem::take(self.controls.asks.get_mut());
         for name in asks.unknown {
             self.once(&self.controls.unknown(&name));
