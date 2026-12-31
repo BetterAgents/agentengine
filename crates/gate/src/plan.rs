@@ -15,6 +15,10 @@ const HUB: &str = "agentengine-game";
 /// Their tests take minutes on a software card, below the crate `game`.
 const DRAW: [&str; 4] = ["agentengine-gpu", "agentengine-particles", "agentengine-render", "agentengine-sprite"];
 
+/// About half of the time that the tests in the library of `game` take, as the names of tests begin. They are a job of
+/// their own, and another one runs whatever is not here.
+const HALF: [&str; 5] = ["critic::", "map_shaders::", "parts::", "picture::", "sound::"];
+
 /// What GitHub runs. A change of it tries everything.
 const CHECKS: &str = ".github/workflows/ci.yml";
 
@@ -225,7 +229,8 @@ impl Plan {
         let cli = if self.code && again { "-p agentengine-cli" } else { "" };
         let heavy = |name: &&str| main && self.everything || self.tests.contains(*name);
         let mut jobs = vec![
-            ("game", part("--lib"), String::new()),
+            ("game 1", part("--lib"), HALF.join(" ")),
+            ("game 2", part("--lib"), HALF.map(|name| format!("--skip {name}")).join(" ")),
             ("uses", uses, String::new()),
             ("draw", packages(draw.into_iter()), String::new()),
             ("crates", packages(low.into_iter()), String::new()),
@@ -388,12 +393,16 @@ mod tests {
             ("docs/Interface.md", "docs", ""),
             ("crates/cli/src/main.rs", "cli", ""),
             ("kits/move/car/src/car.rs", "cli kits", ""),
-            ("crates/physics/src/lib.rs", "game uses crates cli", ""),
-            ("crates/game/src/lib.rs", "game uses cli", ""),
-            ("crates/render/src/lib.rs", "game uses draw cli", ""),
-            ("crates/video/Cargo.toml", "game uses draw crates cli", "game uses draw crates cli kits"),
-            ("Cargo.lock", "game uses draw crates cli", "game uses draw crates cli kits"),
-            (CHECKS, "game uses draw crates cli kits", "game uses draw crates cli kits"),
+            ("crates/physics/src/lib.rs", "game 1 game 2 uses crates cli", ""),
+            ("crates/game/src/lib.rs", "game 1 game 2 uses cli", ""),
+            ("crates/render/src/lib.rs", "game 1 game 2 uses draw cli", ""),
+            (
+                "crates/video/Cargo.toml",
+                "game 1 game 2 uses draw crates cli",
+                "game 1 game 2 uses draw crates cli kits",
+            ),
+            ("Cargo.lock", "game 1 game 2 uses draw crates cli", "game 1 game 2 uses draw crates cli kits"),
+            (CHECKS, "game 1 game 2 uses draw crates cli kits", "game 1 game 2 uses draw crates cli kits"),
         ] {
             assert_eq!((&*parts(&jobs(file, false)), &*parts(&jobs(file, true))), (branch, main), "{file}");
         }
