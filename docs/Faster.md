@@ -144,7 +144,9 @@ the `Cargo.toml` of the game itself. New games have this one, and an older one g
 [profile.measure]
 inherits = "release"
 debug = "line-tables-only"
+lto = false
 incremental = true
+codegen-units = 16
 ```
 
 ```sh
