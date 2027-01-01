@@ -113,7 +113,7 @@ impl Selection {
     fn retire(&mut self, gpu: &Gpu, failure: Failure) -> Result<()> {
         let mut fault = match failure {
             Failure::Fatal(e) => return Err(e),
-            Failure::Retire(e) if e.cause == agentengine_gpu::DEVICE_LOST => return Err(e),
+            Failure::Retire(e) if agentengine_gpu::is_lost(&e) => return Err(e),
             Failure::Retire(e) => e,
         };
         gpu.poll()?;

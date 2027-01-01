@@ -3,6 +3,7 @@ use crate::net::tests::{Line, live::wait};
 use crate::player::{self, Player};
 use crate::saves::{Saved, Saves, shared};
 use crate::session::Session;
+use crate::unfinished::Kept;
 use agentengine_reflect::json;
 
 #[derive(Default)]
@@ -574,6 +575,36 @@ mod with_code {
         Ok(())
     }
 
+    /// A game alone goes on behind the menu, and that waits for the answer before it does.
+    #[test]
+    fn the_menu_goes_on_with_the_game_alone_whose_card_has_stopped() -> Result {
+        let home = tempfile::tempdir()?;
+        let open = || -> Result<Menu> {
+            let mut menu = Menu::new()?;
+            menu.host.session.player = Player::open(home.path().join(player::FILE));
+            menu.host.session.reports = Some(crate::report::Reports::new("menu", home.path(), home.path()));
+            Ok(menu)
+        };
+        let mut menu = open()?;
+        menu.go(Action::Solo)?;
+        (0..5).try_for_each(|_| menu.tick().map(drop))?;
+        assert_eq!(menu.driver.place(), Place::Alone);
+        let (tick, hash) = (menu.host.session.tick, menu.host.session.hash());
+        assert_eq!(menu.host.session.keep_unfinished(menu.driver.place())?, Kept::Offered);
+        let Menu { dir: _dir, host, driver, .. } = open()?;
+        let mut screen = crate::run::Screen::new(host, &Args { mute: true, ..Args::default() })?;
+        screen.live = Some(Box::new(driver));
+        screen.offer = crate::unfinished::Offer::of(&screen.host.session);
+        screen.advance(false, Duration::from_millis(100))?;
+        let code = agentengine_platform::KEY_ENTER;
+        screen.input(agentengine_platform::Input::Key { code, label: code, down: true, repeat: false });
+        assert_eq!((screen.host.session.tick, screen.host.session.hash()), (tick, hash));
+        screen.advance(false, Duration::from_millis(100))?;
+        assert!(screen.host.session.tick > tick);
+        assert_eq!(screen.host.menu.lobby.as_ref().unwrap().info.stage, Stage::Solo);
+        Ok(())
+    }
+
     /// The same mod with the same yes is on at both, and a guest runs none of it.
     #[test]
     fn a_guest_learns_nothing_about_its_own_code() -> Result {
@@ -628,4 +659,43 @@ mod with_code {
         }
         Ok(())
     }
+}
+
+/// The world of a room is at its host, and the way into a saved one is the list of this menu.
+#[test]
+fn a_room_goes_on_after_the_card_of_its_host_has_stopped() -> Result {
+    let (folder, home) = (tempfile::tempdir()?, tempfile::tempdir()?);
+    let open = || -> Result<Window> {
+        let mut window = Window::of(folder.path(), Player::open(home.path().join(player::FILE)))?;
+        window.host.session.saves = shared(Saves::folder(home.path().into()));
+        window.driver.saves = shared(window.host.session.saves.borrow().of_room());
+        Ok(window)
+    };
+    let mut clip = Memory::default();
+    let mut window = open()?;
+    assert_eq!(window.driver.place(), Place::Menu);
+    assert_eq!(window.host.session.keep_unfinished(Place::Menu)?, Kept::Nothing);
+    window.go(Action::Host, &mut clip)?;
+    for _ in 0..20 {
+        window.tick(&mut clip)?;
+    }
+    assert_eq!(window.driver.place(), Place::Host);
+    // A saved room of the player has the name already.
+    let own = json!({"about": "own", "state": {}}).to_string();
+    std::fs::create_dir_all(home.path().join("room"))?;
+    std::fs::write(home.path().join("room/Unfinished.json"), &own)?;
+    let tick = window.host.session.tick;
+    for name in ["unfinished 2", "unfinished 3"] {
+        assert_eq!(window.host.session.keep_unfinished(window.driver.place())?, Kept::Room(name.into()));
+    }
+    assert_eq!(std::fs::read_to_string(home.path().join("room/Unfinished.json"))?, own);
+    assert_eq!(window.host.session.keep_unfinished(Place::Guest)?, Kept::AtHost);
+
+    let mut window = open()?;
+    window.tick(&mut clip)?;
+    let place = window.info().saves.iter().position(|one| one.saved.name == "unfinished 2").unwrap();
+    window.go(Action::Continue(place), &mut clip)?;
+    assert_eq!(window.info().stage, Stage::Hosting, "{}", window.info().notice);
+    assert!(window.host.session.tick >= tick && window.host.session.tick.0 <= tick.0 + 1);
+    Ok(())
 }

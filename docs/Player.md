@@ -121,6 +121,15 @@ cargo run -- --replay climb-1767225600-tick51234.replay --window   # the same to
   for a panic in the solver of the physics on several threads, and for one that is in no step and no picture. A program
   that the system ends by force leaves nothing, nor does a room that the game opens without `lobby`.
 
+### When the graphics card stops
+
+A driver that starts again or is replaced takes the card away from every game. The state is whole then, so the engine
+keeps it in `player.unfinished.json` beside the profile, and the next start asks whether to go on from there. It does the
+same when the card has no memory left. The game does nothing for that, and needs no page of saved games. No list shows
+the file, and no saved game of the player is touched. A room is kept at its host as the saved room `unfinished`, for the
+menu of `lobby`. Your own game leaves a state in `.x/crash`, and says the `--state` that goes on from it. To see that,
+`agentengine call card lose=true` takes the card away from a game that runs, other than one with a `lobby`.
+
 ## Saved games
 
 `step.save("quick")` and `step.load("quick")` are all that one saved game needs. For a page on which the player chooses,

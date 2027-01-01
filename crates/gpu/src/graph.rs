@@ -576,7 +576,7 @@ mod tests {
 
         let failed = record(&mut graph);
         let lost = graph.submission();
-        gpu.errors.lock().unwrap().lost = true;
+        gpu.errors.lock().unwrap().lost = Some(crate::DEVICE_LOST);
         assert_eq!(graph.submit(&gpu).err().unwrap().cause, DEVICE_LOST);
         assert!(failed.upgrade().is_none());
         assert!(!lost.submitted());
