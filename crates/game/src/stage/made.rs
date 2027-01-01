@@ -3,9 +3,16 @@ use super::{
     Aabb, Arc, Color, Entity, Form, Library, Material, Part, Rich, Skin, Soft, Stage, Surface, Sway, Transform3D, Vec2,
     Vec3, render, surface, tangents,
 };
-use crate::made::{self, Made};
+use crate::blocks::{Blocks, Chunk};
+use crate::made::{self, Made, Shape};
 use agentengine_world::{MeshPart, World};
 use std::collections::HashSet;
+
+/// The chunks of an entity with blocks, from which its parts were made, and the looks of the blocks.
+pub(super) struct Chunks {
+    looks: Blocks,
+    all: Vec<Arc<Chunk>>,
+}
 
 /// In place of what cannot be drawn: a box in a color that nobody overlooks.
 pub(super) fn missing() -> (Aabb, Material) {
@@ -13,7 +20,7 @@ pub(super) fn missing() -> (Aabb, Material) {
 }
 
 pub(super) fn bounds(made: &Made) -> Aabb {
-    made.shape.as_ref().map_or_else(|| missing().0, agentengine_world::MadeMesh::bounds)
+    if made.shape.is_some() { made.bounds } else { missing().0 }
 }
 
 fn mesh_of(part: &MeshPart, repeat: f32) -> agentengine_core::Result<render::Mesh> {
@@ -58,8 +65,9 @@ impl Stage {
         place: Transform3D,
         library: &Library,
     ) -> (Arc<[Part]>, Aabb) {
+        self.is_described = true;
         let made = made::named(file, library);
-        let Some((made, shape)) = made.as_ref().and_then(|made| Some((made, made.shape.as_ref()?))) else {
+        let Some(made) = made.as_ref().filter(|made| made.shape.is_some()) else {
             let (bounds, look) = missing();
             let part = self.part(entity, Form::Missing, Transform3D::IDENTITY, &look, None, place, library);
             return (Arc::new([part]), bounds);
@@ -70,16 +78,21 @@ impl Stage {
             (sway, surface::rise(Transform3D::IDENTITY, foot, height))
         });
         let materials = library.materials();
-        let mut parts = Vec::with_capacity(shape.parts.len());
-        for (nth, part) in shape.parts.iter().enumerate() {
+        let portions = made.portions();
+        let mut parts = Vec::with_capacity(portions.len());
+        let kept = self.keep_chunks(made);
+        for (portion, kept) in portions.iter().zip(kept.into_iter().chain(std::iter::repeat_with(|| None))) {
+            if let Some(kept) = kept {
+                parts.push(kept);
+                continue;
+            }
             // `problems` tells about names that do not exist.
-            let named = part.material.as_deref().map(Material::like);
-            let named = named.as_ref().map(|own| materials.whole(own));
+            let named = portion.look.as_deref().map(|own| materials.whole(own));
             let look = named.as_deref().unwrap_or(own);
             let repeat = self.repeat(look).unwrap_or(1.);
-            let form = Form::Made(file.to_owned(), nth as u32, repeat.to_bits());
+            let form = Form::Made(portion.of.into(), portion.nth, repeat.to_bits());
             if !self.meshes.contains_key(&form) {
-                match mesh_of(part, repeat) {
+                match mesh_of(portion.mesh, repeat) {
                     Ok(made) => drop(self.meshes.insert(form.clone(), made)),
                     Err(fault) => self.faults.push(fault),
                 }
@@ -96,9 +109,31 @@ impl Stage {
         (parts.into(), whole)
     }
 
+    /// For each portion of blocks the part from before, if its chunk is as it was. A change to one chunk of a large world so
+    /// costs little more than that one.
+    fn keep_chunks(&mut self, made: &Made) -> Vec<Option<Part>> {
+        let before = self.before.take();
+        let Some(Shape::Chunks(looks, all)) = &made.shape else { return Vec::new() };
+        let mut kept = Vec::new();
+        if let Some((old, parts)) = before.filter(|(old, _)| old.looks == **looks) {
+            let (mut next, mut first) = (0, 0);
+            for chunk in all {
+                // Both are in the order of their places.
+                while old.all.get(next).is_some_and(|old| old.at < chunk.at) {
+                    first += old.all[next].parts.len();
+                    next += 1;
+                }
+                let same = old.all.get(next).is_some_and(|old| Arc::ptr_eq(old, chunk));
+                kept.extend((0..chunk.parts.len()).map(|nth| parts.get(first + nth).filter(|_| same).cloned()));
+            }
+        }
+        self.chunks = Some(Box::new(Chunks { looks: (**looks).clone(), all: all.clone() }));
+        kept
+    }
+
     /// What has shown such a mesh or a page and is gone, or has none any more. Others wait until somebody takes their place.
     pub(super) fn let_go(&mut self, world: &World) {
-        if world.mesh_types().is_empty() && !self.groups.iter().any(|group| group.paged) {
+        if !self.is_described && !self.groups.iter().any(|group| group.paged) {
             return;
         }
         let groups = &self.groups;

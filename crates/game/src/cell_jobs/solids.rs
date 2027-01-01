@@ -48,7 +48,7 @@ impl Solids {
             .all::<agentengine_land::OnGround>()
             .filter_map(|(id, _)| Some((id, *world.get::<Transform>(id)?)))
             .collect();
-        let own = ready.clone().without(crate::made::is_made);
+        let own = ready.clone().without(|name: &str| crate::made::is_made(name) || crate::blocks::is_solid(name));
         Ok(Self { ready, own, names, fitted, stood })
     }
 
@@ -301,7 +301,7 @@ impl Jobs {
         });
         let shapes = rebuild.clone();
         let colliders = ColliderResolver::new(move |key| {
-            if crate::made::is_made(key) {
+            if crate::made::is_made(key) || crate::blocks::is_solid(key) {
                 return crate::made::again(&types, key).ok_or_else(wrong);
             }
             let [key, name]: [String; 2] =
@@ -314,8 +314,9 @@ impl Jobs {
             let layout = rebuild.layout(key)?;
             layout.tiles(&layout.files, nav, cell)
         });
-        // The files are those of the save, or the key is another one. But functions make some of the meshes.
-        let tiles = if base.types.mesh_types().is_empty() { tiles } else { tiles.may_change() };
+        // The files are those of the save, or the key is another one. But functions of the game make some of the meshes.
+        let is_fixed = base.types.mesh_types().iter().all(|kind| kind.is::<crate::Blocks>());
+        let tiles = if is_fixed { tiles } else { tiles.may_change() };
         reader.give(Arc::new(colliders)).give(Arc::new(tiles))
     }
 }

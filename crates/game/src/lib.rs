@@ -13,6 +13,7 @@ mod args;
 mod base;
 #[cfg(not(feature = "packaged"))]
 mod blame;
+mod blocks;
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 mod bodies;
 mod bot;
@@ -129,6 +130,7 @@ mod work;
 
 pub use agentengine_render::PieceDetail;
 pub use args::{Args, HELP};
+pub use blocks::{Block, Blocks};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 pub use bodies::Solid;
 #[cfg(feature = "physics")]
@@ -228,10 +230,10 @@ pub mod prelude {
     #[cfg(feature = "physics-flat")]
     pub use crate::physics::{Body2, Character2, Collider2, Filter2, Physics2};
     pub use crate::{
-        Bindings, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light, Look, Map,
-        MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages, PieceDetail, Play,
-        Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, SoundSource, Sounds, Start, Step,
-        Trail, Tuning, View, WalkArea, WalkLink,
+        Bindings, Block, Blocks, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light,
+        Look, Map, MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages,
+        PieceDetail, Play, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, SoundSource,
+        Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
     pub use crate::{Hears, Multiplayer, net};
@@ -256,6 +258,7 @@ pub mod prelude {
 /// The page with the calls of a game has to compile.
 #[cfg(doctest)]
 #[doc = include_str!("../../../docs/Interface.md")]
+#[doc = include_str!("../Blocks.md")]
 #[doc = include_str!("../../../docs/Sound.md")]
 #[doc = include_str!("../../../docs/Player.md")]
 #[doc = include_str!("../../../docs/Playtest.md")]

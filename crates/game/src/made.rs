@@ -3,18 +3,20 @@
 //! share one, and nothing of it belongs to the state.
 //!
 //! For the rest of the engine it is a model with a name that no file has.
+use crate::blocks::{Blocks, Chunk, Chunks};
 use crate::library::Library;
-use crate::look::Mesh;
-use agentengine_core::{Fault, jobs};
+use crate::look::{Material, Mesh};
+use agentengine_core::{Aabb, Fault, jobs};
 #[cfg(feature = "physics")]
 use agentengine_reflect::{Reader, Value, serde_json};
 #[cfg(feature = "physics")]
 use agentengine_world::Types;
-use agentengine_world::{Entity, MadeMesh, MeshType, World};
+use agentengine_world::{Entity, MadeMesh, MeshPart, MeshType, World};
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 const PREFIX: &str = "made:";
 /// Changes after which one that nobody has any more is forgotten. Rooms and replays go back by a few ticks.
@@ -32,19 +34,66 @@ pub(crate) struct Made {
     /// A model with the name of it.
     pub mesh: Mesh,
     /// Nothing after a mistake. It is told when it is made.
-    pub shape: Option<MadeMesh>,
+    pub shape: Option<Shape>,
+    /// Around all of it.
+    pub bounds: Aabb,
     /// It had a mistake, even if there is a shape.
     is_wrong: bool,
     used: Cell<u64>,
 }
 
+pub(crate) enum Shape {
+    Whole(MadeMesh),
+    /// Of [`Blocks`], whose cells are left out here. Those before and after a change share all other chunks.
+    Chunks(Box<Blocks>, Vec<Arc<Chunk>>),
+}
+
+/// A mesh with one material.
+pub(crate) struct Portion<'a> {
+    /// What it is a part of, and which. Equal ones are one mesh.
+    pub of: &'a str,
+    pub nth: u32,
+    pub mesh: &'a MeshPart,
+    /// `None` for that of the entity.
+    pub look: Option<Cow<'a, Material>>,
+}
+
 impl Made {
+    pub fn portions(&self) -> Vec<Portion<'_>> {
+        let mut all = Vec::new();
+        match &self.shape {
+            None => {}
+            Some(Shape::Whole(shape)) => {
+                for (mesh, nth) in shape.parts.iter().zip(0..) {
+                    let look = mesh.material.as_deref().map(|name| Cow::Owned(Material::like(name)));
+                    all.push(Portion { of: self.name(), nth, mesh, look });
+                }
+            }
+            Some(Shape::Chunks(blocks, chunks)) => {
+                for chunk in chunks {
+                    for (part, nth) in chunk.parts.iter().zip(0..) {
+                        let look = Some(blocks.look_of(part));
+                        all.push(Portion { of: &chunk.name, nth, mesh: &part.mesh, look });
+                    }
+                }
+            }
+        }
+        all
+    }
+    #[cfg(test)]
+    fn triangles(&self) -> usize {
+        self.portions().iter().map(|part| part.mesh.triangles.len()).sum()
+    }
     pub fn name(&self) -> &str {
         if let Mesh::Model { file, .. } = &self.mesh { file } else { "" }
     }
     /// Whether nobody can touch it.
     pub fn is_empty(&self) -> bool {
-        self.shape.as_ref().is_none_or(|shape| shape.parts.is_empty())
+        match &self.shape {
+            None => true,
+            Some(Shape::Whole(shape)) => shape.parts.is_empty(),
+            Some(Shape::Chunks(_, chunks)) => chunks.iter().all(|chunk| chunk.parts.is_empty()),
+        }
     }
 }
 
@@ -53,6 +102,7 @@ impl Made {
 pub(crate) struct Store {
     all: HashMap<(&'static str, u64), Rc<Made>>,
     names: HashMap<String, Rc<Made>>,
+    chunks: Chunks,
     /// Of the types in the world that was looked through last.
     versions: Vec<u64>,
     turn: u64,
@@ -68,14 +118,22 @@ pub(crate) struct Store {
 impl Store {
     #[cfg(test)]
     pub fn triangles(&self) -> usize {
-        self.all.values().filter_map(|made| made.shape.as_ref()).map(MadeMesh::triangles).sum()
+        self.all.values().map(|made| made.triangles()).sum()
     }
     /// Take what was made for an entity. Answers with a mistake that has to be told.
     fn add(&mut self, key: (&'static str, u64), entity: Entity, made: Making) -> (Rc<Made>, Option<Fault>) {
         let (shape, fault) = made;
+        let bounds = match &shape {
+            None => Aabb::default(),
+            Some(Shape::Whole(shape)) => shape.bounds(),
+            Some(Shape::Chunks(_, chunks)) => {
+                let parts = chunks.iter().flat_map(|chunk| &chunk.parts).map(|part| part.mesh.bounds);
+                parts.reduce(Aabb::merge).unwrap_or_default()
+            }
+        };
         let file = format!("{PREFIX}{}/{:016x}", key.0, key.1);
         let mesh = Mesh::Model { file: file.clone(), part: String::new() };
-        let made = Rc::new(Made { mesh, shape, is_wrong: fault.is_some(), used: Cell::new(self.turn) });
+        let made = Rc::new(Made { mesh, shape, bounds, is_wrong: fault.is_some(), used: Cell::new(self.turn) });
         self.all.insert(key, made.clone());
         self.names.insert(file, made.clone());
         let is_new = self.is_wrong(key.0, entity, fault.is_some());
@@ -97,7 +155,8 @@ impl Store {
         let is_spare = |made: &Made| made.used.get() + 1 < self.turn;
         let mut spare: Vec<(u64, String, usize)> = Vec::new();
         for made in self.all.values().filter(|made| is_spare(made)) {
-            let size = made.shape.as_ref().map_or(0, MadeMesh::triangles);
+            // Those of blocks share what is large.
+            let size = if let Some(Shape::Whole(shape)) = &made.shape { shape.triangles() } else { 0 };
             spare.push((made.used.get(), made.name().to_owned(), size));
         }
         spare.sort_unstable_by(|a, b| b.cmp(a));
@@ -110,12 +169,13 @@ impl Store {
         }
         if self.names.len() < self.all.len() {
             self.all.retain(|_, made| self.names.contains_key(made.name()));
+            self.chunks.sweep();
         }
     }
 }
 
 /// A mesh, a mistake, or both.
-type Making = (Option<MadeMesh>, Option<Fault>);
+type Making = (Option<Shape>, Option<Fault>);
 
 fn make(world: &World, kind: &MeshType, entity: Entity) -> Making {
     let made = match kind.make(world, entity) {
@@ -130,7 +190,16 @@ fn make(world: &World, kind: &MeshType, entity: Entity) -> Making {
                    for the seed";
         Fault::new(cause).fix(format!("look at `fn mesh` of `{}`. {fix}", kind.name))
     });
-    (Some(made), fault)
+    (Some(Shape::Whole(made)), fault)
+}
+
+/// The chunks of blocks are made where the store is, which knows most of them from the tick before.
+fn blocks_of<'a>(world: &'a World, kind: &MeshType, entity: Entity) -> Option<&'a Blocks> {
+    if kind.is::<Blocks>() { world.get::<Blocks>(entity) } else { None }
+}
+fn lay(blocks: &Blocks, library: &Library) -> Making {
+    let chunks = library.made().chunks.of(blocks);
+    (Some(Shape::Chunks(Box::new(blocks.looks()), chunks)), None)
 }
 
 /// Make all that this world needs and nobody has made, on all threads. Costs nothing if no such component has changed.
@@ -140,7 +209,7 @@ pub(crate) fn prepare(world: &World, library: &Library) {
         return;
     }
     let versions = versions(world);
-    let mut wanted = Vec::new();
+    let (mut wanted, mut blocks) = (Vec::new(), Vec::new());
     let mut faults = Vec::new();
     {
         let mut store = library.made();
@@ -161,7 +230,10 @@ pub(crate) fn prepare(world: &World, library: &Library) {
                         known.used.set(store.turn);
                         store.is_wrong(kind.name, entity, known.is_wrong);
                     }
-                    None if asked.insert((kind.name, hash)) => wanted.push((kind, hash, entity)),
+                    None if asked.insert((kind.name, hash)) => match blocks_of(world, kind, entity) {
+                        Some(own) => blocks.push((kind, hash, entity, own)),
+                        None => wanted.push((kind, hash, entity)),
+                    },
                     None => {}
                 }
             });
@@ -174,6 +246,8 @@ pub(crate) fn prepare(world: &World, library: &Library) {
         [(kind, _, entity)] => vec![make(world, kind, *entity)],
         all => jobs::map(all, |(kind, _, entity)| make(world, kind, *entity)),
     };
+    let made = made.into_iter().chain(blocks.iter().map(|(.., blocks)| lay(blocks, library)));
+    wanted.extend(blocks.iter().map(|(kind, hash, entity, _)| (*kind, *hash, *entity)));
     for ((kind, hash, entity), made) in wanted.iter().zip(made) {
         faults.extend(library.made().add((kind.name, *hash), *entity, made).1);
     }
@@ -208,6 +282,15 @@ pub(crate) fn check(world: &World, library: &Library) {
             }
         });
     }
+    if cfg!(feature = "packaged") {
+        // Else the session looks for it. It can be a save from before the game gave up a kind, so a report of a player has to
+        // say it.
+        for fault in crate::blocks::problems(world, library) {
+            if library.made().told.insert(fault.cause.clone()) {
+                library.fault(fault);
+            }
+        }
+    }
     library.made().checked = versions;
 }
 fn versions(world: &World) -> Vec<u64> {
@@ -225,7 +308,11 @@ pub(crate) fn of(world: &World, entity: Entity, library: &Library) -> Option<Rc<
         return Some(known.clone());
     }
     // Somebody asks between two ticks.
-    let (made, fault) = library.made().add(key, entity, make(world, kind, entity));
+    let made = match blocks_of(world, kind, entity) {
+        Some(blocks) => lay(blocks, library),
+        None => make(world, kind, entity),
+    };
+    let (made, fault) = library.made().add(key, entity, made);
     fault.into_iter().for_each(|fault| library.fault(fault));
     Some(made)
 }
@@ -273,7 +360,7 @@ pub(crate) fn hints(world: &World, library: &Library, warnings: &mut Vec<Fault>)
                 return;
             }
             let made = of(world, entity, library);
-            if made.and_then(|made| made.shape.as_ref().map(MadeMesh::is_inside_out)) == Some(true) {
+            if made.is_some_and(|made| matches!(&made.shape, Some(Shape::Whole(shape)) if shape.is_inside_out())) {
                 told.insert(kind.name);
                 let cause = format!("the mesh of `{}` can only be seen from inside", world.label(entity));
                 let fix = "go through the corners of its triangles against the clock, seen from outside. A room can have it so";
@@ -315,7 +402,7 @@ pub(crate) fn fit(world: &mut World, library: &Library) {
             }
             continue;
         };
-        let hull = world.has::<Body>(entity);
+        let hull = world.has::<Body>(entity) && !world.mesh_source(entity).is_some_and(|kind| kind.is::<Blocks>());
         if own != Some((made.name(), hull)) {
             let shape = Shape::Model { name: made.name().to_owned(), hull };
             news.push((entity, Some(Collider { shape, ..known.cloned().unwrap_or_default() })));
@@ -348,16 +435,52 @@ pub(crate) fn give(
     physics: &mut crate::physics::Physics,
     library: &Library,
 ) {
-    if physics.has_source(model) {
+    if physics.has_source(model) || physics.has_tiles(model) {
         return;
     }
     let made = of(world, entity, library).filter(|made| made.name() == model);
     let Some((made, shape)) = made.as_ref().and_then(|made| Some((made, made.shape.as_ref()?))) else { return };
-    let Some(key) = key_of(world, entity, made) else { return };
-    let (points, triangles) = triangles(shape);
-    let mut ready = crate::physics::PreparedColliders::default().may_change();
-    ready.add_model(model, points, triangles);
-    ready.install_models_from(physics, &key);
+    let give = |key: &str, model: &str, (points, triangles), physics: &mut crate::physics::Physics| {
+        let mut ready = crate::physics::PreparedColliders::default().may_change();
+        ready.add_model(model, points, triangles);
+        ready.install_models_from(physics, key);
+    };
+    match shape {
+        Shape::Whole(shape) => {
+            if let Some(key) = key_of(world, entity, made) {
+                give(&key, model, whole(shape), physics);
+            }
+        }
+        Shape::Chunks(blocks, chunks) => {
+            let solids = || chunks.iter().filter_map(|chunk| Some((chunk, chunk.solid.as_ref()?)));
+            for (_, solid) in solids() {
+                if !physics.has_source(&solid.model) {
+                    give(&solid.key(), &solid.model, solid.triangles(), physics);
+                }
+            }
+            let tile = |(chunk, solid): (&Arc<Chunk>, &crate::blocks::Solid)| {
+                let (id, at) = (chunk.at, chunk.corner(blocks.size));
+                crate::physics::Tile { id, at, model: solid.model.clone() }
+            };
+            physics.add_tiles(model, solids().map(tile));
+        }
+    }
+}
+
+/// Take what nobody has any more from the physics. `made` are the names that colliders still have.
+#[cfg(feature = "physics")]
+pub(crate) fn take_back(made: &BTreeSet<&str>, physics: &mut crate::physics::Physics, library: &Library) {
+    use crate::blocks::is_solid;
+    let is_old = |name: &str| is_made(name) && !made.contains(name);
+    for model in physics.keep_tiles(|name| !is_old(name)).into_iter().filter(|model| is_solid(model)) {
+        // The key of a solid begins with its name.
+        let key = physics.model_sources().find(|key| key.starts_with(&model)).map(str::to_owned);
+        if let Some(key) = key {
+            physics.release_models_from(&key);
+        }
+    }
+    physics.keep_models(|name| !is_old(name));
+    library.take_back(is_old);
 }
 
 /// What the function of the game makes now of a key in a save. It can be another one than when the save was made, or the
@@ -365,6 +488,13 @@ pub(crate) fn give(
 #[cfg(feature = "physics")]
 pub(crate) fn again(types: &std::sync::Arc<Types>, key: &str) -> Option<crate::physics::PreparedColliders> {
     let mut ready = crate::physics::PreparedColliders::default().may_change();
+    if crate::blocks::is_solid(key) {
+        if let Some(solid) = crate::blocks::Solid::from_key(key) {
+            let (points, triangles) = solid.triangles();
+            ready.add_model(&solid.model, points, triangles);
+        }
+        return Some(ready);
+    }
     let [model, kind, fields]: [Value; 3] = serde_json::from_str(key.strip_prefix(PREFIX)?).ok()?;
     let (model, kind) = (model.as_str()?, kind.as_str()?);
     if let Some(kind) = types.mesh_types().iter().find(|own| own.name == kind) {
@@ -373,7 +503,7 @@ pub(crate) fn again(types: &std::sync::Arc<Types>, key: &str) -> Option<crate::p
         let mut reader = Reader::tolerant().give(types.clone());
         world.set_component(entity, kind.name, &[], &fields, &mut reader);
         if let Some(made) = kind.make(&world, entity).ok().filter(|made| !made.parts.is_empty()) {
-            let (points, triangles) = triangles(&made);
+            let (points, triangles) = whole(&made);
             ready.add_model(model, points, triangles);
         }
     }
@@ -382,9 +512,17 @@ pub(crate) fn again(types: &std::sync::Arc<Types>, key: &str) -> Option<crate::p
 
 /// The points and triangles for the physics, in one piece.
 #[cfg(feature = "physics")]
-pub(crate) fn triangles(made: &MadeMesh) -> (Vec<agentengine_core::Vec3>, Vec<[u32; 3]>) {
+pub(crate) fn triangles(made: &Made) -> (Vec<agentengine_core::Vec3>, Vec<[u32; 3]>) {
+    joined(made.portions().iter().map(|portion| portion.mesh))
+}
+#[cfg(feature = "physics")]
+fn whole(made: &MadeMesh) -> (Vec<agentengine_core::Vec3>, Vec<[u32; 3]>) {
+    joined(made.parts.iter())
+}
+#[cfg(feature = "physics")]
+fn joined<'a>(parts: impl Iterator<Item = &'a MeshPart>) -> (Vec<agentengine_core::Vec3>, Vec<[u32; 3]>) {
     let (mut points, mut triangles) = (Vec::new(), Vec::new());
-    for part in &made.parts {
+    for part in parts {
         let first = points.len() as u32;
         points.extend_from_slice(&part.points);
         triangles.extend(part.triangles.iter().map(|corners| corners.map(|corner| first + corner)));

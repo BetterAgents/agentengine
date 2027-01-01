@@ -30,6 +30,7 @@ mod shape;
 mod stride;
 #[path = "../shared/sync.rs"]
 mod sync;
+mod tiles;
 #[path = "../shared/walk.rs"]
 mod walk;
 

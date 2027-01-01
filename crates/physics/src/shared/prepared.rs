@@ -18,6 +18,7 @@ pub struct PreparedColliders {
     pub(super) shapes: BTreeMap<Key, Arc<Prepared>>,
     /// The last version of each name, in the order that the caller combined the cells.
     pub(super) models: Models<Point>,
+    pub(super) tiles: super::tiles::Sheets,
     /// See [`may_change`](Self::may_change).
     pub(super) may_change: bool,
 }
@@ -57,7 +58,12 @@ impl PreparedColliders {
                 Fault::new("the place of a collider is too far away or not a number").fix("check its offset and scale")
             );
         }
-        let source = &collider.shape;
+        if self.add_tiles_of(physics, &collider.shape, scale)? {
+            return Ok(());
+        }
+        self.build(physics, &collider.shape, scale)
+    }
+    pub(super) fn build(&mut self, physics: &Physics, source: &Shape, scale: Vector) -> agentengine_core::Result<()> {
         let hash = physics.full_figure(source);
         let models = &physics.state.models;
         let mut used = Models::new();
@@ -98,6 +104,7 @@ impl PreparedColliders {
     /// The same without some of its models, for which another batch is the source.
     pub fn without(mut self, is_other: impl Fn(&str) -> bool) -> Self {
         self.models.retain(|name, _| !is_other(name));
+        self.tiles.leave(&is_other);
         self
     }
 
@@ -119,12 +126,14 @@ impl PreparedColliders {
         for (name, model) in &self.models {
             physics.put_model(name, model.clone());
         }
+        self.tiles.install(physics);
     }
 
     /// Combine the work of several cells for one sync. The cells can be dropped afterwards.
     /// For [`install_models`](Self::install_models), the last version added for each name wins.
     pub fn extend(&mut self, other: &Self) {
         self.models.extend(other.models.clone());
+        self.tiles.extend(&other.tiles);
         self.shapes.extend(other.shapes.iter().map(|(key, shape)| (*key, shape.clone())));
     }
 

@@ -6,6 +6,7 @@ use super::physics::{Origin, Outfit, State};
 use super::prepared::Key;
 use super::shape::{build, same_model};
 use super::sync::figure;
+use super::tiles::Laid;
 use super::{Body, Physics, PreparedColliders, Shape};
 use crate::codec;
 use crate::common::{BodyKind, Model, Models};
@@ -15,7 +16,7 @@ use agentengine_world::Entity;
 use rapier::geometry::Collider as Solid;
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 // The first word of a body in the packed solver used to be BodyKind. Keep those
@@ -336,9 +337,13 @@ impl State {
         let link = self.links.get(Entity::from_bits(entity).index())?.as_ref()?;
         link.collider.as_ref().filter(|_| link.entity == entity)
     }
-    fn shape_key(&self, handle: ColliderHandle, solid: &Solid) -> Option<Key> {
-        let outfit = self.outfit(solid).filter(|outfit| outfit.handle == Some(handle))?;
-        Some((outfit.shape, outfit.scale.to_array().map(f32::to_bits)))
+    fn shape_key(&self, tiles: &HashMap<ColliderHandle, &Laid>, handle: ColliderHandle, solid: &Solid) -> Option<Key> {
+        let outfit = self.outfit(solid)?;
+        let shape = match tiles.get(&handle) {
+            Some(laid) => laid.shape,
+            None => Some(outfit).filter(|outfit| outfit.handle == Some(handle))?.shape,
+        };
+        Some((shape, outfit.scale.to_array().map(f32::to_bits)))
     }
 }
 
@@ -348,11 +353,15 @@ impl Packed for State {
         if table.sources.is_empty() {
             return None;
         }
+        let tiles = self.tiles.by_handle();
         let reference = |(handle, solid): (ColliderHandle, &Solid)| {
-            let id = self.shape_key(handle, solid)?;
+            let id = self.shape_key(&tiles, handle, solid)?;
             let origin = || {
-                let outfit = self.outfit(solid)?;
-                Some(table.origin(&id, outfit.origin.as_deref())?.to_owned())
+                let origin = match tiles.get(&handle) {
+                    Some(laid) => &laid.origin,
+                    None => &self.outfit(solid)?.origin,
+                };
+                Some(table.origin(&id, origin.as_deref())?.to_owned())
             };
             let Some(built) = table.shapes.get(&id) else {
                 return Some(Reference { handle, id, name: origin()? });
@@ -412,21 +421,28 @@ impl Packed for State {
         if state.colliders.len() != saved.shapes.len() || state.models.keys().any(|name| table.all.contains_key(name)) {
             return Err(damaged());
         }
-        let mut origins = Vec::new();
+        let mut origins = HashMap::new();
+        let tiles = state.tiles.by_handle();
         for ((handle, solid), entry) in state.colliders.iter().zip(saved.shapes) {
             let Some(reference) = entry else { continue };
-            if handle != reference.handle || state.shape_key(handle, solid) != Some(reference.id) {
+            if handle != reference.handle || state.shape_key(&tiles, handle, solid) != Some(reference.id) {
                 return Err(damaged());
             }
             // Keep the copy that Rapier just read, so a save after a load shares it too.
             match table.shapes.get_mut(&reference.id) {
                 Some(shape) if !rebuilt.contains_key(&reference.id) => shape.made = solid.shared_shape().clone(),
-                _ => origins.push((solid.user_data as u64, rebuilt.get(&reference.id).cloned().flatten())),
+                _ => drop(origins.insert(handle, rebuilt.get(&reference.id).cloned().flatten())),
             }
         }
-        for (entity, origin) in origins {
-            let link = state.links.get_mut(Entity::from_bits(entity).index()).and_then(Option::as_mut);
-            link.and_then(|link| link.collider.as_mut()).ok_or_else(damaged)?.origin = origin;
+        let outfits = state.links.iter_mut().flatten().filter_map(|link| link.collider.as_mut());
+        let own = outfits.filter_map(|outfit| Some((outfit.handle?, &mut outfit.origin)));
+        for (handle, origin) in own.chain(state.tiles.laid_mut().map(|laid| (laid.handle, &mut laid.origin))) {
+            if let Some(known) = origins.remove(&handle) {
+                *origin = known;
+            }
+        }
+        if !origins.is_empty() {
+            return Err(damaged());
         }
         table.all.append(&mut state.models.all);
         state.models = table;
@@ -517,7 +533,7 @@ impl ModelTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Collider;
+    use crate::{Collider, Tile};
     use agentengine_core::{Vec2, Vec3};
     use agentengine_world::World;
 
@@ -651,6 +667,34 @@ mod tests {
         }
         assert_eq!(agentengine_reflect::state_hash(&other), agentengine_reflect::state_hash(&physics));
         assert!(physics.has_source("slab"));
+    }
+
+    #[test]
+    fn tiles_from_a_source_are_saved_as_its_key_too() {
+        let (mut world, mut physics) = (World::new(), Physics::new());
+        let (floor, ball) = (world.spawn("floor"), world.spawn("ball"));
+        world.with(floor, Collider::model("row"));
+        world.with(ball, Place::at(Vec3::new(8., 1., 0.)));
+        world.with(ball, Body::dynamic()).with(ball, Collider::ball(0.5));
+        slab(0.).install_models_from(&mut physics, "slab of 0");
+        let tile = |x: i32| Tile { id: [x, 0, 0], at: Vec3::new(x as f32 * 4., 0., 0.), model: "slab".into() };
+        physics.add_tiles("row", (0..3).map(tile));
+        (0..60).for_each(|_| physics.step(&mut world));
+        let (_, bytes) = physics.state.prepared().unwrap();
+        assert!(bytes.len() + 400 < codec::encode(&*physics.state).len(), "no shape is in it");
+
+        let (mut same, notes) = load(&physics, Some(0.));
+        assert_eq!(notes, Vec::<String>::new());
+        assert_eq!(agentengine_reflect::save(&same), agentengine_reflect::save(&physics), "again the same save");
+        let (mut lower, _) = load(&physics, Some(-1.));
+        let (mut first, mut second) = (world.clone(), world.clone());
+        for _ in 0..120 {
+            physics.step(&mut world);
+            same.step(&mut first);
+            lower.step(&mut second);
+        }
+        assert_eq!(agentengine_reflect::state_hash(&same), agentengine_reflect::state_hash(&physics));
+        assert!((second.get::<Place>(ball).unwrap().position.y + 0.5).abs() < 0.03, "it fell on the new one");
     }
 
     #[test]

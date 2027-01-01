@@ -218,6 +218,11 @@ impl Walker {
     pub fn stop(&mut self) {
         self.goal = None;
     }
+    /// The game has put it somewhere else, such as back to the start: it looks for a new way to its goal from there, also
+    /// if it was on a link.
+    pub fn restart(&mut self) {
+        (self.state, self.memory) = (WalkerState::Idle, Memory::default());
+    }
     /// Let it take the link in front of which it waits.
     pub fn cross(&mut self) {
         self.memory.cross = true;

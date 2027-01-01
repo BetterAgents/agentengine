@@ -75,6 +75,15 @@ impl Touch {
             None
         }
     }
+    /// Another place where the same two touch, as on two tiles of one ground. `false` if it is of others.
+    fn takes(&mut self, other: &Self) -> bool {
+        if (self.a, self.b, self.sensor) != (other.a, other.b, other.sensor) {
+            return false;
+        }
+        let impulse = self.impulse + other.impulse;
+        *self = Self { impulse, ..if other.depth > self.depth { *other } else { *self } };
+        true
+    }
     fn sorted(self) -> Self {
         if self.b < self.a { self.turned() } else { self }
     }
@@ -213,6 +222,16 @@ impl Physics {
         let near = self.parameters().prediction_distance();
         let state = &mut *self.state;
         let mut events = std::mem::take(&mut state.upcoming);
+        // Ground of many tiles is one thing for a game: who goes on from one to the next has not left it.
+        let pairs = |state: &State| -> BTreeSet<(Entity, Entity)> {
+            let all = state.touching.values().filter(|(a, b, _)| state.tiles.has(*a) || state.tiles.has(*b));
+            all.map(|(a, b, sensor)| Touch::of(*a, *b, *sensor).sorted()).map(|touch| (touch.a, touch.b)).collect()
+        };
+        let mut before = pairs(state);
+        before.extend(events.iter().filter_map(|event| match event {
+            Event::Leave(touch) => Some((touch.a, touch.b)),
+            _ => None,
+        }));
         for (a, b, started) in listener.0.into_inner().unwrap_or_else(PoisonError::into_inner) {
             let key = key(a, b);
             if !started {
@@ -234,10 +253,20 @@ impl Physics {
         if *limbs.get_or_insert_with(|| bodies.iter().any(|(_, body)| is_limb(body))) {
             state.limb_events(near, &mut events);
         }
+        let after = pairs(state);
+        events.retain(|event| match event {
+            Event::Leave(touch) => !after.contains(&(touch.a, touch.b)),
+            Event::Enter(touch) => !(after.contains(&(touch.a, touch.b)) && before.contains(&(touch.a, touch.b))),
+            Event::Broke { .. } => true,
+        });
         events.sort_by_key(|event| match event {
             Event::Leave(touch) => (0, touch.a, touch.b),
             Event::Enter(touch) => (1, touch.a, touch.b),
             Event::Broke { joint } => (2, *joint, *joint),
+        });
+        events.dedup_by(|next, last| match (next, last) {
+            (Event::Leave(next), Event::Leave(last)) | (Event::Enter(next), Event::Enter(last)) => last.takes(next),
+            _ => false,
         });
         state.events = events;
     }
@@ -273,28 +302,28 @@ impl Physics {
         };
         let mut all: Vec<_> = state.touching.iter().map(touch).collect();
         all.sort_by_key(|touch| (touch.a, touch.b));
+        all.dedup_by(|next, last| last.takes(next));
         all
     }
     /// What touches an entity now. It is `a` in all of them.
     pub fn touching(&self, entity: Entity) -> Vec<Touch> {
         let state = &self.state;
-        let handle = self.link(entity).and_then(|link| link.collider.as_ref()?.handle);
-        let Some(handle) = handle else { return Vec::new() };
-        let pairs = state.narrow.contact_pairs_with(handle).filter(|pair| state.touches(pair));
-        let mut all: Vec<_> = pairs.filter_map(|pair| state.contact(pair)?.from(entity)).collect();
-        let sensors = state.narrow.intersection_pairs_with(handle).filter(|(.., touches)| *touches);
-        all.extend(sensors.filter_map(|(a, b, _)| {
+        let pairs = self.handles(entity).flat_map(|handle| state.narrow.contact_pairs_with(handle));
+        let touching = pairs.filter(|pair| state.touches(pair));
+        let mut all: Vec<_> = touching.filter_map(|pair| state.contact(pair)?.from(entity)).collect();
+        let sensors = self.handles(entity).flat_map(|handle| state.narrow.intersection_pairs_with(handle));
+        all.extend(sensors.filter(|(.., touches)| *touches).filter_map(|(a, b, _)| {
             Touch::of(owner(state.colliders.get(a)?), owner(state.colliders.get(b)?), true).from(entity)
         }));
         all.sort_by_key(|touch| touch.b);
+        all.dedup_by(|next, last| last.takes(next));
         all
     }
 
     /// Each solid surface that an entity is in after the last step: whose it is, the way out and the depth.
     /// Unlike [`touching`](Self::touching) this counts every part of a compound or a mesh, where the bodies are now.
     pub fn depths(&self, entity: Entity) -> impl Iterator<Item = (Entity, Point, f32)> + '_ {
-        let handle = self.link(entity).and_then(|link| link.collider.as_ref()?.handle);
-        let pairs = handle.into_iter().flat_map(|handle| self.state.narrow.contact_pairs_with(handle));
+        let pairs = self.handles(entity).flat_map(|handle| self.state.narrow.contact_pairs_with(handle));
         pairs
             .flat_map(move |pair| pair.solver_manifolds().iter().filter_map(move |part| self.depth(entity, pair, part)))
     }

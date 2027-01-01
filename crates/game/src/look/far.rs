@@ -152,11 +152,15 @@ pub(crate) fn collect(
             let bounds = stage::box_of(mesh, library);
             let place = world.global(entity).translated(-origin);
             let mut drawn = Vec::new();
-            for (nth, part) in made.shape.iter().flat_map(|shape| shape.parts.iter().enumerate()) {
-                let named = part.material.as_deref().map(Material::like);
-                let own = named.as_ref().or(world.get::<Material>(entity)).cloned().unwrap_or_default();
+            for portion in made.portions() {
+                let own = portion.look.as_deref().or(world.get::<Material>(entity)).cloned().unwrap_or_default();
                 let Some(paint) = paint_of(&own)? else { continue };
-                drawn.push((paint, shared(&mut described_shapes, (file.as_str(), nth), || Ok(Geometry::of(part)))?));
+                drawn.push((
+                    paint,
+                    shared(&mut described_shapes, (portion.of.to_owned(), portion.nth), || {
+                        Ok(Geometry::of(portion.mesh))
+                    })?,
+                ));
             }
             if drawn.is_empty() {
                 continue;

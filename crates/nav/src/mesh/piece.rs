@@ -1,5 +1,6 @@
 //! What a mesh is made from.
 mod crop;
+mod packed;
 use agentengine_core::{Aabb, Fault, Result, Transform3D, Vec2, Vec3};
 use agentengine_reflect::Reflect;
 use std::sync::Arc;

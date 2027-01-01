@@ -194,7 +194,10 @@ fn ground_from_heights_is_the_same_as_its_triangles_and_small_to_save() {
     assert_eq!(path.stops, mesh.path(from, to).unwrap().stops);
     assert!(path.length() > 38., "around the ridge: {}", path.length());
     let (small, large) = (save(&grid).len(), save(&mesh).len());
-    assert!(small * 4 < large, "{small} letters and {large}");
+    let corner = (SIDE * SIDE) as usize;
+    assert!(small < corner * 6 && large < corner * 15, "{small} letters and {large} for {corner} corners");
+    let (whole, _): (NavMesh, _) = load(&save(&mesh)).unwrap();
+    assert!(whole.pieces() == mesh.pieces() && state_hash(&whole) == state_hash(&mesh));
     let (again, _): (NavMesh, _) = load(&save(&grid)).unwrap();
     assert_eq!((state_hash(&again), again.path(from, to)), (state_hash(&grid), Some(path).ok_or(NoPath::NoGoal)));
     // A copy in memory is as good, and is not the same thing.
@@ -540,7 +543,7 @@ fn a_mistake_is_told_with_its_name() {
     assert!(fault(plain(), nan).cause.contains("not finite"));
     let far = Piece::triangles(&[v(0., 0., 0.), v(0., 0., 1e6), v(1e6, 0., 0.)], &[0, 1, 2]);
     assert!(fault(plain(), far).cause.contains("`level` reaches 1000000 metres away"));
-    assert!(fault(NavSettings { step: 1., ..plain() }, floor(0., 0., 9., 9., 0.)).fix.contains("below 0.9"));
+    assert!(fault(NavSettings { step: 1.8, ..plain() }, floor(0., 0., 9., 9., 0.)).fix.contains("below 1.8"));
     assert!(fault(NavSettings { cell: Some(1.), ..plain() }, floor(0., 0., 9., 9., 0.)).fix.contains("at most 0.4"));
 }
 

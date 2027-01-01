@@ -166,6 +166,23 @@ impl Press {
 /// Give the images of a canvas what the pass has for their names.
 pub(crate) fn resolve(canvas: &mut Canvas, find: &dyn Fn(&str) -> Found) {
     for command in &mut canvas.commands {
+        if let Draw::Polygon { image, .. } | Draw::Mesh { image, .. } = command {
+            let Some(found) = image.take().map(|image| find(&image.path)) else { continue };
+            let color = match found {
+                Found::Image(known) => {
+                    *image = Some(known);
+                    continue;
+                }
+                Found::Missing => super::MISSING,
+                Found::Nothing => Color::TRANSPARENT,
+            };
+            match command {
+                Draw::Polygon { colors, .. } => canvas.colors[colors.clone()].fill(color),
+                Draw::Mesh { tint, .. } => *tint = color,
+                _ => {}
+            }
+            continue;
+        }
         let Draw::Image { image, rect, tint, .. } = command else { continue };
         let color = match find(&image.path) {
             Found::Image(known) => {

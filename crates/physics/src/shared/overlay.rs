@@ -73,9 +73,9 @@ impl Physics {
             let sphere = solid.shape().compute_bounding_sphere(solid.position());
             near(sphere.center, sphere.radius)
         };
-        for link in state.links.iter().flatten() {
-            let handle = link.collider.as_ref().and_then(|outfit| outfit.handle);
-            let Some(solid) = handle.and_then(|handle| state.colliders.get(handle)) else { continue };
+        let links = state.links.iter().flatten();
+        for handle in links.flat_map(|link| self.handles(Entity::from_bits(link.entity))) {
+            let Some(solid) = state.colliders.get(handle) else { continue };
             if !show.shapes || !visible(solid) {
                 continue;
             }

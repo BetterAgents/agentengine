@@ -879,10 +879,7 @@ impl Composer {
                 None
             })
         };
-        let drawn = canvas.commands.iter().filter_map(|command| match command {
-            Draw::Image { image, .. } => Some(image.path.to_string()),
-            _ => None,
-        });
+        let drawn = canvas.commands.iter().filter_map(|command| Some(command.image()?.path.to_string()));
         let images = images.into_iter().chain(drawn).filter(|name: &String| !portrait::is_alive(name));
         let (on_canvas, mut images): (BTreeSet<_>, BTreeSet<_>) =
             images.partition(|name| name.starts_with(paint::PREFIX));

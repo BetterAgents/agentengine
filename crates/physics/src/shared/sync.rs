@@ -117,12 +117,12 @@ impl HashOption for Option<&[u32; 3]> {
 
 /// Things to do after all entities were looked at.
 #[derive(Default)]
-struct Later {
+pub(super) struct Later {
     /// Bodies whose mass has to be shared out again.
-    heavy: BTreeSet<usize>,
+    pub heavy: BTreeSet<usize>,
     /// What questions have to see at its new place before the next step.
     bodies: Vec<RigidBodyHandle>,
-    colliders: Vec<ColliderHandle>,
+    pub colliders: Vec<ColliderHandle>,
     iterations_changed: bool,
 }
 
@@ -259,7 +259,8 @@ impl Physics {
     }
 
     pub(super) fn full_figure(&self, shape: &Shape) -> u64 {
-        let model = |name: &str| self.state.models.get(name).map_or(0, |model| model.hash);
+        let State { models, tiles, .. } = &*self.state;
+        let model = |name: &str| models.get(name).map_or_else(|| tiles.hash_of(name, models), |model| model.hash);
         let figure = figure(shape, false);
         match shape {
             Shape::Model { name, .. } => figure ^ model(name),
@@ -290,6 +291,9 @@ impl Physics {
 
     /// Remove all that stands for an entity.
     fn forget(&mut self, index: usize) {
+        if let Some(link) = &self.state.links[index] {
+            self.take_up(link.entity);
+        }
         let (state, soft) = self.split();
         let Some(link) = state.links[index].take() else { return };
         state.loose.extend(link.fastened);
@@ -490,6 +494,7 @@ impl Physics {
         // It has no collider any more.
         if let Some(old) = outfit {
             self.undress(&old, later);
+            self.take_up(link.entity);
         }
         self.state.links[index] = Some(link);
     }
@@ -531,6 +536,7 @@ impl Physics {
         let handle = match &old {
             Some(old) if old.carrier != carrier_bits => {
                 self.undress(old, later);
+                self.take_up(link.entity);
                 None
             }
             _ => handle,
@@ -538,6 +544,7 @@ impl Physics {
         let refuse = |this: &mut Self, link: &mut Link, cause: String, fix: String, later: &mut Later| {
             link.problems.push(link.problem(cause, fix));
             this.undress(&Outfit { handle, ..outfit.clone() }, later);
+            this.take_up(link.entity);
         };
         if !(pose.is_finite() && is_near(pose.translation) && scale.is_finite()) {
             let fix = "check how its offset and transform are calculated".to_owned();
@@ -545,13 +552,14 @@ impl Physics {
             return outfit;
         }
 
+        let is_tiled = self.has_tiles_of(&collider.shape);
         let shaped = old.as_ref().is_some_and(|old| old.shape == shape && old.scale == scale);
         let make = || {
             prepared
                 .get(&collider.shape, shape, scale, &self.state.models)
                 .map_or_else(|| self.make_shape(&collider.shape, scale), Ok)
         };
-        let made = match build_if(handle.is_none() || !shaped, make) {
+        let made = match build_if(!is_tiled && (handle.is_none() || !shaped), make) {
             Ok(made) => made,
             Err((cause, fix)) => {
                 refuse(self, link, cause, fix, later);
@@ -604,6 +612,15 @@ impl Physics {
         }
         .and_then(group_of)
         .is_some();
+        if is_tiled {
+            if let Some(handle) = handle {
+                self.undress(&Outfit { handle: Some(handle), ..outfit.clone() }, later);
+            }
+            let same = old.as_ref().is_some_and(|old| old.look == outfit.look && old.scale == scale);
+            self.lay(link, collider, rigid, (pose, scale), (on, hits), (grouped, same), prepared, later);
+            return outfit;
+        }
+        self.take_up(link.entity);
         let state = &mut *self.state;
         let fresh = handle.is_none();
         let handle = handle.unwrap_or_else(|| {
@@ -703,7 +720,7 @@ fn build_if<T, E>(needed: bool, make: impl FnOnce() -> Result<T, E>) -> Result<O
     if needed { make().map(Some) } else { Ok(None) }
 }
 
-fn dress_solid(solid: &mut Solid, collider: &Collider, link: &Link, (on, hits): (u32, u32)) {
+pub(super) fn dress_solid(solid: &mut Solid, collider: &Collider, link: &Link, (on, hits): (u32, u32)) {
     let or = |value: f32, instead: f32| if value.is_finite() { value.max(0.) } else { instead };
     solid.set_friction(or(collider.friction, 0.6));
     solid.set_friction_combine_rule(CoefficientCombineRule::GeometricMean);

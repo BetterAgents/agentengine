@@ -3,7 +3,7 @@ mod stream;
 
 use super::others::goes;
 use super::{OFTEN, WalkArea, WalkLink};
-use crate::physics::{Character, Collider, Heights, Physics, Shape};
+use crate::physics::{Character, Collider, Heights, Physics, Scenery, Shape};
 use agentengine_core::{Aabb, Fault, Result, Vec3};
 use agentengine_nav::{Link, NavMesh, NavSettings, Options, Piece, Walker};
 use agentengine_reflect::{Reflect, StateHash};
@@ -29,6 +29,9 @@ pub struct Navigation {
     made: BTreeMap<String, u64>,
     /// The links that come from entities.
     links: BTreeSet<String>,
+    /// Tiles of ground that have changed, until their turn comes.
+    #[reflect(added, default, memory)]
+    waiting: Vec<(String, Entity, [i32; 3])>,
     /// What has arrived or left. It says something between two ticks only after a failed edit, and is saved only then.
     #[reflect(added, default, memory)]
     arriving: stream::Arriving,
@@ -36,8 +39,8 @@ pub struct Navigation {
 
 impl Default for Navigation {
     fn default() -> Self {
-        let (made, links, arriving) = Default::default();
-        Self { mesh: NavMesh::default(), work: Options::default().work, made, links, arriving }
+        let (made, links, waiting, arriving) = Default::default();
+        Self { mesh: NavMesh::default(), work: Options::default().work, made, links, waiting, arriving }
     }
 }
 
@@ -55,6 +58,8 @@ impl Navigation {
         let due = self.is_new() || tick.is_multiple_of(OFTEN);
         if due {
             faults.extend(self.ground(world, physics).err());
+        } else if !self.waiting.is_empty() {
+            faults.extend(self.some_tiles(physics, OFTEN - tick % OFTEN).err());
         }
         self.connect(world, due, &mut faults);
         if due {
@@ -65,32 +70,63 @@ impl Navigation {
     }
 
     fn ground(&mut self, world: &World, physics: &Physics) -> Result<(), Fault> {
-        let mut now: BTreeMap<String, (Entity, u64)> = physics
+        let mut now: BTreeMap<String, (Entity, Option<[i32; 3]>, u64)> = physics
             .scenery()
             .into_iter()
             .filter(|one| !goes(world, one.entity))
-            .map(|one| (world.label(one.entity), (one.entity, one.hash)))
+            .map(|one| (name_of(world, &one), (one.entity, one.tile, one.hash)))
             .collect();
         for (entity, area) in world.all::<WalkArea>().filter(|(entity, _)| world.has::<Transform>(*entity)) {
-            now.insert(world.label(entity) + AREA, (entity, area_hash(world, entity, area)));
+            now.insert(world.label(entity) + AREA, (entity, None, area_hash(world, entity, area)));
             let known = self.mesh.settings().areas.get(&kind(world, entity, area));
             if let Some(cost) = area.cost.filter(|cost| known != Some(cost)) {
                 self.mesh.set_area_cost(&kind(world, entity, area), cost);
             }
         }
+        let is_new = self.is_new();
+        self.waiting.clear();
         let gone = self.made.keys().filter(|name| !now.contains_key(*name)).map(|name| (name.clone(), None));
         let mut changes: Vec<(String, Option<Piece>)> = gone.collect();
-        for (name, (entity, hash)) in &now {
+        for (name, (entity, tile, hash)) in &now {
             if self.made.get(name) != Some(hash) {
+                if let Some(tile) = tile.filter(|_| !is_new) {
+                    self.waiting.push((name.clone(), *entity, tile));
+                    continue;
+                }
                 let area = world.get::<WalkArea>(*entity).filter(|_| name.ends_with(AREA));
                 let zone = area.map(|area| zone(world, *entity, area));
-                changes.push((name.clone(), zone.or_else(|| ground(physics, *entity))));
+                changes.push((name.clone(), zone.or_else(|| ground(physics, *entity, *tile))));
             }
         }
-        if changes.is_empty() {
-            return Ok(());
+        // One that waits is still as it was, so that the next look finds it again if its turn never comes.
+        for (name, ..) in &self.waiting {
+            match (self.made.get(name), now.get_mut(name)) {
+                (Some(before), Some((.., hash))) => *hash = *before,
+                _ => drop(now.remove(name)),
+            }
         }
-        self.made = now.into_iter().map(|(name, (_, hash))| (name, hash)).collect();
+        if !changes.is_empty() {
+            self.made = now.into_iter().map(|(name, (.., hash))| (name, hash)).collect();
+            self.mesh.put_all(changes)?;
+        }
+        Ok(())
+    }
+
+    /// Take over the next tiles that wait. Each costs something, and a world that is dug in many places at once has many. So
+    /// some come in each tick, and as many as it takes to be through in so many ticks, when the next look is due.
+    fn some_tiles(&mut self, physics: &Physics, ticks: u64) -> Result<(), Fault> {
+        let count = self.waiting.len().div_ceil(ticks as usize).max(AT_ONCE).min(self.waiting.len());
+        let next: Vec<_> = self.waiting.drain(..count).collect();
+        let mut changes = Vec::new();
+        for (name, entity, tile) in next {
+            // As it is now. It can have changed again since the look.
+            let now = physics.tile_scenery(entity, tile);
+            match now {
+                Some(now) => self.made.insert(name.clone(), now.hash),
+                None => self.made.remove(&name),
+            };
+            changes.push((name, now.and_then(|_| ground(physics, entity, Some(tile)))));
+        }
         self.mesh.put_all(changes)
     }
 
@@ -118,6 +154,9 @@ impl Navigation {
         }
     }
 }
+
+/// How many tiles a tick takes at least. Most of the work is the same for one and for some.
+const AT_ONCE: usize = 4;
 
 /// What follows the name of an entity for its area: it can have a collider too.
 const AREA: &str = " (area)";
@@ -151,13 +190,22 @@ fn zone(world: &World, entity: Entity, area: &WalkArea) -> Piece {
     Piece::zone(Aabb::new(world.global(entity).origin - size / 2., size), &kind(world, entity, area))
 }
 
-fn ground(physics: &Physics, entity: Entity) -> Option<Piece> {
+/// The name of a piece. Each tile of an entity is one, so that a change to it costs as much as that tile.
+fn name_of(world: &World, one: &Scenery) -> String {
+    let label = world.label(one.entity);
+    one.tile.map_or_else(|| label.clone(), |[x, y, z]| format!("{label} ({x}, {y}, {z})"))
+}
+
+fn ground(physics: &Physics, entity: Entity, tile: Option<[i32; 3]>) -> Option<Piece> {
     if let Some(Heights { place, size, columns, mut heights }) = physics.heights(entity) {
         // A mesh to walk on is not more exact than this, and whole millimetres are short to save.
         heights.iter_mut().for_each(|height| *height = (*height * 1000.).round() / 1000.);
         return Some(Piece::heights(place, size, columns, heights));
     }
-    let surface = physics.surface(entity)?;
+    let surface = match tile {
+        Some(tile) => physics.tile_surface(entity, tile)?,
+        None => physics.surface(entity)?,
+    };
     let corners: Vec<u32> = surface.triangles.into_iter().flatten().collect();
     let piece = Piece::triangles(&surface.points, &corners);
     Some(if surface.solid { piece.solid() } else { piece })

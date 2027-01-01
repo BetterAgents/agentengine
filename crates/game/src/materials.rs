@@ -234,8 +234,16 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
     for (entity, mesh) in crate::made::described(world, library) {
         let crate::look::Mesh::Model { file, .. } = mesh else { continue };
         let made = crate::made::named(&file, library);
-        for part in made.iter().filter_map(|made| made.shape.as_ref()).flat_map(|shape| &shape.parts) {
-            part.material.iter().for_each(|name| look(entity, "mesh", name));
+        if world.has::<crate::Blocks>(entity) {
+            continue;
+        }
+        for portion in made.iter().flat_map(|made| made.portions()) {
+            portion.mesh.material.iter().for_each(|name| look(entity, "mesh", name));
+        }
+    }
+    for (entity, blocks) in world.all::<crate::Blocks>() {
+        for own in blocks.kinds.values().chain(blocks.sides.values()) {
+            names(own).for_each(|name| look(entity, "blocks", name));
         }
     }
     for (entity, own) in world.all::<TerrainLook>() {
@@ -243,6 +251,7 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
             layer.like.iter().for_each(|name| look(entity, "terrain_look", name));
         }
     }
+    faults.extend(crate::blocks::problems(world, library));
     let all = library.materials();
     let mut told: Vec<Fault> = Vec::new();
     for (entity, own) in world.all::<Material>() {

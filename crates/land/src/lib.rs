@@ -4,6 +4,7 @@ mod bank;
 mod decal;
 pub mod distant;
 mod field;
+pub mod grid;
 mod grounds;
 mod looks;
 mod noise;
@@ -22,6 +23,7 @@ pub use grounds::{
     stand,
 };
 pub use looks::{Grain, Layer, Material, MeshTint, TerrainLook, Theme};
+pub use noise::Noise;
 pub use plants::{Block, FORMS, Form, Palette, Plant, block, form, wrap};
 pub use road::{PathLine, PathPoint, PathStrip, Road};
 pub use scatter::{

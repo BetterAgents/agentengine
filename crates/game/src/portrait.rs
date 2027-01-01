@@ -9,7 +9,7 @@ use crate::sky::{Lit, Weather};
 use crate::stage::{Item, around};
 use crate::view::Eye;
 use agentengine_animation::{Animator, Poses};
-use agentengine_canvas::{Canvas, Draw};
+use agentengine_canvas::Canvas;
 use agentengine_core::{Aabb, Basis, Color, Fault, Quat, Transform3D, Vec3, real};
 use agentengine_reflect::closest;
 use agentengine_world::{Entity, World};
@@ -82,7 +82,7 @@ pub fn layers(image: &str, world: &World, figures: &[Entity]) -> u32 {
 pub fn asked(canvas: &Canvas) -> Vec<(String, [u32; 2])> {
     let mut all: Vec<(String, [u32; 2])> = Vec::new();
     for command in &canvas.commands {
-        let Draw::Image { image, .. } = command else { continue };
+        let Some(image) = command.image() else { continue };
         if is_alive(&image.path) && !all.iter().any(|(name, _)| **name == *image.path) {
             let size = if image.size[0].min(image.size[1]) < 16 { [SIDE; 2] } else { image.size.map(|n| n.min(1024)) };
             all.push((image.path.to_string(), size));

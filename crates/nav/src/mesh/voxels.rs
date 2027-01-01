@@ -324,6 +324,16 @@ impl Places {
                 self.beside[place][side] = best.map_or(NONE, |other| other as u32);
             }
         }
+        // A step of half the height or more can lead up and down from one place. Only the two that are nearest to each other
+        // go together, so that every way there is also one back.
+        for place in 0..self.count() {
+            for side in 0..4 {
+                let other = self.beside[place][side];
+                if other != NONE && self.beside[other as usize][(side + 2) % 4] != place as u32 {
+                    self.beside[place][side] = NONE;
+                }
+            }
+        }
     }
 
     /// Give all places in a box an area.

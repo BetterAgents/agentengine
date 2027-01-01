@@ -1,7 +1,7 @@
 //! What stands still, as triangles: for a mesh to walk on, or whatever else has to know the level.
 use super::Physics;
 use super::dim::*;
-use super::physics::Outfit;
+use super::physics::{Link, Outfit};
 use super::posts::{Post, posts};
 use agentengine_core::Vec3;
 use agentengine_reflect::StateHash;
@@ -12,6 +12,8 @@ use rapier::parry::shape::TypedShape;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scenery {
     pub entity: Entity,
+    /// Which one of its tiles, see [`add_tiles`](Physics::add_tiles).
+    pub tile: Option<[i32; 3]>,
     /// Another number when its shape or its place is another one.
     pub hash: u64,
 }
@@ -36,21 +38,31 @@ impl Physics {
     /// [`Body`]: super::Body
     pub fn scenery(&self) -> Vec<Scenery> {
         let links = self.state.links.iter().flatten();
-        let still = links.filter_map(|link| {
-            let outfit = link.collider.as_ref()?;
-            let solid = self.state.colliders.get(outfit.handle?)?;
-            let body = solid.parent().and_then(|body| self.state.bodies.get(body));
-            if solid.is_sensor() || body.is_some_and(|body| !rests(body)) || self.walks(outfit) {
-                return None;
-            }
-            let mut hash = StateHash::new();
-            hash.word(outfit.shape);
-            let pose = solid.position();
-            let place = pose.translation.to_array().into_iter().chain(pose.rotation.to_array());
-            place.chain(outfit.scale.to_array()).for_each(|number| hash.float32(number));
-            Some(Scenery { entity: Entity::from_bits(link.entity), hash: hash.finish() })
+        let parts = links.flat_map(|link| {
+            let own = link.collider.iter().filter_map(|outfit| Some((None, outfit.shape, outfit.handle?)));
+            let tiles = self.state.tiles.of(link.entity).into_iter().flatten();
+            own.chain(tiles.map(|(id, laid)| (Some(*id), laid.shape, laid.handle))).map(move |part| (link, part))
         });
-        still.collect()
+        parts.filter_map(|(link, (tile, shape, handle))| self.still(link, tile, shape, handle)).collect()
+    }
+    /// The same for one tile of an entity. `None` if it is gone.
+    pub fn tile_scenery(&self, entity: Entity, tile: [i32; 3]) -> Option<Scenery> {
+        let laid = self.state.tiles.of(entity.to_bits())?.get(&tile)?;
+        self.still(self.link(entity)?, Some(tile), laid.shape, laid.handle)
+    }
+    fn still(&self, link: &Link, tile: Option<[i32; 3]>, shape: u64, handle: ColliderHandle) -> Option<Scenery> {
+        let outfit = link.collider.as_ref()?;
+        let solid = self.state.colliders.get(handle)?;
+        let body = solid.parent().and_then(|body| self.state.bodies.get(body));
+        if solid.is_sensor() || body.is_some_and(|body| !rests(body)) || self.walks(outfit) {
+            return None;
+        }
+        let mut hash = StateHash::new();
+        hash.word(shape);
+        let pose = solid.position();
+        let place = pose.translation.to_array().into_iter().chain(pose.rotation.to_array());
+        place.chain(outfit.scale.to_array()).for_each(|number| hash.float32(number));
+        Some(Scenery { entity: Entity::from_bits(link.entity), tile, hash: hash.finish() })
     }
 
     /// The bodies that move with not more than `fastest`, and all characters, also those that stand. It is what
@@ -88,18 +100,26 @@ impl Physics {
         outfit.carrier.and_then(|carrier| self.link(Entity::from_bits(carrier))).is_some_and(|link| link.walks)
     }
 
-    /// The surface of the collider of an entity, in the world.
+    /// The surface of the collider of an entity, in the world, with all of its tiles.
     pub fn surface(&self, entity: Entity) -> Option<Surface> {
-        let solid = self.state.colliders.get(self.link(entity)?.collider.as_ref()?.handle?)?;
+        self.surface_of(self.handles(entity))
+    }
+    /// The same for one of its tiles.
+    pub fn tile_surface(&self, entity: Entity, tile: [i32; 3]) -> Option<Surface> {
+        self.surface_of(self.state.tiles.of(entity.to_bits())?.get(&tile).map(|laid| laid.handle))
+    }
+    fn surface_of(&self, handles: impl IntoIterator<Item = ColliderHandle>) -> Option<Surface> {
         let mut surface = Surface { solid: true, ..Surface::default() };
-        surface.add(solid.shape(), solid.position());
+        let mut solids = handles.into_iter().filter_map(|handle| self.state.colliders.get(handle)).peekable();
+        solids.peek()?;
+        solids.for_each(|solid| surface.add(solid.shape(), solid.position()));
         Some(surface)
     }
 
     /// How fast the collider of an entity moves at a place in the world, in metres per second: a lift, a wheel, a
     /// crate. Zero for what stands still, and for what only trembles.
     pub fn velocity_at(&self, entity: Entity, at: Vec3) -> Vec3 {
-        let solid = self.link(entity).and_then(|link| self.state.colliders.get(link.collider.as_ref()?.handle?));
+        let solid = self.handles(entity).next().and_then(|handle| self.state.colliders.get(handle));
         let body = solid.and_then(|solid| self.state.bodies.get(solid.parent()?));
         let velocity = body.map_or(Vector::ZERO, |body| body.velocity_at_point(inward(at)));
         if velocity.length() < 0.01 { Vec3::ZERO } else { outward(velocity) }

@@ -22,10 +22,10 @@ pub(super) struct Thing {
 impl Thing {
     pub fn all(scene: &Traced, masks: u64) -> Vec<Self> {
         let shapes: std::collections::HashMap<_, _> =
-            scene.shapes.iter().map(|s| (s.mesh.key(), (s.colors.len(), mesh_bounds(&s.mesh)))).collect();
+            scene.shapes.iter().map(|s| (s.mesh.key(), (s.tones.len(), mesh_bounds(&s.mesh)))).collect();
         let thing = |p: &super::super::Placement| {
-            let (surfaces, bounds) = shapes[&p.mesh];
-            let rows = &scene.rows[p.row as usize..][..surfaces];
+            let (tones, bounds) = shapes[&p.mesh];
+            let rows = &scene.rows[p.row as usize..][..tones];
             let looks: Vec<_> = rows.iter().map(|row: &Row| row.look(masks)).collect();
             Self {
                 mesh: p.mesh,

@@ -24,15 +24,26 @@ pub(super) struct Shape {
     // Keep the allocation whose address names this BLAS.
     pub mesh: Mesh,
     pub faces: Vec<Face>,
-    pub colors: Vec<[f32; 4]>,
+    pub tones: Vec<Tone>,
 }
+
+/// What a face of a mesh is painted with: the material of a surface, and the color of its corners on top.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Tone {
+    pub surface: usize,
+    pub color: [f32; 4],
+}
+
+/// A ray knows one color for each face. Faces of one color keep it, such as those of blocks in one draw, as long as a
+/// surface has not more of them. Otherwise all have the mean.
+const TONES: usize = 64;
 
 #[derive(Default)]
 struct Data {
     positions: Vec<[f32; 3]>,
     indices: Vec<u32>,
     faces: Vec<Face>,
-    colors: Vec<[f32; 4]>,
+    tones: Vec<Tone>,
 }
 
 fn normal(v: Vec3) -> u32 {
@@ -44,8 +55,28 @@ fn too_large() -> Fault {
         .fix("Split the mesh into smaller meshes or leave out rays")
 }
 
+/// The colors of a surface if each of its faces has one alone and there are few. `None` otherwise.
+fn flat(colors: &[[u8; 4]], corners: impl Iterator<Item = usize>) -> Option<Vec<[u8; 4]>> {
+    let mut all: Vec<[u8; 4]> = Vec::new();
+    let mut last = [0; 4];
+    for (i, corner) in corners.enumerate() {
+        let own = *colors.get(corner)?;
+        if i % 3 > 0 && own != last {
+            return None;
+        }
+        if i == 0 || own != last && !all.contains(&own) {
+            if all.len() == TONES {
+                return None;
+            }
+            all.push(own);
+        }
+        last = own;
+    }
+    (!all.is_empty()).then_some(all)
+}
+
 impl Data {
-    fn add(&mut self, surface: &Surface) -> Result<()> {
+    fn add(&mut self, nth: usize, surface: &Surface) -> Result<()> {
         let base = u32::try_from(self.positions.len()).map_err(|_| too_large())?;
         let count = u32::try_from(surface.positions.len()).map_err(|_| too_large())?;
         base.checked_add(count).ok_or_else(too_large)?;
@@ -58,8 +89,11 @@ impl Data {
         }
         let colors: Vec<_> = surface.colors.iter().map(|&v| packing::color(v)).collect();
         let normals: Vec<_> = surface.normals.iter().copied().map(normal).collect();
+        let row = self.tones.len() as u32;
+        let flat = flat(&colors, self.indices[first..].iter().map(|i| (i - base) as usize));
         for triangle in self.indices[first..].as_chunks::<3>().0 {
             let corners = triangle.map(|i| (i - base) as usize);
+            let own = flat.as_ref().and_then(|all| all.iter().position(|one| *one == colors[corners[0]]));
             let [a, b, c] = corners.map(|i| surface.positions[i]);
             // The renderer takes the clockwise side as the front.
             let plane = normal((c - a).cross(b - a).normalized());
@@ -67,20 +101,23 @@ impl Data {
             let [r, g, b] = corners.map(|i| colors.get(i).map_or(255, |c| c[3]));
             self.faces.push(Face {
                 uv: corners.map(|i| surface.uv.get(i).map_or([0.; 2], |uv| uv.to_array())),
-                surface: self.colors.len() as u32,
+                surface: row + own.unwrap_or(0) as u32,
                 alpha: u32::from_le_bytes([r, g, b, u8::from(wood)]),
                 normals: corners.map(|i| normals.get(i).copied().unwrap_or(plane)),
                 plane,
             });
         }
-        self.colors.push(if colors.is_empty() {
-            [1.; 4]
-        } else {
+        let mean = |colors: &[[u8; 4]]| {
             std::array::from_fn(|i| {
                 let sum: u64 = colors.iter().map(|color| u64::from(color[i])).sum();
                 sum as f32 / (255. * colors.len() as f32)
             })
-        });
+        };
+        match flat {
+            _ if colors.is_empty() => self.tones.push(Tone { surface: nth, color: [1.; 4] }),
+            None => self.tones.push(Tone { surface: nth, color: mean(&colors) }),
+            Some(all) => self.tones.extend(all.iter().map(|one| Tone { surface: nth, color: mean(&[*one]) })),
+        }
         Ok(())
     }
 
@@ -89,11 +126,11 @@ impl Data {
         #[cfg(feature = "models")]
         if mesh.is_paged() {
             // The original faces of every piece, independent of the raster LOD.
-            data.add(&crate::models::page_surface(mesh)?)?;
+            data.add(0, &crate::models::page_surface(mesh)?)?;
             return Ok(data);
         }
-        for surface in mesh.surfaces() {
-            data.add(surface)?;
+        for (nth, surface) in mesh.surfaces().iter().enumerate() {
+            data.add(nth, surface)?;
         }
         Ok(data)
     }
@@ -187,7 +224,7 @@ impl Geometry {
         gpu.check()?;
         let build = Build::Recorded(graph.recording(), graph.submission(), positions.clone());
         inputs.push(Input { size, positions, indices, blas: blas.clone() });
-        let shape = Arc::new(Shape { mesh: mesh.clone(), faces: data.faces, colors: data.colors });
+        let shape = Arc::new(Shape { mesh: mesh.clone(), faces: data.faces, tones: data.tones });
         Ok(Self { shape, blas, build })
     }
 
@@ -235,9 +272,9 @@ fn indexed_and_plain_surfaces_keep_local_uvs_and_share_one_blas_order() -> Resul
         ..Default::default()
     };
     let mut data = Data::default();
-    data.add(&surface)?;
+    data.add(0, &surface)?;
     surface.indices = vec![2, 0, 1];
-    data.add(&surface)?;
+    data.add(1, &surface)?;
     assert_eq!(data.indices, [0, 1, 2, 5, 3, 4]);
     assert_eq!(data.faces[1].surface, 1);
     assert_eq!(data.faces[1].uv[0], [1., 0.]);
@@ -245,5 +282,28 @@ fn indexed_and_plain_surfaces_keep_local_uvs_and_share_one_blas_order() -> Resul
     assert_eq!(data.faces[0].plane, normal(Vec3::BACK));
     assert_eq!(size_of::<Face>(), 48);
     assert_eq!(size_of::<super::Row>(), 80);
+    Ok(())
+}
+
+/// Blocks of several colors are one draw, and a mirror still shows each in its own.
+#[test]
+fn faces_of_one_color_keep_it_and_others_share_the_mean() -> Result<()> {
+    use agentengine_core::Color;
+    let (red, blue) = (Color::rgb(1., 0., 0.), Color::rgb(0., 0., 1.));
+    let surface = |colors: Vec<Color>| Surface {
+        positions: (0..colors.len()).map(|i| Vec3::new(i as f32, (i % 2) as f32, 0.)).collect(),
+        colors,
+        ..Default::default()
+    };
+    let mut data = Data::default();
+    data.add(0, &surface(vec![]))?;
+    data.add(1, &surface([[red; 3], [blue; 3], [red; 3]].concat()))?;
+    data.add(2, &surface([[red; 3], [red, red, blue]].concat()))?;
+    let many: Vec<_> = (0..=TONES).flat_map(|i| [Color::rgb(i as f64 / 255., 0., 0.); 3]).collect();
+    data.add(3, &surface(many))?;
+    assert_eq!(data.faces.iter().map(|face| face.surface).take(6).collect::<Vec<_>>(), [1, 2, 1, 3, 3, 4]);
+    assert_eq!(data.tones.iter().map(|tone| tone.surface).collect::<Vec<_>>(), [0, 1, 1, 2, 3]);
+    assert_eq!((data.tones[1].color, data.tones[2].color), ([1., 0., 0., 1.], [0., 0., 1., 1.]));
+    assert!(data.tones[3].color[0] > 0.8 && data.tones[3].color[2] > 0.1);
     Ok(())
 }

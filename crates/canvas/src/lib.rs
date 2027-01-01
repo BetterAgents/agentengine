@@ -181,6 +181,17 @@ pub enum Draw {
     Clip(Option<Rect2>),
 }
 
+impl Draw {
+    /// The file that it shows.
+    pub fn image(&self) -> Option<&Image> {
+        match self {
+            Self::Image { image, .. } => Some(image),
+            Self::Polygon { image, .. } | Self::Mesh { image, .. } => image.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Canvas {
     pub commands: Vec<Draw>,

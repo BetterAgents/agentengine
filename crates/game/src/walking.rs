@@ -21,7 +21,8 @@ pub(crate) use {
     space::{feet, lead},
 };
 
-/// How many ticks pass until a change of the scenery is seen. Not each: to compare a large level takes a while.
+/// How many ticks pass until a change of the scenery is seen. Not each: to compare a large level takes a while. Tiles of ground
+/// that have changed then follow until the next look, so a way is at most twice as late.
 const OFTEN: u64 = 15;
 
 /// A way for walkers that is not on the ground, from its entity to another place: a ladder, a jump, a door, a

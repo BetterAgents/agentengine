@@ -53,6 +53,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Moving pictures | Sprite Renderer, Sprite Library | `AnimatedSprite2D`, `SpriteFrames` | `sprite` and `sprite_animation`, with a file beside the picture | `sprite-animation` |
 | A level of tiles | `Tilemap`, Rule Tile | `TileMapLayer`, terrain | `tilemap` with rows of letters | `level-from-text` |
 | Dig into the tiles | `SetTile` | `set_cell` | `tilemap.set(0, [x, y], tile)` | `break-blocks` |
+| Ground of blocks, voxels | Chunks of a `Mesh` by hand | `GridMap`, a plugin | `blocks`, `Block::hit(..)`, `block.dig(..)`, `Blocks::blast(..)` | `dig-and-build` |
 | Depth in the background | Several cameras, or a script | `Parallax2D`, `ParallaxBackground` | `parallax.factor = [0.3, 0.3]` | `parallax` |
 | Lamps in two dimensions | `Light2D`, URP | `PointLight2D`, `CanvasModulate` | `light2` and `ambient2` | `dark-cave` |
 | Light and sky | Directional Light, Skybox | `DirectionalLight3D`, `WorldEnvironment` | `sky = { mood, sun, fog }`, or the pieces `light/..` | `day-and-night` |

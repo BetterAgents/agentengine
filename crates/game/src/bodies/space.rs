@@ -95,16 +95,16 @@ pub fn give_models(
         library.hand(name, physics.model_hash(name));
     }
     if !world.mesh_types().is_empty() {
-        let is_old = |name: &str| crate::made::is_made(name) && !made.contains(name);
-        physics.keep_models(|name| !is_old(name));
-        library.take_back(is_old);
+        crate::made::take_back(&made, physics, library);
     }
 }
 
 /// Of a file, or of one part of it: `rocks.glb#large`. A part lies where the entity is, as when it is drawn.
 pub fn triangles(name: &str, library: &Library) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
     if crate::made::is_made(name) {
-        return crate::made::named(name, library)?.shape.as_ref().map(crate::made::triangles);
+        return crate::made::named(name, library)
+            .filter(|made| made.shape.is_some())
+            .map(|made| crate::made::triangles(&made));
     }
     let (file, part) = name.split_once('#').unwrap_or((name, ""));
     let model = library.model(file)?;

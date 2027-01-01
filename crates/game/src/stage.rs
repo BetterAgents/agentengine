@@ -100,7 +100,7 @@ enum Form {
     /// A range in the cooked page directory, once for each model node.
     Pages(String, usize, usize),
     /// A part of a mesh that a component describes, and how often a texture repeats along a metre.
-    Made(String, u32, u32),
+    Made(Arc<str>, u32, u32),
     /// In place of a missing model.
     Missing,
 }
@@ -280,6 +280,8 @@ struct Seen {
     weather: Option<Box<crate::materials::Treatment>>,
     weathering: bool,
     parts: Arc<[Part]>,
+    /// The chunks of blocks that the parts are of.
+    chunks: Option<Box<made::Chunks>>,
     /// Kept while it stays where it is: to turn eight corners of all things in each picture takes long.
     item: Item,
     unseen: bool,
@@ -398,6 +400,8 @@ pub struct Stage {
     pub items: Vec<Item>,
     meshes: HashMap<Form, render::Mesh>,
     weather: crate::materials::Weather,
+    /// A mesh that a component describes has been drawn. Few games have one.
+    is_described: bool,
     skins: HashMap<Skin, render::Material>,
     models: HashMap<(String, String), Arc<Vec<Piece>>>,
     paged: pages::Models,
@@ -442,6 +446,9 @@ pub struct Stage {
     pub unseen: Option<[Entity; 2]>,
     /// The same for one that is near, but not that near, and how much of it is left.
     pub thin: Option<([Entity; 2], f32)>,
+    /// What the entity that is arranged now had before, if nothing but its blocks is another, and what it has now.
+    before: Option<(Box<made::Chunks>, Arc<[Part]>)>,
+    chunks: Option<Box<made::Chunks>>,
     /// Whether the entity that is arranged now is not drawn.
     is_unseen: bool,
     /// Whether somebody has a layer of its own.
@@ -468,6 +475,7 @@ impl Default for Stage {
             items: Vec::new(),
             meshes: HashMap::new(),
             weather: crate::materials::Weather::default(),
+            is_described: false,
             skins: HashMap::new(),
             models: HashMap::new(),
             paged: pages::Models::default(),
@@ -500,6 +508,8 @@ impl Default for Stage {
             mirrored: Vec::new(),
             unseen: None,
             thin: None,
+            before: None,
+            chunks: None,
             is_unseen: false,
             is_apart: false,
             alone: Vec::new(),
@@ -638,7 +648,7 @@ impl Stage {
                 && !marked::<agentengine_nav::Walker>(world, entity)
                 && !marked::<agentengine_animation::Attached>(world, entity)
                 && !world.has::<crate::Water>(entity);
-            let known = self.seen[index].as_mut().is_some_and(|seen| {
+            let dressed = self.seen[index].as_mut().is_some_and(|seen| {
                 seen.entity == entity
                     && seen.cell == self.cell
                     && seen.stationary == stationary
@@ -649,12 +659,12 @@ impl Stage {
                     && seen.lamp_mask == self.lamp_mask
                     && (seen.unseen, seen.fades, seen.apart) == (self.is_unseen, self.is_fading, self.apart)
                     && (!compare
-                        || seen.mesh == *mesh
-                            && seen.material.as_ref() == world.get::<Material>(entity)
+                        || seen.material.as_ref() == world.get::<Material>(entity)
                             && seen.look.as_ref() == world.get::<Look>(entity)
                             && seen.sway.as_ref() == world.get::<Sway>(entity)
                             && seen.bank.as_deref() == bank())
             });
+            let known = dressed && (!compare || self.seen[index].as_ref().is_some_and(|seen| seen.mesh == *mesh));
             if !place.is_finite() {
                 let fault = Fault::new(format!("the transform of `{}` is not finite", world.label(entity)));
                 self.faults.push(fault.fix("look for a division by zero in `step`"));
@@ -671,9 +681,12 @@ impl Stage {
                 self.fixtures = None;
                 let (material, look) = (world.get::<Material>(entity), world.get::<Look>(entity));
                 let sway = world.get::<Sway>(entity).copied();
-                if let Some(old) = self.seen[index].take() {
-                    self.release(&old.parts);
-                }
+                let mut old = self.seen[index].take();
+                let chunks = old.as_mut().filter(|_| dressed).and_then(|old| old.chunks.take());
+                self.before = chunks.zip(old.as_ref().map(|old| old.parts.clone()));
+                // Others may take its groups, but not before it has taken those that it keeps.
+                let late = old.take_if(|_| self.before.is_some());
+                old.iter().for_each(|old| self.release(&old.parts));
                 let bank = bank().cloned().map(Box::new);
                 self.weather.current = climate.on(entity, place.origin, material, sway.as_ref(), library);
                 self.waters.wet = contact.is_some() && bank.is_none() && !crate::water::dry(material, library);
@@ -686,6 +699,7 @@ impl Stage {
                     library,
                 );
                 parts.iter().for_each(|part| self.groups[part.group].users += 1);
+                late.iter().for_each(|old| self.release(&old.parts));
                 let (mesh, material, look) = (mesh.clone(), material.cloned(), look.cloned());
                 let (unseen, fades, apart) = (self.is_unseen, self.is_fading, self.apart);
                 let item = Item::new(entity, place, bounds, matches!(mesh, Mesh::Plane { .. }));
@@ -702,6 +716,7 @@ impl Stage {
                     weather: self.weather.current.map(Box::new),
                     weathering: climate.automatic,
                     parts,
+                    chunks: self.chunks.take(),
                     item,
                     unseen,
                     fades,

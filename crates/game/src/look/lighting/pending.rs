@@ -50,12 +50,17 @@ pub(crate) fn check(world: &World, sky: &Sky, materials: Option<&Library>, fault
         }
     }
     if let Some(known) = materials.map(Library::materials) {
-        for (entity, own) in world.all::<Material>().filter(|(_, own)| known.polishes(own)) {
+        let own = world.all::<Material>().map(|(entity, own)| (entity, "material.polish", own));
+        let blocks = world.all::<crate::Blocks>().flat_map(|(entity, blocks)| {
+            let all = blocks.kinds.values().chain(blocks.sides.values());
+            all.map(move |own| (entity, "blocks.kinds.*.polish", own))
+        });
+        for (entity, part, own) in own.chain(blocks).filter(|(.., own)| known.polishes(own)) {
             let look = known.whole(own);
             if look.polish && look.finish != Finish::Lit {
                 let finish = format!("{:?}", look.finish).to_lowercase();
                 faults.push(
-                    Fault::new(format!("`{}` has `material.polish` on `finish = \"{finish}\"`", world.label(entity)))
+                    Fault::new(format!("`{}` has `{part}` on `finish = \"{finish}\"`", world.label(entity)))
                         .fix("Set `finish = \"lit\"` or leave out `polish`, which only solid, lit surfaces can have"),
                 );
             }

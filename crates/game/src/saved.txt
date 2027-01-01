@@ -5,6 +5,7 @@ Attached: bone position rotation
 Bank: level damp shore center size vertex_paint
 Blade: through root_shade shine stiffness
 Blend: rest speed past all through
+Blocks: size kinds sides cells
 BlocksLight: size color
 Blow: way at
 Body2: kind velocity spin mass density gravity_scale damping spin_damping lock continuous can_sleep
@@ -29,6 +30,7 @@ Extra: tick count before
 Face: mood strength look blinks says
 Fades: to above
 Feet: reach hips left right
+Filled: at size kind
 Flash: color ticks passed
 Footprint: radius tolerance
 Freeze: ticks
