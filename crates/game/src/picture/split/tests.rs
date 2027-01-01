@@ -126,6 +126,7 @@ impl Game for Yard {
     fn draw(&self, frame: &mut Frame) {
         let color = COLORS[frame.player.saturating_sub(1).min(3)];
         frame.canvas.draw_rect(Rect2::new(Vec2::ZERO, Vec2::new(frame.size.x * 0.2, 30.)), color, true, -1., false);
+        frame.paint("sign", [64, 64], |page| page.rect(Rect2::new(Vec2::ZERO, page.size), color));
     }
 }
 
@@ -133,8 +134,10 @@ fn yard(players: u8) -> Host<Yard> {
     place("yard", players)
 }
 fn place(scene: &str, players: u8) -> Host<Yard> {
-    let folder = tempfile::tempdir().unwrap();
-    let mut host = Host::new(Session::<Yard>::new(1, Some(scene), folder.path().into()).unwrap());
+    inside(tempfile::tempdir().unwrap().path(), scene, players)
+}
+fn inside(folder: &std::path::Path, scene: &str, players: u8) -> Host<Yard> {
+    let mut host = Host::new(Session::<Yard>::new(1, Some(scene), folder.into()).unwrap());
     (2..=players).for_each(|who| host.session.send(Do::Join(who)));
     (0..30).for_each(|_| host.step());
     host
@@ -297,6 +300,51 @@ fn who_is_hidden_from_one_eye_is_seen_by_the_other() -> Result<()> {
     let before = count(&mut host);
     shown(&mut host, &Shot::new(SIZE), 5)?;
     assert_eq!(count(&mut host), before);
+    Ok(())
+}
+
+/// A sign in the middle that the game paints for whoever looks, lines over the whole picture and a shutter.
+fn decorate(host: &mut Host<Yard>) {
+    let world = &mut host.session.state.game.world;
+    let sky = world.find("sky").unwrap();
+    world.get_mut::<Sky>(sky).unwrap().motion_blur = Some(0.5);
+    let functions = crate::PostProcess { shader: Some("lines".into()), ..Default::default() };
+    world.with(sky, functions);
+    let sign = world.spawn("sign");
+    let painted = Material { texture: Some("paint:sign".into()), ..Material::glowing(Color::WHITE, 1.) };
+    world.with(sign, Mesh::cuboid(3., 3., 3.)).with(sign, painted);
+    world.with(sign, Transform::at(Vec3::new(0., 1.5, -12.)));
+}
+
+#[test]
+fn whoever_comes_in_while_it_runs_has_all_that_a_picture_has_and_compiles_nothing() -> Result<()> {
+    let folder = tempfile::tempdir()?;
+    std::fs::create_dir_all(folder.path().join("shaders"))?;
+    let lines = "fn screen(at: Pixel) -> vec3f {\n    let edge = step(0.9, fract(at.uv.y * 8.0));\n    \
+                 return mix(at.color, vec3f(1.0, 0.0, 1.0), edge);\n}\n";
+    std::fs::write(folder.path().join("shaders/lines.wgsl"), lines)?;
+    for window in [false, true] {
+        let mut host = inside(folder.path(), "yard", 1);
+        decorate(&mut host);
+        let draw = |host: &mut Host<Yard>, shot: &Shot| -> Result<Vec<u8>> {
+            if window { shown(host, shot, 2) } else { Ok(host.take(shot)?.rgba) }
+        };
+        draw(&mut host, &Shot::new(SIZE))?;
+        let made = host.painter()?.gpu.pipelines_made();
+        (2..=4).for_each(|who| host.session.send(Do::Join(who)));
+        host.session.send(Do::Look(Gaze { yaw: 30., player: 2, ..Default::default() }));
+        (0..8).for_each(|_| host.step());
+        let all = draw(&mut host, &Shot::new(SIZE))?;
+        assert_eq!(host.painter()?.gpu.pipelines_made(), made, "window: {window}");
+        let all = Pixels { width: SIZE[0], height: SIZE[1], rgba: all };
+        keep(&format!("split_dressed_{window}.png"), &all);
+        if !window {
+            for (who, area) in (1..).zip(areas(SIZE, 4)) {
+                let alone = host.take(&Shot { player: Some(who), ..Shot::new(area.size) })?;
+                assert!(alone.rgba == cut(&all, area), "view {who}");
+            }
+        }
+    }
     Ok(())
 }
 
