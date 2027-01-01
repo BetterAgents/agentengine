@@ -1,0 +1,46 @@
+# A field, a ridge of rock with a gate in it, and the dead behind that. demo.rs puts the soldiers there.
+[entities.sky]
+prefab = "light-day"
+sky = { sun = [42, 215], fog = 300 }
+[entities.ground]
+terrain = { size = [150, 150], height = 7, width = 50, flat = 44, seed = 5 }
+terrain_look = { theme = "meadow" }
+solid = {}
+
+# Whom the camera looks at, and who gives the orders.
+[entities.commander]
+at = [-14, 0, 2]
+on_ground = {}
+commander = { player = true }
+[entities.camera]
+prefab = "camera-top"
+numbers = { on = false }
+[entities.camera.rig]
+target = "commander"
+distance = 30
+pitch = -52
+mouse = 0
+fades = 0
+ahead = 0
+dead_zone = [0, 0]
+damping = 0.12
+limits = { from = [-36, -5, -30], to = [36, 10, 30] }      # The view stays in there.
+
+# The ridge. Its gate is 5 metres wide.
+[entities.ridge]
+prefab = "nature/crag-tall"
+at = [[4, 0, -27], [3, 0, -21], [4, 0, -15], [3.4, 0, -9], [3.4, 0, 8], [4, 0, 14], [3, 0, 20], [4, 0, 26]]
+on_ground = {}
+[entities.boulder]
+prefab = "nature/boulder-big"
+at = [[3.5, 0, -4.6], [3.5, 0, 4.2], [-20, 0, -12], [20, 0, 15]]
+on_ground = {}
+[entities.tent]
+prefab = "nature/tent"
+at = [[-30, 0, -7], [-32, 0, 1], [-30, 0, 9]]
+transform.rotation = [0, 90, 0]
+on_ground = {}
+[entities.tree]
+prefab = "nature/oak"
+at = [[-24, 0, -19], [-12, 0, 21], [22, 0, -18], [30, 0, 6]]
+on_ground = {}
