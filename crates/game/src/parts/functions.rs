@@ -369,7 +369,7 @@ fn surface(at: Point) -> Look {
         assert!(red(&half) > red(&none) + 1000 && red(&all) > red(&half) + 1000, "{is_figure}");
         assert!(seen(0., 0.5) != seen(0.5, 0.5));
         let before = made(&mut host);
-        host.session.state.game.world.insert(one, Hidden::default());
+        host.session.state.game.world.insert(one, Hidden);
         assert!(view(&mut host).rgba == none, "nothing is left of it, no shadow either");
         host.session.state.game.world.remove::<Hidden>(one);
         view(&mut host);
