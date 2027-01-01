@@ -84,5 +84,8 @@ assert!(world.has::<Frozen>(player));
   It gives `(Option<&A>, Option<&B>)`. Up to eight types fit in the tuple.
 - `version::<T>()` changes with every access that could change a component of this type. Another world never has the same
   one, but for a copy until somebody changes the type in it. It is only good to compare, and no part of the state.
+- `changes::<T>(&mut seen)` names the places where it may have changed since the same reader asked last, and
+  `family_changes` those of entities that came, went or were attached. After a load or a rollback it is `None`: look at
+  everything. So the state must never depend on an answer, only what is kept beside it.
 
 `cargo test -p agentengine-world`

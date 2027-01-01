@@ -1,9 +1,9 @@
 //! The components of one type.
+use crate::changes::Stamps;
 use crate::{AnyComponent, Component};
 use agentengine_reflect::{Reader, Reflect, StateHash, Value};
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// One page per word of the query mask. A clone can keep it until either copy writes.
 type Pages<T> = Vec<Option<Arc<Vec<Option<T>>>>>;
@@ -13,14 +13,12 @@ pub(crate) struct Column<T> {
     items: Vec<Option<T>>,
     pages: Option<Pages<T>>,
     bits: Vec<u64>,
-    version: u64,
-    /// Another one has the same version, or it is empty. So the first change takes numbers that nobody else has.
-    shared: bool,
+    stamps: Stamps,
 }
 
 impl<T> Column<T> {
     pub fn new(sparse: bool) -> Self {
-        Self { items: Vec::new(), pages: sparse.then(Vec::new), bits: Vec::new(), version: 0, shared: true }
+        Self { items: Vec::new(), pages: sparse.then(Vec::new), bits: Vec::new(), stamps: Stamps::default() }
     }
 }
 impl<T: Clone> Clone for Column<T> {
@@ -29,33 +27,19 @@ impl<T: Clone> Clone for Column<T> {
             items: self.items.clone(),
             pages: self.pages.clone(),
             bits: self.bits.clone(),
-            version: self.version,
-            shared: true,
+            stamps: self.stamps.clone(),
         }
     }
-}
-
-/// Where the versions of a column begin that goes its own way. They are only compared, so their order does not matter. The
-/// multiples of this number lie so far apart that no column counts into those of another.
-fn begin() -> u64 {
-    static COLUMNS: AtomicU64 = AtomicU64::new(1);
-    COLUMNS.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 impl<T: Component> Column<T> {
-    fn change(&mut self) {
-        if std::mem::take(&mut self.shared) {
-            self.version = begin();
-        }
-        self.version = self.version.wrapping_add(1);
-    }
     pub fn insert(&mut self, index: u32, item: T) -> Option<T> {
         let place = index as usize;
         if place / 64 >= self.bits.len() {
             self.bits.resize(place / 64 + 1, 0);
         }
         self.bits[place / 64] |= 1 << (place % 64);
-        self.change();
+        self.stamps.mark(place);
         if let Some(pages) = &mut self.pages {
             if place / 64 >= pages.len() {
                 pages.resize_with(place / 64 + 1, || None);
@@ -84,7 +68,7 @@ impl<T: Component> Column<T> {
             self.items.get_mut(place)?.take()?
         };
         self.bits[place / 64] &= !(1 << (place % 64));
-        self.change();
+        self.stamps.mark(place);
         Some(item)
     }
     pub fn get(&self, index: u32) -> Option<&T> {
@@ -95,8 +79,8 @@ impl<T: Component> Column<T> {
         self.pages.as_ref()?.get(place / 64)?.as_ref()?[place % 64].as_ref()
     }
     pub fn get_mut(&mut self, index: u32) -> Option<&mut T> {
-        self.change();
         let place = index as usize;
+        self.stamps.mark(place);
         if let Some(item) = self.items.get_mut(place) {
             return item.as_mut();
         }
@@ -121,8 +105,8 @@ impl<T: Component> Column<T> {
     pub fn word(&self, word: usize) -> u64 {
         self.bits.get(word).copied().unwrap_or(0)
     }
-    pub fn version(&self) -> u64 {
-        self.version
+    pub fn stamps(&self) -> &Stamps {
+        &self.stamps
     }
 }
 
@@ -164,6 +148,7 @@ impl<T: Component> AnyColumn for Column<T> {
         Box::new(self.clone())
     }
     fn copy_state(&self, reader: &mut Reader) -> Option<Box<dyn AnyColumn>> {
+        // A field that is no part of the state begins anew, so this is another column.
         let mut copy = |item: &Option<T>| item.copy_state(reader);
         let items = self.items.iter().map(&mut copy).collect::<Option<_>>()?;
         let pages = match &self.pages {
@@ -179,7 +164,7 @@ impl<T: Component> AnyColumn for Column<T> {
                 Some(result)
             }
         };
-        Some(Box::new(Self { items, pages, bits: self.bits.clone(), version: self.version, shared: true }))
+        Some(Box::new(Self { items, pages, bits: self.bits.clone(), stamps: Stamps::other() }))
     }
     fn is_empty(&self) -> bool {
         self.bits.iter().all(|bits| *bits == 0)

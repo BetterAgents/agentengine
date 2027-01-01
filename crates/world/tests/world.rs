@@ -466,6 +466,160 @@ fn two_worlds_with_the_same_version_have_the_same_components() {
     assert!(version(&world) != before && version(&copy) != before && version(&world) != version(&copy));
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Reflect, Component)]
+struct Steer {
+    #[reflect(wish)]
+    way: i32,
+    #[reflect(transient)]
+    passed: i32,
+}
+
+/// The indices of an answer.
+fn places(words: impl Iterator<Item = (usize, u64)>) -> Vec<usize> {
+    words.flat_map(|(word, bits)| (0..64).filter(move |i| bits >> i & 1 > 0).map(move |i| word * 64 + i)).collect()
+}
+
+/// Who remembers a world and asks what has changed since.
+#[derive(Default)]
+struct Watcher {
+    family: Seen,
+    health: Seen,
+    steer: Seen,
+    known: Vec<Place>,
+}
+type Place = ((Option<Entity>, Option<Entity>, Vec<Entity>), Option<Health>, Option<Steer>);
+
+impl Watcher {
+    /// How many answers it got. One may have more than what is different, but nothing may be missing in it.
+    fn look(&mut self, world: &World, note: &str) -> usize {
+        let mut now = vec![Place::default(); 400];
+        for one in world.entities() {
+            let family = (Some(one), world.parent(one), world.children(one).to_vec());
+            now[one.index()] = (family, world.get(one).cloned(), world.get(one).cloned());
+        }
+        self.known.resize(400, Place::default());
+        let other = |is: &dyn Fn(&Place, &Place) -> bool| -> Vec<usize> {
+            (0..400).filter(|i| !is(&self.known[*i], &now[*i])).collect()
+        };
+        let wanted = [other(&|a, b| a.0 == b.0), other(&|a, b| a.1 == b.1), other(&|a, b| a.2 == b.2)];
+        let told = [
+            world.family_changes(&mut self.family).map(places),
+            world.changes::<Health>(&mut self.health).map(places),
+            world.changes::<Steer>(&mut self.steer).map(places),
+        ];
+        for (wanted, told) in wanted.iter().zip(&told) {
+            let Some(told) = told else { continue };
+            assert!(wanted.iter().all(|place| told.contains(place)), "{note}: {told:?} without one of {wanted:?}");
+        }
+        self.known = now;
+        told.iter().flatten().count()
+    }
+}
+
+#[test]
+fn whoever_asks_is_told_of_every_change() {
+    let types = || {
+        let mut types = types();
+        types.add::<Steer>();
+        types
+    };
+    for seed in 0..60 {
+        let mut random = Random::new(seed);
+        let mut world = if seed % 2 == 0 { World::with_types(types()) } else { World::sparse(types()) };
+        let [mut often, mut seldom, mut quiet] = [(); 3].map(|()| Watcher::default());
+        let (mut old, mut away) = (world.clone(), Vec::new());
+        let mut answers = 0;
+        for step in 0..200 {
+            let all: Vec<_> = world.entities().collect();
+            let any = |random: &mut Random| random.pick(&all).copied().unwrap_or(Entity::from_bits(0));
+            let (one, two, number) = (any(&mut random), any(&mut random), random.whole(0, 9) as i32);
+            let what = random.whole(0, 23);
+            match what {
+                0..=3 if all.len() < 300 => _ = (0..number * 3).map(|_| world.spawn_unnamed()).count(),
+                4 | 5 => _ = world.insert(one, Health(number)),
+                6 => _ = world.insert(one, Steer { way: number, passed: number }),
+                7 => _ = world.remove::<Health>(one),
+                8 => _ = world.get_mut::<Health>(one).map(|health| health.0 += 1),
+                9 if number == 0 => world.each::<&mut Health>(|_, health| health.0 += 1),
+                10 => world.each::<(Option<&mut Health>, &Steer)>(|_, (health, _)| {
+                    health.into_iter().for_each(|health| health.0 += 1);
+                }),
+                11 => _ = world.attach(one, Some(two)),
+                12 => _ = world.attach(one, None),
+                13 => _ = world.despawn(one),
+                14 if world.suspend(one) => away.push(one),
+                15 => _ = away.pop().map(|one| world.resume(one)),
+                16 => away.push(world.reserve()),
+                17 => world.drop_wishes(),
+                18 => _ = write(&mut world, &format!("{one}/health"), &number.to_string()),
+                19 => world.put(one, &AnyComponent::new(Health(number))),
+                20 => old = world.clone(),
+                21 if number < 3 => {
+                    // What is away in the other world is no more known here.
+                    world = old.clone();
+                    away.retain(|one| world.is_reserved(*one));
+                }
+                22 if number == 0 => {
+                    let text = save(&world);
+                    world = load_with(&text, Reader::tolerant().give(Arc::new(types()))).unwrap().0;
+                }
+                23 if number == 0 => {
+                    let reader = &mut Reader::tolerant().give(Arc::new(types()));
+                    world = world.copy_state(reader).unwrap();
+                }
+                _ => {}
+            }
+            let note = format!("seed {seed}, step {step}, {what}");
+            answers += often.look(&world, &note);
+            if step % 7 == 0 {
+                seldom.look(&world, &note);
+            }
+            // Who has looked at everything by itself needs not ask for that.
+            match step % 13 {
+                0 => {
+                    let known = often.known.clone();
+                    quiet = Watcher {
+                        family: often.family,
+                        health: world.seen::<Health>(),
+                        steer: world.seen::<Steer>(),
+                        known,
+                    };
+                }
+                5 => _ = quiet.look(&world, &note),
+                _ => {}
+            }
+        }
+        assert!(answers > 500, "{answers} answers to 600 questions");
+    }
+}
+
+#[test]
+fn only_what_has_changed_is_told_and_only_once() {
+    let mut world = World::new();
+    let all: Vec<_> = (0..400).map(|_| world.spawn_unnamed()).collect();
+    all.iter().for_each(|one| _ = world.insert(*one, Health(1)));
+    let (mut seen, mut seldom) = (world.seen::<Health>(), world.seen::<Health>());
+    let mut told = |world: &World| world.changes::<Health>(&mut seen).map(places);
+    assert_eq!(told(&world), Some(vec![]));
+    world.get_mut::<Health>(all[130]).unwrap().0 = 2;
+    world.remove::<Health>(all[399]);
+    world.insert(all[0], Target { who: None });
+    assert_eq!(told(&world), Some(vec![130, 399]));
+    assert_eq!(told(&world), Some(vec![]));
+    world.get_mut::<Health>(all[131]).unwrap().0 = 2;
+    assert_eq!(told(&world), Some(vec![131]));
+    // Who asks less often hears of the same, and of their neighbours too.
+    let late = world.changes::<Health>(&mut seldom).map(places).unwrap();
+    assert!([130, 131, 399].iter().all(|place| late.contains(place)) && !late.contains(&64));
+    // To keep a copy disturbs nobody. To come back to it is another world.
+    let copy = world.clone();
+    world.get_mut::<Health>(all[64]).unwrap().0 = 2;
+    assert_eq!(told(&world), Some(vec![64]));
+    assert_eq!(told(&copy), None);
+    assert_eq!(told(&copy), Some(vec![]));
+    assert!(reload(&world).family_changes(&mut Seen::default()).is_none());
+}
+
 #[test]
 fn reserved_handles_survive_copies_and_saves_but_despawned_handles_do_not() {
     let mut world = World::sparse(types());
