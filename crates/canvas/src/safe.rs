@@ -270,6 +270,7 @@ pub(super) struct Face {
     hinted: HashMap<(u32, u32), Vec<PathElement>>,
     elements: usize,
     buffer: hr::Buffer,
+    language: Option<hr::Language>,
     plans: Vec<hr::ShapePlan>,
     /// `None` once the rules of the font have used up their budget. Then it gets plain letters.
     meter: Option<Arc<Meter>>,
@@ -298,6 +299,7 @@ impl Face {
             hinted: HashMap::new(),
             elements: 0,
             buffer,
+            language: None,
             plans: Vec::new(),
             meter,
             watched,
@@ -309,6 +311,12 @@ impl Face {
     /// Its pages are gone.
     pub fn empty(&mut self) {
         self.full = false;
+    }
+    /// See [`super::Fonts::set_language`].
+    pub fn set_language(&mut self, language: &str) {
+        self.language = hr::Language::new(language);
+        // A plan for another language is not needed again soon.
+        self.plans.clear();
     }
     /// It may draw as much as at the start.
     pub fn refill(&mut self) {
@@ -383,12 +391,13 @@ impl Face {
         self.rules = self.rules.saturating_add(RUN + CHARACTER * count as i64).min(RULES + CHARACTER * count as i64);
         self.buffer.clear();
         self.buffer.push_str(text);
+        self.buffer.set_language(self.language.clone());
         self.buffer.guess_segment_properties();
         let (script, direction) = (self.buffer.script(), self.buffer.direction());
-        let key = hr::ShapePlanKey::new(&self.font, script, direction);
+        let key = hr::ShapePlanKey::new(&self.font, script, direction).language(self.language.as_ref());
         let plan = self.plans.iter().position(|p| key.matches(p)).unwrap_or_else(|| {
             self.rules -= meter.rules.plan * 8;
-            self.plans.push(hr::ShapePlan::new(&self.font, direction, script, None, &[]));
+            self.plans.push(hr::ShapePlan::new(&self.font, direction, script, self.language.as_ref(), &[]));
             self.plans.len() - 1
         });
         let silent = if self.watched { text.split(|c| !is_silent(c)).map(|s| s.chars().count()).max() } else { None };

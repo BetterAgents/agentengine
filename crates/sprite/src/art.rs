@@ -318,6 +318,10 @@ impl Art {
     pub fn font_readers(&self) -> [usize; 2] {
         self.letters().readers()
     }
+    /// The letters of a text that a [`Text2`](crate::Text2) with this font shows as boxes.
+    pub fn boxes(&self, font: &str, text: &str) -> String {
+        self.letters().boxes(font, text)
+    }
     pub(crate) fn letters(&self) -> MutexGuard<'_, Lettering> {
         self.letters.lock().unwrap_or_else(PoisonError::into_inner)
     }

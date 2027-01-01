@@ -217,6 +217,11 @@ impl Game for Court {
                 frame.text("Take all the coins", at, 28., white);
                 frame.text("Mind the guard", at + Vec2::new(20., 6.), 28., white);
             }
+            "no font" => {
+                frame.rect(Rect2 { position: at - Vec2::new(10., 10.), size: Vec2::new(420., 50.) }, Color::BLACK);
+                // Nobody has made a letter for this code, and nobody ever will.
+                frame.text("Take \u{378} all", at, 28., white);
+            }
             // The height is no measure for how far to the right something can be.
             "narrow window" => frame.text("Take all the coins", Vec2::new(size.y * 1.2, 40.), 28., Color::BLACK),
             _ => {}
@@ -560,6 +565,7 @@ fn texts_that_cannot_be_read_are_found() {
         ("written over", Topic::Text, "overlap", "Mind"),
         ("narrow window", Topic::Text, "outside", "Take all"),
         ("cut off", Topic::Text, "cut off", "pause"),
+        ("no font", Topic::Text, "boxes", "letters"),
     ]);
 }
 

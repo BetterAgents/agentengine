@@ -165,6 +165,7 @@ dependencies = [
  "image",
  "serde_json",
  "skrifa",
+ "tempfile",
  "unicode-linebreak",
 ]
 

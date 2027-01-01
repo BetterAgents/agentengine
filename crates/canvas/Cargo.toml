@@ -26,3 +26,4 @@ agentengine-platform.workspace = true
 agentengine-core = { workspace = true, features = ["system-math"] }
 image.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true

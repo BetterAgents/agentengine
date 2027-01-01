@@ -141,6 +141,15 @@ pub trait Game: Reflect + Clone + 'static {
         Preferences::default()
     }
 
+    /// The language of the texts that it shows now: `&self.language`, with `ja`, `ko`, `zh-Hans`, `zh-Hant` or any other
+    /// name as the web has it, such as `de` or `pt-BR`. Chinese, Japanese and Korean share the codes of letters that each
+    /// writes in its own way, and this chooses the shape. It also chooses the fonts of `[fonts.languages.ja]` in the
+    /// [theme](Settings::theme), and the font of the computer for letters that none of the game has. It translates nothing.
+    /// Empty: whatever the fonts have by themselves, and for other letters what the computer of the player prefers.
+    fn language(&self) -> &str {
+        ""
+    }
+
     /// How fast the time of the game goes: 0.3 is slow motion, 1 as usual. Each tick stays the same, there are only fewer
     /// of them in a second, and the picture stays smooth between them. So a recording and a test see no difference, and
     /// something that counts ticks takes longer.

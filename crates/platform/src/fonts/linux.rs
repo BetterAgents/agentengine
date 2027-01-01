@@ -1,5 +1,5 @@
-//! Ask Fontconfig for the fallback order once, even for text with thousands of different characters.
-use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf, process::Command, sync::LazyLock};
+//! Ask Fontconfig for the fallback order once per language, even for text with thousands of different characters.
+use std::{collections::BTreeMap, ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf, process::Command, sync::Mutex};
 
 struct Face {
     path: PathBuf,
@@ -7,15 +7,32 @@ struct Face {
     ranges: Vec<(u32, u32)>,
 }
 
-pub(super) fn lookup(ch: char) -> Option<(PathBuf, u32)> {
-    static FACES: LazyLock<Vec<Face>> = LazyLock::new(|| {
-        let fields = "%{outline}\t%{index}\t%{charset}\t%{file}\n";
-        let matches = Command::new("fc-match").args(["--sort", "--format", fields, "sans-serif:outline=true"]).output();
-        let Ok(output) = matches else { return Vec::new() };
-        output.stdout.split(|&b| b == b'\n').filter_map(face).filter(|font| font.path.is_file()).collect()
-    });
-    let hit = FACES.iter().find(|font| font.covers(ch))?;
+pub(super) fn lookup(ch: char, language: &str) -> Option<(PathBuf, u32)> {
+    static FACES: Mutex<BTreeMap<String, Vec<Face>>> = Mutex::new(BTreeMap::new());
+    let mut all = FACES.lock().unwrap_or_else(|e| e.into_inner());
+    let faces = all.entry(language.to_owned()).or_insert_with(|| sorted(language));
+    let hit = faces.iter().find(|font| font.covers(ch))?;
     Some((hit.path.clone(), hit.index))
+}
+
+/// All fonts with outlines, those for this language first.
+fn sorted(language: &str) -> Vec<Face> {
+    // Fontconfig knows Chinese only by country.
+    let spoken = match language {
+        "zh-Hans" => "zh-cn",
+        "zh-Hant" => "zh-tw",
+        other => other,
+    };
+    let mut wanted = "sans-serif:outline=true".to_owned();
+    // Nothing else may get into the pattern.
+    if !spoken.is_empty() && spoken.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        wanted += &format!(":lang={}", spoken.to_ascii_lowercase());
+    }
+    let fields = "%{outline}\t%{index}\t%{charset}\t%{file}\n";
+    let Ok(output) = Command::new("fc-match").args(["--sort", "--format", fields, &wanted]).output() else {
+        return Vec::new();
+    };
+    output.stdout.split(|&b| b == b'\n').filter_map(face).filter(|font| font.path.is_file()).collect()
 }
 
 impl Face {

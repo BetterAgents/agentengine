@@ -1,6 +1,7 @@
 //! How an interface looks, as data. A file names only what differs from the default.
 use agentengine_core::Color;
 use agentengine_reflect::Reflect;
+use std::collections::BTreeMap;
 
 /// Colours, sizes and times of all widgets. Lengths are pixels of a window that is 720 high.
 #[derive(Clone, Debug, Default, PartialEq, Reflect)]
@@ -259,6 +260,18 @@ pub struct FontFiles {
     /// For titles. Empty: Space Grotesk, which is part of the engine.
     pub title: String,
     /// Asked in this order for a letter that the others lack. A title first asks `text`, and Inter comes last.
+    pub fallback: Vec<String>,
+    /// What stands in place of them in a language, by its name such as `ja`, `ko`, `zh-Hans` and `zh-Hant`.
+    pub languages: BTreeMap<String, LanguageFonts>,
+}
+
+/// The files for one language. What is empty is as without it.
+#[derive(Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(default)]
+pub struct LanguageFonts {
+    pub text: String,
+    pub title: String,
+    /// Asked before the others.
     pub fallback: Vec<String>,
 }
 

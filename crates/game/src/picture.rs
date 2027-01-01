@@ -404,7 +404,7 @@ impl Composer {
         self.used = self.used.saturating_add(1);
         // The font of a mod has room for so many letters. Then it starts again, but not for every picture.
         let is_crowded = self.used > 1200 && self.fonts.as_ref().is_some_and(Fonts::is_crowded);
-        if self.letters.look(session.settings.theme, &self.library) || is_crowded {
+        if self.letters.look(session.settings.theme, session.state.game.language(), &self.library) || is_crowded {
             self.fonts = None;
         }
         self.fonts()

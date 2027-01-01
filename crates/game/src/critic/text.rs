@@ -53,6 +53,9 @@ pub struct Written {
     over: Option<usize>,
     /// It is longer than the width that it was given.
     pub cut: bool,
+    /// Letters that no font of the game has: boxes, and those that another font of this computer has.
+    pub boxes: String,
+    pub borrowed: String,
 }
 
 struct Box {
@@ -195,6 +198,10 @@ pub fn written(
                         position: from + Vec2::new(shift.max(0.), -0.72 * high),
                         size: Vec2::new(long, 0.78 * high),
                     };
+                    let without = |borrowed: bool| {
+                        let is_it = |ch: &char| fonts.lacking().get(ch).is_some_and(|system| *system == borrowed);
+                        text.chars().filter(is_it).collect::<BTreeSet<char>>().into_iter().collect()
+                    };
                     let faded = color.with_alpha(f64::from(color.a * fade));
                     all.push(Written {
                         text: text.to_owned(),
@@ -209,6 +216,8 @@ pub fn written(
                         behind: false,
                         over: None,
                         cut: mode == TextMode::Line && width > 0. && long > width * 1.03,
+                        boxes: without(false),
+                        borrowed: without(true),
                     });
                 }
             }
@@ -468,6 +477,8 @@ impl Host<dyn AnyGame> {
                 behind: false,
                 over: None,
                 cut: false,
+                boxes: art.boxes(&text.font, &text.text),
+                borrowed: String::new(),
             });
         }
         all
@@ -632,6 +643,25 @@ impl Host<dyn AnyGame> {
             }
             for flaw in wrong {
                 flaws.add(new(flaw.0, flaw.1, flaw.2).what(format!("\"{label}\" {}", flaw.3)).fix(flaw.4));
+            }
+            // One font is the answer for all of them, so they are told together.
+            let letters = |letters: &str| letters.chars().take(12).map(String::from).collect::<Vec<_>>().join(" ");
+            let fix = if one.index > 0 {
+                "name a font that has them in `fallback` of `[fonts]` in the file of `settings.theme`"
+            } else {
+                "name a `font` that has them in its `text2`"
+            };
+            if !one.boxes.is_empty() {
+                let what =
+                    format!("no font has these letters of \"{label}\", and they are boxes: {}", letters(&one.boxes));
+                flaws.add(new("boxes", 0.7, 0.95).of("letters").what(what).fix(fix));
+            } else if !one.borrowed.is_empty() {
+                let what = format!(
+                    "no font of the game has these letters of \"{label}\". They come from this computer, and another one \
+                     has other fonts: {}",
+                    letters(&one.borrowed)
+                );
+                flaws.add(new("borrowed letters", 0.4, 0.9).of("letters").what(what).fix(fix));
             }
             if let Some(other) = one.over {
                 let what = format!("\"{label}\" and \"{}\" are written over each other", short(&all[other].text));

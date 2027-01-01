@@ -5,7 +5,7 @@ use freetype::{Library, RenderMode, StrokerLineCap, StrokerLineJoin, face::LoadF
 use harfbuzz_rs as hb;
 use skrifa::MetadataProvider;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -188,8 +188,25 @@ impl Atlas {
     }
 }
 
-type System = Arc<dyn Fn(char) -> Option<(PathBuf, u32)> + Send + Sync>;
+type System = Arc<dyn Fn(char, &str) -> Option<(PathBuf, u32)> + Send + Sync>;
 const SYMBOLS: Font = Font(0);
+/// The system is asked for this letter in place of each Chinese, Japanese or Korean one, so that a text is not made of
+/// several fonts, and so that it is asked once and not for thousands of letters.
+fn model(ch: char) -> Option<char> {
+    match ch {
+        '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{a960}'..='\u{a97f}' | '\u{ac00}'..='\u{d7ff}' => {
+            Some('한')
+        }
+        '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' => {
+            Some('字')
+        }
+        _ => None,
+    }
+}
+/// Marks that show nothing by themselves.
+fn is_silent(ch: char) -> bool {
+    matches!(ch, '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}')
+}
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -204,7 +221,8 @@ pub struct FontBook {
     system: Option<System>,
 }
 impl FontBook {
-    pub fn system_fallback(&mut self, f: impl Fn(char) -> Option<(PathBuf, u32)> + Send + Sync + 'static) {
+    /// See [`Fonts::system_fallback`].
+    pub fn system_fallback(&mut self, f: impl Fn(char, &str) -> Option<(PathBuf, u32)> + Send + Sync + 'static) {
         self.system = Some(Arc::new(f))
     }
     pub fn load(&mut self, path: impl AsRef<Path>, index: u32) -> Result<Font> {
@@ -252,6 +270,11 @@ pub struct Fonts {
     /// Where each font looks for a letter that it lacks.
     chains: HashMap<Font, Vec<Font>>,
     resolved: HashMap<(Font, char), Font>,
+    /// Letters that no font has that somebody added, and whether the system has them.
+    lacking: BTreeMap<char, bool>,
+    /// As HarfBuzz knows it, which never forgets one.
+    language: Option<hb::Language>,
+    spoken: String,
     edition: u64,
     paths: HashMap<(PathBuf, u32), Font>,
     cache: cache::Shapes,
@@ -275,11 +298,12 @@ pub struct Fonts {
 // HarfBuzz, hands out none of them, and every use needs the `Fonts` itself. It is not `Sync`.
 #[allow(unsafe_code)]
 unsafe impl Send for Fonts {}
+/// A language of HarfBuzz points into a list that is never changed or freed.
 /// The other fields must be able to move by themselves.
 const _: () = {
     const fn moves<T: Send>() {}
     moves::<Option<System>>();
-    moves::<(HashMap<Font, Vec<Font>>, HashMap<(Font, char), Font>)>();
+    moves::<(HashMap<Font, Vec<Font>>, HashMap<(Font, char), Font>, BTreeMap<char, bool>, String)>();
     moves::<HashMap<(PathBuf, u32), Font>>();
     moves::<cache::Shapes>();
     moves::<(safe::Face, Vec<Shaped>)>();
@@ -294,6 +318,9 @@ impl Fonts {
             system: None,
             chains: HashMap::new(),
             resolved: HashMap::new(),
+            lacking: BTreeMap::new(),
+            language: None,
+            spoken: String::new(),
             edition: 0,
             paths: HashMap::new(),
             cache: cache::Shapes::default(),
@@ -359,20 +386,51 @@ impl Fonts {
         let safe = self.faces.iter().filter(|face| matches!(face, Face::Untrusted(_))).count();
         [self.faces.len() - safe, safe]
     }
-    fn push(&mut self, face: Face) -> Result<Font> {
+    fn push(&mut self, mut face: Face) -> Result<Font> {
         let font = Font(u16::try_from(self.faces.len()).map_err(|_| Fault::new("too many fonts"))?);
+        if let Face::Untrusted(face) = &mut face {
+            face.set_language(&self.spoken);
+        }
         self.faces.push(face);
         self.edition = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         Ok(font)
+    }
+    /// The language of all texts, such as `ja`, `zh-Hans`, `zh-Hant` or `zh-HK`. Chinese and Japanese share the codes of
+    /// letters that they write differently, and a font with both shapes needs to know. So does the system, when it is
+    /// asked for a font. Empty: as the font and the system have it by themselves.
+    pub fn set_language(&mut self, language: &str) {
+        if language == self.spoken {
+            return;
+        }
+        language.clone_into(&mut self.spoken);
+        self.language = language.parse().ok().filter(|_| !language.is_empty());
+        self.untrusted().for_each(|face| face.set_language(language));
+        self.forget();
+    }
+    /// Who knows a file of this computer for a letter that no added font has, in a language as in
+    /// [`set_language`](Self::set_language). The file is read by C code.
+    pub fn system_fallback(&mut self, f: impl Fn(char, &str) -> Option<(PathBuf, u32)> + Send + Sync + 'static) {
+        self.system = Some(Arc::new(f));
+        self.forget();
+    }
+    /// Letters that were asked for and that no added font has. With `true` another font of this computer has it, so that
+    /// it can look different on the next one, and otherwise it is a box.
+    pub fn lacking(&self) -> &BTreeMap<char, bool> {
+        &self.lacking
+    }
+    /// What was shaped and measured is no longer right.
+    fn forget(&mut self) {
+        self.resolved.clear();
+        self.lacking.clear();
+        self.cache = cache::Shapes::default();
+        self.edition = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
     }
     /// Take the letters that `font` lacks from these, the first one that has it. Only then the system is asked.
     pub fn fall_back(&mut self, font: Font, others: &[Font]) -> Result<()> {
         others.iter().try_for_each(|other| self.face(*other).map(drop))?;
         self.face(font)?;
         self.chains.insert(font, others.to_vec());
-        self.resolved.clear();
-        self.cache = cache::Shapes::default();
-        self.edition = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        self.forget();
         Ok(())
     }
     /// A number that no other fonts have, and that changes with them. What was measured with another one may be wrong.
@@ -476,11 +534,18 @@ impl Fonts {
         Ok(self.face(f)?.index(ch).is_some())
     }
     fn system_face(&mut self, ch: char) -> Option<Font> {
-        let path = (self.system.as_ref()?)(ch)?;
+        let like = model(ch).filter(|like| *like != ch).and_then(|like| self.system_file(like));
+        like.filter(|font| self.faces[font.0 as usize].index(ch).is_some()).or_else(|| self.system_file(ch))
+    }
+    fn system_file(&mut self, ch: char) -> Option<Font> {
+        let path = (self.system.as_ref()?)(ch, &self.spoken)?;
         let font = if let Some(&f) = self.paths.get(&path) {
             f
         } else {
+            // Nobody measured with this font before, so what was measured stays right.
+            let edition = self.edition;
             let f = self.load(&path.0, path.1).ok()?;
+            self.edition = edition;
             self.paths.insert(path, f);
             f
         };
@@ -494,8 +559,15 @@ impl Fonts {
             return font;
         }
         let has = |other: &&Font| self.faces[other.0 as usize].index(ch).is_some();
-        let other = self.chains.get(&f).and_then(|chain| chain.iter().find(has)).copied();
-        let font = other.or_else(|| self.system_face(ch)).unwrap_or(SYMBOLS);
+        let chain = self.chains.get(&f).into_iter().flatten().chain([&SYMBOLS]);
+        let own = chain.into_iter().find(has).copied();
+        let font = own.unwrap_or_else(|| {
+            let system = self.system_face(ch);
+            if !is_silent(ch) && !ch.is_whitespace() {
+                self.lacking.insert(ch, system.is_some());
+            }
+            system.unwrap_or(SYMBOLS)
+        });
         self.resolved.insert((f, ch), font);
         font
     }
@@ -524,7 +596,11 @@ impl Fonts {
             Face::Trusted(face) => {
                 let scale = size as i32 * 64;
                 face.hb.set_scale(scale, scale);
-                let buf = self.buffer.take().unwrap_or_default().add_str(s).guess_segment_properties();
+                let mut buf = self.buffer.take().unwrap_or_default().add_str(s);
+                if let Some(language) = self.language {
+                    buf = buf.set_language(language);
+                }
+                let buf = buf.guess_segment_properties();
                 let shaped = hb::shape(&face.hb, buf, &[]);
                 self.shaped.clear();
                 let glyphs = shaped.get_glyph_infos().iter().zip(shaped.get_glyph_positions());
