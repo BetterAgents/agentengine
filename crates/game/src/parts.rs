@@ -8,6 +8,7 @@ use crate::view::Sight;
 use std::path::Path;
 
 mod bank;
+mod blocks;
 mod fight;
 #[cfg(not(feature = "packaged"))]
 mod footing;
@@ -20,6 +21,8 @@ mod materials;
 #[cfg(feature = "remote")]
 mod measured;
 mod models;
+#[cfg(feature = "physics")]
+mod old;
 mod player;
 mod sounds;
 mod ways;

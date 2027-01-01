@@ -1226,6 +1226,7 @@ pub fn types(types: &mut Types) {
     // Games may have had their own before.
     types.offer::<crate::Sway>().offer::<crate::Water>().offer::<crate::WaterOptics>().offer::<crate::WaterFlow>();
     types.offer::<crate::Fades>().offer::<crate::Trail>().offer::<Air>();
+    types.offer_mesh::<crate::Blocks>();
     types.offer::<crate::Probes>().offer::<crate::Movable>();
     types.offer::<MirrorRoom>().offer::<BlocksLight>();
 }

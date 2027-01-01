@@ -17,6 +17,9 @@ pub(crate) fn encode(state: &impl Serialize) -> Vec<u8> {
     writer.0
 }
 
+/// Starts the tiles in a save, where the option of the groups would have 1.
+pub(crate) const TILES: u8 = 2;
+
 pub(crate) fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, Broken> {
     decode_with_shapes(bytes, None)
 }
@@ -453,7 +456,13 @@ impl<'de> de::Deserializer<'de> for &mut Input<'de> {
     ) -> Result<V::Value, Broken> {
         // Optional extensions live at the very end of a solver save, also after
         // the prepared-model prefix. Older saves end just before these structs.
-        if matches!(name, "PhysicsGroups" | "PhysicsJointSteps") && self.0.is_empty() {
+        // What follows the tiles starts with another number.
+        let missing = match name {
+            "PhysicsGroups" | "PhysicsJointSteps" => self.0.is_empty(),
+            "PhysicsTiles" => self.0.first() != Some(&TILES),
+            _ => false,
+        };
+        if missing {
             return self.deserialize_tuple(0, visitor);
         }
         if name == "Collider"

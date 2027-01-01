@@ -23,3 +23,5 @@ mod state;
 mod stride;
 #[cfg(any(feature = "space", feature = "flat"))]
 mod threads;
+#[cfg(feature = "space")]
+mod tiles;

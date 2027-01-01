@@ -140,8 +140,17 @@ fn files(engine: &Path, game: Option<&Path>) -> Vec<File> {
             // `critic.rs` and `motion.rs` are modules of their own.
             let own = path.strip_prefix(&folder).ok().and_then(|path| path.to_str()).unwrap_or_default();
             let own = own.split(['/', '\\', '.']).next().unwrap_or_default();
-            let is_open = name == "game" && seen.contains(&format!("\npub mod {own};"));
-            let (path, seen) = if is_open { (format!("{own}::"), None) } else { (module.clone(), Some(seen.clone())) };
+            let is_open = seen.contains(&format!("\npub mod {own};"));
+            let (path, seen) = if is_open && name == "game" {
+                (format!("{own}::"), None)
+            } else if is_open && !seen.contains(&format!("\npub use {own}::")) {
+                // A module of another crate, such as `land::grid`, shows what its own file names.
+                let first = folder.join(format!("{own}.rs"));
+                let seen = (path != first).then(|| fs::read_to_string(&first).unwrap_or_default());
+                (format!("{module}{own}::"), seen)
+            } else {
+                (module.clone(), Some(seen.clone()))
+            };
             out.push(File { path: format!("agentengine_game::{path}"), shown: String::new(), text, seen });
         }
     }
@@ -479,6 +488,11 @@ const RAW: &str = r##"a "b""##;
                     "dark-grey, ",
                 ],
             ),
+            (
+                "land::grid::Cells",
+                &["in code agentengine_game::land::grid::Cells", "pub fn clear_box(&mut self, at: Cell"],
+            ),
+            ("fill_ball", &["// In agentengine_game::land::grid::Cells", "radius: f32, kind: &str"]),
             ("model", &["// In agentengine_game::Mesh", "        part: String,", "    },"]),
             ("", &["`playtest`", "sprite_animation"]),
         ] {

@@ -35,6 +35,7 @@ mod shape;
 mod stride;
 #[path = "../shared/sync.rs"]
 mod sync;
+mod tiles;
 #[path = "../shared/walk.rs"]
 mod walk;
 
@@ -52,3 +53,4 @@ use saved::ModelTable;
 pub use scenery::{Scenery, Surface};
 pub use shape::ModelShapes;
 pub use stride::{Stride, Walking};
+pub use tiles::Tile;

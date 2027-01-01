@@ -3,7 +3,7 @@
 //! Each picture of the game says anew what is on them, so equal states look equal. Only what has changed is drawn again.
 use crate::frame::{Flat, Painter2, fonts, rounded, write};
 use crate::{Frame, portrait};
-use agentengine_canvas::{Align, Canvas, Draw, Font, Image};
+use agentengine_canvas::{Align, Canvas, Font, Image};
 use agentengine_core::{Color, Fault, Rect2, Vec2, jobs};
 use agentengine_reflect::closest;
 use agentengine_render::Texture;
@@ -122,10 +122,8 @@ impl Frame<'_> {
         let mut page = Page { canvas: Canvas::default(), size: whole, images: Vec::new(), split: 0, measure: &measure };
         draw(&mut page);
         let canvas = page.canvas;
-        let mut images: Vec<String> = Vec::new();
-        for command in &canvas.commands {
-            images.extend(if let Draw::Image { image, .. } = command { Some(image.path.to_string()) } else { None });
-        }
+        let mut images: Vec<String> =
+            canvas.commands.iter().filter_map(|command| Some(command.image()?.path.to_string())).collect();
         if let Some(image) = images.iter().find(|image| is_drawn(image)) {
             self.faults.push(
                 Fault::new(format!("`{PREFIX}{name}` shows `{image}`, which is drawn in the same moment"))

@@ -1,5 +1,5 @@
 //! The step decides what is present. Worker copies see only their input worlds.
-use super::{AREA, Navigation, OFTEN, WalkArea, WalkLink, area_hash, connection, goes, ground, kind, zone};
+use super::{AREA, Navigation, OFTEN, WalkArea, WalkLink, area_hash, connection, goes, ground, kind, name_of, zone};
 use crate::physics::Physics;
 use agentengine_core::{Fault, Result};
 use agentengine_nav::{Link, NavMap, Piece, PreparedTiles};
@@ -36,11 +36,11 @@ impl Navigation {
             if goes(world, one.entity) {
                 continue;
             }
-            let name = world.label(one.entity);
+            let name = name_of(world, &one);
             if owns(one.entity) {
                 owned.insert(name.clone(), one.hash);
             }
-            colliders.push((name, one.entity));
+            colliders.push((name, one));
         }
         let mut areas = Vec::new();
         let mut costs = BTreeMap::new();
@@ -60,7 +60,8 @@ impl Navigation {
             .map(|(id, link)| (world.label(id), connection(world, id, link)))
             .collect();
         // Trim each surface to the cell before asking physics for the next one.
-        let pieces = colliders.into_iter().filter_map(|(name, id)| Some((name, ground(physics, id)?)));
+        let pieces =
+            colliders.into_iter().filter_map(|(name, one)| Some((name, ground(physics, one.entity, one.tile)?)));
         map.prepare_scenery(cell, pieces.chain(areas), links, owned, costs)
     }
 
@@ -181,7 +182,7 @@ impl Navigation {
         if self.mesh.tile_count() != 0 {
             for one in physics.scenery() {
                 if present(one.entity) && !goes(world, one.entity) {
-                    observe(world.label(one.entity), one.hash, &|| ground(physics, one.entity));
+                    observe(name_of(world, &one), one.hash, &|| ground(physics, one.entity, one.tile));
                 }
             }
             for (id, area) in world.all::<WalkArea>() {

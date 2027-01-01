@@ -594,7 +594,7 @@ your game. The others need more:
 | `parent`, and `gravity`, `unit` and `iterations` of the physics | The same: it moves others |
 | `music`, `hearing` | The same, and `play` |
 | `sound`, `sounds`, `room` | The right for its path, and `play` |
-| `freeze`, `doll`, `limb`, `played`, `planted`, `origin`, `anchor`, `stays`, `spoken_line`, `net_owner` | No mod writes it. Give a command for it |
+| `blocks`, `freeze`, `doll`, `limb`, `played`, `planted`, `origin`, `anchor`, `stays`, `spoken_line`, `net_owner` | No mod writes it. Give a command for it |
 | `fired`, `open`, `down` and `moved` of `animator`, `body/group`, `emitter/remove_at`, a `scatter` with `prefabs` | The same |
 | `life`, `fade` and `since` of a `decal` | The same: at its end it takes the whole entity away. Remove it with an act |
 | What the engine remembers in a `trail`, a `flash` and a `sprite_animation`, such as `time` | The same. Write `null` to the component and then a new one, and it begins anew |

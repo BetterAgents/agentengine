@@ -240,6 +240,7 @@ const ROWS: &[Row] = &[
     named("opening", "It can hide rooms and open and close the way of sound").stands::<crate::Opening>(),
     refused("spoken_line", "it speaks with the voice of a figure"),
     counted("mesh"),
+    refused("blocks", "it changes the ground, and nobody counts yet how many triangles bodies then lie on"),
     free("material", "only drawn"),
     free("light", "only drawn"),
     named("camera", PICTURE).links().stands::<crate::Camera>(),

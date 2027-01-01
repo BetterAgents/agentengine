@@ -76,6 +76,8 @@ pub(super) struct State {
     /// `Some(false)` if nobody is crowded, and else look. Only saves time.
     #[serde(skip)]
     pub crowds: Option<bool>,
+    /// Left out if there are none.
+    pub tiles: super::tiles::Tiles,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -256,8 +258,8 @@ impl Physics {
     /// of the layers and the models stay. The next [`step`](Self::step) or [`sync`](Self::sync)
     /// builds the rest from the components, so call it after replacing a world as a whole.
     pub fn start_over(&mut self) {
-        let State { layers, models, .. } = std::mem::take(&mut *self.state);
-        *self.state = State { layers, models, ..State::default() };
+        let State { layers, models, tiles, .. } = std::mem::take(&mut *self.state);
+        *self.state = State { layers, models, tiles: tiles.without_colliders(), ..State::default() };
         self.work = Workspace { shapes: self.work.shapes.take(), ..Workspace::default() };
         self.colliders_seen = None;
         self.most_extra = 0;
@@ -466,16 +468,15 @@ impl Physics {
 
     pub(super) fn put_model(&mut self, name: &str, model: std::sync::Arc<Model<Point>>) {
         if self.state.models.get(name).is_none_or(|known| known.hash != model.hash) {
-            self.work.unchanged = None;
             self.state.models.insert(name.to_owned(), model);
-            // Look at every collider again.
-            self.state
-                .links
-                .iter_mut()
-                .flatten()
-                .flat_map(|link| &mut link.collider)
-                .for_each(|outfit| outfit.glance = 0);
+            self.look_again();
         }
+    }
+    /// Look at every collider again.
+    pub(super) fn look_again(&mut self) {
+        self.work.unchanged = None;
+        let links = self.state.links.iter_mut().flatten();
+        links.flat_map(|link| &mut link.collider).for_each(|outfit| outfit.glance = 0);
     }
 
     /// The entity's link, if the physics has something for it.

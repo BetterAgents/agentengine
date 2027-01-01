@@ -102,12 +102,12 @@ impl Cache {
             let source = &batch.instances[entry.object];
             let (first, mesh, geometry) = meshes[source.mesh].unwrap();
             let base = rows.len();
-            if base >= 1 << 24 || base + geometry.shape.colors.len() > storage / size_of::<Row>() {
+            if base >= 1 << 24 || base + geometry.shape.tones.len() > storage / size_of::<Row>() {
                 return Err(too_large());
             }
-            for (i, &color) in geometry.shape.colors.iter().enumerate() {
-                let material = source.materials.get(i).copied().flatten();
-                rows.push(painter.row(material, &entry.look, color, first));
+            for tone in &geometry.shape.tones {
+                let material = source.materials.get(tone.surface).copied().flatten();
+                rows.push(painter.row(material, &entry.look, tone.color, first));
             }
             let solid = rows[base..].iter().all(Row::solid);
             placements.push(Placement { mesh, row: base as u32, transform: entry.transform, mask: entry.mask, solid });

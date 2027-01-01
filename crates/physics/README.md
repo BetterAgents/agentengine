@@ -55,7 +55,7 @@ physics.step(&mut world);
 
 - Use `ray`, `ray_all`, `cast`, `overlap`, `closest` for shapes and `events`, `entered`, `left`, `contacts`, `touching` for contacts.
   Also `is_asleep`, `mass`, `depths`, `joint_position`, `joint_force`, `joint_anchors`. For sound, `wall` checks a ray, `sound_walls` visits obstacles in a box and `buried` names the scenery that a place is in or under.
-  Paths use `scenery` with `surface` for fixed obstacles and `moving` for others. In the plane use `scenery2`, `block2`, `moving2`.
+  Paths use `scenery` with `surface` for fixed obstacles and `moving` for others. In the plane use `scenery2`, `block2`, `moving2`. `add_tiles` makes one collider of many models in space, such as chunks of ground. A change costs as much as the tiles that differ.
 - `types(&mut types)` registers the components. Agents read `physics/counts`, `physics/contacts`, `physics/problems` and `physics/bodies/<name>`, and write `physics/gravity` or `physics/crowd_limit`.
 
 ## Rules

@@ -509,6 +509,10 @@ impl MeshType {
             make: |world, entity, mesh| world.get::<T>(entity).into_iter().for_each(|source| source.mesh(mesh)),
         }
     }
+    /// Whether it is this component. Another with the same name is not.
+    pub fn is<T: 'static>(&self) -> bool {
+        self.id == TypeId::of::<T>()
+    }
     /// See [`World::version`].
     pub fn version(&self, world: &World) -> u64 {
         (self.version)(world)

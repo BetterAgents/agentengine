@@ -126,6 +126,16 @@ fn polish_on_what_is_not_lit_is_told_with_the_way_out() -> Result<()> {
     );
     assert!(faults.iter().all(|f| f.fix.contains("finish = \"lit\"") && f.fix.contains("leave out `polish`")));
     faults.clear();
+    // The kinds of blocks are materials too.
+    let mut lake = World::new();
+    let mut blocks = crate::Blocks::default();
+    blocks.kinds.insert("ice".into(), Material { polish: true, finish: Finish::Glass, ..Material::default() });
+    blocks.sides.insert("ice".into(), Material::like("marble"));
+    let ground = lake.spawn("lake");
+    lake.with(ground, blocks);
+    check(&lake, &Sky::default(), Some(&library), &mut faults);
+    assert!(faults.len() == 1 && faults[0].cause.contains("`lake` has `blocks.kinds.*.polish` on"), "{faults:?}");
+    faults.clear();
     check(&world, &Sky::default(), None, &mut faults);
     assert!(faults.is_empty());
     Ok(())

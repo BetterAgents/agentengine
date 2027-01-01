@@ -31,7 +31,7 @@ Command::Dig(at) => {
 ```
 
 A click takes a tile away, and whoever stood on it falls. A wall of its own entity is simpler still:
-`self.world.despawn(wall)` and a few crates in its place.
+`self.world.despawn(wall)` and a few crates in its place. In space [dig-and-build](dig-and-build.md) does the same.
 
 ```sh
 agentengine run "step 20; send dig {x:3.5,y:1.5}; send dig {x:3.5,y:0.5}; step 12; expect world/player/transform2/position/y < 2; shot"

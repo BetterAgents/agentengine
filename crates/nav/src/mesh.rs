@@ -43,7 +43,7 @@ pub struct NavSettings {
     /// The steepest ground, in degrees.
     #[reflect(min = 0, max = 85)]
     pub slope: f32,
-    /// The highest step. Less than half of `height`.
+    /// The highest step, less than `height`. The `step_height` of the walkers has to be as high.
     pub step: f32,
     /// How exact walls are. `null` is half the radius. A quarter of the size takes about ten times as long.
     pub cell: Option<f32>,
@@ -223,9 +223,9 @@ fn plan(settings: &NavSettings) -> Result<Plan> {
     if !(0. ..=85.).contains(&slope) {
         return wrong(format!("`slope` cannot be {slope}"), "use 0 to 85 degrees".into());
     }
-    if step * 2. >= height {
+    if step >= height {
         let cause = format!("a step of {step} is too high for a height of {height}");
-        return wrong(cause, format!("use a `step` below {}", height / 2.));
+        return wrong(cause, format!("use a `step` below {height}"));
     }
     // From one cell to the next, a slope must not be higher than a step.
     let rise = real::tan(f64::from(slope).to_radians()) as f32;

@@ -86,6 +86,14 @@ impl Types {
         }
         self
     }
+    /// Like [`offer`](Self::offer), for a component that a mesh is made of.
+    pub fn offer_mesh<T: MeshSource>(&mut self) -> &mut Self {
+        self.offer::<T>();
+        if self.parts.get(T::NAME).is_some_and(|own| own.id == TypeId::of::<T>()) {
+            self.know_mesh::<T>();
+        }
+        self
+    }
     /// The components that were [offered](Self::offer) and are not there, because another type has their name: the name,
     /// the type that is missing and the one that has taken its place.
     pub fn taken(&self) -> impl Iterator<Item = (&'static str, [&'static str; 2])> + '_ {
@@ -120,11 +128,14 @@ impl Types {
     /// Like [`add`](Self::add), for a component that a mesh is made of.
     pub fn add_mesh<T: MeshSource>(&mut self) -> &mut Self {
         self.add::<T>();
+        self.know_mesh::<T>();
+        self
+    }
+    fn know_mesh<T: MeshSource>(&mut self) {
         if let Err(at) = self.meshes.binary_search_by_key(&T::NAME, |own| own.name) {
             self.meshes.insert(at, MeshType::new::<T>());
             self.registration = Registration::default();
         }
-        self
     }
     /// Those that were added with [`add_mesh`](Self::add_mesh), by their names.
     pub fn mesh_types(&self) -> &[MeshType] {

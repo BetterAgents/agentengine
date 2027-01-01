@@ -1,5 +1,7 @@
 //! Noise from whole numbers and the four operations only, so that every computer makes the same land.
 
+use agentengine_core::{Vec2, Vec3};
+
 /// A number for a place in a grid. Neighbours have nothing in common.
 pub fn hash(seed: u32, x: i32, y: i32) -> u32 {
     let mut h = seed ^ 0x9e37_79b9;
@@ -138,6 +140,76 @@ pub fn mix(a: f64, b: f64, t: f64) -> f64 {
     a + (b - a) * t
 }
 
+/// Smooth random numbers for a land that the game makes itself: hills, caves, ores, clouds. The same seed gives the same
+/// numbers on every computer, so they may decide what is in the state.
+///
+/// ```
+/// use agentengine_core::{Vec2, Vec3};
+/// use agentengine_land::Noise;
+/// let (hills, caves) = (Noise::new(7).layers(4), Noise::new(8));
+/// // Hills that are about 40 wide and up to 9 high, and holes that are about 12 wide.
+/// let height = 20. + 9. * hills.flat(Vec2::new(3., 8.) / 40.);
+/// let is_cave = caves.at(Vec3::new(3., 5., 8.) / 12.) > 0.35;
+/// # assert!((11. ..29.).contains(&height) && !is_cave);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Noise {
+    seed: u32,
+    layers: u32,
+}
+
+impl Noise {
+    /// Soft hills about one unit apart: divide a place by how far apart they shall be.
+    pub fn new(seed: u64) -> Self {
+        Self { seed: hash(seed as u32, (seed >> 32) as i32, 0), layers: 1 }
+    }
+    /// So many waves on each other, each half as wide and half as high as the one before. 4 or 5 look like nature.
+    pub fn layers(self, layers: u32) -> Self {
+        Self { layers: layers.clamp(1, 16), ..self }
+    }
+    /// From -1 to 1 for a place on a map. Most of it is between -0.5 and 0.5.
+    pub fn flat(self, at: Vec2) -> f64 {
+        layers(self.seed, [f64::from(at.x), f64::from(at.y)], self.layers, 0.5).clamp(-1., 1.)
+    }
+    /// From -1 to 1 for a place in space. Most of it is between -0.5 and 0.5.
+    pub fn at(self, at: Vec3) -> f64 {
+        let (mut place, mut sum, mut high, mut all) = (at.to_array().map(f64::from), 0., 1., 0.);
+        for octave in 0..self.layers {
+            sum += solid(self.seed.wrapping_add(octave), place) * high;
+            all += high;
+            high *= 0.5;
+            let [x, y, z] = place;
+            // Turned around two axes, so that the grids of all do not lie on each other.
+            let [x, y] = turned([x, y]);
+            let [y, z] = turned([y, z]);
+            place = [x, y, z].map(|v| v * 2. + 17.3);
+        }
+        (sum / all).clamp(-1., 1.)
+    }
+    /// A number from 0 up to 1 for each cell. Neighbours have nothing in common: for an ore here and a flower there.
+    pub fn cell(self, [x, y, z]: [i32; 3]) -> f64 {
+        f64::from(hash(hash(self.seed, x, y), z, 0)) / 4_294_967_296.
+    }
+}
+
+/// A wave in space, from about -1 to 1. At each corner of its grid it rises along one of the twelve edges of a cube.
+fn solid(seed: u32, at: [f64; 3]) -> f64 {
+    let low = at.map(f64::floor);
+    let inside = [0, 1, 2].map(|i| at[i] - low[i]);
+    let [u, v, w] = inside.map(|t| t * t * t * (t * (t * 6. - 15.) + 10.));
+    let cell = low.map(|n| n as i32);
+    let corner = |dx: i32, dy: i32, dz: i32| {
+        let own = hash(hash(seed, cell[0].wrapping_add(dx), cell[1].wrapping_add(dy)), cell[2].wrapping_add(dz), 1);
+        let to = [inside[0] - f64::from(dx), inside[1] - f64::from(dy), inside[2] - f64::from(dz)];
+        let way = ((u64::from(own) * 12) >> 32) as usize;
+        let (a, b) = ([0, 0, 1][way / 4], [1, 2, 2][way / 4]);
+        (if way & 1 == 0 { to[a] } else { -to[a] }) + (if way & 2 == 0 { to[b] } else { -to[b] })
+    };
+    let row = |dy, dz| mix(corner(0, dy, dz), corner(1, dy, dz), u);
+    let side = |dz| mix(row(0, dz), row(1, dz), v);
+    mix(side(0), side(1), w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +226,25 @@ mod tests {
             assert!((along(0., near) - one.slope[1]).abs() < 1e-4, "{x} {y}");
             assert!(one.value.abs() < 1.2);
         }
+    }
+
+    #[test]
+    fn noise_for_games_is_smooth_even_and_the_same_everywhere() {
+        let noise = Noise::new(3).layers(3);
+        let places = || (0..8000).map(|i| Vec3::new((i % 20) as f32, (i / 20 % 20) as f32, (i / 400) as f32) * 0.37);
+        let all: Vec<f64> = places().map(|at| noise.at(at)).collect();
+        let middle = all.iter().sum::<f64>() / all.len() as f64;
+        assert!(middle.abs() < 0.05, "{middle}");
+        assert!(all.iter().any(|v| *v > 0.5) && all.iter().any(|v| *v < -0.5));
+        // No step at the borders of the grid, and another seed or a place far away is another land.
+        for at in places() {
+            assert!((noise.at(at) - noise.at(at + Vec3::splat(1e-3))).abs() < 0.03, "{at:?}");
+        }
+        assert!(places().filter(|at| (noise.at(*at) - Noise::new(4).layers(3).at(*at)).abs() < 0.01).count() < 800);
+        let cells = (0..1000).map(|i| noise.cell([i % 10, i / 10 % 10, i / 100])).sum::<f64>() / 1000.;
+        assert!((cells - 0.5).abs() < 0.04, "{cells}");
+        let bits = [noise.at(Vec3::new(1.25, -7.5, 3.)), noise.flat(Vec2::new(1.25, -7.5)), noise.cell([1, -2, 3])];
+        assert_eq!(bits.map(f64::to_bits), [0x3fd4a421ad2c6c1f, 0xbfc368ea6d73ccde, 0x3f8af56950000000]);
     }
 
     /// A last digit that differs moves hills in a saved game, so these are the bits of the first computer.

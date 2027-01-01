@@ -20,6 +20,9 @@ mod file {
         /// Of the pieces that are ground from heights.
         #[reflect(default, memory)]
         pub grounds: BTreeMap<String, Grid>,
+        /// The triangles of pieces that have many.
+        #[reflect(added, default, memory)]
+        pub triangles: BTreeMap<String, String>,
         #[reflect(default)]
         pub links: BTreeMap<String, Link>,
         #[reflect(default, memory)]
@@ -95,6 +98,19 @@ impl NavMesh {
         for (name, grid) in file.grounds {
             file.pieces.entry(name).or_default().grid = Some(grid.into());
         }
+        for (name, text) in file.triangles {
+            // A letter can stand for a whole number.
+            if !reader.make(text.len().saturating_mul(4)) {
+                return None;
+            }
+            if file.pieces.entry(name.clone()).or_default().unpack(&text).is_none() {
+                reader.problem(
+                    format!("the triangles of piece `{name}` are damaged"),
+                    "use a save as the engine wrote it",
+                );
+                return None;
+            }
+        }
         let made = plan(&file.settings).and_then(|plan| {
             if let Some(saved) = file.map {
                 let (stream, mut links, others) = Stream::restore(file.settings, saved, file.source, reader)?;
@@ -140,9 +156,18 @@ impl Reflect for NavMesh {
         } else {
             (self.links.to_save(), None)
         };
+        let (mut pieces, mut triangles) = (Map::new(), Map::new());
+        for (name, piece) in self.pieces() {
+            if let Some((rest, text)) = piece.packed() {
+                pieces.insert(name.clone(), rest.to_save());
+                triangles.insert(name.clone(), text.into());
+            } else {
+                pieces.insert(name.clone(), piece.to_save());
+            }
+        }
         let mut parts: Vec<(&str, Value)> = vec![
             ("settings", self.settings.to_save()),
-            ("pieces", self.pieces().to_save()),
+            ("pieces", pieces.into()),
             ("links", links),
             ("version", self.version.into()),
         ];
@@ -151,6 +176,9 @@ impl Reflect for NavMesh {
         let grounds: Map<_, _> = grounds.collect();
         if !grounds.is_empty() {
             parts.push(("grounds", grounds.into()));
+        }
+        if !triangles.is_empty() {
+            parts.push(("triangles", triangles.into()));
         }
         if let Some(map) = map {
             parts.push(("map", map.to_save()));

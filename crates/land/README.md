@@ -1,7 +1,7 @@
 # agentengine-land
 
-Terrain from a few numbers, what grows on it, and decals: components, and the heights and places that they stand for.
-It needs no graphics card and no clock. The same numbers give the same land, forest and colliders on every computer.
+Terrain from a few numbers, what grows on it, decals, and `Noise` for a land of your own: components, and the heights and
+places that they stand for. No graphics card, no clock. The same numbers give the same land on every computer.
 `agentengine-game` draws all of it and gives it to the physics.
 
 ```rust
@@ -92,7 +92,7 @@ The earlier 1 m grid test used 0.4 GB for 1 km² and 40 MB per save. It took 0.7
 
 ## Limits
 
-- Land is a list of heights: no caves, no overhangs. A cave is a model with a hole in the hill hidden behind it.
+- Land is a list of heights: no caves, no overhangs. A cave is a model, or ground of [`blocks`](../game/Blocks.md) to dig.
 - At most 2048 cells along a side, 200,000 things of one scatter, 1000 prefabs of one scatter.
 - `dig` and the `shore` make the bed of a lake, and the component `water` of `agentengine-game` fills it.
 - The cell limit applies to each field. For 4 km use 16 [tiles](Tiles.md) of 250 m along each side, all with

@@ -142,7 +142,7 @@ impl Physics {
     /// Like [Self::ray], additionally requiring both colliders' layers to admit the other.
     /// Uses the collider at the last step or sync. Use [Filter::without] to exclude the source.
     pub fn ray_for(&self, entity: Entity, from: Point, direction: Point, length: f32, filter: &Filter) -> Option<Hit> {
-        let handle = self.link(entity)?.collider.as_ref()?.handle?;
+        let handle = self.handles(entity).next()?;
         let groups = self.state.colliders.get(handle)?.collision_groups();
         self.ray_with_groups(from, direction, length, filter, Some(groups))
     }
@@ -213,7 +213,8 @@ impl Physics {
             let entity = Entity::from_bits(solid.user_data as u64);
             let Some(outfit) = self.link(entity).and_then(|link| link.collider.as_ref()) else { continue };
             let mut key = StateHash::new();
-            key.word(outfit.shape);
+            // The glance of a tile is in the number of its collider.
+            key.word(if outfit.handle.is_some() { outfit.shape } else { (solid.user_data >> 96) as u64 });
             outward(outfit.scale).hash_state(&mut key);
             matrix(solid.position(), Vector::ONE).hash_state(&mut key);
             visit(entity, key.finish(), outward(bounds.mins), outward(bounds.maxs));
@@ -274,18 +275,18 @@ impl Physics {
             Some((ask.colliders.get_unknown_gen(index)?.0, hit))
         };
         let (above, hit) = first(inward(UP))?;
-        let own = above.user_data;
+        let own = above.user_data as u64;
         let behind = |way| {
             first(way).is_some_and(|(solid, hit)| {
                 let is_back = solid.shape().as_trimesh().is_some() && hit.feature == FeatureId::Face(1);
-                is_back && solid.user_data == own
+                is_back && solid.user_data as u64 == own
             })
         };
         let is_below = (above.position().rotation.inverse() * inward(UP)).y > 0.;
         let is_in = hit.time_of_impact <= 0.
             || above.shape().as_heightfield().is_some() && is_below
             || sides(Vector::ONE).into_iter().all(|axis| behind(axis) && behind(-axis));
-        is_in.then(|| Entity::from_bits(own as u64))
+        is_in.then(|| Entity::from_bits(own))
     }
 
     /// The first thing that a shape hits on its way, for thick shots, swords and cameras. The

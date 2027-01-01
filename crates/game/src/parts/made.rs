@@ -446,7 +446,7 @@ fn a_save_has_the_fields_in_place_of_the_triangles_and_goes_on_the_same() {
     for (entity, collider) in game.world.all::<Collider>() {
         if let Shape::Model { name, .. } = &collider.shape {
             let made = made::of(&game.world, entity, &library).unwrap();
-            let (points, triangles) = made::triangles(made.shape.as_ref().unwrap());
+            let (points, triangles) = made::triangles(&made);
             plain.add_model(name, points, triangles);
         }
     }
