@@ -37,6 +37,18 @@ fn draw(ui: &mut Ui, room: &Lobby) -> Option<Action> {
         ui.no_focus().button("Leave").clicked().then_some(Action::Leave)
     }
 }
+/// A hop is one input, and none comes too late for the next step of the host.
+fn hear(host: &mut Window, guest: &mut Window, clip: &mut Memory) -> Result {
+    wait(|| {
+        let Mode::Online { connection: own, .. } = &guest.driver.mode else { panic!("no guest") };
+        let Mode::Online { connection, .. } = &mut host.driver.mode else { panic!("no host") };
+        let is_ready = connection.has_heard(&host.host.session, own)?;
+        if !is_ready {
+            guest.tick(clip)?;
+        }
+        Ok(is_ready.then_some(()))
+    })
+}
 struct Window {
     host: Host<Line>,
     driver: Driver<Line>,
@@ -291,11 +303,13 @@ fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result 
         }
         for guest in [false, true] {
             hops += 1;
+            hear(&mut a, &mut b, &mut clip)?;
             let w = if guest { &mut b } else { &mut a };
             w.host.key(key, true, None)?;
             wait(|| {
-                a.tick(&mut clip)?;
                 b.tick(&mut clip)?;
+                hear(&mut a, &mut b, &mut clip)?;
+                a.tick(&mut clip)?;
                 Ok((a.host.session.state.game.view_for(HOST).edges == hops).then_some(()))
             })?;
         }

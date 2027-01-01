@@ -319,6 +319,20 @@ impl<G: Multiplayer> Server<G> {
         }
         Ok(())
     }
+    /// The newest tick for which this guest has sent an input, with all that has come until now.
+    #[cfg(test)]
+    pub fn hear(&mut self, id: PeerId, session: &Session<G>) -> Result<u64> {
+        let member = self.members.get_mut(&id).ok_or_else(|| absent(id))?;
+        member.incoming(
+            id,
+            &mut self.room,
+            session,
+            #[cfg(feature = "voice")]
+            self.voice.as_deref_mut(),
+        )?;
+        let early = member.early.iter().map(|item| item.target).max().unwrap_or(0);
+        Ok(self.room.players[&id].inputs.stats().arrival.target.max(early))
+    }
     pub fn roster(&self) -> Vec<PeerId> {
         self.room.players.iter().filter_map(|(&id, p)| p.active.then_some(id)).collect()
     }

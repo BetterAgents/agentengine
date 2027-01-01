@@ -269,6 +269,10 @@ impl<G: Multiplayer> Guest<G> {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub fn next(&self) -> u64 {
+        self.next
+    }
     pub fn request<T: Wire>(&mut self, value: T) -> Result<u64> {
         self.client.requests.send(&self.plan, self.client.grant, &value, |bytes| self.pipe.control(bytes))
     }
@@ -289,4 +293,12 @@ fn repeated_updates_against_one_host_view_stop_at_the_last_permitted_target() {
     assert_eq!(samples(next, 232, 251, false), 1);
     assert_eq!(samples(247, 231, 235, false), 1);
     assert_eq!(samples(248, 231, 235, false), 0);
+}
+
+/// The host measures the way once, when somebody joins. The line can have been slow just then.
+#[test]
+fn a_guest_that_begins_too_far_ahead_waits_only_for_a_few_ticks_of_the_host() {
+    let first = 100 + super::MAX_INPUT_OFFSET;
+    let count = |confirmed| samples(first, confirmed, confirmed + 3, false);
+    assert_eq!((100..).position(|confirmed| count(confirmed) > 0), Some(9));
 }
