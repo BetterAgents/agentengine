@@ -4,7 +4,7 @@ use super::dim::*;
 use crate::common::{Model, Refusal, positive, refuse};
 use agentengine_core::{Basis, Transform3D, Vec2, Vec3};
 use agentengine_world::Entity;
-use rapier::parry::shape::HeightFieldFlags;
+use rapier::parry::shape::{HeightField, HeightFieldCellStatus, HeightFieldFlags};
 use rapier::parry::utils::Array2;
 
 /// In place of a corner that a triangle cannot have, so that saves keep their form.
@@ -58,10 +58,23 @@ pub fn ground(model: &Model<Point>, scale: Vector) -> Option<Result<SharedShape,
     if columns < 2 || rows < 2 || heights.len() < columns * rows || !heights.iter().all(|height| height.is_finite()) {
         return Some(refuse("the heights of the ground do not fill it", "check how they are made"));
     }
-    // One column after the other.
-    let turned = (0..columns).flat_map(|c| (0..rows).map(move |r| (r, c))).map(|(r, c)| heights[r * columns + c]);
-    let grid = Array2::new(rows, columns, turned.collect());
     let scale = Vector::new(size.x, 1., size.z) * scale;
     // Nobody stumbles over the edges between its triangles.
-    Some(Ok(SharedShape::heightfield_with_flags(grid, scale, HeightFieldFlags::FIX_INTERNAL_EDGES)))
+    Some(Ok(field([rows, columns], &heights, scale, HeightFieldFlags::FIX_INTERNAL_EDGES)))
+}
+
+/// Ground from rows of heights. Rapier finds nothing on one with a scale below 0, so the heights themselves are mirrored.
+pub fn field([rows, columns]: [usize; 2], heights: &[f32], scale: Vector, flags: HeightFieldFlags) -> SharedShape {
+    let from = |i: usize, all: usize, scale: f32| if scale < 0. { all - 1 - i } else { i };
+    let sign = if scale.y < 0. { -1. } else { 1. };
+    let height = |r, c| sign * heights[from(r, rows, scale.z) * columns + from(c, columns, scale.x)];
+    // One column after the other.
+    let turned = (0..columns).flat_map(|c| (0..rows).map(move |r| (r, c))).map(|(r, c)| height(r, c)).collect();
+    let mut field = HeightField::with_flags(Array2::new(rows, columns, turned), scale.abs(), flags);
+    if scale.x * scale.z < 0. {
+        // In the mirror each cell is cut along its other diagonal.
+        let cells = (0..rows - 1).flat_map(|r| (0..columns - 1).map(move |c| (r, c)));
+        cells.for_each(|(r, c)| field.set_cell_status(r, c, HeightFieldCellStatus::ZIGZAG_SUBDIVISION));
+    }
+    SharedShape::new(field)
 }
