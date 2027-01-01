@@ -1,5 +1,5 @@
 //! Rooms whose host has mods. Both sides are real sessions with their own files.
-use super::live::{pair, ticket, wait};
+use super::live::{hear, pair, press, ticket, wait};
 use super::*;
 use crate::host::Host;
 use crate::mods::{Choice, Selection, pack};
@@ -174,21 +174,20 @@ fn both_sides_predict_with_the_table_of_the_same_mod() -> Result {
     let mut guest = pair(&mut host, there.path())?;
     assert_eq!(guest.host.session.base().mod_names(), ["quick"]);
     assert!(log(&host).contains("Guests need the same files of `quick`."), "{}", log(&host));
-    guest.key("right", true)?;
-    // A step samples two inputs or none now and then.
-    wait(|| {
-        guest.step()?;
-        Ok((cart(&guest) > 0).then_some(()))
-    })?;
+    press(&mut host, &mut guest, &["right"])?;
+    assert!(cart(&guest) > 0);
     assert_eq!((cart(&guest) % 3, cart(&host)), (0, 0));
     guest.key("right", false)?;
     let pressed = host.tick().0;
     wait(|| {
+        hear(&mut host, &mut guest)?;
         host.step()?;
         guest.step()?;
-        let seen = guest.connection.stats(HOST)?.prediction.confirmed.is_some_and(|tick| tick.0 > pressed + 20);
-        Ok((cart(&host) > 0 && seen).then_some(()))
+        // An input is for a tick at most 25 later.
+        let seen = guest.connection.stats(HOST)?.prediction.confirmed.is_some_and(|tick| tick.0 > pressed + 25);
+        Ok(seen.then_some(()))
     })?;
+    assert!(cart(&host) > 0);
     assert_eq!((cart(&guest), cart(&host) % 3), (cart(&host), 0));
     assert_eq!(guest.connection.stats(HOST)?.prediction.corrections, 0);
     Ok(())

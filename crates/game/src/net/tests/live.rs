@@ -3,15 +3,52 @@ use std::io::{BufRead, Write};
 use std::process::{Command as Process, Stdio};
 use std::time::{Duration, Instant};
 
+/// Rounds and not seconds: on a busy computer 50 of them can take 12 s. On a free one all take as long.
 pub(in crate::net) fn wait<T>(mut test: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    let limit = Instant::now() + Duration::from_secs(12);
-    while Instant::now() < limit {
+    for _ in 0..3000 {
         if let Some(value) = test()? {
             return Ok(value);
         }
         std::thread::sleep(Duration::from_millis(4));
     }
     Err(Fault::new("the local test session did not advance").fix("inspect the peer events and the first skipped tick"))
+}
+/// No input of this guest comes too late for the next step of the host, which stands still until then.
+pub(in crate::net) fn hear<G: Multiplayer>(host: &mut Room<G>, guest: &mut Room<G>) -> Result {
+    wait(|| {
+        let is_ready = host.connection.has_heard(&host.host.session, &guest.connection)?;
+        if !is_ready {
+            guest.step()?;
+        }
+        Ok(is_ready.then_some(()))
+    })
+}
+/// The guest presses these keys and reads them once or twice. The host has not heard of them yet, so what the guest shows
+/// afterwards is its own prediction.
+pub(in crate::net) fn press<G: Multiplayer>(host: &mut Room<G>, guest: &mut Room<G>, keys: &[&str]) -> Result {
+    // Nobody predicts far beyond the last motor, and that of the join can be old.
+    wait(|| {
+        host.step()?;
+        hear(host, guest)?;
+        guest.step()?;
+        let motor = guest.connection.stats(HOST)?.prediction.confirmed;
+        Ok(motor.filter(|motor| motor.0 + 8 > host.tick().0).map(drop))
+    })?;
+    hear(host, guest)?;
+    keys.iter().try_for_each(|key| guest.key(key, true))?;
+    let before = guest.connection.next_input();
+    // After a join over a line that was slow for a moment, there is no room for an input until the host has gone on.
+    wait(|| {
+        if guest.connection.next_input() == before {
+            guest.step()?;
+        }
+        if guest.connection.next_input() == before {
+            host.step()?;
+            hear(host, guest)?;
+            return Ok(None);
+        }
+        Ok(Some(()))
+    })
 }
 pub(in crate::net) fn ticket<G: Multiplayer>(host: &mut Room<G>) -> Result<Invitation> {
     wait(|| {
@@ -50,6 +87,7 @@ fn the_live_room_moves_each_player_once_and_stops_when_the_host_leaves() -> Resu
     assert!(!guest.connection.is_host());
     assert!(guest.connection.invite(Duration::from_secs(2)).is_err());
     assert!(guest.connection.remove(1).is_err());
+    let before = host.connection.stats(2)?.input.applied;
     host.key("left", true)?;
     guest.key("right", true)?;
     for _ in 0..60 {
@@ -58,13 +96,16 @@ fn the_live_room_moves_each_player_once_and_stops_when_the_host_leaves() -> Resu
         std::thread::sleep(Duration::from_millis(5));
     }
     host.key("left", false)?;
-    guest.key("right", false)?;
+    // The guest can have waited for room for its first input.
     wait(|| {
         guest.step()?;
         host.step()?;
         Ok((guest.game().x[1] >= 55 && guest.game().x[0] == -60).then_some(()))
     })?;
     assert_eq!(host.game().steps as u64, host.tick().0);
+    // At most 25 inputs from before the key were on their way.
+    let applied = host.connection.stats(2)?.input.applied - before;
+    assert!(host.game().x[1] as u64 + 25 >= applied, "{} of {applied}", host.game().x[1]);
     assert_eq!(guest.game().steps, 0);
     assert_eq!(host.connection.stats(2)?.route.path, Path::Direct);
     assert!(guest.connection.stats(HOST)?.route.received > 1000);

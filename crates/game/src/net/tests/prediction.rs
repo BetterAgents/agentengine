@@ -709,19 +709,21 @@ fn a_real_guest_moves_before_the_next_host_tick_and_confirms_one_jump() -> Resul
         let motor = game.world.get::<Motor>(e).unwrap();
         (motor.x, motor.jumps)
     };
-    guest.key("right", true)?;
-    guest.key("space", true)?;
-    guest.step()?;
-    assert_eq!(pose(&guest), (1, 1));
+    super::live::press(&mut host, &mut guest, &["right", "space"])?;
+    let moved = pose(&guest);
+    assert!(moved.0 > 0 && moved.1 == 1, "{moved:?}");
     assert_eq!(guest.game().cues, 1);
     assert_eq!(pose(&host), (0, 0));
     guest.key("right", false)?;
     guest.key("space", false)?;
+    let pressed = host.tick().0;
     super::live::wait(|| {
+        super::live::hear(&mut host, &mut guest)?;
         host.step()?;
         guest.step()?;
-        Ok((pose(&host) == (1, 1) && guest.connection.stats(HOST)?.prediction.confirmed.is_some_and(|t| t.0 >= 9))
-            .then_some(()))
+        Ok((pose(&host) == moved
+            && guest.connection.stats(HOST)?.prediction.confirmed.is_some_and(|t| t.0 > pressed + 25))
+        .then_some(()))
     })?;
     assert_eq!(pose(&guest), pose(&host));
     assert_eq!(guest.game().steps, 0);

@@ -46,6 +46,10 @@ impl<I: Wire> History<I> {
     pub fn new(grant: u32) -> Self {
         Self { last: None, batch: Batch { grant, newest_first: VecDeque::with_capacity(COPIES) } }
     }
+    /// The tick of the last packet.
+    pub fn last(&self) -> Option<Tick> {
+        self.last
+    }
     pub fn packet(&mut self, target: Tick, input: I) -> Result<Vec<u8>> {
         if target.0 == 0 || self.last.is_some_and(|last| last.0.checked_add(1) != Some(target.0)) {
             return Err(fault(format!("input tick {} is out of sequence", target.0)));

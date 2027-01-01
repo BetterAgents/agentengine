@@ -247,6 +247,24 @@ impl<G: Multiplayer> Connection<G> {
             Role::Guest(_) => Err(absent(peer)),
         }
     }
+    /// The host takes what has come, without a step. Answers whether the newest input of this guest is there and its next one
+    /// is for a tick to come. A test that waits for that before a key and before each step of the host has no input that
+    /// comes too late, however slow the computer is.
+    #[cfg(test)]
+    pub(in crate::net) fn has_heard(&mut self, session: &Session<G>, guest: &Self) -> Result<bool> {
+        let (Role::Host(server), Role::Guest(guest)) = (&mut self.role, &guest.role) else { return Err(malformed()) };
+        #[cfg(feature = "mods")]
+        let _tables = session.base().tables();
+        let newest = server.hear(guest.client.id, session)?;
+        let is_there = guest.client.history.last().is_none_or(|last| newest >= last.0);
+        Ok(is_there && guest.next() > server.room.tick.0 + 1)
+    }
+    /// The tick for which a guest reads its keys next.
+    #[cfg(test)]
+    pub(in crate::net) fn next_input(&self) -> Option<Tick> {
+        let Role::Guest(guest) = &self.role else { return None };
+        Some(Tick(guest.next()))
+    }
     fn step(&mut self, host: &mut Host<G>) -> Result {
         let result = self.advance(host);
         #[cfg(feature = "voice")]
