@@ -1,6 +1,6 @@
 //! What a [`Camera`](crate::Camera) is sharp at: `focus` and `aperture`.
 mod shutter;
-pub(crate) use shutter::{motion, shutter_camera};
+pub(crate) use shutter::{motion, shutter_cameras};
 
 use crate::Camera;
 use crate::places::Places;

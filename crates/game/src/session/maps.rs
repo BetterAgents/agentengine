@@ -188,7 +188,7 @@ mod raw {
     fn camera(session: &Session<Walk>) -> [f32; 2] {
         let world = session.world().unwrap();
         let eye = world.find("eye").unwrap();
-        assert_eq!(session.places.shutter, Some(eye));
+        assert_eq!(session.places.shutter, [eye]);
         [0., 1.].map(|weight| session.places.local(world, eye, weight).position.x)
     }
 

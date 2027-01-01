@@ -38,7 +38,7 @@ const MIDDLE: f64 = 0.9;
 const BESIDE: f64 = 0.5;
 
 /// From the eye to whom it follows.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Line {
     pub eye: Vec3,
     /// Where the target stands.

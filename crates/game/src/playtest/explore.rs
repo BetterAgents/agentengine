@@ -331,12 +331,7 @@ impl<'a, G: Game> Explorer<'a, G> {
                     return;
                 }
                 let Some(at) = position(world, entity) else { return };
-                let canvas = match (&controls.flat, &controls.eye) {
-                    (Some(flat), _) => Some(flat.to_canvas(Vec2::new(at.x, at.y))),
-                    (_, Some(eye)) => eye.project(at, controls.size),
-                    _ => None,
-                };
-                let Some(canvas) = canvas else { return };
+                let Some(canvas) = controls.on_canvas(at) else { return };
                 let inside =
                     canvas.x >= 0. && canvas.y >= 0. && canvas.x < controls.size.x && canvas.y < controls.size.y;
                 if inside {

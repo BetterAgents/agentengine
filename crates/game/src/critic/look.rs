@@ -188,7 +188,7 @@ impl<G: Game> Host<G> {
             }
             events.stiff_ones(host, flaws);
             // Grain is new in each tick, and says nothing about whether something moves.
-            let shot = Shot { grain: false, ..Shot::new(host.size) };
+            let shot = Shot { grain: false, ..Shot::first(host.size) };
             let mut picture = host.compose(&shot)?;
             tell_faults(std::mem::take(&mut picture.faults), moment.tick, flaws);
             let written = host.written(&picture)?;

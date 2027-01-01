@@ -2,7 +2,7 @@
 use super::pose::{Blend, Pose, angles, rotation, smooth, spring, spring3};
 #[cfg(feature = "physics")]
 use super::walls::{Arm, Walls};
-use super::{Motion, Rig, RigHold, RigKind, active};
+use super::{Motion, Rig, RigHold, RigKind, all_active};
 use crate::any::AnyGame;
 use crate::framing::Span;
 use crate::library::Library;
@@ -99,31 +99,49 @@ pub fn with_part<T: 'static, R>(game: &dyn Reflect, work: impl FnOnce(Option<&T>
     done.or_else(|| Some(work.take()?(None))).expect("it is called once")
 }
 
-/// Move the camera that is seen. After everything else in a tick, also in one in which the game stands still.
+/// Move the cameras that are seen. After everything else in a tick, also in one in which the game stands still.
 /// `cuts` were put somewhere else.
 pub fn follow(game: &mut dyn AnyGame, library: &Library, cuts: &[Entity]) {
     let Some(world) = game.world() else { return };
     if world.first::<Rig>().is_none() {
         return;
     }
-    let front = active(world).map(|(entity, _)| entity);
+    let front = all_active(world);
     let old: Vec<Entity> =
-        world.all::<Rig>().filter(|(entity, rig)| rig.now.active && Some(*entity) != front).map(|(e, _)| e).collect();
-    let next =
-        front.map(|entity| with_physics(game, |physics| (entity, advance(world, physics, library, entity, cuts))));
+        world.all::<Rig>().filter(|(entity, rig)| rig.now.active && !front.contains(entity)).map(|(e, _)| e).collect();
+    let next: Vec<_> = front
+        .into_iter()
+        .map(|entity| with_physics(game, |physics| (entity, advance(world, physics, library, entity, cuts))))
+        .collect();
     let Some(world) = game.world_mut() else { return };
     for entity in old {
         world.get_mut::<Rig>(entity).into_iter().for_each(|rig| rig.now.active = false);
     }
-    let Some((entity, (rig, place))) = next else { return };
-    if let Some(place) = place
-        && world.get::<Transform>(entity) != Some(&place)
-    {
-        world.insert(entity, place);
+    for (entity, (rig, place)) in next {
+        if let Some(place) = place
+            && world.get::<Transform>(entity) != Some(&place)
+        {
+            world.insert(entity, place);
+        }
+        if world.get::<Rig>(entity) != Some(&rig) {
+            world.insert(entity, rig);
+        }
     }
-    if world.get::<Rig>(entity) != Some(&rig) {
-        world.insert(entity, rig);
-    }
+}
+
+/// What was seen in the tick before where this camera is seen now: another one of this player, or one that all saw.
+/// Somebody who has just come in saw nothing.
+fn before(world: &World, player: u8) -> Option<&Motion> {
+    let all = world.all::<Rig>().filter(|(_, rig)| rig.now.active);
+    let whose = |entity: Entity| world.get::<Camera>(entity).map_or(0, |lens| lens.player);
+    let rank = |entity: Entity| match whose(entity) {
+        own if own == player => Some(0),
+        0 => Some(1),
+        _ if player == 0 => Some(2),
+        _ => None,
+    };
+    let best = all.filter_map(|(entity, rig)| Some((rank(entity)?, &rig.now)));
+    best.min_by_key(|(rank, _)| *rank).map(|(_, now)| now)
 }
 
 /// How the rig of this camera is after a tick, and where that puts the entity.
@@ -146,7 +164,7 @@ pub fn advance(
     let begins = !rig.now.active || other_kind || rig.now.target != target && !lost;
     // What was seen in the tick before: this one as it was, or another.
     let before =
-        if rig.now.active { Some(&rig.now) } else { world.all::<Rig>().map(|(_, r)| &r.now).find(|r| r.active) };
+        if rig.now.active { Some(&rig.now) } else { before(world, lens.player) };
     let before = before.filter(|_| begins && !cut).cloned();
     let is_turned = |kind: RigKind| matches!(kind, RigKind::Behind | RigKind::Eyes | RigKind::Free);
     if let Some(before) = &before {

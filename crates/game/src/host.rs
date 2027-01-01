@@ -8,9 +8,10 @@ use crate::game::{Game, Mouse};
 use crate::inspect::inspect;
 use crate::menu::{Menu, act_of};
 use crate::motion::Watch;
+use crate::picture::split::Window;
 use crate::picture::{Composed, Composer, Painter, Pixels, Shot, only_drawn};
 use crate::saves;
-use crate::session::Session;
+use crate::session::{Live, Session};
 use crate::sound::{Ear, Now};
 use crate::tape::Tape;
 #[cfg(not(feature = "packaged"))]
@@ -391,14 +392,14 @@ impl Host<dyn AnyGame> {
     fn take_shifted(&mut self, shot: &Shot, shift: [f64; 2]) -> Result<Pixels> {
         let began = Instant::now();
         let mut picture = self.compose(shot)?;
-        if shot.fine > 1 && picture.eye.is_none() {
+        if shot.fine > 1 && picture.is_flat() {
             return Err(Fault::new("a flat game is as sharp as it gets").fix("leave out `--fine`"));
         }
         picture.shift = shift;
         let (composed, size) = (began.elapsed(), picture.kept());
         self.tell(std::mem::take(&mut picture.faults));
         if shot.sight == Sight::Game && !shot.bare && shot.part.is_none() {
-            (self.session.controls.eye, self.session.controls.flat) = (picture.eye, picture.flat);
+            self.shown(&picture);
         }
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
@@ -488,6 +489,15 @@ impl Host<dyn AnyGame> {
         Ok(pixels)
     }
 
+    /// The player points into what this picture shows.
+    fn shown(&mut self, picture: &Composed) {
+        let first = picture.panes.first().map_or(picture, |pane| &pane.picture);
+        let canvas = self.session.settings.canvas;
+        let controls = &mut self.session.controls;
+        (controls.eye, controls.flat) = (first.eye, first.flat);
+        controls.views = Window::of(&picture.panes, picture.size, canvas);
+    }
+
     /// What a window would show, without drawing it. From here the player also hears, and points into the scene.
     pub fn prepare(&mut self, shot: &Shot) -> Result<Composed> {
         self.prepare_for(shot, false)
@@ -496,7 +506,7 @@ impl Host<dyn AnyGame> {
     fn prepare_for(&mut self, shot: &Shot, window: bool) -> Result<Composed> {
         let mut picture = self.compose_for(shot, window)?;
         self.tell(std::mem::take(&mut picture.faults));
-        (self.session.controls.eye, self.session.controls.flat) = (picture.eye, picture.flat);
+        self.shown(&picture);
         self.ear = picture.ear();
         Ok(picture)
     }
@@ -589,6 +599,15 @@ impl<G: Game> Host<G> {
         }
         Ok(taken)
     }
+}
+
+/// What lies at a pixel of this view, from front to back.
+fn picked(composer: &Composer, picture: &Composed, live: Live, art: &agentengine_sprite::Art, at: Vec2) -> Vec<Value> {
+    let mut found = picture.plane(live, art).map(|shot| crate::plane::pick(&shot, at)).unwrap_or_default();
+    if let (Some(eye), Some(world)) = (&picture.eye, live.world) {
+        found.extend(crate::inspect::pick(&composer.stage, world, eye, picture.size, at));
+    }
+    found
 }
 
 impl Host<dyn AnyGame> {
@@ -1007,11 +1026,18 @@ impl Host<dyn AnyGame> {
         let picture = self.compose(shot)?;
         let live = self.session.live();
         let art = self.composer.library.art();
-        let mut found = picture.plane(live, &art).map(|shot| crate::plane::pick(&shot, at)).unwrap_or_default();
-        if let (Some(eye), Some(world)) = (&picture.eye, live.world) {
-            found.extend(crate::inspect::pick(&self.composer.stage, world, eye, picture.size, at));
+        if !picture.panes.is_empty() {
+            let mut found = Vec::new();
+            self.composer.each_pane(&picture, live, |composer, pane| {
+                if pane.area.has(at) {
+                    let [x, y] = pane.area.corner;
+                    let at = at - Vec2::new(x as f32, y as f32);
+                    found.extend(picked(composer, &pane.picture, live, &art, at));
+                }
+            });
+            return Ok(found.into());
         }
-        Ok(found.into())
+        Ok(picked(&self.composer, &picture, live, &art, at).into())
     }
 
     fn look(&mut self, args: &Value) -> Result<Value> {

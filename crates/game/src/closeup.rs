@@ -129,12 +129,16 @@ impl Host<dyn AnyGame> {
     }
 
     /// The same picture, but only the part that is wanted.
-    pub fn close_up(&mut self, shot: Shot, closeup: &Closeup) -> Result<Shot> {
+    pub fn close_up(&mut self, mut shot: Shot, closeup: &Closeup) -> Result<Shot> {
         if *closeup == Closeup::default() {
             return Ok(shot);
         }
         if let Sight::Alone(what) = &shot.sight {
             return Err(only_drawn(what).fix("take it without a part, and larger: `--size 1920x1080`"));
+        }
+        if closeup.around.is_some() {
+            // Of a split screen the first view.
+            shot.player = shot.player.or(Some(0));
         }
         let size = shot.size;
         let [w, h] = size.map(|side| side as f32);

@@ -26,7 +26,7 @@ impl Host<dyn AnyGame> {
         let sky = scene.map_or(&fallback, |(_, sky)| sky);
         let inside = name.as_ref().is_some_and(|name| super::inside(self, world, name, "sky"));
         // Compose with the camera and preferences of this tick, without touching the controls or menus.
-        let mut picture = self.composer.compose(&self.session, &Shot::new(self.size), &[])?;
+        let mut picture = self.composer.compose(&self.session, &Shot::first(self.size), &[])?;
         let mut out = settings(sky, inside);
         out["entity"] = name.into();
         if picture.lit.is_some()

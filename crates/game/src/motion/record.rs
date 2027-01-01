@@ -484,7 +484,7 @@ impl<G: Game> Watch<G> {
     }
 
     fn shot(&self, weight: f64) -> Shot {
-        Shot { weight, exact: false, ..Shot::new(self.log.size) }
+        Shot { weight, exact: false, ..Shot::first(self.log.size) }
     }
 
     /// As a window does it, with the interface, but nothing that the interface wants is done.

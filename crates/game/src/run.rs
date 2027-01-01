@@ -1150,7 +1150,7 @@ impl<G: Game> Screen<G> {
                 return Ok(());
             }
         };
-        let motion = if shown.is_some() { self.host.painter()?.recorded_motion() } else { None };
+        let motion = if shown.is_some() { self.host.painter()?.take_motions() } else { Vec::new() };
         if std::mem::take(&mut self.photo) {
             self.photograph(&shot);
         }
@@ -1162,8 +1162,8 @@ impl<G: Game> Screen<G> {
         let wanted = self.proof.as_mut().is_some_and(|proof| proof.wants(size));
         let shown = wanted.then(|| output.gpu.arrived(output.gpu.bring(&frame.texture)?)).transpose()?;
         output.gpu.queue.present(frame);
-        if let Some(motion) = motion {
-            motion.presented();
+        if !motion.is_empty() {
+            motion.into_iter().for_each(|view| view.presented());
             self.host.painter()?.presented_at(Instant::now());
             self.host.session.motion_history.presented();
         } else {

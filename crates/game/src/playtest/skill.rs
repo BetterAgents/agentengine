@@ -975,12 +975,14 @@ impl<'a, G: Game> Play<'a, G> {
             let menu = std::mem::take(&mut explorer.runner.host.menu);
             let session = &explorer.runner.host.session;
             let (eye, flat, aimed) = (session.controls.eye, session.controls.flat, session.aimed);
+            let views = session.controls.views.clone();
             let next = play.decide(explorer, &hands, delay);
             explorer.runner.host.menu = menu;
             // Unless the time has passed in truth meanwhile, and the camera with it.
             if !play.is_there {
                 let session = &mut explorer.runner.host.session;
                 (session.controls.eye, session.controls.flat, session.aimed) = (eye, flat, aimed);
+                session.controls.views = views;
             }
             let mut next = next?;
             let mistake = explorer.policy.random.chance(skill.mistakes);
@@ -1503,12 +1505,7 @@ fn aimed<G: Game>(explorer: &mut Explorer<G>, at: Vec3, beside: f64) -> Option<V
         let motion = Vec2::new(-turn(yaw, view.yaw), -(pitch - view.pitch) / view.speed.max(1e-4));
         return Some(explorer.runner.pointer + motion * pixels + noise);
     }
-    let canvas = match (&controls.flat, &controls.eye) {
-        (Some(flat), _) => flat.to_canvas(Vec2::new(at.x, at.y)),
-        (_, Some(eye)) => eye.project(at, controls.size)?,
-        _ => return None,
-    };
-    Some(canvas * pixels + noise)
+    Some(controls.on_canvas(at)? * pixels + noise)
 }
 
 /// For the report: the half of all values are below.

@@ -9,8 +9,8 @@ use std::cell::Cell;
 pub struct Places {
     #[cfg(feature = "multiplayer")]
     pub(crate) display: Option<Box<crate::net::present::Display>>,
-    /// The active camera before the tick, only when the shutter needs both samples.
-    pub(crate) shutter: Option<Entity>,
+    /// The cameras that were seen before the tick, only when the shutter needs both samples.
+    pub(crate) shutter: Vec<Entity>,
     space: Vec<Option<(Entity, Transform)>>,
     flat: Vec<Option<(Entity, Transform2)>>,
     /// The camera that follows somebody, where it is in the picture that is made now. It knows more of the mouse than
@@ -22,7 +22,7 @@ pub struct Places {
 /// the mouse nor a window's prediction of other players belongs to the tick.
 #[cfg(not(feature = "packaged"))]
 pub(crate) struct ShutterSample {
-    camera: Entity,
+    cameras: Vec<Entity>,
     space: Vec<Option<(Entity, Transform)>>,
     cuts: Vec<Entity>,
 }
@@ -42,31 +42,34 @@ impl Places {
         if smooth {
             return self.keep(world);
         }
-        self.shutter = world.and_then(crate::focus::shutter_camera);
-        if let Some(world) = world.filter(|_| self.shutter.is_some()) {
+        self.shutter = world.map(crate::focus::shutter_cameras).unwrap_or_default();
+        if let Some(world) = world.filter(|_| !self.shutter.is_empty()) {
             fill(&mut self.space, world.all::<Transform>().map(|(entity, t)| (entity, *t)));
         }
     }
     /// A film can draw this same tick later without another step.
     pub fn for_copy(&self) -> Self {
-        if self.shutter.is_none() {
+        if self.shutter.is_empty() {
             return Self::default();
         }
-        Self { shutter: self.shutter, space: self.space.clone(), ..Self::default() }
+        Self { shutter: self.shutter.clone(), space: self.space.clone(), ..Self::default() }
     }
     #[cfg(not(feature = "packaged"))]
     pub fn sample(&self, cuts: &[Entity]) -> Option<ShutterSample> {
-        Some(ShutterSample { camera: self.shutter?, space: self.space.clone(), cuts: cuts.to_vec() })
+        if self.shutter.is_empty() {
+            return None;
+        }
+        Some(ShutterSample { cameras: self.shutter.clone(), space: self.space.clone(), cuts: cuts.to_vec() })
     }
     #[cfg(not(feature = "packaged"))]
     pub fn restore(&mut self, sample: &ShutterSample, cuts: &mut Vec<Entity>) {
-        self.shutter = Some(sample.camera);
+        self.shutter.clone_from(&sample.cameras);
         self.space.clone_from(&sample.space);
         cuts.clone_from(&sample.cuts);
     }
     /// Before a tick.
     pub fn keep(&mut self, world: Option<&World>) {
-        self.shutter = world.and_then(crate::focus::shutter_camera);
+        self.shutter = world.map(crate::focus::shutter_cameras).unwrap_or_default();
         if let Some(world) = world {
             fill(&mut self.space, world.all::<Transform>().map(|(entity, t)| (entity, *t)));
             fill(&mut self.flat, world.all::<Transform2>().map(|(entity, t)| (entity, *t)));
@@ -75,9 +78,7 @@ impl Places {
     /// These did not move there but were put there.
     pub fn cut(&mut self, entities: &[Entity]) {
         for entity in entities {
-            if self.shutter == Some(*entity) {
-                self.shutter = None;
-            }
+            self.shutter.retain(|camera| camera != entity);
             #[cfg(feature = "multiplayer")]
             if let Some(display) = &mut self.display {
                 display.cut(*entity);
@@ -95,7 +96,7 @@ impl Places {
         {
             self.display = None;
         }
-        self.shutter = None;
+        self.shutter.clear();
         self.space.clear();
         self.flat.clear();
     }

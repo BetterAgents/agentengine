@@ -209,6 +209,11 @@ impl Controls {
             Some(Hand::Keyboard) => one.device = Device::Keyboard,
             None => {}
         }
+        if let Some(view) = self.views.iter().find(|view| view.player == number) {
+            one.pointer = view.from_window(self.pointer, self.size);
+            (one.size, one.eye, one.flat) = (view.size, view.eye, view.flat);
+            one.views.clear();
+        }
         if !one.has_mouse() {
             (one.motion, one.turned, one.wheel) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO);
             one.text.clear();
@@ -418,6 +423,10 @@ impl Controls {
         self.places.get().hands.retain(|_, own| *own != hand);
     }
 
+    /// Whose hands these are, or 0 for those of all.
+    pub(crate) fn number(&self) -> u8 {
+        u8::try_from(self.who).unwrap_or(0)
+    }
     /// The place of whoever did this in the window, or 0 if they have none.
     pub(crate) fn who(&self, event: &Input) -> usize {
         let pad = match event {

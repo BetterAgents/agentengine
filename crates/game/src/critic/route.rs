@@ -43,8 +43,9 @@ impl<G: Game> Host<G> {
         };
         let (subjects, support) = (names("subjects")?, names("support")?);
         let passes = names("passes")?;
-        let shot = Shot { sight, ..Shot::new([w, h]) };
+        let shot = Shot { sight, ..Shot::first([w, h]) };
         let (eye, flat) = (self.session.controls.eye, self.session.controls.flat);
+        let views = self.session.controls.views.clone();
         let result = self.look_only(|host| {
             let pixels = host.take(&shot)?;
             // Save the timings of the ordinary image before drawing any diagnostic.
@@ -70,6 +71,7 @@ impl<G: Game> Host<G> {
             Ok(row)
         });
         (self.session.controls.eye, self.session.controls.flat) = (eye, flat);
+        self.session.controls.views = views;
         result
     }
 }

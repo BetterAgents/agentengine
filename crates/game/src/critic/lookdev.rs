@@ -671,7 +671,7 @@ impl Host<dyn AnyGame> {
             [w, h] if h > HIGH => [(w * HIGH / h).max(1), HIGH],
             size => size.map(|side| side.max(1)),
         };
-        Shot { bare: true, grain: false, ..Shot::new(size) }
+        Shot { bare: true, grain: false, ..Shot::first(size) }
     }
 
     /// The light in such a picture, and what each pixel is, without which nobody knows whether light falls on it.

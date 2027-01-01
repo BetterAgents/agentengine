@@ -654,6 +654,11 @@ pub struct Camera {
     pub far: f32,
     /// The camera with the highest number is used, and of equal ones the first.
     pub priority: i32,
+    /// Whose view it shows, by the number of [`Controls::player`](crate::Controls::player). Two to four players with a
+    /// camera each divide the picture: a split screen. 0 is for everybody: with a higher `priority` than all of those it
+    /// has the whole picture, for a scene that all see together.
+    #[reflect(max = 8, added)]
+    pub player: u8,
     /// Focus in metres along the view or on a named entity such as `"player"`. Out-of-focus lights become
     /// discs. Clear manual focus with `null`. To keep everything sharp, also set `autofocus = false`.
     #[reflect(min = 0.01, added)]
@@ -669,11 +674,15 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { fov: 50., ortho: None, near: 0.05, far: 2000., priority: 0, focus: None, autofocus: None, aperture: 2.8 }
+        Self { fov: 50., ortho: None, near: 0.05, far: 2000., priority: 0, player: 0, focus: None, autofocus: None, aperture: 2.8 }
     }
 }
 
 impl Camera {
+    /// The same for one of several players, who each have a part of the picture.
+    pub fn player(self, player: u8) -> Self {
+        Self { player, ..self }
+    }
     pub fn fov(fov: f32) -> Self {
         Self { fov, ..Self::default() }
     }

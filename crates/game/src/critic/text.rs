@@ -451,11 +451,22 @@ struct Owner {
 impl Host<dyn AnyGame> {
     /// All texts of a picture, of the canvas and of the flat world.
     pub(super) fn written(&mut self, picture: &Composed) -> Result<Vec<Written>> {
-        let menu = self.menu.canvas.commands.len();
+        let menu = if picture.pane { 0 } else { self.menu.canvas.commands.len() };
         let interface = if menu == 0 { usize::MAX } else { picture.own.saturating_sub(menu + 4) };
         let world = self.written_in_world(picture);
         let fonts = self.composer.fonts()?;
-        Ok(written(picture.size, &picture.canvas, picture.own, picture.place, interface, fonts, world))
+        let mut all = written(picture.size, &picture.canvas, picture.own, picture.place, interface, fonts, world);
+        for pane in &picture.panes {
+            let [x, y] = pane.area.corner.map(|side| side as f32);
+            let moved = |[a, b, c, d]: Edges| [a + x, b + y, c + x, d + y];
+            all.extend(self.written(&pane.picture)?.into_iter().map(|one| Written {
+                rect: moved(one.rect),
+                clip: one.clip.map(moved),
+                home: one.home.map(moved),
+                ..one
+            }));
+        }
+        Ok(all)
     }
     fn written_in_world(&self, picture: &Composed) -> Vec<Written> {
         use agentengine_sprite::Sight;
