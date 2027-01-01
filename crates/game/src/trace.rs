@@ -311,7 +311,10 @@ impl Host<dyn AnyGame> {
         }
         let Some(ui) = self.menu.shown() else { return Ok(()) };
         for key in self.session.controls.keys_of(action) {
-            let taken = Menu::named(key, true).and_then(|event| Taken::of(ui, &event, key.clone()));
+            let taken = {
+                let who = self.session.controls.who_named(action);
+                Menu::named(key, true).and_then(|event| Taken::of(ui, who, &event, key.clone()))
+            };
             if let Some(taken) = taken {
                 self.session.controls.aside.get_or_insert_default().notes.keys.push((action.to_owned(), taken));
                 break;

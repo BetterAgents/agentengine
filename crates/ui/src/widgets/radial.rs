@@ -46,12 +46,12 @@ impl Ui {
         let index = self.begin(Role::Radial, name.as_ref(), flags, layout, look);
         let mut response = self.state_of(index);
         // The stick points at one directly.
-        if response.focused && self.stick_at.length() > 0.6 && count > 0 {
-            let turn = real::atan2f(self.stick_at.x, -self.stick_at.y) / std::f32::consts::TAU;
+        if response.focused && self.seat.stick_at.length() > 0.6 && count > 0 {
+            let turn = real::atan2f(self.seat.stick_at.x, -self.seat.stick_at.y) / std::f32::consts::TAU;
             *chosen = (turn * count as f32 + 0.5).rem_euclid(count as f32) as usize % options.len();
         }
         if response.hovered
-            && self.device == Device::Mouse
+            && self.seat.device == Device::Mouse
             && let Some(at) = self.pointer
             && let Some(sector) = self.old.find(response.id).and_then(|i| sector_at(&self.old.nodes[i], at))
         {

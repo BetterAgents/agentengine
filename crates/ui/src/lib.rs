@@ -10,6 +10,7 @@ mod node;
 mod paint;
 mod response;
 mod route;
+mod seats;
 mod text;
 mod theme;
 mod ui;

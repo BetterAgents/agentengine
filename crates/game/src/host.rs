@@ -770,6 +770,11 @@ impl Host<dyn AnyGame> {
     /// Press or release an action or a key. The interface gets a key first, as in a window. An action goes to the
     /// game at once.
     pub fn key(&mut self, name: &str, down: bool, ticks: Option<u32>) -> Result<Value> {
+        if down && name.starts_with("new pad ") && self.menu.writes() {
+            return Err(Fault::new("a text field is open, and it gets the next press").fix("leave the field first"));
+        }
+        let new = if down { self.session.controls.newcomer(name)? } else { None };
+        let name = new.as_deref().unwrap_or(name);
         let plain = self.session.controls.plain(name);
         let is_action = self.session.controls.bindings().actions().contains_key(plain);
         if !is_action {
@@ -790,12 +795,13 @@ impl Host<dyn AnyGame> {
                 return Ok(json!({"used_by": "tune"}));
             }
             let mut commands = self.describe_ui(self.size, false)?;
-            if self.menu.input(event) {
+            let who = self.session.controls.who_named(name);
+            if self.menu.input(who, event) {
                 commands.extend(self.describe_ui(self.size, false)?);
                 if ticks.is_some()
                     && let Some(up) = Menu::named(plain, false)
                 {
-                    self.menu.input(up);
+                    self.menu.input(who, up);
                     commands.extend(self.describe_ui(self.size, false)?);
                 }
                 return Ok(json!({"used_by": "ui", "commands": commands}));
@@ -819,12 +825,14 @@ impl Host<dyn AnyGame> {
             return Ok(true);
         }
         self.describe_ui(self.size, false)?;
-        let used = self.menu.input(event);
+        let who = self.session.controls.who_types();
+        let used = self.menu.input(who, event);
         self.describe_ui(self.size, false)?;
         Ok(used)
     }
 
-    /// Do something to a widget, as a player would. Returns the commands that came of it.
+    /// Do something to a widget, as a player would. Returns the commands that came of it. `player 2 pause/resume` is the
+    /// one with this place, who cannot use the page of another one.
     pub fn act(&mut self, path: &str, act: agentengine_ui::Act) -> Result<Vec<Value>> {
         if self.panel.open && (path == "tune" || path.starts_with("tune/")) {
             self.describe_panel(self.size, true)?;
@@ -840,10 +848,15 @@ impl Host<dyn AnyGame> {
             self.look_at_panel();
             return Ok(Vec::new());
         }
+        let (who, path) = crate::controls::split(path);
+        if who > 0 && !self.session.controls.seated().iter().any(|(seat, _)| *seat == who) {
+            return Err(Fault::new(format!("nobody is player {who}, or their gamepad is away"))
+                .fix(format!("say only `{path}`, or let them come in first")));
+        }
         let mut commands = self.describe_ui(self.size, true)?;
         #[cfg(not(feature = "packaged"))]
         let name = format!("{} {path}", variant(&act).unwrap_or_default());
-        self.menu.ui()?.act(path, act)?;
+        self.menu.ui()?.act_by(who, path, act)?;
         #[cfg(not(feature = "packaged"))]
         self.menu.notes.act(name, path);
         // A button that was pressed comes up again, and a row that was out of view is there.
@@ -896,7 +909,8 @@ impl Host<dyn AnyGame> {
     pub fn aim(&mut self, at: Vec2) -> Result<()> {
         let scale = crate::frame::scale(self.size, self.session.settings.canvas.into());
         self.describe_ui(self.size, false)?;
-        if !self.menu.input(agentengine_ui::Event::Pointer(at * scale)) {
+        let who = self.session.controls.who_types();
+        if !self.menu.input(who, agentengine_ui::Event::Pointer(at * scale)) {
             self.session.controls.point(at);
         }
         Ok(())

@@ -126,7 +126,7 @@ impl Ui {
                         .find(response.id)
                         .and_then(|i| self.old.below(i).find(|k| self.old.nodes[*k].look == Look::Skin(Skin::Field)));
                     let middle = boxed.map(|k| self.old.nodes[k].rect().get_center().x);
-                    let pointer = self.pointer.filter(|_| self.device == crate::Device::Mouse);
+                    let pointer = self.pointer.filter(|_| self.seat.device == crate::Device::Mouse);
                     if pointer.zip(middle).is_some_and(|(at, middle)| at.x < middle) { -1. } else { 1. }
                 }
                 Told::Adjust(by) => f64::from(by),

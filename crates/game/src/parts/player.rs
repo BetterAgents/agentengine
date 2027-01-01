@@ -296,15 +296,17 @@ fn another_layout_keeps_the_place_and_shows_its_own_letter() {
     host.act("keys/up-key", agentengine_ui::Act::Click).unwrap();
     let key =
         |code: char, label: char, down| Input::Key { code: code.into(), label: label.into(), down, repeat: false };
-    let press =
-        |menu: &mut Menu, code, label| menu.window(&key(code, label, true)) && menu.window(&key(code, label, false));
+    let hands = host.session.controls.clone();
+    let press = |menu: &mut Menu, code, label| {
+        menu.window(&hands, &key(code, label, true)) && menu.window(&hands, &key(code, label, false))
+    };
     assert!(press(&mut host.menu, 'Q', 'A'));
     host.describe_ui([1280, 720], true).unwrap();
     assert_eq!(host.session.controls.bindings().actions()["up"][0], "q");
     let text = host.menu.text("page/keys/up-key").unwrap();
     assert!(text.contains("\"A\""), "{text}");
     // Then an American one again.
-    host.menu.window(&key('Q', 'Q', true));
+    host.menu.window(&hands, &key('Q', 'Q', true));
     host.describe_ui([1280, 720], true).unwrap();
     assert!(host.menu.text("page/keys/up-key").unwrap().contains("\"Q\""));
 }

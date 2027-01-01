@@ -222,11 +222,11 @@ impl Host<dyn AnyGame> {
         if matches!(input, Input::Quit | Input::Resize { .. }) {
             return false;
         }
-        let events = self.panel.menu.events(input);
+        let events = self.panel.menu.events(input, &|_| true);
         // What the window is like concerns everybody.
         if matches!(input, Input::Focus(_) | Input::Modifiers { .. }) {
             for event in events {
-                self.panel.menu.input(event);
+                self.panel.menu.input(0, event);
             }
             return false;
         }
@@ -281,13 +281,13 @@ impl Host<dyn AnyGame> {
         match &event {
             // Whoever got the press gets the release.
             Event::Key { down: false, .. } | Event::Pad { down: false, .. } | Event::Button { down: false, .. } => {
-                menu.input(event) || hands == Hands::Panel
+                menu.input(0, event) || hands == Hands::Panel
             }
             Event::Key { key, .. } if hands != Hands::Panel && matches!(key, Key::Enter | Key::Escape) => {
                 // It is written, so the keys are for the game again.
                 let writes = menu.caret().is_some();
                 if writes {
-                    menu.input(event);
+                    menu.input(0, event);
                     self.rest();
                 }
                 writes
@@ -296,19 +296,19 @@ impl Host<dyn AnyGame> {
                 if hands != Hands::Panel && menu.caret().is_none() {
                     return false;
                 }
-                menu.input(event);
+                menu.input(0, event);
                 true
             }
             Event::Pad { .. } | Event::Stick(_) | Event::RightStick(_) => {
                 if hands == Hands::Panel {
-                    menu.input(event);
+                    menu.input(0, event);
                 }
                 hands == Hands::Panel
             }
             _ if hands == Hands::Game => false,
             Event::Button { button, .. } => {
                 let left = *button == Button::Left;
-                if menu.input(event) {
+                if menu.input(0, event) {
                     return true;
                 }
                 if hands == Hands::Both {
@@ -326,7 +326,7 @@ impl Host<dyn AnyGame> {
                 }
                 false
             }
-            _ => menu.input(event) || self.panel.view.picks,
+            _ => menu.input(0, event) || self.panel.view.picks,
         }
     }
 

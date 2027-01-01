@@ -38,6 +38,7 @@ self.menus.saves.checkpoint(step);
 if !self.menus.controls(input, send, Command::Menu) {
     return;
 }
+// Where several people have a place by `input.join`, whoever presses pause has the menu alone, and the others read who.
 // In `mouse`:
 if self.menus.is_open() { Mouse::Visible } else { Mouse::Captured }
 // At the end of `ui`. Show coins and bars only `if !self.menus.is_open()`:

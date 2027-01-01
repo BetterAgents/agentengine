@@ -4,6 +4,7 @@ use crate::{
     edit::{Op, Step},
     input::{Binding, Button, Device, Dir, Event, Key, Mods, Pad},
     node::{Look, Node, Role, is},
+    seats::Seat,
     ui::{Carry, Cue, Grab, Held, Popup, Press, Queued, Source, Told, Ui},
 };
 use agentengine_core::{Rect2, Vec2};
@@ -51,13 +52,22 @@ pub enum Why {
     Popup,
     /// It is dragged.
     Carried,
+    /// The pointer is on it, and it belongs to another player: nothing comes of it.
+    Theirs,
 }
 
 impl Ui {
     /// Take one event. `true` if the interface used it: then the game must not.
     ///
     /// A press and its release always go to the same side.
-    pub fn input(&mut self, mut event: Event) -> bool {
+    pub fn input(&mut self, event: Event) -> bool {
+        self.input_by(0, event)
+    }
+    /// The same for an event of one of several [players](Self::players), or 0 for somebody without a place. It goes to the
+    /// pages of this player, and else to those that are for anybody.
+    pub fn input_by(&mut self, player: usize, mut event: Event) -> bool {
+        let by = self.present(player);
+        let by = self.who_pressed(by, &event);
         // Shift is a modifier, not another key.
         if let Event::Key { key: Key::Char(c), .. } = &mut event {
             *c = c.to_lowercase().next().unwrap_or(*c);
@@ -65,7 +75,7 @@ impl Ui {
         let source = match &event {
             Event::Button { button, down } => Some((Source::Button(*button), *down)),
             Event::Key { key, down, .. } => Some((Source::Key(*key), *down)),
-            Event::Pad { button, down } => Some((Source::Pad(*button), *down)),
+            Event::Pad { button, down } => Some((Source::Pad(by, *button), *down)),
             _ => None,
         };
         // A key that was down before a menu opened repeats for the game, or that would miss its release.
@@ -79,7 +89,7 @@ impl Ui {
                 self.owned.retain(|other| *other != source);
                 owned
             }
-            _ => repeats || self.takes(&event).is_some(),
+            _ => repeats || self.takes(by, &event).is_some(),
         };
         if let (true, Some((source, true))) = (used, source)
             && !self.owned.contains(&source)
@@ -90,33 +100,39 @@ impl Ui {
             self.owned.clear();
         }
         if self.turning() || !self.queue.is_empty() {
-            self.queue.push_back(Queued::Event(event));
+            self.queue.push_back(Queued::Event(by, event));
         } else {
-            self.route(&event);
+            self.route(by, &event);
         }
         used
     }
 
     /// Whether the pointer is over a widget or a panel, so that the game should ignore it.
     pub fn wants_pointer(&self) -> bool {
-        self.press.is_some_and(|p| matches!(p.source, Source::Button(_)))
-            || self.carry.is_some_and(|c| c.pointer)
-            || self.pointer.is_some_and(|at| self.over(at).is_some())
+        let holds = |seat: &Seat| {
+            seat.press.is_some_and(|p| matches!(p.source, Source::Button(_))) || seat.carry.is_some_and(|c| c.pointer)
+        };
+        self.all_seats().any(holds) || self.pointer.is_some_and(|at| self.over(at).is_some())
     }
     /// Whether keys go to a menu or a text field.
     pub fn wants_keys(&self) -> bool {
-        self.listens.is_some() || self.scope_is_modal() || self.scope_nodes().any(|i| self.scene.nodes[i].takes_focus())
+        self.all_seats()
+            .any(|seat| seat.listens.is_some() || self.scope_is_modal(seat) || self.focusable(seat).next().is_some())
     }
 
     /// Who uses an event that the player begins something with, and why. Ask before [`input`](Self::input) gets it. `None`
     /// if it is for the game.
     pub fn taker(&self, event: &Event) -> Option<Taker> {
-        self.takes(event).map(|(i, why)| Taker { path: self.path_of(i), why })
+        self.taker_by(0, event)
+    }
+    /// The same for [`input_by`](Self::input_by).
+    pub fn taker_by(&self, player: usize, event: &Event) -> Option<Taker> {
+        self.takes(self.present(player), event).map(|(i, why)| Taker { path: self.path_of(i), why })
     }
     /// The widget closest to the pointer, with how many pixels lie between them: for a click that has hit nothing.
     pub fn nearest(&self) -> Option<(String, f32)> {
         let at = self.pointer?;
-        let nodes = self.scope_nodes().filter(|i| self.scene.nodes[*i].is(is::ACTIVE));
+        let nodes = self.scope_nodes(self.home_of_pointer()).filter(|i| self.scene.nodes[*i].is(is::ACTIVE));
         let far = |i: usize| {
             let seen = self.scene.nodes[i].visible();
             let close = Vec2::new(
@@ -129,29 +145,57 @@ impl Ui {
         Some((self.path_of(i), far))
     }
 
-    fn takes(&self, event: &Event) -> Option<(usize, Why)> {
+    /// The seats whose pages hear a player: their own, and then what is for anybody.
+    fn heard_by(&self, by: u8) -> impl Iterator<Item = &Seat> {
+        let own = self.all_seats().filter(move |seat| seat.who == by);
+        own.chain(self.all_seats().filter(move |seat| seat.who == 0 && by > 0))
+    }
+    fn takes(&self, by: u8, event: &Event) -> Option<(usize, Why)> {
         let find = |id: u64| self.scene.find(id).unwrap_or(0);
-        let listens = self.listens.map(|id| (find(id), Why::Listens));
-        let modal = || listens.or_else(|| self.scope_is_modal().then(|| (self.scope_node(), Why::Page)));
-        let menu = || {
-            let first = self.scope_nodes().find(|i| self.scene.nodes[*i].takes_focus())?;
-            Some((self.focus.and_then(|id| self.scene.find(id)).unwrap_or(first), Why::Focus))
+        let on = |at: Vec2| {
+            let (i, why) = self.over(at)?;
+            let theirs = !self.is_for_hand(by, self.scene.nodes[i].who);
+            Some((i, if theirs { Why::Theirs } else { why }))
         };
-        let edits = || self.edited().map(|i| (i, Why::Writes));
-        let asks = |asked: bool| asked.then(|| (self.scope_node(), Why::Asks));
-        let carries = || self.carry.map(|carry| (find(carry.id), Why::Carried));
-        let focus = |found: Option<usize>| found.map(|i| (i, Why::Focus));
         match event {
             Event::Pointer(at) => {
                 let at = *at / f64::from(self.area.scale);
-                let press = self.press.filter(|p| matches!(p.source, Source::Button(_)));
-                press.map(|press| (find(press.id), Why::Pointer)).or_else(|| self.over(at))
+                let press = self.all_seats().filter_map(|seat| seat.press);
+                let press = press.into_iter().find(|p| matches!(p.source, Source::Button(_)));
+                press.map(|press| (find(press.id), Why::Pointer)).or_else(|| on(at))
             }
             Event::Button { down: true, .. } => {
-                let popup = || self.popup.map(|popup| (find(popup.owner), Why::Popup));
-                listens.or_else(|| self.pointer.and_then(|at| self.over(at))).or_else(popup)
+                let listens = self.heard_by(by).find_map(|seat| seat.listens);
+                let popup = || self.heard_by(by).find_map(|seat| seat.popup);
+                listens
+                    .map(|id| (find(id), Why::Listens))
+                    .or_else(|| self.pointer.and_then(on))
+                    .or_else(|| popup().map(|popup| (find(popup.owner), Why::Popup)))
             }
-            Event::Wheel(_) => self.pointer.and_then(|at| self.hit_by_wheel(at)).map(|i| (i, Why::Pointer)),
+            Event::Wheel(_) => self.pointer.and_then(|at| self.hit_by_wheel(at)).map(|i| {
+                let own = self.is_for_hand(by, self.scene.nodes[i].who);
+                (i, if own { Why::Pointer } else { Why::Theirs })
+            }),
+            _ => self.heard_by(by).find_map(|seat| self.takes_in(seat, event)),
+        }
+    }
+    /// What uses a key, a button or a stick on the pages of a seat.
+    pub(crate) fn takes_in(&self, seat: &Seat, event: &Event) -> Option<(usize, Why)> {
+        if seat.blocked {
+            return None;
+        }
+        let find = |id: u64| self.scene.find(id).unwrap_or(0);
+        let listens = seat.listens.map(|id| (find(id), Why::Listens));
+        let modal = || listens.or_else(|| self.scope_is_modal(seat).then(|| (self.scope_node(seat), Why::Page)));
+        let menu = || {
+            let first = self.focusable(seat).next()?;
+            Some((seat.focus.and_then(|id| self.scene.find(id)).unwrap_or(first), Why::Focus))
+        };
+        let edits = || self.edited(seat).map(|i| (i, Why::Writes));
+        let asks = |asked: bool| asked.then(|| (self.scope_node(seat), Why::Asks));
+        let carries = || seat.carry.map(|carry| (find(carry.id), Why::Carried));
+        let focus = |found: Option<usize>| found.map(|i| (i, Why::Focus));
+        match event {
             Event::Key { key, down: true, mods, .. } => {
                 let writes = match key {
                     Key::Backspace | Key::Delete | Key::Home | Key::End => edits(),
@@ -161,15 +205,15 @@ impl Ui {
                     }
                     _ => None,
                 };
-                let asked = || asks(self.edited().is_none() && self.asks_keys.contains(key));
+                let asked = || asks(self.edited(seat).is_none() && seat.asks_keys.contains(key));
                 listens.or(writes).or_else(modal).or_else(asked).or_else(|| match key {
-                    Key::Escape => asks(self.asks_back).or_else(carries),
+                    Key::Escape => asks(seat.asks_back).or_else(carries),
                     Key::Up | Key::Down | Key::Left | Key::Right | Key::Tab | Key::Enter | Key::Space => menu(),
                     Key::Backspace | Key::Delete => {
-                        focus(self.focused_binding()).or_else(|| focus(self.focused_list()))
+                        focus(self.focused_binding(seat)).or_else(|| focus(self.focused_list(seat)))
                     }
-                    Key::Home | Key::End => focus(self.focused_list()),
-                    Key::PageUp | Key::PageDown => focus(self.focused_scroll()),
+                    Key::Home | Key::End => focus(self.focused_list(seat)),
+                    Key::PageUp | Key::PageDown => focus(self.focused_scroll(seat)),
                     _ => None,
                 })
             }
@@ -179,15 +223,15 @@ impl Ui {
                 Pad::Start | Pad::Select => listens,
                 _ => modal().or_else(|| match button {
                     Pad::A | Pad::Up | Pad::Down | Pad::Left | Pad::Right => menu(),
-                    Pad::B => asks(self.asks_back).or_else(carries),
-                    Pad::X => focus(self.focused(is::MENU).or(self.focused_binding())),
-                    Pad::LeftShoulder | Pad::RightShoulder => focus(self.tabs_around()),
+                    Pad::B => asks(seat.asks_back).or_else(carries),
+                    Pad::X => focus(self.focused(seat, is::MENU).or(self.focused_binding(seat))),
+                    Pad::LeftShoulder | Pad::RightShoulder => focus(self.tabs_around(seat)),
                     _ => None,
                 }),
             },
             // The game hears that it is at rest, since it may have been moved before a menu opened.
             Event::Stick(stick) if stick.length() > 0.3 => modal().or_else(menu),
-            Event::RightStick(stick) if stick.length() > 0.2 => focus(self.focused_scroll()),
+            Event::RightStick(stick) if stick.length() > 0.2 => focus(self.focused_scroll(seat)),
             _ => None,
         }
     }
@@ -214,19 +258,19 @@ impl Ui {
             takes(node) && node.rect().has_point(at) && node.clip.has_point(at)
         })
     }
-    fn focused(&self, flag: u32) -> Option<usize> {
-        let i = self.scene.find(self.focus?)?;
+    fn focused(&self, seat: &Seat, flag: u32) -> Option<usize> {
+        let i = self.scene.find(seat.focus?)?;
         (self.scene.nodes[i].is(flag) && !self.scene.nodes[i].is(is::DISABLED)).then_some(i)
     }
     /// The text field that gets what is typed.
-    pub(crate) fn edited(&self) -> Option<usize> {
-        self.focused(is::EDIT)
+    pub(crate) fn edited(&self, seat: &Seat) -> Option<usize> {
+        self.focused(seat, is::EDIT)
     }
-    fn focused_list(&self) -> Option<usize> {
-        self.scene.find(self.focus?).and_then(|i| self.scene.around(i, is::ROW))
+    fn focused_list(&self, seat: &Seat) -> Option<usize> {
+        self.scene.find(seat.focus?).and_then(|i| self.scene.around(i, is::ROW))
     }
     /// What the right stick and the page keys scroll.
-    fn focused_scroll(&self) -> Option<usize> {
+    fn focused_scroll(&self, seat: &Seat) -> Option<usize> {
         let scrolls = |i: &usize| self.scene.nodes[*i].scrolls(1);
         let around = |mut i: usize| loop {
             if scrolls(&i) {
@@ -237,126 +281,191 @@ impl Ui {
             }
             i = self.scene.nodes[i].parent as usize;
         };
-        self.focus.and_then(|id| self.scene.find(id)).and_then(around).or_else(|| self.scope_nodes().find(scrolls))
+        seat.focus.and_then(|id| self.scene.find(id)).and_then(around).or_else(|| self.scope_nodes(seat).find(scrolls))
     }
-    fn tabs_around(&self) -> Option<usize> {
-        self.scope_nodes().find(|i| {
+    fn tabs_around(&self, seat: &Seat) -> Option<usize> {
+        self.scope_nodes(seat).find(|i| {
             let node = &self.scene.nodes[*i];
             node.is(is::TABS) && !node.is(is::DISABLED | is::PASSIVE)
         })
     }
 
-    pub(crate) fn route(&mut self, event: &Event) {
+    /// An event reaches the pages that use it now: others may have opened since it came.
+    pub(crate) fn route(&mut self, by: u8, event: &Event) {
+        let outer = self.seat.who;
         match event {
             Event::Pointer(at) => {
                 let at = *at / f64::from(self.area.scale);
+                self.pointer_by = by;
+                let used = self.hit(at).map(|i| self.scene.nodes[i].who).filter(|who| self.is_for_pointer(*who));
+                let page = used.unwrap_or_else(|| self.home_of_pointer().who);
                 if self.pointer.is_none_or(|before| (at - before).length() > 0.5) {
+                    self.sit(page);
                     self.use_device(Device::Mouse);
                 }
                 self.pointer = Some(at);
-                self.drag_to(at);
+                self.each_seat(|ui| ui.drag_to(at));
             }
             Event::PointerLeft => self.pointer = None,
-            Event::Button { button, down } => self.press_button(*button, *down),
+            Event::Button { button, down } => self.press_button(by, *button, *down),
             Event::Wheel(lines) => {
                 let Some(at) = self.pointer else { return };
                 self.wheel(at, *lines);
             }
-            Event::Key { key, down, repeat, mods } => self.key(*key, *down, *repeat, *mods),
+            Event::Blur => self.each_seat(|ui| {
+                ui.seat.press = None;
+                ui.seat.held = None;
+                ui.seat.stick = None;
+                ui.seat.stick_at = Vec2::ZERO;
+                ui.seat.right_stick = Vec2::ZERO;
+                ui.seat.sticks = [Vec2::ZERO; 2];
+                ui.seat.carry = ui.seat.carry.filter(|carry| !carry.pointer);
+            }),
+            // What comes up is over, wherever it went down.
+            Event::Key { key, down: false, .. } => self.let_go(Source::Key(*key)),
+            Event::Pad { button, down: false } => self.let_go(Source::Pad(by, *button)),
+            Event::Stick(stick) | Event::RightStick(stick) => {
+                let side = usize::from(matches!(event, Event::RightStick(_)));
+                if self.present(by.into()) != by {
+                    return; // They have gone since.
+                }
+                if by == 0 {
+                    self.nobody_has_lent(side);
+                }
+                self.sit(by);
+                (self.seat.sticks[side], self.seat.lent[side]) = (*stick, false);
+                if !self.seat.own {
+                    self.sit(0);
+                }
+                let stick = self.stick_for_page(side);
+                if self.seat.blocked {
+                    self.sticks_rest();
+                } else if side == 0 {
+                    self.push_stick(stick)
+                } else {
+                    self.push_right_stick(stick)
+                }
+            }
+            _ => {
+                let taker = self.heard_by(by).find(|seat| self.takes_in(seat, event).is_some());
+                let home = || if self.seat_of(by).own { by } else { 0 };
+                let page = taker.map_or_else(home, |seat| seat.who);
+                self.sit(page);
+                // Somebody else has a dialog over it.
+                if !self.seat.blocked {
+                    self.hear(by, event);
+                }
+            }
+        }
+        self.sit(outer);
+    }
+
+    /// Something that is typed or pressed is for the pages of this seat.
+    fn hear(&mut self, by: u8, event: &Event) {
+        match event {
+            Event::Key { key, repeat, mods, .. } => self.key(*key, *repeat, *mods),
             // The space that activated a button also arrives as text. The field that it opened must not get it.
             Event::Text(text) if text == " " && std::mem::take(&mut self.space_used) => {}
-            Event::Text(text) => {
-                if let Some(i) = self.edited() {
+            Event::Text(text) | Event::Paste(text) => {
+                if let Some(i) = self.edited(&self.seat) {
                     self.tell(self.scene.nodes[i].id, Told::Edit(Op::Insert(text.clone())));
                 }
             }
             Event::Compose(text) => {
-                if let Some(i) = self.edited() {
+                if let Some(i) = self.edited(&self.seat) {
                     self.tell(self.scene.nodes[i].id, Told::Edit(Op::Compose(text.clone())));
                 }
             }
-            Event::Paste(text) => {
-                if let Some(i) = self.edited() {
-                    self.tell(self.scene.nodes[i].id, Told::Edit(Op::Insert(text.clone())));
-                }
-            }
-            Event::Pad { button, down } => self.pad(*button, *down),
-            Event::Stick(stick) => {
-                self.stick_at = *stick;
-                let dir = Dir::of_stick(*stick, self.stick.is_some());
-                if self.stick == dir {
-                    return;
-                }
-                self.stick = dir;
-                self.let_go(Source::Stick);
-                if let Some(dir) = dir {
-                    self.use_device(Device::Gamepad);
-                    self.hold_dir(dir, Source::Stick);
-                    self.steer(dir, false);
-                }
-            }
-            Event::RightStick(stick) => {
-                self.right_stick = if stick.length() > 0.2 { *stick } else { Vec2::ZERO };
-                if self.right_stick != Vec2::ZERO {
-                    self.use_device(Device::Gamepad);
-                }
-            }
-            Event::Blur => {
-                self.press = None;
-                self.held = None;
-                self.stick = None;
-                self.stick_at = Vec2::ZERO;
-                self.right_stick = Vec2::ZERO;
-                self.carry = self.carry.filter(|carry| !carry.pointer);
-            }
+            Event::Pad { button, .. } => self.pad(by, *button),
+            _ => {}
+        }
+    }
+
+    fn push_stick(&mut self, stick: Vec2) {
+        self.seat.stick_at = stick;
+        let dir = Dir::of_stick(stick, self.seat.stick.is_some());
+        if self.seat.stick == dir {
+            return;
+        }
+        self.seat.stick = dir;
+        self.seat.held = self.seat.held.filter(|held| held.source != Source::Stick);
+        if let Some(dir) = dir {
+            self.use_device(Device::Gamepad);
+            self.hold_dir(dir, Source::Stick);
+            self.steer(dir, false);
+        }
+    }
+    fn push_right_stick(&mut self, stick: Vec2) {
+        self.seat.right_stick = if stick.length() > 0.2 { stick } else { Vec2::ZERO };
+        if self.seat.right_stick != Vec2::ZERO {
+            self.use_device(Device::Gamepad);
         }
     }
 
     /// The player has taken this into the hands, and nothing here was meant with it: a key that only the game knows. A
     /// mouse that has moved since stays what is used.
     pub fn holds(&mut self, device: Device) {
-        if (self.device == Device::Gamepad) != (device == Device::Gamepad) {
+        if (self.seat.device == Device::Gamepad) != (device == Device::Gamepad) {
             self.use_device(device);
         }
     }
 
     fn use_device(&mut self, device: Device) {
         if device == Device::Mouse {
-            self.focus_known &= self.device == Device::Mouse && !self.focus_visible;
-            self.focus_visible = false;
+            self.seat.focus_known &= self.seat.device == Device::Mouse && !self.seat.focus_visible;
+            self.seat.focus_visible = false;
         }
-        self.device = device;
+        self.seat.device = device;
     }
 
     // The pointer.
 
-    fn press_button(&mut self, button: Button, down: bool) {
-        if let (Some(id), true) = (self.listens, down) {
+    fn press_button(&mut self, by: u8, button: Button, down: bool) {
+        if !down {
+            // It comes up where it went down.
+            return self.each_seat(|ui| match ui.pointer {
+                Some(at) if button == Button::Left => ui.release_at(at),
+                Some(_) => {}
+                // Released outside of the window.
+                None => {
+                    ui.seat.press = ui.seat.press.filter(|press| press.source != Source::Button(button));
+                    ui.seat.carry = ui.seat.carry.filter(|carry| !carry.pointer);
+                }
+            });
+        }
+        let listens = self.heard_by(by).find_map(|seat| Some((seat.who, seat.listens?)));
+        if let Some((who, id)) = listens {
             self.tell(id, Told::Bind(Binding::Mouse(button)));
-            self.listens = None;
+            self.sit(who);
+            self.seat.listens = None;
             return;
         }
-        let Some(at) = self.pointer else {
-            // Released outside of the window.
-            if !down {
-                self.press = self.press.filter(|press| press.source != Source::Button(button));
-                self.carry = self.carry.filter(|carry| !carry.pointer);
+        let Some(at) = self.pointer else { return };
+        // Who uses it knows what it is: no tip until the pointer comes back.
+        self.hovered_since = f64::INFINITY;
+        let pages: Vec<u8> = self.heard_by(by).map(|seat| seat.who).collect();
+        for who in pages {
+            self.sit(who);
+            if matches!(button, Button::Left | Button::Right) && self.close_popup_outside(at) {
+                self.seat.device = Device::Mouse;
+                return;
+            }
+        }
+        let hit = self.hit(at);
+        let on = hit.or_else(|| self.bar_at(at).map(|(i, _)| i));
+        let who = on.map_or_else(|| self.home_of_pointer().who, |i| self.scene.nodes[i].who);
+        if !self.is_for_hand(by, who) {
+            if hit.is_some_and(|i| self.scene.nodes[i].is(is::ACTIVE)) {
+                self.cue(Cue::Refuse);
             }
             return;
-        };
-        if down {
-            self.device = Device::Mouse;
-            // Who uses it knows what it is: no tip until the pointer comes back.
-            self.hovered_since = f64::INFINITY;
         }
-        match (button, down) {
-            (Button::Left, true) => self.press_at(at),
-            (Button::Left, false) => self.release_at(at),
-            (Button::Right, true) => {
-                if self.close_popup_outside(at) {
-                    return;
-                }
-                if let Some(i) = self.hit(at)
+        self.sit(who);
+        self.seat.device = Device::Mouse;
+        match button {
+            Button::Left => self.press_at(at),
+            Button::Right => {
+                if let Some(i) = hit
                     && self.scene.nodes[i].flags & (is::ACTIVE | is::DISABLED) == is::ACTIVE
                 {
                     self.set_focus(i, false);
@@ -369,7 +478,7 @@ impl Ui {
 
     /// A press beside an open menu closes it, and does nothing else.
     fn close_popup_outside(&mut self, at: Vec2) -> bool {
-        let Some(popup) = self.popup else { return false };
+        let Some(popup) = self.seat.popup else { return false };
         let inside = |i: usize| {
             let top = self.scene.around(i, is::LAYER).is_some_and(|layer| self.scene.nodes[layer].role == Role::Menu);
             top || self.scene.nodes[i].id == popup.owner
@@ -381,19 +490,16 @@ impl Ui {
         true
     }
     pub(crate) fn close_popup(&mut self) {
-        self.popup = None;
+        self.seat.popup = None;
         self.again = true;
         self.cue(Cue::Close);
     }
     pub(crate) fn open_popup(&mut self, owner: u64, at: Option<Vec2>) {
-        self.popup = Some(Popup { owner, at });
+        self.seat.popup = Some(Popup { owner, at });
         self.cue(Cue::Open);
     }
 
     fn press_at(&mut self, at: Vec2) {
-        if self.close_popup_outside(at) {
-            return;
-        }
         let press = |id, grab| Press {
             id,
             source: Source::Button(Button::Left),
@@ -405,7 +511,7 @@ impl Ui {
         if let Some((i, bar)) = self.bar_at(at) {
             // Beside the bar: it jumps there first.
             let held = if bar.has_point(at) { at.y - bar.position.y } else { bar.size.y * 0.5 };
-            self.press = Some(press(self.scene.nodes[i].id, Grab::Bar(i, held)));
+            self.seat.press = Some(press(self.scene.nodes[i].id, Grab::Bar(i, held)));
             self.drag_to(at);
             return;
         }
@@ -426,7 +532,7 @@ impl Ui {
         } else {
             Grab::Widget
         };
-        self.press = Some(press(id, grab));
+        self.seat.press = Some(press(id, grab));
         if !node.is(is::PASSIVE) {
             self.set_focus(i, false);
         }
@@ -457,10 +563,13 @@ impl Ui {
     }
 
     fn release_at(&mut self, at: Vec2) {
-        let press = self.press.take_if(|press| press.source == Source::Button(Button::Left));
-        if let Some(carry) = self.carry.take_if(|carry| carry.pointer) {
+        let press = self.seat.press.take_if(|press| press.source == Source::Button(Button::Left));
+        if let Some(carry) = self.seat.carry.take_if(|carry| carry.pointer) {
             // What is dragged lies under the pointer, but does not take part.
-            let target = self.hit(at).filter(|i| self.scene.nodes[*i].flags & (is::DROP | is::DISABLED) == is::DROP);
+            let target = self.hit(at).filter(|i| {
+                let node = &self.scene.nodes[*i];
+                node.flags & (is::DROP | is::DISABLED) == is::DROP && self.is_for_pointer(node.who)
+            });
             match target.map(|i| self.scene.nodes[i].id) {
                 Some(id) if id != carry.id => self.tell(id, Told::Drop(carry.number)),
                 _ => self.cue(Cue::Refuse),
@@ -489,7 +598,7 @@ impl Ui {
     }
 
     fn drag_to(&mut self, at: Vec2) {
-        let Some(press) = self.press.filter(|p| p.source == Source::Button(Button::Left)) else { return };
+        let Some(press) = self.seat.press.filter(|p| p.source == Source::Button(Button::Left)) else { return };
         let Some(i) = self.scene.find(press.id) else { return };
         match press.grab {
             Grab::Slide => self.slide(press.id, at),
@@ -512,9 +621,9 @@ impl Ui {
             }
             Grab::Widget => {
                 let node = &self.scene.nodes[i];
-                if node.is(is::DRAG) && self.carry.is_none() && (at - press.from).length() > DRAG_FROM {
-                    self.carry = Some(Carry { id: press.id, number: node.number, pointer: true });
-                    if let Some(press) = &mut self.press {
+                if node.is(is::DRAG) && self.seat.carry.is_none() && (at - press.from).length() > DRAG_FROM {
+                    self.seat.carry = Some(Carry { id: press.id, number: node.number, pointer: true });
+                    if let Some(press) = &mut self.seat.press {
                         press.spent = true;
                     }
                 }
@@ -580,7 +689,8 @@ impl Ui {
         loop {
             let node = &self.scene.nodes[i];
             let (id, parent, last) = (node.id, node.parent as usize, i == 0 || node.is(is::LAYER));
-            let (scrolls, content, size) = ([node.scrolls(0), node.scrolls(1)], node.content, node.size);
+            let own = self.is_for_pointer(node.who);
+            let (scrolls, content, size) = ([0, 1].map(|axis| own && node.scrolls(axis)), node.content, node.size);
             for axis in 0..2 {
                 let most = content[axis] - size[axis];
                 if !scrolls[axis] || lines[axis] == 0. {
@@ -602,15 +712,11 @@ impl Ui {
 
     // Keys and gamepad.
 
-    fn key(&mut self, key: Key, down: bool, repeat: bool, mods: Mods) {
-        if !down {
-            self.let_go(Source::Key(key));
-            return;
-        }
+    fn key(&mut self, key: Key, repeat: bool, mods: Mods) {
         self.space_used = false;
-        if let Some(id) = self.listens {
+        if let Some(id) = self.seat.listens {
             if !repeat {
-                self.listens = None;
+                self.seat.listens = None;
                 self.again = true;
                 if key != Key::Escape {
                     self.tell(id, Told::Bind(Binding::Key(key)));
@@ -618,7 +724,7 @@ impl Ui {
             }
             return;
         }
-        let editing = self.edited();
+        let editing = self.edited(&self.seat);
         if let Some(i) = editing
             && let Some(op) = edit_key(key, mods, self.scene.nodes[i].is(is::MULTILINE))
         {
@@ -631,8 +737,8 @@ impl Ui {
                 _ => false,
             };
             if !leaves {
-                self.device = Device::Keyboard;
-                self.focus_visible = true;
+                self.seat.device = Device::Keyboard;
+                self.seat.focus_visible = true;
                 self.tell(id, Told::Edit(op));
                 return;
             }
@@ -641,9 +747,8 @@ impl Ui {
         if repeat {
             return;
         }
-        if editing.is_none() && self.popup.is_none() && self.asks_keys.contains(&key) {
-            // To no widget: 0 is `back`, 1 the page.
-            return self.tell(2, Told::Key(key));
+        if editing.is_none() && self.seat.popup.is_none() && self.seat.asks_keys.contains(&key) {
+            return self.tell(self.seat.key_id(), Told::Key(key));
         }
         if let Some(dir) = Dir::of_key(key) {
             self.use_device(Device::Keyboard);
@@ -669,7 +774,7 @@ impl Ui {
             Key::PageUp | Key::PageDown => self.page(key == Key::PageDown),
             Key::Home | Key::End => self.far_row(key == Key::End),
             Key::Backspace | Key::Delete => {
-                if let Some(i) = self.focused_binding() {
+                if let Some(i) = self.focused_binding(&self.seat) {
                     self.tell(self.scene.nodes[i].id, Told::Bind(Binding::None));
                 }
             }
@@ -677,33 +782,29 @@ impl Ui {
         }
     }
     /// The field for a key that has the focus.
-    fn focused_binding(&self) -> Option<usize> {
-        self.focused(is::ACTIVE).filter(|i| self.scene.nodes[*i].role == Role::Binding)
+    fn focused_binding(&self, seat: &Seat) -> Option<usize> {
+        self.focused(seat, is::ACTIVE).filter(|i| self.scene.nodes[*i].role == Role::Binding)
     }
 
-    fn pad(&mut self, button: Pad, down: bool) {
-        if !down {
-            self.let_go(Source::Pad(button));
-            return;
-        }
-        if let Some(id) = self.listens {
-            self.listens = None;
+    fn pad(&mut self, by: u8, button: Pad) {
+        if let Some(id) = self.seat.listens {
+            self.seat.listens = None;
             self.tell(id, Told::Bind(Binding::Pad(button)));
             return;
         }
         if let Some(dir) = Dir::of_pad(button) {
             self.use_device(Device::Gamepad);
-            self.hold_dir(dir, Source::Pad(button));
+            self.hold_dir(dir, Source::Pad(by, button));
             return self.steer(dir, false);
         }
         match button {
-            Pad::A => self.accept(Source::Pad(button), Device::Gamepad),
+            Pad::A => self.accept(Source::Pad(by, button), Device::Gamepad),
             Pad::B => {
                 self.use_device(Device::Gamepad);
                 self.go_back();
             }
             Pad::X => {
-                if let Some(i) = self.focused(is::MENU).or(self.focused_binding()) {
+                if let Some(i) = self.focused(&self.seat, is::MENU).or(self.focused_binding(&self.seat)) {
                     self.use_device(Device::Gamepad);
                     self.tell(self.scene.nodes[i].id, Told::Menu);
                 }
@@ -717,22 +818,24 @@ impl Ui {
     }
 
     fn turn_tab(&mut self, forward: bool) {
-        if let Some(i) = self.tabs_around() {
+        if let Some(i) = self.tabs_around(&self.seat) {
             self.tell(self.scene.nodes[i].id, Told::Adjust(if forward { 1 } else { -1 }));
         }
     }
 
     fn hold_dir(&mut self, dir: Dir, source: Source) {
-        self.held = Some(Held { dir, source, next: self.now + REPEAT_AFTER });
+        self.seat.held = Some(Held { dir, source, next: self.now + REPEAT_AFTER });
     }
     fn let_go(&mut self, source: Source) {
-        self.held = self.held.filter(|held| held.source != source);
-        self.press = self.press.filter(|press| press.source != source);
+        self.each_seat(|ui| {
+            ui.seat.held = ui.seat.held.filter(|held| held.source != source);
+            ui.seat.press = ui.seat.press.filter(|press| press.source != source);
+        });
     }
 
     fn accept(&mut self, source: Source, device: Device) {
         self.use_device(device);
-        let Some(i) = self.focus.and_then(|id| self.scene.find(id)) else { return };
+        let Some(i) = self.seat.focus.and_then(|id| self.scene.find(id)) else { return };
         if !self.show_focus() {
             return;
         }
@@ -741,8 +844,8 @@ impl Ui {
         if node.is(is::DISABLED) {
             return self.cue(Cue::Refuse);
         }
-        if let Some(carry) = self.carry {
-            self.carry = None;
+        if let Some(carry) = self.seat.carry {
+            self.seat.carry = None;
             if id == carry.id {
                 // Twice on the same thing is what two clicks are.
                 self.tell(id, Told::Click(2));
@@ -751,10 +854,11 @@ impl Ui {
             }
             return;
         }
-        self.press = Some(Press { id, source, grab: Grab::Widget, from: Vec2::ZERO, since: self.now, spent: false });
-        self.focused_since = f64::INFINITY;
+        self.seat.press =
+            Some(Press { id, source, grab: Grab::Widget, from: Vec2::ZERO, since: self.now, spent: false });
+        self.seat.focused_since = f64::INFINITY;
         if node.is(is::DRAG) {
-            self.carry = Some(Carry { id, number: node.number, pointer: false });
+            self.seat.carry = Some(Carry { id, number: node.number, pointer: false });
             self.cue(Cue::Click);
         } else if node.hold == 0. {
             // The middle of a radial menu is not a choice, so keys take what is chosen.
@@ -770,14 +874,14 @@ impl Ui {
 
     /// Escape or B: out of what was opened last.
     fn go_back(&mut self) {
-        if self.carry.take().is_some() {
+        if self.seat.carry.take().is_some() {
             self.cue(Cue::Close);
-        } else if self.popup.is_some() {
+        } else if self.seat.popup.is_some() {
             self.close_popup();
-        } else if self.scope_is_modal() {
-            self.tell(self.scope, Told::Close);
-        } else if self.asks_back {
-            self.tell(0, Told::Close);
+        } else if self.scope_is_modal(&self.seat) {
+            self.tell(self.seat.scope, Told::Close);
+        } else if self.seat.asks_back {
+            self.tell(self.seat.back_id(), Told::Close);
         }
     }
 
@@ -785,48 +889,7 @@ impl Ui {
 
     /// What happens without input: repeats, long presses, scrolling.
     pub(crate) fn pass_time(&mut self) {
-        // After a long pause only the last few count.
-        for _ in 0..4 {
-            let Some(held) = self.held.as_mut().filter(|held| held.next <= self.now) else { break };
-            let dir = held.dir;
-            held.next = (held.next + REPEAT_EVERY).max(self.now - 3. * REPEAT_EVERY);
-            if self.turning() || !self.queue.is_empty() {
-                self.queue.push_back(Queued::Repeat(dir));
-            } else {
-                self.steer(dir, true);
-            }
-        }
-        if let Some(press) = self.press.filter(|press| !press.spent)
-            && let Some(i) = self.scene.find(press.id)
-        {
-            let node = &self.scene.nodes[i];
-            let (hold, has_menu) = (f64::from(node.hold), node.is(is::MENU));
-            let long = if hold > 0. { hold } else { LONG_PRESS };
-            let still =
-                !matches!(press.source, Source::Button(_)) || self.pointer.and_then(|at| self.hit(at)) == Some(i);
-            if press.grab == Grab::Widget && self.now - press.since >= long && still {
-                if let Some(press) = &mut self.press {
-                    press.spent = true;
-                }
-                if hold > 0. {
-                    self.tell(press.id, Told::Click(1));
-                } else {
-                    self.tell(press.id, Told::Long);
-                    if has_menu {
-                        self.tell(press.id, Told::Menu);
-                    }
-                }
-            }
-        }
-        if self.right_stick != Vec2::ZERO
-            && let Some(i) = self.focused_scroll()
-        {
-            let node = &self.scene.nodes[i];
-            let (id, most) = (node.id, node.content[1] - node.size[1]);
-            let by = self.right_stick.y * 1400. * self.step;
-            let memory = self.recall(id);
-            memory.target[1] = (memory.target[1] + by).clamp(0., most.max(0.));
-        }
+        self.each_seat(Self::hold_on);
         // Offsets run to their target, three quarters of the way in every 60 ms.
         let part =
             if self.theme.motion.change > 0. { 1. - agentengine_core::math::real::expf(-self.step * 23.) } else { 1. };
@@ -841,6 +904,52 @@ impl Ui {
                         if way.abs() < 0.5 { memory.target[axis] } else { memory.offset[axis] + way * part };
                 }
             }
+        }
+    }
+    /// What the player of this seat holds.
+    fn hold_on(&mut self) {
+        // After a long pause only the last few count.
+        for _ in 0..4 {
+            let Some(held) = self.seat.held.as_mut().filter(|held| held.next <= self.now) else { break };
+            let dir = held.dir;
+            held.next = (held.next + REPEAT_EVERY).max(self.now - 3. * REPEAT_EVERY);
+            if self.turning() || !self.queue.is_empty() {
+                self.queue.push_back(Queued::Repeat(self.seat.who, dir));
+            } else {
+                self.steer(dir, true);
+            }
+        }
+        if let Some(press) = self.seat.press.filter(|press| !press.spent)
+            && let Some(i) = self.scene.find(press.id)
+        {
+            let node = &self.scene.nodes[i];
+            let (hold, has_menu) = (f64::from(node.hold), node.is(is::MENU));
+            let long = if hold > 0. { hold } else { LONG_PRESS };
+            let still =
+                !matches!(press.source, Source::Button(_)) || self.pointer.and_then(|at| self.hit(at)) == Some(i);
+            if press.grab == Grab::Widget && self.now - press.since >= long && still {
+                if let Some(press) = &mut self.seat.press {
+                    press.spent = true;
+                }
+                if hold > 0. {
+                    self.tell(press.id, Told::Click(1));
+                } else {
+                    self.tell(press.id, Told::Long);
+                    if has_menu {
+                        self.tell(press.id, Told::Menu);
+                    }
+                }
+            }
+        }
+        if self.seat.right_stick != Vec2::ZERO
+            && !self.seat.blocked
+            && let Some(i) = self.focused_scroll(&self.seat)
+        {
+            let node = &self.scene.nodes[i];
+            let (id, most) = (node.id, node.content[1] - node.size[1]);
+            let by = self.seat.right_stick.y * 1400. * self.step;
+            let memory = self.recall(id);
+            memory.target[1] = (memory.target[1] + by).clamp(0., most.max(0.));
         }
     }
 }

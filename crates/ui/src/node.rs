@@ -421,6 +421,8 @@ pub(crate) struct Node {
     /// The node whose path is before the own name.
     pub scope: u32,
     pub flags: u32,
+    /// The player whose page it is on, or 0 for anybody.
+    pub who: u8,
     pub role: Role,
     pub layout: Layout,
     pub look: Look,

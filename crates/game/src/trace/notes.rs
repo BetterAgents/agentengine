@@ -54,6 +54,7 @@ fn reason(why: Why) -> &'static str {
         Why::Asks => "`ui` asks for this key itself",
         Why::Popup => "its list is open, and this only closes it",
         Why::Carried => "it is being dragged",
+        Why::Theirs => "it is on the page of another player, and nothing comes of it",
     }
 }
 
@@ -84,20 +85,20 @@ fn is_text(name: &str) -> bool {
 
 impl Taken {
     /// Who would use this event now.
-    pub fn of(ui: &Ui, event: &Event, input: String) -> Option<Self> {
-        let Taker { path, why } = ui.taker(event)?;
+    pub fn of(ui: &Ui, who: usize, event: &Event, input: String) -> Option<Self> {
+        let Taker { path, why } = ui.taker_by(who, event)?;
         Some(Self { input, down: true, by: path, why: reason(why), disabled: why == Why::Disabled, sent: 0..0 })
     }
 }
 
 impl Notes {
     /// Before the interface gets an event. The answer is for [`used`](Self::used).
-    pub fn look(&mut self, ui: &Ui, event: &Event) -> Option<Taken> {
+    pub fn look(&mut self, ui: &Ui, who: usize, event: &Event) -> Option<Taken> {
         if matches!(event, Event::Pointer(_) | Event::Compose(_) | Event::Blur | Event::PointerLeft) {
             return None;
         }
         let is_click = matches!(event, Event::Button { down: true, .. });
-        let taken = ui.taker(event).is_some();
+        let taken = ui.taker_by(who, event).is_some();
         if !taken && is_click {
             self.beside = ui.nearest();
             return None;
@@ -105,12 +106,12 @@ impl Notes {
         let (input, down) = name_of(event)?;
         if !taken && down {
             // The game gets it, although a page is open.
-            self.page = ui.taker(&Event::key(Key::Enter)).map(|page| page.path).or(self.page.take());
+            self.page = ui.taker_by(who, &Event::key(Key::Enter)).map(|page| page.path).or(self.page.take());
             return None;
         }
         // Something that comes up belongs to whoever had it when it went down.
         if down {
-            return Taken::of(ui, event, input);
+            return Taken::of(ui, who, event, input);
         }
         let old = self.taken.iter().rev().chain(&self.last).find(|one| one.input == input)?;
         Some(Taken { input, down: false, sent: 0..0, ..old.clone() })

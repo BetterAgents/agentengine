@@ -184,7 +184,7 @@ words! {
     play fresh resume levels load save settings credits quit back pause again leave
     won lost done next retry time score best star
     game keys volume music sounds speech interface rumble shake smoothing full
-    locked pieces
+    locked pieces whose
     again_title again_text leave_title leave_text leave_level quit_title yes no broken_title broken_text okay
 }
 
@@ -224,6 +224,9 @@ pub enum Page {
 #[derive(Clone, Debug, PartialEq, Reflect)]
 pub enum Command {
     Open(Page),
+    /// The pause, in the hands of this player until they close it, by the number of their place. `controls` sends it
+    /// where several people play.
+    Pause(usize),
     /// To the page before, and from the pause into the game.
     Back,
     /// Begin a level by its scene, or by its name if it has none.
@@ -312,6 +315,9 @@ pub struct Menus {
     /// The `title` of the settings, for pages without one.
     #[reflect(added)]
     pub named: String,
+    /// Of several players, the one who has paused and has the pages now. 0 is anybody.
+    #[reflect(added)]
+    pub by: usize,
 }
 
 impl Default for Menus {
@@ -341,6 +347,7 @@ impl Default for Menus {
             style: None,
             mode: String::new(),
             named: String::new(),
+            by: 0,
         }
     }
 }
@@ -568,6 +575,9 @@ impl Menus {
 
     fn open(&mut self, page: Page) {
         (self.came, self.page, self.time) = (self.page, page, 0.);
+        if matches!(page, Page::Game | Page::Title | Page::End) {
+            self.by = 0;
+        }
     }
     /// A level from its beginning, as soon as its world is there.
     fn begin(&mut self, scene: &str) {
@@ -593,6 +603,12 @@ impl Menus {
                 self.open(Page::Pause);
             }
             Command::Open(Page::Pause) => {}
+            Command::Pause(player) => {
+                if self.page == Page::Game {
+                    self.obey(&Command::Open(Page::Pause), step);
+                    self.by = if self.page == Page::Pause { *player } else { 0 };
+                }
+            }
             Command::Open(page) => {
                 if self.page != *page {
                     self.tab = 0;
@@ -870,13 +886,23 @@ impl Menus {
         }
     }
 
-    /// In `controls` of the game. `false`: the player does not play now, so the game reads no key.
+    /// In `controls` of the game. `false`: the player does not play now, so the game reads no key. Where several people
+    /// have a place, whoever presses pause has the menu alone, until they close it or are gone.
     pub fn controls<C>(&self, input: &Controls, send: &mut Vec<C>, wrap: impl Fn(Command) -> C) -> bool {
         if self.is_paused() || self.is_over() {
-            // The key that has opened the pause closes it too.
+            // The key that has opened the pause closes it too, in the same hands.
+            let theirs = Some(self.by).filter(|by| input.players().contains(by)).map(|by| input.player(by));
+            let input = theirs.as_ref().filter(|own| own.here()).unwrap_or(input);
             if self.page == Page::Pause && self.asks.is_none() && self.time > 0. && input.pressed("pause") {
                 send.push(wrap(Command::Open(Page::Game)));
             }
+            return false;
+        }
+        let players = input.players();
+        if players.len() > 1
+            && let Some(by) = players.into_iter().find(|by| input.player(*by).pressed("pause"))
+        {
+            send.push(wrap(Command::Pause(by)));
             return false;
         }
         if input.pressed("pause") || (TABLE.pauses && !input.focused()) {
@@ -974,6 +1000,18 @@ impl Menus {
         below: Option<&Below>,
         rows: Option<&Rows<C>>,
     ) {
+        ui.for_player(self.by, |ui| self.pages_of(ui, send, wrap, draw, below, rows));
+    }
+
+    fn pages_of<C>(
+        &self,
+        ui: &mut Ui,
+        send: &mut Vec<C>,
+        wrap: impl Fn(Command) -> C,
+        draw: Option<&Drawn>,
+        below: Option<&Below>,
+        rows: Option<&Rows<C>>,
+    ) {
         let style = self.style.unwrap_or(TABLE.style);
         if let Some(theme) = self.style.and_then(Style::theme)
             && ui.theme() != theme.get()
@@ -995,6 +1033,11 @@ impl Menus {
             }
             Page::Credits => self.credits_page(ui, look, &mut out),
             Page::End => self.end_page(ui, look, &mut out),
+        }
+        if ui.whose() > 0 {
+            // For the others, who press and nothing happens.
+            let text = TABLE.words.whose.replace("{n}", &ui.whose().to_string());
+            ui.anchor(Anchor::TopRight).id("whose").padding_xy(14, 8).panel(|ui| ui.label(text));
         }
         out.extend(self.question(ui));
         self.transition.cover(ui);

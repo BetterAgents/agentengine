@@ -150,7 +150,7 @@ impl Ui {
     }
     /// What a button does, with the key or the button of the gamepad that the player uses now.
     pub fn prompt(&mut self, key: Key, pad: Pad, does: impl AsRef<str>) {
-        let name = if self.device == Device::Gamepad { pad.to_string() } else { key.to_string() };
+        let name = if self.seat.device == Device::Gamepad { pad.to_string() } else { key.to_string() };
         let tone = if self.next.tone == Tone::Plain { Tone::Muted } else { self.next.tone };
         self.next.tone = Tone::Plain;
         self.next.text_size = self.next.text_size.or(Some(self.theme.text.caption + 1.));

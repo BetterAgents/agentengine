@@ -483,7 +483,7 @@ fn steps(host: &mut Host<Hall>, ticks: usize) {
 }
 /// As a window does it.
 fn window(host: &mut Host<Hall>, event: &Event) {
-    if !host.menu.window(event) {
+    if !host.menu.window(&host.session.controls, event) {
         host.session.controls.input(event);
     }
     let size = host.size;

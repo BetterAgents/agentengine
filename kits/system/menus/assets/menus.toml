@@ -101,6 +101,8 @@ full = "Full screen"
 
 locked = "Locked"
 pieces = "With works by"
+# For the others, where several people play and one of them has paused.
+whose = "Player {n} has the menu"
 
 # Questions before something is lost.
 again_title = "Begin again?"

@@ -130,7 +130,7 @@ impl Ui {
 
     /// The row of this list that has the focus.
     fn focus_row(&self, list: u64) -> Option<usize> {
-        let mut i = self.old.find(self.focus?)?;
+        let mut i = self.old.find(self.seat.focus?)?;
         loop {
             i = self.old.around(i, is::ROW)?;
             let parent = self.old.nodes[i].parent as usize;
