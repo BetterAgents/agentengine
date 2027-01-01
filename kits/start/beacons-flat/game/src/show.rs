@@ -6,8 +6,8 @@ use agentengine_game::prelude::*;
 pub fn draw(game: &State, frame: &mut Frame) {
     frame.background = Color::hex(0x0b1429ff);
     let pulse = (frame.time * 0.9).fract() as f32;
-    let height = 12.8_f64.max(21.5 * frame.size.y() / frame.size.x());
-    let mut board = frame.flat(Vec2::ZERO, height);
+    let height = 13.6_f64.max(21.5 * frame.size.y() / frame.size.x());
+    let mut board = frame.flat(vec2(0., 0.25), height);
     // Coil tracks around the board. The break on each side marks the middle.
     for i in 0..14 {
         let d = f64::from(i);
@@ -38,7 +38,7 @@ pub fn draw(game: &State, frame: &mut Frame) {
     let which = game.score as usize % LIGHTS.len();
     for (i, &(x, y)) in LIGHTS.iter().enumerate() {
         let c = vec2(f64::from(x), f64::from(y));
-        let ring = if i < which { 0x60e7caff } else { 0x4b7699ff };
+        let ring = if i < which { 0x60e7caff } else { 0x7fabceff };
         board.circle(c, 0.39, Color::hex(0x0e2944ff));
         board.ring(c, 0.38, 0.045, Color::hex(ring));
         if i != which {
@@ -81,11 +81,11 @@ fn score(game: &State, frame: &mut Frame) {
     let count = n % LIGHTS.len();
     let ink = Color::hex(0x07132ce8);
     let gold = Color::hex(0xffce65ff);
-    frame.rounded(Rect2::new(vec2(30., 26.), vec2(328., 90.)), 19., ink);
-    frame.text(&format!("BEACONS   {count} / {}", LIGHTS.len()), vec2(53., 41.), 24., Color::WHITE);
-    frame.text_right(&format!("Lap {lap}"), vec2(333., 42.), 21., gold);
+    frame.rounded(Rect2::new(vec2(30., 14.), vec2(328., 90.)), 19., ink);
+    frame.text(&format!("BEACONS   {count} / {}", LIGHTS.len()), vec2(53., 29.), 24., Color::WHITE);
+    frame.text_right(&format!("Lap {lap}"), vec2(333., 30.), 21., gold);
     for i in 0..LIGHTS.len() {
-        let at = vec2(54. + i as f64 * 35.5, 86.);
+        let at = vec2(54. + i as f64 * 35.5, 74.);
         let color = if i < count { gold } else { Color::hex(0x42607aff) };
         frame.rounded(Rect2::new(at, vec2(29., 8.)), 4., color);
     }

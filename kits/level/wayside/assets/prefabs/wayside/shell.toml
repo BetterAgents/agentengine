@@ -15,7 +15,8 @@ surface = "stone"
 
 [parts.ceiling]
 at = [0, 3.11, 0]
-mesh.box.size = [6, 0.16, 6]
+# Its edge ends inside the walls. At 6 m it would lie in the plane of the gable and flicker.
+mesh.box.size = [5.9, 0.16, 5.9]
 material.color = "#c68c54"
 solid = {}
 

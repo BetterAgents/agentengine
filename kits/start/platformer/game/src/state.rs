@@ -511,6 +511,9 @@ impl Game for State {
         bot.deaths(self.run.deaths);
         bot.score(self.run.coins);
         bot.value("stars", self.run.stars.count_ones());
+        if self.menus.page == Page::Title {
+            return bot.click("title/entries/play");
+        }
         if let Some((hero, at)) = things::hero(&self.world) {
             bot.player(hero, &self.world);
             bot.progress(at.x);

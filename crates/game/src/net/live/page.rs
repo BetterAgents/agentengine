@@ -119,6 +119,10 @@ impl<G: Multiplayer> crate::run::LiveStep<G> for Driver<G> {
     fn step(&mut self, host: &mut Host<G>) -> Result {
         self.tick(host, &mut Desktop)
     }
+    /// Nobody else waits for somebody who plays alone, so the game does as long as the menu is open.
+    fn waits(&self, host: &Host<G>) -> bool {
+        matches!(self.mode, Mode::Solo) && host.menu.lobby.as_ref().is_some_and(|page| page.info.controls)
+    }
     #[cfg(feature = "voice")]
     fn chat(&mut self) -> Option<&mut super::Chat> {
         match &mut self.mode {
@@ -153,7 +157,7 @@ impl<G: Multiplayer> Driver<G> {
             }
         }
         if !host.session.quit
-            && let Err(fault) = self.step(host)
+            && let Err(fault) = self.step(host, info.controls)
         {
             info.notice = self.leave(host).err().unwrap_or(fault).to_string();
         }
@@ -260,9 +264,10 @@ impl<G: Multiplayer> Driver<G> {
         }
         Ok(())
     }
-    fn step(&mut self, host: &mut Host<G>) -> Result {
+    fn step(&mut self, host: &mut Host<G>, menu: bool) -> Result {
         match &mut self.mode {
             Mode::Menu => host.session.controls.end_tick(),
+            Mode::Solo if menu => host.session.controls.end_tick(),
             Mode::Solo => {
                 #[cfg(feature = "mods")]
                 host.session.state.mods_watch();

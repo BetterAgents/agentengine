@@ -70,6 +70,15 @@ pub fn is_won(state: &State) -> bool {
     state.menus.outcome.as_ref().is_some_and(|own| own.end == End::Won)
 }
 
+#[test]
+fn somebody_who_has_opened_what_was_said_closes_it_and_talks_on() -> Result<()> {
+    let mut play = Play::<State>::new(1)?;
+    play.step(2).click("title/entries/play")?;
+    play.until(200, |game| game.dialogue.holds())?;
+    play.game_mut().dialogue.reads = true;
+    Hands::new(8, 4).play(&mut play, 10, |game| !game.dialogue.reads)
+}
+
 /// A game that has begun, with the first talk behind it, and with these things in the bag.
 fn begun(map: &str, things: &[(&str, u32)]) -> Result<Play<State>> {
     let mut play = Play::<State>::new(1)?;

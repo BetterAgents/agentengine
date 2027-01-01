@@ -94,6 +94,12 @@ pub fn draw(ui: &mut Ui, room: &Lobby) -> Option<Action> {
         } else if !room.notice.is_empty() {
             ui.max_width(320).caption(&room.notice);
         }
+        // Whoever wants it quieter opens the room. Alone the game waits for that, and with others it goes on.
+        if room.controls {
+            ui.id("sound").width(340).padding(16).panel(|ui| {
+                ui.preferences(&[Preference::Volume, Preference::Music, Preference::Interface]);
+            });
+        }
     });
     next
 }

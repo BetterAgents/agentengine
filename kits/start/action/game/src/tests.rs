@@ -148,6 +148,24 @@ fn who_is_struck_drinks_as_soon_as_he_can() -> Result<()> {
     Ok(())
 }
 
+/// The figure turns with the camera while it walks, so a camera that turns to the figure never arrives.
+#[test]
+fn without_a_foe_the_camera_goes_behind_him_once() -> Result<()> {
+    let mut play = begins(1, "courtyard", "knight", Level::Easy)?;
+    play.axis("ahead", -1.).step(20);
+    assert!(play.game().world.all::<ThirdPerson>().all(|(_, own)| own.foe.is_none()));
+    let yaw = |play: &Play<State>| play.game().world.first::<Rig>().and_then(|(_, rig)| rig.yaw).unwrap_or(0.);
+    let (mut last, mut way) = (yaw(&play), 0.);
+    play.press("lock");
+    for _ in 0..40 {
+        let now = yaw(play.step(1));
+        way += ((now - last + 540.).rem_euclid(360.) - 180.).abs();
+        last = now;
+    }
+    assert!((90. ..190.).contains(&way), "it has turned by {way} degrees");
+    Ok(())
+}
+
 #[test]
 fn a_saved_game_goes_on_in_the_same_way() -> Result<()> {
     let mut play = begins(3, "halls", "knight", Level::Normal)?;

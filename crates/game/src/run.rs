@@ -605,6 +605,10 @@ fn window<G: Game>(host: Host<G>, args: &Args) -> Result<bool> {
 /// playback supplies only a step and can never request a microphone.
 pub(crate) trait LiveStep<G: Game> {
     fn step(&mut self, host: &mut Host<G>) -> Result;
+    /// Whether the game stands still behind a page, so that its picture is the last tick and not one between two.
+    fn waits(&self, _host: &Host<G>) -> bool {
+        false
+    }
     #[cfg(all(feature = "voice", feature = "p2p"))]
     fn chat(&mut self) -> Option<&mut crate::net::Chat> {
         None
@@ -695,7 +699,7 @@ impl Output {
 /// very next picture.
 pub(crate) struct Screen<G: Game> {
     socket: Option<Socket>,
-    live: Option<Box<dyn LiveStep<G>>>,
+    pub(crate) live: Option<Box<dyn LiveStep<G>>>,
     speaker: Option<Speaker>,
     shaker: Shaker,
     pub(crate) host: Host<G>,
@@ -1037,7 +1041,7 @@ impl<G: Game> Screen<G> {
         let host = &mut self.host;
         let waits = host.session.settings.pauses && !host.session.controls.focused();
         // What spoken lines keep time with.
-        let mut lines = 1.;
+        let lines;
         if let Some(live) = &mut self.live {
             for _ in 0..self.clock.advance(elapsed).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
@@ -1045,6 +1049,7 @@ impl<G: Game> Screen<G> {
                 }
                 live.step(host)?;
             }
+            lines = if live.waits(host) { 0. } else { 1. };
         } else if self.proof.is_some() {
             lines = 0.;
             // The same picture all the time, whenever somebody looks.
@@ -1070,11 +1075,13 @@ impl<G: Game> Screen<G> {
                 host.step();
             }
         }
+        // A hold can present many pictures without a tick. Only the ordinary clock pauses for a hold or loss of focus.
+        let paused = match &self.live {
+            Some(live) => live.waits(&self.host),
+            None => self.proof.is_none() && (held || waits),
+        };
         let session = &mut self.host.session;
         if let Some(motion) = session.now.motion.as_deref() {
-            // A hold can present many pictures without a tick. Only the
-            // ordinary clock pauses for a hold or loss of focus.
-            let paused = self.live.is_none() && self.proof.is_none() && (held || waits);
             motion.hold(session.broken.is_some() || paused);
         }
         let library = &self.host.composer.library;
@@ -1088,12 +1095,13 @@ impl<G: Game> Screen<G> {
         Ok(())
     }
 
-    fn shot(&self, held: bool) -> Shot {
+    pub(crate) fn shot(&self, held: bool) -> Shot {
         let session = &self.host.session;
         let mut shot = Shot::new(self.host.size);
         shot.exact = false;
         let waits = self.live.is_none() && session.settings.pauses && !session.controls.focused();
-        if !held && self.proof.is_none() {
+        let stands = self.live.as_ref().is_some_and(|live| live.waits(&self.host));
+        if !held && !stands && self.proof.is_none() {
             shot.weight = self.clock.fraction();
             if !waits && session.broken.is_none() && !session.is_played() {
                 shot.motion = session.controls.unseen(shot.weight);

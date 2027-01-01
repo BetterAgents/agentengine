@@ -91,9 +91,11 @@ impl State {
             self.hour = self.wanted;
         }
         if let Some(turn) = &mut self.change {
-            turn.tick += 1;
+            // When another hour is wanted already, this one hurries. Two pictures of the sky can fade, and not three.
+            turn.tick = (turn.tick + if self.hour == self.wanted { 1 } else { 6 }).min(156);
             let t = f64::from(turn.tick) / 156.;
-            let by = t * t * (3. - 2. * t);
+            // It answers in the tick of the key, and comes to rest softly.
+            let by = t * (0.5 + t * (2. - 1.5 * t));
             self.world.insert(sun, Sky::time_lapse(&turn.from, &turn.to, by as f32));
             if let Some(id) = self.world.find("trail.gate.sun")
                 && let Some(dial) = self.world.get_mut::<Transform>(id)
@@ -248,7 +250,7 @@ impl Game for State {
         if self.menu {
             let mut open = true;
             ui.id("pause").width(436.).modal("The sundial", &mut open, |ui| {
-                ui.label(if self.found {
+                ui.paragraph(if self.found {
                     "You reached the spring"
                 } else if self.passed {
                     "Wade into the pool below the falls"
@@ -260,18 +262,21 @@ impl Game for State {
                 ui.label("1   Dawn         2   Noon         3   Dusk");
                 ui.render_height("3D resolution");
                 match self.preferences().render_height {
-                    Some(h) if h > 0 => ui.caption(format!("Game uses up to {h}p. Native uses the full window.")),
+                    Some(h) if h > 0 => ui.paragraph(format!("Game uses up to {h}p. Native uses the full window.")),
                     _ => ui.caption("Game uses the full window."),
                 }
+                ui.preferences(&[Preference::Volume]);
                 if ui.id("continue").primary().autofocus().button("Continue").clicked() {
                     send.push(Command::Menu);
                 }
-                if ui.id("begin").button("Back to the trailhead").clicked() {
-                    send.push(Command::Reset);
-                }
-                if ui.id("quit").button("Leave").clicked() {
-                    send.push(Command::Quit);
-                }
+                ui.row(|ui| {
+                    if ui.id("begin").grow(1).button("Back to the trailhead").clicked() {
+                        send.push(Command::Reset);
+                    }
+                    if ui.id("quit").grow(1).button("Leave").clicked() {
+                        send.push(Command::Quit);
+                    }
+                });
             });
             if !open {
                 send.push(Command::Menu);
@@ -306,5 +311,32 @@ impl Game for State {
             bot.push("right", stick.dot(view.along(Vec2::new(1., 0.))));
             bot.push("ahead", stick.dot(view.along(Vec2::new(0., 1.))));
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_hour_comes_soon_and_without_a_jump() -> Result<()> {
+        let mut play = Play::<State>::new(1)?;
+        play.step(2);
+        play.send(Command::Hour(3)).step(100);
+        let fade = |play: &Play<State>| play.game().world.first::<Sky>().map_or(0., |(_, sky)| sky.blend);
+        let mut before = fade(&play);
+        assert!(before > 0.2 && before < 0.9, "it is in the middle: {before}");
+        play.send(Command::Hour(2));
+        for _ in 0..26 {
+            play.step(1);
+            let now = fade(&play);
+            // At its end the next picture is the only one.
+            assert!((now - before).abs() < 0.1 || now == 0. && before > 0.9, "from {before} to {now}");
+            before = now;
+        }
+        assert_eq!(play.game().hour, 2);
+        play.step(160);
+        assert!(play.game().change.is_none());
+        Ok(())
     }
 }

@@ -2,5 +2,5 @@
 # triangles and draw calls, because other programs only make it longer. Delete this file to begin again.
 triangles = 45056
 draws = 63
-draw = 5.39
+draw = 2.42
 on = "Apple M5 Pro"

@@ -536,6 +536,44 @@ mod with_code {
         Ok(())
     }
 
+    /// A room goes on for the others, and a game alone has none.
+    #[test]
+    fn a_game_alone_waits_while_the_room_menu_is_open() -> Result {
+        let mut menu = Menu::new()?;
+        for (action, ticks) in [(Action::Solo, 6), (Action::Host, 6)] {
+            let alone = action == Action::Solo;
+            menu.go(action)?;
+            menu.ticks(5)?;
+            let tick = |menu: &Menu| menu.host.session.tick.0;
+            assert_eq!(tick(&menu), ticks);
+            menu.go(Action::Controls)?;
+            menu.ticks(5)?;
+            assert_eq!(tick(&menu), if alone { ticks } else { ticks + 6 });
+            menu.go(Action::Controls)?;
+            assert_eq!(tick(&menu), if alone { ticks + 1 } else { ticks + 7 });
+            menu.go(Action::Leave)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_game_that_waits_shows_its_last_tick_and_does_not_tremble() -> Result {
+        let mut menu = Menu::new()?;
+        menu.go(Action::Solo)?;
+        let Menu { dir: _dir, host, driver, .. } = menu;
+        let mut screen = crate::run::Screen::new(host, &Args { mute: true, ..Args::default() })?;
+        screen.live = Some(Box::new(driver));
+        let mut weights = |controls: bool| -> Result<Vec<f64>> {
+            screen.host.menu.lobby.as_mut().unwrap().info.controls = controls;
+            (0..5)
+                .map(|_| screen.advance(false, Duration::from_millis(7)).map(|()| screen.shot(false).weight))
+                .collect()
+        };
+        assert!(weights(false)?.iter().any(|weight| *weight < 1.));
+        assert_eq!(weights(true)?, [1.; 5]);
+        Ok(())
+    }
+
     /// The same mod with the same yes is on at both, and a guest runs none of it.
     #[test]
     fn a_guest_learns_nothing_about_its_own_code() -> Result {

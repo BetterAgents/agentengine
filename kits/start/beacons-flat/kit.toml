@@ -1,7 +1,7 @@
 about = "A 2D co-op game for one to eight players. Glide through eight beacons as a team on a glowing circuit. Solo play, hosting, private invites, prediction and a repeatable test with simulated lag."
 tags = ["start", "game", "multiplayer", "prediction", "co-op", "p2p", "network", "host", "join", "2d"]
 world = "flat"
-needs = ["move/glide", "ui/room"]
+needs = ["move/glide", "ui/room", "music/race"]
 features = ["p2p"]
 use = """
 agentengine new glow --multiplayer --flat

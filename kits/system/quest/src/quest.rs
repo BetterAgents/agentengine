@@ -1211,8 +1211,8 @@ impl Quests {
                 }
                 let way = way.normalized();
                 let half = size * 0.5 - edge;
-                let along = (half.x / way.x.abs().max(1e-4)).min(half.y / way.y.abs().max(1e-4));
-                (size * 0.5 + way * f64::from(along), Some(way))
+                // On an ellipse, because hearts, coins and the list of the tasks lie in the corners.
+                (size * 0.5 + Vec2::new(way.x * half.x, way.y * half.y), Some(way))
             }
         };
         frame.canvas.group(Color::WHITE.with_alpha(f64::from(near)), None);
