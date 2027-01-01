@@ -49,6 +49,8 @@ How a piece is built, what its `kit.toml` says and how to work on one is in [Mak
   functions that `step` calls. It depends on the state and the commands alone. Other pieces are at `super::name`. Tell
   what happened in the return value, so that the game can answer. Nothing panics on a missing entity. `Color::hex` takes
   `0xRRGGBBAA`, with the last two for how opaque it is.
+- **Nothing is done late.** What somebody wants in one tick is a field with `#[reflect(wish)]`, as `wish` of `system/dig`.
+  A game that waits for a menu says `step.waits()`, which empties it. So does a piece whose own page stops the world.
 - **Small.** Only finished, compressed files: Ogg for sound, WebP or JPEG for pictures, one GLB for a model. Never a
   whole pack. The folder stays below 150 MB for good, because Git keeps every version.
 - **Free.** Files of others are CC0. Where nothing of that kind is as good, CC BY 4.0 will do: a game may use and sell them,

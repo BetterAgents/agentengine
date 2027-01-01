@@ -4,8 +4,9 @@
 <!-- words: pause, menu, escape, resume, quit, Time.timeScale 0, get_tree().paused, SetGamePaused, options, stop the game, modal, dialog, continue, stuck, unstuck -->
 
 A new game has it: Escape sets `menu` in the state. While it is set, `step` calls `step.freeze` and returns before
-anything moves, and `ui` shows a `modal`, which takes the keys away from the game. Write your own buttons between those
-that are there.
+anything moves, and `ui` shows a `modal`, which takes the keys away from the game. `step.waits()` tells that this is
+meant, and empties the fields with `#[reflect(wish)]`: what was pressed as the menu opened is not done when it closes.
+Write your own buttons between those that are there.
 
 ```rust
 // In `enum Command`:

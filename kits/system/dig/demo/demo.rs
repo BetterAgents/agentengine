@@ -7,7 +7,7 @@ use agentengine_game::Blocks;
 use agentengine_game::land::Noise;
 use agentengine_game::physics::Physics;
 #[cfg(test)]
-use agentengine_game::physics::{Body, Collider};
+use agentengine_game::physics::{Body, BodyKind, Character, Collider};
 use agentengine_game::prelude::*;
 
 #[derive(Clone, Reflect)]
@@ -18,6 +18,7 @@ pub struct Demo {
     pub charges: u32,
     /// What the player was told last, and for how many ticks it is still shown.
     pub note: (String, u32),
+    pub paused: bool,
 }
 
 #[derive(Clone, Reflect)]
@@ -28,6 +29,7 @@ pub enum Command {
     Throw,
     /// The world stands still for so many ticks.
     Freeze(u32),
+    Pause(bool),
     /// From the beginning.
     Again,
 }
@@ -86,6 +88,7 @@ impl Game for Demo {
         settings.bindings.action("aim", ["z"]);
         first_person::keys(&mut settings.bindings);
         settings.bindings.action("throw", ["g", "pad north"]).action("again", ["enter", "pad start"]);
+        settings.bindings.action("pause", ["escape", "pad select"]);
     }
 
     fn new(start: &mut Start) -> Result<Self> {
@@ -93,10 +96,16 @@ impl Game for Demo {
         if let Some(blocks) = world.find("ground").and_then(|it| world.get_mut::<Blocks>(it)) {
             ground(blocks, start.seed);
         }
-        Ok(Self { world, physics: Physics::default(), charges: 5, note: Default::default() })
+        Ok(Self { world, physics: Physics::default(), charges: 5, note: Default::default(), paused: false })
     }
 
     fn controls(&self, input: &Controls, send: &mut Vec<Command>) {
+        if input.pressed("pause") {
+            send.push(Command::Pause(!self.paused));
+        }
+        if self.paused {
+            return;
+        }
         send.extend(Gaze::read(&self.world, input).map(Command::Look));
         send.extend(first_person::Wish::read(&self.world, input).map(Command::Move));
         send.extend(dig::Wish::read(&self.world, input).map(Command::Dig));
@@ -122,6 +131,7 @@ impl Game for Demo {
                         self.charges -= 1;
                     }
                 }
+                Command::Pause(paused) => self.paused = *paused,
                 Command::Freeze(ticks) => step.freeze(&mut self.world, *ticks),
                 Command::Again => {
                     if let Ok(new) = Self::new(&mut step.start(0, None)) {
@@ -130,6 +140,10 @@ impl Game for Demo {
                     return;
                 }
             }
+        }
+        if self.paused {
+            step.freeze(&mut self.world, 1);
+            return step.waits();
         }
         self.note.1 = self.note.1.saturating_sub(1);
         for told in dig::step(&mut self.world, step, &self.physics) {
@@ -148,6 +162,9 @@ impl Game for Demo {
     }
 
     fn draw(&self, frame: &mut Frame) {
+        if self.paused {
+            return frame.title("Pause", "Escape to go on");
+        }
         dig::draw(&self.world, frame);
         if self.note.1 > 0 {
             let at = frame.size * vec2(0.5, 0.62);
@@ -156,6 +173,9 @@ impl Game for Demo {
         }
     }
     fn ui(&self, ui: &mut Ui, send: &mut Vec<Command>) {
+        if self.paused {
+            return;
+        }
         let mut wishes = Vec::new();
         dig::bar(&self.world, ui, &mut wishes);
         send.extend(wishes.into_iter().map(Command::Dig));
@@ -491,5 +511,174 @@ fn a_save_keeps_what_is_half_done() -> Result<()> {
     other.hold("dig").step(40);
     assert_eq!(play.game().digger(), other.game().digger());
     assert_eq!(play.game().digger().bag["stone"], 25);
+    Ok(())
+}
+
+/// How many blocks of a kind the ground has.
+#[cfg(test)]
+fn count(play: &Play<Demo>, kind: &str) -> usize {
+    let world = &play.game().world;
+    world.get::<Blocks>(world.find("ground").unwrap()).unwrap().kinds().get(kind).copied().unwrap_or(0)
+}
+
+#[test]
+fn what_is_pressed_as_the_pause_begins_is_not_built_when_it_ends() -> Result<()> {
+    let mut play = before("stone")?;
+    let old = count(&play, "stone");
+    let build = || Command::Dig(dig::Wish { build: true, ..Default::default() });
+    change::<Digger>(&mut play, "hero", |own| (own.bag, own.chosen) = ([("stone".into(), 9)].into(), "stone".into()));
+    play.send(build()).send(Command::Pause(true)).step(20).send(build()).step(5);
+    play.send(Command::Pause(false)).step(20);
+    assert_eq!(count(&play, "stone"), old);
+    play.send(build()).step(1);
+    assert_eq!(count(&play, "stone"), old + 1);
+    Ok(())
+}
+
+#[test]
+fn nobody_builds_with_a_kind_of_which_there_is_none() -> Result<()> {
+    for (next, take) in [(1, 0), (0, 3)] {
+        let mut play = before("stone")?;
+        change::<Digger>(&mut play, "hero", |own| {
+            own.bag = [("coal".into(), 5), ("planks".into(), 2), ("stone".into(), 0)].into();
+            own.chosen = "planks".into();
+        });
+        let old = count(&play, "stone");
+        play.send(Command::Dig(dig::Wish { next, take, build: true, ..Default::default() })).step(1);
+        assert_eq!(count(&play, "stone"), old, "{next} {take}");
+        assert_eq!(play.game().digger().bag.values().sum::<u32>(), 6, "{next} {take}: one was laid");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_wheel_passes_a_kind_of_which_there_is_none() -> Result<()> {
+    let mut play = before("stone")?;
+    change::<Digger>(&mut play, "hero", |own| {
+        own.bag = [("coal".into(), 5), ("planks".into(), 0), ("stone".into(), 5)].into();
+        own.chosen = "coal".into();
+    });
+    let mut seen = Vec::new();
+    for next in [1, 1, -1] {
+        play.send(Command::Dig(dig::Wish { next, ..Default::default() })).step(2);
+        seen.push(play.game().digger().chosen.clone());
+    }
+    assert_eq!(seen, ["stone", "coal", "stone"]);
+    Ok(())
+}
+
+#[test]
+fn whoever_crouches_below_a_ceiling_throws_below_it() -> Result<()> {
+    let mut play = before("stone")?;
+    play.hold("crouch").step(40);
+    let world = &mut play.game_mut().world;
+    let ground = world.find("ground").unwrap();
+    let (mut blocks, solid) =
+        (world.get::<Blocks>(ground).unwrap().clone(), world.get::<Collider>(ground).unwrap().clone());
+    blocks.cells = Default::default();
+    blocks.fill([-4, 0, 0], [9, 3, 14], "stone");
+    let ceiling = world.spawn("ceiling");
+    world.insert(ceiling, Transform::at(Vec3::new(0., 1.5, 0.)));
+    world.insert(ceiling, blocks);
+    world.insert(ceiling, solid);
+    play.step(5).press("throw").step(60);
+    let world = &play.game().world;
+    let (stick, _) = world.all::<Charge>().next().unwrap();
+    let at = world.global(stick).origin;
+    assert!(at.y < 1.5, "it lies in the rock: {at:?}");
+    Ok(())
+}
+
+#[test]
+fn a_body_whose_collider_is_on_a_part_flies_away_once() -> Result<()> {
+    let fast = |parts: u32| -> Result<f64> {
+        let mut play = before("stone")?;
+        let world = &mut play.game_mut().world;
+        let cart = world.spawn("cart");
+        world.insert(cart, Transform::at(Vec3::new(1.5, 0.3, 4.)));
+        world.insert(cart, Body::default());
+        for n in 0..parts {
+            let part = world.spawn(&format!("part-{n}"));
+            world.insert(part, Transform::default());
+            world.insert(part, Collider::cuboid(Vec3::splat(0.5)));
+            world.attach(part, Some(cart))?;
+        }
+        play.step(20);
+        let world = &mut play.game_mut().world;
+        let charge = world.spawn("stick");
+        world.insert(charge, Transform::at(Vec3::new(0.5, 0.3, 4.)));
+        world.insert(charge, Charge { seconds: 0., ..Charge::default() });
+        play.step(1);
+        let world = &play.game().world;
+        Ok(world.get::<Body>(world.find("cart").unwrap()).unwrap().velocity.length())
+    };
+    let (one, two) = (fast(1)?, fast(2)?);
+    assert!(one > 3. && (one - two).abs() < one * 0.1, "{one} {two}");
+    Ok(())
+}
+
+#[test]
+fn after_the_last_block_comes_the_next_kind_that_is_there() -> Result<()> {
+    let mut play = before("stone")?;
+    change::<Digger>(&mut play, "hero", |own| {
+        own.bag = [("coal".into(), 5), ("planks".into(), 1), ("stone".into(), 0), ("torch-stone".into(), 4)].into();
+        own.chosen = "planks".into();
+    });
+    play.send(Command::Dig(dig::Wish { build: true, ..Default::default() })).step(1);
+    assert_eq!(play.game().digger().chosen, "torch-stone");
+    Ok(())
+}
+
+#[test]
+fn a_hat_and_a_fast_lift_are_no_ceiling() -> Result<()> {
+    let solid = |size: Vec3, velocity: Vec3| {
+        (Collider::cuboid(size), Body { kind: BodyKind::Kinematic, velocity, ..Body::default() })
+    };
+    for is_hat in [true, false] {
+        let mut play = before("stone")?;
+        let world = &mut play.game_mut().world;
+        let hero = world.find("hero").unwrap();
+        let it = world.spawn("it");
+        let (collider, body) = if is_hat {
+            world.insert(it, Transform::at(Vec3::UP * 1.5));
+            world.attach(it, Some(hero))?;
+            solid(Vec3::splat(0.3), Vec3::ZERO)
+        } else {
+            world.insert(it, Transform::at(world.global(hero).origin - Vec3::UP * 0.15));
+            solid(Vec3::new(2., 0.2, 2.), Vec3::UP * 8.)
+        };
+        world.insert(it, collider);
+        world.insert(it, body);
+        play.step(20).press("throw").step(1);
+        let world = &play.game().world;
+        let (stick, _) = world.all::<Charge>().next().unwrap();
+        let high = world.global(stick).origin.y - world.global(hero).origin.y;
+        assert!(high > 1.3, "hat {is_hat}: {high}");
+    }
+    Ok(())
+}
+
+#[test]
+fn who_sits_on_a_body_is_no_part_of_it() -> Result<()> {
+    let mut play = before("stone")?;
+    let world = &mut play.game_mut().world;
+    let boat = world.spawn("boat");
+    world.insert(boat, Transform::at(Vec3::new(2., 0.5, 14.)));
+    world.insert(boat, Body { gravity_scale: 0., ..Body::default() });
+    world.insert(boat, Collider::cuboid(Vec3::splat(0.5)));
+    let guest = world.spawn("guest");
+    world.insert(guest, Transform::at(Vec3::new(0., 0., -8.)));
+    world.insert(guest, Collider::cuboid(Vec3::splat(0.5)));
+    world.insert(guest, Character::default());
+    world.attach(guest, Some(boat))?;
+    play.step(2);
+    let world = &mut play.game_mut().world;
+    let at = world.global(guest).origin;
+    let charge = world.spawn("stick");
+    world.insert(charge, Transform::at(at + Vec3::new(1.5, 0., 0.)));
+    world.insert(charge, Charge { seconds: 0., ..Charge::default() });
+    play.step(1);
+    let speed = play.game().world.get::<Body>(boat).unwrap().velocity.length();
+    assert!(speed < 0.1, "{speed}");
     Ok(())
 }

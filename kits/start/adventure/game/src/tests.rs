@@ -192,3 +192,42 @@ fn all_names_in_the_maps_are_there() -> Result<()> {
     assert!(seen.contains("temple"), "{seen:?}");
     Ok(())
 }
+
+#[test]
+fn nothing_is_done_late_that_was_pressed_as_the_pause_opened() -> Result<()> {
+    use crate::kit::menus;
+    use crate::kit::pickup::{self, Usable};
+    let mut play = begun("village", &[("potion", 2)])?;
+    play.step(60);
+    play.set("world/player/health/lost", 2)?;
+    play.set("world/player/bag/quick", json!(["potion"]))?;
+    let who = play.game().player().unwrap();
+    let world = &mut play.game_mut().world;
+    let (finn, _) = world.all::<Usable>().find(|(it, _)| world.label(*it).contains("finn")).unwrap();
+    let at = world.get::<Transform2>(finn).unwrap().position;
+    world.get_mut::<Transform2>(who).unwrap().position = at + Vec2::new(0., -0.7);
+    play.step(2);
+    assert_eq!(pickup::nearest(&play.game().world, who), Some(finn));
+    let bytes = play.save_bytes();
+    let done = |play: &Play<State>| {
+        let game = play.game();
+        let drunk = game.world.get::<Bag>(who).unwrap().count("potion") < 2;
+        [drunk, game.quests.holds(), game.dialogue.holds()]
+    };
+    let commands =
+        [Command::Bag(Hand::Quick(0)), Command::Task(quest::Wish::Journal(true)), Command::Use, Command::Strike];
+    for (n, command) in commands.into_iter().enumerate() {
+        play.load_bytes(&bytes)?;
+        play.send(command.clone()).step(60);
+        assert!(n == 3 || done(&play)[n], "{n}: without a pause");
+        play.load_bytes(&bytes)?;
+        play.send(command).send(Command::Menu(menus::Command::Open(Page::Pause))).step(60);
+        play.send(Command::Menu(menus::Command::Open(Page::Game)));
+        for _ in 0..60 {
+            let hero = play.step(1).game().world.get::<super::fight::Hero>(who).unwrap();
+            assert_eq!(hero.act, super::fight::Act::Rest, "{n}");
+        }
+        assert_eq!(done(&play), [false; 3], "{n}");
+    }
+    Ok(())
+}

@@ -32,7 +32,7 @@ pub struct Usable {
     /// Switched off, nobody can use it.
     pub on: bool,
     /// Who has just used it. [`touch`] writes it, whoever answers takes it away, and [`step`] forgets it after a tick.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub by: Option<Entity>,
     /// Ticks since then.
     #[reflect(live)]

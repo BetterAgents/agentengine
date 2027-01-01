@@ -212,6 +212,11 @@ impl State<dyn AnyGame> {
         self.ran.add(self.told.ran);
         let library = &self.base.library;
         hints::look(&mut self.game, self.ran, tick.0, library, &mut self.told.warnings);
+        // What was pressed as a menu opened would else be done when it closes.
+        if self.told.ran.waits {
+            self.game.drop_wishes();
+            self.game.world_mut().into_iter().for_each(World::drop_wishes);
+        }
         let Some(world) = self.game.world_mut() else { return };
         let still = !self.told.animated && freeze::left(world) > 0;
         if !still && !self.told.animated && figures::moves(world) {

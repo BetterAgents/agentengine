@@ -12,7 +12,7 @@ pub struct FlatTopDown {
     /// The keys move this one.
     pub player: bool,
     /// What it wants in this tick.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wish: Wish,
     /// Units per second.
     #[reflect(min = 0)]
@@ -129,6 +129,7 @@ pub struct Notes {
     /// It was held in the last tick already.
     pub dash: bool,
     /// Ticks for which a press of the dash still counts.
+    #[reflect(wish)]
     pub dash_buffer: u32,
     pub dashing: u32,
     pub dash_way: Vec2,

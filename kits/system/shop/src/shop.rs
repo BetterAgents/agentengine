@@ -44,7 +44,7 @@ pub struct Shop {
     #[reflect(live)]
     pub count: u32,
     /// What the guest wants. [`step`] does it.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wishes: Vec<Wish>,
     /// What he has said last.
     #[reflect(live)]
@@ -272,6 +272,9 @@ pub fn sell(
 #[track_caller]
 pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Done> {
     step.system(world, "shop").before(&["inventory"]).after(&["physics", "physics2"]);
+    if is_paused(world) {
+        step.waits();
+    }
     let items = inventory::items(world);
     let mut done = Vec::new();
     let waits = is_paused(world) || step.is_frozen(world);

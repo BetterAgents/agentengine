@@ -285,7 +285,7 @@ pub struct Bag {
     #[reflect(live)]
     pub tab: u32,
     /// What this one wants. [`step`] does it.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wishes: Vec<Wish>,
     /// What came in, and what was refused, for a moment.
     #[reflect(live)]
@@ -1005,7 +1005,9 @@ pub fn step<C>(world: &mut World, step: &mut Step<C>) -> Vec<Done> {
     step.system(world, "inventory").after(&["physics", "physics2"]);
     let mut work = Work { items: items(world), paused: is_paused(world), step, done: Vec::new() };
     work.dress(world);
-    if !work.paused {
+    if work.paused {
+        work.step.waits();
+    } else {
         for taken in pickup::step(world, work.step) {
             work.get(world, &taken);
         }

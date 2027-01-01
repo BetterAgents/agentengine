@@ -16,7 +16,8 @@ use std::collections::BTreeMap;
 pub struct Car {
     /// The one that the player drives.
     pub player: bool,
-    /// What whoever drives it wants in this tick.
+    /// What whoever drives it wants. It stays until the next one, but not over a pause.
+    #[reflect(wish)]
     pub wish: Wish,
 
     /// The most that it reaches by itself on a good road, in metres per second. 30 are 108 km/h.

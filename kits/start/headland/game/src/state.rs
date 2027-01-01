@@ -151,7 +151,7 @@ impl Game for State {
             }
         }
         if self.menu {
-            return;
+            return step.waits();
         }
         self.change_light(step);
         self.beacon();

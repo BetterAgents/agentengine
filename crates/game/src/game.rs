@@ -1114,6 +1114,9 @@ impl<C> Step<'_, C> {
 
     /// Nothing moves in this tick, and that is meant: a title is open, or a pause. Without it a scene whose bodies nobody
     /// has moved since the start gets a warning that `step.physics` is missing.
+    ///
+    /// Nobody wants anything afterwards: each field with `#[reflect(wish)]`, of a component or of the game, has its
+    /// default at the end of the tick. So a jump that was pressed as the menu opened is not made when it closes.
     pub fn waits(&mut self) {
         self.told.ran.waits = true;
     }

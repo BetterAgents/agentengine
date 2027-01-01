@@ -59,7 +59,7 @@ pub struct OnGrid {
     /// The keys move this one.
     pub player: bool,
     /// What it wants in this tick.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wish: Wish,
     /// Where it is for the rules. Its picture may still be on the way. Without one it takes the cell at its place.
     pub cell: Option<Cell>,
@@ -131,6 +131,7 @@ pub struct Way {
     pub held: [bool; 2],
     pub upright: bool,
     pub rest: u32,
+    #[reflect(wish)]
     pub next: Option<Cell>,
 }
 

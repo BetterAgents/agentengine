@@ -48,10 +48,12 @@ pub struct Hero {
     /// How long already, in ticks.
     pub ticks: u32,
     /// What was pressed too early. It is done as soon as it can be.
+    #[reflect(wish)]
     pub next: Option<Act>,
     pub waits: u32,
     /// Where this blow goes, and the next one if the mouse says so.
     pub way: Vec2,
+    #[reflect(wish)]
     pub aim: Option<Vec2>,
     /// Whom this blow has hit.
     pub struck: Vec<Entity>,

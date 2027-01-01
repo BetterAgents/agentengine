@@ -63,10 +63,10 @@ pub enum Mode {
 #[reflect(default)]
 pub struct Gun {
     /// The trigger is held in this tick. It is `false` again afterwards.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wish: bool,
     /// Wants to reload.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub reload: bool,
     /// The keys move this one.
     pub player: bool,
@@ -226,6 +226,7 @@ pub struct Now {
     /// The trigger was held in the last tick.
     pub held: bool,
     /// Ticks for which a pull of the trigger is remembered that came too early.
+    #[reflect(wish)]
     pub wants: u32,
     /// The movement has begun, and the shot leaves at its `release`. So many ticks ago.
     pub begun: Option<u32>,

@@ -395,3 +395,51 @@ fn the_page_works_with_mouse_keys_and_gamepad() -> Result<()> {
     assert!(play.shows("The third stone turns")?);
     play.check()
 }
+
+/// Pressed a little too early, in the tick in which the page opens.
+#[test]
+fn no_blow_and_no_jump_waits_behind_the_page() -> Result<()> {
+    use crate::kit::fight::Fighter;
+    let begun = || -> Result<Play<Demo>> {
+        let mut play = with(&[("", 0)], [0., 0.])?;
+        play.set("world/hero/bag/pauses", true)?;
+        play.step(60);
+        Ok(play)
+    };
+    let hero = |play: &Play<Demo>| play.game().world.find("hero").unwrap();
+    let links = |opens: bool| -> Result<usize> {
+        let mut play = begun()?;
+        play.send(Command::Fight(Blow::Strike)).step(6).send(Command::Fight(Blow::Strike));
+        if opens {
+            play.send(Command::Bag(Hand::Open)).step(60);
+            assert!(inventory::is_paused(&play.game().world));
+            play.send(Command::Bag(Hand::Shut));
+        }
+        let link = |play: &Play<Demo>| play.game().world.get::<Fighter>(hero(play)).unwrap().act.link;
+        Ok((0..120).map(|_| link(play.step(1))).max().unwrap() as usize)
+    };
+    assert_eq!((links(false)?, links(true)?), (1, 0));
+    let high = |opens: bool| -> Result<f64> {
+        let mut play = begun()?;
+        let high = |play: &Play<Demo>| play.game().world.global(hero(play)).origin.y;
+        let stood = high(&play);
+        let jump = || Command::Move(Move { jump: true, ..Default::default() });
+        for _ in 0..12 {
+            play.send(jump()).step(1);
+        }
+        let falls = |game: &Demo| {
+            let who = game.world.find("hero").unwrap();
+            let speed = game.world.get::<Character>(who).unwrap().velocity.y;
+            speed < 0. && game.world.global(who).origin.y - stood < 0.25
+        };
+        play.until(200, falls)?;
+        play.send(jump());
+        if opens {
+            play.send(Command::Bag(Hand::Open)).step(60).send(Command::Bag(Hand::Shut));
+        }
+        Ok((0..50).map(|_| f64::from(high(play.step(1)) - stood)).fold(0., f64::max))
+    };
+    let (plain, paused) = (high(false)?, high(true)?);
+    assert!(plain > 0.5 && paused < 0.25, "{plain} {paused}");
+    Ok(())
+}

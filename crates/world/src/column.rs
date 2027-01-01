@@ -140,6 +140,8 @@ pub(crate) trait AnyColumn: Send + Sync {
     fn remove(&mut self, index: u32);
     /// Change a component, or read one where none is.
     fn set(&mut self, index: u32, path: &[&str], value: &Value, reader: &mut Reader);
+    /// See [`Reflect::drop_wishes`].
+    fn drop_wishes(&mut self);
     fn hash(&self, hash: &mut StateHash);
 }
 
@@ -205,6 +207,13 @@ impl<T: Component> AnyColumn for Column<T> {
             let whole = if let [field] = path { format!(", such as {{\"{field}\": {value}}}") } else { String::new() };
             reader.problem("the entity does not have it", format!("set the whole component first{whole}"));
         }
+    }
+    fn drop_wishes(&mut self) {
+        if !T::has_wishes() {
+            return;
+        }
+        let all: Vec<u32> = self.iter().map(|(index, _)| index).collect();
+        all.into_iter().filter_map(|index| self.get_mut(index).map(T::drop_wishes)).for_each(drop);
     }
     fn hash(&self, hash: &mut StateHash) {
         let mut count = 0;

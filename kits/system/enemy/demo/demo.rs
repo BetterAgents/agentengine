@@ -95,7 +95,7 @@ impl Game for Demo {
             }
         }
         if self.paused {
-            return;
+            return step.waits();
         }
         doors::step(&mut self.world, step, &self.physics);
         let told = enemy::step(&mut self.world, step, &self.physics);

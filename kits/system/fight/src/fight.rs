@@ -64,7 +64,7 @@ impl Wish {
 #[reflect(default)]
 pub struct Fighter {
     /// For this tick. It is `nothing` again afterwards.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wish: Wish,
     /// The keys move this one.
     pub player: bool,
@@ -131,7 +131,7 @@ pub struct Fighter {
     #[reflect(live)]
     pub act: Act,
     /// The wish that waits, and for how many ticks still.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub next: Wish,
     #[reflect(live)]
     pub waits: u32,

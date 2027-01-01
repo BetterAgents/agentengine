@@ -84,7 +84,7 @@ impl Game for Demo {
         self.contacts.clear();
         if self.paused {
             step.freeze(&mut self.world, 1);
-            return;
+            return step.waits();
         }
         let x = self.world.global(who).origin.x;
         if self.turn && x.abs() >= 4.65 && x * self.speed > 0. {

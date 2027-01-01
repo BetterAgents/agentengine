@@ -150,6 +150,7 @@ impl Game for State {
         self.travel(step);
         if inventory::is_paused(&self.world) || shop::is_paused(&self.world) || self.quests.holds() {
             step.freeze(&mut self.world, 1);
+            step.waits();
         } else {
             self.act(step);
         }

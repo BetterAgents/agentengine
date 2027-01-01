@@ -399,6 +399,12 @@ impl World {
         }
         self.column_mut::<T>().expect("it was just made")
     }
+    /// Give every field with `#[reflect(wish)]` of every component its default: nobody wants anything now. `step.waits()`
+    /// of a game does it.
+    pub fn drop_wishes(&mut self) {
+        self.columns.iter_mut().flatten().for_each(|column| column.drop_wishes());
+    }
+
     /// The columns in the order of their names, which is the same in every run.
     fn sorted(&self) -> Vec<&dyn AnyColumn> {
         let mut columns: Vec<_> = self.columns.iter().flatten().map(|c| &**c).collect();

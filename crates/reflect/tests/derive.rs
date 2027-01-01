@@ -774,3 +774,49 @@ fn a_long_text_weighs_more_than_one_part() {
     assert!(find_within(&Label(text.clone()), "", &mut 100).unwrap().is_none());
     assert_eq!(find_within(&Label(text), "", &mut 102).unwrap().unwrap().len(), 1);
 }
+
+#[derive(Clone, Debug, PartialEq, Reflect)]
+#[reflect(default)]
+struct Walks {
+    speed: f32,
+    #[reflect(wish)]
+    jump: bool,
+    /// It rolls on when nobody wants anything.
+    #[reflect(wish)]
+    gas: f32,
+    notes: Notes,
+}
+#[derive(Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(default)]
+struct Notes {
+    held: bool,
+    #[reflect(wish)]
+    buffer: u32,
+}
+impl Default for Walks {
+    fn default() -> Self {
+        Self { speed: 3., jump: false, gas: 0.1, notes: Notes::default() }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Reflect)]
+struct Horn(#[reflect(wish)] bool);
+#[derive(Clone, Debug, PartialEq, Reflect)]
+struct Car<T> {
+    horn: Horn,
+    #[reflect(wish, default = 0.5)]
+    gas: f32,
+    with: T,
+}
+
+#[test]
+fn what_is_wanted_in_one_tick_can_be_dropped() {
+    let own = Walks { speed: 7., jump: true, gas: 1., notes: Notes { held: true, buffer: 4 } };
+    let mut car = Car { horn: Horn(true), gas: 1., with: own };
+    car.drop_wishes();
+    let own = Walks { speed: 7., notes: Notes { held: true, buffer: 0 }, ..Walks::default() };
+    assert_eq!(car, Car { horn: Horn(false), gas: 0.5, with: own });
+    assert!(Walks::has_wishes() && Horn::has_wishes() && !Runner::has_wishes());
+    let mut shapes = Shapes::default();
+    let shape = Walks::describe(&mut shapes);
+    assert_eq!(shapes.marked(&shape).live, ["jump", "gas", "notes/buffer"]);
+}

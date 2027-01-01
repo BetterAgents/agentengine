@@ -20,7 +20,7 @@ pub struct FirstPerson {
     /// The one that the player moves.
     pub player: bool,
     /// What it wants in this tick. The step takes it, so write it in each tick for as long as it goes on.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wish: Wish,
     /// How it walks, runs, jumps, crouches and dodges.
     pub legs: Legs,

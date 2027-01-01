@@ -33,7 +33,7 @@ pub struct Player {
     #[reflect(default)]
     pub held: bool,
     /// Ticks for which a press still counts, if it came a little too early.
-    #[reflect(default)]
+    #[reflect(default, wish)]
     pub wants: u32,
     /// Ticks for which it can still jump, just after an edge.
     #[reflect(default)]
@@ -85,7 +85,7 @@ impl Game for State {
         // Meanwhile nothing moves.
         if self.menu {
             step.freeze(&mut self.world, 1);
-            return;
+            return step.waits();
         }
         self.world.each::<(&mut Player, &mut Character2)>(|_, (player, character)| {
             character.walk = Vec2::new(walk * player.speed, 0.);
