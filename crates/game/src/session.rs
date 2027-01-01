@@ -441,6 +441,8 @@ pub(crate) struct Session<G: ?Sized> {
     pub quit: bool,
     /// Why the game cannot go on.
     pub broken: Option<Fault>,
+    /// The step that broke it has changed only a part of the state.
+    half: bool,
     /// What the player reads over the picture, until this tick.
     tells: Option<(String, Tick)>,
     /// Why this is the plain game although mods are switched on.
@@ -765,6 +767,7 @@ impl<G: Game> Session<G> {
             edited_at: None,
             quit: false,
             broken: None,
+            half: false,
             tells: None,
             #[cfg(feature = "mods")]
             without_mods: None,
@@ -1704,7 +1707,7 @@ impl Session<dyn AnyGame> {
         self.tells = None;
         self.begun = Begun::Later;
         // Changing a value cannot complete a missing batch.
-        self.broken = None;
+        (self.broken, self.half) = (None, false);
         if let Some(fault) = self.state.map_fault().cloned() {
             let replay = self.recorded_for_player();
             self.broken = Some(self.report(fault, replay));
@@ -1731,6 +1734,12 @@ impl Session<dyn AnyGame> {
         #[cfg(feature = "mods")]
         let _tables = self.base().tables();
         whole(self.head(None), &self.state.game)
+    }
+    /// The same as a game that the player goes on with later, which takes nothing back from their profile.
+    pub(crate) fn save_as(&self, saved: &Saved) -> Vec<u8> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
+        whole(self.head(Some(saved)), &self.state.game)
     }
     /// The same for a saved game of the player. Only a copy is made now, which takes a small part of the time.
     fn to_save(&self, saved: &Saved) -> Make {
@@ -2293,6 +2302,7 @@ impl Session<dyn AnyGame> {
     }
     /// The step of `tick` did not come back. Leave everything that helps to find out why.
     fn stop(&mut self, fault: Fault, tick: Tick, commands: &Commands) {
+        self.half = true;
         #[cfg(feature = "mods")]
         {
             self.state.mods_end(tick, false);
@@ -2322,6 +2332,10 @@ impl Session<dyn AnyGame> {
         let fault = Fault { cause: format!("{} (in tick {})", fault.cause, tick.0), ..fault }.fix(fix);
         self.fault(&fault);
         self.break_off(fault);
+    }
+    /// Whether somebody can go on from this state, also when there is no picture of it.
+    pub(crate) fn is_whole(&self) -> bool {
+        !self.half && self.state.map_fault().is_none()
     }
     /// There is no picture of this state, which can still be looked at with overlays, or be repaired.
     pub(crate) fn has_no_picture(&mut self, fault: Fault) {
@@ -2790,6 +2804,7 @@ impl<G: Game> Session<G> {
             edited_at: None,
             quit: false,
             broken: other.broken.clone(),
+            half: other.half,
             tells: None,
             #[cfg(feature = "mods")]
             without_mods: other.without_mods.clone(),

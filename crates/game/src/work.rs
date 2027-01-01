@@ -223,8 +223,14 @@ impl<G: Game> Host<G> {
     }
     /// `{"pictures": 8, "size": [1920, 1080]}`: for each picture how long the graphics card took, as `ms` and as `times` the
     /// time of fixed work in the same moment, which does not change with the clock of the card.
+    ///
+    /// `{"lose": true}` takes the card away, as a driver that starts again does, to see what a player has of it.
     pub(crate) fn card_verb(&mut self, args: &Value) -> Result<Value> {
-        known(args, "card", &["pictures", "size"])?;
+        known(args, "card", &["pictures", "size", "lose"])?;
+        if args["lose"] == true {
+            self.painter()?.gpu.device.destroy();
+            return Ok(Value::Null);
+        }
         let (count, size) = (whole(args, "pictures", 8)?.min(10_000), size(args)?.unwrap_or(self.size));
         self.can_draw()?;
         self.as_played(|host, _| {

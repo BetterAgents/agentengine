@@ -4,7 +4,7 @@ use super::{
     HOST, InputStats, Multiplayer, NetId, PLAYERS, PeerId, Plan, PredictionStats, Receipt, Timing, Who, Wire, messages,
     room::{Authority, Client, Line, Outgoing, absent},
 };
-use crate::{args::Args, files::Files, host::Host, session::Session};
+use crate::{args::Args, files::Files, host::Host, session::Session, unfinished::Place};
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::{
     peer::{Invitation, Node, Pipe, Route, RouteStats},
@@ -289,6 +289,9 @@ impl<G: Multiplayer> Connection<G> {
 impl<G: Multiplayer> crate::run::LiveStep<G> for Connection<G> {
     fn step(&mut self, host: &mut Host<G>) -> Result {
         self.step(host)
+    }
+    fn place(&self) -> Place {
+        if self.is_host() { Place::Host } else { Place::Guest }
     }
     #[cfg(feature = "voice")]
     fn chat(&mut self) -> Option<&mut Chat> {

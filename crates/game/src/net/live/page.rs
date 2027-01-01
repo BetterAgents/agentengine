@@ -2,7 +2,9 @@
 //! offline session while the window is showing the host or a guest.
 use super::{Args, Connection, HOST, Host, Invitation, Joining, Multiplayer, Room, Route};
 use crate::net::{Lobby, LobbyAction as Action, LobbyStage as Stage, SavedRoom};
+use crate::run::LiveStep;
 use crate::saves::{Saved, Saves, shared};
+use crate::unfinished::Place;
 use agentengine_core::{Fault, Result};
 use agentengine_net::peer::Path;
 use agentengine_ui::Ui;
@@ -115,13 +117,23 @@ struct Driver<G: Multiplayer> {
     scene: Option<String>,
     seed: u64,
 }
-impl<G: Multiplayer> crate::run::LiveStep<G> for Driver<G> {
+impl<G: Multiplayer> LiveStep<G> for Driver<G> {
     fn step(&mut self, host: &mut Host<G>) -> Result {
         self.tick(host, &mut Desktop)
     }
     /// Nobody else waits for somebody who plays alone, so the game does as long as the menu is open.
     fn waits(&self, host: &Host<G>) -> bool {
         matches!(self.mode, Mode::Solo) && host.menu.lobby.as_ref().is_some_and(|page| page.info.controls)
+    }
+    fn place(&self) -> Place {
+        match &self.mode {
+            Mode::Menu | Mode::Joining(_) => Place::Menu,
+            Mode::Solo => Place::Alone,
+            Mode::Online { connection, .. } => connection.place(),
+        }
+    }
+    fn goes_on(&mut self) {
+        self.mode = Mode::Solo;
     }
     #[cfg(feature = "voice")]
     fn chat(&mut self) -> Option<&mut super::Chat> {

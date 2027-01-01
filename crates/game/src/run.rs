@@ -17,6 +17,7 @@ use crate::rumble::Shaker;
 use crate::saves::{Saves, shared};
 use crate::session::Session;
 use crate::sound::{Cue, Speaker};
+use crate::unfinished::{self, Answer, Kept, Offer, Place};
 use agentengine_core::{Fault, Result};
 use agentengine_gpu::Gpu;
 use agentengine_platform::{App, Beat, Clipboard, Desktop, GameFolders, Input, MouseMode, Window, WindowAttributes};
@@ -82,7 +83,7 @@ pub(crate) fn program<G: Game>(
             eprintln!("{fault}");
             #[cfg(all(feature = "packaged", any(windows, target_os = "macos")))]
             if args.mods.is_none() {
-                agentengine_platform::error_dialog(G::NAME, &fault.to_string());
+                agentengine_platform::error_dialog(G::NAME, &unfinished::for_player(&fault));
             }
             std::process::exit(1);
         }
@@ -609,6 +610,12 @@ pub(crate) trait LiveStep<G: Game> {
     fn waits(&self, _host: &Host<G>) -> bool {
         false
     }
+    /// Where the player is now.
+    fn place(&self) -> Place {
+        Place::Alone
+    }
+    /// The player goes on with a game that they have played alone.
+    fn goes_on(&mut self) {}
     #[cfg(all(feature = "voice", feature = "p2p"))]
     fn chat(&mut self) -> Option<&mut crate::net::Chat> {
         None
@@ -652,6 +659,11 @@ pub(crate) fn play_window<G: Game>(host: Host<G>, args: &Args, live: Option<Box<
     if let Some(ticks) = screen.end {
         screen.end = Some(screen.host.session.tick.0 + ticks);
     }
+    // Whoever says what to play is not asked.
+    let asked = args.state.is_some() || args.replay.is_some() || args.scene.is_some() || args.ticks.is_some();
+    if !asked && args.proof.is_none() && screen.live.as_ref().is_none_or(|live| live.place().is_free()) {
+        screen.offer = Offer::of(&screen.host.session);
+    }
     let failed = std::rc::Rc::new(std::cell::Cell::new(false));
     agentengine_platform::run(attrs, Outer { screen, failed: failed.clone() })?;
     Ok(!failed.get())
@@ -680,9 +692,9 @@ impl Output {
             self.surface.configure(&self.gpu.device, &self.config);
         }
         let asked = Instant::now();
-        let found = self.surface.get_current_texture();
+        let found = self.gpu.next_of(&self.surface);
         self.waited = asked.elapsed();
-        match found {
+        match found? {
             Current::Success(frame) => self.next = Some(frame),
             Current::Suboptimal(frame) => (self.next, self.stale) = (Some(frame), true),
             Current::Outdated | Current::Lost => self.stale = true,
@@ -721,6 +733,8 @@ pub(crate) struct Screen<G: Game> {
     steering: Steering,
     proof: Option<Proof>,
     failed: bool,
+    /// The game waits until the player has answered this.
+    pub(crate) offer: Option<Offer>,
 }
 
 /// Tells the end to whoever has started the window.
@@ -732,6 +746,7 @@ struct Outer<G: Game> {
 impl<G: Game> Outer<G> {
     /// The window cannot go on, such as without its card. That ends the program, and here is still what was recorded.
     fn ends(&mut self, fault: Fault) -> Fault {
+        let fault = self.screen.keep(fault);
         let session = &mut self.screen.host.session;
         if session.reports.is_none() {
             return fault;
@@ -783,7 +798,27 @@ impl<G: Game> Screen<G> {
             steering: Steering::default(),
             proof: args.proof.clone().map(Proof::new).transpose()?,
             failed: false,
+            offer: None,
         })
+    }
+
+    /// Why there is no card any more, if it is gone. What somebody has met first can be a symptom of that.
+    fn gone(&self) -> Option<Fault> {
+        self.surface.as_ref()?.gpu.lost()
+    }
+    /// The window ends because of this. If it is for the card, the game of the player is kept, and they read what to do.
+    pub(crate) fn keep(&mut self, fault: Fault) -> Fault {
+        let ends = agentengine_gpu::is_lost(&fault) || agentengine_gpu::is_full(&fault);
+        let gone = self.gone().or_else(|| ends.then(|| fault.clone()));
+        let Some(gone) = gone else { return fault };
+        let session = &mut self.host.session;
+        session.fault(&gone);
+        let kept = match &self.offer {
+            // The one that they were asked about is still there.
+            Some(_) => Ok(Kept::Offered),
+            None => session.keep_unfinished(self.live.as_ref().map_or(Place::Alone, |live| live.place())),
+        };
+        unfinished::told(&gone, &kept)
     }
 
     fn open(&mut self, window: &Arc<Window>) -> Result<()> {
@@ -836,7 +871,9 @@ impl<G: Game> Screen<G> {
         if std::mem::replace(&mut output.config.desired_maximum_frame_latency, ahead) != ahead {
             output.stale = true;
         }
-        output.acquire(self.host.size)
+        output.acquire(self.host.size)?;
+        // No picture can come from a card that is gone, and a window that is covered has none either.
+        if output.next.is_none() { self.gone().map_or(Ok(()), Err) } else { Ok(()) }
     }
 
     pub(crate) fn input(&mut self, mut event: Input) {
@@ -848,6 +885,17 @@ impl<G: Game> Screen<G> {
         }
         let event = &event;
         self.host.session.controls.notice(event);
+        if let Some(offer) = &self.offer
+            && !matches!(
+                event,
+                Input::Quit | Input::Resize { .. } | Input::Focus(_) | Input::Pad { .. } | Input::Modifiers { .. }
+            )
+        {
+            if let Some(answer) = offer.answer(event) {
+                self.answer(answer);
+            }
+            return;
+        }
         #[cfg(all(feature = "voice", feature = "p2p"))]
         if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
             && chat.answer(event)
@@ -884,6 +932,18 @@ impl<G: Game> Screen<G> {
             _ => {}
         }
         self.host.session.controls.input(event);
+    }
+
+    fn answer(&mut self, answer: Answer) {
+        self.offer = self.offer.take().and_then(|offer| offer.settle(answer, &mut self.host.session));
+        if self.offer.is_none()
+            && answer == Answer::GoOn
+            && let Some(live) = &mut self.live
+        {
+            live.goes_on();
+        }
+        // What it took to load is not caught up.
+        (self.clock, self.last) = (Clock::default(), Instant::now());
     }
 
     /// For people who make a game. Those that the game uses belong to it.
@@ -965,7 +1025,7 @@ impl<G: Game> Screen<G> {
         if ends {
             return Ok(false);
         }
-        let mouse = if held || session.broken.is_some() {
+        let mouse = if held || self.offer.is_some() || session.broken.is_some() {
             Mouse::Visible
         } else {
             #[cfg(feature = "mods")]
@@ -1039,10 +1099,11 @@ impl<G: Game> Screen<G> {
     /// The ticks that are due.
     pub(crate) fn advance(&mut self, held: bool, elapsed: Duration) -> Result {
         let host = &mut self.host;
+        let held = held || self.offer.is_some();
         let waits = host.session.settings.pauses && !host.session.controls.focused();
         // What spoken lines keep time with.
         let lines;
-        if let Some(live) = &mut self.live {
+        if let Some(live) = self.live.as_mut().filter(|_| self.offer.is_none()) {
             for _ in 0..self.clock.advance(elapsed).steps {
                 if host.session.quit || self.end.is_some_and(|end| host.session.tick.0 >= end) {
                     break;
@@ -1077,7 +1138,7 @@ impl<G: Game> Screen<G> {
         }
         // A hold can present many pictures without a tick. Only the ordinary clock pauses for a hold or loss of focus.
         let paused = match &self.live {
-            Some(live) => live.waits(&self.host),
+            Some(live) => self.offer.is_some() || live.waits(&self.host),
             None => self.proof.is_none() && (held || waits),
         };
         let session = &mut self.host.session;
@@ -1117,7 +1178,7 @@ impl<G: Game> Screen<G> {
         } else if speed != 1. && session.broken.is_none() {
             shot.caption = format!("speed {speed}");
         }
-        shot.notice = session.notice().unwrap_or_default();
+        shot.notice = self.offer.as_ref().map(Offer::text).or_else(|| session.notice()).unwrap_or_default();
         shot
     }
 
@@ -1157,6 +1218,13 @@ impl<G: Game> Screen<G> {
         let shown = match shown {
             Ok(shown) => shown,
             Err(fault) => {
+                if let Some(gone) = self.gone() {
+                    return Err(gone);
+                }
+                // An author can still look at the state. A player would only see that it is over.
+                if self.host.session.reports.is_some() && agentengine_gpu::is_full(&fault) {
+                    return Err(fault);
+                }
                 self.host.session.has_no_picture(fault);
                 return Ok(());
             }

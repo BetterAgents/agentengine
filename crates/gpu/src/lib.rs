@@ -9,10 +9,22 @@ pub use wgpu;
 use wgpu::*;
 
 pub const DEVICE_LOST: &str = "GPU device lost";
+/// The device is gone too, but another one would soon end in the same way.
+pub const OUT_OF_MEMORY: &str = "GPU out of memory";
+
+/// Whether this tells that the device is gone, and not that something on it has failed.
+pub fn is_lost(fault: &Fault) -> bool {
+    [DEVICE_LOST, OUT_OF_MEMORY].contains(&&*fault.cause)
+}
+/// Whether the card has no room left. The device can still be there, for only what did not fit is missing.
+pub fn is_full(fault: &Fault) -> bool {
+    [OUT_OF_MEMORY, NO_ROOM].contains(&&*fault.cause)
+}
 
 #[derive(Default)]
 struct Errors {
-    lost: bool,
+    /// Why there is no device any more, one of the two above.
+    lost: Option<&'static str>,
     first: Option<Fault>,
 }
 
@@ -40,6 +52,18 @@ pub fn opened() -> Option<String> {
 
 fn fault(e: impl std::fmt::Display) -> Fault {
     Fault::new(e.to_string()).fix("Check the graphics driver and device capabilities")
+}
+
+/// What wgpu says when it gives up a device because the card has no room.
+const MEMORY: &str = "Out of memory";
+/// What it says when a texture or a buffer does not fit, and the device goes on.
+const NO_ROOM: &str = "Out of Memory";
+
+fn gone(cause: &str) -> Fault {
+    Fault::new(cause).fix(match cause {
+        OUT_OF_MEMORY => "Load less at once, or draw a smaller picture",
+        _ => "Recreate the device and its resources",
+    })
 }
 
 fn vulkan_fault(cause: impl Into<String>) -> Fault {
@@ -239,7 +263,10 @@ impl Gpu {
             uncaptured.lock().expect("error lock").first.get_or_insert_with(|| fault(e));
         }));
         let lost = errors.clone();
-        device.set_device_lost_callback(move |_, _| lost.lock().expect("error lock").lost = true);
+        device.set_device_lost_callback(move |_, why| {
+            let cause = if why == MEMORY { OUT_OF_MEMORY } else { DEVICE_LOST };
+            lost.lock().expect("error lock").lost = Some(cause);
+        });
         let blit = util::TextureBlitter::new(&device, TextureFormat::Rgba8UnormSrgb);
         let gpu = Self {
             errors,
@@ -267,15 +294,39 @@ impl Gpu {
     /// Device loss is sticky. A validation or memory failure is delivered once.
     pub fn check(&self) -> Result<()> {
         let mut errors = self.errors.lock().expect("error lock");
-        if errors.lost {
-            return Err(Fault::new(DEVICE_LOST).fix("Recreate the device and its resources"));
+        if let Some(cause) = errors.lost {
+            return Err(gone(cause));
         }
         errors.first.take().map_or(Ok(()), Err)
+    }
+    /// Why the device is gone, if it is: [`DEVICE_LOST`] or [`OUT_OF_MEMORY`]. What fails first can be a symptom, such as
+    /// a buffer that cannot be mapped. An error that waits for `check` stays.
+    pub fn lost(&self) -> Option<Fault> {
+        let _ = self.ask(PollType::Poll);
+        self.errors.lock().expect("error lock").lost.map(gone)
+    }
+    /// Ask the device how far it is, or wait for it. wgpu panics when the driver answers that the device is gone.
+    fn ask(&self, poll: PollType) -> Result<()> {
+        self.asked(|| self.device.poll(poll))
+    }
+    fn asked(&self, ask: impl FnOnce() -> Result<PollStatus, PollError>) -> Result<()> {
+        if let Some(cause) = self.errors.lock().expect("error lock").lost {
+            return Err(gone(cause));
+        }
+        agentengine_core::jobs::attempt(ask).map_or_else(
+            || Err(self.check().err().unwrap_or_else(|| fault("the graphics driver does not answer"))),
+            |answer| answer.map(drop).map_err(fault),
+        )
+    }
+    /// The next picture of a window. wgpu panics here too when the device is gone.
+    pub fn next_of(&self, surface: &Surface) -> Result<CurrentSurfaceTexture> {
+        agentengine_core::jobs::attempt(|| surface.get_current_texture())
+            .ok_or_else(|| self.failure(fault("the window gives no picture")))
     }
     /// Whether the device is lost or an error waits for `check`, such as exhausted memory.
     fn failed(&self) -> bool {
         let errors = self.errors.lock().expect("error lock");
-        errors.lost || errors.first.is_some()
+        errors.lost.is_some() || errors.first.is_some()
     }
     /// How many pipelines were made on this device so far, by all threads. Pipelines that were
     /// replaced, dropped or failed count too, so the number never gets smaller.
@@ -291,9 +342,9 @@ impl Gpu {
         util::TextureBlitter::new(&self.device, format)
     }
     pub fn poll(&self) -> Result<()> {
-        let status = self.device.poll(PollType::Poll);
+        let status = self.ask(PollType::Poll);
         self.check()?;
-        status.map(|_| ()).map_err(fault)
+        status
     }
     /// A failed map or staging operation can be the first sign of device loss
     /// or exhausted memory. Deliver the driver's diagnosis before the symptom.
@@ -309,17 +360,22 @@ impl Gpu {
     ) -> Result<SubmissionIndex> {
         // Queue submission already polls the device. Only known device loss
         // should discard recorded copies. Report other errors after submission.
-        if self.errors.lock().expect("error lock").lost {
-            return Err(Fault::new(DEVICE_LOST));
+        if let Some(cause) = self.errors.lock().expect("error lock").lost {
+            return Err(gone(cause));
         }
         let index = self.queue.submit(finish());
         self.check()?;
-        index.ok_or_else(|| fault("GPU submission failed"))
+        index.ok_or_else(|| {
+            // The device tells that it is gone when the work before this is over.
+            let limit = Some(std::time::Duration::from_secs(1));
+            let _ = self.ask(PollType::Wait { submission_index: None, timeout: limit });
+            self.failure(fault("GPU submission failed"))
+        })
     }
     pub fn wait(&self, index: SubmissionIndex) -> Result<()> {
-        let result = self.device.poll(PollType::Wait { submission_index: Some(index), timeout: None });
+        let result = self.ask(PollType::Wait { submission_index: Some(index), timeout: None });
         self.check()?;
-        result.map(|_| ()).map_err(fault)
+        result
     }
 }
 
@@ -505,9 +561,9 @@ impl Gpu {
         match rx.try_recv() {
             Ok(r) => r.map_err(fault)?,
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                let status = self.device.poll(PollType::Wait { submission_index: None, timeout: None });
+                let status = self.ask(PollType::Wait { submission_index: None, timeout: None });
                 self.check()?;
-                status.map_err(fault)?;
+                status?;
                 delivered(&rx)?.map_err(fault)?;
             }
             Err(e) => return Err(fault(e)),
@@ -632,9 +688,8 @@ impl Belt {
             Err(e) => {
                 // A destroyed device can still have work in flight. Its loss
                 // callback only fires once that work drains. Wait on failure only.
-                let _ = gpu
-                    .device
-                    .poll(PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(2)) });
+                let limit = Some(std::time::Duration::from_secs(2));
+                let _ = gpu.ask(PollType::Wait { submission_index: None, timeout: limit });
                 gpu.check()?;
                 return Err(fault(e));
             }
@@ -723,6 +778,29 @@ mod tests {
         assert!(lavapipe(&info));
         info.device_type = DeviceType::DiscreteGpu;
         assert!(!lavapipe(&info));
+    }
+
+    /// A card that is full and one that is gone ask for something else of whoever plays.
+    #[test]
+    fn a_device_says_why_it_is_gone() -> Result<()> {
+        assert_eq!(wgpu::hal::DeviceError::OutOfMemory.to_string(), MEMORY);
+        assert!(is_lost(&gone(OUT_OF_MEMORY)) && !is_lost(&Fault::new("a shader does not compile")));
+        // One texture that does not fit takes no device away.
+        let full = fault(wgpu::Error::OutOfMemory { source: Box::new(std::fmt::Error) });
+        assert!(is_full(&full) && is_full(&gone(OUT_OF_MEMORY)) && !is_lost(&full) && !is_full(&gone(DEVICE_LOST)));
+        let gpu = Gpu::headless()?;
+        assert!(gpu.lost().is_none());
+        // As wgpu does with a driver that says so.
+        let told = gpu.asked(|| {
+            gpu.errors.lock().unwrap().lost = Some(DEVICE_LOST);
+            panic!("Error in Device::poll")
+        });
+        assert_eq!(told.unwrap_err().cause, DEVICE_LOST);
+        let gpu = Gpu::headless()?;
+        gpu.device.destroy();
+        assert_eq!(gpu.lost().unwrap().cause, DEVICE_LOST);
+        assert_eq!(gpu.check().unwrap_err().cause, DEVICE_LOST);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
