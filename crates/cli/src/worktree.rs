@@ -15,7 +15,7 @@ use crate::compile::many;
 use crate::kept::{self, names, real};
 use crate::out::Context;
 use crate::problem::{Kind, Problem, Result, closest};
-pub use clean::{clean, room};
+pub use clean::{clean, list, room, told};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -179,6 +179,8 @@ pub fn remove(context: &mut Context, name: &str) -> Result<()> {
     if count != "0" {
         return Err(lost(place, &format!("{} on no branch", are(&count)), "give them one: git switch -c NAME"));
     }
+    // Git ignores what is built, and the trials beside it. It would delete them without a word.
+    clean::scratch::kept(&place.join("target"))?;
     // The repository of a submodule goes away too, with its branches.
     for module in &own {
         let folder = place.join(module);
@@ -264,7 +266,8 @@ fn all(here: &Path) -> Result<Vec<Worktree>> {
         let of = |key: &str| part.split('\0').find_map(|line| line.strip_prefix(key)).map(str::to_owned);
         let place = of("worktree ").ok_or_else(|| Problem::no("git did not name a worktree"))?;
         trees.push(Worktree {
-            place: place.into(),
+            // Git goes on naming the old place of one that was moved and left a link.
+            place: real(Path::new(&place)).unwrap_or_else(|| place.into()),
             commit: of("HEAD ").unwrap_or_default(),
             branch: of("branch refs/heads/"),
             locked: of("locked").is_some() || of("prunable").is_some(),
@@ -596,8 +599,8 @@ fn profiles(here: &Path, target: &Path) -> Vec<PathBuf> {
             found.push(folder);
             continue;
         }
-        // Tests build in `tmp` what belongs to nobody else.
-        open.extend(names(&path).filter(|name| name != "tmp").map(|name| folder.join(name)));
+        // Tests build in `tmp` what belongs to nobody else, and trials lie in `scratch`.
+        open.extend(names(&path).filter(|name| name != "tmp" && name != "scratch").map(|name| folder.join(name)));
     }
     found
 }

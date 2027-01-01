@@ -367,6 +367,9 @@ pub fn execute(context: &mut Context, command: &str, words: Vec<Word>) -> Result
                 args.end()?;
                 return worktree::clean(context, &name);
             }
+            if !gone && branch.is_none() && args.is_empty() {
+                return worktree::list(context);
+            }
             let name = args.need("a name")?.text;
             args.end()?;
             match branch {

@@ -2,15 +2,20 @@
 //! finished build from a name, a missing branch, or the timestamp of the top directory alone.
 mod guard;
 mod inventory;
+mod list;
+pub(super) mod scratch;
 
 use super::{GIT, Git, Worktree, all, common, git, kept, last, meant, real, resolve, top};
 use crate::out::Context;
 use crate::problem::{Problem, Result};
+#[cfg(not(target_os = "linux"))]
+use crate::process::ask;
 use agentengine_turns::{Job, snapshot};
 use inventory::Inventory;
+pub use list::{list, told};
 use serde_json::json;
 use std::fs::{self, File, Metadata};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const DAY: Duration = Duration::from_hours(24);
@@ -19,9 +24,64 @@ const LOCKS: [&str; 2] = [".cargo-build-lock", ".cargo-lock"];
 /// Keep Cargo out of the profiles we inspected until the whole build is gone.
 struct Build {
     bytes: u64,
+    /// How much of it is in `scratch`, where links and repositories are nothing unusual.
+    scratch: u64,
+    folder: PathBuf,
+    /// Whether it has to rest for a day. Who cleans the worktree one stands in knows that its work has ended.
+    rests: bool,
     locks: Vec<File>,
     #[cfg(target_os = "linux")]
     mount: u64,
+}
+
+/// Who can still need a build.
+struct Busy {
+    jobs: Vec<Job>,
+    /// The number of each process of this user, with its program or the folder in which it runs.
+    programs: Vec<(u32, PathBuf)>,
+}
+
+/// How a program was called says little: `cargo run` starts one with a relative path.
+#[cfg(target_os = "linux")]
+fn programs() -> Option<Vec<(u32, PathBuf)>> {
+    let mut all = Vec::new();
+    for process in fs::read_dir("/proc").ok()?.flatten() {
+        let Some(number) = process.file_name().to_str().and_then(|name| name.parse().ok()) else { continue };
+        // Those of others cannot be read, and they do not work here.
+        let paths = ["exe", "cwd"].into_iter().filter_map(|link| fs::read_link(process.path().join(link)).ok());
+        all.extend(paths.map(|path| (number, path)));
+    }
+    Some(all)
+}
+
+#[cfg(windows)]
+fn programs() -> Option<Vec<(u32, PathBuf)>> {
+    let query = "Get-Process | ForEach-Object { \"$($_.Id) $($_.Path)\" }";
+    let list = ask("powershell", &["-NoProfile", "-Command", query])?;
+    let read = |line: &str| line.trim().split_once(' ').and_then(|(id, path)| Some((id.parse().ok()?, path.into())));
+    Some(list.lines().filter_map(read).collect())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn programs() -> Option<Vec<(u32, PathBuf)>> {
+    // A line with `p` and the number, and one with `n` for each program, library and folder of it.
+    let list = ask("/usr/sbin/lsof", &["-w", "-d", "txt,cwd", "-Fpn"])?;
+    let mut number = 0;
+    let mut all = Vec::new();
+    for line in list.lines() {
+        if let Some(process) = line.strip_prefix('p') {
+            number = process.parse().ok()?;
+        } else if let Some(path) = line.strip_prefix('n') {
+            all.push((number, path.into()));
+        }
+    }
+    Some(all)
+}
+
+fn busy(folder: &Path) -> Result<Busy> {
+    let jobs = line(folder)?;
+    let programs = programs().ok_or_else(|| Problem::no("cannot see which programs run").fix("try again"))?;
+    Ok(Busy { jobs, programs })
 }
 
 fn line(folder: &Path) -> Result<Vec<Job>> {
@@ -32,13 +92,22 @@ fn line(folder: &Path) -> Result<Vec<Job>> {
     snapshot(folder).map_err(|e| problem(&e.to_string()))?.ok_or_else(|| problem("the line is off"))
 }
 
-fn idle(place: &Path, jobs: &[Job]) -> Result<()> {
-    for job in jobs {
+fn idle(one: &Worktree, busy: &Busy) -> Result<()> {
+    for job in &busy.jobs {
         let at = real(&job.folder)
             .filter(|_| job.folder.is_absolute())
             .ok_or_else(|| Problem::no(format!("cannot locate {job}")).fix("wait for that job to finish"))?;
-        if at.starts_with(place) {
+        if at.starts_with(&one.place) {
             return Err(Problem::no(format!("{job} still uses this worktree")).fix("let the job finish first"));
+        }
+    }
+    let target = one.place.join("target");
+    for (number, path) in &busy.programs {
+        // Windows keeps the file of a program that runs. Elsewhere this one can take itself away.
+        let is_own = *number == std::process::id();
+        if path.starts_with(&target) && (!is_own || cfg!(windows)) {
+            let fix = if is_own { "call an `agentengine` from elsewhere" } else { "let it end first" };
+            return Err(Problem::no(format!("process {number} still uses {}", path.display())).fix(fix));
         }
     }
     Ok(())
@@ -85,7 +154,45 @@ fn merged(place: &Path, head: &str, git: Git<'_>) -> Result<bool> {
     // No path or raw record can contain that separator. Include both ends to reject partial matches.
     history.push(0);
     let whole = [b"\0\0\n".as_slice(), &change, b"\0"].concat();
-    Ok(history.windows(whole.len()).any(|candidate| candidate == whole))
+    if history.windows(whole.len()).any(|candidate| candidate == whole) {
+        return Ok(true);
+    }
+    squashed(place, head, &base, main, git)
+}
+
+/// Whether one commit is what comes out when the branch is merged into the commit before it. This also finds a squash
+/// after somebody else has changed the same files. Only a commit with the same files can be it. A Git before 2.38
+/// cannot tell.
+fn squashed(place: &Path, head: &str, base: &str, main: &str, git: Git<'_>) -> Result<bool> {
+    let names = ["--name-only", "--no-renames", "-z"];
+    let diff = [&["--no-replace-objects", "diff-tree", "-r", "--no-commit-id", base, head][..], &names].concat();
+    let own = git.bytes(place, &diff)?;
+    let since = format!("{base}..{main}");
+    let log = ["--no-replace-objects", "log", "--first-parent", "--no-merges", "--format=%x00%H %T", &since];
+    let log = git.bytes(place, &[&log[..], &names].concat())?;
+    let mut parts = log.split(|byte| *byte == 0).peekable();
+    while let Some(part) = parts.next() {
+        // An empty part comes before each commit. No name of a file is empty.
+        if !part.is_empty() {
+            continue;
+        }
+        let Some((commit, tree)) = parts.next().and_then(|line| std::str::from_utf8(line).ok()?.split_once(' ')) else {
+            continue;
+        };
+        let mut files = Vec::new();
+        while let Some(file) = parts.next_if(|part| !part.is_empty()) {
+            files.extend_from_slice(file.strip_prefix(b"\n").unwrap_or(file));
+            files.push(0);
+        }
+        if files == own {
+            let before = format!("{commit}^");
+            let merge = ["--no-replace-objects", "merge-tree", "--write-tree", &before, head];
+            if git.text(place, &merge).is_ok_and(|made| made == tree) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(unix)]
@@ -186,17 +293,31 @@ fn linked(data: &Metadata) -> bool {
 }
 
 fn checked(path: &Path) -> Result<Metadata> {
-    let data = fs::symlink_metadata(path).map_err(|e| Problem::file(path, &e))?;
-    if linked(&data) || !(data.is_dir() || data.is_file()) {
-        return Err(Problem::no(format!("{} is a link or special file", path.display()))
-            .fix("choose a build with only ordinary files and folders"));
+    let data = found(path)?;
+    if linked(&data) {
+        return Err(special(path));
     }
     Ok(data)
+}
+
+/// Also a link. Whoever gets one never follows it.
+fn found(path: &Path) -> Result<Metadata> {
+    let data = fs::symlink_metadata(path).map_err(|e| Problem::file(path, &e))?;
+    if linked(&data) || data.is_dir() || data.is_file() { Ok(data) } else { Err(special(path)) }
+}
+
+fn special(path: &Path) -> Problem {
+    Problem::no(format!("{} is a link or special file", path.display()))
+        .fix("look at it, and delete it if it is yours and nothing needs it")
 }
 
 #[cfg(unix)]
 fn flags(_path_only: bool) -> rustix::fs::OFlags {
     use rustix::fs::OFlags;
+    // A link in the scratch folder has to be opened itself to compare it. What was opened is checked afterwards.
+    #[cfg(target_os = "macos")]
+    let flags = OFlags::CLOEXEC | OFlags::SYMLINK;
+    #[cfg(not(target_os = "macos"))]
     let flags = OFlags::CLOEXEC | OFlags::NOFOLLOW;
     #[cfg(target_os = "linux")]
     if _path_only {
@@ -219,7 +340,7 @@ fn open_entry(path: &Path, before: &Metadata, _path_only: bool) -> Result<File> 
         File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path).map_err(fail)?
     };
     let after = file.metadata().map_err(fail)?;
-    if linked(&after) || !same_entry(before, &after) {
+    if linked(&after) != linked(before) || !same_entry(before, &after) {
         return Err(
             Problem::no(format!("{} changed while opening it", path.display())).fix("try again when the build is idle")
         );
@@ -256,9 +377,15 @@ fn old(path: &Path, data: &Metadata, now: SystemTime) -> Result<()> {
 }
 
 impl Build {
+    fn is_scratch(&self, path: &Path) -> bool {
+        path != self.folder && path.starts_with(&self.folder)
+    }
+
     fn entry(&self, path: &Path, now: SystemTime) -> Result<Metadata> {
-        let data = checked(path)?;
-        old(path, &data, now)?;
+        let data = if self.is_scratch(path) { found(path)? } else { checked(path)? };
+        if self.rests {
+            old(path, &data, now)?;
+        }
         #[cfg(target_os = "linux")]
         if mount_id(path, &data)? != self.mount {
             return Err(Problem::no("a file system is mounted in the build folder").fix("choose another build"));
@@ -271,11 +398,14 @@ fn cargo_lock(path: &Path) -> bool {
     LOCKS.iter().any(|name| path.ends_with(name))
 }
 
-fn old_build(target: &Path, mut inventory: Option<&mut Inventory>) -> Result<Build> {
+fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) -> Result<Build> {
     no_mounts(target)?;
     let now = SystemTime::now();
     let mut build = Build {
         bytes: 0,
+        scratch: 0,
+        folder: scratch::folder(target),
+        rests,
         locks: Vec::new(),
         #[cfg(target_os = "linux")]
         mount: {
@@ -284,14 +414,18 @@ fn old_build(target: &Path, mut inventory: Option<&mut Inventory>) -> Result<Bui
         },
     };
     let mut open = vec![target.to_owned()];
-    let mut tagged = false;
+    // A lock in a trial says nothing about the rest. The folder can also hold nothing but trials.
+    let mut is_known = false;
+    let mut is_other = false;
     while let Some(path) = open.pop() {
         let fail = |e| Problem::file(&path, &e);
         let data = build.entry(&path, now)?;
-        if path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
+        let is_scratch = build.is_scratch(&path);
+        is_other |= !is_scratch && path != target && path != build.folder;
+        if !is_scratch && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(Problem::no(format!("{} belongs to a repository", path.display())).fix("choose another build"));
         }
-        if data.is_dir() {
+        if data.is_dir() && !linked(&data) {
             if cargo_lock(&path) {
                 return Err(Problem::no(format!("{} is a folder instead of a Cargo lock", path.display()))
                     .fix("check this build before cleaning it"));
@@ -309,37 +443,47 @@ fn old_build(target: &Path, mut inventory: Option<&mut Inventory>) -> Result<Bui
             }
         } else {
             build.bytes = build.bytes.saturating_add(data.len());
-            if cargo_lock(&path) {
+            if is_scratch {
+                build.scratch = build.scratch.saturating_add(data.len());
+            }
+            if cargo_lock(&path) && !linked(&data) {
                 let lock = open_entry(&path, &data, false)?;
                 lock.try_lock().map_err(|_| {
                     Problem::no(format!("a build holds {}", path.display())).fix("let Cargo finish first")
                 })?;
                 build.locks.push(lock);
+                is_known |= !is_scratch;
             } else if path == target.join("CACHEDIR.TAG") && data.len() < 4096 {
                 let file = open_entry(&path, &data, false)?;
-                tagged = std::io::read_to_string(file).map_err(fail)?.lines().next() == kept::TAG.lines().next();
+                is_known |= std::io::read_to_string(file).map_err(fail)?.lines().next() == kept::TAG.lines().next();
             }
         }
         if let Some(entries) = &mut inventory {
             entries.record(path, data)?;
         }
     }
-    if !tagged && build.locks.is_empty() {
+    if is_other && !is_known {
         return Err(Problem::no("no Cargo build lock or cache tag identifies this target")
             .fix("check that the directory belongs to a finished build"));
     }
     Ok(build)
 }
 
-fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job], git: Git<'_>) -> Result<()> {
+/// Others can only guess from its age that nobody goes on with a build.
+fn rests(here: &Path, one: &Worktree) -> bool {
+    here != one.place
+}
+
+fn finished(here: &Path, main: &Path, one: &Worktree, busy: &Busy, git: Git<'_>) -> Result<()> {
     let place = &one.place;
     let other = "choose another finished worktree";
-    if here.starts_with(place)
+    // One that lies in another is no reason to clean that.
+    if here != place && here.starts_with(place)
         || one.locked
         || one.branch.as_deref().is_none_or(|branch| branch == "main")
         || ["check", "full"].iter().any(|end| main.with_file_name(format!("{}-{end}", last(main))) == *place)
     {
-        return Err(Problem::no("this worktree is current, locked, detached or reserved").fix(other));
+        return Err(Problem::no("this worktree is locked, detached or reserved, or holds the current one").fix(other));
     }
     let target = place.join("target");
     if !checked(place)?.is_dir()
@@ -350,8 +494,10 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job], git: Git<'_>
     {
         return Err(Problem::no("this is not a local build folder in a linked worktree").fix(other));
     }
-    idle(place, jobs)?;
-    old(&target, &checked(&target)?, SystemTime::now())?;
+    idle(one, busy)?;
+    if rests(here, one) {
+        old(&target, &checked(&target)?, SystemTime::now())?;
+    }
     let branch = format!("refs/heads/{}", one.branch.as_deref().unwrap_or_default());
     if git.top(place)? != *place
         || git.common(place).is_none_or(|dir| Some(dir) != git.common(here))
@@ -366,8 +512,16 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job], git: Git<'_>
     }
     if !merged(place, &one.commit, git)? {
         return Err(Problem::no("cannot confirm the whole branch was merged into main")
-            .fix("finish the merge and update main before trying again"));
+            .fix("finish the merge, and then `git fetch origin main` before trying again"));
     }
+    if changed(place, git)? {
+        return Err(Problem::no("this worktree has changes that are not committed").fix("check `git status` there"));
+    }
+    Ok(())
+}
+
+/// Whether something is not committed, also in a submodule.
+fn changed(place: &Path, git: Git<'_>) -> Result<bool> {
     let status = [
         "--no-optional-locks",
         "-c",
@@ -378,10 +532,7 @@ fn finished(here: &Path, main: &Path, one: &Worktree, jobs: &[Job], git: Git<'_>
         "--untracked-files=normal",
         "--ignore-submodules=none",
     ];
-    if !git.bytes(place, &status)?.is_empty() {
-        return Err(Problem::no("this worktree has changes that are not committed").fix("check `git status` there"));
-    }
-    Ok(())
+    Ok(!git.bytes(place, &status)?.is_empty())
 }
 
 /// Only explicit cleanup may reserve the index and missing profile locks.
@@ -392,6 +543,12 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     let here = top(&context.folder)?;
     let trees = all(&here)?;
     let main = &trees[0].place;
+    // `.` is where one stands, and no name beside it.
+    let own = here.to_string_lossy();
+    if name == "." && here == *main {
+        return Err(Problem::usage("this is the main checkout, which stays").fix("see `agentengine worktree`"));
+    }
+    let name = if name == "." { &*own } else { name };
     let one = resolve(context, &here, main, &trees[1..], name, true)?;
     let target = one.place.join("target");
     let inspect = || {
@@ -405,7 +562,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
                     checked(ancestor)?;
                 }
             }
-            finished(&here, main, one, &line(&context.folder)?, GIT)?;
+            finished(&here, main, one, &busy(&context.folder)?, GIT)?;
             let now = all(&here)?;
             if now[0].place != *main
                 || resolve(context, &here, main, &now[1..], name, true)? != one
@@ -418,13 +575,15 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
                 );
             }
             // A ticket can arrive while Git checks the checkout.
-            idle(&one.place, &line(&context.folder)?)
+            idle(one, &busy(&context.folder)?)
         };
         unchanged()?;
         let lock = exclusive(&one.place)?;
         let mut entries = Inventory::new(&one.place)?;
-        let mut build = old_build(&target, Some(&mut entries))?;
+        let mut build = old_build(&target, rests(&here, one), Some(&mut entries))?;
         build.locks.push(lock);
+        // Whatever changes in it from now on, the inventory finds.
+        scratch::kept(&target)?;
         // Git can still switch or lock this checkout while we walk a large build.
         unchanged()?;
         entries.verify(&build)?;
@@ -439,7 +598,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         // A checkout lock or a plain edit need not write the index. Check
         // Git again here, without another full walk between Git and removal.
         let run = |command: &mut std::process::Command| entries.interrupt.output(command, context.until);
-        let status = finished(&here, main, one, &line(&context.folder)?, Git(&run));
+        let status = finished(&here, main, one, &busy(&context.folder)?, Git(&run));
         // Ctrl-C can also have stopped the Git subprocess. Report the
         // interruption even if it left us with an unsuccessful Git status.
         entries.interrupt.check()?;
@@ -449,7 +608,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
             return Err(Problem::no("the worktree or build changed during the check").fix("try again when it is idle"));
         }
         entries.verify_locks(&reserved)?;
-        idle(&one.place, &line(&context.folder)?)?;
+        idle(one, &busy(&context.folder)?)?;
         no_mounts(&target)?;
         Ok((build, entries, reserved, index))
     };
@@ -464,9 +623,39 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     index.release()?;
     entries.interrupt.check()?;
     removed?;
-    let text = format!("removed {}. The worktree and branch stay", target.display());
-    context.answer(vec![text], &json!({"cleaned":target, "bytes":build.bytes}), "");
+    let text = format!("removed {} with {}. The worktree and branch stay", target.display(), size(build.bytes));
+    context.answer(vec![text], &json!({"cleaned":target, "bytes":build.bytes, "scratch":build.scratch}), "");
     Ok(())
+}
+
+/// What `clean` would take away, without writing anything.
+fn ready(here: &Path, main: &Path, one: &Worktree, busy: &Busy) -> Result<Build> {
+    finished(here, main, one, busy, GIT)?;
+    if !guard::available(here, &one.place) {
+        return Err(Problem::no("git works in it, or its index is elsewhere"));
+    }
+    drop(exclusive(&one.place)?);
+    let target = one.place.join("target");
+    let build = old_build(&target, rests(here, one), None)?;
+    scratch::kept(&target)?;
+    Ok(build)
+}
+
+/// The name of a worktree if nobody can take it for another one, or for an option.
+fn plain(here: &Path, trees: &[Worktree], one: &Worktree) -> Option<String> {
+    let name = last(&one.place);
+    let near = here.with_file_name(&name);
+    let is_free = || fs::symlink_metadata(&near).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let is_plain = !name.starts_with(['-', '.'])
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && trees.iter().filter(|other| last(&other.place) == name).count() == 1
+        && (near == one.place || is_free());
+    is_plain.then_some(name)
+}
+
+fn size(bytes: u64) -> String {
+    let bytes = bytes as f64;
+    if bytes < 1e9 { format!("{:.0} MB", bytes / 1e6) } else { format!("{:.1} GB", bytes / 1e9) }
 }
 
 /// Largest first, only on the affected disk. Never suggest a name that might select a different folder.
@@ -474,26 +663,14 @@ pub fn room(folder: &Path) -> String {
     let available = || -> Result<Vec<(u64, String)>> {
         let here = top(folder)?;
         let trees = all(&here)?;
-        let jobs = line(folder)?;
+        let busy = busy(folder)?;
         let mut found = Vec::new();
         for one in &trees[1..] {
-            let name = last(&one.place);
-            if name.starts_with('-')
-                || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-                || trees.iter().filter(|other| last(&other.place) == name).count() != 1
-                || !same_disk(folder, &one.place)
-            {
-                continue;
-            }
-            let near = here.with_file_name(&name);
-            if near != one.place && !fs::symlink_metadata(near).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            {
-                continue;
-            }
-            if finished(&here, &trees[0].place, one, &jobs, GIT).is_ok()
-                && guard::available(&here, &one.place)
-                && exclusive(&one.place).is_ok()
-                && let Ok(build) = old_build(&one.place.join("target"), None)
+            // The one that asks goes on with its own.
+            if !here.starts_with(&one.place)
+                && same_disk(folder, &one.place)
+                && let Some(name) = plain(&here, &trees, one)
+                && let Ok(build) = ready(&here, &trees[0].place, one, &busy)
             {
                 found.push((build.bytes, name));
             }
@@ -552,7 +729,8 @@ fn a_different_mount_is_refused_even_if_the_path_check_misses_it() {
     for path in [&dir, &file] {
         let later = path.metadata().unwrap().modified().unwrap() + DAY;
         assert!(same_disk(root.path(), path));
-        let mut build = Build { bytes: 0, locks: Vec::new(), mount };
+        let mut build =
+            Build { bytes: 0, scratch: 0, folder: root.path().join("none"), rests: true, locks: Vec::new(), mount };
         build.entry(path, later).unwrap();
         // Model a bind on the same device, where only the mount number differs.
         build.mount ^= 1;
