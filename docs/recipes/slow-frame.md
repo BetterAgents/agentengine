@@ -57,9 +57,10 @@ The Game choice clears the override and Native asks for zero. A purely
 - **Many draw calls**: a hundred things alike should be one `scatter`, or share a prefab, a model and a material.
 - **`solid`** is high: too many triangles in models, or `lens` and `reflection` switched on. `agentengine describe sky` tells
   what each effect costs, and `ui.render_height` above lets a player trade sharpness for speed.
-- **A heavy model**, of 10,000 triangles or more, gets coarser versions for the distance by itself. `agentengine check
-  --model FILE` tells how many triangles they have, `describe assets` how a rule changes that. With `solid = {}` all its
-  triangles can be hit, which costs at the start: a simple `collider` in its place does not.
+- **A heavy model**, of 10,000 triangles or more, gets coarser versions for the distance by itself, and a figure from
+  2,000 on. `agentengine check --model FILE` tells how many triangles they have, `describe assets` how a rule changes
+  that. With `solid = {}` all its triangles can be hit, which costs at the start: a simple `collider` in its place does
+  not.
 - **A stutter now and then**: something is loaded in that tick. Prefabs that the scene names are ready, so name in a scene
   what is spawned later. In a window, [`--frame-log`](../Faster.md#how-often-does-a-game-send-a-picture-to-a-window)
   writes for each picture whether a refresh was missed and which part of its work took how long.

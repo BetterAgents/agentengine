@@ -48,7 +48,7 @@ pub use figure::{
 };
 pub use font::Font;
 pub use gltf::{Gltf, read_gltf};
-pub use levels::whole_levels;
+pub use levels::{coarser_levels, whole_levels};
 pub use manifest::{Entry, Kind, Manifest};
 pub use model::{Lod, Material, Mesh, Model, Node, Surface, octahedral_decode, octahedral_encode};
 pub use motion::Motion;

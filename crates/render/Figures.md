@@ -69,6 +69,9 @@ differ in their materials. A shader of the game works on a figure like on any me
 - A compute pass, `figures`, writes positions, normals and tangents into vertex buffers before anything is
   drawn. So shadows, custom shaders, lamps and next passes see an ordinary mesh.
 - Colours, texture coordinates and triangles are there once for all figures of a skin.
+- A figure farther away is drawn with fewer triangles, and its shadow with fewer still: a model of 2,000 triangles or more
+  [gets them while it is cooked](../assets/Models.md#coarser-versions), and `mannequin()` brings its own. All its vertices
+  are bent at any distance.
 - Only what a camera or a shadow shows is bent, once for each picture, however many views it has.
 - `Figure::bounds` follows the pose, from boxes around what each joint moves. Culling and the choice of lamps
   use it, unless the node has `bounds` of its own. These must then hold every pose.
