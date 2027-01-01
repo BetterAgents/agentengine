@@ -1454,6 +1454,8 @@ struct PreparedMap {
 /// The half of the pictures that needs a graphics card.
 pub struct Painter {
     pub gpu: Arc<Gpu>,
+    /// It draws for no window, so the next picture can open another card when this one is gone.
+    pub(crate) windowless: bool,
     pub(crate) graph: Graph,
     renderer: Option<Renderer>,
     map_shaders: Option<PreparedMap>,
@@ -1605,6 +1607,7 @@ impl Painter {
             #[cfg(not(feature = "packaged"))]
             passes: None,
             gpu,
+            windowless: false,
         })
     }
 
@@ -2254,10 +2257,6 @@ impl Painter {
             Painted::Scene => self.renderer.as_ref().ok_or_else(none)?.bring(&self.gpu),
             Painted::Flat => self.gpu.bring(&self.flat.as_ref().ok_or_else(none)?.1),
         }
-    }
-    /// What [`bring`](Self::bring) has begun.
-    pub fn arrived(&self, coming: Coming) -> Result<Vec<u8>> {
-        self.gpu.arrived(coming)
     }
 
     /// The view of the last picture, to copy it into a window.

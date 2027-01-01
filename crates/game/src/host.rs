@@ -42,6 +42,14 @@ enum Graphics {
     Open(Box<Painter>),
 }
 
+/// A picture that is still on its way, with the card that it comes from. That can be another one by now.
+pub(crate) type Ahead = (Arc<Gpu>, agentengine_gpu::Coming);
+
+/// Wait for it.
+pub(crate) fn arrived((gpu, coming): Ahead) -> Result<Vec<u8>> {
+    gpu.arrived(coming)
+}
+
 pub(crate) struct Host<G: ?Sized> {
     pub composer: Composer,
     pub menu: Menu,
@@ -184,7 +192,7 @@ impl Host<dyn AnyGame> {
         let rays = crate::overlays::rays::requested(world);
         let open = move || {
             let mut painter = Painter::new(Arc::new(crate::overlays::rays::headless(rays)?), &folder, fine)?;
-            painter.effects.quick = quick;
+            (painter.effects.quick, painter.windowless) = (quick, true);
             painter.warm(flat)?;
             Ok(painter)
         };
@@ -227,8 +235,37 @@ impl Host<dyn AnyGame> {
         self.graphics = Graphics::Open(Box::new(painter));
         Ok(())
     }
+    /// The card is gone, and with it all that was on it. That comes again from the state and the files.
+    pub(crate) fn close(&mut self) {
+        if self.can_draw().is_ok() {
+            self.graphics = Graphics::Closed;
+        }
+        self.session.motion_history.missed();
+    }
+    fn tell_lost(&mut self) {
+        self.close();
+        self.session.fault(&Fault::new("warning: the graphics card was gone, and is opened again"));
+    }
+    /// Whether another card can draw what has just failed. A window opens its own.
+    fn opens_again(&mut self, fault: &Fault) -> bool {
+        let gone = match &self.graphics {
+            Graphics::Open(painter) if painter.windowless => painter.gpu.lost(),
+            // It was lost while it opened.
+            Graphics::Closed => agentengine_gpu::is_lost(fault).then(|| fault.clone()),
+            _ => None,
+        };
+        // What did not fit on this one does not fit on the next one either.
+        let again = gone.is_some_and(|gone| gone.cause == agentengine_gpu::DEVICE_LOST);
+        if again {
+            self.tell_lost();
+        }
+        again
+    }
     pub fn painter(&mut self) -> Result<&mut Painter> {
         self.can_draw()?;
+        if matches!(&self.graphics, Graphics::Open(painter) if painter.windowless && painter.gpu.is_gone()) {
+            self.tell_lost();
+        }
         if !matches!(self.graphics, Graphics::Open(_)) {
             match std::mem::replace(&mut self.graphics, Graphics::Closed) {
                 Graphics::Opening(thread) => {
@@ -238,6 +275,9 @@ impl Host<dyn AnyGame> {
                 _ => {
                     let rays = crate::overlays::rays::requested(self.session.state.game.world());
                     self.open(crate::overlays::rays::headless(rays)?)?;
+                    if let Graphics::Open(painter) = &mut self.graphics {
+                        painter.windowless = true;
+                    }
                 }
             }
         }
@@ -376,6 +416,12 @@ impl Host<dyn AnyGame> {
 
     /// Take a picture and bring it into main memory.
     pub fn take(&mut self, shot: &Shot) -> Result<Pixels> {
+        match self.take_now(shot) {
+            Err(fault) if self.opens_again(&fault) => self.take_now(shot),
+            done => done,
+        }
+    }
+    fn take_now(&mut self, shot: &Shot) -> Result<Pixels> {
         shot.check_settled()?;
         self.can_draw()?;
         if let Sight::Alone(what) = &shot.sight {
@@ -432,9 +478,8 @@ impl Host<dyn AnyGame> {
         let coming = self.develop_ahead(picture)?;
         let faults = self.composer.library.take_faults();
         self.tell(faults);
-        let gpu = self.painter()?.gpu.clone();
         let arrive = move || {
-            let mut rgba = gpu.arrived(coming)?;
+            let mut rgba = arrived(coming)?;
             rgba.iter_mut().skip(3).step_by(4).for_each(|alpha| *alpha = 255);
             Ok(Pixels { width, height, rgba })
         };
@@ -460,16 +505,13 @@ impl Host<dyn AnyGame> {
         painter.read(&painted, size)
     }
 
-    /// The same, but the picture comes later, see [`arrived`](Self::arrived).
-    pub(crate) fn develop_ahead(&mut self, picture: Composed) -> Result<agentengine_gpu::Coming> {
+    /// The same, but the picture comes later, see [`arrived`].
+    pub(crate) fn develop_ahead(&mut self, picture: Composed) -> Result<Ahead> {
         crate::works();
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), false)?;
-        painter.bring(&painted)
-    }
-    pub(crate) fn arrived(&mut self, coming: agentengine_gpu::Coming) -> Result<Vec<u8>> {
-        self.painter()?.arrived(coming)
+        Ok((painter.gpu.clone(), painter.bring(&painted)?))
     }
 
     /// Draw another world than the one of the game.
@@ -1179,5 +1221,13 @@ mod tests {
         usual.warm_as(|_| None);
         assert!(matches!(usual.graphics, Graphics::Opening(_)));
         usual.take(&picture).unwrap();
+
+        // It can go before it was open.
+        let mut lost = host();
+        let fault = || Err(Fault::new(agentengine_gpu::DEVICE_LOST));
+        lost.graphics = Graphics::Opening(std::thread::spawn(fault));
+        lost.take(&picture).unwrap();
+        lost.graphics = Graphics::Opening(std::thread::spawn(|| Err(Fault::new(agentengine_gpu::OUT_OF_MEMORY))));
+        assert!(lost.take(&picture).is_err());
     }
 }

@@ -284,6 +284,28 @@ fn an_edit_during_a_recording_does_not_change_the_skin_of_a_cell_to_come() -> Re
     Ok(())
 }
 
+/// The next card loads the map as at the start, so it also compiles nothing after that.
+#[test]
+fn a_map_and_its_figures_come_back_on_the_next_card() -> Result<()> {
+    let roots = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let [mut lost, mut never] = [field(roots[0].path(), PLAIN)?, field(roots[1].path(), PLAIN)?];
+    for away in [true, false] {
+        lost.take(&Shot::new(SHOT))?;
+        lost.painter()?.gpu.device.destroy();
+        assert!(lost.take(&Shot::new(SHOT))?.rgba == never.take(&Shot::new(SHOT))?.rgba);
+        assert_eq!(lost.session.world().unwrap().find("next").is_none(), away);
+        let ready = lost.painter()?.gpu.pipelines_made();
+        for host in [&mut lost, &mut never] {
+            (0..3).for_each(|_| host.session.step());
+        }
+        assert!(lost.take(&Shot::new(SHOT))?.rgba == never.take(&Shot::new(SHOT))?.rgba);
+        assert!(shows(&lost, "next"));
+        assert_eq!(lost.painter()?.gpu.pipelines_made(), ready);
+    }
+    assert_eq!(lost.session.hash(), never.session.hash());
+    Ok(())
+}
+
 /// No map says here what will come.
 #[derive(Clone, Reflect)]
 struct Hall {
