@@ -33,6 +33,7 @@ mod passes;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 pub mod reference;
 mod screen;
+pub(crate) mod steer;
 mod temporal;
 use agentengine_canvas::{Align, Canvas, Draw, Fonts, Image, StyleBox, Tessellator};
 use agentengine_core::{Aabb, Color, Fault, Rect2, Result, Transform2D, Vec2, Vec3, Vec4};
@@ -84,6 +85,8 @@ pub struct Shot {
     pub fine: u32,
     /// Only for a deliberate capture. Reconstruct this same instant 1 to 64 times with fresh history.
     pub settled: Option<u32>,
+    /// Of the rows that the scene can have, those that it gets in a window that steers itself. 1 is all of them.
+    pub steered: f64,
     pub sight: Sight,
     pub overlays: Vec<String>,
     /// Between the tick before, 0, and the last one, 1.
@@ -110,6 +113,7 @@ impl Shot {
             part: None,
             fine: 1,
             settled: None,
+            steered: 1.,
             sight: Sight::Game,
             overlays: Vec::new(),
             weight: 1.,
@@ -201,6 +205,8 @@ pub struct Composed {
     shows_upscale: bool,
     /// Prepare on first load, even if this display is smaller or the player chose Native.
     prepare_enlargement: bool,
+    /// How small a part of its rows the scene can get, if the window steers that itself.
+    pub(crate) lowest: Option<f64>,
     /// The sky asks for rays by name, so `drawn` says when the card has none.
     names_rays: bool,
     /// See [`Sky::lamps`].
@@ -980,6 +986,13 @@ impl Composer {
         } else {
             0
         };
+        // A height that the player has chosen stays, and so does every picture that is not for a person who plays. To
+        // rebuild it from several pictures costs more than all rows, so with `upscale` nothing would be won.
+        let steers = window && lit.is_some() && !session.is_played() && preferences.render_height.is_none();
+        let steers = steers && upscale == crate::Upscale::Off;
+        let lowest = lowest(size[1], render_height, sky.render_least).filter(|_| steers);
+        let render_height =
+            lowest.map_or(render_height, |lowest| rows(size[1], render_height, shot.steered.max(lowest)));
         if let (Some(lit), Some(eye)) = (&mut lit, &eye) {
             if lit.environment.probes.is_none() && shot.overlays.iter().any(|own| own == "probes") {
                 let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
@@ -1063,7 +1076,8 @@ impl Composer {
             shows_upscale: shot.overlays.iter().any(|name| name == "upscale"),
             piece_detail: session.settings.piece_detail,
             names_rays: crate::overlays::rays::named(&sky),
-            prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
+            prepare_enlargement: sky.render_height != 0 || sky.render_least != 0 || preferences.render_height.is_some(),
+            lowest,
             render_height,
             lamps: sky.lamps,
             background,
@@ -1321,13 +1335,22 @@ pub struct Painter {
     /// What the last picture of a scene was made of.
     drawn: Option<agentengine_render::Stats>,
     mirror: Option<(agentengine_render::Stats, [u32; 2])>,
-    pending: Vec<(agentengine_gpu::Frame, Option<agentengine_render::UpscaleReport>)>,
+    pending: Vec<Waiting>,
+    /// The time of the card for the last finished picture of the window, until somebody takes it.
+    pub(crate) window_time: Option<Duration>,
     /// Work beside which the time of a picture is measured, while somebody does.
     #[cfg(all(feature = "remote", not(feature = "packaged")))]
     pub reference: Option<reference::Reference>,
     /// Not there before somebody asks for one.
     #[cfg(not(feature = "packaged"))]
     passes: Option<agentengine_render::Passes>,
+}
+
+/// A picture whose times are still to come.
+struct Waiting {
+    frame: agentengine_gpu::Frame,
+    report: Option<agentengine_render::UpscaleReport>,
+    window: bool,
 }
 
 /// Where the last picture is.
@@ -1343,6 +1366,30 @@ fn scene_size([w, h]: [u32; 2], height: u32) -> [u32; 2] {
     }
     let width = (u64::from(w) * u64::from(height) + u64::from(h / 2)) / u64::from(h);
     [width.max(1) as u32, height]
+}
+
+fn time(ms: f64) -> Duration {
+    Duration::from_secs_f64(ms.max(0.) / 1000.)
+}
+
+/// Of the pictures whose times are still to come only six wait. The first is the next to be finished: with a card that is
+/// too slow its time comes five pictures later, and whoever drops that one never gets any. The last one is for `times`.
+fn make_room<T>(pending: &mut Vec<T>) {
+    while pending.len() > 6 {
+        pending.remove(pending.len() - 2);
+    }
+}
+
+/// The height of the scene in a view so high: no more than `most`, where 0 is no limit, and `part` of that.
+fn rows(height: u32, most: u32, part: f64) -> u32 {
+    let full = if most == 0 { height } else { most.min(height) };
+    if part >= 1. { most } else { ((f64::from(full) * part).round() as u32).max(1) }
+}
+
+/// The part of them that `least` rows are. Nothing where the view has no more than these, or none are asked for.
+fn lowest(height: u32, most: u32, least: u32) -> Option<f64> {
+    let full = if most == 0 { height } else { most.min(height) };
+    (0 < least && least < full).then(|| f64::from(least) / f64::from(full))
 }
 
 fn astc_fallback() -> Fault {
@@ -1382,6 +1429,7 @@ impl Painter {
             drawn: None,
             mirror: None,
             pending: Vec::new(),
+            window_time: None,
             #[cfg(all(feature = "remote", not(feature = "packaged")))]
             reference: None,
             #[cfg(not(feature = "packaged"))]
@@ -1827,7 +1875,7 @@ impl Painter {
             self.pass.draw_layer(&mut pass, 1);
         }
         self.refer();
-        self.pending.push((Renderer::submit(&self.gpu, &mut self.graph)?, report));
+        self.pending.push(Waiting { frame: Renderer::submit(&self.gpu, &mut self.graph)?, report, window });
         if let Some(frame) = settled_frame {
             frame.presented();
         }
@@ -2037,13 +2085,14 @@ impl Painter {
     }
     /// Take the times of a finished picture without waiting for one.
     fn look_at_times(&mut self) -> Result<()> {
-        while self.pending.len() > 4 {
-            self.pending.remove(0);
-        }
+        make_room(&mut self.pending);
         let mut found = None;
-        for (i, (frame, report)) in self.pending.iter_mut().enumerate() {
-            if let Some(timings) = frame.try_timings(&self.gpu)? {
-                found = Some((i, timings, *report));
+        for (i, one) in self.pending.iter_mut().enumerate() {
+            if let Some(timings) = one.frame.try_timings(&self.gpu)? {
+                if one.window {
+                    self.window_time = Some(time(timings.span_ms));
+                }
+                found = Some((i, timings, one.report));
             }
         }
         if let Some((i, timings, report)) = found {
@@ -2052,8 +2101,11 @@ impl Painter {
         }
         Ok(())
     }
+    /// Cells of a map are still on their way. Another size would have to wait for all of them.
+    pub(crate) fn is_streaming(&self) -> bool {
+        self.renderer.as_ref().and_then(Renderer::streamed).is_some_and(|report| report.pending > 0)
+    }
     fn keep(&mut self, timings: agentengine_gpu::Timings, report: Option<agentengine_render::UpscaleReport>) {
-        let time = |ms: f64| Duration::from_secs_f64(ms.max(0.) / 1000.);
         let passes = timings.passes.iter().zip(&timings.own_ms);
         self.timings = passes.map(|((name, _), ms)| ((*name).to_owned(), time(*ms))).collect();
         self.timings.push(("whole".into(), time(timings.span_ms)));
@@ -2208,7 +2260,7 @@ impl Painter {
     }
     /// How long the passes of the last picture took on the graphics card.
     pub fn times(&mut self) -> Vec<(String, Duration)> {
-        if let Some((frame, report)) = self.pending.pop() {
+        if let Some(Waiting { frame, report, .. }) = self.pending.pop() {
             self.pending.clear();
             match frame.wait(&self.gpu) {
                 Ok(Some(timings)) => self.keep(timings, report),
@@ -2666,6 +2718,100 @@ mod tests {
         host.take(&shot)?;
         assert_eq!(host.painter()?.gpu.pipelines_made(), original + 1);
         assert_eq!(host.painter()?.drawn()["scene_size"], json!([176, 100]));
+        Ok(())
+    }
+
+    #[test]
+    fn a_picture_that_waits_for_its_time_is_not_dropped_before_it_comes() {
+        // Each time comes five pictures after its own.
+        let (mut pending, mut told) = (Vec::new(), 0);
+        for now in 0..100 {
+            pending.push(now);
+            make_room(&mut pending);
+            assert!(pending.len() <= 6 && pending.last() == Some(&now));
+            if let Some(i) = pending.iter().rposition(|made| made + 5 <= now) {
+                pending.drain(..=i);
+                told += 1;
+            }
+        }
+        assert!(told > 90, "{told}");
+        // And later still, they come less often, but they do.
+        let (mut pending, mut told) = (Vec::new(), 0);
+        for now in 0..100 {
+            pending.push(now);
+            make_room(&mut pending);
+            if let Some(i) = pending.iter().rposition(|made| made + 12 <= now) {
+                pending.drain(..=i);
+                told += 1;
+            }
+        }
+        assert!(told > 20, "{told}");
+    }
+
+    #[test]
+    fn only_pictures_of_the_window_tell_it_how_slow_the_card_is() -> Result<()> {
+        let mut host = host("boxes");
+        for _ in 0..3 {
+            host.take(&Shot::new([320, 180]))?;
+        }
+        let painter = host.painter()?;
+        painter.look_at_times()?;
+        assert_eq!(painter.window_time, None);
+        host.show(&Shot::new([320, 180]))?;
+        let painter = host.painter()?;
+        for one in &painter.pending {
+            painter.gpu.wait(one.frame.index.clone())?;
+        }
+        // The first look asks for the times, and a later one finds them.
+        let begun = std::time::Instant::now();
+        while begun.elapsed() < Duration::from_secs(20) {
+            painter.look_at_times()?;
+            if painter.window_time.is_some() {
+                return Ok(());
+            }
+            std::thread::yield_now();
+        }
+        panic!("no time of the window")
+    }
+
+    #[test]
+    fn only_the_window_of_a_person_who_plays_gets_fewer_rows() -> Result<()> {
+        assert_eq!(
+            (rows(1080, 0, 1.), rows(1080, 900, 1.), rows(1080, 900, 0.5), rows(1080, 0, 0.5)),
+            (0, 900, 450, 540)
+        );
+        assert_eq!((lowest(1080, 0, 720), lowest(1080, 900, 720)), (Some(2. / 3.), Some(0.8)));
+        assert_eq!((lowest(720, 0, 720), lowest(1080, 0, 0)), (None, None));
+        let mut host = host("boxes");
+        let sky = host.session.state.game.world.spawn("sky");
+        host.session.state.game.world.with(sky, Sky { render_least: 90, ..Sky::new(Mood::Day) });
+        let steered = |part: f64| Shot { steered: part, ..Shot::new([320, 180]) };
+        let scene = |host: &mut Host<Boxes>| host.painter().unwrap().drawn()["scene_size"].clone();
+        host.show(&steered(1.))?;
+        assert_eq!((host.lowest, scene(&mut host)), (Some(0.5), json!([320, 180])));
+        let made = host.painter()?.gpu.pipelines_made();
+        for (part, size) in [(0.75, [240, 135]), (0.2, [160, 90]), (1., [320, 180])] {
+            host.show(&steered(part))?;
+            assert_eq!(scene(&mut host), json!(size), "{part}");
+        }
+        host.take(&steered(0.5))?;
+        assert_eq!(scene(&mut host), json!([320, 180]), "a picture of its own has all rows");
+        host.session.player.profile.preferences.upscale = Some(crate::Upscale::Fsr);
+        host.show(&steered(0.5))?;
+        assert_eq!(
+            (host.lowest, scene(&mut host)),
+            (None, json!([320, 180])),
+            "several pictures cost more than all rows"
+        );
+        host.session.player.profile.preferences.upscale = None;
+        host.session.player.profile.preferences.render_height = Some(0);
+        host.show(&steered(0.5))?;
+        assert_eq!((host.lowest, scene(&mut host)), (None, json!([320, 180])), "the player has chosen");
+        host.session.player.profile.preferences.render_height = None;
+        host.session.state.game.world.get_mut::<Sky>(sky).unwrap().render_least = 0;
+        host.show(&steered(0.5))?;
+        assert_eq!((host.lowest, scene(&mut host)), (None, json!([320, 180])), "nobody asked for it");
+        assert_eq!(host.painter()?.gpu.pipelines_made(), made, "nothing compiles in play");
         Ok(())
     }
 

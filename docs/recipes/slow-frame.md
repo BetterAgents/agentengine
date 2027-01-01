@@ -1,6 +1,6 @@
 # How do I find out why my game is slow?
 
-<!-- words: slow, runs slowly, slow game, fps, frame rate, framerate, performance, profiler, Profiler, lag, stutter, optimise, optimize, optimization, draw calls, batching, frame time, stat unit, monitor, ms, speed, GPU, CPU, too many objects, upscaling, upscale, render scale, resolution scale, dynamic resolution, screen percentage, FSR, DLSS, MetalFX, 4K, lod, lods, level of detail, heavy model, triangles, polygons, poly count -->
+<!-- words: slow, runs slowly, slow game, fps, frame rate, framerate, performance, profiler, Profiler, lag, stutter, optimise, optimize, optimization, draw calls, batching, frame time, stat unit, monitor, ms, speed, GPU, CPU, too many objects, upscaling, upscale, render scale, resolution scale, dynamic resolution, adaptive resolution, variable resolution, screen percentage, FSR, DLSS, MetalFX, 4K, lod, lods, level of detail, heavy model, triangles, polygons, poly count -->
 
 First ask whether it is the step or the picture. `stats 30` draws this moment thirty times and prints how long each pass
 of the picture took and how many triangles and draw calls it has; `last .. ticks` is the time of your `step`.
@@ -29,6 +29,18 @@ and menus are drawn after it at full resolution. Count its cost too. It reads on
 ones, so check small moving leaves, highlights and the thinnest railings. A part or `shot --fine 16`
 uses the requested resolution directly. Use a normal full shot to see the player's picture. Leave out
 `sky.upscale`: [several pictures](temporal-upscaling.md) cost more than the full size in the scenes measured.
+
+`sky.render_least = 720` lets the window choose the height by itself while somebody plays. If the card cannot make 60
+pictures in a second, the scene gets 5/6, 2/3 and at last half of its rows, but never fewer than these 720. With room
+again it gets them back. Text and menus stay sharp.
+
+- A step down comes after 30 pictures. One that does not make the card faster is taken back: then shadows or triangles
+  are slow, or your `step`, and fewer pixels do not help. A step up comes after 120 pictures with room, or is tried after
+  600. After each wrong try it waits twice as long, at most 7200 pictures, so the picture does not flicker.
+- `shot`, `film`, tests and replays always have all rows, so they do not show what a slow computer gets. To look at
+  that, set `render_height` to 720.
+- A window with no more rows than these stays as it is. For one of 720 write 540.
+- It rests with `sky.upscale`, and on a card without a clock for its passes.
 
 Set `sky.render_height` to zero for native. In Rust a game can supply
 `Preferences { render_height: Some(900), ..Default::default() }` or let the player choose with

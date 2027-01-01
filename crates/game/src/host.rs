@@ -82,6 +82,8 @@ pub(crate) struct Host<G: ?Sized> {
     pub ear: Ear,
     /// How long the last picture took, on the processor and on the graphics card.
     pub spent: Vec<(String, Duration)>,
+    /// See [`Composed::lowest`], of the last picture in the window.
+    pub(crate) lowest: Option<f64>,
     /// The last field, so that a host can be seen without the type of the game.
     pub session: Session<G>,
 }
@@ -135,6 +137,7 @@ impl<G: Game> Host<G> {
             framed: None,
             ear: Ear::Nowhere,
             spent: Vec::new(),
+            lowest: None,
         }
     }
 
@@ -505,6 +508,7 @@ impl Host<dyn AnyGame> {
     pub fn show(&mut self, shot: &Shot) -> Result<wgpu::TextureView> {
         let mut picture = self.prepare_for(shot, true)?;
         self.session.motion_history.drawn = std::mem::take(&mut picture.figures);
+        self.lowest = picture.lowest;
         self.painter()?;
         let Graphics::Open(painter) = &mut self.graphics else { return Err(Fault::new("there is no graphics card")) };
         let painted = painter.paint(picture, &mut self.composer, self.session.live(), true)?;
