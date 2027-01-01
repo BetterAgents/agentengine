@@ -532,6 +532,50 @@ fn mirrored_ground_and_deep_ground_hold_somebody_up() {
     assert!(game.place(hero).distance_to(Vec2::new(1., 0.91)) < 0.05, "{:?}", game.place(hero));
 }
 
+/// With its head a little above the edge of a roof.
+#[test]
+fn who_swims_glides_under_an_edge_and_still_stops_at_a_wall() {
+    let mut game = Game::new(1.);
+    game.add("roof", at(12., 4.85), None, Collider2::rect(Vec2::new(20., 4.)));
+    game.add("wall", at(8.5, 2.), None, Collider2::rect(Vec2::new(1., 8.)));
+    let hero = game.hero(0., 2.);
+    (game.character(hero).walk.x, game.character(hero).gravity_scale) = (4., 0.);
+    game.run(50);
+    let speed = game.character(hero).velocity.x;
+    assert!(game.place(hero).x > 2.5 && speed > 3.5, "{:?} {speed}", game.place(hero));
+    game.run(150);
+    let (place, hero) = (game.place(hero), game.character(hero));
+    assert!((7.0..8.0).contains(&place.x) && place.y < 2. && hero.velocity.x < 0.1, "{place:?}");
+    assert!(hero.wall.is_some_and(|away| away.x < -0.99));
+    // Where it does not fit in, the edge holds it, and it knows.
+    let mut game = Game::new(1.);
+    game.add("roof", at(12., 3.75), None, Collider2::rect(Vec2::new(20., 4.)));
+    let hero = game.hero(0., 0.91);
+    (game.character(hero).walk.x, game.character(hero).gravity_scale) = (4., 0.);
+    game.run(100);
+    assert!(game.place(hero).x < 2. && game.character(hero).velocity.length() < 0.1, "{:?}", game.place(hero));
+    assert!(game.character(hero).wall.is_some());
+    // Along a slanting one it is as fast as it says.
+    let mut game = Game::new(1.);
+    let roof = Transform2 { degrees: -20., ..at(8., 8.) };
+    game.add("roof", roof, None, Collider2::rect(Vec2::new(24., 2.)));
+    let hero = game.hero(0., 8.5);
+    (game.character(hero).walk.x, game.character(hero).gravity_scale) = (4., 0.);
+    game.run(30);
+    let from = game.place(hero);
+    game.run(30);
+    let (went, speed) = (game.place(hero) - from, game.character(hero).velocity);
+    assert!(went.x > 1.7 && went.y < -0.5 && went.length() < 2., "{went:?}");
+    near(went.x * 2., speed.x, 0.1);
+    // Who wants to get over a bar is not led under it.
+    let mut game = Game::new(1.);
+    game.add("bar", at(3., 3.), None, Collider2::rect(Vec2::new(0.1, 0.14)));
+    let hero = game.hero(0., 2.);
+    (game.character(hero).walk, game.character(hero).gravity_scale) = (Vec2::new(4., 1.5), 0.);
+    game.run(240);
+    assert!(game.place(hero).x > 5. && game.place(hero).y > 4., "{:?}", game.place(hero));
+}
+
 #[test]
 fn a_place_in_a_wall_or_under_ground_is_buried_in_the_plane_too() {
     let mut game = Game::new(100.);
