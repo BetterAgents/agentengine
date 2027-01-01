@@ -1,10 +1,10 @@
 # How do I write my own surface, such as lava or a force field?
 
 <!-- world: space -->
-<!-- words: custom shader, shader, ShaderMaterial, Shader Graph, ShaderLab, surface shader, spatial shader, fragment, WGSL, GLSL, HLSL, procedural texture, noise, lava, force field, hologram, snow, stripes, animated texture, uniform -->
+<!-- words: custom shader, shader, ShaderMaterial, Shader Graph, ShaderLab, surface shader, spatial shader, fragment, WGSL, GLSL, HLSL, procedural texture, noise, lava, force field, hologram, snow, stripes, dissolve, burn away, alpha clip, clip, discard, cutout, holes, grid, animated texture, uniform -->
 
 Write one function in `shaders/lava.wgsl` and name it in a material. It gets the point of the surface and gives back a
-color, metal, light and a normal. The engine does the rest: lamps, shadows, fog, mirrors.
+color, metal, light and a normal, and says where there is a hole. The engine does the rest: lamps, shadows, fog, mirrors.
 
 ```text
 # In `shaders/lava.wgsl`:
@@ -34,10 +34,29 @@ at = [-16, 0.9, -1]
 mesh.ball.radius = 1
 material = { shader = "lava", numbers = { heat = 0.3, size = 0.4 }, color = "#4a3a34", emission = "#ff5a14", energy = 2 }
 
+[entities.ghost]
+at = [-13.5, 0.05, 1]
+animator = { model = "mannequin" }
+material = { shader = "dissolve", numbers = { gone = 0.4 }, color = "#90b0a0", emission = "#ff8020", energy = 4 }
+
 [entities.lava_view]
 at = [-16, 3, 6]
 transform.rotation = [-24, 0, 0]
 camera = { fov = 52, priority = -1 }
+```
+
+Set `look.cut` above 0 where nothing is. This one burns a thing away as `gone` goes from 0 to 1:
+
+```text
+# In `shaders/dissolve.wgsl`:
+//! numbers gone=0 size=0.15
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    let left = hills3(at.own / at.my.size, 256) + 0.01 - 1.02 * at.my.gone;
+    look.cut = -left;
+    look.light = at.light * smoothstep(0.06, 0.0, left);
+    return look;
+}
 ```
 
 ```sh
@@ -65,7 +84,13 @@ first line names up to four numbers with their usual values. Change one in play 
 - A game has room for 16 functions with its mods. Each one is compiled while the game loads, so use numbers instead of a
   second file.
 - A mod brings one in its own `shaders`, see [Mods.md](../Mods.md#surfaces).
-- It is for solid things. Glass, `cut`, `wet`, `weather`, `sway` and the like beside `shader` are a mistake.
+- Let `look.cut` grow evenly, such as the distance into the hole: then the edges are smooth. Lamps, sun, mirrors and depth
+  see the same holes, and through them the inside of the thing. A surface that never sets it costs nothing more. One that
+  does is asked again for each shadow, and if it reads `at.time`, the shadows of lamps are drawn in each picture. So let a
+  number drive what happens once. In a shadow `at.eye` points to the light, and `at.pixel` is a texel of its map. Physics
+  still feels the whole thing.
+- It is for solid things. Glass, `wet`, `weather`, `sway` and the like beside `shader` are a mistake. `cut` of the
+  material is one too: that is for the alpha of a picture.
 - Give the material the `color` and `emission` that the surface has on the whole. Ray probes, ray mirrors,
-  `blocks_light`, the far tiles of a map and a thing that fades before the camera show those, and not the function.
+  `blocks_light`, the far tiles of a map and a thing that fades before the camera show those, and not the function or its holes.
 - A `Flash` comes in `at.color` and `at.light`. Whoever ignores both does not flash.

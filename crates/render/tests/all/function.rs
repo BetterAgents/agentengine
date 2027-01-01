@@ -50,8 +50,11 @@ struct Stage {
 impl Stage {
     /// A turned box over a floor, both in the sun.
     fn new(samples: u32, functions: &[(&str, &str)]) -> Result<Self> {
+        Self::with(Quality { samples, ..Default::default() }, 64, functions)
+    }
+    fn with(quality: Quality, shadow_size: u32, functions: &[(&str, &str)]) -> Result<Self> {
         let gpu = Gpu::headless()?;
-        let quality = Quality { size: SIZE, samples, shadow_size: 64, ..Default::default() };
+        let quality = Quality { size: SIZE, shadow_size, ..quality };
         let mut renderer = Renderer::new(&gpu, "no folder", quality)?;
         renderer.set_functions(functions.iter().map(|(name, text)| read(name, text)).collect())?;
         let mut scene = Scene::new();
@@ -237,7 +240,7 @@ fn surface(at: Point) -> Look {
 fn every_function_is_ready_and_a_number_compiles_nothing() -> Result<()> {
     for samples in [1, 4] {
         // Nothing wears one of them while the view loads.
-        let mut stage = Stage::new(samples, &[("plain", PLAIN), ("green", GREEN)])?;
+        let mut stage = Stage::new(samples, &[("plain", PLAIN), ("green", GREEN), ("half", HALF)])?;
         // The second time each surface says how it moves too.
         stage.view.environment.vectors = (samples == 4).then(Arc::default);
         stage.load()?;
@@ -252,6 +255,8 @@ fn every_function_is_ready_and_a_number_compiles_nothing() -> Result<()> {
         assert!(first == stage.draw()?, "two pictures of the same moment");
         material.edit(|own: &mut Own| own.numbers.x = 0.)?;
         assert_eq!(count(&stage.draw()?, green), 0);
+        stage.wear(thing, own("half", Vec4::ZERO));
+        assert!((100..count(&first, green)).contains(&count(&stage.draw()?, green)));
         assert_eq!(stage.gpu.pipelines_made(), made);
         // A name that nobody has given to the renderer.
         stage.wear(thing, own("gren", Vec4::ZERO));
@@ -270,6 +275,8 @@ fn functions_cost_nothing_where_there_are_none() -> Result<()> {
     let without = pipelines(&[])?;
     // One with all lamps and one with the sun alone.
     assert_eq!([pipelines(&[("a", PLAIN)])? - without, pipelines(&[("a", PLAIN), ("b", GREEN)])? - without], [2, 4]);
+    // Who cuts has a shadow of its own too.
+    assert_eq!(pipelines(&[("a", HALF), ("b", GREEN)])? - without, 5);
     Ok(())
 }
 
@@ -302,7 +309,9 @@ fn an_edit_shows_after_a_reload_and_a_function_can_go() -> Result<()> {
 
 #[test]
 fn a_function_shows_in_mirrors_and_under_clouds() -> Result<()> {
-    let mut stage = Stage::new(1, &[("green", GREEN), ("mirror", PLAIN)])?;
+    let holes = "fn surface(at: Point) -> Look { var look = plain(at); look.cut = at.own.z; return look; }";
+    let functions = [("green", GREEN), ("mirror", PLAIN), ("half", HALF), ("half mirror", holes)];
+    let mut stage = Stage::new(1, &functions)?;
     let (floor, thing) = (stage.floor, stage.thing);
     let steel = Vec4::new(1., 0.05, 0., 0.);
     let mut metal = Material::with_function("mirror", Own { surface: steel, ..Default::default() });
@@ -319,6 +328,17 @@ fn a_function_shows_in_mirrors_and_under_clouds() -> Result<()> {
     assert_eq!(stage.renderer.polish().map(|report| report.draws), Some(1));
     let (before, after) = (count(&without, green), count(&with, green));
     assert!(after > before + 60, "{before} and {after}");
+    // So does one with holes, and the floor itself can have some.
+    for (holed, polish, from, to) in [(thing, false, 20, after - 20), (floor, true, before, before + 20)] {
+        let material = stage.scene[holed].material_override.clone();
+        let mut half = own(if polish { "half mirror" } else { "half" }, Vec4::ZERO);
+        half.polish = polish;
+        half.edit(|own: &mut Own| own.surface = if polish { steel } else { own.surface })?;
+        stage.wear(holed, half);
+        let holes = count(&stage.draw()?, green);
+        assert!((from..to).contains(&holes), "{polish}: {holes} of {before} to {after}");
+        stage.scene[holed].material_override = material;
+    }
 
     let mut stage = Stage::new(1, &[("green", GREEN)])?;
     let thing = stage.thing;
@@ -357,5 +377,90 @@ fn a_baked_probe_sees_the_function_and_not_the_plain_color() -> Result<()> {
     let [r, g, _] = floor(own("green", Vec4::new(1., 0., 0., 0.)))?;
     let [red, white, _] = floor(Material::new(Soft::default()))?;
     assert!((red - white).abs() < 3. && g > r + 4., "{r} {g}, and {red} {white} without");
+    Ok(())
+}
+
+/// Nothing where x is above the number, along the axes of the thing.
+const HALF: &str = "//! numbers edge=0
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.color = vec3f(0.0, 1.0, 0.0);
+    look.cut = at.own.x - at.my.edge;
+    return look;
+}";
+
+#[test]
+fn what_is_cut_away_is_gone_from_the_picture_and_the_shadow() -> Result<()> {
+    let solid = HALF.replace("look.cut = at.own.x - at.my.edge;", "");
+    for (samples, smoothing) in [(1, Smoothing::Samples), (4, Smoothing::Samples), (4, Smoothing::Best)] {
+        let mut stage = Stage::with(
+            Quality { samples, smoothing, ..Default::default() },
+            1024,
+            &[("half", HALF), ("solid", &solid)],
+        )?;
+        // A wall across the picture, with the sun behind it.
+        let behind = at(0.5, 3., -2.).looking_at(Vec3::ZERO, Vec3::UP);
+        for sun in [&mut stage.view.environment.sun, &mut stage.view.environment.fill].into_iter().flatten() {
+            sun.pose = behind.into();
+        }
+        stage.scene.remove(stage.thing);
+        let wall = Node::from(cuboid(Vec3::new(1.6, 0.9, 0.3))?).material(own("half", Vec4::ZERO));
+        let thing = stage.scene.add(wall.at(at(0., 0.2, 0.)));
+        let shape = |stage: &mut Stage, name: &str, from: f32| {
+            stage.wear(thing, own(name, Vec4::new(from, 0., 0., 0.)));
+            stage.draw()
+        };
+        stage.load()?;
+        stage.renderer.finish_loading();
+        let made = stage.gpu.pipelines_made();
+        let whole = shape(&mut stage, "half", 9.)?;
+        let half = shape(&mut stage, "half", 0.)?;
+        let none = shape(&mut stage, "half", -9.)?;
+        let solid = shape(&mut stage, "solid", 0.)?;
+        stage.scene[thing].visible = false;
+        let empty = stage.draw()?;
+        assert!(none == empty, "{samples} {smoothing:?}: with its shadow");
+        // Where nothing is cut, it is the picture of a function that never cuts.
+        assert!(half != whole && whole == solid);
+        let [a, b] = [count(&whole, green), count(&half, green)];
+        assert!(a > 500 && b.abs_diff(a / 2) < a / 20, "{samples} {smoothing:?}: {a} and {b}");
+        // What lay in the shadow of the half that is gone is lit as if nothing stood there.
+        let dark = |picture: &[[u8; 4]]| -> u32 {
+            let floor = picture.iter().zip(&empty).filter(|(p, _)| !green([p[0], p[1], p[2]].map(i32::from)));
+            floor.map(|(p, q)| u32::from(q[0].saturating_sub(p[0]))).sum()
+        };
+        let [a, b] = [dark(&whole), dark(&half)];
+        assert!(a > 5000 && b > a / 4 && b < a * 2 / 3, "{samples} {smoothing:?}: {a} and {b}");
+        assert_eq!(stage.gpu.pipelines_made(), made);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_lamp_shines_through_a_hole_and_keeps_its_shadow_until_that_changes() -> Result<()> {
+    let mut stage = Stage::with(Quality { samples: 1, ..Default::default() }, 64, &[("half", HALF)])?;
+    // A dark room with one lamp above a roof. The camera is below that and sees the floor.
+    (stage.view.environment.sun, stage.view.environment.fill, stage.view.environment.ambient_energy) = (None, None, 0.);
+    stage.scene.remove(stage.thing);
+    let spot = Some(Spot { shadow: true, angle: 60., attenuation: 1. });
+    let down = at(0., 3., 0.).looking_at(Vec3::ZERO, Vec3::FORWARD);
+    stage.scene.add(Node::from(Light { energy: 4., range: 9., spot, ..Default::default() }).at(down));
+    let material = own("half", Vec4::new(9., 0., 0., 0.));
+    let roof = Node::from(cuboid(Vec3::new(8., 0.1, 8.))?).material(material.clone());
+    stage.scene.add(roof.at(at(0., 2., 0.)));
+    // On the left and on the right of the floor.
+    let lit = |picture: &[[u8; 4]]| {
+        let mut sides = [0; 2];
+        picture.iter().enumerate().for_each(|(i, p)| sides[i % 64 / 32] += usize::from(p[0] > 30));
+        sides
+    };
+    assert_eq!(lit(&stage.draw()?), [0, 0]);
+    material.edit(|own: &mut Own| own.numbers.x = 0.)?;
+    let [left, right] = lit(&stage.draw()?);
+    assert!(right > 200 && left < right / 8, "{left} and {right}");
+    stage.draw()?;
+    assert_eq!(stage.renderer.lamps().unwrap().redrawn, 0);
+    material.edit(|own: &mut Own| own.numbers.x = 9.)?;
+    assert_eq!(lit(&stage.draw()?), [0, 0]);
     Ok(())
 }

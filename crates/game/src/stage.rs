@@ -177,6 +177,11 @@ impl Skin {
         }
     }
 
+    /// The function of the game leaves holes in it.
+    fn has_holes(&self) -> bool {
+        self.function.as_ref().is_some_and(|function| function.cuts)
+    }
+
     fn plain(&self, library: &Library) -> render::Material {
         let soft = Soft {
             unshaded: self.finish == Finish::Unshaded,
@@ -757,7 +762,7 @@ impl Stage {
                 }
                 // A cutout's supporting card is not a solid wall. Use the real material
                 // of each part so a camera fade cannot remove a pier from the water.
-                if contact.is_some() && !group.glass && !functions::is_cutout(&group.material) {
+                if contact.is_some() && !group.glass && !group.has_holes() {
                     self.waters.obstacle(&group.mesh, place * part.place);
                 }
                 group.owners.push(owner);
@@ -2107,6 +2112,10 @@ impl Key {
 }
 
 impl Group {
+    /// What lies behind it can be seen through it, although it is solid.
+    fn has_holes(&self) -> bool {
+        self.key.skin.has_holes() || functions::is_cutout(&self.material)
+    }
     fn commit(&mut self, scene: &mut Scene) {
         if self.next.is_empty() {
             if let Some(node) = self.node.take() {

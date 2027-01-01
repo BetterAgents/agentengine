@@ -84,4 +84,17 @@ mod tests {
         assert!(moves("if idle(1.0) > 0.0 { return vec4f(wind(1.0)); } return vec4f(0.0);"));
         assert!(moves("let all = frame; return vec4f(all.time);"));
     }
+    #[test]
+    fn a_function_that_cuts_by_the_time_changes_its_shadow_and_others_do_not() {
+        let waves = |cut: &str| {
+            let text = format!(
+                "//! numbers gone=0\nfn surface(at: Point) -> Look {{ var look = plain(at); {cut} return look; }}"
+            );
+            let function = crate::Function::read("own", "own.wgsl", &text, &|_| Ok(())).unwrap();
+            reads_time(&function.whole(std::path::Path::new("no folder")).unwrap().module)
+        };
+        assert!(waves("look.cut = at.uv.x - at.time;"));
+        assert!(!waves("look.cut = at.uv.x - at.my.gone;"));
+        assert!(!waves("look.color *= sin(at.time);"), "the shadow is that of the mesh");
+    }
 }

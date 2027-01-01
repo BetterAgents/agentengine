@@ -28,7 +28,8 @@ forth between bright walls.
   rim of some 10 rows where it reaches the edge of the picture, with a narrow lens above all. The contact shadow of a
   game without `occlusion` has the same. Pictures without a tone stay as they always were.
 - A shader with `lighting.wgsl` or `soft.wgsl` needs nothing for it. One that moves or cuts its surface must do so in
-  its own shadow (`shadow=own`), which draws the depth too. One that works out its light alone can read
+  its own shadow (`shadow=own`), which draws the depth too. `shadow=cut` also needs the entries `vs_cut` and `fs_cut`, which leaves
+  out the holes. One that works out its light alone can read
   `ambient_seen()`, inside `if OCCLUDED != 0u`.
 
 ## Smoothing
@@ -59,6 +60,8 @@ more than the first line, on an Apple M5 Pro.
   one mip level from the geometric mean of the screen derivatives in texels. The smaller derivative
   counts for at least a quarter of the larger. Colour and surface maps keep anisotropic filtering.
   The lower cost can come with thinner leaves at a grazing angle. Leave it off when quality wins.
+- The holes of a surface function (`look.cut`) get the same. Where an edge can run through a pixel, the function is asked
+  for each sample, and elsewhere once.
 - A shader of your own with `shadow=own` can keep just `fs` or also provide `fs_held` returning a
   `@builtin(sample_mask)` alongside its color. Only `Best` with four samples chooses that entry point. The
   scene material uses [cut.wgsl](../gpu/shaders/include/cut.wgsl) for both fixed and swaying surfaces.

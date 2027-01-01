@@ -27,7 +27,7 @@ params! {
     }
 }
 
-/// Whether the shader makes holes. A function never does, whatever its name is.
+/// Whether the shader of the engine makes holes. Of a function [`Called::cuts`] says it, whatever its name is.
 pub(crate) fn is_cutout(material: &render::Material) -> bool {
     Function::named(material.shader()).is_none() && material.shader().contains("_cut")
 }
@@ -37,6 +37,8 @@ pub(crate) fn is_cutout(material: &render::Material) -> bool {
 pub(crate) struct Called {
     pub name: String,
     numbers: [u32; render::NUMBERS],
+    /// It makes holes, and what lies behind it can be seen.
+    pub cuts: bool,
 }
 impl Called {
     /// Nothing if the plain color has to do, because there is no such function or it cannot go together with the rest.
@@ -44,16 +46,16 @@ impl Called {
     pub fn of(look: &Material, library: &Library) -> Option<Self> {
         let name = look.shader.as_ref().filter(|_| conflict(look).is_none())?;
         let all = library.functions();
-        let usual = all.get(name).filter(|function| !function.is_screen())?.numbers();
+        let function = all.get(name).filter(|function| !function.is_screen())?;
         let mut numbers = [0; render::NUMBERS];
-        for (number, (name, usual)) in numbers.iter_mut().zip(usual) {
+        for (number, (name, usual)) in numbers.iter_mut().zip(function.numbers()) {
             *number = look.numbers.get(name).unwrap_or(usual).to_bits();
         }
-        Some(Self { name: name.clone(), numbers })
+        Some(Self { name: name.clone(), numbers, cuts: function.cuts() })
     }
     #[cfg(test)]
     pub fn named(name: &str) -> Self {
-        Self { name: name.into(), numbers: [0; render::NUMBERS] }
+        Self { name: name.into(), numbers: [0; render::NUMBERS], cuts: false }
     }
     pub fn numbers(&self) -> Vec4 {
         let [x, y, z, w] = self.numbers.map(f32::from_bits);
@@ -291,8 +293,12 @@ pub(crate) fn fault(look: &Material, sways: bool, library: &Library) -> Option<F
     if let Some(field) = conflict(look).or(sways.then_some("sway")) {
         let fix = match field {
             "finish" => "use `lit` or `unshaded`, or leave out `shader`".to_owned(),
+            "cut" => {
+                "set `look.cut` in the function instead: above 0 there is a hole. To undo a `cut` of `like` use `reset`"
+                    .into()
+            }
             _ => format!(
-                "leave out one of them. A surface function can only change the color, metal, light and normal of a solid surface. To undo a `{field}` of `like` use `reset`"
+                "leave out one of them. A surface function can only change the color, metal, light, normal and holes of a solid surface. To undo a `{field}` of `like` use `reset`"
             ),
         };
         return Some(Fault::new(format!("`{field}` cannot go together with `shader`")).fix(fix));

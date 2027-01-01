@@ -115,8 +115,11 @@ fn statements(read: &Read, block: &Block) -> Result<()> {
                 return refused("a loop".into(), format!("{role} has none, write its rounds out"));
             }
             S::Kill => {
-                let cause = format!("discard: {role} leaves no holes");
-                return refused(cause, "give the pixel a color instead".into());
+                let fix = match role {
+                    Role::Surface => "set `look.cut` above 0 where nothing is",
+                    Role::Screen => "give the pixel a color instead",
+                };
+                return refused(format!("discard: {role} does not decide that itself"), fix.into());
             }
             _ => return refused(format!("{role} only calculates"), role.only()),
         }
