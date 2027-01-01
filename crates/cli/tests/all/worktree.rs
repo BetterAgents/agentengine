@@ -1100,11 +1100,26 @@ fn what_games_make_again_goes_with_the_build_and_what_they_saved_stays() {
     assert!(!said.contains(".x/crash") && !said.contains("run.lock") && !two.join("target").exists(), "{said}");
     assert!(!x[0].join("assets").exists() && x[1].join("start/cards/src/main.rs").is_file());
     assert_eq!(fs::read_to_string(x[0].join("saves/two.json")).unwrap(), "saved");
-    // Without the saved game in it, the copy goes too.
+    // Without the saved game in it, the copy goes too. Nothing is built any more, which is no reason to keep it.
     fs::remove_dir_all(x[1].join("start/cards/.x/saves")).unwrap();
-    write(&two, "target/debug/.cargo-lock", "");
-    assert!(!tool(&two, clean).contains("start"));
+    // A link keeps the time at which it was made.
+    fs::remove_file(x[1].join("start/cards/src/linked.rs")).unwrap();
+    x.iter().for_each(|x| age(x));
+    assert!(row()["clean"].is_string(), "{}", row());
+    says(&tool(&two, clean), &["removed", "from `.x` of games in", "Left"]);
     gone(true);
+    says(&refused(&two, clean), &["nothing is built", "kits/.x/my.play"]);
+    // What a bot needed hours for stays, and the picture that somebody took. What lies beside such a picture is no more.
+    write(&x[0], "playtest/1-crash.play", "step 5");
+    write(&x[0], "shots/before.png", "");
+    write(&x[1], "playtest/report.json", "");
+    write(&x[1], "shots/t12.png", "");
+    write(&x[1], "start/cards/.x/shots/before.png", "");
+    (0..9).for_each(|i| write(&x[1], &format!("new-{i}/file"), ""));
+    let said = tool(&two, clean);
+    says(&said, &["playtest because of kits/.x/playtest/1-crash.play", "shots because of", "and 5 more"]);
+    assert!(x[0].join("playtest/1-crash.play").exists() && x[0].join("shots/before.png").exists(), "{said}");
+    assert!(["playtest", "shots", "start"].iter().all(|name| !x[1].join(name).exists()), "{said}");
     assert_eq!(fs::read_to_string(two.join("sure/.x/assets/tracked")).unwrap(), "safe");
     assert!(two.join("zoo/game/Cargo.toml").is_file() && root.join("note.txt").is_file());
 }

@@ -780,7 +780,8 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
   24 hours. Only the one you stand in need not rest. It checks local git history, including whole changes that landed
   in a squash, so `git fetch origin main` first. It leaves sources and the branch alone.
   In the .x of each game it removes what commands and games make again, such as cooked files, pictures and reports.
-  Saved games, crashes, recordings that were replaced and all that it does not know stay there, and it names them.
+  Saved games, crashes, recordings that were replaced, a playtest that found a crash, pictures that somebody named and
+  all that it does not know stay there, and it names them.
   Clones, trial games, logs and pictures belong in target/scratch: git ignores it, and both --clean and --remove take
   it along. They refuse while a repository in it, or in target/tmp of the tests, has work that is not committed or on
   no remote.

@@ -144,6 +144,10 @@ impl Inventory {
             || super::scratch::trials(&self.target).iter().any(|folder| path.starts_with(folder))
     }
 
+    pub(super) fn holds(&self, path: &Path) -> bool {
+        self.entries.contains_key(path)
+    }
+
     /// The open folder around the build, or around what a game has made.
     fn around(&self, root: &Path) -> Result<&File> {
         self.roots.get(root).ok_or_else(|| changed(root))

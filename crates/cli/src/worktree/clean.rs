@@ -38,6 +38,14 @@ struct Build {
     mount: u64,
 }
 
+/// What is known about `target`, or `None` if nothing is built: games can have made something all the same.
+fn built(target: &Path) -> Result<Option<Metadata>> {
+    if target.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(None);
+    }
+    checked(target).map(Some)
+}
+
 /// Who can still need a build.
 struct Busy {
     jobs: Vec<Job>,
@@ -406,6 +414,7 @@ fn cargo_lock(path: &Path) -> bool {
 fn old_build(target: &Path, games: &[PathBuf], rests: bool, mut inventory: Option<&mut Inventory>) -> Result<Build> {
     no_mounts(target)?;
     let now = SystemTime::now();
+    let checkout = target.parent().unwrap_or(target);
     let mut build = Build {
         bytes: 0,
         scratch: 0,
@@ -414,12 +423,12 @@ fn old_build(target: &Path, games: &[PathBuf], rests: bool, mut inventory: Optio
         rests,
         locks: Vec::new(),
         #[cfg(target_os = "linux")]
-        mount: {
-            let checkout = target.parent().unwrap_or(target);
-            mount_id(checkout, &checked(checkout)?)?
-        },
+        mount: mount_id(checkout, &checked(checkout)?)?,
     };
-    let mut open = [&[target.to_owned()], games].concat();
+    let mut open = games.to_vec();
+    if built(target)?.is_some() {
+        open.insert(0, target.to_owned());
+    }
     // A lock in a trial says nothing about the rest. The folder can also hold nothing but `scratch`.
     let mut is_known = false;
     let mut is_other = false;
@@ -436,7 +445,7 @@ fn old_build(target: &Path, games: &[PathBuf], rests: bool, mut inventory: Optio
                 return Err(Problem::no(format!("{} is a folder instead of a Cargo lock", path.display()))
                     .fix("check this build before cleaning it"));
             }
-            if !same_disk(target, &path) {
+            if !same_disk(checkout, &path) {
                 return Err(Problem::no(format!("{} is on another disk", path.display())).fix("choose another build"));
             }
             let start = open.len();
@@ -494,17 +503,17 @@ fn finished(here: &Path, main: &Path, one: &Worktree, busy: &Busy, git: Git<'_>)
         return Err(Problem::no("this worktree is locked, detached or reserved, or holds the current one").fix(other));
     }
     let target = place.join("target");
+    let build = built(&target)?;
     if !checked(place)?.is_dir()
         || real(place).as_ref() != Some(place)
         || !checked(&place.join(".git"))?.is_file()
-        || !checked(&target)?.is_dir()
-        || !same_disk(place, &target)
+        || build.as_ref().is_some_and(|data| !data.is_dir() || !same_disk(place, &target))
     {
         return Err(Problem::no("this is not a local build folder in a linked worktree").fix(other));
     }
     idle(one, busy)?;
-    if rests(here, one) {
-        old(&target, &checked(&target)?, SystemTime::now())?;
+    if let Some(data) = build.filter(|_| rests(here, one)) {
+        old(&target, &data, SystemTime::now())?;
     }
     let branch = format!("refs/heads/{}", one.branch.as_deref().unwrap_or_default());
     if git.top(place)? != *place
@@ -560,11 +569,22 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     let one = resolve(context, &here, main, &trees[1..], name, true)?;
     let target = one.place.join("target");
     let found = games::of(&one.place)?;
+    if found.again.is_empty() && built(&target)?.is_none() {
+        let kept = found.told(&one.place).map(|told| format!(". {told}")).unwrap_or_default();
+        return Err(Problem::no(format!("nothing is built in {}{kept}", one.place.display()))
+            .fix("`agentengine worktree` lists what can be cleaned"));
+    }
     let inspect = || {
         let input = meant(context, &here, name);
         let marker = one.place.join(".git");
         let original = checked(&marker)?;
-        let before = checked(&target)?;
+        let before = built(&target)?;
+        let is_same = || {
+            built(&target).is_ok_and(|now| match (&before, now) {
+                (Some(before), Some(now)) => same_entry(before, &now),
+                (before, now) => before.is_none() && now.is_none(),
+            })
+        };
         let unchanged = || {
             if input.try_exists().unwrap_or(true) {
                 for ancestor in input.ancestors().filter(|p| !p.as_os_str().is_empty()) {
@@ -577,7 +597,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
                 || resolve(context, &here, main, &now[1..], name, true)? != one
                 || real(&one.place).as_ref() != Some(&one.place)
                 || !same_entry(&original, &checked(&marker)?)
-                || !same_entry(&before, &checked(&target)?)
+                || !is_same()
             {
                 return Err(
                     Problem::no("the worktree or build changed during the check").fix("try again when it is idle")
@@ -618,7 +638,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         entries.interrupt.check()?;
         status?;
         index.verify()?;
-        if !same_entry(&original, &checked(&marker)?) || !same_entry(&before, &checked(&target)?) {
+        if !same_entry(&original, &checked(&marker)?) || !is_same() {
             return Err(Problem::no("the worktree or build changed during the check").fix("try again when it is idle"));
         }
         entries.verify_locks(&reserved)?;
@@ -637,10 +657,14 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     index.release()?;
     entries.interrupt.check()?;
     removed?;
-    let games =
-        if build.games > 0 { format!(", {} of it from `.x` of games", size(build.games)) } else { String::new() };
-    let mut text =
-        vec![format!("removed {} with {}{games}. The worktree and branch stay", target.display(), size(build.bytes))];
+    let what = match (build.games, entries.holds(&target)) {
+        (0, _) => format!("{} with {}", target.display(), size(build.bytes)),
+        (games, true) => {
+            format!("{} with {}, {} of it from `.x` of games", target.display(), size(build.bytes), size(games))
+        }
+        (games, false) => format!("{} from `.x` of games in {}", size(games), one.place.display()),
+    };
+    let mut text = vec![format!("removed {what}. The worktree and branch stay")];
     text.extend(found.told(&one.place));
     let value = json!({
         "cleaned": target, "bytes": build.bytes, "scratch": build.scratch, "games": build.games,

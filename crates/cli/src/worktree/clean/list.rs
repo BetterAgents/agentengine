@@ -45,7 +45,7 @@ pub fn list(context: &mut Context) -> Result<()> {
         let target = one.place.join("target");
         let scratch = bytes(&scratch::folder(&target));
         // What games have made beside it goes away with it.
-        let games = games::of(&one.place).map_or(0, |found| found.again.iter().map(|folder| bytes(folder)).sum());
+        let games: u64 = games::of(&one.place).map_or(0, |found| found.again.iter().map(|one| bytes(one)).sum());
         let build = bytes(&target).saturating_sub(scratch) + games;
         let is_main = one.place == *main;
         let mut value = json!({
@@ -61,7 +61,7 @@ pub fn list(context: &mut Context) -> Result<()> {
         value["uncommitted"] = changed(&one.place, GIT).ok().into();
         if is_main {
             value["why"] = "the main checkout, which stays".into();
-        } else if !target.exists() {
+        } else if games == 0 && !target.exists() {
             value["why"] = "nothing is built".into();
         } else {
             match ready(&here, main, one, &busy) {

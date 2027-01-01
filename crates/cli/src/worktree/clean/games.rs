@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 pub const FOLDER: &str = ".x";
 /// The folders in `.x` that commands and games make again, or that only tell what one of them did. What is not here,
 /// such as a new name, stays.
-const AGAIN: [&str; 19] = [
+const AGAIN: [&str; 20] = [
     "alone",
     "aside",
     "assets",
@@ -18,6 +18,7 @@ const AGAIN: [&str; 19] = [
     "critic",
     "eager",
     "export-assets",
+    "far",
     "film",
     "log",
     "maps",
@@ -31,6 +32,8 @@ const AGAIN: [&str; 19] = [
     "tool",
     "watch",
 ];
+/// The most that the answer names.
+const NAMED: usize = 8;
 /// Not worth a word.
 const SMALL: [&str; 4] = [".gitignore", ".DS_Store", "run.lock", "piece"];
 
@@ -60,13 +63,27 @@ pub fn of(place: &Path) -> Result<Found> {
     for folder in all {
         let is_tracked = !GIT.bytes(place, &["--icase-pathspecs", "ls-files", "-z", "--", &folder])?.is_empty();
         if !is_tracked {
-            look(&place.join(folder), &mut found)?;
+            look(&place.join(folder), true, &mut found)?;
         }
     }
     Ok(found)
 }
 
-fn look(x: &Path, found: &mut Found) -> Result<()> {
+/// The script that leads to a crash, which a bot found in a run that no other is like.
+fn is_crash(file: &Path) -> bool {
+    file.to_string_lossy().ends_with("-crash.play")
+}
+
+/// A picture with a name of its own, from whoever played or compares. Those of commands begin with their tick.
+fn is_picture(file: &Path) -> bool {
+    file.extension().is_some_and(|end| end == "png") && !crate::sheets::is_numbered(file) && !is_hidden(file)
+}
+fn is_hidden(file: &Path) -> bool {
+    file.file_name().is_some_and(|name| name.to_string_lossy().starts_with('.'))
+}
+
+/// `is_own` says that it is a game that somebody works on, and no copy that a command laid out.
+fn look(x: &Path, is_own: bool, found: &mut Found) -> Result<()> {
     let data = fs::symlink_metadata(x).map_err(|e| Problem::file(x, &e))?;
     if linked(&data) || !data.is_dir() {
         return Ok(());
@@ -80,8 +97,13 @@ fn look(x: &Path, found: &mut Found) -> Result<()> {
             // Somebody can have played the copy of a game that lies in it.
             let mut nested = Found { again: Vec::new(), kept: Vec::new() };
             games_in(&path, &mut nested)?;
-            match nested.kept.into_iter().next() {
-                Some((inside, _)) => found.kept.push((path, Some(inside))),
+            let made = match name.to_str() {
+                Some("playtest") => first(&path, is_crash)?,
+                Some("shots") if is_own => first(&path, is_picture)?,
+                _ => None,
+            };
+            match made.or_else(|| nested.kept.into_iter().next().map(|(inside, _)| inside)) {
+                Some(inside) => found.kept.push((path, Some(inside))),
                 None => found.again.push(path),
             }
         } else if !is(&SMALL) && (!is_folder || holds(&path)?) {
@@ -94,7 +116,7 @@ fn look(x: &Path, found: &mut Found) -> Result<()> {
 fn games_in(folder: &Path, found: &mut Found) -> Result<()> {
     for path in inside(folder)? {
         if path.ends_with(FOLDER) {
-            look(&path, found)?;
+            look(&path, false, found)?;
         } else if path.symlink_metadata().is_ok_and(|data| data.is_dir() && !linked(&data)) {
             games_in(&path, found)?;
         }
@@ -104,13 +126,19 @@ fn games_in(folder: &Path, found: &mut Found) -> Result<()> {
 
 /// Whether there is more than empty folders.
 fn holds(folder: &Path) -> Result<bool> {
+    Ok(first(folder, |_| true)?.is_some())
+}
+
+/// The first file of this kind in a folder and those in it.
+fn first(folder: &Path, is: fn(&Path) -> bool) -> Result<Option<PathBuf>> {
     for path in inside(folder)? {
         let is_folder = path.symlink_metadata().is_ok_and(|data| data.is_dir() && !linked(&data));
-        if !is_folder || holds(&path)? {
-            return Ok(true);
+        let found = if is_folder { first(&path, is)? } else { is(&path).then_some(path) };
+        if found.is_some() {
+            return Ok(found);
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn inside(folder: &Path) -> Result<Vec<PathBuf>> {
@@ -133,10 +161,13 @@ impl Found {
             let why = inside.as_ref().map_or_else(String::new, |inside| format!(" because of {}", short(inside)));
             format!("{}{held}{why}", short(path))
         };
-        let all: Vec<String> = self.kept.iter().map(one).collect();
+        let mut all: Vec<String> = self.kept.iter().take(NAMED).map(one).collect();
+        if self.kept.len() > NAMED {
+            all.push(format!("and {} more beside them", self.kept.len() - NAMED));
+        }
         (!all.is_empty()).then(|| {
             format!(
-                "Left, as no command makes it again, such as saved games or what was recorded before a crash: {}. \
+                "Left, because it may be all there is of it, such as saved games or what was recorded before a crash: {}. \
                  Look at it, and delete what nobody needs",
                 all.join(", ")
             )
