@@ -319,8 +319,9 @@ impl Plan {
         }
         // The tests of `cli` read the sources of the engine, so any code can break them, and they take 3 minutes.
         let cli = if self.code { "-p agentengine-cli" } else { "" };
-        // New caches for all.
-        let heavy = |name: &&str| when == When::Main && self.everything || self.tests.contains(*name);
+        // New caches for all. And the games and pieces of `kits` are where a change of how the engine plays shows first.
+        let whole = when == When::Main && (self.everything || self.tests.contains(HUB));
+        let heavy = |name: &&str| whole || self.tests.contains(*name);
         let mut jobs = vec![
             ("game 1", part("--lib"), QUARTERS[0].join(" ")),
             ("game 2", part("--lib"), QUARTERS[1].join(" ")),
@@ -345,7 +346,7 @@ impl Plan {
             ("cli", cli.to_owned(), String::new()),
             ("kits", packages(HEAVY[1..].iter().copied().filter(heavy)), String::new()),
         ];
-        if !self.pieces.is_empty() {
+        if !whole && !self.pieces.is_empty() {
             let pieces: String = self.pieces.iter().map(|piece| format!(" pieces::{piece}")).collect();
             let all = jobs.pop().map(|(_, packages, _)| packages).unwrap_or_default();
             jobs.push(("kits", "-p kits".into(), format!("tests::{pieces}")));
@@ -510,7 +511,8 @@ mod tests {
             ("Cargo.lock", all, all),
         ] {
             let ran = [When::Branch, When::Queue, When::Main].map(|when| parts(&jobs(file, when)));
-            let main = if file == "Cargo.lock" { format!("{all} kits") } else { branch.to_owned() };
+            let engine = jobs(file, When::Main).contains("features=true");
+            let main = if engine { format!("{branch} kits") } else { branch.to_owned() };
             assert_eq!(ran, [branch.to_owned(), queue.to_owned(), main], "{file}");
         }
         for file in CHECKS {
@@ -524,6 +526,9 @@ mod tests {
         let both = planned(&["kits/move/car/src/car.rs", "docs/recipes/proof/src/lib.rs"], false).jobs(When::Branch);
         assert_eq!(parts(&both), "cli kits recipes", "{both}");
         assert!(both.contains("tests:: pieces::move_car") && both.contains(r#""packages":"-p recipes""#), "{both}");
+        // All of the kits has that piece too.
+        let all = planned(&["kits/move/car/src/car.rs", "crates/game/src/lib.rs"], false).jobs(When::Main);
+        assert!(all.contains(r#""packages":"-p kits -p recipes""#) && !all.contains("pieces::"), "{all}");
         let physics = jobs("crates/physics/src/lib.rs", When::Queue);
         assert!(physics.starts_with("code=true\nthreads=true\nfeatures=false\n"), "{physics}");
         assert!(physics.contains(r#""-p agentengine-physics""#), "{physics}");

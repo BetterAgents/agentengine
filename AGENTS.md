@@ -90,8 +90,8 @@ run on Linux with pictures from lavapipe. Those of `cli` run for any code, becau
 `kits` and the recipes run when a pull request changes them. A changed `Cargo.toml` or `Cargo.lock` runs everything but
 these. The queue compiles everything, and runs the tests of the crates that were changed themselves. It leaves out what
 has passed in the pull request with the same files. If `main` has not moved since, it takes seconds.
-After the merge, `main` runs all that was reached since it last passed. Two pull requests that only fail together can so
-break it. The issue "The tests on main fail" is open as long as that lasts. Look for it before you search a failure
+After the merge, `main` runs all that was reached since it last passed, with all kits and recipes if that is `game`. So
+it can fail where your pull request passed. The issue "The tests on main fail" is open as long as that lasts. Look for it before you search a failure
 that you did not cause, and repair it before other work.
 [Every night](.github/workflows/nightly.yml) come the slow ones, such as the critic and bots that play whole games, all
 kits and recipes, a game from every start, and what needs no card on a Mac and on Windows. No pull request runs a test
