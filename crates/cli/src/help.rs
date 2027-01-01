@@ -759,7 +759,8 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
   24 hours. Only the one you stand in need not rest. It checks local git history, including whole changes that landed
   in a squash, so `git fetch origin main` first. It leaves sources, .x and the branch alone.
   Clones, trial games, logs and pictures belong in target/scratch: git ignores it, and both --clean and --remove take
-  it along. They refuse while a repository in it has work that is not committed or on no remote.
+  it along. They refuse while a repository in it, or in target/tmp of the tests, has work that is not committed or on
+  no remote.
   --remove refuses while there is work that would be lost: files that are not committed, commits that are on no
   branch, and in submodules commits that are on no remote and in no other worktree. It says which. What git ignores
   goes with the folder."),

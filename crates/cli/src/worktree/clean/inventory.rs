@@ -133,6 +133,10 @@ impl Inventory {
         })
     }
 
+    fn is_trial(&self, path: &Path) -> bool {
+        super::scratch::trials(&self.target).iter().any(|folder| path.starts_with(folder))
+    }
+
     pub(super) fn record(&mut self, path: PathBuf, data: Metadata) -> Result<()> {
         let item = Entry::new(&path, data)?;
         let parent = path.parent().and_then(|p| self.entries.get(p));
@@ -141,8 +145,8 @@ impl Inventory {
         }
         // A copied profile has build/ but neither lock. Custom profiles and
         // cross-compiles can have several path components before that name.
-        // A trial in the scratch folder has folders of these names that are no build.
-        let is_build = item.data.is_dir() && !path.starts_with(super::scratch::folder(&self.target));
+        // A trial has folders of these names that are no build.
+        let is_build = item.data.is_dir() && !self.is_trial(&path);
         if let Some(parent) = path.parent()
             && parent != self.target
             && (cargo_lock(&path) && item.data.is_file()
@@ -235,8 +239,7 @@ impl Inventory {
         let mut parents: Vec<Directory<'_>> = Vec::new();
         let mut unlinked = Unlinked::new();
         // The trials first. What tells that this is a build stays until they are gone, so one can go on after a stop.
-        let scratch = super::scratch::folder(&self.target);
-        let is_first = |path: &PathBuf| *path == self.target || path.starts_with(&scratch);
+        let is_first = |path: &PathBuf| *path == self.target || self.is_trial(path);
         let first = self.entries.iter().filter(|(path, _)| is_first(path));
         for (path, before) in first.chain(self.entries.iter().filter(|(path, _)| !is_first(path))) {
             while parents.last().is_some_and(|dir| Some(dir.path) != path.parent()) {
@@ -620,7 +623,8 @@ fn even_matching_timestamps_and_length_cannot_override_a_different_windows_file_
     fs::write(&path, "new").unwrap();
     let before = Entry { data: super::checked(&path).unwrap(), version };
     let parent = platform::open(None, root.path()).unwrap();
-    let build = Build { bytes: 0, scratch: 0, folder: root.path().join("none"), rests: true, locks: Vec::new() };
+    let build =
+        Build { bytes: 0, scratch: 0, trials: super::scratch::trials(root.path()), rests: true, locks: Vec::new() };
     assert!(before.remove_file(&parent, &path, &build, &mut Unlinked::new()).unwrap_err().cause.contains("changed"));
     assert_eq!(fs::read_to_string(path).unwrap(), "new");
 }
@@ -632,7 +636,8 @@ fn windows_refuses_same_file_rewrites_and_writers_and_can_remove_readonly_artifa
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("code.o");
     let parent = directory(root.path()).unwrap();
-    let build = Build { bytes: 0, scratch: 0, folder: root.path().join("none"), rests: true, locks: Vec::new() };
+    let build =
+        Build { bytes: 0, scratch: 0, trials: super::scratch::trials(root.path()), rests: true, locks: Vec::new() };
     let write = |text| {
         fs::write(&path, text).unwrap();
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
