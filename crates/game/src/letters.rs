@@ -8,7 +8,7 @@ use agentengine_assets::Font as File;
 use agentengine_canvas::{Font, Fonts};
 use agentengine_core::{Fault, Reload, Result};
 use agentengine_ui::{Faces, FontFiles, LanguageFonts, Theme};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 const INTER: &[u8] = include_bytes!("../../canvas/fonts/inter.ttf");
 const GROTESK: &[u8] = include_bytes!("../../canvas/fonts/space-grotesk.ttf");
@@ -24,6 +24,14 @@ struct Found {
     /// As the theme has it, and where.
     name: String,
     place: String,
+}
+
+/// The name that a theme can give in place of a file, for a font that the engine brings.
+fn brought(name: &str) -> Option<Arc<File>> {
+    static ALL: LazyLock<[Arc<File>; 2]> =
+        LazyLock::new(|| [INTER, GROTESK].map(|bytes| Arc::new(File { data: bytes.into() })));
+    let i = ["inter", "space-grotesk"].iter().position(|known| *known == name)?;
+    Some(ALL[i].clone())
 }
 
 /// The files that the theme names.
@@ -166,7 +174,7 @@ impl Letters {
             if name.is_empty() {
                 return None;
             }
-            match library.font(name) {
+            match library.font(name).or_else(|fault| Ok((brought(name).ok_or(fault)?, true))) {
                 Ok((font, stock)) => Some(Found { font, stock, name: name.clone(), place: place.clone() }),
                 Err(fault) => {
                     library.fault(missing(theme, library, place, name, fault));
@@ -361,6 +369,20 @@ mod tests {
     fn wide(play: &mut Play<Page>) -> f32 {
         play.step(1).ui().unwrap();
         play.host.menu.ui().unwrap().get("word").unwrap().rect.size.x
+    }
+
+    #[test]
+    fn a_theme_can_name_the_fonts_of_the_engine() -> Result<()> {
+        let root = folder("[fonts]\ntext = 'space-grotesk'\ntitle = 'inter'");
+        let mut play = Play::<Page>::in_folder(root.path(), 1, None)?;
+        play.step(1).ui()?;
+        let all = play.host.composer.fonts()?;
+        let mut wide = |font| all.get_string_size(font, "Wording", Align::Left, -1., 40).unwrap().x;
+        assert_eq!([wide(fonts::TEXT), wide(fonts::TITLE)], [wide(OWN.heading), wide(OWN.body)]);
+        assert_ne!(wide(OWN.heading), wide(OWN.body));
+        let mistakes: Vec<_> = play.mistakes().iter().map(ToString::to_string).collect();
+        assert!(!mistakes.iter().any(|one| one.contains("theme")), "{mistakes:?}");
+        Ok(())
     }
 
     #[test]

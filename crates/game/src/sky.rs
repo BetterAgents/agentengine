@@ -362,6 +362,7 @@ impl Sky {
             tint_dark: tint(first.tint_dark, last.tint_dark),
             tint_bright: tint(first.tint_bright, last.tint_bright),
             occlusion: mix(from.occlusion, to.occlusion),
+            contact: maybe(from.contact, to.contact),
             occlusion_radius: maybe(from.occlusion_radius, to.occlusion_radius),
             mood: near.mood,
             tone: near.tone,
@@ -685,7 +686,8 @@ impl Weather {
             },
         });
         // It knows better where it is dark.
-        let contact = if fine && occlusion.is_none() { [near as f32, own.contact] } else { [0.; 2] };
+        let contact =
+            if fine && occlusion.is_none() { [near as f32, sky.contact.unwrap_or(own.contact)] } else { [0.; 2] };
         let fog = match sky.fog {
             Some(end) => Some([0., end]),
             // Everything is equally far away for a camera without perspective.

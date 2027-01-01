@@ -252,6 +252,8 @@ impl Default for Pictures {
 }
 
 /// The letters of everything over the picture, from ttf and otf files below `assets`, such as `fonts/body.ttf`.
+/// `inter` and `space-grotesk` are those that the engine brings, so `text = "space-grotesk"` writes all of it in the
+/// letters of a title.
 #[derive(Clone, Debug, Default, PartialEq, Reflect)]
 #[reflect(default)]
 pub struct FontFiles {

@@ -45,11 +45,14 @@ agentengine run "step 2; expect world/lava/material/numbers/heat == 1.5; shot --
 ```
 
 `Point` has `place` (metres in the world), `own` (metres along the thing, for what moves), `uv`, `normal`, `eye`,
-`color`, `metallic`, `roughness`, `light`, `pixel` (metres that a pixel covers), `my` (your numbers) and `time`. The
+`color`, `metallic`, `roughness`, `light`, `orm`, `pixel` (metres that a pixel covers), `my` (your numbers) and `time`. The
 first line names up to four numbers with their usual values. Change one in play as often as you like.
 `color`, in `at` and in `look`, is as you write it in a file: `#808080` is 0.5, and no lamp makes it brighter than 1.
 `light` is linear: twice the number is twice the light, and 0.21 glows as bright as `#808080`.
 
+- `texture` of the material is in `at.color`. For a second picture, such as a mask, write `orm = "masks/rust.png"`:
+  its red, green and blue are `at.orm`, and mean what you want. It can also be a `paint:` page.
+- `color` and `at.color` are as in a picture file, in sRGB, and `light` is linear: twice the number is twice the light.
 - `agentengine check` tells every mistake with its line. After an edit `reload` shows it, and a mistake keeps the
   last good picture.
 - Loops, bindings and derivatives are not there. A function may take 512 operations, about a millisecond on a whole

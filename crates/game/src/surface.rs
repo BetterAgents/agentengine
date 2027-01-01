@@ -152,7 +152,8 @@ impl Rich {
         // What does nothing alone needs no other shader.
         let usual = Material::default();
         let pictures = look.texture.is_some() || look.normal.is_some();
-        let plain = look.orm.is_none()
+        // A surface function gets it beside the picture.
+        let plain = (look.orm.is_none() || look.shader.is_some())
             && look.emission_texture.is_none()
             && look.over.is_none()
             && look.vary == Vary::None

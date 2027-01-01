@@ -270,7 +270,6 @@ fn conflict(look: &Material) -> Option<&'static str> {
         ("vary", look.vary != Vary::None),
         ("flow", look.flow != Vec2::ZERO),
         ("mapping", look.mapping != Mapping::Mesh),
-        ("orm", look.orm.is_some()),
         ("emission_texture", look.emission_texture.is_some()),
         ("height", look.height.is_some()),
         ("normal_strength", look.normal_strength != usual.normal_strength),

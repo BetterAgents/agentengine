@@ -259,7 +259,8 @@ impl Paint {
         };
         let name = material.shader();
         let model = name.starts_with("model") || name.starts_with("soft_model");
-        let soft = name == "soft" || name.starts_with("rich") || crate::Function::named(name).is_some();
+        let function = crate::Function::named(name).is_some();
+        let soft = name == "soft" || name.starts_with("rich") || function;
         let copy = soft && number("alone", 0.) == 0.;
         let pictures = number("pictures", 0.) as u32;
         let orm = (name.starts_with("rich") && pictures & 2 != 0)
@@ -273,7 +274,8 @@ impl Paint {
         let albedo = if soft && !copy { tint } else { vector("albedo", [1.; 4]) };
         let mut color = std::array::from_fn(|i| albedo[i] * base.mean[i]);
         let surface = vector("surface", [0., 1., 0., 0.]);
-        let metal = images.sample(texture("metal_texture"), false)?.mean;
+        // Only a surface function knows what its second picture means.
+        let metal = if function { [1.; 4] } else { images.sample(texture("metal_texture"), false)?.mean };
         let metallic = if soft { surface[0] } else { number("metallic", 0.) };
         let roughness = if soft { surface[1] } else { number("roughness", 1.) };
         color[3] = metallic * metal[2];

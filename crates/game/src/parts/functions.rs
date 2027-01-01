@@ -25,6 +25,11 @@ fn shader(root: &Path, name: &str, text: &str) {
     std::fs::create_dir_all(root.join("shaders")).unwrap();
     std::fs::write(root.join("shaders").join(format!("{name}.wgsl")), text).unwrap();
 }
+fn write_picture(root: &Path, name: &str, [r, g, b]: [u8; 3]) {
+    let rgba = [r, g, b, 255].repeat(4 * 4);
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    Pixels { width: 4, height: 4, rgba }.write_png(root.join(format!("assets/{name}.png"))).unwrap();
+}
 /// A box from above, with this material.
 fn boxed(functions: &[(&str, &str)], material: &str) -> (tempfile::TempDir, Host<Parts>) {
     let folder = tempfile::tempdir().unwrap();
@@ -105,6 +110,24 @@ fn a_function_that_changes_nothing_gives_the_same_picture() {
 }
 
 #[test]
+fn a_function_has_a_second_picture() {
+    let mask = "fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.light = vec3f(0.0, at.orm.b, 0.0);
+    look.color = vec3f(0.0);
+    return look;
+}";
+    let (folder, mut host) = boxed(&[("mask", mask)], "{ shader = 'mask', roughness = 0.3 }");
+    write_picture(folder.path(), "dark", [255, 255, 0]);
+    write_picture(folder.path(), "bright", [0, 0, 255]);
+    for (orm, green) in [(None, true), (Some("dark.png"), false), (Some("bright.png"), true)] {
+        set(&mut host, |own| own.orm = orm.map(str::to_owned));
+        assert_eq!(is_green(middle(&mut host)), green, "{orm:?}");
+    }
+    assert_eq!(told(&mut host), []);
+}
+
+#[test]
 fn a_function_sees_metres_on_a_box_of_any_size() {
     let stripes = "fn surface(at: Point) -> Look {
         var look = plain(at);
@@ -140,7 +163,6 @@ fn what_cannot_go_together_is_told_and_drawn_without_the_function() {
         ("vary", "vary = 'tone'"),
         ("flow", "flow = [0, 1]"),
         ("mapping", "mapping = 'world'"),
-        ("orm", "orm = 'checker'"),
         ("emission_texture", "emission_texture = 'checker'"),
         ("height", "height = 'checker'"),
         ("normal_strength", "normal_strength = 0.5"),
