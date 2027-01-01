@@ -1,6 +1,8 @@
 //! The way between two places of a mesh, when its areas have different costs. For all others see `exact`.
 use super::NavMesh;
+use super::exact::Known;
 use super::query::{Place, level, side};
+use crate::ground::one_by_one;
 use crate::{Costs, NoPath, Path, Stop};
 use agentengine_core::Vec3;
 use std::cell::RefCell;
@@ -103,7 +105,7 @@ impl NavMesh {
         let (start, goal) = self.ends(from, to).ok()?;
         let links = vec![1.; self.links.len()];
         let least = self.least(1., &links);
-        self.exact(start, goal, &vec![1.; self.areas.len()], &links, least, (f64::from(most), steps), &mut 0)
+        self.exact(start, goal, &vec![1.; self.areas.len()], &links, least, (f64::from(most), steps), None, &mut 0)
     }
 
     /// What a metre costs in each area.
@@ -124,7 +126,25 @@ impl NavMesh {
     pub(super) fn search(&self, from: Vec3, to: Vec3, own: &Costs, work: &mut u32) -> Result<Path, NoPath> {
         *work += 1;
         let (start, goal) = self.ends(from, to)?;
-        self.search_between(start, goal, own, work)
+        self.search_between(start, goal, own, None, work)
+    }
+
+    /// The ways of several walkers to one goal, in one search after the other, each of which knows more than the one
+    /// before. All of them are as short as if each was alone.
+    pub(super) fn search_all(
+        &self,
+        from: &[(Vec3, f32)],
+        to: Vec3,
+        own: &Costs,
+        most: u32,
+    ) -> Vec<(Result<Path, NoPath>, u32)> {
+        let mut known = Known::default();
+        one_by_one(from, most, |from, _, work| {
+            // Finding the start and remembering what was learned.
+            *work += 8;
+            let (start, goal) = self.ends(from, to)?;
+            self.search_between(start, goal, own, Some(&mut known), work)
+        })
     }
 
     /// The way to the place nearest to `to` that one can get to.
@@ -136,13 +156,13 @@ impl NavMesh {
         let near = self.nearest_to(start, to, &|poly| self.index.island[poly as usize] == island);
         // Finding it is about as much work as a short search.
         *work += 16;
-        if let Ok(path) = self.search_between(start, near, own, work) {
+        if let Ok(path) = self.search_between(start, near, own, None, work) {
             return Some(path);
         }
         // But for links in one direction and what is forbidden.
         let reached = self.reached(first, own, work);
         let near = self.nearest_to(start, to, &|poly| reached[poly as usize]);
-        self.search_between(start, near, own, work).ok()
+        self.search_between(start, near, own, None, work).ok()
     }
 
     /// Which polygons one can get to.
@@ -178,7 +198,14 @@ impl NavMesh {
         reached
     }
 
-    fn search_between(&self, start: Place, goal: Place, own: &Costs, work: &mut u32) -> Result<Path, NoPath> {
+    fn search_between(
+        &self,
+        start: Place,
+        goal: Place,
+        own: &Costs,
+        known: Option<&mut Known>,
+        work: &mut u32,
+    ) -> Result<Path, NoPath> {
         let costs = self.costs(own);
         let cheap = costs.iter().copied().fold(1f32, f32::min);
         let link_costs: Vec<f32> = self.links.values().map(|link| self.cost_of(&link.area, own)).collect();
@@ -186,7 +213,8 @@ impl NavMesh {
         // Where all ground costs the same, or is forbidden, the shortest way can be found exactly.
         let mut used = costs[1..].iter().copied().filter(|cost| cost.is_finite());
         if used.next().is_none_or(|first| used.all(|other| other == first)) {
-            if let Some(found) = self.exact(start, goal, &costs, &link_costs, least, (f64::INFINITY, u32::MAX), work) {
+            let limit = (f64::INFINITY, u32::MAX);
+            if let Some(found) = self.exact(start, goal, &costs, &link_costs, least, limit, known, work) {
                 return Ok(found);
             }
         }

@@ -136,7 +136,7 @@ impl Grid {
     }
 
     /// The length of a way without obstacles.
-    fn left(&self, from: Vec2i, to: Vec2i) -> u64 {
+    pub(super) fn left(&self, from: Vec2i, to: Vec2i) -> u64 {
         let way = (to - from).abs();
         let (short, long) = (way.x.min(way.y) as u64, way.x.max(way.y) as u64);
         let (straight, diagonal) = (u64::from(STRAIGHT), u64::from(DIAGONAL));

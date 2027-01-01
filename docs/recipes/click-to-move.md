@@ -45,7 +45,8 @@ noticed after a quarter of a second. For a pile of crates that fall and come to 
 work, and ticks get slow. Give each of them `obstacle = { radius = 0.4, height = 0.8 }`: walkers go around it then, and
 the ways stay as they are. A gate that somebody has to open first gets a `link` through it with `wait = true`.
 
-An order to a whole army is a loop over its walkers. A thousand of them all walk within ten ticks. For larger ones set
+An order to a whole army is a loop over its walkers. A thousand of them all walk within ten ticks, and
+within five if all get the same point, because then they share their searches. For larger ones set
 `self.navigation.work = 40_000`: so many places the searches of one tick may look at, 15,000 by itself. Who gets no way
 yet waits for the next tick. Less keeps the ticks shorter on a slow computer.
 

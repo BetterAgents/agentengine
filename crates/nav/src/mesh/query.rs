@@ -429,6 +429,12 @@ impl Ground for NavMesh {
     fn find_path(&self, from: Vec3, to: Vec3, _: f32, costs: &Costs, work: &mut u32) -> Result<Path, NoPath> {
         self.search(from, to, costs, work)
     }
+    fn shares(&self, walkers: usize) -> usize {
+        walkers.min(32)
+    }
+    fn find_paths(&self, from: &[(Vec3, f32)], to: Vec3, costs: &Costs, most: u32) -> Vec<(Result<Path, NoPath>, u32)> {
+        self.search_all(from, to, costs, most)
+    }
     fn find_nearest(&self, from: Vec3, to: Vec3, _: f32, costs: &Costs, work: &mut u32) -> Option<Path> {
         self.search_near(from, to, costs, work)
     }

@@ -193,6 +193,10 @@ const AHEAD: usize = 32;
 /// Fewer searches than these are done as soon by one thread.
 const FEW: usize = 8;
 
+/// A search for several walkers ends after about so many places if there are others, and who has no way by then waits for
+/// the next tick. So a long way or one that is not there keeps no thread busy for a whole tick while the others wait.
+const PART: u32 = 4_000;
+
 /// One search for a path: for one walker, or for all who go to the same place if the ground finds their ways at once.
 struct Search {
     members: Vec<usize>,
@@ -202,8 +206,10 @@ struct Search {
 /// What a search has found for one walker.
 struct Found {
     path: Result<Path, NoPath>,
-    /// There is none, so it looked for a way to the nearest place too, if there was work left.
+    /// There is none, so it looked for a way to the nearest place too.
     further: bool,
+    /// There was no work left for that, so the walker stays in the queue.
+    later: bool,
     near: Option<Path>,
     /// How many places it looked at for the one and for the other.
     work: [u32; 2],
@@ -226,12 +232,12 @@ impl Search {
             }
         }
         let mut all = Vec::with_capacity(queue.len());
-        for group in groups {
-            if ground.shares(group.members.len()) {
-                all.push(group);
-            } else {
-                all.extend(group.members.into_iter().map(|i| Self { members: vec![i], goal: group.goal }));
+        for mut group in groups {
+            let part = ground.shares(group.members.len()).max(1);
+            if part > 1 && part < group.members.len() {
+                near_together(&mut group.members, members, part);
             }
+            all.extend(group.members.chunks(part).map(|part| Self { members: part.to_vec(), goal: group.goal }));
         }
         all
     }
@@ -239,38 +245,62 @@ impl Search {
     /// It knows nothing of other searches, so it can run beside them.
     fn run(&self, members: &[Member], ground: &dyn Ground, most: u32) -> Vec<Found> {
         let costs = &members[self.members[0]].walker.costs;
-        let mut work = 0;
-        let paths = match self.members[..] {
-            [i] => vec![ground.find_path(members[i].at, self.goal, members[i].walker.radius, costs, &mut work)],
-            _ => {
-                let starts: Vec<_> = self.members.iter().map(|i| (members[*i].at, members[*i].walker.radius)).collect();
-                ground.find_paths(&starts, self.goal, costs, &mut work, u32::MAX)
-            }
-        };
-        let mut first = work;
-        let mut found = Vec::with_capacity(paths.len());
-        for (i, mut path) in self.members.iter().zip(paths) {
-            let member = &members[*i];
-            let (before, mut near) = (work, None);
-            let streamed = ground.is_streamed();
-            let further = path.as_ref().is_err_and(|why| streamed || member.walker.approach && *why != NoPath::NoStart);
-            // The first one always gets an answer.
-            if let Err(why) = path
-                && further
-                && (work < most || found.is_empty())
-            {
-                if streamed {
-                    near = ground.frontier(member.at, self.goal, why, costs, &mut work);
+        let (mut found, mut work) = (Vec::with_capacity(self.members.len()), 0);
+        while found.len() < self.members.len() && (work < most || found.is_empty()) {
+            let rest = &self.members[found.len()..];
+            let paths = match self.members[..] {
+                [i] => {
+                    let mut own = 0;
+                    let path = ground.find_path(members[i].at, self.goal, members[i].walker.radius, costs, &mut own);
+                    vec![(path, own)]
                 }
-                if near.is_some() {
-                    path = Err(NoPath::Unloaded);
-                } else if member.walker.approach && why != NoPath::NoStart {
-                    near = ground.find_nearest(member.at, self.goal, member.walker.radius, costs, &mut work);
+                _ => {
+                    let starts: Vec<_> = rest.iter().map(|i| (members[*i].at, members[*i].walker.radius)).collect();
+                    ground.find_paths(&starts, self.goal, costs, most - work)
                 }
+            };
+            if paths.is_empty() {
+                break; // A ground of somebody else can be wrong.
             }
-            found.push(Found { path, further, near, work: [std::mem::take(&mut first), work - before] });
+            let last = self.members[(found.len() + paths.len()).min(self.members.len()) - 1];
+            for (i, (mut path, own)) in rest.iter().zip(paths) {
+                work += own;
+                let member = &members[*i];
+                let (before, mut near) = (work, None);
+                let streamed = ground.is_streamed();
+                let further =
+                    path.as_ref().is_err_and(|why| streamed || member.walker.approach && *why != NoPath::NoStart);
+                // The first one always gets an answer, and so does the one whose search has just ended.
+                let later = further && work >= most && !found.is_empty() && *i != last;
+                if let Err(why) = path
+                    && further
+                    && !later
+                {
+                    if streamed {
+                        near = ground.frontier(member.at, self.goal, why, costs, &mut work);
+                    }
+                    if near.is_some() {
+                        path = Err(NoPath::Unloaded);
+                    } else if member.walker.approach && why != NoPath::NoStart {
+                        near = ground.find_nearest(member.at, self.goal, member.walker.radius, costs, &mut work);
+                    }
+                }
+                found.push(Found { path, further, later, near, work: [own, work - before] });
+            }
         }
         found
+    }
+}
+
+/// Put those who are near each other into the same part of a group, in fields of a loose board. Who has waited longer
+/// still comes first.
+fn near_together(group: &mut [usize], members: &[Member], part: usize) {
+    for same in group.chunk_by_mut(|a, b| members[*a].walker.memory.queued == members[*b].walker.memory.queued) {
+        let strip = part * (same.len() / part).isqrt().max(1);
+        same.sort_by(|a, b| members[*a].at.x.total_cmp(&members[*b].at.x));
+        for strip in same.chunks_mut(strip) {
+            strip.sort_by(|a, b| members[*a].at.z.total_cmp(&members[*b].at.z));
+        }
     }
 }
 
@@ -301,11 +331,11 @@ pub(super) fn plan(
     let queue: Vec<usize> = queue.into_iter().map(|(_, i)| i).collect();
     let all = Search::all(members, goals, &queue, ground);
     // A place takes about as long as one and a half units.
-    let size = most.min(all.len() as u32 * USUAL) as usize * 3 / 2;
+    let size = most.min(queue.len() as u32 * USUAL) as usize * 3 / 2;
     let mut search = |threads| search(&all, members, ground, most, threads, events);
     match team {
         Some(team) => team.together(|| search(jobs::threads())),
-        None if all.len() < FEW => search(1),
+        None if queue.len() < FEW => search(1),
         None => jobs::together(size, || search(jobs::threads())),
     }
 }
@@ -321,25 +351,30 @@ fn search(
     events: &mut Vec<Event>,
 ) {
     let (mut work, mut done, mut left) = (0u32, 0u32, all);
+    let part = PART.max(most / all.len().max(1) as u32);
     // One search in each tick, or nobody would ever get anywhere.
     while !left.is_empty() && (work < most || done == 0) {
         let ahead = match threads {
             1 => 1,
             // Nobody knows yet how long one takes.
-            _ if done == 0 => threads,
-            _ => (u64::from(most - work) * u64::from(done) / u64::from(work.max(1))).clamp(1, AHEAD as u64) as usize,
+            _ if done == 0 => ((most / USUAL) as usize / left[0].members.len()).min(threads),
+            _ => ((most - work) as usize * (all.len() - left.len())).div_ceil(work.max(1) as usize),
         };
-        let (now, later) = left.split_at(ahead.min(left.len()));
+        let (now, later) = left.split_at(ahead.clamp(1, AHEAD).min(left.len()));
         left = later;
-        let run = |search: &Search| search.run(members, ground, most);
+        let run = |search: &Search| search.run(members, ground, (most - work).min(part));
         let found = if threads > 1 { jobs::map(now, run) } else { now.iter().map(run).collect() };
         for (search, found) in now.iter().zip(found) {
             if work >= most && done > 0 {
                 return;
             }
             for (i, found) in search.members.iter().zip(found) {
+                // A way that was found along with the one before is taken in any case.
+                if work >= most && done > 0 && found.work != [0, 0] {
+                    continue;
+                }
                 work = work.saturating_add(found.work[0]);
-                if found.further && work >= most && done > 0 {
+                if found.later || found.further && work >= most && done > 0 {
                     continue; // It stays in the queue.
                 }
                 work = work.saturating_add(found.work[1]);

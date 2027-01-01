@@ -1,6 +1,6 @@
 //! What grids and meshes have in common for walkers.
 use crate::{Grid, Link};
-use agentengine_core::{Fault, Vec2, Vec3};
+use agentengine_core::{Fault, Vec2, Vec2i, Vec3, jobs};
 use agentengine_reflect::Reflect;
 use std::collections::BTreeMap;
 use std::fmt;
@@ -122,30 +122,18 @@ pub trait Ground: Sync {
     fn nearest(&self, point: Vec3) -> Option<Vec3>;
     /// The way between two points. Adds the number of places that the search looked at to `work`.
     fn find_path(&self, from: Vec3, to: Vec3, radius: f32, costs: &Costs, work: &mut u32) -> Result<Path, NoPath>;
-    /// Whether [`find_paths`](Self::find_paths) finds the ways of so many walkers to one goal in one search. If not, each
-    /// of them is a search of its own, and several can run at the same time.
-    fn shares(&self, _walkers: usize) -> bool {
-        false
+    /// How many of so many walkers to one goal [`find_paths`](Self::find_paths) should get at once, because it finds
+    /// their ways with less work than one by one. Walkers that are near each other come together. Each such part is a
+    /// search of its own, and several can run at the same time.
+    fn shares(&self, _walkers: usize) -> usize {
+        1
     }
-    /// Ways to one goal from many places, each with the radius of a walker. The same as many calls of
-    /// [`find_path`](Self::find_path), or faster. Stops when `work` gets to `most`, so there can be fewer ways than
-    /// places, but at least one. Walkers use it for a group that [`shares`](Self::shares) a search.
-    fn find_paths(
-        &self,
-        from: &[(Vec3, f32)],
-        to: Vec3,
-        costs: &Costs,
-        work: &mut u32,
-        most: u32,
-    ) -> Vec<Result<Path, NoPath>> {
-        let mut paths = Vec::with_capacity(from.len());
-        for (from, radius) in from {
-            paths.push(self.find_path(*from, to, *radius, costs, work));
-            if *work >= most {
-                break;
-            }
-        }
-        paths
+    /// Ways to one goal from many places, each with the radius of a walker. They are as good as those of
+    /// [`find_path`](Self::find_path). Beside each stands how many places the search has looked at since the one before.
+    /// There can be fewer ways than places, but at least one: it stops when it has looked at `most`, and may stop after a
+    /// long search without a way. Ways that only come together cost 0 but for the first.
+    fn find_paths(&self, from: &[(Vec3, f32)], to: Vec3, costs: &Costs, most: u32) -> Vec<(Result<Path, NoPath>, u32)> {
+        one_by_one(from, most, |from, radius, work| self.find_path(from, to, radius, costs, work))
     }
     /// The way to the place nearest to `to` that one can get to, for when [`find_path`](Self::find_path) finds none.
     /// `None` if there is nothing to walk on near the start.
@@ -165,6 +153,32 @@ pub trait Ground: Sync {
     /// Walls beside a point: the direction away from each, of length 1 and flat, and how much room is left. Corners
     /// that one can go around do not count.
     fn walls(&self, point: Vec3, radius: f32, within: f32, visit: &mut dyn FnMut(Vec2, f32));
+}
+
+/// A search that finds no way after so many places has looked everywhere.
+const IN_VAIN: u32 = 32;
+
+/// Find a way from each place until `most` is reached, or until one has searched in vain. Then the others most likely do
+/// too, and the walker may want to look for the nearest place first.
+pub(crate) fn one_by_one(
+    from: &[(Vec3, f32)],
+    most: u32,
+    mut find: impl FnMut(Vec3, f32, &mut u32) -> Result<Path, NoPath>,
+) -> Vec<(Result<Path, NoPath>, u32)> {
+    let (mut paths, mut all) = (Vec::with_capacity(from.len()), 0u32);
+    for (from, radius) in from {
+        let mut work = 0;
+        let path = find(*from, *radius, &mut work);
+        // Never nothing, which would say that it came with the one before.
+        work = work.max(1);
+        let in_vain = path.is_err() && work >= IN_VAIN;
+        paths.push((path, work));
+        all = all.saturating_add(work);
+        if all >= most || in_vain {
+            break;
+        }
+    }
+    paths
 }
 
 /// How far from a wrong point the right one is looked for, in cells or in radii of the widest walker if that is more.
@@ -190,7 +204,7 @@ impl Grid {
         ground(self.origin() + point * f64::from(self.cell_size()), height)
     }
     /// Cells to a path, with the exact ends in place of the middle of the first and the last cell.
-    fn stops(&self, cells: &[agentengine_core::Vec2i], from: Vec3, to: Vec3, radius: f32) -> Path {
+    fn stops(&self, cells: &[Vec2i], from: Vec3, to: Vec3, radius: f32) -> Path {
         let width = self.width(radius);
         let mut points: Vec<Vec2> = cells.iter().map(|c| Vec2::new(c.x as f32 + 0.5, c.y as f32 + 0.5)).collect();
         // An end that is not in its cell was blocked, and the nearest cell is all there is.
@@ -241,29 +255,13 @@ impl Ground for Grid {
         let goal = self.nearest_free(self.in_cells(to), self.search()).ok_or(NoPath::NoGoal)?;
         Ok(self.stops(&self.counted_path(start, goal, work)?, from, to, radius))
     }
-    fn shares(&self, walkers: usize) -> bool {
-        walkers >= 8
+    fn shares(&self, walkers: usize) -> usize {
+        if walkers < 8 { 1 } else { walkers.min(250) }
     }
-    fn find_paths(
-        &self,
-        from: &[(Vec3, f32)],
-        to: Vec3,
-        costs: &Costs,
-        work: &mut u32,
-        most: u32,
-    ) -> Vec<Result<Path, NoPath>> {
+    fn find_paths(&self, from: &[(Vec3, f32)], to: Vec3, costs: &Costs, most: u32) -> Vec<(Result<Path, NoPath>, u32)> {
+        let alone = || one_by_one(from, most, |from, radius, work| self.find_path(from, to, radius, costs, work));
         let goal = self.nearest_free(self.in_cells(to), self.search());
-        let (Some(goal), true) = (goal, self.shares(from.len())) else {
-            let mut paths = Vec::with_capacity(from.len());
-            for (from, radius) in from {
-                paths.push(self.find_path(*from, to, *radius, costs, work));
-                if *work >= most {
-                    break;
-                }
-            }
-            return paths;
-        };
-        // One search from the goal finds all of them.
+        let (Some(goal), true) = (goal, self.shares(from.len()) > 1) else { return alone() };
         let starts: Vec<_> = from
             .iter()
             .map(|(from, _)| {
@@ -272,11 +270,25 @@ impl Ground for Grid {
             })
             .collect();
         let known: Vec<_> = starts.iter().filter_map(|start| start.ok()).collect();
-        let flow = self.flow_for(goal, &known, work);
-        let path = |(start, (from, radius)): (Result<_, NoPath>, &(Vec3, f32))| {
-            start.map(|start| self.stops(&flow.path(start), *from, to, *radius))
+        // One search from the goal finds all of them, but for a few who are far apart it would look at half the map.
+        let (low, high) = known.iter().fold((goal, goal), |(low, high), cell| (low.min(*cell), high.max(*cell)));
+        let size = high - low + Vec2i::ONE;
+        if size.x as usize * size.y as usize > known.len() * 2000 && !known.is_empty() {
+            return alone();
+        }
+        let mut cells = 0;
+        let flow = self.flow_for(goal, &known, &mut cells);
+        let path = |(start, (from, radius)): &(Result<_, NoPath>, &(Vec3, f32))| {
+            let way = start.map(|start| flow.path(start));
+            (way.as_ref().map_or(0, |way| way.len() as u32), way.map(|way| self.stops(&way, *from, to, *radius)))
         };
-        starts.into_iter().zip(from).map(path).collect()
+        // Most of the time goes into following the ways and pulling them tight.
+        let starts: Vec<_> = starts.into_iter().zip(from).collect();
+        let found = if jobs::threads() > 1 { jobs::map(&starts, path) } else { starts.iter().map(path).collect() };
+        // The first one pays for all. A way needs half the time of as many cells, and threads can share them.
+        cells += found.iter().map(|(way, _)| way).sum::<u32>() / 2;
+        let work = |i: usize| if i == 0 { cells } else { 0 };
+        found.into_iter().enumerate().map(|(i, (_, path))| (path, work(i))).collect()
     }
     fn find_nearest(&self, from: Vec3, to: Vec3, radius: f32, _: &Costs, work: &mut u32) -> Option<Path> {
         let start = self.nearest_free(self.in_cells(from), self.search())?;

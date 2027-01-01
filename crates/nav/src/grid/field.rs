@@ -1,79 +1,101 @@
 //! Distances to all cells at once.
+#[cfg(test)]
+use super::Neighbours;
 use super::search::{STEPS, STRAIGHT};
 use super::{Grid, Layout, MAX_COST, middle};
 use agentengine_core::{Vec2, Vec2i};
 
-/// A step costs at most this.
-const LONGEST: usize = 99 * MAX_COST as usize;
-const NO_STEP: u8 = u8::MAX;
+/// Set beside the step of a cell that somebody waits for.
+const WANTED: u8 = 0x80;
 
-/// The number of moves for each cell, and the step that led there.
+/// The number of moves for each cell, and the step that led there. Both begin with zeros, which a system hands out
+/// without touching them, so the far cells of a large map cost nothing.
 #[derive(Clone, Debug, PartialEq)]
 struct Field {
     layout: Layout,
-    /// Infinite where nobody gets.
-    moves: Vec<f32>,
-    /// An index into `STEPS`: how the search came here.
+    /// What it costs and one more. 0 where nobody gets.
+    costs: Vec<u64>,
+    /// How the search came here: a place in `STEPS` and one more.
     step: Vec<u8>,
 }
 
 impl Grid {
     /// Dijkstra. With `backwards` the walkers come from everywhere to `from`, which matters because a step
-    /// costs what the cell that it enters costs. It ends when all `wanted` cells are known.
+    /// costs what the cell that it enters costs. With `wanted` cells it looks towards them first and ends when all of
+    /// them are known. Then only the ways from them are right.
     fn spread(&self, from: &[Vec2i], limit: f32, backwards: bool, wanted: Option<&[Vec2i]>, work: &mut u32) -> Field {
         let count = self.cells.len();
-        let mut field = Field { layout: self.layout, moves: vec![f32::INFINITY; count], step: vec![NO_STEP; count] };
+        let mut field = Field { layout: self.layout, costs: vec![0; count], step: vec![0; count] };
         // The root of 2 as somebody writes it has to be enough for a diagonal step.
         let limit = (f64::from(limit) * f64::from(STRAIGHT) + 0.01) as u64;
-        let mut cost = vec![u64::MAX; count];
-        let mut left = wanted.map_or(usize::MAX, |cells| {
-            let mut places: Vec<_> = cells.iter().filter(|c| self.is_free(**c)).map(|c| self.index(*c)).collect();
-            places.sort_unstable();
-            places.dedup();
-            // Marked until they are reached.
-            places.iter().for_each(|place| field.moves[*place] = -1.);
-            places.len()
-        });
-        // All open ways differ by less than the longest step, so one list for each cost is enough.
-        let mut lists = vec![Vec::new(); LONGEST + 1];
-        for cell in from.iter().filter(|cell| self.is_free(**cell)) {
-            cost[self.index(*cell)] = 0;
-            lists[0].push(self.index(*cell) as u32);
+        let mut left = 0;
+        let (mut low, mut high) = (Vec2i::splat(i32::MAX), Vec2i::splat(i32::MIN));
+        for cell in wanted.into_iter().flatten().filter(|cell| self.is_free(**cell)) {
+            let step = &mut field.step[self.index(*cell)];
+            left += usize::from(*step == 0);
+            *step = WANTED;
+            (low, high) = (low.min(*cell), high.max(*cell));
         }
-        let mut open = lists[0].len();
-        let mut now = 0u64;
-        while open > 0 && left > 0 && now <= limit {
-            let mut list = std::mem::take(&mut lists[now as usize % (LONGEST + 1)]);
+        let nobody = low.x > high.x;
+        // What is left at least to the nearest of them.
+        let ahead = |cell: Vec2i| if nobody { 0 } else { self.left(cell, cell.clamp(low, high)) };
+        // All open ways differ by less than the longest step there and back, so one list for each cost is enough.
+        let dearest = if self.is_plain() { 1 } else { usize::from(MAX_COST) };
+        let mut lists = vec![Vec::new(); self.step_cost(STEPS.len() - 1) as usize * dearest * 2 + 1];
+        let ring = lists.len();
+        let (mut now, mut open) = (u64::MAX, 0);
+        for cell in from.iter().filter(|cell| self.is_free(**cell)) {
+            field.costs[self.index(*cell)] = 1;
+            now = now.min(ahead(*cell));
+            lists[ahead(*cell) as usize % ring].push(self.index(*cell) as u32);
+            open += 1;
+        }
+        let width = self.layout.size.x as isize;
+        let steps: Vec<(isize, u64)> = STEPS[..self.step_count()]
+            .iter()
+            .enumerate()
+            .map(|(number, step)| (step.y as isize * width + step.x as isize, u64::from(self.step_cost(number))))
+            .collect();
+        while open > 0 && (wanted.is_none() || left > 0) && now <= limit {
+            let mut list = std::mem::take(&mut lists[now as usize % ring]);
             open -= list.len();
             for index in list.drain(..) {
-                let place = index as usize;
+                let (place, cell) = (index as usize, self.at(index));
+                let cost = field.costs[place] - 1;
                 // It can be in two lists if a shorter way was found later.
-                if cost[place] != now || field.moves[place].is_finite() && field.moves[place] >= 0. {
+                if cost + ahead(cell) != now {
                     continue;
                 }
-                left -= usize::from(field.moves[place] < 0.);
-                field.moves[place] = now as f32 / STRAIGHT as f32;
+                if field.step[place] & WANTED != 0 {
+                    field.step[place] &= !WANTED;
+                    left -= 1;
+                }
                 *work += 1;
-                let cell = self.at(index);
-                for (number, step) in STEPS.iter().enumerate().take(self.step_count()) {
-                    if !self.can_step(cell, *step) {
+                let free = self.rows.free_around(cell.x, cell.y);
+                for (number, (way, long)) in steps.iter().enumerate() {
+                    if free >> number & 1 == 0 {
                         continue;
                     }
-                    let next = self.index(cell + *step);
-                    let entered = if backwards { place } else { next };
-                    let reached = now + u64::from(self.step_cost(number)) * u64::from(self.cells[entered]);
-                    if reached < cost[next] && reached <= limit {
-                        cost[next] = reached;
-                        field.step[next] = number as u8;
-                        lists[reached as usize % (LONGEST + 1)].push(next as u32);
-                        open += 1;
+                    let next = (place as isize + way) as usize;
+                    let reached = cost + long * u64::from(self.cells[if backwards { place } else { next }]);
+                    let old = field.costs[next];
+                    if old == 0 || reached + 1 < old {
+                        let total = reached + ahead(cell + STEPS[number]);
+                        if total <= limit {
+                            field.costs[next] = reached + 1;
+                            field.step[next] = field.step[next] & WANTED | (number as u8 + 1);
+                            lists[total as usize % ring].push(next as u32);
+                            open += 1;
+                        }
                     }
                 }
             }
-            lists[now as usize % (LONGEST + 1)] = list;
-            now += 1;
+            // Towards the wanted cells a step can cost nothing more, so there can be new ones with the same total.
+            if lists[now as usize % ring].is_empty() {
+                lists[now as usize % ring] = list;
+                now += 1;
+            }
         }
-        field.moves.iter_mut().filter(|moves| **moves < 0.).for_each(|moves| *moves = f32::INFINITY);
         field
     }
 
@@ -100,7 +122,7 @@ impl Grid {
     pub fn flow(&self, goals: &[Vec2i]) -> FlowField {
         FlowField(self.spread(goals, f32::INFINITY, true, None, &mut 0))
     }
-    /// A flow that is only known for some cells.
+    /// A flow that is only known on the ways from some cells.
     pub(crate) fn flow_for(&self, goal: Vec2i, walkers: &[Vec2i], work: &mut u32) -> FlowField {
         FlowField(self.spread(&[goal], f32::INFINITY, true, Some(walkers), work))
     }
@@ -108,14 +130,13 @@ impl Grid {
 
 impl Field {
     fn moves(&self, cell: Vec2i) -> Option<f32> {
-        let moves = self.layout.contains(cell).then(|| self.moves[self.layout.index(cell)]);
-        moves.filter(|moves| moves.is_finite())
+        let cost = if self.layout.contains(cell) { self.costs[self.layout.index(cell)] } else { 0 };
+        (cost > 0).then(|| (cost - 1) as f32 / STRAIGHT as f32)
     }
     /// The cell from which the search came here.
     fn before(&self, cell: Vec2i) -> Option<Vec2i> {
-        self.moves(cell)?;
-        let step = self.step[self.layout.index(cell)];
-        (step != NO_STEP).then(|| cell - STEPS[step as usize])
+        let step = if self.layout.contains(cell) { self.step[self.layout.index(cell)] & !WANTED } else { 0 };
+        (step > 0).then(|| cell - STEPS[usize::from(step) - 1])
     }
     fn chain(&self, cell: Vec2i) -> Vec<Vec2i> {
         let first = self.moves(cell).map(|_| cell);
@@ -167,5 +188,37 @@ impl FlowField {
     /// All cells from here to the goal. Empty where no way leads to it.
     pub fn path(&self, from: Vec2i) -> Vec<Vec2i> {
         self.0.chain(from)
+    }
+}
+
+#[test]
+fn a_flow_for_some_is_right_for_them_and_looks_at_less() {
+    let mut random = agentengine_world::Random::new(8);
+    for round in 0..300 {
+        let (width, height) = (random.whole(3, 90) as i32, random.whole(3, 90) as i32);
+        let kind = [Neighbours::Four, Neighbours::Eight, Neighbours::EightEqual][round % 3];
+        let mut grid = Grid::new(width, height).with_neighbours(kind);
+        for cell in grid.cells().collect::<Vec<_>>() {
+            let cost = if round % 2 == 0 { 1 } else { random.whole(1, 9) as u8 };
+            grid.set_cost(cell, if random.chance(0.25) { 0 } else { cost });
+        }
+        let mut cell =
+            || Vec2i::new(random.whole(0, width as i64 - 1) as i32, random.whole(0, height as i64 - 1) as i32);
+        let (goal, near) = (cell(), cell());
+        let starts: Vec<_> = (0..12).map(|i| (near + Vec2i::new(i % 4, i / 4)).min(grid.size() - Vec2i::ONE)).collect();
+        let (all, mut work) = (grid.flow(&[goal]), 0);
+        let some = grid.flow_for(goal, &starts, &mut work);
+        assert!(work as usize <= grid.cells.len());
+        for start in starts.iter().filter(|start| all.moves(**start).is_some()) {
+            assert_eq!(some.moves(*start), all.moves(*start), "round {round}, {start:?} to {goal:?}");
+            let (path, mut moves) = (some.path(*start), 0);
+            for step in path.windows(2) {
+                let way = STEPS.iter().position(|way| *way == step[1] - step[0]).unwrap();
+                assert!(grid.can_step(step[0], STEPS[way]));
+                moves += grid.step_cost(way) * u32::from(grid.cells[grid.index(step[1])]);
+            }
+            assert_eq!((path[path.len() - 1], Some(moves as f32 / STRAIGHT as f32)), (goal, some.moves(*start)));
+        }
+        assert!(grid.flow_for(goal, &[], &mut 0).path(near).len() <= 1);
     }
 }

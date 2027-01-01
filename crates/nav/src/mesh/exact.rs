@@ -12,6 +12,7 @@ use agentengine_core::Vec3;
 use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
 
 const NONE: u32 = u32::MAX;
 /// How far a point may be beside a line and still count as on it, in metres.
@@ -44,11 +45,60 @@ struct Search {
     nodes: Vec<Node>,
     open: BinaryHeap<Reverse<(Total, u32)>>,
     /// The cheapest way to each corner so far, and its height. Only for looking up, never in its order.
-    corners: HashMap<[i32; 3], (f64, f32)>,
+    corners: Corners<(f64, f32)>,
 }
 
 thread_local! {
     static SEARCH: RefCell<Search> = RefCell::default();
+}
+
+/// A corner for looking it up.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key(i32, i32, i32);
+type Corners<T> = HashMap<Key, T, BuildHasherDefault<Mix>>;
+
+/// Corners are looked up all the time, and nobody can choose them to do harm.
+#[derive(Default)]
+struct Mix(u64);
+impl Hasher for Mix {
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|byte| self.write_i32(i32::from(*byte)));
+    }
+    fn write_i32(&mut self, value: i32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(value as u32)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ self.0 >> 32
+    }
+}
+
+/// What earlier searches have learned about the way from each corner to one goal, for the next search to the same goal
+/// with the same costs. No way gets longer by it: who comes past a corner needs at least what the whole way of an
+/// earlier walker cost, without what it cost that one to get to the corner.
+#[derive(Default)]
+pub(super) struct Known {
+    corners: Corners<Rest>,
+    ways: Vec<Vec<Stop>>,
+}
+
+/// The way from a corner to the goal.
+#[derive(Clone, Copy, Default)]
+struct Rest {
+    /// It costs at least this.
+    least: f64,
+    /// One of the ways, and how many of its stops come after this corner. Then it costs just that.
+    way: Option<(u32, u32)>,
+}
+
+impl Known {
+    fn rest(&self, corner: Vec3) -> Rest {
+        self.corners.get(&key(corner)).copied().unwrap_or_default()
+    }
+}
+
+fn key(corner: Vec3) -> Key {
+    let [x, z, y] = [corner.x * 256., corner.z * 256., corner.y * 4.].map(|v| v.round() as i32);
+    Key(x, z, y)
 }
 
 /// What a corner sees of something through a door.
@@ -117,8 +167,7 @@ impl Search {
     /// A corner as it was first seen. Each region has its own idea of how high a corner is, and that must not make one
     /// way to it look shorter than another.
     fn known(&mut self, corner: Vec3) -> (&mut f64, Vec3) {
-        let key = [corner.x * 256., corner.z * 256., corner.y * 4.].map(|v| v.round() as i32);
-        let (best, y) = self.corners.entry(key).or_insert((f64::INFINITY, corner.y));
+        let (best, y) = self.corners.entry(key(corner)).or_insert((f64::INFINITY, corner.y));
         (best, Vec3 { y: *y, ..corner })
     }
     /// Whether this is the cheapest way to a corner so far. Remembers it.
@@ -136,7 +185,8 @@ impl Search {
 
 impl NavMesh {
     /// The shortest way. If there is none, or if it takes too much work, the other search has the last word. It gives up
-    /// at a way that costs more than the first `limit`, and after so many steps as the second.
+    /// at a way that costs more than the first `limit`, and after so many steps as the second. What it learns is for the
+    /// next search to the same goal.
     pub(super) fn exact(
         &self,
         start: Place,
@@ -145,6 +195,7 @@ impl NavMesh {
         link_costs: &[f32],
         least: f64,
         limit: (f64, u32),
+        known: Option<&mut Known>,
         work: &mut u32,
     ) -> Option<Path> {
         let metre = costs[1..].iter().copied().find(|cost| cost.is_finite()).map_or(1., f64::from);
@@ -187,8 +238,11 @@ impl NavMesh {
                 }
                 let node = search.nodes[index as usize];
                 *work += 1;
-                if node.done {
-                    return Some(self.corners(&search.nodes, index, goal));
+                // A start is no corner. Another one a hair beside it can be behind a wall.
+                let rest = known.as_ref().filter(|_| node.cost > 0.);
+                let rest = rest.map_or(Rest::default(), |known| known.rest(node.corner));
+                if node.done || rest.way.is_some() {
+                    return Some(self.corners(search, index, goal, total, known, rest.way));
                 }
                 if search.nodes.len() > most {
                     return None;
@@ -240,7 +294,8 @@ impl NavMesh {
                     }
                     let Some((before, cost)) = reach(search, joint.start) else { continue };
                     if search.is_best(joint.end, cost + own, slack) {
-                        let total = cost + own + joint.end.distance_to(goal.at) * least;
+                        let rest = known.as_ref().map_or(0., |known| known.rest(joint.end).least);
+                        let total = cost + own + rest.max(joint.end.distance_to(goal.at) * least);
                         for poly in around(joint.end, joint.to) {
                             search.push(from(joint.end, poly, cost + own, before, i as u32), total);
                         }
@@ -270,8 +325,11 @@ impl NavMesh {
                         let best = crossing(seen.corner, goal.at, left, right);
                         // Seen from above, because the ground can be lower than a straight line between two ends.
                         let rest = flat(seen.corner, best) * least.max(metre) + flat(best, goal.at) * least;
+                        let rest = rest.max(seen.corner.distance_to(goal.at) * least);
+                        let least = known.as_ref().filter(|_| seen.cost > 0.);
+                        let least = least.map_or(0., |known| known.rest(seen.corner).least);
                         let node = Node { poly: next, behind: node.poly, left, right, turns, ..seen };
-                        search.push(node, seen.cost + rest.max(seen.corner.distance_to(goal.at) * least));
+                        search.push(node, seen.cost + rest.max(least));
                     };
                     // A door in line with the view, or seen from behind, is not seen through. One has to turn first, at
                     // an end of the view or of the door. Without this the search could go back and forth forever.
@@ -324,16 +382,33 @@ impl NavMesh {
         true
     }
 
-    /// The corners on the way to a node, from the start.
-    fn corners(&self, nodes: &[Node], last: u32, goal: Place) -> Path {
-        let mut stops = vec![Stop { at: goal.at, link: None }];
+    /// The corners on the way to a node, from the start. From the last one on it can be a part of an earlier way.
+    fn corners(
+        &self,
+        search: &Search,
+        last: u32,
+        goal: Place,
+        total: f64,
+        known: Option<&mut Known>,
+        rest: Option<(u32, u32)>,
+    ) -> Path {
+        let mut stops = match (&known, rest) {
+            (Some(known), Some((way, count))) => {
+                let way = &known.ways[way as usize];
+                way[way.len() - 1 - count as usize..].iter().rev().cloned().collect()
+            }
+            _ => vec![Stop { at: goal.at, link: None }],
+        };
+        // Where each corner stands, counted from the goal.
+        let mut turns = Vec::new();
         let mut index = last;
         while index != NONE {
-            let node = nodes[index as usize];
+            let node = search.nodes[index as usize];
             let (tile, local) = self.split(node.corner_poly);
             if !same(node.corner, stops[stops.len() - 1].at) || node.before == NONE && stops.len() == 1 {
                 stops.push(Stop { at: self.on_ground(tile, local, node.corner), link: None });
             }
+            turns.push((node.corner, node.cost, stops.len() as u32 - 1));
             if node.joint != NONE {
                 let Joint { start, link, .. } = self.index.joints[node.joint as usize];
                 stops.push(Stop { at: start, link: self.links.keys().nth(link as usize).cloned() });
@@ -341,6 +416,19 @@ impl NavMesh {
             index = node.before;
         }
         stops.reverse();
+        if let Some(known) = known {
+            for (corner, (cost, _)) in search.corners.iter().filter(|(_, (cost, _))| cost.is_finite() && *cost > 0.) {
+                let rest = known.corners.entry(*corner).or_default();
+                rest.least = rest.least.max(total - cost);
+            }
+            for (corner, cost, count) in turns.into_iter().filter(|(_, cost, _)| *cost > 0.) {
+                let rest = known.corners.entry(key(corner)).or_default();
+                if rest.way.is_none() {
+                    *rest = Rest { least: total - cost, way: Some((known.ways.len() as u32, count)) };
+                }
+            }
+            known.ways.push(stops.clone());
+        }
         Path { stops }
     }
 }
