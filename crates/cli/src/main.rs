@@ -435,7 +435,9 @@ fn one(context: &mut Context, name: &str, words: Vec<Word>) -> Result<()> {
             let done = play::run(&mut game, context, &[Step { line: 1, text, action, most: None }]);
             // A game knows its own types and those that most games call, the source has all of them.
             match (done, asked) {
-                (Err(problem), Some(name)) if problem.cause.contains("there is no type") => {
+                (Err(problem), Some(name))
+                    if ["there is no type", "has no part"].iter().any(|what| problem.cause.contains(what)) =>
+                {
                     told::beside(context, &name)
                 }
                 (done, _) => done,

@@ -4,7 +4,7 @@
 pub fn closest(name: &str, known: &[&str]) -> String {
     let best = known.iter().map(|k| (distance(name, k), *k)).min();
     match best {
-        Some((far, best)) if far <= 1 + name.len() / 4 => format!("did you mean `{best}`?"),
+        Some((far, best)) if far <= 1 + name.len() / 5 => format!("did you mean `{best}`?"),
         _ => format!("use one of: {}", known.join(", ")),
     }
 }

@@ -311,6 +311,7 @@ pub fn describe<G: Game>(base: &Base, about: &str) -> Result<String> {
             return Ok(format!("{PROFILE}\n{}", plain(&shapes.text())));
         }
         "motion" => return Ok(include_str!("describe/motion.md").to_owned()),
+        "math" | "real" => return Ok(include_str!("describe/math.md").to_owned()),
         "probes" => {
             let mut shapes = Shapes::default();
             crate::Probes::describe(&mut shapes);

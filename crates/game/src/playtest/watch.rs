@@ -476,10 +476,21 @@ impl<G: Game> Job<'_, G> {
             "script": format!("{shown}.play"), "replay": format!("{shown}.replay"), "picture": is_shown.then(|| format!("{shown}.png")),
         }))
     }
-    /// The files of a game, without an ending.
+    /// The files of a game, without an ending. All that makes it another game is in it, or two bots that play at the same
+    /// time would write over each other.
     fn file(&self, kind: &Start, seed: u64) -> String {
         let place = kind.scene.as_deref().unwrap_or(G::NAME);
-        format!("{}-{}-{seed}", place.replace(['/', ' '], "-"), SKILLS[kind.skill].name)
+        let plain = |text: &str| -> String {
+            text.chars().take(24).map(|c| if c.is_alphanumeric() || "._".contains(c) { c } else { '-' }).collect()
+        };
+        let mut name = format!("{}-{}-{seed}", place.replace(['/', ' '], "-"), SKILLS[kind.skill].name);
+        if let Some(state) = self.wish.state.as_ref().and_then(|file| file.file_stem()) {
+            name += &format!("-{}", plain(&state.to_string_lossy()));
+        }
+        for (path, value) in &kind.sets {
+            name += &format!("-{}-{}", plain(path.rsplit('/').next().unwrap_or(path)), plain(value));
+        }
+        name
     }
 
     /// The same moves in a new game, tick by tick.

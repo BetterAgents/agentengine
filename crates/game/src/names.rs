@@ -101,10 +101,8 @@ fn named(text: &str) -> Vec<Named<'_>> {
             // What a test names, it may have made itself.
             break;
         }
-        if next == at + 1
-            && let Some(one) = call(text, at)
-        {
-            found.push(one);
+        if next == at + 1 {
+            found.extend(call(text, at));
         }
         at = next;
     }
@@ -146,8 +144,54 @@ fn quoted(rest: &str) -> Option<&str> {
     Some(&rest[..end.0])
 }
 
-/// `.sound("hit",` behind `step` or `start`, whose dot is at `at`.
-fn call(text: &str, at: usize) -> Option<Named<'_>> {
+/// `.sound("hit",` behind `step` or `start`, whose dot is at `at`, or `.sound(if hard { "thud" } else { "tap" },`.
+fn call(text: &str, at: usize) -> Vec<Named<'_>> {
+    let Some((call, inside, is_dropped)) = head(text, at) else { return Vec::new() };
+    let begin = text.len() - inside.len();
+    let mut found = Vec::new();
+    for from in first_argument(text, begin) {
+        let Some(name) = quoted(&text[from + 1..]) else { continue };
+        let line = text[..from].matches('\n').count() as u32 + 1;
+        if !name.contains(['\\', '{']) {
+            found.push(Named { call, name, line, is_dropped });
+        }
+    }
+    found
+}
+
+/// Where the texts begin that the first argument at `begin` can be: itself, or those of an `if` or `match`. One with more
+/// behind it, such as `"hit".to_owned()`, is not a name by itself.
+fn first_argument(text: &str, begin: usize) -> Vec<usize> {
+    let start = begin + (text[begin..].len() - text[begin..].trim_start().len());
+    let chooses = ["if ", "match "].iter().any(|word| text[start..].starts_with(word));
+    let (mut at, mut depth, mut found) = (start, 0, Vec::new());
+    while let Some(next) = skip(text, at) {
+        let (before, behind) = (text[begin..at].trim_end(), text[next..].trim_start());
+        match text[at..].chars().next() {
+            Some('"') => {
+                let is_whole = if chooses {
+                    (before.ends_with('{') || before.ends_with("=>")) && behind.starts_with(['}', ','])
+                } else {
+                    at == start && behind.starts_with([',', ')'])
+                };
+                found.extend(is_whole.then_some(at));
+            }
+            Some('(' | '[' | '{') => depth += 1,
+            Some(')' | ']' | '}') if depth == 0 => break,
+            Some(')' | ']' | '}') => depth -= 1,
+            Some(',') if depth == 0 => break,
+            _ => {}
+        }
+        if !chooses && at == start && !text[at..].starts_with('"') {
+            break;
+        }
+        at = next;
+    }
+    found
+}
+
+/// Which of the [`CALLS`] it is, what stands behind its `(` and the world, and whether nobody keeps what comes back.
+fn head(text: &str, at: usize) -> Option<(&'static str, &str, bool)> {
     let rest = text[at..].strip_prefix('.')?;
     let owner = text[..at].trim_end();
     let word = owner.rfind(|c: char| !c.is_alphanumeric() && c != '_').map_or(owner, |i| &owner[i + 1..]);
@@ -169,12 +213,7 @@ fn call(text: &str, at: usize) -> Option<Named<'_>> {
     } else {
         inside
     };
-    let start = inside.trim_start().strip_prefix('"')?;
-    let name = quoted(start)?;
-    // `"hit".to_owned()` and the like are more than a name.
-    let is_whole = start[name.len() + 1..].trim_start().starts_with([',', ')']);
-    let line = text[..text.len() - start.len()].matches('\n').count() as u32 + 1;
-    (is_whole && !name.contains(['\\', '{'])).then_some(Named { call, name, line, is_dropped })
+    Some((call, inside, is_dropped))
 }
 
 #[cfg(test)]
@@ -210,6 +249,10 @@ fn step(step: &mut Step<()>) {
     step.sound(&format!("hit-{i}"), ());
     step.sound(if hard { "thud" } else { "tap" }, ());
     step.sound("a".repeat(2).as_str(), ());
+    step.sound(
+        match kind { Kind::Fire => "fire", Kind::Ice if old("x") => "ice", _ => name("odd") },
+        vec3(1., 2., 3.),
+    ); step.sound(if self.is("red", 2) { "a\"b" } else if big { "roar" } else { &"growl".repeat(2) }, "no");
     let c = '"'; self.sound("mine", ()); band.music("own");
     let told = "step.sound(\"text\", ())"; let raw = r#"step.sound("raw", ())"#;
     let _ = start.spawn(&mut world, "crate", "box", ());
@@ -223,9 +266,14 @@ mod tests { fn a() { step.sound("test", ()); } }
         let wanted = [
             ("sound", "hit", 4),
             ("effect", "sparks", 8),
-            ("spawn", "crate", 16),
-            ("music", "theme.ogg", 18),
-            ("stinger", "won", 18),
+            ("sound", "thud", 12),
+            ("sound", "tap", 12),
+            ("sound", "fire", 15),
+            ("sound", "ice", 15),
+            ("sound", "roar", 17),
+            ("spawn", "crate", 20),
+            ("music", "theme.ogg", 22),
+            ("stinger", "won", 22),
         ];
         assert_eq!(all, wanted);
     }

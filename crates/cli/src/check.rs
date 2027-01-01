@@ -133,6 +133,9 @@ fn read_by_the_game(context: &mut Context, start: &Start) -> Result<(Vec<Problem
         !placed.contains(fault) && (is_there || !names(fault).any(|name| named.contains(&name)))
     });
     faults.splice(0..0, placed);
+    // Whoever reads a file again tells its warnings too. They are all among those of the check, which has looked into the
+    // code as well.
+    faults.retain(|fault| !fault.cause.starts_with("warning: "));
     Ok((faults, play::listed(&checked.value["warnings"])))
 }
 

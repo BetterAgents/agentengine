@@ -108,6 +108,21 @@ fn two_games_need_a_name() {
     says(&game.good(&["quit", "--all"]), &["no game runs"]);
 }
 
+#[test]
+fn a_run_spares_what_was_put_aside() {
+    let game = Project::unchanged();
+    game.good(&["run", "--beside", "step 7"]);
+    let aside = game.games();
+    game.good(&["run", "step 5"]);
+    let said = game.good(&["run"]);
+    // It replaces its own last game, and not the one beside it.
+    says(&said, &["it replaces process ", "what was started with --beside goes on", "--game "]);
+    let now = game.games();
+    assert!(now.len() == 2 && now.contains(&aside[0]), "{now:?}");
+    says(&game.good(&["--game", &aside[0].to_string(), "hash"]), &["tick 7"]);
+    says(&game.good(&["quit", "--all"]), &["ended"]);
+}
+
 /// Such as `cp -R` to try something out: `.x` comes along, and with it the way to the game.
 #[test]
 fn a_copy_of_the_folder_has_no_part_in_the_game() {

@@ -363,7 +363,7 @@ fn the_best_game_becomes_a_test() {
         let told = sample(folder.path(), "good", 3, Some(keep.clone()));
         let text = told["text"].to_string();
         assert!(text.contains("won in 0:0") && text.contains(&format!("kept in tests/{file}")), "{text}");
-        let best = std::fs::read_to_string(folder.path().join(".x/playtest/best.play")).unwrap();
+        let best = std::fs::read_to_string(folder.path().join(".x/playtest/good/best.play")).unwrap();
         assert!(best.starts_with("# The best game: won in") && best.contains("step "), "{best}");
         let bytes = std::fs::read(keep).unwrap();
         if file == "win.replay" {

@@ -550,10 +550,10 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
         "click" => {
             let button = args.text("--button")?.unwrap_or_else(|| "left".into());
             let mut side = || {
-                args.need("two numbers, the pixels from the left and the top")?
-                    .text
-                    .parse::<f64>()
-                    .map_err(|_| Problem::usage("`click` needs two numbers"))
+                args.need("two numbers, the pixels from the left and the top")?.text.parse::<f64>().map_err(|_| {
+                    let fix = "`act PATH click` clicks a part of the surface, and `ui` lists them";
+                    Problem::usage("`click` needs two numbers").fix(fix)
+                })
             };
             Action::Click { x: side()?, y: side()?, button }
         }
@@ -629,6 +629,10 @@ pub fn action(name: &str, words: Vec<Word>, line: usize) -> Result<Action> {
             Action::Call { verb, args: given }
         }
         _ => {
+            if typed == "start" {
+                let cause = "`start` is no step: it stands in the first line of a file .play, before all steps";
+                return Err(Problem::usage(cause).fix("here the game runs already, and `scene NAME` begins a scene"));
+            }
             let near = closest(name, NAMES);
             let fix = match names::otherwise(name) {
                 _ if crate::COMMANDS.contains(&name) => {
@@ -779,14 +783,43 @@ fn condition(args: &mut Args) -> Result<Condition> {
         args.put(word.text);
         return is_true(path);
     }
+    if JOINS.contains(&word.text.as_str()) && !word.quoted {
+        return Err(joins(args, &word.text));
+    }
     let compare = Compare::read(&word.text).ok_or_else(|| {
         args.wrong(format!("`{}` is no comparison", word.text))
             .fix(format!("use == != < <= > >= or {}", Compare::WORDS))
     })?;
-    let value = if compare.is_alone() { String::new() } else { args.need("a value to compare with")?.text };
+    let word = if compare.is_alone() { "".into() } else { args.need("a value to compare with")? };
+    if let Some(join) = args.next_of(JOINS) {
+        return Err(joins(args, join));
+    }
+    let value = word.text;
     // The game compares with strict JSON.
-    let strict = if value.starts_with(['{', '[']) { words::json(&value.as_str().into())?.to_string() } else { value };
+    let strict = if value.starts_with(['{', '[']) {
+        words::json(&value.as_str().into())?.to_string()
+    } else if word.quoted && value.contains('/') {
+        // It is meant as a text, and not as a path.
+        Value::from(value).to_string()
+    } else {
+        value
+    };
     Ok((path, compare, strict))
+}
+
+/// What other languages have between two conditions.
+const JOINS: &[&str] = &["and", "or", "&&", "||"];
+
+fn joins(args: &Args, word: &str) -> Problem {
+    let both = matches!(word, "and" | "&&");
+    let fix = match (args.command(), both) {
+        ("expect", true) => "one `expect` for each of them, such as `expect A; expect B`",
+        ("until", true) => "`until A; expect B`, or a field of the game that says both",
+        ("until", false) => "`until A --unless B` ends with either, and a field of the game can say both",
+        (_, true) => "one in the other: `if A { if B { .. } }`",
+        _ => "`PATH in [one, two]` for one path, and `if A { .. } else if B { .. }` for two",
+    };
+    Problem::usage(format!("a step has one condition, and `{word}` joins none")).fix(fix)
 }
 
 /// All words that are left as one, because a text needs no quotes at the end of a step.
@@ -1039,6 +1072,11 @@ mod tests {
         assert_eq!(until("until a/b == [1, two]"), expected(Compare::Equal, "[1,\"two\"]", 3600));
         assert_eq!(until("until a/b in [1, two]"), expected(Compare::In, "[1,\"two\"]", 3600));
         assert_eq!(until("until a/b == \"two words\""), expected(Compare::Equal, "two words", 3600));
+        assert_eq!(until("until a/b == \"c/d\""), expected(Compare::Equal, "\"c/d\"", 3600));
+        for text in ["until a and b", "until a == 1 and b == 2", "until a || b", "if a and b { step }"] {
+            assert!(until(text).unwrap_err().contains("one condition"), "{text}");
+        }
+        assert_eq!(until("until a/b == and"), expected(Compare::Equal, "and", 3600));
         assert!(until("until a/b => 3").unwrap_err().contains("no comparison"));
         assert!(until("until a/b < 3 4").unwrap_err().contains("does not know `4`"));
         assert!(until("until").unwrap_err().contains("needs a path"));
