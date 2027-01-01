@@ -92,7 +92,7 @@ Milliseconds on an Apple M5 Pro, from `cargo run --release -p agentengine-physic
 |---|---|
 | 1,000 / 5,000 active boxes in a heap | 0.53 / 2.6, with one thread 1.0 / 6.4 |
 | 5,000 boxes in a settled pile, asleep / kept awake | 0.14 / 2.4, with one thread 0.14 / 6.4 |
-| 100 characters on a floor / on hills | 0.7 / 2.8 |
+| 300 characters against 300 on a floor / on hills | 0.5 / 1.1, as balls or capsules. Other shapes take longer |
 | 10,000 rays into the pile | 2.5 |
 | Hash / save / load of the pile | 7 / 41 / 35, 9.4 MB |
 

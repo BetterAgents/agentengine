@@ -65,6 +65,22 @@ pub fn sides(half: Vector) -> Sides {
 pub fn between(_: &Sides, _: &Sides) -> impl Iterator<Item = Vector> {
     std::iter::empty()
 }
+/// The four sides of a box around the middle.
+pub fn box_edges(half: Vector) -> impl Iterator<Item = [Vector; 2]> {
+    let corners = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(x, y)| Vector::new(x, y) * half);
+    (0..4).map(move |i| [corners[i], corners[(i + 1) % 4]])
+}
+/// A triangle is full in the plane, so Rapier is asked about it.
+pub fn onto_triangle(_: &Triangle) -> Option<fn(Vector) -> Vector> {
+    None
+}
+pub fn pierces(_: [Vector; 2], _: &Triangle) -> bool {
+    true
+}
+/// The parts of ground from heights that come near the box.
+pub fn each_field_part(field: &HeightField, near: &rapier::geometry::Aabb, look: &mut dyn FnMut(&Segment)) {
+    field.map_elements_in_local_aabb(near, &mut |_, part| look(part));
+}
 /// Newton metres have no degrees.
 pub fn torque_inward(torque: Spin) -> AngVector {
     torque
@@ -268,7 +284,15 @@ pub fn special(shape: &Shape2, scale: Vector) -> Result<SharedShape, Refusal> {
                 );
             }
             let width = positive("width", *width)?;
-            Ok(SharedShape::heightfield(heights.clone(), Vector::new(width, 1.) * scale))
+            // Rapier finds nothing on ground with a scale below 0, so the heights themselves are mirrored.
+            let mut heights = heights.clone();
+            if scale.x < 0. {
+                heights.reverse();
+            }
+            if scale.y < 0. {
+                heights.iter_mut().for_each(|height| *height = -*height);
+            }
+            Ok(SharedShape::heightfield(heights, Vector::new(width, 1.) * scale.abs()))
         }
         _ => refuse("this shape has no rule", "use another one"),
     }

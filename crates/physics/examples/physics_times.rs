@@ -185,6 +185,18 @@ fn times() {
         }
         println!("      the same without them: {}", crowd.time(120));
     }
+    for (name, mut melee) in [("a floor", Scene::on_a_floor()), ("hills", Scene::on_hills())] {
+        for i in 0..600 {
+            let side = if i % 2 == 0 { 1. } else { -1. };
+            let hero = melee.world.spawn_unnamed();
+            let place = Vec3::new(side * (2. + (i / 40) as f32 * 1.2), 2.5, (i % 40 / 2) as f32 * 1.2 - 12.);
+            let walk = Vec3::new(-side * 3.6, 0., 0.);
+            melee.world.with(hero, Transform::at(place)).with(hero, Character { walk, ..Character::default() });
+        }
+        melee.time(180);
+        println!("  300 characters against 300 on {name}: {} ({})", melee.time(120), melee.counts());
+        println!("      hash after 300 steps: {:016x}", melee.hash());
+    }
     for (count, limit) in [(100, 0), (100, 24), (500, 24)] {
         crowd(count, limit);
     }

@@ -3,6 +3,7 @@
 use crate::alone::{Stand, advance};
 use crate::base::{Base, shown};
 use crate::game::Settings;
+use crate::ground;
 use crate::library::Library;
 use crate::picture::{self, Composer, Shot};
 use crate::session::Session;
@@ -159,7 +160,11 @@ fn look(base: &Base) -> Vec<Fault> {
     let mut composer = Composer::new(base.library.clone());
     let (pages, mut found) = (pages(&base), Vec::new());
     for (page, one) in pages.iter().enumerate() {
-        let faults = faults(&mut composer, &base, &one.world).unwrap_or_default();
+        let mut faults = faults(&mut composer, &base, &one.world).unwrap_or_default();
+        // The terrain below a prefab is in the scene that uses it.
+        if !one.is_scene && one.world.first::<agentengine_land::Terrain>().is_none() {
+            faults.retain(|fault| !fault.cause.ends_with(ground::NO_TERRAIN));
+        }
         found.extend(faults.into_iter().map(|fault| (page, fault)));
     }
     let (mut all, mut told) = (Vec::<Fault>::new(), BTreeMap::<(String, String), (usize, BTreeSet<u32>)>::new());
@@ -613,6 +618,14 @@ material = { color = \"red\", texture = \"bricks.png\" }
         ]);
         assert_eq!(all.len(), 1, "{}", all.join("\n"));
         assert!(all[0].contains("prefabs/box.toml:1:"), "{}", all[0]);
+    }
+
+    #[test]
+    fn a_prefab_finds_its_ground_in_the_scene() {
+        let unit = ("prefabs/unit.toml", "mesh = { ball = {} }\non_ground = {}\n");
+        assert_eq!(told(&[unit]), Vec::<String>::new());
+        let all = told(&[unit, ("scenes/sea.toml", "[entities.lost]\nprefab = \"unit\"\nat = [0, 0, 0]\n")]);
+        assert!(all.len() == 1 && all[0].contains("`lost` is `on_ground`"), "{}", all.join("\n"));
     }
 
     /// Nobody asks for a picture in a test.

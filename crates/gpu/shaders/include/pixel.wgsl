@@ -27,8 +27,7 @@ struct Pixel {
 }
 
 // How much of a line lies here, from 0 to 1. Lines go around what stands before something else, and along each edge where
-// two faces meet at a clear angle. `width` is in points, half of it on each side, and 0 is no line. Along an edge the line
-// is thinner.
+// two faces meet at a clear angle. `width` is in points, half of it on each side, and 0 is no line.
 fn outline(at: Pixel, width: f32) -> f32 {
     if width <= 0.0 {
         return 0.0;
@@ -51,5 +50,12 @@ fn ae_apart(at: Pixel, other: Pixel, points: f32) -> f32 {
     let off = abs(dot(way, at.normal));
     // It can be further away than asked, because there are only whole pixels.
     let beside = length(way - at.eye * dot(way, at.eye));
-    return smoothstep(0.55, 0.85, off / max(points * at.metres, beside));
+    // By the angle between both faces, so it is the same however slanted they are seen. A weak fold, as between the faces
+    // of a round thing, has no line instead of one that breaks into dots: nothing up to 45 degrees, all from 66.
+    let fold = smoothstep(0.3, 0.6, 1.0 - dot(at.normal, other.normal));
+    // Something else behind it or before it: further out of the face than such a fold can be on a face that is seen at a
+    // slant of up to 75 degrees.
+    let side = max(points * at.metres, beside);
+    let bent = min(length(way), 4.0 * side) * length(cross(at.normal, other.normal));
+    return max(fold, smoothstep(0.55, 0.85, (off - bent) / side));
 }

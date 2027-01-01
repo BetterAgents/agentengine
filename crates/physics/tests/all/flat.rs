@@ -506,6 +506,33 @@ fn seen_from_above_all_directions_are_alike() {
 }
 
 #[test]
+fn mirrored_ground_and_deep_ground_hold_somebody_up() {
+    let heights: Vec<f32> = (0..21).map(|i| (i as f32 * 0.7).sin() * 0.4).collect();
+    for (x, y) in [(-1., 1.), (1., -1.), (-1., -1.)] {
+        let mut game = Game { world: World::new(), physics: Physics2::new(), tick: 0 };
+        let ground = Shape2::Heights { width: 40., heights: heights.clone() };
+        game.add("ground", Transform2 { scale: Vec2::new(x, y), ..at(0., 0.) }, None, ground.into());
+        let hero = game.hero(0.3, 3.);
+        game.character(hero).walk.x = 2.;
+        for _ in 0..240 {
+            game.run(1);
+            let place = game.place(hero);
+            let corner = x * place.x / 2. + 10.;
+            let (left, part) = (corner.floor(), corner.fract());
+            let height = |i: f32| y * heights[i as usize];
+            let under = height(left) * (1. - part) + height(left + 1.) * part;
+            assert!(place.y > under + 0.89, "{x} {y}: {place:?} over {under}");
+        }
+        assert!(game.place(hero).x > 4., "{x} {y}: {:?}", game.place(hero));
+    }
+    let mut game = Game { world: World::new(), physics: Physics2::new(), tick: 0 };
+    game.add("ground", at(0., -10.), None, Collider2::rect(Vec2::new(20., 20.)));
+    let hero = game.hero(1., -2.1);
+    game.run(20);
+    assert!(game.place(hero).distance_to(Vec2::new(1., 0.91)) < 0.05, "{:?}", game.place(hero));
+}
+
+#[test]
 fn a_place_in_a_wall_or_under_ground_is_buried_in_the_plane_too() {
     let mut game = Game::new(100.);
     let wall = game.add("wall", at(500., 200.), None, Collider2::rect(Vec2::new(200., 400.)));
