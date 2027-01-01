@@ -107,11 +107,12 @@ fn a_report_has_the_versions_and_no_names() {
     session.send(Command::Break);
     session.step();
     let text = text(&home);
-    for part in
-        ["trap 1.2.3, made with Agent Engine ", std::env::consts::OS, "card", "tick 5, seed 7", "report/tests.rs:"]
-    {
+    for part in ["trap 1.2.3, made with Agent Engine ", std::env::consts::OS, "tick 5, seed 7", "report/tests.rs:"] {
         assert!(text.contains(part), "{part}: {text}");
     }
+    // Another test can have opened one in the meantime, and each computer calls its own differently.
+    let has_card = agentengine_gpu::opened().is_some_and(|card| text.contains(&card));
+    assert!(has_card || text.contains("no graphics card was open"), "{text}");
     assert!(
         text.contains("closed in …/trap.rs (in tick 6)") && text.contains("…/player.json:3: warning: an old"),
         "{text}"
