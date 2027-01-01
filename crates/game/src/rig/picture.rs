@@ -2,7 +2,7 @@
 #[cfg(not(feature = "physics"))]
 use super::follow::Physics;
 use super::follow::{advance, with_physics};
-use super::pose::smooth;
+use super::pose::{rotation, smooth};
 use super::{Rig, RigKind, active};
 use crate::any::AnyGame;
 use crate::library::Library;
@@ -10,7 +10,7 @@ use crate::look::Camera;
 #[cfg(feature = "physics")]
 use crate::physics::Physics;
 use crate::view::{Eye, View};
-use agentengine_core::{Transform3D, Vec2};
+use agentengine_core::{Transform3D, Vec2, Vec3};
 use agentengine_world::{Entity, World};
 
 /// How much is left of whoever is nearest without being hidden.
@@ -83,6 +83,7 @@ fn one(
         && let Some(walls) = super::follow::walls(rig, physics, target)
     {
         [pose.side, pose.arm] = walls.settle(pose.pivot, pose.rotation(), [pose.side, pose.arm], rig.now.past);
+        pose.rise = walls.up(&pose);
     }
     let view = View {
         yaw: pose.yaw,
@@ -94,7 +95,8 @@ fn one(
     };
     // The other two do not stand behind anybody.
     let stands_behind = !matches!(rig.kind, RigKind::Free | RigKind::Still);
-    let far = pose.arm.hypot(pose.side);
+    let past = rotation(pose.yaw.into(), pose.pitch.into()) * Vec3::new(pose.side, 0., pose.arm);
+    let far = (past + Vec3::UP * f64::from(pose.rise)).length() as f32;
     // Whoever shall fill the picture is near without a wall.
     let own = rig.now.span.filter(|_| rig.distance.is_none()).map_or(f32::INFINITY, |span| span.far);
     let (hide, fade) = (rig.hide.min(own * 0.5), rig.thins.min(own * 0.95));

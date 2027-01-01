@@ -15,6 +15,8 @@ rig.fades = 0.6                             # A tree or a post beside the line o
 rig.align = 1.2                             # Turns behind who runs by itself: for players without a mouse.
 rig.over = 0                                # Before a wall it looks down from higher up, by so many degrees at most,
                                             # and under a low roof flatter. 0 leaves both out.
+rig.rises = 1.8                             # With a wall right behind, the eye goes up over the head by so many metres at most, and
+                                            # one sees a fight there. It needs room above and `rig.over`. 0 leaves it out.
 rig.thins = 0                               # So near, in metres, whom it follows gets thinner, like a sieve.
 
 // In src/state.rs. A new game has these lines already. In `enum Command`:

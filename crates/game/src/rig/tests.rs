@@ -667,6 +667,81 @@ fn before_a_wall_it_looks_down_from_higher_up() {
     assert!(now > before + 0.15, "{before} {now}");
 }
 
+/// Whoever goes to a wall with the back and along it stays in the picture, whole, with who stands before. The eye goes up
+/// over the head and never over the wall, and comes down again where there is room.
+#[test]
+fn at_a_wall_it_rises_over_the_head() {
+    for (high, pitch) in [(10., -15.), (3., -15.), (10., 0.)] {
+        let about = format!("a wall of {high} m, {pitch}°");
+        let wall = block("wall", [0., high * 0.5, 2.5], [80., high, 1.])
+            + &block("end", [-6., high * 0.5, 0.], [1., high, 20.])
+            // A balcony along it, over the head.
+            + &block("ledge", [9., 2.95, 1.], [4., 0.3, 2.]);
+        let mut host = host(&(behind(&rises(pitch)) + &wall));
+        step(&mut host, 2);
+        let mut last = place(&host, "camera");
+        let (mut unseen, mut thin) = (0, 0);
+        // Back to the wall, along it into the corner, away from both, and below the balcony and out of it.
+        for (x, y, ticks) in
+            [(0., -4., 120), (-4., 0., 150), (0., 0., 120), (3., 4., 180), (3., -4., 180), (4., 0., 90), (4., 0., 120)]
+        {
+            host.session.send(walk(x, y));
+            for tick in 0..ticks {
+                step(&mut host, 1);
+                let (now, feet) = (place(&host, "camera"), place(&host, "player"));
+                let at = format!("{about}, {x} {y} {tick}: {feet:?} {now:?}");
+                // Over a low wall the arm comes back at once when it has to, with or without this.
+                assert!(high < 10. || (now - last).length() < 0.15, "{at} {last:?}");
+                // It may stand behind a low wall, as long as it sees his chest over that.
+                let over = |eye: f64, he: f64, wall: f64| {
+                    let share = (wall - he) / (eye - he);
+                    !(0. ..1.).contains(&share) || 1.2 + ((now - feet).y() - 1.2) * share > high - feet.y()
+                };
+                let sees = [2., 3.].iter().all(|wall| over(now.z(), feet.z(), *wall))
+                    && [-5.5, -6.5].iter().all(|wall| over(now.x(), feet.x(), *wall));
+                assert!(sees, "behind the wall: {at}");
+                last = now;
+                if feet.x > 6. && feet.x < 15. {
+                    continue;
+                }
+                let picture = shown(&host.session.state.game, 0, &host.composer.library, 1., Vec2::ZERO, 1.).unwrap();
+                if picture.unseen.is_some() {
+                    unseen += 1;
+                }
+                if picture.thin.is_some_and(|(_, left)| left < 0.9) {
+                    thin += 1;
+                }
+                if tick < 90 {
+                    continue;
+                }
+                assert!(picture.unseen.is_none() && picture.thin.is_none_or(|(_, left)| left > 0.9), "{at}");
+                let before = feet + Vec3::new(0., 0., -3.);
+                for (who, high) in [(feet, 0.3), (feet, 1.8), (before, 0.1), (before, 1.8)] {
+                    let seen = picture.eye.project(who + Vec3::UP * high, Vec2::new(1280., 720.)).expect("before it");
+                    let is_in = seen.x > 0. && seen.x < 1280. && seen.y > 0. && seen.y < 720.;
+                    assert!(is_in, "{at}: {who:?} {high} {seen:?}");
+                }
+            }
+            let over = last.y - place(&host, "player").y;
+            if x <= 0. {
+                assert!(over > 3.6, "{about}, {x} {y}: {over}");
+            } else if y > 0. {
+                assert!(over < 3.6, "{about}, {x} {y}: {over}");
+            }
+            if y == -4. && x == 0. {
+                // While he runs into the wall the eye is up in time. Looking level it is a little late.
+                assert!(unseen == 0 && thin <= if pitch < -10. { 0 } else { 30 }, "{about}: {unseen} {thin}");
+            }
+        }
+    }
+}
+fn rises(pitch: f32) -> String {
+    format!(
+        "kind = \"behind\", yaw = 0, pitch = {pitch}, distance = 5, height = 1.95, side = 0.75, over = 55, rises = 1.8, \
+         hide = 1, thins = 1.7, foresees = true, out = 0.45"
+    )
+}
+
 /// A low roof and a wall at the shoulder take nearly all of the arm. It looks flatter then, and from less far to the side.
 #[test]
 fn under_a_roof_and_along_a_wall_it_stays_away() {

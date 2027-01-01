@@ -18,6 +18,9 @@ pub struct Pose {
     /// How far the eye is behind the pivot and to the right of it.
     pub arm: f32,
     pub side: f32,
+    /// How far it is straight up from there.
+    #[reflect(added)]
+    pub rise: f32,
     /// Degrees from top to bottom, or metres without perspective.
     pub lens: f32,
     /// What shaking, a kick and steps add: to the right, up and back, and degrees up, to the left and around.
@@ -50,6 +53,7 @@ impl Pose {
             pitch: one(self.pitch, other.pitch),
             arm: one(self.arm, other.arm),
             side: one(self.side, other.side),
+            rise: one(self.rise, other.rise),
             lens: one(self.lens, other.lens),
             shift: all(self.shift, other.shift),
             tilt: all(self.tilt, other.tilt),
@@ -66,7 +70,9 @@ impl Pose {
     /// The eye, without what shakes it.
     pub fn place(&self) -> Transform3D {
         let turned = self.rotation();
-        Transform3D { basis: Basis::from(turned), origin: self.pivot + turned * Vec3::new(self.side, 0., self.arm) }
+        let up = Vec3::UP * f64::from(self.rise);
+        let origin = self.pivot + turned * Vec3::new(self.side, 0., self.arm) + up;
+        Transform3D { basis: Basis::from(turned), origin }
     }
     pub fn eye(&self, lens: &Camera) -> Eye {
         let mut place = self.place();

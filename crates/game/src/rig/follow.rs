@@ -48,6 +48,15 @@ const APART: f64 = 0.7;
 const WIDE: f64 = 50.;
 /// Seconds behind when it goes higher and when it turns to him, and degrees a second at most.
 const LIFTS: f64 = 0.3;
+/// When it has gone up over somebody, it looks down by about so many degrees: he is whole in the picture, and so is who
+/// stands three metres before him. The player still moves it by a part of what he does elsewhere.
+const EASY: f32 = 62.;
+const FIRM: f32 = 0.8;
+/// So many seconds before it comes below something it begins to sink, by so many metres in a second.
+#[cfg(feature = "physics")]
+const FORESEES: f64 = 0.4;
+#[cfg(feature = "physics")]
+const SINKS: f64 = 5.;
 const SWINGS: f64 = 0.38;
 const SWING: f64 = 60.;
 /// So many degrees beside the view an opponent still stands well.
@@ -232,6 +241,7 @@ pub fn advance(
         #[cfg(feature = "physics")]
         if let Some(walls) = walls(&rig, physics, target) {
             [seen.side, seen.arm] = walls.settle(seen.pivot, seen.rotation(), [seen.side, seen.arm], rig.now.past);
+            seen.rise = walls.up(&seen);
         }
         if rig.now.blend.as_ref().is_some_and(|blend| blend.past >= blend.all) {
             rig.now.blend = None;
@@ -398,9 +408,10 @@ impl Tock<'_> {
         }
         let mut pose = Pose { pivot, yaw: aim[0], pitch: aim[1], arm: arm as f32, side, lens, ..Pose::default() };
         pose.yaw = self.rig.yaw.unwrap_or(pose.yaw);
-        let lift = self.rig.now.lift;
+        let lift = self.rig.now.lift - self.rig.now.eases;
         if kind == RigKind::Behind {
             pose.pitch -= self.lift(pose, foe);
+            self.rise(&mut pose);
         }
         self.arm(&mut pose, feet + Vec3::UP * (height * 0.5), lift);
         if kind == RigKind::Eyes {
@@ -476,7 +487,9 @@ impl Tock<'_> {
     /// So many degrees to the left of the view the target itself is, as the eye sees it.
     fn beside(&self) -> f64 {
         let now = &self.rig.now;
-        if self.begins { 0. } else { real::atan2(now.side.into(), f64::from(now.arm).max(0.3)).to_degrees() }
+        // From above he is farther away than the arm is long.
+        let up = f64::from(now.rise) * real::sin(f64::from(-now.seen.pitch).to_radians()).max(0.);
+        if self.begins { 0. } else { real::atan2(now.side.into(), f64::from(now.arm).max(0.3) + up).to_degrees() }
     }
     /// By how many degrees it turns so that somebody stands `apart` from the target. He is `past` it now. It goes to the
     /// side where less is in the way, and else to the one that is nearer, or shows more of what is there.
@@ -496,7 +509,7 @@ impl Tock<'_> {
         let Some(walls) = walls(&self.rig, self.physics, self.target).filter(|_| !self.begins) else { return 0. };
         let now = &self.rig.now;
         let long = f64::from(self.rig.distance.unwrap_or(3.6) * now.reach);
-        let turned = rotation(f64::from(yaw) + turned, f64::from(pitch - now.lift).min(-5.));
+        let turned = rotation(f64::from(yaw) + turned, f64::from(pitch - now.lift + now.eases).min(-5.));
         let side = walls.beside(now.pivot, turned, now.side);
         1. - (walls.behind(now.pivot, turned, side, long) / long.max(0.1)).min(1.)
     }
@@ -509,7 +522,12 @@ impl Tock<'_> {
     fn lift(&mut self, pose: Pose, foe: Option<(Vec3, f64)>) -> f32 {
         let pitch = f64::from(pose.pitch);
         // Whoever looks up wants to see what is there.
-        let may = self.is_calm() * smooth((12. - pitch) / 20.);
+        let mut may = smooth((12. - pitch) / 20.);
+        if self.rig.rises > 0. && may < 1. {
+            // But right before a wall he would see only the target, from too near, if the eye did not go up.
+            may += (smooth((20. - pitch) / 20.) - may) * self.tight(&Pose { pitch: pose.pitch.min(-15.), ..pose });
+        }
+        let may = self.is_calm() * may;
         let for_foe = foe.map_or(0., |(_, counts)| (pitch + DOWN).max(0.) * counts);
         let goal = self.over(pose, for_foe) * may;
         let (begins, now) = (self.begins, &mut self.rig.now);
@@ -574,6 +592,88 @@ impl Tock<'_> {
         least
     }
 
+    /// The eye goes up where a wall leaves no room behind the target. From there it mostly looks down less steeply, and one
+    /// sees farther ahead.
+    fn rise(&mut self, pose: &mut Pose) {
+        let goal = if self.rig.rises > 0. { self.above(pose) * self.is_calm() } else { 0. };
+        // Later the spring begins where the roof has left it.
+        let free = if self.begins { self.free(pose.pivot, goal) } else { goal };
+        let (begins, now) = (self.begins, &mut self.rig.now);
+        if begins {
+            (now.rise, now.rise_speed) = (goal.min(free) as f32, 0.);
+        } else if goal != 0. || now.rise != 0. {
+            spring(&mut now.rise, &mut now.rise_speed, goal, LIFTS, self.seconds);
+            if goal == 0. && now.rise.abs() < 1e-3 {
+                (now.rise, now.rise_speed) = (0., 0.);
+            }
+        }
+        now.eases = if now.rise > 0. && self.rig.rises > 0. {
+            let share = (now.rise / self.rig.rises).min(1.);
+            (-pose.pitch - EASY).min(now.lift.max(0.)) * FIRM * share
+        } else {
+            0.
+        };
+        pose.pitch += now.eases;
+    }
+    fn above(&self, pose: &Pose) -> f64 {
+        // Whoever looks up or straight ahead would look over the head of the target.
+        let down = smooth((-f64::from(pose.pitch) - 25.) / 25.);
+        if down > 0. { f64::from(self.rig.rises) * down * self.tight(pose) } else { 0. }
+    }
+    #[cfg(feature = "physics")]
+    fn free(&self, from: Vec3, high: f64) -> f64 {
+        walls(&self.rig, self.physics, self.target).map_or(0., |walls| walls.reach(from, Vec3::UP * high))
+    }
+    #[cfg(not(feature = "physics"))]
+    fn free(&self, _: Vec3, _: f64) -> f64 {
+        0.
+    }
+    /// 1 where a wall leaves hardly any room for the arm, or will in a moment, and 0 where there is enough.
+    #[cfg(feature = "physics")]
+    fn tight(&self, pose: &Pose) -> f64 {
+        let now = &self.rig.now;
+        let Some(walls) = walls(&self.rig, self.physics, self.target).filter(|_| !now.past) else { return 0. };
+        let (turned, long) = (pose.rotation(), f64::from(pose.arm));
+        let (side, glide) = if self.begins { (pose.side, Vec3::ZERO) } else { (now.side, now.glide * LIFTS) };
+        let room = |pivot: Vec3| walls.behind(pivot, turned, walls.beside(pivot, turned, side), long);
+        let mut least = room(pose.pivot);
+        let far = glide.length();
+        if far > 0.02 {
+            // The eye needs as long to go up.
+            least = least.min(room(pose.pivot + glide * (walls.reach(pose.pivot, glide) / far)));
+        }
+        smooth((1. - least / (long * ROOMY).max(0.1)) / 0.6)
+    }
+    #[cfg(not(feature = "physics"))]
+    fn tight(&self, _: &Pose) -> f64 {
+        0.
+    }
+    /// From the end of its arm the eye goes straight up, as far as there is room. So it is never behind the wall.
+    #[cfg(feature = "physics")]
+    fn up(&mut self, walls: &Walls, pose: &mut Pose) {
+        if self.rig.now.rise <= 0. {
+            return;
+        }
+        let (eye, wanted, glide) = (pose.place().origin, f64::from(self.rig.now.rise), self.rig.now.glide);
+        let mut most = walls.reach(eye, Vec3::UP * wanted);
+        // It is lower already when it comes below a beam or a balcony.
+        let (long, fast) = (glide * FORESEES, glide.length());
+        if fast > 0.05 {
+            let far = walls.reach(eye + Vec3::UP * most, long);
+            let below = far + f64::from(self.rig.radius) + 0.05;
+            if far + 1e-3 < long.length() && walls.reach(eye, glide * (below / fast)) + 1e-3 >= below {
+                let there = walls.reach(eye + glide * (below / fast), Vec3::UP * most);
+                let left = far / fast;
+                most = most.min(there + (SINKS * left).max((most - there) * left / FORESEES));
+            }
+        }
+        let now = &mut self.rig.now;
+        if most < wanted {
+            (now.rise, now.rise_speed) = (most as f32, 0.);
+        }
+        pose.rise = now.rise;
+    }
+
     /// How long the arm is: softly, and with walls at once shorter in front of one.
     fn arm(&mut self, pose: &mut Pose, _middle: Vec3, _lift: f32) {
         let (goal, seconds) = (f64::from(pose.arm), self.seconds);
@@ -583,7 +683,8 @@ impl Tock<'_> {
         }
         #[cfg(feature = "physics")]
         if let Some(walls) = walls(&self.rig, self.physics, self.target) {
-            return self.arm_between(&walls, pose, _middle, _lift);
+            self.arm_between(&walls, pose, _middle, _lift);
+            return self.up(&walls, pose);
         }
         let now = &mut self.rig.now;
         spring(&mut now.arm, &mut now.arm_speed, goal, WIDEN, seconds);
