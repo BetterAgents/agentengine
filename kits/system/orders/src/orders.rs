@@ -3,6 +3,7 @@
 use super::health::{self, Blow, Health, Hit};
 use super::moves;
 use agentengine_game::land::{Mark, Played};
+use agentengine_game::math::real;
 use agentengine_game::nav::{Goal, Ground, GroupState, Stuck, WalkerState};
 use agentengine_game::physics::{Filter, Physics};
 use agentengine_game::prelude::*;
@@ -786,8 +787,9 @@ fn fight<C>(world: &mut World, step: &mut Step<C>, physics: &Physics, told: &mut
 fn gap(world: &World, physics: &Physics, who: Entity, foe: Entity) -> (f64, Vec3) {
     let (feet, head, own) = body(world, who);
     // On a roof or below a bridge is not beside it.
-    let apart =
-        |flat: f64, low: f32, high: f32| flat.max(0.).hypot(f64::from((low - head.y).max(feet.y - high).max(0.)));
+    let apart = |flat: f64, low: f32, high: f32| {
+        real::hypot(flat.max(0.), f64::from((low - head.y).max(feet.y - high).max(0.)))
+    };
     if world.has::<Walker>(foe) {
         let (low, high, radius) = body(world, foe);
         return (apart(flat(feet, low) - radius - own, low.y, high.y), health::middle(world, foe));
