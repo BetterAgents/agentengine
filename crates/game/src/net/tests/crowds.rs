@@ -1376,7 +1376,7 @@ fn ticks_for_the_rest(loading: u64, held_up: Option<u64>) -> Result<u64> {
     }
     let mut authority = Authority::new(&host.host.session)?;
     authority.step(&mut host.host)?;
-    authority.reserve(2)?;
+    authority.reserve(2, Who(2))?;
     authority.outgoing(&host.host.session, 2, true)?;
     for _ in 0..loading {
         authority.step(&mut host.host)?;

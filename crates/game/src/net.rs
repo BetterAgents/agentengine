@@ -5,10 +5,12 @@ use agentengine_core::Result;
 pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 mod character;
+pub(crate) mod crew;
 mod crowd;
 mod cue;
 mod doll;
 mod figure;
+pub use crew::Who;
 pub(crate) use cue::Effect;
 #[cfg(feature = "p2p")]
 mod live;
@@ -23,7 +25,7 @@ mod lobby;
 pub(crate) use live::Page;
 #[cfg(feature = "p2p")]
 pub use live::lobby;
-pub use lobby::{Lobby, LobbyAction, LobbyStage};
+pub use lobby::{Lobby, LobbyAction, LobbyStage, SavedRoom};
 mod messages;
 mod motion;
 pub(crate) mod present;
@@ -113,6 +115,12 @@ pub trait Multiplayer: Game {
     /// Ordered before any movement on the first tick of membership.
     fn joined(_peer: PeerId) -> Option<Self::Command> {
         None
+    }
+    /// The same as [`joined`](Self::joined), for a game that gives a player back what was theirs. The host alone knows
+    /// `who` it is. A room that goes on from a saved game begins with [`left`](Self::left) for everybody who was in it then,
+    /// but not for a host who is still the same and has not left.
+    fn joined_as(peer: PeerId, _who: Who) -> Option<Self::Command> {
+        Self::joined(peer)
     }
     fn left(_peer: PeerId) -> Option<Self::Command> {
         None

@@ -1,9 +1,9 @@
 //! A host rewrites the sender on ingress. A roster, a listener's acknowledgement and
 //! the game's permission are all required before a packet goes to that listener.
-use super::{Chat, Identity, Invitation, Node, Pipe, Route, RouteStats};
+use super::{Chat, Identity, Invitation, Node, Pipe, Route, RouteStats, Seed};
 use crate::{DATAGRAM, HOST, PLAYERS, PeerId, VOICE};
 use agentengine_core::{Fault, Result};
-use iroh::{SecretKey, endpoint::Connection};
+use iroh::endpoint::Connection;
 use std::collections::VecDeque;
 use std::pin::pin;
 use std::sync::{
@@ -20,24 +20,11 @@ const SECOND: Duration = Duration::from_secs(1);
 
 type Key = [u8; 32];
 
-fn key(game: &Key, seed: Option<Key>) -> Result<SecretKey> {
-    // Never advertise the same profile identifier across games.
-    let bytes = match seed {
-        Some(seed) => *blake3::keyed_hash(&seed, game).as_bytes(),
-        None => {
-            let mut bytes = [0; 32];
-            getrandom::fill(&mut bytes).map_err(|_| super::problem("cannot create a temporary voice identity"))?;
-            bytes
-        }
-    };
-    Ok(SecretKey::from_bytes(&bytes))
-}
-
 impl Node {
     /// Host a voice room. Supply a private, random seed for one game profile to keep
     /// blocks across sessions, or None for a temporary key. A dedicated host passes false.
-    pub fn listen_voice(route: Route, identity: Identity, seed: Option<Key>, playing: bool) -> Result<Self> {
-        let secret = key(&identity.game, seed)?;
+    pub fn listen_voice(route: Route, identity: Identity, seed: Option<Seed>, playing: bool) -> Result<Self> {
+        let secret = identity.key(seed)?;
         let switch = Switch::default();
         if playing {
             let mut state = switch.state();
@@ -49,8 +36,8 @@ impl Node {
     }
 
     /// Join a voice room, even if only listening. See [Node::listen_voice] for the profile seed.
-    pub fn join_voice(route: Route, identity: Identity, invite: &Invitation, seed: Option<Key>) -> Result<Self> {
-        let secret = key(&identity.game, seed)?;
+    pub fn join_voice(route: Route, identity: Identity, invite: &Invitation, seed: Option<Seed>) -> Result<Self> {
+        let secret = identity.key(seed)?;
         let chat = Chat::Guest(*secret.public().as_bytes());
         Self::open(route, identity, Some(invite), chat, |b| b.secret_key(secret))
     }
@@ -1343,17 +1330,6 @@ mod tests {
         table.roster.keys[0] = [1; 32];
         table.changed();
         table
-    }
-
-    #[test]
-    fn a_profile_is_stable_only_in_its_game() -> Result {
-        let seed = super::super::invite::random()?;
-        let public = |game, seed| key(&[game; 32], seed).map(|secret| secret.public());
-        let first = public(1, Some(seed))?;
-        assert!(first == public(1, Some(seed))?);
-        assert!(first != public(2, Some(seed))?);
-        assert!(public(1, None)? != public(1, None)?);
-        Ok(())
     }
 
     #[test]

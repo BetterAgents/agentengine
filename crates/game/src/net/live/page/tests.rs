@@ -232,6 +232,7 @@ fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result 
         // The game has this axis only with a mod that is not on.
         window.host.session.player.change(|profile| drop(profile.keys.insert("fly".into(), vec!["a/d".into()])));
         window.host.session.saves = shared(Saves::folder(file.with_file_name("saves")));
+        window.driver.saves = shared(window.host.session.saves.borrow().of_room());
         save(&window, "alone");
         Ok(window)
     };
@@ -316,6 +317,71 @@ fn a_room_has_the_settings_of_its_player_and_gives_the_changes_back() -> Result 
         assert_eq!(profile.keys["fly"], ["a/d"]);
         assert_eq!(profile.kept["steps"], json!(7), "a room keeps nothing for one of its players");
     }
+    Ok(())
+}
+
+#[test]
+fn the_menu_goes_on_with_a_room_and_opens_a_copy_of_a_game_alone() -> Result {
+    let folder = tempfile::tempdir()?;
+    let lie = folder.path().join("lie");
+    let open = || -> Result<Window> {
+        let mut window = Window::of(folder.path(), Player::open(folder.path().join(player::FILE)))?;
+        window.host.session.saves = shared(Saves::folder(lie.clone()));
+        window.driver.saves = shared(window.host.session.saves.borrow().of_room());
+        Ok(window)
+    };
+    let keep = |window: &Window| {
+        let session = &window.host.session;
+        let saved = Saved { name: "auto".into(), when: crate::saves::now(), ..Saved::default() };
+        let bytes = session.save();
+        session.saves.borrow_mut().write(saved, Box::new(move || bytes), None);
+        assert!(session.saves.borrow_mut().take_faults(true).is_empty());
+    };
+    let mut clip = Memory::default();
+    let mut a = open()?;
+    a.tick(&mut clip)?;
+    assert!(a.info().saves.is_empty());
+    a.go(Action::Solo, &mut clip)?;
+    a.host.session.state.game.x[0] = 40;
+    keep(&a);
+    a.go(Action::Leave, &mut clip)?;
+    a.tick(&mut clip)?;
+    let alone = std::fs::read(lie.join("auto.json"))?;
+    let saves = |w: &Window| w.info().saves.iter().map(|one| (one.saved.name.clone(), one.solo)).collect::<Vec<_>>();
+    assert_eq!(saves(&a), [("auto".to_owned(), true)]);
+
+    // The world of the game alone is open to others, and what the room saves is its own.
+    a.go(Action::Continue(0), &mut clip)?;
+    assert_eq!((a.info().stage, a.host.session.state.game.x[0]), (Stage::Hosting, 40), "{}", a.info().notice);
+    assert!(a.info().saves.is_empty());
+    a.host.session.state.game.x[0] = 50;
+    std::thread::sleep(Duration::from_millis(5));
+    keep(&a);
+    a.go(Action::Leave, &mut clip)?;
+    a.tick(&mut clip)?;
+    assert_eq!(saves(&a), [("auto".to_owned(), false), ("auto".to_owned(), true)]);
+    drop(a);
+    assert_eq!(std::fs::read(lie.join("auto.json"))?, alone);
+
+    let mut a = open()?;
+    a.tick(&mut clip)?;
+    a.go(Action::Continue(0), &mut clip)?;
+    assert_eq!((a.info().stage, a.host.session.state.game.x[0]), (Stage::Hosting, 50), "{}", a.info().notice);
+    a.go(Action::Leave, &mut clip)?;
+    a.go(Action::Continue(2), &mut clip)?;
+    assert!(a.info().notice.contains("is gone"));
+    assert_eq!(a.info().stage, Stage::Menu);
+    drop(a);
+
+    // One that cannot be read opens no room, and the list says why from then on.
+    std::fs::write(lie.join("room/auto.json"), "{\"game\": \"another\", \"when\": 9e12}")?;
+    let _ = std::fs::remove_file(lie.join("room/auto.old.json"));
+    let mut a = open()?;
+    a.tick(&mut clip)?;
+    a.go(Action::Continue(0), &mut clip)?;
+    assert_eq!(a.info().stage, Stage::Menu);
+    assert!(a.info().notice.contains("belongs to the game `another`"), "{}", a.info().notice);
+    assert!(a.info().saves[0].saved.fault.contains("another"));
     Ok(())
 }
 

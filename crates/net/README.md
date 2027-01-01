@@ -31,6 +31,8 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
   Register a private interface or a configured HTTPS relay. An invitation is single-use and expires
   in at most ten minutes. Never put its text in logs, arguments or the game state. If the configured
   relay disconnects, `Node::ready` goes false and new invitations pause until it reconnects.
+- `Node::join_as` takes the private random seed of a player, so that `Pipe::remote_key` tells the host each time that it
+  is the same one. The key differs from game to game. Nobody but the host and the relay sees it in a plain room.
 
 ## Voice in a live room
 

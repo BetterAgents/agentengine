@@ -1,12 +1,15 @@
 //! The room menu runs between ticks. It owns the pending join and preserves the original,
 //! offline session while the window is showing the host or a guest.
 use super::{Args, Connection, HOST, Host, Invitation, Joining, Multiplayer, Room, Route};
-use crate::net::{Lobby, LobbyAction as Action, LobbyStage as Stage};
+use crate::net::{Lobby, LobbyAction as Action, LobbyStage as Stage, SavedRoom};
+use crate::saves::{Saved, Saves, shared};
 use agentengine_core::{Fault, Result};
 use agentengine_net::peer::Path;
 use agentengine_ui::Ui;
+use std::cell::RefCell;
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::Duration;
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;
@@ -107,6 +110,8 @@ struct Driver<G: Multiplayer> {
     choices: Vec<(String, Route)>,
     route: usize,
     folder: PathBuf,
+    /// Of the rooms of this player. The room that is shown has them as long as it lasts.
+    saves: Rc<RefCell<Saves>>,
     scene: Option<String>,
     seed: u64,
 }
@@ -133,6 +138,7 @@ impl<G: Multiplayer> Driver<G> {
             choices,
             route: 0,
             folder: args.folder(),
+            saves: shared(host.session.saves.borrow().of_room()),
             scene: args.scene.clone(),
             seed: args.seed,
         }
@@ -157,20 +163,29 @@ impl<G: Multiplayer> Driver<G> {
         {
             info.notice = note;
         }
-        self.status(info);
+        self.status(host, info);
         host.menu.lobby = Some(page);
         Ok(())
     }
     fn begin(&mut self, host: &mut Host<G>, room: Room<G>) {
-        let saves = host.session.saves.borrow().of_room();
-        *room.host.session.saves.borrow_mut() = saves;
+        room.host.session.saves.swap(&self.saves);
         let saved = Box::new(host.exchange(room.host));
         self.mode = Mode::Online { connection: Box::new(room.connection), saved };
+    }
+    fn host(&mut self, host: &mut Host<G>, save: Option<&[u8]>) -> Result {
+        // A room takes over the mods of the last game, which can be that of the room before.
+        host.session.base().keep();
+        let player = host.session.player.file().map(PathBuf::as_path);
+        let (scene, route) = (self.scene.as_deref(), self.choices[self.route].1.clone());
+        let room = Room::host_for(&self.folder, self.seed, scene, route, true, player, save)?;
+        self.begin(host, room);
+        Ok(())
     }
     fn leave(&mut self, host: &mut Host<G>) -> Result {
         match std::mem::replace(&mut self.mode, Mode::Menu) {
             Mode::Online { saved, .. } => {
-                host.exchange(*saved);
+                let room = host.exchange(*saved);
+                room.session.saves.swap(&self.saves);
             }
             Mode::Solo => host.session.restart(self.scene.as_deref())?,
             _ => {}
@@ -202,19 +217,19 @@ impl<G: Multiplayer> Driver<G> {
                 host.session.controls.let_go();
             }
             (Mode::Menu, Action::Solo) => self.mode = Mode::Solo,
-            (Mode::Menu, Action::Host) => {
-                // A room takes over the mods of the last game, which can be that of the room before.
-                host.session.base().keep();
-                let room = Room::host_for(
-                    &self.folder,
-                    self.seed,
-                    self.scene.as_deref(),
-                    route.clone(),
-                    true,
-                    #[cfg(any(feature = "voice", feature = "mods"))]
-                    host.session.player.file().map(PathBuf::as_path),
-                )?;
-                self.begin(host, room);
+            (Mode::Menu, Action::Host) => self.host(host, None)?,
+            (Mode::Menu, Action::Continue(place)) => {
+                let gone = || Fault::new("this saved game is gone").fix("choose another one");
+                let SavedRoom { saved, solo } = info.saves.get(place).ok_or_else(gone)?;
+                let all = if *solo { host.session.saves.clone() } else { self.saves.clone() };
+                let (bytes, earlier) = all.borrow_mut().read(&saved.name).ok_or_else(gone)?;
+                if let Err(fault) = self.host(host, Some(&bytes)) {
+                    all.borrow_mut().fail(&saved.name, &fault.cause);
+                    return Err(fault);
+                }
+                if earlier {
+                    host.session.goes_on_earlier(&saved.name);
+                }
             }
             (Mode::Menu, Action::Join) => {
                 let pass = exchange.paste()?;
@@ -267,7 +282,20 @@ impl<G: Multiplayer> Driver<G> {
         }
         Ok(())
     }
-    fn status(&self, info: &mut Lobby) {
+    /// Of the rooms and of the game alone, the newest first.
+    fn saved(&self, host: &Host<G>) -> Vec<SavedRoom> {
+        let rooms = self.saves.borrow_mut().list().into_iter().map(|saved| SavedRoom {
+            // The menu shows the pictures of the game alone, which has others under the same names.
+            saved: Saved { picture: String::new(), ..saved },
+            solo: false,
+        });
+        let own = host.session.saves.borrow_mut().list().into_iter().map(|saved| SavedRoom { saved, solo: true });
+        let mut all: Vec<_> = rooms.chain(own).collect();
+        all.sort_by(|a, b| b.saved.when.total_cmp(&a.saved.when));
+        all
+    }
+    fn status(&self, host: &Host<G>, info: &mut Lobby) {
+        info.saves = if matches!(self.mode, Mode::Menu) { self.saved(host) } else { Vec::new() };
         info.players.clear();
         info.local = None;
         info.can_invite = false;

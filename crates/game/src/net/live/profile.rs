@@ -1,20 +1,24 @@
-//! Voice settings are adjacent to, never part of, the player's reflected
-//! profile. Only a voice-enabled player opens these files. No private seed
-//! enters a roster, a diagnostic, or the asset digest.
+//! Who this player is in a room, and whom they do not want to hear. It lies
+//! beside, never in, the player's reflected profile. No private seed enters
+//! a roster, a diagnostic, or the asset digest.
 use super::{Fault, Result};
+#[cfg(feature = "voice")]
+use std::collections::BTreeSet;
 use std::{
-    collections::BTreeSet,
     fs::{self, File},
     io::{ErrorKind, Read},
     path::{Path, PathBuf},
     sync::Once,
 };
 
+#[cfg(feature = "voice")]
 const LIMIT: usize = 4096;
 type Key = [u8; 32];
 
 pub(super) struct Profile {
+    #[cfg(feature = "voice")]
     file: PathBuf,
+    #[cfg(feature = "voice")]
     blocked: BTreeSet<Key>,
     // A packaged lobby already holds this lock. A standalone room owns it.
     _owner: Option<agentengine_platform::Profile>,
@@ -23,8 +27,8 @@ pub(super) struct Profile {
 }
 
 fn problem() -> Fault {
-    Fault::new("the local voice profile could not be read or saved")
-        .fix("check the private player folder and its permissions, or restore the voice profile from a backup")
+    Fault::new("the room profile of this player could not be read or saved, so each room takes them for somebody new")
+        .fix("check the private player folder and its permissions, or restore the room profile from a backup")
 }
 
 fn read(file: &Path, max: usize) -> Result<Option<Vec<u8>>> {
@@ -54,6 +58,7 @@ fn replace(path: &Path, data: &[u8]) -> Result<()> {
     crate::disk::replace(&options, &temp, path, data).map_err(|_| problem())
 }
 
+#[cfg(feature = "voice")]
 fn blocks(file: &Path) -> Result<BTreeSet<Key>> {
     let bytes = read(file, LIMIT * 32)?.unwrap_or_default();
     let (keys, partial) = bytes.as_chunks::<32>();
@@ -73,17 +78,17 @@ fn hold(path: &Path) -> Result<Option<File>> {
     }
 }
 
-fn random() -> Result<Key> {
+pub(super) fn random() -> Result<Key> {
     let mut seed = [0; 32];
     getrandom::fill(&mut seed).map_err(|_| {
-        Fault::new("cannot create a private voice identity").fix("restart the game when system randomness is available")
+        Fault::new("cannot create a private identity").fix("restart the game when system randomness is available")
     })?;
     Ok(seed)
 }
 
 impl Profile {
-    /// Files that cannot be read cost this player the voice, not the room.
-    /// Without the block list nobody may be heard.
+    /// Files that cannot be read cost this player the voice and what a game
+    /// has kept for them, not the room. Without the block list nobody may be heard.
     pub fn enter(name: &'static str, folder: &Path, player: Option<&Path>) -> Result<(Result<Self>, Key)> {
         match Self::open(name, folder, player) {
             Ok((profile, seed)) => Ok((Ok(profile), seed)),
@@ -117,7 +122,9 @@ impl Profile {
         if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             return Err(problem());
         }
+        #[cfg(feature = "voice")]
         let file = dir.join("blocked");
+        #[cfg(feature = "voice")]
         let blocked = blocks(&file)?;
         let lock = hold(&dir.join("lock"))?;
         let seed = dir.join("identity");
@@ -125,8 +132,8 @@ impl Profile {
             static TOLD: Once = Once::new();
             TOLD.call_once(|| {
                 eprintln!(
-                    "another copy of {name} uses the voice identity of this folder, so this one has a new identity \
-                     until it closes, and nobody can block it for longer"
+                    "another copy of {name} uses the identity of this folder, so this one is somebody new in each room \
+                     until it closes"
                 );
             });
             random()?
@@ -137,18 +144,28 @@ impl Profile {
             replace(&seed, &key)?;
             key
         };
-        Ok((Self { file, blocked, _owner: owner, _lock: lock }, key))
+        let profile = Self {
+            #[cfg(feature = "voice")]
+            file,
+            #[cfg(feature = "voice")]
+            blocked,
+            _owner: owner,
+            _lock: lock,
+        };
+        Ok((profile, key))
     }
 
-    #[cfg(all(test, not(feature = "packaged")))]
+    #[cfg(all(test, feature = "voice", not(feature = "packaged")))]
     pub fn file(&self) -> &Path {
         &self.file
     }
 
+    #[cfg(feature = "voice")]
     pub fn contains(&self, public: &Key) -> bool {
         self.blocked.contains(blake3::hash(public).as_bytes())
     }
 
+    #[cfg(feature = "voice")]
     pub fn block(&mut self, public: &Key, on: bool) -> Result {
         let key = *blake3::hash(public).as_bytes();
         // Another copy may have written since. Keep its blocks.
@@ -171,6 +188,7 @@ impl Profile {
     }
 }
 
+#[cfg(feature = "voice")]
 #[test]
 fn blocks_belong_to_a_game_profile_and_only_its_verified_public_identifiers() -> Result {
     let root = tempfile::tempdir()?;

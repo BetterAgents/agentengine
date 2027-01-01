@@ -52,11 +52,11 @@ fn hear<G: Multiplayer>(room: &Room<G>, peer: PeerId) -> Result<(Output, u8, Con
 }
 
 #[test]
-fn ordinary_admission_needs_no_voice_profile_connection_or_packets() -> Result {
+fn ordinary_admission_needs_no_voice_connection_or_packets() -> Result {
     use crate::net::tests::Line;
     let folder = tempfile::tempdir()?;
-    // Both endpoints deliberately share a folder. No voice identity should
-    // be needed or generated for either side of the ordinary handshake.
+    // Both endpoints deliberately share a folder. Neither side of the ordinary
+    // handshake needs or makes a list of blocked players.
     let mut host = Room::<Line>::host_in(folder.path(), 7, None, Route::local(), true)?;
     let mut guest = pair(&mut host, folder.path())?;
     assert_eq!(host.connection.roster(), [HOST, 2]);
@@ -72,7 +72,9 @@ fn ordinary_admission_needs_no_voice_profile_connection_or_packets() -> Result {
         let stats = room.connection.stats(other)?.route;
         assert_eq!((stats.voice_sent, stats.voice_received, stats.voice_filtered), (0, 0, 0));
     }
-    assert!(!folder.path().join(".x/saves").join(crate::player::FILE).with_added_extension("voice").exists());
+    let profiles = folder.path().join(".x/saves").join(crate::player::FILE).with_added_extension("voice");
+    let game = std::fs::read_dir(profiles)?.next().unwrap()?.path();
+    assert!(game.join("identity").is_file() && !game.join("blocked").exists());
     Ok(())
 }
 
@@ -317,7 +319,7 @@ fn a_damaged_profile_turns_off_only_the_voice_of_that_player() -> Result {
     let mut guest = pair(&mut host, away.path())?;
     for (room, other) in [(&mut host, 2), (&mut guest, HOST)] {
         let fault = room.connection.voice().unwrap().state().fault.unwrap();
-        assert!(fault.cause.contains("voice profile"), "{fault}");
+        assert!(fault.cause.contains("room profile"), "{fault}");
         assert!(room.connection.block(other, true).is_err());
         room.connection.headset(true);
         assert!(room.connection.chat().unwrap().capture.headset);

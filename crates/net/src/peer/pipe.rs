@@ -448,7 +448,6 @@ impl Pipe {
     }
 
     /// Public endpoint key authenticated by this connection. A temporary key lasts one room.
-    #[cfg(feature = "voice")]
     pub fn remote_key(&self) -> [u8; 32] {
         *self.conn.remote_id().as_bytes()
     }

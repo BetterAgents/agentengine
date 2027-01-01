@@ -1,6 +1,6 @@
 use super::room::{Authority, Client, Line, absent, snapshot};
 use super::{Conditions, HOST, InputStats, Multiplayer, PLAYERS, PeerId, Traffic};
-use super::{NetId, Plan, Receipt, Wire};
+use super::{NetId, Plan, Receipt, Who, Wire};
 use crate::blame;
 use crate::session::Session;
 use crate::{Play, Settings, Start, State};
@@ -148,6 +148,20 @@ impl<G: Multiplayer> NetPlay<G> {
         if host.tick() != Tick(0) {
             return Err(Fault::new("the host has already stepped").fix("start the room before the first step"));
         }
+        let mut room = Self::around(host)?;
+        for id in 2..=players as PeerId {
+            room.connect(id, Who(id.into()), network)?;
+        }
+        Ok(room)
+    }
+    /// Go on with the saved game of a room, or with one of the game alone. The host begins without guests. It is the same
+    /// person as in any `NetPlay`, and [`join_as`](Self::join_as) brings back the others.
+    pub fn host_from(mut host: Play<G>, save: &[u8]) -> Result<Self> {
+        host.load_bytes(save)?;
+        host.host.session.keep_apart();
+        Self::around(host)
+    }
+    fn around(host: Play<G>) -> Result<Self> {
         let authority = Authority::new(&host.host.session)?;
         let mut room = Self {
             host: host.still(),
@@ -160,12 +174,9 @@ impl<G: Multiplayer> NetPlay<G> {
             voice: None,
         };
         room.host.host.session.record_each_tick();
-        for id in 2..=players as PeerId {
-            room.connect(id, network)?;
-        }
         Ok(room)
     }
-    fn connect(&mut self, id: PeerId, network: Network) -> Result {
+    fn connect(&mut self, id: PeerId, who: Who, network: Network) -> Result {
         let lead = network.lead()?;
         let host = &self.host.host.session;
         let seed = host.seed;
@@ -193,7 +204,7 @@ impl<G: Multiplayer> NetPlay<G> {
         };
         guest.client.replica.verify = Some(id);
         guest.client.timing = super::Timing::with_lead(lead as u8);
-        self.authority.admit(id, Tick(host.tick.0 + lead + 1))?;
+        self.authority.admit_as(id, who, Tick(host.tick.0 + lead + 1))?;
         let mut baseline = || -> Result {
             let snapshot = self.authority.outgoing(host, id, true)?;
             guest.client.check_map(&guest.play.host.session, snapshot.map)?;
@@ -214,13 +225,21 @@ impl<G: Multiplayer> NetPlay<G> {
     }
     /// Join from the current authoritative view. The first command arrives on the next tick.
     pub fn join(&mut self, network: Network) -> Result<PeerId> {
+        self.join_as(Who(self.authority.next().into()), network)
+    }
+    /// The same for somebody who has been here before, also in the saved game. Whoever came as player 2 is `Who(2)` in
+    /// each test, whatever number they get now.
+    pub fn join_as(&mut self, who: Who, network: Network) -> Result<PeerId> {
+        if let Some((id, _)) = self.authority.players.iter().find(|(_, player)| player.who == who) {
+            return Err(Fault::new(format!("this is player {id}, who is in the room")).fix("let them leave first"));
+        }
         let id = self.authority.next();
-        self.connect(id, network)?;
+        self.connect(id, who, network)?;
         #[cfg(feature = "voice")]
         self.meet()?;
         Ok(id)
     }
-    /// Discard this connection and all its pending messages. Rejoining gives a new identity.
+    /// Discard this connection and all its pending messages. Whoever comes back has a new number.
     pub fn leave(&mut self, id: PeerId) -> Result<&mut Self> {
         self.authority.remove(id)?;
         self.guests.remove(&id);
