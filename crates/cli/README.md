@@ -93,7 +93,8 @@ Cargo rechecks the files on the next build and reports errors. `AGENTENGINE_EAGE
 
 - As a submodule the engine has to say the same in both games, to the last letter.
 - `worktree NAME` reuses builds on APFS and [Linux](../../docs/Linux.md#reuse-a-build-in-another-worktree), without
-  paths that macros read and the incremental cache. `--clean NAME` removes `target`, with trials in `target/scratch`.
+  paths that macros read and the incremental cache. `--clean NAME` removes `target`, and in `.x` of its games
+  what is [made again](src/worktree/clean/games.rs).
 - A cargo without `agentengine turn --` waits for the build that runs ahead. In a script, it sees what `caller.rs` removes.
 - See [Linux](../../docs/Linux.md) for Vulkan and `doctor`. [Windows](../../docs/Windows.md) is only type checked.
 - Where a stuck game is busy is only told on macOS with the developer mode (`DevToolsSecurity -status`).

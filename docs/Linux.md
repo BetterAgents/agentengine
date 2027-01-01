@@ -65,7 +65,8 @@ skips the copy and says why. You can still build in the new worktree when there 
    `AGENTENGINE_FREE_GB` sets this threshold. Zero disables it. The gate and plain copies have their own limits.
 2. Use `git worktree list` and `agentengine turn` to find a finished worktree of yours on that disk.
    Save any logs you need from its `target`. The size shown can include blocks shared with other copies.
-3. From another checkout, `agentengine worktree --clean NAME` removes only that worktree's `target`.
+3. From another checkout, `agentengine worktree --clean NAME` removes that worktree's `target`, and the
+   cooked files of its games.
    The branch must be merged and the worktree clean, with no job there, no busy Cargo lock and no
    build activity in the last 24 hours. A command keeps its worktree lock even if its quiet time
    runs out or it uses another line. Cleanup refuses links and mount points, including bind mounts.

@@ -180,7 +180,7 @@ pub fn remove(context: &mut Context, name: &str) -> Result<()> {
         return Err(lost(place, &format!("{} on no branch", are(&count)), "give them one: git switch -c NAME"));
     }
     // Git ignores what is built, and the trials beside it. It would delete them without a word.
-    clean::scratch::kept(&place.join("target"))?;
+    clean::scratch::kept(&clean::scratch::trials(&place.join("target")))?;
     // The repository of a submodule goes away too, with its branches.
     for module in &own {
         let folder = place.join(module);

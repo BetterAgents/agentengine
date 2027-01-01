@@ -51,7 +51,7 @@ pub fn prove<G: Game>(name: &str) {
 
 /// Make the folder of the game: that of a new game, the pieces that the recipe adds, and its own files.
 fn lay(recipe: &Recipe, parts: &Parts) -> Result<PathBuf> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(".x").join(&recipe.name);
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join(".x").join("alone").join(&recipe.name);
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (path, file) in kit::files_in(&new_game(recipe, "assets")) {
         files.insert(format!("assets/{path}"), fs::read(file).map_err(|e| e.to_string())?);
