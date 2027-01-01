@@ -1,7 +1,7 @@
 //! What one sees and hears of a race: cameras, rings, music, the instruments, large words, and lines when it is fast.
 use super::race::{BEFORE, BLUE, Flyer, GOLD};
 use super::state::{Command, State};
-use crate::kit::flight::Flight;
+use crate::kit::flight::{Flight, FlightCamera};
 use crate::kit::hud::Chart;
 use agentengine_game::canvas::Align;
 use agentengine_game::fonts;
@@ -42,11 +42,18 @@ pub fn step(game: &mut State, step: &mut Step<Command>) {
             (rig.kind, rig.distance, rig.change) = (RigKind::Behind, Some(11.), 1.2);
             (rig.yaw, rig.pitch) = (Some(real::atan2(-ahead.x(), -ahead.z()).to_degrees() as f32), Some(-4.));
         } else if over && rig.kind != RigKind::Orbit {
-            // Around the ship, which flies on.
-            (rig.kind, rig.spin, rig.pitch, rig.distance) = (RigKind::Orbit, 20., Some(-10.), Some(15.));
-            (rig.side, rig.zoom) = (Some(-4.5), 1.);
+            // Around the ship, which flies on. The eye stays in the free room around the way, or a rock fills the
+            // picture behind the result. So it is near and does not lag, and the wide lens has the whole ship.
+            (rig.kind, rig.spin, rig.pitch, rig.distance) = (RigKind::Orbit, 20., Some(-10.), Some(8.));
+            (rig.side, rig.height, rig.zoom, rig.damping) = (Some(-2.7), Some(0.6), 0.65, Some(0.));
         }
     });
+    if over {
+        // It sets the zoom by the speed.
+        for camera in game.world.having::<&FlightCamera>() {
+            game.world.remove::<FlightCamera>(camera);
+        }
+    }
     if first {
         game.world.having::<&Rig>().into_iter().for_each(|camera| step.cut(camera));
     }

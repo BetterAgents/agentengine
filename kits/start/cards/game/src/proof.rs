@@ -182,6 +182,30 @@ fn a_duel_with_keys() -> Result<()> {
     play.check()
 }
 
+/// As many cards as a hand can hold lie within the picture, with all of their corners.
+#[test]
+fn a_full_hand_lies_within_the_picture() -> Result<()> {
+    let mut play = Play::<State>::scene(2, "1-mim")?;
+    for _ in 0..3 {
+        play.until(1500, State::is_turn)?;
+        play.press("e").step(2);
+    }
+    play.until(1500, State::is_turn)?;
+    play.step(90);
+    let game = play.game();
+    let hand = crate::kit::cards::cards(&game.world, game.pile("hand"));
+    assert_eq!(hand.len(), 6);
+    for card in hand {
+        let way = &game.world.get::<crate::kit::cards::Card>(card).expect("a card").way;
+        for corner in [[-0.5, -0.7], [0.5, -0.7]] {
+            let at = Vec2::new(corner[0], corner[1]).rotated(f64::from(way.degrees).to_radians());
+            let low = way.at.y + at.y * way.size;
+            assert!(low > -4.5, "{low:.2}, and the table ends at -4.5");
+        }
+    }
+    Ok(())
+}
+
 /// A card is dragged to a cell, clicked there, and put back.
 #[test]
 fn a_card_with_the_mouse() -> Result<()> {

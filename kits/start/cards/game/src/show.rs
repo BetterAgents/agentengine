@@ -35,7 +35,7 @@ const INK: u32 = 0x2b2630ff;
 const PAPER: u32 = 0xfff3dcff;
 const GOLD: u32 = 0xffcf5aff;
 pub static THEME: Tuning<Theme> = Tuning::new("assets/ui/wood.toml", include_str!("../assets/ui/wood.toml"));
-const HINTS: Prompts = Prompts::new(30.);
+const HINTS: Prompts = Prompts::new(33.);
 /// Where the numbers beside the island are.
 const SCORE: f32 = 5.45;
 /// How large a being is, compared to its picture.

@@ -20,6 +20,19 @@ fn is_shot(command: &Command) -> bool {
     matches!(command, Command::Shoot)
 }
 
+/// From the middle as far to this side as an arrow can go, and beside what stands in the corners and at the bottom. That
+/// grows with the unit of the interface.
+fn edge(middle: Vec2, way: Vec2, unit: f64) -> Vec2 {
+    // In a small window the instruments shrink too. An arrow never comes to the middle.
+    let inside = |x: f32, y: f32| middle - (Vec2::new(x, y) * unit).min(middle * 0.8);
+    let share = |room: Vec2| [room.x() / way.x().abs().max(1e-6), room.y() / way.y().abs().max(1e-6)];
+    let [x, y] = share(inside(34., if way.y > 0. { 108. } else { 34. }));
+    // Health, fire and things, and on the other side the night and how many are left.
+    let [left, above] = share(if way.x < 0. { inside(286., 212.) } else { inside(148., 132.) });
+    let beside = if way.y < 0. { left.max(above) } else { f64::MAX };
+    way * x.min(y).min(beside)
+}
+
 impl State {
     /// The signs of this tick.
     pub fn show(&mut self, step: &mut Step<Command>) {
@@ -125,8 +138,7 @@ impl State {
         for away in far.into_iter().take(6) {
             // North is up in the picture. From the middle to the edge, a little inside of it.
             let way = Vec2::new(away.x, away.z).normalized();
-            let room = middle - Vec2::splat(34.);
-            let at = middle + way * (room.x() / way.x().abs().max(1e-6)).min(room.y() / way.y().abs().max(1e-6));
+            let at = middle + edge(middle, way, frame.unit.into());
             let near = (1.3 - away.length() / 45.).clamp(0.35, 1.);
             let side = Vec2::new(-way.y, way.x);
             for (large, color) in [(1.35, Color::hex(0x0e131fff)), (1., Color::hex(0xff6a62ff))] {
@@ -210,5 +222,22 @@ impl State {
         let gift = GIFTS.get().gifts.iter().find(|gift| gift.name == name);
         let has = self.run.gifts.iter().filter(|own| *own == name).count() as u32;
         gift.map_or_else(Default::default, |gift| (gift.icon.clone(), gift.text.clone(), Some((has, gift.most))))
+    }
+}
+
+#[test]
+fn an_arrow_lies_over_no_counter() {
+    // 16 to 9, a wide window, and one where somebody has made the interface larger.
+    for (size, unit) in [([1600., 900.], 1.25), ([2100., 900.], 1.25), ([1600., 900.], 1.6)] {
+        let size = Vec2::new(size[0], size[1]);
+        for degrees in 0..360 {
+            let way = Vec2::from_angle(f64::from(degrees).to_radians());
+            let at = size * 0.5 + edge(size * 0.5, way, unit);
+            // From each edge, in the units of the instruments.
+            let [low, high] = [at / unit, (size - at) / unit];
+            assert!(low.x > 30. && low.y > 30. && high.x > 30. && high.y > 100., "{degrees}: {at:?}");
+            assert!(low.x > 275. || low.y > 200. || way.x > 0., "{degrees}: {at:?}");
+            assert!(high.x > 140. || low.y > 125. || way.x < 0., "{degrees}: {at:?}");
+        }
     }
 }
