@@ -242,7 +242,11 @@ impl Plan {
     /// most often fail on GitHub because nobody thinks of them after a change somewhere else.
     pub fn quick(&self, files: &[String], text: impl Fn(&str) -> String) -> Vec<(&'static str, String)> {
         let mut steps = Vec::new();
-        let changed: Vec<_> = self.changed.iter().map(|name| format!("-p {name}")).collect();
+        let mut changed: Vec<_> = self.changed.iter().map(|name| format!("-p {name}")).collect();
+        // A piece is no package of its own, and clippy on GitHub reads it with all the others.
+        if self.code && !self.pieces.is_empty() {
+            changed.push("-p kits".into());
+        }
         if !changed.is_empty() {
             steps.push(("clippy", format!("clippy {} --all-targets -- -D warnings", changed.join(" "))));
         }
@@ -539,7 +543,8 @@ mod tests {
         assert_eq!(quick(physics, "fn step() {}"), format!("{clippy}, {cli}"));
         let saves = "saves: test -p agentengine-game --lib brief::";
         assert_eq!(quick(physics, "#[derive(Reflect)]"), format!("{clippy}, {saves}, {cli}"));
-        assert_eq!(quick("kits/move/car/src/car.rs", "Reflect"), cli);
+        let kits = "clippy: clippy -p kits --all-targets -- -D warnings";
+        assert_eq!(quick("kits/move/car/src/car.rs", "Reflect"), format!("{kits}, {cli}"));
         assert_eq!(quick("docs/Design.md", "Reflect"), "");
     }
 
