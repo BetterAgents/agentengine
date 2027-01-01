@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 pub(super) struct Solids {
     ready: PreparedColliders,
+    /// The part of it for which a save has the key of the cell. A mesh that a component describes has a key of its own.
+    own: PreparedColliders,
     names: BTreeSet<String>,
     fitted: Vec<(Entity, Collider)>,
     stood: Vec<(Entity, Transform)>,
@@ -35,7 +37,9 @@ impl Solids {
         let mut names = BTreeSet::new();
         let mut fitted = Vec::new();
         for (id, collider) in world.all::<Collider>() {
-            if let Shape::Model { name, .. } = &collider.shape {
+            if let Shape::Model { name, .. } = &collider.shape
+                && !crate::made::is_made(name)
+            {
                 names.insert(name.clone());
             }
             fitted.push((id, collider.clone()));
@@ -44,7 +48,8 @@ impl Solids {
             .all::<agentengine_land::OnGround>()
             .filter_map(|(id, _)| Some((id, *world.get::<Transform>(id)?)))
             .collect();
-        Ok(Self { ready, names, fitted, stood })
+        let own = ready.clone().without(crate::made::is_made);
+        Ok(Self { ready, own, names, fitted, stood })
     }
 
     fn apply(&self, world: &mut World, combined: &mut PreparedColliders) {
@@ -125,13 +130,13 @@ impl Active {
         // A scene can keep the same paths and placements while the model
         // itself changes. An unchanged source keeps any runtime replacement.
         let was: BTreeMap<_, _> =
-            old.cells.iter().map(|(cell, _, _)| (cell.key.as_str(), &cell.geometry.solids.ready)).collect();
+            old.cells.iter().map(|(cell, _, _)| (cell.key.as_str(), &cell.geometry.solids.own)).collect();
         let changed: Vec<_> = next
             .cells
             .iter()
             .filter_map(|(cell, _, _)| {
                 let before = was.get(cell.key.as_str());
-                before.is_none_or(|batch| !batch.same_models(&cell.geometry.solids.ready)).then_some(&cell.key)
+                before.is_none_or(|batch| !batch.same_models(&cell.geometry.solids.own)).then_some(&cell.key)
             })
             .collect();
 
@@ -222,9 +227,9 @@ impl Active {
         let mut ready = PreparedColliders::default();
         for (product, _, _) in &self.cells {
             let solids = &product.geometry.solids;
-            solids.ready.install_models_from(physics, &product.key);
+            solids.own.install_models_from(physics, &product.key);
             for name in &solids.names {
-                library.hand(name, solids.ready.model_hash(name));
+                library.hand(name, solids.own.model_hash(name));
             }
             ready.extend(&solids.ready);
         }
@@ -280,7 +285,12 @@ impl Rebuild {
 
 impl Jobs {
     pub fn reader(&self, base: &Base, reader: Reader) -> Reader {
-        let Some(cache) = &self.0 else { return reader };
+        let types = base.types.clone();
+        let Some(cache) = &self.0 else {
+            // Also without such a type: a save can have one that is gone.
+            let colliders = ColliderResolver::new(move |key| crate::made::again(&types, key).ok_or_else(wrong));
+            return reader.give(Arc::new(colliders));
+        };
         let rebuild = Arc::new(Rebuild {
             layouts: Mutex::default(),
             scenes: base.scenes.clone(),
@@ -291,16 +301,21 @@ impl Jobs {
         });
         let shapes = rebuild.clone();
         let colliders = ColliderResolver::new(move |key| {
+            if crate::made::is_made(key) {
+                return crate::made::again(&types, key).ok_or_else(wrong);
+            }
             let [key, name]: [String; 2] =
                 serde_json::from_str(key.strip_prefix("map/").ok_or_else(wrong)?).map_err(|_| wrong())?;
             let cell = Cell::parse(&name).ok_or_else(wrong)?;
             let layout = shapes.layout(&key)?;
-            Ok(layout.geometry(&layout.files, &cell)?.solids.ready.clone())
+            Ok(layout.geometry(&layout.files, &cell)?.solids.own.clone())
         });
         let tiles = TileResolver::new(move |key, nav, cell, _| {
             let layout = rebuild.layout(key)?;
             layout.tiles(&layout.files, nav, cell)
         });
+        // The files are those of the save, or the key is another one. But functions make some of the meshes.
+        let tiles = if base.types.mesh_types().is_empty() { tiles } else { tiles.may_change() };
         reader.give(Arc::new(colliders)).give(Arc::new(tiles))
     }
 }

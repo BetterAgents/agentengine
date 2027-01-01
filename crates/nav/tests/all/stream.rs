@@ -341,11 +341,15 @@ fn a_resolver_only_sees_valid_work_and_must_return_the_expected_input() {
     assert!(fault.cause.contains("gate") && !fault.fix.is_empty());
     assert_eq!(seen.load(Ordering::Relaxed), 0);
 
-    let stale = Arc::new(TileResolver::new(|_, map, coord, _| {
-        map.prepare(coord, [("ground", floor(0., 0., 64., 32.))], BTreeMap::new())
-    }));
-    let fault = load_with::<NavMesh>(&before, Reader::tolerant().give(stale)).unwrap_err();
+    let stale = || {
+        TileResolver::new(|_, map, coord, _| map.prepare(coord, [("ground", floor(0., 0., 64., 32.))], BTreeMap::new()))
+    };
+    let fault = load_with::<NavMesh>(&before, Reader::tolerant().give(Arc::new(stale()))).unwrap_err();
     assert!(fault.cause.contains(&format!("{:016x}", a.hash())) && !fault.fix.is_empty());
+    // A function of the game has made them, and somebody has edited it.
+    let edited = Reader::tolerant().give(Arc::new(stale().may_change()));
+    let (edited, _): (NavMesh, _) = load_with(&before, edited).unwrap();
+    assert_eq!((edited.version(), edited.tile_count()), (mesh.version() + 1, mesh.tile_count()));
     drop((a, b, warm, map));
     let (fresh, _): (NavMesh, _) = load_with(&before, reader()).unwrap();
     assert_eq!(seen.load(Ordering::Relaxed), 2);

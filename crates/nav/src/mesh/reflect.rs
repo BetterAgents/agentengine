@@ -97,9 +97,15 @@ impl NavMesh {
         }
         let made = plan(&file.settings).and_then(|plan| {
             if let Some(saved) = file.map {
-                let (stream, mut links) = Stream::restore(file.settings, saved, file.source, reader)?;
+                let (stream, mut links, others) = Stream::restore(file.settings, saved, file.source, reader)?;
                 links.extend(file.links);
-                return stream.restore_edits(file.pieces, file.hidden, links, file.costs, file.version);
+                return stream.restore_edits(
+                    file.pieces,
+                    file.hidden,
+                    links,
+                    file.costs,
+                    file.version.wrapping_add(others.into()),
+                );
             }
             if file.source.is_some() || !file.hidden.is_empty() || !file.costs.is_empty() {
                 return Err(Fault::new("a navigation source is missing its map")

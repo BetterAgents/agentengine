@@ -209,6 +209,13 @@ pub(crate) struct Model<P> {
     pub triangles: Vec<[u32; 3]>,
     pub hash: u64,
 }
+impl<P: Serialize> Model<P> {
+    pub fn new(points: Vec<P>, triangles: Vec<[u32; 3]>) -> Self {
+        let mut hash = agentengine_reflect::StateHash::new();
+        crate::codec::hash(&(&points, &triangles), &mut hash);
+        Self { points, triangles, hash: hash.finish() }
+    }
+}
 /// A worker and any number of copies of a simulation can keep the same source.
 /// Serde writes the value behind an Arc, exactly as before.
 pub(crate) type Models<P> = BTreeMap<String, std::sync::Arc<Model<P>>>;

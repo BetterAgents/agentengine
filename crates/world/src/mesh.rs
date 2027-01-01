@@ -2,7 +2,7 @@
 use crate::{Entity, Transform, World};
 use agentengine_core::math::real;
 use agentengine_core::{Aabb, Color, Fault, Transform3D, Vec2, Vec3, jobs};
-use agentengine_reflect::{Component, Reflect, StateHash};
+use agentengine_reflect::{Component, Reflect, StateHash, Value};
 use std::any::TypeId;
 use std::collections::HashMap;
 
@@ -531,6 +531,10 @@ impl MeshType {
     /// The hash of its fields on one entity.
     pub fn hash(&self, world: &World, entity: Entity) -> Option<u64> {
         (self.of)(world, entity).map(content)
+    }
+    /// Its fields as a save has them.
+    pub fn save(&self, world: &World, entity: Entity) -> Option<Value> {
+        (self.of)(world, entity).map(Reflect::to_save)
     }
     /// Make the mesh of an entity. A panic in the function of the game ends here.
     pub fn make(&self, world: &World, entity: Entity) -> Result<MadeMesh, Fault> {

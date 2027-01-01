@@ -5,7 +5,6 @@ use super::push::Push;
 use super::{Body, Character, Collider, Joint, ModelTable, PreparedColliders};
 use crate::common::{BodyKind, LayerTable, Layers, Model, Problem};
 use agentengine_core::{Tick, jobs::Team};
-use agentengine_reflect::StateHash;
 use agentengine_world::{Entity, World};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -121,6 +120,17 @@ pub(super) struct Outfit {
     /// The entity whose body carries it.
     pub carrier: Option<u64>,
     pub handle: Option<ColliderHandle>,
+    /// Its shape was built from nothing but this. A save can name it in place of the triangles.
+    #[serde(skip)]
+    pub origin: Option<std::sync::Arc<Origin>>,
+}
+
+/// What a shape of the kind `Model` was built from, next to its scale.
+#[allow(dead_code)] // A flat world has no such saves.
+pub(super) struct Origin {
+    pub name: String,
+    pub hull: bool,
+    pub model: std::sync::Weak<Model<Point>>,
 }
 
 mod place {
@@ -451,9 +461,7 @@ impl Physics {
     /// Give the triangles for shapes of the kind `Model`. The same name again replaces it, also
     /// for those that are there already. It is part of the save.
     pub fn add_model(&mut self, name: &str, points: Vec<Point>, triangles: Vec<[u32; 3]>) {
-        let mut hash = StateHash::new();
-        crate::codec::hash(&(&points, &triangles), &mut hash);
-        self.put_model(name, Model { points, triangles, hash: hash.finish() }.into());
+        self.put_model(name, Model::new(points, triangles).into());
     }
 
     pub(super) fn put_model(&mut self, name: &str, model: std::sync::Arc<Model<Point>>) {

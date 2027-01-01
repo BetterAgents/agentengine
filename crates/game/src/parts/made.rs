@@ -14,6 +14,8 @@ struct Tower {
     /// What goes wrong.
     trouble: String,
 }
+static EDITION: AtomicU32 = AtomicU32::new(4);
+static CELL: AtomicU32 = AtomicU32::new(3);
 impl MeshSource for Tower {
     fn mesh(&self, mesh: &mut MeshBuilder) {
         static CALLS: AtomicU32 = AtomicU32::new(0);
@@ -21,6 +23,18 @@ impl MeshSource for Tower {
         match self.trouble.as_str() {
             "" => {}
             "empty" => return,
+            // Somebody edits this function between a save and its load.
+            "edited" => {
+                let now = EDITION.load(Ordering::Relaxed);
+                assert!(now > 0, "it has a mistake now");
+                mesh.cuboid(Vec3::ZERO, Vec3::new(self.width, 2. * now as f32, self.width));
+                return;
+            }
+            "cell" => {
+                let high = CELL.load(Ordering::Relaxed) as f32;
+                mesh.cuboid(Vec3::new(0., high / 2., 0.), Vec3::new(self.width, high, self.width));
+                return;
+            }
             "panic" => panic!("no such floor"),
             "wide" => {
                 for i in 0..self.floors {
@@ -392,4 +406,223 @@ fn a_worker_does_not_give_up_a_cell_because_of_two_meshes() {
     assert_eq!((made::described(world, &library).len(), library.take_faults().len()), (2, 0));
     made::check(world, &library);
     assert_eq!(library.take_faults().len(), 1);
+}
+
+/// A row of towers of different sizes, one that is drawn larger, and a toy that has fallen onto the first one.
+fn row() -> String {
+    let towers = (0..12).map(|i| {
+        format!("[entities.t{i}]\nat = [{}, 0, 20]\ntower = {{ floors = {}, width = 3 }}\nsolid = {{}}\n", i * 5, i + 1)
+    });
+    let toy = "[entities.toy]\nat = [-8, 11, 0]\nblob.size = 1\nsolid = {}\nbody = {}\n";
+    let large = "[entities.large]\nat = [-8, 0, 20]\ntransform.scale = [2, 1.5, 2]\nblob.size = 2\nsolid = {}\n";
+    towers.chain([toy.into(), large.into()]).collect()
+}
+fn loaded(folder: &tempfile::TempDir, save: &[u8]) -> Host<Town> {
+    let mut session = Session::<Town>::new(1, None, folder.path().into()).unwrap();
+    session.loud = true;
+    session.load(save).unwrap();
+    Host::new(session)
+}
+
+#[test]
+fn a_save_has_the_fields_in_place_of_the_triangles_and_goes_on_the_same() {
+    let (folder, mut host) = town(&row());
+    run(&mut host, 100);
+    let save = host.session.save();
+    let physics = |save: &[u8]| {
+        let text: agentengine_reflect::Value = agentengine_reflect::serde_json::from_slice(save).unwrap();
+        text["state"]["physics"]["state"]["data"].as_str().unwrap().len()
+    };
+    let with_fields = physics(&save);
+    // The same with the triangles, as if no component had described them.
+    let copy = &mut host.session.copy().unwrap();
+    let game = &mut copy.state.game;
+    let keys: Vec<String> = game.physics.model_sources().map(str::to_owned).collect();
+    assert_eq!(keys.len(), 15, "{keys:?}");
+    println!("{} bytes of keys, {with_fields} letters of physics", keys.iter().map(String::len).sum::<usize>());
+    let library = copy.state.base.library.common();
+    let library = crate::library::Library::with(library);
+    let mut plain = Physics::new();
+    for (entity, collider) in game.world.all::<Collider>() {
+        if let Shape::Model { name, .. } = &collider.shape {
+            let made = made::of(&game.world, entity, &library).unwrap();
+            let (points, triangles) = made::triangles(made.shape.as_ref().unwrap());
+            plain.add_model(name, points, triangles);
+        }
+    }
+    plain.sync(&mut game.world);
+    game.physics = plain;
+    let with_triangles = physics(&copy.save());
+    assert!(with_fields * 2 < with_triangles, "{with_fields} and {with_triangles} letters");
+
+    let mut other = loaded(&folder, &save);
+    assert_eq!(other.session.save(), save);
+    assert_eq!(told(&other), Vec::<String>::new());
+    for _ in 0..5 {
+        run(&mut host, 20);
+        run(&mut other, 20);
+        assert_eq!(other.session.hash(), host.session.hash());
+    }
+    assert_eq!((height(&other, -8.), height(&other, 8.)), (height(&host, -8.), 9.5));
+    assert!(height(&other, -8.) > 10.4, "the toy still lies on the tower");
+}
+
+#[test]
+fn a_function_that_has_been_edited_since_the_save_gives_the_new_shape() {
+    let one = "[entities.one]\nat = [0, 0, 0]\ntower = { width = 2, trouble = \"edited\" }\nsolid = {}\n";
+    let (folder, mut host) = town(one);
+    run(&mut host, 5);
+    assert_eq!(height(&host, 0.), 4.);
+    let save = host.session.save();
+    for (edition, wanted) in [(6, 6.), (0, 0.), (4, 4.)] {
+        EDITION.store(edition, Ordering::Relaxed);
+        let mut other = loaded(&folder, &save);
+        run(&mut other, 1);
+        assert_eq!((height(&other, 0.), height(&other, 8.)), (wanted, 9.5), "{edition}");
+        let log = other.session.log(Tick(0)).into_iter();
+        let noted = log.filter(|(_, event)| event.to_string().contains("others than when this was saved")).count();
+        assert_eq!(noted, usize::from(edition != 4));
+        run(&mut other, 40);
+        assert_eq!(told(&other).len(), usize::from(edition == 0), "{:?}", told(&other));
+        assert_eq!(loaded(&folder, &other.session.save()).session.hash(), other.session.hash());
+    }
+}
+
+#[test]
+fn a_replay_begins_with_a_state_that_has_only_the_fields() {
+    let (_folder, mut host) = town(&row());
+    run(&mut host, 30);
+    let mut saved = host.session.saved().unwrap();
+    assert_eq!(saved.hash(), host.session.hash());
+    change(&mut host, "left", |tower| tower.floors = 7);
+    let world = &mut saved.state.game.world;
+    let left = world.find("left").unwrap();
+    world.get_mut::<Tower>(left).unwrap().floors = 7;
+    (0..40).for_each(|_| saved.step());
+    run(&mut host, 40);
+    assert_eq!(saved.hash(), host.session.hash());
+}
+
+/// Two cells of a map, each with a tower that a component describes.
+#[derive(Clone, Reflect)]
+struct Field {
+    physics: Physics,
+    navigation: Navigation,
+    map: agentengine_scene::Map,
+}
+impl Game for Field {
+    const NAME: &str = "field";
+    type Command = ();
+    fn settings(settings: &mut crate::Settings) {
+        settings.map_navigation = Some(Default::default());
+    }
+    fn types(types: &mut Types) {
+        types.add_mesh::<Tower>();
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        Ok(Self { map: start.map("field")?, physics: Physics::new(), navigation: Navigation::default() })
+    }
+    fn map(&self) -> Option<&agentengine_scene::Map> {
+        Some(&self.map)
+    }
+    fn map_mut(&mut self) -> Option<&mut agentengine_scene::Map> {
+        Some(&mut self.map)
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        step.navigate(&mut self.map.world, &mut self.navigation, &mut self.physics);
+        step.physics(&mut self.map.world, &mut self.physics);
+    }
+}
+
+#[test]
+fn a_save_in_a_map_names_the_meshes_of_its_cells_too() {
+    let folder = tempfile::tempdir().unwrap();
+    let here = folder.path();
+    write(here, "maps/field.toml", "cell = 32\nnear = 20\nahead = 2\nalways = ['base']\ncells = 'row/*'");
+    write(here, "scenes/base.toml", "[entities.eye]\nat = [16, 12, 16]\ncamera = {}\nanchor = {}");
+    for x in 0..2 {
+        let tower = "tower = { floors = 2, width = 6, trouble = \"cell\" }\nsolid = {}";
+        write(
+            here,
+            &format!("scenes/row/{x}_0.toml"),
+            format!("[entities.t{x}]\nat = [{}, 0, 16]\n{tower}", x * 32 + 16),
+        );
+    }
+    let height = |session: &Session<Field>| {
+        let from = Vec3::new(16., 90., 16.);
+        let hit = session.state.game.physics.ray(from, Vec3::new(0., -1., 0.), 100., &Filter::default());
+        hit.map(|hit| hit.point.y())
+    };
+    let new = || Session::<Field>::new(1, None, here.into()).unwrap();
+    let mut session = new();
+    (0..12).for_each(|_| session.step());
+    assert_eq!(height(&session), Some(3.));
+    let keys: Vec<&str> = session.state.game.physics.model_sources().collect();
+    assert!(keys.len() == 1 && keys[0].starts_with("made:"), "{keys:?}");
+    let save = session.save();
+    let mut other = new();
+    other.load(&save).unwrap();
+    assert_eq!(other.save(), save);
+    (0..12).for_each(|_| other.step());
+    (0..12).for_each(|_| session.step());
+    assert_eq!(other.hash(), session.hash());
+    // After an edit of the function the map loads as well, also the ground that walkers go on.
+    CELL.store(5, Ordering::Relaxed);
+    let mut other = new();
+    other.load(&save).unwrap();
+    (0..3).for_each(|_| other.step());
+    assert_eq!(height(&other), Some(5.));
+}
+
+/// The town without the components that had described its meshes.
+#[derive(Clone, Reflect)]
+#[reflect(default)]
+struct Ruin {
+    world: World,
+    physics: Physics,
+}
+impl Default for Ruin {
+    fn default() -> Self {
+        Self { world: World::new(), physics: Physics::new() }
+    }
+}
+impl Game for Ruin {
+    const NAME: &str = "town";
+    type Command = ();
+    fn new(_: &mut Start) -> Result<Self> {
+        Ok(Self::default())
+    }
+    fn step(&mut self, step: &mut Step<()>) {
+        step.physics(&mut self.world, &mut self.physics);
+    }
+}
+
+#[test]
+fn a_save_loads_after_the_last_such_type_is_gone() {
+    let (folder, mut host) = town("");
+    run(&mut host, 2);
+    let mut session = Session::<Ruin>::new(1, None, folder.path().into()).unwrap();
+    session.load(&host.session.save()).unwrap();
+    session.step();
+    let from = |x| Vec3::new(x, 90., 0.);
+    let high = |x| session.state.game.physics.ray(from(x), Vec3::new(0., -1., 0.), 100., &Filter::default());
+    assert_eq!([-8., 0.].map(|x| high(x).map(|hit| hit.point.y())), [Some(0.); 2]);
+}
+
+#[test]
+fn triangles_that_a_game_gives_itself_do_not_depend_on_what_the_library_has_seen() {
+    let (folder, mut host) = town("");
+    run(&mut host, 2);
+    let game = game_of(&mut host);
+    let left = game.world.find("left").unwrap();
+    game.world.remove::<crate::Solid>(left);
+    game.world.get_mut::<Tower>(left).unwrap().floors = 9;
+    let Shape::Model { name, .. } = &game.world.get::<Collider>(left).unwrap().shape else { panic!() };
+    let roof = [[-3., 1., 3.], [3., 1., 3.], [3., 1., -3.], [-3., 1., -3.]].map(Vec3::from);
+    game.physics.add_model(name, roof.into(), vec![[0, 1, 2], [0, 2, 3]]);
+    let mut other = loaded(&folder, &host.session.save());
+    run(&mut host, 3);
+    run(&mut other, 3);
+    assert_eq!((height(&host, -8.), height(&other, -8.)), (1., 1.));
+    assert_eq!(host.session.hash(), other.session.hash());
 }

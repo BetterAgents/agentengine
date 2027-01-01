@@ -23,7 +23,7 @@ pub(super) trait Packed: Sized {
     fn prepared(&self) -> Option<(usize, Vec<u8>)> {
         None
     }
-    fn resolve(_: usize, _: &[u8], _: &Reader) -> agentengine_core::Result<Self> {
+    fn resolve(_: usize, _: &[u8], _: &mut Reader) -> agentengine_core::Result<Self> {
         Err(Fault::new("the saved colliders are for space").fix("load them into a 3D Physics"))
     }
     fn hash_models(&self, _: &mut StateHash) {}
@@ -169,7 +169,7 @@ impl Physics {
         };
         *self.state = if format == Some(PREPARED) || value.get("sources").is_some() {
             // Rebuilding from components without the named models would lose the ground.
-            let restore = || {
+            let mut restore = || {
                 if format != Some(PREPARED) {
                     return Err(damaged());
                 }

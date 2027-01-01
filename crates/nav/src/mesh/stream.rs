@@ -21,14 +21,23 @@ type Resolve = dyn Fn(&str, &NavMap, Cell, u64) -> Result<PreparedTiles> + Send 
 
 /// Give one to the save reader with `Reader::give(Arc::new(resolver))`. It rebuilds
 /// missing inputs, even in a process that has never seen this map.
-pub struct TileResolver(Box<Resolve>);
+pub struct TileResolver {
+    resolve: Box<Resolve>,
+    may_change: bool,
+}
 
 impl TileResolver {
     /// The arguments are the key passed to [`NavMesh::stream`] (empty for an unnamed
     /// map), the saved layout and settings, the cell and the expected input hash.
     /// The reader checks the result before it installs anything.
     pub fn new(resolve: impl Fn(&str, &NavMap, Cell, u64) -> Result<PreparedTiles> + Send + Sync + 'static) -> Self {
-        Self(Box::new(resolve))
+        Self { resolve: Box::new(resolve), may_change: false }
+    }
+    /// Take the tiles of now, if a function of the game makes some of the ground. It can be another one than when the save
+    /// was made. Then the mesh has a new [`version`](NavMesh::version), so that everybody looks for a way again.
+    pub fn may_change(mut self) -> Self {
+        self.may_change = true;
+        self
     }
 }
 
@@ -469,7 +478,7 @@ impl Stream {
         (width, cells, batches, removed): Saved,
         source: Option<String>,
         reader: &Reader,
-    ) -> Result<(Self, BTreeMap<String, Link>)> {
+    ) -> Result<(Self, BTreeMap<String, Link>, bool)> {
         let map = NavMap::new(settings, width, cells)?;
         // Check the schedule before asking for potentially expensive input.
         let mut wanted = BTreeMap::new();
@@ -486,17 +495,19 @@ impl Stream {
         let cache = reader.context::<NavMap>();
         let resolver = reader.context::<TileResolver>();
         let mut stream = Stream::new(&map, source);
-        let mut links = BTreeMap::new();
+        let (mut links, mut others) = (BTreeMap::new(), false);
         for (cell, (hash, count)) in wanted {
             let ready = if let Some(ready) = cache.as_ref().and_then(|map| map.get(hash)) {
                 ready
             } else if let Some(resolve) = &resolver {
-                resolve.0(stream.source.as_deref().unwrap_or(""), &map, cell, hash)?
+                (resolve.resolve)(stream.source.as_deref().unwrap_or(""), &map, cell, hash)?
             } else {
                 return Err(Fault::new(format!("missing navigation input {hash:016x} for map cell {cell:?}"))
                     .fix("give the reader a TileResolver or a NavMap with the prepared cells still held"));
             };
-            if ready.hash() != hash {
+            let is_other = ready.hash() != hash;
+            others |= is_other;
+            if is_other && !resolver.as_ref().is_some_and(|resolver| resolver.may_change) {
                 return Err(Fault::new(format!(
                     "navigation input for map cell {cell:?} has hash {:016x}, expected {hash:016x}",
                     ready.hash()
@@ -513,7 +524,7 @@ impl Stream {
                     .fix("restore the matching map and save"));
             }
         }
-        Ok((stream, links))
+        Ok((stream, links, others))
     }
 }
 
