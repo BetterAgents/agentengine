@@ -272,6 +272,7 @@ pub fn problems(world: &World, library: &Library) -> Vec<Fault> {
         }
     }
     faults.append(&mut told);
+    faults.extend(crate::screen::problems(world, library));
     for (entity, own) in world.all::<TerrainLook>() {
         if own.mesh_tint.is_some()
             && (own.bank.is_none()

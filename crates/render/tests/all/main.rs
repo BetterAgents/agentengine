@@ -21,6 +21,7 @@ mod ray_probes;
 mod rays;
 mod renderer;
 mod scene;
+mod screen;
 mod skin;
 mod smoothing;
 mod sun;

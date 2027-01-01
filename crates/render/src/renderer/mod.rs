@@ -31,10 +31,12 @@ pub use polish::PolishReport;
 mod probes;
 pub use passes::{Asked, Passes, Values, look};
 pub use probes::{ProbeReport, ProbeSeen, ProbeStore};
+pub use screen::Screens;
 mod range;
 mod rays;
 pub use rays::{RayReport, mirrors::RayMirrorReport};
 mod rows;
+mod screen;
 mod shadows;
 mod skin;
 mod smoke;
@@ -384,6 +386,9 @@ struct ScenePass {
     /// In place of them.
     nothing: probes::Shown,
     smooth: Option<smooth::Smooth>,
+    screen_function: Option<screen::Shown>,
+    /// Of the last view.
+    time: f32,
     output: Texture,
 }
 
@@ -881,6 +886,8 @@ impl ScenePass {
             mirrors: None,
             nothing,
             smooth,
+            screen_function: None,
+            time: 0.,
             output,
         };
         pass.polish = pass.prepare_polish(gpu, cache, &pass.batch, &pass.materials)?;
@@ -1045,10 +1052,13 @@ impl ScenePass {
         focus: Option<focus::Wanted>,
         reflection: Option<MirrorPass<'_>>,
         rays: Option<&mut rays::Cache>,
+        screens: Option<&Arc<screen::Screens>>,
     ) -> Result<Stats> {
         camera.check()?;
         self.world.directional(gpu, &camera.environment);
         self.batch.environment = camera.environment.clone();
+        self.time = camera.time;
+        self.screen_function(gpu, screens)?;
         let view = &View::new(camera, self.display_size());
         self.world.follow(gpu, &self.batch);
         let limit = self.lamps.limit(&self.batch);
@@ -1247,7 +1257,7 @@ impl ScenePass {
             let light = MirrorPass::Lit { source: &frames[0], to_source };
             let mut reflected = camera.clone();
             reflected.camera = reflected.camera.relative(pass.batch.origin);
-            *stats = pass.encode(gpu, graph, &reflected, None, None, None, None, Some(light), None)?;
+            *stats = pass.encode(gpu, graph, &reflected, None, None, None, None, Some(light), None, None)?;
             graph.encoder.copy_texture_to_texture(pass.output.as_image_copy(), image.as_image_copy(), image.size());
         }
         self.record(gpu, graph, view, &plan, &lamps, &visit, merge)?;
@@ -1419,7 +1429,11 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if painted || self.lens_depth() || self.motion_active() { StoreOp::Store } else { store };
+            let kept = if painted || self.lens_depth() || self.screen_depth() || self.motion_active() {
+                StoreOp::Store
+            } else {
+                store
+            };
             let depth = depth(&self.depth, LoadOp::Clear(0.0), kept);
             let label = if env.mirror.is_some() { "mirror" } else { "solid" };
             let mut pass = graph.render(label, &[Some(attachment)], Some(depth));
@@ -1458,7 +1472,7 @@ impl ScenePass {
         self.spread(graph);
         let finished = self.output();
         let output = self.smooth.as_ref().filter(|_| !self.skips("smoothing")).map_or(&finished, |s| &s.picture);
-        self.lens(graph, output);
+        self.finish(gpu, graph, view, output)?;
         if let Some(smooth) = self.smooth.as_ref().filter(|_| !self.skips("smoothing")) {
             smooth.draw(graph, &finished);
         }
@@ -1576,7 +1590,11 @@ impl ScenePass {
                     ..target(&self.color, LoadOp::Load)
                 }
             };
-            let kept = if self.lens_depth() || self.motion_active() { StoreOp::Store } else { StoreOp::Discard };
+            let kept = if self.lens_depth() || self.screen_depth() || self.motion_active() {
+                StoreOp::Store
+            } else {
+                StoreOp::Discard
+            };
             let depth = depth(&self.depth, LoadOp::Load, kept);
             let mut pass = graph.render("transparent", &[Some(attachment)], Some(depth));
             self.shared(&mut pass);
@@ -1636,6 +1654,7 @@ impl ScenePass {
             ("autofocus", self.batch.environment.autofocus && self.focus.is_some()),
             ("motion blur", self.blurs_motion()),
             ("motion", self.materials.motion_tools.is_some()),
+            ("screen function", self.batch.environment.screen.is_some()),
         ];
         let own = own.into_iter().filter(|(_, is_used)| *is_used).map(|(name, _)| name.to_owned());
         let kinds = self.materials.kinds.iter().map(|k| k.name.clone());

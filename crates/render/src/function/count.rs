@@ -1,18 +1,20 @@
 //! What a function may consist of, and how much it calculates. All on the checked form of the compiler.
-use super::{OPERATIONS, Read, line};
+use super::{Read, Role, line};
 use agentengine_core::Result;
 use wgpu::naga::{
     self, AddressSpace, ArraySize, BinaryOperator as Op, Block, Expression as E, Function, Handle, MathFunction as M,
     Module, ScalarKind, Span, Statement as S, Type, TypeInner as Ty, valid::FunctionInfo,
 };
 
-const ONLY: &str = "use only what is in Point";
 /// Numbers in all constants together. The card keeps them in memory, also those that a short text makes, such as
 /// `array<f32, 400000000>()`.
 pub(super) const TABLES: u32 = 4096;
 /// Statements and steps with all calls counted, also those that cost the card nothing. The driver puts each function in
 /// wherever it is called, and reads all of that before the first picture.
 pub(super) const PARTS: u32 = 16 << 10;
+
+/// What `near` costs more than its stand-in calculates: the picture once, and the depth five times.
+const NEAR: u32 = 24;
 
 /// Numbers in a value of this type, and whether there is an array in it.
 fn numbers(module: &Module, ty: &Ty) -> (u32, bool) {
@@ -87,7 +89,7 @@ fn types(read: &Read) -> Result<()> {
             let taken = functions.iter().find(|(_, f)| f.arguments.iter().any(|a| a.ty == handle));
             let known = Some(types.get_span(handle)).filter(Span::is_defined);
             let span = known.or(taken.map(|(f, _)| functions.get_span(f))).unwrap_or_default();
-            return Err(read.fault(span, "a type that a surface function has no use for", ONLY));
+            return Err(read.fault(span, format!("a type that {} has no use for", read.role), read.role.only()));
         }
     }
     Ok(())
@@ -95,7 +97,8 @@ fn types(read: &Read) -> Result<()> {
 
 fn statements(read: &Read, block: &Block) -> Result<()> {
     for (statement, &span) in block.span_iter() {
-        let refused = |cause: &str, fix: &str| Err(read.fault(span, cause, fix));
+        let role = read.role;
+        let refused = |cause: String, fix: String| Err(read.fault(span, cause, fix));
         match statement {
             S::Emit(_) | S::Break | S::Return { .. } | S::Store { .. } | S::Call { .. } => {}
             S::Block(inner) => statements(read, inner)?,
@@ -105,16 +108,20 @@ fn statements(read: &Read, block: &Block) -> Result<()> {
             }
             S::Switch { cases, .. } => cases.iter().try_for_each(|case| statements(read, &case.body))?,
             S::Loop { .. } | S::Continue => {
-                return refused("a loop", "a surface function has none, write its rounds out");
+                return refused("a loop".into(), format!("{role} has none, write its rounds out"));
             }
-            S::Kill => return refused("discard: a surface function leaves no holes", "give the pixel a color instead"),
-            _ => return refused("a surface function only calculates", ONLY),
+            S::Kill => {
+                let cause = format!("discard: {role} leaves no holes");
+                return refused(cause, "give the pixel a color instead".into());
+            }
+            _ => return refused(format!("{role} only calculates"), role.only()),
         }
     }
     Ok(())
 }
 
 fn expressions(read: &Read, function: &Function) -> Result<()> {
+    let only = [format!("{} only calculates", read.role), read.role.only()];
     for (handle, expression) in function.expressions.iter() {
         let (cause, fix) = match expression {
             E::Literal(_) | E::Constant(_) | E::ZeroValue(_) | E::Compose { .. } | E::Access { .. } => continue,
@@ -125,8 +132,8 @@ fn expressions(read: &Read, function: &Function) -> Result<()> {
                 ("a dot product of packed numbers", "unpack them first: `dot(unpack4xU8(a), unpack4xU8(b))`")
             }
             E::Relational { .. } | E::Math { .. } | E::As { .. } | E::Bitcast { .. } | E::CallResult(_) => continue,
-            E::Derivative { .. } => ("a derivative", "use at.pixel, the metres that a pixel covers"),
-            _ => ("a surface function only calculates", ONLY),
+            E::Derivative { .. } => ("a derivative", "use at.pixel, which says how much a pixel covers"),
+            _ => (only[0].as_str(), only[1].as_str()),
         };
         return Err(read.fault(function.expressions.get_span(handle), cause, fix));
     }
@@ -258,11 +265,13 @@ fn call(function: Handle<Function>, whole: &[u32]) -> u32 {
 
 /// The steps of each function with all that it calls, as often as it calls it. The compiler puts a function behind those
 /// that it calls, so each one is looked at once, however deep they are.
-pub(super) fn operations(module: &Module, info: &naga::valid::ModuleInfo) -> Vec<u32> {
+pub(super) fn operations(module: &Module, info: &naga::valid::ModuleInfo, role: Role) -> Vec<u32> {
     let mut whole: Vec<u32> = Vec::with_capacity(module.functions.len());
     for (handle, function) in module.functions.iter() {
         let steps = Steps { module, info: &info[handle], function };
-        whole.push(steps.own().saturating_add(steps.called(&function.body, &whole)));
+        let is_near = role == Role::Screen && function.name.as_deref() == Some("near");
+        let read = if is_near { NEAR } else { 0 };
+        whole.push(steps.own().saturating_add(steps.called(&function.body, &whole)).saturating_add(read));
     }
     whole
 }
@@ -291,7 +300,7 @@ fn parts(module: &Module) -> Vec<u32> {
 }
 fn long(read: &Read) -> Result<()> {
     let whole = parts(read.module);
-    if whole.get(read.surface.index()).is_none_or(|parts| *parts <= PARTS) {
+    if whole.get(read.entry.index()).is_none_or(|parts| *parts <= PARTS) {
         return Ok(());
     }
     let own = read.module.functions.iter().map(|(at, f)| (whole[at.index()], read.module.functions.get_span(at), f));
@@ -341,7 +350,7 @@ fn dearest(read: &Read) -> Option<(u32, Span)> {
             best = Some((cost, span));
         }
     };
-    let (mut open, mut seen) = (vec![read.surface], vec![false; functions.len()]);
+    let (mut open, mut seen) = (vec![read.entry], vec![false; functions.len()]);
     while let Some(handle) = open.pop() {
         if std::mem::replace(&mut seen[handle.index()], true) {
             continue;
@@ -363,7 +372,7 @@ pub(super) fn limits(read: &Read) -> Result<()> {
     tables(read)?;
     if let Some((_, global)) = read.module.global_variables.iter().next() {
         let name = global.name.as_deref().unwrap_or_default();
-        return Err(read.fault(Span::UNDEFINED, format!("a global: {name}"), ONLY));
+        return Err(read.fault(Span::UNDEFINED, format!("a global: {name}"), read.role.only()));
     }
     if let Some(entry) = read.module.entry_points.first() {
         return Err(read.fault(Span::UNDEFINED, format!("an entry point: {}", entry.name), "the engine has its own"));
@@ -372,9 +381,10 @@ pub(super) fn limits(read: &Read) -> Result<()> {
         statements(read, &function.body)?;
         expressions(read, function)?;
     }
-    if read.operations > OPERATIONS {
+    let most = read.role.operations();
+    if read.operations > most {
         let many = if read.operations == u32::MAX { "far too many".into() } else { read.operations.to_string() };
-        let cause = format!("{many} operations with all calls counted, a surface function has at most {OPERATIONS}");
+        let cause = format!("{many} operations with all calls counted, {} has at most {most}", read.role);
         let there = |span: &Span| read.text.get(span.to_range()?)?.lines().next();
         return Err(match dearest(read).filter(|(cost, _)| *cost > 1) {
             Some((cost, span)) => {
@@ -382,10 +392,51 @@ pub(super) fn limits(read: &Read) -> Result<()> {
                 read.fault(span, cause, format!("use fewer such as `{step}`, which counts {cost} and is the dearest"))
             }
             None => {
-                let span = read.module.functions.get_span(read.surface);
+                let span = read.module.functions.get_span(read.entry);
                 read.fault(span, cause, "use fewer noises: `hills3` is the most expensive")
             }
         });
     }
     long(read)
+}
+
+/// Whether the function or what it calls looks at a part of `Pixel` that comes from the depth of the scene.
+pub(super) fn reads_depth(read: &Read) -> bool {
+    fn calls(block: &Block, open: &mut Vec<Handle<Function>>) {
+        for statement in block {
+            match statement {
+                S::Call { function, .. } => open.push(*function),
+                S::Block(inner) => calls(inner, open),
+                S::If { accept, reject, .. } => [accept, reject].into_iter().for_each(|b| calls(b, open)),
+                S::Switch { cases, .. } => cases.iter().for_each(|case| calls(&case.body, open)),
+                _ => {}
+            }
+        }
+    }
+    let module = read.module;
+    let (mut open, mut seen) = (vec![read.entry], vec![false; module.functions.len()]);
+    while let Some(handle) = open.pop() {
+        if std::mem::replace(&mut seen[handle.index()], true) {
+            continue;
+        }
+        let function = &module.functions[handle];
+        let steps = Steps { module, info: &read.info[handle], function };
+        let looks = function.expressions.iter().any(|(_, expression)| {
+            let E::AccessIndex { base, index } = *expression else { return false };
+            let whole = match steps.ty(base) {
+                Ty::Pointer { base, .. } => &module.types[*base].inner,
+                ty => ty,
+            };
+            let Ty::Struct { members, .. } = whole else { return false };
+            // No struct of the author can have the name `Pixel`, but one can have such a part.
+            let is_pixel = members.first().is_some_and(|first| first.name.as_deref() == Some("spot"));
+            let name = members.get(index as usize).and_then(|part| part.name.as_deref());
+            is_pixel && matches!(name, Some("depth" | "normal" | "place" | "metres"))
+        });
+        if looks {
+            return true;
+        }
+        calls(&function.body, &mut open);
+    }
+    false
 }
