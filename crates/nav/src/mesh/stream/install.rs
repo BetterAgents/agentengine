@@ -1,8 +1,9 @@
 //! Apply all planned prefixes at once, in an order independent of the workers.
 use super::edit::Refresh;
 use super::{
-    Cell, Layout, Link, NavMap, NavMesh, Piece, PreparedTiles, Rows, Stream, Tiles, add_links, check_count, check_total,
+    Cell, Layout, Link, NavMap, NavMesh, PreparedTiles, Rows, Stream, Tiles, add_links, check_count, check_total,
 };
+use crate::mesh::pieces::Pieces;
 use agentengine_core::{Fault, Result, Vec3};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -158,7 +159,7 @@ impl NavMesh {
         &mut self,
         stream: Stream,
         links: Arc<BTreeMap<String, Link>>,
-        pieces: Arc<BTreeMap<String, Piece>>,
+        pieces: Arc<Pieces>,
     ) -> Result<()> {
         let total: usize = stream.live.values().map(|(_, count)| count).sum();
         check_total(total)?;

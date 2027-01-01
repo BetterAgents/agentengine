@@ -9,6 +9,7 @@ pub(super) use rows::Rows;
 use edit::Edited;
 
 use super::piece::Grid;
+use super::pieces::Pieces;
 use super::{Link, MOST_TILES, NavMesh, NavSettings, Piece, Plan, SIDES, Tile, Tiles, plan};
 use agentengine_core::{Fault, Result, Vec2};
 use agentengine_reflect::{Reader, Reflect, StateHash, state_hash};
@@ -74,7 +75,7 @@ struct Batch {
     cell: Cell,
     plan: Plan,
     width: f32,
-    pieces: BTreeMap<String, Piece>,
+    pieces: Pieces,
     links: BTreeMap<String, Link>,
     owned: BTreeMap<String, u64>,
     costs: BTreeMap<String, f32>,
@@ -106,7 +107,7 @@ impl PreparedTiles {
 
     /// A piece, the area it paints and the cost it supplies, including in the margin.
     pub fn costs(&self) -> impl Iterator<Item = (&String, &String, f32)> {
-        self.0.costs.iter().map(|(name, &cost)| (name, &self.0.pieces[name].area, cost))
+        self.0.costs.iter().map(|(name, &cost)| (name, &self.0.pieces.all()[name].area, cost))
     }
 }
 
@@ -282,7 +283,7 @@ impl NavMap {
         let key = hash.finish();
         let same = |made: &Batch| {
             made.cell == cell
-                && made.pieces == input
+                && *made.pieces.all() == input
                 && made.links == links
                 && made.owned == owned
                 && made.costs == costs
@@ -299,10 +300,10 @@ impl NavMap {
             low: (x, z),
             count: (right - x, back - z),
             // Costs belong to the live mesh. Only the relative order of names matters here.
-            pieces: Arc::new(input),
+            pieces: Arc::new(input.into()),
             ..NavMesh::default()
         };
-        work.areas = work.names(&work.pieces)?;
+        work.areas = work.names(work.pieces())?;
         work.tiles = Tiles::Grid((z..back).flat_map(|j| (x..right).map(move |i| Tile::empty((i, j)))).collect());
         let all: Vec<_> = (0..work.tiles.len()).collect();
         work.rebuild(&all);
@@ -677,10 +678,10 @@ mod tests {
                 let a = prepare(1);
                 let b = prepare(2);
                 assert_ne!(a.hash(), b.hash());
-                assert_eq!(a.0.pieces.len(), 1);
-                let land = &a.0.pieces["land"];
+                assert_eq!(a.0.pieces.all().len(), 1);
+                let land = &a.0.pieces.all()["land"];
                 assert!(land.triangle_count() < field().triangle_count() / 4);
-                assert!(Arc::ptr_eq(land.grid.as_ref().unwrap(), b.0.pieces["land"].grid.as_ref().unwrap()));
+                assert!(Arc::ptr_eq(land.grid.as_ref().unwrap(), b.0.pieces.all()["land"].grid.as_ref().unwrap()));
                 for (tile, full) in a.0.tiles.iter().zip(reference.0.tiles.iter()) {
                     assert!(!tile.polys.is_empty());
                     assert_eq!(tile.geometry, full.geometry);

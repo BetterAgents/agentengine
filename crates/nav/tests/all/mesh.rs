@@ -296,6 +296,24 @@ fn a_changed_mesh_is_like_a_new_one() {
     }
 }
 
+#[test]
+fn a_change_that_is_refused_changes_nothing() {
+    let mut mesh = build([("floor", floor(0., 0., 10., 10., 0.)), ("wall", block(4., 0., 0., 5., 3., 8.))]);
+    let (before, hash) = (mesh.clone(), state_hash(&mesh));
+    let stray = floor(1e8, 0., 1e8 + 100., 10., 0.);
+    let changes = [("wall", None), ("new", Some(floor(10., 0., 20., 10., 0.))), ("floor", Some(stray.clone()))];
+    for changes in [changes.to_vec(), vec![("floor", None), ("floor", Some(stray))]] {
+        mesh.put_all(changes).unwrap_err();
+        assert!(mesh == before && state_hash(&mesh) == hash);
+    }
+    // The next change starts from the ground as it was.
+    let wall = || block(6., 0., 0., 7., 3., 8.);
+    mesh.put("wall", wall()).unwrap();
+    let fresh = build([("floor", floor(0., 0., 10., 10., 0.)), ("wall", wall())]);
+    assert_eq!(mesh.pieces(), fresh.pieces());
+    assert_eq!(mesh.overlay().lines, fresh.overlay().lines);
+}
+
 /// Copies share their tiles. Each goes its own way next to one that was loaded and shares nothing.
 #[test]
 fn copies_never_see_the_changes_of_each_other() {
