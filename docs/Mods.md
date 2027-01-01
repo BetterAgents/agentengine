@@ -977,9 +977,10 @@ material = { shader = "lava", numbers = { heat = 2 }, color = "#3a2420" }
 
 **A game that sets `settings.mods.files` also lets mods bring surface functions.** There is no switch for them alone,
 and the player is not asked. Such a function gets one point of a surface and gives back its color, metal, light and
-normal, or one pixel of the picture with its neighbours. It cannot read a file or the state of the game, and it can change or send nothing. It
+normal, or one pixel of the picture with its neighbours. It cannot read a file or the state of the game, and it can
+change or send nothing. It
 can look bad or hide something in the picture, and it takes time on the graphics card: about a millisecond for each
-layer that fills the picture. The engine checks it before the graphics card gets it, and a program of its maker
+layer that fills the picture, and up to three for one that changes the whole picture. The engine checks it before the graphics card gets it, and a program of its maker
 compiles it then. A mistake in that program is the risk that is left. If the game stops in its first second because of
 it, the next start is without mods.
 

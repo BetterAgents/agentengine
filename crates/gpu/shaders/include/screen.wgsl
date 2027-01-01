@@ -25,6 +25,8 @@ struct AeView {
 const AE_FAR = 1e6;
 // `near` goes no further. Around a part of a picture so much more is drawn.
 const AE_REACH = 64.0;
+// The place of the pixel that is drawn.
+var<private> ae_spot: vec2f;
 
 @vertex
 fn vs(@builtin(vertex_index) vertex: u32) -> @builtin(position) vec4f {
@@ -41,14 +43,17 @@ fn ae_place(pixel: vec2f, depth: f32, pixels: vec2f) -> vec3f {
     let there = (pixel / pixels * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0)) * (c[2].w * z + c[3].w);
     return vec3f((there - c[2].xy * z - c[3].xy) / vec2f(c[0].x, c[1].y), z);
 }
-// A step along the face that is seen in the middle: to the side on which the depth changes less. Beyond the border of the
-// picture there is none, and the clamped one would turn the face.
+// A step along the face that is seen in the middle: to the side whose two pixels lie in one plane with it, or else to the
+// nearer one. The depth of a plane is straight across the picture. Beyond the border there is no side, and the clamped
+// one would turn the face.
 fn ae_along(own: vec3f, deep: f32, middle: vec2f, step: vec2f, pixels: vec2f) -> vec3f {
     let before = ae_deep(vec2i(middle - step));
     let after = ae_deep(vec2i(middle + step));
+    let off_before = abs(2.0 * before - ae_deep(vec2i(middle - 2.0 * step)) - deep) + abs(before - deep) / 64.0;
+    let off_after = abs(2.0 * after - ae_deep(vec2i(middle + 2.0 * step)) - deep) + abs(after - deep) / 64.0;
     let is_first = any(middle < step);
     let is_last = any(middle + step > pixels);
-    if is_last || (!is_first && abs(before - deep) < abs(after - deep)) {
+    if is_last || (!is_first && off_before < off_after) {
         return own - ae_place(middle - step, before, pixels);
     }
     return ae_place(middle + step, after, pixels) - own;
@@ -70,7 +75,8 @@ fn ae_read(spot: vec2f) -> Pixel {
 
     let turn = mat3x3f(ae_view.inv_view[0].xyz, ae_view.inv_view[1].xyz, ae_view.inv_view[2].xyz);
     var own = ae_place(middle, deep, pixels);
-    let eye = select(-normalize(own), vec3f(0.0, 0.0, 1.0), ae_view.parallel != 0u);
+    // Without the depth, which is not there for a function that reads nothing else of it.
+    let eye = select(-normalize(ae_place(part, 0.5, vec2f(1.0))), vec3f(0.0, 0.0, 1.0), ae_view.parallel != 0u);
     at.eye = turn * eye;
     at.depth = AE_FAR;
     if deep > 0.0 {
@@ -89,9 +95,10 @@ fn ae_read(spot: vec2f) -> Pixel {
     at.metres = 2.0 * (c[2].w * own.z + c[3].w) / (c[1].y * ae_view.extent.y);
     return at;
 }
-// What is seen so many points to the right and down from there, at most 64.
+// What is seen so many points to the right and down from there, at most 64 from the pixel that is drawn.
 fn near(at: Pixel, by: vec2f) -> Pixel {
-    return ae_read(at.spot + by * min(1.0, AE_REACH / max(length(by), AE_REACH)));
+    let off = at.spot + by - ae_spot;
+    return ae_read(ae_spot + off * min(1.0, AE_REACH / max(length(off), AE_REACH)));
 }
 
 // 0 for what is no number or has no end. It looks at the exponent: a compiler with fast mathematics takes `x != x` out.
@@ -103,6 +110,7 @@ fn ae_finite(v: vec3f) -> vec3f {
 @fragment
 fn fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let pixels = vec2f(textureDimensions(ae_picture));
-    let at = ae_read(ae_view.corner + position.xy / pixels * ae_view.extent);
+    ae_spot = ae_view.corner + position.xy / pixels * ae_view.extent;
+    let at = ae_read(ae_spot);
     return vec4f(saturate(ae_finite(screen(at))), 1.0);
 }

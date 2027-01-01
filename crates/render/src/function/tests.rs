@@ -107,9 +107,11 @@ fn what_a_surface_cannot_do_is_refused_with_its_line() {
 #[test]
 fn a_helper_with_a_name_of_the_engine_is_refused() {
     let own = |name: &str| format!("{PLAIN}\n\nfn {name}(x: f32) -> f32 {{ return x; }}");
-    for name in ["shoulder", "hills3", "scatter", "lit", "fs", "soft_lit", "ae_finite", "ae_mine"] {
+    for name in ["shoulder", "hills3", "scatter", "lit", "fs", "soft_lit"] {
         refused(&own(name), 3, &format!("the engine has a `{name}` too"), "another name");
     }
+    refused(&own("ae_mine"), 3, "`ae_mine` is a name of the engine", "another name");
+    refused(&body("look.color *= ae_numbers(vec4f(1.0)).none;"), 4, "`ae_numbers` is a name of the engine", "");
     // The text around the function would call these too.
     for name in ["saturate", "max", "vec3f", "mat4x4f"] {
         refused(&own(name), 3, &format!("WGSL has a `{name}` too"), "another name");
@@ -417,6 +419,16 @@ fn a_function_for_the_whole_picture_is_told_by_its_name() -> Result<()> {
     };
     assert_eq!(read(&text(""))?.numbers().len(), SCREEN_NUMBERS);
     refused(&text(" late=1"), 1, "a screen function has at most 16", "first line");
+    Ok(())
+}
+#[test]
+fn the_other_name_can_be_that_of_a_helper() -> Result<()> {
+    let blend = "fn screen(a: vec3f, b: vec3f) -> vec3f { return 1.0 - (1.0 - a) * (1.0 - b); }";
+    assert!(!read(&format!("{blend}\n{PLAIN}"))?.is_screen());
+    let helper = "fn surface(x: f32) -> f32 { return x; }";
+    assert!(
+        read(&format!("fn screen(at: Pixel) -> vec3f {{ return at.color * surface(2.0); }}\n{helper}"))?.is_screen()
+    );
     Ok(())
 }
 #[test]

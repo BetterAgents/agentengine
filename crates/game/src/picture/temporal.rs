@@ -86,8 +86,8 @@ impl Upscaling {
     /// the same shaders is loaded for that, because later nothing compiles.
     pub(super) fn later(&self, picture: &Composed, window: bool) -> Option<Temporal> {
         let request = picture.upscale.temporal(LATER.map(|n| 2 * n))?;
-        (window && picture.render_height != 0 && !picture.rests() && self.retired != Some(request.method))
-            .then_some(request)
+        // Also while it rests: the function can go in play.
+        (window && picture.render_height != 0 && self.retired != Some(request.method)).then_some(request)
     }
 
     pub(super) fn target(&mut self, [width, height]: [u32; 2]) -> Result<Target> {
@@ -119,11 +119,14 @@ impl Upscaling {
     }
 }
 
+/// A function that looks at the depth of the scene, which would move a little with each of several pictures, and every
+/// line with it. So the window is only enlarged.
+pub(super) fn rests(screen: Option<&crate::screen::Called>) -> bool {
+    screen.is_some_and(|screen| screen.reads_depth)
+}
 impl Composed {
-    /// Its function looks at the depth of the scene, which would move a little with each of several pictures, and every
-    /// line with it. So the window is only enlarged.
     pub(super) fn rests(&self) -> bool {
-        self.screen.as_ref().is_some_and(|screen| screen.reads_depth)
+        rests(self.screen.as_ref())
     }
 }
 

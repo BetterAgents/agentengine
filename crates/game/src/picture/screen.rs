@@ -6,7 +6,7 @@ use agentengine_gpu::{Gpu, Graph, wgpu};
 use agentengine_render::Screens;
 use std::{path::Path, sync::Arc};
 
-/// Made with the first flat picture that has one.
+/// Made with the first flat picture.
 #[derive(Default)]
 pub(super) struct FlatScreen {
     screens: Option<(Arc<Functions>, Option<Screens>)>,
@@ -23,18 +23,16 @@ impl FlatScreen {
         let made = agentengine_gpu::texture(&gpu.device, "before the screen function", extent, OUTPUT, 1, usage);
         self.before.insert((size, made.create_view(&Default::default()))).1.clone()
     }
-    pub fn draw(
-        &mut self,
-        (gpu, graph): (&Gpu, &mut Graph),
-        (shaders, functions): (&Path, Arc<Functions>),
-        picture: &Composed,
-        output: &wgpu::TextureView,
-    ) -> Result<()> {
-        let Some((screen, (_, before))) = picture.screen().zip(self.before.as_ref()) else { return Ok(()) };
+    /// Nothing if it has these functions.
+    pub fn load(&mut self, gpu: &Gpu, shaders: &Path, functions: Arc<Functions>) -> Result<()> {
         if self.screens.as_ref().is_none_or(|(known, _)| !Arc::ptr_eq(known, &functions)) {
             let made = Screens::new(gpu, shaders, functions.all())?;
             self.screens = Some((functions, made));
         }
+        Ok(())
+    }
+    pub fn draw(&self, gpu: &Gpu, graph: &mut Graph, picture: &Composed, output: &wgpu::TextureView) -> Result<()> {
+        let Some((screen, (_, before))) = picture.screen().zip(self.before.as_ref()) else { return Ok(()) };
         let Some((_, Some(screens))) = &self.screens else { return Ok(()) };
         screens.draw(gpu, graph, (&screen, picture.time as f32), before, output)
     }

@@ -182,6 +182,11 @@ impl Game for Flat {
         let size = frame.size;
         frame.flat(Vec2::ZERO, 10.).rect(Vec2::ZERO, Vec2::new(40., 40.), Color::rgb(0., 0., 1.));
         frame.rect(Rect2::new(Vec2::ZERO, Vec2::new(size.x, size.y * 0.25)), Color::WHITE);
+        if let Some(own) = &mut frame.post_process
+            && own.numbers.contains_key("other")
+        {
+            *own = PostProcess { shader: Some("trun".into()), ..PostProcess::default() };
+        }
     }
 }
 #[test]
@@ -197,4 +202,24 @@ fn a_flat_game_has_one_too_below_what_it_draws_over_its_world() {
     shader(folder.path(), "turn", INK);
     host.reload();
     host.take(&small()).unwrap();
+}
+#[test]
+fn a_flat_game_has_all_of_them_from_its_first_picture_and_hears_of_a_wrong_name_in_draw() {
+    let folder = tempfile::tempdir().unwrap();
+    shader(folder.path(), "turn", "//! numbers other=1\nfn screen(at: Pixel) -> vec3f { return at.color.bgr; }");
+    let mut host = Host::new(Session::<Flat>::new(1, None, folder.path().into()).unwrap());
+    let name = |host: &mut Host<Flat>, own: PostProcess| {
+        let world = &mut host.session.state.game.world;
+        let one = world.find("look").unwrap();
+        *world.get_mut::<PostProcess>(one).unwrap() = own;
+        at(&host.take(&small()).unwrap(), 30, 40)
+    };
+    assert_eq!(name(&mut host, PostProcess::default()), [0, 0, 255]);
+    let made = host.painter().unwrap().gpu.pipelines_made();
+    let turn = PostProcess { shader: Some("turn".into()), ..PostProcess::default() };
+    assert_eq!(name(&mut host, turn.clone()), [255, 0, 0]);
+    assert_eq!(host.painter().unwrap().gpu.pipelines_made(), made);
+    assert_eq!(name(&mut host, PostProcess { numbers: [("other".to_owned(), 1.)].into(), ..turn }), [0, 0, 255]);
+    let log = host.session.log(agentengine_core::Tick(0));
+    assert!(log.iter().any(|(_, event)| event.to_string().contains("no shader `trun`")), "{log:?}");
 }

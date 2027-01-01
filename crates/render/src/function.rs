@@ -43,11 +43,19 @@ impl Role {
         let all = declared(words);
         let find =
             |name: &str| all.iter().find(|(kind, word)| *kind == "fn" && word.text == name).map(|(_, word)| word);
-        match (find("surface"), find("screen")) {
-            (Some(_), Some(screen)) => Err(Fault::new("a `surface` and a `screen` in one file")
+        let (Some(surface), Some(screen)) = (find("surface"), find("screen")) else {
+            return Ok(if find("screen").is_some() { Self::Screen } else { Self::Surface });
+        };
+        // One of them can be a helper: `screen` is also a way to mix two colors.
+        let takes = |own: &Word, ty: &str| {
+            let after = words.iter().skip_while(|word| *word != own);
+            after.take_while(|word| word.text != "{").any(|word| word.text == ty)
+        };
+        match (takes(surface, Self::Surface.types()[0]), takes(screen, Self::Screen.types()[0])) {
+            (true, true) => Err(Fault::new("a `surface` and a `screen` in one file")
                 .at("", screen.line)
                 .fix("give each of them a file of its own")),
-            (None, Some(_)) => Ok(Self::Screen),
+            (false, true) => Ok(Self::Screen),
             _ => Ok(Self::Surface),
         }
     }
@@ -358,6 +366,9 @@ fn names(words: &[Word], role: Role) -> Result<()> {
             kind @ ("enable" | "requires" | "diagnostic") if word.depth == 0 => {
                 return fault(word, format!("a directive: {kind}"), &format!("{role} needs none"));
             }
+            inner if inner.starts_with("ae_") => {
+                return fault(word, format!("`{inner}` is a name of the engine"), "give yours another name");
+            }
             _ => {}
         }
     }
@@ -368,7 +379,7 @@ fn names(words: &[Word], role: Role) -> Result<()> {
             return fault(&name, format!("a global: {text}"), &role.only());
         }
         let of_wgsl = naga::keywords::wgsl::BUILTIN_IDENTIFIERS.contains(&text) || is_short(text);
-        if of_wgsl || text.starts_with("ae_") || around.contains(text) {
+        if of_wgsl || around.contains(text) {
             let who = if of_wgsl { "WGSL" } else { "the engine" };
             return fault(&name, format!("{who} has a `{text}` too"), "give yours another name");
         }

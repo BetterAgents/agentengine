@@ -758,9 +758,17 @@ impl Composer {
         }
         let fine = session.settings.fine;
         // Somebody who sees all from above wants to see what is there.
-        let screen = screen.filter(|_| !far).and_then(|screen| crate::screen::Called::of(&screen, &self.library));
+        let named = screen.filter(|_| !far);
+        // What is wrong with the one of the world is told when its file is read.
+        if let Some(own) = &named
+            && world.and_then(|world| world.first::<crate::PostProcess>()).is_none_or(|(_, first)| first != own)
+        {
+            faults.extend(crate::functions::screen_fault(own, &self.library));
+        }
+        let screen = named.and_then(|own| crate::screen::Called::of(&own, &self.library));
         // Lines from the depth have steps, which the samples of a scene do not smooth.
-        let has_lines = fine && screen.as_ref().is_some_and(|screen| screen.reads_depth);
+        let rests = temporal::rests(screen.as_ref());
+        let has_lines = fine && rests;
         if has_lines && scene.is_none() {
             let fix = "write one that looks only at `at.color` and `near(at, ..).color`";
             faults.push(
@@ -988,7 +996,7 @@ impl Composer {
                 env.vectors = motion_overlay
                     .then(|| Arc::new(agentengine_render::MotionVectors { overlay: true, ..Default::default() }));
             } else if motion_overlay
-                || (window && upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
+                || (window && !rests && upscale != crate::Upscale::Off && scene_size(size, render_height) != size)
             {
                 let own = shot.sight == Sight::Game && original_eye.is_some_and(|first| first.place == eye.place);
                 let earlier = own.then_some(window);
@@ -1725,6 +1733,8 @@ impl Painter {
                 }
             }
             _ => {
+                // All of them, before one is named.
+                self.flat_screen.load(&self.gpu, &self.shaders, composer.library.functions())?;
                 let view = match screen {
                     Some(_) => self.flat_screen.before(&self.gpu, size),
                     None => self.flat(size)?.create_view(&wgpu::TextureViewDescriptor::default()),
@@ -1807,8 +1817,7 @@ impl Painter {
             drop(pass);
             view = self.flat(size)?.create_view(&wgpu::TextureViewDescriptor::default());
             load = wgpu::LoadOp::Load;
-            let functions = (self.shaders.as_path(), composer.library.functions());
-            self.flat_screen.draw((&self.gpu, &mut self.graph), functions, &picture, &view)?;
+            self.flat_screen.draw(&self.gpu, &mut self.graph, &picture, &view)?;
         }
         {
             let mut pass = self.graph.render("canvas", &[Some(onto(&view, load))], None);

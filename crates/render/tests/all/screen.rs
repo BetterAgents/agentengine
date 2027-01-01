@@ -68,6 +68,7 @@ fn it_gets_the_picture_its_numbers_and_what_is_beside_it() -> Result<()> {
         ("number", "return vec3f(at.my.fifth, at.my.first, at.time / 10.0);"),
         ("slip", "return near(at, vec2f(22.5 * 8.0, 0.0)).color;"),
         ("spot", "return vec3f(at.spot / at.size, at.pixel / 100.0);"),
+        ("far", "return near(near(near(at, vec2f(64.0, 0.0)), vec2f(64.0, 0.0)), vec2f(1.0, 0.0)).color;"),
         ("odd", "return vec3f(1.0 / (at.color.r - at.color.r), 0.5, 7.0);"),
     ];
     let mut stage = Stage::new(1, Smoothing::Samples, &functions)?;
@@ -81,6 +82,7 @@ fn it_gets_the_picture_its_numbers_and_what_is_beside_it() -> Result<()> {
     close(pixel(&with("number")?, 5, 5), [0.5, 0., 0.2]);
     // No further than 64 points, which are 2.84 pixels here.
     let slip = with("slip")?;
+    assert_eq!(with("far")?, slip, "however often it is called");
     let edge = (0..SIZE[0]).find(|x| pixel(&plain, *x, 24)[0] > 150).unwrap();
     let moved = (0..SIZE[0]).find(|x| pixel(&slip, *x, 24)[0] > 150).unwrap();
     assert_eq!(edge - moved, 3, "{edge} {moved}");
@@ -124,7 +126,12 @@ fn it_knows_how_far_things_are_where_they_are_and_how_they_are_turned() -> Resul
             let normal = with("normal")?;
             close(pixel(&normal, 32, 24), [0.5, 0.5, 1.]);
             close(pixel(&normal, 0, 0), [0.5, 0.5, 0.5]);
-            close(pixel(&with("eye")?, 32, 24), [0.5, 0.5, 1.]);
+            // It is the only part that it reads, so there is no depth.
+            let eye = with("eye")?;
+            close(pixel(&eye, 32, 24), [0.5, 0.5, 1.]);
+            let (x, y) = if parallel { (0., 0.) } else { (side(0., 1.), up(6., 1.)) };
+            let long = (x * x + y * y + 1.).sqrt();
+            close(pixel(&eye, 0, 6), [-x, -y, 1.].map(|part| part / long * 0.5 + 0.5));
         }
     }
     Ok(())

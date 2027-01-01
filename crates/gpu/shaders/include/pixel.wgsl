@@ -27,7 +27,7 @@ struct Pixel {
 }
 
 // How much of a line lies here, from 0 to 1. Lines go around what stands before something else, and along each edge where
-// two faces meet. `width` is in points, half of it on each side.
+// two faces meet at a clear angle. `width` is in points, half of it on each side. Along an edge the line is thinner.
 fn outline(at: Pixel, width: f32) -> f32 {
     // A line thinner than a pixel would come and go.
     let r = 0.5 * max(width, 1.5 * at.pixel);
@@ -43,6 +43,9 @@ fn ae_apart(at: Pixel, other: Pixel, points: f32) -> f32 {
     if at.depth >= 1e6 || other.depth >= 1e6 {
         return select(0.0, 1.0, at.depth != other.depth);
     }
-    let off = abs(dot(other.place - at.place, at.normal));
-    return smoothstep(0.4, 0.8, off / (points * at.metres));
+    let way = other.place - at.place;
+    let off = abs(dot(way, at.normal));
+    // It can be further away than asked, because there are only whole pixels.
+    let beside = length(way - at.eye * dot(way, at.eye));
+    return smoothstep(0.55, 0.85, off / max(points * at.metres, beside));
 }

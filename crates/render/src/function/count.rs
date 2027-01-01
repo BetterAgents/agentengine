@@ -13,9 +13,12 @@ pub(super) const TABLES: u32 = 4096;
 /// wherever it is called, and reads all of that before the first picture.
 pub(super) const PARTS: u32 = 16 << 10;
 
-/// What `near` costs more than its stand-in calculates, measured beside the noise: the picture alone, or with it five
+/// What `near` costs more than its stand-in calculates, measured beside the noise: the picture alone, or with it nine
 /// depths and the face through them. The compiler leaves the depth out if nobody asks for it.
 const NEAR: [u32; 2] = [32, 128];
+/// How much longer than its stand-in it is, in statements and steps. As many calls as [`NEAR`] allows take the driver
+/// about a second.
+const NEAR_PARTS: u32 = 120;
 
 /// Numbers in a value of this type, and whether there is an array in it.
 fn numbers(module: &Module, ty: &Ty) -> (u32, bool) {
@@ -298,15 +301,17 @@ fn within(block: &Block, whole: &[u32]) -> u32 {
     })
 }
 /// The length of each function with all that it calls, to hold against [`PARTS`].
-fn parts(module: &Module) -> Vec<u32> {
+fn parts(module: &Module, role: Role) -> Vec<u32> {
     let mut whole: Vec<u32> = Vec::with_capacity(module.functions.len());
     for (_, function) in module.functions.iter() {
-        whole.push((function.expressions.len() as u32).saturating_add(within(&function.body, &whole)));
+        let is_near = role == Role::Screen && function.name.as_deref() == Some("near");
+        let own = function.expressions.len() as u32 + if is_near { NEAR_PARTS } else { 0 };
+        whole.push(own.saturating_add(within(&function.body, &whole)));
     }
     whole
 }
 fn long(read: &Read) -> Result<()> {
-    let whole = parts(read.module);
+    let whole = parts(read.module, read.role);
     if whole.get(read.entry.index()).is_none_or(|parts| *parts <= PARTS) {
         return Ok(());
     }

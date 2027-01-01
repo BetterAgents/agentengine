@@ -96,7 +96,7 @@ drawn, in points: 1080 of them are the height of the whole. Without a name nothi
 
 - It runs inside the view, after the lens and before the smoothing, which takes the steps out of its lines. Enlargement comes
   later. A picture without a scene calls `Screens::draw` with its own textures.
-- `Pixel::normal` comes from five depths, on the side where the face goes on. There is no second drawing of the scene. The
+- `Pixel::normal` comes from nine depths, on the side where the face goes on. There is no second drawing of the scene. The
   depth is kept only for a function that reads `depth`, `normal`, `place` or `metres`.
 - At 1920 x 1080 an empty one takes 0.02 ms on an M5 Pro, `outline` 0.30 ms, and 2000 operations of noise 0.55 ms. So
   `SCREEN_OPERATIONS` is about a millisecond there. `near` costs 0.01 ms, and 0.04 ms with depth.
