@@ -1488,7 +1488,7 @@ impl Session<dyn AnyGame> {
         }
         for warning in told.warnings {
             let event = json!({"level": "warn", "text": warning.to_string()});
-            if !self.log.iter().any(|(_, known)| *known == event) {
+            if !self.log.iter().any(|(_, known)| *known == event || is_same_cause(known, &event)) {
                 self.remember(event);
             }
         }
@@ -2823,6 +2823,17 @@ impl<G: Game> Session<G> {
 /// The text of a file: what comes before the state, and the state.
 fn whole(head: String, game: &dyn AnyGame) -> Vec<u8> {
     [head.as_bytes(), b",\"state\":", &agentengine_reflect::save(game), b"}"].concat()
+}
+
+/// Whether two warnings say the same about other walkers or groups. Who it is about can change from one second to the next, and then
+/// one of many who go to the same rock would be told after the other.
+fn is_same_cause(one: &Value, other: &Value) -> bool {
+    let cause = |event: &Value| {
+        let text = event.get("text")?.as_str()?;
+        let about = ["walker", "group"].into_iter().find(|kind| text.starts_with(kind))?;
+        Some((about, text.split_once(": ")?.1.to_owned()))
+    };
+    cause(one).is_some_and(|one| cause(other) == Some(one))
 }
 
 fn event_of(fault: &Fault) -> Value {

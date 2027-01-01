@@ -285,11 +285,12 @@ fn what_moves_is_in_the_way_too() {
         assert!(end.distance_to(Vec2::new(7., 0.)) < 0.3, "{name}: {end:?}");
         assert_eq!(faults(&host), Vec::<String>::new(), "{name}");
         repeats(&mut host);
-        // Who wants to get to the cart does not go around it.
+        // Who wants to get to the cart does not go around it, but up to its edge.
         let world = world(&mut host);
         let (walker, cart) = (world.find("walker").unwrap(), world.find("cart").unwrap());
         world.get_mut::<Walker>(walker).unwrap().go(cart);
-        assert!(nearest(&mut host, "cart", 900) < 0.8, "{name}");
+        let near = nearest(&mut host, "cart", 900);
+        assert!((0.8..1.6).contains(&near), "{name}: {near}");
     }
 }
 
@@ -381,4 +382,110 @@ fn ways_time() {
         let most = times[1..].iter().copied().fold(0., f64::max);
         println!("{name}: each tick {:.3} ms, each 15th {:.2} ms, the longest {most:.2} ms", mean(&others), mean(&due));
     }
+}
+
+/// A house of two wings, whose origin is in its yard where nobody gets to, and a rock.
+const HOUSE: &str = r##"
+[entities.sky]
+sky = {}
+[entities.eye]
+at = [0, 24, 14]
+transform.rotation = [-60, 0, 0]
+camera = {}
+[entities.floor]
+at = [0, -0.1, 0]
+mesh.box.size = [40, 0.2, 30]
+solid = {}
+[entities.house]
+at = [6, 0, 0]
+[entities.west]
+parent = "house"
+at = [-2, 1.5, 0]
+mesh.box.size = [2, 3, 8]
+solid = {}
+[entities.east]
+parent = "house"
+at = [2, 1.5, 0]
+mesh.box.size = [4, 3, 8]
+solid = {}
+[entities.rock]
+at = [-10, 0, -8]
+mesh.ball.radius = 3
+solid = {}
+[entities.walker]
+at = [-12, 0, 3]
+walker = { goal.entity = "house" }
+[entities.other]
+at = [-2, 0, 8]
+walker = { goal.entity = "rock" }
+[entities.squad]
+group = { goal.point = [-4, 0, 0] }
+"##;
+
+#[test]
+fn a_walker_goes_to_the_edge_of_a_house_and_a_rock() {
+    let (_folder, mut host) = game(HOUSE);
+    let soldiers: Vec<_> = (0..12)
+        .map(|i| {
+            let world = world(&mut host);
+            let (one, squad) = (world.spawn("soldier"), world.find("squad").unwrap());
+            let at = Vec3::new(-16. + (i % 4) as f32, 0., 10. + (i / 4) as f32);
+            world.with(one, Transform::at(at)).with(one, Walker::default().with_goal(squad));
+            one
+        })
+        .collect();
+    step(&mut host, 600);
+    assert_eq!(faults(&host), Vec::<String>::new());
+    // The wall of the west wing is at 3, and the rock is as wide at the height of the feet.
+    assert!(place(&mut host, "walker").distance_to(Vec2::new(2.5, 3.)) < 0.3, "{:?}", place(&mut host, "walker"));
+    let rock = place(&mut host, "other").distance_to(Vec2::new(-10., -8.));
+    assert!((3.2..4.).contains(&rock), "{rock}");
+    let world = world(&mut host);
+    assert!(soldiers.iter().all(|one| world.get::<Walker>(*one).unwrap().has_arrived()));
+    let squad = world.get::<crate::nav::Group>(world.find("squad").unwrap()).unwrap();
+    assert!(squad.has_arrived() && squad.there == 12);
+    repeats(&mut host);
+}
+
+#[test]
+fn many_who_cannot_get_there_are_one_line_in_the_log() {
+    let (_folder, mut host) = game(HOUSE);
+    step(&mut host, 1);
+    for i in 0..40 {
+        let world = world(&mut host);
+        let one = world.spawn("soldier");
+        let at = Vec3::new(-16. + (i % 10) as f32, 0., 6. + (i / 10) as f32);
+        let speed = 3. + i as f32 * 0.01;
+        world.with(one, Transform::at(at)).with(one, Walker::new(speed, 0.4).with_goal(Vec3::new(60., 0., 0.)));
+        // They come one after the other, so each look finds others.
+        step(&mut host, 15);
+    }
+    let told = faults(&host);
+    assert!(told.len() == 1 && told[0].contains("nothing to walk on near the goal"), "{told:?}");
+}
+
+#[test]
+fn a_flat_group_stands_before_a_house_where_no_tiles_are() {
+    let yard = YARD.replace("goal.point = [6, 1, 0]", "goal.entity = \"wall\"");
+    let (_folder, mut host) = game(&yard);
+    step(&mut host, 120);
+    assert!(place(&mut host, "walker").distance_to(Vec2::new(2.1, 1.)) < 0.2, "{:?}", place(&mut host, "walker"));
+    let goal = Vec2::new(-20., -4.);
+    let world = world(&mut host);
+    let who: Vec<_> = (0..30)
+        .map(|i| {
+            let one = world.spawn("soldier");
+            let at = Vec2::new(-4. - (i % 6) as f32, (i / 6) as f32);
+            world.with(one, Transform2::at(at)).with(one, Walker::new(4., 0.35));
+            one
+        })
+        .collect();
+    let id = crate::nav::Group::to(goal).send(world, &who);
+    step(&mut host, 480);
+    assert_eq!(faults(&host), Vec::<String>::new());
+    let world = self::world(&mut host);
+    let group = world.get::<crate::nav::Group>(id).unwrap();
+    assert!(group.has_arrived() && group.there == 30, "{group:?}");
+    let far = who.iter().map(|one| world.get::<Transform2>(*one).unwrap().position.distance_to(goal));
+    assert!(far.fold(0., f64::max) < 5.);
 }

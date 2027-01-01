@@ -1,7 +1,7 @@
 //! Walkers in a flat world: a grid around the tiles, colliders and areas that are in their way.
 use super::{OFTEN, WalkArea, WalkLink};
 use agentengine_core::{Fault, Rect2, Vec2, Vec2i};
-use agentengine_nav::{Goal, Grid, MAX_COST, Options, Walker};
+use agentengine_nav::{Goal, Grid, Group, MAX_COST, Options, Walker};
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_sprite::{Art, Tilemap, global2};
 use agentengine_world::{Entity, Transform2, World};
@@ -95,13 +95,19 @@ fn walkers(world: &World) -> Option<(Rect2, f32, f32)> {
     let mut all: Option<(Rect2, f32, f32)> = None;
     for (entity, walker) in world.all::<Walker>() {
         let Some(place) = world.get::<Transform2>(entity) else { continue };
-        let goal = walker.goal.map(|goal| match goal {
+        let radius = if walker.radius.is_finite() { walker.radius.max(0.) } else { 0. };
+        // The members of a group stand around its goal and walk beside each other. The group itself is nowhere.
+        let group = walker.goal.and_then(|goal| match goal {
+            Goal::Entity(entity) => world.get::<Group>(entity),
+            Goal::Point(_) => None,
+        });
+        let room = f64::from(group.map_or(0., |group| group.room(radius)));
+        let goal = group.map_or(walker.goal, |group| group.goal).map(|goal| match goal {
             Goal::Point(point) => Vec2::new(point.x, point.y),
             Goal::Entity(goal) => global2(world, goal).origin,
         });
-        let radius = if walker.radius.is_finite() { walker.radius.max(0.) } else { 0. };
         for point in [Some(place.position), goal].into_iter().flatten().filter(|point| point.is_finite()) {
-            let point = Rect2::new(point, Vec2::ZERO);
+            let point = Rect2::new(point, Vec2::ZERO).grow(room);
             all = Some(all.map_or((point, radius, radius), |(space, slim, wide)| {
                 (space.merge(point), slim.min(radius), wide.max(radius))
             }));

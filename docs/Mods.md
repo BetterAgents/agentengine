@@ -591,7 +591,7 @@ your game. The others need more:
 | `sky`, `ambient2`, `air`, `probes`, `movable`, `mirror_room`, `wind`, `post_process` | The same: it changes the whole scene or picture |
 | `terrain`, `terrain_look`, `terrain_tile`, `stamp`, `clearing`, `water`, `water_flow` | The same: others stand on it and swim in it |
 | `obstacle`, `area`, `link`, and in the state the `links` and `areas` of a mesh and a navigation `Grid` | The same: others walk there |
-| `parent`, and `gravity`, `unit` and `iterations` of the physics | The same: it moves others |
+| `parent`, `group`, and `gravity`, `unit` and `iterations` of the physics | The same: it moves others |
 | `music`, `hearing` | The same, and `play` |
 | `sound`, `sounds`, `room` | The right for its path, and `play` |
 | `blocks`, `freeze`, `doll`, `limb`, `played`, `planted`, `origin`, `anchor`, `stays`, `spoken_line`, `net_owner` | No mod writes it. Give a command for it |

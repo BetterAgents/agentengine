@@ -14,10 +14,13 @@ pub(crate) use others::prepare;
 #[cfg(feature = "physics")]
 pub use space::Navigation;
 #[cfg(feature = "physics-flat")]
-pub(crate) use {flat::lead2, others::passing2};
+pub(crate) use {
+    flat::lead2,
+    others::{edge_on_map, passing2},
+};
 #[cfg(feature = "physics")]
 pub(crate) use {
-    others::passing,
+    others::{edge_in_space, passing},
     space::{feet, lead},
 };
 

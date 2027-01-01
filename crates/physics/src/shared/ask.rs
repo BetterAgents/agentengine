@@ -353,6 +353,22 @@ impl Physics {
     }
 }
 
+impl Physics {
+    /// The place on the colliders of one entity that is nearest to a point, or the point itself if it is inside. For who
+    /// wants to go to a house or a rock. `None` without a collider that stops others.
+    pub fn closest_on(&self, entity: Entity, point: Point) -> Option<Point> {
+        let point = inward(point);
+        let solids = self.handles(entity).filter_map(|handle| self.state.colliders.get(handle));
+        let near = |solid: &Solid| match solid.shape().as_heightfield() {
+            Some(_) => near_ground(solid, point, f32::MAX),
+            None => Some(solid.shape().project_point(solid.position(), point, true)),
+        };
+        let all = solids.filter(|solid| !solid.is_sensor()).filter_map(near).map(|near| near.point);
+        let far = |place: &Vector| (*place - point).length_squared();
+        all.min_by(|a, b| far(a).total_cmp(&far(b))).map(outward).filter(|place| place.is_finite())
+    }
+}
+
 /// The nearest place on ground from heights, if it is nearer than `reach`.
 fn near_ground(solid: &Solid, point: Vector, reach: f32) -> Option<PointProjection> {
     let field = solid.shape().as_heightfield()?;
