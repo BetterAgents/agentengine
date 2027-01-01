@@ -27,6 +27,7 @@ solid = {}
 
 ```toml
 # In `assets/prefabs/soldier.toml`:
+spawned = true
 mesh.capsule = { radius = 0.35, height = 1.6 }
 walker = { speed = 4, lift = 0.8 }
 ```
@@ -36,12 +37,10 @@ walker = { speed = 4, lift = 0.8 }
 use agentengine_game::nav::GroupState;
 
 // In `struct State`:
-navigation: Navigation,
 squad: Option<Entity>,
 there: bool,
 
 // In `Ok(Self { .. })` of `new`:
-navigation: Navigation::default(),
 squad: None,
 there: false,
 
@@ -56,7 +55,6 @@ if step.tick.0 == 10 {
     let order = Group::to(Vec3::new(13., 0., 2.)).facing(Vec3::RIGHT).wide(10.);
     self.squad = Some(order.send(&mut self.world, &soldiers));
 }
-step.navigate(&mut self.world, &mut self.navigation, &mut self.physics);
 let squad = self.squad.and_then(|squad| self.world.get::<Group>(squad));
 self.there = squad.is_some_and(|squad| squad.state == GroupState::Arrived);
 ```

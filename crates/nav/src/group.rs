@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 /// }
 /// ```
 ///
+/// All of them walk on one ground. Who calls `navigate_with` for several, with `only`, makes a group for each.
+///
 /// In a file: `[entities.patrol]` with `group = { goal.point = [40, 0, 3] }`, and `walker.goal.entity = "patrol"`.
 #[derive(Clone, Debug, Default, PartialEq, Reflect, Component)]
 #[reflect(default)]
@@ -65,7 +67,7 @@ pub enum GroupState {
     Moving,
     /// Everybody who can get there is at their place, or beside it if something stands there.
     Arrived,
-    /// There is no way to the goal. The group goes as near as it can.
+    /// There is no way to the goal, and the group is as near as it gets.
     Stuck(Stuck),
 }
 
@@ -77,6 +79,8 @@ pub struct GroupMemory {
     pub(crate) sent: bool,
     /// The order that the rest is about.
     pub(crate) order: Option<Order>,
+    /// Goes up when all numbers and places are given anew. Who was away meanwhile has those of an earlier round.
+    pub(crate) round: u32,
     /// The goal when the way was found, and the version of the ground.
     pub(crate) planned: Vec3,
     pub(crate) version: u64,
@@ -177,12 +181,16 @@ impl Group {
         (sides[0] + sides[1]).sqrt() + gap
     }
     pub(crate) fn order(&self) -> Option<Order> {
-        Some(Order { goal: self.goal?, facing: self.facing, wide: self.wide, gap: self.gap })
+        // One that is no number would be another order in each tick.
+        let number = |value: Option<f32>| value.filter(|value| !value.is_nan());
+        let facing = self.facing.filter(|facing| facing.is_finite());
+        Some(Order { goal: self.goal?, facing, wide: number(self.wide), gap: number(self.gap) })
     }
 
     /// Where so many walkers of this radius would stand, the front row first and each from left to right: to draw them
     /// while the player still chooses. They look to `facing`, without one to -Z, in a flat game up. In a game `ground` is
-    /// `&self.navigation.mesh` or `&self.navigation.grid`. An entity as the goal has no places here.
+    /// `&self.navigation.mesh` or `&self.navigation.grid`, and places on a grid are always those of a flat game. An entity
+    /// as the goal has no places here.
     pub fn places(&self, ground: &dyn Ground, count: usize, radius: f32) -> Vec<Vec3> {
         let Some(Goal::Point(goal)) = self.goal else { return Vec::new() };
         let is_map = ground.is_flat();

@@ -339,12 +339,16 @@ fn whoever_goes_to_a_house_goes_to_its_edge() {
                 one
             });
             let events: Vec<_> = (0..400).flat_map(|_| navigate_with(&mut world, ground, TICK, &options)).collect();
-            assert_eq!(events.iter().filter(|event| event.happened == Happened::Arrived).count(), 4, "{events:?}");
-            assert_eq!(events.len(), 4);
-            for (one, side) in who.into_iter().zip(sides).filter(|_| edge.is_some()) {
-                assert!(at(&world, one).distance_to(side) < 0.8, "{:?} is not at {side:?}", at(&world, one));
+            // Without an edge they go as near as they can, and say that the middle of the house is no ground.
+            let end = if edge.is_some() { Happened::Arrived } else { Happened::Stuck(Stuck::NoPath(NoPath::NoGoal)) };
+            assert!(events.len() == 4 && events.iter().all(|event| event.happened == end), "{events:?}");
+            for (one, side) in who.into_iter().zip(sides) {
+                let at = at(&world, one);
+                let any = at.clamp(HOUSE.position, HOUSE.position + HOUSE.size);
+                let (side, far) = if edge.is_some() { (side, 0.8) } else { (any, 1.6) };
+                assert!(at.distance_to(side) < far, "{at:?} is not at {side:?}");
             }
-            assert!(explain_with(&world, ground, &options).is_empty());
+            assert_eq!(explain_with(&world, ground, &options).len(), usize::from(edge.is_none()));
         }
     }
 }
@@ -388,4 +392,138 @@ fn one_cause_is_one_line() {
     assert_eq!(told.len(), 2, "{told:?}");
     assert!(told[0].starts_with(&format!("walkers `{a}`, `{b}` and 25 more: start and goal are on two")), "{told:?}");
     assert!(told[1].starts_with(&format!("walkers `{x}`, `{y}` and `{z}`: there is nothing to walk on")), "{told:?}");
+}
+
+/// `only` leaves some out for a while, for example those who sleep or are far away.
+#[test]
+fn who_was_away_during_an_order_gets_a_new_place() {
+    let ground = field(&[]);
+    let mut world = World::with_types(all_types());
+    let who = squad(&mut world, 24, v(3., 3.));
+    // So far apart that they get out between those who stay.
+    let id = Group { gap: Some(2.5), ..Group::to(v(20., 15.)) }.send(&mut world, &who);
+    run(&mut world, &ground, id, 30., &mut Vec::new());
+    let away = who[4..].to_vec();
+    let only = |one: Entity, _: &Walker| !away.contains(&one);
+    let options = Options { only: Some(&only), ..Options::default() };
+    world.get_mut::<Group>(id).unwrap().go(v(50., 15.));
+    (0..300).for_each(|_| drop(navigate_with(&mut world, &ground, TICK, &options)));
+    assert_eq!((group(&world, id).members, group(&world, id).there), (4, 4));
+    // All are back, with numbers and places from before.
+    navigate(&mut world, &ground, TICK);
+    assert!(!group(&world, id).has_arrived(), "24 are not there when 4 are");
+    run(&mut world, &ground, id, 30., &mut Vec::new());
+    assert_eq!(group(&world, id).there, 24);
+    assert!(who.iter().all(|one| at(&world, *one).x > 40.) && nearest(&world, &who) > 0.9);
+}
+
+#[test]
+fn strange_numbers_in_an_order_do_no_harm() {
+    let ground = field(&gate());
+    let odd = [f32::NAN, f32::INFINITY, -1., 0.];
+    for (i, number) in odd.into_iter().enumerate() {
+        let mut world = World::with_types(all_types());
+        let who = squad(&mut world, 12, v(3., 10.));
+        who.iter().for_each(|one| world.get_mut::<Walker>(*one).unwrap().radius = if i == 3 { 0. } else { 0.4 });
+        let order = Group { wide: Some(number), gap: Some(number), ..Group::to(v(50., 15.)) };
+        let order = Group { speed: Some(number), facing: Some(Vec3::new(number, 0., number)), ..order };
+        let id = order.send(&mut world, &who);
+        (0..600).for_each(|_| drop(navigate(&mut world, &ground, TICK)));
+        assert!(who.iter().all(|one| at(&world, *one).is_finite()), "{number}");
+        assert!(number == 0. || number == -1. || group(&world, id).has_arrived(), "{number}");
+    }
+}
+
+#[test]
+fn whoever_follows_somebody_in_the_air_goes_on_when_he_lands() {
+    let ground = field(&[]);
+    let mut world = World::with_types(all_types());
+    let bird = world.spawn("bird");
+    world.with(bird, Transform::at(Vec3::new(40., 20., 15.)));
+    let one = world.spawn("one");
+    world.with(one, Transform::at(v(5., 15.))).with(one, Walker::new(4., 0.4).with_goal(bird));
+    let id = Group::to(Vec3::new(40., 20., 15.)).send(&mut world, &squad(&mut World::new(), 0, Vec3::ZERO));
+    let two = world.spawn("two");
+    world.with(two, Transform::at(v(5., 5.))).with(two, Walker::new(4., 0.4).with_goal(id));
+    (0..400).for_each(|_| drop(navigate(&mut world, &ground, TICK)));
+    assert!(!world.get::<Walker>(one).unwrap().has_arrived(), "it is not at a bird 20 metres above it");
+    assert_eq!(group(&world, id).state, GroupState::Stuck(Stuck::NoPath(NoPath::NoGoal)));
+    world.get_mut::<Transform>(bird).unwrap().position = v(20., 25.);
+    (0..400).for_each(|_| drop(navigate(&mut world, &ground, TICK)));
+    assert!(world.get::<Walker>(one).unwrap().has_arrived() && at(&world, one).distance_to(v(20., 25.)) < 2.);
+}
+
+#[test]
+fn one_on_a_roof_holds_nobody_up() {
+    // A box without a way down, just where the middle of the group is.
+    let ground = field(&[block(9., 14., 2., 2.)]);
+    let mut world = World::with_types(all_types());
+    let who: Vec<Entity> = [v(6., 11.), v(6., 19.)].into_iter().flat_map(|at| squad(&mut world, 4, at)).collect();
+    for (i, one) in who.iter().enumerate() {
+        world.get_mut::<Transform>(*one).unwrap().position =
+            v(6. + (i % 4) as f32 * 2.7, if i < 4 { 11. } else { 19. });
+    }
+    let roof = world.spawn("roof");
+    world.with(roof, Transform::at(Vec3::new(10., 3., 15.))).with(roof, Walker::new(4., 0.4));
+    let all: Vec<Entity> = who.iter().copied().chain([roof]).collect();
+    let id = Group::to(v(40., 15.)).send(&mut world, &all);
+    (0..600).for_each(|_| drop(navigate(&mut world, &ground, TICK)));
+    assert!(who.iter().all(|one| world.get::<Walker>(*one).unwrap().has_arrived()), "{:?}", group(&world, id));
+    assert!(at(&world, roof).y > 2.);
+}
+
+#[test]
+fn a_place_is_free_again_when_its_owner_gets_another_order() {
+    let ground = field(&[]);
+    let mut world = World::with_types(all_types());
+    let who = squad(&mut world, 24, v(3., 3.));
+    let id = Group::to(v(30., 15.)).send(&mut world, &who[..12]);
+    run(&mut world, &ground, id, 30., &mut Vec::new());
+    let before: Vec<Vec3> = who[..12].iter().map(|one| at(&world, *one)).collect();
+    who[..12].iter().for_each(|one| world.get_mut::<Walker>(*one).unwrap().go(v(50., 25.)));
+    let next = Group::to(v(30., 15.)).send(&mut world, &who[12..]);
+    run(&mut world, &ground, next, 40., &mut Vec::new());
+    let middle = |all: &[Vec3]| all.iter().fold(Vec3::ZERO, |sum, at| sum + *at) * (1. / all.len() as f64);
+    let now: Vec<Vec3> = who[12..].iter().map(|one| at(&world, *one)).collect();
+    assert!(middle(&before).distance_to(middle(&now)) < 1., "{:?} {:?}", middle(&before), middle(&now));
+}
+
+/// Somebody builds every two seconds, far from the way.
+#[test]
+fn building_does_not_let_a_group_wait_for_ever() {
+    let grounds: Vec<NavMesh> = (0..2)
+        .map(|i| {
+            field(&[
+                block(2. + i as f32, 26., 2., 2.),
+                block(6., 1., 0.4, 6.),
+                block(10., 1., 0.4, 6.),
+                block(6., 1., 4., 0.4),
+                block(6., 6.6, 4., 0.4),
+            ])
+        })
+        .collect();
+    let mut world = World::with_types(all_types());
+    let who = squad(&mut world, 9, v(3., 12.));
+    // A quarter of them is in a cage.
+    let caged = squad(&mut world, 3, v(8., 2.5));
+    let all: Vec<Entity> = who.iter().copied().chain(caged).collect();
+    Group::to(v(50., 15.)).send(&mut world, &all);
+    (0..1200).for_each(|tick| drop(navigate(&mut world, &grounds[tick / 60 % 2], TICK)));
+    assert!(who.iter().all(|one| world.get::<Walker>(*one).unwrap().has_arrived()));
+}
+
+#[test]
+fn groups_with_one_cause_are_one_line_and_none_follows_itself() {
+    let ground = field(&[block(29., 0., 2., 30.)]);
+    let mut world = World::with_types(all_types());
+    let who = squad(&mut world, 24, v(3., 3.));
+    let two: Vec<Entity> = who.chunks(8).take(2).map(|all| Group::to(v(50., 15.)).send(&mut world, all)).collect();
+    let own = Group::to(who[20]).send(&mut world, &who[16..]);
+    // Work for nobody is still work for one in each tick.
+    let options = Options { work: 0, ..Options::default() };
+    (0..20).for_each(|_| drop(navigate_with(&mut world, &ground, TICK, &options)));
+    let told: Vec<_> = explain(&world, &ground).into_iter().map(|fault| fault.cause).collect();
+    let [a, b, own] = [two[0], two[1], own].map(|id| world.label(id));
+    assert!(told.iter().any(|told| told.starts_with(&format!("groups `{a}` and `{b}`: start and goal"))), "{told:?}");
+    assert!(told.contains(&format!("group `{own}`: its goal is one of its own members")), "{told:?}");
 }

@@ -11,7 +11,7 @@ use std::fmt;
 pub enum Goal {
     /// A place. In a flat game its Z is not used.
     Point(Vec3),
-    /// Up to another entity, wherever it goes. If that is a [`Group`](crate::Group), it walks with the others in it.
+    /// Up to another entity, wherever it goes: to its edge if it is a house or a rock, or as near to that as it can. If that is a [`Group`](crate::Group), it walks with the others in it.
     Entity(Entity),
 }
 
@@ -184,6 +184,9 @@ pub struct Memory {
     /// Its number in the rows of its group, from 1, and its place at the end of the way.
     #[reflect(added)]
     pub(crate) number: u32,
+    /// The round of the group from which both are.
+    #[reflect(added)]
+    pub(crate) round: u32,
     #[reflect(added)]
     pub(crate) place: Option<Vec3>,
     /// Where the edge of its goal is, if that is an entity with one.

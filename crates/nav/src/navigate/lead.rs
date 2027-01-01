@@ -1,7 +1,7 @@
 //! Where each member of a group should be in this tick. The group has one way, and everybody a place in a row on it. So
 //! the members search for no way of their own as long as they see their place.
 use super::crowd::Body;
-use super::follow::Member;
+use super::follow::{BESIDE, Member};
 use super::{Edge, Event, Happened, Places, Side};
 use crate::group::{Block, GroupMemory, right, usual};
 use crate::walker::from_map;
@@ -140,7 +140,8 @@ fn goal_of(places: &Places, id: Entity, group: &Group, who: &[&Member]) -> (Opti
     let mut side = group.memory.side.filter(|_| same);
     let goal = match group.goal {
         Some(Goal::Point(point)) => places.point(point, who[0].walker.memory.flat).map(|at| (at, 0.)),
-        Some(Goal::Entity(entity)) if entity != id => {
+        // Nobody in it can show the way to itself.
+        Some(Goal::Entity(entity)) if entity != id && !who.iter().any(|member| member.entity == entity) => {
             let middle = who.iter().fold(Vec3::ZERO, |all, member| all + member.at) / who.len() as f64;
             places.entity(entity, middle, &mut side)
         }
@@ -316,8 +317,8 @@ impl Band<'_> {
         let id = Goal::Entity(self.id);
         for i in &self.who {
             let memory = &mut self.members[*i].walker.memory;
-            if memory.goal != Some(id) {
-                (memory.number, memory.place) = (0, None);
+            if memory.goal != Some(id) || memory.round != group.memory.round {
+                (memory.number, memory.place, memory.round) = (0, None, group.memory.round);
             }
         }
         let memory = &mut group.memory;
@@ -332,7 +333,8 @@ impl Band<'_> {
         // Who stands there already goes on standing while something is built elsewhere.
         let again = is_new || moved || stale && (!memory.placing || memory.near.is_some() || self.lost_a_place());
         if again {
-            if *work >= most {
+            // One of them in each tick, or nobody would ever get anywhere.
+            if *work >= most && *work > 0 {
                 if is_new {
                     self.rest();
                     group.state = GroupState::Moving;
@@ -389,6 +391,16 @@ impl Band<'_> {
             .any(|place| self.scene.ground.nearest(place).is_none_or(|near| flat(near).distance_to(flat(place)) > 0.3))
     }
 
+    /// Those from whom the way can begin: from somebody else if the one in the middle stands on a roof or in a cage.
+    fn starts(&self, middle: Vec3) -> Vec<Vec3> {
+        let mut all: Vec<Vec3> = self.who.iter().map(|i| self.members[*i].at).collect();
+        all.sort_by(|a, b| a.distance_squared_to(middle).total_cmp(&b.distance_squared_to(middle)));
+        let mut some: Vec<Vec3> =
+            [1, all.len() / 2, all.len() - 1].iter().filter_map(|i| all.get(*i)).copied().collect();
+        some.dedup();
+        some
+    }
+
     /// Find the way of the group. `false` if there is no ground below it.
     fn plan(&mut self, group: &mut Group, goal: Vec3, anew: bool, work: &mut u32) -> bool {
         let (ground, memory) = (self.scene.ground, &mut group.memory);
@@ -398,7 +410,8 @@ impl Band<'_> {
             from = Way::new(&memory.stops).at(f64::from(memory.along));
         }
         let costs = self.members[self.who[0]].walker.costs.clone();
-        let radius = self.radius();
+        let (radius, starts) = (self.radius(), self.starts(here));
+        let is_entity = matches!(group.goal, Some(Goal::Entity(_)));
         let mut find = |from: Vec3| match ground.find_path(from, goal, radius, &costs, work) {
             Ok(path) => Some((path, None)),
             Err(why) => {
@@ -407,23 +420,40 @@ impl Band<'_> {
                     return Some((path, Some(NoPath::Unloaded)));
                 }
                 // Whoever is sent into a house or a rock means its edge.
-                let why = Some(why).filter(|why| *why != NoPath::NoGoal);
-                ground.find_nearest(from, goal, radius, &costs, work).map(|path| (path, why))
+                let path = ground.find_nearest(from, goal, radius, &costs, work)?;
+                let end = path.stops.last().map_or(from, |stop| stop.at);
+                let beside = is_entity
+                    && why == NoPath::NoGoal
+                    && flat(end).distance_to(flat(goal)) < BESIDE + f64::from(radius);
+                Some((path, (!beside).then_some(why)))
             }
         };
-        let found = find(from).or_else(|| if from == here { None } else { find(here) });
+        let mut found = find(from);
+        let others = std::iter::once(here).filter(|here| *here != from).chain(starts);
+        for other in others {
+            let is_cut_off = |why: &NoPath| matches!(why, NoPath::Islands | NoPath::TooNarrow);
+            if found.as_ref().is_some_and(|(_, why)| !why.as_ref().is_some_and(is_cut_off)) {
+                break;
+            }
+            let next = find(other);
+            if found.is_none() || next.as_ref().is_some_and(|(_, why)| why.is_none()) {
+                found = next;
+            }
+        }
         let Some((path, near)) = found else { return false };
         memory.near = near;
         (memory.planned, memory.version, memory.along) = (goal, ground.version(), 0.);
         memory.stops = self.over_hills(path.stops);
-        (memory.waits, memory.behind) = (0., f32::INFINITY);
         (memory.looked, memory.narrow, memory.turn, memory.rear) = (0., None, false, 0.);
         if anew || memory.placing {
-            (memory.count, memory.placing, memory.speed) = (0, false, memory.speed);
+            (memory.waits, memory.behind) = (0., f32::INFINITY);
+            (memory.count, memory.placing) = (0, false);
+            memory.round = memory.round.wrapping_add(1);
+            group.there = 0;
             group.state = GroupState::Moving;
             for i in &self.who {
                 let own = &mut self.members[*i].walker.memory;
-                (own.number, own.place) = (0, None);
+                (own.number, own.place, own.round) = (0, None, memory.round);
             }
         }
         true
@@ -463,7 +493,8 @@ impl Band<'_> {
         let gap = f64::from(group.gap_for(self.radius()));
         let way = Way::new(&group.memory.stops);
         let slowest = self.who.iter().map(|i| self.members[*i].walker.speed).filter(|speed| *speed > 0.);
-        let pace = f64::from(group.speed.unwrap_or_else(|| slowest.fold(f32::INFINITY, f32::min)));
+        let told = group.speed.filter(|speed| speed.is_finite()).map(|speed| speed.max(0.));
+        let pace = f64::from(told.unwrap_or_else(|| slowest.fold(f32::INFINITY, f32::min)));
         let pace = if pace.is_finite() { pace } else { 0. };
         if !group.memory.placing {
             let n = self.who.len();
@@ -488,7 +519,14 @@ impl Band<'_> {
     fn number(&mut self, memory: &mut GroupMemory, way: &Way, columns: usize) {
         let n = self.who.len() as u32;
         if memory.count > 0 && n * 4 >= memory.count * 3 && memory.columns > 0 {
-            let used: BTreeSet<u32> = self.who.iter().map(|i| self.members[*i].walker.memory.number).collect();
+            let mut used = BTreeSet::new();
+            for i in &self.who {
+                // Somebody who was away for a while can have one that was given to another.
+                let own = &mut self.members[*i].walker.memory.number;
+                if !used.insert(*own) {
+                    *own = 0;
+                }
+            }
             let mut free = (1..).filter(|number| !used.contains(number));
             for i in &self.who {
                 let own = &mut self.members[*i].walker.memory.number;
@@ -499,11 +537,12 @@ impl Band<'_> {
             }
             return;
         }
-        (memory.count, memory.columns) = (n, columns as u32);
+        (memory.count, memory.columns, memory.round) = (n, columns as u32, memory.round.wrapping_add(1));
         let look = way.look(f64::from(memory.along), LEG);
         let rows = vec![columns; (n as usize).div_ceil(columns)];
         for (number, i) in self.in_rows(look, &rows).into_iter().flatten().enumerate() {
-            self.members[i].walker.memory.number = number as u32 + 1;
+            let own = &mut self.members[i].walker.memory;
+            (own.number, own.round) = (number as u32 + 1, memory.round);
         }
     }
 
@@ -527,7 +566,7 @@ impl Band<'_> {
         let (columns, count) = (memory.columns as usize, memory.count as usize);
         let radius = self.radius();
         // So near they can still walk side by side.
-        let close = (f64::from(radius) * 2.2).min(gap);
+        let close = (f64::from(radius) * 2.2).min(gap).max(0.01);
         let rows = count.div_ceil(columns);
         let step = (self.aside - f64::from(memory.aside)).clamp(-1., 1.) * pace * self.scene.seconds;
         memory.aside = (f64::from(memory.aside) + step) as f32;
@@ -540,7 +579,7 @@ impl Band<'_> {
             let half = (n as f64 - 1.) / 2. * gap;
             let look = |along: f64| way.look(along, LEG.max(half * 0.5));
             let (mut left, mut right) = self.room(way, along, look(along), half + aside.abs(), gap);
-            let files = (((left.1 + right.1) / close).floor() as usize + 1).min(n);
+            let files = ((left.1 + right.1) / close).floor().min(n as f64 - 1.) as usize + 1;
             let lines = n.div_ceil(files);
             let files = n.div_ceil(lines);
             let first = spots.len();
@@ -597,7 +636,10 @@ impl Band<'_> {
                 }
                 (lead.clear, lead.march) = (Some(to), Some(wish.limit_length(speed)));
             } else {
-                behind.push(off.length());
+                // Nobody waits for who cannot follow at all.
+                if !matches!(member.walker.state, WalkerState::Stuck(Stuck::NoPath(_))) {
+                    behind.push(off.length());
+                }
                 // Along the way of the group to the next place that it can see.
                 let near = way.nearest(at, (along - gap * 40.).max(0.), along.clamp(0., end));
                 let last = along.clamp(0., end);
@@ -615,6 +657,9 @@ impl Band<'_> {
         }
         // Wait for who is behind, but not for the last ones, who may come from far away.
         behind.sort_by(f64::total_cmp);
+        if behind.is_empty() {
+            behind.push(0.);
+        }
         let [late, last_ones] = [OF_TEN, OF_TEN + 1].map(|of_ten| behind[most_of(behind.len(), of_ten)]);
         let part = |late: f64| (1.2 - (late - gap).max(0.) / (gap * 4.)).clamp(0., 1.);
         let mut part = part(late).min(part(last_ones).max(0.6));
@@ -648,7 +693,7 @@ impl Band<'_> {
             memory.looked = along as f32;
             let half = (columns as f64 - 1.) / 2. * gap;
             let (left, right) = self.room(way, along, way.look(along, LEG), half, gap);
-            let files = ((left.1 + right.1) / close).floor() as usize + 1;
+            let files = ((left.1 + right.1) / close).floor().min(columns as f64) as usize + 1;
             if files * 2 <= columns {
                 let from = memory.narrow.map_or(along as f32, |[from, _]| from);
                 memory.narrow = Some([from, along as f32]);
@@ -691,6 +736,8 @@ impl Band<'_> {
         let stands = |(i, body): (usize, &Body)| {
             let at = match walkers[i].map(|i| &self.members[i].walker) {
                 _ if ours.contains(&i) => return None,
+                // It goes away from there just now.
+                Some(walker) if walker.goal.is_some() && walker.goal != walker.memory.goal => return None,
                 Some(walker) if walker.memory.place.is_some() => walker.memory.place?,
                 Some(walker) if matches!(walker.state, WalkerState::Moving | WalkerState::Planning) => return None,
                 Some(_) => body.at,
@@ -711,7 +758,8 @@ impl Band<'_> {
     /// Everybody gets a place around the goal.
     fn place(&mut self, group: &mut Group, way: &Way, gap: f64, room: f32) {
         let n = self.who.len();
-        let facing = group.facing.map(|way| if self.is_map { from_map(way) } else { way });
+        let facing =
+            group.order().and_then(|order| order.facing).map(|way| if self.is_map { from_map(way) } else { way });
         let mut look = facing.map_or(Vec2::ZERO, |way| flat(way).normalized());
         if look == Vec2::ZERO && group.memory.side.is_some() {
             // To the wall of a house, also if the way comes along it.

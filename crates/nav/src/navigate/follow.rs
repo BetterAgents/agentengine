@@ -29,11 +29,13 @@ pub(super) struct Member {
 }
 
 /// After so many seconds without a path it looks for one again.
-const RETRY: f32 = 1.;
+pub(super) const RETRY: f32 = 1.;
 /// How long it takes to believe that a walker is held up, in seconds.
 const PACE: f64 = 0.5;
 /// Whoever is so near to the place nearest to its goal is there, in metres.
 const NEARLY: f64 = 0.05;
+/// Who stands so far from the edge of an entity without ground is there, in metres, besides its own radius and reach.
+pub(super) const BESIDE: f64 = 1.;
 /// Nobody sees whether somebody stands so far beside a place, in metres.
 const NEAT: f32 = 0.15;
 /// So many ticks pass between two looks at whether the way is still free.
@@ -159,6 +161,16 @@ impl Member {
         events: &mut Vec<Event>,
     ) {
         let version = ground.version();
+        let (mut path, mut near) = (path, near);
+        if path == Err(NoPath::NoGoal)
+            && matches!(self.walker.goal, Some(Goal::Entity(_)))
+            && let Some(end) = near.as_ref().and_then(|path| path.stops.last())
+            && flat(end.at).distance_to(flat(goal)) < BESIDE + f64::from(self.walker.radius + self.walker.reach)
+            && (end.at.y - goal.y).abs() < self.walker.height.max(0.5) * 1.5
+        {
+            // Nobody can stand in a house or a rock, so beside it is there.
+            path = near.take().ok_or(NoPath::NoGoal);
+        }
         if let (Err(why), Some(end)) = (&path, near.as_ref().and_then(|path| path.stops.last())) {
             // It stands there already, or beside others who do.
             let hold = if matches!(self.walker.state, WalkerState::Stuck(Stuck::NoPath(_)))
@@ -299,12 +311,13 @@ impl Search {
                 let (before, mut near) = (work, None);
                 let streamed = ground.is_streamed();
                 // Whoever is sent to a house or a rock means its edge.
-                let beside = |why: &NoPath| {
-                    *why == NoPath::NoGoal
-                        && member.lead.is_none()
-                        && matches!(member.walker.goal, Some(Goal::Entity(_)))
+                let beside = |why: &NoPath| match member.walker.goal {
+                    Some(Goal::Entity(_)) if member.lead.is_none() => {
+                        *why == NoPath::NoGoal || member.walker.memory.side.is_some()
+                    }
+                    _ => false,
                 };
-                let goes = |why: &NoPath| beside(why) || member.walker.approach && *why != NoPath::NoStart;
+                let goes = |why: &NoPath| *why != NoPath::NoStart && (member.walker.approach || beside(why));
                 let further = path.as_ref().is_err_and(|why| streamed || goes(why));
                 // The first one always gets an answer, and so does the one whose search has just ended.
                 let later = further && work >= most && !found.is_empty() && *i != last;
@@ -319,9 +332,6 @@ impl Search {
                         path = Err(NoPath::Unloaded);
                     } else if goes(&why) {
                         near = ground.find_nearest(member.at, self.goal, member.walker.radius, costs, &mut work);
-                        if beside(&why) {
-                            path = near.take().ok_or(why);
-                        }
                     }
                 }
                 found.push(Found { path, further, later, near, work: [own, work - before] });
@@ -712,7 +722,10 @@ fn settle(members: &mut [Member], goals: &[Option<(Vec3, f32)>], events: &mut Ve
         let member = &members[i];
         let Some((goal, _)) = goals[i].filter(|_| !member.is(Part::Marches)) else { continue };
         // Who is held up at the last corner by those who stand around it gets no nearer either.
-        let waits = || member.walker.state == WalkerState::Stuck(Stuck::Blocked) && member.walker.ahead().len() == 2;
+        let waits = || {
+            let is_corner = matches!(member.walker.ahead(), [Stop { link: None, .. }, _]);
+            member.walker.state == WalkerState::Stuck(Stuck::Blocked) && is_corner
+        };
         if !matches!(member.walker.state, WalkerState::Moving | WalkerState::Stuck(Stuck::Blocked))
             || !is_last(member) && !waits()
         {

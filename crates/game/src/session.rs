@@ -2825,13 +2825,13 @@ fn whole(head: String, game: &dyn AnyGame) -> Vec<u8> {
     [head.as_bytes(), b",\"state\":", &agentengine_reflect::save(game), b"}"].concat()
 }
 
-/// Whether two warnings say the same about other walkers. Who it is about can change from one second to the next, and then
+/// Whether two warnings say the same about other walkers or groups. Who it is about can change from one second to the next, and then
 /// one of many who go to the same rock would be told after the other.
 fn is_same_cause(one: &Value, other: &Value) -> bool {
     let cause = |event: &Value| {
         let text = event.get("text")?.as_str()?;
-        let about = text.strip_prefix("walker")?;
-        Some(about.split_once(": ")?.1.to_owned())
+        let about = ["walker", "group"].into_iter().find(|kind| text.starts_with(kind))?;
+        Some((about, text.split_once(": ")?.1.to_owned()))
     };
     cause(one).is_some_and(|one| cause(other) == Some(one))
 }

@@ -273,6 +273,14 @@ fn goals(places: &Places, members: &mut [Member]) -> Vec<Option<(Vec3, f32)>> {
         if memory.goal != goal || !matches!(goal, Some(Goal::Entity(_))) || member.lead.is_some() {
             memory.side = None;
         }
+        if member.lead.is_none() {
+            (memory.number, memory.place, memory.round) = (0, None, 0);
+        }
+        // From here another side of it may be easier to get to.
+        let gave_up = matches!(member.walker.state, WalkerState::Stuck(Stuck::NoPath(_)));
+        if gave_up && memory.stalled >= follow::RETRY {
+            memory.side = None;
+        }
         match goal? {
             _ if member.lead.is_some() => member.lead.map(|lead| (lead.to, 0.)),
             Goal::Entity(entity) if entity == member.entity => None,
@@ -336,42 +344,49 @@ pub fn explain(world: &World, ground: &dyn Ground) -> Vec<Fault> {
 
 /// The same with what was given to [`navigate_with`]: only about the walkers that it moves.
 pub fn explain_with(world: &World, ground: &dyn Ground, options: &Options) -> Vec<Fault> {
-    let mut faults: Vec<(Fault, Vec<Entity>)> = Vec::new();
-    for (entity, walker) in world.all::<Walker>() {
-        if options.only.is_none_or(|only| only(entity, walker)) {
-            explain_one(world, ground, (entity, walker), &mut |why| match faults
-                .iter_mut()
-                .find(|(known, _)| *known == why)
-            {
-                Some((_, who)) => who.push(entity),
-                None => faults.push((why, vec![entity])),
-            });
+    let mut faults: Vec<(&str, Fault, Vec<Entity>)> = Vec::new();
+    let mut tell = |kind: &'static str, entity: Entity, why: Fault| match faults
+        .iter_mut()
+        .find(|(of, known, _)| *of == kind && *known == why)
+    {
+        Some((.., who)) => who.push(entity),
+        None => faults.push((kind, why, vec![entity])),
+    };
+    let ours = |entity: Entity, walker: &Walker| options.only.is_none_or(|only| only(entity, walker));
+    for (entity, walker) in world.all::<Walker>().filter(|(entity, walker)| ours(*entity, walker)) {
+        explain_one(world, ground, (entity, walker), &mut |why| tell("walker", entity, why));
+    }
+    for (entity, group) in world.all::<Group>() {
+        let why = match (group.state, group.memory.near) {
+            (GroupState::Stuck(why), _) => why,
+            // It still goes as near as it gets.
+            (GroupState::Moving, Some(why)) if why != NoPath::Unloaded => Stuck::NoPath(why),
+            _ => continue,
+        };
+        let is_in = |walker: &Walker| walker.goal == Some(Goal::Entity(entity));
+        let leads_itself = matches!(group.goal, Some(Goal::Entity(to)) if world.get::<Walker>(to).is_some_and(is_in));
+        if world.all::<Walker>().any(|(member, walker)| is_in(walker) && ours(member, walker)) {
+            let why = if leads_itself {
+                Fault::new("its goal is one of its own members")
+                    .fix("take that one out of the group, or choose another goal")
+            } else {
+                why.into()
+            };
+            tell("group", entity, why);
         }
     }
     let name = |entity: &Entity| format!("`{}`", world.label(*entity));
-    let tell = |(why, who): (Fault, Vec<Entity>)| {
+    let tell = |(kind, why, who): (&str, Fault, Vec<Entity>)| {
         let who = match &who[..] {
-            [one] => format!("walker {}", name(one)),
+            [one] => format!("{kind} {}", name(one)),
             [all @ .., last] if who.len() <= 3 => {
-                format!("walkers {} and {}", all.iter().map(name).collect::<Vec<_>>().join(", "), name(last))
+                format!("{kind}s {} and {}", all.iter().map(name).collect::<Vec<_>>().join(", "), name(last))
             }
-            _ => format!("walkers {}, {} and {} more", name(&who[0]), name(&who[1]), who.len() - 2),
+            _ => format!("{kind}s {}, {} and {} more", name(&who[0]), name(&who[1]), who.len() - 2),
         };
         Fault { cause: format!("{who}: {}", why.cause), ..why }
     };
-    let mut faults: Vec<Fault> = faults.into_iter().map(tell).collect();
-    for (entity, group) in world.all::<Group>() {
-        let is_ours = |(id, walker): (Entity, &Walker)| {
-            walker.goal == Some(Goal::Entity(entity)) && options.only.is_none_or(|only| only(id, walker))
-        };
-        if let GroupState::Stuck(why) = group.state
-            && world.all::<Walker>().any(is_ours)
-        {
-            let why = Fault::from(why);
-            faults.push(Fault { cause: format!("group {}: {}", name(&entity), why.cause), ..why });
-        }
-    }
-    faults
+    faults.into_iter().map(tell).collect()
 }
 
 fn explain_one(world: &World, ground: &dyn Ground, (entity, walker): (Entity, &Walker), tell: &mut dyn FnMut(Fault)) {

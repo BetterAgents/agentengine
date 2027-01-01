@@ -38,6 +38,8 @@ Goal: target kind rotation bend bones weight now fade
 Grass: height width density color tips dry dry_color flowers flower_colors radius area limits seed distance
 Grid: place size columns heights
 Grip: on at rotation now weight
+Group: goal facing wide gap speed state members there memory
+GroupMemory: sent order round planned version stops along speed columns count placing look waits behind looked narrow turn rear aside near side
 Habitat: layers moisture shelter facing depth
 Hearing: walls measure ear rays
 Hidden:
@@ -68,6 +70,7 @@ Obstacle: radius height lift seen
 Occluder2: form
 OnGround: offset lean done
 Opening: size open rooms
+Order: goal facing wide gap
 Origin: file name prefab group
 Parallax: factor repeat_x repeat_y drift
 Physics: gravity unit iterations
@@ -88,6 +91,7 @@ Room: size kind level decay edge
 Saying: line began
 Scatter: plant models prefabs density spacing size turn lean sink radius area limits seed color tops variety cover cover_color solid sway distance faceted shadow
 Shape2_2: form fill edge edge_width layer order by_y blend lighting visible
+Side: of at version
 Sky: mood sun sun_energy ambient color fog shadows shadow_distance exposure saturation glow
 SkyAir: density height floor scatter color lamps quality
 Sole: lift normal
