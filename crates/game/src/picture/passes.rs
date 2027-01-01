@@ -309,8 +309,9 @@ fn one_view(shot: &Shot) -> Shot {
 }
 
 impl Host<dyn AnyGame> {
-    /// The numbers behind the solid surfaces of a picture, in a split screen of its first view: what they are made of, the light on them, how far away they
-    /// are, and which entity each pixel belongs to. For whoever measures instead of looking.
+    /// The numbers behind the solid surfaces of a picture, in a split screen of its first view: what they are made of, the
+    /// light on them, how far away they are, and which entity each pixel belongs to. For whoever measures instead of
+    /// looking.
     ///
     /// ```ignore
     /// let seen = host.values(&Shot::new([640, 360]), Asked { light: true, surface: true, ..Asked::default() })?;
