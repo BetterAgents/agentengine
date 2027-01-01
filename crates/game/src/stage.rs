@@ -366,6 +366,37 @@ pub struct Shell<'a> {
     pub glass: bool,
 }
 
+/// The boxes around whatever has [`Fades`], each with all its parts. In a wood every tree can be one.
+#[derive(Default)]
+struct Roofs {
+    boxes: Vec<(Entity, Aabb)>,
+    /// Where in `boxes` an entity is, by its index.
+    at: Vec<Option<u32>>,
+}
+
+impl Roofs {
+    fn add(&mut self, holder: Entity, part: Aabb) {
+        let index = holder.index();
+        if self.at.len() <= index {
+            self.at.resize(index + 1, None);
+        }
+        match self.at[index] {
+            Some(known) => {
+                let whole = &mut self.boxes[known as usize].1;
+                *whole = whole.merge(part);
+            }
+            None => {
+                self.at[index] = Some(self.boxes.len() as u32);
+                self.boxes.push((holder, part));
+            }
+        }
+    }
+    fn of(&self, holder: Entity) -> Option<Aabb> {
+        let known = (*self.at.get(holder.index())?)?;
+        Some(self.boxes[known as usize].1)
+    }
+}
+
 /// What was drawn of an entity.
 #[derive(Clone, Copy, Debug)]
 pub struct Item {
@@ -842,8 +873,8 @@ impl Stage {
     }
 
     /// The boxes around all parts of whatever has [`Fades`].
-    fn roofs(&mut self, world: &World, places: &Places, weight: f64, library: &Library) -> BTreeMap<Entity, Aabb> {
-        let mut all: BTreeMap<Entity, Aabb> = BTreeMap::new();
+    fn roofs(&mut self, world: &World, places: &Places, weight: f64, library: &Library) -> Roofs {
+        let mut all = Roofs::default();
         self.over.clear();
         if self.fading.is_none() || world.first::<Fades>().is_none() {
             return all;
@@ -856,11 +887,11 @@ impl Stage {
             let bounds = self.box_of(entity, mesh, library);
             let one = self.around_of(entity, globals.global(entity), bounds);
             if one.is_finite() {
-                all.entry(holder).and_modify(|all| *all = all.merge(one)).or_insert(one);
+                all.add(holder, one);
             }
         }
         self.described = described;
-        for (holder, whole) in &all {
+        for (holder, whole) in &all.boxes {
             let (Some((line, _)), Some(own)) = (self.fading, world.get::<Fades>(*holder)) else { continue };
             let left = line.left_of(*own, *whole);
             if own.above && left < 1. {
@@ -884,7 +915,7 @@ impl Stage {
         (figures, fades): (Reading<'_, Animator>, Reading<'_, Fades>),
         (entity, place): (Entity, Transform3D),
         mesh: &Mesh,
-        roofs: &BTreeMap<Entity, Aabb>,
+        roofs: &Roofs,
         library: &Library,
     ) -> f32 {
         let Some((line, [target, camera])) = self.fading else { return 1. };
@@ -907,12 +938,12 @@ impl Stage {
         }
         let bounds = self.box_of(entity, mesh, library);
         let own = line.left(place, bounds, self.around_of(entity, place, bounds));
-        if !roofs.is_empty()
+        if !roofs.boxes.is_empty()
             && let Some((holder, how)) = veil::holder(world, fades, entity)
         {
-            return roofs.get(&holder).map_or(1., |whole| {
-                let left = line.left_of(how, *whole);
-                if how.above && line.is_in(*whole) { left.min(own) } else { left }
+            return roofs.of(holder).map_or(1., |whole| {
+                let left = line.left_of(how, whole);
+                if how.above && line.is_in(whole) { left.min(own) } else { left }
             });
         }
         own.min(self.over(place.origin))
