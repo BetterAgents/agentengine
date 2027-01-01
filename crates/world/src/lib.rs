@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 mod any;
+mod changes;
 mod column;
 mod entity;
 mod files;
@@ -13,6 +14,7 @@ mod types;
 
 pub use agentengine_reflect::Component;
 pub use any::AnyComponent;
+pub use changes::Seen;
 pub use entity::{Entity, Later, Names};
 pub use files::{Files, read_file};
 pub use maker::{Maker, Mistake, Part, Parts, Spot};
@@ -23,6 +25,7 @@ pub use transform::{Transform, Transform2};
 pub use types::{Registration, Types};
 
 use agentengine_core::{Fault, Result, Transform3D};
+use changes::Stamps;
 use column::{AnyColumn, Column};
 use std::any::TypeId;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -82,6 +85,8 @@ pub struct World {
     /// `None` only while [`each`](Self::each) has it.
     columns: Vec<Option<Box<dyn AnyColumn>>>,
     by_type: HashMap<TypeId, usize, BuildHasherDefault<Same>>,
+    /// Of who is there, and of who is attached to whom.
+    family: Stamps,
 }
 
 /// For `box`: each name from `box-2` to below `next` is taken, except for those that became free.
@@ -105,6 +110,7 @@ impl Clone for World {
             numbers: self.numbers.clone(),
             columns: self.columns.iter().map(|c| c.as_ref().map(|c| c.copy())).collect(),
             by_type: self.by_type.clone(),
+            family: self.family.clone(),
         }
     }
 }
@@ -144,7 +150,9 @@ impl World {
         });
         let slot = &mut self.slots[index as usize];
         slot.alive = true;
-        Entity { index, generation: slot.generation }
+        let entity = Entity { index, generation: slot.generation };
+        self.family.mark(entity.index());
+        entity
     }
 
     /// A stamp assigned by the file loader to this particular instance. It follows saves
@@ -200,7 +208,9 @@ impl World {
         let name = slot.name.take();
         for child in std::mem::take(&mut slot.children) {
             self.slots[child.index()].parent = None;
+            self.family.mark(child.index());
         }
+        self.family.mark(entity.index());
         self.free_name(name);
         for column in self.columns.iter_mut().flatten() {
             column.remove(entity.index);
@@ -215,6 +225,7 @@ impl World {
             return false;
         }
         self.slots[entity.index()].alive = true;
+        self.family.mark(entity.index());
         self.reserved -= 1;
         true
     }
@@ -234,6 +245,7 @@ impl World {
             *slot = Slot { generation: slot.generation.wrapping_add(1), ..Slot::default() };
             self.free_name(name);
             self.free.insert(entity.index);
+            self.family.mark(entity.index());
             for column in self.columns.iter_mut().flatten() {
                 column.remove(entity.index);
             }
@@ -364,16 +376,19 @@ impl World {
         }
         self.detach(entity);
         self.slots[entity.index as usize].parent = parent;
+        self.family.mark(entity.index());
         if let Some(parent) = parent {
             let children = &mut self.slots[parent.index as usize].children;
             let place = children.binary_search(&entity).unwrap_or_else(|place| place);
             children.insert(place, entity);
+            self.family.mark(parent.index());
         }
         Ok(())
     }
     fn detach(&mut self, entity: Entity) {
         if let Some(parent) = self.slots[entity.index as usize].parent.take() {
             self.slots[parent.index as usize].children.retain(|child| *child != entity);
+            self.family.mark(parent.index());
         }
     }
     pub fn parent(&self, entity: Entity) -> Option<Entity> {
@@ -488,7 +503,29 @@ impl World {
     /// Another number after every change of a component of this type, so that whoever keeps something knows when it is old.
     /// Two worlds have the same one only if one is a copy of the other and nobody has changed that type since.
     pub fn version<T: Component>(&self) -> u64 {
-        self.column::<T>().map_or(0, Column::version)
+        self.stamps::<T>().version()
+    }
+    fn stamps<T: Component>(&self) -> &Stamps {
+        self.column::<T>().map_or(&changes::NONE, Column::stamps)
+    }
+
+    /// Where a component of this type may have changed, come or gone since this reader asked last: words of 64 places,
+    /// each with a bit for every place, so that bit 3 of word 2 is the index 131. `None` if that cannot be told, as after
+    /// another world has come in place of this one. Then look at everything. An answer can name a place where all is the
+    /// same or nobody ever was, and never leaves out one where something is different. `seen` counts all of it as read.
+    pub fn changes<'w, T: Component>(
+        &'w self,
+        seen: &mut Seen,
+    ) -> Option<impl Iterator<Item = (usize, u64)> + use<'w, T>> {
+        self.stamps::<T>().since(seen)
+    }
+    /// The same for who is there, and for the parents and the children of each. Their names do not count.
+    pub fn family_changes<'w>(&'w self, seen: &mut Seen) -> Option<impl Iterator<Item = (usize, u64)> + use<'w>> {
+        self.family.since(seen)
+    }
+    /// What a reader has seen who has just looked at all components of this type.
+    pub fn seen<T: Component>(&self) -> Seen {
+        self.stamps::<T>().now()
     }
 
     /// Visit the entities that have all of these components:

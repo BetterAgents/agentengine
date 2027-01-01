@@ -118,6 +118,7 @@ impl World {
             }
         }
         world.slots = slots.into_iter().flatten().collect();
+        (0..world.slots.len()).for_each(|place| world.family.mark(place));
         world.free = free.iter().map(|e| e.index).collect();
         for (entity, one) in ids.iter().zip(entities) {
             reader.within(&entity.to_string(), |reader| {
@@ -326,6 +327,7 @@ impl Reflect for World {
             names: self.names.clone(),
             numbers: self.numbers.clone(),
             by_type: self.by_type.clone(),
+            family: self.family.clone(),
         })
     }
 
