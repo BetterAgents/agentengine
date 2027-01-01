@@ -22,6 +22,7 @@ use crate::plane;
 use crate::player::Profile;
 use crate::player::{Kept, Player, Preferences};
 use crate::recording::{self, Begun, Course, same_scenes, unwrap, wrap};
+use crate::report::{self, BlackBox, Minutes, Reports};
 use crate::rig;
 use crate::rumble::{Rumble, RumbleCurve};
 use crate::saves::{self, Make, Saved, Saves, shared};
@@ -249,6 +250,23 @@ impl State<dyn AnyGame> {
     fn recorder(&self, seed: u64, tick: Tick, every: u32) -> Recorder {
         Recorder::begin(seed, tick, self.save(), self.hash(), every)
     }
+    /// The start of a recording that is seldom needed. Until then it is a copy.
+    fn beginning(&self, tick: Tick) -> report::Beginning {
+        let Ok(game) = self.game.copy_with(self.base.reader()) else {
+            let start = (self.save(), self.hash());
+            return report::Beginning { tick, make: Box::new(|| start) };
+        };
+        let (scenes, kept) = (self.base.scenes.hash(), self.kept.clone());
+        #[cfg(feature = "mods")]
+        let memory = self.mods_memory().unwrap_or_default();
+        let make = move || {
+            let start = wrap(scenes, &kept, &agentengine_reflect::save(&*game));
+            #[cfg(feature = "mods")]
+            let start = memory.start(start);
+            (start, state_hash(&*game))
+        };
+        report::Beginning { tick, make: Box::new(make) }
+    }
     /// Begin with another state of the same game.
     fn begin(&mut self, game: Box<dyn AnyGame>, base: Base, kept: Kept) {
         let asked = self.order.why.take();
@@ -456,8 +474,11 @@ pub(crate) struct Session<G: ?Sized> {
     #[cfg(not(feature = "packaged"))]
     pub heeded: Option<Box<Heeded>>,
     /// Runs all the time, so that a panic leaves a recording. `None` until the next tick starts one.
-    black_box: Option<Recorder>,
+    black_box: Option<BlackBox>,
+    /// It has everything, and lies in `.x/crash` then.
     pub keeps: bool,
+    /// For a player, who has the last minutes. Without `keeps`.
+    pub reports: Option<Reports>,
     recording: Option<(Recorder, Begun, Course)>,
     /// Why there is no such recording any more.
     #[cfg(feature = "mods")]
@@ -753,6 +774,7 @@ impl<G: Game> Session<G> {
             heeded: None,
             black_box: None,
             keeps: cfg!(not(feature = "packaged")),
+            reports: None,
             recording: None,
             #[cfg(feature = "mods")]
             refused: None,
@@ -944,12 +966,37 @@ impl Session<dyn AnyGame> {
 
     /// Begin the recording that runs all the time, with a hash after so many ticks.
     fn record_always(&mut self, every: u32) {
-        self.black_box = Some(self.state.recorder(self.seed, self.tick, every));
+        self.black_box = Some(BlackBox::All(self.state.recorder(self.seed, self.tick, every)));
         crash::report_to(&self.root.join(crash::FOLDER), self.base().kind.name);
         #[cfg(feature = "mods")]
         if let Some(log) = self.state.mods_log() {
             log.begin(self.tick);
         }
+    }
+
+    /// The same in the game of a player, which begins later again and again, so that it never needs more than some room.
+    fn record_minutes(&mut self, part: u64) {
+        if matches!(&self.black_box, Some(BlackBox::Minutes(minutes)) if !minutes.is_full(part)) {
+            return;
+        }
+        let before = self.black_box.take();
+        if self.state.game.world().is_some_and(|world| world.len() > report::LARGE) {
+            return;
+        }
+        let start = self.state.beginning(self.tick);
+        let minutes = match before {
+            Some(BlackBox::Minutes(mut minutes)) => {
+                minutes.go_on(start);
+                minutes
+            }
+            _ => Minutes::new(self.seed, start),
+        };
+        #[cfg(feature = "mods")]
+        if let Some(log) = self.state.mods_log() {
+            log.keep_little();
+            log.forget(minutes.from(), self.recording.is_some());
+        }
+        self.black_box = Some(BlackBox::Minutes(minutes));
     }
 
     /// Compute one tick, if the game can go on.
@@ -1009,6 +1056,8 @@ impl Session<dyn AnyGame> {
         }
         if self.keeps && self.black_box.is_none() {
             self.record_always(EVERY);
+        } else if let Some(reports) = self.reports.as_ref().filter(|_| !self.keeps) {
+            self.record_minutes(reports.part);
         }
         if !prepared {
             self.look_at_files();
@@ -1049,7 +1098,8 @@ impl Session<dyn AnyGame> {
                 self.remember(event);
             }
             self.fault(&fault);
-            self.break_off(fault);
+            let replay = self.reports.is_some().then(|| self.unfinished(tick, &commands)).flatten();
+            self.end(self.report(fault, replay));
             self.black_box = None;
             self.recording = None;
             self.script = None;
@@ -1075,7 +1125,7 @@ impl Session<dyn AnyGame> {
             course.look(tick, &self.state.game);
         }
         if let Some(recorder) = &mut self.black_box {
-            recorder.record_bytes(tick, commands.to_bytes().into_iter(), || self.state.hash());
+            recorder.record(tick, commands.to_bytes().into_iter(), || self.state.hash());
         }
         #[cfg(feature = "mods")]
         self.note_mods(tick);
@@ -2111,7 +2161,8 @@ impl Session<dyn AnyGame> {
     pub fn recorded(&self) -> Option<Replay> {
         #[cfg(feature = "mods")]
         let _tables = self.base().tables();
-        let replay = self.black_box.clone()?.end(|| self.state.hash());
+        let Some(BlackBox::All(recorder)) = &self.black_box else { return None };
+        let replay = recorder.clone().end(|| self.state.hash());
         #[cfg(feature = "mods")]
         let replay = self.state.mods_finish(replay);
         let begun = if replay.from == Tick(0) { self.begun.clone() } else { Begun::Later };
@@ -2130,7 +2181,10 @@ impl Session<dyn AnyGame> {
         let Some(log) = self.state.mods_log().filter(|log| log.is_full()) else { return };
         let [anew, ended] = log.make_room(tick, always, runs);
         if anew.is_some() {
-            self.record_always(EVERY);
+            self.black_box = None;
+            if self.keeps {
+                self.record_always(EVERY);
+            }
         }
         if ended.is_some() {
             self.recording = None;
@@ -2180,15 +2234,10 @@ impl Session<dyn AnyGame> {
         let next = replay.commands.partition_point(|(at, _)| *at <= self.tick);
         self.script = Some(Script { replay, next, differs: true });
     }
-    /// The step of `tick` did not come back. Leave everything that helps to find out why.
-    fn stop(&mut self, fault: Fault, tick: Tick, commands: &Commands) {
-        #[cfg(feature = "mods")]
-        {
-            self.state.mods_end(tick, false);
-            self.state.mods_note(tick, true);
-        }
-        let recording = self.recording.take().map(|(recorder, ..)| recorder);
-        let replay = self.black_box.take().or(recording).map(|recorder| {
+    /// What leads into `tick`, which is not whole. The recording ends with it.
+    fn unfinished(&mut self, tick: Tick, commands: &Commands) -> Option<Replay> {
+        let recording = self.recording.take().map(|(recorder, ..)| BlackBox::All(recorder));
+        self.black_box.take().or(recording).map(|recorder| {
             let mut replay = recorder.end(|| self.state.hash());
             // The last hash is that of the half changed state, under the number of the last good tick.
             let from = replay.from;
@@ -2199,7 +2248,23 @@ impl Session<dyn AnyGame> {
             #[cfg(feature = "mods")]
             let replay = self.state.mods_finish(replay);
             replay
-        });
+        })
+    }
+    /// The step of `tick` did not come back. Leave everything that helps to find out why.
+    fn stop(&mut self, fault: Fault, tick: Tick, commands: &Commands) {
+        #[cfg(feature = "mods")]
+        {
+            self.state.mods_end(tick, false);
+            self.state.mods_note(tick, true);
+        }
+        if self.reports.is_some() {
+            let replay = guard(|| self.unfinished(tick, commands)).ok().flatten();
+            let fault = Fault { cause: format!("{} (in tick {})", fault.cause, tick.0), ..fault };
+            let fault = self.report(fault, replay);
+            self.fault(&fault);
+            return self.end(fault);
+        }
+        let replay = self.unfinished(tick, commands);
         let files = replay.map(|replay| self.leave(&replay, tick, &fault));
         let fix = match files {
             Some(Ok((replay, Some(state)))) => format!(
@@ -2255,10 +2320,13 @@ impl Session<dyn AnyGame> {
             #[cfg(not(feature = "mods"))]
             return None;
         };
-        let text = if cfg!(feature = "packaged") {
-            format!("Something went wrong, and the game cannot go on.\n\n{}", fault.cause)
-        } else {
-            fault.to_string()
+        let text = match &self.reports {
+            // The fix is where the report lies.
+            Some(_) => format!("Something went wrong, and the game cannot go on.\n\n{}\n\n{}", fault.cause, fault.fix),
+            None if cfg!(feature = "packaged") => {
+                format!("Something went wrong, and the game cannot go on.\n\n{}", fault.cause)
+            }
+            None => fault.to_string(),
         };
         #[cfg(feature = "mods")]
         let text = text + &self.mods_to_blame();
@@ -2294,6 +2362,40 @@ impl Session<dyn AnyGame> {
 
     /// The game cannot go on.
     pub(crate) fn break_off(&mut self, fault: Fault) {
+        let replay = self.reports.is_some().then(|| guard(|| self.recorded_until_now()).ok().flatten()).flatten();
+        self.end(self.report(fault, replay));
+    }
+    /// A player gets a report, and the fault then says where it lies.
+    pub(crate) fn report(&self, fault: Fault, replay: Option<Replay>) -> Fault {
+        let Some(reports) = &self.reports else { return fault };
+        let scene = self.asked.0.as_deref().map_or(String::new(), |scene| format!(", scene `{scene}`"));
+        let mut more = vec![format!("tick {}, seed {}{scene}", self.tick.0, self.seed)];
+        #[cfg(feature = "mods")]
+        if let Some(layers) = &self.base().layers {
+            more.push(format!("mods: {}", json!(layers.of_files().collect::<Vec<_>>())));
+        }
+        let told = self.log.iter().filter(|(_, event)| matches!(event["level"].as_str(), Some("error" | "warn")));
+        let told = told.filter_map(|(tick, event)| Some((tick.0, event["text"].as_str()?)));
+        // The fault itself can be the last of them.
+        let now = fault.to_string();
+        let told: Vec<_> =
+            told.filter(|(_, text)| *text != now).map(|(tick, text)| format!("tick {tick}: {text}")).collect();
+        if !told.is_empty() {
+            more.push("\nWhat the game has told before:".into());
+            more.extend_from_slice(&told[told.len().saturating_sub(20)..]);
+        }
+        reports.leave(fault, &more, replay.as_ref())
+    }
+    /// What the recording that runs all the time has, after a tick that is whole.
+    fn recorded_until_now(&mut self) -> Option<Replay> {
+        #[cfg(feature = "mods")]
+        let _tables = self.base().tables();
+        let replay = self.black_box.take()?.end(|| self.state.hash());
+        #[cfg(feature = "mods")]
+        let replay = self.state.mods_finish(replay);
+        Some(replay)
+    }
+    fn end(&mut self, fault: Fault) {
         self.broken = Some(fault);
         #[cfg(feature = "mods")]
         if let Some(trial) = self.trial.take() {
@@ -2423,6 +2525,11 @@ impl Session<dyn AnyGame> {
     /// `next` is another game for the same player, with their settings and their keys.
     #[cfg(feature = "p2p")]
     pub(crate) fn hand_over(&mut self, next: &mut Self) {
+        // Only the one that is shown writes there, so a room does too.
+        next.reports.clone_from(&self.reports);
+        if self.talks && !next.talks {
+            next.talk();
+        }
         std::mem::swap(&mut self.player, &mut next.player);
         next.take_keys(next.player.profile.keys.clone());
     }
@@ -2651,6 +2758,7 @@ impl<G: Game> Session<G> {
             heeded: None,
             black_box: None,
             keeps: false,
+            reports: None,
             recording: None,
             #[cfg(feature = "mods")]
             refused: None,

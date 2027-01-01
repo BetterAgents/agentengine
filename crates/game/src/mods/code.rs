@@ -206,6 +206,10 @@ impl Memory {
         let keeps = keeps.map(record::read_keeps).transpose()?.unwrap_or_default();
         Ok(Self { keeps, bodies: bodies.map(InPlay::read).transpose()?.unwrap_or_default(), ..Self::default() })
     }
+    /// The start of a recording with what the mods keep.
+    pub fn start(&self, start: Vec<u8>) -> Vec<u8> {
+        if self.keeps.is_empty() && self.bodies.is_empty() { start } else { record::start(&start, self) }
+    }
     fn answers(&self, name: &str, tick: u64) -> bool {
         self.asks.get(name).is_some_and(|turns| turns.partition_point(|at| *at <= tick) % 2 == 1)
     }
@@ -1170,10 +1174,8 @@ impl<G: ?Sized> State<G> {
     /// The start of a recording with what the mods keep.
     pub(crate) fn mods_start(&self, start: Vec<u8>) -> Vec<u8> {
         match &self.mods {
-            Some(code) if !(code.memory.keeps.is_empty() && code.memory.bodies.is_empty()) => {
-                record::start(&start, &code.memory)
-            }
-            _ => start,
+            Some(code) => code.memory.start(start),
+            None => start,
         }
     }
     /// The same for a saved game. `None` if they keep nothing.

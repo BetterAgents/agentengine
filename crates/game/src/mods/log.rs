@@ -9,6 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 const KEPT_IN_A_TICK: usize = 64;
 /// So many bytes at most. All of it lies in memory while the game runs.
 const LONGEST: usize = 256 << 20;
+/// The same in the game of a player.
+const LITTLE: usize = 16 << 20;
 
 /// Shared by the recording that runs all the time and one that somebody has started.
 pub(crate) struct Log {
@@ -87,6 +89,17 @@ impl Log {
     /// The recording that runs all the time begins here.
     pub fn begin(&mut self, tick: Tick) {
         self.begun = tick.0;
+    }
+    /// That recording has forgotten what was before this tick. `runs` as for [`make_room`](Self::make_room).
+    pub fn forget(&mut self, tick: Tick, runs: bool) {
+        self.begun = tick.0;
+        let from = if runs { self.started.min(tick.0) } else { tick.0 };
+        self.ticks.retain(|(tick, _)| *tick > from);
+        self.size = self.since(from);
+    }
+    /// For the recording of a player, which nobody has asked for.
+    pub fn keep_little(&mut self) {
+        self.limit = self.limit.min(LITTLE);
     }
     /// Somebody starts a recording.
     pub fn start(&mut self, tick: Tick) {

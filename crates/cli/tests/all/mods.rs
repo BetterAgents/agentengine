@@ -296,12 +296,16 @@ fn of_the_guide(begin: &str, end: &str) -> String {
     lines.filter(|line| *line != "#" && !line.starts_with("# ")).map(|line| format!("{line}\n")).collect()
 }
 
-/// What a player sees, for a run without a window, and a choice as the page of the guide keeps it.
+/// What a player sees, for a run without a window, and a choice as the page of the guide keeps it. It also breaks when a
+/// test wants that.
 const SEEN: &str = r##"
 pub fn seen(world: &World) {
     let shape = |one| world.get::<Shape2>(one).unwrap();
     let (player, coin) = (world.first::<Player>().unwrap().0, world.first::<Coin>().unwrap().0);
     eprintln!("seen {} {:?}", shape(player).fill == Color::html("#ff3fa4"), shape(coin).form);
+    static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let tick = TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    assert!(tick < 90 || std::env::var_os("HOP_BREAKS").is_none(), "the coin has sunk");
 }
 
 pub fn choose() -> bool {
@@ -482,6 +486,24 @@ fn a_mod_goes_all_the_way_to_a_player() {
     run(&["--choose", &home.to_string_lossy()]);
     assert_eq!(play(), glowing);
     says(&other.good(&["mod", "list", "--program", &given]), &["1. glow 0.1.0", "prefabs/coin.add.toml adds to"]);
+    // It breaks there, and the author sees the same with what it leaves, which tells nobody who the player is.
+    let broke = Command::new(&program).args(PLAY).env("HOP_PROFILE", &home).env("HOP_BREAKS", "1").output().unwrap();
+    assert_eq!(broke.status.code(), Some(1));
+    let crash = |ending: &str| {
+        let mut files = fs::read_dir(home.join("crash")).unwrap().map(|file| file.unwrap().path());
+        files.find(|file| file.extension() == Some(ending.as_ref())).unwrap()
+    };
+    let report = fs::read_to_string(crash("txt")).unwrap();
+    says(&report, &["hop 0.1.0, made with Agent Engine", "the coin has sunk (in tick 90)", "glow"]);
+    assert!(!report.contains(&*place.root.to_string_lossy()), "{report}");
+    assert!(!beside.join(".x").exists());
+    let mut again = Command::new("cargo");
+    crate::folders::build_in(&mut again, game.builds);
+    again.args(["run", "--offline", "--", "--replay"]).arg(crash("replay")).current_dir(&game.root);
+    let again = again.env("HOP_BREAKS", "1").output().unwrap();
+    assert_eq!(again.status.code(), Some(1));
+    says(&String::from_utf8_lossy(&again.stdout), &["the coin has sunk", "\"ticks\":90"]);
+
     // A loose folder is no mod for a player, wherever it lies.
     fs::remove_file(install.join("glow.mod")).unwrap();
     for place in [&beside.join("mods"), &install] {

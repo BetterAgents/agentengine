@@ -108,7 +108,8 @@ clear win, because nobody has to be woken up. What the counts are good for is th
   slower when the clock of the card does, so equal programs are at most 2 % apart, and 12 % by milliseconds. What
   mostly reads memory does not follow the clock as exactly. If other programs keep the card busy all the time, the noise
   is large, and the report says that it is worth nothing.
-- The ticks are those of a game for players: nothing records the ticks for the case of a crash, as a normal build does.
+- Nothing records the ticks for the case of a crash, as a normal build does. A game for players records them too, which
+  takes less than 1 % of their time.
 - What is loaded, and the first three ticks and pictures after it, are not in the counts.
 
 ## What `--hot` can see

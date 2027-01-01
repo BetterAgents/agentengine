@@ -89,6 +89,7 @@ mod portrait;
 mod probes;
 mod proof;
 mod recording;
+mod report;
 mod review;
 mod rig;
 mod rumble;

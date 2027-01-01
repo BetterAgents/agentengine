@@ -30,7 +30,7 @@ message! {
 pub(super) struct Line {
     pub(super) x: [i32; PLAYERS],
     edges: u32,
-    joined: Vec<PeerId>,
+    pub(super) joined: Vec<PeerId>,
     steps: u32,
     local: PeerId,
 }

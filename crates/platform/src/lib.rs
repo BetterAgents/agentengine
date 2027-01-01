@@ -196,6 +196,24 @@ fn script_preserves_same_tick_order() {
     assert_eq!(held.keys, BTreeSet::from([KEY_SHIFT]));
 }
 
+/// The system and its version, for a report about a failure. Windows does not tell its version so easily.
+pub fn system() -> String {
+    let read = |file, before, after| {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        let (_, rest) = text.split_once(before)?;
+        Some(rest.split_once(after)?.0.trim_matches('"').to_owned())
+    };
+    let version = match std::env::consts::OS {
+        "macos" => {
+            let file = "/System/Library/CoreServices/SystemVersion.plist";
+            read(file, "<key>ProductVersion</key>\n\t<string>", "</string>")
+        }
+        "linux" => read("/etc/os-release", "PRETTY_NAME=", "\n"),
+        _ => None,
+    };
+    [std::env::consts::OS, &version.unwrap_or_default(), std::env::consts::ARCH].join(" ").replace("  ", " ")
+}
+
 #[cfg(target_os = "macos")]
 mod cpu;
 #[cfg(target_os = "macos")]
