@@ -60,6 +60,9 @@ self.dialogue.draw(&self.world, frame);
 // `agentengine mouths assets/sounds/hello.wav --text "Hello, you."` makes. It ends when somebody reads on.
 // `self.dialogue.begin("intro")` starts a talk with nobody, `self.dialogue.shout(guard, "Halt!")` is a bubble, and
 // `self.dialogue.settings(ui)` are the lines for a page with settings: speed, size, and going on alone.
+// In a split screen a talk belongs to the player who has begun it: their keys, their half and their camera. There say
+// `if self.dialogue.holds_player(who)` for each in place of `holds()`, so that the others go on, and call `input.join`
+// before `dialogue.read`. Each player needs a `camera` or `camera2` with their number that follows them.
 // A flat game: `Dialogue { show: dialogue::Show::Bubble, ..Dialogue::new(start) }`, and `head` of a speaker is how high
 // its bubble stands. A picture as a face: `speaker = { portrait = "faces/fenn.webp" }`. 
 // With `system/pickup`, `usable = { text = "Talk to", name = "Fenn" }` beside the speaker makes him one of all things that

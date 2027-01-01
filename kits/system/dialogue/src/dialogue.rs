@@ -162,6 +162,9 @@ pub struct Talking {
     pub with: Option<Entity>,
     /// Who has begun it, `you` in the file.
     pub you: Option<Entity>,
+    /// Whose keys, view and camera it has in a split screen, as in `input.player(2)`. 0 is everybody.
+    #[reflect(added)]
+    pub player: usize,
     /// Who says the line, if they are there.
     pub by: Option<Entity>,
     pub line: Line,
@@ -247,6 +250,11 @@ pub struct Shout {
 pub enum Wish {
     /// Talk with somebody who has a `speaker`.
     Talk(Entity),
+    /// The same by one player of a split screen.
+    By {
+        player: usize,
+        with: Entity,
+    },
     /// Begin a talk with nobody in particular: `intro`, or `intro/again`.
     Begin(String),
     /// Show all of the line, and then go on.
@@ -312,7 +320,17 @@ impl Dialogue {
     pub fn holds(&self) -> bool {
         self.reads || self.now.is_some() && !self.goes_on
     }
-    /// There is something to choose, or a page to read: give the mouse free.
+    /// The same for one player of a split screen, by the number of `input.player(2)`: a talk belongs to whoever has begun
+    /// it, and the others go on.
+    pub fn holds_player(&self, player: usize) -> bool {
+        let owner = self.owner();
+        self.holds() && (owner == 0 || owner == player)
+    }
+    fn owner(&self) -> usize {
+        self.now.as_ref().map_or(0, |now| now.player)
+    }
+    /// There is something to choose, or a page to read: give the mouse free. In a split screen only if
+    /// [`holds_player`](Self::holds_player) is true for whoever has the mouse too, or the others could not look around.
     pub fn wants_mouse(&self) -> bool {
         self.reads || self.now.as_ref().is_some_and(|now| now.doing == Doing::Asks)
     }
@@ -320,6 +338,8 @@ impl Dialogue {
     /// What the keys and the pad say.
     pub fn read(&self, world: &World, input: &Controls) -> Vec<Wish> {
         let mut out = Vec::new();
+        let own = (self.owner() > 0).then(|| input.player(self.owner()));
+        let input = own.as_ref().unwrap_or(input);
         if input.pressed("talk_history") && (self.now.is_some() || self.reads) {
             out.push(Wish::Read(!self.reads));
         }
@@ -328,8 +348,13 @@ impl Dialogue {
         }
         let Some(now) = &self.now else {
             let key = if input.bindings().actions().contains_key("talk") { "talk" } else { "use" };
-            if input.pressed(key) {
+            let players = View::players(world);
+            if players.is_empty() && input.pressed(key) {
                 out.extend(self.nearest(world).map(Wish::Talk));
+            }
+            for player in players.into_iter().filter(|player| input.player(*player).pressed(key)) {
+                let with = self.nearest_to(world, self.player_of(world, player));
+                out.extend(with.map(|with| Wish::By { player, with }));
             }
             return out;
         };
@@ -370,10 +395,28 @@ impl Dialogue {
         let flat = || world.all::<Camera2>().find_map(|(_, camera)| camera.follow.filter(|who| world.contains(*who)));
         known.or_else(followed).or_else(flat).or_else(|| world.find("player"))
     }
+    /// The same for one player of a split screen: whom their camera follows, apart from that of a talk.
+    pub fn player_of(&self, world: &World, player: usize) -> Option<Entity> {
+        if player == 0 {
+            return self.player(world);
+        }
+        let space = world.all::<Camera>().filter(|(one, own)| {
+            usize::from(own.player) == player && Some(*one) != self.camera && !world.has::<Hidden>(*one)
+        });
+        // The first of two alike, as in the picture.
+        let space = space.min_by_key(|(_, camera)| std::cmp::Reverse(camera.priority)).map(|(camera, _)| camera);
+        let target = |camera: Entity| world.get::<Rig>(camera).and_then(|rig| rig.target);
+        let space = space.and_then(|camera| target(camera).or_else(|| world.parent(camera)));
+        let flat = || world.all::<Camera2>().find(|(_, own)| own.active && usize::from(own.player) == player)?.1.follow;
+        space.or_else(flat).filter(|who| world.contains(*who))
+    }
     /// With whom one would talk now: the nearest who can and has something to say. Whoever is `usable`, see
     /// `system/pickup`, is not meant: there the player finds them as all other things.
     pub fn nearest(&self, world: &World) -> Option<Entity> {
-        let you = self.player(world)?;
+        self.nearest_to(world, self.player(world))
+    }
+    fn nearest_to(&self, world: &World, you: Option<Entity>) -> Option<Entity> {
+        let you = you?;
         let all = world.all::<Speaker>().filter(|(who, own)| *who != you && !own.talk.is_empty());
         let all = all.filter(|(who, _)| world.component(*who, "usable").is_none());
         let near = all.filter_map(|(who, own)| Some((who, apart(world, you, who).filter(|far| *far <= own.reach)?)));
@@ -386,23 +429,35 @@ impl Dialogue {
     pub fn step<C>(&mut self, world: &mut World, step: &mut Step<C>) -> Vec<Told> {
         step.system(world, "dialogue").after(&["physics", "physics2"]);
         let mut told = Vec::new();
+        self.leave_view(world);
         for wish in std::mem::take(&mut self.wishes).into_iter().chain(std::mem::take(&mut self.pressed)) {
             self.do_wish(world, step, wish, &mut told);
         }
         if self.now.is_none()
-            && let Some(who) = used(world)
+            && let Some((with, by)) = used(world)
         {
-            self.do_wish(world, step, Wish::Talk(who), &mut told);
+            // A camera can follow a part of the player, such as the head.
+            let is_by = |who: &usize| {
+                let you = self.player_of(world, *who);
+                by.is_some() && std::iter::successors(you, |one| world.parent(*one)).any(|one| Some(one) == by)
+            };
+            let player = View::players(world).into_iter().find(is_by);
+            let wish = player.map_or(Wish::Talk(with), |player| Wish::By { player, with });
+            self.do_wish(world, step, wish, &mut told);
         }
         let seconds = step.seconds as f32;
         self.shouts.iter_mut().for_each(|one| one.age += seconds);
         self.shouts.retain(|one| one.age < one.seconds && world.contains(one.by));
         self.barks(world, step);
+        // Whoever has left the game talks no more, and reads no more.
+        let has_left = |now: &Talking| now.player > 0 && !now.you.is_some_and(|you| world.contains(you));
+        let has_left = self.now.as_ref().is_some_and(has_left);
+        self.reads &= !has_left;
         if self.reads {
             return told;
         }
         if let Some(mut now) = self.now.take() {
-            if self.advance(world, step, &mut now, &mut told) {
+            if !has_left && self.advance(world, step, &mut now, &mut told) {
                 self.act_out(world, step, &mut now);
                 self.now = Some(now);
             } else {
@@ -414,13 +469,22 @@ impl Dialogue {
 
     fn do_wish<C>(&mut self, world: &mut World, step: &mut Step<C>, wish: Wish, told: &mut Vec<Told>) {
         match wish {
-            Wish::Talk(with) => {
+            Wish::Talk(_) | Wish::By { .. } => {
+                let (player, with) = match wish {
+                    Wish::By { player, with } => (player, with),
+                    Wish::Talk(with) => (0, with),
+                    _ => return,
+                };
+                // Nobody takes the word from another player.
+                if player > 0 && self.now.as_ref().is_some_and(|now| now.player != player) {
+                    return;
+                }
                 let talk = world.get::<Speaker>(with).map(|own| own.talk.clone()).filter(|talk| !talk.is_empty());
                 if let Some(talk) = talk {
-                    self.open(world, step, &talk, Some(with), told);
+                    self.open(world, step, &talk, (player, Some(with)), told);
                 }
             }
-            Wish::Begin(talk) => self.open(world, step, &talk, None, told),
+            Wish::Begin(talk) => self.open(world, step, &talk, (0, None), told),
             Wish::Read(open) => self.reads = open,
             Wish::Habits(habits) => {
                 step.keep("dialogue", habits.clone());
@@ -468,20 +532,20 @@ impl Dialogue {
         world: &mut World,
         step: &mut Step<C>,
         talk: &str,
-        with: Option<Entity>,
+        (player, with): (usize, Option<Entity>),
         told: &mut Vec<Told>,
     ) {
         if let Some(before) = self.now.take() {
             self.end(world, step, before, told);
         }
-        let you = self.player(world);
+        let you = self.player_of(world, player);
         self.story.tell("you", you.map_or("You".into(), |you| title(world, you).0));
         self.story.tell("me", with.map_or(String::new(), |with| title(world, with).0));
         match self.story.begin(world, talk) {
             Ok(at) => {
                 told.push(Told::Began { talk: talk.into(), with });
                 self.shouts.retain(|one| Some(one.by) != with);
-                self.now = Some(Talking { at, with, you, pace: 1., ..Talking::default() });
+                self.now = Some(Talking { at, with, you, player, pace: 1., ..Talking::default() });
             }
             Err(fault) => step.fault(fault),
         }
@@ -496,8 +560,25 @@ impl Dialogue {
         // The camera of the game takes over again, and its rig goes there softly.
         if let Some(camera) = self.camera.and_then(|camera| world.get_mut::<Camera>(camera)) {
             camera.priority = i32::MIN;
+            // One that was for all would be the last quarter beside three players, until it goes.
+            if now.player == 0
+                && !View::players(world).is_empty()
+                && let Some(camera) = self.camera
+            {
+                world.insert(camera, Hidden);
+            }
         }
         told.push(Told::Ended { talk: now.at.talk, with: now.with });
+    }
+    /// The camera of a talk that is over takes no part of a divided picture: not that of a player who has left, and not
+    /// the last quarter beside three of them.
+    fn leave_view(&mut self, world: &mut World) {
+        let Some(camera) = self.camera.filter(|_| self.now.is_none()) else { return };
+        let player = world.get::<Camera>(camera).map_or(0, |own| own.player);
+        if player > 0 || !View::players(world).is_empty() {
+            world.despawn(camera);
+            self.camera = None;
+        }
     }
     fn note(&mut self, said: Said) {
         self.said.push(said);
@@ -726,12 +807,18 @@ impl Dialogue {
     }
     /// What people say by themselves when somebody is near.
     fn barks<C>(&mut self, world: &mut World, step: &mut Step<C>) {
-        let Some(you) = self.player(world).filter(|_| self.now.is_none()) else { return };
+        let players = View::players(world);
+        let players = if players.is_empty() { vec![0] } else { players };
+        let all: Vec<Entity> = players.into_iter().filter_map(|player| self.player_of(world, player)).collect();
+        if all.is_empty() || self.now.is_some() {
+            return;
+        }
         for who in world.having::<&Speaker>() {
             let Some(own) = world.get::<Speaker>(who).filter(|own| !own.barks.is_empty()) else { continue };
             // Where the words with the key stand over the head of who is `usable`, there is no place for others.
             let from = if world.component(who, "usable").is_some() { own.reach } else { 0. };
-            let near = apart(world, you, who).is_some_and(|far| far >= from && far <= own.near);
+            let far = all.iter().filter_map(|you| apart(world, *you, who)).min_by(f32::total_cmp);
+            let near = far.is_some_and(|far| far >= from && far <= own.near);
             if !near || self.shouts.iter().any(|one| one.by == who) {
                 continue;
             }
@@ -775,8 +862,11 @@ impl Dialogue {
 
     /// Over the shoulder of who listens, at the face of who speaks, always from the same side of the two.
     fn film<C>(&mut self, world: &mut World, step: &mut Step<C>, now: &mut Talking) {
-        let seen =
-            world.all::<Rig>().filter(|(entity, _)| Some(*entity) != self.camera && world.has::<Camera>(*entity));
+        let whose = |entity: Entity| world.get::<Camera>(entity).map(|camera| usize::from(camera.player));
+        let is_game = |entity: Entity| {
+            Some(entity) != self.camera && whose(entity).is_some_and(|own| now.player == 0 || own == now.player)
+        };
+        let seen = world.all::<Rig>().filter(|(entity, _)| is_game(*entity));
         let seen = seen.max_by_key(|(entity, _)| world.get::<Camera>(*entity).map(|camera| camera.priority));
         let Some((game, _)) = seen else { return };
         let in_space = |who: &Entity| world.has::<Transform>(*who);
@@ -803,9 +893,18 @@ impl Dialogue {
             return;
         }
         let rig = shot.rig(world);
-        let camera = self.camera.filter(|camera| world.contains(*camera)).unwrap_or_else(|| {
+        // That of a talk of somebody else shows another part of the picture.
+        let fits = |camera: &Entity| whose(*camera) == Some(now.player) && !world.has::<Hidden>(*camera);
+        let kept = self.camera.filter(fits);
+        if kept.is_none()
+            && let Some(before) = self.camera.filter(|camera| world.contains(*camera))
+        {
+            world.despawn(before);
+        }
+        let camera = kept.unwrap_or_else(|| {
             let camera = world.spawn("dialogue-camera");
-            world.with(camera, Transform::default()).with(camera, Camera { priority: i32::MIN, ..Camera::fov(LENS) });
+            let own = Camera { priority: i32::MIN, player: now.player as u8, ..Camera::fov(LENS) };
+            world.with(camera, Transform::default()).with(camera, own);
             camera
         });
         self.camera = Some(camera);
@@ -976,12 +1075,17 @@ fn calm(world: &mut World, who: Entity) {
         animator.stop_on("arms", 0.25);
     }
 }
-/// Somebody with a talk who was just used. It is the word `by` of the component `usable`, which a game may have or not.
-fn used(world: &mut World) -> Option<Entity> {
-    let by = |who: Entity| world.component(who, "usable").is_some_and(|own| !own.to_value()["by"].is_null());
-    let who = world.all::<Speaker>().find(|(who, own)| !own.talk.is_empty() && by(*who)).map(|(who, _)| who)?;
+/// Somebody with a talk who was just used, and by whom. It is the word `by` of the component `usable`, which a game may have or not.
+fn used(world: &mut World) -> Option<(Entity, Option<Entity>)> {
+    let by = |who: Entity| {
+        let by = world.component(who, "usable")?.to_value()["by"].clone();
+        (!by.is_null()).then_some(by)
+    };
+    let with = |(who, own): (Entity, &Speaker)| (!own.talk.is_empty()).then(|| Some((who, by(who)?)))?;
+    let (who, by) = world.all::<Speaker>().find_map(with)?;
+    let by = Entity::from_value(&by, &mut Reader::tolerant());
     write_part(world, who, "usable", "by", &Value::Null);
-    Some(who)
+    Some((who, by))
 }
 fn write_part(world: &mut World, part: Entity, component: &str, field: &str, to: &Value) {
     if let Some(mut own) = world.copy_component(part, component) {
@@ -1070,24 +1174,38 @@ impl Dialogue {
     /// what comes back.
     pub fn ui(&self, world: &World, ui: &mut Ui) -> Vec<Wish> {
         let mut out = Vec::new();
-        if self.reads {
-            self.page(ui, &mut out);
-            return out;
-        }
-        let Some(now) = &self.now else {
-            if let Some(who) = self.nearest(world) {
-                let does = format!("Talk to {}", title(world, who).0);
-                ui.hud(|ui| {
-                    ui.anchor(Anchor::Bottom).offset(0., 70.).id("can-talk").panel(|ui| {
-                        ui.text_size(18).prompt(Key::Char('e'), Pad::X, does);
-                    });
+        let hint = |ui: &mut Ui, who: Entity| {
+            let does = format!("Talk to {}", title(world, who).0);
+            ui.hud(|ui| {
+                ui.anchor(Anchor::Bottom).offset(0., 70.).id("can-talk").panel(|ui| {
+                    ui.text_size(18).prompt(Key::Char('e'), Pad::X, does);
                 });
-            }
-            return out;
+            });
         };
+        let players = View::players(world);
+        if let Some(now) = self.now.as_ref().filter(|now| now.player > 0) {
+            ui.id("talk-view").in_view(now.player, |ui| self.talk(world, ui, &mut out));
+        } else if self.reads || self.now.is_some() {
+            self.talk(world, ui, &mut out);
+        } else if players.is_empty() {
+            self.nearest(world).into_iter().for_each(|who| hint(ui, who));
+        }
+        for player in players.into_iter().filter(|_| !self.reads && self.now.is_none()) {
+            if let Some(who) = self.nearest_to(world, self.player_of(world, player)) {
+                ui.id(format!("talk-view-{player}")).in_view(player, |ui| hint(ui, who));
+            }
+        }
+        out
+    }
+
+    fn talk(&self, world: &World, ui: &mut Ui, out: &mut Vec<Wish>) {
+        if self.reads {
+            return self.page(ui, out);
+        }
+        let Some(now) = &self.now else { return };
         let (boxed, asks) = (self.show == Show::Box && !now.line.text.is_empty(), now.doing == Doing::Asks);
         if !boxed && !asks {
-            return out;
+            return;
         }
         if ui.back() {
             out.push(if asks { Wish::Leave } else { Wish::Next });
@@ -1129,7 +1247,6 @@ impl Dialogue {
                 }
             }
         });
-        out
     }
 
     fn face(&self, world: &World, now: &Talking) -> Option<String> {
@@ -1218,8 +1335,10 @@ impl Dialogue {
         if let Some(now) = self.now.as_ref().filter(|_| self.show == Show::Bubble)
             && let Some(by) = now.by.filter(|_| !now.line.text.is_empty())
         {
-            let size = 27. * self.habits.size;
-            bubble(world, frame, by, Some((&now.name, now.color)), (&now.line.text, now.letters), 1., size);
+            // The others in a split screen see it as a shout, if they see who speaks.
+            let is_own = now.player == 0 || now.player == frame.player;
+            let (name, size) = if is_own { (Some((&*now.name, now.color)), 27.) } else { (None, 21.) };
+            bubble(world, frame, by, name, (&now.line.text, now.letters), 1., size * self.habits.size);
         }
     }
 }

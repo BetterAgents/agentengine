@@ -157,6 +157,33 @@ fn shakes_and_flashes_can_be_off() -> Result<()> {
     play.check()
 }
 
+#[test]
+fn in_a_split_screen_each_player_feels_their_own_hits() -> Result<()> {
+    let mut play = still()?;
+    let world = &mut play.game_mut().world;
+    let [bones, stone, camera] = ["bones", "stone", "camera"].map(|name| world.find(name).unwrap());
+    let sees = |player, target| (Camera::fov(60.).player(player), Rig { target: Some(target), ..Rig::default() });
+    let (lens, rig) = sees(1, bones);
+    world.with(camera, lens).insert(camera, rig);
+    // The second one is a part of whom it follows.
+    let (lens, rig) = sees(2, stone);
+    let second = world.spawn("second");
+    world.with(second, Transform::default()).with(second, lens).insert(second, Rig { target: None, ..rig });
+    world.attach(second, Some(stone))?;
+    play.step(2);
+    for (who, feels) in [("bones", vec![Some(1)]), ("stone", vec![Some(2)]), ("barrel", vec![])] {
+        let before = play.rumbles().len();
+        strike(&mut play, who, 20.);
+        let all: Vec<_> = play.rumbles()[before..].iter().map(|(_, rumble)| rumble.player).collect();
+        assert_eq!(all, feels, "{who}");
+    }
+    play.game_mut().world.despawn(second);
+    let before = play.rumbles().len();
+    strike(&mut play, "bones", 20.);
+    assert_eq!(play.rumbles()[before].1.player, None, "alone it is whoever holds a gamepad");
+    play.check()
+}
+
 /// Three blows a second must not hold a player in front of a trap whose own body he does not see.
 #[test]
 fn a_hard_blow_does_not_stop_whose_eyes_we_see_with() -> Result<()> {
