@@ -354,7 +354,7 @@ impl<G: Multiplayer> Authority<G> {
             // Who loads gets what changes. The rest of a large world would only make it load again.
             space.late = 0;
         }
-        if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts, space)? {
+        if let Some(ops) = view.changes(&self.objects, game, &self.plan, id, &session.cuts, (session.tick, space))? {
             let mut packet = vec![messages::CHANGES];
             session.tick.0.write(&mut packet)?;
             view.revision.write(&mut packet)?;
@@ -596,14 +596,15 @@ impl<G: Multiplayer> Client<G> {
         }
         Ok(())
     }
-    /// A motor or places of the revision that the guest has.
+    /// A motor of the revision that the guest has, or places up to it.
     fn moved(&mut self, session: &mut Session<G>, plan: &Plan<G>, packet: &[u8]) -> Result {
         let is_new = if packet[1] == motion::OWNER {
             self.motion.receive(&self.replica, self.grant, packet)?
         } else {
             let (tick, value) = decode::<Sample>(SAMPLE, packet)?;
             let world = session.state.game.world_mut().ok_or_else(malformed)?;
-            value.revision == self.replica.revision && self.replica.sample(world, plan, tick, &value.bytes)?
+            let old = value.revision < self.replica.revision;
+            value.revision <= self.replica.revision && self.replica.sample(world, plan, (tick, old), &value.bytes)?
         };
         self.obsolete += u64::from(!is_new);
         Ok(())

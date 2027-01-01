@@ -221,7 +221,8 @@ net::message! { struct Used { times: u16 } }
 - `on_spawn` initializes a field once per visible lifetime. `on_change` sends reliable changes, including
   removals. `sample` sends absolute values every third tick, within a budget of eight 1,000-byte packets per
   guest, nine while a figure falls, and fewer while the link still has earlier ones to send. The owner comes
-  first, then roots waiting longest. `step.cut(entity)` sends a discontinuity reliably.
+  first, then roots waiting longest. [What stands](#when-there-is-much-to-see) goes seldom.
+  `step.cut(entity)` sends a discontinuity reliably.
 - `speech()` sends what the root says with `step.say`. Its guests hear the voice and see the mouth move, also when they
   join in the middle of a word. The root of a guest needs no figure for the voice.
 - Use `reference::<Target>(|t| t.0, Target)` for a component holding an `Option<Entity>`. A hidden target
@@ -275,10 +276,15 @@ belongs to, and is gone after ten seconds too. At 1,300 kbit/s it stays.
   exactly one. Keep what must agree in one root.
 - A reference is `None` until its target has come. When a target goes and the change of the reference has to wait, the
   handle names an entity that the world no longer contains.
+- A root goes in each sample as long as a sampled field of it changes. After that its last place goes again 3, 6, 9,
+  15, 27, 51 and 99 ticks later, and then every 1.8 seconds. So if a guest has heard nothing for half a second, it has the
+  right place about half a second later. The root with the motor of the guest always goes. A place that changes in every
+  tick never rests, so let a body sleep, and do not write tiny movements into the `Transform` for the picture.
+  20 roots of which one moves take 3.8 kB a second to each guest, and 24 kB if all move.
 - When not all roots fit into the samples, the own roots go first, but in at most half of the space. What a player owns
   beyond that takes turns with all others. Then come the roots of other players and then what has moved. The last place
-  of what stops goes twice more, and a part of each sample is for the roots that have waited longest. In a test with
-  1,024 roots of which 400 move, each that stands is confirmed again within 1.2 seconds.
+  of what stops goes twice more before the others, and a part of each sample is for the roots that have waited
+  longest. In a test with 1,024 roots of which 400 move, each that stands is confirmed again within 2 seconds.
 - The host logs a warning at four fifths of a limit, when roots are left out, and when something has waited for more
   than five seconds. It names the kind that takes the most, and says it again only after a calm time.
   `room.stats(2)?` and `net stats` show `waiting_roots` and `left_out` for each guest.

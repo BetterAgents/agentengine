@@ -318,9 +318,9 @@ fn a_fall_goes_over_into_the_walk() -> Result {
 fn a_body_that_sleeps_costs_as_much_as_one_that_stands() -> Result {
     let dir = folder(GRAPH)?;
     let mut room = NetPlay::from_play(Play::<Stage>::in_folder(dir.path(), 7, None)?, 3, Network::default())?;
-    let second = |room: &mut NetPlay<Stage>| -> Result<_> {
+    let turn = |room: &mut NetPlay<Stage>| -> Result<_> {
         let before = room.stats(3)?;
-        room.step(60)?;
+        room.step(108)?;
         let after = room.stats(3)?;
         Ok((
             after.to_guest.sent - before.to_guest.sent,
@@ -328,14 +328,14 @@ fn a_body_that_sleeps_costs_as_much_as_one_that_stands() -> Result {
             after.reliable_to_guest - before.reliable_to_guest,
         ))
     };
-    // The guests hear once what the figure does at the start.
-    room.step(6)?;
-    let standing = second(&mut room)?;
+    // The guests hear once what the figure does at the start. The place goes a few times more after it has stopped.
+    room.step(240)?;
+    let standing = turn(&mut room)?;
     room.press(1, "f")?.step(30)?;
-    let falling = second(&mut room)?;
+    let falling = turn(&mut room)?;
     assert!(falling.1 > standing.1);
-    room.press(1, "s")?.step(6)?;
-    assert_eq!(second(&mut room)?, standing);
+    room.press(1, "s")?.step(240)?;
+    assert_eq!(turn(&mut room)?, standing);
     Ok(())
 }
 
@@ -452,6 +452,15 @@ impl Crowd {
         self.room.outgoing_on(session, 2, false, Line::new(waiting, (0, 0)))
     }
 
+    /// What stands goes seldom, so all of them move a little.
+    fn walk(&mut self, tick: u64) {
+        let world = &mut self.host.game_mut().world;
+        for &figure in &self.figures {
+            let root = world.parent(figure).unwrap();
+            world.get_mut::<Transform>(root).unwrap().position.z = tick as f32 * 0.01;
+        }
+    }
+
     fn drop(&mut self, which: usize) {
         self.host.game_mut().drop(self.figures[which], 9, MAX_LIMBS);
     }
@@ -473,6 +482,7 @@ impl Crowd {
                     self.host.game_mut().push(self.figures[which], tick as f32 * 0.02);
                 }
             }
+            self.walk(tick);
             let out = self.send(tick, waiting)?;
             reliable += out.reliable.iter().map(|frame| 4 + frame.len()).sum::<usize>();
             let samples = || out.datagrams.iter().filter(|packet| packet[1] == crate::net::room::SAMPLE);
@@ -584,6 +594,7 @@ fn without_a_fall_samples_are_what_they_were_before_there_were_poses() -> Result
         let mut crowd = Crowd::new(&sizes)?;
         let mut sampled = vec![0; sizes.len()];
         for tick in (3..=90).step_by(3) {
+            crowd.walk(tick);
             let mut order: Vec<_> = (0..sizes.len()).collect();
             order.sort_by_key(|&i| (i > 0, sampled[i], crowd.ids[i]));
             let most = 8_usize.saturating_sub(2 * waiting / agentengine_net::DATAGRAM);
@@ -764,7 +775,9 @@ impl Pair {
         self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
         self.guest.host.session.places.keep(Some(&self.guest.host.session.state.game.world));
         self.replica.cuts.clear();
-        if let Some(bytes) = self.view.changes(&self.objects, &self.host, &self.plan, 2, cuts, Space::WHOLE)? {
+        if let Some(bytes) =
+            self.view.changes(&self.objects, &self.host, &self.plan, 2, cuts, (Tick(tick), Space::WHOLE))?
+        {
             let session = &mut self.guest.host.session;
             self.replica.changes(session, &self.plan, 2, self.view.revision, Tick(tick), &bytes)?;
             for &e in &self.replica.cuts {
@@ -778,7 +791,7 @@ impl Pair {
     fn starve(&mut self) -> Result<crate::net::crowd::Load> {
         self.objects.sync(&self.host, &self.plan, &self.guest.host.session.base().library)?;
         let space = Space { all: 0, alone: 0, late: 0 };
-        assert!(self.view.changes(&self.objects, &self.host, &self.plan, 2, &[], space)?.is_none());
+        assert!(self.view.changes(&self.objects, &self.host, &self.plan, 2, &[], (Tick(0), space))?.is_none());
         Ok(self.view.load)
     }
 
@@ -787,7 +800,7 @@ impl Pair {
         if tick.is_multiple_of(3) {
             for bytes in self.view.samples(&self.objects, &self.host, &self.plan, 2, Tick(tick), (0, usize::MAX))? {
                 let world = &mut self.guest.host.session.state.game.world;
-                assert!(self.replica.sample(world, &self.plan, Tick(tick), &bytes)?);
+                assert!(self.replica.sample(world, &self.plan, (Tick(tick), false), &bytes)?);
             }
         }
         Ok(())
@@ -1129,6 +1142,34 @@ fn a_guest_keeps_no_more_of_a_fall_than_of_a_path() -> Result {
     Ok(())
 }
 
+/// The sample was sent before the fall ended and comes after the guest has heard of the end.
+#[test]
+fn an_old_sample_still_gives_a_place_but_no_pose() -> Result {
+    let mut pair = Pair::new()?;
+    pair.send(1, &[])?;
+    let root = pair.host.root();
+    pair.host.world.insert(root, Transform::at(Vec3::UP));
+    pair.host.set(2.);
+    pair.control(3, &[])?;
+    let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), (0, usize::MAX))?.remove(0);
+    pair.host.stand();
+    pair.control(4, &[])?;
+    let read = |pair: &mut Pair, old, bytes: &[u8]| {
+        pair.replica.sample(&mut pair.guest.host.session.state.game.world, &pair.plan, (Tick(3), old), bytes)
+    };
+    let poses = |pair: &Pair| pair.replica.down.values().map(|track| track.frames.len()).sum::<usize>();
+    let before = poses(&pair);
+    assert!(read(&mut pair, true, &sample)?);
+    assert_eq!(poses(&pair), before);
+    let (id, copy) = pair.replica.local.iter().map(|(&id, &copy)| (id, copy)).next().unwrap();
+    assert_eq!(pair.world().get::<Transform>(copy).unwrap().position, Vec3::UP);
+    // One that has gone by now means nothing either. In a sample of this revision it is a mistake.
+    pair.replica.local.remove(&id);
+    pair.replica.last.remove(&id);
+    assert!(!read(&mut pair, true, &sample)? && read(&mut pair, false, &sample).is_err());
+    Ok(())
+}
+
 #[test]
 fn a_broken_packet_changes_nothing() -> Result {
     let mut pair = Pair::new()?;
@@ -1142,11 +1183,11 @@ fn a_broken_packet_changes_nothing() -> Result {
     pair.host.world.insert(root, Transform::at(Vec3::UP));
     pair.host.set(2.);
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
-    assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[], Space::WHOLE)?.is_none());
+    assert!(pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[], (Tick(3), Space::WHOLE))?.is_none());
     let sample = pair.view.samples(&pair.objects, &pair.host, &pair.plan, 2, Tick(3), (0, usize::MAX))?.remove(0);
     let before = state(&pair);
     let read = |pair: &mut Pair, bytes: &[u8]| {
-        pair.replica.sample(&mut pair.guest.host.session.state.game.world, &pair.plan, Tick(3), bytes)
+        pair.replica.sample(&mut pair.guest.host.session.state.game.world, &pair.plan, (Tick(3), false), bytes)
     };
     for at in 0..sample.len() {
         assert!(read(&mut pair, &sample[..at]).is_err() && state(&pair) == before, "{at}");
@@ -1163,7 +1204,7 @@ fn a_broken_packet_changes_nothing() -> Result {
     // The same for a reliable message that first puts the root somewhere and then begins a fall.
     pair.host.world.insert(root, Transform::at(Vec3::BACK));
     pair.objects.sync(&pair.host, &pair.plan, &pair.guest.host.session.base().library)?;
-    let whole = pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[root], Space::WHOLE)?.unwrap();
+    let whole = pair.view.changes(&pair.objects, &pair.host, &pair.plan, 2, &[root], (Tick(4), Space::WHOLE))?.unwrap();
     let before = state(&pair);
     let read = |pair: &mut Pair, bytes: &[u8]| {
         pair.replica.changes(&mut pair.guest.host.session, &pair.plan, 2, pair.view.revision, Tick(4), bytes)
