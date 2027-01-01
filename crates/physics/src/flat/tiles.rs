@@ -41,7 +41,9 @@ impl Physics {
     pub(super) fn handles(&self, entity: Entity) -> impl Iterator<Item = ColliderHandle> + '_ {
         self.link(entity).and_then(|link| link.collider.as_ref()?.handle).into_iter()
     }
-    pub(super) fn take_up(&mut self, _: u64) {}
+    pub(super) fn take_up(&mut self, _: u64) -> Vec<ColliderHandle> {
+        Vec::new()
+    }
     pub(super) fn has_tiles_of(&self, _: &Shape) -> bool {
         false
     }

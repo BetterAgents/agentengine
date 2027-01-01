@@ -70,7 +70,7 @@ physics.step(&mut world);
 - A collider attached below a body belongs to it, however deep. A body stays where it is in the world when an
   entity above it moves. The scale counts for shapes. A round shape takes the largest one.
 - Copies share prepared shapes. Ordinary saves of another version restart from components with a note.
-- Events are sorted by entity, endings first. [Prediction](../../docs/Prediction.md) uses `stride` and `walking` on static ground.
+- Events are sorted by entity, endings first. A shape can change while something lies on it: that wakes, and is told only if the two part. Whoever becomes a compound inside a one-way platform ends up on top of it. [Prediction](../../docs/Prediction.md) uses `stride` and `walking` on static ground.
 
 ## What goes wrong
 

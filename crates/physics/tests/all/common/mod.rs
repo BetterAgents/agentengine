@@ -38,6 +38,9 @@ impl Scene {
     pub fn place(&self, entity: Entity) -> Vec3 {
         self.world.get::<Transform>(entity).unwrap().position
     }
+    pub fn place_of(&self, entity: Entity) -> Transform {
+        *self.world.get::<Transform>(entity).unwrap()
+    }
     pub fn body(&mut self, entity: Entity) -> &mut Body {
         self.world.get_mut(entity).unwrap()
     }

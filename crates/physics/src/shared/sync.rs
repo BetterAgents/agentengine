@@ -10,7 +10,7 @@ use crate::common::BodyKind;
 use agentengine_reflect::{Reflect, StateHash};
 use agentengine_world::{AnyOf, Entity, World};
 use rapier::geometry::Collider as Solid;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Metres. Above it, the numbers are too coarse to find when something `THIN` that moves meets a triangle. Rapier then
 /// looks for seconds on a mesh with many of them.
@@ -123,6 +123,8 @@ pub(super) struct Later {
     /// What questions have to see at its new place before the next step.
     bodies: Vec<RigidBodyHandle>,
     pub colliders: Vec<ColliderHandle>,
+    /// Colliders that an entity has given up, maybe for others.
+    left: HashMap<ColliderHandle, u64>,
     iterations_changed: bool,
 }
 
@@ -165,6 +167,16 @@ impl Physics {
             self.weigh(index);
         }
         self.colliders_seen = Some(world.version::<Collider>());
+        if !later.left.is_empty() {
+            // Who stands on an entity still does when it gets other colliders.
+            let now = |(old, entity)| Some((old, self.handles(Entity::from_bits(entity)).next()?));
+            let now: HashMap<_, _> = std::mem::take(&mut later.left).into_iter().filter_map(now).collect();
+            for walker in self.state.links.iter_mut().flatten().map(|link| &mut link.walker) {
+                for handle in [&mut walker.ground, &mut walker.through].into_iter().flatten() {
+                    *handle = now.get(handle).copied().unwrap_or(*handle);
+                }
+            }
+        }
 
         let gravity = inward(self.gravity);
         let parameters = self.parameters();
@@ -493,13 +505,20 @@ impl Physics {
         }
         // It has no collider any more.
         if let Some(old) = outfit {
-            self.undress(&old, later);
-            self.take_up(link.entity);
+            self.undress(link.entity, &old, later);
         }
         self.state.links[index] = Some(link);
     }
 
-    fn undress(&mut self, outfit: &Outfit, later: &mut Later) {
+    fn undress(&mut self, entity: u64, outfit: &Outfit, later: &mut Later) {
+        self.leave_tiles(entity, later);
+        self.take_off(entity, outfit, later);
+    }
+    fn leave_tiles(&mut self, entity: u64, later: &mut Later) {
+        later.left.extend(self.take_up(entity).into_iter().map(|tile| (tile, entity)));
+    }
+    fn take_off(&mut self, entity: u64, outfit: &Outfit, later: &mut Later) {
+        later.left.extend(outfit.handle.map(|handle| (handle, entity)));
         later.heavy.extend(outfit.carrier.map(|carrier| Entity::from_bits(carrier).index()));
         let (state, soft) = self.split();
         if let Some(handle) = outfit.handle {
@@ -535,16 +554,14 @@ impl Physics {
         // A collider cannot go over to another body.
         let handle = match &old {
             Some(old) if old.carrier != carrier_bits => {
-                self.undress(old, later);
-                self.take_up(link.entity);
+                self.undress(link.entity, old, later);
                 None
             }
             _ => handle,
         };
         let refuse = |this: &mut Self, link: &mut Link, cause: String, fix: String, later: &mut Later| {
             link.problems.push(link.problem(cause, fix));
-            this.undress(&Outfit { handle, ..outfit.clone() }, later);
-            this.take_up(link.entity);
+            this.undress(link.entity, &Outfit { handle, ..outfit.clone() }, later);
         };
         if !(pose.is_finite() && is_near(pose.translation) && scale.is_finite()) {
             let fix = "check how its offset and transform are calculated".to_owned();
@@ -614,13 +631,13 @@ impl Physics {
         .is_some();
         if is_tiled {
             if let Some(handle) = handle {
-                self.undress(&Outfit { handle: Some(handle), ..outfit.clone() }, later);
+                self.take_off(link.entity, &Outfit { handle: Some(handle), ..outfit.clone() }, later);
             }
             let same = old.as_ref().is_some_and(|old| old.look == outfit.look && old.scale == scale);
             self.lay(link, collider, rigid, (pose, scale), (on, hits), (grouped, same), prepared, later);
             return outfit;
         }
-        self.take_up(link.entity);
+        self.leave_tiles(link.entity, later);
         let state = &mut *self.state;
         let fresh = handle.is_none();
         let handle = handle.unwrap_or_else(|| {
@@ -642,8 +659,10 @@ impl Physics {
         }
         if changed {
             // Also when only the friction is new: Rapier keeps that of a contact until the shape changes.
-            let made = made.unwrap_or_else(|| solid.shared_shape().clone());
-            solid.set_shape(made);
+            match made {
+                Some(made) if !fresh => state.reshaped.set(handle, solid, made),
+                made => solid.set_shape(made.unwrap_or_else(|| solid.shared_shape().clone())),
+            }
             dress_solid(solid, collider, link, (on, hits));
             let limb = rigid.is_some_and(|rigid| is_limb(&state.bodies[rigid]));
             if grouped || limb {

@@ -214,9 +214,10 @@ impl Physics {
     }
 
     /// Take away the tiles of an entity.
-    pub(super) fn take_up(&mut self, entity: u64) {
-        let gone = self.state.tiles.take(entity);
-        gone.into_values().for_each(|laid| self.remove_tile(laid.handle));
+    pub(super) fn take_up(&mut self, entity: u64) -> Vec<ColliderHandle> {
+        let gone: Vec<_> = self.state.tiles.take(entity).into_values().map(|laid| laid.handle).collect();
+        gone.iter().for_each(|handle| self.remove_tile(*handle));
+        gone
     }
     fn remove_tile(&mut self, handle: ColliderHandle) {
         let (state, soft) = self.split();

@@ -2,6 +2,8 @@
 #[cfg(feature = "space")]
 mod bodies;
 #[cfg(feature = "space")]
+mod changes;
+#[cfg(feature = "space")]
 mod characters;
 #[cfg(feature = "space")]
 mod common;

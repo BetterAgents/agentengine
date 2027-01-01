@@ -78,6 +78,8 @@ pub(super) struct State {
     pub crowds: Option<bool>,
     /// Left out if there are none.
     pub tiles: super::tiles::Tiles,
+    /// Left out too.
+    pub reshaped: super::reshaped::Reshaped,
     /// Optional pair filters and solved joint substeps. Keep last for older saves.
     pub groups: Groups,
 }
@@ -335,6 +337,8 @@ impl Physics {
         // Those that are new or that wake in this step count from the next one on.
         let large = state.large();
         let gravity = inward(if self.gravity.is_finite() { self.gravity } else { Point::ZERO });
+        // Set in each step, because neither a load nor a step that panics leaves the right one.
+        state.narrow.set_query_dispatcher(state.reshaped.dispatcher(&state.colliders));
         let step = || {
             self.work.pipeline.step(
                 gravity,
@@ -353,6 +357,7 @@ impl Physics {
             );
         };
         share(self.work.team.clone(), large, step);
+        state.reshaped.clear();
         if !pending.is_empty() {
             // An island that has lost a contact or a joint is split before it can rest, which takes a step or two.
             // All of it wants to rest unless one is not ready, so ask again then. The others go on.

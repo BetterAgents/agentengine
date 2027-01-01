@@ -596,3 +596,37 @@ fn a_crowd_in_the_plane_keeps_its_ground_and_comes_apart() {
         assert_eq!(game.physics.crowded(), 0);
     }
 }
+
+#[test]
+fn a_shape_that_changes_keeps_no_contact_of_the_old_one() {
+    let square = |high: f32| {
+        vec![Vec2::new(-high, -high), Vec2::new(high, -high), Vec2::new(high, high), Vec2::new(-high, high)]
+    };
+    let shapes = |high: f32| {
+        let piece = |x: f32| Piece2 {
+            shape: Shape2::Box { size: Vec2::new(high, 2. * high) },
+            offset: Vec2::new(x, 0.),
+            degrees: 0.,
+        };
+        [
+            Shape2::Box { size: Vec2::splat(2. * high) },
+            Shape2::Hull { points: square(high) },
+            Shape2::Ball { radius: high },
+            Shape2::Compound { parts: vec![piece(-high / 2.), piece(high / 2.)] },
+        ]
+    };
+    for (i, before) in shapes(0.5).into_iter().enumerate() {
+        for (j, after) in shapes(0.25).into_iter().enumerate() {
+            let (mut world, mut physics) = (World::new(), Physics2::new());
+            let (floor, it) = (world.spawn("floor"), world.spawn("thing"));
+            world.with(floor, at(0., -0.5)).with(floor, Collider2::rect(Vec2::new(9., 1.)));
+            world.with(it, at(0., 0.5)).with(it, Collider2 { shape: before.clone(), ..Collider2::default() });
+            world.insert(it, Body2 { can_sleep: i % 2 == 0, ..Body2::dynamic() });
+            (0..120).for_each(|_| physics.step(&mut world));
+            world.get_mut::<Collider2>(it).unwrap().shape = after;
+            (0..120).for_each(|_| physics.step(&mut world));
+            near(world.get::<Transform2>(it).unwrap().position.y, 0.25, 0.02);
+            assert_eq!(physics.problems(), [], "{i} to {j}");
+        }
+    }
+}
