@@ -1,5 +1,6 @@
 //! What has to stay true. `agentengine test` runs it, with the scripts of the folder `tests`.
 #![cfg(test)]
+use super::course::Course;
 use super::race::{Flyer, RULES};
 use super::state::State;
 use crate::kit::flight::{Flight, Wish};
@@ -116,6 +117,25 @@ fn the_slipstream_of_somebody_fills_the_boost() -> Result<()> {
     play.step(45);
     // `fill` alone gives 0.09 in that time.
     assert!(play.game().race.pulls && tank(&play, player) > 0.4, "{}", tank(&play, player));
+    Ok(())
+}
+
+/// The eye goes around the ship behind the result, and no rock may come before it.
+#[test]
+fn behind_the_result_the_eye_stays_between_the_rocks() -> Result<()> {
+    let (mut play, player) = begin("belt", 1)?;
+    play.until(900, |game| game.race.clock > 3.)?;
+    let clear = play.game().world.first::<Course>().and_then(|(_, course)| course.rocks.as_ref()).expect("rocks").clear;
+    play.game_mut().world.get_mut::<Flyer>(player).expect("a flyer").done = Some(3.);
+    // The ship slows down, and the eye comes around it.
+    play.step(120);
+    for _ in 0..60 {
+        play.step(20);
+        let eye = Eye::of(&play.game().world).expect("a camera").place.origin;
+        let way = &play.game().race.way;
+        let far = (0..way.long as usize).map(|at| (way.at(at as f32).0 - eye).length()).fold(f64::MAX, f64::min);
+        assert!(far < f64::from(clear), "{far:.1} m from the way, and the rocks begin at {clear}");
+    }
     Ok(())
 }
 

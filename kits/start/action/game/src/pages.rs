@@ -9,7 +9,7 @@ use agentengine_game::prelude::*;
 use agentengine_game::ui::Tone;
 
 const LEVELS: [Level; 3] = [Level::Easy, Level::Normal, Level::Hard];
-const HINTS: Prompts = Prompts::new(26.);
+const HINTS: Prompts = Prompts::new(33.);
 /// The keys on the title, in two rows.
 const KEYS: [&[(&str, &str)]; 2] = [
     &[("right+ahead", "Walk"), ("sprint", "Run"), ("dodge", "Dodge"), ("use", "Use")],
@@ -51,7 +51,7 @@ impl State {
             }
             if ui.size().y >= 560. {
                 for (row, keys) in KEYS.iter().enumerate() {
-                    ui.id(format!("keys-{row}")).gap(14).row(|ui| {
+                    ui.id(format!("keys-{row}")).gap(if is_small { 7 } else { 14 }).row(|ui| {
                         for (key, does) in *keys {
                             ui.color(Tone::Muted).text_size(13);
                             HINTS.hint(ui, key, does);
