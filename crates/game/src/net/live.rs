@@ -7,7 +7,7 @@ use super::{
 use crate::{args::Args, files::Files, host::Host, session::Session, unfinished::Place};
 use agentengine_core::{Fault, Result, Tick};
 use agentengine_net::{
-    peer::{Invitation, Node, Pipe, Route, RouteStats},
+    peer::{Invitation, Node, Patience, Pipe, Route, RouteStats},
     stream::malformed,
 };
 use agentengine_world::{Entity, World};
@@ -258,6 +258,14 @@ impl<G: Multiplayer> Connection<G> {
         let newest = server.hear(guest.client.id, session)?;
         let is_there = guest.client.history.last().is_none_or(|last| newest >= last.0);
         Ok(is_there && guest.next() > server.room.tick.0 + 1)
+    }
+    /// The host does not mind that its guests are silent. A test in which they rest for a number of ticks needs it after
+    /// each of them, for nobody knows how long a tick takes.
+    #[cfg(test)]
+    pub(in crate::net) fn forgive(&mut self) {
+        if let Role::Host(server) = &mut self.role {
+            server.forgive();
+        }
     }
     /// The tick for which a guest reads its keys next.
     #[cfg(test)]

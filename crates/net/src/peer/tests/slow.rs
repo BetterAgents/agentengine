@@ -1,9 +1,8 @@
 //! Slow is not dead: only who takes or gives nothing for long is out. The other end of the pipe is mostly a
-//! bare QUIC connection here, so that a test can decide what it takes. The tests wait in real time, side by side. Each may
-//! come 0.7 seconds late on a busy computer.
+//! bare QUIC connection here, so that a test can decide what it takes. The tests wait in real time, side by side, but what
+//! this computer stands still for counts neither here nor in the pipe.
 use super::super::pipe::{read, write};
 use super::*;
-use std::time::Instant;
 
 type End = (iroh::endpoint::Connection, iroh::endpoint::SendStream, iroh::endpoint::RecvStream);
 type Any<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -16,7 +15,7 @@ const STEP: Duration = Duration::from_millis(400);
 async fn ends() -> Any<([Endpoint; 2], End, End)> {
     let host = Route::local().builder()?.transport_config(transport(true, &Chat::Off)).bind().await?;
     let guest = Route::local().builder()?.transport_config(transport(false, &Chat::Off)).bind().await?;
-    let (outgoing, incoming) = timeout(HANDSHAKE, async {
+    let (outgoing, incoming) = soon(async {
         tokio::join!(guest.connect(host.addr(), PROTOCOL), async { host.accept().await.unwrap().await })
     })
     .await?;
@@ -41,11 +40,11 @@ fn member(host: End, guest: End) -> (Pipe, Pipe) {
 
 /// How long the pipe lives, up to 12 seconds.
 async fn life(pipe: &mut Pipe) -> f64 {
-    let start = Instant::now();
-    while pipe.poll().is_ok() && start.elapsed() < Duration::from_secs(12) {
+    let mut patience = Patience::default();
+    while pipe.poll().is_ok() && patience.spent() < Duration::from_secs(12) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    start.elapsed().as_secs_f64()
+    patience.spent().as_secs_f64()
 }
 
 #[tokio::test]
@@ -54,7 +53,7 @@ async fn a_guest_that_takes_a_frame_slowly_stays_and_one_that_takes_nothing_is_o
     let mut host = pipe(host, true);
     host.control(vec![7; FRAME])?;
     host.control(vec![8; FRAME])?;
-    let start = Instant::now();
+    let start = std::time::Instant::now();
     let mut some = vec![0; FRAME / 16];
     // The first half fits into the window. The rest of the frame goes out as the guest reads.
     for _ in 0..5 {
@@ -107,14 +106,14 @@ async fn a_guest_that_loads_stays_and_gets_everything_in_order_and_one_that_neve
     let (_nodes, host, guest) = ends().await?;
     let (mut host, mut guest) = (pipe(host, true), pipe(guest, false));
     let frame = |n: u8| vec![n; 8192];
-    let (start, mut sent) = (Instant::now(), 0);
+    let mut sent = 0;
     // The host sends as much as it may, until nothing moves for half of the time.
-    let mut last = start;
-    while last.elapsed() < STILL / 2 {
+    let mut still = Patience::default();
+    while still.spent() < STILL / 2 {
         while host.poll()?.queued + 8192 <= crate::stream::BACKLOG {
             host.control(frame(sent))?;
             sent += 1;
-            last = Instant::now();
+            still = Patience::default();
         }
         guest.poll()?;
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -186,15 +185,18 @@ async fn a_stranger_cannot_hold_a_place_with_a_byte_now_and_then() -> Any {
     let stranger = Route::local().builder()?.bind().await?;
     let conn = stranger.connect(address, PROTOCOL).await?;
     let (mut tx, _rx) = conn.open_bi().await?;
-    let start = Instant::now();
+    let (start, mut patience) = (std::time::Instant::now(), Patience::default());
     tx.write_all(&200u32.to_le_bytes()).await?;
-    while conn.close_reason().is_none() && start.elapsed() < Duration::from_secs(12) {
+    while conn.close_reason().is_none() && patience.spent() < Duration::from_secs(12) {
         let _ = tx.write_all(&[1]).await;
-        tokio::time::sleep(Duration::from_millis(700)).await;
+        for _ in 0..7 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            patience.spent();
+        }
     }
     // The whole handshake may take ten seconds, so this was the limit for the frame.
-    let life = start.elapsed().as_secs_f64();
-    assert!((4. ..9.5).contains(&life), "{life}");
+    let life = patience.spent().as_secs_f64();
+    assert!(start.elapsed().as_secs_f64() > 4. && life < 9.5, "{life}");
     host.shutdown();
     Ok(())
 }

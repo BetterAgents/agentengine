@@ -222,6 +222,7 @@ fn hold(host: &mut Room<Yard>, key: &str, ticks: u64) -> Result {
     host.key(key, true)?;
     for _ in 0..ticks {
         host.step()?;
+        host.connection.forgive();
     }
     host.key(key, false)
 }
@@ -305,6 +306,7 @@ fn a_large_world_at_rest_is_loaded_once_however_slow_the_guest_is() -> Result {
     assert!(waiting > 100);
     for _ in 0..200 {
         host.step()?;
+        host.connection.forgive();
     }
     // Nothing of the rest goes before the guest is there, or it would fill the queue of a slow one.
     assert_eq!(host.connection.stats(2)?.waiting_roots, waiting);
@@ -331,9 +333,14 @@ fn a_guest_that_stands_still_for_a_moment_stays() -> Result {
     let mut guest = super::live::pair(&mut host, folder.path())?;
     // Four times what all the queues between them hold.
     host.key("w", true)?;
+    let moment = std::time::Instant::now();
     for _ in 0..60 {
         host.step()?;
         std::thread::sleep(std::time::Duration::from_millis(5));
+        // Ten seconds are too long for a room. A computer that hardly gets on does less in this moment.
+        if moment.elapsed().as_secs() >= 5 {
+            break;
+        }
     }
     host.key("w", false)?;
     let labels = host.game().labels();

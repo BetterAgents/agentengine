@@ -40,6 +40,8 @@ pub struct Count {
     /// With what is lost.
     pub offered: AtomicU64,
     pub lost: AtomicU64,
+    /// Sent on more than 20 ms after it was due, because this computer was busy.
+    pub late: AtomicU64,
 }
 
 pub struct Relay {
@@ -84,6 +86,7 @@ impl Relay {
         from.set_read_timeout(Some(Duration::from_millis(100)))?;
         let (from, to, stop, count) = (from.clone(), to.clone(), self.stop.clone(), self.counts[way].clone());
         let link = self.link.clone();
+        let late = count.clone();
         let (send, due) = channel::<(Instant, SocketAddr, Vec<u8>)>();
         thread::spawn(move || {
             let (mut bytes, mut free, mut dice) = (vec![0; 65536], None, 1u32);
@@ -106,6 +109,9 @@ impl Relay {
         thread::spawn(move || {
             for (at, target, bytes) in due {
                 thread::sleep(at.saturating_duration_since(Instant::now()));
+                if at.elapsed() > Duration::from_millis(20) {
+                    late.late.fetch_add(1, Relaxed);
+                }
                 let _ = to.send_to(&bytes, target);
             }
         });

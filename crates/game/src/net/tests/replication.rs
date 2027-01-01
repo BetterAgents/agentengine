@@ -459,6 +459,7 @@ fn a_slow_join_restarts_from_a_recent_baseline_without_an_early_pawn() -> Result
     for _ in 0..270 {
         host.connection.request(Use { target })?;
         host.step()?;
+        host.connection.forgive();
         assert_eq!(host.connection.roster(), [1]);
         assert!(host.game().token(2).is_none());
     }

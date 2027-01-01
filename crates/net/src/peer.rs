@@ -1,11 +1,13 @@
 //! The optional real transport. Only listen or join starts a network worker. The game polls
 //! authenticated pipes at tick boundaries. Neither a clock nor an endpoint enters game state.
 mod invite;
+mod patience;
 mod pipe;
 #[cfg(feature = "voice")]
 mod voice;
 mod worker;
 pub use invite::Invitation;
+pub use patience::Patience;
 pub use pipe::{Path, Pipe, RouteStats};
 #[cfg(feature = "voice")]
 pub use voice::{Switch, VoiceEnd, VoiceGrant, VoiceRoster};
@@ -21,6 +23,7 @@ use iroh::{
     Endpoint, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     endpoint::{Builder, QuicTransportConfig, presets},
 };
+use patience::within;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};

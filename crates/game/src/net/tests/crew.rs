@@ -160,7 +160,7 @@ fn a_damaged_list_of_players_is_told() {
 #[cfg(feature = "p2p")]
 mod live {
     use super::*;
-    use crate::net::tests::live::{pair, ticket, wait};
+    use crate::net::tests::live::{enter, pair, ticket, wait};
     use crate::net::{Room, Route};
 
     fn coins(room: &mut Room<Camp>, guest: &mut Room<Camp>) -> Result {
@@ -195,6 +195,7 @@ mod live {
         let moved = tempfile::tempdir()?;
         copy_folder(ann.path(), moved.path())?;
         let mut join = Room::<Camp>::join_in(moved.path(), None, Route::local(), &pass)?;
+        enter(&mut join)?;
         let guest = wait(|| {
             room.step()?;
             join.poll()
