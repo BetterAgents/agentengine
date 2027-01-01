@@ -1,0 +1,43 @@
+# Eight grays from light to dark, seen from straight above, to look at what the inks make of them. The dots go along with
+# the world.
+[entities.sky]
+sky = { mood = "day", glow = 0, fog = 0, smoothing = "best" }
+[entities.eye]
+at = [0, 10, 0]
+transform.rotation = [-90, 0, 0]
+camera.ortho = 9
+[entities.look]
+post_process = { shader = "print", numbers = { cell = 16, line = 0, flat = 1 } }
+
+[entities.gray1]
+at = [-7, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#f0f0f0", finish = "unshaded" }
+[entities.gray2]
+at = [-5, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#d0d0d0", finish = "unshaded" }
+[entities.gray3]
+at = [-3, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#b0b0b0", finish = "unshaded" }
+[entities.gray4]
+at = [-1, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#909090", finish = "unshaded" }
+[entities.gray5]
+at = [1, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#707070", finish = "unshaded" }
+[entities.gray6]
+at = [3, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#505050", finish = "unshaded" }
+[entities.gray7]
+at = [5, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#303030", finish = "unshaded" }
+[entities.gray8]
+at = [7, 0, 0]
+mesh.box.size = [2, 1, 9]
+material = { color = "#101010", finish = "unshaded" }

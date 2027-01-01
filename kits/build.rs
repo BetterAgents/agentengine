@@ -18,6 +18,7 @@ fn main() {
     println!("cargo::rerun-if-changed=../crates/cli/src/kit.rs");
     // Somebody can delete what was laid.
     println!("cargo::rerun-if-changed=assets/.gitignore");
+    println!("cargo::rerun-if-changed=shaders/.gitignore");
     let mut groups: Vec<String> =
         lay::pieces().iter().filter_map(|name| Some(name.split_once('/')?.0.to_owned())).collect();
     groups.dedup();

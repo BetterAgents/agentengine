@@ -109,7 +109,7 @@ add                       bring all pieces of the game up to date with its engin
   --preview               show the writes and local changes kept, without installing
   --patch NAME            preview and save .x/kits/NAME.patch. Apply from the game folder with
                           git apply -p2 .x/kits/NAME.patch and undo with git apply -p2 --reverse .x/kits/NAME.patch
-  Files go to assets/.. and src/kit/NAME.rs. The answer says how to use the piece, and names what is left to do
+  Files go to assets/.., shaders/.. and src/kit/NAME.rs. The answer says how to use the piece, and names what is left to do
   by hand. From then on all of it belongs to the game: change what you want. A file that the game has changed, or
   had before, is left alone and named; --force takes the new one for the pieces that are named, and keeps the old
   one in .x/kits. To take a piece out, delete its files and call `add`. kits.toml lists the pieces, and CREDITS.md

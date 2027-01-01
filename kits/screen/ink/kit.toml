@@ -7,11 +7,12 @@ use = """
 [entities.look]
 post_process.shader = "ink"
 
-# With other numbers, which can change in play too. They stand in the first line of `shaders/ink.wgsl`:
-post_process = { shader = "ink", numbers = { width = 5, bands = 2 } }
+# Or with other numbers instead of that line. They can change in play too, and stand at the top of `shaders/ink.wgsl`:
+# post_process = { shader = "ink", numbers = { width = 5, bands = 4 } }
 
-# `width` is the line in points, of which a picture is 1080 high. `bands` is how many steps of light there are, `soft` how
+# `width` is the line in points, of which a picture is 1080 high, 0 for none. `bands` is how many steps of light there are, `soft` how
 # much of each is its edge, `wobble` how far the line trembles in points, 0 for none, and `paper` how pale all of it is.
+# `sky = 1` gives the sky bands too. A flat game needs it, because all of it counts as sky: it has bands and no lines.
 # The colors of ink and paper are at the top of the file. Plain colors without pictures look best with it.
 """
 

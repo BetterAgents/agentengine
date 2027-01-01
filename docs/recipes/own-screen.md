@@ -6,12 +6,12 @@
 Two looks are finished: `agentengine kits screen` shows `screen/ink`, lines around everything with light in flat bands,
 and `screen/print`, a cheap print with halftone dots and plates that slip. `agentengine add` makes one yours.
 
-For one of your own write `fn screen(at: Pixel) -> vec3f` in `shaders/ink.wgsl` and name it in `post_process` of one
+For one of your own write `fn screen(at: Pixel) -> vec3f` in `shaders/comic.wgsl` and name it in `post_process` of one
 entity. It gets a pixel of the finished picture, may look at its neighbours, and gives back the color. Menus and texts
 lie over it.
 
 ```text
-# In `shaders/ink.wgsl`:
+# In `shaders/comic.wgsl`:
 //! numbers width=3 bands=4
 fn screen(at: Pixel) -> vec3f {
     // Light in flat bands: the brightest part is rounded, and the tint stays.
@@ -24,7 +24,7 @@ fn screen(at: Pixel) -> vec3f {
 
 ```toml
 [entities.look]
-post_process = { shader = "ink", numbers = { width = 4 } }
+post_process = { shader = "comic", numbers = { width = 4 } }
 
 [entities.pillar]
 at = [3, 1, -2]
@@ -50,7 +50,7 @@ agentengine run "step 2; expect world/look/post_process/numbers/width == 4; shot
 - `near(at, vec2f(4.0, 0.0))` is the `Pixel` four points to the right, `y` goes down. It reaches 64 points
   from the pixel that is drawn, also if you call it with what it gave.
 - `outline(at, 3.0)` is how much of a line lies here: around whatever stands before something else, and
-  thinner along each clear fold. The faces of a round thing with few corners stay without lines.
+  thinner along each clear fold. 0 is no line. The faces of a round thing with few corners stay without lines.
 - A length in points looks the same in a small `shot` and on a large display. Let a pattern finer than `at.pixel` fade.
 - It comes after light, `bloom` and `lut`, and before `smoothing`, which so takes the steps out of your lines too. If it
   reads depth, `smoothing` is `best` unless the sky says otherwise. If you switch such a function on in play, in a scene

@@ -8,7 +8,7 @@ that a piece keeps are in the [README](README.md).
 ```text
 kits/<group>/<name>/
   kit.toml          what it is, what it needs, how to use it, where it comes from
-  picture.jpg       what it looks like, 1280 x 720 or smaller, below 150 KB. Made by a command, see below
+  picture.jpg       what it looks like, 1280 x 720, or 640 x 360 if that has more than 150 KB. Made by a command, see below
   cost.toml         what that picture costs to draw. The same command measures it
   assets/..         goes to assets/.. of the game, under the same path
   shaders/..        goes to shaders/.. of the game, for a function of `material.shader` or `post_process.shader`
@@ -124,8 +124,8 @@ pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Told
 
 ## Work on a piece
 
-The folder `kits` is a game itself, which holds all pieces at once. `build.rs` lays their files together in `assets` and
-their code in `crate::kit`, and tells what is wrong with a `kit.toml`.
+The folder `kits` is a game itself, which holds all pieces at once. `build.rs` lays their files together in `assets`
+and `shaders`, and their code in `crate::kit`, and tells what is wrong with a `kit.toml`.
 
 ```sh
 cd kits
@@ -137,8 +137,8 @@ cargo run -p kits -- --pictures character/knight             # picture.jpg and c
 cargo test -p kits health                                    # one piece, and `cargo test -p kits` all of them
 ```
 
-Edit the files of the piece and not the copies in `kits/assets`. After a new folder the first `run` says that the
-program does not know it yet: call it again.
+Edit the files of the piece and not the copies in `kits/assets` and `kits/shaders`. After a new folder the first `run`
+says that the program does not know it yet: call it again.
 
 The tests want: every `kit.toml` is valid and what it needs exists, every file of others is named with its licence,
 no path is taken twice, the pictures are there and small, all together is below the limit, every scene and demo plays

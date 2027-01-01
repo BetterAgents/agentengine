@@ -1,4 +1,4 @@
-//! numbers width=3 bands=3 soft=0.1 wobble=1 paper=0.05
+//! numbers width=3 bands=3 soft=0.2 wobble=1 paper=0.05 sky=0
 // A drawing in ink: lines around every thing and along its folds, and light that falls in flat bands.
 const INK = vec3f(0.07, 0.06, 0.11);
 const PAPER = vec3f(0.98, 0.95, 0.88);
@@ -17,8 +17,8 @@ fn by_hand(at: Pixel) -> Pixel {
     return near(at, bend * at.my.wobble);
 }
 fn screen(at: Pixel) -> vec3f {
-    // The sky has no light on it, and clouds would get blotches.
-    let is_sky = at.depth >= 1e6;
+    // The sky has no light on it, and clouds would get blotches. In a flat game all is as far as the sky.
+    let is_sky = at.depth >= 1e6 && at.my.sky < 0.5;
     let flat = select(in_bands(at.color, at.my.bands, at.my.soft), at.color, is_sky);
     // The deepest shadow keeps some color, so that it is no hole.
     let color = mix(max(flat, at.color * 0.5), PAPER, at.my.paper);

@@ -1,7 +1,8 @@
 //! All finished pieces at once, to look at them and to test them. `README.md` tells how a piece is made.
 //!
-//! `build.rs` lays their files together in `assets` and lists their code in the modules `kit` and `demos` below. With
-//! `PIECE=<group>/<name>` this is the small game of that piece, and otherwise [`stage::Stage`] with any demo scene.
+//! `build.rs` lays their files together in `assets` and `shaders`, and lists their code in the modules `kit` and `demos`
+//! below. With `PIECE=<group>/<name>` this is the small game of that piece, and otherwise [`stage::Stage`] with any demo
+//! scene.
 
 // So much code in one program is too much for a table of the linker of a Mac, which makes panics slower and nothing else.
 #![allow(linker_messages)]

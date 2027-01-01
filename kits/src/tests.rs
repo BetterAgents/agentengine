@@ -35,7 +35,8 @@ fn no_faults<G: Game>(play: &Play<G>, piece: &str, what: &str) {
     let mut own: Vec<String> = needs.iter().flat_map(|kit| kit.files()).map(|file| file.to).collect();
     own.extend(lay::scenes(piece).iter().map(|scene| format!("assets/scenes/{scene}.toml")));
     let bad = |line: &String| {
-        let foreign = line.contains("assets/") && !own.iter().any(|file| line.contains(file.as_str()));
+        let is_of_a_piece = ["assets/", "shaders/"].iter().any(|place| line.contains(place));
+        let foreign = is_of_a_piece && !own.iter().any(|file| line.contains(file.as_str()));
         (line.starts_with("error") || line.starts_with("warn")) && !foreign
     };
     let told: Vec<String> = play.log().into_iter().filter(bad).collect();
@@ -390,4 +391,31 @@ fn nothing_depends_on_this_package() {
             }
         }
     }
+}
+
+/// Seen from above, where the dots had no direction once, and with shadows that were as light as the grays beside them.
+#[test]
+fn a_darker_gray_has_more_ink_in_a_print() {
+    all();
+    let mut play = Play::<Stage>::scene(1, "screen/print-grays").unwrap();
+    play.step(2);
+    no_faults(&play, "screen/print", "grays");
+    let picture = play.pixels().unwrap();
+    let [width, height] = [picture.width, picture.height].map(|n| n as usize);
+    let light =
+        |x: usize, y: usize| picture.rgba[(y * width + x) * 4..][..3].iter().map(|n| u64::from(*n)).sum::<u64>();
+    // Of each gray the middle, without its border. All are as wide together as the picture is high times 16 / 9.
+    let grays = (0..8).map(|i| {
+        let middle = width as f64 / 2. + (f64::from(i) * 2. - 7.) * height as f64 / 9.;
+        let half = 0.7 * height as f64 / 9.;
+        let (from, to) = ((middle - half) as usize, (middle + half) as usize);
+        let all: Vec<u64> = (height / 4..height * 3 / 4)
+            .flat_map(|y| (from..to).map(move |x| (x, y)))
+            .map(|(x, y)| light(x, y))
+            .collect();
+        (all.iter().sum::<u64>() / all.len() as u64 / 3, all.iter().max().unwrap() - all.iter().min().unwrap())
+    });
+    let grays: Vec<_> = grays.collect();
+    assert!(grays.windows(2).all(|pair| pair[1].0 + 8 < pair[0].0), "the light of each: {grays:?}");
+    assert!(grays[1..7].iter().all(|(_, dots)| *dots > 200), "no dots: {grays:?}");
 }
