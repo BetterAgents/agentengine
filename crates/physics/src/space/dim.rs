@@ -1,13 +1,13 @@
 //! What differs between space and the plane. `flat/dim.rs` has the same names.
 pub(super) use super::groups::{Groups, forget_pairs, passes};
+use super::heights::field;
 pub(super) use super::limb::{configure_limb, remove_joint, steer_limb};
 use super::parts::{Axis, Body, Character, Collider, JointKind, Shape};
 pub(super) use super::saved::stored_body;
 use crate::common::{Refusal, positive, refuse};
 use agentengine_core::{Quat, Transform3D, Vec3};
 pub use agentengine_world::Transform as Place;
-use rapier::parry::shape::TypedShape;
-use rapier::parry::utils::Array2;
+use rapier::parry::shape::{HeightFieldFlags, TypedShape};
 pub use rapier::prelude::*;
 pub use rapier3d as rapier;
 
@@ -301,9 +301,7 @@ pub fn special(shape: &Shape, scale: Vector) -> Result<SharedShape, Refusal> {
                 return refuse("a height of the ground is not a number", "check how the heights are made");
             }
             let (x, z) = (positive("width", size.x)?, positive("depth", size.y)?);
-            // One column after the other.
-            let turned = (0..columns).flat_map(|c| (0..rows).map(move |r| heights[r * columns + c])).collect();
-            Ok(SharedShape::heightfield(Array2::new(rows, columns, turned), Vector::new(x, 1., z) * scale))
+            Ok(field([rows, columns], heights, Vector::new(x, 1., z) * scale, HeightFieldFlags::empty()))
         }
         _ => refuse("this shape has no rule", "use another one"),
     }

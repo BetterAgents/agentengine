@@ -284,7 +284,15 @@ pub fn special(shape: &Shape2, scale: Vector) -> Result<SharedShape, Refusal> {
                 );
             }
             let width = positive("width", *width)?;
-            Ok(SharedShape::heightfield(heights.clone(), Vector::new(width, 1.) * scale))
+            // Rapier finds nothing on ground with a scale below 0, so the heights themselves are mirrored.
+            let mut heights = heights.clone();
+            if scale.x < 0. {
+                heights.reverse();
+            }
+            if scale.y < 0. {
+                heights.iter_mut().for_each(|height| *height = -*height);
+            }
+            Ok(SharedShape::heightfield(heights, Vector::new(width, 1.) * scale.abs()))
         }
         _ => refuse("this shape has no rule", "use another one"),
     }

@@ -1,7 +1,7 @@
 //! Characters in space.
 use crate::common::{Scene, at, near};
 use agentengine_core::{Quat, Vec2, Vec3};
-use agentengine_physics::{Body, Character, Collider, Shape};
+use agentengine_physics::{Body, Character, Collider, Filter, Shape};
 use agentengine_world::{Entity, Transform};
 
 fn character(scene: &mut Scene, x: f32, y: f32, z: f32) -> Entity {
@@ -455,5 +455,59 @@ fn whoever_is_fast_still_sees_all_on_its_way() {
         scene.run(200);
         near(scene.place(hero).x, 7.14, 0.01);
         near(scene.place(hero).y, 0.91, 0.01);
+    }
+}
+
+#[test]
+fn whoever_is_deep_in_the_ground_gets_out_at_the_top() {
+    for (size, feet) in [(20., -0.5), (20., -3.), (100., -3.), (2000., -3.)] {
+        let mut scene = Scene::new();
+        scene.add("ground", at(0., size / -2., 0.), None, Collider::cuboid(Vec3::splat(size)));
+        let hero = character(&mut scene, 1., feet + 0.9, 2.);
+        scene.run(20);
+        let place = scene.place(hero);
+        assert!(place.distance_to(Vec3::new(1., 0.91, 2.)) < 0.05, "{size} {feet}: {place:?}");
+    }
+}
+
+#[test]
+fn mirrored_heights_hold_somebody_up() {
+    let hills = |scale: Vec3| {
+        let mut scene = Scene::new();
+        // Each cell is twisted, so it matters how it is cut in two.
+        let heights =
+            (0..11 * 9).map(|i| ((i % 11) as f32 * 0.7).sin() * ((i / 11) as f32 * 1.1).cos() * 0.4).collect();
+        let shape = Shape::Heights { size: Vec2::splat(20.), columns: 11, heights };
+        scene.add("hills", Transform { scale, ..at(0., 0., 0.) }, None, shape.into());
+        scene.run(1);
+        scene
+    };
+    let down = |scene: &Scene, x: f32, z: f32, filter: &Filter| {
+        scene
+            .physics
+            .ray(Vec3::new(x, 5., z), Vec3::DOWN, 9., filter)
+            .unwrap_or_else(|| panic!("nothing at {x} {z}"))
+            .point
+            .y
+    };
+    let plain = hills(Vec3::ONE);
+    for signs in 1..8 {
+        let [x, y, z] = [1, 2, 4].map(|bit| if signs & bit == 0 { 1. } else { -1f32 });
+        let scale = Vec3::new(x, y, z);
+        let mut scene = hills(scale);
+        for i in 0..200 {
+            let at = [(i * 37 % 199) as f32 * 0.099 - 9.8, i as f32 * 0.098 - 9.7];
+            let filter = Filter::default();
+            near(down(&scene, at[0], at[1], &filter), y * down(&plain, x * at[0], z * at[1], &filter), 1e-3);
+        }
+        let hero = character(&mut scene, 0.3, 3., 0.4);
+        walk(&mut scene, hero, 1., 0.5);
+        let filter = Filter { without: vec![hero], ..Filter::default() };
+        for _ in 0..240 {
+            scene.run(1);
+            let place = scene.place(hero);
+            assert!(place.y > down(&scene, place.x, place.z, &filter) + 0.89, "{scale:?}: {place:?}");
+        }
+        assert!(scene.place(hero).x > 2., "{scale:?}: {:?}", scene.place(hero));
     }
 }

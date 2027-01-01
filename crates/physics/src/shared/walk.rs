@@ -260,17 +260,35 @@ impl Way<'_> {
 
     /// What is in the way first.
     fn cast(&self, motion: Vector, fits: &dyn Fn(ColliderHandle, &Solid) -> bool) -> Option<Stop> {
-        let mut options = ShapeCastOptions {
+        let options = ShapeCastOptions {
             max_time_of_impact: 1.,
             target_distance: self.gap,
             stop_at_penetration: false,
             compute_impact_geometry_on_penetration: true,
         };
         let from = self.pose * self.offset;
-        let Some(round) = self.round(&from) else {
+        if !self.is_round {
             let (solid, hit) = self.ask(fits, |ask| ask.cast_shape(&from, motion, self.form, options))?;
             return Some(Stop { time: hit.time_of_impact, solid, point: hit.witness1, normal: hit.normal1 });
-        };
+        }
+        // Around a long way is much that is not on it, so look at one piece after the other.
+        let piece = (2. * self.form.compute_local_bounding_sphere().radius).max(self.unit);
+        let pieces = (motion.length() / piece).ceil().clamp(1., 64.);
+        let mut there = *self;
+        (0..pieces as u8).find_map(|i| {
+            there.pose.translation = self.pose.translation + motion * (f32::from(i) / pieces);
+            let stop = there.cast_piece(motion / pieces, fits, options)?;
+            Some(Stop { time: (f32::from(i) + stop.time) / pieces, ..stop })
+        })
+    }
+    fn cast_piece(
+        &self,
+        motion: Vector,
+        fits: &dyn Fn(ColliderHandle, &Solid) -> bool,
+        mut options: ShapeCastOptions,
+    ) -> Option<Stop> {
+        let from = self.pose * self.offset;
+        let round = self.round(&from)?;
         let swept = |bounds: Aabb, motion: Vector| {
             let bounds = bounds.loosened(self.gap);
             Aabb::new(bounds.mins.min(bounds.mins + motion), bounds.maxs.max(bounds.maxs + motion))
@@ -352,7 +370,8 @@ impl Way<'_> {
             let near = Near { point: *at * near.point, normal: at.rotation * near.normal, ..near };
             return Some(near).filter(|near| near.distance <= within);
         }
-        let Some(cuboid) = form.as_cuboid() else { return contact(at, form) };
+        // Whoever is in the middle of it gets out where all of it ends, and not where a part does.
+        let Some(cuboid) = form.as_cuboid().filter(|_| !self.is_round) else { return contact(at, form) };
         let room = 2. * (self.form.compute_local_bounding_sphere().radius + within);
         let (middle, half) = (at.inverse_transform_point(from.translation), cuboid.half_extents);
         let part = |way: f32| (middle + Vector::splat(way * room)).max(-half).min(half);

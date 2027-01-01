@@ -232,7 +232,8 @@ mod tests {
                 |own, size| SharedShape::triangle(own.vector(size), own.vector(size), own.vector(size)),
             ];
             let other = others[i % (others.len() - usize::from(FLAT))](self, size);
-            let turns = [i % 2 == 0, i % 7 < 4].map(|upright| if upright { Rotation::IDENTITY } else { self.turned() });
+            let turns = [i.is_multiple_of(2), i % 7 < 4]
+                .map(|upright| if upright { Rotation::IDENTITY } else { self.turned() });
             let [near, at] = [self.vector(size + 1.), self.vector(5.)];
             (Pose::from_parts(at + near, turns[0]), own, Pose::from_parts(at, turns[1]), other)
         }
