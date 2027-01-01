@@ -634,6 +634,28 @@ mod tests {
         assert!(choose_quality(b"[entities.sky]\nsky = {}", "high").is_err());
     }
 
+    /// An agent copies the calls of the guide as they stand. `guide.rs` has them all, with the prelude alone.
+    #[test]
+    fn what_the_guide_names_compiles_as_it_stands() {
+        let read = |file: &str| fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join(file)).unwrap();
+        let (guide, code) = (read("templates/common/AGENTS.md.template"), read("../game/src/guide.rs"));
+        let all = guide.split_once("## How it is written").unwrap().1.split_once("## Before you call").unwrap().0;
+        let tight = |text: &str| text.split_whitespace().collect::<String>();
+        let here = tight(code.split_once("#[test]").unwrap().0);
+        let mut seen = 0;
+        for code in all.split('`').skip(1).step_by(2) {
+            // Names, files and settings of a scene are no calls, and `f64::sin` is what nobody should use.
+            let is_call = code.contains(['(', ')']) || code.contains("::");
+            if !is_call || code.contains("f64::sin") {
+                continue;
+            }
+            seen += 1;
+            let code = tight(code).replace("panel(|ui|..)", "panel(|ui|{");
+            assert!(here.contains(&code), "the guide says `{code}`, and crates/game/src/guide.rs does not show it");
+        }
+        assert!(seen > 15, "only {seen} calls were found in the guide");
+    }
+
     #[test]
     fn ways_between_folders() {
         let way = |a: &str, b: &str| relative(Path::new(a), Path::new(b));

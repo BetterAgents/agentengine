@@ -508,8 +508,9 @@ impl Until {
     pub fn found(&self, game: &impl SimSide) -> Result<Option<(String, Value)>> {
         // A part can disappear, and come back.
         let parts = game.state(&self.path).unwrap_or_default();
-        if parts.is_empty() {
-            return Ok((self.compare == Compare::Gone).then(|| (self.path.clone(), Value::Null)));
+        if self.compare == Compare::Gone || parts.is_empty() {
+            let is_gone = self.compare == Compare::Gone && parts.iter().all(|(_, value)| value.is_null());
+            return Ok(is_gone.then(|| (self.path.clone(), Value::Null)));
         }
         let late = if self.value.is_none() { Some(self.meaning(game)?) } else { None };
         let Some(meant) = late.as_ref().or(self.value.as_ref()) else { return Ok(None) };

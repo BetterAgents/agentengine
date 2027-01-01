@@ -113,6 +113,9 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
     absolute(&mut start.args, &context.folder);
     let mut game = launch(context, &built, &start, &[]).map_err(stays)?;
     let (ours, others): (Vec<Game>, Vec<Game>) = old.into_iter().partition(|game| game.record.is_some());
+    // A long game that somebody has put aside is not in the way of the next look at another one.
+    let is_beside = |game: &Game| game.record.as_ref().is_some_and(|record| record.beside);
+    let (beside, ours): (Vec<Game>, Vec<Game>) = ours.into_iter().partition(is_beside);
     let mut note = without_mods(&game);
     for old in ours {
         // It may have been the game of somebody else who works here.
@@ -121,6 +124,13 @@ pub fn run(context: &mut Context, start: &Start, script: &[Step]) -> Result<Game
             Ok(_) => note += &format!("\nit replaces process {pid}"),
             Err(problem) => note += &format!("\nthe old game stays: {}", problem.cause),
         }
+    }
+    if !beside.is_empty() && !script.last().is_some_and(Step::quits) {
+        let pids = beside.iter().map(|game| game.entry.pid.to_string()).collect::<Vec<_>>().join(", ");
+        note += &format!(
+            "\nwhat was started with --beside goes on (process {pids}), so the next call names one: `--game {}` is this",
+            game.entry.pid
+        );
     }
     for other in &others {
         note += &format!(
@@ -237,6 +247,7 @@ fn launch(context: &Context, built: &Built, start: &Start, once: &[String]) -> R
         window: start.window,
         keep: start.keep,
         starter: std::process::id(),
+        beside: start.beside,
     };
     // The rest of `program` protects the copy until this record is there. Cleanup can then rely on it.
     let game = record.write(root).and_then(|()| wait(context, &mut child, root, &record));
@@ -427,8 +438,13 @@ pub fn restart(context: &mut Context, script: &[Step], window: bool, mode: effec
     let was_held = old.client.held;
     old.call(context, "pause", Value::Null)?;
     let saved = old.call(context, "save", json!({"file": file}));
-    let mut start =
-        Start { build: record.build, args: record.start, window: record.window, keep: record.keep, beside: false };
+    let mut start = Start {
+        build: record.build,
+        args: record.start,
+        window: record.window,
+        keep: record.keep,
+        beside: record.beside,
+    };
     if window && !start.window {
         start.args.retain(|arg| arg != "--headless" && arg != "--hold" && arg != "--no-gpu");
         start.args.insert(0, "--window".into());

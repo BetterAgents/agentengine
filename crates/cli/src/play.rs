@@ -10,6 +10,7 @@ use crate::reel::Reel;
 use crate::sheets;
 use crate::show;
 use crate::step::{Action, Condition, Step, Watch};
+use crate::told;
 use crate::words::{self, Word};
 use agentengine_core::sheet::tokens;
 use agentengine_remote::{Answer, Compare, Meant};
@@ -417,6 +418,7 @@ impl<'a> Player<'a> {
                 let (about, part) = brief::split(args["about"].as_str().unwrap_or_default());
                 let answer = self.call(verb, json!({"about": about}))?;
                 let text = brief::told(self.context, show::anything(&answer.value), about, part)?;
+                let text = told::linked_for(self.context, about, text);
                 Ok(Done {
                     tick: answer.tick,
                     value: answer.value,
@@ -628,7 +630,7 @@ impl<'a> Player<'a> {
         }
         let next = if next.is_empty() { String::new() } else { format!("{next}; ") };
         Err(Problem::new(Kind::Late, format!("the time is over: {done}"))
-            .fix(format!("{next}`--timeout 600` gives more time")))
+            .fix(format!("{next}`--timeout 600` gives more time{}", self.game.faster())))
     }
 
     fn pass(&mut self, count: u64, watch: &Watch, diff: Option<&str>) -> Result<Done> {
@@ -714,6 +716,11 @@ impl<'a> Player<'a> {
         if self.waiting && max > 0 {
             self.advance(1)?;
             done = 1;
+        }
+        // Nobody should wait for what cannot come true.
+        for (path, compare, value) in std::iter::once(wanted).chain(unless) {
+            let (_, parts) = self.look(std::slice::from_ref(path)).unwrap_or_default();
+            self.can_be(path, *compare, value, &parts)?;
         }
         let stride = if watch.paths.is_empty() { u64::MAX } else { watch.stride(max.min(600)) };
         let met = loop {
@@ -832,6 +839,7 @@ impl<'a> Player<'a> {
             Err(problem) => return Err(problem),
         };
         let mut wrong = Vec::new();
+        self.can_be(path, compare, value, &parts)?;
         let meant = self.meant(path, compare, value, &parts)?;
         for (path, found) in &parts {
             let fits = match within {
@@ -886,13 +894,45 @@ impl<'a> Player<'a> {
             return Ok((tick, *compare == Compare::Gone, format!("nothing is at {path}")));
         }
         self.there.insert(path.clone());
+        self.can_be(path, *compare, &value, &parts)?;
         let meant = self.meant(path, *compare, &value, &parts)?;
-        let mut holds = false;
-        for (path, found) in &parts {
+        let is_gone = *compare == Compare::Gone;
+        let mut holds = is_gone && parts.iter().all(|(_, value)| value.is_null());
+        for (path, found) in parts.iter().filter(|_| !is_gone) {
             holds |= meant.fits(*compare, found).map_err(|cause| Problem::no(format!("{path}: {cause}")))?;
         }
         let is = found("", &parts);
         Ok((tick, holds, is))
+    }
+
+    /// Refuse what could never come true and would only count as false: a number as a condition by itself, and another
+    /// path in the place of the value.
+    fn can_be(&mut self, path: &str, compare: Compare, value: &str, parts: &[(String, Value)]) -> Result<()> {
+        if compare.is_alone() || compare == Compare::In || parts.is_empty() {
+            return Ok(());
+        }
+        let all = |fits: fn(&Value) -> bool| parts.iter().all(|(_, value)| fits(value));
+        if value == "true" && compare == Compare::Equal && all(|v| v.is_number() || v.is_array()) {
+            let is = show::brief(&parts[0].1);
+            let fix = format!("compare it, such as `{path} > 0`, or `{path} there` if it only has to be there");
+            return Err(Problem::no(format!("`{path}` is {is}, which is never `true`")).fix(fix));
+        }
+        let is_word = serde_json::from_str::<Value>(value).is_err() && !value.contains(char::is_whitespace);
+        let no_text = all(|v| v.is_number() || v.is_boolean() || v.is_array());
+        if is_word
+            && (value.contains('/') || no_text)
+            && self.look(&[value.to_owned()]).is_ok_and(|(_, p)| !p.is_empty())
+        {
+            let name = value.rsplit('/').next().unwrap_or(value).replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let fix = format!(
+                "`let {name} {value}` keeps what is there, and then `{path} {} ${name}` compares with it. As a text it \
+                 stands in quotes",
+                sign(compare)
+            );
+            let cause = format!("`{value}` is a path, and only the first of the two can be one");
+            return Err(Problem::no(cause).fix(fix));
+        }
+        Ok(())
     }
 
     /// The value as the game writes it. Only the game knows the names of its variants.
@@ -1246,7 +1286,9 @@ impl<'a> Player<'a> {
     fn filled(&self, text: &str) -> Result<String> {
         let Some(name) = text.strip_prefix('$') else { return Ok(text.to_owned()) };
         let value = self.variable(name)?;
-        Ok(value.as_str().map_or_else(|| value.to_string(), str::to_owned))
+        // With the quotes it cannot be taken for a path.
+        let plain = value.as_str().filter(|text| !text.contains('/'));
+        Ok(plain.map_or_else(|| value.to_string(), str::to_owned))
     }
 
     fn variable(&self, name: &str) -> Result<&Value> {

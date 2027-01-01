@@ -607,12 +607,12 @@ struct Where {
     seed: u32,
 }
 
-/// The entity stands on the terrain below it, whatever height is written, so that nobody has to know the heights.
-/// What moves by itself, with a `body` or a `character`, is only put there once.
+/// The lowest point of its `mesh` or collider, and of a model its own zero, comes to the terrain below it, whatever height
+/// is written. So nobody has to know the heights, or add half of its own. What moves by itself, with a `body` or a `character`, is only put there once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
 #[reflect(default)]
 pub struct OnGround {
-    /// Above the ground, in metres.
+    /// How high the lowest point is above the ground, in metres. Below 0 it is sunk in.
     pub offset: f32,
     /// 0 stands upright, 1 lies along the slope.
     #[reflect(min = 0, max = 1)]

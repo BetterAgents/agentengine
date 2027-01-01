@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone)]
 pub struct Report {
     title: String,
-    /// `.x/playtest` of the game, and the same as a path from there.
+    folder: PathBuf,
+    /// `.x/playtest` of the game, or the folder of a scene in it, and the same as a path from there.
     out: PathBuf,
     shown: String,
     scene: Option<String>,
@@ -95,7 +96,12 @@ fn list(names: &[String], most: usize) -> String {
 
 impl Report {
     pub fn new<G: Game>(folder: &Path, options: &Options, base: &Base, scenes: Vec<String>) -> Self {
-        let out = folder.join(".x/playtest");
+        // Each scene has a folder of its own, so that playtests of several can run side by side.
+        let shown = match &options.scene {
+            Some(scene) => format!(".x/playtest/{}", scene.replace(['/', ' ', '\\'], "-")),
+            None => ".x/playtest".to_owned(),
+        };
+        let out = folder.join(&shown);
         // Only what an earlier playtest has written.
         for file in std::fs::read_dir(&out).into_iter().flatten().flatten() {
             let path = file.path();
@@ -105,8 +111,9 @@ impl Report {
         }
         Self {
             title: base.title.to_string(),
+            folder: folder.to_owned(),
             out,
-            shown: ".x/playtest".into(),
+            shown,
             scene: options.scene.clone(),
             seed: options.seed,
             jobs: options.bots(),
@@ -433,7 +440,7 @@ impl Report {
         }
         self.best.push(format!("Best game  {how}: {command}"));
         let Some(file) = &options.keep else { return };
-        let shown = file.strip_prefix(self.out.ancestors().nth(2).unwrap_or(&self.out)).unwrap_or(file).display();
+        let shown = file.strip_prefix(&self.folder).unwrap_or(file).display();
         let shown = shown.to_string().replace('\\', "/");
         self.best.push(if !run.won {
             format!("           {shown} is not written, for no bot has won")

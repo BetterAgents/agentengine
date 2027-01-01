@@ -118,6 +118,14 @@ fn names_are_compared_as_people_write_them() {
     says(&game.good(&["hash"]), &["tick 1\n"]);
     // A text is what it is.
     says(&game.bad(1, &["expect", "ball/name", "==", "Red"]), &["expected", "it is red"]);
+    // What could never come true is no answer to `if`, and nobody waits for it.
+    for step in ["if ball/at == ball/height { step }", "until ball/name == ball/speed", "expect clicks == seed"] {
+        says(&game.bad(1, &["do", step]), &["is a path, and only the first", "fix: `let "]);
+    }
+    for step in ["if clicks { step }", "until ball/at", "expect ball/at"] {
+        says(&game.bad(1, &["do", step]), &["which is never `true`", "there` if it only has to be there"]);
+    }
+    says(&game.good(&["do", "if ball/name == \"ball/speed\" { step 9 } else { step }"]), &["tick 2"]);
 }
 
 #[test]

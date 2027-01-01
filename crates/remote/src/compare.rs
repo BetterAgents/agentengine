@@ -12,9 +12,9 @@ pub enum Compare {
     AtLeast,
     /// Equal to one of a list, such as `[won, lost]`.
     In,
-    /// Something is at the path, whatever it is.
+    /// Something is at the path, whatever it is. `null` is nothing, as in a field that is an `Option`.
     There,
-    /// Nothing is at the path any more.
+    /// Nothing is at the path any more, or `null`.
     Gone,
 }
 
@@ -74,7 +74,7 @@ impl Compare {
     /// two have no order.
     pub fn fits(self, value: &Value, wanted: &str) -> Result<bool, String> {
         if self.is_alone() {
-            return Ok(self == Self::There);
+            return Ok((self == Self::There) != value.is_null());
         }
         if self == Self::In {
             let Ok(Value::Array(all)) = serde_json::from_str(wanted) else {
@@ -208,6 +208,8 @@ mod tests {
         assert!(fits(json!("docked"), "<", "3").is_err());
         assert!(fits(json!(3), "<", "docked").is_err());
         assert!(Compare::read("=>").is_none());
-        assert_eq!((fits(json!(null), "there", ""), fits(json!(3), "gone", "")), (Ok(true), Ok(false)));
+        assert_eq!((fits(json!(3), "there", ""), fits(json!(3), "gone", "")), (Ok(true), Ok(false)));
+        // An `Option` without anything in it.
+        assert_eq!((fits(json!(null), "there", ""), fits(json!(null), "gone", "")), (Ok(false), Ok(true)));
     }
 }

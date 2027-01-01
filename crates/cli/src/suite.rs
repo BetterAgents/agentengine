@@ -1,6 +1,7 @@
 //! `test`: the tests of cargo, and the scripts and recordings in `tests/`.
 use crate::calls;
 use crate::compile::{self, Built, many, took};
+use crate::games::Game;
 use crate::launch::{self, Start};
 use crate::out::{Context, LONG};
 use crate::play;
@@ -252,8 +253,11 @@ fn script(context: &Context, built: &Built, start: &Start, file: &Path) -> Resul
     own.collect();
     // Pictures belong to the project and not to the folder of this game, which is removed.
     game.game.root = built.root.clone();
+    let chosen = |arg: &String| ["--scene", "--state"].iter().any(|option| arg.split('=').next() == Some(option));
+    let has_scene = args.iter().any(chosen) || steps.iter().any(|step| step.text.starts_with("scene"));
     play::run(&mut game.game, &mut own, &steps).map_err(|problem| {
         let said = own.take();
+        let problem = if has_scene { problem } else { began_at_first(problem, &mut game.game, context) };
         let said: Vec<&str> = said.lines().collect();
         // What it said before the failure often explains it.
         let last = said[said.len().saturating_sub(6)..].join("\n  ");
@@ -263,6 +267,20 @@ fn script(context: &Context, built: &Built, start: &Start, file: &Path) -> Resul
             Problem { cause: format!("{}\n  before: {last}", problem.cause), ..problem }
         }
     })
+}
+
+/// Without a scene a script begins where a player does, which is often a title. Whoever expects to stand in a level reads
+/// only that something is not there.
+fn began_at_first(problem: Problem, game: &mut Game, context: &Context) -> Problem {
+    let Ok(Some(answer)) = play::asked(game, context, "scenes") else { return problem };
+    let scenes: Vec<&str> = answer.value["scenes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let (Some(one), true) = (scenes.iter().find(|name| **name != "main").or(scenes.first()), scenes.len() > 1) else {
+        return problem;
+    };
+    let line =
+        format!("`start --scene {one}` as the first line begins in a scene, and without it where a player begins");
+    let fix = if problem.fix.is_empty() { line } else { format!("{}. {line}", problem.fix.trim_end_matches('.')) };
+    problem.fix(fix)
 }
 
 /// What became of a recording.
@@ -521,6 +539,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored\n\nrunning 3 tests\ntest resu
         let (options, steps) = read_script("# falls\nstart --scene arena --seed 5\nstep 3\n").unwrap();
         let options: Vec<String> = options.into_iter().map(|word| word.text).collect();
         assert_eq!((options.join(" ").as_str(), steps.len(), steps[0].line), ("--scene arena --seed 5", 1, 3));
-        assert!(read_script("step\nstart --seed 5").is_err());
+        let late = read_script("step\nstart --seed 5").unwrap_err();
+        assert!(late.to_string().contains("first line of a file .play"), "{late}");
     }
 }

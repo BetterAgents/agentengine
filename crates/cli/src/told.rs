@@ -9,7 +9,7 @@ use source::{data, functions, inside, names, types};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[path = "../../game/src/api/source.rs"]
 mod source;
@@ -33,13 +33,14 @@ struct Found<'a> {
 
 /// What `describe` knows by itself, and where that is written: in a file of its own, or as a constant with the type that
 /// such a file is, and its module where others have the same name.
-const PAGES: [(&str, &str); 6] = [
+const PAGES: [(&str, &str); 7] = [
     ("code", "docs/Interface.md"),
     ("map", "crates/game/src/describe/map.md"),
     ("playtest", "docs/Playtest.md"),
     ("dials", "docs/Tuning.md"),
     ("surfaces", "crates/game/Surfaces.md"),
     ("motion", "crates/game/src/describe/motion.md"),
+    ("math", "crates/game/src/describe/math.md"),
 ];
 const TOPICS: [(&str, &str, &str); 11] = [
     ("scenes", "GRAMMAR", ""),
@@ -54,6 +55,8 @@ const TOPICS: [(&str, &str, &str); 11] = [
     ("land", "LAND", ""),
     ("lookdev", "EXAMPLE", "critic::Limits"),
 ];
+/// Another word for a page.
+const ALSO: [(&str, &str); 2] = [("real", "math"), ("landscape", "land")];
 /// Only the program knows these.
 const RUNNING: [&str; 3] = ["commands", "assets", "keys"];
 /// Everybody knows them, so nothing refers to them.
@@ -83,6 +86,7 @@ pub fn beside(context: &mut Context, about: &str) -> Result<()> {
 
 fn tell(context: &mut Context, about: &str, head: &str) -> Result<()> {
     let (about, part) = brief::split(about);
+    let about = ALSO.iter().find(|(other, _)| *other == about).map_or(about, |(_, page)| page);
     let (engine, game) = engine::find(context)?;
     let root = game.ok().map(|game| game.root);
     let folder = &engine.folder;
@@ -92,16 +96,119 @@ fn tell(context: &mut Context, about: &str, head: &str) -> Result<()> {
         None if about == "fonts" => fonts(&read(&folder.join("crates/game/src/frame.rs"))?),
         None => {
             let files = files(folder, root.as_deref());
-            match answer(folder, &files, about) {
+            let own = root.as_deref().and_then(|root| own_files(&files, root, about));
+            match own.or_else(|| answer(folder, &files, about)) {
                 Some(text) => text,
                 None => return Err(unknown(folder, &files, about)),
             }
         }
     };
-    let lines = brief::told(context, text.trim_end().lines().map(str::to_owned).collect(), about, part)?;
+    let lines = text.trim_end().lines().map(str::to_owned).collect();
+    let lines = linked(folder, about, brief::told(context, lines, about, part)?);
     let lines = [format!("// {head}")].into_iter().chain(lines).collect();
     context.answer(lines, &json!({"about": about, "text": text}), "`--all` shows all");
     Ok(())
+}
+
+/// The links of a page lead from where it lies in the engine, which is another place than the game of who reads it. So
+/// each says how to read on from there: with a command, or by the whole path of the file.
+fn linked(engine: &Path, about: &str, lines: Vec<String>) -> Vec<String> {
+    let Some((_, page)) = PAGES.iter().find(|(name, _)| *name == about) else { return lines };
+    let from = Path::new(page).parent().unwrap_or(Path::new(""));
+    lines.into_iter().map(|line| follow(engine, from, &line)).collect()
+}
+
+/// The same for a running game, which has the page and not its place.
+pub fn linked_for(context: &Context, about: &str, lines: Vec<String>) -> Vec<String> {
+    let has_link = |line: &String| line.contains("](") && line.contains(".md");
+    if !PAGES.iter().any(|(name, _)| *name == about) || !lines.iter().any(has_link) {
+        return lines;
+    }
+    match engine::find(context) {
+        Ok((engine, _)) => linked(&engine.folder, about, lines),
+        Err(_) => lines,
+    }
+}
+
+/// A line of a file in the folder `from` of the engine, with its links to other files of it as somebody can follow them.
+pub fn follow(engine: &Path, from: &Path, line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some((before, after)) = rest.split_once("](") {
+        let Some((address, behind)) = after.split_once(')') else { break };
+        rest = behind;
+        let (file, part) = address.split_once('#').unwrap_or((address, ""));
+        let mut path = PathBuf::new();
+        for step in from.join(file).components() {
+            match step {
+                Component::ParentDir => drop(path.pop()),
+                Component::CurDir => {}
+                step => path.push(step),
+            }
+        }
+        if file.is_empty() || file.contains("://") || !engine.join(&path).exists() {
+            let _ = write!(out, "{before}]({address})");
+            continue;
+        }
+        let name = path.to_string_lossy().replace('\\', "/");
+        let recipe = name.strip_prefix("docs/recipes/").and_then(|name| name.strip_suffix(".md"));
+        let page = PAGES.iter().find(|(_, file)| *file == name);
+        let part = if part.is_empty() { String::new() } else { format!("#{part}") };
+        let (start, words) = before.rsplit_once('[').unwrap_or((before, ""));
+        let _ = match (recipe, page) {
+            (Some(recipe), _) => write!(out, "{start}{words} (`agentengine recipes {recipe}`)"),
+            (_, Some((page, _))) => write!(out, "{start}{words} (`agentengine describe {page}`)"),
+            _ => write!(out, "{start}{words} ({}{part})", engine.join(&path).display()),
+        };
+    }
+    out + rest
+}
+
+/// How the files of a folder are written that the game or one of its pieces has made up: `types.files::<Quest>("quests")`
+/// for tables with the fields of a type, `types.texts::<Talk>("dialogues", "txt", ABOUT, ..)` for texts with a page.
+fn own_files(files: &[File], root: &Path, about: &str) -> Option<String> {
+    let (file, kind, after) = files.iter().filter(|file| !file.shown.is_empty()).find_map(|file| {
+        file.text.match_indices(&format!("\"{about}\"")).find_map(|(at, name)| {
+            let (before, kind) = file.text[..at].trim_end().strip_suffix('(')?.strip_suffix('>')?.rsplit_once("::<")?;
+            let is_one = before.ends_with(".files") || before.ends_with(".texts");
+            is_one.then(|| (file, kind, &file.text[at + name.len()..]))
+        })
+    })?;
+    // Only what this call is given, and not the next one behind it.
+    let mut open = 1;
+    let end = after.find(|c: char| {
+        open += i32::from(c == '(') - i32::from(c == ')');
+        open == 0
+    });
+    let mut given = after[..end.unwrap_or(after.len())].split(',').map(str::trim);
+    let ending = given.nth(1).and_then(|ending| ending.strip_prefix('"')?.strip_suffix('"')).unwrap_or("toml");
+    let all = all(files);
+    let (module, name) = module(kind);
+    let near = |one: &&Found<'_>| one.name == name && one.file.path.ends_with(module);
+    let of_type = all.iter().filter(near).min_by_key(|one| (!std::ptr::eq(one.file, file), one.file.shown.is_empty()));
+    let page = given.next().and_then(|page| constant(&file.text, page));
+    let how = page.or_else(|| of_type.map(|one| with_what_it_names(files, &all, one)))?;
+    let mut out = format!("Each `assets/{about}/*.{ending}` is one of these.\n\n{how}\n");
+    let mut own = Vec::new();
+    under(&root.join("assets").join(about), ending, &mut own);
+    let texts = own.iter().filter_map(|path| Some((path, fs::read_to_string(path).ok()?)));
+    if let Some((path, text)) = texts.min_by_key(|(_, text)| text.len()) {
+        let shown = path.strip_prefix(root).unwrap_or(path).display().to_string().replace('\\', "/");
+        let _ = write!(out, "\n# {shown}\n\n{}\n", text.trim_end());
+    }
+    Some(out)
+}
+
+fn under(folder: &Path, ending: &str, out: &mut Vec<PathBuf>) {
+    let mut paths: Vec<PathBuf> = fs::read_dir(folder).into_iter().flatten().flatten().map(|one| one.path()).collect();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            under(&path, ending, out);
+        } else if path.extension().is_some_and(|own| own == ending) {
+            out.push(path);
+        }
+    }
 }
 
 /// The fonts that are always there are constants, which no type leads to.
@@ -224,7 +331,7 @@ fn answer(engine: &Path, files: &[File], about: &str) -> Option<String> {
         let holds =
             |file: &&File| file.path.ends_with(module) && types(&file.text).iter().any(|(name, _)| *name == kind);
         if let Some(file) = files.iter().find(holds) {
-            let _ = write!(text, "\n{}", with_what_it_names(&all, &Found { file, name: kind, component: None }));
+            let _ = write!(text, "\n{}", with_what_it_names(files, &all, &Found { file, name: kind, component: None }));
         } else if about == "scenes" {
             let _ = write!(text, "\nComponents: {}\n`describe NAME` tells of one.\n", components(&all, None));
         }
@@ -245,10 +352,8 @@ fn answer(engine: &Path, files: &[File], about: &str) -> Option<String> {
     found.sort_by_key(|one| one.component.is_none());
     // `Step` is the type, and `step` can be a field or a function too.
     let exact = found.iter().any(|one| one.name == about);
-    let parts = all
-        .iter()
-        .filter(|_| !exact)
-        .flat_map(|one| inside(&one.file.text, one.name).into_iter().map(move |part| (one, part)));
+    let parts =
+        all.iter().filter(|_| !exact).flat_map(|one| parts_of(files, one).into_iter().map(move |part| (one, part)));
     let inside: Vec<(String, &Found<'_>, String)> = parts
         .filter(|(_, (name, _))| same(name))
         .map(|(one, (name, lines))| (name, one, plain(&lines.join("\n"))))
@@ -263,7 +368,7 @@ fn answer(engine: &Path, files: &[File], about: &str) -> Option<String> {
         let parts = inside.iter().map(|(name, one, _)| format!("{}::{name}", one.name));
         let _ = writeln!(out, "// {count} are called so: {}\n", kinds.chain(parts).collect::<Vec<_>>().join(", "));
     }
-    let blocks = found.iter().map(|one| with_what_it_names(&all, one));
+    let blocks = found.iter().map(|one| with_what_it_names(files, &all, one));
     // Of whom only a part is called so.
     let parts = inside.iter().map(|(_, one, text)| format!("// In {}{}\n{text}\n", one.file.path, one.name));
     let few = if found.is_empty() { 12 } else { 4 };
@@ -271,8 +376,27 @@ fn answer(engine: &Path, files: &[File], about: &str) -> Option<String> {
     Some(out)
 }
 
+/// The files that can have functions of a type: its own first, and all others of its crate, also those without a type.
+fn beside_it<'a>(files: &'a [File], one: &'a Found<'a>) -> impl Iterator<Item = &'a File> {
+    let has_own = |file: &File| types(&file.text).iter().any(|(name, _)| *name == one.name);
+    let others = files.iter().filter(move |file| {
+        file.path == one.file.path && !std::ptr::eq(*file, one.file) && names(&file.text, one.name) && !has_own(file)
+    });
+    [one.file].into_iter().chain(others)
+}
+
+/// The fields, variants and functions of a type, wherever in its crate they are written.
+fn parts_of(files: &[File], one: &Found<'_>) -> Vec<(String, Vec<String>)> {
+    let mut parts = inside(&one.file.text, one.name);
+    for file in beside_it(files, one).skip(1) {
+        let found: Vec<String> = functions(&file.text, one.name).into_iter().flat_map(|(_, found)| found).collect();
+        parts.extend(source::parts(found.into_iter()));
+    }
+    parts
+}
+
 /// A type with its functions, and then those of its file that its fields name.
-fn with_what_it_names(all: &[Found<'_>], first: &Found<'_>) -> String {
+fn with_what_it_names(files: &[File], all: &[Found<'_>], first: &Found<'_>) -> String {
     let mut out = String::new();
     let mut wanted = vec![first];
     let mut next = 0;
@@ -302,15 +426,15 @@ fn with_what_it_names(all: &[Found<'_>], first: &Found<'_>) -> String {
         let what = one.component.as_ref().map_or_else(String::new, |name| format!("the component `{name}`; "));
         let _ = writeln!(out, "// {what}in code {}{}{place}\n{}", one.file.path, one.name, plain(&text));
         if next == 1 {
-            for (head, found) in all
-                .iter()
-                .filter(|other| other.file.path == one.file.path)
-                .map(|other| other.file as *const File)
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .filter_map(|file| all.iter().find(|other| std::ptr::eq(other.file, file)))
-                .flat_map(|other| functions(&other.file.text, one.name))
-            {
+            // One block for all that have the same head.
+            let mut blocks: Vec<(String, Vec<String>)> = Vec::new();
+            for (head, found) in beside_it(files, one).flat_map(|file| functions(&file.text, one.name)) {
+                match blocks.iter_mut().find(|(other, _)| *other == head) {
+                    Some((_, all)) => all.extend(found),
+                    None => blocks.push((head, found)),
+                }
+            }
+            for (head, found) in blocks {
                 let _ = writeln!(out, "{head}\n{}\n}}", plain(&found.join("\n")));
             }
         }
@@ -343,15 +467,9 @@ fn unknown(engine: &Path, files: &[File], about: &str) -> Problem {
             "`agentengine run` starts it. Without one: `describe NAME` for a component or a type, `describe scenes`",
         );
     }
-    // A kind of file that the game or a piece reads: `types.texts::<Talk>("dialogues", ..)`.
-    let named = format!(">(\"{about}\"");
-    let reads = |file: &File| {
-        let mut before = file.text.match_indices(&named).filter_map(|(at, _)| file.text[..at].rsplit_once("::<"));
-        !file.shown.is_empty() && before.any(|(code, _)| code.ends_with(".files") || code.ends_with(".texts"))
-    };
-    if files.iter().any(reads) {
-        return Problem::no(format!("only a game that runs can tell how its files in `assets/{about}` are written"))
-            .fix(format!("`agentengine run` starts it, then ask `agentengine describe {about}` again"));
+    if [".glb", ".gltf"].iter().any(|end| about.ends_with(end)) {
+        return Problem::no(format!("only a game that runs can tell what is in `{about}`"))
+            .fix("`agentengine run` starts it. `agentengine check --model FILE` builds the game and then asks it");
     }
     // A piece that the game does not have yet.
     let same = |kit: &&kit::Kit| kit.short().replace('-', "").eq_ignore_ascii_case(&about.replace(['_', '-'], ""));
@@ -495,6 +613,8 @@ const RAW: &str = r##"a "b""##;
             ("fill_ball", &["// In agentengine_game::land::grid::Cells", "radius: f32, kind: &str"]),
             ("model", &["// In agentengine_game::Mesh", "        part: String,", "    },"]),
             ("", &["`playtest`", "sprite_animation"]),
+            // Its functions are in a file without a type of its own.
+            ("Ui", &["pub fn panel"]),
         ] {
             let text = tell(about);
             for part in parts {
@@ -519,18 +639,58 @@ const RAW: &str = r##"a "b""##;
         assert!(!tell("sprite::Terrain").contains("land::Terrain"));
         assert_eq!(answer(engine, &files, "ambiant2"), None);
         assert!(unknown(engine, &files, "ambiant2").to_string().contains("did you mean `ambient2`"));
-        let talks = File {
-            path: "crate::kit::story".into(),
-            shown: "src/kit/story.rs".into(),
-            text: "types.texts::<Talk>(\"dialogues\", \"txt\", ABOUT, Talk::read); step.kept::<u32>(\"camp\");".into(),
+        assert!(unknown(engine, &files, "models/knight.glb").to_string().contains("agentengine run"));
+        assert!(unknown(engine, &files, "enemy_flat").to_string().contains("agentengine add system/enemy-flat"));
+    }
+
+    #[test]
+    fn the_files_of_a_game_are_told_without_it() {
+        let file = |name: &str, text: &str| File {
+            path: format!("crate::kit::{name}"),
+            shown: format!("src/kit/{name}.rs"),
+            text: text.into(),
             seen: None,
         };
-        assert!(!unknown(engine, &files, "dialogues").to_string().contains("agentengine run"));
-        assert!(unknown(engine, std::slice::from_ref(&talks), "dialogues").to_string().contains("agentengine run"));
-        assert!(!unknown(engine, &[talks], "camp").to_string().contains("agentengine run"));
-        // The tests of the engine read some of their own.
-        assert!(!unknown(engine, &files, "cakes").to_string().contains("agentengine run"));
-        assert!(unknown(engine, &files, "enemy_flat").to_string().contains("agentengine add system/enemy-flat"));
+        let files = [
+            file(
+                "story",
+                "const ABOUT: &str = \"Lines such as `ann: Hello`.\";\npub struct Talk {\n    lines: u32,\n}\n\
+                 types.texts::<Talk>(\"dialogues\", \"txt\", ABOUT, Talk::read); step.kept::<u32>(\"camp\");",
+            ),
+            file(
+                "quest",
+                "/// One quest.\n#[derive(Reflect)]\npub struct Quest {\n    /// What the log shows.\n    pub title: \
+                 String,\n}\ntypes.files::<Quest>(\"quests\");\ntypes.texts::<Talk>(\"poems\", \"txt\", ABOUT, \
+                 Talk::read);",
+            ),
+        ];
+        let root = Path::new("/nowhere");
+        let talks = own_files(&files, root, "dialogues").unwrap();
+        assert!(talks.contains("assets/dialogues/*.txt") && talks.contains("Lines such as `ann: Hello`"), "{talks}");
+        let quests = own_files(&files, root, "quests").unwrap();
+        assert!(quests.contains("assets/quests/*.toml") && quests.contains("title: String"), "{quests}");
+        assert_eq!((own_files(&files, root, "camp"), own_files(&files, root, "cakes")), (None, None));
+    }
+
+    #[test]
+    fn a_link_leads_on_from_everywhere() {
+        let engine = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
+        let follow = |line: &str| follow(engine, Path::new("crates/game"), line);
+        assert_eq!(
+            follow("See [water](../../docs/recipes/own-surface.md), or [bots](../../docs/Playtest.md#skills)."),
+            "See water (`agentengine recipes own-surface`), or bots (`agentengine describe playtest`)."
+        );
+        let tone = engine.join("crates/render/README.md");
+        assert_eq!(follow("[it](../render/README.md#tone)"), format!("it ({}#tone)", tone.display()));
+        for line in ["[a](https://example.com/b.md)", "[gone](../no/such.md)", "no link", "`x](`"] {
+            assert_eq!(follow(line), line);
+        }
+        // Each link of the pages that lead somewhere is found.
+        for (name, page) in PAGES {
+            let text = fs::read_to_string(engine.join(page)).unwrap();
+            let lines = linked(engine, name, text.lines().map(str::to_owned).collect());
+            assert!(!lines.iter().any(|line| line.contains(".md)") && line.contains("](.")), "{name}");
+        }
     }
 
     #[test]

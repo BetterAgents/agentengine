@@ -588,7 +588,7 @@ your game. The others need more:
 | Component or resource | What a mod needs |
 | --- | --- |
 | `camera`, `camera2`, `rig`, `hidden`, `opening`, `spans`, `build` | A right that names it, such as `write:world/*/camera/**` |
-| `sky`, `ambient2`, `air`, `probes`, `movable`, `mirror_room`, `wind` | The same: it changes the whole scene |
+| `sky`, `ambient2`, `air`, `probes`, `movable`, `mirror_room`, `wind`, `post_process` | The same: it changes the whole scene or picture |
 | `terrain`, `terrain_look`, `terrain_tile`, `stamp`, `clearing`, `water`, `water_flow` | The same: others stand on it and swim in it |
 | `obstacle`, `area`, `link`, and in the state the `links` and `areas` of a mesh and a navigation `Grid` | The same: others walk there |
 | `parent`, and `gravity`, `unit` and `iterations` of the physics | The same: it moves others |
