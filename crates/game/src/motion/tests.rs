@@ -48,6 +48,15 @@ impl Game for Yard {
                 let place = Vec3::UP * 0.8;
                 world.with(hero, Collider { offset: place, ..Collider::capsule(0.3, 1.8) });
             }
+            // The other one looks somewhere else.
+            "two" => {
+                let eye = world.find("eye").unwrap();
+                world.get_mut::<crate::Camera>(eye).unwrap().player = 1;
+                let second = world.spawn("second");
+                world
+                    .with(second, Transform::at(Vec3::new(0., 2., 40.)))
+                    .with(second, crate::Camera::fov(60.).player(2));
+            }
             _ => {}
         }
         if how.starts_with("large") {
@@ -149,6 +158,9 @@ impl Game for Yard {
             _ => goal,
         };
         self.shake = (self.shake - 0.03).max(0.);
+        if let Some(second) = self.world.find("second") {
+            self.world.get_mut::<Transform>(second).unwrap().position.x = self.shake;
+        }
         let eye = self.world.find("eye").unwrap();
         let place = self.world.get_mut::<Transform>(eye).unwrap();
         *place = Transform::at(self.eye).look_at(self.eye - BEHIND + Vec3::UP);
@@ -199,7 +211,7 @@ impl Game for Yard {
                 frame.look(eye, eye - BEHIND + up, 50.);
             }
             // The camera of the scene.
-            "at a wall" | "eased" => {}
+            "at a wall" | "eased" | "two" => {}
             _ => {
                 let mut random = self.random.clone();
                 let mut wave =
@@ -590,6 +602,13 @@ fn a_jump_and_an_answer_have_numbers() {
     let high = "set world/hero/transform/position/y 14; step 40; ";
     let air = yard("late answer", &format!("{high}right 1; step 15"));
     assert!(air.answers[0].busy && !air.answers[0].edited && air.answers[0].first.is_some() && !blames(&air), "{air}");
+}
+
+#[test]
+fn each_player_looks_for_the_answer_in_their_own_view() {
+    let [first, second] = [1, 2].map(|who| yard("two", &format!("step 20; press player {who} blast; step 45")));
+    assert_eq!(second.answers[0].first, Some((1, "the camera".into())), "{second}");
+    assert_eq!(first.answers[0].first, None, "{first}");
 }
 
 #[test]
