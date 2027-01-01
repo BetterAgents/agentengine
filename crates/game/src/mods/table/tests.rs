@@ -135,7 +135,8 @@ fn a_place_is_that_of_its_own_component() {
     let without: Vec<_> = (ROWS.iter().filter(|row| matches!(row.hold, Hold::Named(_)) && row.place.is_none()))
         .map(|row| row.name)
         .collect();
-    let known = ["spans", "build", "terrain_look", "ambient2", "hearing", "music", "sky", "hidden", "movable"];
+    let known =
+        ["spans", "build", "terrain_look", "ambient2", "hearing", "music", "sky", "post_process", "hidden", "movable"];
     assert_eq!(without, known);
 }
 
@@ -147,7 +148,11 @@ fn the_rights_tell_what_mods_can_bring() {
         (&["write:map/world/*/health", "remove:*", "play"], &[], &["grass", "trail", "emitter", "water"]),
         (&["write:map/world/*/trail/**"], &["trail"], &["grass", "water"]),
         (&["write:map/world/*/light*/**"], &["light", "light2"], &["emitter"]),
-        (&["write:map/world/*/*/**"], &["grass", "emitter", "mesh"], &["water", "sky", "air", "freeze"]),
+        (
+            &["write:map/world/*/*/**"],
+            &["grass", "emitter", "mesh"],
+            &["water", "sky", "post_process", "air", "freeze"],
+        ),
         (&["write:**"], &["grass", "emitter"], &["water", "sky"]),
         (&["spawn:owl"], &["grass", "sprite"], &["water", "terrain"]),
         (&["write:map/world/*/water/**"], &["water"], &["grass", "water_flow"]),
