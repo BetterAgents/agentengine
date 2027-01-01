@@ -50,7 +50,8 @@ agentengine run "step 2; expect world/look/post_process/numbers/width == 4; shot
 - `near(at, vec2f(4.0, 0.0))` is the `Pixel` four points to the right, `y` goes down. It reaches 64 points
   from the pixel that is drawn, also if you call it with what it gave.
 - `outline(at, 3.0)` is how much of a line lies here: around whatever stands before something else, and
-  thinner along each clear fold, from about 50 degrees. 0 is no line. The faces of a round thing have none between them.
+  along each clear fold, such as the corner of a box. 0 is no line. Faces that meet at less than 45 degrees have none
+  between them, so a round thing stays clean.
 - A length in points looks the same in a small `shot` and on a large display. Let a pattern finer than `at.pixel` fade.
 - It comes after light, `bloom` and `lut`, and before `smoothing`, which so takes the steps out of your lines too. If it
   reads depth, `smoothing` is `best` unless the sky says otherwise. If you switch such a function on in play, in a scene
@@ -65,7 +66,7 @@ agentengine run "step 2; expect world/look/post_process/numbers/width == 4; shot
   A `shot --settled` has no smoothing after the function, so its lines have small steps.
 - `numbers` and `shader` change in play as often as you like, also from code: `world.get_mut::<PostProcess>(it)`. Each
   function is compiled while the game loads. One picture has one: to mix two, call both in one file.
-- It may take 4096 operations. `near` counts 32, or 128 if the file reads depth, so `outline` takes about 1100. Loops are
+- It may take 4096 operations. `near` counts 32, or 128 if the file reads depth, so `outline` takes about 1400. Loops are
   not there. `agentengine check` tells every mistake with its line, and `reload` shows an edit.
 - For light on one surface use a [surface function](own-surface.md), and for film grain, `bloom` and color tables the
   [sky](film-look.md).

@@ -175,13 +175,47 @@ fn a_round_thing_has_a_line_around_it_and_a_box_one_along_its_corner() -> Result
         for y in (height / 2 - 30)..(height / 2 + 30) {
             let dark: Vec<u32> = (0..width).filter(|x| ink[(y * width + x) as usize][0] < 200).collect();
             let (first, last) = (dark[0], dark[dark.len() - 1]);
-            // Without the two lines at the border, each 3 pixels wide.
-            let inside: Vec<u32> = dark.iter().copied().filter(|x| *x > first + 4 && x + 4 < last).collect();
+            // Without the lines at the border and the narrow faces beside them.
+            let inside: Vec<u32> = dark.iter().copied().filter(|x| *x > first + 8 && x + 8 < last).collect();
             assert!(last - first > 60, "{y}: {dark:?}");
             assert_eq!(!inside.is_empty(), corner, "{y}: {dark:?}");
             assert!(inside.iter().all(|x| x.abs_diff(width / 2) < 4), "{y}: {dark:?}");
         }
     }
+    Ok(())
+}
+
+/// A wall that is seen at a slant, with a thin door that stands four centimetres out of it.
+#[test]
+fn a_line_stays_whole_however_slanted_its_faces_are() -> Result<()> {
+    let [width, height] = [640, 480];
+    let mut stage = Stage::new(1, Smoothing::Samples, &[("ink", "return vec3f(1.0 - outline(at, 6.0));")])?;
+    stage.renderer.resize(width, height);
+    stage.scene = Scene::new();
+    let mut add = |size: [f32; 3], [x, y, z]: [f32; 3]| -> Result<()> {
+        let place = Transform3D { origin: Vec3::new(EAST + x, y, z), ..Transform3D::IDENTITY };
+        let mesh = cuboid(Vec3::new(size[0], size[1], size[2]))?;
+        stage.scene.add(Node::from(mesh).material(Material::new(Unshaded { albedo: Color::WHITE })).at(place));
+        Ok(())
+    };
+    add([4., 1., 40.], [0., -2., -20.])?;
+    add([1., 8., 40.], [-2.5, 0., -20.])?;
+    add([0.04, 1., 1.], [-1.98, 0., -9.5])?;
+    stage.view.environment.screen = Some(screen("ink"));
+    let ink = stage.draw()?;
+    // Pixels from the middle for a metre beside the view and a metre before the eye.
+    let much = height as f32 / 2. / 30f32.to_radians().tan();
+    let dark = |x: f32, y: f32| {
+        let (x, y) = (width as f32 / 2. + x, height as f32 / 2. + y);
+        (-2..=2).any(|i| ink[(y as u32 * width) as usize + (x as i32 + i) as usize][0] < 100)
+    };
+    // The floor lies 1.5 metres below the eye, and the wall 2 metres to the left.
+    let missing = |ahead: f32| !dark(-2. * much / ahead, 1.5 * much / ahead);
+    let gaps: Vec<_> = (30..200).map(|i| i as f32 * 0.1).filter(|z| missing(*z)).collect();
+    assert!(gaps.is_empty(), "between wall and floor, in metres: {gaps:?}");
+    // The far side of the door, which hides a strip of the wall.
+    let gaps: Vec<_> = (-4..=4).map(|i| i as f32 * 0.1).filter(|y| !dark(-1.96 * much / 10., y * much / 10.)).collect();
+    assert!(gaps.is_empty(), "along the door, in metres: {gaps:?}");
     Ok(())
 }
 
