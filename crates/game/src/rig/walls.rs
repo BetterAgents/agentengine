@@ -1,5 +1,5 @@
 //! How long the arm of a camera can be before something solid is in the way.
-use super::pose::{rotation, smooth};
+use super::pose::{Pose, rotation, smooth};
 use crate::physics::{Filter, Layers, Physics, Shape};
 use agentengine_core::math::real;
 use agentengine_core::{Quat, Vec3};
@@ -172,6 +172,14 @@ impl<'a> Walls<'a> {
             // What these lines do not even see is none of their business.
             !far(&seen) && far(&without_thin(&seen, thin, long))
         })
+    }
+
+    /// How far up from the end of its arm the eye of this pose can be.
+    pub fn up(&self, pose: &Pose) -> f32 {
+        if pose.rise <= 0. {
+            return 0.;
+        }
+        self.reach(Pose { rise: 0., ..*pose }.place().origin, Vec3::UP * f64::from(pose.rise)) as f32
     }
 
     /// Where the eye really can be: how far to the side, and how far back. `past` lets it look past something thin.

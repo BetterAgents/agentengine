@@ -181,6 +181,11 @@ pub struct Rig {
     /// the side. Not while it zooms to aim, and not when the player looks up. 0 is off.
     #[reflect(min = 0, max = 80, added)]
     pub over: f32,
+    /// `behind`: where a wall leaves hardly any room for the arm even so, the eye goes straight up from there by at most
+    /// so many metres. It looks down on the target, and on who stands before it. It needs `over`. Less under a roof, and
+    /// not while it zooms to aim or the player looks up. 0 is off.
+    #[reflect(min = 0, added)]
+    pub rises: f32,
     /// `behind`: an opponent whom the target must not hide. While he is near it looks from higher up and more from the
     /// side, and turns a little if the player does not. `system/fight` writes it.
     #[reflect(added)]
@@ -286,6 +291,14 @@ pub struct Motion {
     lift: f32,
     #[reflect(added)]
     lift_speed: f32,
+    /// By how many metres the eye is over its usual place. See `rises`.
+    #[reflect(added)]
+    rise: f32,
+    #[reflect(added)]
+    rise_speed: f32,
+    /// By how many degrees less it looks down, or more below 0, because it is up there.
+    #[reflect(added)]
+    eases: f32,
     #[reflect(added)]
     swing_speed: f32,
     /// Of `frame`.
@@ -339,6 +352,9 @@ impl Default for Motion {
             alone: 0.,
             lift: 0.,
             lift_speed: 0.,
+            rise: 0.,
+            rise_speed: 0.,
+            eases: 0.,
             swing_speed: 0.,
             span: None,
             fly: zero,
@@ -384,6 +400,7 @@ impl Default for Rig {
             hide: 0.9,
             thins: 0.,
             over: 0.,
+            rises: 0.,
             foe: None,
             hold: RigHold::Near,
             fades: 0.,
