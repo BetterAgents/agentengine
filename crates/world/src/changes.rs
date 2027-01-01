@@ -48,21 +48,26 @@ impl Stamps {
     const fn new() -> Self {
         Self { line: 0, count: 0, shared: true, asked: AtomicU64::new(0), words: Vec::new() }
     }
+    #[inline]
     pub fn mark(&mut self, place: usize) {
-        if std::mem::take(&mut self.shared) {
-            (self.line, self.count, self.asked) = (begin(), 0, AtomicU64::new(0));
-            self.words.fill(Word::default());
+        if self.shared || place / 64 >= self.words.len() {
+            self.prepare(place / 64 + 1);
         }
         self.count += 1;
-        if place / 64 >= self.words.len() {
-            self.words.resize(place / 64 + 1, Word::default());
-        }
         let word = &mut self.words[place / 64];
         if word.at <= *self.asked.get_mut() {
             (word.from, word.bits) = (word.at, 0);
         }
         word.at = self.count;
         word.bits |= 1 << (place % 64);
+    }
+    #[cold]
+    fn prepare(&mut self, words: usize) {
+        if std::mem::take(&mut self.shared) {
+            (self.line, self.count, self.asked) = (begin(), 0, AtomicU64::new(0));
+            self.words.fill(Word::default());
+        }
+        self.words.resize(words.max(self.words.len()), Word::default());
     }
     /// Another number after every change.
     pub fn version(&self) -> u64 {

@@ -71,6 +71,7 @@ impl<T: Component> Column<T> {
         self.stamps.mark(place);
         Some(item)
     }
+    #[inline]
     pub fn get(&self, index: u32) -> Option<&T> {
         let place = index as usize;
         if let Some(item) = self.items.get(place) {
@@ -90,12 +91,21 @@ impl<T: Component> Column<T> {
     }
     /// By index. Places without an item cost nothing, so the few cameras among thousands of things are found at once.
     pub fn iter(&self) -> impl Iterator<Item = (u32, &T)> + '_ {
-        let words = self.bits.iter().enumerate();
-        let places = words.flat_map(|(word, bits)| {
-            let rest = std::iter::successors(Some(*bits), |bits| Some(bits & bits.wrapping_sub(1)));
-            rest.take_while(|bits| *bits != 0).map(move |bits| (word * 64) as u32 + bits.trailing_zeros())
-        });
-        places.filter_map(|index| Some((index, self.get(index)?)))
+        // Written out, because the same from the parts of `std::iter` is much slower when most places are in use.
+        let (mut word, mut bits) = (0, self.word(0));
+        std::iter::from_fn(move || {
+            loop {
+                while bits == 0 {
+                    word += 1;
+                    bits = *self.bits.get(word)?;
+                }
+                let index = (word * 64) as u32 + bits.trailing_zeros();
+                bits &= bits - 1;
+                if let Some(item) = self.get(index) {
+                    return Some((index, item));
+                }
+            }
+        })
     }
     pub fn first(&self) -> Option<(u32, &T)> {
         let word = self.bits.iter().position(|bits| *bits != 0)?;
