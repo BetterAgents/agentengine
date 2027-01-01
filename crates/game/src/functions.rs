@@ -1,5 +1,5 @@
 //! The functions of a game: `shaders/lava.wgsl` is what `material.shader = "lava"` stands for, and with a `fn screen` in
-//! it what `screen.shader` does. The state holds
+//! it what `post_process.shader` does. The state holds
 //! the name and the numbers, and only the picture asks here. All that there are get compiled while a game loads.
 use crate::library::Library;
 use crate::look::{Mapping, Material, Vary, Weathering};
@@ -209,7 +209,10 @@ impl Functions {
         }
         if let Some(known) = self.get(name) {
             let (is, fix) = match known.is_screen() {
-                true => ("the whole picture", format!("name it in `screen = {{ shader = \"{name}\" }}` of one entity")),
+                true => (
+                    "the whole picture",
+                    format!("name it in `post_process = {{ shader = \"{name}\" }}` of one entity"),
+                ),
                 false => ("a material", format!("name it in `material.shader`, or write a file with {}", entry(true))),
             };
             return (known.is_screen() != screen)
@@ -303,7 +306,7 @@ pub(crate) fn fault(look: &Material, sways: bool, library: &Library) -> Option<F
     unknown(all.get(name)?, &look.numbers)
 }
 /// Why a picture does not have the function that it names.
-pub(crate) fn screen_fault(own: &crate::Screen, library: &Library) -> Option<Fault> {
+pub(crate) fn screen_fault(own: &crate::PostProcess, library: &Library) -> Option<Fault> {
     let Some(name) = &own.shader else {
         let fix = "name the function with `shader`, or leave out `numbers`";
         return (!own.numbers.is_empty()).then(|| Fault::new("`numbers` without a `shader`").fix(fix));

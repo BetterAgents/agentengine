@@ -13,8 +13,9 @@ pub(super) const TABLES: u32 = 4096;
 /// wherever it is called, and reads all of that before the first picture.
 pub(super) const PARTS: u32 = 16 << 10;
 
-/// What `near` costs more than its stand-in calculates: the picture once, and the depth five times.
-const NEAR: u32 = 24;
+/// What `near` costs more than its stand-in calculates, measured beside the noise: the picture alone, or with it five
+/// depths and the face through them. The compiler leaves the depth out if nobody asks for it.
+const NEAR: [u32; 2] = [32, 128];
 
 /// Numbers in a value of this type, and whether there is an array in it.
 fn numbers(module: &Module, ty: &Ty) -> (u32, bool) {
@@ -265,12 +266,18 @@ fn call(function: Handle<Function>, whole: &[u32]) -> u32 {
 
 /// The steps of each function with all that it calls, as often as it calls it. The compiler puts a function behind those
 /// that it calls, so each one is looked at once, however deep they are.
-pub(super) fn operations(module: &Module, info: &naga::valid::ModuleInfo, role: Role) -> Vec<u32> {
+pub(super) fn operations(
+    module: &Module,
+    info: &naga::valid::ModuleInfo,
+    role: Role,
+    entry: Handle<Function>,
+) -> Vec<u32> {
+    let near = NEAR[usize::from(role == Role::Screen && reads_depth(module, info, entry))];
     let mut whole: Vec<u32> = Vec::with_capacity(module.functions.len());
     for (handle, function) in module.functions.iter() {
         let steps = Steps { module, info: &info[handle], function };
         let is_near = role == Role::Screen && function.name.as_deref() == Some("near");
-        let read = if is_near { NEAR } else { 0 };
+        let read = if is_near { near } else { 0 };
         whole.push(steps.own().saturating_add(steps.called(&function.body, &whole)).saturating_add(read));
     }
     whole
@@ -401,7 +408,7 @@ pub(super) fn limits(read: &Read) -> Result<()> {
 }
 
 /// Whether the function or what it calls looks at a part of `Pixel` that comes from the depth of the scene.
-pub(super) fn reads_depth(read: &Read) -> bool {
+pub(super) fn reads_depth(module: &Module, info: &naga::valid::ModuleInfo, entry: Handle<Function>) -> bool {
     fn calls(block: &Block, open: &mut Vec<Handle<Function>>) {
         for statement in block {
             match statement {
@@ -413,14 +420,13 @@ pub(super) fn reads_depth(read: &Read) -> bool {
             }
         }
     }
-    let module = read.module;
-    let (mut open, mut seen) = (vec![read.entry], vec![false; module.functions.len()]);
+    let (mut open, mut seen) = (vec![entry], vec![false; module.functions.len()]);
     while let Some(handle) = open.pop() {
         if std::mem::replace(&mut seen[handle.index()], true) {
             continue;
         }
         let function = &module.functions[handle];
-        let steps = Steps { module, info: &read.info[handle], function };
+        let steps = Steps { module, info: &info[handle], function };
         let looks = function.expressions.iter().any(|(_, expression)| {
             let E::AccessIndex { base, index } = *expression else { return false };
             let whole = match steps.ty(base) {

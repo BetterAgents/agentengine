@@ -18,7 +18,7 @@ use wgpu::naga::{self, Handle, Span};
 /// are none.
 pub const OPERATIONS: u32 = 512;
 /// The same for a screen function. A scene has many surfaces above each other, and a picture one of these.
-pub const SCREEN_OPERATIONS: u32 = 2048;
+pub const SCREEN_OPERATIONS: u32 = 4096;
 /// In a game with all its mods. Each one is compiled for every way that a picture is drawn.
 pub const FUNCTIONS: usize = 16;
 /// Of a surface function: one row of a material.
@@ -190,13 +190,13 @@ impl Function {
             let there = there.map(|there| format!(", at `{there}`")).unwrap_or_default();
             Fault::new(format!("{inner}{there}")).at(file, line(text, at)).fix("correct the WGSL there")
         })?;
-        let each = count::operations(&module, &info, role);
+        let each = count::operations(&module, &info, role, entry);
         let operations = each.get(entry.index()).copied().unwrap_or(u32::MAX);
         let read =
             Read { file, text, module: &module, info: &info, entry, role, operations, each: &each, numbers: &numbers };
         count::limits(&read)?;
         check(&read)?;
-        let reads_depth = role == Role::Screen && count::reads_depth(&read);
+        let reads_depth = role == Role::Screen && count::reads_depth(&module, &info, entry);
         let function =
             Self { name: name.into(), file: file.into(), text: text.into(), numbers, operations, role, reads_depth };
         function.whole(Path::new(NOWHERE))?;

@@ -522,7 +522,7 @@ impl Composer {
             if own { look } else { on(look, session.settings.background) }
         });
         let sky = scene.and_then(|world| world.first::<Sky>()).map_or_else(Sky::default, |(_, sky)| sky.clone());
-        let screen = world.and_then(|world| world.first::<crate::Screen>()).map(|(_, screen)| screen.clone());
+        let screen = world.and_then(|world| world.first::<crate::PostProcess>()).map(|(_, screen)| screen.clone());
         let tick = session.tick.seconds() - (1. - shot.weight) * agentengine_core::Tick::DT;
         self.fonts_for(session)?;
         let Some(fonts) = &mut self.fonts else { return Err(Fault::new("no fonts")) };
@@ -548,7 +548,7 @@ impl Composer {
             eye: eye.or_else(|| scene.and_then(|world| camera(world, &session.places, shot.weight))),
             pointer: session.controls.pointer(),
             sky,
-            screen,
+            post_process: screen,
             background: session.settings.background,
             preferences: wanted,
             kept: &session.state.kept,
@@ -575,7 +575,7 @@ impl Composer {
             mut canvas,
             eye,
             mut sky,
-            screen,
+            post_process: screen,
             background,
             mut marks,
             images,

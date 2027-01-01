@@ -60,7 +60,16 @@ impl Upscaling {
             };
             return Ok(requested.temporal(size));
         }
-        if !window || input == size || picture.rests() {
+        if !window || input == size {
+            return Ok(None);
+        }
+        if picture.rests() {
+            self.warning = picture.upscale.temporal(size).map(|_| {
+                Fault::new(
+                    "warning: `upscale` rests, because the function for the picture looks at the depth of the scene",
+                )
+                .fix("nothing, the picture is enlarged without it. Or use only `color` and `near(..).color` there")
+            });
             return Ok(None);
         }
         let Some(mut request) = picture.upscale.temporal(size) else { return Ok(None) };

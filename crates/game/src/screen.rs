@@ -7,10 +7,11 @@ use agentengine_world::World;
 use std::collections::BTreeMap;
 
 /// A function of the game over the whole picture, below the interface: ink around every thing, flat bands of light,
-/// dots as in print. Put it on one entity. The first one counts. See `recipes own-screen`, and `kits` for finished ones.
+/// dots as in print. Put it on one entity: `post_process = { shader = "ink" }`. The first one counts. See
+/// `recipes own-screen`.
 #[derive(Clone, Debug, Default, PartialEq, Reflect, Component)]
 #[reflect(default)]
-pub struct Screen {
+pub struct PostProcess {
     /// `ink` is `fn screen(at: Pixel) -> vec3f` in `shaders/ink.wgsl`. Nothing for a picture without one.
     pub shader: Option<String>,
     /// Its numbers by name, for example `{ width = 2 }`. The others are as in the first line of the file.
@@ -19,9 +20,9 @@ pub struct Screen {
 
 /// What is wrong with it in this world. Another one behind the first does nothing.
 pub(crate) fn problems(world: &World, library: &Library) -> Vec<Fault> {
-    let mut all = world.all::<Screen>();
+    let mut all = world.all::<PostProcess>();
     let Some((first, own)) = all.next() else { return Vec::new() };
-    let name = |entity| format!("`{}`/screen", world.label(entity));
+    let name = |entity| format!("`{}`/post_process", world.label(entity));
     let fault = functions::screen_fault(own, library).map(|fault| match fault.file.is_empty() {
         true => Fault { cause: format!("{}: {}", name(first), fault.cause), ..fault },
         false => fault,
@@ -42,7 +43,7 @@ pub(crate) struct Called {
 }
 impl Called {
     /// Nothing if there is no such function. [`problems`] tells why.
-    pub fn of(own: &Screen, library: &Library) -> Option<Self> {
+    pub fn of(own: &PostProcess, library: &Library) -> Option<Self> {
         let all = library.functions();
         let function = all.get(own.shader.as_ref()?).filter(|function| function.is_screen())?;
         let mut numbers = [0.; render::SCREEN_NUMBERS];

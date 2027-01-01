@@ -1,6 +1,6 @@
-//! `screen.shader`, a function of the game over the whole picture.
+//! `post_process.shader`, a function of the game over the whole picture.
 use super::*;
-use crate::{Screen, Smoothing};
+use crate::{PostProcess, Smoothing};
 
 const SCENE: &str = "\
 [entities.sky]
@@ -39,15 +39,15 @@ fn small() -> Shot {
 fn at(picture: &Pixels, x: u32, y: u32) -> [u8; 3] {
     picture.rgba[((y * picture.width + x) * 4) as usize..][..3].try_into().unwrap()
 }
-fn set(host: &mut Host<Parts>, change: impl FnOnce(&mut Screen)) {
+fn set(host: &mut Host<Parts>, change: impl FnOnce(&mut PostProcess)) {
     let world = &mut host.session.state.game.world;
     let one = world.find("look").unwrap();
-    change(world.get_mut::<Screen>(one).unwrap());
+    change(world.get_mut::<PostProcess>(one).unwrap());
 }
 
 #[test]
 fn the_picture_of_a_scene_is_drawn_with_it_and_its_numbers() {
-    let more = "[entities.look]\nscreen = { shader = 'red' }\n";
+    let more = "[entities.look]\npost_process = { shader = 'red' }\n";
     let (folder, mut host) = with(&[("red", RED), ("ink", INK)], more);
     assert_eq!(host.reload(), []);
     assert_eq!(at(&view(&mut host, small()), 2, 2), [255, 0, 0]);
@@ -57,7 +57,7 @@ fn the_picture_of_a_scene_is_drawn_with_it_and_its_numbers() {
     set(&mut host, |own| own.shader = None);
     assert!(view(&mut host, small()) == plain);
     // Every function is ready from the first picture on.
-    set(&mut host, |own| *own = Screen { shader: Some("red".into()), ..Screen::default() });
+    set(&mut host, |own| *own = PostProcess { shader: Some("red".into()), ..PostProcess::default() });
     view(&mut host, small());
     assert_eq!(host.painter().unwrap().gpu.pipelines_made(), ready);
     // An edit shows, and a mistake keeps the last good one.
@@ -72,7 +72,7 @@ fn the_picture_of_a_scene_is_drawn_with_it_and_its_numbers() {
 
 #[test]
 fn lines_are_as_strong_in_every_size_and_part_of_a_picture() {
-    let (_folder, mut host) = with(&[("ink", INK)], "[entities.look]\nscreen.shader = 'ink'\n");
+    let (_folder, mut host) = with(&[("ink", INK)], "[entities.look]\npost_process.shader = 'ink'\n");
     // The box is half as wide as the picture is high. A line of 40 points lies half on each side of its edge.
     let mut ink = |size: u32| {
         let picture = view(&mut host, Shot::new([size, size]));
@@ -93,7 +93,7 @@ fn lines_are_as_strong_in_every_size_and_part_of_a_picture() {
 
 #[test]
 fn it_is_not_in_the_way_of_a_view_from_above_and_survives_a_smaller_scene() {
-    let more = "[entities.look]\nscreen.shader = 'red'\n";
+    let more = "[entities.look]\npost_process.shader = 'red'\n";
     let (_folder, mut host) = with(&[("red", RED)], more);
     let above = view(&mut host, Shot { sight: Sight::All, ..small() });
     assert!(above.rgba.chunks(4).any(|pixel| pixel[..3] != [255, 0, 0]));
@@ -112,6 +112,24 @@ fn it_is_not_in_the_way_of_a_view_from_above_and_survives_a_smaller_scene() {
 }
 
 #[test]
+fn a_smaller_scene_has_its_lines_at_the_same_places() {
+    let more = "[entities.look]\npost_process.shader = 'ink'\n";
+    let (_folder, mut host) = with(&[("ink", INK)], more);
+    let world = &mut host.session.state.game.world;
+    let sky = world.find("sky").unwrap();
+    world.get_mut::<crate::Sky>(sky).unwrap().render_height = 64;
+    let shot = Shot::new([128, 128]);
+    let [plain, settled] = [None, Some(4)].map(|settled| view(&mut host, Shot { settled, ..shot.clone() }));
+    let is_line = |picture: &Pixels, x, y| at(picture, x, y).iter().all(|part| *part < 40);
+    // The box goes from 32 to 96 pixels both ways, and a line is almost 5 wide.
+    for (x, y, line) in
+        [(32, 64, true), (96, 64, true), (64, 32, true), (64, 96, true), (64, 64, false), (20, 20, false)]
+    {
+        assert_eq!([&plain, &settled].map(|picture| is_line(picture, x, y)), [line; 2], "{x} {y}");
+    }
+}
+
+#[test]
 fn what_is_wrong_is_told_in_words() {
     let surface = "fn surface(at: Point) -> Look { return plain(at); }";
     let (folder, mut host) = with(&[("ink", INK), ("lava", surface), ("red", RED)], "");
@@ -124,16 +142,17 @@ fn what_is_wrong_is_told_in_words() {
         let Fault { cause, fix, .. } = faults.remove(0);
         (cause, fix)
     };
-    let (cause, fix) = fault("[entities.look]\nscreen.shader = 'inc'\n");
-    assert_eq!((&*cause, &*fix), ("`look`/screen: there is no shader `inc`", "did you mean `ink`?"));
-    let (cause, fix) = fault("[entities.look]\nscreen.shader = 'glitter'\n");
+    let (cause, fix) = fault("[entities.look]\npost_process.shader = 'inc'\n");
+    assert_eq!((&*cause, &*fix), ("`look`/post_process: there is no shader `inc`", "did you mean `ink`?"));
+    let (cause, fix) = fault("[entities.look]\npost_process.shader = 'glitter'\n");
     assert!(cause.contains("no shader `glitter`") && fix == "use one of: ink, red", "{fix}");
-    let (cause, fix) = fault("[entities.look]\nscreen.shader = 'lava'\n");
+    let (cause, fix) = fault("[entities.look]\npost_process.shader = 'lava'\n");
     assert!(cause.contains("`lava` is a shader for a material") && fix.contains("material.shader"), "{cause} {fix}");
-    let (cause, _) = fault("[entities.look]\nscreen = { shader = 'ink', numbers = { width = 2 } }\n");
+    let (cause, _) = fault("[entities.look]\npost_process = { shader = 'ink', numbers = { width = 2 } }\n");
     assert!(cause.contains("has no number `width`"), "{cause}");
-    let (cause, _) = fault("[entities.look]\nscreen.shader = 'ink'\n[entities.other]\nscreen.shader = 'ink'\n");
-    assert!(cause.contains("`other`/screen changes nothing"), "{cause}");
+    let (cause, _) =
+        fault("[entities.look]\npost_process.shader = 'ink'\n[entities.other]\npost_process.shader = 'ink'\n");
+    assert!(cause.contains("`other`/post_process changes nothing"), "{cause}");
     let world = &mut host.session.state.game.world;
     let one = world.find("box").unwrap();
     world.get_mut::<Material>(one).unwrap().shader = Some("ink".into());
@@ -152,7 +171,7 @@ impl Game for Flat {
     fn new(_: &mut Start) -> Result<Self> {
         let mut world = World::new();
         let one = world.spawn("look");
-        world.insert(one, Screen { shader: Some("turn".into()), ..Screen::default() });
+        world.insert(one, PostProcess { shader: Some("turn".into()), ..PostProcess::default() });
         Ok(Self { world })
     }
     fn step(&mut self, _: &mut Step<()>) {}

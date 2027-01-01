@@ -402,7 +402,7 @@ fn a_function_for_the_whole_picture_is_told_by_its_name() -> Result<()> {
     let ink = read(INK)?;
     assert!(ink.is_screen() && ink.reads_depth() && ink.numbers() == [("width".to_owned(), 2.)]);
     // An outline looks at eight neighbours.
-    assert!((200..600).contains(&ink.operations()), "{}", ink.operations());
+    assert!((1000..1500).contains(&ink.operations()), "{}", ink.operations());
     assert!(!read(PLAIN)?.is_screen());
     let colors = "fn screen(at: Pixel) -> vec3f { return near(at, vec2f(2.0, 0.0)).color.brg * hills2(at.spot, 64); }";
     assert!(!read(colors)?.reads_depth());
@@ -441,6 +441,6 @@ fn what_is_wrong_with_a_screen_function_is_told_in_its_words() {
         "`near` too",
         "another name",
     );
-    let most = "sin(near(near(at, vec2f(1.0)), vec2f(1.0)).color) * ".repeat(40);
-    refused(&screen(&format!("return {most} 1.0;")), 2, "a screen function has at most 2048", "near");
+    let most = "sin(near(near(at, vec2f(1.0)), vec2f(1.0)).color) * ".repeat(80);
+    refused(&screen(&format!("return {most} 1.0;")), 2, "a screen function has at most 4096", "near");
 }

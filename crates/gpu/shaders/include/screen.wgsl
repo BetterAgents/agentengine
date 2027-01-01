@@ -41,11 +41,14 @@ fn ae_place(pixel: vec2f, depth: f32, pixels: vec2f) -> vec3f {
     let there = (pixel / pixels * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0)) * (c[2].w * z + c[3].w);
     return vec3f((there - c[2].xy * z - c[3].xy) / vec2f(c[0].x, c[1].y), z);
 }
-// A step along the face that is seen in the middle: to the side on which the depth changes less.
+// A step along the face that is seen in the middle: to the side on which the depth changes less. Beyond the border of the
+// picture there is none, and the clamped one would turn the face.
 fn ae_along(own: vec3f, deep: f32, middle: vec2f, step: vec2f, pixels: vec2f) -> vec3f {
     let before = ae_deep(vec2i(middle - step));
     let after = ae_deep(vec2i(middle + step));
-    if abs(before - deep) < abs(after - deep) {
+    let is_first = any(middle < step);
+    let is_last = any(middle + step > pixels);
+    if is_last || (!is_first && abs(before - deep) < abs(after - deep)) {
         return own - ae_place(middle - step, before, pixels);
     }
     return ae_place(middle + step, after, pixels) - own;
@@ -53,14 +56,15 @@ fn ae_along(own: vec3f, deep: f32, middle: vec2f, step: vec2f, pixels: vec2f) ->
 
 fn ae_read(spot: vec2f) -> Pixel {
     let part = (spot - ae_view.corner) / ae_view.extent;
-    let pixels = vec2f(textureDimensions(ae_picture));
+    // The depth has fewer pixels than the picture where that was made larger on the way here.
+    let pixels = vec2f(textureDimensions(ae_depth));
     let middle = clamp(floor(part * pixels), vec2f(0.0), pixels - 1.0) + 0.5;
     let deep = ae_deep(vec2i(middle));
     var at: Pixel;
     at.spot = spot;
     at.size = ae_view.size;
     at.color = textureSampleLevel(ae_picture, ae_linear, part, 0.0).rgb;
-    at.pixel = ae_view.extent.y / pixels.y;
+    at.pixel = ae_view.extent.y / f32(textureDimensions(ae_picture).y);
     at.time = ae_view.time;
     at.my = ae_numbers(ae_view.numbers[0], ae_view.numbers[1], ae_view.numbers[2], ae_view.numbers[3]);
 
