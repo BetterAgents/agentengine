@@ -52,6 +52,7 @@ assert!(notes.is_empty());
 | `#[reflect(added)]` | field | Came later: neither hashed nor saved while it has its default, so older recordings and saves still fit |
 | `#[reflect(skip)]` | field | Not there at all. It starts as `Default` |
 | `#[reflect(live)]` | field | Changes by itself, such as a velocity: `Shapes::shorten` keeps it also at its default |
+| `#[reflect(wish)]` | field of a struct | What somebody wants in this tick, such as a jump. It is `live`, and `step.waits()` of a game gives it its default, so what was pressed as a menu opened is not done when it closes. Not within a list, an `Option` or an enum |
 | `#[reflect(memory)]` | field | A note of the code for itself, which `Shapes::shorten` leaves out and names |
 | `#[component(name = "...")]` | component | Instead of the type in `snake_case` |
 

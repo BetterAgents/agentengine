@@ -148,6 +148,8 @@ struct Options {
     transient: bool,
     /// It changes by itself, so its default says something too.
     live: bool,
+    /// Somebody wants it in this tick alone. It is `live` too.
+    wish: bool,
     /// Only the code itself needs it.
     memory: bool,
     /// It came later. While it has its default it is neither hashed nor saved.
@@ -179,6 +181,7 @@ fn options(attributes: &[Attribute], allowed: &[&str]) -> Result<Options> {
                 "skip" => found.skip = true,
                 "transient" => found.transient = true,
                 "live" => found.live = true,
+                "wish" => (found.wish, found.live) = (true, true),
                 "memory" => found.memory = true,
                 "added" => found.added = true,
                 "default" => {
@@ -213,7 +216,7 @@ struct Field {
 fn fields(fields: &Fields) -> Result<Vec<Field>> {
     let mut list = Vec::new();
     for (i, field) in fields.iter().enumerate() {
-        let known = ["skip", "transient", "live", "memory", "added", "default", "min", "max", "was", "also"];
+        let known = ["skip", "transient", "live", "wish", "memory", "added", "default", "min", "max", "was", "also"];
         let options = options(&field.attrs, &known)?;
         let key =
             field.ident.as_ref().map_or_else(|| i.to_string(), |n| n.to_string().trim_start_matches("r#").to_owned());
@@ -479,6 +482,36 @@ impl Shape {
         }
     }
 
+    /// Empty the fields that are a `wish`, also those of the structs within. Nothing if no field can have any.
+    fn wishes(&self, root: &TokenStream) -> Option<TokenStream> {
+        let own: Vec<&Field> = self.fields.iter().filter(|f| f.options.wish).collect();
+        let others: Vec<&Field> = self.seen().filter(|f| !f.options.wish && !is_plain(&f.kind)).collect();
+        if own.is_empty() && others.is_empty() {
+            return None;
+        }
+        let drops = own.iter().map(|f| {
+            let (member, kind, missing) = (&f.member, &f.kind, self.missing(root, f));
+            quote!({
+                let missing: Option<#kind> = #missing;
+                self.#member = missing.unwrap_or_else(<#kind as ::core::default::Default>::default);
+            })
+        });
+        let whole = (self.whole_default && !own.is_empty())
+            .then(|| quote!(let whole = <Self as ::core::default::Default>::default();));
+        let (has, members) = (!own.is_empty(), others.iter().map(|f| &f.member));
+        let kinds = others.iter().map(|f| &f.kind);
+        Some(quote! {
+            fn has_wishes() -> bool { #has #(|| <#kinds as #root::Reflect>::has_wishes())* }
+            #[allow(unused_variables)]
+            fn drop_wishes(&mut self) {
+                let strict = false;
+                #whole
+                #(#drops)*
+                #(#root::Reflect::drop_wishes(&mut self.#members);)*
+            }
+        })
+    }
+
     /// The keys of the fields that are `live`, and of those that are `memory`.
     fn roles(&self) -> [Vec<String>; 2] {
         let keys =
@@ -518,6 +551,22 @@ fn say_roles([live, memory]: [Vec<String>; 2]) -> TokenStream {
         return TokenStream::new();
     }
     quote!(shapes.roles(::core::any::type_name::<Self>(), &[#(#live),*], &[#(#memory),*]);)
+}
+
+/// Whether this can only be a value without fields, so that nothing is written for it.
+fn is_plain(kind: &Type) -> bool {
+    const PLAIN: [&str; 15] = [
+        "bool", "u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f32", "f64", "String",
+        "Entity",
+    ];
+    const HOLDS: [&str; 6] = ["Vec", "Option", "BTreeMap", "BTreeSet", "Vec2", "Vec3"];
+    match kind {
+        Type::Path(path) => {
+            path.path.segments.last().is_some_and(|last| PLAIN.iter().chain(&HOLDS).any(|name| last.ident == name))
+        }
+        Type::Array(_) | Type::Tuple(_) => true,
+        _ => false,
+    }
 }
 
 fn bounded(generics: &Generics, root: &TokenStream) -> Generics {
@@ -608,7 +657,9 @@ fn of_struct(root: &TokenStream, title: &str, about: &str, shape: &Shape, own: &
     };
     let copy = shape.copy(root, &quote!(Self));
     let visit = shape.visit_mut(root);
+    let wishes = shape.wishes(root);
     let common = quote! {
+        #wishes
         fn visit_mut(&mut self, visit: &mut dyn FnMut(&mut dyn ::core::any::Any)) { #of_self #visit }
         #[allow(unused_variables)]
         fn set_at(&mut self, path: &[&str], value: &#root::Value, reader: &mut #root::Reader) { #set }
@@ -702,6 +753,9 @@ fn of_enum(root: &TokenStream, title: &str, about: &str, data: &syn::DataEnum, w
         let shape = Shape::new(&variant.fields, false)?;
         if shape.fields.iter().any(|f| f.options.added) {
             return Err(Error::new_spanned(variant, "only a field of a struct can be `added`"));
+        }
+        if shape.fields.iter().any(|f| f.options.wish) {
+            return Err(Error::new_spanned(variant, "only a field of a struct can be a `wish`"));
         }
         if shape.also().next().is_some() {
             return Err(Error::new_spanned(variant, "only a field of a struct can have an `also`"));

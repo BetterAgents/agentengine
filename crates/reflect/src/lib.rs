@@ -126,6 +126,17 @@ pub trait Reflect: Send + Sync {
         &[]
     }
 
+    /// Whether a field of this type has `#[reflect(wish)]`, or one of a struct within it. Lists, maps, options and enums
+    /// are not looked into.
+    fn has_wishes() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+    /// Give these fields their default: nobody wants anything now. The derive writes both.
+    fn drop_wishes(&mut self) {}
+
     /// Visit the part with this key. `false` if there is none.
     fn with_part(&self, key: &str, visit: &mut dyn FnMut(&dyn Reflect)) -> bool {
         let mut found = false;

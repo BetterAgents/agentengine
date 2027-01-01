@@ -17,7 +17,7 @@ pub struct Platformer {
     /// The one that the player moves.
     pub player: bool,
     /// What it wants in this tick. The step takes it, so write it in each tick for as long as it goes on.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wish: Wish,
 
     /// The fastest run, in units per second.
@@ -217,7 +217,9 @@ pub struct Notes {
     pub jump: bool,
     pub dash: bool,
     /// For how long the presses count, a jump after an edge, and one off a wall that is on this side.
+    #[reflect(wish)]
     pub jump_buffer: u32,
+    #[reflect(wish)]
     pub dash_buffer: u32,
     pub coyote: u32,
     pub wall: u32,

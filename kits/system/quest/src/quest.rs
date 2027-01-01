@@ -195,8 +195,11 @@ pub struct Quests {
     pub color: Color,
     /// The movement of the player when something is done. Empty for a figure without one.
     pub cheers: String,
-    /// What the player wants, until the next step.
+    /// What the game wants, until the next step.
     pub wishes: Vec<Wish>,
+    /// What the player wants, in this tick.
+    #[reflect(added, wish)]
+    pub pressed: Vec<Wish>,
     /// The game has a bag of its own, because the talks know another one than this.
     theirs: bool,
     told: BTreeMap<String, u32>,
@@ -225,6 +228,7 @@ impl Default for Quests {
             color: Color::hex(0xffc84aff),
             cheers: CHEER.into(),
             wishes: Vec::new(),
+            pressed: Vec::new(),
             theirs: false,
             told: BTreeMap::new(),
             asked: Vec::new(),
@@ -409,7 +413,7 @@ impl Quests {
     }
     /// Take what the player wants. It happens in [`step`](Self::step).
     pub fn wish(&mut self, wish: &Wish) {
-        self.wishes.push(wish.clone());
+        self.pressed.push(wish.clone());
     }
 
     /// Once in each step, behind [`Dialogue::step`] and with what it has told.
@@ -432,7 +436,7 @@ impl Quests {
                 self.bag = all.map(|(item, count)| (item.clone(), story::number(count).max(0.) as u32)).collect();
             }
         }
-        for wish in std::mem::take(&mut self.wishes) {
+        for wish in std::mem::take(&mut self.wishes).into_iter().chain(std::mem::take(&mut self.pressed)) {
             match wish {
                 Wish::Journal(open) => {
                     self.open = open;

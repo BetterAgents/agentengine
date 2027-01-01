@@ -206,7 +206,9 @@ pub struct Notes {
     pub dodge: bool,
     pub sprint: bool,
     /// For how long a press counts, and a jump after an edge.
+    #[reflect(wish)]
     pub jump_buffer: u32,
+    #[reflect(wish)]
     pub dodge_buffer: u32,
     pub coyote: u32,
     pub air_jumps: u32,

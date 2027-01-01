@@ -187,3 +187,29 @@ fn the_same_keys_give_the_same_game() -> Result<()> {
     assert_eq!(run()?, run()?);
     Ok(())
 }
+
+#[test]
+fn a_jump_pressed_as_the_pause_opens_is_not_made_when_it_closes() -> Result<()> {
+    let high = |jumps: bool, pauses: bool| -> Result<f32> {
+        let mut play = Play::<State>::scene(1, "one")?;
+        play.step(60);
+        let hero = |play: &Play<State>| things::hero(&play.game().world).unwrap().1.y;
+        let stood = hero(&play);
+        if jumps {
+            play.send(Command::Move(Wish { jump: true, ..Wish::default() }));
+        }
+        if pauses {
+            play.send(Command::Menu(menus::Command::Open(Page::Pause))).step(30);
+            assert!(play.game().menus.is_paused());
+            play.send(Command::Menu(menus::Command::Open(Page::Game)));
+        }
+        let mut most = 0_f32;
+        for _ in 0..20 {
+            most = most.max(hero(play.step(1)) - stood);
+        }
+        Ok(most)
+    };
+    assert!(high(true, false)? > 0.2, "without a pause he jumps");
+    assert!(high(true, true)? < 0.01);
+    Ok(())
+}

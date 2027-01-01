@@ -93,7 +93,7 @@ impl Game for Demo {
             }
         }
         if self.paused {
-            return;
+            return step.waits();
         }
         if let Some(mut bot) = self.bot.take() {
             bot.play(self);

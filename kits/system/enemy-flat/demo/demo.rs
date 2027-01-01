@@ -227,7 +227,7 @@ impl Game for Demo {
             }
         }
         if self.paused {
-            return;
+            return step.waits();
         }
         if self.over.is_some_and(|ticks| ticks > 200) {
             return self.again(step);

@@ -74,6 +74,8 @@ impl Game for Demo {
             step.physics(&mut self.world, &mut self.physics);
             third_person::show(&mut self.world, step, &told);
             self.saves.step(step.seconds);
+        } else {
+            step.waits();
         }
     }
 

@@ -852,6 +852,71 @@ impl Game for Waits {
     }
 }
 
+/// It counts its jumps, and waits while a menu is open.
+#[derive(Clone, Reflect)]
+struct Jumps {
+    world: World,
+    menu: bool,
+}
+#[derive(Clone, Debug, Default, Reflect, Component)]
+#[reflect(default)]
+struct Jumper {
+    #[reflect(wish)]
+    jump: bool,
+    jumps: u32,
+}
+#[derive(Clone, Reflect)]
+enum Hop {
+    Jump,
+    Menu(bool),
+}
+impl Game for Jumps {
+    const NAME: &str = "jumps";
+    type Command = Hop;
+    fn types(types: &mut Types) {
+        types.add::<Jumper>();
+    }
+    fn new(start: &mut Start) -> Result<Self> {
+        let mut world = start.world();
+        let hero = world.spawn("hero");
+        world.insert(hero, Jumper::default());
+        Ok(Self { world, menu: false })
+    }
+    fn step(&mut self, step: &mut Step<Hop>) {
+        for command in step.commands {
+            match command {
+                Hop::Jump => self.world.each::<&mut Jumper>(|_, own| own.jump = true),
+                Hop::Menu(open) => self.menu = *open,
+            }
+        }
+        if self.menu {
+            return step.waits();
+        }
+        // A short pause of the world for a blow keeps what is pressed in it.
+        if !step.is_frozen(&self.world) {
+            self.world.each::<&mut Jumper>(|_, own| own.jumps += u32::from(std::mem::take(&mut own.jump)));
+        }
+    }
+    fn world(&self) -> Option<&World> {
+        Some(&self.world)
+    }
+    fn world_mut(&mut self) -> Option<&mut World> {
+        Some(&mut self.world)
+    }
+}
+
+#[test]
+fn what_is_pressed_as_a_menu_opens_is_not_done_when_it_closes() -> Result<()> {
+    let mut play = Play::<Jumps>::new(1)?;
+    let jumps = |play: &Play<Jumps>| play.game().world.first::<Jumper>().unwrap().1.jumps;
+    play.send(Hop::Jump).send(Hop::Menu(true)).step(3).send(Hop::Jump).step(3).send(Hop::Menu(false)).step(3);
+    assert_eq!(jumps(&play), 0);
+    crate::freeze::begin(&mut play.game_mut().world, 3);
+    play.send(Hop::Jump).step(6);
+    assert_eq!(jumps(&play), 1);
+    Ok(())
+}
+
 #[test]
 fn a_forgotten_line_is_told() {
     fn hints<G: Game>() -> Vec<String> {

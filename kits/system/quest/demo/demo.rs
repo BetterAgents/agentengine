@@ -122,7 +122,7 @@ impl Game for Demo {
         step.heat(self.quests.all.get("noon").map_or(0., |noon| noon.done.len() as f32 * 0.11));
         // Behind the first page and the last one the village lives.
         if self.page == Page::Pause {
-            return;
+            return step.waits();
         }
         let told = third_person::step(&mut self.world, step);
         step.physics(&mut self.world, &mut self.physics);

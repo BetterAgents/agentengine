@@ -2,11 +2,11 @@
 //! what shows all of it.
 use super::moves;
 use agentengine_game::canvas::{Canvas, Image};
-use agentengine_game::physics::{Body, BodyKind, Filter, Physics, Shape};
+use agentengine_game::physics::{Body, BodyKind, Character, Filter, Physics, Shape};
 use agentengine_game::prelude::*;
 use agentengine_game::reflect::closest;
 use agentengine_game::{Block, Blocks, Eye, Material, Toward};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What the player wants in this tick, as a command.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Reflect)]
@@ -79,7 +79,7 @@ const BAR: u32 = 9;
 #[reflect(default)]
 pub struct Digger {
     /// What it wants in this tick. It is empty again afterwards.
-    #[reflect(live)]
+    #[reflect(wish)]
     pub wish: Wish,
     /// The keys move this one, and `draw` and `bar` show it.
     pub player: bool,
@@ -301,12 +301,16 @@ impl Digger {
         self.choose_what_is_there();
         count
     }
+    /// The kinds that it can build with. A game can leave one in the bag of which there is none.
+    fn there(&self) -> impl Iterator<Item = &String> {
+        self.bag.iter().filter(|(_, count)| self.free || **count > 0).map(|(name, _)| name)
+    }
     /// The game can have changed the bag, or a scene says no kind.
     fn choose_what_is_there(&mut self) {
         let is_there = self.bag.get(&self.chosen).is_some_and(|count| *count > 0);
         if !is_there && !(self.free && !self.chosen.is_empty()) {
-            let first = self.bag.iter().find(|(_, count)| self.free || **count > 0);
-            self.chosen = first.map(|(name, _)| name.clone()).unwrap_or_default();
+            let first = self.there().next().cloned();
+            self.chosen = first.unwrap_or_default();
         }
     }
     /// The first place of the bag that the bar shows now.
@@ -319,8 +323,8 @@ impl Digger {
         let Some(own) = self.bag.get_mut(kind).filter(|own| **own >= count) else { return false };
         *own -= count;
         if *own == 0 {
-            let after = self.bag.range(kind.to_owned()..).nth(1).or_else(|| self.bag.iter().next());
-            let after = after.map(|(name, _)| name.clone()).filter(|name| name != kind);
+            let others = || self.there().filter(|name| *name != kind);
+            let after = others().find(|name| name.as_str() > kind).or_else(|| others().next()).cloned();
             self.bag.remove(kind);
             if self.chosen == kind {
                 self.chosen = after.unwrap_or_default();
@@ -329,18 +333,20 @@ impl Digger {
         true
     }
     fn choose(&mut self) {
-        let names: Vec<&String> = self.bag.keys().collect();
-        let at = names.iter().position(|name| **name == self.chosen);
+        let there: Vec<&String> = self.there().collect();
         let wanted = match self.wish {
-            Wish { take: take @ 1..=BAR, .. } => self.page() + take as usize - 1,
-            Wish { next: 0, .. } => return,
-            Wish { next, .. } if !names.is_empty() => {
-                (at.unwrap_or(0) as i64 + i64::from(next)).rem_euclid(names.len() as i64) as usize
+            // The bar shows every kind of the bag, so a number can be that of an empty place.
+            Wish { take: take @ 1..=BAR, .. } => {
+                self.bag.keys().nth(self.page() + take as usize - 1).filter(|name| there.contains(name))
             }
-            _ => return,
+            Wish { next, .. } if next != 0 && !there.is_empty() => {
+                let at = there.iter().position(|name| **name == self.chosen).unwrap_or(0);
+                Some(there[(at as i64 + i64::from(next)).rem_euclid(there.len() as i64) as usize])
+            }
+            _ => None,
         };
-        if let Some(name) = names.get(wanted) {
-            self.chosen = (*name).clone();
+        if let Some(name) = wanted.cloned() {
+            self.chosen = name;
         }
     }
 }
@@ -416,9 +422,22 @@ pub fn step<C>(world: &mut World, step: &mut Step<C>, physics: &Physics) -> Vec<
     told
 }
 
+/// Where somebody looks from: lower than usual below a ceiling under which it crouches.
+fn eyes(world: &World, physics: &Physics, who: Entity, own: &Digger) -> Vec3 {
+    const FEET: f32 = 0.1;
+    let feet = world.global(who).origin;
+    let rock = Filter { still: true, ..Filter::all().without(who) };
+    let above = physics.ray(feet + Vec3::UP * f64::from(FEET), Vec3::UP, own.eyes, &rock);
+    // No ceiling: what it wears on its head, and a lift that is already above its feet.
+    let is_own = |it| std::iter::successors(Some(it), |one| world.parent(*one)).any(|one| one == who);
+    let above = above.filter(|hit| hit.distance > 0. && !is_own(hit.entity));
+    let free = above.map_or(own.eyes, |hit| (FEET + hit.distance - 0.2).clamp(FEET, own.eyes.max(FEET)));
+    feet + Vec3::UP * f64::from(free)
+}
+
 /// The block that somebody looks at, where it is hit, and the way out of that side.
 fn aim(world: &World, physics: &Physics, who: Entity, own: &Digger) -> Option<(Block, Vec3, Vec3)> {
-    let eyes = world.global(who).origin + Vec3::UP * f64::from(own.eyes);
+    let eyes = eyes(world, physics, who, own);
     let to = |at: Vec3| (eyes, at - eyes);
     let (from, way) = match own.at {
         Toward::Camera => Eye::of(world).map(|eye| (eye.place.origin, eye.ahead()))?,
@@ -551,11 +570,18 @@ pub fn burst<C>(world: &mut World, step: &mut Step<C>, physics: &Physics, at: Ve
             by.put(&kind, count);
         }
     }
-    for thing in physics.overlap(&Shape::Ball { radius: own.radius * 1.5 }, &Transform::at(at), &Filter::all()) {
-        let way = world.global(thing).origin - at;
-        if let Some(other) = world.get_mut::<Charge>(thing) {
+    let near = physics.overlap(&Shape::Ball { radius: own.radius * 1.5 }, &Transform::at(at), &Filter::all());
+    for other in &near {
+        if let Some(other) = world.get_mut::<Charge>(*other) {
             other.seconds = other.seconds.min(0.12);
         }
+    }
+    // A body can have its colliders on its parts. It is pushed once all the same. Who sits on it is no part.
+    let moves = |one: &Entity| world.has::<Body>(*one) || world.has::<Character>(*one);
+    let body_of = |part| std::iter::successors(Some(part), |one| world.parent(*one)).find(moves);
+    let bodies: BTreeSet<Entity> = near.into_iter().filter_map(body_of).collect();
+    for thing in bodies {
+        let way = world.global(thing).origin - at;
         if let Some(body) = world.get_mut::<Body>(thing).filter(|body| body.kind == BodyKind::Dynamic) {
             let part = 1. - (way.length() / f64::from(own.radius * 1.5)).clamp(0., 1.) * 0.7;
             body.velocity += (way.normalized() + Vec3::UP * 0.5) * (f64::from(own.push) * part);
@@ -570,7 +596,7 @@ pub fn burst<C>(world: &mut World, step: &mut Step<C>, physics: &Physics, at: Ve
 /// Throws a prefab with a `charge`, such as `charge` of this piece, where `who` looks. Answers with what flies.
 pub fn throw<C>(world: &mut World, step: &mut Step<C>, physics: &Physics, who: Entity, prefab: &str) -> Option<Entity> {
     let own = world.get::<Digger>(who)?;
-    let eyes = world.global(who).origin + Vec3::UP * f64::from(own.eyes);
+    let eyes = eyes(world, physics, who, own);
     let way = match own.at {
         Toward::Camera => Eye::of(world)?.ahead(),
         Toward::Walk => (world.global(who).basis * Vec3::FORWARD).normalized(),

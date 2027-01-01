@@ -39,7 +39,7 @@ pub struct Player {
     #[reflect(default)]
     pub held: bool,
     /// Ticks for which a press still counts, if it came a little too early.
-    #[reflect(default)]
+    #[reflect(default, wish)]
     pub wants: u32,
     /// Ticks for which it can still jump, just after an edge.
     #[reflect(default)]
@@ -95,7 +95,7 @@ impl Game for State {
         // Meanwhile nothing moves.
         if self.menu {
             step.freeze(&mut self.world, 1);
-            return;
+            return step.waits();
         }
         // As the camera sees it.
         let way = View::of(&self.world).along(walk);

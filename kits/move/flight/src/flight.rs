@@ -16,7 +16,8 @@ pub struct Flight {
     pub kind: FlightKind,
     /// The one that the player flies.
     pub player: bool,
-    /// What whoever flies it wants in this tick.
+    /// What whoever flies it wants. It stays until the next one, but not over a pause.
+    #[reflect(wish)]
     pub wish: Wish,
 
     /// The most that it reaches without a boost, in metres per second. `null` is 48 for a ship and 14 for a drone.

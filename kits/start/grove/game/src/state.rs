@@ -216,7 +216,7 @@ impl Game for State {
             }
         }
         if self.menu {
-            return;
+            return step.waits();
         }
         first_person::step(&mut self.world, step);
         step.physics(&mut self.world, &mut self.physics);

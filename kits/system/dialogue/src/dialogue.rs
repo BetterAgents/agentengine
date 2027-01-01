@@ -34,8 +34,11 @@ pub struct Dialogue {
     pub reads: bool,
     /// Makes the pictures of a talk.
     pub camera: Option<Entity>,
-    /// What the player wants, until the next step.
+    /// What the game wants, until the next step.
     pub wishes: Vec<Wish>,
+    /// What the player wants, in this tick.
+    #[reflect(added, wish)]
+    pub pressed: Vec<Wish>,
 }
 impl Default for Dialogue {
     fn default() -> Self {
@@ -53,6 +56,7 @@ impl Default for Dialogue {
             reads: false,
             camera: None,
             wishes: Vec::new(),
+            pressed: Vec::new(),
         }
     }
 }
@@ -342,7 +346,7 @@ impl Dialogue {
     }
     /// Take what the player wants. It happens in [`step`](Self::step).
     pub fn wish(&mut self, wish: &Wish) {
-        self.wishes.push(wish.clone());
+        self.pressed.push(wish.clone());
     }
     /// Begin a talk in the next step, as `mira` or `mira/again`.
     pub fn begin(&mut self, talk: &str) {
@@ -382,7 +386,7 @@ impl Dialogue {
     pub fn step<C>(&mut self, world: &mut World, step: &mut Step<C>) -> Vec<Told> {
         step.system(world, "dialogue").after(&["physics", "physics2"]);
         let mut told = Vec::new();
-        for wish in std::mem::take(&mut self.wishes) {
+        for wish in std::mem::take(&mut self.wishes).into_iter().chain(std::mem::take(&mut self.pressed)) {
             self.do_wish(world, step, wish, &mut told);
         }
         if self.now.is_none()
