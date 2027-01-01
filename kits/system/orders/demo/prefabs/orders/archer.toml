@@ -1,0 +1,9 @@
+# One of ours with a bow. It stands behind the swords.
+spawned = true
+
+extends = "ranger"
+walker = { speed = 3.6, rank = 1 }
+health = { most = 35, team = "us" }
+unit = { reach = 11, sight = 13, harm = 7, every = 1.8, lands = 0.5, shows = "shoot", sound = "bow-shoot" }
+bar = {}
+on_ground = {}

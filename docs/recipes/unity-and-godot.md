@@ -44,6 +44,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Slippery or rubber | `PhysicMaterial` | `PhysicsMaterial` | `friction` and `restitution` of a collider | `conveyor-belt` |
 | Gravity | `Physics.gravity`, `gravityScale` | `gravity_scale` | `physics.gravity`, `gravity_scale` | `gravity` |
 | A way around walls | `NavMeshAgent`, `SetDestination` | `NavigationAgent3D`, `target_position` | `walker = { speed = 3 }`, `walker.go(place)`; nothing to bake | `click-to-move` |
+| Many walk in formation, and are chosen with a box | By hand or from the store | By hand | `Group::to(place).send(&mut world, &who)`, and the piece `system/orders` for the player | `command-an-army` |
 | An enemy that thinks | Animator as a state machine, behaviour tree | State machine by hand | An `enum` in a component and a `match` | `state-machine` |
 | An enemy that sees and fights | A behaviour tree by hand or from the store | A state machine by hand | `enemy = {}` of the piece `system/enemy`, `enemy_flat` for a flat game | `enemy` |
 | The camera follows | Cinemachine | `Camera2D`, `SpringArm3D` | `camera2.follow`, `rig = { kind = "behind" }` | `follow-with-the-camera` |
