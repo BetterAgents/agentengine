@@ -8,7 +8,7 @@ use crate::files::{Files, Made};
 use crate::frame_log::{FrameLog, Picture};
 use crate::game::{Game, Mouse, Settings};
 use crate::host::Host;
-use crate::picture::{Pixels, Shot};
+use crate::picture::{Pixels, Shot, steer::Steering};
 use crate::player::{self, Player};
 use crate::proof::Proof;
 use crate::recording::{again, missing_mods, play, recorded_reason, same_scenes, was_won};
@@ -714,6 +714,7 @@ pub(crate) struct Screen<G: Game> {
     photo: bool,
     end: Option<u64>,
     frame_log: Option<FrameLog>,
+    steering: Steering,
     proof: Option<Proof>,
     failed: bool,
 }
@@ -775,6 +776,7 @@ impl<G: Game> Screen<G> {
             photo: false,
             end: args.ticks,
             frame_log: args.frame_log.as_deref().map(FrameLog::new).transpose()?,
+            steering: Steering::default(),
             proof: args.proof.clone().map(Proof::new).transpose()?,
             failed: false,
         })
@@ -1132,6 +1134,7 @@ impl<G: Game> Screen<G> {
             shot.notice = notice.to_owned();
         }
         shot.size = size;
+        shot.steered = self.steering.part();
         let mut timing = None;
         let shown = if next.is_none() {
             self.host.session.motion_history.missed();
@@ -1150,6 +1153,7 @@ impl<G: Game> Screen<G> {
                 return Ok(());
             }
         };
+        self.steer(shown.is_some());
         let motion = if shown.is_some() { self.host.painter()?.recorded_motion() } else { None };
         if std::mem::take(&mut self.photo) {
             self.photograph(&shot);
@@ -1199,6 +1203,17 @@ impl<G: Game> Screen<G> {
             proof.compare(window, &Pixels { width: size[0], height: size[1], rgba }, &told)?;
         }
         Ok(())
+    }
+
+    /// How many rows the scene gets in the next picture, by the time of the card.
+    fn steer(&mut self, shown: bool) {
+        // A window that is compared with a picture of its own has to be the same in each.
+        let lowest = self.host.lowest.filter(|_| shown && self.proof.is_none());
+        let whole = self.host.spent.iter().find(|(name, _)| name == "whole");
+        // Without a scene, as on a page that hides it, all stays as it is.
+        if let (Some(lowest), Some((_, whole))) = (lowest, whole) {
+            self.steering.saw(*whole, lowest);
+        }
     }
 
     /// What the player sees, as a file.

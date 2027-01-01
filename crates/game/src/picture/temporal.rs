@@ -87,7 +87,7 @@ impl Upscaling {
     pub(super) fn later(&self, picture: &Composed, window: bool) -> Option<Temporal> {
         let request = picture.upscale.temporal(LATER.map(|n| 2 * n))?;
         // Also while it rests: the function can go in play.
-        (window && picture.render_height != 0 && self.retired != Some(request.method)).then_some(request)
+        (window && picture.prepare_enlargement && self.retired != Some(request.method)).then_some(request)
     }
 
     pub(super) fn target(&mut self, [width, height]: [u32; 2]) -> Result<Target> {

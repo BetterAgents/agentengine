@@ -33,6 +33,7 @@ mod passes;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
 pub mod reference;
 mod screen;
+pub(crate) mod steer;
 mod temporal;
 use agentengine_canvas::{Align, Canvas, Draw, Fonts, Image, StyleBox, Tessellator};
 use agentengine_core::{Aabb, Color, Fault, Rect2, Result, Transform2D, Vec2, Vec3, Vec4};
@@ -84,6 +85,8 @@ pub struct Shot {
     pub fine: u32,
     /// Only for a deliberate capture. Reconstruct this same instant 1 to 64 times with fresh history.
     pub settled: Option<u32>,
+    /// Of the rows that the scene can have, those that it gets in a window that steers itself. 1 is all of them.
+    pub steered: f64,
     pub sight: Sight,
     pub overlays: Vec<String>,
     /// Between the tick before, 0, and the last one, 1.
@@ -110,6 +113,7 @@ impl Shot {
             part: None,
             fine: 1,
             settled: None,
+            steered: 1.,
             sight: Sight::Game,
             overlays: Vec::new(),
             weight: 1.,
@@ -201,6 +205,8 @@ pub struct Composed {
     shows_upscale: bool,
     /// Prepare on first load, even if this display is smaller or the player chose Native.
     prepare_enlargement: bool,
+    /// How small a part of its rows the scene can get, if the window steers that itself.
+    pub(crate) lowest: Option<f64>,
     /// The sky asks for rays by name, so `drawn` says when the card has none.
     names_rays: bool,
     /// See [`Sky::lamps`].
@@ -980,6 +986,11 @@ impl Composer {
         } else {
             0
         };
+        // A height that the player has chosen stays, and so does every picture that is not for a person who plays.
+        let steers = window && lit.is_some() && !session.is_played() && preferences.render_height.is_none();
+        let lowest = lowest(size[1], render_height, sky.render_least).filter(|_| steers);
+        let render_height =
+            lowest.map_or(render_height, |lowest| rows(size[1], render_height, shot.steered.max(lowest)));
         if let (Some(lit), Some(eye)) = (&mut lit, &eye) {
             if lit.environment.probes.is_none() && shot.overlays.iter().any(|own| own == "probes") {
                 let fix = "give an entity `probes = {}`, see `agentengine describe probes`";
@@ -1063,7 +1074,8 @@ impl Composer {
             shows_upscale: shot.overlays.iter().any(|name| name == "upscale"),
             piece_detail: session.settings.piece_detail,
             names_rays: crate::overlays::rays::named(&sky),
-            prepare_enlargement: sky.render_height != 0 || preferences.render_height.is_some(),
+            prepare_enlargement: sky.render_height != 0 || sky.render_least != 0 || preferences.render_height.is_some(),
+            lowest,
             render_height,
             lamps: sky.lamps,
             background,
@@ -1343,6 +1355,18 @@ fn scene_size([w, h]: [u32; 2], height: u32) -> [u32; 2] {
     }
     let width = (u64::from(w) * u64::from(height) + u64::from(h / 2)) / u64::from(h);
     [width.max(1) as u32, height]
+}
+
+/// The height of the scene in a view so high: no more than `most`, where 0 is no limit, and `part` of that.
+fn rows(height: u32, most: u32, part: f64) -> u32 {
+    let full = if most == 0 { height } else { most.min(height) };
+    if part >= 1. { most } else { ((f64::from(full) * part).round() as u32).max(1) }
+}
+
+/// The part of them that `least` rows are. Nothing where the view has no more than these, or none are asked for.
+fn lowest(height: u32, most: u32, least: u32) -> Option<f64> {
+    let full = if most == 0 { height } else { most.min(height) };
+    (0 < least && least < full).then(|| f64::from(least) / f64::from(full))
 }
 
 fn astc_fallback() -> Fault {
@@ -2666,6 +2690,39 @@ mod tests {
         host.take(&shot)?;
         assert_eq!(host.painter()?.gpu.pipelines_made(), original + 1);
         assert_eq!(host.painter()?.drawn()["scene_size"], json!([176, 100]));
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_window_of_a_person_who_plays_gets_fewer_rows() -> Result<()> {
+        assert_eq!(
+            (rows(1080, 0, 1.), rows(1080, 900, 1.), rows(1080, 900, 0.5), rows(1080, 0, 0.5)),
+            (0, 900, 450, 540)
+        );
+        assert_eq!((lowest(1080, 0, 720), lowest(1080, 900, 720)), (Some(2. / 3.), Some(0.8)));
+        assert_eq!((lowest(720, 0, 720), lowest(1080, 0, 0)), (None, None));
+        let mut host = host("boxes");
+        let sky = host.session.state.game.world.spawn("sky");
+        host.session.state.game.world.with(sky, Sky { render_least: 90, ..Sky::new(Mood::Day) });
+        let steered = |part: f64| Shot { steered: part, ..Shot::new([320, 180]) };
+        let scene = |host: &mut Host<Boxes>| host.painter().unwrap().drawn()["scene_size"].clone();
+        host.show(&steered(1.))?;
+        assert_eq!((host.lowest, scene(&mut host)), (Some(0.5), json!([320, 180])));
+        let made = host.painter()?.gpu.pipelines_made();
+        for (part, size) in [(0.75, [240, 135]), (0.2, [160, 90]), (1., [320, 180])] {
+            host.show(&steered(part))?;
+            assert_eq!(scene(&mut host), json!(size), "{part}");
+        }
+        host.take(&steered(0.5))?;
+        assert_eq!(scene(&mut host), json!([320, 180]), "a picture of its own has all rows");
+        host.session.player.profile.preferences.render_height = Some(0);
+        host.show(&steered(0.5))?;
+        assert_eq!((host.lowest, scene(&mut host)), (None, json!([320, 180])), "the player has chosen");
+        host.session.player.profile.preferences.render_height = None;
+        host.session.state.game.world.get_mut::<Sky>(sky).unwrap().render_least = 0;
+        host.show(&steered(0.5))?;
+        assert_eq!((host.lowest, scene(&mut host)), (None, json!([320, 180])), "nobody asked for it");
+        assert_eq!(host.painter()?.gpu.pipelines_made(), made, "nothing compiles in play");
         Ok(())
     }
 

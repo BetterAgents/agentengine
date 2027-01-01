@@ -211,6 +211,7 @@ impl Sky {
         self.autofocus = profile.autofocus;
         self.motion_blur = profile.motion_blur;
         self.render_height = profile.render_height;
+        self.render_least = profile.render_least;
         self.upscale = profile.upscale;
         self.reflections = profile.reflections;
         self.rays = profile.rays;
@@ -400,6 +401,7 @@ impl Sky {
             autofocus: near.autofocus,
             motion_blur: near.motion_blur,
             render_height: near.render_height,
+            render_least: near.render_least,
             lamps: near.lamps,
             cover: crate::Cover::between(from.cover, to.cover, by),
             reflections: near.reflections,

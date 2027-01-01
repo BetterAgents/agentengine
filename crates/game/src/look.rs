@@ -942,6 +942,11 @@ pub struct Sky {
     /// interface stays sharp. Crops and fine reference pictures always use the requested size.
     #[reflect(added, max = 16384)]
     pub render_height: u32,
+    /// The window may draw the 3D view with fewer rows than `render_height` or the display has, but never with fewer than
+    /// these, while the card cannot make 60 pictures in a second. 720 is a good floor. Zero keeps the height. It concerns
+    /// only a person who plays: `shot`, `film`, tests and replays have all rows. A height that the player chose stays too.
+    #[reflect(added, max = 16384)]
+    pub render_least: u32,
     /// The most lamps in one picture, the nearest first. Up to 32, a thing is lit by the first 8 that reach it, and all
     /// things with the same model and material count as one: a floor of many tiles gets 8. Above 32 every place has all
     /// lamps that reach it. A level with many lamps needs that, such as `lamps = 100`.
@@ -1160,6 +1165,7 @@ impl Default for Sky {
             autofocus: None,
             motion_blur: None,
             render_height: 0,
+            render_least: 0,
             lamps: 32,
             cover: None,
             reflections: None,
