@@ -441,3 +441,19 @@ fn the_largest_numbers_do_not_stop_a_step() {
         scene.run(5);
     }
 }
+
+#[test]
+fn whoever_is_fast_still_sees_all_on_its_way() {
+    // From a walk to a bullet: what is in the way counts, also where nobody has looked for it beforehand.
+    for speed in [3., 30., 300., 3000.] {
+        let mut scene = Scene::with_floor();
+        scene.add("wall", at(8., 1., 0.), None, Collider::cuboid(Vec3::new(1., 3., 20.)));
+        let hero = character(&mut scene, 0., 0.91, 0.);
+        scene.run(5);
+        of(&mut scene, hero).acceleration = 1e9;
+        walk(&mut scene, hero, speed, 0.);
+        scene.run(200);
+        near(scene.place(hero).x, 7.14, 0.01);
+        near(scene.place(hero).y, 0.91, 0.01);
+    }
+}

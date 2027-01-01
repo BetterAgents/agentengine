@@ -25,6 +25,8 @@ mod prepared;
 mod push;
 #[path = "../shared/reshaped.rs"]
 mod reshaped;
+#[path = "../shared/round.rs"]
+mod round;
 mod scenery;
 #[path = "../shared/shape.rs"]
 mod shape;

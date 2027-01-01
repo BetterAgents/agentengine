@@ -1,14 +1,18 @@
-//! Characters: they slide along what they hit instead of bouncing. Rapier only gives the casts.
+//! Characters: they slide along what they hit instead of bouncing.
 //!
-//! A step of a character: out of what has moved into it, along with the ground, sideways with walls
-//! and steps, then up or down. A small gap to everything keeps the casts reliable. Beside a face of many metres they
-//! are not: their rounding errors come close to the gap. The ground on which somebody walks then stops them without end,
-//! or lets them sink in. Where that is seen, `look_closely` takes the place of the cast.
+//! A step of a character: out of what has moved into it, along with the ground, sideways with walls and steps, then up
+//! or down. It stays a small gap away from everything.
+//!
+//! Nearly everybody is a ball or a capsule among simple shapes. For them [`round`] has formulas, which take a tenth of
+//! the time of a cast and do not miss. Rapier casts the rest. Beside a face of many metres its rounding errors come
+//! close to the gap: the ground on which somebody walks then stops them without end, or lets them sink in. Where that
+//! is seen, `look_closely` takes the place of the cast.
 use super::Character;
 use super::crowd::is_crowded;
 use super::dim::*;
 use super::events::one_way;
 use super::physics::{Physics, State};
+use super::round::{self, Near, Round, is_known};
 use super::sync::{global, seen_from_parent};
 use agentengine_core::math::real;
 use agentengine_world::{Entity, World};
@@ -26,14 +30,6 @@ pub(super) struct Walker {
     pub(super) through: Option<ColliderHandle>,
 }
 
-/// The place of something that is closest to a character, and in which direction that is away from it.
-struct Near {
-    /// Below 0 it is in there.
-    distance: f32,
-    point: Vector,
-    normal: Vector,
-}
-
 /// What a cast has hit, after which part of the way.
 struct Stop {
     time: f32,
@@ -42,12 +38,23 @@ struct Stop {
     normal: Vector,
 }
 
+impl Stop {
+    /// Whether something else is met before this. Of two at once it is always the same one, in whatever order they come.
+    fn comes_after(&self, time: f32, solid: ColliderHandle) -> bool {
+        time < self.time || time == self.time && solid.into_raw_parts() < self.solid.into_raw_parts()
+    }
+}
+
 /// One character on its way through one step.
 #[derive(Clone, Copy)]
 struct Way<'a> {
     state: &'a State,
     body: RigidBodyHandle,
+    /// All that is in a box which it hardly leaves in this step, so that it has to be looked for only once.
+    around: &'a (Aabb, Vec<(ColliderHandle, Aabb)>),
     form: &'a dyn Form,
+    /// Whether that is a ball or a capsule.
+    is_round: bool,
     groups: InteractionGroups,
     /// From the body to the collider.
     offset: Pose,
@@ -84,6 +91,9 @@ fn along(motion: Vector, normal: Vector, up: Vector) -> Vector {
 
 /// The simple shapes of a thing that come near the box, which is seen from there.
 fn each_part(at: &Pose, form: &dyn Form, near: &Aabb, look: &mut dyn FnMut(&Pose, &dyn Form)) {
+    if let Some(field) = form.as_heightfield() {
+        return each_field_part(field, near, &mut |part| look(at, part));
+    }
     let Some(parts) = form.as_composite_shape() else { return look(at, form) };
     for part in parts.bvh().leaves(|node| node.aabb().intersects(near)) {
         parts.map_part_at(part, &mut |within, form, _| match within {
@@ -125,6 +135,49 @@ impl Way<'_> {
         let fits = &|handle: ColliderHandle, solid: &Solid| !passes(solid) && fits(handle, solid);
         ask(broad.as_query_pipeline(narrow.query_dispatcher(), bodies, colliders, query.predicate(&fits)))
     }
+    /// Let `look` see everything in a box. Nobody may depend on the order.
+    fn each_near(
+        &self,
+        bounds: Aabb,
+        fits: &dyn Fn(ColliderHandle, &Solid) -> bool,
+        look: &mut dyn FnMut(ColliderHandle, &Solid),
+    ) {
+        if self.around.0.contains(&bounds) {
+            for (handle, _) in self.around.1.iter().filter(|(_, own)| own.intersects(&bounds)) {
+                let Some(solid) = self.solid(*handle).filter(|solid| fits(*handle, solid)) else { continue };
+                look(*handle, solid);
+            }
+        } else {
+            self.ask(fits, |ask| {
+                ask.intersect_aabb_conservative(bounds).for_each(|(handle, solid)| look(handle, solid));
+            });
+        }
+    }
+    /// What it can meet in this step, and the box in which that is all there is.
+    fn look_around(&self, character: &Character) -> (Aabb, Vec<(ColliderHandle, Aabb)>) {
+        let own = self.bounds();
+        let speed = character.velocity.length().max(character.walk.length()) as f32;
+        let far = speed * Physics::SECONDS + 4. * self.gap;
+        // Up a step and down to the ground.
+        let high = (self.up * self.step_height.max(character.snap).max(far)).abs();
+        let all = own.loosened(far);
+        let all = Aabb::new(all.mins - high, all.maxs + high);
+        let mut found = Vec::new();
+        // Whoever is that fast is better off with what is on its way. Numbers that are none end here too.
+        let is_little = (all.half_extents() - 4. * own.half_extents()).max_element() < 0.;
+        if !self.is_round || !is_little {
+            return (Aabb::new_invalid(), found);
+        }
+        self.ask(&|_, _| true, |ask| {
+            let near = ask.intersect_aabb_conservative(all);
+            found.extend(near.map(|(handle, solid)| (handle, solid.compute_aabb())));
+        });
+        (all, found)
+    }
+    /// The box around it where it is now.
+    fn bounds(&self) -> Aabb {
+        self.form.compute_aabb(&(self.pose * self.offset))
+    }
 
     /// Go until something is in the way.
     fn go(&mut self, motion: Vector, without: Option<RigidBodyHandle>) -> Option<Stop> {
@@ -136,27 +189,30 @@ impl Way<'_> {
         (self.careful, self.pose) = (true, start);
         self.try_to_go(motion, without)
     }
+    /// Whether a cast at something that is asked of Rapier can be wrong.
+    fn is_unsure(&self, handle: ColliderHandle) -> bool {
+        self.is_large(handle) && !(self.is_round && self.solid(handle).is_some_and(|solid| is_known(solid.shape())))
+    }
     /// Whoever has come to something stands neither in it nor far from it, and whoever has not got close to nothing.
     fn is_wrong(&self, stop: &Option<Stop>, motion: Vector, without: Option<RigidBodyHandle>) -> bool {
         match stop {
-            Some(stop) if stop.time == 0. || !self.is_large(stop.solid) => false,
+            Some(stop) if stop.time == 0. || !self.is_unsure(stop.solid) => false,
             Some(stop) => {
                 self.distance(stop.solid, 3. * self.gap).is_none_or(|(distance, _)| distance < -0.1 * self.gap)
             }
             // Only large things are missed.
             None => {
                 let fits = |handle: ColliderHandle, solid: &Solid| {
-                    self.is_large(handle)
+                    self.is_unsure(handle)
                         && one_way(solid).is_none()
                         && (without.is_none() || solid.parent() != without)
                 };
-                let bounds = self.form.compute_aabb(&(self.pose * self.offset)).loosened(self.gap);
-                self.ask(&fits, |ask| {
-                    let mut near = ask.intersect_aabb_conservative(bounds);
-                    near.any(|(solid, _)| {
-                        self.distance(solid, 0.5 * self.gap).is_some_and(|(_, away)| motion.dot(away) < 0.)
-                    })
-                })
+                let mut is_near = false;
+                self.each_near(self.bounds().loosened(self.gap), &fits, &mut |solid, _| {
+                    let near = || self.distance(solid, 0.5 * self.gap);
+                    is_near = is_near || near().is_some_and(|(_, away)| motion.dot(away) < 0.);
+                });
+                is_near
             }
         }
     }
@@ -198,17 +254,51 @@ impl Way<'_> {
         }
     }
 
+    fn round(&self, from: &Pose) -> Option<Round> {
+        if self.is_round { Round::new(from, self.form) } else { None }
+    }
+
     /// What is in the way first.
     fn cast(&self, motion: Vector, fits: &dyn Fn(ColliderHandle, &Solid) -> bool) -> Option<Stop> {
-        let options = ShapeCastOptions {
+        let mut options = ShapeCastOptions {
             max_time_of_impact: 1.,
             target_distance: self.gap,
             stop_at_penetration: false,
             compute_impact_geometry_on_penetration: true,
         };
         let from = self.pose * self.offset;
-        let (solid, hit) = self.ask(fits, |ask| ask.cast_shape(&from, motion, self.form, options))?;
-        Some(Stop { time: hit.time_of_impact, solid, point: hit.witness1, normal: hit.normal1 })
+        let Some(round) = self.round(&from) else {
+            let (solid, hit) = self.ask(fits, |ask| ask.cast_shape(&from, motion, self.form, options))?;
+            return Some(Stop { time: hit.time_of_impact, solid, point: hit.witness1, normal: hit.normal1 });
+        };
+        let swept = |bounds: Aabb, motion: Vector| {
+            let bounds = bounds.loosened(self.gap);
+            Aabb::new(bounds.mins.min(bounds.mins + motion), bounds.maxs.max(bounds.maxs + motion))
+        };
+        let dispatcher = self.state.narrow.query_dispatcher();
+        let mut first: Option<Stop> = None;
+        self.each_near(swept(self.bounds(), motion), fits, &mut |handle, solid| {
+            let (at, form) = (solid.position(), solid.shape());
+            let near = swept(self.form.compute_aabb(&at.inv_mul(&from)), at.rotation.inverse() * motion);
+            each_part(at, form, &near, &mut |at, form| {
+                let most = first.as_ref().map_or(1., |first| first.time);
+                let (round, motion) = (round.seen_from(at), at.rotation.inverse() * motion);
+                let (time, point, normal) = match round.go(motion, form, self.gap, most) {
+                    Some(round::Way::Free) => return,
+                    Some(round::Way::Stops(time, near)) => (time, near.point, near.normal),
+                    None => {
+                        options.max_time_of_impact = most;
+                        let hit = dispatcher.cast_shapes(&at.inv_mul(&from), motion, form, self.form, options);
+                        let Ok(Some(hit)) = hit else { return };
+                        (hit.time_of_impact, hit.witness1, hit.normal1)
+                    }
+                };
+                if first.as_ref().is_none_or(|first| first.comes_after(time, handle)) {
+                    first = Some(Stop { time, solid: handle, point: *at * point, normal: at.rotation * normal });
+                }
+            });
+        });
+        first
     }
 
     /// The same, slower and more exact beside large things. It only asks how far away each one is: between two convex
@@ -235,21 +325,18 @@ impl Way<'_> {
             }
             None
         };
-        self.ask(fits, |ask| {
-            let mut first: Option<Stop> = None;
-            let bounds = self.form.compute_aabb(&from).loosened(reach);
-            for (solid, thing) in ask.intersect_aabb_conservative(bounds) {
-                let bounds = self.form.compute_aabb(&thing.position().inv_mul(&from)).loosened(reach);
-                each_part(thing.position(), thing.shape(), &bounds, &mut |at, form| {
-                    if let Some((time, Near { point, normal, .. })) = meets(at, form)
-                        && first.as_ref().is_none_or(|first| time < first.time)
-                    {
-                        first = Some(Stop { time, solid, point, normal });
-                    }
-                });
-            }
-            first
-        })
+        let mut first: Option<Stop> = None;
+        self.each_near(self.bounds().loosened(reach), fits, &mut |solid, thing| {
+            let bounds = self.form.compute_aabb(&thing.position().inv_mul(&from)).loosened(reach);
+            each_part(thing.position(), thing.shape(), &bounds, &mut |at, form| {
+                if let Some((time, Near { point, normal, .. })) = meets(at, form)
+                    && first.as_ref().is_none_or(|first| first.comes_after(time, solid))
+                {
+                    first = Some(Stop { time, solid, point, normal });
+                }
+            });
+        });
+        first
     }
 
     /// How far it is from a simple shape, if not farther than this. Of a large box it only looks at the part around it,
@@ -261,6 +348,10 @@ impl Way<'_> {
             let normal = at.rotation * contact.normal1;
             Some(Near { distance: contact.dist, point: *at * contact.point1, normal })
         };
+        if let Some(near) = self.round(from).and_then(|round| round.seen_from(at).nearest(form)) {
+            let near = Near { point: *at * near.point, normal: at.rotation * near.normal, ..near };
+            return Some(near).filter(|near| near.distance <= within);
+        }
         let Some(cuboid) = form.as_cuboid() else { return contact(at, form) };
         let room = 2. * (self.form.compute_local_bounding_sphere().radius + within);
         let (middle, half) = (at.inverse_transform_point(from.translation), cuboid.half_extents);
@@ -292,7 +383,7 @@ impl Way<'_> {
     /// more exact than the one of the cast.
     fn keep_off(&mut self, solid: ColliderHandle, ahead: Vector) -> Option<Vector> {
         let wanted = 1.02 * self.gap;
-        let (distance, away) = if self.careful {
+        let (distance, away) = if self.careful || self.is_round {
             self.distance(solid, wanted)?
         } else {
             let solid = self.solid(solid)?;
@@ -348,19 +439,25 @@ impl Way<'_> {
             let fits = |handle: ColliderHandle, solid: &Solid| {
                 !self.is_dynamic(solid) && (one_way(solid).is_none() || ground == Some(handle))
             };
-            let dispatcher = self.state.narrow.query_dispatcher();
-            let deepest = self.ask(&fits, |ask| {
-                let touching = ask.intersect_aabb_conservative(self.form.compute_aabb(&seen));
-                let depth = touching.filter_map(|(handle, solid)| {
-                    let relative = solid.position().inv_mul(&seen);
-                    let contact = dispatcher.contact(&relative, solid.shape(), self.form, 0.).ok()??;
-                    let away = solid.position().rotation * contact.normal1;
-                    let is_in = contact.dist < -1e-4 * self.unit && self.distance(handle, 0.).is_some();
-                    is_in.then_some((contact.dist, away))
-                });
-                depth.min_by(|a, b| a.0.total_cmp(&b.0))
+            let (dispatcher, limit) = (self.state.narrow.query_dispatcher(), -1e-4 * self.unit);
+            let contact = |handle: ColliderHandle, solid: &Solid| {
+                if self.is_round {
+                    return self.distance(handle, 0.);
+                }
+                let relative = solid.position().inv_mul(&seen);
+                let contact = dispatcher.contact(&relative, solid.shape(), self.form, 0.).ok()??;
+                self.distance(handle, 0.)?;
+                Some((contact.dist, solid.position().rotation * contact.normal1))
+            };
+            let mut deepest: Option<(f32, (u32, u32), Vector)> = None;
+            self.each_near(self.bounds(), &fits, &mut |handle, solid| {
+                let Some((depth, away)) = contact(handle, solid).filter(|(depth, _)| *depth < limit) else { return };
+                let own = handle.into_raw_parts();
+                if deepest.is_none_or(|(most, other, _)| depth < most || depth == most && own < other) {
+                    deepest = Some((depth, own, away));
+                }
             });
-            let Some((depth, away)) = deepest else { return };
+            let Some((depth, _, away)) = deepest else { return };
             self.pose.translation += away * (self.gap - depth);
         }
     }
@@ -503,10 +600,13 @@ impl Physics {
         // Without an up all that follows is about its sides, and so the same in every direction.
         let up = if above { Vector::ZERO } else { up };
         let slope = character.max_slope.clamp(0., 89.);
+        let nothing = (Aabb::new_invalid(), Vec::new());
         let mut way = Way {
             state,
             body,
+            around: &nothing,
             form: solid.shape(),
+            is_round: Round::new(&Pose::IDENTITY, solid.shape()).is_some(),
             groups: solid.collision_groups(),
             offset: solid.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY),
             pose: *state.bodies[body].position(),
@@ -519,6 +619,8 @@ impl Physics {
             crowded: is_crowded(solid),
             careful: false,
         };
+        let around = way.look_around(character);
+        way.around = &around;
         let mut blows = Vec::new();
         let flies = character.gravity_scale == 0. || above;
         walker.ground = walker.ground.filter(|ground| character.on_ground && !flies && way.solid(*ground).is_some());

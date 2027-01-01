@@ -70,6 +70,58 @@ pub fn sides(half: Vector) -> Sides {
 pub fn between(a: &Sides, b: &Sides) -> impl Iterator<Item = Vector> {
     a.iter().flat_map(move |a| b.iter().map(move |b| a.cross(*b)))
 }
+/// The twelve edges of a box around the middle.
+pub fn box_edges(half: Vector) -> impl Iterator<Item = [Vector; 2]> {
+    (0..12).map(move |i| {
+        let sign = |bit: usize| if i & bit == 0 { -1. } else { 1. };
+        let (first, second) = (sign(1), sign(2));
+        let ends = match i / 4 {
+            0 => [Vector::new(-1., first, second), Vector::new(1., first, second)],
+            1 => [Vector::new(first, -1., second), Vector::new(first, 1., second)],
+            _ => [Vector::new(first, second, -1.), Vector::new(first, second, 1.)],
+        };
+        ends.map(|end| end * half)
+    })
+}
+/// Gives the place of a triangle that is the nearest to a point. `None` if it has no face.
+pub fn onto_triangle(&Triangle { a, b, c }: &Triangle) -> Option<impl Fn(Vector) -> Vector> {
+    let (ab, bc, ca) = (b - a, c - b, a - c);
+    let normal = ab.cross(bc).try_normalize()?;
+    Some(move |at: Vector| {
+        let mut nearest = None;
+        for (from, side) in [(a, ab), (b, bc), (c, ca)] {
+            let here = at - from;
+            // The normal and this side span a wall. Who is outside of one is nearest to a side.
+            if normal.cross(side).dot(here) < 0. {
+                let on = from + side * (here.dot(side) / side.length_squared()).clamp(0., 1.);
+                let far = on.distance_squared(at);
+                if nearest.is_none_or(|(least, _)| far < least) {
+                    nearest = Some((far, on));
+                }
+            }
+        }
+        nearest.map_or_else(|| at - normal * (at - a).dot(normal), |(_, on)| on)
+    })
+}
+/// Whether a line goes through a triangle.
+pub fn pierces([from, to]: [Vector; 2], &Triangle { a, b, c }: &Triangle) -> bool {
+    let normal = (b - a).cross(c - a);
+    let (above, below) = ((from - a).dot(normal), (to - a).dot(normal));
+    if above * below > 0. || above == below {
+        return false;
+    }
+    let at = from + (to - from) * (above / (above - below));
+    [(a, b), (b, c), (c, a)].iter().all(|(one, other)| normal.cross(*other - *one).dot(at - *one) >= 0.)
+}
+/// The parts of ground from heights that come near the box.
+pub fn each_field_part(field: &HeightField, near: &rapier::geometry::Aabb, look: &mut dyn FnMut(&Triangle)) {
+    field.map_elements_in_local_aabb(near, &mut |_, part| {
+        // It gives all of a cell.
+        if part.local_aabb().intersects(near) {
+            look(part);
+        }
+    });
+}
 /// Newton metres have no degrees.
 pub fn torque_inward(torque: Spin) -> AngVector {
     inward(torque)

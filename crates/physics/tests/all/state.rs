@@ -1,5 +1,5 @@
 //! The physics is a part of the state: the same steps give the same hashes, also after a save.
-use agentengine_core::{Quat, Vec3};
+use agentengine_core::{Quat, Vec2, Vec3, jobs};
 use agentengine_physics::{Body, Character, Collider, Event, Filter, Joint, JointKind, Motor, Physics, Shape, types};
 use agentengine_reflect::{Reader, Reflect, find, load_with, parse, save, state_hash};
 use agentengine_world::{Entity, Transform, Types, World};
@@ -422,6 +422,59 @@ fn what_an_agent_sees() {
     assert_eq!((moon.gravity.y, moon.unit), (-1.6, 1.));
 }
 
+/// Two sides that run into each other on uneven ground, among crates.
+fn melee() -> Game {
+    let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
+    let heights =
+        (0..41 * 41).map(|i| ((i % 41) as f32 * 0.7).sin() * 0.3 + ((i / 41) as f32 * 0.9).cos() * 0.3).collect();
+    let hills = Shape::Heights { size: Vec2::splat(40.), columns: 41, heights };
+    let ground = game.world.spawn("hills");
+    game.world.with(ground, Transform::default()).with(ground, Collider::from(hills));
+    for i in 0..100 {
+        let (side, row) = (if i % 2 == 0 { 1. } else { -1. }, (i / 20) as f32);
+        let one = game.world.spawn_unnamed();
+        let walk = Vec3::new(-side * 4., 0., 0.);
+        let place = at(side * (2. + row), 2., (i % 20 / 2) as f32 - 4.5);
+        game.world.with(one, place).with(one, Character { walk, ..Character::default() });
+    }
+    for i in 0..5 {
+        let one = game.world.spawn_unnamed();
+        game.world.with(one, at(0., 1.5, i as f32 * 2. - 4.)).with(one, Body::dynamic());
+        game.world.insert(one, Collider::cuboid(Vec3::splat(0.8)));
+    }
+    game
+}
+
+#[test]
+fn a_melee_goes_on_in_the_same_way() {
+    let (mut game, mut shared) = (melee(), melee());
+    let mut loaded = game.again();
+    for tick in 0..240 {
+        // All is made anew from a save, also what has been found in another order.
+        if tick % 30 == 10 {
+            loaded = loaded.again();
+        }
+        game.physics.step(&mut game.world);
+        loaded.physics.step(&mut loaded.world);
+        jobs::choosing(std::rc::Rc::new(true), || shared.physics.step(&mut shared.world));
+        let hash = state_hash(&game);
+        assert_eq!((state_hash(&loaded), state_hash(&shared)), (hash, hash), "step {tick}");
+    }
+    // They have met and stand beside each other. Only the crush can press one a little into another.
+    let place = |one: Entity| game.world.get::<Transform>(one).unwrap().position;
+    let places: Vec<_> = game.world.all::<Character>().map(|(one, hero)| (hero.walk.x, place(one))).collect();
+    assert_eq!(places.len(), 100);
+    let (mut touching, mut pressed) = (0, 0);
+    for (i, (walk, a)) in places.iter().enumerate() {
+        for (other, b) in places[..i].iter().filter(|(_, b)| (a.y - b.y).abs() < 1.) {
+            let beside = Vec2::new(a.x - b.x, a.z - b.z).length();
+            touching += usize::from(beside < 0.75 && walk != other);
+            pressed += usize::from(beside < 0.69);
+        }
+    }
+    assert!(touching > 5 && pressed < 10, "{touching} {pressed}");
+}
+
 /// Run this on each kind of computer. If a change of the rules or of Rapier moves the bodies in another
 /// way, put the new number here. If the numbers of two computers differ, a replay of one is wrong
 /// on the other.
@@ -432,5 +485,5 @@ fn every_computer_gets_the_same() {
         game.step();
     }
     let places: Vec<_> = game.world.all::<Transform>().map(|(_, place)| *place).collect();
-    assert_eq!(format!("{:016x}", state_hash(&places)), "a9bc8e3a96174708");
+    assert_eq!(format!("{:016x}", state_hash(&places)), "4fedfda5acf58b73");
 }
