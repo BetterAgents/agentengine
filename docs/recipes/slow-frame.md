@@ -32,11 +32,15 @@ uses the requested resolution directly. Use a normal full shot to see the player
 
 `sky.render_least = 720` lets the window choose the height by itself while somebody plays. If the card cannot make 60
 pictures in a second, the scene gets 5/6, 2/3 and at last half of its rows, but never fewer than these 720. With room
-again it gets them back. Text and menus stay sharp. Two steps down take less than a second. Up it goes after two seconds
-with room, or else it tries after ten, and after each wrong try it waits twice as long. A window with no more than
-these rows stays as it is, so for one of 720 write 540. `shot`, `film`, tests and replays always have all
-rows: they do not show what a slow computer gets. To look at that, set `render_height` to 720.
-It needs a card with a clock for its passes, and helps only if pixels are what is slow, not your `step`.
+again it gets them back. Text and menus stay sharp.
+
+- A step down comes after 30 pictures. One that does not make the card faster is taken back: then shadows or triangles
+  are slow, or your `step`, and fewer pixels do not help. A step up comes after 120 pictures with room, or is tried after
+  600. After each wrong try it waits twice as long, at most 7200 pictures, so the picture does not flicker.
+- `shot`, `film`, tests and replays always have all rows, so they do not show what a slow computer gets. To look at
+  that, set `render_height` to 720.
+- A window with no more rows than these stays as it is. For one of 720 write 540.
+- It rests with `sky.upscale`, and on a card without a clock for its passes.
 
 Set `sky.render_height` to zero for native. In Rust a game can supply
 `Preferences { render_height: Some(900), ..Default::default() }` or let the player choose with

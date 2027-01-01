@@ -944,7 +944,8 @@ pub struct Sky {
     pub render_height: u32,
     /// The window may draw the 3D view with fewer rows than `render_height` or the display has, but never with fewer than
     /// these, while the card cannot make 60 pictures in a second. 720 is a good floor. Zero keeps the height. It concerns
-    /// only a person who plays: `shot`, `film`, tests and replays have all rows. A height that the player chose stays too.
+    /// only a person who plays: `shot`, `film`, tests and replays have all rows. A height that the player chose stays too,
+    /// and with `upscale` it rests.
     #[reflect(added, max = 16384)]
     pub render_least: u32,
     /// The most lamps in one picture, the nearest first. Up to 32, a thing is lit by the first 8 that reach it, and all

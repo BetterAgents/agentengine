@@ -1153,7 +1153,7 @@ impl<G: Game> Screen<G> {
                 return Ok(());
             }
         };
-        self.steer(shown.is_some());
+        self.steer(shown.is_some())?;
         let motion = if shown.is_some() { self.host.painter()?.recorded_motion() } else { None };
         if std::mem::take(&mut self.photo) {
             self.photograph(&shot);
@@ -1206,14 +1206,16 @@ impl<G: Game> Screen<G> {
     }
 
     /// How many rows the scene gets in the next picture, by the time of the card.
-    fn steer(&mut self, shown: bool) {
-        // A window that is compared with a picture of its own has to be the same in each.
-        let lowest = self.host.lowest.filter(|_| shown && self.proof.is_none());
-        let whole = self.host.spent.iter().find(|(name, _)| name == "whole");
-        // Without a scene, as on a page that hides it, all stays as it is.
-        if let (Some(lowest), Some((_, whole))) = (lowest, whole) {
-            self.steering.saw(*whole, lowest);
+    fn steer(&mut self, shown: bool) -> Result<()> {
+        // A window that is compared with a picture of its own has to be the same in each. Without a scene, as on a page
+        // that hides it, all stays as it is.
+        let Some(lowest) = self.host.lowest.filter(|_| shown && self.proof.is_none()) else { return Ok(()) };
+        let refresh = self.screen.and_then(|(_, refresh)| refresh).unwrap_or_default();
+        let painter = self.host.painter()?;
+        if let Some(whole) = painter.window_time.take() {
+            self.steering.saw(whole, lowest, refresh, painter.is_streaming());
         }
+        Ok(())
     }
 
     /// What the player sees, as a file.
