@@ -140,7 +140,7 @@ fn hero(world: &World, sight: &Sight) -> Option<Entity> {
     let game = matches!(sight, Sight::Game);
     let camera = lens(world).filter(|_| game);
     let rig = camera.and_then(|camera| world.get::<Rig>(camera)?.target.or_else(|| world.parent(camera)));
-    let flat = || world.all::<Camera2>().find(|(_, camera)| camera.active).and_then(|(_, camera)| camera.follow);
+    let flat = || world.get::<Camera2>(agentengine_sprite::seen(world, 0)?)?.follow;
     let figure = || {
         let mut all = figures(world).into_iter().map(|(_, walks)| walks);
         all.next().filter(|_| all.next().is_none())

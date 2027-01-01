@@ -14,6 +14,8 @@ struct Yard {
     flat: bool,
     /// Whether each player has their name in their view.
     names: bool,
+    /// Whether player 2 sees all in the colours of a dream.
+    dreams: bool,
 }
 #[derive(Clone, Reflect)]
 enum Do {
@@ -62,7 +64,7 @@ impl Game for Yard {
                 world.with(post, Transform2::at(Vec2::new(i as f32 * 4., -2.)));
                 world.with(post, Shape2 { form, fill: Color::rgb(0.5, 0.5, 0.6), ..Shape2::default() });
             }
-            let mut yard = Self { world, flat: true, names: false };
+            let mut yard = Self { world, flat: true, names: false, dreams: false };
             yard.join(1);
             return Ok(yard);
         }
@@ -78,7 +80,7 @@ impl Game for Yard {
         world.with(lamp, light).with(lamp, Transform::at(Vec3::new(1., 3., -5.)));
         let sky = world.spawn("sky");
         world.with(sky, Sky::default());
-        let mut yard = Self { world, flat: false, names: false };
+        let mut yard = Self { world, flat: false, names: false, dreams: false };
         yard.join(1);
         Ok(yard)
     }
@@ -126,6 +128,15 @@ impl Game for Yard {
     fn draw(&self, frame: &mut Frame) {
         let color = COLORS[frame.player.saturating_sub(1).min(3)];
         frame.canvas.draw_rect(Rect2::new(Vec2::ZERO, Vec2::new(frame.size.x * 0.2, 30.)), color, true, -1., false);
+        if self.dreams && frame.player == 2 {
+            frame.sky.mood = Mood::Night;
+            frame.sky.saturation = 0.;
+        }
+        // What the game asks for is what its player sees.
+        if self.names && !self.flat {
+            let own = crate::View::of_player(&self.world, frame.player).yaw;
+            assert!((frame.view.yaw - own).abs() < 1e-3, "{}: {} {own}", frame.player, frame.view.yaw);
+        }
         frame.paint("sign", [64, 64], |page| page.rect(Rect2::new(Vec2::ZERO, page.size), color));
     }
 }
@@ -203,6 +214,46 @@ fn each_view_is_what_its_player_would_see_alone() -> Result<()> {
         assert!(host.take(&Shot::new(SIZE))?.rgba == all.rgba);
     }
     Ok(())
+}
+
+#[test]
+fn draw_can_give_each_player_another_sky() -> Result<()> {
+    for dreams in [true, false] {
+        let mut host = yard(3);
+        host.session.state.game.dreams = dreams;
+        let all = host.take(&Shot::new(SIZE))?;
+        keep(&format!("split_dreams_{dreams}.png"), &all);
+        for (who, area) in (1..).zip(areas(SIZE, 3)) {
+            let alone = host.take(&Shot { player: Some(who), ..Shot::new(area.size) })?;
+            assert!(alone.rgba == cut(&all, area), "view {who}");
+        }
+        let gray = |pixels: &[u8]| pixels.chunks(4).filter(|p| p[0].abs_diff(p[2]) < 3).count() * 4 > pixels.len() / 2;
+        assert_eq!(gray(&cut(&all, areas(SIZE, 3)[1])), dreams);
+        // Those with the same sky share its light.
+        let picture = host.compose(&Shot::new(SIZE))?;
+        let sky = |i: usize| picture.panes[i].picture.lit.as_ref().unwrap().environment.sky.clone().unwrap();
+        assert!(sky(0).same(&sky(2)) && sky(0).same(&sky(1)) != dreams);
+    }
+    Ok(())
+}
+
+#[test]
+fn whoever_has_no_camera_turns_that_of_nobody_else() {
+    let mut host = yard(2);
+    let yaw = |host: &Host<Yard>, who: usize| crate::View::of_player(&host.session.state.game.world, who).yaw;
+    for (gone, stays) in [(2, 1), (1, 2)] {
+        let world = &mut host.session.state.game.world;
+        let eye = world.find(&format!("camera{gone}")).unwrap();
+        world.insert(eye, Hidden);
+        let before = yaw(&host, stays);
+        host.session.send(Do::Look(Gaze { yaw: 30., player: gone as u8, ..Gaze::default() }));
+        host.step();
+        assert_eq!(yaw(&host, stays), before, "{gone}");
+        host.session.send(Do::Look(Gaze { yaw: 30., player: stays as u8, ..Gaze::default() }));
+        host.step();
+        assert!((yaw(&host, stays) - before).abs() > 20., "{stays}");
+        host.session.state.game.world.remove::<Hidden>(eye);
+    }
 }
 
 #[test]
@@ -394,6 +445,15 @@ fn a_flat_game_is_divided_too() -> Result<()> {
     host.pointer(middle.into())?;
     let at = host.session.controls.pointer2();
     assert!((at - Vec2::new(90., 0.)).length() < 0.1, "{at:?}");
+    // The mouse goes as far as the pointer, on the canvas of the view too.
+    let hands =
+        |host: &Host<Yard>| (host.session.controls.player(1).pointer(), host.session.controls.player(1).motion());
+    host.session.controls.join("space", 1);
+    let before = hands(&host);
+    host.pointer(Vec2::from(middle) + Vec2::new(20., 10.))?;
+    let after = hands(&host);
+    assert!((after.0 - before.0).length() > 1. && (after.0 - before.0 - after.1 + before.1).length() < 1e-2);
+    host.pointer(middle.into())?;
     let seen = host.inspect(&Shot::new(SIZE), 100)?;
     assert_eq!(seen["views"].as_array().unwrap().len(), 3);
     let hero = seen["entities"].as_array().unwrap().iter().find(|one| one["entity"] == "hero3").unwrap().clone();
@@ -426,6 +486,10 @@ fn each_player_points_hears_and_reads_in_their_own_view() -> Result<()> {
         let controls = &host.session.controls;
         assert!(near(controls.ray()), "view {who}");
         assert!(near(controls.player(who).ray()), "view {who}");
+        // Where something is, is told as the pointer has it.
+        assert!((controls.at(hero).unwrap() - controls.pointer()).length() < 0.5, "view {who}");
+        let own = controls.player(who);
+        assert!((own.at(hero).unwrap() - own.pointer()).length() < 0.5, "view {who}");
         let other = controls.player(3 - who);
         assert!(!near(other.ray()), "the other one has another camera");
         assert!(!(0. ..other.size.x).contains(&other.pointer().x), "and the pointer is beside their view");
@@ -441,7 +505,26 @@ fn each_player_points_hears_and_reads_in_their_own_view() -> Result<()> {
         let free = Vec2::new(area.size[0] as f32, area.size[1] as f32) - end;
         assert!((1. ..30.).contains(&free.x) && (1. ..30.).contains(&free.y), "{who}: {rect:?}");
     }
+    // Alone in a picture, they have all of it, also for what they read.
+    let picture = host.compose(&Shot { player: Some(2), ..Shot::new(SIZE) })?;
+    assert!(picture.panes.is_empty());
+    let ui = host.menu.ui()?;
+    assert!(ui.get("view-1/name").is_err());
+    let free = Vec2::new(SIZE[0] as f32, SIZE[1] as f32) - ui.get("view-2/name")?.rect.end() * scale;
+    assert!((1. ..30.).contains(&free.x) && (1. ..30.).contains(&free.y), "{free:?}");
     Ok(())
+}
+
+#[test]
+fn a_window_of_another_size_has_its_views_elsewhere_at_once() {
+    let host = yard(2);
+    let (world, canvas) = (&host.session.state.game.world, host.session.settings.canvas);
+    let aim = |old: &[Window], size: Vec2| Window::aim(world, old, size, canvas, true);
+    let (wide, high) = (Vec2::new(800., 400.), Vec2::new(400., 800.));
+    let (new, old) = (aim(&[], high), aim(&aim(&[], wide), high));
+    for (new, old) in new.iter().zip(&old) {
+        assert_eq!((new.corner, new.share, new.size), (old.corner, old.share, old.size));
+    }
 }
 
 #[test]
@@ -453,6 +536,16 @@ fn a_part_around_somebody_is_of_the_view_that_shows_them_best() -> Result<()> {
     for who in 1..=2 {
         let closeup = crate::closeup::Closeup { around: Some(format!("hero{who}")), ..Default::default() };
         assert_eq!(host.close_up(Shot::new(SIZE), &closeup)?.player, Some(who));
+    }
+    // A film keeps the window as it is, and finds them in their part of it.
+    let picture = host.compose(&Shot::new(SIZE))?;
+    for (who, area) in (1..).zip(areas(SIZE, 2)) {
+        let hero = host.entity(&format!("hero{who}"))?;
+        let twice = SIZE.map(|side| side * 2);
+        let [left, top, right, bottom] = host.bounds(&picture, hero, twice).unwrap().map(|v| v as u32 / 2);
+        let whole = Area { corner: area.corner, size: area.size.map(|side| side + 1) };
+        let has = |x: u32, y: u32| whole.has(Vec2::new(x as f32, y as f32));
+        assert!(has(left, top) && has(right, bottom) && left < right, "{who}");
     }
     let closeup = crate::closeup::Closeup { around: Some("hero1".into()), ..Default::default() };
     assert_eq!(yard(1).close_up(Shot::new(SIZE), &closeup)?.player, Some(0), "one view is as it was");
@@ -469,5 +562,29 @@ fn a_fifth_player_is_told_and_not_drawn() -> Result<()> {
     let picture = host.compose(&Shot::new(SIZE))?;
     assert_eq!(picture.panes.len(), 4);
     assert!(picture.faults.iter().any(|fault| fault.cause.contains("5 players")), "{:?}", picture.faults);
+    let mut flat = place("flat", 4);
+    let world = &mut flat.session.state.game.world;
+    let fifth = world.spawn("camera5");
+    world.with(fifth, Transform2::default()).with(fifth, Camera2 { player: 5, ..Camera2::new(9.) });
+    let picture = flat.compose(&Shot::new(SIZE))?;
+    assert!(picture.faults.iter().any(|fault| fault.cause.contains("5 players")), "{:?}", picture.faults);
+    Ok(())
+}
+
+#[test]
+fn a_map_beside_three_players_has_the_last_quarter_and_no_ear() -> Result<()> {
+    let mut host = yard(3);
+    let world = &mut host.session.state.game.world;
+    let map = world.spawn("map");
+    world.with(map, Transform::at(Vec3::new(300., 20., 0.))).with(map, Camera::lens(24.));
+    let picture = host.prepare(&Shot::new(SIZE))?;
+    assert_eq!((picture.panes.len(), host.ears.len()), (4, 3));
+    let mut flat = place("flat", 3);
+    let world = &mut flat.session.state.game.world;
+    let map = world.spawn("map");
+    world.with(map, Transform2::default()).with(map, Camera2::new(90.));
+    let picture = flat.prepare(&Shot::new(SIZE))?;
+    assert_eq!((picture.panes.len(), flat.ears.len()), (4, 3));
+    assert_eq!(picture.panes[3].picture.look.unwrap().focus(), Vec2::ZERO);
     Ok(())
 }

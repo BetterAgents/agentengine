@@ -6,6 +6,7 @@ use crate::look::Sky;
 use crate::menu::Menu;
 use crate::rig::{self, NOBODY};
 use crate::session::{Live, Session};
+use crate::sky::Weather;
 use crate::veil::Line;
 use crate::view::Eye;
 use crate::{figures, frame, probes};
@@ -49,14 +50,18 @@ pub(crate) fn areas(size: [u32; 2], count: usize) -> Vec<Area> {
 }
 
 /// The part of the window that each player has, in its pixels, for [`Ui::in_view`](crate::Ui::in_view). Nothing if it is
-/// not divided.
-pub(crate) fn shares(world: &World, size: [u32; 2]) -> Vec<(usize, Rect2)> {
+/// not divided. In a picture of one player alone, see [`Shot::player`], they have all of it, and nobody else has a part.
+pub(crate) fn shares(world: &World, size: [u32; 2], alone: Option<usize>) -> Vec<(usize, Rect2)> {
     let views = rig::views(world);
     if views.len() < 2 {
         return Vec::new();
     }
     let whole = |v: [u32; 2]| Vec2::new(v[0] as f32, v[1] as f32);
     let part = |area: Area| Rect2 { position: whole(area.corner), size: whole(area.size) };
+    if let Some(who) = alone {
+        let who = if who == 0 { views[0].into() } else { who };
+        return vec![(who, part(Area { corner: [0; 2], size }))];
+    }
     views.iter().zip(areas(size, views.len())).map(|(who, area)| ((*who).into(), part(area))).collect()
 }
 
@@ -70,6 +75,8 @@ pub(super) fn render_height(wanted: u32, view: [u32; 2], window: [u32; 2]) -> u3
 /// One of several views, while it is composed.
 #[derive(Clone, Copy)]
 pub(super) struct Place {
+    /// Which view it is, from 0 on.
+    pub index: usize,
     area: Area,
     window: [u32; 2],
     /// Pixels for a unit of the interface, which is as large as in the whole window.
@@ -124,7 +131,28 @@ impl Turn {
     }
 }
 
+/// What holds the light of this view. Those with the same sky share it, because the card keeps the light of a picture of
+/// the sky for the material that it was made from.
+pub(super) fn weather<'a>(
+    first: &'a mut Weather,
+    others: &'a mut Vec<Weather>,
+    sky: &Sky,
+    pane: Option<&Place>,
+) -> &'a mut Weather {
+    let i = pane.map_or(0, |pane| pane.index);
+    if i == 0 || first.known.as_ref() == Some(sky) {
+        return first;
+    }
+    others.resize_with(others.len().max(i), Weather::default);
+    let same = others[..i].iter().position(|one| one.known.as_ref() == Some(sky));
+    &mut others[same.unwrap_or(i - 1)]
+}
+
 impl Composer {
+    /// The sky of a picture that is painted now.
+    pub(super) fn sky_of(&self, picture: &Composed) -> Option<&Sky> {
+        if picture.pane { self.turned.as_ref().map(|turn| &turn.sky) } else { self.weather.known.as_ref() }
+    }
     pub(super) fn turn_of(
         &mut self,
         session: &Session<dyn AnyGame>,
@@ -213,17 +241,23 @@ impl Composer {
         // Whoever has the mouse. Somebody alone at the keyboard can have no place yet.
         let mouse = session.controls.who_types();
         let mouse = views.iter().position(|who| usize::from(*who) == mouse).unwrap_or(0);
+        // A mouse that is captured moves in its own points.
+        let is_free = !session.controls.captured();
+        let larger = |area: Area| match is_free {
+            true => frame::scale(size, canvas.into()) / frame::scale(area.size, canvas.into()),
+            false => 1.,
+        };
         let mut panes: Vec<Pane> = Vec::new();
         for (i, (who, area)) in views.iter().zip(areas(size, views.len())).enumerate() {
             let own = Shot {
                 size: area.size,
                 part: None,
-                motion: if i == mouse { shot.motion } else { Vec2::ZERO },
+                motion: if i == mouse { shot.motion * larger(area) } else { Vec2::ZERO },
                 caption: String::new(),
                 notice: String::new(),
                 ..shot.clone()
             };
-            let place = Place { area, window: size, unit };
+            let place = Place { index: i, area, window: size, unit };
             let (mut picture, turn) = self.compose_view(session, &own, &[], window, *who, Some(place))?;
             for fault in std::mem::take(&mut picture.faults) {
                 if !faults.contains(&fault) {
@@ -333,7 +367,10 @@ impl Window {
         let areas = areas(size, views.len());
         let one = |(i, (who, area)): (usize, (&u8, Area))| {
             let known = old.get(i).filter(|_| is_same);
-            let mut new = known.cloned().unwrap_or_else(|| Self::new(player(*who), area, size, canvas));
+            let now = Self::new(player(*who), area, size, canvas);
+            // Where it lies is that of the window as it is now.
+            let mut new =
+                known.map_or(now.clone(), |old| Self { eye: old.eye, flat: old.flat, aimed: old.aimed, ..now });
             if new.eye == new.aimed {
                 new.aimed = rig::placed(world, *who);
                 new.eye = new.aimed;
@@ -355,6 +392,10 @@ impl Window {
     }
     pub fn outside(&self, at: Vec2, whole: Vec2) -> Vec2 {
         (at / self.size * self.share + self.corner) * whole
+    }
+    /// So far on the canvas of the window is so far on that of the view.
+    pub fn moved(&self, by: Vec2, whole: Vec2) -> Vec2 {
+        by / whole / self.share * self.size
     }
     pub fn has(&self, at: Vec2, whole: Vec2) -> bool {
         let at = self.inside(at, whole);

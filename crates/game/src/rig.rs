@@ -517,22 +517,36 @@ pub(crate) fn views(world: &World) -> Vec<u8> {
         Some(_) => return vec![0],
         None => cameras.players().map(|(who, _)| who).collect(),
     };
+    let mut map = cameras.0[0].is_some();
     if all.is_empty() {
-        all.extend(world.all::<Camera2>().filter(|(_, one)| one.active && one.player > 0).map(|(_, one)| one.player));
-        all.sort_unstable();
-        all.dedup();
+        all = flat_players(world);
+        map |= !all.is_empty() && world.all::<Camera2>().any(|(_, one)| one.active && one.player == 0);
     }
     all.truncate(VIEWS);
-    if all.len() == 3 && cameras.0[0].is_some() {
+    if all.len() == 3 && map {
         all.push(NOBODY);
     }
     if all.is_empty() { vec![0] } else { all }
 }
 
+/// The players with a camera in a flat world.
+fn flat_players(world: &World) -> Vec<u8> {
+    let seen = world.all::<Camera2>().filter(|(_, one)| one.active && one.player > 0);
+    let mut all: Vec<u8> = seen.map(|(_, one)| one.player).collect();
+    all.sort_unstable();
+    all.dedup();
+    all
+}
+
 /// How many players have a camera and no room in the picture.
 pub(crate) fn more_views(world: &World) -> usize {
     let cameras = Cameras::of(world);
-    if cameras.whole().is_some() { 0 } else { cameras.players().count().saturating_sub(VIEWS) }
+    let count = match cameras.players().count() {
+        _ if cameras.whole().is_some() => 0,
+        0 => flat_players(world).len(),
+        count => count,
+    };
+    count.saturating_sub(VIEWS)
 }
 
 /// The camera that this player sees through, see [`Cameras`]. 0 is for whoever does not ask for a player: the camera that
@@ -549,6 +563,12 @@ fn active(world: &World, player: u8) -> Option<(Entity, &Rig)> {
     world.first::<Rig>()?;
     let (entity, _) = seen(world, player)?;
     Some((entity, world.get::<Rig>(entity)?))
+}
+/// The one that this player turns: never that of another player, whom they only watch.
+fn own(world: &World, player: u8) -> Option<(Entity, &Rig)> {
+    let (entity, rig) = active(world, player)?;
+    let whose = world.get::<Camera>(entity)?.player;
+    (player == 0 || whose == 0 || whose == player).then_some((entity, rig))
 }
 /// The cameras of all views that have a rig.
 fn all_active(world: &World) -> Vec<Entity> {
@@ -722,10 +742,10 @@ pub struct Gaze {
 
 impl Gaze {
     /// What the mouse, the stick and the keys do with the camera that is seen. `None` if that is nothing. In a split
-    /// screen `Gaze::read(&self.world, &input.player(2))` is what player 2 does with theirs.
+    /// screen `Gaze::read(&self.world, &input.player(2))` is what player 2 does with theirs, and nothing without one.
     pub fn read(world: &World, input: &Controls) -> Option<Self> {
         let player = input.number();
-        let (_, rig) = active(world, player)?;
+        let (_, rig) = own(world, player)?;
         let mut look = Self::default();
         // The name in the bindings, if the game has it, or else a key.
         let axis =
@@ -755,7 +775,7 @@ impl Gaze {
     }
     /// Turn the camera that is seen, or that of the player who did it.
     pub fn turn(&self, world: &mut World) {
-        let Some((entity, rig)) = active(world, self.player) else { return };
+        let Some((entity, rig)) = own(world, self.player) else { return };
         let aim = rig.aim(world, entity);
         let Some(rig) = world.get_mut::<Rig>(entity) else { return };
         if self.yaw != 0. || self.pitch != 0. {

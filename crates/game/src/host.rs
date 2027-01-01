@@ -332,8 +332,12 @@ impl Host<dyn AnyGame> {
 
     /// Describe the interface, so that it is as the state wants it. Returns the commands that came of it.
     pub fn describe_ui(&mut self, size: [u32; 2], still: bool) -> Result<Vec<Value>> {
+        self.describe_for((size, None), still)
+    }
+    /// The same for a picture with the view of one player alone, see [`Shot::player`].
+    fn describe_for(&mut self, whole: ([u32; 2], Option<usize>), still: bool) -> Result<Vec<Value>> {
         let fonts = self.composer.fonts_for(&self.session)?;
-        self.menu.frame(&mut self.session, fonts, size, still, !self.ahead)
+        self.menu.frame(&mut self.session, fonts, whole, still, !self.ahead)
     }
 
     /// Everything of a picture that needs no graphics card.
@@ -362,7 +366,7 @@ impl Host<dyn AnyGame> {
         let part = |i: usize| f64::from(self.size[i]) / f64::from(shot.size[i].max(1));
         let more = part(0).max(part(1));
         let size = shot.size.map(|side| (f64::from(side) * more).round() as u32);
-        self.describe_ui(size, shot.exact)?;
+        self.describe_for((size, shot.player), shot.exact)?;
         if !self.panel.open || self.ahead {
             return self.composer.compose_for(&self.session, shot, &[(&self.menu, size)], window);
         }

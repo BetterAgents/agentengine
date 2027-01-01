@@ -107,7 +107,7 @@ impl Looker {
     fn look(&mut self, session: &mut Session<dyn AnyGame>, size: [u32; 2]) -> Result<Look> {
         let picture = self.composer.compose(session, &Shot { exact: true, ..Shot::first(size) }, &[])?;
         let fonts = self.composer.fonts_for(session)?;
-        self.menu.frame(session, fonts, size, true, false)?;
+        self.menu.frame(session, fonts, (size, Some(0)), true, false)?;
         let mut look = Look {
             view: super::record::view(&picture),
             bodies: BTreeMap::new(),

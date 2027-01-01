@@ -2,6 +2,7 @@
 use crate::any::AnyGame;
 use crate::host::Host;
 use crate::inspect::outline;
+use crate::picture::split::Pane;
 use crate::picture::{Composed, Part, Shot, only_drawn};
 use crate::plane;
 use crate::view::Sight;
@@ -77,8 +78,22 @@ pub fn fitting(picture: &Composed, zoom: f64) -> f64 {
 
 impl Host<dyn AnyGame> {
     /// The box of an entity and of all that hangs on it, in the pixels of a picture of `size` that was described just
-    /// now. It can lie outside. `None` for one that shows nothing and has no place either.
+    /// now. It can lie outside, apart from a split screen. `None` for one that shows nothing and has no place either.
     pub fn bounds(&self, picture: &Composed, who: Entity, size: [u32; 2]) -> Option<Bounds> {
+        if !picture.panes.is_empty() {
+            // In the view that shows most of it.
+            let part = |pane: &Pane| {
+                let of = |v: [u32; 2], i: usize| v[i] as f32 * size[i] as f32 / picture.size[i].max(1) as f32;
+                let [w, h] = [0, 1].map(|i| of(pane.area.size, i));
+                let own = self.bounds(&pane.picture, who, [w.round() as u32, h.round() as u32])?;
+                let [left, top, right, bottom] = [own[0].max(0.), own[1].max(0.), own[2].min(w), own[3].min(h)];
+                let (x, y) = (of(pane.area.corner, 0), of(pane.area.corner, 1));
+                (left < right && top < bottom)
+                    .then_some(((right - left) * (bottom - top), [left + x, top + y, right + x, bottom + y]))
+            };
+            let all = picture.panes.iter().filter_map(part);
+            return all.reduce(|a, b| if b.0 > a.0 { b } else { a }).map(|(_, bounds)| bounds);
+        }
         let live = self.session.live();
         let world = live.world?;
         let times = size[1] as f32 / picture.size[1].max(1) as f32;

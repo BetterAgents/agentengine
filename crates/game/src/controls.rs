@@ -747,12 +747,17 @@ impl Controls {
     }
     /// Where a place of the world is on the canvas, as [`pointer`](Self::pointer) has it, in the picture of the last tick.
     /// So a game finds who is in a box that the player has drawn, or who is nearest to a click. `None` behind the camera,
-    /// and without one. In [`Game::draw`](crate::Game::draw) it is [`Frame::at`](crate::Frame::at).
+    /// and without one. In a split screen it is the view under the pointer, or that of [`player`](Self::player). In
+    /// [`Game::draw`](crate::Game::draw) it is [`Frame::at`](crate::Frame::at).
     pub fn at(&self, place: impl Into<crate::Spot>) -> Option<Vec2> {
-        match place.into() {
-            crate::Spot::Space(place) => self.eye.as_ref()?.project(place, self.size),
-            crate::Spot::Flat(place) => Some(self.flat?.to_canvas(place)),
-        }
+        let view = self.under(self.pointer);
+        let (eye, flat, size) =
+            view.map_or((&self.eye, self.flat, self.size), |view| (&view.eye, view.flat, view.size));
+        let at = match place.into() {
+            crate::Spot::Space(place) => eye.as_ref()?.project(place, size)?,
+            crate::Spot::Flat(place) => flat?.to_canvas(place),
+        };
+        Some(view.map_or(at, |view| view.outside(at, self.size)))
     }
     /// How large the canvas is, for a pointer at the edge of the picture. The same as [`Frame::size`](crate::Frame::size).
     pub fn size(&self) -> Vec2 {

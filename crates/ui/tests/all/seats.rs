@@ -490,3 +490,25 @@ fn what_opens_in_a_view_stays_in_it() {
     let view = stage.ui.tree().0.iter().find(|w| w.path == "view-2").map(|w| w.rect.size);
     assert_eq!(view, Some(Vec2::new(1280., 720.)));
 }
+
+#[test]
+fn a_player_can_have_two_pages_in_their_view() {
+    let part = Rect2 { position: Vec2::ZERO, size: Vec2::new(640., 720.) };
+    let mut stage = stage();
+    stage.ui.views(&[(1, part), (2, Rect2 { position: Vec2::new(640., 0.), ..part })]);
+    let mut show = |name: Option<&str>| {
+        stage.frame(|ui| {
+            ui.in_view(1, |ui| ui.at(20, 20).button("Go").clicked());
+            if let Some(name) = name {
+                ui.id(name);
+            }
+            ui.in_view(1, |ui| ui.at(20, 90).button("Go").clicked());
+        });
+        let names: Vec<_> = stage.ui.tree().0.iter().map(|w| w.path.clone()).collect();
+        (names, stage.ui.problems())
+    };
+    let (names, problems) = show(Some("bag"));
+    assert!(names.contains(&"view-1/go".into()) && names.contains(&"bag/go".into()), "{names:?}");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(show(None).1.iter().any(|one| one.fix.contains("`id`")), "one name for both is told");
+}

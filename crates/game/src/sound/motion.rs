@@ -132,7 +132,7 @@ struct Listener {
 impl Listener {
     fn of(world: &World, flat: bool, ear: Option<Entity>) -> Self {
         let (camera, target) = if flat {
-            match world.all::<Camera2>().find(|(_, look)| look.active) {
+            match agentengine_sprite::seen(world, 0).and_then(|id| Some((id, world.get::<Camera2>(id)?))) {
                 Some((id, look)) => (Some(id), look.follow.or(Some(id))),
                 None => (None, None),
             }

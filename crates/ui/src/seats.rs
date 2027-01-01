@@ -145,6 +145,9 @@ impl Ui {
     /// # }
     /// ```
     ///
+    /// A second one for the same player in the same frame, such as that of a menu beside that of a game, needs a name of
+    /// its own before it: `ui.id("bag")`. A [`toast`](Self::toast) is for all, over the middle of the window.
+    ///
     /// While the window is not divided, such as alone or in a scene that all see together, it is the whole window. `None`
     /// if it is divided, and this player has no part of it.
     pub fn in_view<R>(&mut self, number: usize, describe: impl FnOnce(&mut Ui) -> R) -> Option<R> {
@@ -170,8 +173,8 @@ impl Ui {
             align: Some(Align::Start),
             ..Layout::default()
         };
-        self.next = Default::default();
-        let name = self.scene.say(&format!("view-{number}"));
+        let next = std::mem::take(&mut self.next);
+        let name = next.name.unwrap_or_else(|| self.scene.say(&format!("view-{number}")));
         Some(self.for_player(number, |ui| {
             let flags = is::NAMED | is::CONTAINER;
             let index = ui.push(Node { role: Role::Group, name, flags, layout, ..Node::default() });

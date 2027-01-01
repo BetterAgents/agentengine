@@ -211,6 +211,9 @@ impl Controls {
         }
         if let Some(view) = self.views.iter().find(|view| view.player == number) {
             one.pointer = view.inside(self.pointer, self.size);
+            if !self.captured {
+                (one.motion, one.turned) = (view.moved(self.motion, self.size), view.moved(self.turned, self.size));
+            }
             (one.size, one.eye, one.flat) = (view.size, view.eye, view.flat);
             one.views.clear();
         }

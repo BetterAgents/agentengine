@@ -324,12 +324,13 @@ impl Composed {
         let shot = shot.time(self.time).overlay(self.overlay);
         Some(if self.eye.is_some() { shot.over() } else { shot })
     }
-    /// From where it is heard: once for each view that shows a world.
+    /// From where it is heard: once for each player whose view shows a world. Nobody listens at a map from above.
     pub fn ears(&self) -> Vec<Ear> {
         if self.panes.is_empty() {
             return vec![ear(self.eye.as_ref(), self.flat_eye())];
         }
-        let views = self.panes.iter().map(|pane| ear(pane.picture.eye.as_ref(), pane.picture.flat_eye()));
+        let players = self.panes.iter().filter(|pane| pane.player > 0);
+        let views = players.map(|pane| ear(pane.picture.eye.as_ref(), pane.picture.flat_eye()));
         let ears: Vec<Ear> = views.filter(|ear| *ear != Ear::Nowhere).collect();
         if ears.is_empty() { vec![Ear::Nowhere] } else { ears }
     }
@@ -422,6 +423,8 @@ pub struct Composer {
     /// How often somebody has used the fonts since they were made.
     used: u32,
     pub(crate) weather: Weather,
+    /// Those of the views after the first one, as far as `draw` has given them another sky.
+    weathers: Vec<Weather>,
     /// For which of several views the stage is set.
     turned: Option<split::Turn>,
 }
@@ -465,6 +468,7 @@ impl Composer {
             letters: Letters::default(),
             used: 0,
             weather: Weather::default(),
+            weathers: Vec::new(),
             turned: None,
         }
     }
@@ -640,9 +644,11 @@ impl Composer {
         self.fonts_for(session)?;
         let Some(fonts) = &mut self.fonts else { return Err(Fault::new("no fonts")) };
         let now = game.view().unwrap_or_default();
+        // That of the game is of the first player.
+        let is_own = pane.is_some() || shot.player.is_some_and(|who| who > 0);
         let view = match &follows {
             // The game has no other view than this camera.
-            Some(one) if pane.is_some() || rig::view(world, who) == Some(now) => one.view,
+            Some(one) if is_own || rig::view(world, who) == Some(now) => one.view,
             _ => {
                 let view = view::View::between(session.view.as_ref().unwrap_or(&now), &now, shot.weight);
                 if captured { view.followed(shot.motion) } else { view }
@@ -895,9 +901,9 @@ impl Composer {
                 Fault::new("warning: the function for the picture asks for depth, and a flat world has none").fix(fix),
             );
         }
-        let mut lit = eye
-            .as_ref()
-            .map(|eye| self.weather.light(&sky, eye, bounds, fine, session.tick, shot.grain, &self.library));
+        let weather = split::weather(&mut self.weather, &mut self.weathers, &sky, pane.as_ref());
+        let mut lit =
+            eye.as_ref().map(|eye| weather.light(&sky, eye, bounds, fine, session.tick, shot.grain, &self.library));
         if shot.overlays.iter().any(|name| name == "soft-shadows")
             && let (Some(lit), Some(eye)) = (&lit, &eye)
         {
@@ -1206,16 +1212,16 @@ impl Composer {
         Ok((composed, turn))
     }
 
-    /// See [`Reach::lights`]. `eye` is that of the view with the light `now`.
+    /// See [`Reach::lights`]. `eye` is that of the view with this sky and the light `now`.
     fn lights(
         &self,
-        reach: &Reach,
+        (reach, sky): (&Reach, Option<&crate::Sky>),
         now: &agentengine_render::Environment,
         eye: &Eye,
         own: Option<Own>,
         fine: bool,
     ) -> Vec<agentengine_render::Environment> {
-        let Some(sky) = &self.weather.known else { return vec![now.clone()] };
+        let Some(sky) = sky else { return vec![now.clone()] };
         // The faults of the other skies are told when they come. Those of the present one are told already.
         let told = self.library.take_faults();
         let mut weather = Weather::default();
@@ -1685,6 +1691,7 @@ impl Painter {
         if let Some(particles) = &mut self.effects.particles {
             particles.hide(composer.stage.gone.clone());
         }
+        let known = composer.sky_of(&picture);
         if let Some(lit) = &mut picture.lit {
             lit.environment.temporal = request;
             lit.environment.screen.clone_from(&screen);
@@ -1697,7 +1704,7 @@ impl Painter {
             let casts = self.effects.shadows;
             let all = picture.seconds.iter_mut().map(|one| &mut one.lit).chain([&mut *lit]);
             all.for_each(|lit| lit.environment.guest_shadows = casts);
-            if let (Some(map), Some(sky)) = (&composer.map, &composer.weather.known) {
+            if let (Some(map), Some(sky)) = (&composer.map, known) {
                 let coming = map.reach.coming(sky);
                 lit.environment.coming = coming;
                 let cameras = picture.seconds.iter_mut().filter(|one| !portrait::is_figure(&one.name));
@@ -1761,14 +1768,15 @@ impl Painter {
                         self.reach.take().filter(|(of, _)| self.map_shaders.is_some() && Arc::ptr_eq(of, &map.reach));
                     let (_, loaded) = reach.insert(known.unwrap_or_else(|| (map.reach.clone(), [false; 2])));
                     if !std::mem::replace(&mut loaded[far], true) {
+                        let here = (&*map.reach, composer.sky_of(&picture));
                         for (one, (_, _, view)) in picture.seconds.iter().zip(&inside) {
                             lights.push(match portrait::is_figure(&one.name) {
                                 true => vec![view.environment.clone()],
-                                false => composer.lights(&map.reach, &view.environment, &one.eye, None, self.fine),
+                                false => composer.lights(here, &view.environment, &one.eye, None, self.fine),
                             });
                         }
                         let own = picture.own_view;
-                        lights.push(composer.lights(&map.reach, &view.environment, eye, own, self.fine));
+                        lights.push(composer.lights(here, &view.environment, eye, own, self.fine));
                         if later.is_some() {
                             later_lights.clone_from(&lights[inside.len()]);
                             later_lights.iter_mut().for_each(|light| light.temporal = later);
@@ -2277,16 +2285,18 @@ impl Painter {
     /// Take the times of a finished picture without waiting for one.
     fn look_at_times(&mut self) -> Result<()> {
         make_room(&mut self.pending);
-        let mut found = None;
+        let mut last = None;
         for (i, one) in self.pending.iter_mut().enumerate() {
             for frame in &mut one.frames {
                 one.found.extend(frame.try_timings(&self.gpu)?);
             }
             if one.found.len() == one.frames.len() {
-                found = Some(i);
+                last = Some(i);
             }
         }
-        if let Some(one) = found.and_then(|i| self.pending.drain(..=i).next_back()) {
+        // Another picture can be finished at the same look as that of the window.
+        let all: Vec<_> = last.map_or_else(Vec::new, |i| self.pending.drain(..=i).collect());
+        for one in all.into_iter().filter(|one| one.found.len() == one.frames.len()) {
             self.keep(one.found, one.report);
             if one.window {
                 self.window_time = self.timings.last().map(|(_, whole)| *whole);
