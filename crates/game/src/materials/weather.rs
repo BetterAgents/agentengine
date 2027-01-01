@@ -140,6 +140,11 @@ impl Climate<'_> {
         old.near == self.nearest(at)
     }
 
+    /// The same for what stands still and is the same otherwise.
+    pub fn rests(&self, old: Option<&Treatment>) -> bool {
+        old.is_none_or(|old| old.moving || old.manual_line || old.footprint == self.sheets().0)
+    }
+
     pub fn on(
         &self,
         entity: Entity,

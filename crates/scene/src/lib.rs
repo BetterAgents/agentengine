@@ -18,7 +18,7 @@ pub use add::{Finished, Overlay, target};
 pub use agentengine_reflect::Change;
 pub use links::for_each_entity;
 pub use look::{Source, summary};
-pub use map::{Anchor, Cell, Map, Stays};
+pub use map::{Anchor, Cell, Map, Owners, Stays};
 pub use put::{Home, Put, Reach};
 pub use reload::Edits;
 pub use schema::{describe, schema};
