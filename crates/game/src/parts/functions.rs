@@ -25,6 +25,19 @@ fn shader(root: &Path, name: &str, text: &str) {
     std::fs::create_dir_all(root.join("shaders")).unwrap();
     std::fs::write(root.join("shaders").join(format!("{name}.wgsl")), text).unwrap();
 }
+fn write_picture(root: &Path, name: &str, [r, g, b]: [u8; 3]) {
+    let rgba = [r, g, b, 255].repeat(4 * 4);
+    std::fs::create_dir_all(root.join("assets")).unwrap();
+    Pixels { width: 4, height: 4, rgba }.write_png(root.join(format!("assets/{name}.png"))).unwrap();
+}
+/// The box becomes a figure, seen from before.
+fn to_figure(host: &mut Host<Parts>) {
+    let world = &mut host.session.state.game.world;
+    let (one, eye) = (world.find("box").unwrap(), world.find("eye").unwrap());
+    world.remove::<Mesh>(one);
+    world.insert(one, Animator { model: "mannequin".into(), ..Animator::default() });
+    world.insert(eye, Transform::at(Vec3::new(0., 1.2, 5.)));
+}
 /// A box from above, with this material.
 fn boxed(functions: &[(&str, &str)], material: &str) -> (tempfile::TempDir, Host<Parts>) {
     let folder = tempfile::tempdir().unwrap();
@@ -105,6 +118,50 @@ fn a_function_that_changes_nothing_gives_the_same_picture() {
 }
 
 #[test]
+fn a_function_has_a_second_picture() {
+    let mask = "fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.light = vec3f(0.0, at.orm.b, 0.0);
+    look.color = vec3f(0.0);
+    return look;
+}";
+    let (folder, mut host) = boxed(&[("mask", mask)], "{ shader = 'mask', roughness = 0.3 }");
+    write_picture(folder.path(), "dark", [255, 255, 0]);
+    write_picture(folder.path(), "bright", [0, 0, 255]);
+    let all = [(None, true), (Some("dark.png"), false), (Some("bright.png"), true), (Some("dark.png"), false)];
+    for is_figure in [false, true] {
+        if is_figure {
+            to_figure(&mut host);
+        }
+        for (orm, green) in all {
+            set(&mut host, |own| own.orm = orm.map(str::to_owned));
+            assert_eq!(middle(&mut host)[1] > 100, green, "{is_figure} {orm:?}");
+        }
+        assert_eq!(told(&mut host), []);
+        // Without the function nobody knows what it means, and it is no metal.
+        set(&mut host, |own| own.shader = Some("gone".into()));
+        let [with, without] = [Some("bright.png"), None].map(|orm| {
+            set(&mut host, |own| own.orm = orm.map(str::to_owned));
+            view(&mut host)
+        });
+        assert!(with == without, "{is_figure}");
+        set(&mut host, |own| own.shader = Some("mask".into()));
+    }
+}
+
+#[test]
+fn a_number_that_changes_in_every_tick_makes_no_more_groups() {
+    let (_folder, mut host) = boxed(&[("green", GREEN)], "{ shader = 'green' }");
+    view(&mut host);
+    let before = host.composer.stage.group_count();
+    for i in 0..20 {
+        set(&mut host, |own| own.numbers = [("green".to_owned(), i as f32 / 20.)].into());
+        view(&mut host);
+    }
+    assert!(host.composer.stage.group_count() <= before + 1, "{before} {}", host.composer.stage.group_count());
+}
+
+#[test]
 fn a_function_sees_metres_on_a_box_of_any_size() {
     let stripes = "fn surface(at: Point) -> Look {
         var look = plain(at);
@@ -140,7 +197,6 @@ fn what_cannot_go_together_is_told_and_drawn_without_the_function() {
         ("vary", "vary = 'tone'"),
         ("flow", "flow = [0, 1]"),
         ("mapping", "mapping = 'world'"),
-        ("orm", "orm = 'checker'"),
         ("emission_texture", "emission_texture = 'checker'"),
         ("height", "height = 'checker'"),
         ("normal_strength", "normal_strength = 0.5"),
@@ -253,14 +309,11 @@ fn a_figure_and_a_flash_go_through_the_function_and_a_fading_thing_is_plain() {
     }";
     let (_folder, mut host) = boxed(&[("shiny", shiny)], "{ color = '#c02020', shader = 'shiny' }");
     let world = &mut host.session.state.game.world;
-    let (one, eye) = (world.find("box").unwrap(), world.find("eye").unwrap());
+    let one = world.find("box").unwrap();
     let flash = crate::Flash::new(Color::rgb(0., 0., 1.), 8);
     for is_figure in [false, true] {
-        let world = &mut host.session.state.game.world;
         if is_figure {
-            world.remove::<Mesh>(one);
-            world.insert(one, Animator { model: "mannequin".into(), ..Animator::default() });
-            world.insert(eye, Transform::at(Vec3::new(0., 1.2, 5.)));
+            to_figure(&mut host);
         }
         let before = middle(&mut host);
         assert!(before[1] > before[0] + 30, "{before:?}");

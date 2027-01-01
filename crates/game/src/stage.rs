@@ -144,6 +144,8 @@ struct Skin {
     polish: bool,
     texture: Option<String>,
     normal: Option<(String, u32)>,
+    /// The second picture of a surface function.
+    orm: Option<String>,
     /// A material of a model, by its number, in place of all others.
     file: Option<(String, u32)>,
     /// Only the opaque parts of a file that meet water need this variant.
@@ -166,6 +168,7 @@ impl Skin {
             polish: look.polish && look.finish == Finish::Lit,
             texture: look.texture.clone().filter(|_| !look.finish.transparent() && rich.is_none()),
             normal: look.normal.clone().filter(|_| lit).map(|file| (file, 1f32.to_bits())),
+            orm: look.orm.clone().filter(|_| function.is_some()),
             file: None,
             band: None,
             rich,
@@ -180,6 +183,7 @@ impl Skin {
             normal_scale: self.normal.as_ref().map_or(0., |(_, strength)| f32::from_bits(*strength)),
             albedo_texture: self.texture.as_ref().map_or(Texture::White, |file| library.texture(file)),
             normal_texture: self.normal.as_ref().map_or(Texture::White, |(file, _)| library.texture(file)),
+            metal_texture: self.orm.as_ref().map_or(Texture::White, |file| library.texture(file)),
             ..Soft::default()
         };
         soft.with(self.function.as_ref())
@@ -1513,6 +1517,11 @@ impl Stage {
         }
     }
 
+    /// How many it has, also those that wait to be used again.
+    #[cfg(test)]
+    pub(crate) fn group_count(&self) -> usize {
+        self.groups.len()
+    }
     /// The programs on this entity's nodes after sync. A model can have one per surface, and a
     /// node can replace any of them. Which triangles are in the picture depends on the camera.
     #[cfg(not(feature = "packaged"))]
@@ -1631,7 +1640,8 @@ impl Stage {
         for part in parts {
             let group = &mut self.groups[part.group];
             group.users -= 1;
-            if group.users == 0 && (group.key.skin.rich.is_some() || group.key.skin.band.is_some()) {
+            let skin = &group.key.skin;
+            if group.users == 0 && (skin.rich.is_some() || skin.band.is_some() || skin.function.is_some()) {
                 self.spare.push(part.group);
             }
             if group.users == 0 && (group.paged || matches!(group.key.form, Form::Made(..))) {
@@ -1666,6 +1676,7 @@ impl Stage {
                 polish: false,
                 texture: None,
                 normal: None,
+                orm: None,
                 file: None,
                 band: None,
                 rich: None,
@@ -1735,6 +1746,7 @@ impl Stage {
                             polish: false,
                             texture: None,
                             normal: None,
+                            orm: None,
                             file,
                             band: waterline.map(|line| Box::new(crate::water::Band::new(line))),
                             rich: None,
@@ -2078,7 +2090,8 @@ impl Key {
             (Some(a), Some(b)) => a.is_like(b),
             (None, None) => match (&self.skin.function, &other.skin.function) {
                 (Some(a), Some(b)) => {
-                    let pictures = |skin: &Skin| (skin.finish, skin.texture.clone(), skin.normal.clone());
+                    let pictures =
+                        |skin: &Skin| (skin.finish, skin.texture.clone(), skin.normal.clone(), skin.orm.clone());
                     a.name == b.name && pictures(&self.skin) == pictures(&other.skin)
                 }
                 _ => self.skin.band.is_some() && other.skin.band.is_some() && self.skin.file == other.skin.file,
@@ -2217,15 +2230,17 @@ fn figure_material(own: &Material, library: &Library) -> render::Material {
     }
     let texture = |file: &Option<String>| file.as_ref().map_or(Texture::White, |file| library.texture(file));
     let light = own.emission.srgb_to_linear();
+    let function = Called::of(own, library);
     let soft = Soft {
         unshaded: own.finish == Finish::Unshaded,
         normal_scale: if own.normal.is_some() { 1. } else { 0. },
         alone: true,
         albedo_texture: texture(&own.texture),
         normal_texture: texture(&own.normal),
+        metal_texture: function.as_ref().map_or(Texture::White, |_| texture(&own.orm)),
         ..colors(own.color, [own.metallic, own.roughness], [light.r, light.g, light.b].map(|v| v * own.energy))
     };
-    soft.with(Called::of(own, library).as_ref())
+    soft.with(function.as_ref())
 }
 
 fn colors(color: Color, [metallic, roughness]: [f32; 2], light: [f32; 3]) -> Soft {
@@ -2379,7 +2394,8 @@ fn sieved(base: &render::Material, known: Option<&render::Material>, left: f32) 
         surface: own.surface,
         albedo_texture: own.albedo_texture,
         normal_texture: own.normal_texture,
-        metal_texture: own.metal_texture,
+        // What the second picture means only the function knew.
+        metal_texture: Texture::White,
     });
     if let Some(own) = base.get::<Soft>().or(plain) {
         let light = Color::new(own.surface.z, own.surface.w, own.tint.a, 1.).linear_to_srgb();

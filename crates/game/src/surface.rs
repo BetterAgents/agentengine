@@ -152,7 +152,8 @@ impl Rich {
         // What does nothing alone needs no other shader.
         let usual = Material::default();
         let pictures = look.texture.is_some() || look.normal.is_some();
-        let plain = look.orm.is_none()
+        // A surface function gets it beside the picture.
+        let plain = (look.orm.is_none() || look.shader.is_some())
             && look.emission_texture.is_none()
             && look.over.is_none()
             && look.vary == Vary::None
@@ -264,7 +265,8 @@ impl Rich {
                 pictures: [
                     look.texture.clone(),
                     look.normal.clone(),
-                    look.orm.clone(),
+                    // For a surface function it means something else, also where that is not there.
+                    look.orm.clone().filter(|_| look.shader.is_none()),
                     look.emission_texture.clone(),
                     look.height.clone().filter(|_| over.is_some() || look.wet > 0. || weather),
                     of_layer(&layer.texture),
@@ -509,6 +511,10 @@ mod tests {
         assert!(!rich(|look| (look.finish, look.wet) = (Finish::Glass, 1.)));
         assert!(rich(|look| look.mapping = Mapping::World) && rich(|look| look.orm = Some("c.png".into())));
         assert!(rich(|look| look.over = Some(Layer::default())) && rich(|look| look.finish = Finish::Tinted));
+        let of_function = Material { shader: Some("own".into()), orm: Some("mask.png".into()), ..usual.clone() };
+        assert!(Rich::new(&of_function, None).is_none());
+        // As it fades, it has no function that knows what the mask means.
+        assert_eq!(Fading::new(&of_function, None).rich.kind.pictures[2], None);
         // What changes in every tick must not make a new material every time.
         let wet = |wet| Rich::new(&Material { wet, ..usual.clone() }, None).unwrap();
         assert!(wet(0.2).is_like(&wet(0.9)) && wet(0.2) != wet(0.9));

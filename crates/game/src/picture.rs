@@ -3372,6 +3372,22 @@ mod tests {
         assert!(most <= Some(3), "{most:?}");
     }
 
+    #[test]
+    fn a_sky_can_do_without_contact_shading() {
+        let mut host = host("post");
+        let world = &mut host.session.state.game.world;
+        let (post, eye, sky) = (world.spawn("post"), world.spawn("eye"), world.spawn("sky"));
+        world.with(post, Mesh::cuboid(0.2, 1.6, 0.2)).with(post, Transform::at(Vec3::new(0., 0.8, 0.)));
+        world.with(eye, crate::Camera::default()).with(eye, Transform::at(Vec3::new(0., 2.5, 5.)).look_at(Vec3::ZERO));
+        world.insert(sky, Sky::new(Mood::Studio));
+        let shot = Shot::new([320, 180]);
+        let [with, without] = contact(&mut host, &shot);
+        assert!(with != without);
+        host.session.state.game.world.get_mut::<Sky>(sky).unwrap().contact = Some(0.);
+        let [with, flat] = contact(&mut host, &shot);
+        assert!(with == flat && flat == without);
+    }
+
     /// What the contact shading costs: the mean time of a picture with it and without.
     #[test]
     #[ignore = "for people"]
