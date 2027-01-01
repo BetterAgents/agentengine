@@ -87,6 +87,9 @@ for (hero, player) in self.world.all::<Player>() {
   `draw` is called once for each view, and `frame.player` says whose it is.
 - **Who aims where.** `View::of_player` and `Eye::of_player` are the camera of one player, and `Gaze` turns only theirs.
   `input.player(2).ray()` goes through their view.
+- **Who is hit, and who talks.** `View::players` are the numbers of all who have a view, and
+  `step.rumble(0.5, 0.2).player = Some(who)` is for one of them. The pieces `feel/hit` and `system/dialogue` do so by
+  themselves.
 - **A scene for all.** A camera without a `player` and with a higher `priority` than theirs has the whole window, until it
   is gone. With three players one whose priority is not higher, for example a map from above, is seen in the last
   quarter.

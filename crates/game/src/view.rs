@@ -216,6 +216,13 @@ impl View {
     pub fn of_player(world: &World, player: usize) -> Self {
         rig::view(Some(world), u8::try_from(player).unwrap_or(u8::MAX - 1)).unwrap_or_default()
     }
+    /// The numbers of the players who each have a part of the picture, in the order of the parts. Empty while it is not
+    /// divided: alone, or in a scene that all see together. `step.rumble(0.5, 0.2).player = Some(2)` is for one of them.
+    pub fn players(world: &World) -> Vec<usize> {
+        let views = rig::views(world);
+        let players = views.iter().filter(|who| **who != 0 && **who != rig::NOBODY).map(|who| usize::from(*who));
+        if views.len() > 1 { players.collect() } else { Vec::new() }
+    }
     /// How far the mouse has turned it since the last tick, as yaw and pitch for a command.
     pub fn turned(&self, input: &Controls) -> Option<[f32; 2]> {
         let motion = input.motion() * f64::from(-self.speed);
@@ -502,6 +509,22 @@ mod tests {
     use agentengine_platform::Input;
     use agentengine_reflect::json;
     use std::time::Duration;
+
+    #[test]
+    fn the_players_are_those_who_have_a_part_of_the_picture() {
+        let mut world = World::default();
+        let mut camera = |own: crate::Camera| {
+            let camera = world.spawn("camera");
+            world.with(camera, agentengine_world::Transform::default()).with(camera, own);
+            View::players(&world)
+        };
+        assert!(camera(crate::Camera::fov(60.).player(2)).is_empty(), "alone");
+        assert_eq!(camera(crate::Camera::fov(60.).player(1)), [1, 2]);
+        // A map beside three of them is nobody's, and a scene for all is one picture.
+        camera(crate::Camera::fov(60.));
+        assert_eq!(camera(crate::Camera::fov(60.).player(4)), [1, 2, 4]);
+        assert!(camera(crate::Camera { priority: 1, ..crate::Camera::fov(60.) }).is_empty());
+    }
 
     /// Somebody who looks around.
     #[derive(Clone, Reflect)]

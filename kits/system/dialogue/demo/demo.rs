@@ -35,6 +35,9 @@ impl Game for Demo {
     }
 
     fn controls(&self, input: &Controls, send: &mut Vec<Command>) {
+        if !View::players(&self.world).is_empty() {
+            input.join("talk", 2);
+        }
         send.extend(self.dialogue.read(&self.world, input).into_iter().map(Command::Talk));
         if self.dialogue.holds() {
             return;
@@ -228,6 +231,91 @@ mod tests {
         drop(play);
         std::fs::remove_dir_all(folder)?;
         Ok(())
+    }
+
+    /// Two players, one at Fenn and one at Gus, each with half of the picture.
+    fn two() -> Play<Demo> {
+        let mut play = Play::<Demo>::new(1).unwrap();
+        play.step(2);
+        let world = &mut play.game_mut().world;
+        let gus = world.global(world.find("gus").unwrap()).origin;
+        world.get_mut::<Camera>(world.find("camera").unwrap()).unwrap().player = 1;
+        let second = world.spawn("second");
+        world.insert(second, Transform::at(gus + vec3(0.5, 0., 1.6)));
+        let camera = world.spawn("second-camera");
+        world.with(camera, Transform::default()).with(camera, Camera::fov(60.).player(2));
+        world.insert(camera, Rig { target: Some(second), ..Rig::default() });
+        play.step(2).press("player 1 talk").step(2);
+        // That was only to come in.
+        play.send(Command::Talk(Wish::Leave)).game_mut().dialogue.now = None;
+        play.press("player 2 talk").step(2).game_mut().dialogue.now = None;
+        play.step(30);
+        play
+    }
+
+    #[test]
+    fn in_a_split_screen_a_talk_belongs_to_who_began_it() {
+        let mut play = two();
+        let hints = play.ui().unwrap().to_string();
+        assert!(hints.contains("Talk to Fenn") && hints.contains("Talk to Gus"), "{hints}");
+        play.press("player 2 talk").step(3);
+        let now = |play: &Play<Demo>| play.game().dialogue.now.clone();
+        let talk = now(&play).unwrap();
+        let world = &play.game().world;
+        assert_eq!((talk.player, talk.you, talk.with), (2, world.find("second"), world.find("gus")));
+        assert!(play.game().dialogue.holds_player(2) && !play.game().dialogue.holds_player(1));
+        // Their camera goes to the talk, and the other one stays.
+        play.step(60);
+        let seen = |play: &Play<Demo>, who: usize| {
+            let world = &play.game().world;
+            let own = world.all::<Camera>().filter(|(_, camera)| usize::from(camera.player) == who);
+            let best = own.max_by_key(|(_, camera)| camera.priority).unwrap().0;
+            world.name(best).unwrap().to_owned()
+        };
+        assert_eq!([seen(&play, 1), seen(&play, 2)], ["camera", "dialogue-camera"]);
+        assert!(play.ui().unwrap().to_string().contains("of player 2"), "{}", play.ui().unwrap());
+        // The first one can neither read on nor begin another one.
+        play.step(300).press("player 1 pad south").press("player 1 talk").step(3);
+        assert_eq!(now(&play).map(|now| (now.doing, now.player)), Some((Doing::Asks, 2)));
+        play.press("player 2 pad south").step(3);
+        assert_ne!(now(&play).unwrap().doing, Doing::Asks);
+        // Whoever leaves ends it, and their half goes with them.
+        let world = &mut play.game_mut().world;
+        for name in ["second", "second-camera"] {
+            world.despawn(world.find(name).unwrap());
+        }
+        play.step(3);
+        assert!(now(&play).is_none() && play.game().world.find("dialogue-camera").is_none());
+        assert!(View::players(&play.game().world).is_empty());
+        play.check().unwrap();
+    }
+
+    #[test]
+    fn a_page_goes_with_its_player_and_a_talk_for_all_takes_the_whole_picture() {
+        let mut play = two();
+        play.press("player 2 talk").step(3).send(Command::Talk(Wish::Read(true))).step(2);
+        assert!(play.game().dialogue.reads);
+        play.send(Command::Talk(Wish::Read(false))).step(2);
+        // The talk of player 2 gives way to one for all, with a camera for all.
+        play.send(Command::Talk(Wish::Begin("camp/hums".into()))).step(60);
+        let world = &play.game().world;
+        let camera = world.get::<Camera>(world.find("dialogue-camera").unwrap()).unwrap();
+        assert_eq!((play.game().dialogue.now.as_ref().unwrap().player, camera.player), (0, 0));
+        assert!(View::players(world).is_empty());
+        for _ in 0..20 {
+            play.send(Command::Talk(Wish::Next)).step(2);
+        }
+        assert!(play.game().dialogue.now.is_none());
+        assert_eq!(View::players(&play.game().world), [1, 2]);
+        // Somebody leaves while they read what was said.
+        play.press("player 2 talk").step(3).send(Command::Talk(Wish::Read(true))).step(2);
+        let world = &mut play.game_mut().world;
+        for name in ["second", "second-camera"] {
+            world.despawn(world.find(name).unwrap());
+        }
+        play.step(3);
+        let (own, world) = (&play.game().dialogue, &play.game().world);
+        assert!(!own.is_open() && world.find("dialogue-camera").is_none());
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub struct HitFeel {
     pub push: f32,
     /// For how many ticks a push goes on.
     pub push_ticks: u32,
-    /// Of a controller, for blows that hurt or come from whom the camera follows.
+    /// Of a controller, for blows that hurt or come from whom the camera follows. With a split screen that of each player.
     pub rumble: [f32; 2],
     pub volume: f32,
     /// A blow that takes this part of the whole health counts as a hard one.
@@ -313,11 +313,10 @@ fn pause(world: &mut World, hit: &Hit, ticks: u32) {
 }
 
 /// Only if it is about whom the camera follows. If it follows nobody it has to be in the picture, in a flat world: nobody
-/// feels what is far away.
+/// feels what is far away. In a split screen each player feels their own hits.
 fn rumble<C>(world: &World, step: &mut Step<C>, hit: &Hit, strength: f32) {
-    let flat = world.all::<Camera2>().find(|(_, camera)| camera.active);
-    let followed = flat.map_or_else(|| world.all::<Rig>().find_map(|(_, rig)| rig.target), |(_, camera)| camera.follow);
-    let is_seen = || {
+    let seconds = 0.12 + f64::from(strength) * 0.2;
+    let is_seen = |flat: Option<(Entity, &Camera2)>| {
         let Some((entity, camera)) = flat else { return true };
         let middle = world.get::<Transform2>(entity).map_or(Vec2::ZERO, |place| place.position);
         match hit.place(world) {
@@ -325,9 +324,29 @@ fn rumble<C>(world: &World, step: &mut Step<C>, hit: &Hit, strength: f32) {
             _ => true,
         }
     };
-    let is_his = followed.is_some() && (followed == hit.blow.to || followed == hit.blow.by);
-    if is_his || followed.is_none() && is_seen() {
-        step.rumble(strength, 0.12 + f64::from(strength) * 0.2);
+    let is_about = |who: Entity| Some(who) == hit.blow.to || Some(who) == hit.blow.by;
+    let players = View::players(world);
+    if players.is_empty() {
+        let flat = world.all::<Camera2>().find(|(_, camera)| camera.active);
+        let rig = || world.all::<Rig>().find_map(|(_, rig)| rig.target);
+        let followed = flat.map_or_else(rig, |(_, camera)| camera.follow);
+        if followed.map_or_else(|| is_seen(flat), is_about) {
+            step.rumble(strength, seconds);
+        }
+        return;
+    }
+    for player in players {
+        // All cameras of this player, because that of a talk looks at somebody else for a while.
+        let space = world.all::<Camera>().filter(|(_, own)| usize::from(own.player) == player);
+        let space =
+            space.filter_map(|(one, _)| world.get::<Rig>(one).and_then(|rig| rig.target).or_else(|| world.parent(one)));
+        let flat = world.all::<Camera2>().find(|(_, own)| own.active && usize::from(own.player) == player);
+        let followed: Vec<Entity> = space.chain(flat.and_then(|(_, own)| own.follow)).collect();
+        // It can be a part, such as the head.
+        let is_his = |who: &Entity| std::iter::successors(Some(*who), |who| world.parent(*who)).any(is_about);
+        if followed.iter().any(is_his) || followed.is_empty() && is_seen(flat) {
+            step.rumble(strength, seconds).player = Some(player);
+        }
     }
 }
 
@@ -348,7 +367,10 @@ fn effect<C>(world: &mut World, step: &mut Step<C>, feel: &HitFeel, hit: &Hit, n
     let spot = match hit.spot(world) {
         // A little towards whoever looks, or the body would hide most of it.
         Spot::Space(at) => {
-            let eye = Eye::of(world).map_or(at, |eye| eye.place.origin);
+            let views = View::players(world);
+            let views = if views.is_empty() { vec![0] } else { views };
+            let eyes = views.into_iter().filter_map(|who| Eye::of_player(world, who)).map(|eye| eye.place.origin);
+            let eye = eyes.min_by(|a, b| a.distance_to(at).total_cmp(&b.distance_to(at))).unwrap_or(at);
             (at + before + (eye - at).limit_length(0.3)).into()
         }
         flat => flat,
