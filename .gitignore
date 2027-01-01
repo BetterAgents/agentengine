@@ -4,4 +4,5 @@
 *.tmp
 # Laid together by kits/build.rs.
 /kits/assets/
+/kits/shaders/
 /kits/CREDITS.md

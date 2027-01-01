@@ -1,0 +1,23 @@
+about = "The whole picture as a cheap print: halftone dots in four inks, plates that have slipped, ink that runs over the lines, warm paper."
+tags = ["post process", "halftone", "print", "risograph", "newspaper", "comic", "dots", "shader", "screen", "look", "style"]
+world = "space"
+made = "The picture from `demo/demo.toml`."
+use = """
+# In a scene, on an entity of its own or on the sky. Every scene that shall look like this needs it:
+[entities.look]
+post_process.shader = "print"
+
+# Or with other numbers instead of that line. They can change in play too, and stand at the top of `shaders/print.wgsl`:
+# post_process = { shader = "print", numbers = { cell = 14, slip = 8 } }
+
+# All lengths are in points, of which a picture is 1080 high: `cell` from dot to dot, `slip` how far the plates are off,
+# `bleed` how far ink runs, `line` the line around things, 0 for none. `black` from 0 to 1 is how much of the dark is the
+# key ink. With a camera without perspective, `flat = 1` lets the dots go along with the world. Else they stay on the glass.
+# A picture less than 720 pixels high has no room for dots of 9 points and shows their mean: look at it with
+# `shot --size 1920x1080`, or take `cell = 16`. In a flat game there are dots, but no lines.
+# The inks and the paper are at the top of the file. For two spot colors write them for CYAN and MAGENTA, and
+# `vec3f(1.0)`, which prints nothing, for YELLOW.
+"""
+
+[picture]
+script = "step 30"

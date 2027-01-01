@@ -547,6 +547,7 @@ mod tests {
             &[
                 ("person/iron-knight/kit.toml", KNIGHT),
                 ("person/iron-knight/assets/prefabs/iron-knight.toml", "character = {}\nparts.a.body2 = {}"),
+                ("person/iron-knight/shaders/rust.wgsl", "fn surface(at: Point) -> Look { return plain(at); }"),
                 ("person/iron-knight/src/iron-knight.rs", "// Physics2\npub fn types(types: &mut Types) {}\n"),
                 ("person/iron-knight/demo/demo.toml", ""),
                 ("rig/person/kit.toml", "about = \"Bones.\"\nuse = \"x\"\n"),
@@ -559,7 +560,7 @@ mod tests {
         let knight = &kits[0];
         assert_eq!((knight.name.as_str(), knight.module().as_str()), ("person/iron-knight", "iron_knight"));
         let files: Vec<String> = knight.files().into_iter().map(|file| file.to).collect();
-        assert_eq!(files, ["assets/prefabs/iron-knight.toml", "src/kit/iron_knight.rs"]);
+        assert_eq!(files, ["assets/prefabs/iron-knight.toml", "shaders/rust.wgsl", "src/kit/iron_knight.rs"]);
         assert_eq!(knight.features, ["physics"], "it is a piece in space");
         assert!(kits[1].features.is_empty(), "code can call its own things like a component");
         let names: Vec<&str> =
