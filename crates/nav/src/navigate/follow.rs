@@ -1,7 +1,8 @@
 //! Which way each walker wants to go, without a thought about the others.
+use super::lead::{FULL, Lead, Part, SOON};
 use super::{Event, Happened};
 use crate::walker::from_map;
-use crate::{Goal, Ground, NoPath, Path, Stuck, Walker, WalkerState, flat};
+use crate::{Goal, Ground, NoPath, Path, Stop, Stuck, Walker, WalkerState, flat};
 use agentengine_core::{Vec2, Vec3, jobs};
 use agentengine_world::Entity;
 use std::collections::BTreeMap;
@@ -23,6 +24,8 @@ pub(super) struct Member {
     pub crossing: bool,
     /// Where it looks, or zero.
     pub heading: Vec3,
+    /// What its group wants of it.
+    pub lead: Option<Lead>,
 }
 
 /// After so many seconds without a path it looks for one again.
@@ -31,6 +34,8 @@ const RETRY: f32 = 1.;
 const PACE: f64 = 0.5;
 /// Whoever is so near to the place nearest to its goal is there, in metres.
 const NEARLY: f64 = 0.05;
+/// Nobody sees whether somebody stands so far beside a place, in metres.
+const NEAT: f32 = 0.15;
 /// So many ticks pass between two looks at whether the way is still free.
 const LOOK: u32 = 8;
 /// After so many seconds without getting nearer, being one step beside a corner is being there.
@@ -39,7 +44,8 @@ const TURNS_BACK: f32 = 0.5;
 impl Member {
     pub fn new(entity: Entity, body: usize, walker: Walker, at: Vec3) -> Self {
         let wanted = flat(if walker.memory.flat { from_map(walker.wanted) } else { walker.wanted });
-        Self { entity, body, walker, at, to: at, wish: Vec2::ZERO, wanted, crossing: false, heading: Vec3::ZERO }
+        let (wish, heading) = (Vec2::ZERO, Vec3::ZERO);
+        Self { entity, body, walker, at, to: at, wish, wanted, crossing: false, heading, lead: None }
     }
     fn is_crossing(&self) -> bool {
         matches!(self.walker.state, WalkerState::Link { waiting: false, .. })
@@ -52,6 +58,9 @@ impl Member {
             self.walker.state = WalkerState::Stuck(why);
             self.tell(Happened::Stuck(why), events);
         }
+    }
+    pub fn is(&self, part: Part) -> bool {
+        self.lead.is_some_and(|lead| lead.part == part)
     }
     /// Forget the way.
     fn lose(&mut self) {
@@ -70,7 +79,7 @@ impl Member {
             }
             return;
         }
-        let Some(wanted) = self.walker.goal else {
+        let Some(wanted) = self.walker.goal.filter(|_| !self.is(Part::Rests)) else {
             self.lose();
             self.walker.state = WalkerState::Idle;
             (self.walker.memory.goal, self.walker.memory.near) = (None, None);
@@ -83,15 +92,32 @@ impl Member {
             self.give_up(Stuck::GoalGone, events);
             return;
         };
+        let straight = self.lead.and_then(|lead| lead.clear);
+        if let (Some(to), true) = (straight, self.is(Part::Marches)) {
+            let Walker { memory, state, .. } = &mut self.walker;
+            (memory.goal, memory.planned, memory.version) = (Some(wanted), to, version);
+            (memory.queued, memory.near, memory.next) = (0, None, 0);
+            memory.stops = vec![Stop { at: to, link: None }];
+            if !matches!(state, WalkerState::Moving | WalkerState::Stuck(Stuck::Blocked)) {
+                *state = WalkerState::Moving;
+                (memory.stalled, memory.nearest, memory.pace) = (0., None, 1.);
+            }
+            return;
+        }
         let far = self.far(goal);
+        let is_fixed = !matches!(wanted, Goal::Entity(_)) || self.is(Part::Ends);
         let memory = &mut self.walker.memory;
         let begin = memory.goal != Some(wanted) || self.walker.state == WalkerState::Idle;
         // A goal that is far away can move more before that matters.
-        let slack = if matches!(wanted, Goal::Entity(_)) { 0.1 + far * 0.1 } else { 0. };
+        let slack = if is_fixed { 0. } else { 0.1 + far * 0.1 };
         let moved = memory.planned.distance_to(goal) > slack;
         let again = match self.walker.state {
             // It stays until it is pushed away, or until the goal goes on.
-            WalkerState::Arrived => far > f64::from(memory.hold + self.walker.radius.max(0.2) * 1.5),
+            WalkerState::Arrived => {
+                // In a row it steps back by itself.
+                let row = self.lead.filter(|lead| lead.clear.is_some()).map_or(0., |lead| lead.gap as f32 * 2.);
+                far > f64::from(memory.hold + row.max(self.walker.radius.max(0.2) * 1.5))
+            }
             WalkerState::Stuck(Stuck::NoPath(_) | Stuck::GoalGone) => {
                 memory.stalled += seconds as f32;
                 memory.stalled >= RETRY || memory.version != version || moved && memory.near.is_some()
@@ -112,6 +138,10 @@ impl Member {
             (memory.stalled, memory.nearest, memory.pace, memory.near) = (0., None, 1., None);
         } else if again {
             memory.queued = memory.queued.max(1);
+        }
+        if let (Some(to), true) = (straight, self.walker.memory.queued > 0) {
+            let stops = [self.at, to].map(|at| Stop { at, link: None }).to_vec();
+            self.take(Ok(Path { stops }), None, goal, ground, events);
         }
     }
 
@@ -268,8 +298,14 @@ impl Search {
                 let member = &members[*i];
                 let (before, mut near) = (work, None);
                 let streamed = ground.is_streamed();
-                let further =
-                    path.as_ref().is_err_and(|why| streamed || member.walker.approach && *why != NoPath::NoStart);
+                // Whoever is sent to a house or a rock means its edge.
+                let beside = |why: &NoPath| {
+                    *why == NoPath::NoGoal
+                        && member.lead.is_none()
+                        && matches!(member.walker.goal, Some(Goal::Entity(_)))
+                };
+                let goes = |why: &NoPath| beside(why) || member.walker.approach && *why != NoPath::NoStart;
+                let further = path.as_ref().is_err_and(|why| streamed || goes(why));
                 // The first one always gets an answer, and so does the one whose search has just ended.
                 let later = further && work >= most && !found.is_empty() && *i != last;
                 if let Err(why) = path
@@ -281,8 +317,11 @@ impl Search {
                     }
                     if near.is_some() {
                         path = Err(NoPath::Unloaded);
-                    } else if member.walker.approach && why != NoPath::NoStart {
+                    } else if goes(&why) {
                         near = ground.find_nearest(member.at, self.goal, member.walker.radius, costs, &mut work);
+                        if beside(&why) {
+                            path = near.take().ok_or(why);
+                        }
                     }
                 }
                 found.push(Found { path, further, later, near, work: [own, work - before] });
@@ -422,6 +461,15 @@ impl Member {
         if self.is_crossing() {
             return self.cross(seconds, events);
         }
+        // Who was pushed a little out of a row goes back into it.
+        if self.walker.state == WalkerState::Arrived
+            && let Some(Lead { part: Part::Ends, clear: Some(place), speed, .. }) = self.lead
+            && self.walker.memory.hold <= NEAT
+            && self.far(place) > f64::from(NEAT)
+        {
+            self.wish = (flat(place - self.at) / SOON).limit_length(speed * 0.5);
+            return;
+        }
         if self.walker.memory.stops.is_empty() || self.walker.state == WalkerState::Arrived {
             if ground.is_streamed() && self.walker.memory.queued > 0 {
                 self.wanted = Vec2::ZERO;
@@ -431,7 +479,12 @@ impl Member {
         }
         self.walker.memory.ticks = self.walker.memory.ticks.wrapping_add(1);
         let mut looks = self.walker.memory.ticks.wrapping_add(number).is_multiple_of(LOOK);
-        let (speed, radius) = (f64::from(self.walker.speed), self.walker.radius);
+        let own = f64::from(self.walker.speed);
+        let (speed, radius) = (self.lead.map_or(own, |lead| lead.speed), self.walker.radius);
+        if let Some(Lead { march: Some(wish), left, .. }) = self.lead {
+            self.wish = wish;
+            return self.watch(wish.length(), left, seconds, events);
+        }
         let step = speed * seconds;
         // Turn to the next corner as soon as nothing is in between.
         while let [here, next, ..] = self.walker.ahead()
@@ -496,12 +549,27 @@ impl Member {
             }
         } else if last {
             // Whoever follows somebody stops in front of them.
-            let edge = goal.filter(|_| matches!(self.walker.goal, Some(Goal::Entity(_))));
+            let edge = goal.filter(|_| matches!(self.walker.goal, Some(Goal::Entity(_))) && self.lead.is_none());
             let room = edge.map_or(0., |(_, other)| f64::from(other + radius));
             let left = if room > 0. { self.far(edge.map_or(target, |edge| edge.0)) - room } else { far };
             let high = self.walker.height.max(0.5);
-            slow = left - f64::from(self.walker.reach) * 0.5;
-            if let Some(why) = self.walker.memory.near {
+            // In a row everybody looks for the exact place.
+            let reach = if self.lead.is_some() { self.walker.reach.min(0.1) } else { self.walker.reach };
+            slow = left - f64::from(reach) * 0.5;
+            // The ground ends before the edge if it is made for somebody wider.
+            let beside = edge.is_some() && far <= NEARLY;
+            if edge.is_some() {
+                slow = slow.min(far);
+            }
+            let full = |lead: Lead| {
+                let patience = if lead.full { FULL } else { FULL + self.walker.patience };
+                self.walker.memory.stalled > patience && left < lead.gap * 2.5
+            };
+            if self.is(Part::Marches) {
+                slow = f64::INFINITY;
+            } else if self.is(Part::Ends) && self.lead.is_some_and(full) {
+                return self.arrive(goal, events);
+            } else if let Some(why) = self.walker.memory.near {
                 // Near enough to the goal itself is near enough here too, although it cannot get to it.
                 let left = goal.map_or(far, |(at, other)| {
                     self.far(at) - f64::from(other) - f64::from(edge.map_or(0., |_| radius))
@@ -512,7 +580,7 @@ impl Member {
                     return self.halt(target, why, events);
                 }
                 slow = far;
-            } else if left <= f64::from(self.walker.reach).max(0.01) && (self.at.y - target.y).abs() <= high {
+            } else if (beside || left <= f64::from(reach).max(0.01)) && (self.at.y - target.y).abs() <= high {
                 return self.arrive(goal, events);
             }
         }
@@ -522,7 +590,7 @@ impl Member {
         let way = flat(target - self.at);
         let wish = speed.min(brake);
         self.wish = if far > 1e-4 { way * (wish / far) } else { Vec2::ZERO };
-        self.watch(wish, seconds, events);
+        self.watch(wish, 0., seconds, events);
     }
 
     /// Whether it can go straight to `next` instead of first to `corner`, and that does not cost more.
@@ -533,27 +601,31 @@ impl Member {
         around().is_none_or(|around| direct <= around * 1.0001)
     }
 
-    /// Notice when it does not get ahead.
-    fn watch(&mut self, wish: f64, seconds: f64, events: &mut Vec<Event>) {
+    /// Notice when it does not get ahead. Behind its way, so much more follows.
+    fn watch(&mut self, wish: f64, more: f64, seconds: f64, events: &mut Vec<Event>) {
+        // Who waits for the others of its group does not want to get ahead.
+        let waits = self.is(Part::Marches) && wish < f64::from(self.walker.speed) * 0.35;
+        let in_group = self.is(Part::Marches);
         let walker = &mut self.walker;
         let moved = walker.memory.seen.map_or(Vec2::ZERO, |seen| flat(self.at - seen)) / seconds;
         let ahead = if wish > 0. { moved.dot(self.wish) / (wish * wish) } else { 0. };
         let weight = (seconds / PACE).min(1.) as f32;
         walker.memory.pace += (ahead.clamp(-1., 1.) as f32 - walker.memory.pace) * weight;
         // Back and forth is not nearer.
-        let mut left = 0.;
+        let mut left = more as f32;
         walker.ahead().iter().fold(self.at, |from, stop| {
             left += flat(from).distance_to(flat(stop.at)) as f32;
             stop.at
         });
-        if walker.memory.nearest.is_none_or(|nearest| left < nearest - walker.radius * 0.5) {
+        if waits || walker.memory.nearest.is_none_or(|nearest| left < nearest - walker.radius * 0.5) {
             (walker.memory.nearest, walker.memory.stalled) = (Some(left), 0.);
             if walker.state == WalkerState::Stuck(Stuck::Blocked) {
                 walker.state = walker.on_the_way();
             }
         } else {
             walker.memory.stalled += seconds as f32;
-            if walker.memory.stalled > walker.patience {
+            // In a group one waits for the others, and goes through a gate after them.
+            if walker.memory.stalled > walker.patience * if in_group { 3. } else { 1. } {
                 self.give_up(Stuck::Blocked, events);
             }
         }
@@ -562,8 +634,9 @@ impl Member {
     /// Nobody should be held up for ever where there is no room to get past each other. After a few seconds in such a
     /// place, people turn sideways.
     fn breathe(&mut self, seconds: f64) {
+        let between = self.is(Part::Ends);
         let Walker { state, memory, .. } = &mut self.walker;
-        if *state == WalkerState::Stuck(Stuck::Blocked) && memory.cramped {
+        if *state == WalkerState::Stuck(Stuck::Blocked) && memory.cramped || between && memory.stalled > FULL {
             memory.slim = (memory.slim + seconds as f32 / 4.).min(1.);
         } else if !memory.squeezes {
             memory.slim = (memory.slim - seconds as f32).max(0.);
@@ -637,8 +710,11 @@ fn settle(members: &mut [Member], goals: &[Option<(Vec3, f32)>], events: &mut Ve
     }
     for i in 0..members.len() {
         let member = &members[i];
-        let Some((goal, _)) = goals[i] else { continue };
-        if !matches!(member.walker.state, WalkerState::Moving | WalkerState::Stuck(Stuck::Blocked)) || !is_last(member)
+        let Some((goal, _)) = goals[i].filter(|_| !member.is(Part::Marches)) else { continue };
+        // Who is held up at the last corner by those who stand around it gets no nearer either.
+        let waits = || member.walker.state == WalkerState::Stuck(Stuck::Blocked) && member.walker.ahead().len() == 2;
+        if !matches!(member.walker.state, WalkerState::Moving | WalkerState::Stuck(Stuck::Blocked))
+            || !is_last(member) && !waits()
         {
             continue;
         }
@@ -655,9 +731,9 @@ fn settle(members: &mut [Member], goals: &[Option<(Vec3, f32)>], events: &mut Ve
         let touches = there.iter().any(|(other, its)| {
             let other = &members[*other];
             let both = radius + f64::from(other.walker.radius);
-            // Two goals that are nearer than that are as good as one.
+            // Two goals that are nearer than that are as good as one, and so are two sides of a house.
             member.far(other.at) < both * slack
-                && flat(goal).distance_to(flat(*its)) < both
+                && (flat(goal).distance_to(flat(*its)) < both || same_house(member, other))
                 && (member.at.y - other.at.y).abs() < member.walker.height
         });
         if touches {
@@ -665,6 +741,10 @@ fn settle(members: &mut [Member], goals: &[Option<(Vec3, f32)>], events: &mut Ve
             members[i].wish = Vec2::ZERO;
         }
     }
+}
+
+fn same_house(one: &Member, other: &Member) -> bool {
+    one.walker.memory.side.is_some() && one.walker.goal == other.walker.goal
 }
 
 /// The same for those who can only get near their goal.
@@ -687,7 +767,7 @@ fn settle_near(members: &mut [Member], goals: &[Option<(Vec3, f32)>], events: &m
             let other = &members[*other];
             let both = f64::from(member.walker.radius + other.walker.radius);
             member.far(other.at) < both * 1.3
-                && flat(goal).distance_to(flat(*its)) < both
+                && (flat(goal).distance_to(flat(*its)) < both || same_house(member, other))
                 && (member.at.y - other.at.y).abs() < member.walker.height
         });
         if touches {

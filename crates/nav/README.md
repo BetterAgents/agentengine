@@ -47,11 +47,13 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 - For grids see also `open`, `set_costs`, `line_of_sight`, `smooth` and `flow` for many with one goal.
 - On a mesh `put` and `remove` pieces, also `Piece::zone` for mud. See also `path_near`, `path_for`, `shortest`
   (by length alone), `reachable`, `nearest`, `ray`, `random_point` and `problems` for links without ground.
-- `Walker` is somebody who walks to a point or an entity, `Obstacle` something else to go around. With
-  `moves: false` the game moves the walker with the velocity `wanted`, for example with a physics engine. With
-  `approach: true` it goes as near as it can before it is `Stuck`. It goes on when a way opens.
-- `navigate_with` takes the `work` for each tick, bodies `passing` by and `only` to choose who walks on each mesh.
-  `explain` tells about all who are stuck.
+- `Walker` is somebody who walks to a point or up to an entity, `Obstacle` something else to go around. With `moves:
+  false` the game moves it with the velocity `wanted`, such as with a physics engine. With `approach: true` it goes as
+  near as it can before it is `Stuck`. It goes on when a way opens.
+- `Group::to(place).send(&mut world, &walkers)` is one order for many: one search, rows that fold where it is narrow, a
+  place for each at the end, `has_arrived`. Groups take turns at a gate.
+- `navigate_with` takes the `work` for each tick, bodies `passing` by, `only` to choose who walks on each mesh, and the
+  `edge` of a house that somebody goes to. `explain` tells why some are stuck, one line for each cause.
 - `overlay()` of a mesh or a grid and `Overlay::walkers(&world)` give lines and labels to draw.
 - Call `types` at the start, so that scenes and saves know the components.
 
@@ -76,11 +78,11 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
   origin without a turn, such as a level that holds it.
 - The mesh is made for one radius and height. A walker may be slimmer, not wider.
 - Without a map, a mesh saves its settings, pieces, links and `version` and rebuilds on load. The hash counts changes.
-- What walkers remember is in their component, so a save in the middle of a crowd goes on the same.
+  What walkers and groups remember is in their components, so a save in the middle of a crowd goes on the same.
 - `work` limits the searches of a tick. One goal for many costs less. Who waits keeps an old path until tiles change.
 - Who is in a door goes first, and so does who comes out of it. Where nobody can get past anybody, such as in an
   alley, walkers squeeze past each other after their `patience`, and only there they overlap much.
-- Where all ground costs the same, a path is the shortest one on the map. With costs it can be a little longer.
+- Where all ground costs the same, a path is the shortest one on the map. With costs it can be longer.
 
 ## How fast
 
@@ -94,6 +96,4 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 | 1,000 paths of 105 m across it | 21 ms |
 | a tick with 1,000 walkers on one thread. In a window several can [share](../core/src/jobs/team.rs) it | 2.7 ms |
 
-The examples `pictures` and `crowds` draw to a folder. `crowds` also prints arrivals, times and overlap.
-
-`cargo test -p agentengine-nav`
+The examples `pictures`, `crowds` and `groups` draw to a folder. The last two also print times.

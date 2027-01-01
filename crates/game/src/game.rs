@@ -1298,7 +1298,8 @@ impl<C> Step<'_, C> {
         }
         crate::walking::prepare(world, crate::walking::feet);
         let passing = crate::walking::passing(world, physics);
-        let events = self.walk(world, &navigation.mesh, navigation.work, &passing);
+        let edge = |world: &World, entity, from| crate::walking::edge_in_space(world, physics, entity, from);
+        let events = self.walk(world, &navigation.mesh, navigation.work, &passing, Some(&edge));
         crate::walking::lead(world);
         events
     }
@@ -1320,7 +1321,11 @@ impl<C> Step<'_, C> {
         let passing = crate::walking::passing2(world);
         #[cfg(not(feature = "physics-flat"))]
         let passing = [];
-        let events = self.walk(world, &navigation.grid, navigation.work, &passing);
+        #[cfg(feature = "physics-flat")]
+        let edge: Option<&agentengine_nav::Edge> = Some(&crate::walking::edge_on_map);
+        #[cfg(not(feature = "physics-flat"))]
+        let edge = None;
+        let events = self.walk(world, &navigation.grid, navigation.work, &passing, edge);
         #[cfg(feature = "physics-flat")]
         crate::walking::lead2(world);
         events
@@ -1332,6 +1337,7 @@ impl<C> Step<'_, C> {
         ground: &dyn agentengine_nav::Ground,
         work: u32,
         passing: &[agentengine_nav::Passing],
+        edge: Option<&agentengine_nav::Edge>,
     ) -> Vec<agentengine_nav::Event> {
         let flat = ground.is_flat();
         #[cfg(feature = "physics")]
@@ -1348,17 +1354,13 @@ impl<C> Step<'_, C> {
             .map(|(entity, _)| entity)
             .collect();
         let only = |entity: Entity, _: &agentengine_nav::Walker| !others.contains(&entity);
-        let mut options = agentengine_nav::Options { work, only: None, passing };
+        let mut options = agentengine_nav::Options { work, only: None, passing, edge };
         if !others.is_empty() {
             options.only = Some(&only);
         }
         let events = agentengine_nav::navigate_with(world, ground, self.seconds, &options);
         if self.tick.0.is_multiple_of(60) && !cfg!(feature = "packaged") {
-            let mut faults = agentengine_nav::explain(world, ground);
-            let names: Vec<String> =
-                others.iter().map(|entity| format!("walker `{}`:", world.label(*entity))).collect();
-            faults.retain(|fault| !names.iter().any(|name| fault.cause.starts_with(name)));
-            self.told.warnings.extend(faults);
+            self.told.warnings.extend(agentengine_nav::explain_with(world, ground, &options));
         }
         events
     }

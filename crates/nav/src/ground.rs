@@ -142,6 +142,18 @@ pub trait Ground: Sync {
     }
     /// Whether one can walk between two points in a straight line.
     fn is_clear(&self, from: Vec3, to: Vec3, radius: f32) -> bool;
+    /// How far one gets in a straight line: the end, or the last place before something that is in the way.
+    fn walk_to(&self, from: Vec3, to: Vec3, radius: f32) -> Vec3 {
+        if self.is_clear(from, to, radius) {
+            return to;
+        }
+        let (mut free, mut blocked) = (0., 1.);
+        for _ in 0..6 {
+            let middle = (free + blocked) / 2.;
+            if self.is_clear(from, from.lerp(to, middle), radius) { free = middle } else { blocked = middle }
+        }
+        from.lerp(to, free)
+    }
     /// What it costs to walk in a straight line, in metres of ordinary ground. `None` if something is in the way.
     fn straight(&self, from: Vec3, to: Vec3, radius: f32, costs: &Costs) -> Option<f64>;
     /// What there is to know about a link on a path.

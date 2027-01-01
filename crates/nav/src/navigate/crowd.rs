@@ -1,5 +1,6 @@
 //! Everybody goes where they want to, as far as the others let them.
 use super::follow::Member;
+use super::lead::Part;
 use crate::avoid::{Line, Other, choose};
 use crate::{Goal, Ground, Stuck, WalkerState, flat, ground};
 use agentengine_core::{Vec2, Vec3, jobs};
@@ -14,7 +15,7 @@ pub(super) struct Body {
     /// It is no obstacle for those who want to get to it.
     pub passing: bool,
     height: f32,
-    velocity: Vec2,
+    pub velocity: Vec2,
     /// Where it wants to go, with length 1, or zero if it stands.
     way: Vec2,
     /// The next turn of its path.
@@ -29,6 +30,8 @@ pub(super) struct Body {
     cramped: bool,
     /// How well it gets ahead, from 0 to 1.
     pace: f32,
+    /// It looks for its place in the rows of its group, or stands there.
+    rows: bool,
     /// How slim it makes itself, from 0 to 1.
     slim: f32,
     speed: f32,
@@ -67,6 +70,7 @@ impl Body {
             tight: false,
             out: false,
             cramped: false,
+            rows: false,
             pace: 1.,
             slim: 0.,
             speed: 0.,
@@ -86,6 +90,7 @@ impl Body {
         self.speed = member.walker.speed;
         self.pace = member.walker.memory.pace;
         self.slim = member.walker.memory.slim;
+        self.rows = member.is(Part::Ends);
         self.firm = member.crossing;
         self.fixed = member.crossing || !member.walker.moves;
     }
@@ -94,15 +99,13 @@ impl Body {
     }
 }
 
-/// How far apart two have to stay. Where nobody can get past anybody, this shrinks after a long wait.
+/// How far apart two have to stay. Where nobody can get past anybody, this shrinks after a long wait, and sooner between
+/// those who stand in rows already.
 fn room(body: &Body, other: &Body) -> f64 {
     let room = f64::from(body.radius + other.radius);
     let slim = body.slim.max(other.slim) * 2. - 1.;
-    if slim > 0. && body.cramped && other.cramped && body.way.dot(other.way) < 0.5 {
-        room * (1. - 0.8 * f64::from(slim))
-    } else {
-        room
-    }
+    let narrow = body.cramped && other.cramped || body.rows && other.rows;
+    if slim > 0. && narrow && body.way.dot(other.way) < 0.5 { room * (1. - 0.8 * f64::from(slim)) } else { room }
 }
 
 /// Everybody by the square of the map where they are.

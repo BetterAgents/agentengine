@@ -441,6 +441,10 @@ impl Ground for NavMesh {
     fn is_clear(&self, from: Vec3, to: Vec3, _: f32) -> bool {
         self.straight_for(from, to, &vec![1.; self.areas.len()]).is_some()
     }
+    fn walk_to(&self, from: Vec3, to: Vec3, _: f32) -> Vec3 {
+        let Some(start) = self.locate(from, self.within()) else { return from };
+        self.cast(start, to, &vec![1.; self.areas.len()]).last.at
+    }
     fn straight(&self, from: Vec3, to: Vec3, _: f32, costs: &Costs) -> Option<f64> {
         self.straight_for(from, to, &self.costs(costs))
     }

@@ -1,10 +1,12 @@
 //! The step of all walkers: find paths, follow them, and get past each other.
 mod crowd;
 mod follow;
+mod lead;
 
 use crate::walker::{from_map, on_map};
-use crate::{Goal, Ground, NoPath, Obstacle, Stuck, Walker, WalkerState};
+use crate::{Goal, Ground, Group, GroupState, NoPath, Obstacle, Stuck, Walker, WalkerState, flat};
 use agentengine_core::{Fault, Quat, Vec3, jobs::Team, math::real};
+use agentengine_reflect::Reflect;
 use agentengine_world::{Entity, Transform, Transform2, World};
 use crowd::Body;
 use follow::Member;
@@ -45,7 +47,14 @@ pub struct Options<'a> {
     /// What else moves around, for example the bodies of a physics engine. Without this only entities with an
     /// [`Obstacle`] are in the way.
     pub passing: &'a [Passing],
+    /// The place of an entity that is nearest to a point, both in the coordinates of the world: on its colliders, for
+    /// example. Whoever has it as goal goes there and not to its origin, which can be in the middle of a house. `None`
+    /// for what has no extent. Not asked for who has a [`Walker`] or an [`Obstacle`].
+    pub edge: Option<&'a Edge<'a>>,
 }
+
+/// See [`Options::edge`].
+pub type Edge<'a> = dyn Fn(&World, Entity, Vec3) -> Option<Vec3> + 'a;
 
 /// Something that is in the way of walkers for now, as a round post. Something long is a row of several posts with the
 /// same entity. A walker whose goal is this entity does not go around it.
@@ -63,7 +72,7 @@ pub struct Passing {
 
 impl Default for Options<'_> {
     fn default() -> Self {
-        Self { work: 15_000, only: None, passing: &[] }
+        Self { work: 15_000, only: None, passing: &[], edge: None }
     }
 }
 
@@ -91,14 +100,25 @@ fn navigate_on(
         return Vec::new();
     }
     let (mut members, mut bodies) = gather(world, ground, seconds, options);
-    let mut events = Vec::new();
-    let goals = goals(world, &members, &bodies, ground.is_flat());
-    follow::plan(&mut members, &goals, ground, seconds, options.work, team, &mut events);
+    let (mut events, mut work) = (Vec::new(), 0);
+    let scene = lead::Scene { bodies: &bodies, ground, seconds, edge: options.edge };
+    lead::lead(world, &mut members, &scene, (&mut work, options.work), &mut events);
+    let places = Places::new(world, &bodies, ground, options.edge);
+    let goals = goals(&places, &mut members);
+    follow::plan(&mut members, &goals, ground, seconds, options.work.saturating_sub(work), team, &mut events);
     follow::follow(&mut members, &goals, ground, seconds, &mut events);
     for member in &members {
         bodies[member.body].join(member);
     }
     crowd::walk(&mut members, &mut bodies, ground, seconds, team);
+    for member in &mut members {
+        if let Some(lead) = member.lead
+            && member.heading == Vec3::ZERO
+            && member.walker.has_arrived()
+        {
+            member.heading = crate::ground(lead.face, 0.);
+        }
+    }
     give_back(world, members, ground.is_flat(), seconds);
     events
 }
@@ -181,33 +201,86 @@ fn gather(world: &mut World, ground: &dyn Ground, seconds: f64, options: &Option
     (members, bodies)
 }
 
-/// Where each walker wants to go, and how wide what stands there is. `None` if its goal is gone.
-fn goals(world: &World, members: &[Member], bodies: &[Body], flat: bool) -> Vec<Option<(Vec3, f32)>> {
-    let known = bodies.iter().enumerate().filter(|(_, body)| !body.passing);
-    let mut places: Vec<(usize, usize)> = known.map(|(i, body)| (body.entity.index(), i)).collect();
-    places.sort_unstable();
-    let find = |entity: Entity| {
-        if !world.contains(entity) {
+/// Where the entities are that somebody goes to.
+struct Places<'a> {
+    world: &'a World,
+    bodies: &'a [Body],
+    /// Those that are known by the number of their entity.
+    known: Vec<(usize, usize)>,
+    flat: bool,
+    version: u64,
+    edge: Option<&'a Edge<'a>>,
+}
+
+/// The edge of a goal as it was seen from where somebody began to walk. It stays the same on the way, or who walks around
+/// a house would want to go to another side of it all the time.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+pub(crate) struct Side {
+    /// Where the entity was, and the place on it.
+    of: Vec3,
+    at: Vec3,
+    /// The version of the ground at that time, because a house can grow.
+    version: u64,
+}
+
+impl<'a> Places<'a> {
+    fn new(world: &'a World, bodies: &'a [Body], ground: &dyn Ground, edge: Option<&'a Edge<'a>>) -> Self {
+        let known = bodies.iter().enumerate().filter(|(_, body)| !body.passing);
+        let mut known: Vec<(usize, usize)> = known.map(|(i, body)| (body.entity.index(), i)).collect();
+        known.sort_unstable();
+        Self { world, bodies, known, flat: ground.is_flat(), version: ground.version(), edge }
+    }
+
+    /// A place that a game has given.
+    fn point(&self, point: Vec3, is_map: bool) -> Option<Vec3> {
+        let mut at = if is_map { from_map(point) } else { point };
+        if self.flat {
+            at.y = 0.;
+        }
+        at.is_finite().then_some(at)
+    }
+
+    /// Where an entity is for somebody who comes from a place, and how wide. `side` is what was found before, if the
+    /// goal is still the same.
+    fn entity(&self, entity: Entity, from: Vec3, side: &mut Option<Side>) -> Option<(Vec3, f32)> {
+        if !self.world.contains(entity) {
             return None;
         }
-        if let Ok(found) = places.binary_search_by_key(&entity.index(), |place| place.0) {
-            let body = &bodies[places[found].1];
+        if let Ok(found) = self.known.binary_search_by_key(&entity.index(), |known| known.0) {
+            let body = &self.bodies[self.known[found].1];
             return Some((body.at, body.radius));
         }
-        let space = world.get::<Transform>(entity).map(|_| Transform::at(world.global(entity).origin));
-        feet(space.as_ref(), world.get::<Transform2>(entity), 0., flat).map(|at| (at, 0.))
-    };
-    let goal = |member: &Member| match member.walker.goal? {
-        Goal::Entity(entity) => find(entity).filter(|_| entity != member.entity),
-        Goal::Point(point) => {
-            let mut at = if member.walker.memory.flat { from_map(point) } else { point };
-            if flat {
-                at.y = 0.;
-            }
-            at.is_finite().then_some((at, 0.))
+        let space = self.world.get::<Transform>(entity).map(|_| Transform::at(self.world.global(entity).origin));
+        let of = feet(space.as_ref(), self.world.get::<Transform2>(entity), 0., self.flat)?;
+        let Some(edge) = self.edge else { return Some((of, 0.)) };
+        let slack = 0.1 + flat(from).distance_to(flat(of)) * 0.1;
+        let stays = |side: &Side| side.version == self.version && side.of.distance_to(of) <= slack;
+        if !side.as_ref().is_some_and(stays) {
+            let is_map = space.is_none();
+            let near = edge(self.world, entity, if is_map { on_map(from) } else { from });
+            let at = near.and_then(|near| self.point(near, is_map)).unwrap_or(of);
+            *side = Some(Side { of, at, version: self.version });
+        }
+        side.map(|side| (side.at + (of - side.of), 0.))
+    }
+}
+
+/// Where each walker wants to go, and how wide what stands there is. `None` if its goal is gone.
+fn goals(places: &Places, members: &mut [Member]) -> Vec<Option<(Vec3, f32)>> {
+    let goal = |member: &mut Member| {
+        let goal = member.walker.goal;
+        let memory = &mut member.walker.memory;
+        if memory.goal != goal || !matches!(goal, Some(Goal::Entity(_))) || member.lead.is_some() {
+            memory.side = None;
+        }
+        match goal? {
+            _ if member.lead.is_some() => member.lead.map(|lead| (lead.to, 0.)),
+            Goal::Entity(entity) if entity == member.entity => None,
+            Goal::Entity(entity) => places.entity(entity, member.at, &mut memory.side),
+            Goal::Point(point) => places.point(point, memory.flat).map(|at| (at, 0.)),
         }
     };
-    members.iter().map(goal).collect()
+    members.iter_mut().map(goal).collect()
 }
 
 /// Put the walkers back into the world and move them.
@@ -255,56 +328,91 @@ fn turn(transform: &mut Transform, heading: Vec3, most: f64) {
     }
 }
 
-/// Why walkers with a goal do not get there: one problem for each, with what to do about it. For an agent that
-/// wonders why nobody moves. Also finds what `navigate` cannot tell, such as a walker without a transform.
+/// Why walkers with a goal do not get there: one problem for each cause, with who it is about and what to do. For an
+/// agent that wonders why nobody moves. Also finds what `navigate` cannot tell, such as a walker without a transform.
 pub fn explain(world: &World, ground: &dyn Ground) -> Vec<Fault> {
-    let mut faults = Vec::new();
+    explain_with(world, ground, &Options::default())
+}
+
+/// The same with what was given to [`navigate_with`]: only about the walkers that it moves.
+pub fn explain_with(world: &World, ground: &dyn Ground, options: &Options) -> Vec<Fault> {
+    let mut faults: Vec<(Fault, Vec<Entity>)> = Vec::new();
     for (entity, walker) in world.all::<Walker>() {
-        let mut tell = |why: Fault| {
-            faults.push(Fault { cause: format!("walker `{}`: {}", world.label(entity), why.cause), ..why });
-        };
-        let space = world.get::<Transform>(entity);
-        let Some(at) = feet(space, world.get::<Transform2>(entity), walker.lift, ground.is_flat()) else {
-            tell(Fault::new("it has no place").fix("add a `transform` or a `transform2` with finite numbers"));
-            continue;
-        };
-        if is_carried(world, entity) {
-            tell(
-                Fault::new("it is attached to an entity that is not at the origin, so nobody moves it")
-                    .fix("detach it, let the parent walk, or put the parent at [0, 0, 0] without a turn"),
-            );
-            continue;
+        if options.only.is_none_or(|only| only(entity, walker)) {
+            explain_one(world, ground, (entity, walker), &mut |why| match faults
+                .iter_mut()
+                .find(|(known, _)| *known == why)
+            {
+                Some((_, who)) => who.push(entity),
+                None => faults.push((why, vec![entity])),
+            });
         }
-        if walker.radius > ground.radius() * 1.01 {
-            let cause = format!("its radius is {}, but the ground is made for {}", walker.radius, ground.radius());
-            tell(Fault::new(cause).fix("build a mesh or grid with a larger radius, or make the walker smaller"));
-        }
-        if walker.goal.is_none() {
-            continue;
-        }
-        if walker.speed <= 0. || walker.acceleration <= 0. {
-            tell(Fault::new("its speed or its acceleration is 0").fix("set `speed` and `acceleration`"));
-        }
-        match &walker.state {
-            WalkerState::Stuck(why) => tell(match (why, ground.nearest(at)) {
-                // It may have been moved meanwhile.
-                (Stuck::NoPath(NoPath::NoStart), Some(_)) => continue,
-                (Stuck::NoPath(why), _) if !walker.approach => Fault::new(why.to_string())
-                    .fix(format!("{}. With `approach = true` it goes as near as it can meanwhile", why.fix())),
-                _ => (*why).into(),
-            }),
-            WalkerState::Approaching(NoPath::Unloaded) => continue,
-            WalkerState::Approaching(why) => {
-                tell(Fault::new(format!("{why}, so it goes as near as it can")).fix(why.fix()));
+    }
+    let name = |entity: &Entity| format!("`{}`", world.label(*entity));
+    let tell = |(why, who): (Fault, Vec<Entity>)| {
+        let who = match &who[..] {
+            [one] => format!("walker {}", name(one)),
+            [all @ .., last] if who.len() <= 3 => {
+                format!("walkers {} and {}", all.iter().map(name).collect::<Vec<_>>().join(", "), name(last))
             }
-            WalkerState::Link { name, waiting: true } => tell(
-                Fault::new(format!("it waits in front of the link `{name}`"))
-                    .fix("call `cross` on the walker, or take `wait` from the link"),
-            ),
-            _ => {}
+            _ => format!("walkers {}, {} and {} more", name(&who[0]), name(&who[1]), who.len() - 2),
+        };
+        Fault { cause: format!("{who}: {}", why.cause), ..why }
+    };
+    let mut faults: Vec<Fault> = faults.into_iter().map(tell).collect();
+    for (entity, group) in world.all::<Group>() {
+        let is_ours = |(id, walker): (Entity, &Walker)| {
+            walker.goal == Some(Goal::Entity(entity)) && options.only.is_none_or(|only| only(id, walker))
+        };
+        if let GroupState::Stuck(why) = group.state
+            && world.all::<Walker>().any(is_ours)
+        {
+            let why = Fault::from(why);
+            faults.push(Fault { cause: format!("group {}: {}", name(&entity), why.cause), ..why });
         }
     }
     faults
+}
+
+fn explain_one(world: &World, ground: &dyn Ground, (entity, walker): (Entity, &Walker), tell: &mut dyn FnMut(Fault)) {
+    let space = world.get::<Transform>(entity);
+    let Some(at) = feet(space, world.get::<Transform2>(entity), walker.lift, ground.is_flat()) else {
+        return tell(Fault::new("it has no place").fix("add a `transform` or a `transform2` with finite numbers"));
+    };
+    if is_carried(world, entity) {
+        return tell(
+            Fault::new("it is attached to an entity that is not at the origin, so nobody moves it")
+                .fix("detach it, let the parent walk, or put the parent at [0, 0, 0] without a turn"),
+        );
+    }
+    if walker.radius > ground.radius() * 1.01 {
+        let cause = format!("its radius is {}, but the ground is made for {}", walker.radius, ground.radius());
+        tell(Fault::new(cause).fix("build a mesh or grid with a larger radius, or make the walker smaller"));
+    }
+    if walker.goal.is_none() {
+        return;
+    }
+    if walker.speed <= 0. || walker.acceleration <= 0. {
+        tell(Fault::new("its speed or its acceleration is 0").fix("set `speed` and `acceleration`"));
+    }
+    match &walker.state {
+        WalkerState::Stuck(why) => tell(match (why, ground.nearest(at)) {
+            // It may have been moved meanwhile.
+            (Stuck::NoPath(NoPath::NoStart), Some(_)) => return,
+            (Stuck::NoPath(why), _) if !walker.approach => Fault::new(why.to_string())
+                .fix(format!("{}. With `approach = true` it goes as near as it can meanwhile", why.fix())),
+            _ => (*why).into(),
+        }),
+        WalkerState::Approaching(NoPath::Unloaded) => {}
+        WalkerState::Approaching(why) => {
+            tell(Fault::new(format!("{why}, so it goes as near as it can")).fix(why.fix()));
+        }
+        WalkerState::Link { name, waiting: true } => tell(
+            Fault::new(format!("it waits in front of the link `{name}`"))
+                .fix("call `cross` on the walker, or take `wait` from the link"),
+        ),
+        _ => {}
+    }
 }
 
 /// Four groups that all have to get through each other between pillars, and some who stand there.
@@ -350,6 +458,54 @@ fn a_crowd_walks_the_same_way_with_any_number_of_threads() {
     for threads in [1, 2, 3, 5, 8] {
         let team = Team::new(threads);
         assert!(team.threads() == threads && walk(Some(&team)) == one, "{threads} threads walk another way");
+    }
+}
+
+/// Groups that cross in a gate, with some who leave and some who walk alone.
+#[test]
+fn groups_walk_the_same_way_with_any_number_of_threads() {
+    use crate::{NavMesh, NavSettings, Piece};
+    use agentengine_core::Aabb;
+    use agentengine_reflect::state_hash;
+
+    let v = Vec3::new;
+    let block = |x, y, z, wide, high, deep| Piece::block(Aabb::new(v(x, y, z), v(wide, high, deep)));
+    let pieces = [
+        ("floor", block(0., -1., 0., 70., 1., 40.)),
+        ("north", block(34., 0., 0., 2., 3., 18.)),
+        ("south", block(34., 0., 22., 2., 3., 18.)),
+    ];
+    let mesh = NavMesh::build(NavSettings::default(), pieces).unwrap();
+    let walk = |team: Option<&Team>| {
+        let mut world = World::new();
+        let squad = |world: &mut World, x: f32, z: f32, goal: Vec3| {
+            let one = |i: usize| {
+                let one = world.spawn_unnamed();
+                let at = v(x + (i / 10) as f32 * 1.1, 0., z + (i % 10) as f32 * 1.1);
+                world.with(one, Transform::at(at)).with(one, Walker::new(4., 0.4));
+                one
+            };
+            let who: Vec<Entity> = (0..50).map(one).collect();
+            Group::to(goal).send(world, &who);
+            who
+        };
+        let east = squad(&mut world, 5., 4., v(60., 0., 10.));
+        squad(&mut world, 5., 26., v(60., 0., 30.));
+        squad(&mut world, 58., 15., v(10., 0., 20.));
+        let mut events = Vec::new();
+        for tick in 0..1300 {
+            if tick == 200 {
+                east[..9].iter().for_each(|one| world.get_mut::<Walker>(*one).unwrap().go(v(3., 0., 3.)));
+            }
+            events.extend(navigate_on(&mut world, &mesh, 1. / 30., &Options::default(), team));
+        }
+        let there = world.all::<Group>().filter(|(_, group)| group.has_arrived()).count();
+        (state_hash(&world), events, there)
+    };
+    let one = walk(None);
+    assert_eq!(one.2, 3, "not all groups are there");
+    for threads in [3, 8] {
+        assert!(walk(Some(&Team::new(threads))) == one, "{threads} threads walk another way");
     }
 }
 
