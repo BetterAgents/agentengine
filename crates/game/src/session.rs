@@ -976,7 +976,11 @@ impl Session<dyn AnyGame> {
 
     /// The same in the game of a player, which begins later again and again, so that it never needs more than some room.
     fn record_minutes(&mut self, part: u64) {
-        if matches!(&self.black_box, Some(BlackBox::Minutes(minutes)) if !minutes.is_full(part)) {
+        #[cfg(feature = "mods")]
+        let much = self.state.mods_log().is_some_and(|log| log.wants_start());
+        #[cfg(not(feature = "mods"))]
+        let much = false;
+        if matches!(&self.black_box, Some(BlackBox::Minutes(minutes)) if !minutes.is_full(part) && !much) {
             return;
         }
         let before = self.black_box.take();
@@ -1683,7 +1687,11 @@ impl Session<dyn AnyGame> {
         self.tells = None;
         self.begun = Begun::Later;
         // Changing a value cannot complete a missing batch.
-        self.broken = self.state.map_fault().cloned();
+        self.broken = None;
+        if let Some(fault) = self.state.map_fault().cloned() {
+            let replay = self.recorded_for_player();
+            self.broken = Some(self.report(fault, replay));
+        }
     }
     /// The state changed without a command, so what was recorded does not lead to it.
     pub fn edited(&mut self) {
@@ -2181,9 +2189,10 @@ impl Session<dyn AnyGame> {
         let Some(log) = self.state.mods_log().filter(|log| log.is_full()) else { return };
         let [anew, ended] = log.make_room(tick, always, runs);
         if anew.is_some() {
-            self.black_box = None;
-            if self.keeps {
-                self.record_always(EVERY);
+            match self.black_box.take() {
+                // The next tick begins one.
+                Some(BlackBox::Minutes(_)) => {}
+                _ => self.record_always(EVERY),
             }
         }
         if ended.is_some() {
@@ -2362,7 +2371,7 @@ impl Session<dyn AnyGame> {
 
     /// The game cannot go on.
     pub(crate) fn break_off(&mut self, fault: Fault) {
-        let replay = self.reports.is_some().then(|| guard(|| self.recorded_until_now()).ok().flatten()).flatten();
+        let replay = self.recorded_for_player();
         self.end(self.report(fault, replay));
     }
     /// A player gets a report, and the fault then says where it lies.
@@ -2386,14 +2395,21 @@ impl Session<dyn AnyGame> {
         }
         reports.leave(fault, &more, replay.as_ref())
     }
-    /// What the recording that runs all the time has, after a tick that is whole.
-    fn recorded_until_now(&mut self) -> Option<Replay> {
-        #[cfg(feature = "mods")]
-        let _tables = self.base().tables();
-        let replay = self.black_box.take()?.end(|| self.state.hash());
-        #[cfg(feature = "mods")]
-        let replay = self.state.mods_finish(replay);
-        Some(replay)
+    /// What leads to a failure after a tick that is whole. If there was none since a load, it is only the state.
+    fn recorded_for_player(&mut self) -> Option<Replay> {
+        let part = self.reports.as_ref()?.part;
+        let record = || {
+            #[cfg(feature = "mods")]
+            let _tables = self.base().tables();
+            if !self.keeps {
+                self.record_minutes(part);
+            }
+            let replay = self.black_box.take()?.end(|| self.state.hash());
+            #[cfg(feature = "mods")]
+            let replay = self.state.mods_finish(replay);
+            Some(replay)
+        };
+        guard(record).ok().flatten()
     }
     fn end(&mut self, fault: Fault) {
         self.broken = Some(fault);

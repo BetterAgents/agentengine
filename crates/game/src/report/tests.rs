@@ -166,11 +166,15 @@ fn a_few_reports_stay_and_nothing_of_others_is_touched() {
             file.set_modified(old + std::time::Duration::from_secs(n)).unwrap();
         }
     };
+    for note in ["trap-notes.txt", "trap2-5.txt"] {
+        let file = std::fs::File::create(reports.folder.join(note)).unwrap();
+        file.set_modified(old).unwrap();
+    }
     (1..=8).for_each(|n| put(n, 100));
     reports.leave(Fault::new("one more"), &[], None);
-    assert_eq!((left(&home, "txt").len(), left(&home, "replay").len()), (REPORTS + 1, REPORTS - 1));
+    assert_eq!((left(&home, "txt").len(), left(&home, "replay").len()), (REPORTS + 3, REPORTS - 1));
     assert!(reports.folder.join("mine.txt").exists() && !reports.folder.join("trap-4.txt").exists());
-    assert!(reports.folder.join("trap-5.replay").exists());
+    assert!(reports.folder.join("trap-5.replay").exists() && reports.folder.join("trap-notes.txt").exists());
 
     // Large ones are fewer.
     (5..=8).for_each(|n| put(n, DISK / 3));
@@ -183,12 +187,16 @@ fn a_few_reports_stay_and_nothing_of_others_is_touched() {
 fn paths_lose_their_folders() {
     for (text, plain) in [
         ("no file /home/jane/games/a b.png", "no file …/a b.png"),
+        ("no file /Volumes/Smythe's Disk/Secret/x.png", "no file …/x.png"),
+        ("no folder '/Volumes/Secret' is there", "no folder '…' is there"),
+        ("~/Secret/x.png and ../Secret/x.png", "~…/x.png"),
+        ("../Secret/x.png", "..…/x.png"),
         ("`C:\\Users\\Jane Doe\\x.toml` is damaged: 3/4", "`…\\x.toml` is damaged: 3/4"),
         ("C:/Users/jane/x.toml", "…/x.toml"),
         ("\\\\server\\jane\\x.toml", "…\\x.toml"),
         ("/Volumes/jane/crates/world/src/any.rs:12: it broke", "…/world/src/any.rs:12: it broke"),
         ("src/state.rs:3: a / b and ./x/y", "src/state.rs:3: a / b and ./x/y"),
-        ("file:///home/jane/x", "file:…/x"),
+        ("file:///home/jane/x", "file:…"),
         ("assets/ä/ö.png, /ä/ö.png", "assets/ä/ö.png, …/ö.png"),
     ] {
         assert_eq!(without_folders(text), plain);
@@ -198,10 +206,36 @@ fn paths_lose_their_folders() {
         ..Reports::new("trap", Path::new("x"), Path::new("y"))
     };
     for (text, plain) in [
-        ("/Users/jan/x and /Users/janet/y", "…/y"),
+        ("/Users/jan/x.a and /Users/janet/y.a", "…/y.a"),
         ("jan's january: jan", "…'s january: …"),
-        ("\"/Users/jan/x\" and \"/Users/janet/y\"", "\"…/x\" and \"…/y\""),
+        ("\"/Users/jan/x.a\" and \"/Users/janet/y.a\"", "\"…/x.a\" and \"…/y.a\""),
+        ("/home/x/jan_2.json", "…/…_2.json"),
+        ("/home/x/Jan.json", "…/….json"),
+        ("\"D:\\\\Smythe's\\\\Secret\\\\x.png\"", "\"…\\x.png\""),
     ] {
         assert_eq!(reports.without_names(text), plain);
     }
+}
+
+#[test]
+fn two_failures_at_one_tick_are_two_reports_with_what_the_player_can_do() {
+    let (_files, home, mut session) = installed();
+    for command in [Command::Break, Command::Add(u64::MAX)] {
+        session.send(command);
+        session.step();
+        assert!(session.broken.is_some());
+        session.restart(None).unwrap();
+    }
+    assert_eq!((left(&home, "txt").len(), left(&home, "replay").len()), (2, 2));
+    let told = session.reports.as_ref().unwrap().leave(Fault::new("no card").fix("update the driver"), &[], None);
+    assert!(told.fix.starts_with("update the driver") && told.fix.contains("a report lies in"), "{told}");
+}
+
+#[test]
+fn a_picture_that_breaks_before_the_first_tick_has_the_state() {
+    let (_files, home, mut session) = installed();
+    session.has_no_picture(Fault::new("the picture broke"));
+    let replay = recording(&home);
+    assert_eq!((replay.from, replay.until), (Tick(0), Tick(0)));
+    assert!(play::<Trap>(&replay).0.unwrap().is_none());
 }

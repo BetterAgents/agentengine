@@ -17,6 +17,8 @@ pub(crate) struct Log {
     ticks: Vec<(u64, String)>,
     size: usize,
     pub(super) limit: usize,
+    /// Bytes of it before the last start of the recording of a player.
+    marked: usize,
     /// Who has written how much since no recording ran.
     shares: Shares,
     /// When what a mod keeps was written the last time.
@@ -34,6 +36,7 @@ impl Default for Log {
         Self {
             ticks: Vec::new(),
             size: 0,
+            marked: 0,
             limit: LONGEST,
             shares: Shares::default(),
             written: BTreeMap::new(),
@@ -81,7 +84,7 @@ impl Log {
     /// No recording runs.
     pub fn clear(&mut self) {
         self.ticks = Vec::new();
-        (self.size, self.begun) = (0, 0);
+        (self.size, self.marked, self.begun) = (0, 0, 0);
         self.shares = Shares::default();
         self.written.clear();
         self.unwritten.clear();
@@ -90,12 +93,17 @@ impl Log {
     pub fn begin(&mut self, tick: Tick) {
         self.begun = tick.0;
     }
-    /// That recording has forgotten what was before this tick. `runs` as for [`make_room`](Self::make_room).
+    /// Whether the recording of a player needs a later start, so that there is room for what was since the last one.
+    pub fn wants_start(&self) -> bool {
+        self.size - self.marked > self.limit / 3
+    }
+    /// That recording has a new start, and has forgotten what was before this tick. `runs` as for [`make_room`](Self::make_room).
     pub fn forget(&mut self, tick: Tick, runs: bool) {
         self.begun = tick.0;
         let from = if runs { self.started.min(tick.0) } else { tick.0 };
         self.ticks.retain(|(tick, _)| *tick > from);
         self.size = self.since(from);
+        self.marked = self.size;
     }
     /// For the recording of a player, which nobody has asked for.
     pub fn keep_little(&mut self) {
@@ -131,6 +139,7 @@ impl Log {
             Some(from) if from < tick.0 => {
                 self.ticks.retain(|(tick, _)| *tick > from);
                 self.size = self.since(from);
+                self.marked = self.marked.min(self.size);
             }
             _ => self.clear(),
         }

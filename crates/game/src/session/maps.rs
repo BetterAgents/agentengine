@@ -192,6 +192,21 @@ mod raw {
         [0., 1.].map(|weight| session.places.local(world, eye, weight).position.x)
     }
 
+    /// A load and a restart attach a map before any step.
+    #[test]
+    fn a_map_that_cannot_be_attached_leaves_a_report_with_the_player() -> Result {
+        let (root, home) = (files(), tempfile::tempdir()?);
+        let mut session = open(root.path())?;
+        session.keeps = false;
+        session.reports = Some(crate::report::Reports::new("walk", root.path(), home.path()));
+        advance(&mut session, 5);
+        session.state.map_fault = Some(Box::new(Fault::new("the model of a cell is damaged")));
+        session.edited();
+        assert!(session.notice().unwrap().contains("a report lies in"));
+        assert_eq!(std::fs::read_dir(home.path().join("crash"))?.count(), 2);
+        Ok(())
+    }
+
     #[test]
     fn inspecting_demand_preserves_bookings_and_does_not_draw_or_step() -> Result {
         use serde_json::json;

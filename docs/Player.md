@@ -104,8 +104,8 @@ and a recording of the last 10 to 20 minutes that leads there, or of all if ther
 the report names:
 
 ```sh
-cargo run -- --replay climb-4711-tick51234.replay            # ends in the same fault, or says that it is mended
-cargo run -- --replay climb-4711-tick51234.replay --window   # the same to look at, for a fault in a picture
+cargo run -- --replay climb-1767225600-tick51234.replay            # ends in the same fault, or says that it is mended
+cargo run -- --replay climb-1767225600-tick51234.replay --window   # the same to look at, for a fault in a picture
 ```
 
 - **The engine sends nothing.** The player reads where the files are. A game that wants to have them asks the player
@@ -115,9 +115,10 @@ cargo run -- --replay climb-4711-tick51234.replay --window   # the same to look 
 - The recording has the whole state of the game, what it keeps for the player and every command. So a name that the player
   has typed into the game is in there.
 - Two copies of the game and about 16 MB of commands lie in memory, and as much of what mods did. Five reports stay, with 64 MB in all. A world with
-  more than 250 000 entities has no recording.
-- A guest in a room has only a report, because a room runs at its host. So has a panic in the solver of the physics on
-  several threads, and one that is in no step and no picture. A program that the system ends by force leaves nothing.
+  more than 100 000 entities has no recording.
+- A guest in a room has at most the state of its last picture, because a room runs at its host. There is only a report
+  for a panic in the solver of the physics on several threads, and for one that is in no step and no picture. A program
+  that the system ends by force leaves nothing, nor does a room that the game opens without `lobby`.
 
 ## Saved games
 

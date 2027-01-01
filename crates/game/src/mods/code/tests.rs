@@ -400,6 +400,25 @@ fn a_crash_at_a_player_has_the_last_minutes_of_the_mods() {
     assert!(third.broken.as_ref().is_some_and(|fault| fault.cause.contains("nobody has won")), "{:?}", third.broken);
 }
 
+/// Their log has a limit of its own, and the recording takes a later start before it is full.
+#[test]
+fn mods_that_do_much_leave_the_last_minutes_too() {
+    let (root, mut session, _) = modded();
+    let home = tempfile::tempdir().unwrap();
+    session.keeps = false;
+    session.reports = Some(Reports::new("duel", root.path(), home.path()));
+    go(&mut session, 1);
+    session.state.mods_log().unwrap().limit = 3000;
+    go(&mut session, 1000);
+    assert!(!texts(&session).contains("always runs now begins"), "{}", texts(&session));
+    session.has_no_picture(agentengine_core::Fault::new("no picture"));
+    let mut all = std::fs::read_dir(home.path().join("crash")).unwrap().map(|file| file.unwrap().path());
+    let file = all.find(|file| file.extension().is_some_and(|end| end == "replay")).unwrap();
+    let old = Replay::from_bytes(&std::fs::read(file).unwrap()).unwrap();
+    assert!((20..900).contains(&(old.until.0 - old.from.0)), "{} ticks", old.until.0 - old.from.0);
+    same(&old);
+}
+
 #[test]
 fn a_changed_game_hears_that_nobody_has_answered() {
     let (root, mut session, _) = modded();

@@ -502,7 +502,7 @@ fn a_mod_goes_all_the_way_to_a_player() {
     again.args(["run", "--offline", "--", "--replay"]).arg(crash("replay")).current_dir(&game.root);
     let again = again.env("HOP_BREAKS", "1").output().unwrap();
     assert_eq!(again.status.code(), Some(1));
-    says(&String::from_utf8_lossy(&again.stdout), &["the coin has sunk", "\"ticks\":90"]);
+    says(&String::from_utf8_lossy(&again.stdout), &["\"ticks\":90", "the coin has sunk"]);
 
     // A loose folder is no mod for a player, wherever it lies.
     fs::remove_file(install.join("glow.mod")).unwrap();

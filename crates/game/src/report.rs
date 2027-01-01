@@ -18,9 +18,8 @@ const COMMANDS: usize = 8 << 20;
 /// Ticks between two hashes. An author has one each second, but they take longer than all else here.
 const HASHES: u64 = 10 * Tick::RATE as u64;
 
-/// Worlds with more entities than this have no recording. Their text would take half a second when the game stops, and
-/// more room than all reports may have.
-pub(crate) const LARGE: usize = 250_000;
+/// Worlds with more entities than this have no recording. Their hash alone would take several milliseconds of a tick.
+pub(crate) const LARGE: usize = 100_000;
 
 /// So many reports stay, the newest.
 const REPORTS: usize = 5;
@@ -159,19 +158,28 @@ impl Reports {
     /// Write down why the game cannot go on. `more` is what else is known, a line for each, and `replay` leads there.
     /// The answer is the fault for the player, who has to know where that lies.
     pub fn leave(&self, fault: Fault, more: &[String], replay: Option<&Replay>) -> Fault {
-        let fix = match self.write(&fault, more, replay) {
+        let place = match self.write(&fault, more, replay) {
             Ok(()) => format!(
                 "a report lies in {}. It stays on this computer. Whoever has made the game can find the mistake with it",
                 self.folder.display()
             ),
             Err(e) => format!("no report could be written: {e}"),
         };
+        // What the player can do comes first, such as to install a driver.
+        let fix = if fault.fix.is_empty() { place } else { format!("{}. And {place}", fault.fix) };
         Fault { fix, ..fault }
     }
     fn write(&self, fault: &Fault, more: &[String], replay: Option<&Replay>) -> Result<()> {
         std::fs::create_dir_all(&self.folder)?;
         let tick = replay.map_or(String::new(), |replay| format!("-tick{}", replay.until.0));
-        let name = format!("{}-{}{tick}", self.game, std::process::id());
+        let mut when = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs();
+        let name = loop {
+            let name = format!("{}-{when}{tick}", self.game);
+            if ["txt", "replay"].iter().all(|end| !self.folder.join(format!("{name}.{end}")).exists()) {
+                break name;
+            }
+            when += 1;
+        };
         let bytes = replay.map(Replay::to_bytes).filter(|bytes| bytes.len() as u64 <= DISK - TEXT as u64);
         self.make_room(bytes.as_ref().map_or(0, |bytes| bytes.len() as u64) + TEXT as u64);
         let recording = match (&bytes, replay) {
@@ -217,21 +225,30 @@ impl Reports {
     /// The text for somebody who shall not learn who plays or what their folders are called.
     fn without_names(&self, text: &str) -> String {
         let is_folder = |name: &&String| name.contains(['/', '\\']);
+        // As a text in quotes has the paths of Windows.
+        let text = text.replace("\\\\", "\\");
         // What is left of a path begins with a `/` and loses its other folders then.
-        let text = self.names.iter().filter(is_folder).fold(text.to_owned(), |text, name| replace(&text, name, ""));
+        let text = self.names.iter().filter(is_folder).fold(text, |text, name| replace(&text, name, ""));
         let text = without_folders(&text);
         self.names.iter().filter(|name| !is_folder(name)).fold(text, |text, name| replace(&text, name, "…"))
     }
 
+    /// The name of a report without its ending, if that is the name of a file of one. The player can have notes there too.
+    fn own<'a>(&self, file: &'a str) -> Option<&'a str> {
+        let name = file.strip_suffix(".txt").or_else(|| file.strip_suffix(".replay"))?;
+        let rest = name.strip_prefix(self.game)?.strip_prefix('-')?;
+        let (when, tick) = rest.split_once("-tick").unwrap_or((rest, "0"));
+        let number = |text: &str| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit());
+        (number(when) && number(tick)).then_some(name)
+    }
     /// Delete the oldest until there is room for one of so many bytes.
     fn make_room(&self, bytes: u64) {
-        let mut all: std::collections::BTreeMap<PathBuf, (SystemTime, u64)> = Default::default();
+        let mut all: std::collections::BTreeMap<String, (SystemTime, u64)> = Default::default();
         for file in std::fs::read_dir(&self.folder).into_iter().flatten().flatten() {
-            let path = file.path();
-            let ours = path.extension().is_some_and(|end| end == "txt" || end == "replay")
-                && file.file_name().to_string_lossy().starts_with(&format!("{}-", self.game));
-            let Some(data) = file.metadata().ok().filter(|data| ours && data.is_file()) else { continue };
-            let one = all.entry(path.with_extension("")).or_insert((SystemTime::UNIX_EPOCH, 0));
+            let file_name = file.file_name();
+            let Some(name) = file_name.to_str().and_then(|name| self.own(name)) else { continue };
+            let Some(data) = file.metadata().ok().filter(std::fs::Metadata::is_file) else { continue };
+            let one = all.entry(name.to_owned()).or_insert((SystemTime::UNIX_EPOCH, 0));
             *one = (one.0.max(data.modified().unwrap_or(SystemTime::UNIX_EPOCH)), one.1 + data.len());
         }
         let mut all: Vec<_> = all.into_iter().map(|(name, (time, size))| (time, name, size)).collect();
@@ -242,19 +259,20 @@ impl Reports {
                 break;
             }
             for end in ["replay", "txt"] {
-                let _ = std::fs::remove_file(name.with_extension(end));
+                let _ = std::fs::remove_file(self.folder.join(format!("{name}.{end}")));
             }
             (many, size) = (many - 1, size - its);
         }
     }
 }
 
-/// Put `by` where `name` stands and is no part of a longer word.
+/// Put `by` where `name` stands and is no part of a longer word, in capitals or not.
 fn replace(text: &str, name: &str, by: &str) -> String {
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
     let mut out = String::new();
     let mut done = 0;
-    for (at, _) in text.match_indices(name) {
+    // That changes no lengths.
+    for (at, _) in text.to_ascii_lowercase().match_indices(&name.to_ascii_lowercase()) {
         let end = at + name.len();
         if !word(text[..at].chars().next_back()) && !word(text[end..].chars().next()) {
             out += &text[done..at];
@@ -266,13 +284,20 @@ fn replace(text: &str, name: &str, by: &str) -> String {
 }
 
 /// A text whose paths have only the name of the file, and for a file of code also where its `src` is. It rather takes too
-/// much out: without quotes nobody knows where a path with spaces ends.
+/// much out: without quotes nobody knows where a path with spaces ends, and a last part without an ending can be a folder.
 fn without_folders(text: &str) -> String {
     let is_cut = |c: char| c == '/' || c == '\\';
+    let has_ending = |word: &str| {
+        let ending = word.trim_end_matches(['.', ',', ';', ')']).rsplit_once('.');
+        ending.is_some_and(|(name, end)| {
+            !name.is_empty() && (1..=8).contains(&end.len()) && end.bytes().all(|c| c.is_ascii_alphanumeric())
+        })
+    };
     let mut out = String::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        let begins = !out.chars().next_back().is_some_and(|c| c.is_alphanumeric() || "._-~".contains(c));
+        let before = out.chars().next_back();
+        let begins = out.ends_with("..") || !before.is_some_and(|c| c.is_alphanumeric() || "._-".contains(c));
         let drive = c.is_ascii_alphabetic() && (rest[1..].starts_with(":\\") || rest[1..].starts_with(":/"));
         let skip = if drive { 2 } else { 0 };
         let whole = begins
@@ -284,12 +309,18 @@ fn without_folders(text: &str) -> String {
             continue;
         }
         let path = &rest[skip..];
-        let path = &path[..path.find(|c: char| "\"'`<>|:*?\n\t".contains(c)).unwrap_or(path.len())];
+        // Names of folders have a `'` too, so it only ends what it has begun.
+        let quoted = before == Some('\'');
+        let ends = |(at, c): &(usize, char)| {
+            "\"`<>|:*?\n\t".contains(*c) || quoted && *c == '\'' && !path[at + 1..].starts_with(char::is_alphanumeric)
+        };
+        let path = &path[..path.char_indices().find(ends).map_or(path.len(), |(at, _)| at)];
         let last = path.rfind(is_cut).unwrap_or(0);
         let code = ["/src/", "\\src\\"].iter().filter_map(|src| path[..=last].rfind(src)).max();
-        let keep = code.map_or(last, |src| path[..src].rfind(is_cut).unwrap_or(0));
         out += "…";
-        out += &path[keep..];
+        if path[last + 1..].split_whitespace().any(has_ending) {
+            out += &path[code.map_or(last, |src| path[..src].rfind(is_cut).unwrap_or(0))..];
+        }
         rest = &rest[skip + path.len()..];
     }
     out
