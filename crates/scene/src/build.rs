@@ -48,6 +48,8 @@ pub(crate) struct Piece {
     listed: bool,
     /// Components with a mistake, so that later changes of them are not blamed for it.
     broken: Vec<String>,
+    /// Somebody has taken its place away, so it gets none by itself.
+    placeless: bool,
     gone: bool,
 }
 
@@ -67,6 +69,7 @@ impl Piece {
         }
     }
     fn remove(&mut self, name: &str) -> bool {
+        self.placeless |= [Transform::NAME, Transform2::NAME].contains(&name);
         self.links.retain(|link| link.component != name);
         let count = self.components.len();
         self.components.retain(|c| c.name() != name);
@@ -92,6 +95,16 @@ impl Piece {
             (false, true) => Some(true),
             _ => None,
         }
+    }
+    /// Whether a place would change what it is: a sound without one is everywhere, a layer of a parallax moves with the
+    /// camera, and somebody may have taken it away.
+    fn is_nowhere(&self) -> bool {
+        self.placeless || ["sound", "parallax"].iter().any(|name| self.get(name).is_some())
+    }
+    /// Whether it has something that is seen in space.
+    fn looks_deep(&self, types: &Types) -> bool {
+        let is_mesh = |name: &str| types.mesh_types().iter().any(|own| own.name == name);
+        self.components.iter().any(|c| ["mesh", "light", "camera"].contains(&c.name()) || is_mesh(c.name()))
     }
     /// Whether it has something that only a flat world shows or moves.
     fn looks_flat(&self) -> bool {
@@ -1239,6 +1252,7 @@ impl<'a> Builder<'a> {
                 piece.around = piece.around.and_then(|around| places[around]);
             }
         }
+        self.give_places();
         let size = crate::add::references;
         if self.scenes.sources.is_some() && !self.out.file.is_empty() {
             let size = size(&self.out.pieces, &self.scenes.later);
@@ -1294,6 +1308,44 @@ impl<'a> Builder<'a> {
             // Nobody can use it, and those that contain it would copy it again and again.
             self.out.pieces.truncate(1);
             self.out.by_name.retain(|_, at| *at == 0);
+        }
+    }
+
+    /// What is shown stands at 0 if nobody says where, and so does what it is a part of. With a component that says so, code
+    /// that moves it finds what it changes, in place of leaving it out without a word.
+    fn give_places(&mut self) {
+        let pieces = &mut self.out.pieces;
+        // Whether each is in a flat world. `None` is for a rule, which is nowhere.
+        let kind = |piece: &Piece| match piece.is_flat() {
+            None if piece.looks_flat() => Some(true),
+            None if piece.looks_deep(self.types) => Some(false),
+            own => own,
+        };
+        let mut flat: Vec<Option<bool>> = pieces.iter().map(kind).collect();
+        // The parts of an entity come after it.
+        for at in (0..pieces.len()).rev() {
+            if let Some(around) = pieces[at].around.filter(|around| *around < at) {
+                flat[around] = flat[around].or(flat[at]);
+            }
+        }
+        for at in 0..pieces.len() {
+            // An effect can be in both, so what is around it decides.
+            if pieces[at].get("emitter").is_some() {
+                flat[at] = flat[at].or_else(|| flat[pieces[at].around?]);
+            }
+            let piece = &mut pieces[at];
+            if piece.is_flat().is_some() || piece.is_nowhere() {
+                continue;
+            }
+            match flat[at] {
+                Some(true) if self.types.contains(Transform2::NAME) => {
+                    piece.set(AnyComponent::new(Transform2::default()));
+                }
+                Some(false) if self.types.contains(Transform::NAME) => {
+                    piece.set(AnyComponent::new(Transform::default()));
+                }
+                _ => {}
+            }
         }
     }
 
