@@ -26,7 +26,15 @@ pub fn names(first: &str, others: &[String]) -> String {
 impl Display for Flaw {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         let level = if self.is_bad() { "BAD " } else { "note" };
-        write!(f, "{level} {:<9} {} ({})", self.about.name(), self.what, sure(self))?;
+        write!(
+            f,
+            "{level} {} {}: {} ({}, from {})",
+            self.about.name(),
+            self.fault,
+            self.what,
+            sure(self),
+            self.source()
+        )?;
         if !self.others.is_empty() {
             write!(f, "\n     also {}", names(&self.others[0], &self.others[1..]))?;
         }
@@ -66,6 +74,28 @@ impl Display for Critique {
         for flaw in &self.flaws {
             writeln!(f, "{flaw}")?;
         }
+        for (flaw, because) in &self.meant {
+            let of = if flaw.entity.is_empty() {
+                String::new()
+            } else {
+                format!(" of {}", names(&flaw.entity, &flaw.others))
+            };
+            writeln!(f, "meant {} {}{of}: {because}", flaw.about.name(), flaw.fault)?;
+        }
+        if !self.idle.is_empty() {
+            let all = self.idle.join(", ");
+            writeln!(f, "assets/critic.toml answers what was not found this time: {all}. Delete what is repaired")?;
+        }
+        if let Some(flaw) = self.flaws.iter().find(|one| one.is_bad() && one.entity != super::meant::FILE) {
+            let of = flaw.called();
+            let of = if of.is_empty() { String::new() } else { format!("of = {of:?}, ") };
+            writeln!(
+                f,
+                "Is one of them meant? Say so in assets/critic.toml, and it is no longer BAD:\n     \
+                 meant = [{{ fault = {:?}, {of}because = \"WHY\" }}]",
+                flaw.fault
+            )?;
+        }
         if !self.questions.is_empty() {
             writeln!(f, "Look at the pictures and answer by eye:")?;
         }
@@ -77,6 +107,10 @@ impl Display for Critique {
 }
 
 impl Flaw {
+    /// From what it was told.
+    fn source(&self) -> &str {
+        if self.seen.is_empty() { self.about.seen() } else { &self.seen }
+    }
     pub fn to_value(&self) -> Value {
         let mut value = json!({
             "about": self.about.name(),
@@ -86,6 +120,7 @@ impl Flaw {
             "sure": crate::inspect::round(self.sure, 2),
             "tick": self.tick,
             "what": self.what,
+            "seen": self.source(),
             "fix": self.fix,
         });
         for (key, text) in [("entity", &self.entity), ("place", &self.place), ("seek", &self.seek)] {
@@ -95,6 +130,9 @@ impl Flaw {
         }
         if !self.others.is_empty() {
             value["others"] = json!(self.others);
+        }
+        if !self.with.is_empty() {
+            value["with"] = json!(self.with);
         }
         if let Some(rect) = self.at {
             value["at"] = json!(rect);
@@ -117,6 +155,12 @@ impl Critique {
             "ticks": self.ticks,
             "size": self.size,
             "flaws": self.flaws.iter().map(Flaw::to_value).collect::<Vec<_>>(),
+            "meant": self.meant.iter().map(|(flaw, because)| {
+                let mut value = flaw.to_value();
+                value["because"] = because.as_str().into();
+                value
+            }).collect::<Vec<_>>(),
+            "idle": self.idle,
             "questions": self.questions,
             "flat": self.facts.flat,
             "moments": self.facts.moments.iter().map(|(tick, what)| json!([tick, what])).collect::<Vec<_>>(),
@@ -138,7 +182,8 @@ impl Critique {
             ..Self::default()
         };
         let mut flaws = Flaws::default();
-        for one in value["flaws"].as_array().into_iter().flatten() {
+        // Answers are asked for anew: a part of the critic may have put something aside already.
+        for one in [&value["flaws"], &value["meant"]].into_iter().filter_map(Value::as_array).flatten() {
             let name = one["about"].as_str().unwrap_or_default();
             let about = Topic::ALL.into_iter().find(|topic| topic.name() == name).ok_or_else(|| {
                 Fault::new(format!("there is no topic `{name}`"))
@@ -151,9 +196,10 @@ impl Critique {
                 .of(text(&one["entity"]))
                 .at(one["tick"].as_u64().unwrap_or(0), rect.map(|rect| rect.map(|side| side as i32)))
                 .what(text(&one["what"]))
+                .seen(text(&one["seen"]))
                 .fix(text(&one["fix"]))
                 .seek(text(&one["seek"]));
-            (flaw.place, flaw.others) = (text(&one["place"]), list("others"));
+            (flaw.place, flaw.others, flaw.with) = (text(&one["place"]), list("others"), text(&one["with"]));
             flaw.window = pair(&one["window"]).map(|window| window.map(|side| side as u32));
             flaw.longer = one["longer"] == true;
             flaws.add(flaw);

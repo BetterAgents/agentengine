@@ -455,15 +455,21 @@ impl MadeMesh {
     pub fn bounds(&self) -> Aabb {
         self.parts.iter().map(|part| part.bounds).reduce(Aabb::merge).unwrap_or_default()
     }
-    /// Whether it is closed all around, and its faces look to the inside.
+    /// Whether it is closed all around, and its faces look to the inside. A sheet with two sides is closed too, and has
+    /// no inside: what its volume differs from nothing comes from rounding.
     pub fn is_inside_out(&self) -> bool {
         let mut names: HashMap<[u32; 3], u32> = HashMap::new();
         let mut edges: HashMap<(u32, u32), i32> = HashMap::new();
-        let mut volume = 0.;
+        let (mut volume, mut area) = (0., 0.);
+        // Far from its own middle the rounding would grow with the distance.
+        let bounds = self.bounds();
+        let (middle, reach) = (bounds.get_center(), bounds.size.length());
         for part in &self.parts {
             for triangle in &part.triangles {
                 let at = triangle.map(|i| part.points[i as usize]);
-                volume += at[0].dot(at[1].cross(at[2]));
+                let [a, b, c] = at.map(|at| at - middle);
+                volume += a.dot(b.cross(c));
+                area += (b - a).cross(c - a).length();
                 let ids = at.map(|at| {
                     let next = names.len() as u32;
                     *names.entry(at.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() })).or_insert(next)
@@ -473,7 +479,7 @@ impl MadeMesh {
                 }
             }
         }
-        volume < -1e-9 && edges.values().all(|sum| *sum == 0)
+        volume < -1e-5 * area * reach && edges.values().all(|sum| *sum == 0)
     }
 }
 
@@ -684,6 +690,26 @@ mod tests {
         assert!(turned.is_inside_out());
         turned.parts[0].triangles.pop();
         assert!(!turned.is_inside_out(), "one that is open has no inside");
+    }
+
+    /// A wing with two sides was said to be seen only from inside, and a thin plate the wrong way round has to be.
+    #[test]
+    fn a_sheet_with_two_sides_has_no_inside() {
+        for far in [0., 0.3, 700.] {
+            let wing = [Vec3::new(far, 0., -0.16), Vec3::new(far, 0., 0.16), Vec3::new(far - 0.75, 0.42, 0.05)];
+            for [a, b, c] in [[0, 1, 2], [1, 2, 0], [2, 1, 0], [0, 2, 1]] {
+                let mesh = made(|m| {
+                    m.points(&wing, &[[a, b, c], [c, b, a]]);
+                });
+                assert!(!mesh.is_inside_out(), "{far} {a}{b}{c}");
+            }
+            let mut plate = made(|m| {
+                m.cuboid(Vec3::new(far, 0., 0.), Vec3::new(2., 0.002, 2.));
+            });
+            assert!(!plate.is_inside_out());
+            plate.parts[0].triangles.iter_mut().for_each(|t| t.swap(1, 2));
+            assert!(plate.is_inside_out(), "{far}");
+        }
     }
 
     #[test]

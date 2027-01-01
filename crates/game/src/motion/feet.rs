@@ -31,6 +31,10 @@ struct Stance {
     graph: String,
     /// Between where it goes and where it looks, in degrees.
     aside: f64,
+    /// How much larger the figure is drawn than its clips were made for, without its `build`.
+    scale: f64,
+    /// The engine tells its graph how fast it goes.
+    led: bool,
 }
 
 fn flat(v: Vec3) -> Vec3 {
@@ -96,6 +100,8 @@ fn stances(beats: &[Beat], entity: agentengine_world::Entity) -> Vec<Stance> {
                 pace: stand.pace.clone(),
                 graph: stand.graph.clone(),
                 aside: middle(run.iter().map(|step| step.3).collect()),
+                scale: stand.scale,
+                led: stand.walk.is_some(),
             });
         }
     }
@@ -104,6 +110,14 @@ fn stances(beats: &[Beat], entity: agentengine_world::Entity) -> Vec<Stance> {
 }
 
 impl Stance {
+    /// Whether the size of the figure alone explains about half of what slides: a foot then goes back as much faster or
+    /// slower than the ground as the figure is larger or smaller.
+    fn is_of_scale(&self, told: f64) -> bool {
+        let scaled = (self.scale - 1.).abs();
+        // Nobody has divided by it.
+        let is_whole = (told - self.speed).abs() < (told * self.scale - self.speed).abs();
+        scaled > 0.05 && is_whole && self.slides < 2. * scaled * self.speed
+    }
     /// Metres from its first tick to its last.
     fn way(&self) -> f64 {
         self.slides * self.ticks as f64 / Tick::RATE as f64
@@ -192,7 +206,8 @@ fn why(stance: &Stance, still: bool) -> (String, String) {
             format!("the state `{state}` of the graph `{graph}` has no `pace`, so its steps are always equally quick"),
             format!("write `pace = \"speed\"` below `[states.{state}]`, with a parameter `speed` in metres per second"),
         ),
-        Some((name, told)) if (told - speed).abs() > 0.15 * speed + 0.1 => (
+        // Who divides by the size of the figure has told it right.
+        Some((name, told)) if [1., stance.scale].iter().all(|by| (told * by - speed).abs() > 0.15 * speed + 0.1) => (
             format!("the graph is told `{name}` = {told:.1}, but the figure moves with {speed:.1} m/s"),
             format!(
                 "tell it how fast it really is, in metres per second and after it has moved: `animator.set(\"{name}\", \
@@ -202,6 +217,25 @@ fn why(stance: &Stance, still: bool) -> (String, String) {
         Some(_) if stance.aside > 40. => (
             format!("it goes {:.0} degrees to the side of where it looks, with a clip that goes ahead", stance.aside),
             "turn it to where it goes (`turns = {}`), or blend clips for the sides with `blend` and `blend_y`".into(),
+        ),
+        // The steps are as much longer as the figure is, and the clip does not know that. What is left over is what slides.
+        Some((name, told)) if !still && stance.is_of_scale(*told) => (
+            format!(
+                "the figure is drawn {:.2} times as large (`transform.scale`), and so are its steps, but its graph is told \
+                 `{name}` = {told:.1}, the speed of a figure of the usual size",
+                stance.scale
+            ),
+            if stance.led {
+                "make it larger with `build = { height = .. }` of the figure in place of `transform.scale`: then its steps \
+                 know it"
+                    .into()
+            } else {
+                format!(
+                    "divide the speed that you tell it by {:.2}, or make the figure larger with `build = {{ height = .. }}` \
+                     in place of `transform.scale`: then its steps know it",
+                    stance.scale
+                )
+            },
         ),
         Some((name, _)) => (
             format!(

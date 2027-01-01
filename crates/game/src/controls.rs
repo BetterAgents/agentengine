@@ -831,6 +831,17 @@ impl Controls {
         (self.tapped, self.lifted) = (BTreeSet::new(), BTreeSet::new());
     }
 
+    /// The same hands with nothing in them, whoever holds it. Everybody keeps the place that they have.
+    pub(crate) fn empty(&self) -> Self {
+        let mut hands = self.clone();
+        hands.let_go();
+        hands.down.clear();
+        hands.pads.values_mut().for_each(|pad| pad.sticks = [0.; 6]);
+        (hands.motion, hands.turned, hands.wheel, hands.last) = (Vec2::ZERO, Vec2::ZERO, Vec2::ZERO, None);
+        hands.text.clear();
+        hands
+    }
+
     /// The motion that a picture between the last two ticks does not show yet: what came after them, and the part of
     /// the last one that the picture is still away from.
     pub(crate) fn unseen(&self, weight: f64) -> Vec2 {
