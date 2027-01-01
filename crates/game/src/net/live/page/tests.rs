@@ -373,7 +373,7 @@ fn the_menu_goes_on_with_a_room_and_opens_a_copy_of_a_game_alone() -> Result {
     assert_eq!(a.info().stage, Stage::Menu);
     drop(a);
 
-    // One that cannot be read opens no room, and the list says why from then on.
+    // One that cannot be read opens no room, and the menu says why.
     std::fs::write(lie.join("room/auto.json"), "{\"game\": \"another\", \"when\": 9e12}")?;
     let _ = std::fs::remove_file(lie.join("room/auto.old.json"));
     let mut a = open()?;
@@ -381,7 +381,24 @@ fn the_menu_goes_on_with_a_room_and_opens_a_copy_of_a_game_alone() -> Result {
     a.go(Action::Continue(0), &mut clip)?;
     assert_eq!(a.info().stage, Stage::Menu);
     assert!(a.info().notice.contains("belongs to the game `another`"), "{}", a.info().notice);
-    assert!(a.info().saves[0].saved.fault.contains("another"));
+    a.go(Action::Continue(1), &mut clip)?;
+    assert_eq!(a.info().stage, Stage::Hosting, "{}", a.info().notice);
+
+    // The disk takes no more, and the player leaves at once.
+    std::fs::remove_dir_all(lie.join("room"))?;
+    std::fs::write(lie.join("room"), "")?;
+    let saved = Saved { name: "late".into(), ..Saved::default() };
+    a.host.session.saves.borrow_mut().write(saved, Box::new(Vec::new), None);
+    a.go(Action::Leave, &mut clip)?;
+    assert_eq!(a.info().stage, Stage::Menu);
+    assert!(!a.info().notice.is_empty());
+
+    // No network is no reason to take the saved game from the player.
+    a.driver.choices = vec![("bad".into(), Route::Internet { relay: "http://127.0.0.1".into(), relay_only: true })];
+    a.tick(&mut clip)?;
+    a.go(Action::Continue(0), &mut clip)?;
+    assert!(a.info().notice.contains("relay"), "{}", a.info().notice);
+    assert!(a.info().saves[0].saved.fault.is_empty());
     Ok(())
 }
 

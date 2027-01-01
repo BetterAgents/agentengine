@@ -141,7 +141,7 @@ impl<G: Multiplayer> Authority<G> {
         let crew = session.room.clone().unwrap_or_default();
         let plan = Plan::of()?;
         plan.check(session)?;
-        let mut objects = Objects::default();
+        let mut objects = if session.tick == Tick(0) { Objects::default() } else { Objects::of_save() };
         objects.sync(&session.state.game, &plan, &session.state.base.library)?;
         let mut room = Self {
             plan,

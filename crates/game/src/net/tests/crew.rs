@@ -143,7 +143,14 @@ fn a_damaged_list_of_players_is_told() {
     let crew = |text: &str| Crew::read(&agentengine_reflect::serde_json::from_str(text).unwrap());
     assert!(crew("null").unwrap().is_none());
     assert_eq!(crew(r#"{"salt": "a", "next": 3, "here": {"2": 7}}"#).unwrap().unwrap().here[&2], Who(7));
-    for bad in [r#"{"next": 2, "here": {"2": 7}}"#, r#"{"next": 2, "here": {"0": 7}}"#, r#"{"next": -1}"#, "[]", "3"] {
+    for bad in [
+        r#"{"next": 2, "here": {"2": 7}}"#,
+        r#"{"next": 2, "here": {"0": 7}}"#,
+        r#"{"next": -1}"#,
+        r#"{"next": 4294967295}"#,
+        "[]",
+        "3",
+    ] {
         assert!(crew(bad).is_err(), "{bad}");
     }
     let nine: Vec<_> = (1..10).map(|id| format!("\"{id}\": {id}")).collect();
@@ -226,6 +233,24 @@ mod live {
         let mut room = Room::<Camp>::host_from(home.path(), &save, None, Route::local(), false)?;
         room.step()?;
         assert!(room.game().here.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_room_without_a_menu_saves_beside_the_game_alone() -> Result {
+        let home = tempfile::tempdir()?;
+        let lie = home.path().join(".x/saves");
+        let mut alone = Play::<Camp>::new(3)?;
+        alone.step(3);
+        std::fs::create_dir_all(&lie)?;
+        std::fs::write(lie.join("camp.json"), alone.save_bytes())?;
+        let mut room = Room::<Camp>::host_from(home.path(), &alone.save_bytes(), None, Route::local(), true)?;
+        room.step()?;
+        room.key("s", true)?;
+        room.step()?;
+        room.host.session.look_at_saves(true);
+        assert_eq!(std::fs::read(lie.join("camp.json"))?, alone.save_bytes());
+        assert!(lie.join("room/camp.json").is_file());
         Ok(())
     }
 

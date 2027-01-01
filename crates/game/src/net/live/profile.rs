@@ -3,11 +3,11 @@
 //! a roster, a diagnostic, or the asset digest.
 use super::{Fault, Result};
 #[cfg(feature = "voice")]
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Read},
-    path::{Path, PathBuf},
+    path::Path,
     sync::Once,
 };
 

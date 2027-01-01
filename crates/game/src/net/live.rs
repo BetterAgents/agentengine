@@ -357,6 +357,9 @@ impl<G: Multiplayer> Room<G> {
         let mut session =
             Session::<G>::from_base(seed, scene, Default::default(), settings, base, Files::none(), Vec::new())?;
         session.keep_apart();
+        // What it saves never replaces a game alone.
+        let saves = session.saves.borrow().of_room();
+        session.saves = crate::saves::shared(saves);
         #[cfg(feature = "mods")]
         {
             session.mods.borrow_mut().shown = player.and_then(|file| file.parent()).map(Into::into);

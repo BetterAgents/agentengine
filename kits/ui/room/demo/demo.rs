@@ -69,7 +69,13 @@ impl Game for Demo {
             controls: self.controls,
             saves: [("The far islands", 26. * 60., false), ("Harbour", 3. * 86400., true)]
                 .map(|(level, ago, solo)| SavedRoom {
-                    saved: Saved { name: level.into(), about: json!({"level": level}), when: 1., ago, ..Saved::default() },
+                    saved: Saved {
+                        name: level.into(),
+                        about: json!({"level": level}),
+                        when: 1.,
+                        ago,
+                        ..Saved::default()
+                    },
                     solo,
                 })
                 .into(),

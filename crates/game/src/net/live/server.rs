@@ -202,6 +202,7 @@ pub(super) struct Server<G: Multiplayer> {
     pub room: Authority<G>,
     members: BTreeMap<PeerId, Member>,
     /// Held as long as the room, so that no other copy of the game is the same player. The voice takes it over.
+    #[cfg_attr(not(feature = "voice"), allow(dead_code, reason = "it is only held"))]
     pub(super) profile: Option<(Result<profile::Profile>, [u8; 32])>,
     #[cfg(feature = "voice")]
     pub(super) voice: Option<Box<Hosting>>,
@@ -218,7 +219,8 @@ impl<G: Multiplayer> Server<G> {
     }
     fn who(&self, id: PeerId, key: &[u8; 32]) -> Who {
         let who = Who::of(self.room.salt(), key);
-        // A copy of the folder of the host. Nobody has the same character twice, so this one is somebody new.
+        // A copy of the folder of the host. Nobody has the same character twice, so this one is somebody new. With
+        // voice they cannot stay, for each key is in a roster once.
         if self.room.players[&HOST].who == who {
             Who::of(self.room.salt(), blake3::hash(&id.to_le_bytes()).as_bytes())
         } else {

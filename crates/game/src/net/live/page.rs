@@ -155,8 +155,7 @@ impl<G: Multiplayer> Driver<G> {
         if !host.session.quit
             && let Err(fault) = self.step(host)
         {
-            self.leave(host)?;
-            info.notice = fault.to_string();
+            info.notice = self.leave(host).err().unwrap_or(fault).to_string();
         }
         if let Mode::Online { connection, .. } = &mut self.mode
             && let Some(note) = connection.note.take()
@@ -186,6 +185,10 @@ impl<G: Multiplayer> Driver<G> {
             Mode::Online { saved, .. } => {
                 let room = host.exchange(*saved);
                 room.session.saves.swap(&self.saves);
+                // Nobody else would tell it, because the room takes no more steps.
+                let faults = self.saves.borrow_mut().take_faults(true);
+                faults.iter().for_each(|fault| host.session.fault(fault));
+                faults.into_iter().next().map_or(Ok(()), Err)?;
             }
             Mode::Solo => host.session.restart(self.scene.as_deref())?,
             _ => {}
@@ -223,10 +226,8 @@ impl<G: Multiplayer> Driver<G> {
                 let SavedRoom { saved, solo } = info.saves.get(place).ok_or_else(gone)?;
                 let all = if *solo { host.session.saves.clone() } else { self.saves.clone() };
                 let (bytes, earlier) = all.borrow_mut().read(&saved.name).ok_or_else(gone)?;
-                if let Err(fault) = self.host(host, Some(&bytes)) {
-                    all.borrow_mut().fail(&saved.name, &fault.cause);
-                    return Err(fault);
-                }
+                // A room can also fail because of its network or its mods, so the list says nothing against the file.
+                self.host(host, Some(&bytes))?;
                 if earlier {
                     host.session.goes_on_earlier(&saved.name);
                 }

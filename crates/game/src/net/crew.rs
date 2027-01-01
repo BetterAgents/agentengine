@@ -30,6 +30,9 @@ impl Who {
     }
 }
 
+/// No world sees so many guests, and a room that could take no more would end.
+const MOST: PeerId = PeerId::MAX / 2;
+
 /// What a saved game of a room says beside the state. Whoever goes on with it knows who was there.
 #[derive(Clone, Debug, Default, PartialEq, Reflect)]
 #[reflect(default)]
@@ -51,7 +54,8 @@ impl Crew {
         let bad = || Fault::new("invalid `room` in the saved state").fix("use an intact save");
         reader.finish().map_err(|_| bad())?;
         let crew = read.ok_or_else(bad)?;
-        let fits = crew.here.keys().all(|&id| id >= HOST && id < crew.next) && crew.here.len() <= PLAYERS;
+        let fits =
+            crew.next <= MOST && crew.here.keys().all(|&id| id >= HOST && id < crew.next) && crew.here.len() <= PLAYERS;
         if fits { Ok(Some(crew)) } else { Err(bad()) }
     }
 }

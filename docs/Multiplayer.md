@@ -481,7 +481,10 @@ impl Camp {
   the player has proved, mixed with a random number of this world, so in another world they are somebody else. If the
   saved game goes to a friend, that friend can host it, and everybody is still known.
 - The key is in the saves folder of each player. A second copy of the game from the same folder, or a player whose folder
-  is lost or damaged, is somebody new. Whoever joins again while the old connection is still open takes its place.
+  is lost or damaged, is somebody new. Whoever joins again while the old connection is still open takes its place. In
+  a full room they first wait ten seconds, until the old one has ended.
+- A game saved in a room by an older engine does not say who was there. The next guests can then get numbers that its
+  state still has.
 - In a test, `NetPlay::host_from(play, &bytes)?` and `room.join_as(Who(2), network)?` do the same. There the person who
   first came as player 2 is `Who(2)`.
 
