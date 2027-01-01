@@ -86,6 +86,8 @@ impl Display for Critique {
             let all = self.idle.join(", ");
             writeln!(f, "assets/critic.toml answers what was not found this time: {all}. Delete what is repaired")?;
         }
+        // Nobody answers in the files of an installed game.
+        #[cfg(not(feature = "packaged"))]
         if let Some(flaw) = self.flaws.iter().find(|one| one.is_bad() && one.entity != super::meant::FILE) {
             let of = flaw.called();
             let of = if of.is_empty() { String::new() } else { format!("of = {of:?}, ") };
