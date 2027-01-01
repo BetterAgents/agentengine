@@ -1,7 +1,8 @@
 //! Where entities are between two ticks.
 use agentengine_core::Transform3D;
-use agentengine_world::{Entity, Reading, Transform, Transform2, World};
+use agentengine_world::{Entity, Reading, Seen, Transform, Transform2, World};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The transforms of the tick before. Pictures of a window are drawn between two ticks, so that motion is
 /// smooth on a screen of any speed. Without them everything is where the last tick has put it.
@@ -13,6 +14,10 @@ pub struct Places {
     pub(crate) shutter: Vec<Entity>,
     space: Vec<Option<(Entity, Transform)>>,
     flat: Vec<Option<(Entity, Transform2)>>,
+    /// Which transforms these are.
+    kept: Seen,
+    /// Another number after they have come from somewhere else than the world.
+    turn: u64,
     /// The camera that follows somebody, where it is in the picture that is made now. It knows more of the mouse than
     /// the ticks, and what hangs on it moves with it.
     pub camera: Cell<Option<(Entity, Transform3D)>>,
@@ -24,6 +29,7 @@ pub struct Places {
 pub(crate) struct ShutterSample {
     cameras: Vec<Entity>,
     space: Vec<Option<(Entity, Transform)>>,
+    kept: Seen,
     cuts: Vec<Entity>,
 }
 
@@ -36,7 +42,37 @@ fn fill<T: Copy>(list: &mut Vec<Option<(Entity, T)>>, all: impl Iterator<Item = 
     }
 }
 
+fn turn() -> u64 {
+    static TURNS: AtomicU64 = AtomicU64::new(1);
+    TURNS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What a [`Places`] was when somebody looked.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(crate) struct Kept {
+    of: Seen,
+    turn: u64,
+    /// It shows other players where a world of its own has them.
+    displays: bool,
+}
+
 impl Places {
+    pub(crate) fn kept(&self) -> Kept {
+        #[cfg(feature = "multiplayer")]
+        let displays = self.display.is_some();
+        #[cfg(not(feature = "multiplayer"))]
+        let displays = false;
+        Kept { of: self.kept, turn: self.turn, displays }
+    }
+    /// Whether what stood still for somebody in this world still does, if nothing has changed its transform. That one has
+    /// seen `old` together with the transforms up to `seen`. So these have to be the same as then, or to be from between
+    /// then and now: a game can have gone back to a copy of its world that is older than they are.
+    pub(crate) fn goes_on(&self, world: &World, old: Kept, seen: Seen) -> bool {
+        let now = self.kept();
+        let between = now.of.is_after(&seen) && world.seen::<Transform>().is_after(&now.of);
+        let same = now.of == old.of || now.of == Seen::default() || between;
+        same && now.turn == old.turn && !now.displays && !old.displays
+    }
     /// Headless pictures normally need nothing from the previous tick.
     pub fn for_picture(&mut self, world: Option<&World>, smooth: bool) {
         if smooth {
@@ -44,6 +80,7 @@ impl Places {
         }
         self.shutter = world.map(crate::focus::shutter_cameras).unwrap_or_default();
         if let Some(world) = world.filter(|_| !self.shutter.is_empty()) {
+            self.kept = world.seen::<Transform>();
             fill(&mut self.space, world.all::<Transform>().map(|(entity, t)| (entity, *t)));
         }
     }
@@ -52,25 +89,29 @@ impl Places {
         if self.shutter.is_empty() {
             return Self::default();
         }
-        Self { shutter: self.shutter.clone(), space: self.space.clone(), ..Self::default() }
+        let (shutter, space) = (self.shutter.clone(), self.space.clone());
+        Self { shutter, space, kept: self.kept, turn: turn(), ..Self::default() }
     }
     #[cfg(not(feature = "packaged"))]
     pub fn sample(&self, cuts: &[Entity]) -> Option<ShutterSample> {
         if self.shutter.is_empty() {
             return None;
         }
-        Some(ShutterSample { cameras: self.shutter.clone(), space: self.space.clone(), cuts: cuts.to_vec() })
+        let (cameras, space) = (self.shutter.clone(), self.space.clone());
+        Some(ShutterSample { cameras, space, kept: self.kept, cuts: cuts.to_vec() })
     }
     #[cfg(not(feature = "packaged"))]
     pub fn restore(&mut self, sample: &ShutterSample, cuts: &mut Vec<Entity>) {
         self.shutter.clone_from(&sample.cameras);
         self.space.clone_from(&sample.space);
+        (self.kept, self.turn) = (sample.kept, turn());
         cuts.clone_from(&sample.cuts);
     }
     /// Before a tick.
     pub fn keep(&mut self, world: Option<&World>) {
         self.shutter = world.map(crate::focus::shutter_cameras).unwrap_or_default();
         if let Some(world) = world {
+            self.kept = world.seen::<Transform>();
             fill(&mut self.space, world.all::<Transform>().map(|(entity, t)| (entity, *t)));
             fill(&mut self.flat, world.all::<Transform2>().map(|(entity, t)| (entity, *t)));
         }
@@ -99,6 +140,7 @@ impl Places {
         self.shutter.clear();
         self.space.clear();
         self.flat.clear();
+        self.kept = Seen::default();
     }
 
     fn before<T: Copy + PartialEq>(list: &[Option<(Entity, T)>], entity: Entity) -> Option<T> {
@@ -167,6 +209,13 @@ pub struct Globals<'w> {
 }
 
 impl Globals<'_> {
+    /// Whether it is at the same place in all pictures until somebody changes a transform.
+    pub(crate) fn rests(&self, entity: Entity) -> bool {
+        std::iter::successors(Some(entity), |one| self.world.parent(*one)).all(|one| {
+            let before = Places::before(&self.places.space, one);
+            before.is_none_or(|before| before == self.now.get(one).copied().unwrap_or_default())
+        })
+    }
     fn local(&self, entity: Entity) -> Transform3D {
         let now = self.now.get(entity).copied().unwrap_or_default();
         self.places.between(entity, now, self.weight).matrix()

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod masks;
 mod weather;
-pub(crate) use weather::{Treatment, Weather, weathering};
+pub(crate) use weather::{Climate, Treatment, Weather, weathering};
 
 /// Below `assets`.
 pub const FOLDER: &str = "materials";

@@ -3,6 +3,7 @@ mod blockers;
 pub(crate) mod lighting;
 mod made;
 mod pages;
+mod rest;
 mod rooms;
 use crate::dye;
 use crate::figures;
@@ -309,6 +310,11 @@ struct Seen {
     fades: bool,
     apart: u32,
     lamp_mask: Option<u32>,
+    /// It stands for the light of its surroundings, or its shadow moves in it.
+    stands: bool,
+    moving: bool,
+    /// It stands still, and only what is between the eye and whom it follows can make it look different.
+    rest: Option<rest::Resting>,
 }
 
 /// Two graphs can bend the same model in different ways: how, with how many joints for a vertex, and with extra joints
@@ -471,6 +477,9 @@ pub struct Stage {
     /// What a component describes, as long as no version changes.
     described: Vec<(Entity, Mesh)>,
     seen: Vec<Option<Seen>>,
+    rest: rest::Rest,
+    /// How many entities of the last picture it has looked at. The others stood still.
+    pub(crate) looked: usize,
     versions: [u64; 5],
     library: u32,
     /// Of [`crate::paint::Papers`].
@@ -543,6 +552,8 @@ impl Default for Stage {
             holes: Vec::new(),
             described: Vec::new(),
             seen: Vec::new(),
+            rest: rest::Rest::default(),
+            looked: 0,
             versions: [u64::MAX; 5],
             library: 0,
             papers: 0,
@@ -655,155 +666,202 @@ impl Stage {
         let has_land = world.first::<TerrainLook>().is_some();
         let selective = world.first::<NoReflection>().is_some();
         let channels = world.first::<crate::LightChannels>().is_some();
+        let water = self.waters.resolve(world, places, weight, library, sky.water_contact == Some(true));
+        let automatic = sky.weathering == Some(true);
+        let around = rest::Around {
+            has: [painted, probed, tracing, has_land, selective, channels, automatic],
+            water,
+            alone: self.alone.clone(),
+            unseen: self.unseen,
+            thin: self.thin.map(|(ends, _)| ends),
+            follows: self.fading.map(|(_, ends)| ends),
+        };
+        self.rest.begin((world, map), places, around, exact);
         let roofs = self.roofs(world, places, weight, library);
         self.gone.clear();
         if !self.over.is_empty() {
             let flames = world.all::<Emitter>().map(|(entity, _)| entity);
             self.gone = flames.filter(|one| self.over(places.global(world, *one, weight).origin) < 0.5).collect();
         }
-        let climate = self.weather.climate(world, places, weight, sky.weathering == Some(true));
-        let water = self.waters.resolve(world, places, weight, library, sky.water_contact == Some(true));
+        let climate = self.weather.climate(world, places, weight, automatic);
         let mut faded = Vec::new();
         let mut labels = BTreeMap::new();
         let described = std::mem::take(&mut self.described);
-        let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
+        let made = described.iter().map(|(entity, mesh)| (*entity, mesh, true));
         let (mut globals, movers, fades) = (places.of(world, weight), scenery::Movers::of(world), world.reading());
         let (lights, blocks) = (world.reading::<Light>(), world.reading::<crate::BlocksLight>());
-        for (entity, mesh) in world.all::<Mesh>().chain(made) {
+        self.looked = 0;
+        for (entity, mesh, is_made) in world.all::<Mesh>().map(|(entity, mesh)| (entity, mesh, false)).chain(made) {
             let index = entity.index();
             if self.seen.len() <= index {
                 self.seen.resize_with(index + 1, || None);
             }
-            let mut compare = compare;
-            if let Some(seen) = &mut self.seen[index] {
-                seen.missed |= compare;
-                compare = seen.missed;
-            }
-            if hides && hidden(world, entity) {
-                continue;
-            }
-            let place = globals.global(entity);
-            let mover = std::cell::LazyCell::new(|| movers.has(entity));
-            self.is_unseen = self.unseen.is_some_and(|ends| belongs(world, entity, ends));
-            let thin = self.thin.filter(|(ends, _)| belongs(world, entity, *ends)).map(|(_, left)| left);
-            let left = match thin {
-                _ if self.is_unseen => 1.,
-                Some(left) => left,
-                None => {
-                    self.left((world, places, weight), (movers.figures, fades), (entity, place), mesh, &roofs, library)
+            let rests = self.rests(world, (entity, is_made), &roofs, &climate);
+            let (mut left, mut flash) = (Left { part: 1., sieve: false }, None);
+            if !rests {
+                self.looked += 1;
+                let mut compare = compare;
+                if let Some(seen) = &mut self.seen[index] {
+                    seen.rest = None;
+                    seen.missed |= compare;
+                    compare = seen.missed;
                 }
-            };
-            let left = Left { part: left, sieve: thin.is_some() };
-            self.is_fading = left.part < 0.995;
-            self.is_unseen |= self.is_fading;
-            let below = |one: &Entity| crate::portrait::is_below(world, entity, *one);
-            let of = self.alone.iter().position(below).map_or(0, |at| at as u32 + 1);
-            self.apart = of << 1 | u32::from(painted && *mover);
-            self.lamp_mask = lamp_mask(world, entity, channels);
-            if selective && marked::<NoReflection>(world, entity) {
-                self.apart |= OMIT_REFLECTION;
-            }
-            let bank =
-                || if has_land { world.get::<TerrainLook>(entity).filter(|look| look.bank.is_some()) } else { None };
-            let contact = water.filter(|_| !*mover && !world.has::<Sway>(entity));
-            self.cell = map
-                .and_then(|map| map.owner(entity))
-                .map(|cell| labels.entry(cell).or_insert_with(|| scenery::cell(cell)).clone());
-            let stationary = self.cell.is_some()
-                && matches!(mesh, Mesh::Model { .. })
-                && !*mover
-                && !marked::<agentengine_nav::Walker>(world, entity)
-                && !marked::<agentengine_animation::Attached>(world, entity)
-                && !world.has::<crate::Water>(entity);
-            let dressed = self.seen[index].as_mut().is_some_and(|seen| {
-                seen.entity == entity
-                    && seen.cell == self.cell
-                    && seen.stationary == stationary
-                    && seen.weathering == climate.automatic
-                    && climate.unchanged(seen.weather.as_deref_mut(), entity, seen.item.place.origin, place.origin)
-                    && seen.contact == contact
-                    && (contact.is_none() || seen.item.place == place)
-                    && seen.lamp_mask == self.lamp_mask
-                    && (seen.unseen, seen.fades, seen.apart) == (self.is_unseen, self.is_fading, self.apart)
-                    && (!compare
-                        || seen.material.as_ref() == world.get::<Material>(entity)
-                            && seen.look.as_ref() == world.get::<Look>(entity)
-                            && seen.sway.as_ref() == world.get::<Sway>(entity)
-                            && seen.bank.as_deref() == bank())
-            });
-            let known = dressed && (!compare || self.seen[index].as_ref().is_some_and(|seen| seen.mesh == *mesh));
-            if !place.is_finite() {
-                let fault = Fault::new(format!("the transform of `{}` is not finite", world.label(entity)));
-                self.faults.push(fault.fix("look for a division by zero in `step`"));
-                continue;
-            }
-            // Whoever makes the game has to know, and a player sees one thing inside out.
-            if cfg!(debug_assertions) && place.basis.determinant() < 0. {
-                let cause =
-                    format!("the scale of `{}` mirrors it, so its mesh is drawn inside out", world.label(entity));
-                let fault = Fault::new(cause);
-                self.mirrored.push(fault.fix("give it a scale above 0, and mirror the vertices of the mesh"));
-            }
-            if !known {
-                self.fixtures = None;
-                let (material, look) = (world.get::<Material>(entity), world.get::<Look>(entity));
-                let sway = world.get::<Sway>(entity).copied();
-                let mut old = self.seen[index].take();
-                let chunks = old.as_mut().filter(|_| dressed).and_then(|old| old.chunks.take());
-                self.before = chunks.zip(old.as_ref().map(|old| old.parts.clone()));
-                // Others may take its groups, but not before it has taken those that it keeps.
-                let late = old.take_if(|_| self.before.is_some());
-                old.iter().for_each(|old| self.release(&old.parts));
-                let bank = bank().cloned().map(Box::new);
-                self.weather.current = climate.on(entity, place.origin, material, sway.as_ref(), library);
-                self.waters.wet = contact.is_some() && bank.is_none() && !crate::water::dry(material, library);
-                let (parts, bounds) = self.arrange(
-                    (entity, stationary),
-                    mesh,
-                    material,
-                    (look, sway.as_ref(), bank.as_deref()),
-                    place,
-                    library,
-                );
-                parts.iter().for_each(|part| self.groups[part.group].users += 1);
-                late.iter().for_each(|old| self.release(&old.parts));
-                let (mesh, material, look) = (mesh.clone(), material.cloned(), look.cloned());
-                let (unseen, fades, apart) = (self.is_unseen, self.is_fading, self.apart);
-                let item = Item::new(entity, place, bounds, matches!(mesh, Mesh::Plane { .. }));
-                self.seen[index] = Some(Seen {
-                    cell: self.cell.clone(),
-                    stationary,
-                    entity,
-                    missed: false,
-                    contact,
-                    mesh,
-                    material,
-                    look,
-                    sway,
-                    bank,
-                    weather: self.weather.current.map(Box::new),
-                    weathering: climate.automatic,
-                    parts,
-                    chunks: self.chunks.take(),
-                    item,
-                    unseen,
-                    fades,
-                    apart,
-                    lamp_mask: self.lamp_mask,
+                if hides && hidden(world, entity) {
+                    continue;
+                }
+                let place = globals.global(entity);
+                let mover = std::cell::LazyCell::new(|| movers.has(entity));
+                self.is_unseen = self.unseen.is_some_and(|ends| belongs(world, entity, ends));
+                let thin = self.thin.filter(|(ends, _)| belongs(world, entity, *ends)).map(|(_, left)| left);
+                // What belongs to somebody whom the camera comes near to is looked at in every picture.
+                let mut rest = None;
+                left.part = match thin {
+                    _ if self.is_unseen => 1.,
+                    Some(left) => left,
+                    None if self.fading.is_none() => {
+                        rest = Some(rest::Resting { way: rest::Way::Never, holder: None });
+                        1.
+                    }
+                    None => {
+                        let way = self.way((world, places, weight), movers.figures, (entity, place), mesh);
+                        let holder = self.fading.and_then(|_| veil::holder(world, fades, entity));
+                        let known = rest::Resting { way, holder };
+                        rest = Some(known);
+                        let bounds = match way {
+                            rest::Way::Thing => {
+                                let bounds = self.box_of(entity, mesh, library);
+                                [bounds, self.around_of(entity, place, bounds)]
+                            }
+                            _ => [Aabb::default(); 2],
+                        };
+                        self.left(known, (place, bounds), &roofs)
+                    }
+                };
+                left.sieve = thin.is_some();
+                self.is_fading = left.part < 0.995;
+                self.is_unseen |= self.is_fading;
+                let below = |one: &Entity| crate::portrait::is_below(world, entity, *one);
+                let of = self.alone.iter().position(below).map_or(0, |at| at as u32 + 1);
+                self.apart = of << 1 | u32::from(painted && *mover);
+                self.lamp_mask = lamp_mask(world, entity, channels);
+                if selective && marked::<NoReflection>(world, entity) {
+                    self.apart |= OMIT_REFLECTION;
+                }
+                let bank = || {
+                    if has_land { world.get::<TerrainLook>(entity).filter(|look| look.bank.is_some()) } else { None }
+                };
+                let contact = water.filter(|_| !*mover && !world.has::<Sway>(entity));
+                self.cell = map
+                    .and_then(|map| map.owner(entity))
+                    .map(|cell| labels.entry(cell).or_insert_with(|| scenery::cell(cell)).clone());
+                let stationary = self.cell.is_some()
+                    && matches!(mesh, Mesh::Model { .. })
+                    && !*mover
+                    && !marked::<agentengine_nav::Walker>(world, entity)
+                    && !marked::<agentengine_animation::Attached>(world, entity)
+                    && !world.has::<crate::Water>(entity);
+                let dressed = self.seen[index].as_mut().is_some_and(|seen| {
+                    seen.entity == entity
+                        && seen.cell == self.cell
+                        && seen.stationary == stationary
+                        && seen.weathering == climate.automatic
+                        && climate.unchanged(seen.weather.as_deref_mut(), entity, seen.item.place.origin, place.origin)
+                        && seen.contact == contact
+                        && (contact.is_none() || seen.item.place == place)
+                        && seen.lamp_mask == self.lamp_mask
+                        && (seen.unseen, seen.fades, seen.apart) == (self.is_unseen, self.is_fading, self.apart)
+                        && (!compare
+                            || seen.material.as_ref() == world.get::<Material>(entity)
+                                && seen.look.as_ref() == world.get::<Look>(entity)
+                                && seen.sway.as_ref() == world.get::<Sway>(entity)
+                                && seen.bank.as_deref() == bank())
                 });
+                let known = dressed && (!compare || self.seen[index].as_ref().is_some_and(|seen| seen.mesh == *mesh));
+                if !place.is_finite() {
+                    let fault = Fault::new(format!("the transform of `{}` is not finite", world.label(entity)));
+                    self.faults.push(fault.fix("look for a division by zero in `step`"));
+                    continue;
+                }
+                // Whoever makes the game has to know, and a player sees one thing inside out.
+                if cfg!(debug_assertions) && place.basis.determinant() < 0. {
+                    let cause =
+                        format!("the scale of `{}` mirrors it, so its mesh is drawn inside out", world.label(entity));
+                    let fault = Fault::new(cause);
+                    self.mirrored.push(fault.fix("give it a scale above 0, and mirror the vertices of the mesh"));
+                }
+                if !known {
+                    self.fixtures = None;
+                    let (material, look) = (world.get::<Material>(entity), world.get::<Look>(entity));
+                    let sway = world.get::<Sway>(entity).copied();
+                    let mut old = self.seen[index].take();
+                    let chunks = old.as_mut().filter(|_| dressed).and_then(|old| old.chunks.take());
+                    self.before = chunks.zip(old.as_ref().map(|old| old.parts.clone()));
+                    // Others may take its groups, but not before it has taken those that it keeps.
+                    let late = old.take_if(|_| self.before.is_some());
+                    old.iter().for_each(|old| self.release(&old.parts));
+                    let bank = bank().cloned().map(Box::new);
+                    self.weather.current = climate.on(entity, place.origin, material, sway.as_ref(), library);
+                    self.waters.wet = contact.is_some() && bank.is_none() && !crate::water::dry(material, library);
+                    let (parts, bounds) = self.arrange(
+                        (entity, stationary),
+                        mesh,
+                        material,
+                        (look, sway.as_ref(), bank.as_deref()),
+                        place,
+                        library,
+                    );
+                    parts.iter().for_each(|part| self.groups[part.group].users += 1);
+                    late.iter().for_each(|old| self.release(&old.parts));
+                    let (mesh, material, look) = (mesh.clone(), material.cloned(), look.cloned());
+                    let (unseen, fades, apart) = (self.is_unseen, self.is_fading, self.apart);
+                    let item = Item::new(entity, place, bounds, matches!(mesh, Mesh::Plane { .. }));
+                    self.seen[index] = Some(Seen {
+                        cell: self.cell.clone(),
+                        stationary,
+                        entity,
+                        missed: false,
+                        contact,
+                        mesh,
+                        material,
+                        look,
+                        sway,
+                        bank,
+                        weather: self.weather.current.map(Box::new),
+                        weathering: climate.automatic,
+                        parts,
+                        chunks: self.chunks.take(),
+                        item,
+                        unseen,
+                        fades,
+                        apart,
+                        lamp_mask: self.lamp_mask,
+                        stands: false,
+                        moving: false,
+                        rest: None,
+                    });
+                }
+                let Some(seen) = &mut self.seen[index] else { continue };
+                seen.missed = false;
+                let moves = seen.item.place != place;
+                if moves {
+                    seen.item = Item::new(entity, place, seen.item.bounds, seen.item.flat);
+                }
+                // The mesh around a lamp stands for its light, which goes on and off.
+                seen.stands = probed && !lights.has(entity) && !*mover;
+                // A marked wall already casts and reflects as a box. Its unmarked children do not.
+                seen.moving = tracing && !seen.stands && !lights.has(entity) && !blocks.has(entity);
+                // A mirrored thing has to be told of in every picture.
+                let other = is_made || cfg!(debug_assertions) && place.basis.determinant() < 0.;
+                flash = if flashes { self::flash(world, entity) } else { None };
+                // It rests only from the second picture in the same place, so whoever is on its way is not asked.
+                if !moves && !other && !self.is_unseen && flash.is_none() && globals.rests(entity) {
+                    seen.rest = rest;
+                }
             }
-            let Some(seen) = &mut self.seen[index] else { continue };
-            seen.missed = false;
-            if seen.item.place != place {
-                seen.item = Item::new(entity, place, seen.item.bounds, seen.item.flat);
-            }
+            let Some(seen) = &self.seen[index] else { continue };
+            let (contact, stands, moving) = (seen.contact, seen.stands, seen.moving);
             let owner = self.items.len();
             self.items.push(seen.item);
-            let flash = if flashes { flash(world, entity) } else { None };
-            // The mesh around a lamp stands for its light, which goes on and off.
-            let stands = probed && !lights.has(entity) && !*mover;
-            // A marked wall already casts and reflects as a box. Its unmarked children do not.
-            let moving = tracing && !stands && !lights.has(entity) && !blocks.has(entity);
             for (nth, part) in seen.parts.iter().enumerate() {
                 let group = &mut self.groups[part.group];
                 let (color, custom) = flash.map_or((part.color, part.custom), |flash| lit(part, group.flash, flash));
@@ -811,7 +869,8 @@ impl Stage {
                     group.first = (index, nth);
                 }
                 if (stands || moving) && !group.glass {
-                    let copy = Instance { transform: place * part.place, color: part.color, custom: part.custom };
+                    let copy =
+                        Instance { transform: seen.item.place * part.place, color: part.color, custom: part.custom };
                     self.still.add(
                         entity,
                         (part.group, &group.mesh, &group.material, group.shadow),
@@ -823,12 +882,13 @@ impl Stage {
                 // A cutout's supporting card is not a solid wall. Use the real material
                 // of each part so a camera fade cannot remove a pier from the water.
                 if contact.is_some() && !group.glass && !group.has_holes() {
-                    self.waters.obstacle(&group.mesh, place * part.place);
+                    self.waters.obstacle(&group.mesh, seen.item.place * part.place);
                 }
+                let transform = seen.item.place * part.place;
                 group.owners.push(owner);
-                group.next.push(Instance { transform: place * part.place, color, custom });
+                group.next.push(Instance { transform, color, custom });
                 if let Some(look) = &part.look {
-                    faded.push(((index, nth), (look.clone(), left, group.mesh.clone(), owner, place * part.place)));
+                    faded.push(((index, nth), (look.clone(), left, group.mesh.clone(), owner, transform)));
                 }
             }
         }
@@ -889,12 +949,17 @@ impl Stage {
             return all;
         }
         let described = std::mem::take(&mut self.described);
-        let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
+        let made = described.iter().map(|(entity, mesh)| (*entity, mesh, true));
         let (mut globals, fades) = (places.of(world, weight), world.reading());
-        for (entity, mesh) in world.all::<Mesh>().chain(made) {
-            let Some((holder, _)) = veil::holder(world, fades, entity) else { continue };
-            let bounds = self.box_of(entity, mesh, library);
-            let one = self.around_of(entity, globals.global(entity), bounds);
+        for (entity, mesh, is_made) in world.all::<Mesh>().map(|(entity, mesh)| (entity, mesh, false)).chain(made) {
+            let (holder, one) = if let Some(seen) = self.resting(world, (entity, is_made)) {
+                let Some((holder, _)) = seen.rest.and_then(|rest| rest.holder) else { continue };
+                (holder, seen.item.around)
+            } else {
+                let Some((holder, _)) = veil::holder(world, fades, entity) else { continue };
+                let bounds = self.box_of(entity, mesh, library);
+                (holder, self.around_of(entity, globals.global(entity), bounds))
+            };
             if one.is_finite() {
                 all.add(holder, one);
             }
@@ -917,39 +982,64 @@ impl Stage {
         self.over.iter().filter(|(whole, _)| whole.has_point(at)).fold(1., |least, (_, left)| left.min(least))
     }
 
-    /// How much is left of an entity that may be in the way.
-    fn left(
-        &mut self,
+    /// Whether it stands still, so that all that the last picture knew of it is still right.
+    #[inline]
+    fn rests(
+        &self,
+        world: &World,
+        one: (Entity, bool),
+        roofs: &Roofs,
+        climate: &crate::materials::Climate<'_>,
+    ) -> bool {
+        let Some(seen) = self.resting(world, one) else { return false };
+        let item = &seen.item;
+        let is_whole = self.fading.is_none()
+            || seen.rest.is_some_and(|rest| self.left(rest, (item.place, [item.bounds, item.around]), roofs) >= 0.995);
+        is_whole && climate.rests(seen.weather.as_deref())
+    }
+    /// What a component describes changes with that component, and nobody asks about it here, so it never rests.
+    #[inline]
+    fn resting(&self, world: &World, (entity, is_made): (Entity, bool)) -> Option<&Seen> {
+        let seen = self.seen.get(entity.index())?.as_ref()?;
+        (!is_made && seen.rest.is_some() && seen.entity == entity && self.rest.is_same(world, entity)).then_some(seen)
+    }
+
+    /// How an entity may be in the way.
+    fn way(
+        &self,
         (world, places, weight): (&World, &Places, f64),
-        (figures, fades): (Reading<'_, Animator>, Reading<'_, Fades>),
+        figures: Reading<'_, Animator>,
         (entity, place): (Entity, Transform3D),
         mesh: &Mesh,
-        roofs: &Roofs,
-        library: &Library,
-    ) -> f32 {
-        let Some((line, [target, camera])) = self.fading else { return 1. };
+    ) -> rest::Way {
+        let Some((_, [target, camera])) = self.fading else { return rest::Way::Never };
         if matches!(mesh, Mesh::Plane { .. }) || !place.is_finite() {
-            return 1.;
+            return rest::Way::Never;
         }
         // Whoever has bones is somebody, with all that they hold.
         let (mut above, mut somebody) = (Some(entity), None);
         while let Some(one) = above {
             if one == target || one == camera {
-                return 1.;
+                return rest::Way::Never;
             }
             if figures.has(one) {
                 somebody = Some(one);
             }
             above = world.parent(one);
         }
-        if let Some(one) = somebody {
-            return if self.over.is_empty() { 1. } else { self.over(places.global(world, one, weight).origin) };
+        somebody.map_or(rest::Way::Thing, |one| rest::Way::Somebody(places.global(world, one, weight).origin))
+    }
+
+    /// How much is left of an entity that may be in the way: its place, its box before that, and the one around it.
+    fn left(&self, rest: rest::Resting, (place, [bounds, around]): (Transform3D, [Aabb; 2]), roofs: &Roofs) -> f32 {
+        let Some((line, _)) = self.fading else { return 1. };
+        match rest.way {
+            rest::Way::Never => return 1.,
+            rest::Way::Somebody(at) => return self.over(at),
+            rest::Way::Thing => {}
         }
-        let bounds = self.box_of(entity, mesh, library);
-        let own = line.left(place, bounds, self.around_of(entity, place, bounds));
-        if !roofs.boxes.is_empty()
-            && let Some((holder, how)) = veil::holder(world, fades, entity)
-        {
+        let own = line.left(place, bounds, around);
+        if let Some((holder, how)) = rest.holder.filter(|_| !roofs.boxes.is_empty()) {
             return roofs.of(holder).map_or(1., |whole| {
                 let left = line.left_of(how, whole);
                 if how.above && line.is_in(whole) { left.min(own) } else { left }
@@ -1917,6 +2007,10 @@ impl Stage {
         place: Transform3D,
         library: &Library,
     ) -> Part {
+        // How it weathers depends on its mesh, and all other meshes are made before this.
+        if form == Form::Missing {
+            self.missing();
+        }
         let mut wet;
         let look = if self.waters.wet
             && look.waterline.is_none()

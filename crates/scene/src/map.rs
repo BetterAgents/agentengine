@@ -233,6 +233,18 @@ impl Scenes {
     }
 }
 
+/// Which cell each entity belonged to at some time.
+pub struct Owners {
+    index: Arc<Index>,
+    moved: BTreeMap<Entity, Cell>,
+}
+impl Owners {
+    /// Whether all of them still belong to the same.
+    pub fn are_of(&self, map: &Map) -> bool {
+        Arc::ptr_eq(&self.index, &map.index) && self.moved == map.state.moved
+    }
+}
+
 impl Map {
     fn empty(world: World, index: Index, state: State) -> Self {
         Self::from_index(world, Arc::new(index), state)
@@ -347,6 +359,10 @@ impl Map {
     /// The cell that currently owns an entity, including a reserved handle in a cell that is away.
     pub fn owner(&self, id: Entity) -> Option<&Cell> {
         self.state.moved.get(&id).or_else(|| self.index.by_id.get(&id).map(|(cell, _)| cell))
+    }
+    /// For who keeps what [`owner`](Self::owner) has told.
+    pub fn owners(&self) -> Owners {
+        Owners { index: self.index.clone(), moved: self.state.moved.clone() }
     }
     /// A grid cell contains its lower X and Z edges. A gap in the grid gives `None`.
     pub fn at(&self, position: Vec3) -> Option<Cell> {
