@@ -287,6 +287,7 @@ impl Sky {
             false => b * (2. * by - 1.),
         };
         let glow = |sky: &Self| sky.glow.unwrap_or(numbers(sky.mood).glow);
+        let contact = |sky: &Self| sky.contact.unwrap_or(numbers(sky.mood).contact);
         // The short way around, unless that is so far that shadows would sweep over the ground. No moon becomes a sun.
         let moon = (from.mood == Mood::Night) != (to.mood == Mood::Night);
         let mut energy = mix(from.sun_energy, to.sun_energy);
@@ -362,7 +363,7 @@ impl Sky {
             tint_dark: tint(first.tint_dark, last.tint_dark),
             tint_bright: tint(first.tint_bright, last.tint_bright),
             occlusion: mix(from.occlusion, to.occlusion),
-            contact: maybe(from.contact, to.contact),
+            contact: from.contact.or(to.contact).map(|_| mix(contact(from), contact(to))),
             occlusion_radius: maybe(from.occlusion_radius, to.occlusion_radius),
             mood: near.mood,
             tone: near.tone,
@@ -972,6 +973,10 @@ mod tests {
         let dusk = Sky { sun: Some([20., 10.]), exposure: 1., ..Sky::picture("skies/dusk.jpg") };
         assert!(Sky::between(&day, &dusk, 0.) == day && Sky::between(&day, &dusk, 1.) == dusk);
         let half = Sky::between(&day, &dusk, 0.5);
+        assert_eq!(half.contact, None);
+        let print = Sky { contact: Some(0.), ..day.clone() };
+        let [start, end] = [Sky::between(&day, &print, 0.01), Sky::between(&day, &print, 0.99)];
+        assert!(start.contact > Some(0.4) && end.contact < Some(0.02), "{:?} {:?}", start.contact, end.contact);
         let names = [half.picture.as_deref(), half.next.as_deref()];
         assert_eq!(names, [Some("skies/day.jpg"), Some("skies/dusk.jpg")]);
         assert_eq!((half.blend, half.exposure, half.sun), (0.5, 0.5, Some([34., 360.])), "the short way around");

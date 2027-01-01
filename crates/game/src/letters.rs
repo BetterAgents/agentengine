@@ -6,7 +6,7 @@ use crate::library::{Library, SeenFiles};
 use crate::tuning::{Tuning, line};
 use agentengine_assets::Font as File;
 use agentengine_canvas::{Font, Fonts};
-use agentengine_core::{Fault, Reload, Result};
+use agentengine_core::{Fault, Reload, Result, closest};
 use agentengine_ui::{Faces, FontFiles, LanguageFonts, Theme};
 use std::sync::{Arc, LazyLock};
 
@@ -26,11 +26,13 @@ struct Found {
     place: String,
 }
 
-/// The name that a theme can give in place of a file, for a font that the engine brings.
+/// What a theme can name in place of a file: the fonts that the engine brings.
+const BROUGHT: [&str; 2] = ["inter", "space-grotesk"];
+/// The one of this very name. No file is asked for before, or a mod that brings its own Inter would change all letters.
 fn brought(name: &str) -> Option<Arc<File>> {
     static ALL: LazyLock<[Arc<File>; 2]> =
         LazyLock::new(|| [INTER, GROTESK].map(|bytes| Arc::new(File { data: bytes.into() })));
-    let i = ["inter", "space-grotesk"].iter().position(|known| *known == name)?;
+    let i = BROUGHT.iter().position(|known| *known == name)?;
     Some(ALL[i].clone())
 }
 
@@ -174,7 +176,7 @@ impl Letters {
             if name.is_empty() {
                 return None;
             }
-            match library.font(name).or_else(|fault| Ok((brought(name).ok_or(fault)?, true))) {
+            match brought(name).map_or_else(|| library.font(name), |font| Ok((font, true))) {
                 Ok((font, stock)) => Some(Found { font, stock, name: name.clone(), place: place.clone() }),
                 Err(fault) => {
                     library.fault(missing(theme, library, place, name, fault));
@@ -245,8 +247,12 @@ impl Letters {
 /// Why there is no such font, for whoever wrote its name.
 fn missing(theme: Option<&'static Tuning<Theme>>, library: &Library, place: &str, name: &str, fault: Fault) -> Fault {
     let ending = name.rsplit_once('.').map_or("", |(_, ending)| ending);
+    let own = name.trim_end_matches(".ttf").trim_end_matches(".otf").replace(' ', "-");
+    let own = Some(closest(&own, BROUGHT.into_iter())).filter(|advice| advice.starts_with("did you mean"));
     let (cause, fix) = if !library.folder().join("assets").join(name).is_file() {
-        (fault.cause, fault.fix)
+        // A file of the game that is closer comes first.
+        let is_near = fault.fix.starts_with("did you mean");
+        (fault.cause, own.filter(|_| !is_near).unwrap_or(fault.fix))
     } else if matches!(ending, "ttf" | "otf") {
         ("the file cannot be read as a font".to_owned(), "export it again as a TTF or an OTF".to_owned())
     } else if ending.eq_ignore_ascii_case("ttf") || ending.eq_ignore_ascii_case("otf") {
@@ -382,6 +388,11 @@ mod tests {
         assert_ne!(wide(OWN.heading), wide(OWN.body));
         let mistakes: Vec<_> = play.mistakes().iter().map(ToString::to_string).collect();
         assert!(!mistakes.iter().any(|one| one.contains("theme")), "{mistakes:?}");
+        for typo in ["Inter", "inter.ttf", "intre"] {
+            let play = Play::<Page>::in_folder(folder(&format!("[fonts]\ntext = '{typo}'")).path(), 1, None)?;
+            let mistakes: Vec<_> = play.mistakes().iter().map(ToString::to_string).collect();
+            assert!(mistakes.iter().any(|one| one.contains("did you mean `inter`?")), "{typo}: {mistakes:?}");
+        }
         Ok(())
     }
 

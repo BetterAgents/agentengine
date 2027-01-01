@@ -401,7 +401,7 @@ pub(crate) fn terrain_layers(mut look: TerrainLook, library: &Library) -> Terrai
         layer.roughness = layer.roughness.or(Some(base.roughness));
         // The bank shader can read these too. A terrain without it keeps the pictures and cost it had.
         if look.bank.is_some() {
-            layer.orm = layer.orm.take().or(base.orm);
+            layer.orm = layer.orm.take().or(base.orm.filter(|_| base.shader.is_none()));
             layer.height = layer.height.take().or(base.height);
             layer.normal_strength = layer.normal_strength.or(Some(base.normal_strength));
             layer.wet = layer.wet.or(Some(base.wet));
