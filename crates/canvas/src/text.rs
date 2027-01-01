@@ -67,18 +67,17 @@ enum Face {
     Trusted(Native),
     Untrusted(Box<safe::Face>),
 }
-/// Many variable fonts begin at their thinnest, and nobody means that who names the file. This is the instance of weight
-/// 400 that is as the font begins in all else, counted from 1 as FreeType does.
-fn regular(data: &[u8], index: u32) -> Option<(u32, Vec<hb::Variation>)> {
-    let font = skrifa::FontRef::from_index(data, index).ok()?;
+/// Many variable fonts begin at their thinnest, and nobody means that who names the file. So this is where the font is on
+/// each of its axes at weight 400, or as near as it comes. Nothing if it is there by itself.
+fn regular(font: &skrifa::FontRef<'_>) -> Vec<(skrifa::Tag, f32)> {
     let axes = font.axes();
-    let wanted = || axes.iter().map(|axis| if axis.tag() == *b"wght" { 400. } else { axis.default_value() });
-    if axes.iter().all(|axis| axis.tag() != *b"wght" || axis.default_value() == 400.) {
-        return None;
-    }
-    let at = font.named_instances().iter().position(|one| one.user_coords().eq(wanted()))?;
-    let tags = axes.iter().map(|axis| axis.tag().to_be_bytes());
-    Some((at as u32 + 1, tags.zip(wanted()).map(|(tag, value)| hb::Variation::new(&tag, value)).collect()))
+    let all = axes.iter().map(|axis| {
+        let by_itself = axis.default_value();
+        let weight = 400f32.max(axis.min_value()).min(axis.max_value());
+        (axis.tag(), by_itself, if axis.tag() == *b"wght" { weight } else { by_itself })
+    });
+    let moved = all.clone().any(|(_, by_itself, wanted)| by_itself != wanted);
+    all.filter(|_| moved).map(|(tag, _, wanted)| (tag, wanted)).collect()
 }
 fn ft_error(e: freetype::Error) -> Fault {
     Fault::new(format!("FreeType: {e}")).fix("Check the font file, face index and size")
@@ -323,8 +322,19 @@ impl Fonts {
     }
     /// The bytes are read by C code. Add a font that did not come with the game with [`add_untrusted`](Self::add_untrusted).
     pub fn add(&mut self, data: Arc<[u8]>, index: u32) -> Result<Font> {
-        let (instance, variations) = regular(&data, index).unwrap_or_default();
-        let ft = self.library.new_memory_face2(data.clone(), (instance << 16 | index) as isize).map_err(ft_error)?;
+        let ft = self.library.new_memory_face2(data.clone(), index as isize).map_err(ft_error)?;
+        let read = skrifa::FontRef::from_index(&data, index).ok();
+        if read.as_ref().is_some_and(|font| font.charmap().mappings().next().is_none()) {
+            return Err(
+                Fault::new("the font has no letters that Unicode knows").fix("Export it again with its Unicode codes")
+            );
+        }
+        let place = read.as_ref().map(regular).unwrap_or_default();
+        let mut variations = Vec::new();
+        if !place.is_empty() {
+            ft.set_design_coordinates(&place.iter().map(|(_, at)| *at).collect::<Vec<_>>()).map_err(ft_error)?;
+            variations.extend(place.iter().map(|(tag, at)| hb::Variation::new(&tag.to_be_bytes(), *at)));
+        }
         let blob = hb::Blob::with_bytes_owned(data, |b| b.as_ref());
         let mut hb = hb::Font::new(hb::Face::new(blob, index));
         hb.set_variations(&variations);
@@ -335,6 +345,14 @@ impl Fonts {
     /// Everything else works as with [`add`](Self::add).
     pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
         self.push(Face::Untrusted(Box::new(safe::Face::new(Arc::new(safe::open(bytes, index)?)))))
+    }
+    /// Whether an untrusted font has filled all pages that it may have, so that each new glyph of it is a box. Make the
+    /// fonts again then, but not for every picture.
+    pub fn is_crowded(&self) -> bool {
+        let owners = self.atlases.iter().filter_map(Atlas::owner);
+        let mut counts = HashMap::new();
+        owners.for_each(|owner| *counts.entry(owner).or_insert(0) += 1);
+        counts.values().any(|count| *count >= PAGES) || counts.values().sum::<usize>() >= UNTRUSTED_PAGES
     }
     /// How many fonts C code reads, and how many only safe Rust reads.
     pub fn readers(&self) -> [usize; 2] {

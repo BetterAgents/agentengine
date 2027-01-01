@@ -29,7 +29,7 @@ building. Canvas and FontBook are Send + Sync. Clone the book and call `build()`
 on each worker to get the same font IDs with local FreeType faces. Zero is
 reserved for the bundled symbols. With `fall_back(font, &others)` a letter that
 `font` lacks comes from the first of them that has it. `edition()` changes with
-the fonts, so measure again then. A variable font is drawn at weight 400.
+the fonts, so measure again then. `add` draws a variable font at weight 400.
 
 FreeType and HarfBuzz are C code, so `add` and `load` are only for fonts that
 come with the game. Add a font of a mod with `add_untrusted(&bytes, 0)`, on

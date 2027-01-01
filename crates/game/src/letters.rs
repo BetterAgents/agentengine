@@ -8,7 +8,6 @@ use agentengine_assets::Font as File;
 use agentengine_canvas::{Font, Fonts};
 use agentengine_core::{Fault, Reload, Result};
 use agentengine_ui::{Faces, FontFiles, Theme};
-use std::path::Path;
 use std::sync::Arc;
 
 const INTER: &[u8] = include_bytes!("../../canvas/fonts/inter.ttf");
@@ -17,12 +16,20 @@ const GROTESK: &[u8] = include_bytes!("../../canvas/fonts/space-grotesk.ttf");
 /// The two of the engine, whatever the game names: for whoever makes the game, who reads numbers in small letters.
 pub(crate) const OWN: Faces = Faces { body: Font(3), heading: Font(4) };
 
-/// A file of the game, or of a mod, and then only safe Rust reads it.
-type Found = (Arc<File>, bool);
+#[derive(Clone)]
+struct Found {
+    font: Arc<File>,
+    /// Whether it came with the game. Only safe Rust reads one of a mod.
+    stock: bool,
+    /// As the theme has it, and where.
+    name: String,
+    place: String,
+}
 
 /// The files that the theme names.
 #[derive(Default)]
 pub(crate) struct Letters {
+    theme: Option<&'static Tuning<Theme>>,
     named: FontFiles,
     seen: SeenFiles,
     text: Option<Found>,
@@ -38,7 +45,7 @@ fn names(files: &FontFiles) -> impl Iterator<Item = (String, &str)> {
 
 fn same(a: &Option<Found>, b: &Option<Found>) -> bool {
     match (a, b) {
-        (Some(a), Some(b)) => Arc::ptr_eq(&a.0, &b.0) && a.1 == b.1,
+        (Some(a), Some(b)) => Arc::ptr_eq(&a.font, &b.font) && a.stock == b.stock,
         (None, None) => true,
         _ => false,
     }
@@ -59,8 +66,13 @@ impl Letters {
             if name.is_empty() {
                 return None;
             }
-            let found = library.font(name).map_err(|fault| missing(theme, library.folder(), &place, name, fault));
-            found.map_err(|fault| library.fault(fault)).ok()
+            match library.font(name) {
+                Ok((font, stock)) => Some(Found { font, stock, name: name.to_owned(), place }),
+                Err(fault) => {
+                    library.fault(missing(theme, library, &place, name, fault));
+                    None
+                }
+            }
         });
         let (text, title) = (all.next().flatten(), all.next().flatten());
         let fallback: Vec<Found> = all.flatten().collect();
@@ -68,7 +80,7 @@ impl Letters {
             && same(&title, &self.title)
             && fallback.len() == self.fallback.len()
             && fallback.iter().zip(&self.fallback).all(|(a, b)| same(&Some(a.clone()), &Some(b.clone())));
-        self.named = named.clone();
+        (self.theme, self.named) = (theme, named.clone());
         (self.text, self.title, self.fallback) = (text, title, fallback);
         !as_before
     }
@@ -78,9 +90,15 @@ impl Letters {
         let mut all = Fonts::new()?;
         // The game goes on in the letters of the engine when a file is no good.
         let mut add = |found: &Option<Found>, own: Option<&'static [u8]>| {
-            let made = found.as_ref().map(|(font, stock)| match stock {
-                true => all.add(font.data.clone(), 0),
-                false => all.add_untrusted(&font.data, 0),
+            let made = found.as_ref().map(|one| {
+                let made = match one.stock {
+                    true => all.add(one.font.data.clone(), 0),
+                    false => all.add_untrusted(&one.font.data, 0),
+                };
+                made.map_err(|fault| {
+                    let (cause, fix) = (format!("font `{}`: {}", one.name, fault.cause), fault.fix);
+                    at(self.theme, library, &one.place, &one.name, Fault::new(cause).fix(fix))
+                })
             });
             match (made, own) {
                 (Some(Ok(font)), _) => Ok((Some(font), true)),
@@ -105,22 +123,34 @@ impl Letters {
     }
 }
 
-/// The same fault at the line of the theme that names the file.
-fn missing(theme: Option<&'static Tuning<Theme>>, folder: &Path, place: &str, name: &str, fault: Fault) -> Fault {
-    let Some(theme) = theme else { return fault };
-    let is_there = folder.join("assets").join(name).is_file();
-    let (cause, fix) = if is_there && name.ends_with(".ttf") | name.ends_with(".otf") {
-        ("the file cannot be read as a font".to_owned(), "export it again as a TTF or an OTF".to_owned())
-    } else if is_there {
-        ("the file is no ttf or otf".to_owned(), "convert it, or name another file".to_owned())
-    } else {
+/// Why there is no such font, for whoever wrote its name.
+fn missing(theme: Option<&'static Tuning<Theme>>, library: &Library, place: &str, name: &str, fault: Fault) -> Fault {
+    let ending = name.rsplit_once('.').map_or("", |(_, ending)| ending);
+    let (cause, fix) = if !library.folder().join("assets").join(name).is_file() {
         (fault.cause, fault.fix)
+    } else if matches!(ending, "ttf" | "otf") {
+        ("the file cannot be read as a font".to_owned(), "export it again as a TTF or an OTF".to_owned())
+    } else if ending.eq_ignore_ascii_case("ttf") || ending.eq_ignore_ascii_case("otf") {
+        let small = ending.to_ascii_lowercase();
+        (format!("only small letters count as its ending, and it has `{ending}`"), format!("rename it to `.{small}`"))
+    } else {
+        ("the file is no ttf or otf".to_owned(), "convert it, or name another file".to_owned())
     };
-    let text = std::fs::read_to_string(folder.join(theme.path())).ok();
+    at(theme, library, place, name, Fault::new(format!("font `{name}`: {cause}")).fix(fix))
+}
+/// The fault at the line that names the file, in the theme of the game or of a mod.
+fn at(theme: Option<&'static Tuning<Theme>>, library: &Library, place: &str, name: &str, fault: Fault) -> Fault {
+    let Some(theme) = theme else { return fault };
+    let place = format!("fonts/{place}");
+    #[cfg(feature = "mods")]
+    if let Some((file, line)) = library.mods().and_then(|mods| mods.line_of(theme.path(), &place, name)) {
+        return fault.at(file, line);
+    }
+    #[cfg(not(feature = "mods"))]
+    let _ = name;
+    let text = std::fs::read_to_string(library.folder().join(theme.path())).ok();
     let text = text.or_else(|| theme.source().map(str::to_owned)).unwrap_or_default();
-    Fault::new(format!("font `{name}`: {cause}"))
-        .fix(fix)
-        .at(theme.path(), line(&text, &format!("fonts/{place}"), None))
+    fault.at(theme.path(), line(&text, &place, None))
 }
 
 /// A page can change its colors at any time, but what the game draws itself has the same fonts.
@@ -189,6 +219,9 @@ mod tests {
         }
         std::fs::write(root.path().join("assets/fonts/words.ttf"), "no font").unwrap();
         std::fs::write(root.path().join("assets/fonts/web.woff2"), "wOF2").unwrap();
+        std::fs::write(root.path().join("assets/fonts/LOUD.TTF"), font('a', 100)).unwrap();
+        let mute = agentengine_testkit::font_with(&font('a', 100), &[(b"cmap", vec![0; 4])]);
+        std::fs::write(root.path().join("assets/fonts/mute.ttf"), mute).unwrap();
         std::fs::write(root.path().join("theme.toml"), theme).unwrap();
         root
     }
@@ -235,6 +268,8 @@ mod tests {
             ("fonts/txt.ttf", "there is no such file", "fonts/text.ttf"),
             ("fonts/words.ttf", "cannot be read as a font", "export it again"),
             ("fonts/web.woff2", "is no ttf or otf", "convert it"),
+            ("fonts/LOUD.TTF", "only small letters", "rename it to `.ttf`"),
+            ("fonts/mute.ttf", "no letters that Unicode knows", "Export it again"),
         ] {
             std::fs::write(
                 root.path().join("theme.toml"),

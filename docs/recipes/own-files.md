@@ -21,7 +21,7 @@ assets/fonts/title.ttf        text2 = { text = "Hello", font = "fonts/title.ttf"
   with Blender: `blender hero.blend -b --python-expr "import bpy; bpy.ops.export_scene.gltf(filepath='hero.glb')"`.
 - **Sounds**: ogg and wav. An mp3 becomes an ogg with `ffmpeg -i bark.mp3 bark.ogg`.
 - **Fonts**: ttf and otf. `font` is for a `text2` in the world, and the theme names those of everything over the picture,
-  see below. A mod can replace them. A variable font is drawn in its regular weight.
+  see below. A mod can replace them. A variable font of the game is drawn in its regular weight, one of a mod as it begins.
 - Whoever has made a file says what others may do with it. Write that down in `CREDITS.md` beside `Cargo.toml`.
 
 **Your own letters for menus, HUD and dialogue**: the theme names them, and every `ui`, `frame.write` and piece of `kits`

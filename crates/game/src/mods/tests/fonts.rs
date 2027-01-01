@@ -183,7 +183,10 @@ fn only_safe_rust_reads_the_font_that_a_mod_gives_to_the_menus() -> Result<()> {
     let root = tempdir()?;
     let root = root.path();
     write(root, "assets/fonts/menu.ttf", INTER);
+    write(root, "assets/fonts/other.ttf", INTER);
     write(&install(root, "wide", ""), "fonts/menu.ttf", GROTESK);
+    write(&install(root, "theme", ""), "theme.toml", "[fonts]\ntext = 'fonts/other.ttf'\ntitle = 'fonts/other.ttf'");
+    write(&install(root, "lost", ""), "theme.toml", "\n\n[fonts]\ntext = 'fonts/nowhere.ttf'");
     let readers = |names: &[&str]| -> Result<[usize; 2]> {
         let mut play = Play::<Menus>::with_mods(root, 1, None, &selected(names))?;
         play.ui()?;
@@ -192,5 +195,36 @@ fn only_safe_rust_reads_the_font_that_a_mod_gives_to_the_menus() -> Result<()> {
     // The signs, the title and the two of the engine for its own pages.
     assert_eq!(readers(&[])?, [5, 0]);
     assert_eq!(readers(&["wide"])?, [4, 1]);
+    // A mod can name others, and the pages and the picture agree on them.
+    let mut play = Play::<Menus>::with_mods(root, 1, None, &selected(&["theme"]))?;
+    play.ui()?;
+    assert_eq!(play.host.composer.fonts()?.readers(), [5, 0]);
+    let edition = play.host.composer.fonts()?.edition();
+    for _ in 0..3 {
+        play.step(1).host.prepare(&Shot::new([320, 180]))?;
+        play.ui()?;
+    }
+    assert_eq!(play.host.composer.fonts()?.edition(), edition);
+    // The fault is in the file that has the name.
+    let mut play = Play::<Menus>::with_mods(root, 1, None, &selected(&["lost"]))?;
+    play.ui()?;
+    play.step(1).host.prepare(&Shot::new([320, 180]))?;
+    let faults = play.mistakes();
+    let lost: Vec<_> = faults.iter().filter(|fault| fault.cause.contains("nowhere")).collect();
+    assert_eq!(lost.iter().map(|fault| (&*fault.file, fault.line)).collect::<Vec<_>>(), [("mods/lost/theme.toml", 4)]);
+    // The pages that a font of a mod has filled are given back after a while.
+    let mut play = Play::<Menus>::with_mods(root, 1, None, &selected(&["wide"]))?;
+    play.ui()?;
+    let letters: String = ('!'..='~').collect();
+    let sizes: Vec<u16> = (100..250).collect();
+    while !play.host.composer.fonts()?.is_crowded() {
+        let fonts = play.host.composer.fonts()?;
+        fonts.next_picture();
+        fonts.warm(crate::frame::fonts::TEXT, &sizes, &letters, 1., 50)?;
+    }
+    for _ in 0..1201 {
+        play.ui()?;
+    }
+    assert!(!play.host.composer.fonts()?.is_crowded());
     Ok(())
 }

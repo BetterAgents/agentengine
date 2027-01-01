@@ -1000,7 +1000,7 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 - A `.ttf` or `.otf` takes the place of the font of the game with the same path and ending, if a `text2` or `[fonts]`
   of the theme names it: `title.otf` does not replace `title.ttf`. It can also be one for the texts of the mod. In a
   `text2` a letter that it lacks is a box, so in place of a font of the game it needs the letters of all languages of
-  the game.
+  the game. A variable font is drawn as it begins, often at its thinnest: export the weight that you mean.
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 

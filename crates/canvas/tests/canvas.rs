@@ -375,16 +375,16 @@ fn a_font_takes_the_letters_that_it_lacks_from_the_first_that_has_them() -> Resu
 }
 
 /// A block that is 100 wide at weight 100, where the font begins, 400 at weight 400 and 900 at weight 900.
-fn variable() -> Vec<u8> {
+fn variable(instances: bool) -> Vec<u8> {
     use agentengine_testkit::{block_font, font_with};
     let words = |words: &[u16]| words.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<u8>>();
     let long = |numbers: &[u32]| numbers.iter().flat_map(|number| number.to_be_bytes()).collect::<Vec<u8>>();
     let weight = |weight: u32| weight << 16;
     let fvar = [
-        words(&[1, 0, 16, 2, 1, 20, 2, 8]),
+        words(&[1, 0, 16, 2, 1, 20, if instances { 2 } else { 0 }, 8]),
         b"wght".to_vec(),
         long(&[weight(100), weight(100), weight(900), 256]),
-        words(&[2, 0, 100, 0, 2, 0, 400, 0]),
+        if instances { words(&[2, 0, 100, 0, 2, 0, 400, 0]) } else { Vec::new() },
     ];
     // Of the glyphs for nothing, the space and `a` only the last one changes: its right side moves by 800.
     let change = [words(&[1, 10, 9, 0xa000, 0x4000]), vec![0, 0x81, 0x41, 3, 32, 3, 32, 0x83, 0x87, 0]].concat();
@@ -394,8 +394,11 @@ fn variable() -> Vec<u8> {
 
 #[test]
 fn a_variable_font_is_regular_and_not_at_its_thinnest() -> Result<()> {
-    let mut f = Fonts::new()?;
-    let font = f.add(variable().into(), 0)?;
-    assert_eq!(ink(&mut f, font, 'a')?, (font, 8));
+    // Not every font has a name for that weight.
+    for instances in [true, false] {
+        let mut f = Fonts::new()?;
+        let font = f.add(variable(instances).into(), 0)?;
+        assert_eq!(ink(&mut f, font, 'a')?, (font, 8), "{instances}");
+    }
     Ok(())
 }
