@@ -435,7 +435,7 @@ mod tests {
         let mut host = Node::listen(Route::local(), now)?;
         let pass = wait(|| {
             host.poll()?;
-            Ok(if host.ready() { Some(host.invite(std::time::Duration::from_secs(30))?) } else { None })
+            Ok(if host.ready() { Some(host.invite(std::time::Duration::from_secs(600))?) } else { None })
         })?;
         let mut guest = Node::join(Route::local(), before, &pass)?;
         let fault = wait(|| Ok(guest.poll().err()))?;

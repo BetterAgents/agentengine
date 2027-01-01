@@ -1,6 +1,5 @@
 use super::*;
 use crate::{DATAGRAM, stream::FRAME};
-use tokio::time::timeout;
 
 #[cfg(feature = "voice")]
 mod relay;
@@ -22,8 +21,13 @@ fn a_player_has_the_same_key_only_in_one_game() -> Result {
     Ok(())
 }
 
+/// Each limit of these tests leaves out the time in which this computer stood still.
+async fn soon<T>(work: impl Future<Output = T>) -> Result<T> {
+    within(HANDSHAKE, work).await.ok_or_else(|| problem("the test endpoint timed out"))
+}
+/// Longer than a node waits for anybody, so that it says itself what was missing.
 async fn until<T>(mut get: impl FnMut() -> Result<Option<T>>) -> Result<T> {
-    timeout(Duration::from_secs(12), async {
+    within(Duration::from_secs(40), async {
         let mut tick = tokio::time::interval(Duration::from_millis(3));
         loop {
             tick.tick().await;
@@ -33,7 +37,7 @@ async fn until<T>(mut get: impl FnMut() -> Result<Option<T>>) -> Result<T> {
         }
     })
     .await
-    .map_err(|_| problem("the test endpoint timed out"))?
+    .ok_or_else(|| problem("the test endpoint timed out"))?
 }
 async fn invite(host: &mut Node) -> Result<Invitation> {
     until(|| {
@@ -41,7 +45,7 @@ async fn invite(host: &mut Node) -> Result<Invitation> {
         Ok(host.ready().then_some(()))
     })
     .await?;
-    host.invite(Duration::from_secs(30))
+    host.invite(Duration::from_secs(600))
 }
 
 async fn exchange(host: &mut Pipe, guest: &mut Pipe) -> Result {
@@ -162,7 +166,7 @@ async fn a_full_send_queue_loses_its_front_and_the_pipe_tells_what_waits()
     let buffer = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(GAME_SEND).build();
     let guest = Route::local().builder()?.bind().await?;
     let host = Route::local().builder()?.transport_config(buffer).bind().await?;
-    let (outgoing, incoming) = timeout(HANDSHAKE, async {
+    let (outgoing, incoming) = soon(async {
         tokio::join!(host.connect(guest.addr(), PROTOCOL), async { guest.accept().await.unwrap().await })
     })
     .await?;
@@ -183,7 +187,7 @@ async fn a_full_send_queue_loses_its_front_and_the_pipe_tells_what_waits()
     let left: Vec<u8> = (13..30).collect();
     assert_eq!(pipe.waiting(), left.iter().map(|&n| packet(n).len()).sum::<usize>());
     for n in left {
-        assert_eq!(timeout(HANDSHAKE, receiver.read_datagram()).await??.as_ref(), packet(n));
+        assert_eq!(soon(receiver.read_datagram()).await??.as_ref(), packet(n));
     }
     assert_eq!(pipe.waiting(), 0);
     drop(pipe);
@@ -625,14 +629,14 @@ mod chat {
         switch: &Switch,
         id: PeerId,
     ) -> std::result::Result<(Pipe, Pipe), Box<dyn std::error::Error + Send + Sync>> {
-        let (outgoing, incoming) = timeout(HANDSHAKE, async {
+        let (outgoing, incoming) = soon(async {
             tokio::join!(guest.connect(host.addr(), PROTOCOL), async { host.accept().await.unwrap().await })
         })
         .await?;
         let (outgoing, incoming) = (outgoing?, incoming?);
         let (mut tx, rx) = outgoing.open_bi().await?;
         pipe::write(&mut tx, &[30]).await?;
-        let (send, mut recv) = timeout(HANDSHAKE, incoming.accept_bi()).await??;
+        let (send, mut recv) = soon(incoming.accept_bi()).await??;
         assert_eq!(pipe::read(&mut recv, 1).await?, [30]);
         let client = Pipe::open(outgoing, tx, rx, false, Chat::Guest(*guest.id().as_bytes()));
         let server = Pipe::open(incoming, send, recv, true, Chat::Host(switch.clone()));
@@ -1186,7 +1190,7 @@ mod chat {
         let buffer = iroh::endpoint::QuicTransportConfig::builder().datagram_send_buffer_size(capacity).build();
         let host = Route::local().builder()?.bind().await?;
         let guest = Route::local().builder()?.transport_config(buffer).bind().await?;
-        let (outgoing, incoming) = timeout(HANDSHAKE, async {
+        let (outgoing, incoming) = soon(async {
             tokio::join!(guest.connect(host.addr(), PROTOCOL), async { host.accept().await.unwrap().await })
         })
         .await?;
@@ -1216,7 +1220,7 @@ mod chat {
         assert!(survivors > 0 && (burst - survivors) * descriptor > capacity);
         assert_eq!(conn.stats().frame_tx.datagram, 0);
         assert!(!speech.send(&frame));
-        timeout(HANDSHAKE, async {
+        soon(async {
             for _ in 0..survivors {
                 assert_eq!(receiver.read_datagram().await.unwrap().as_ref(), snapshot);
             }
@@ -1256,7 +1260,7 @@ mod chat {
 
             // Resume the driver and check what really crossed the connection.
             let (mut starts, mut snapshots, mut tails) = (0, 0, 0);
-            timeout(HANDSHAKE, async {
+            soon(async {
                 for _ in 0..1 + accepted + count + usize::from(!tail.is_empty()) {
                     let packet = receiver.read_datagram().await.unwrap();
                     if packet.as_ref() == first {

@@ -12,7 +12,8 @@ pub struct Joining<G: Multiplayer> {
     plan: Option<Plan<G>>,
     pipe: Option<Pipe>,
     staged: Option<(u32, Client<G>, Session<G>, Option<String>)>,
-    since: Instant,
+    /// Since the host has let this guest in.
+    since: Patience,
     profile: Option<Result<profile::Profile>>,
     #[cfg(feature = "voice")]
     talks: bool,
@@ -54,22 +55,29 @@ impl<G: Multiplayer> Joining<G> {
             plan: Some(plan),
             pipe: None,
             staged: None,
-            since: Instant::now(),
+            since: Patience::default(),
             profile: Some(profile),
             #[cfg(feature = "voice")]
             talks,
         })
+    }
+    /// Whether the host has let this guest in. It sends the baseline at its next step.
+    #[cfg(test)]
+    pub(in crate::net) fn is_in(&self) -> bool {
+        self.pipe.is_some()
     }
     /// Returns a room exactly once, after the host has confirmed the same baseline.
     pub fn poll(&mut self) -> Result<Option<Room<G>>> {
         let node =
             self.node.as_mut().ok_or_else(|| Fault::new("this guest has joined").fix("use the returned room"))?;
         let plan = self.plan.as_ref().ok_or_else(malformed)?;
-        if self.since.elapsed() > TIMEOUT * 3 {
-            return Err(timed_out());
-        }
         if self.pipe.is_none() {
+            // Until then the node says itself what does not answer.
             self.pipe = node.poll()?;
+            self.since = Patience::default();
+        }
+        if self.since.spent() > TIMEOUT * 3 {
+            return Err(timed_out());
         }
         let Some(pipe) = &mut self.pipe else { return Ok(None) };
         let stats = pipe.poll()?;
@@ -130,7 +138,7 @@ impl<G: Multiplayer> Joining<G> {
                 roster: Vec::new(),
                 next: first,
                 elapsed: 0,
-                heard: Instant::now(),
+                silence: Patience::default(),
                 resets: 0,
                 _profile: profile.take().and_then(Result::ok),
                 #[cfg(feature = "voice")]
@@ -156,7 +164,8 @@ pub(super) struct Guest<G: Multiplayer> {
     _profile: Option<profile::Profile>,
     next: u64,
     elapsed: u64,
-    heard: Instant,
+    /// Since the host was last heard.
+    silence: Patience,
 }
 
 // Correct small clock differences gradually. During recovery, catch up one extra
@@ -211,7 +220,7 @@ impl<G: Multiplayer> Guest<G> {
     }
     pub fn step(&mut self, session: &mut Session<G>, log: &mut Events) -> Result {
         self.stats = self.pipe.poll()?;
-        if self.heard.elapsed() > TIMEOUT {
+        if self.silence.spent() > TIMEOUT {
             return Err(timed_out());
         }
         self.client.begin(session);
@@ -243,7 +252,7 @@ impl<G: Multiplayer> Guest<G> {
             self.client.receive(session, &self.plan, &packet)?;
         }
         if previous != self.client.confirmed {
-            self.heard = Instant::now();
+            self.silence = Patience::default();
         }
         let delay = one_way(self.stats.rtt);
         let confirmed = session.tick.0;

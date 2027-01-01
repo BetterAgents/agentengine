@@ -42,15 +42,17 @@ impl Worker {
 
     async fn run(&self, builder: Builder, role: Role, mut stopped: oneshot::Receiver<()>) -> Result {
         let open = async {
+            // Only this computer has a part in it, and it can take long to tell its network interfaces.
             let endpoint = builder.bind().await.map_err(|_| problem("cannot open the multiplayer endpoint"))?;
             if matches!(self.route, Route::Internet { .. }) {
-                endpoint.online().await;
+                let relay = within(HANDSHAKE, endpoint.online()).await;
+                relay.ok_or_else(|| problem("the configured relay did not become available"))?;
             }
             Ok::<_, Fault>(endpoint)
         };
         let endpoint = tokio::select! {
             _ = &mut stopped => return Ok(()),
-            result = timeout(HANDSHAKE, open) => result.map_err(|_| problem("the configured relay did not become available"))??,
+            result = open => result?,
         };
         let play = async {
             match role {
@@ -58,7 +60,7 @@ impl Worker {
                 Role::Guest(address, proof) => {
                     let dial = self.dial(&endpoint, address, proof);
                     let pipe =
-                        timeout(HANDSHAKE, dial).await.map_err(|_| problem("the host did not answer in time"))??;
+                        within(HANDSHAKE, dial).await.ok_or_else(|| problem("the host did not answer in time"))??;
                     deliver(&self.send, pipe)?;
                     // The guest has one pipe. Keep its endpoint alive until the game leaves.
                     std::future::pending().await
@@ -107,7 +109,7 @@ impl Worker {
                 let chat = self.chat.clone();
                 tokio::spawn(async move {
                     let _slot = slot;
-                    let _ = timeout(HANDSHAKE, admit(incoming, identity, book, members, send, chat)).await;
+                    let _ = within(HANDSHAKE, admit(incoming, identity, book, members, send, chat)).await;
                 });
             }
             Ok(())

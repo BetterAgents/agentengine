@@ -1,5 +1,6 @@
 //! One long-lived ordered stream plus QUIC datagrams. Bounded queues in both directions.
 //! The game thread never waits for a write, an acknowledgement or the network runtime.
+use super::patience::within;
 #[cfg(feature = "voice")]
 use super::voice;
 use super::{Chat, problem};
@@ -17,7 +18,6 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
-use tokio::time::timeout;
 
 const FAST: usize = 64;
 const BASELINE: usize = 2 * FRAME;
@@ -107,13 +107,13 @@ impl Frame {
 }
 
 pub(super) async fn write(stream: &mut SendStream, bytes: &[u8]) -> Result {
-    timeout(DEADLINE, write_slowly(stream, bytes, DEADLINE)).await.map_err(|_| full())?
+    within(DEADLINE, write_slowly(stream, bytes, DEADLINE)).await.ok_or_else(full)?
 }
 pub(super) async fn read(stream: &mut RecvStream, limit: usize) -> Result<Vec<u8>> {
     let mut word = [0; 4];
     stream.read_exact(&mut word).await.map_err(|_| gone())?;
     let mut bytes = vec![0; length(word, limit)?];
-    timeout(DEADLINE, stream.read_exact(&mut bytes)).await.map_err(|_| full())?.map_err(|_| gone())?;
+    within(DEADLINE, stream.read_exact(&mut bytes)).await.ok_or_else(full)?.map_err(|_| gone())?;
     Ok(bytes)
 }
 /// Fails only if QUIC takes nothing for as long as `still`.
@@ -123,7 +123,7 @@ async fn write_slowly(stream: &mut SendStream, bytes: &[u8], still: Duration) ->
     }
     for mut rest in [&(bytes.len() as u32).to_le_bytes(), bytes] {
         while !rest.is_empty() {
-            let taken = timeout(still, stream.write(rest)).await.map_err(|_| full())?.map_err(|_| gone())?;
+            let taken = within(still, stream.write(rest)).await.ok_or_else(full)?.map_err(|_| gone())?;
             rest = &rest[taken..];
         }
     }
@@ -140,7 +140,7 @@ async fn read_slowly(stream: &mut RecvStream, limit: usize, still: Duration, cam
 }
 async fn fill(stream: &mut RecvStream, mut bytes: &mut [u8], still: Duration, came: &AtomicU64) -> Result {
     while !bytes.is_empty() {
-        let next = timeout(still, stream.read(bytes)).await.map_err(|_| full())?;
+        let next = within(still, stream.read(bytes)).await.ok_or_else(full)?;
         let some = next.ok().flatten().ok_or_else(gone)?;
         came.fetch_add(some as u64, Ordering::Relaxed);
         bytes = &mut bytes[some..];
@@ -252,7 +252,7 @@ impl Pipe {
                     if host {
                         let bytes = bulk_out.recv().await.ok_or_else(gone)?;
                         let mut stream =
-                            timeout(still, worker.open_uni()).await.map_err(|_| full())?.map_err(|_| gone())?;
+                            within(still, worker.open_uni()).await.ok_or_else(full)?.map_err(|_| gone())?;
                         write_slowly(&mut stream, &bytes, still).await?;
                         stream.finish().map_err(|_| gone())?;
                     } else {

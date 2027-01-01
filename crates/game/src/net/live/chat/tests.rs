@@ -9,6 +9,7 @@ use crate::net::{
 use crate::voice::{Consent, RATE};
 use agentengine_audio::{Controller, Mixer, Player};
 use agentengine_platform::{KEY_V, KEY_Y};
+use std::time::Instant;
 
 mod thin;
 
@@ -28,7 +29,13 @@ fn connected(host: &mut Endpoint, guest: &mut Endpoint) -> Result {
     })
 }
 
+/// The player speaks from now on, also after this computer stood still for a second.
 fn start<G: Multiplayer>(room: &mut Room<G>) {
+    press(room);
+    room.connection.chat().unwrap().holds = true;
+}
+/// The same with the key alone. After such a second the microphone rests until somebody presses it again, see [`Key`].
+fn press<G: Multiplayer>(room: &mut Room<G>) {
     let chat = room.connection.chat().unwrap();
     let key = |code| Input::Key { code, down: true, label: code, repeat: false };
     chat.event(&key(KEY_V), false);
@@ -38,6 +45,27 @@ fn start<G: Multiplayer>(room: &mut Room<G>) {
     assert!(chat.event(&key(KEY_Y), false));
     chat.poll(|| None);
     assert_eq!(chat.consent(), Consent::Allowed);
+}
+
+struct Key {
+    last: Instant,
+}
+impl Key {
+    /// Call it with every step. Returns whether this computer stood still since the last one, so that the player has
+    /// pressed the key again.
+    fn again(&mut self, room: &mut Endpoint) -> bool {
+        let stood = std::mem::replace(&mut self.last, Instant::now()).elapsed().as_millis() > 500;
+        if stood {
+            tap(room);
+        }
+        stood
+    }
+}
+fn tap(room: &mut Endpoint) {
+    for down in [false, true] {
+        let key = Input::Key { code: KEY_V, down, label: KEY_V, repeat: false };
+        room.connection.chat().unwrap().event(&key, false);
+    }
 }
 
 // Keep the real reader connected so the test observes the live FIFO, not
@@ -599,29 +627,33 @@ fn a_guest_that_stands_still_is_silent_after_a_second_and_until_a_fresh_press() 
         mixer.mix(&mut [[0.; 2]; 480]);
         Ok(host.connection.speaking(2))
     };
-    start(&mut guest);
-    wait(|| Ok((both(&mut host, &mut guest)? > 0.).then_some(())))?;
+    press(&mut guest);
     let level = |guest: &Endpoint| guest.connection.voice().unwrap().state().level;
-    // Speech goes on for as long as the game does.
-    let since = std::time::Instant::now();
-    while since.elapsed().as_millis() < 1300 {
-        both(&mut host, &mut guest)?;
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(level(&guest) > 0.);
+    // Speech goes on for as long as the game does. If this computer stands still, so does the game, and it begins again.
+    let (mut since, mut key) = (None, Key { last: Instant::now() });
+    wait(|| {
+        let speaks = both(&mut host, &mut guest)? > 0.;
+        if key.again(&mut guest) {
+            since = None;
+        } else if speaks {
+            since.get_or_insert(key.last);
+        }
+        Ok((since.is_some_and(|since| (key.last - since).as_millis() > 1300) && level(&guest) > 0.).then_some(()))
+    })?;
     std::thread::sleep(std::time::Duration::from_millis(1300));
-    assert_eq!(level(&guest), 0.);
-    let key = |down| Input::Key { code: KEY_V, down, label: KEY_V, repeat: false };
+    wait(|| Ok((level(&guest) == 0.).then_some(())))?;
     // The key is still down when the game goes on.
     for _ in 0..20 {
         both(&mut host, &mut guest)?;
         std::thread::sleep(std::time::Duration::from_millis(5));
         assert_eq!(level(&guest), 0.);
     }
-    let chat = guest.connection.chat().unwrap();
-    chat.event(&key(false), false);
-    chat.event(&key(true), false);
-    wait(|| Ok((both(&mut host, &mut guest)? > 0.).then_some(())))
+    tap(&mut guest);
+    let mut key = Key { last: Instant::now() };
+    wait(|| {
+        key.again(&mut guest);
+        Ok((both(&mut host, &mut guest)? > 0.).then_some(()))
+    })
 }
 
 /// The steps of both workers, the routes and the PCM queues in simulated time,
@@ -702,14 +734,18 @@ fn the_music_is_lowered_while_the_own_microphone_is_open_but_not_for_a_headset()
     let mut guest = pair(&mut host, away.path())?;
     connected(&mut host, &mut guest)?;
     let mut reaches = |guest: &mut Endpoint, db: f32| {
+        let mut key = Key { last: Instant::now() };
         wait(|| {
+            if db < 0. {
+                key.again(guest);
+            }
             host.step()?;
             guest.step()?;
             Ok((guest.connection.voice().unwrap().voices().talk_db == db).then_some(()))
         })
     };
     assert_eq!(guest.connection.voice().unwrap().voices().talk_db, 0.);
-    start(&mut guest);
+    press(&mut guest);
     reaches(&mut guest, -12.)?;
     // The player changes it in a menu, and the microphone stays open.
     guest.connection.headset(true);
@@ -723,14 +759,9 @@ fn the_music_is_lowered_while_the_own_microphone_is_open_but_not_for_a_headset()
     chat.talk_duck_db = was;
     chat.event(&Input::Key { code: KEY_V, down: false, label: KEY_V, repeat: false }, false);
     reaches(&mut guest, 0.)?;
-    start_again(&mut guest);
+    tap(&mut guest);
     reaches(&mut guest, -12.)?;
     // Another device begins with a closed microphone.
     guest.connection.microphone(None)?;
     reaches(&mut guest, 0.)
-}
-
-fn start_again(room: &mut Endpoint) {
-    let press = Input::Key { code: KEY_V, down: true, label: KEY_V, repeat: false };
-    room.connection.chat().unwrap().event(&press, false);
 }

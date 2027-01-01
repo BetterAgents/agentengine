@@ -31,6 +31,9 @@ pub struct Chat {
     media: Arc<Media>,
     worker: Option<Voice>,
     capture: Capture,
+    /// Somebody presses the talk key again at each step, so that speech goes on after this computer stood still.
+    #[cfg(test)]
+    holds: bool,
     sink: Option<RouteSink>,
     fault: Option<Fault>,
     range: f32,
@@ -72,6 +75,8 @@ impl Chat {
             media,
             worker,
             capture: Capture::new(settings),
+            #[cfg(test)]
+            holds: false,
             sink: settings.on_routes.clone(),
             fault,
             range: settings.range,
@@ -169,6 +174,10 @@ impl Chat {
     pub(super) fn sample(&self, controls: &mut crate::Controls) {
         if let Some(worker) = &self.worker {
             worker.alive();
+            #[cfg(test)]
+            if self.holds {
+                worker.talk(true);
+            }
         }
         if self.mic_axis {
             let level = self.worker.as_ref().map_or(0., |worker| worker.state().level);

@@ -2,9 +2,12 @@
 //! on this computer between them.
 use super::*;
 use crate::net::tests::relay::{Link, Relay};
-use crate::net::{Audience, Owner, Plan, Room, tests::live::ticket};
+use crate::net::{
+    Audience, Owner, Plan, Room,
+    tests::live::{Pace, enter, ticket},
+};
 use crate::prelude::*;
-use agentengine_net::peer::Invitation;
+use agentengine_net::peer::{Invitation, Patience};
 use std::net::Ipv6Addr;
 use std::sync::atomic::Ordering::Relaxed;
 use std::{
@@ -14,7 +17,6 @@ use std::{
 };
 
 const STALLS: usize = 200;
-const TICK: Duration = Duration::from_nanos(1_000_000_000 / Tick::RATE as u64);
 
 #[derive(Clone, Default, Reflect, Component)]
 struct Stall;
@@ -151,7 +153,7 @@ struct Pair {
     relay: Relay,
     /// When the host began each tick.
     ticks: BTreeMap<u64, Instant>,
-    next: Instant,
+    pace: Pace,
 }
 impl Pair {
     fn open(home: &std::path::Path, rate: Option<f64>) -> Result<Self> {
@@ -162,27 +164,26 @@ impl Pair {
         let relay = Relay::new(address.parse().unwrap(), link).map_err(|e| Fault::new(e.to_string()))?;
         let pass = Invitation::parse(&pass.text().replace(&address, &relay.address.to_string()))?;
         let mut join = Room::<Fair>::join_in(home.join("guest"), None, Route::Lan(Ipv6Addr::LOCALHOST.into()), &pass)?;
-        let mut next = Instant::now();
-        let limit = next + Duration::from_secs(30);
+        enter(&mut join)?;
+        let mut pace = Pace::new(Duration::from_secs(30));
         let guest = loop {
             host.step()?;
             if let Some(guest) = join.poll()? {
                 break guest;
             }
-            assert!(Instant::now() < limit, "the guest never came in");
-            next += TICK;
-            thread::sleep(next.saturating_duration_since(Instant::now()));
+            assert!(pace.goes_on(), "the guest never came in");
         };
-        let mut pair = Self { host, guest, relay, ticks: BTreeMap::new(), next: Instant::now() };
+        let mut pair = Self { host, guest, relay, ticks: BTreeMap::new(), pace };
         while !(granted(&pair.guest, HOST) && pair.guest.game().stalls().len() == STALLS) {
-            assert!(Instant::now() < limit, "the guest never had it all");
-            pair.tick()?;
+            assert!(pair.tick()?, "the guest never had it all");
         }
+        // The table can take as long as somebody wants.
+        pair.pace = Pace::new(Duration::MAX);
         start(&mut pair.host);
         Ok(pair)
     }
-    /// Both in real time. A computer that is late makes up for it.
-    fn tick(&mut self) -> Result {
+    /// Both in real time. Returns whether there is time for another one.
+    fn tick(&mut self) -> Result<bool> {
         self.ticks.insert(self.host.tick().0 + 1, Instant::now());
         self.host.step().map_err(|f| Fault::new(format!("host: {}", f.cause)))?;
         self.guest.step().map_err(|f| Fault::new(format!("guest: {}", f.cause)))?;
@@ -192,9 +193,7 @@ impl Pair {
                 return Err(Fault::new(format!("the host sent the guest away: {cause}")));
             }
         }
-        self.next += TICK;
-        thread::sleep(self.next.saturating_duration_since(Instant::now()));
-        Ok(())
+        Ok(self.pace.goes_on())
     }
     fn play(&mut self, key: Option<&str>, seconds: u64) -> Result<Report> {
         let mut report = Report::default();
@@ -209,8 +208,8 @@ impl Pair {
         let (from, first) = (self.host.tick().0, voice(self)?);
         let bytes = self.relay.counts[1].bytes.load(Relaxed);
         let (mut heard, mut shown, start) = (self.guest.game().bells.len(), 0, Instant::now());
-        let mut last = start;
-        while start.elapsed().as_secs() < seconds {
+        let (mut last, mut patience) = (start, Patience::default());
+        while patience.spent().as_secs() < seconds {
             if let Err(fault) = self.tick() {
                 report.out = Some(format!("{:.1} s, {}", start.elapsed().as_secs_f64(), fault.cause));
                 break;
@@ -260,10 +259,9 @@ fn a_burst_on_a_good_line_throws_nobody_out() -> Result {
     assert_eq!(report.out, None);
     assert!(!report.views.is_empty());
     let goods = pair.host.game().goods();
-    let limit = Instant::now() + Duration::from_secs(12);
+    pair.pace = Pace::new(Duration::from_secs(12));
     while pair.guest.game().goods() != goods {
-        assert!(Instant::now() < limit, "the last state never came");
-        pair.tick()?;
+        assert!(pair.tick()?, "the last state never came");
     }
     Ok(())
 }

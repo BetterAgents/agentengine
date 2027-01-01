@@ -521,6 +521,9 @@ queues at most 128 changes or 128 KiB during loading, then replaces a stale base
 Only an acknowledgement for the latest baseline activates the player. The host drains at most
 32 requests and 32 input datagrams per guest per tick. [Early inputs](Prediction.md#the-tick-contract)
 after a route change share that datagram budget. A stalled connection times out after ten seconds.
+Each side leaves out the time in which it stood still itself, for then it could not have heard anybody. The other side
+counts it. Opening the endpoint has no limit, and a player can leave meanwhile. A configured relay has ten seconds to
+answer, and then the host has as long.
 Malformed traffic ends that connection. The same host still runs the other players.
 
 `cargo test -p agentengine-game --features p2p --lib net::` exercises real processes and the simulated

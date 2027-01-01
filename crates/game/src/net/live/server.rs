@@ -58,7 +58,8 @@ fn read_inputs<G: Multiplayer>(
 struct Member {
     pipe: Pipe,
     waiting: Option<Waiting>,
-    heard: Instant,
+    /// Since this guest was last heard.
+    silence: Patience,
     stats: RouteStats,
     roster: Vec<PeerId>,
     early: Vec<EarlyInput>,
@@ -87,7 +88,7 @@ impl Member {
         #[cfg(feature = "voice")] mut chat: Option<&mut Hosting>,
     ) -> Result {
         self.stats = self.pipe.poll()?;
-        if self.heard.elapsed() > TIMEOUT {
+        if self.silence.spent() > TIMEOUT {
             return Err(timed_out());
         }
         for _ in 0..messages::LIMIT {
@@ -122,7 +123,7 @@ impl Member {
                 if let Some(chat) = chat.as_deref_mut() {
                     chat.bind(&self.pipe, id)?;
                 }
-                self.heard = Instant::now();
+                self.silence = Patience::default();
             } else {
                 #[cfg(feature = "voice")]
                 if packet.first() == Some(&agentengine_net::VOICE) {
@@ -136,7 +137,7 @@ impl Member {
             }
         }
         if read_inputs(room, id, &mut self.early, || self.pipe.read_datagram())? {
-            self.heard = Instant::now();
+            self.silence = Patience::default();
         }
         Ok(())
     }
@@ -264,7 +265,7 @@ impl<G: Multiplayer> Server<G> {
             let mut member = Member {
                 pipe,
                 waiting: None,
-                heard: Instant::now(),
+                silence: Patience::default(),
                 stats: RouteStats::default(),
                 roster: Vec::new(),
                 early: Vec::new(),
@@ -318,6 +319,10 @@ impl<G: Multiplayer> Server<G> {
             self.disconnect(id, log, Some(fault))?;
         }
         Ok(())
+    }
+    #[cfg(test)]
+    pub fn forgive(&mut self) {
+        self.members.values_mut().for_each(|member| member.silence = Patience::default());
     }
     /// The newest tick for which this guest has sent an input, with all that has come until now.
     #[cfg(test)]

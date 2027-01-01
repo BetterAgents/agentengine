@@ -1,16 +1,14 @@
 //! A whole room over a line of 600 kbit/s, whose host has a mod that changes as much as one can.
-use super::super::live::{ticket, wait};
+use super::super::live::{Pace, enter, ticket};
 use super::super::relay::{Link, Relay};
 use super::*;
 use crate::net::Joining;
 use agentengine_net::peer::Invitation;
 use std::net::Ipv6Addr;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// A mod may change 4,096 parts in a tick, and each write here counts for more than its 100 words.
 const SHELVES: usize = 16;
-const TICK: Duration = Duration::from_nanos(1_000_000_000 / Tick::RATE as u64);
 
 fn goods(room: &Room<Grove>) -> Vec<u32> {
     let mut all: Vec<_> = room.game().world.all::<Goods>().map(|(_, goods)| goods.words[0]).collect();
@@ -44,8 +42,8 @@ fn a_mod_that_writes_all_it_may_throws_nobody_off_a_thin_line() -> Result {
     let _menu = play(&root, false, 1)?;
     let mut join = Room::<Grove>::join_in(root.path(), None, Route::Lan(Ipv6Addr::LOCALHOST.into()), &pass)?;
 
-    let limit = Instant::now() + Duration::from_secs(40);
-    let mut next = Instant::now();
+    enter(&mut join)?;
+    let mut pace = Pace::new(Duration::from_secs(40));
     let mut guest = None;
     let mut seen = BTreeSet::new();
     loop {
@@ -62,9 +60,7 @@ fn a_mod_that_writes_all_it_may_throws_nobody_off_a_thin_line() -> Result {
                 }
             }
         }
-        assert!(Instant::now() < limit, "the guest has {:?} of {:?}", seen.last(), goods(&host));
-        next += TICK;
-        thread::sleep(next.saturating_duration_since(Instant::now()));
+        assert!(pace.goes_on(), "the guest has {:?} of {:?}", seen.last(), goods(&host));
     }
     let guest = guest.unwrap();
     assert_eq!(goods(&guest), (0..SHELVES as u32).map(|i| 400 + i).collect::<Vec<_>>());
@@ -132,28 +128,28 @@ fn guests_on_real_connections_with_loss_have_each_state_of_the_host() -> Result 
     let root = folder(&module(&turns, Some((600, mistakes())), json!(MODDED)))?;
     let _menu = play(&root, true, 1)?;
     let mut host = Room::<Grove>::host_in(root.path(), 7, None, Route::local(), true)?;
-    wait(|| {
-        host.step()?;
-        Ok(host.connection.can_invite().then_some(()))
-    })?;
+    ticket(&mut host)?;
     let _menu = play(&root, false, 1)?;
     let connect = |host: &mut Room<Grove>| -> Result<(Relay, Joining<Grove>)> {
-        let pass = host.connection.invite(Duration::from_secs(30))?;
+        let pass = host.connection.invite(Duration::from_secs(600))?;
         let address = pass.text().rsplit("lan:").next().unwrap().to_owned();
         let (delay, loss) = (Duration::from_millis(60), 0.05);
         let link = Link { rate: None, buffer: Duration::from_millis(100), delay, loss };
         let relay = Relay::new(address.parse().unwrap(), link)?;
         let pass = Invitation::parse(&pass.text().replace(&address, &relay.address.to_string()))?;
-        let join = Room::<Grove>::join_in(root.path(), None, Route::Lan(Ipv6Addr::LOCALHOST.into()), &pass)?;
+        let mut join = Room::<Grove>::join_in(root.path(), None, Route::Lan(Ipv6Addr::LOCALHOST.into()), &pass)?;
+        // The mod runs for a time, and with it the host.
+        enter(&mut join)?;
         Ok((relay, join))
     };
 
     let mut states = States::default();
+    // The first guest can begin with the tick from before the loop.
+    states.note(&host);
     let mut guests = Vec::<(Relay, Room<Grove>)>::new();
     let mut joins = vec![connect(&mut host)?];
     let (mut came, mut off) = (0, None);
-    let limit = Instant::now() + Duration::from_secs(60);
-    let mut next = Instant::now();
+    let mut pace = Pace::new(Duration::from_secs(60));
     loop {
         host.step()?;
         let now = states.note(&host);
@@ -185,9 +181,7 @@ fn guests_on_real_connections_with_loss_have_each_state_of_the_host() -> Result 
         if off.is_some_and(|tick| now > tick + 120) {
             break;
         }
-        assert!(Instant::now() < limit, "{came} came, and the mod is off since {off:?}");
-        next += TICK;
-        thread::sleep(next.saturating_duration_since(Instant::now()));
+        assert!(pace.goes_on(), "{came} came, and the mod is off since {off:?}");
     }
     assert_eq!((came, guests.len()), (3, 2));
     let last = states.of(&host).1;

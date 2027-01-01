@@ -27,7 +27,7 @@ The wire format, inputs and in-memory link for a game with peers. A game usually
   QUIC takes 32 to 256 KiB before the guest reads it, as much as the link carries in two round trips.
   `RouteStats::queued` counts what waits behind that. Baselines share it, so they go before any control.
   A full queue ends the pipe at once. After admission a stream may be slow, but if a frame stands
-  still for 10 seconds, that ends the pipe too.
+  still for 10 seconds, that ends the pipe too. `Patience` counts for such limits: not while this computer stands still.
   Register a private interface or a configured HTTPS relay. An invitation is single-use and expires
   in at most ten minutes. Never put its text in logs, arguments or the game state. If the configured
   relay disconnects, `Node::ready` goes false and new invitations pause until it reconnects.
