@@ -383,6 +383,10 @@ pub struct Frame {
     timestamps: Option<Pending>,
 }
 impl Frame {
+    /// Whether its times can still be had. Without a free counter a frame never has any.
+    pub fn is_timed(&self) -> bool {
+        self.timestamps.is_some()
+    }
     pub fn wait(mut self, gpu: &Gpu) -> Result<Option<Timings>> {
         gpu.wait(self.index.clone())?;
         self.timings(gpu, true)

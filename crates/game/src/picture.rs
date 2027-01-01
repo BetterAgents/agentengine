@@ -1547,7 +1547,13 @@ fn time(ms: f64) -> Duration {
 
 /// Of the pictures whose times are still to come only six wait. The first is the next to be finished: with a card that is
 /// too slow its time comes five pictures later, and whoever drops that one never gets any. The last one is for `times`.
-fn make_room<T>(pending: &mut Vec<T>) {
+/// One whose time never comes must not stand before the others.
+fn make_room<T>(pending: &mut Vec<T>, comes: impl Fn(&T) -> bool) {
+    let mut left = pending.len();
+    pending.retain(|one| {
+        left -= 1;
+        left == 0 || comes(one)
+    });
     while pending.len() > 6 {
         pending.remove(pending.len() - 2);
     }
@@ -2288,7 +2294,9 @@ impl Painter {
     }
     /// Take the times of a finished picture without waiting for one.
     fn look_at_times(&mut self) -> Result<()> {
-        make_room(&mut self.pending);
+        make_room(&mut self.pending, |one| {
+            one.found.len() + one.frames.iter().filter(|frame| frame.is_timed()).count() == one.frames.len()
+        });
         let mut last = None;
         for (i, one) in self.pending.iter_mut().enumerate() {
             for frame in &mut one.frames {
@@ -2945,7 +2953,7 @@ mod tests {
         let (mut pending, mut told) = (Vec::new(), 0);
         for now in 0..100 {
             pending.push(now);
-            make_room(&mut pending);
+            make_room(&mut pending, |_| true);
             assert!(pending.len() <= 6 && pending.last() == Some(&now));
             if let Some(i) = pending.iter().rposition(|made| made + 5 <= now) {
                 pending.drain(..=i);
@@ -2957,13 +2965,26 @@ mod tests {
         let (mut pending, mut told) = (Vec::new(), 0);
         for now in 0..100 {
             pending.push(now);
-            make_room(&mut pending);
+            make_room(&mut pending, |_| true);
             if let Some(i) = pending.iter().rposition(|made| made + 12 <= now) {
                 pending.drain(..=i);
                 told += 1;
             }
         }
         assert!(told > 20, "{told}");
+        // For a while there is no counter for any, and then for every second one.
+        let (mut pending, mut told) = (Vec::new(), 0);
+        let comes = |made: &i32| *made > 20 && made % 2 == 0;
+        for now in 0..100 {
+            pending.push(now);
+            make_room(&mut pending, comes);
+            assert!(pending.last() == Some(&now));
+            if let Some(i) = pending.iter().rposition(|made| comes(made) && made + 5 <= now) {
+                pending.drain(..=i);
+                told += 1;
+            }
+        }
+        assert!(told > 30, "{told}");
     }
 
     #[test]
@@ -2975,19 +2996,19 @@ mod tests {
         let painter = host.painter()?;
         painter.look_at_times()?;
         assert_eq!(painter.window_time, None);
-        host.show(&Shot::new([320, 180]))?;
-        let painter = host.painter()?;
-        for frame in painter.pending.iter().flat_map(|one| &one.frames) {
-            painter.gpu.wait(frame.index.clone())?;
-        }
-        // The first look asks for the times, and a later one finds them.
+        // A picture has no times while the other tests of this program hold all counters, so it takes one after another. The
+        // first look asks for the times, and a later one finds them.
         let begun = std::time::Instant::now();
         while begun.elapsed() < Duration::from_secs(20) {
+            host.show(&Shot::new([320, 180]))?;
+            let painter = host.painter()?;
+            for frame in painter.pending.iter().flat_map(|one| &one.frames) {
+                painter.gpu.wait(frame.index.clone())?;
+            }
             painter.look_at_times()?;
             if painter.window_time.is_some() {
                 return Ok(());
             }
-            std::thread::yield_now();
         }
         panic!("no time of the window")
     }
