@@ -61,6 +61,8 @@ pub struct Shared<G: Game> {
     /// The scene files that were seen from the usual start on.
     pub scenes: Mutex<HashSet<String>>,
     pub broken: Mutex<BTreeMap<String, Broken<G>>>,
+    /// What is wrong in what `Game::playtest` says, such as a trick with a key that is not there.
+    pub wrong: Mutex<Option<Fault>>,
     /// Ticks that took long, by how long.
     pub slow: Mutex<Vec<(Duration, Arc<Node<G>>, Vec<Move>, u32)>>,
     /// The longest tick that has loaded a level, and which one.
@@ -113,6 +115,7 @@ impl<G: Game> Shared<G> {
             bounds: Mutex::default(),
             scenes: Mutex::default(),
             broken: Mutex::default(),
+            wrong: Mutex::default(),
             slow: Mutex::default(),
             loading: Mutex::default(),
             won: Mutex::default(),

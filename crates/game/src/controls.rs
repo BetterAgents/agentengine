@@ -480,6 +480,8 @@ pub(crate) struct Asks {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Heard {
     pub actions: BTreeSet<String>,
+    /// Those among them for which it matters how long they are down.
+    pub holds: BTreeSet<String>,
     pub axes: BTreeSet<String>,
     pub pointer: bool,
     /// The motion of the mouse.
@@ -493,6 +495,7 @@ impl Heard {
     pub fn add(&mut self, other: Self) -> bool {
         let before = self.clone();
         self.actions.extend(other.actions);
+        self.holds.extend(other.holds);
         self.axes.extend(other.axes);
         self.pointer |= other.pointer;
         self.motion |= other.motion;
@@ -602,16 +605,22 @@ impl Controls {
     }
     /// Is down. Also true for a tap that began and ended since the last tick.
     pub fn held(&self, action: &str) -> bool {
-        self.hear(|heard| heard.actions.extend(self.called(action)));
+        self.hear_held(action);
         self.is_named(action, self.held.keys().chain(&self.tapped))
             || self.any(action, |source| source.is_in(&self.down) || source.is_in(&self.pressed))
     }
     /// Went up since the last tick.
     pub fn released(&self, action: &str) -> bool {
-        self.hear(|heard| heard.actions.extend(self.called(action)));
+        self.hear_held(action);
         self.is_named(action, &self.lifted) || self.any(action, |source| source.is_in(&self.released))
     }
 
+    fn hear_held(&self, action: &str) {
+        self.hear(|heard| {
+            heard.actions.extend(self.called(action));
+            heard.holds.extend(self.called(action));
+        });
+    }
     /// Write down for a bot what the game looks at.
     fn hear(&self, what: impl FnOnce(&mut Heard)) {
         if let Some(heard) = &mut self.asks.get().heard {
@@ -1137,6 +1146,10 @@ impl Controls {
         self.missing("action or axis", name, self.parsed.actions.keys().chain(self.parsed.axes.keys()))
     }
 
+    /// Whether this key moves an axis too, such as `d` of `a/d`.
+    pub(crate) fn steers(&self, key: &str) -> bool {
+        self.bindings.axes.values().flatten().any(|one| one.split('/').any(|one| one == key))
+    }
     /// All that is down or pushed at the moment, by its name, with how far.
     pub(crate) fn fingers(&self) -> BTreeMap<String, f64> {
         let mut all: BTreeMap<String, f64> =
