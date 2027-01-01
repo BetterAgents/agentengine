@@ -336,7 +336,7 @@ fn the_mouse_changes_nothing_on_the_page_of_another_player() {
             for who in 1..=2 {
                 ui.for_player(who, |ui| {
                     ui.id(format!("p{who}")).width(300).column(|ui| {
-                        let slot = ui.id("slot").drag(who as u64).slot(who as u64, |ui| _ = ui.label("x"));
+                        let slot = ui.id("slot").drag(who as u64).slot(who as u64, |ui| ui.label("x"));
                         dropped.extend(slot.dropped().map(|it| (who, it)));
                         ui.text_field("Name", &mut names[who - 1]);
                         ui.id("rows").height(100).scroll(|ui| {
