@@ -126,7 +126,7 @@ run [SCRIPT] [OPTIONS]
                     a picture. `inspect` tells what would be in it. All else is the same, bit for bit, but
                     the file of a saved game has no picture beside it
   --keep 2h         when a forgotten game ends: 90s, 15m, 2h or forever
-  --beside          leave the old game running next to the new one
+  --beside          leave the old game running next to the new one. Only `quit` ends this one, and no later `run`
   -p PACKAGE, --bin NAME, --example NAME, --release, --features A,B    what cargo builds
   The first build of a game compiles the engine. A call says after 12 s how far it is and ends with exit code 6.
   All of it goes on, script too, and `agentengine wait` brings the answer. So does any call that takes longer than
@@ -301,7 +301,7 @@ critic --route NAME|FILE [--out DIR] [--against DIR [--compare-art]] [--check] [
 test [NAME] [--jobs N]
   Runs `cargo test`, every tests/**/*.play and every tests/**/*.replay, the last two each in a game of its
   own, several at once. NAME runs only what contains it, and shows all that the tests print. A .play file is a
-  script with `expect`:
+  script with `expect`. Without the line `start` it begins where a player does, such as at the title:
       start --scene arena --seed 5     # optional first line: options of `run`
       let before = player/health
       until player/hit
@@ -380,8 +380,8 @@ step [N] [--watch PATH,..] [--every K] [--diff [PATH]]
 until PATH [OP VALUE] [--unless PATH [OP VALUE]] [--max N] [--watch PATH,..] [--every K]
   Steps until the value at PATH fits, at most N ticks (3600), and fails if it never does. Without OP the
   value has to be true. A command that was just sent counts first: `send jump; until on_floor` is the floor
-  after the jump. With a * one match is enough. `gone` waits until nothing is there any more, and `there`
-  until something is. --unless ends it at once when something else comes first, such as `until page == won
+  after the jump. With a * one match is enough. `gone` waits until nothing is there any more, or null, and
+  `there` until something is. --unless ends it at once when something else comes first, such as `until page == won
   --unless page == lost`: that is a failure, and the game stands at that tick to be looked at.
   In a shell without quotes: eq ne lt le gt ge."),
     ("state", "\
@@ -403,7 +403,8 @@ send COMMAND [--for N]
   `describe` lists the commands of the game."),
     ("expect", "\
 expect PATH [OP VALUE] [--within X]
-  Fails unless there is a match and every match fits. OP as in `until`. --within X allows a number, or each
+  Fails unless there is a match and every match fits. OP as in `until`. VALUE is never a path: `let NAME PATH`
+  keeps the other one for `expect PATH == $NAME`. --within X allows a number, or each
   number of a list, to be X away: `expect player/position == [0, 1, 0] --within 0.01`."),
     ("let", "\
 let NAME PATH
@@ -609,6 +610,7 @@ playtest [--time 30s] [--scene NAME] [--seed N] [--jobs N] [--check]
     played        games of a beginner, an average and a good player: how often won, how long, deaths, score
     map           .x/playtest/map.png: where they were, where they died, where the findings are
     best game     .x/playtest/best.play: won, or who came farthest. `agentengine run` it and look
+  With --scene NAME all files are in .x/playtest/NAME, so several scenes can be tried at the same time.
   What counts as won comes from `Game::playtest` (see `describe playtest`), from the options, a PATH of the state
   with OP and VALUE as for `until`, or is guessed from names. There a game can also tell a bot what to do.
   --games     only how hard it is: up to N games of each skill, which get most of the time. No looking for mistakes
@@ -626,7 +628,8 @@ watch [--scene NAME] [--skill good|average|beginner] [--seed N] [--set PATH=VALU
   A bot plays one game, in seconds, and tells it line by line: who is hurt, falls or is beaten, what is taken,
   doors, waves, pages, what `step.log` says, no way on for some seconds, and the numbers of `Game::playtest`.
   Each line has its tick, the place, and which numbers have changed. Then
-    play it again   .x/watch/SCENE-SKILL-SEED.play, a script for `run`. Beside it lies the same as a .replay
+    play it again   .x/watch/SCENE-SKILL-SEED.play, a script for `run`. Beside it lies the same as a .replay.
+                    With --state or --set that is in the name too
     worth a look    the ticks of deaths, hard hits, the end and the like, all in one picture
   The same seed is the same game again. What to do and what counts the game says in `Game::playtest`, see
   `describe playtest`: `bot.tell(\"the boss is awake\")` is a line of its own. Without a plan the bot looks

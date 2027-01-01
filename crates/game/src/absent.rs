@@ -68,7 +68,19 @@ pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
     let (more, others): (Vec<Fault>, Vec<Fault>) = others.partition(is_warning);
     warnings.extend(more);
     errors.extend(others);
+    if !warnings.is_empty() {
+        let code = crate::names::code(base);
+        warnings.retain(|fault| !is_answered(fault, &code));
+    }
     (errors, warnings)
+}
+
+/// A file alone cannot tell what the code does with it. So whoever checks one names the call that would make it right, as
+/// in "if no `quests.begin(\"cat\")` is in the code", and here somebody looks.
+fn is_answered(fault: &Fault, code: &[(String, String)]) -> bool {
+    let calls = fault.fix.split('`').skip(1).step_by(2).filter(|call| call.contains("(\"") && call.ends_with(')'));
+    let mut calls = calls.filter(|_| fault.fix.contains("is in the code"));
+    calls.any(|call| code.iter().any(|(_, text)| crate::names::calls(text, call)))
 }
 
 fn isolated(base: &Base) -> Library {
@@ -329,6 +341,20 @@ mod tests {
         fn world_mut(&mut self) -> Option<&mut World> {
             Some(&mut self.world)
         }
+    }
+
+    #[test]
+    fn a_call_in_the_code_answers_a_warning() {
+        let fix = "write `start = true` here, if no `quests.begin(\"cat\")` is in the code";
+        let fault = Fault::new("warning: nobody begins it").fix(fix);
+        let code = |text: &str| [("src/state.rs".to_owned(), text.to_owned())];
+        assert!(is_answered(&fault, &code("self.quests.begin(\"cat\");")));
+        for text in ["quests.begin(\"dog\");", "// quests.begin(\"cat\")", "/* no quests.begin(\"cat\") */ let x = 1;"]
+        {
+            assert!(!is_answered(&fault, &code(text)), "{text}");
+        }
+        let other = Fault::new("warning: an end is missing").fix("take `step.effect_for(\"cat\")`");
+        assert!(!is_answered(&other, &code("step.effect_for(\"cat\")")));
     }
 
     fn folder(files: &[(&str, &str)]) -> tempfile::TempDir {

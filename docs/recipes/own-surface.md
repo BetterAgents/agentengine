@@ -47,6 +47,8 @@ agentengine run "step 2; expect world/lava/material/numbers/heat == 1.5; shot --
 `Point` has `place` (metres in the world), `own` (metres along the thing, for what moves), `uv`, `normal`, `eye`,
 `color`, `metallic`, `roughness`, `light`, `pixel` (metres that a pixel covers), `my` (your numbers) and `time`. The
 first line names up to four numbers with their usual values. Change one in play as often as you like.
+`color`, in `at` and in `look`, is as you write it in a file: `#808080` is 0.5, and no lamp makes it brighter than 1.
+`light` is linear: twice the number is twice the light, and 0.21 glows as bright as `#808080`.
 
 - `agentengine check` tells every mistake with its line. After an edit `reload` shows it, and a mistake keeps the
   last good picture.

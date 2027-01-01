@@ -122,6 +122,16 @@ impl Args {
         Ok(self.next())
     }
 
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The next word if it is one of these, which stays where it is.
+    pub fn next_of(&self, words: &[&'static str]) -> Option<&'static str> {
+        let next = self.words.first().filter(|word| !word.quoted)?;
+        words.iter().copied().find(|word| *word == next.text)
+    }
+
     /// Give a word back that belongs to nobody.
     pub fn put(&mut self, text: String) {
         self.words.insert(0, text.as_str().into());

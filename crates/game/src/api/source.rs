@@ -157,7 +157,9 @@ pub fn data(file: &str, name: &str) -> Option<String> {
             if is_enum || text.starts_with("pub ") {
                 out.append(&mut comment);
                 let field = text.trim_start_matches("pub ").split(':').next().unwrap_or_default();
-                let value = known.get(field).filter(|_| !is_enum && !deep).map(|value| format!("= {value}"));
+                // `none()` is a helper of whoever has written it.
+                let is_told = |value: &&String| !is_enum && !deep && !value.ends_with("()");
+                let value = known.get(field).filter(is_told).map(|value| format!("= {value}"));
                 let notes: Vec<String> = about.drain(..).chain(value).collect();
                 let notes = if notes.is_empty() { String::new() } else { format!(" // {}", notes.join(", ")) };
                 out.push(format!("{line}{notes}"));
@@ -175,11 +177,15 @@ pub fn data(file: &str, name: &str) -> Option<String> {
 pub fn inside(file: &str, name: &str) -> Vec<(String, Vec<String>)> {
     let text = data(file, name).unwrap_or_default();
     let fields = text.lines().skip_while(|line| !line.starts_with("pub ")).skip(1).map(str::to_owned);
-    let functions = functions(file, name).into_iter().flat_map(|(_, found)| found);
+    parts(fields.chain(functions(file, name).into_iter().flat_map(|(_, found)| found)))
+}
+
+/// The lines of fields, variants and functions, each under its name.
+pub fn parts(all: impl Iterator<Item = String>) -> Vec<(String, Vec<String>)> {
     let (mut out, mut lines) = (Vec::new(), Vec::new());
     // A variant with fields can have a line for each.
     let (mut variant, mut depth) = (None::<String>, 0);
-    for line in fields.chain(functions) {
+    for line in all {
         let head = line.trim_start();
         let is_comment = head.starts_with("///");
         let code = if is_comment { "" } else { head.split(" // ").next().unwrap_or(head) };

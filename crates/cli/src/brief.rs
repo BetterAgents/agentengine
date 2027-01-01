@@ -4,6 +4,7 @@
 //! It shortens the text itself, because a running game and the source of the engine (`told.rs`) write it in much the same
 //! way: comments, then `Name {`, `Name = one of` or a head of Rust, and the parts four spaces further in.
 
+use crate::closest::closest;
 use crate::out::Context;
 use crate::problem::{Problem, Result};
 
@@ -14,7 +15,7 @@ const MANY: usize = 24;
 /// So many types that a type names are told too, in one line each.
 const NAMED: usize = 8;
 /// Pages are written to be read, and these need no other form.
-const PAGES: [&str; 19] = [
+const PAGES: [&str; 20] = [
     "scenes",
     "map",
     "assets",
@@ -34,6 +35,7 @@ const PAGES: [&str; 19] = [
     "landscape",
     "fonts",
     "state",
+    "math",
 ];
 
 /// A field, a function or one of several values.
@@ -64,6 +66,10 @@ impl Block {
 /// `Step.sound`, `Step::sound` or `Step sound`: the type, and the part of it. The type can have its path, as in
 /// `sprite::Terrain`.
 pub fn split(about: &str) -> (&str, Option<&str>) {
+    // `models/knight.glb` is a file, and not its part `glb`.
+    if about.contains('/') || ["glb", "gltf", "toml"].iter().any(|end| about.ends_with(&format!(".{end}"))) {
+        return (about, None);
+    }
     let modules = about.rmatch_indices("::").map(|(at, _)| at + 2);
     let own = modules
         .filter(|at| !about[..*at].contains(char::is_uppercase))
@@ -85,7 +91,11 @@ pub fn told(context: &Context, text: Vec<String>, about: &str, one: Option<&str>
                 .fix("`agentengine describe assets` lists all")
         }),
         Some(one) => part(&text, one).ok_or_else(|| {
-            let fix = format!("`agentengine describe {about}` lists its parts");
+            let all = read(&text).0;
+            let known: Vec<&str> = all.iter().flat_map(|block| &block.parts).map(|part| name(&part.code)).collect();
+            let near = closest(one, &known);
+            let near = if near.starts_with("did you mean") { near + " " } else { String::new() };
+            let fix = format!("{near}`agentengine describe {about}` lists its parts");
             Problem::no(format!("`{about}` has no part `{one}`")).fix(fix)
         }),
         None if context.most == usize::MAX => Ok(text),
@@ -337,7 +347,7 @@ fn call(code: &str) -> String {
         })
     };
     let given: Vec<String> = given_parts.into_iter().filter_map(one).collect();
-    let after = after.trim_start_matches(')').trim_end_matches(" -> &mut Self").trim_end_matches(" -> Self");
+    let after = after.trim_start_matches(')').trim_end_matches(" -> &mut Self");
     let (name, kind) = name.split_once('<').unwrap_or((name, ""));
     let (kind, given) = (kind.split([':', ',', '>']).next().unwrap_or_default(), given.join(", "));
     // Only one that the arguments do not tell has to be named: `world.get::<Door>(entity)`.
@@ -467,6 +477,7 @@ Goal = one of
             ("agentengine_game::sprite::Terrain", "agentengine_game::sprite::Terrain", None),
             ("sprite::Clip::fps", "sprite::Clip", Some("fps")),
             ("assets.bell", "assets", Some("bell")),
+            ("models/knight.glb", "models/knight.glb", None),
         ] {
             assert_eq!(split(about), (name, part), "{about}");
         }

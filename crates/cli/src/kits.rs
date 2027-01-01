@@ -129,8 +129,9 @@ fn starts(context: &mut Context, shelf: &Shelf) -> Result<()> {
     let names: Vec<&str> = all.iter().map(|kit| kit.short()).collect();
     text.push(format!("take it: agentengine new NAME --start {}", names.join("|")));
     let shown = pictures(&all);
-    let sheet =
-        (!shown.is_empty()).then(|| draw(context, shelf, &shown[..shown.len().min(CELLS)], None)).transpose()?;
+    let sheet = (!shown.is_empty())
+        .then(|| draw(context, shelf, &shown[..shown.len().min(CELLS)], &["start".into()], None))
+        .transpose()?;
     text.extend(shelf.left_out());
     text.extend(sheet.as_ref().map(|file| format!("{}  their pictures", crate::pictures::named(file))));
     context.pictures.extend(sheet.clone());
@@ -402,19 +403,33 @@ fn pictures<'a>(kits: &[&'a Kit]) -> Vec<(&'a str, PathBuf)> {
 }
 
 /// Several pictures in one, and the file that it is in.
-fn draw(context: &Context, shelf: &Shelf, shown: &[(&str, PathBuf)], out: Option<&str>) -> Result<PathBuf> {
+fn draw(
+    context: &Context,
+    shelf: &Shelf,
+    shown: &[(&str, PathBuf)],
+    words: &[String],
+    out: Option<&str>,
+) -> Result<PathBuf> {
     let picture = crate::pictures::sheet(shown, false)?;
+    let name = sheet_name(words);
     let file = match (out, &shelf.root) {
         (Some(file), _) => context.folder.join(file),
-        (None, Some(root)) => games::folder(root, "shots")?.join("kits.png"),
+        (None, Some(root)) => games::folder(root, "shots")?.join(name),
         (None, None) => {
             let folder = std::env::temp_dir().join("agentengine");
             std::fs::create_dir_all(&folder).map_err(|e| Problem::file(&folder, &e))?;
-            folder.join("kits.png")
+            folder.join(name)
         }
     };
     picture.write(&file)?;
     Ok(file)
+}
+
+/// The file of a sheet, by what was asked for: who looks at several groups wants them one beside the other.
+fn sheet_name(words: &[String]) -> String {
+    let all = [&["kits".to_owned()], words].concat().join("-").to_lowercase();
+    let plain: String = all.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).take(60).collect();
+    format!("{}.png", plain.trim_end_matches('-'))
 }
 
 /// The pictures of a group, or of what fits the words, in one.
@@ -433,7 +448,7 @@ pub fn sheet(context: &mut Context, words: &[String], out: Option<&str>) -> Resu
         return Err(Problem::no(format!("no picture lies in {}", shelf.folder.display())));
     }
     let more = shown.len().saturating_sub(CELLS);
-    let file = draw(context, &shelf, &shown[..shown.len() - more], out)?;
+    let file = draw(context, &shelf, &shown[..shown.len() - more], words, out)?;
     let mut text = vec![format!(
         "{}  {} of {}",
         crate::pictures::named(&file),
@@ -453,6 +468,16 @@ pub fn sheet(context: &mut Context, words: &[String], out: Option<&str>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_sheet_has_a_file_of_its_own() {
+        let name = |text: &str| sheet_name(&text.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(
+            [name(""), name("weapon"), name("UI/menu knight")],
+            ["kits.png", "kits-weapon.png", "kits-ui-menu-knight.png"]
+        );
+        assert!(name(&"long ".repeat(99)).len() < 70);
+    }
 
     fn kits() -> Vec<Kit> {
         let kit = |name: &str, about: &str, tags: &[&str]| Kit {

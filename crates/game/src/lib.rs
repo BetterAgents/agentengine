@@ -53,6 +53,8 @@ mod geometry;
 mod glb;
 mod grip;
 mod ground;
+#[cfg(test)]
+mod guide;
 mod hints;
 mod host;
 #[cfg(all(feature = "remote", not(feature = "packaged")))]
@@ -232,7 +234,7 @@ pub mod prelude {
     pub use crate::{
         Bindings, Block, Blocks, Bot, Camera, Controls, Eye, Fades, Finish, Flash, Frame, Game, Gaze, Hidden, Light,
         Look, Map, MapCell, MapEvent, Material, Mesh, Mood, Mouse, Music, Navigation2, Opening, Page, Pages,
-        PieceDetail, Play, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, SoundSource,
+        PieceDetail, Play, Preference, Preferences, Rig, RigKind, Room, RumbleCurve, Settings, Sky, Sound, SoundSource,
         Sounds, Start, Step, Trail, Tuning, View, WalkArea, WalkLink,
     };
     #[cfg(feature = "multiplayer")]
@@ -240,16 +242,16 @@ pub mod prelude {
     #[cfg(feature = "physics")]
     pub use crate::{
         Navigation,
-        physics::{Body, Character, Collider, Filter, Physics},
+        physics::{Body, Character, Collider, Filter, Physics, Shape},
     };
-    pub use agentengine_animation::{Animator, Attached, Blow, Doll, Face};
-    pub use agentengine_core::{Color, Fault, Quat, Rect2, Result, Tick, Vec2, Vec3, vec2, vec3};
-    pub use agentengine_land::{Bank, Decal, Footprint, LandSample, MeshTint, Waterline};
-    pub use agentengine_nav::Walker;
+    pub use agentengine_animation::{Animator, Attached, Blow, Doll, Face, Parameter};
+    pub use agentengine_core::{Color, Fault, Quat, Rect2, Result, Tick, Vec2, Vec3, math, vec2, vec3};
+    pub use agentengine_land::{Bank, Decal, Footprint, LandSample, MeshTint, OnGround, Waterline};
+    pub use agentengine_nav::{Goal, Walker};
     pub use agentengine_particles::Emitter;
     pub use agentengine_reflect::{Component, Reflect, Value, json};
     pub use agentengine_sprite::{
-        Ambient2, Camera2, Light2, Parallax, Shape2, Sprite, SpriteAnimation, Text2, Tilemap,
+        Ambient2, Camera2, Form, Light2, Parallax, Shape2, Sprite, SpriteAnimation, Text2, Tilemap,
     };
     pub use agentengine_ui::{Anchor, Theme, Ui};
     pub use agentengine_world::{Entity, MeshBuilder, MeshSource, Random, Transform, Transform2, Types, World};
@@ -259,6 +261,7 @@ pub mod prelude {
 #[cfg(doctest)]
 #[doc = include_str!("../../../docs/Interface.md")]
 #[doc = include_str!("../Blocks.md")]
+#[doc = include_str!("describe/math.md")]
 #[doc = include_str!("../../../docs/Sound.md")]
 #[doc = include_str!("../../../docs/Player.md")]
 #[doc = include_str!("../../../docs/Playtest.md")]
