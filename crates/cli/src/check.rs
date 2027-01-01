@@ -125,7 +125,7 @@ fn read_by_the_game(context: &mut Context, start: &Start) -> Result<(Vec<Problem
     let checked = play::asked(&mut aside.game, context, "check")?;
     drop(aside);
     let Some(checked) = checked else { return Ok((faults, Vec::new())) };
-    let placed = play::listed(&checked.value["errors"]);
+    let (placed, mut warnings) = (play::listed(&checked.value["errors"]), play::listed(&checked.value["warnings"]));
     // The game that ran misses the same things, and does not know which line asks for them.
     let named: Vec<&str> = placed.iter().flat_map(names).collect();
     faults.retain(|fault| {
@@ -133,10 +133,14 @@ fn read_by_the_game(context: &mut Context, start: &Start) -> Result<(Vec<Problem
         !placed.contains(fault) && (is_there || !names(fault).any(|name| named.contains(&name)))
     });
     faults.splice(0..0, placed);
-    // Whoever reads a file again tells its warnings too. They are all among those of the check, which has looked into the
-    // code as well.
-    faults.retain(|fault| !fault.cause.starts_with("warning: "));
-    Ok((faults, play::listed(&checked.value["warnings"])))
+    // Whoever reads a file again tells its warnings too. The check knows most of them, and has looked into the code for
+    // those that end so.
+    let (more, faults): (Vec<Problem>, Vec<Problem>) =
+        faults.into_iter().partition(|fault| fault.cause.starts_with("warning: "));
+    warnings.extend(more.into_iter().filter(|one| !one.fix.ends_with("is in the code")));
+    let mut seen = std::collections::HashSet::new();
+    warnings.retain(|one| seen.insert(warning(one)));
+    Ok((faults, warnings))
 }
 
 /// What a mistake is about: all that stands in quotes, and the file, each without folder and ending.

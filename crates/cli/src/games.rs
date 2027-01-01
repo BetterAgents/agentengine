@@ -205,8 +205,10 @@ pub fn find(context: &Context) -> Result<Game> {
         }
         (0, _) => Err(shut.pop().map_or_else(|| nobody(&context.folder), |shut| shut.problem)),
         _ => {
-            let first = &fitting[0].entry;
-            let how = if fitting.iter().skip(1).any(|game| game.entry.name == first.name) {
+            // What was put aside is the one that is meant least.
+            let is_aside = |game: &&Game| game.record.as_ref().is_some_and(|record| record.beside);
+            let first = &fitting.iter().find(|game| !is_aside(game)).unwrap_or(&fitting[0]).entry;
+            let how = if fitting.iter().filter(|game| game.entry.name == first.name).count() > 1 {
                 // Then only the process tells them apart.
                 format!("`--game {}`, its process", first.pid)
             } else {
@@ -344,6 +346,18 @@ impl Game {
         }
     }
 
+    /// What a long game wants instead of patience.
+    pub fn faster(&self) -> &'static str {
+        let has = |word: &str| self.record.as_ref().is_some_and(|r| r.build.iter().chain(&r.start).any(|w| w == word));
+        match (&self.record, has("--release")) {
+            (Some(_), false) => {
+                ". This is the slow dev build: `run --release --no-gpu` plays the same several times as fast"
+            }
+            (Some(_), true) if !has("--no-gpu") => ", and with `run --beside --no-gpu` several games play side by side",
+            _ => "",
+        }
+    }
+
     fn stuck(&self, verb: &str) -> Problem {
         let state = self.state();
         let seconds = self.client.timeout.as_secs();
@@ -354,7 +368,8 @@ impl Game {
         };
         if answer.value["moves"] == true {
             let cause = format!("{name} did not answer within {seconds} s, but it still works (tick {})", answer.tick);
-            return Problem::new(Kind::Late, cause).fix(format!("give it more time with `--timeout {}`", seconds * 5));
+            let more = format!("give it more time with `--timeout {}`{}", seconds * 5, self.faster());
+            return Problem::new(Kind::Late, cause).fix(more);
         }
         let mut cause = format!("{name} is stuck after tick {}: nothing has moved for {seconds} s", answer.tick);
         let requests = answer.value["requests"].as_array().into_iter().flatten().filter_map(Value::as_str);

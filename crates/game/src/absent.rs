@@ -80,7 +80,7 @@ pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
 fn is_answered(fault: &Fault, code: &[(String, String)]) -> bool {
     let calls = fault.fix.split('`').skip(1).step_by(2).filter(|call| call.contains("(\"") && call.ends_with(')'));
     let mut calls = calls.filter(|_| fault.fix.contains("is in the code"));
-    calls.any(|call| code.iter().any(|(_, text)| text.contains(call)))
+    calls.any(|call| code.iter().any(|(_, text)| crate::names::calls(text, call)))
 }
 
 fn isolated(base: &Base) -> Library {
@@ -349,7 +349,10 @@ mod tests {
         let fault = Fault::new("warning: nobody begins it").fix(fix);
         let code = |text: &str| [("src/state.rs".to_owned(), text.to_owned())];
         assert!(is_answered(&fault, &code("self.quests.begin(\"cat\");")));
-        assert!(!is_answered(&fault, &code("self.quests.begin(\"dog\");")));
+        for text in ["quests.begin(\"dog\");", "// quests.begin(\"cat\")", "/* no quests.begin(\"cat\") */ let x = 1;"]
+        {
+            assert!(!is_answered(&fault, &code(text)), "{text}");
+        }
         let other = Fault::new("warning: an end is missing").fix("take `step.effect_for(\"cat\")`");
         assert!(!is_answered(&other, &code("step.effect_for(\"cat\")")));
     }

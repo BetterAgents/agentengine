@@ -630,19 +630,7 @@ impl<'a> Player<'a> {
         }
         let next = if next.is_empty() { String::new() } else { format!("{next}; ") };
         Err(Problem::new(Kind::Late, format!("the time is over: {done}"))
-            .fix(format!("{next}`--timeout 600` gives more time{}", self.faster())))
-    }
-
-    /// What a long game wants instead of patience.
-    fn faster(&self) -> &'static str {
-        let record = self.game.record.as_ref();
-        let is_dev = record.is_some_and(|record| !record.build.iter().any(|word| word == "--release"));
-        let draws = record.is_some_and(|record| !record.start.iter().any(|word| word == "--no-gpu"));
-        match (is_dev, draws) {
-            (true, _) => ". This is the slow dev build: `run --release --no-gpu` plays the same several times as fast",
-            (false, true) => ", and with `run --no-gpu` several games play side by side",
-            _ => "",
-        }
+            .fix(format!("{next}`--timeout 600` gives more time{}", self.game.faster())))
     }
 
     fn pass(&mut self, count: u64, watch: &Watch, diff: Option<&str>) -> Result<Done> {

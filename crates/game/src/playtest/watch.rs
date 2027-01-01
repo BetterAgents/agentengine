@@ -490,6 +490,12 @@ impl<G: Game> Job<'_, G> {
         for (path, value) in &kind.sets {
             name += &format!("-{}-{}", plain(path.rsplit('/').next().unwrap_or(path)), plain(value));
         }
+        if self.wish.state.is_some() || !kind.sets.is_empty() {
+            // What is left out of these is another game too, such as the same field of another entity.
+            let mut hash = agentengine_reflect::StateHash::new();
+            hash.bytes(format!("{:?} {:?}", self.wish.state, kind.sets).as_bytes());
+            name += &format!("-{:04x}", hash.finish() as u16);
+        }
         name
     }
 

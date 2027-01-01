@@ -109,6 +109,12 @@ fn named(text: &str) -> Vec<Named<'_>> {
     found
 }
 
+/// Whether this call is in the code, and not only in a comment or a text of it.
+pub fn calls(text: &str, call: &str) -> bool {
+    let places = std::iter::successors(Some(0), |at| skip(text, *at));
+    places.take_while(|at| *at < text.len()).any(|at| text[at..].starts_with(call))
+}
+
 /// Behind the character, comment or text at `at`.
 fn skip(text: &str, at: usize) -> Option<usize> {
     let rest = &text[at..];

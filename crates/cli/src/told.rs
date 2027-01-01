@@ -174,7 +174,13 @@ fn own_files(files: &[File], root: &Path, about: &str) -> Option<String> {
             is_one.then(|| (file, kind, &file.text[at + name.len()..]))
         })
     })?;
-    let mut given = after.split(',').map(str::trim);
+    // Only what this call is given, and not the next one behind it.
+    let mut open = 1;
+    let end = after.find(|c: char| {
+        open += i32::from(c == '(') - i32::from(c == ')');
+        open == 0
+    });
+    let mut given = after[..end.unwrap_or(after.len())].split(',').map(str::trim);
     let ending = given.nth(1).and_then(|ending| ending.strip_prefix('"')?.strip_suffix('"')).unwrap_or("toml");
     let all = all(files);
     let (module, name) = module(kind);
@@ -654,7 +660,8 @@ const RAW: &str = r##"a "b""##;
             file(
                 "quest",
                 "/// One quest.\n#[derive(Reflect)]\npub struct Quest {\n    /// What the log shows.\n    pub title: \
-                 String,\n}\ntypes.files::<Quest>(\"quests\");",
+                 String,\n}\ntypes.files::<Quest>(\"quests\");\ntypes.texts::<Talk>(\"poems\", \"txt\", ABOUT, \
+                 Talk::read);",
             ),
         ];
         let root = Path::new("/nowhere");

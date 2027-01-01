@@ -253,7 +253,8 @@ fn script(context: &Context, built: &Built, start: &Start, file: &Path) -> Resul
     own.collect();
     // Pictures belong to the project and not to the folder of this game, which is removed.
     game.game.root = built.root.clone();
-    let has_scene = args.iter().any(|arg| arg == "--scene" || arg.starts_with("--scene="));
+    let chosen = |arg: &String| ["--scene", "--state"].iter().any(|option| arg.split('=').next() == Some(option));
+    let has_scene = args.iter().any(chosen) || steps.iter().any(|step| step.text.starts_with("scene"));
     play::run(&mut game.game, &mut own, &steps).map_err(|problem| {
         let said = own.take();
         let problem = if has_scene { problem } else { began_at_first(problem, &mut game.game, context) };

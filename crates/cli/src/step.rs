@@ -815,7 +815,10 @@ fn joins(args: &Args, word: &str) -> Problem {
     let fix = match (args.command(), both) {
         ("expect", true) => "one `expect` for each of them, such as `expect A; expect B`",
         ("until", true) => "`until A; expect B`, or a field of the game that says both",
-        ("until", false) => "`until A --unless B` ends with either, and a field of the game can say both",
+        ("until", false) => {
+            "`until A --unless B` stops at either, and fails if B is first. A field of the game can say both"
+        }
+        ("expect", false) => "`expect PATH in [one, two]` for one path, or a field of the game that says both",
         (_, true) => "one in the other: `if A { if B { .. } }`",
         _ => "`PATH in [one, two]` for one path, and `if A { .. } else if B { .. }` for two",
     };

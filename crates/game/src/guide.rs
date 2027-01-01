@@ -2,8 +2,6 @@
 //! too, with nothing but the prelude and what the guide itself says.
 use crate::prelude::*;
 
-const GUIDE: &str = "../cli/templates/common/AGENTS.md.template";
-
 #[derive(Clone, Default, Reflect, Component)]
 struct Door {
     open: bool,
@@ -84,23 +82,7 @@ fn play() -> Result<()> {
 }
 
 #[test]
-fn what_the_guide_names_compiles_as_it_stands() {
+fn it_compiles_as_it_stands() {
+    // A test of `agentengine-cli`, which has the guide, looks whether all of its calls are here.
     let _ = (world as fn(_, _), controls as fn(_), ui as fn(_), play as fn() -> _);
-    let guide = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(GUIDE);
-    let guide = std::fs::read_to_string(guide).unwrap();
-    let all = guide.split_once("## How it is written").unwrap().1.split_once("## Before you call").unwrap().0;
-    let tight = |text: &str| text.split_whitespace().collect::<String>();
-    let here = tight(include_str!("guide.rs").split_once("#[test]").unwrap().0);
-    let mut seen = 0;
-    for code in all.split('`').skip(1).step_by(2) {
-        // Names, files and settings of a scene are no calls.
-        let is_call = code.contains(['(', ')']) || code.contains("::");
-        if !is_call || code.contains("f64::sin") || code.contains("::<State>") && !here.contains(&tight(code)) {
-            continue;
-        }
-        seen += 1;
-        let code = tight(code).replace("panel(|ui|..)", "panel(|ui|{");
-        assert!(here.contains(&code), "the guide says `{code}`, and nothing here shows that it compiles");
-    }
-    assert!(seen > 15, "only {seen} calls were found in the guide");
 }

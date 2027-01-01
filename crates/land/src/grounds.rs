@@ -607,9 +607,8 @@ struct Where {
     seed: u32,
 }
 
-/// The entity stands on the terrain below it, whatever height is written, so that nobody has to know the heights. The
-/// lowest point of its `mesh` or collider comes there, so add no half of its height. A model stands on its own zero. What
-/// moves by itself, with a `body` or a `character`, is only put there once.
+/// The lowest point of its `mesh` or collider, and of a model its own zero, comes to the terrain below it, whatever height
+/// is written. So nobody has to know the heights, or add half of its own. What moves by itself, with a `body` or a `character`, is only put there once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect, Component)]
 #[reflect(default)]
 pub struct OnGround {

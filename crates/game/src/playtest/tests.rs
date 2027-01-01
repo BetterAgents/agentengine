@@ -459,6 +459,13 @@ fn a_game_is_told_as_it_was() {
     // The same seed is the same game, whoever helps to think.
     let again = text(&watched("plan", json!({}), folder.path()));
     assert_eq!(said, again);
+    // Another start is another file.
+    let file = |path: &str| {
+        let told = watched("plan", json!({"set": [[path, ["2"]]]}), folder.path());
+        told["script"].as_str().unwrap_or_else(|| panic!("{told}")).to_owned()
+    };
+    let files = [file("deaths"), file("noise"), file("at/x"), file("at/y")];
+    assert!(files[2] != files[3] && files[0].starts_with(".x/watch/plan-good-1-deaths-2-"), "{files:?}");
     // The script leads to the same end, and what is told of a tick is what is there then.
     let script = std::fs::read_to_string(folder.path().join(told["script"].as_str().unwrap())).unwrap();
     assert!(script.contains("agentengine run --scene plan .x/watch/plan-good-1.play"), "{script}");
