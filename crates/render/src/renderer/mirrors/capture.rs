@@ -129,6 +129,7 @@ impl Set {
         };
         let mut batch = Batch::new(scene, &shot, &Default::default(), Default::default(), None);
         batch.instances.retain(|one| !scene.probe_mover(one.id));
+        batch.kept = true;
         batch
     }
 

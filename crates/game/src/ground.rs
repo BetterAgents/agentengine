@@ -106,6 +106,7 @@ pub(crate) fn lowest(world: &World, entity: Entity) -> f32 {
     let scale = world.global(entity).basis.get_scale().y.abs();
     let own = match world.get::<Mesh>(entity) {
         Some(Mesh::Box { size } | Mesh::RoundedBox { size, .. } | Mesh::Wedge { size }) => size.y / 2.,
+        Some(Mesh::Screen { size }) => size.y / 2.,
         Some(Mesh::Ball { radius }) => *radius,
         Some(Mesh::Capsule { height, .. } | Mesh::Cylinder { height, .. } | Mesh::Cone { height, .. }) => height / 2.,
         Some(Mesh::Torus { thickness, .. }) => *thickness,

@@ -119,6 +119,7 @@ impl Game for State {
         frame.text(&format!("Score {}", self.score), Vec2::new(24., 20.), 32., Color::WHITE);
         let middle = frame.size * 0.5;
         frame.write(fonts::TITLE, "Boo", middle, 60., Color::hex(0xffc857ff).with_alpha(0.5), Align::Center);
+        // `frame.paint("radar", [640, 360], |page| ..)` is for a screen in the scene: the recipe `screen-in-the-world`.
         frame.over().ring(Vec2::new(2., 0.), 0.5, 0.05, Color::WHITE); // In units of the flat world.
         // `frame.at(place)` is where a place of the world is on the canvas, in space too: `recipes health bar`.
     }

@@ -183,6 +183,9 @@ pub fn mistakes(library: &Library) -> Vec<Fault> {
 
 /// Check a named map even if no current view reads it. Only `check` needs to see its source.
 pub(crate) fn map_fault(library: &Library, root: &std::path::Path, field: &str, file: &str) -> Option<Fault> {
+    if file.starts_with(crate::paint::PREFIX) {
+        return None;
+    }
     let name = crate::dye::read(file).map_or(file, |(name, _)| name);
     if let Some(own) = crate::textures::own(name) {
         return own.err();

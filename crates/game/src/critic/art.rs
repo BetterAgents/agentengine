@@ -70,6 +70,7 @@ fn shape_name(mesh: &Mesh) -> &'static str {
         Mesh::Cone { .. } => "cone",
         Mesh::Torus { .. } => "ring",
         Mesh::Plane { .. } => "plane",
+        Mesh::Screen { .. } => "screen",
         Mesh::Wedge { .. } => "wedge",
         Mesh::Model { .. } => "model",
     }

@@ -339,12 +339,20 @@ impl Textures {
         Ok(index)
     }
 
+    /// Materials with this page show a texture that somebody else draws.
+    pub fn adopt(&mut self, image: &Image, texture: &Texture) {
+        if self.find(image, TextureViewDimension::D2).is_none() {
+            let view = texture.create_view(&TextureViewDescriptor::default());
+            self.insert(image.clone(), TextureViewDimension::D2, view);
+        }
+    }
+
     pub fn collect(&mut self) {
         for i in (0..self.images.len()).rev() {
             let unused = match &self.images[i].0 {
                 Image::White | Image::Black => false,
                 Image::Image(p) | Image::Mipmapped(p, _) => Arc::strong_count(p) == 1,
-                Image::Target(p) => Arc::strong_count(p) == 1,
+                Image::Target(p) | Image::Page(p) => Arc::strong_count(p) == 1,
             };
             if unused {
                 self.remove(i);

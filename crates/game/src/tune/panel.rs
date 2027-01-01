@@ -1,6 +1,6 @@
 //! The panel over the running game. What is on it is in [`page`](super::page), and here is everything around: when it is
 //! open, who has the mouse and the keys, and what comes of a click.
-use super::page::{Do, Kept, Look, NEW, Page, View};
+use super::page::{Do, Kept, Look, NEW, Tab, View};
 use super::{Report, Spot};
 use crate::any::AnyGame;
 use crate::game::{Mouse, Place};
@@ -163,7 +163,7 @@ impl Host<dyn AnyGame> {
             (view.flash, view.goes, view.wanted) = (Some(NEW), !whole, (!whole).then_some(spot));
         } else if !self.panel.open && kept.page.is_none() {
             let dials = !self.tune.dials.all.is_empty() || !self.tune.dials.faults.is_empty();
-            kept.page = Some(if dials { Page::Dials } else { Page::Entities });
+            kept.page = Some(if dials { Tab::Dials } else { Tab::Entities });
         }
         if !self.panel.open {
             self.panel.open = true;
@@ -365,7 +365,7 @@ impl Host<dyn AnyGame> {
         let mut screen = Screen::new(size[0], size[1], self.menu.clock);
         screen.scale = Some(scale(size));
         self.tune.dials.look(&self.session.base().folder.clone());
-        let is_open = self.panel.view.kept.page == Some(Page::Dials);
+        let is_open = self.panel.view.kept.page == Some(Tab::Dials);
         let dials = if is_open { self.dial_rows() } else { Vec::new() };
         if let Some(file) = self.panel.view.kept.file.clone() {
             // Its text is read when somebody first looks at it.
@@ -456,7 +456,7 @@ impl Host<dyn AnyGame> {
             }
         }
         if report.open + report.code + report.faults.len() > 0 {
-            self.panel.view.kept.page = Some(Page::Changes);
+            self.panel.view.kept.page = Some(Tab::Changes);
         }
     }
 
@@ -488,7 +488,7 @@ impl Host<dyn AnyGame> {
         let flashes = self.panel.view.flash.is_some_and(|since| self.menu.clock - since < super::page::FLASH);
         let name = match (picks, &self.panel.view.kept.entity) {
             (true, _) if !self.panel.menu.is_over() => self.at_pixel(self.panel.pointer),
-            (false, Some(name)) if flashes && self.panel.view.kept.page == Some(Page::Entities) => Some(name.clone()),
+            (false, Some(name)) if flashes && self.panel.view.kept.page == Some(Tab::Entities) => Some(name.clone()),
             _ => None,
         };
         let scale = scale(self.size);

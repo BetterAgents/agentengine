@@ -1,7 +1,7 @@
 //! The meshes that components describe, as groups of the scene.
 use super::{
-    Aabb, Arc, Color, Entity, Form, Library, Material, Part, Rich, Skin, Stage, Surface, Sway, Transform3D, Vec2, Vec3,
-    render, surface, tangents,
+    Aabb, Arc, Color, Entity, Form, Library, Material, Part, Rich, Skin, Soft, Stage, Surface, Sway, Transform3D, Vec2,
+    Vec3, render, surface, tangents,
 };
 use crate::made::{self, Made};
 use agentengine_world::{MeshPart, World};
@@ -96,20 +96,22 @@ impl Stage {
         (parts.into(), whole)
     }
 
-    /// What has shown such a mesh and is gone, or has none any more. Others wait until somebody takes their place.
+    /// What has shown such a mesh or a page and is gone, or has none any more. Others wait until somebody takes their place.
     pub(super) fn let_go(&mut self, world: &World) {
-        if world.mesh_types().is_empty() {
+        if world.mesh_types().is_empty() && !self.groups.iter().any(|group| group.paged) {
             return;
         }
+        let groups = &self.groups;
+        let mut gone = Vec::new();
         for index in 0..self.seen.len() {
             let is_gone = |seen: &super::Seen| {
-                matches!(&seen.mesh, super::Mesh::Model { file, .. } if made::is_made(file))
+                let is_made = matches!(&seen.mesh, super::Mesh::Model { file, .. } if made::is_made(file));
+                (is_made || seen.parts.iter().any(|part| groups[part.group].paged))
                     && !made::has_mesh(world, seen.entity)
             };
-            if let Some(old) = self.seen[index].take_if(|seen| is_gone(seen)) {
-                self.release(&old.parts);
-            }
+            gone.extend(self.seen[index].take_if(|seen| is_gone(seen)));
         }
+        gone.iter().for_each(|old| self.release(&old.parts));
     }
 
     /// Let go of the meshes that nobody has any more. One that changes in every tick would fill the memory.
@@ -117,7 +119,7 @@ impl Stage {
         if self.stale.is_empty() {
             return;
         }
-        let mut gone = HashSet::new();
+        let (mut gone, mut is_any) = (HashSet::new(), false);
         for index in std::mem::take(&mut self.stale) {
             let group = &self.groups[index];
             if group.users > 0 || self.keys.get(&group.key) != Some(&index) {
@@ -125,10 +127,17 @@ impl Stage {
             }
             self.keys.remove(&group.key);
             self.spare.retain(|spare| *spare != index);
-            gone.insert(group.key.form.clone());
+            is_any = true;
+            if group.paged {
+                // Neither may the materials for others like it hold on to the page.
+                self.skins.remove(&Skin { band: None, ..group.key.skin.clone() });
+            }
+            if matches!(group.key.form, Form::Made(..)) {
+                gone.insert(group.key.form.clone());
+            }
             self.holes.push(index);
         }
-        if gone.is_empty() {
+        if !is_any {
             return;
         }
         // Nothing of them is left on the card, also if nobody takes their place.
@@ -136,6 +145,9 @@ impl Stage {
         for &index in &self.holes {
             let group = &mut self.groups[index];
             (group.mesh, group.inspected) = (empty.clone(), None);
+            if std::mem::take(&mut group.paged) {
+                group.material = render::Material::new(Soft::default());
+            }
             if let Some(node) = group.node.take() {
                 self.scene.remove(node);
             }

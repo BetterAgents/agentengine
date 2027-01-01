@@ -261,7 +261,8 @@ impl Names {
         let mut name = Name::new(5);
         let (pixels, levels) = match texture {
             Texture::White => return Name::new(6),
-            Texture::Black => return Name::new(7),
+            // As the baker draws it, whatever is on it.
+            Texture::Black | Texture::Page(_) => return Name::new(7),
             // Nobody knows what somebody will draw on it.
             Texture::Target(size) => {
                 size.iter().for_each(|n| name.add(u64::from(*n)));

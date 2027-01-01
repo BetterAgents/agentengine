@@ -186,6 +186,9 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
   where the mesh is painted red, `mask` where a picture is white.
 - `wet` makes it dark and smooth. From about 0.4 on there are puddles on level ground.
 - `flow = [0, 0.5]` moves the pictures. `emission_texture` says where it shines, together with `energy`.
+- `texture = "paint:radar"`, also for the other pictures of a material and for a `decal`, is what `frame.paint("radar", ..)`
+  has painted for this picture: `agentengine recipes screen`. `mesh.screen` shows it once, other meshes every `tile` metres.
+  The light of `probes` and rays takes it for a dark picture, whatever is on it.
 - `cut = 0.5` makes holes where the alpha of `texture` is lower. Add `through = 0.38` for a thin leaf that lets
   sunlight through from behind. Leave it at zero for a fence. `sky.smoothing = "best"` samples the holes four
   times on still and swaying leaves. Use solid leaves, clear gaps and mipmaps.

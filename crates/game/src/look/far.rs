@@ -222,6 +222,7 @@ fn shape(mesh: &Mesh, size: Vec3) -> Result<Geometry> {
         Mesh::Cone { .. } => shapes::cone(radius, height, 1.),
         Mesh::Torus { radius, thickness } => shapes::torus((*radius).into(), (*thickness).into(), 1.),
         Mesh::Plane { .. } => shapes::plane(Vec2::new(size.x, size.z), 1.),
+        Mesh::Screen { .. } => shapes::screen(Vec2::new(size.x, size.y)),
         Mesh::Wedge { .. } => shapes::wedge(size, 1.),
         Mesh::Model { .. } => unreachable!("models are collected by file"),
     }?;

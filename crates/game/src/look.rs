@@ -64,6 +64,13 @@ pub enum Mesh {
         #[reflect(default = Vec2::splat(10.))]
         size: Vec2,
     },
+    /// Stands upright and is seen from +Z, like a picture on a wall. A texture covers it once, whatever its size and the
+    /// `tile` of the material: for the screens that `frame.paint` makes, posters and signs.
+    Screen {
+        /// Along x and y.
+        #[reflect(default = Vec2::new(1.6, 0.9))]
+        size: Vec2,
+    },
     /// A ramp that rises towards -Z, forward.
     Wedge {
         #[reflect(default = Vec3::ONE)]
@@ -111,6 +118,9 @@ impl Mesh {
     }
     pub fn plane(x: f32, z: f32) -> Self {
         Self::Plane { size: Vec2::new(x, z) }
+    }
+    pub fn screen(x: f32, y: f32) -> Self {
+        Self::Screen { size: Vec2::new(x, y) }
     }
     pub fn wedge(x: f32, y: f32, z: f32) -> Self {
         Self::Wedge { size: Vec3::new(x, y, z) }
@@ -320,7 +330,7 @@ pub struct Material {
     pub energy: f32,
     pub finish: Finish,
     /// A picture below `assets`, or one of the engine: `checker`, `grid` or `dots`. It is multiplied with
-    /// the color.
+    /// the color. `paint:radar` is the one that `frame.paint("radar", ..)` paints while the game runs.
     pub texture: Option<String>,
     /// A picture of bumps below `assets`.
     pub normal: Option<String>,
