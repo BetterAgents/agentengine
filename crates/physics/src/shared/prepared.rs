@@ -87,8 +87,8 @@ impl PreparedColliders {
         self.models.insert(name.to_owned(), Model::new(points, triangles).into());
     }
 
-    /// For the answer of a [`ColliderResolver`](super::ColliderResolver) that calls a function of the game, which can be
-    /// another one than when the save was made. Then the models of now count, or none, the reader has a note in place of
+    /// For models that a function of the game makes, both when they are installed and in the answer of a
+    /// [`ColliderResolver`](super::ColliderResolver): it can be another function than when the save was made. Then the models of now count, or none, the reader has a note in place of
     /// a fault, and the next sync gives their colliders the new shape.
     pub fn may_change(mut self) -> Self {
         self.may_change = true;

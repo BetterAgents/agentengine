@@ -146,6 +146,10 @@ pub(super) struct ModelTable {
     /// How many batches still supply each unchanged model.
     #[serde(skip)]
     owners: BTreeMap<String, usize>,
+    /// Those of batches that [may change](PreparedColliders::may_change). A load builds their shapes anew. The shapes of
+    /// all others have to be prepared, as they were when saving.
+    #[serde(skip)]
+    changing: BTreeSet<String>,
     #[serde(skip)]
     shapes: BTreeMap<Key, Built>,
 }
@@ -192,6 +196,9 @@ impl ModelTable {
         for (name, hash) in &batch {
             if hash.is_some() {
                 *self.owners.entry(name.clone()).or_default() += 1;
+                if ready.may_change {
+                    self.changing.insert(name.clone());
+                }
             }
         }
         // A combined batch can also have shapes for older versions of these models.
@@ -214,7 +221,8 @@ impl ModelTable {
 
     /// What a save can name for a shape that no worker has prepared, but that was built from a model with a source.
     fn origin<'a>(&self, id: &Key, origin: Option<&'a Origin>) -> Option<&'a str> {
-        let origin = origin.filter(|origin| self.owners.contains_key(&origin.name))?;
+        let is_known = |name: &String| self.owners.contains_key(name) && self.changing.contains(name);
+        let origin = origin.filter(|origin| is_known(&origin.name))?;
         let known = self.all.get(&origin.name)?;
         (std::ptr::eq(Arc::as_ptr(known), origin.model.as_ptr())
             && id.0 == figure_of(&origin.name, origin.hull) ^ known.hash)
@@ -270,6 +278,7 @@ impl Physics {
                 *count -= 1;
                 if *count == 0 {
                     table.owners.remove(&name);
+                    table.changing.remove(&name);
                     table.all.remove(&name);
                     self.colliders_seen = None;
                     self.work.unchanged = None;
@@ -301,6 +310,7 @@ impl Physics {
             !batch.is_empty()
         });
         table.owners.retain(|name, _| table.all.contains_key(name));
+        table.changing.retain(|name| table.all.contains_key(name));
         table.shapes.retain(|_, shape| shape.names.iter().all(|name| table.owners.contains_key(name)));
     }
 }
@@ -433,7 +443,7 @@ fn rebuild(id: &Key, name: &str, before: &Before, models: &Models<Point>) -> Res
         Fault::new(format!("the prepared collider for model `{name}` at its saved scale is missing"))
             .fix("prepare the same models, compound parts and scales as when saving")
     };
-    let &(old, may_change) = before.get(name).ok_or_else(missing)?;
+    let old = before.get(name).filter(|(_, may_change)| *may_change).ok_or_else(missing)?.0;
     let hull = [false, true].into_iter().find(|hull| id.0 == figure_of(name, *hull) ^ old).ok_or_else(missing)?;
     let made =
         build(&Shape::Model { name: name.to_owned(), hull }, Vector::from_array(id.1.map(f32::from_bits)), models);
@@ -443,8 +453,7 @@ fn rebuild(id: &Key, name: &str, before: &Before, models: &Models<Point>) -> Res
             Ok((Some(origin.into()), codec::encode(&made)))
         }
         // The next sync takes it away, and says what is wrong if somebody still wants it.
-        _ if may_change => Ok((None, codec::encode(&SharedShape::ball(1e-3)))),
-        _ => Err(missing()),
+        _ => Ok((None, codec::encode(&SharedShape::ball(1e-3)))),
     }
 }
 
@@ -604,7 +613,7 @@ mod tests {
         let points = points.map(|[x, y, z]| Point::new(x, y + height, z)).into();
         let mut ready = PreparedColliders::default();
         ready.add_model("slab", points, vec![[0, 1, 2], [0, 2, 3]]);
-        ready
+        ready.may_change()
     }
     /// A slab in two sizes, a hull of it that moves, and a ball that lies on the large one.
     fn yard() -> (World, Physics, [Entity; 4]) {
@@ -622,7 +631,7 @@ mod tests {
         (world, physics, all)
     }
     fn load(physics: &Physics, now: Option<f32>) -> (Physics, Vec<String>) {
-        let answer = move |_: &str| Ok(now.map_or_else(PreparedColliders::default, slab).may_change());
+        let answer = move |_: &str| Ok(now.map_or_else(|| PreparedColliders::default().may_change(), slab));
         let reader = Reader::tolerant().give(Arc::new(ColliderResolver::new(answer)));
         agentengine_reflect::load_with(&agentengine_reflect::save(physics), reader).unwrap()
     }

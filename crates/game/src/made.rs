@@ -355,7 +355,7 @@ pub(crate) fn give(
     let Some((made, shape)) = made.as_ref().and_then(|made| Some((made, made.shape.as_ref()?))) else { return };
     let Some(key) = key_of(world, entity, made) else { return };
     let (points, triangles) = triangles(shape);
-    let mut ready = crate::physics::PreparedColliders::default();
+    let mut ready = crate::physics::PreparedColliders::default().may_change();
     ready.add_model(model, points, triangles);
     ready.install_models_from(physics, &key);
 }
