@@ -114,6 +114,7 @@ impl Game for State {
 
     // A camera in space is a `rig` in the scene, which follows and stays out of walls. That the mouse turns it are two
     // lines: `describe Gaze`. `Eye::of(&self.world)` is where it looks from.
+    // `camera.player = 2` is a view for player 2, and `draw` comes once for each: the recipe `split-screen`.
 
     /// On top of the entities. `frame.size` is about 1600 x 900, whatever the window has.
     fn draw(&self, frame: &mut Frame) {

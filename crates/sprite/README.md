@@ -53,7 +53,7 @@ graph.submit(&gpu)?;
 | `Shape2` | Rectangle, circle, capsule, polygon or line with a filling and an edge |
 | `Text2` | Text in the world. Panels and menus belong to the `ui` crate |
 | `Tilemap` | Layers of tiles out of several sets; terrain that chooses its tiles; `rects(&art, "solid")` for physics |
-| `Camera2`, `Parallax` | Height in units, pixel art modes, limits, following, shaking (`Shot::shaking(0.)` for whoever cannot bear it); layers far away |
+| `Camera2`, `Parallax` | Height in units, pixel art modes, limits, following, shaking (`Shot::shaking(0.)` for whoever cannot bear it), `player` for a view of their own; layers far away |
 | `Light2`, `Ambient2`, `Occluder2` | Lamps and cones with shadows. Without any, everything is as bright as its colours |
 
 ## Files

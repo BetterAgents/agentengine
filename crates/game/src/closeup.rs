@@ -128,6 +128,24 @@ impl Host<dyn AnyGame> {
         })
     }
 
+    /// The player of a split screen in whose view this entity is largest, or 0 for the first view.
+    fn nearest_view(&mut self, shot: &Shot, name: &str) -> Result<usize> {
+        let views = self.session.world().map(crate::rig::views).unwrap_or_default();
+        let mut best = (0, 0.);
+        for who in views.iter().filter(|who| views.len() > 1 && **who != crate::rig::NOBODY) {
+            let (who, entity) = (usize::from(*who), self.entity(name)?);
+            let own = Shot { player: Some(who), ..shot.clone() };
+            let picture = self.look_only(|host| host.compose(&own))?;
+            let Some([left, top, right, bottom]) = self.bounds(&picture, entity, shot.size) else { continue };
+            let [w, h] = shot.size.map(|side| side as f32);
+            let seen = (right.min(w) - left.max(0.)).max(0.) * (bottom.min(h) - top.max(0.)).max(0.);
+            if seen > best.1 {
+                best = (who, seen);
+            }
+        }
+        Ok(best.0)
+    }
+
     /// The same picture, but only the part that is wanted.
     pub fn close_up(&mut self, mut shot: Shot, closeup: &Closeup) -> Result<Shot> {
         if *closeup == Closeup::default() {
@@ -136,9 +154,8 @@ impl Host<dyn AnyGame> {
         if let Sight::Alone(what) = &shot.sight {
             return Err(only_drawn(what).fix("take it without a part, and larger: `--size 1920x1080`"));
         }
-        if closeup.around.is_some() {
-            // Of a split screen the first view.
-            shot.player = shot.player.or(Some(0));
+        if let (Some(name), None) = (&closeup.around, shot.player) {
+            shot.player = Some(self.nearest_view(&shot, name)?);
         }
         let size = shot.size;
         let [w, h] = size.map(|side| side as f32);

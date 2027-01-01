@@ -2243,23 +2243,24 @@ impl Painter {
             }
         }
         if let Some(one) = found.and_then(|i| self.pending.drain(..=i).next_back()) {
-            self.keep(&one.found, one.report);
+            self.keep(one.found, one.report);
         }
         Ok(())
     }
     /// The times of a picture, whose views come one after the other.
-    fn keep(&mut self, all: &[agentengine_gpu::Timings], report: Option<agentengine_render::UpscaleReport>) {
+    fn keep(&mut self, all: Vec<agentengine_gpu::Timings>, report: Option<agentengine_render::UpscaleReport>) {
+        let count = all.first().map_or(0, |one| one.passes.len());
+        let Some(all) = all.into_iter().reduce(|all, one| all.and(&one)) else { return };
         let time = |ms: f64| Duration::from_secs_f64(ms.max(0.) / 1000.);
-        self.timings.clear();
-        for (i, timings) in all.iter().enumerate() {
-            for ((name, _), ms) in timings.passes.iter().zip(&timings.own_ms) {
-                match self.timings.iter_mut().find(|(known, _)| i > 0 && known == name) {
-                    Some((_, all)) => *all += time(*ms),
-                    None => self.timings.push(((*name).to_owned(), time(*ms))),
-                }
+        let mut passes = all.passes.iter().zip(&all.own_ms).map(|((name, _), ms)| ((*name).to_owned(), time(*ms)));
+        self.timings = passes.by_ref().take(count).collect();
+        for (name, more) in passes {
+            match self.timings.iter_mut().find(|(known, _)| *known == name) {
+                Some((_, all)) => *all += more,
+                None => self.timings.push((name, more)),
             }
         }
-        self.timings.push(("whole".into(), all.iter().map(|one| time(one.span_ms)).sum()));
+        self.timings.push(("whole".into(), time(all.span_ms)));
         self.upscaling.cost = temporal::cost(report, &self.timings);
     }
     /// Of the last picture that is known to be finished. It waits for nothing.
@@ -2417,7 +2418,7 @@ impl Painter {
             // One that has told its time has none left.
             found.extend(frames.into_iter().filter_map(|frame| frame.wait(&self.gpu).ok().flatten()));
             if found.len() == count {
-                self.keep(&found, report);
+                self.keep(found, report);
             } else {
                 // Those of a picture before say nothing about this one.
                 self.timings.clear();

@@ -244,7 +244,7 @@ impl Composer {
         sign(&mut front, self.fonts()?, shot, part, size);
         let images = front.commands.iter().filter_map(|command| Some(command.image()?.path.to_string())).collect();
         Ok(Composed {
-            keep: shot.part.map(|part| (part.corner, part.size)),
+            keep: shot.part.filter(|part| part.size != size).map(|part| (part.corner, part.size)),
             settled: shot.settled,
             own,
             weight: shot.weight,

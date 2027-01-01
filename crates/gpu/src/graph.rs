@@ -83,6 +83,26 @@ pub struct Timings {
     pub span_ms: f64,
     /// The time of each pass after the end of all before it. Together they are not more than the span.
     pub own_ms: Vec<f64>,
+    /// Begin and end of each pass on the clock of the card.
+    ticks: Vec<[u64; 2]>,
+    /// Milliseconds.
+    period: f64,
+}
+impl Timings {
+    fn new(labels: impl Iterator<Item = &'static str>, ticks: Vec<[u64; 2]>, period: f64) -> Self {
+        let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * period;
+        let valid = ticks.iter().flatten().copied().filter(|&v| v != 0 && v != u64::MAX);
+        let span_ms = ms(valid.clone().min().unwrap_or(0), valid.max().unwrap_or(0));
+        let passes = labels.zip(&ticks).map(|(label, pair)| (label, ms(pair[0], pair[1]))).collect();
+        let own_ms = own(&ticks).into_iter().map(|t| ms(0, t)).collect();
+        Self { passes, span_ms, own_ms, ticks, period }
+    }
+    /// The same with work that was submitted after this, as if it were one. A card begins with the next before it has
+    /// ended the last, so their spans together are longer than what it needs.
+    pub fn and(self, next: &Self) -> Self {
+        let labels = self.passes.iter().chain(&next.passes).map(|(label, _)| *label);
+        Self::new(labels, [&self.ticks[..], &next.ticks].concat(), self.period)
+    }
 }
 impl Graph {
     pub fn new(gpu: &Gpu, max_passes: u32) -> Result<Self> {
@@ -406,20 +426,11 @@ impl Frame {
         let data = c.read.get_mapped_range(..).map_err(|e| gpu.failure(fault(e)))?;
         let ticks: &[u64] = bytemuck::cast_slice(&data);
         let period = f64::from(gpu.queue.get_timestamp_period()) / 1e6;
-        let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 * period;
-        let valid = ticks[..p.labels.len() * 2].iter().copied().filter(|&v| v != 0 && v != u64::MAX);
-        let span_ms = ms(valid.clone().min().unwrap_or(0), valid.max().unwrap_or(0));
-        let passes = p
-            .labels
-            .iter()
-            .copied()
-            .zip(ticks.as_chunks::<2>().0.iter())
-            .map(|(label, pair)| (label, ms(pair[0], pair[1])))
-            .collect();
-        let own_ms = own(&ticks.as_chunks::<2>().0[..p.labels.len()]).into_iter().map(|t| ms(0, t)).collect();
+        let ticks = ticks.as_chunks::<2>().0[..p.labels.len()].to_vec();
+        let timings = Timings::new(p.labels.iter().copied(), ticks, period);
         drop(data);
         self.timestamps = None;
-        Ok(Some(Timings { passes, span_ms, own_ms }))
+        Ok(Some(timings))
     }
 }
 
@@ -441,6 +452,13 @@ mod tests {
     #[test]
     fn a_pass_does_not_count_the_wait_for_the_one_before() {
         assert_eq!(own(&[[10, 20], [12, 50], [15, 55], [60, 70], [61, 65]]), [10, 30, 5, 10, 0]);
+    }
+    #[test]
+    fn work_in_two_submissions_counts_what_overlaps_once() {
+        let of = |label, ticks: &[[u64; 2]]| Timings::new(ticks.iter().map(|_| label), ticks.to_vec(), 1.);
+        let both = of("one", &[[10, 20], [20, 50]]).and(&of("two", &[[30, 60]]));
+        assert_eq!((both.span_ms, &both.own_ms[..]), (50., &[10., 30., 10.][..]));
+        assert_eq!(both.passes[2], ("two", 30.));
     }
     #[test]
     fn processor_capture_ends_at_submission_without_card_timestamps() -> Result<()> {

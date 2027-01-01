@@ -124,6 +124,8 @@ nobody hears last. Of each kind it tells 40, and `more` says how many it leaves 
 
 What the list does not tell:
 
+- In a split screen each sound comes once, as the nearest of the players hears it, without a way around corners, the
+  Doppler effect or the delay of what is far away.
 - That no voice is free is only known in a window with sound. Without one, more than 96 loops near the ear are the sign.
 - A short sound and a spoken line leave the list after a second, also while they go on. So does an entity that is gone.
 - A tick begins 24 short sounds at most, and those beyond are listed as if they played.

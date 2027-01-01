@@ -188,6 +188,11 @@ fn each_view_is_what_its_player_would_see_alone() -> Result<()> {
             assert!(alone.rgba == cut(&all, *area), "view {who} of {players}");
         }
         assert!(cut(&all, areas[0]) != cut(&all, areas[1]));
+        // A part of it is cut out of it, also if that is all, as in a film.
+        let part = |corner, size| Shot { part: Some(Part { corner, size, zoom: 1. }), ..Shot::new(SIZE) };
+        let [Area { corner, size }, _] = areas[..2] else { unreachable!() };
+        assert!(host.take(&part(corner, size))?.rgba == cut(&all, areas[0]));
+        assert!(host.take(&part([0; 2], SIZE))?.rgba == all.rgba);
         // The same picture again, whatever was drawn in between.
         assert!(host.take(&Shot::new(SIZE))?.rgba == all.rgba);
     }
@@ -264,6 +269,38 @@ fn what_a_view_gathers_over_time_is_its_own() -> Result<()> {
 }
 
 #[test]
+fn who_is_hidden_from_one_eye_is_seen_by_the_other() -> Result<()> {
+    let areas = areas(SIZE, 2);
+    let near = |host: &mut Host<Yard>| {
+        let world = &mut host.session.state.game.world;
+        let [one, two] = ["camera1", "camera2"].map(|name| world.find(name).unwrap());
+        let hero = world.find("hero1");
+        // The first camera is in the head of the hero, and the second looks at the same one from behind.
+        world.get_mut::<Rig>(one).unwrap().distance = Some(0.1);
+        world.get_mut::<Rig>(two).unwrap().target = hero;
+        (0..60).for_each(|_| host.step());
+    };
+    let mut host = yard(2);
+    near(&mut host);
+    let all = host.take(&Shot::new(SIZE))?;
+    keep("split_near.png", &all);
+    for (who, area) in (1..).zip(&areas) {
+        let alone = host.take(&Shot { player: Some(who), ..Shot::new(area.size) })?;
+        assert!(alone.rgba == cut(&all, *area), "view {who}");
+    }
+    let red = |area| cut(&all, area).chunks(4).filter(|p| p[0] > 150 && p[1] < 90 && p[2] < 90).count();
+    // Beside the mark that `draw` has made in the color of the player.
+    assert!(red(areas[1]) > 500 && red(areas[0]) < 500, "{} and {}", red(areas[1]), red(areas[0]));
+    // Both lists of what is drawn change with each picture, but nothing that is as large as the view.
+    shown(&mut host, &Shot::new(SIZE), 3)?;
+    let count = |host: &mut Host<Yard>| host.painter().unwrap().renderer.as_ref().unwrap().view_allocations();
+    let before = count(&mut host);
+    shown(&mut host, &Shot::new(SIZE), 5)?;
+    assert_eq!(count(&mut host), before);
+    Ok(())
+}
+
+#[test]
 fn a_flat_game_is_divided_too() -> Result<()> {
     let mut host = place("flat", 3);
     let all = host.take(&Shot::new(SIZE))?;
@@ -326,6 +363,21 @@ fn each_player_points_hears_and_reads_in_their_own_view() -> Result<()> {
         let free = Vec2::new(area.size[0] as f32, area.size[1] as f32) - end;
         assert!((1. ..30.).contains(&free.x) && (1. ..30.).contains(&free.y), "{who}: {rect:?}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_part_around_somebody_is_of_the_view_that_shows_them_best() -> Result<()> {
+    let mut host = yard(2);
+    let hero = host.session.state.game.world.find("hero2").unwrap();
+    host.session.state.game.world.get_mut::<Transform>(hero).unwrap().position = Vec3::new(40., 0.8, 9.);
+    (0..120).for_each(|_| host.step());
+    for who in 1..=2 {
+        let closeup = crate::closeup::Closeup { around: Some(format!("hero{who}")), ..Default::default() };
+        assert_eq!(host.close_up(Shot::new(SIZE), &closeup)?.player, Some(who));
+    }
+    let closeup = crate::closeup::Closeup { around: Some("hero1".into()), ..Default::default() };
+    assert_eq!(yard(1).close_up(Shot::new(SIZE), &closeup)?.player, Some(0), "one view is as it was");
     Ok(())
 }
 
