@@ -290,6 +290,8 @@ struct Seen {
     cell: Option<render::DrawCell>,
     stationary: bool,
     entity: Entity,
+    /// Something may have changed while it was hidden or had no finite place, and nobody has looked since.
+    missed: bool,
     contact: Option<u64>,
     mesh: Mesh,
     material: Option<Material>,
@@ -637,12 +639,17 @@ impl Stage {
         let (mut globals, movers, fades) = (places.of(world, weight), scenery::Movers::of(world), world.reading());
         let (lights, blocks) = (world.reading::<Light>(), world.reading::<crate::BlocksLight>());
         for (entity, mesh) in world.all::<Mesh>().chain(made) {
-            if hides && hidden(world, entity) {
-                continue;
-            }
             let index = entity.index();
             if self.seen.len() <= index {
                 self.seen.resize_with(index + 1, || None);
+            }
+            let mut compare = compare;
+            if let Some(seen) = &mut self.seen[index] {
+                seen.missed |= compare;
+                compare = seen.missed;
+            }
+            if hides && hidden(world, entity) {
+                continue;
             }
             let place = globals.global(entity);
             let mover = std::cell::LazyCell::new(|| movers.has(entity));
@@ -736,6 +743,7 @@ impl Stage {
                     cell: self.cell.clone(),
                     stationary,
                     entity,
+                    missed: false,
                     contact,
                     mesh,
                     material,
@@ -754,6 +762,7 @@ impl Stage {
                 });
             }
             let Some(seen) = &mut self.seen[index] else { continue };
+            seen.missed = false;
             if seen.item.place != place {
                 seen.item = Item::new(entity, place, seen.item.bounds, seen.item.flat);
             }
@@ -2815,6 +2824,36 @@ fn the_box_around_a_thing_follows_it() {
     world.with(next, Mesh::cube(1.));
     assert_eq!(next.index(), load.index());
     check(&world, Vec3::ZERO, 1.);
+}
+
+#[test]
+fn what_changes_while_it_is_hidden_is_new_when_it_shows_again() {
+    use agentengine_world::Transform;
+    let mut world = World::new();
+    let (door, other) = (world.spawn("door"), world.spawn("other"));
+    world.with(door, Mesh::cube(1.)).with(other, Mesh::cube(1.));
+    let library = Library::new(std::env::temp_dir().join("no such folder"));
+    let sync = |stage: &mut Stage, world: &World| {
+        stage.sync((world, &crate::Sky::default()), &Places::default(), 1., &[], &library, false);
+        let told = |group: &Group| (group.key.form.clone(), group.next.clone());
+        let mut told: Vec<_> = stage.groups.iter().filter(|group| !group.next.is_empty()).map(told).collect();
+        told.sort_by_key(|(form, _)| format!("{form:?}"));
+        (stage.items.iter().map(|item| (item.entity, item.bounds)).collect::<Vec<_>>(), told)
+    };
+    let mut kept = Stage::default();
+    sync(&mut kept, &world);
+    world.with(door, Hidden).with(door, Mesh::ball(3.));
+    assert_eq!(sync(&mut kept, &world).0.len(), 1);
+    // By now nothing says any more that a mesh has changed.
+    sync(&mut kept, &world);
+    world.remove::<Hidden>(door);
+    assert_eq!(sync(&mut kept, &world), sync(&mut Stage::default(), &world));
+    // The same for a thing that is nowhere for a while.
+    world.with(door, Transform::at(Vec3::splat(f32::NAN))).with(door, Mesh::cube(5.));
+    assert_eq!(sync(&mut kept, &world).0.len(), 1);
+    sync(&mut kept, &world);
+    world.with(door, Transform::default());
+    assert_eq!(sync(&mut kept, &world), sync(&mut Stage::default(), &world));
 }
 
 #[cfg(not(feature = "packaged"))]
