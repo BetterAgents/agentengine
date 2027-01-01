@@ -134,7 +134,8 @@ impl Ui {
         surface.kind = Kind::Popup;
         let flags = is::LAYER | is::CONTAINER | is::ENTERS;
         let look = Look::Surface(surface);
-        let index = self.push(Node { role: Role::Tooltip, layout, look, flags, scope: owner as u32, ..Node::default() });
+        let index =
+            self.push(Node { role: Role::Tooltip, layout, look, flags, scope: owner as u32, ..Node::default() });
         self.scene.nodes[index].home = self.scene.nodes[owner].home;
         index
     }

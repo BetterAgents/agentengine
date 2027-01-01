@@ -16,6 +16,7 @@ use crate::hints;
 use crate::look::Flash;
 use crate::order::Order;
 use crate::pages::Lent;
+use crate::picture::split::Window;
 use crate::places::Places;
 use crate::plane;
 #[cfg(not(feature = "packaged"))]
@@ -31,7 +32,6 @@ use crate::threads::{Chooser, chosen};
 #[cfg(not(feature = "packaged"))]
 use crate::trace::Heeded;
 use crate::trail;
-use crate::picture::split::Window;
 use crate::view::{Eye, View};
 use agentengine_animation::{Animator, Poses};
 use agentengine_core::{Fault, Result, Tick, Vec2, Vec3};
@@ -1174,8 +1174,7 @@ impl Session<dyn AnyGame> {
     fn aim(&mut self) {
         let Some(world) = self.state.game.world() else { return };
         let canvas = self.settings.canvas;
-        self.controls.views =
-            Window::aim(world, &self.controls.views, self.controls.size, canvas, self.smooth);
+        self.controls.views = Window::aim(world, &self.controls.views, self.controls.size, canvas, self.smooth);
         // What a picture has shown counts more than a plain camera: `draw` can have taken another one.
         if self.controls.eye == self.aimed {
             self.aimed = rig::placed(world, 0);

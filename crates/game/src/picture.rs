@@ -1110,7 +1110,9 @@ impl Composer {
                 let earlier = own.then_some(window);
                 let past = if earlier == Some(false) { vectors::earlier(session, &self.stage) } else { None };
                 let past = past.as_deref();
-                faults.extend(vectors::bend((session, who), pane.is_some(), &self.stage, &self.library, earlier, past).err());
+                faults.extend(
+                    vectors::bend((session, who), pane.is_some(), &self.stage, &self.library, earlier, past).err(),
+                );
                 if earlier == Some(true) {
                     moved = self.stage.poses(shown);
                 }

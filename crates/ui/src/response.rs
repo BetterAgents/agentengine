@@ -111,10 +111,11 @@ impl Ui {
             hovered: self.hovered == Some(id),
             focused: self.seat.focus == Some(id),
             held: press.map(|press| (self.now - press.since) as f32),
-            rect: self.old.find(id).map(|i| self.old.nodes[i].rect()).map_or(Rect2::default(), |rect| Rect2 {
-                position: rect.position - self.room().position,
-                ..rect
-            }),
+            rect: self
+                .old
+                .find(id)
+                .map(|i| self.old.nodes[i].rect())
+                .map_or(Rect2::default(), |rect| Rect2 { position: rect.position - self.room().position, ..rect }),
             ..Response::default()
         }
     }

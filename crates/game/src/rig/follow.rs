@@ -163,8 +163,7 @@ pub fn advance(
     let other_kind = rig.now.kind != rig.kind;
     let begins = !rig.now.active || other_kind || rig.now.target != target && !lost;
     // What was seen in the tick before: this one as it was, or another.
-    let before =
-        if rig.now.active { Some(&rig.now) } else { before(world, lens.player) };
+    let before = if rig.now.active { Some(&rig.now) } else { before(world, lens.player) };
     let before = before.filter(|_| begins && !cut).cloned();
     let is_turned = |kind: RigKind| matches!(kind, RigKind::Behind | RigKind::Eyes | RigKind::Free);
     if let Some(before) = &before {

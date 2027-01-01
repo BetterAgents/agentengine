@@ -416,7 +416,8 @@ fn hud(ui: &mut Ui, open: bool, seen: &mut Vec<(Vec2, Option<Vec2>)>) {
 #[test]
 fn a_view_is_a_window_of_its_own() {
     // Beside each other, and the second one reaches the edges of the screen that are not safe.
-    let parts = [[0., 0., 635., 720.], [645., 0., 635., 720.]].map(|[x, y, w, h]| Rect2 { position: Vec2::new(x, y), size: Vec2::new(w, h) });
+    let parts = [[0., 0., 635., 720.], [645., 0., 635., 720.]]
+        .map(|[x, y, w, h]| Rect2 { position: Vec2::new(x, y), size: Vec2::new(w, h) });
     let rects = |stage: &Stage, start: &str| -> Vec<_> {
         let tree = stage.ui.tree();
         tree.0.iter().filter_map(|w| Some((w.path.strip_prefix(start)?.to_owned(), w.rect))).collect()
@@ -452,7 +453,8 @@ fn a_view_is_a_window_of_its_own() {
 
 #[test]
 fn what_opens_in_a_view_stays_in_it() {
-    let parts = [[0., 0., 640., 355.], [0., 365., 640., 355.]].map(|[x, y, w, h]| Rect2 { position: Vec2::new(x, y), size: Vec2::new(w, h) });
+    let parts = [[0., 0., 640., 355.], [0., 365., 640., 355.]]
+        .map(|[x, y, w, h]| Rect2 { position: Vec2::new(x, y), size: Vec2::new(w, h) });
     let mut stage = stage();
     stage.ui.views(&[(1, parts[0]), (2, parts[1])]);
     stage.ui.players(&PADS);

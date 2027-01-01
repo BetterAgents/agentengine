@@ -159,7 +159,12 @@ impl Composer {
             stage.alone.clone_from(&to.alone);
             let shown = figures::shown(world, &self.library, &session.poses, to.weight, session.tick);
             stage.sync_map(
-                (world, &to.sky, session.state.game.map(), [session.settings.cull_rooms, session.settings.map_occlusion]),
+                (
+                    world,
+                    &to.sky,
+                    session.state.game.map(),
+                    [session.settings.cull_rooms, session.settings.map_occlusion],
+                ),
                 &session.places,
                 to.weight,
                 &shown,
@@ -195,7 +200,11 @@ impl Composer {
         let (canvas, mut faults) = (session.settings.canvas, Vec::new());
         let more = session.world().map_or(0, rig::more_views);
         if more > 0 {
-            let cause = format!("warning: {} players have a camera, and a picture has room for {}", views.len() + more, views.len());
+            let cause = format!(
+                "warning: {} players have a camera, and a picture has room for {}",
+                views.len() + more,
+                views.len()
+            );
             faults.push(Fault::new(cause).fix("remove the camera of whoever only watches"));
         }
         let first = over.first().map_or(size, |(_, size)| *size);
@@ -260,9 +269,7 @@ impl Composer {
 
 impl Area {
     pub fn has(&self, at: Vec2) -> bool {
-        let inside = |at: f32, i: usize| {
-            (self.corner[i] as f32..(self.corner[i] + self.size[i]) as f32).contains(&at)
-        };
+        let inside = |at: f32, i: usize| (self.corner[i] as f32..(self.corner[i] + self.size[i]) as f32).contains(&at);
         inside(at.x, 0) && inside(at.y, 1)
     }
 }
@@ -426,12 +433,15 @@ impl Painter {
         while let Some(mut pane) = panes.pop() {
             composer.turn(&pane, live.session);
             let i = panes.len();
-            self.beside = eyes.iter().enumerate().filter(|(j, _)| *j != i).filter_map(|(_, view)| view.clone()).collect();
+            self.beside =
+                eyes.iter().enumerate().filter(|(j, _)| *j != i).filter_map(|(_, view)| view.clone()).collect();
             pane.picture.pane = true;
             own[i].swap(self);
             let painted = self.paint_all(pane.picture, composer, live, window);
             let drawn = painted.and_then(|painted| match painted {
-                Painted::Flat => self.flat.as_ref().map(|(_, flat)| flat.clone()).ok_or_else(|| Fault::new("no picture")),
+                Painted::Flat => {
+                    self.flat.as_ref().map(|(_, flat)| flat.clone()).ok_or_else(|| Fault::new("no picture"))
+                }
                 Painted::Scene => Ok(self.output(&painted)?.texture().clone()),
             });
             own[i].swap(self);
@@ -469,7 +479,8 @@ impl Painter {
             ..Default::default()
         }));
         for (drawn, Area { corner: [x, y], size: [width, height] }) in &pictures {
-            let to = wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: *x, y: *y, z: 0 }, ..whole.as_image_copy() };
+            let to =
+                wgpu::TexelCopyTextureInfo { origin: wgpu::Origin3d { x: *x, y: *y, z: 0 }, ..whole.as_image_copy() };
             let extent = wgpu::Extent3d { width: *width, height: *height, depth_or_array_layers: 1 };
             encoder.copy_texture_to_texture(drawn.as_image_copy(), to, extent);
         }

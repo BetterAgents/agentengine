@@ -175,7 +175,10 @@ fn a_window_is_divided_into_equal_parts() {
         }
     }
     // Each view has its share of the height that the whole window may have.
-    assert_eq!((render_height(540, [956, 1080], [1920, 1080]), render_height(540, [956, 536], [1920, 1080])), (540, 268));
+    assert_eq!(
+        (render_height(540, [956, 1080], [1920, 1080]), render_height(540, [956, 536], [1920, 1080])),
+        (540, 268)
+    );
     assert_eq!(render_height(0, [956, 536], [1920, 1080]), 0);
 }
 
@@ -303,7 +306,7 @@ fn who_is_hidden_from_one_eye_is_seen_by_the_other() -> Result<()> {
     Ok(())
 }
 
-/// A sign in the middle that the game paints for whoever looks, lines over the whole picture and a shutter.
+/// A roof that the game paints for whoever looks, lines over the whole picture and a shutter.
 fn decorate(host: &mut Host<Yard>) {
     let world = &mut host.session.state.game.world;
     let sky = world.find("sky").unwrap();
@@ -311,21 +314,23 @@ fn decorate(host: &mut Host<Yard>) {
     let functions = crate::PostProcess { shader: Some("lines".into()), ..Default::default() };
     world.with(sky, functions);
     let sign = world.spawn("sign");
-    let painted = Material { texture: Some("paint:sign".into()), ..Material::glowing(Color::WHITE, 1.) };
-    world.with(sign, Mesh::cuboid(3., 3., 3.)).with(sign, painted);
-    world.with(sign, Transform::at(Vec3::new(0., 1.5, -12.)));
+    let painted =
+        Material { texture: Some("paint:sign".into()), finish: crate::Finish::Unshaded, ..Material::default() };
+    world.with(sign, Mesh::cuboid(300., 1., 300.)).with(sign, painted);
+    world.with(sign, Transform::at(Vec3::new(0., 12., 0.)));
 }
 
 #[test]
 fn whoever_comes_in_while_it_runs_has_all_that_a_picture_has_and_compiles_nothing() -> Result<()> {
     let folder = tempfile::tempdir()?;
     std::fs::create_dir_all(folder.path().join("shaders"))?;
-    let lines = "fn screen(at: Pixel) -> vec3f {\n    let edge = step(0.9, fract(at.uv.y * 8.0));\n    \
+    let lines = "fn screen(at: Pixel) -> vec3f {\n    let edge = step(0.9, fract(at.spot.y / at.size.y * 8.0));\n    \
                  return mix(at.color, vec3f(1.0, 0.0, 1.0), edge);\n}\n";
     std::fs::write(folder.path().join("shaders/lines.wgsl"), lines)?;
     for window in [false, true] {
         let mut host = inside(folder.path(), "yard", 1);
         decorate(&mut host);
+        assert_eq!(host.reload(), []);
         let draw = |host: &mut Host<Yard>, shot: &Shot| -> Result<Vec<u8>> {
             if window { shown(host, shot, 2) } else { Ok(host.take(shot)?.rgba) }
         };
@@ -338,6 +343,15 @@ fn whoever_comes_in_while_it_runs_has_all_that_a_picture_has_and_compiles_nothin
         assert_eq!(host.painter()?.gpu.pipelines_made(), made, "window: {window}");
         let all = Pixels { width: SIZE[0], height: SIZE[1], rgba: all };
         keep(&format!("split_dressed_{window}.png"), &all);
+        for (who, area) in (0..).zip(areas(SIZE, 4)) {
+            let own = cut(&all, area);
+            let at = |x: u32, y: u32| &own[((y * area.size[0] + x) * 4) as usize..][..3];
+            assert_eq!(at(20, 15), [255, 0, 255], "a line in view {who}");
+            let roof = at(200, 4);
+            let most = |rgb: [f32; 3]| (0..3).max_by(|a, b| rgb[*a].total_cmp(&rgb[*b]));
+            let Color { r, g, b, .. } = COLORS[who];
+            assert_eq!(most([0, 1, 2].map(|i| roof[i].into())), most([r, g, b]), "{who}: {roof:?}");
+        }
         if !window {
             for (who, area) in (1..).zip(areas(SIZE, 4)) {
                 let alone = host.take(&Shot { player: Some(who), ..Shot::new(area.size) })?;

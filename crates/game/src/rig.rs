@@ -627,9 +627,9 @@ pub(crate) fn each(world: &mut World, change: impl Fn(&mut Rig)) {
 pub(crate) fn choose(world: &mut World, camera: Entity, seconds: f32) {
     // One of a player is above the others of this player and that of nobody, and one of nobody is above all.
     let player = world.get::<Camera>(camera).map_or(0, |own| own.player);
-    let above = world.all::<Camera>().filter(|(one, lens)| {
-        (player == 0 || lens.player == 0 || lens.player == player) && !world.has::<Hidden>(*one)
-    });
+    let above = world
+        .all::<Camera>()
+        .filter(|(one, lens)| (player == 0 || lens.player == 0 || lens.player == player) && !world.has::<Hidden>(*one));
     let highest = above.fold(None, |best: Option<(Entity, i32)>, (entity, lens)| {
         if best.is_none_or(|(_, most)| lens.priority > most) { Some((entity, lens.priority)) } else { best }
     });

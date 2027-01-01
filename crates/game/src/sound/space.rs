@@ -178,7 +178,8 @@ impl<'a> Around<'a> {
     pub fn matters(&self) -> bool {
         self.ear != Ear::Nowhere
             && (!self.more.is_empty()
-                || self.hearing().is_some() || self.world.is_some_and(|world| world.first::<Room>().is_some()))
+                || self.hearing().is_some()
+                || self.world.is_some_and(|world| world.first::<Room>().is_some()))
     }
 
     /// Who hears a sound at this place: the nearest, and of equal ones the first.

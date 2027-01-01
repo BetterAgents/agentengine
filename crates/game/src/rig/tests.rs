@@ -851,7 +851,8 @@ fn every_kind_goes_its_way() {
     let mut high = [f32::MAX, f32::MIN];
     for tick in 0..240 {
         host.session.step();
-        let y = shown(&host.session.state.game, 0, &host.composer.library, 1., Vec2::ZERO, 1.).unwrap().eye.place.origin.y;
+        let y =
+            shown(&host.session.state.game, 0, &host.composer.library, 1., Vec2::ZERO, 1.).unwrap().eye.place.origin.y;
         if tick > 60 {
             high = [high[0].min(y), high[1].max(y)];
         }
@@ -939,7 +940,8 @@ fn what_hangs_on_the_camera_does_not_tremble() {
         host.prepare(&shot).unwrap();
         let world = &host.session.state.game.world;
         let hands = host.session.places.global(world, world.find("hands").unwrap(), shot.weight);
-        let eye = shown(&host.session.state.game, 0, &host.composer.library, shot.weight, shot.motion, 1.).unwrap().place;
+        let eye =
+            shown(&host.session.state.game, 0, &host.composer.library, shot.weight, shot.motion, 1.).unwrap().place;
         let seen = (eye.affine_inverse() * hands).origin;
         assert!((seen - Vec3::new(0.3, -0.3, -0.8)).length() < 1e-4, "{seen:?} in picture {picture}");
     }

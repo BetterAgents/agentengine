@@ -674,7 +674,17 @@ pub struct Camera {
 
 impl Default for Camera {
     fn default() -> Self {
-        Self { fov: 50., ortho: None, near: 0.05, far: 2000., priority: 0, player: 0, focus: None, autofocus: None, aperture: 2.8 }
+        Self {
+            fov: 50.,
+            ortho: None,
+            near: 0.05,
+            far: 2000.,
+            priority: 0,
+            player: 0,
+            focus: None,
+            autofocus: None,
+            aperture: 2.8,
+        }
     }
 }
 

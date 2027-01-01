@@ -538,7 +538,12 @@ impl Budget {
     fn wall(&self, around: &Around, place: Place) -> f32 {
         #[cfg(feature = "voice")]
         if self.shared {
-            return around.bounded_wall(around.head_for(place), place, &self.spent, around.hearing().map_or(0, |h| h.rays));
+            return around.bounded_wall(
+                around.head_for(place),
+                place,
+                &self.spent,
+                around.hearing().map_or(0, |h| h.rays),
+            );
         }
         around.wall(place, &self.spent)
     }
