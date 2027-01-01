@@ -12,6 +12,8 @@ mod tests;
 mod walls;
 
 #[cfg(feature = "physics")]
+#[cfg(all(not(feature = "packaged"), any(feature = "physics", feature = "physics-flat")))]
+pub(crate) use follow::with_part;
 pub(crate) use follow::with_physics;
 pub(crate) use follow::{follow, resting};
 pub(crate) use picture::shown;

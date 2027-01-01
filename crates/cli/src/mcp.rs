@@ -41,7 +41,8 @@ Builds, runs, inspects and tests a game made with Agent Engine. One round is one
 Pictures of a script come back with its answer. No single one shows a blow, a jump or an effect: \
 `film` in `play` gives the script as one strip of what moves, `last` what has just happened, also when a person \
 played it, and `around` in `picture` a sharp part. \
-`trace` in `play` tells why a key, a click or a command does nothing. \
+`trace` in `play` tells why a key, a click or a command does nothing, and the step `why ENTITY` why a thing does \
+not move. \
 The game stands still between calls. `kits` has finished pieces of \
 many kinds: look there before you make a character, a camera, a movement, a level or a system yourself. `recipes` \
 tells how something is done, with the lines to copy, also by the words of Unity, Godot and Unreal. `check` with \

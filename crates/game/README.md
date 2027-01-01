@@ -72,7 +72,7 @@ moves: both follow the hand. `ui.keys()` and `ui.preferences(..)` are a page wit
 
 All verbs of `agentengine-remote`, `ui` and `act`, `inspect` (what is seen and heard, where; `at = [x, y]` for a point),
 `press`, `hold`, `release`, `axis`, `point`, `controls`, `particles`, `player`, `restart`, `marks`, `motion`, `trace`
-(why no key works), `film` (or the `last` ticks), `back`, `critic` (`look`: limits of `lookdev.toml`), `drawn`
+(why no key works), `why` (an entity does not move), `film` (or the `last` ticks), `back`, `critic` (`look`: limits of `lookdev.toml`), `drawn`
 (triangles, draw calls), `pace`, `work`, `hot` and `variants` ([times, including window frames](../../docs/Faster.md)),
 `passes` (what a picture is made of; `Play::measure` is for tests). Views of `shot` and `sheet`: `game`, `game+30`, `all`, `top`, `front`, `orbit`, …, `eye` and `target` or
 `frame`, and `effect:fire`, `prefab:coin` alone. Overlays: `names bounds axes physics nav bones lights probes grid`, flat

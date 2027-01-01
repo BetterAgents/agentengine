@@ -73,8 +73,8 @@ that it is written), `to_prefab`, `diff`, `extends`, `needs` and `remove`.
   itself, and `check` warns when nothing fits. Two that make the same entity are a mistake, unless one includes the other.
 - The same files and calls give the same entities with the same ids. They appear in the order of the file, an
   included scene first and an entity before its parts.
-- A table changes only the fields that it names. Lists and maps are replaced as a whole. Removing and setting a component
-  starts it afresh.
+- A table changes only the fields that it names. Lists and maps are replaced. A component removed and set starts afresh.
+- What is shown (`mesh`, `looks`, `light`) without a place gets one at its origin, if no `remove = ["transform"]` is there.
 - `Scenes::layered_bounded` puts additions over the files, all in one call. The last one wins, and only what they add counts
   toward the limits. A field under both of its names or a part of a `$value` is a mistake. Edit them with `towards`.
 - A name is looked for inside the entity that says it, then around it. `"."` is itself, `".."` the one
