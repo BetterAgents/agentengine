@@ -456,6 +456,22 @@ fn a_group_finds_ways_as_short_as_each_alone() {
     assert!(compared > 1000 && links > 50 && work[0] < work[1], "{compared} ways, {links} links, {work:?} places");
 }
 
+/// Two who stand a hair beside each other, with the corners of two forbidden areas between them.
+#[test]
+fn a_group_gets_no_way_through_where_two_walls_touch() {
+    let mut settings = NavSettings::default();
+    settings.areas.insert("lava".into(), f32::INFINITY);
+    let lava = |x: f32| Piece::zone(Aabb::new(v(x, -0.5, x), v(10., 1., 10.)), "lava");
+    let pieces = [("floor", block(0., -1., 0., 40., 0., 40.)), ("a", lava(10.)), ("b", lava(20.))];
+    let mesh = NavMesh::build(settings, pieces).unwrap();
+    let (from, goal) = ([v(20.001, 0., 19.999), v(19.999, 0., 20.001)], v(25., 0., 15.));
+    let ways = mesh.find_paths(&from.map(|from| (from, 0.4)), goal, &Costs::new(), u32::MAX);
+    for (from, (way, _)) in from.iter().zip(&ways) {
+        near(way.as_ref().unwrap().length(), mesh.path(*from, goal).unwrap().length(), 0.01);
+    }
+    assert!(ways[1].0.as_ref().unwrap().length() > 30.);
+}
+
 /// Walkers are often pushed against a corner, and there every angle is a matter of rounding.
 #[test]
 fn a_path_can_begin_and_end_beside_any_corner() {

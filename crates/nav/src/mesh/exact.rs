@@ -238,7 +238,9 @@ impl NavMesh {
                 }
                 let node = search.nodes[index as usize];
                 *work += 1;
-                let rest = known.as_ref().map_or(Rest::default(), |known| known.rest(node.corner));
+                // A start is no corner. Another one a hair beside it can be behind a wall.
+                let rest = known.as_ref().filter(|_| node.cost > 0.);
+                let rest = rest.map_or(Rest::default(), |known| known.rest(node.corner));
                 if node.done || rest.way.is_some() {
                     return Some(self.corners(search, index, goal, total, known, rest.way));
                 }
@@ -324,7 +326,8 @@ impl NavMesh {
                         // Seen from above, because the ground can be lower than a straight line between two ends.
                         let rest = flat(seen.corner, best) * least.max(metre) + flat(best, goal.at) * least;
                         let rest = rest.max(seen.corner.distance_to(goal.at) * least);
-                        let least = known.as_ref().map_or(0., |known| known.rest(seen.corner).least);
+                        let least = known.as_ref().filter(|_| seen.cost > 0.);
+                        let least = least.map_or(0., |known| known.rest(seen.corner).least);
                         let node = Node { poly: next, behind: node.poly, left, right, turns, ..seen };
                         search.push(node, seen.cost + rest.max(least));
                     };
@@ -414,11 +417,11 @@ impl NavMesh {
         }
         stops.reverse();
         if let Some(known) = known {
-            for (corner, (cost, _)) in search.corners.iter().filter(|(_, (cost, _))| cost.is_finite()) {
+            for (corner, (cost, _)) in search.corners.iter().filter(|(_, (cost, _))| cost.is_finite() && *cost > 0.) {
                 let rest = known.corners.entry(*corner).or_default();
                 rest.least = rest.least.max(total - cost);
             }
-            for (corner, cost, count) in turns {
+            for (corner, cost, count) in turns.into_iter().filter(|(_, cost, _)| *cost > 0.) {
                 let rest = known.corners.entry(key(corner)).or_default();
                 if rest.way.is_none() {
                     *rest = Rest { least: total - cost, way: Some((known.ways.len() as u32, count)) };
