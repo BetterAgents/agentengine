@@ -380,6 +380,9 @@ pub(crate) fn scatter_material<'a>(world: &'a World, entity: Entity, scatter: &S
     world.get::<crate::Material>(entity)
 }
 
+/// How a cause ends that a prefab made by itself has too, because its ground is in the scene.
+pub(crate) const NO_TERRAIN: &str = "there is no terrain above or below it";
+
 /// What the entities ask for and cannot have.
 pub fn problems(world: &World, base: &Base) -> Vec<Fault> {
     let library = &base.library;
@@ -441,8 +444,7 @@ pub fn problems(world: &World, base: &Base) -> Vec<Fault> {
                 let cause = format!("`{}` is `on_ground`, but it has no place", world.label(entity));
                 faults.push(Fault::new(cause).fix("write `at = [0, 0, 0]` with its x and z beside it"));
             } else if grounds.at(world.global(entity).origin).is_none() {
-                let cause =
-                    format!("`{}` is `on_ground`, and there is no terrain above or below it", world.label(entity));
+                let cause = format!("`{}` is `on_ground`, and {NO_TERRAIN}", world.label(entity));
                 faults.push(Fault::new(cause).fix("move it over a `terrain`, or leave `on_ground` out"));
             }
         }
