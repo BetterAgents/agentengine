@@ -145,9 +145,12 @@ pub fn arrive(world: &mut World, menus: &Menus, progress: &Progress, trip: &Trip
     if let (Some(at), Some(place)) = (at_door, world.get_mut::<Transform2>(hero)) {
         place.position = at + Vec2::new(0.85, 0.05);
     }
-    let camera = world.first::<Camera2>().map(|(camera, _)| camera);
-    if let (Some(at), Some(place)) = (at_door, camera.and_then(|camera| world.get_mut::<Transform2>(camera))) {
-        place.position = at;
+    if let Some(at) = at_door {
+        world.each::<(&Camera2, &mut Transform2)>(|_, (camera, place)| {
+            if camera.follow.is_none_or(|who| who == hero) {
+                place.position = at;
+            }
+        });
     }
     // The new part begins above his head.
     let news = trip.news.as_ref().and_then(|scene| levels.iter().position(|level| level.key() == scene));

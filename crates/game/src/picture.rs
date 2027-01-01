@@ -901,6 +901,11 @@ impl Composer {
                 Fault::new("warning: the function for the picture asks for depth, and a flat world has none").fix(fix),
             );
         }
+        // Fog, shadows and contact shading reach as far as this.
+        let bounds = match &eye {
+            Some(eye) if shot.sight == Sight::Game => split::bounds(&self.stage, map, who, eye),
+            _ => bounds,
+        };
         let weather = split::weather(&mut self.weather, &mut self.weathers, &sky, pane.as_ref());
         let mut lit =
             eye.as_ref().map(|eye| weather.light(&sky, eye, bounds, fine, session.tick, shot.grain, &self.library));

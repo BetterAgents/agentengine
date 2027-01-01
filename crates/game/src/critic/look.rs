@@ -1,7 +1,7 @@
 //! Plays the tape once more and looks at it: at the state after each tick, and now and then at a picture.
 use super::art::Art;
 use super::events::Events;
-use super::eye::{self, Eyes, player};
+use super::eye::{self, Eyes, Who, player_of};
 use super::ground::Grounds;
 use super::hands::Page;
 use super::solid::Solids;
@@ -12,8 +12,10 @@ use super::{Facts, Flaw, Flaws, Topic};
 use crate::any::AnyGame;
 use crate::game::Game;
 use crate::host::Host;
+use crate::picture::split::{Area, areas};
 use crate::picture::{BLIND, Pixels, Shot};
-use agentengine_core::{Fault, Result, Tick};
+use crate::rig;
+use agentengine_core::{Fault, Result, Tick, Vec2};
 use agentengine_reflect::Reflect;
 use agentengine_world::Entity;
 use std::collections::{BTreeMap, BTreeSet};
@@ -23,22 +25,39 @@ const PICTURES: usize = 56;
 /// Seconds without any change are long.
 const STILL: f64 = 3.;
 
-/// How bright pictures are, and whether anything changes between them.
+/// How bright the pictures of a view are.
 #[derive(Default)]
 struct Light {
     /// Since which tick it is so, and how many pictures have said it.
     dark: Option<(u64, u32)>,
     burnt: Option<(u64, u32)>,
-    still: Option<u64>,
+}
+
+/// Whether anything changes between pictures.
+#[derive(Default)]
+struct Still {
+    since: Option<u64>,
     before: Vec<[u8; 3]>,
+}
+
+/// What is remembered of one view. Most games have one, and each player of a divided picture has their own.
+#[derive(Default)]
+struct Sight {
+    eyes: Eyes,
+    grounds: Grounds,
+    light: Light,
+    /// Whom its player moves.
+    who: Option<Entity>,
 }
 
 /// Rows of cells in which the light is measured.
 const ROWS: usize = 90;
 
-/// The mean colors of the cells of a picture.
-fn cells(pixels: &Pixels) -> Vec<[u8; 3]> {
-    let (w, h) = (pixels.width as usize, pixels.height as usize);
+/// The mean colors of the cells of a part of a picture.
+fn cells(pixels: &Pixels, area: Area) -> Vec<[u8; 3]> {
+    let wide = pixels.width as usize;
+    let [left, top] = area.corner.map(|side| side as usize);
+    let [w, h] = area.size.map(|side| side as usize);
     let side = (h / ROWS).max(1);
     let (columns, rows) = (w / side, h / side);
     let mut all = Vec::with_capacity(columns * rows);
@@ -46,7 +65,7 @@ fn cells(pixels: &Pixels) -> Vec<[u8; 3]> {
         for column in 0..columns {
             let mut sum = [0_u32; 3];
             for y in row * side..(row + 1) * side {
-                let from = (y * w + column * side) * 4;
+                let from = ((top + y) * wide + left + column * side) * 4;
                 for pixel in pixels.rgba[from..from + side * 4].as_chunks::<4>().0 {
                     (0..3).for_each(|i| sum[i] += u32::from(pixel[i]));
                 }
@@ -58,8 +77,8 @@ fn cells(pixels: &Pixels) -> Vec<[u8; 3]> {
 }
 
 impl Light {
-    fn look(&mut self, pixels: &Pixels, tick: u64, scene: bool, menu: bool, flaws: &mut Flaws) {
-        let now = cells(pixels);
+    /// `of` names the view in a divided picture.
+    fn look(&mut self, now: &[[u8; 3]], tick: u64, scene: bool, of: &str, flaws: &mut Flaws) {
         let mut luma: Vec<u32> = now
             .iter()
             .map(|c| (u32::from(c[0]) * 299 + u32::from(c[1]) * 587 + u32::from(c[2]) * 114) / 1000)
@@ -73,9 +92,10 @@ impl Light {
         };
         if let Some((since, _)) = count(&mut self.dark, at(0.95) < 38) {
             let flaw = Flaw::new(Topic::Picture, "too dark", 0.55, if at(0.99) < 38 { 0.9 } else { 0.7 })
+                .of(of.strip_prefix(" of ").unwrap_or_default())
                 .at(since, None)
                 .what(format!(
-                    "the picture is nearly black: 95 % of it has less than {} % of the brightness",
+                    "the picture{of} is nearly black: 95 % of it has less than {} % of the brightness",
                     at(0.95) * 100 / 255 + 1
                 ))
                 .fix("raise `sky.ambient`, add lamps near what matters, or choose a brighter `sky.mood`")
@@ -84,19 +104,25 @@ impl Light {
         }
         if let Some((since, _)) = count(&mut self.burnt, scene && white > 0.25) {
             let flaw = Flaw::new(Topic::Picture, "burnt out", 0.5, 0.85)
+                .of(of.strip_prefix(" of ").unwrap_or_default())
                 .at(since, None)
-                .what(format!("{:.0} % of the picture are plain white, without any drawing in it", white * 100.))
+                .what(format!("{:.0} % of the picture{of} are plain white, without any drawing in it", white * 100.))
                 .fix("lower the energy of the sun and the lamps, or the colors of what is lit by them")
                 .seek("light");
             flaws.add(flaw);
         }
+    }
+}
+
+impl Still {
+    fn look(&mut self, now: Vec<[u8; 3]>, tick: u64, menu: bool, flaws: &mut Flaws) {
         let changes = self.before.len() != now.len()
             || self.before.iter().zip(&now).any(|(a, b)| (0..3).any(|i| a[i].abs_diff(b[i]) > 2));
         self.before = now;
         if changes {
-            self.still = None;
+            self.since = None;
         } else {
-            let since = *self.still.get_or_insert(tick);
+            let since = *self.since.get_or_insert(tick);
             let seconds = (tick - since) as f64 * Tick::DT;
             if seconds >= STILL {
                 flaws.0.retain(|one| !(one.fault == "still" && one.tick == since));
@@ -153,12 +179,12 @@ impl<G: Game> Host<G> {
         facts.inputs = inputs(tape);
         let every = ((tape.len() / PICTURES) as u64).clamp(10, 45);
         let length = tape.len();
-        let (mut events, mut eyes) = (Events::default(), Eyes::default());
+        let mut events = Events::default();
         let mut art = Art::new(self.size);
         #[cfg(not(feature = "packaged"))]
         let mut advice = super::advice::Advice::default();
-        let (mut grounds, mut texts, mut light) = (Grounds::default(), Texts::default(), Light::default());
-        let mut who: Option<Entity> = None;
+        let (mut texts, mut still) = (Texts::default(), Still::default());
+        let mut sights: BTreeMap<Who, Sight> = BTreeMap::new();
         let mut names: BTreeMap<String, u64> = BTreeMap::new();
         let mut looked = 0;
         // The page that lay over all pictures so far.
@@ -166,18 +192,30 @@ impl<G: Game> Host<G> {
         self.replay(tape, &mut |host: &mut Self, moment: Moment| {
             let number = length - moment.left;
             let sample = number.is_multiple_of(every as usize) || moment.left == 0 || number == 1;
-            if let Some(world) = host.session.world()
-                && (sample || who.is_none_or(|one| !world.contains(one)))
-            {
-                who = player(world);
-                if let Some(who) = who {
-                    *names.entry(world.label(who)).or_default() += every;
+            // Nobody plays behind the camera that has the last quarter beside three players.
+            let mut views = host.session.world().map_or_else(|| vec![0], rig::views);
+            let count = views.len();
+            views.retain(|who| *who != rig::NOBODY);
+            if let Some(world) = host.session.world() {
+                // Whoever leaves takes along what was known of their view.
+                sights.retain(|view, _| views.contains(view));
+                for view in &views {
+                    let sight = sights.entry(*view).or_default();
+                    if sample || sight.who.is_none_or(|one| !world.contains(one)) {
+                        sight.who = player_of(world, *view);
+                        // Before anybody else came, the first one had the whole picture, and `player` finds them by name.
+                        if *view == views[0] {
+                            sight.who = sight.who.or_else(|| player_of(world, 0));
+                            let name = sight.who.map(|who| world.label(who));
+                            name.into_iter().for_each(|name| *names.entry(name).or_default() += every);
+                        }
+                    }
+                    if let Some(who) = sight.who {
+                        sight.eyes.treads(world, who, moment.tick);
+                    }
                 }
             }
-            events.tick(host, moment, who);
-            if let (Some(world), Some(who)) = (host.session.world(), who) {
-                eyes.treads(world, who, moment.tick);
-            }
+            events.tick(host, moment, sights.get(&views[0]).and_then(|sight| sight.who));
             art.cut(&host.session.cuts);
             if !sample {
                 return Ok(true);
@@ -188,56 +226,91 @@ impl<G: Game> Host<G> {
             }
             events.stiff_ones(host, flaws);
             // Grain is new in each tick, and says nothing about whether something moves.
-            let shot = Shot { grain: false, ..Shot::first(host.size) };
-            let mut picture = host.compose(&shot)?;
+            let shot = Shot { grain: false, ..Shot::new(host.size) };
+            let parts: Vec<(Who, Area)> = views.iter().copied().zip(areas(host.size, count)).collect();
+            let is_divided = count > 1;
+            let alone = |view: Who| if is_divided { usize::from(view) } else { 0 };
+            // Added to what is told of a view, if there are several.
+            let of = |view: Who| if is_divided { format!(" of player {view}") } else { String::new() };
+            let mut whole = None;
+            for (view, area) in &parts {
+                // Each view as its player would see it alone. The stage is set for it then.
+                let own = Shot { size: area.size, player: Some(alone(*view)), ..shot.clone() };
+                let mut picture = host.compose(&own)?;
+                let sight = sights.entry(*view).or_default();
+                let is_first = *view == parts[0].0;
+                let [left, top] = area.corner.map(|side| side as f32);
+                if let Some(world) = host.session.world() {
+                    if let Some(eye) = &picture.eye {
+                        let stage = &host.composer.stage;
+                        let (mut seen, _) = crate::inspect::look(stage, eye, area.size);
+                        for one in &mut seen {
+                            one.rect = [0, 1, 2, 3].map(|i| one.rect[i] + [left, top][i % 2]);
+                        }
+                        art.look(world, &stage.items, &seen, sight.who, moment.tick);
+                        let solids = Solids::of(stage);
+                        #[cfg(not(feature = "packaged"))]
+                        if only.is_none() && is_first {
+                            advice.scene(host, &picture, &solids, &seen, flaws);
+                        }
+                        sight.eyes.stands((stage, &solids), world, (*view, eye, &of(*view)), moment.tick, every, flaws);
+                        if let Some(who) = sight.who {
+                            let falls = sight.eyes.falls(world, stage, who, moment.tick, every, flaws);
+                            let sees = eye::sees(world, stage, &seen, *view, who).filter(|_| !falls);
+                            sight.eyes.look(moment.tick, every, &world.label(who), sees, flaws);
+                        }
+                        sight.grounds.look(host, &solids, (eye, area.size), &seen, sight.who, flaws);
+                    }
+                    let all = host.composer.library.art();
+                    if let Some(shot) = picture.plane(host.session.live(), &all).filter(|_| picture.eye.is_none()) {
+                        facts.flat = true;
+                        let mut seen = agentengine_sprite::inspect(&shot);
+                        seen.iter_mut().for_each(|one| one.rect.position += Vec2::new(left, top));
+                        art.look_flat(world, &seen, sight.who, moment.tick);
+                        if let Some(who) = sight.who {
+                            let sees = eye::sees_flat(world, &seen, who);
+                            sight.eyes.look(moment.tick, every, &world.label(who), sees, flaws);
+                        }
+                    }
+                }
+                if is_divided {
+                    // What a file lacks is told once, to whichever view needs it first.
+                    tell_faults(std::mem::take(&mut picture.faults), moment.tick, flaws);
+                } else {
+                    whole = Some(picture);
+                }
+            }
+            let mut picture = match whole {
+                Some(picture) => picture,
+                None => host.compose(&shot)?,
+            };
             tell_faults(std::mem::take(&mut picture.faults), moment.tick, flaws);
             let written = host.written(&picture)?;
             let menu = host.menu.canvas.commands.len();
-            if let Some(world) = host.session.world() {
-                if let Some(eye) = &picture.eye {
-                    let stage = &host.composer.stage;
-                    let (seen, _) = crate::inspect::look(stage, eye, shot.size);
-                    art.look(world, &stage.items, &seen, who, moment.tick);
-                    let solids = Solids::of(stage);
-                    #[cfg(not(feature = "packaged"))]
-                    if only.is_none() {
-                        advice.scene(host, &picture, &solids, &seen, flaws);
-                    }
-                    eyes.stands((stage, &solids), world, eye, moment.tick, every, flaws);
-                    if let Some(who) = who {
-                        let falls = eyes.falls(world, stage, who, moment.tick, every, flaws);
-                        let sees = eye::sees(world, stage, &seen, who).filter(|_| !falls);
-                        eyes.look(moment.tick, every, &world.label(who), sees, flaws);
-                    }
-                    grounds.look(host, &solids, eye, &seen, who, flaws);
-                }
-                let all = host.composer.library.art();
-                if let Some(shot) = picture.plane(host.session.live(), &all).filter(|_| picture.eye.is_none()) {
-                    facts.flat = true;
-                    let seen = agentengine_sprite::inspect(&shot);
-                    art.look_flat(world, &seen, who, moment.tick);
-                    if let Some(who) = who {
-                        let sees = eye::sees_flat(world, &seen, who);
-                        eyes.look(moment.tick, every, &world.label(who), sees, flaws);
-                    }
-                }
-            }
-            if picture.eye.is_none() && picture.look.is_none() {
+            let has_scene = !picture.is_flat();
+            if !has_scene && !is_divided && picture.look.is_none() {
                 facts.flat = true;
                 art.look_at_canvas(&picture, picture.own.saturating_sub(if menu == 0 { 0 } else { menu + 4 }));
             }
-            let has_scene = picture.eye.is_some();
             let pixels = host.develop(picture)?;
-            light.look(&pixels, moment.tick, has_scene, menu > 0, flaws);
+            for (view, area) in &parts {
+                let light = &mut sights.entry(*view).or_default().light;
+                light.look(&cells(&pixels, *area), moment.tick, has_scene, &of(*view), flaws);
+            }
+            still.look(cells(&pixels, Area { corner: [0; 2], size: shot.size }), moment.tick, menu > 0, flaws);
             host.judge_texts(&mut texts, &shot, &pixels, &written, sources, false, flaws)?;
             host.judge_page(&mut texts, &written, sources, false, flaws)?;
+            // What needs more pictures is asked of the first view, which begins in the corner of the whole one.
+            let (first, area) = parts[0];
+            let first = Shot { size: area.size, player: Some(alone(first)), ..shot };
             #[cfg(not(feature = "packaged"))]
             if has_scene && only.is_none() {
-                advice.lamps(host, flaws);
+                advice.lamps(host, first.size, flaws);
             }
             // At the start, in the middle and near the end.
             if has_scene && [2, 4 + looked / 2].contains(&looked) || has_scene && moment.left < every as usize {
-                grounds.flickers(host, &shot, flaws)?;
+                let sight = sights.entry(parts[0].0).or_default();
+                sight.grounds.flickers(host, &first, flaws)?;
             }
             Ok(true)
         })?;

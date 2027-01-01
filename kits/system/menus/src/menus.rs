@@ -7,6 +7,7 @@ use agentengine_game::fonts;
 use agentengine_game::math::real;
 use agentengine_game::prelude::*;
 use agentengine_game::ui::{Align, Icon, Justify, Length, Tone};
+use agentengine_game::world::Without;
 
 /// All texts and levels, and how it looks.
 pub static TABLE: Tuning<Table> =
@@ -299,9 +300,9 @@ pub struct Menus {
     pub loading: String,
     /// The first moments of a level, until it is saved for the first time.
     pub fresh: bool,
-    /// How the camera behind the title stood, if it is one that stands still.
-    pub eye: Option<Transform>,
-    pub eye2: Option<Transform2>,
+    /// How the cameras behind the title stood, those that stand still.
+    pub eyes: Vec<(Entity, Transform)>,
+    pub eyes2: Vec<(Entity, Transform2)>,
     pub turns: bool,
 
     /// In place of what `assets/menus.toml` has, for a game that makes its levels itself.
@@ -339,8 +340,8 @@ impl Default for Menus {
             transition: Transition { close: 0.35, hold: 0.1, open: 0.45, ..Transition::default() },
             loading: String::new(),
             fresh: false,
-            eye: None,
-            eye2: None,
+            eyes: Vec::new(),
+            eyes2: Vec::new(),
             turns: false,
             levels: Vec::new(),
             title: String::new(),
@@ -585,7 +586,9 @@ impl Menus {
         self.open(Page::Game);
         self.below.clear();
         (self.played, self.outcome, self.ends, self.asks) = (0., None, None, None);
-        (self.fresh, self.turns, self.eye, self.eye2) = (true, false, None, None);
+        (self.fresh, self.turns) = (true, false);
+        self.eyes.clear();
+        self.eyes2.clear();
         self.began = self.saves.played;
         self.saves.level = self.level().map_or_else(|| scene.to_owned(), |level| level.name.clone());
     }
@@ -845,27 +848,31 @@ impl Menus {
             });
         }
         let (yaw, up) = (real::sin(self.time * 0.16), real::sin(self.time * 0.11 + 1.));
-        // One that stands still looks around a little, from side to side.
-        let still = world.first::<Camera>().map(|(entity, _)| entity).filter(|entity| !world.has::<Rig>(*entity));
-        if let Some(place) = still.and_then(|entity| world.get_mut::<Transform>(entity)) {
-            let base = *self.eye.get_or_insert(*place);
+        // One that stands still looks around a little, from side to side. In a split screen each player has one.
+        let first = world.first::<Camera>().map(|(entity, _)| entity);
+        world.each::<(&Camera, &mut Transform, Without<Rig>)>(|entity, (camera, place, ())| {
+            if camera.player == 0 && Some(entity) != first {
+                return;
+            }
+            let base = stood(&mut self.eyes, entity, *place);
             let pivot = base.position + base.forward() * 9.;
             let round = Transform::default().turned(Vec3::UP, (yaw * f64::from(turn)) as f32).rotation;
             place.position = pivot + round * (base.position - pivot) + Vec3::UP * (up * 0.12);
             place.rotation = round * base.rotation;
+        });
+        // Whoever wants none of it can let it follow somebody who runs on behind the title.
+        if turn == 0. {
+            return;
         }
-        let flat = world.first::<Camera2>().map(|(entity, camera)| (entity, camera.height));
-        if let Some((entity, height)) = flat
-            && let Some(place) = world.get_mut::<Transform2>(entity)
-        {
-            let base = *self.eye2.get_or_insert(*place);
-            // Whoever wants none of it can let it follow somebody who runs on behind the title.
-            if turn == 0. {
+        let way = Vec2::from_angle(0.) * yaw + Vec2::from_angle(std::f64::consts::FRAC_PI_2) * (up * 0.4);
+        let first = world.first::<Camera2>().map(|(entity, _)| entity);
+        world.each::<(&Camera2, &mut Transform2)>(|entity, (camera, place)| {
+            if camera.player == 0 && Some(entity) != first {
                 return;
             }
-            let way = Vec2::from_angle(0.) * yaw + Vec2::from_angle(std::f64::consts::FRAC_PI_2) * (up * 0.4);
-            place.position = base.position + way * (f64::from(height) * 0.012 * f64::from(turn));
-        }
+            let base = stood(&mut self.eyes2, entity, *place);
+            place.position = base.position + way * (f64::from(camera.height) * 0.012 * f64::from(turn));
+        });
     }
 
     /// The numbers of a result are heard while they run.
@@ -1841,4 +1848,13 @@ fn stars_row(ui: &mut Ui, stars: u32, side: f32, ground: Color, ink: Color) {
             star(canvas, center, side * 0.4, color, 0.);
         }
     });
+}
+
+/// How this camera stood before it began to move.
+fn stood<T: Copy>(eyes: &mut Vec<(Entity, T)>, camera: Entity, now: T) -> T {
+    let known = eyes.iter().find(|(entity, _)| *entity == camera).map(|(_, base)| *base);
+    known.unwrap_or_else(|| {
+        eyes.push((camera, now));
+        now
+    })
 }

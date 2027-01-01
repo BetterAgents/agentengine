@@ -254,6 +254,31 @@ mod tests {
         play.check()
     }
 
+    /// Behind the title each view of a split screen moves, and a camera that shows something else stays.
+    #[test]
+    fn the_cameras_of_all_players_look_around_behind_the_title() -> Result<()> {
+        let mut play = Play::<Demo>::new(1)?;
+        let world = &mut play.game_mut().world;
+        let first = world.first::<Camera>().expect("a camera").0;
+        world.remove::<Rig>(first);
+        world.get_mut::<Camera>(first).expect("a camera").player = 1;
+        for (name, player) in [("second", 2), ("screen", 0)] {
+            let eye = world.spawn(name);
+            world.with(eye, Camera::default().player(player)).with(eye, Transform::at(Vec3::new(3., 2., 3.)));
+        }
+        let second = world.find("second").expect("it was just made");
+        let screen = world.find("screen").expect("it was just made");
+        let all = [first, second, screen];
+        let at = |play: &Play<Demo>| all.map(|eye| play.game().world.global(eye).origin);
+        let before = at(&play);
+        let after = at(play.step(240));
+        assert_eq!(page(&play), Page::Title);
+        let far = [0, 1, 2].map(|i| after[i].distance_to(before[i]));
+        assert!(far[0] > 0.05 && far[1] > 0.05 && far[2] == 0., "{far:?}");
+        assert!(far[..2].iter().all(|far| *far < 2.), "{far:?}");
+        play.check()
+    }
+
     /// A time trial or a game for two, beside the levels.
     /// One press is enough for whoever has waited until all lines and stars stand there.
     #[test]

@@ -124,14 +124,13 @@ impl Advice {
     }
 
     /// One small lighting pass for all eligible lamps. No extra draw for a game without them.
-    pub(super) fn lamps(&mut self, host: &mut Host<dyn AnyGame>, flaws: &mut Flaws) {
+    /// `whole` is the size of the picture that [`Self::scene`] was asked about.
+    pub(super) fn lamps(&mut self, host: &mut Host<dyn AnyGame>, whole: [u32; 2], flaws: &mut Flaws) {
         if !self.try_lamps {
             return;
         }
         self.lamps = true;
-        let size = host
-            .size
-            .map(|side| ((side as f64 * 320. / f64::from(host.size[0].max(host.size[1]).max(320))) as u32).max(1));
+        let size = whole.map(|side| ((side as f64 * 320. / f64::from(whole[0].max(whole[1]).max(320))) as u32).max(1));
         let shot = Shot { bare: true, grain: false, ..Shot::first(size) };
         let Ok(measured) = host.lit(&shot) else { return };
         let Some(world) = host.session.world() else { return };
@@ -184,8 +183,8 @@ impl Advice {
             }
             // Mark the brightest receiver in the full-size view.
             let [w, h] = values.size.map(|n| n.max(1) as usize);
-            let x = (pixel % w) * host.size[0] as usize / w;
-            let y = (pixel / w) * host.size[1] as usize / h;
+            let x = (pixel % w) * whole[0] as usize / w;
+            let y = (pixel / w) * whole[1] as usize / h;
             let percent = (peak * 10_000.).floor() / 100.;
             let part = if percent == 0. { "<0.01%".into() } else { format!("{percent:.2}%") };
             flaws.add(

@@ -5,6 +5,8 @@ use crate::picture::Pixels;
 use crate::prelude::*;
 use crate::session::Session;
 
+mod maps;
+
 const SIZE: [u32; 2] = [480, 270];
 
 /// Two heroes in a yard, each with a camera behind them, or above them in a flat world.
@@ -286,7 +288,7 @@ fn players_come_and_go_and_a_scene_for_all_takes_the_whole_window() -> Result<()
 }
 
 /// What the window shows after some pictures in a row, each of which was presented.
-fn shown(host: &mut Host<Yard>, shot: &Shot, pictures: usize) -> Result<Vec<u8>> {
+fn shown<G: Game>(host: &mut Host<G>, shot: &Shot, pictures: usize) -> Result<Vec<u8>> {
     // No time passes between two pictures, however busy this computer is: after a pause a view begins anew.
     let later = std::time::Instant::now() + std::time::Duration::from_secs(3600);
     let mut last = Vec::new();

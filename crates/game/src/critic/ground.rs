@@ -121,7 +121,8 @@ impl Grounds {
         &mut self,
         host: &Host<dyn AnyGame>,
         solids: &Solids,
-        eye: &Eye,
+        // An eye and the size of its picture.
+        view: (&Eye, [u32; 2]),
         seen: &[Seen],
         player: Option<Entity>,
         flaws: &mut Flaws,
@@ -211,7 +212,7 @@ impl Grounds {
             });
             if gaps.is_empty() || gaps.len() < feet.len() || !GAP.contains(&least) || touches {
                 self.looks.insert(thing.root, LOOKS);
-            } else if feet.iter().any(|foot| shows_gap(host, eye, thing.root, *foot, least)) {
+            } else if feet.iter().any(|foot| shows_gap(host, view, thing.root, *foot, least)) {
                 self.looks.insert(thing.root, LOOKS);
                 let label = world.label(thing.root);
                 flaws.add(
@@ -468,9 +469,9 @@ impl<G: Game> Host<G> {
 }
 
 /// Whether somebody can see the air between the lowest point of a thing and the ground.
-fn shows_gap(host: &Host<dyn AnyGame>, eye: &Eye, thing: Entity, foot: Vec3, gap: f64) -> bool {
+fn shows_gap(host: &Host<dyn AnyGame>, (eye, view): (&Eye, [u32; 2]), thing: Entity, foot: Vec3, gap: f64) -> bool {
     let Some(world) = host.session.world() else { return false };
-    let size = Vec2::new(host.size[0] as f32, host.size[1] as f32);
+    let size = Vec2::new(view[0] as f32, view[1] as f32);
     let place = |down: f64| eye.project(foot - Vec3::UP * down, size);
     let (Some(edge), Some(below)) = (place(0.), place(gap)) else { return false };
     let inside = |at: Vec2| at.x >= 0. && at.y >= 0. && at.x < size.x && at.y < size.y;
@@ -478,7 +479,7 @@ fn shows_gap(host: &Host<dyn AnyGame>, eye: &Eye, thing: Entity, foot: Vec3, gap
         return false;
     }
     // Nothing in front of it.
-    let hits = crate::inspect::pick(&host.composer.stage, world, eye, host.size, edge + Vec2::new(0., -1.5));
+    let hits = crate::inspect::pick(&host.composer.stage, world, eye, view, edge + Vec2::new(0., -1.5));
     let own = |hit: &agentengine_reflect::Value| {
         let name = hit["entity"].as_str().unwrap_or_default();
         world.find(name).is_some_and(|one| belongs(world, one, thing))

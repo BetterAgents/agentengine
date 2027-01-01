@@ -1493,9 +1493,16 @@ impl Stage {
 
     /// Everything in the scene but large grounds, which would make the rest small.
     pub fn bounds(&self) -> Option<Aabb> {
+        self.bounds_of(|_| true)
+    }
+    /// The same for those things whose box counts.
+    pub fn bounds_of(&self, counts: impl Fn(&Aabb) -> bool) -> Option<Aabb> {
         let join = |all: Option<Aabb>, one: Aabb| Some(all.map_or(one, |all| all.merge(one)));
-        let things = self.items.iter().filter(|item| !item.flat).map(Item::around).fold(None, join);
-        let grounds = self.items.iter().filter(|item| item.flat).map(Item::around);
+        let boxes = |flat| {
+            let items = self.items.iter().filter(move |item| item.flat == flat);
+            items.map(Item::around).filter(|one| counts(one))
+        };
+        let (things, grounds) = (boxes(false).fold(None, join), boxes(true));
         match things {
             None => grounds.fold(None, join),
             Some(things) => {

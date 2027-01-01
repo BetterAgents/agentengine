@@ -64,7 +64,7 @@ pub struct Bed {
     pub edge: f32,
     #[reflect(min = 0, max = 8)]
     pub volume: f32,
-    /// Who hears. Without it the `ear` of `hearing`, or the camera.
+    /// Who hears. Without it the `ear` of `hearing`, or the camera. In a split screen whoever hears most of it.
     pub ear: Option<Entity>,
     /// Seconds in which it comes and goes when somebody is suddenly in another place.
     #[reflect(min = 0)]
@@ -150,14 +150,30 @@ fn singles<C>(world: &mut World, step: &mut Step<C>) {
     }
 }
 
+/// Where those are who see the scene: one, or each player of a split screen.
+fn eyes(world: &World) -> Vec<Vec3> {
+    let eyes: Vec<Vec3> = (1..=8).filter_map(|who| Eye::of_player(world, who)).map(|eye| eye.place.origin).collect();
+    if !eyes.is_empty() {
+        return eyes;
+    }
+    let mut flat: Vec<Entity> = (1..=8).filter_map(|who| agentengine_game::sprite::seen(world, who)).collect();
+    if flat.is_empty() {
+        // One that shows nothing just now still is somewhere.
+        let camera = world.first::<Camera>().map(|(camera, _)| camera);
+        flat.extend(camera.or_else(|| world.first::<Camera2>().map(|(camera, _)| camera)));
+    }
+    flat.into_iter().map(|camera| place(world, camera).origin).collect()
+}
+
 fn beds(world: &mut World, seconds: f32) {
     let usual = world.first::<Hearing>().and_then(|(_, hearing)| hearing.ear);
-    let camera = world.first::<Camera>().map(|(camera, _)| camera);
-    let camera = camera.or_else(|| world.first::<Camera2>().map(|(camera, _)| camera));
+    let eyes = eyes(world);
     for entity in world.having::<&Bed>() {
         let Some(bed) = world.get::<Bed>(entity) else { continue };
-        let ear = [bed.ear, usual, camera].into_iter().flatten().find(|&ear| world.contains(ear));
-        let wanted = ear.map_or(1., |ear| bed.at(place(world, entity), place(world, ear).origin));
+        let ear = [bed.ear, usual].into_iter().flatten().find(|&ear| world.contains(ear));
+        let ears = ear.map_or_else(|| eyes.clone(), |ear| vec![place(world, ear).origin]);
+        let own = place(world, entity);
+        let wanted = ears.into_iter().map(|ear| bed.at(own, ear)).reduce(f32::max).unwrap_or(1.);
         let Some(bed) = world.get_mut::<Bed>(entity) else { continue };
         let much = seconds / bed.fade.max(1e-3);
         let heard = bed.heard.map_or(wanted, |heard| heard + (wanted - heard).clamp(-much, much));

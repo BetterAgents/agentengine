@@ -205,6 +205,15 @@ impl Game for Court {
         }
         let (size, white) = (frame.size, Color::WHITE);
         let at = Vec2::new(24., size.y - 60.);
+        if frame.player == 2 {
+            match self.how.as_str() {
+                "second inside" => frame.look(Vec3::new(4., 0.9, -2.), Vec3::new(-6., 1., 0.), 60.),
+                "second hidden" => frame.look(Vec3::new(-6., 1.6, 13.), Vec3::new(-6., 1., 0.), 40.),
+                "second lost" => frame.look(Vec3::new(0., 2., -4.), Vec3::new(0., 1., -12.), 50.),
+                "second dark" => frame.rect(Rect2 { position: Vec2::ZERO, size }, Color::BLACK),
+                _ => {}
+            }
+        }
         match self.how.as_str() {
             "camera inside" => frame.look(Vec3::new(4., 0.9, -2.), Vec3::new(0., 1., 0.), 60.),
             "hidden" => frame.look(Vec3::new(0., 1.6, 13.), Vec3::new(0., 1., 0.), 40.),
@@ -383,6 +392,21 @@ material = { color = "#ffcc33", emission = "#ffaa00", energy = 1.2 }
 
 /// The scene with something wrong in it, or else the fault is in the code above.
 fn scene(how: &str) -> String {
+    if let Some(wrong) = how.strip_prefix("second ") {
+        // Somebody else plays too, far enough away to be in no other view.
+        let friend = SCENE.split_once("[entities.guard]").unwrap().1.split_once("[entities.block]").unwrap().0;
+        let friend = friend.replacen("at = [1.6, 0, 0]", "at = [-6, 0, 4]", 1);
+        let eyes = "rig = { kind = \"behind\", target = \"friend\", distance = 5 }";
+        let scene = match wrong {
+            "inside" => scene("camera inside"),
+            "hidden" => scene("hidden").replacen("at = [0, 1.5, 11]", "at = [-6, 1.5, 11]", 1),
+            _ => SCENE.to_owned(),
+        };
+        return scene.replacen("camera = { fov = 60 }", "camera = { fov = 60, player = 1 }", 1)
+            + &format!(
+                "\n[entities.friend]{friend}\n[entities.second]\ncamera = {{ fov = 60, player = 2 }}\n{eyes}\n"
+            );
+    }
     let person = "animator = { model = \"mannequin\", graph = \"person\" }\nmaterial.color = \"#39506b\"\n";
     let hat = SCENE.lines().find(|line| line.starts_with("parts.hat")).unwrap();
     let with = |from: &str, to: &str| {
@@ -731,6 +755,18 @@ fn cameras_and_pictures_are_judged() {
         ("still", Topic::Picture, "still", ""),
         ("still film", Topic::Picture, "still", ""),
         ("slow ticks", Topic::Speed, "slow ticks", ""),
+    ]);
+}
+
+#[test]
+fn each_view_of_a_split_screen_is_judged() {
+    agentengine_testkit::at_night!();
+    leaves_alone("second good", Part::Look, &["hidden player", "lost player", "flickers"]);
+    finds(&[
+        ("second inside", Topic::Camera, "camera inside", "wrong"),
+        ("second hidden", Topic::Camera, "hidden player", "friend"),
+        ("second lost", Topic::Camera, "lost player", "friend"),
+        ("second dark", Topic::Picture, "too dark", ""),
     ]);
 }
 
