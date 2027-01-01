@@ -27,7 +27,7 @@ pub const NUMBERS: usize = 4;
 pub const SCREEN_NUMBERS: usize = 16;
 
 /// The fields of `Look` that `Point` does not have.
-const LOOK: &str = "cut";
+const LOOK: &str = "cut, alpha, bend";
 const NOISE: &str = "include/noise.wgsl";
 /// No such folder: from there comes the text of the engine alone. The renderer has that of the project.
 const NOWHERE: &str = "/agentengine";
@@ -94,11 +94,15 @@ impl Role {
     }
     fn shell(self, folder: &Path, uses: Uses) -> PathBuf {
         folder.join(match self {
-            Self::Surface => match (uses.moves, uses.cut) {
-                (false, false) => "include/function.wgsl",
-                (false, true) => "include/function_cut.wgsl",
-                (true, false) => "include/function_move.wgsl",
-                (true, true) => "include/function_move_cut.wgsl",
+            Self::Surface => match (uses.bends, uses.clear, uses.cut, uses.moves) {
+                (true, _, _, false) => "include/function_bend.wgsl",
+                (true, _, _, true) => "include/function_bend_move.wgsl",
+                (_, true, _, false) => "include/function_clear.wgsl",
+                (_, true, _, true) => "include/function_clear_move.wgsl",
+                (_, _, true, false) => "include/function_cut.wgsl",
+                (_, _, true, true) => "include/function_move_cut.wgsl",
+                (_, _, false, true) => "include/function_move.wgsl",
+                (_, _, false, false) => "include/function.wgsl",
             },
             Self::Screen => "include/screen.wgsl",
         })
@@ -137,20 +141,42 @@ impl std::fmt::Display for Role {
 struct Uses {
     /// It sets `look.cut`.
     cut: bool,
+    /// It sets `look.alpha`.
+    clear: bool,
+    /// It sets `look.bend`.
+    bends: bool,
     /// It has a `fn vertex`.
     moves: bool,
 }
 impl Uses {
-    const NONE: Self = Self { cut: false, moves: false };
+    const NONE: Self = Self { cut: false, clear: false, bends: false, moves: false };
     /// What its words allow. A number or a field of its own can have the same name.
     fn hinted(words: &[Word], role: Role) -> Self {
         let named = |name: &str| words.windows(2).any(|pair| pair[0].text == "." && pair[1].text == name);
         let is_surface = role == Role::Surface;
-        Self { cut: is_surface && named("cut"), moves: is_surface && moves(words) }
+        let named = |name: &str| is_surface && named(name);
+        Self { cut: named("cut"), clear: named("alpha"), bends: named("bend"), moves: is_surface && moves(words) }
     }
     /// What it does with its `Look`.
     fn found(self, module: &naga::Module, info: &naga::valid::ModuleInfo) -> Self {
-        Self { cut: self.cut && touches(module, info, "cut"), ..self }
+        let sets = |is_there: bool, field: &str| is_there && touches(module, info, field);
+        Self { cut: sets(self.cut, "cut"), clear: sets(self.clear, "alpha"), bends: sets(self.bends, "bend"), ..self }
+    }
+    /// The same with fewer fields in its `Look`, those with the most of them first.
+    fn fewer(self) -> impl Iterator<Item = Self> {
+        let few = |bits: u32| Self {
+            cut: self.cut && bits & 1 > 0,
+            clear: self.clear && bits & 2 > 0,
+            bends: self.bends && bits & 4 > 0,
+            ..self
+        };
+        let mut all: Vec<_> = [3, 5, 6, 1, 2, 4, 0].map(few).into_iter().filter(|one| *one != self).collect();
+        all.dedup();
+        all.into_iter()
+    }
+    /// As a number, for a table of all.
+    fn index(self) -> usize {
+        [self.cut, self.clear, self.bends, self.moves].iter().fold(0, |all, is| 2 * all + usize::from(*is))
     }
 }
 /// Whether there is a `fn vertex` that takes the `Vertex` of the engine. Any other is a helper.
@@ -254,13 +280,24 @@ impl Function {
             return Err(Fault::new(cause).at(file, 1).fix(fix));
         }
         let checked = |uses| understood(file, text, &words, &numbers, role, uses);
-        let (module, info, uses) = match checked(hinted) {
-            Ok((module, info)) if hinted.found(&module, &info) == hinted => (module, info, hinted),
-            first => match checked(Uses { cut: false, ..hinted }) {
-                Ok((module, info)) => (module, info, Uses { cut: false, ..hinted }),
-                Err(_) => first.map(|(module, info)| (module, info, hinted))?,
-            },
+        let whole =
+            |uses: Uses| checked(uses).map(|(module, info)| (uses.found(&module, &info) == uses, (module, info, uses)));
+        let (module, info, uses) = match whole(hinted) {
+            Ok((true, all)) => all,
+            first => {
+                let mut all: Vec<_> = hinted.fewer().filter_map(|uses| whole(uses).ok()).collect();
+                // One that writes its `Look` out names no field of it. Then it is the first that it can be.
+                let best = all.iter().position(|(is_it, _)| *is_it).or((!all.is_empty()).then_some(0));
+                best.map_or_else(|| first, |best| Ok(all.swap_remove(best)))?.1
+            }
         };
+        if uses.bends && !uses.clear {
+            let at =
+                words.windows(2).find(|pair| pair[0].text == "." && pair[1].text == "bend").map(|pair| pair[1].line);
+            return Err(Fault::new("`look.bend` bends what is behind a surface that hides it")
+                .at(file, at.unwrap_or(1))
+                .fix("set `look.alpha` too, which is 1 where nothing is seen through it and 0 where nothing of it is left"));
+        }
         let entry = signature(&module, &words, role).map_err(here)?;
         // One that moves is asked three more times in a pixel, for how that turns the surface.
         let counted = module.functions.iter().find(|(_, f)| f.name.as_deref() == Some("ae_counted"));
@@ -291,7 +328,7 @@ impl Function {
         let surface = declared(&scan::words(&self.text)?).iter().any(|(_, name)| name.text == "surface");
         let more = match self.uses {
             Uses::NONE => String::new(),
-            uses => look(uses) + asked_time(time) + if surface { "" } else { SURFACE },
+            uses => look(uses) + &told(uses) + asked_time(time) + if surface { "" } else { SURFACE },
         };
         let text = format!("{}\n{}{more}", self.text, made(&self.numbers, self.role));
         agentengine_gpu::reflect_with(self.role.shell(folder, self.uses), &self.file, &text)
@@ -343,6 +380,11 @@ impl Function {
     /// Whether it makes holes, with `look.cut`. Then it is drawn from both sides and has a shadow of its own.
     pub fn cuts(&self) -> bool {
         self.uses.cut
+    }
+    /// Whether one can see through it, by `look.alpha`. Then it is drawn like glass: after all that is solid, from far to
+    /// near, without a shadow.
+    pub fn clear(&self) -> bool {
+        self.uses.clear
     }
     /// Whether it moves the points of a mesh, with `fn vertex`, and which of its numbers is the most metres that one goes.
     /// Give that to [`Material::reach`](crate::Material::reach).
@@ -481,11 +523,26 @@ fn made(numbers: &[(String, f32)], role: Role) -> String {
 /// `Look` and `plain()`, with the fields that not everyone has.
 fn look(uses: Uses) -> String {
     let mut text = engine("include/look.wgsl").to_owned();
-    if uses.cut {
-        text = text.replacen("normal: vec3f,", "normal: vec3f, cut: f32,", 1);
-        text = text.replacen("at.normal)", "at.normal, 0.0)", 1);
+    for (is_there, name, usual) in [(uses.cut, "cut", "0.0"), (uses.clear, "alpha", "1.0"), (uses.bends, "bend", "0.0")]
+    {
+        if is_there {
+            text = text.replacen("\n}", &format!("\n    {name}: f32,\n}}"), 1);
+            text = text.replacen(");", &format!(", {usual});"), 1);
+        }
     }
     text
+}
+/// What stands in the fields of a `Look`, for a shell that is the same with and without some of them.
+fn told(uses: Uses) -> String {
+    if !uses.clear {
+        return String::new();
+    }
+    let all = [(uses.cut, "cut"), (uses.clear, "alpha"), (uses.bends, "bend")];
+    let one = |(is_there, name): (bool, &str)| {
+        let value = if is_there { format!("look.{name}") } else { "0.0".into() };
+        format!("fn ae_{name}(look: Look) -> f32 {{ return {value}; }}\n")
+    };
+    all.map(one).concat()
 }
 /// The seconds for a shell that also draws the maps of lamps. Those of a function that never asks can stay.
 fn asked_time(asked: bool) -> &'static str {
@@ -498,10 +555,10 @@ fn engine(file: &str) -> &'static str {
 
 /// All names that the text around a function declares.
 fn around(role: Role, uses: Uses) -> &'static BTreeSet<String> {
-    static AROUND: [OnceLock<BTreeSet<String>>; 5] = [const { OnceLock::new() }; 5];
+    static AROUND: [OnceLock<BTreeSet<String>>; 17] = [const { OnceLock::new() }; 17];
     let place = match role {
-        Role::Screen => 4,
-        Role::Surface => usize::from(uses.cut) + 2 * usize::from(uses.moves),
+        Role::Screen => 16,
+        Role::Surface => uses.index(),
     };
     AROUND[place].get_or_init(|| {
         let mut text = agentengine_gpu::unchecked(role.shell(Path::new(NOWHERE), uses)).unwrap_or_default();

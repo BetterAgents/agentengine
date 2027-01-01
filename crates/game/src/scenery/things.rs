@@ -283,7 +283,7 @@ impl Wood {
         let source = crate::ground::scatter_material(now.world, entity, scatter);
         let wind = source.and_then(|_| now.world.get::<Sway>(entity));
         let whole = source.map(|own| library.materials().whole(own));
-        let opaque = whole.as_deref().filter(|m| !m.finish.transparent());
+        let opaque = whole.as_deref().filter(|m| !crate::functions::is_clear(m, library));
         let paint = opaque.map(|look| {
             let (color, custom) = crate::stage::pigment(look);
             Paint { color, custom, shadow: look.shadow }

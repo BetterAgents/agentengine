@@ -197,8 +197,10 @@ over = { by = "low", color = "#4c5a32", amount = 0.3 }
 ### A function of your own
 
 `material = { shader = "lava", numbers = { heat = 2 } }` calls `fn surface(at: Point) -> Look` in `shaders/lava.wgsl` for
-each pixel of a solid surface. With `look.cut` above 0 there is a hole, as in a thing that burns away. A `fn vertex(at: Vertex) -> vec3f` in the same file moves the points of the mesh, as in a flag. The [recipe](../../docs/recipes/own-surface.md) has one to copy, and tells what cannot go
-together with it. With `like` the numbers join by name, as long as the shader stays the same.
+each pixel of a surface. With `look.cut` above 0 there is a hole, as in a thing that burns away. `look.alpha` shows what
+is behind it, as in a force field, and `look.bend` bends that. A `fn vertex(at: Vertex) -> vec3f` in the same file moves
+the points of the mesh, as in a flag. The [recipe](../../docs/recipes/own-surface.md) has one of each to copy, and tells
+what cannot go together with it. With `like` the numbers join by name, as long as the shader stays the same.
 
 `post_process = { shader = "ink" }` on one entity calls `fn screen(at: Pixel) -> vec3f` for each pixel of the finished
 picture: lines of ink, flat light, dots as in print. See [its recipe](../../docs/recipes/own-screen.md).

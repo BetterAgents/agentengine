@@ -483,6 +483,33 @@ fn only_a_function_that_sets_the_cut_of_its_look_makes_holes() -> Result<()> {
 }
 
 #[test]
+fn a_function_that_sets_its_alpha_is_seen_through() -> Result<()> {
+    let is = |text: &str| read(text).map(|function| (function.clear(), function.cuts()));
+    assert_eq!(is(&body("look.alpha = 0.5;"))?, (true, false));
+    assert_eq!(is(&body("look.alpha = 0.5; look.cut = at.uv.x; look.bend = 0.3;"))?, (true, true));
+    let moves = "//! numbers reach=1\nfn vertex(at: Vertex) -> vec3f { return at.normal; }\n";
+    for lines in ["look.alpha = 0.5;", "look.bend = 0.5; look.alpha = at.uv.x;"] {
+        assert_eq!(is(&format!("{moves}{}", body(lines)))?, (true, false));
+    }
+    // Numbers and fields of the same names, one beside the real thing.
+    let out = "return Look(at.color * at.my.alpha * at.my.bend * at.my.cut, 0.0, 1.0, at.light, at.normal);";
+    assert_eq!(
+        is(&format!("//! numbers alpha=1 bend=1 cut=1\nfn surface(at: Point) -> Look {{ {out} }}"))?,
+        (false, false)
+    );
+    let out = "return Look(at.color * at.my.cut, 0.0, 1.0, at.light, at.normal, at.my.alpha); }
+fn unused(look: Look) -> f32 { return look.alpha;";
+    assert_eq!(is(&format!("//! numbers alpha=1 cut=1\nfn surface(at: Point) -> Look {{ {out} }}"))?, (true, false));
+    // Written out, and no field is named.
+    let out = "return Look(at.color * at.my.alpha, 0.0, 1.0, at.light, at.normal, at.my.cut);";
+    assert_eq!(is(&format!("//! numbers alpha=1 cut=1\nfn surface(at: Point) -> Look {{ {out} }}"))?, (false, true));
+    refused(&body("look.bend = 0.5;"), 4, "`look.bend` bends what is behind", "set `look.alpha` too");
+    refused(&body("look.alhpa = 0.5;"), 4, "alhpa", "did you mean `alpha`?");
+    refused(&body("look.color *= at.alpha;"), 4, "alpha", "such as `look.alpha`");
+    Ok(())
+}
+
+#[test]
 fn a_function_that_moves_points_says_how_far() -> Result<()> {
     const FIX: &str = "`fn vertex(at: Vertex) -> vec3f`";
     let wave = "fn vertex(at: Vertex) -> vec3f { return vec3f(0.0, sin(at.place.x + at.time) * at.my.reach, 0.0); }";

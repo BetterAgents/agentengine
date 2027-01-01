@@ -240,7 +240,10 @@ fn surface(at: Point) -> Look {
 fn every_function_is_ready_and_a_number_compiles_nothing() -> Result<()> {
     for samples in [1, 4] {
         // Nothing wears one of them while the view loads.
-        let mut stage = Stage::new(samples, &[("plain", PLAIN), ("green", GREEN), ("half", HALF), ("lift", LIFT)])?;
+        let mut stage = Stage::new(
+            samples,
+            &[("plain", PLAIN), ("green", GREEN), ("half", HALF), ("lift", LIFT), ("clear", CLEAR), ("lens", LENS)],
+        )?;
         // The second time each surface says how it moves too.
         stage.view.environment.vectors = (samples == 4).then(Arc::default);
         stage.load()?;
@@ -259,6 +262,10 @@ fn every_function_is_ready_and_a_number_compiles_nothing() -> Result<()> {
         assert!((100..count(&first, green)).contains(&count(&stage.draw()?, green)));
         stage.wear(thing, own("lift", Vec4::ZERO));
         assert!(count(&stage.draw()?, green) > 300);
+        for clear in ["clear", "lens"] {
+            stage.wear(thing, own(clear, Vec4::new(0.9, 0.2, 0., 0.)));
+            assert!(count(&stage.draw()?, green) > 300, "{clear}");
+        }
         assert_eq!(stage.gpu.pipelines_made(), made);
         // A name that nobody has given to the renderer.
         stage.wear(thing, own("gren", Vec4::ZERO));
@@ -599,5 +606,135 @@ fn surface(at: Point) -> Look { var look = plain(at); look.color = vec3f(0.0, 0.
     }
     let apart = pictures[0].iter().zip(&pictures[1]).map(|(a, b)| a[1].abs_diff(b[1])).max();
     assert!(apart < Some(4), "{apart:?}");
+    Ok(())
+}
+
+/// Green, as solid as the first number says.
+const CLEAR: &str = "//! numbers alpha=1 bend=0
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.color = vec3f(0.0, 0.5, 0.0);
+    look.alpha = at.my.alpha;
+    return look;
+}";
+/// The same, and it leads the eye to the right.
+const LENS: &str = "//! numbers alpha=1 bend=0
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    look.color = vec3f(0.0, 0.5, 0.0);
+    look.alpha = at.my.alpha;
+    look.bend = at.my.bend;
+    look.normal = vec3f(0.6, 0.0, 0.8);
+    return look;
+}";
+
+#[test]
+fn what_is_behind_a_clear_function_is_seen_in_every_order_and_has_no_shadow_of_it() -> Result<()> {
+    let solid = CLEAR.replace("    look.alpha = at.my.alpha;\n", "");
+    let moved = CLEAR
+        .replace("bend=0", "bend=0 reach=0")
+        .replace("fn surface", "fn vertex(at: Vertex) -> vec3f { return vec3f(0.0, at.my.reach, 0.0); }\nfn surface");
+    let holes = CLEAR.replace("return look;", "look.cut = at.own.x; return look;");
+    let functions = [("clear", CLEAR), ("solid", &solid), ("moved", &moved), ("lens", LENS), ("holes", &holes)];
+    for range in [Range::Display, Range::Scene { tone: Tone::Neutral, exposure: 0. }] {
+        for samples in [1, 4] {
+            let mut stage = Stage::new(samples, &functions)?;
+            stage.view.environment.range = range;
+            let thing = stage.thing;
+            stage.scene[thing].visible = false;
+            let empty = stage.draw()?;
+            stage.scene[thing].visible = true;
+            let wear = |name: &str, [alpha, bend]: [f32; 2], stage: &mut Stage| {
+                stage.wear(thing, own(name, Vec4::new(alpha, bend, 0., 0.)));
+                stage.draw()
+            };
+            // At 0 nothing is left of it, not even its highlight and its shadow.
+            for name in ["clear", "moved", "lens", "holes"] {
+                assert!(wear(name, [0., 0.], &mut stage)? == empty, "{name}");
+            }
+            let whole = count(&wear("solid", [1., 0.], &mut stage)?, green);
+            let middle = 20 * 64 + 32;
+            let at = |picture: Vec<[u8; 4]>| i32::from(picture[middle][1]) - i32::from(picture[middle][0]);
+            let solid = wear("solid", [1., 0.], &mut stage)?;
+            let one = wear("clear", [1., 0.], &mut stage)?;
+            assert!((0..3).all(|c| one[middle][c].abs_diff(solid[middle][c]) < 2), "{range:?}");
+            assert_eq!(count(&one, green), whole);
+            let holes = count(&wear("holes", [1., 0.], &mut stage)?, green);
+            assert!((whole / 4..whole * 4 / 5).contains(&holes), "{holes} of {whole}");
+            let [none, half, all] = [0., 0.5, 1.].map(|alpha| at(wear("clear", [alpha, 0.], &mut stage).unwrap()));
+            assert!(none + 10 < half && half + 10 < all, "{none} {half} {all}");
+            // Without a bend the other shader mixes in the same way. All of a bend is a part of its own picture.
+            let lens = wear("lens", [0.5, 0.], &mut stage)?;
+            let bent = wear("lens", [0.5, 0.01], &mut stage)?;
+            let apart = lens.iter().zip(&bent).map(|(a, b)| (0..3).map(|c| a[c].abs_diff(b[c])).max()).max().flatten();
+            assert!(apart < Some(4), "{apart:?}");
+            // Two of them, each of them added first.
+            let pane = |z: f32, alpha: f32, color: [f32; 3]| -> Result<Node> {
+                let tint = Color::new(color[0], color[1], color[2], 0.);
+                let material = Own { tint, numbers: Vec4::new(alpha, 0., 0., 0.), ..Default::default() };
+                let name = "pane";
+                Ok(Node::from(cuboid(Vec3::new(1., 1., 0.05))?)
+                    .material(Material::with_function(name, material))
+                    .at(at_z(z)))
+            };
+            let text = CLEAR.replace("    look.color = vec3f(0.0, 0.5, 0.0);\n", "");
+            stage.renderer.set_functions(vec![read("pane", &text)])?;
+            stage.scene.remove(thing);
+            let mut both = vec![];
+            for near_first in [false, true] {
+                let panes = [(0.5, 0.5, [1., 0., 0.]), (-0.5, 1., [0., 0., 1.])];
+                let order = if near_first { [0, 1] } else { [1, 0] };
+                let ids: Vec<_> = order
+                    .iter()
+                    .map(|i| Ok(stage.scene.add(pane(panes[*i].0, panes[*i].1, panes[*i].2)?)))
+                    .collect::<Result<_>>()?;
+                both.push(stage.draw()?);
+                ids.into_iter().for_each(|id| _ = stage.scene.remove(id));
+            }
+            assert!(both[0] == both[1]);
+            let [r, g, b, _] = both[0][middle].map(i32::from);
+            assert!(r > g + 40 && b > g + 40, "{r} {g} {b}");
+        }
+    }
+    Ok(())
+}
+fn at_z(z: f32) -> Transform3D {
+    at(0., 0.2, z)
+}
+
+#[test]
+fn a_bend_leads_the_eye_aside_and_takes_nothing_from_before_the_glass() -> Result<()> {
+    let red = "fn surface(at: Point) -> Look { var look = plain(at); look.color = vec3f(1.0, 0.0, 0.0); return look; }";
+    let mut stage = Stage::new(1, &[("lens", LENS), ("red", red)])?;
+    stage.scene.remove(stage.thing);
+    stage.scene.remove(stage.floor);
+    stage.view.camera = at(0., 0., 3.).looking_at(Vec3::ZERO, Vec3::UP).into();
+    let is_red = |[r, g, b]: [i32; 3]| r > g + 40 && r > b + 40;
+    let middle = |picture: &[[u8; 4]]| {
+        let columns = picture.iter().enumerate().filter(|(_, p)| is_red([p[0], p[1], p[2]].map(i32::from)));
+        let all: Vec<_> = columns.map(|(i, _)| i % 64).collect();
+        (all.len(), all.iter().sum::<usize>() as f32 / all.len().max(1) as f32)
+    };
+    // A post behind the pane, then one before it.
+    for (z, is_behind) in [(-0.5, true), (0.5, false)] {
+        let post = Node::from(cuboid(Vec3::new(0.2, 3., 0.1))?).material(own("red", Vec4::ZERO)).at(at(0., 0., z));
+        let post = stage.scene.add(post);
+        let pane = stage.scene.add(Node::from(cuboid(Vec3::new(3., 3., 0.05))?).material(own("lens", Vec4::ZERO)));
+        let mut look = |bend: f32| -> Result<(usize, f32)> {
+            stage.wear(pane, own("lens", Vec4::new(0.1, bend, 0., 0.)));
+            Ok(middle(&stage.draw()?))
+        };
+        let (straight, bent) = (look(0.)?, look(1.)?);
+        assert!(straight.0 > 100, "{straight:?}");
+        let aside = (bent.1 - straight.1).abs();
+        if is_behind {
+            assert!(aside > 3. && bent.0.abs_diff(straight.0) < straight.0 / 2, "{straight:?} {bent:?}");
+            assert!((look(-1.)?.1 - straight.1) * (bent.1 - straight.1) < 0.);
+        } else {
+            assert_eq!(straight, bent, "no second picture of it in the pane");
+        }
+        stage.scene.remove(post);
+        stage.scene.remove(pane);
+    }
     Ok(())
 }

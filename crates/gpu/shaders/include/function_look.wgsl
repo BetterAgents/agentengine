@@ -1,4 +1,4 @@
-    // Inside a fragment shader with `m`, `at` and `look`: the surface in its light.
+    // Inside a fragment shader with `m`, `at` and `look`: the surface, and `light` of its own.
     ALBEDO = saturate(ae_finite(look.color));
     let metal_rough = saturate(ae_finite(vec3f(look.metallic, look.roughness, 0.0)));
     METALLIC = metal_rough.x;
@@ -10,7 +10,3 @@
     if any(normal != at.normal) && longest > 1e-12 {
         NORMAL = normalize(mat3_from4(frame.view) * (normal / longest));
     }
-    if m.unshaded != 0u {
-        return unlit();
-    }
-    return soft_lit(light);

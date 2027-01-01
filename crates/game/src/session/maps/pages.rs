@@ -17,6 +17,9 @@ fn the_first_live_view_uses_the_cooked_pieces_and_the_next_reuses_them() -> Resu
     agentengine_testkit::at_night!();
     let root = files();
     wall(root.path())?;
+    let clear = "fn surface(at: Point) -> Look { var look = plain(at); look.alpha = 0.5; return look; }";
+    std::fs::create_dir_all(root.path().join("shaders"))?;
+    std::fs::write(root.path().join("shaders/clear.wgsl"), clear)?;
     let mut host = Host::new(Session::<Walk>::new(7, None, root.path().to_owned())?);
     let shot = Shot::new([160, 90]);
     host.take(&shot)?;
@@ -65,6 +68,11 @@ fn the_first_live_view_uses_the_cooked_pieces_and_the_next_reuses_them() -> Resu
     host.session.state.game.map.world.remove::<crate::Movable>(screen);
     assert!(picture == host.take(&shot)?);
     assert!(paged(&host.composer.stage));
+    // What one sees through is sorted, and pages are drawn before that.
+    let own = crate::Material { shader: Some("clear".into()), ..Default::default() };
+    host.session.state.game.map.world.with(screen, own);
+    assert!(picture != host.take(&shot)?);
+    assert!(!paged(&host.composer.stage));
     Ok(())
 }
 

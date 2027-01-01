@@ -39,6 +39,8 @@ pub(crate) struct Called {
     numbers: [u32; render::NUMBERS],
     /// It makes holes, and what lies behind it can be seen.
     pub cuts: bool,
+    /// One can see through it, and it is drawn as glass is.
+    pub clear: bool,
     /// It moves the points of the mesh by so many metres at most, as bits.
     reach: Option<u32>,
 }
@@ -54,11 +56,11 @@ impl Called {
             *number = look.numbers.get(name).unwrap_or(usual).to_bits();
         }
         let reach = function.reach().map(|i| f32::from_bits(numbers[i]).max(0.).to_bits());
-        Some(Self { name: name.clone(), numbers, cuts: function.cuts(), reach })
+        Some(Self { name: name.clone(), numbers, cuts: function.cuts(), clear: function.clear(), reach })
     }
     #[cfg(test)]
     pub fn named(name: &str) -> Self {
-        Self { name: name.into(), numbers: [0; render::NUMBERS], cuts: false, reach: None }
+        Self { name: name.into(), numbers: [0; render::NUMBERS], cuts: false, clear: false, reach: None }
     }
     /// Nothing for a function without a `fn vertex`.
     pub fn reach(&self) -> Option<f32> {
@@ -68,6 +70,11 @@ impl Called {
         let [x, y, z, w] = self.numbers.map(f32::from_bits);
         Vec4::new(x, y, z, w)
     }
+}
+
+/// Whether one can see through a material, by its finish or its function. `look` has all that it takes from others.
+pub(crate) fn is_clear(look: &Material, library: &Library) -> bool {
+    look.finish.transparent() || look.shader.is_some() && Called::of(look, library).is_some_and(|own| own.clear)
 }
 
 /// Whether a file of the folder is meant as a function. The others are whole shaders, or what those include.
@@ -302,13 +309,15 @@ pub(crate) fn fault(look: &Material, sways: bool, library: &Library) -> Option<F
     };
     if let Some(field) = conflict(look).or(sways.then_some("sway")) {
         let fix = match field {
-            "finish" => "use `lit` or `unshaded`, or leave out `shader`".to_owned(),
+            "finish" => {
+                "use `lit` or `unshaded`, and set `look.alpha` in the function: 0 is clear and 1 is solid".to_owned()
+            }
             "cut" => {
                 "set `look.cut` in the function instead: above 0 there is a hole. To undo a `cut` of `like` use `reset`"
                     .into()
             }
             _ => format!(
-                "leave out one of them. A surface function can only change the color, metal, light, normal, holes and points of a solid surface. To undo a `{field}` of `like` use `reset`"
+                "leave out one of them. A surface function can only change the color, metal, light, normal, holes, points and alpha of a surface. To undo a `{field}` of `like` use `reset`"
             ),
         };
         return Some(Fault::new(format!("`{field}` cannot go together with `shader`")).fix(fix));

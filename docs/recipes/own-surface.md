@@ -1,10 +1,10 @@
 # How do I write my own surface, such as lava or a force field?
 
 <!-- world: space -->
-<!-- words: custom shader, shader, ShaderMaterial, Shader Graph, ShaderLab, surface shader, spatial shader, fragment, WGSL, GLSL, HLSL, procedural texture, noise, lava, force field, hologram, snow, stripes, dissolve, burn away, vertex shader, vertex displacement, world position offset, flag, cloth, waves, wobble, pulse, inflate, alpha clip, clip, discard, cutout, holes, grid, animated texture, uniform -->
+<!-- words: custom shader, shader, ShaderMaterial, Shader Graph, ShaderLab, surface shader, spatial shader, fragment, WGSL, GLSL, HLSL, procedural texture, noise, lava, force field, hologram, snow, stripes, dissolve, burn away, vertex shader, vertex displacement, world position offset, flag, cloth, waves, wobble, pulse, inflate, alpha clip, clip, discard, cutout, holes, grid, transparent, alpha, opacity, shield, fresnel, ghost, invisible, cloak, refraction, distortion, heat haze, animated texture, uniform -->
 
 Write one function in `shaders/lava.wgsl` and name it in a material. It gets the point of the surface and gives back a
-color, metal, light and a normal, and says where there is a hole. The engine does the rest: lamps, shadows, fog, mirrors.
+color, metal, light and a normal, and says where there is a hole and where one can see through. The engine does the rest: lamps, shadows, fog, mirrors.
 
 ```text
 # In `shaders/lava.wgsl`:
@@ -39,6 +39,11 @@ at = [-13.5, 0.05, 1]
 animator = { model = "mannequin" }
 material = { shader = "dissolve", numbers = { gone = 0.4 }, color = "#90b0a0", emission = "#ff8020", energy = 4 }
 
+[entities.shield]
+at = [-13.5, 1, 1]
+mesh.ball.radius = 1.2
+material = { shader = "shield", color = "#3060ff", emission = "#40a0ff", energy = 2 }
+
 [entities.flag]
 at = [-18.5, 1.9, 1]
 mesh.screen.size = [1.6, 1]
@@ -60,6 +65,23 @@ fn surface(at: Point) -> Look {
     let left = hills3(at.own / at.my.size, 256) + 0.01 - 1.02 * at.my.gone;
     look.cut = -left;
     look.light = at.light * smoothstep(0.06, 0.0, left);
+    return look;
+}
+```
+
+Set `look.alpha` to see what is behind: 1 is solid and 0 is nothing at all. `look.bend` leads the eye aside there, by the
+normal, as glass or hot air do:
+
+```text
+# In `shaders/shield.wgsl`:
+//! numbers bend=0.3
+fn surface(at: Point) -> Look {
+    var look = plain(at);
+    let rim = pow(1.0 - saturate(dot(at.normal, at.eye)), 3.0);
+    let line = smoothstep(0.8, 1.0, sin(at.place.y * 30.0 - at.time * 3.0));
+    look.alpha = saturate(0.08 + rim + 0.3 * line);
+    look.light = at.light * (rim + 0.4 * line);
+    look.bend = at.my.bend;
     return look;
 }
 ```
@@ -111,8 +133,14 @@ first line names up to four numbers with their usual values. Change one in play 
   engine get enough points to bend, and a model needs them in its file. In a pixel it is asked three times, and counts so.
   If its file reads `at.time` anywhere, the shadows of lamps are drawn in each picture. Let `reach` stand still in play.
   It is only in the picture: physics, rays and the state know nothing of it, so give a door or a lift a `transform`.
-- It is for solid things. Glass, `wet`, `weather`, `sway` and the like beside `shader` are a mistake. `cut` of the
+- A surface that sets `look.alpha` is drawn as glass is: after all that is solid, sorted with other glass, water and
+  particles by the middle of the thing, without a shadow, from outside alone, and by no mirror or ray. So set it only
+  where a thing is to be clear, and let something that only vanishes use `look.cut`. Alpha holds for the highlights and
+  the light too. Of a figure one also sees the parts behind others. `look.bend` is about 0.1 to 1, needs `look.alpha`
+  beside it, and shows only what is solid: where it is not 0, other glass and water behind it are gone,
+  and a lens of the camera blurs it like what is behind.
+- `finish = "glass"`, `wet`, `weather`, `sway` and the like beside `shader` are a mistake. `cut` of the
   material is one too: that is for the alpha of a picture.
 - Give the material the `color` and `emission` that the surface has on the whole. Ray probes, ray mirrors,
-  `blocks_light`, the far tiles of a map and a thing that fades before the camera show those, and not the function or its holes.
+  `blocks_light`, the far tiles of a map and a thing that fades before the camera show those, and not the function or its holes. A clear one they leave out.
 - A `Flash` comes in `at.color` and `at.light`. Whoever ignores both does not flash.

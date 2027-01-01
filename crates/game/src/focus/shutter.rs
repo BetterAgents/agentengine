@@ -68,7 +68,9 @@ pub(crate) fn motion(
         if samples[0] == samples[1]
             || (samples[0].origin - samples[1].origin).length_squared() > 16.
             || stage.unseen.is_some_and(|ends| belongs(world, entity, ends))
-            || world.get::<Material>(entity).is_some_and(|m| m.finish.transparent())
+            || world
+                .get::<Material>(entity)
+                .is_some_and(|m| crate::functions::is_clear(&library.materials().whole(m), library))
         {
             continue;
         }
