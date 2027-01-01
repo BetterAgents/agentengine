@@ -217,6 +217,20 @@ impl Game for Court {
                 frame.text("Take all the coins", at, 28., white);
                 frame.text("Mind the guard", at + Vec2::new(20., 6.), 28., white);
             }
+            "no font" => {
+                frame.rect(Rect2 { position: at - Vec2::new(10., 10.), size: Vec2::new(420., 50.) }, Color::BLACK);
+                // Nobody has made a letter for this code, and nobody ever will.
+                frame.text("Take \u{378} all", at, 28., white);
+            }
+            // Marks around a name that nobody sees, and a sign with one.
+            "good marks" => {
+                frame.rect(Rect2 { position: at - Vec2::new(10., 10.), size: Vec2::new(420., 50.) }, Color::BLACK);
+                frame.text("Hel\u{ad}lo \u{2068}Anna\u{2069}!\u{fe0f}", at, 28., white);
+            }
+            "only signs" => {
+                frame.rect(Rect2 { position: at - Vec2::new(10., 10.), size: Vec2::new(420., 50.) }, Color::BLACK);
+                frame.text("\u{378}", at, 28., white);
+            }
             // The height is no measure for how far to the right something can be.
             "narrow window" => frame.text("Take all the coins", Vec2::new(size.y * 1.2, 40.), 28., Color::BLACK),
             _ => {}
@@ -560,13 +574,15 @@ fn texts_that_cannot_be_read_are_found() {
         ("written over", Topic::Text, "overlap", "Mind"),
         ("narrow window", Topic::Text, "outside", "Take all"),
         ("cut off", Topic::Text, "cut off", "pause"),
+        ("no font", Topic::Text, "boxes", "letters"),
+        ("only signs", Topic::Text, "boxes", "letters"),
     ]);
 }
 
 #[test]
 fn texts_that_nobody_has_to_read_are_left_alone() {
     agentengine_testkit::at_night!();
-    for how in ["looked at", "closed"] {
+    for how in ["looked at", "closed", "good marks"] {
         let critique = judge(how, &[Part::Look]);
         assert!(critique.flaws.iter().all(|one| one.about != Topic::Text), "{how}\n{critique}");
     }

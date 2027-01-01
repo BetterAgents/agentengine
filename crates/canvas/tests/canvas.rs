@@ -218,7 +218,7 @@ fn workers_share_font_ids_and_cache_system_misses() -> Result<()> {
     let mut book = FontBook::default();
     let face = book.load(Path::new(env!("CARGO_MANIFEST_DIR")).join("fonts/space-grotesk.ttf"), 0)?;
     let counter = calls.clone();
-    book.system_fallback(move |_| {
+    book.system_fallback(move |_, _| {
         counter.fetch_add(1, Ordering::Relaxed);
         None
     });
@@ -236,11 +236,13 @@ fn workers_share_font_ids_and_cache_system_misses() -> Result<()> {
         assert!(glyph.coverage.iter().any(|&v| v > 0));
     }
     assert_eq!(ids.len(), 5);
-    assert_eq!(calls.load(Ordering::Relaxed), 5);
+    // The symbols of the engine look the same on every computer.
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
     let missing = f.glyph_bitmap(face, '\u{10ffff}', 21)?;
     assert_eq!(missing.coverage, f.glyph_bitmap(face, '□', 21)?.coverage);
     let missing_id = f.shape(face, "\u{10ffff}", 21)?[0].id;
     assert_eq!(missing_id, f.shape(face, "□", 21)?[0].id);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
     Ok(())
 }
 
@@ -400,5 +402,85 @@ fn a_variable_font_is_regular_and_not_at_its_thinnest() -> Result<()> {
         let font = f.add(variable(instances).into(), 0)?;
         assert_eq!(ink(&mut f, font, 'a')?, (font, 8), "{instances}");
     }
+    Ok(())
+}
+
+/// A font with 直 as a block and another shape of it for Japanese: what `locl` of large fonts does.
+fn two_shapes() -> Vec<u8> {
+    let words = |words: &[u16]| words.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<u8>>();
+    // The glyphs: none, a space, 直, and 丂 in place of it.
+    let font = agentengine_testkit::block_font(&[('直', [0, 0, 100, 700]), ('丂', [0, 0, 400, 700])]);
+    let gsub = [
+        words(&[1, 0, 10, 42, 56]),
+        // The script `hani`, which has no features but in Japanese.
+        words(&[1]),
+        b"hani".to_vec(),
+        words(&[8, 10, 1]),
+        b"JAN ".to_vec(),
+        words(&[16, 0, 0xffff, 0, 0, 0xffff, 1, 0]),
+        words(&[1]),
+        b"locl".to_vec(),
+        words(&[8, 0, 1, 0]),
+        // One lookup: the glyph 3 becomes 2.
+        words(&[1, 4, 1, 0, 1, 8, 1, 6, 0xffff, 1, 1, 3]),
+    ];
+    agentengine_testkit::font_with(&font, &[(b"GSUB", gsub.concat())])
+}
+
+#[test]
+fn a_letter_has_the_shape_of_the_language() -> Result<()> {
+    for trusted in [true, false] {
+        let mut f = Fonts::new()?;
+        let bytes = two_shapes();
+        let font = if trusted { f.add(bytes.into(), 0)? } else { f.add_untrusted(&bytes, 0)? };
+        let mut shapes = ["", "ja", "zh-Hans", "ja", ""].map(|language| {
+            f.set_language(language);
+            f.shape(font, "直", 20).unwrap()[0].id
+        });
+        assert_eq!(shapes, [3, 2, 3, 2, 3], "trusted: {trusted}");
+        shapes.sort_unstable();
+        // The same language is no reason to measure anything again.
+        let edition = f.edition();
+        f.set_language("");
+        assert_eq!(f.edition(), edition);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_text_takes_all_that_it_lacks_from_one_font_of_the_system_and_says_so() -> Result<()> {
+    use std::sync::Mutex;
+    let folder = tempfile::tempdir()?;
+    for (name, letters) in [("whole", "字海、"), ("rare", "㐀☃")] {
+        let letters: Vec<_> = letters.chars().map(|ch| (ch, [0, 0, 500, 500])).collect();
+        std::fs::write(folder.path().join(name), agentengine_testkit::block_font(&letters))?;
+    }
+    let mut f = Fonts::new()?;
+    let font = f.add(agentengine_testkit::block_font(&[('a', [0, 0, 500, 500])]).into(), 0)?;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (root, calls) = (folder.path().to_owned(), asked.clone());
+    f.system_fallback(move |ch, language| {
+        calls.lock().unwrap().push((ch, language.to_owned()));
+        let name = if "字海、".contains(ch) { "whole" } else { "rare" };
+        Some((root.join(name), 0))
+    });
+    f.set_language("ja");
+    let edition = f.edition();
+    let fonts: Vec<Font> = f.shape(font, "a海、字㐀☃界", 20)?.iter().map(|glyph| glyph.font).collect();
+    assert!(fonts[1] == fonts[2] && fonts[2] == fonts[3] && fonts[3] != fonts[4] && fonts[4] == fonts[5], "{fonts:?}");
+    assert_eq!(f.edition(), edition, "other texts are as wide as before");
+    let found = "a海、字㐀☃界?".chars().map(|ch| f.lacks(font, ch)).collect::<Vec<_>>();
+    let system = Some(true);
+    assert_eq!(found, [None, system, system, system, system, system, Some(false), None]);
+    // Marks that nobody sees are no reason to ask, and stay with their letter.
+    let marked = "海\u{fe0f}\u{e0100}a\u{ad}\u{2068}\u{200d}";
+    assert!(
+        f.shape(font, marked, 20)?.iter().all(|glyph| glyph.advance == 0. || glyph.cluster == 0 || glyph.cluster == 10)
+    );
+    assert!(marked.chars().filter(|ch| *ch != '海').all(|ch| f.lacks(font, ch).is_none()));
+    // One question for most letters, and a second one for what that font lacks.
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().all(|(_, language)| language == "ja"));
+    assert_eq!(asked.iter().map(|(ch, _)| *ch).collect::<String>(), "字字字字㐀☃字界");
     Ok(())
 }

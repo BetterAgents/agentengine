@@ -36,7 +36,7 @@ The window, input and folders of a desktop game, and runs without a window.
   `Input::Pad { there: false }`. `src/pads.rs` does it without a driver, so its tests need no gamepad.
 - On Linux the window uses Wayland or X11. Clipboard text needs Wayland data control or an X server.
   Keep the owner alive on X11. The window does this for the menus. Fontconfig supplies system fonts
-  through `fc-match`. See [Linux.md](../../docs/Linux.md) for the packages and virtual desktop check.
+  through `fc-match`, in the order for the language that `fonts::system_font(ch, "ja")` names. See [Linux.md](../../docs/Linux.md) for the packages and virtual desktop check.
 - `GameFolders { name, old }` names a game and the folders of its players. `NAME` below is
   its name in capitals. `Profile::open`, `Profile::for_run` and `Headless::new` use a disposable
   directory or the launcher's explicit `NAME_PROFILE`. Empty overrides fail.

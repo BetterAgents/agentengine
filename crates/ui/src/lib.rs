@@ -22,6 +22,6 @@ pub use node::{Align, Anchor, Justify, Length, Role};
 pub use response::Response;
 pub use route::{Taker, Why};
 pub use text::Faces;
-pub use theme::{Colors, FontFiles, Motion, Pictures, Plate, Radius, Sizes, Space, States, Theme, Tone};
+pub use theme::{Colors, FontFiles, LanguageFonts, Motion, Pictures, Plate, Radius, Sizes, Space, States, Theme, Tone};
 pub use ui::{Cue, Cursor, Screen, Ui};
 pub use widgets::{Column, Number, Run, TableResponse};

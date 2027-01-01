@@ -7,7 +7,7 @@ use crate::tuning::{Tuning, line};
 use agentengine_assets::Font as File;
 use agentengine_canvas::{Font, Fonts};
 use agentengine_core::{Fault, Reload, Result};
-use agentengine_ui::{Faces, FontFiles, Theme};
+use agentengine_ui::{Faces, FontFiles, LanguageFonts, Theme};
 use std::sync::Arc;
 
 const INTER: &[u8] = include_bytes!("../../canvas/fonts/inter.ttf");
@@ -31,16 +31,109 @@ struct Found {
 pub(crate) struct Letters {
     theme: Option<&'static Tuning<Theme>>,
     named: FontFiles,
+    language: String,
+    /// The same as the fonts and the system know it.
+    spoken: String,
     seen: SeenFiles,
     text: Option<Found>,
     title: Option<Found>,
     fallback: Vec<Found>,
 }
 
-/// Each name with its place in the theme.
-fn names(files: &FontFiles) -> impl Iterator<Item = (String, &str)> {
-    let more = files.fallback.iter().enumerate().map(|(i, name)| (format!("fallback/{i}"), &**name));
-    [("text".to_owned(), &*files.text), ("title".to_owned(), &*files.title)].into_iter().chain(more)
+/// Names that countries have, or that are written out, in place of those of languages.
+const WRONG: [(&str, &str); 19] = [
+    ("jp", "ja"),
+    ("japanese", "ja"),
+    ("jpn", "ja"),
+    ("jap", "ja"),
+    ("cn", "zh-Hans"),
+    ("zho", "zh-Hans"),
+    ("chi", "zh-Hans"),
+    ("chinese", "zh-Hans"),
+    ("tw", "zh-Hant"),
+    ("hk", "zh-HK"),
+    ("kr", "ko"),
+    ("kor", "ko"),
+    ("korean", "ko"),
+    ("english", "en"),
+    ("cz", "cs"),
+    ("dk", "da"),
+    ("gr", "el"),
+    ("ua", "uk"),
+    ("br", "pt-BR"),
+];
+
+/// All names of a language that count, from `zh-tw` over `zh-hant` to `zh`, and the one for shapes and for the system.
+fn spoken(language: &str) -> Result<(Vec<String>, String)> {
+    // As much as a standard asks everybody to take. A name can come from a save.
+    if language.len() > 35 {
+        let begin: String = language.chars().take(12).collect();
+        return Err(Fault::new(format!("`{begin}…` is no name of a language: it has {} bytes", language.len()))
+            .fix("write it as the web does, such as `ja`, `ko`, `zh-Hans`, `zh-Hant`, `de` or `pt-BR`"));
+    }
+    let name = language.to_ascii_lowercase().replace('_', "-");
+    if name.is_empty() {
+        return Ok(Default::default());
+    }
+    if let Some((_, right)) = WRONG.iter().find(|(wrong, _)| *wrong == name) {
+        return Err(Fault::new(format!("there is no language `{language}`")).fix(format!("write `{right}`")));
+    }
+    let mut parts = name.split('-');
+    let first = parts.next().unwrap_or_default();
+    let is_name = (2..=3).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_lowercase());
+    if !is_name || !parts.all(|part| (1..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return Err(Fault::new(format!("`{language}` is no name of a language"))
+            .fix("write it as the web does, such as `ja`, `ko`, `zh-Hans`, `zh-Hant`, `de` or `pt-BR`"));
+    }
+    let has = |wanted: &[&str]| name.split('-').skip(1).any(|part| wanted.contains(&part));
+    let known = match first {
+        "zh" if has(&["hk", "mo"]) && !has(&["hans"]) => "zh-HK",
+        "zh" if has(&["tw", "hant"]) && !has(&["hans"]) => "zh-Hant",
+        "zh" => "zh-Hans",
+        _ => &name,
+    };
+    let mut names = vec![name.clone()];
+    names.extend(name.rmatch_indices('-').map(|(at, _)| name[..at].to_owned()));
+    if first == "zh" {
+        let writing = if known == "zh-Hans" { "zh-hans" } else { "zh-hant" };
+        names.insert(names.len() - 1, writing.to_owned());
+        names.insert(1, known.to_ascii_lowercase());
+    }
+    let known = known.to_owned();
+    Ok((names, known))
+}
+
+/// Each file with its place in the theme, in the order of [`Letters::text`], `title` and `fallback`.
+fn names(files: &FontFiles, language: &[String]) -> Vec<(String, String)> {
+    let same =
+        |name: &String| files.languages.iter().find(|(own, _)| own.to_ascii_lowercase().replace('_', "-") == *name);
+    let alike = || {
+        // Hong Kong can read what is for Taiwan, and the other way round.
+        let writing = |name: &str| spoken(name).map(|(_, known)| known.replace("HK", "Hant")).ok();
+        let wanted = writing(language.first()?)?;
+        let all = files.languages.iter().filter(|(own, _)| writing(own).is_some_and(|known| known == wanted));
+        all.max_by_key(|(own, _)| own.len())
+    };
+    // A bare `zh` is for China, so it comes after all that are for Taiwan.
+    let exact = language.iter().filter(|name| *name != "zh").find_map(same);
+    let own = exact.or_else(alike).or_else(|| language.iter().find_map(same));
+    let of = |name: &str, pick: fn(&LanguageFonts) -> &String, usual: &String| match own {
+        Some((language, fonts)) if !pick(fonts).is_empty() => {
+            (format!("languages/{language}/{name}"), pick(fonts).clone())
+        }
+        _ => (name.to_owned(), usual.clone()),
+    };
+    let mut all = vec![of("text", |own| &own.text, &files.text), of("title", |own| &own.title, &files.title)];
+    if let Some((language, fonts)) = own {
+        let more = fonts.fallback.iter().enumerate();
+        all.extend(more.map(|(i, name)| (format!("languages/{language}/fallback/{i}"), name.clone())));
+    }
+    all.extend(files.fallback.iter().enumerate().map(|(i, name)| (format!("fallback/{i}"), name.clone())));
+    // A font of pixels for all languages still has the signs that the one for Japanese lacks.
+    if all[0].0 != "text" && !files.text.is_empty() {
+        all.push(("text".to_owned(), files.text.clone()));
+    }
+    all
 }
 
 fn same(a: &Option<Found>, b: &Option<Found>) -> bool {
@@ -52,35 +145,44 @@ fn same(a: &Option<Found>, b: &Option<Found>) -> bool {
 }
 
 impl Letters {
-    /// Whether other files count than before. What is wrong with them the library tells.
-    pub fn look(&mut self, theme: Option<&'static Tuning<Theme>>, library: &Library) -> bool {
+    /// Whether other files count than before, or another language. What is wrong with them the library tells.
+    pub fn look(&mut self, theme: Option<&'static Tuning<Theme>>, language: &str, library: &Library) -> bool {
         let none = FontFiles::default();
         let named = theme.map_or(&none, |theme| &theme.get().fonts);
         // No file is asked for, and mostly there is none.
-        let renamed = *named != self.named;
+        let renamed = *named != self.named || language != self.language;
         if !renamed && (*named == none || !library.changed_since(&mut self.seen)) {
             return false;
         }
         library.changed_since(&mut self.seen);
-        let mut all = names(named).map(|(place, name)| {
+        let (spoken, known) = spoken(language).unwrap_or_else(|fault| {
+            if language != self.language {
+                library.fault(Fault { cause: format!("`Game::language`: {}", fault.cause), ..fault });
+            }
+            Default::default()
+        });
+        let all = names(named, &spoken);
+        let mut all = all.iter().map(|(place, name)| {
             if name.is_empty() {
                 return None;
             }
             match library.font(name) {
-                Ok((font, stock)) => Some(Found { font, stock, name: name.to_owned(), place }),
+                Ok((font, stock)) => Some(Found { font, stock, name: name.clone(), place: place.clone() }),
                 Err(fault) => {
-                    library.fault(missing(theme, library, &place, name, fault));
+                    library.fault(missing(theme, library, place, name, fault));
                     None
                 }
             }
         });
         let (text, title) = (all.next().flatten(), all.next().flatten());
         let fallback: Vec<Found> = all.flatten().collect();
-        let as_before = same(&text, &self.text)
+        let as_before = known == self.spoken
+            && same(&text, &self.text)
             && same(&title, &self.title)
             && fallback.len() == self.fallback.len()
             && fallback.iter().zip(&self.fallback).all(|(a, b)| same(&Some(a.clone()), &Some(b.clone())));
         (self.theme, self.named) = (theme, named.clone());
+        (self.language, self.spoken) = (language.to_owned(), known);
         (self.text, self.title, self.fallback) = (text, title, fallback);
         !as_before
     }
@@ -88,6 +190,8 @@ impl Letters {
     /// `fonts::TEXT` and `fonts::TITLE` are the files of the game, and then come those of the engine.
     pub fn fonts(&self, library: &Library) -> Result<Fonts> {
         let mut all = Fonts::new()?;
+        all.set_language(&self.spoken);
+        all.system_fallback(agentengine_platform::fonts::system_font);
         // The game goes on in the letters of the engine when a file is no good.
         let mut add = |found: &Option<Found>, own: Option<&'static [u8]>| {
             let made = found.as_ref().map(|one| {
@@ -119,6 +223,13 @@ impl Letters {
         all.fall_back(OWN.body, &others)?;
         others.push(OWN.body);
         [fonts::TEXT, fonts::TITLE, OWN.heading].into_iter().try_for_each(|font| all.fall_back(font, &others))?;
+        // The system takes a while for its first font, and nobody shall wait for it in the middle of a game.
+        let first = match self.spoken.get(..2) {
+            Some("ja" | "zh") => Some('字'),
+            Some("ko") => Some('한'),
+            _ => None,
+        };
+        first.map(|ch| all.glyph_advance(fonts::TEXT, ch, 16)).transpose()?;
         Ok(all)
     }
 }
@@ -161,13 +272,25 @@ pub(crate) fn not_taken() -> Fault {
 
 /// What is wrong with the fonts that the theme names, for somebody who only checks the files.
 pub(crate) fn mistakes(base: &Base, library: &Library) -> Vec<Fault> {
-    let theme = Settings::by(base.kind).theme;
+    let Some(theme) = Settings::by(base.kind).theme else { return Vec::new() };
     let told = library.take_faults();
-    let mut letters = Letters::default();
-    letters.look(theme, library);
-    let mut faults = library.take_faults();
-    faults.extend(letters.fonts(library).err());
-    faults.extend(library.take_faults());
+    let mut faults: Vec<Fault> = Vec::new();
+    let languages = &theme.get().fonts.languages;
+    for language in std::iter::once("").chain(languages.keys().map(String::as_str)) {
+        if let Err(fault) = spoken(language) {
+            faults.push(at(Some(theme), library, &format!("languages/{language}"), language, fault));
+            continue;
+        }
+        let mut letters = Letters::default();
+        letters.look(Some(theme), language, library);
+        faults.extend(letters.fonts(library).err());
+        for fault in library.take_faults() {
+            // A font that all languages share is missing once.
+            if !faults.contains(&fault) {
+                faults.push(fault);
+            }
+        }
+    }
     told.into_iter().for_each(|fault| library.fault(fault));
     faults
 }
@@ -187,6 +310,8 @@ mod tests {
     struct Page {
         /// A page that wants letters of its own.
         alone: bool,
+        #[reflect(default)]
+        language: String,
     }
     impl Game for Page {
         const NAME: &str = "page";
@@ -195,9 +320,12 @@ mod tests {
             settings.theme = Some(&THEME);
         }
         fn new(_: &mut Start) -> Result<Self> {
-            Ok(Self { alone: false })
+            Ok(Self { alone: false, language: String::new() })
         }
         fn step(&mut self, _: &mut Step<()>) {}
+        fn language(&self) -> &str {
+            &self.language
+        }
         fn ui(&self, ui: &mut Ui, _: &mut Vec<()>) {
             if self.alone {
                 let fonts = FontFiles { text: "other.ttf".into(), ..FontFiles::default() };
@@ -300,6 +428,82 @@ mod tests {
         play.set("alone", true)?;
         play.ui()?;
         assert!(play.log().iter().any(|line| line.contains("set_theme")), "{:?}", play.log());
+        Ok(())
+    }
+
+    #[test]
+    fn each_language_has_its_letters_while_the_game_runs() -> Result<()> {
+        let root = folder("");
+        for (name, letters) in [("jp", "直a"), ("sc", "直"), ("tc", "直")] {
+            let width = [("jp", 400), ("sc", 500), ("tc", 600)].iter().find(|(own, _)| *own == name).unwrap().1;
+            let letters: Vec<_> = letters.chars().map(|ch| (ch, [0, 0, width, 700])).collect();
+            std::fs::write(root.path().join(format!("assets/fonts/{name}.ttf")), block_font(&letters))?;
+        }
+        std::fs::write(
+            root.path().join("theme.toml"),
+            "[fonts]\ntext = 'fonts/text.ttf'\nfallback = ['fonts/more.ttf']\n[fonts.languages.ja]\ntext = 'fonts/jp.ttf'\n\
+             [fonts.languages.zh-CN]\nfallback = ['fonts/sc.ttf']\n[fonts.languages.zh-Hant]\ntitle = 'fonts/tc.ttf'",
+        )?;
+        let mut play = Play::<Page>::in_folder(root.path(), 1, None)?;
+        // The widths at 20 pixels of 直 in texts and in titles, of `a`, and of 海, which one font has for all.
+        for (language, [text, title, latin, sea]) in
+            [("ja", [8, 8, 8, 6]), ("ja_JP", [8, 8, 8, 6]), ("zh-Hans", [10, 10, 2, 6]), ("zh", [10, 10, 2, 6])]
+        {
+            play.set("language", language)?;
+            let found = [
+                ink(&mut play, fonts::TEXT, '直'),
+                ink(&mut play, fonts::TITLE, '直'),
+                ink(&mut play, fonts::TEXT, 'a'),
+                ink(&mut play, fonts::TEXT, '海'),
+            ];
+            assert_eq!(found, [text, title, latin, sea], "{language}");
+        }
+        for language in ["zh-TW", "zh-HK"] {
+            play.set("language", language)?;
+            assert_eq!(ink(&mut play, fonts::TITLE, '直'), 12, "{language}");
+        }
+        // The same language is no reason to read them again.
+        let edition = play.host.composer.fonts()?.edition();
+        play.step(3).ui()?;
+        assert_eq!(play.host.composer.fonts()?.edition(), edition);
+        assert!(play.mistakes().iter().all(|fault| fault.file != "theme.toml"), "{:?}", play.mistakes());
+        Ok(())
+    }
+
+    #[test]
+    fn a_language_that_does_not_exist_is_told_with_the_right_one() -> Result<()> {
+        let root = folder("[fonts.languages.ja]\ntext = 'fonts/text.ttf'\n[fonts.languages.kr]\ntext = 'fonts/no.ttf'");
+        let mut play = Play::<Page>::in_folder(root.path(), 1, None)?;
+        let base = play.host.session.base().clone();
+        let mut told = mistakes(&base, &Library::new(root.path().to_owned()));
+        told.retain(|fault| fault.file == "theme.toml");
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((&*told[0].file, told[0].line, &*told[0].fix), ("theme.toml", 3, "write `ko`"));
+        for (wrong, fix) in [("jp", "write `ja`"), ("Japanese", "write `ja`"), ("日本語", "as the web does")] {
+            play.set("language", wrong)?;
+            play.step(1).ui()?;
+            play.host.prepare(&crate::picture::Shot::new([320, 180]))?;
+            let log = play.log();
+            assert!(log.iter().any(|line| line.contains(wrong) && line.contains(fix)), "{log:?}");
+        }
+        assert_eq!(spoken("sr-Cyrl-RS")?.0, ["sr-cyrl-rs", "sr-cyrl", "sr"]);
+        assert!(spoken(&format!("aa{}", "-a".repeat(9999))).is_err());
+        // Whoever has one for China and one for Taiwan gets the right one, however they are called.
+        for (own, language, wanted) in [
+            (["zh", "zh-TW"], "zh-Hant", "zh-TW"),
+            (["zh", "zh-TW"], "zh-HK", "zh-TW"),
+            (["zh", "zh-HK"], "zh-TW", "zh-HK"),
+            (["zh", "zh-TW"], "zh-Hans", "zh"),
+            (["zh", "zh-CN"], "zh-Hans", "zh-CN"),
+            (["zh", "ja"], "zh-Hant", "zh"),
+        ] {
+            let font = |name: &str| LanguageFonts { text: name.to_owned(), ..LanguageFonts::default() };
+            let languages = own.iter().map(|name| ((*name).to_owned(), font(name))).collect();
+            let files = FontFiles { languages, ..FontFiles::default() };
+            assert_eq!(names(&files, &spoken(language)?.0)[0].1, wanted, "{own:?} {language}");
+        }
+        assert_eq!(spoken("zh-HK")?.1, "zh-HK");
+        assert_eq!(spoken("zh-Hans-HK")?.1, "zh-Hans");
         Ok(())
     }
 }

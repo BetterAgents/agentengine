@@ -53,6 +53,7 @@ pub(crate) trait AnyGame: Reflect + Any {
     fn draw(&self, frame: &mut Frame);
     fn mouse(&self) -> Mouse;
     fn preferences(&self) -> Preferences;
+    fn language(&self) -> &str;
     fn view(&self) -> Option<View>;
     fn playtest(&self, bot: &mut Bot);
     /// A copy without the fields that no save has.
@@ -197,6 +198,9 @@ impl<G: Game> AnyGame for G {
     }
     fn preferences(&self) -> Preferences {
         Game::preferences(self)
+    }
+    fn language(&self) -> &str {
+        Game::language(self)
     }
     fn view(&self) -> Option<View> {
         Game::view(self)

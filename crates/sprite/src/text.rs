@@ -193,6 +193,13 @@ impl Lettering {
     pub fn readers(&self) -> [usize; 2] {
         self.fonts.as_ref().map_or([0; 2], Fonts::readers)
     }
+    pub fn boxes(&self, name: &str, text: &str) -> String {
+        let Some(fonts) = &self.fonts else { return String::new() };
+        let font = self.names.get(name).or(self.names.get("")).copied().unwrap_or(Font(0));
+        let has = |ch| [font, Font(0)].iter().any(|font| fonts.has_char(*font, ch).unwrap_or(false));
+        let shows = |ch: char| !ch.is_whitespace() && !ch.is_control() && !agentengine_canvas::is_silent(ch);
+        text.chars().filter(|ch| shows(*ch) && !has(*ch)).collect()
+    }
     /// What is wrong with a font name.
     pub fn problem(&mut self, name: &str) -> Option<String> {
         if name.is_empty() || self.names.contains_key(name) {
