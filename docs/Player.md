@@ -81,7 +81,8 @@ assert_eq!((play.game().level, play.preferences().music), (2, 0.5));
   that is quieter. A game that shakes something itself reads `frame.preferences`.
 - `ui.render_height("3D resolution")` lets a player limit the height of the main 3D picture.
   Text, menus and flat sprites stay at the window size. Game follows `Game::preferences`, then
-  `sky.render_height`. Native draws at the window size. To measure it without a window, use
+  `sky.render_height`, and lets the window lower it down to `sky.render_least` while the card is too slow. Any other
+  choice stays as it is, also one of `Game::preferences`. Native draws at the window size. To measure it without a window, use
   `player preferences/render_height 900`, then a full shot and `call drawn`. Zero selects Native
   and `null` selects Game. See [the cost of a frame](recipes/slow-frame.md).
 - `ui.keys()` draws all actions and axes with a key, a second key and the gamepad. A click waits for the next key, Escape

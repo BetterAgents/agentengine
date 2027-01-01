@@ -4,8 +4,9 @@ use std::time::Duration;
 
 /// Of the full height. Each step is about a third less work than the one before.
 const STEPS: [f64; 4] = [1., 5. / 6., 2. / 3., 0.5];
-/// Seconds that the card may take: nine tenths of a picture of 60 in a second. A faster display does not ask for more.
-const MOST: f64 = 0.9 / 60.;
+/// Seconds that the card may take, a little less than a sixtieth. A faster display does not ask for more. Not less: macOS
+/// slows a card down until its work just fits, and then it takes 14.3 of 16.7 milliseconds, with little to do too.
+const MOST: f64 = 0.95 / 60.;
 /// Up again when the card would need less than this by what it takes now.
 const ROOM: f64 = 0.7 / 60.;
 /// Pictures whose times count. The middle one decides, so a few slow ones change nothing.

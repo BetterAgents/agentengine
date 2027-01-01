@@ -1357,6 +1357,14 @@ fn scene_size([w, h]: [u32; 2], height: u32) -> [u32; 2] {
     [width.max(1) as u32, height]
 }
 
+/// Of the pictures whose times are still to come only six wait. The first is the next to be finished: with a card that is
+/// too slow its time comes five pictures later, and whoever drops that one never gets any. The last one is for `times`.
+fn make_room<T>(pending: &mut Vec<T>) {
+    while pending.len() > 6 {
+        pending.remove(pending.len() - 2);
+    }
+}
+
 /// The height of the scene in a view so high: no more than `most`, where 0 is no limit, and `part` of that.
 fn rows(height: u32, most: u32, part: f64) -> u32 {
     let full = if most == 0 { height } else { most.min(height) };
@@ -2061,9 +2069,7 @@ impl Painter {
     }
     /// Take the times of a finished picture without waiting for one.
     fn look_at_times(&mut self) -> Result<()> {
-        while self.pending.len() > 4 {
-            self.pending.remove(0);
-        }
+        make_room(&mut self.pending);
         let mut found = None;
         for (i, (frame, report)) in self.pending.iter_mut().enumerate() {
             if let Some(timings) = frame.try_timings(&self.gpu)? {
@@ -2691,6 +2697,33 @@ mod tests {
         assert_eq!(host.painter()?.gpu.pipelines_made(), original + 1);
         assert_eq!(host.painter()?.drawn()["scene_size"], json!([176, 100]));
         Ok(())
+    }
+
+    #[test]
+    fn a_picture_that_waits_for_its_time_is_not_dropped_before_it_comes() {
+        // Each time comes five pictures after its own.
+        let (mut pending, mut told) = (Vec::new(), 0);
+        for now in 0..100 {
+            pending.push(now);
+            make_room(&mut pending);
+            assert!(pending.len() <= 6 && pending.last() == Some(&now));
+            if let Some(i) = pending.iter().rposition(|made| made + 5 <= now) {
+                pending.drain(..=i);
+                told += 1;
+            }
+        }
+        assert!(told > 90, "{told}");
+        // And later still, they come less often, but they do.
+        let (mut pending, mut told) = (Vec::new(), 0);
+        for now in 0..100 {
+            pending.push(now);
+            make_room(&mut pending);
+            if let Some(i) = pending.iter().rposition(|made| made + 12 <= now) {
+                pending.drain(..=i);
+                told += 1;
+            }
+        }
+        assert!(told > 20, "{told}");
     }
 
     #[test]
