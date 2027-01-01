@@ -77,7 +77,7 @@ assert_eq!(grid.path(cell(0, 0), cell(4, 2)), Err(NoPath::Islands));
 - The mesh is made for one radius and height. A walker may be slimmer, not wider.
 - Without a map, a mesh saves its settings, pieces, links and `version` and rebuilds on load. The hash counts changes.
 - What walkers remember is in their component, so a save in the middle of a crowd goes on the same.
-- `work` limits the searches of a tick. A queued walker can keep its old path until the set of loaded tiles changes.
+- `work` limits the searches of a tick. One goal for many costs less. Who waits keeps an old path until tiles change.
 - Who is in a door goes first, and so does who comes out of it. Where nobody can get past anybody, such as in an
   alley, walkers squeeze past each other after their `patience`, and only there they overlap much.
 - Where all ground costs the same, a path is the shortest one on the map. With costs it can be a little longer.

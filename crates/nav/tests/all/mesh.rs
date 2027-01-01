@@ -403,6 +403,59 @@ fn paths_stay_on_the_ground_and_are_short() {
     assert!(count > 1000 && mean < 1. && ratios[count * 95 / 100] < 1.01 && worst < 1.04);
 }
 
+/// Ways that were found together against the same ones alone, also over links in one direction.
+#[test]
+fn a_group_finds_ways_as_short_as_each_alone() {
+    let mut random = Random::new(4);
+    let (mut compared, mut links, mut work) = (0, 0, [0, 0]);
+    for round in 0..40 {
+        let mut mesh = NavMesh::build(NavSettings::default(), level(&mut random, 0.5)).unwrap();
+        let place = |random: &mut Random| v(random.range(0., 60.) as f32, 0., random.range(0., 50.) as f32);
+        for i in 0..round % 4 {
+            let (from, to) = (mesh.nearest(place(&mut random)), mesh.nearest(place(&mut random)));
+            if let (Some(from), Some(to)) = (from, to) {
+                let cost = random.range(0.5, 20.) as f32;
+                let _ = mesh.put_link(&format!("jump {i}"), Link::new(from, to).one_way().cost(cost));
+            }
+        }
+        let cost = |path: &Path| -> f64 {
+            let legs = path.stops.windows(2).map(|leg| match &leg[0].link {
+                Some(name) => f64::from(Ground::link(&mesh, name).unwrap().cost.unwrap()),
+                None => leg[0].at.distance_to(leg[1].at),
+            });
+            legs.sum()
+        };
+        let goal = place(&mut random);
+        // Some stand at the same place, and some at the goal.
+        let mut from: Vec<_> = (0..40).map(|_| (place(&mut random), 0.4)).collect();
+        from.extend([from[0], (goal, 0.4), from[1]]);
+        let together = mesh.find_paths(&from, goal, &Costs::new(), u32::MAX);
+        assert_eq!(together.len(), from.len());
+        for ((from, radius), (path, looked)) in from.iter().zip(&together) {
+            work[0] += looked;
+            let alone = mesh.find_path(*from, goal, *radius, &Costs::new(), &mut work[1]);
+            let (path, alone) = match (path, &alone) {
+                (Ok(path), Ok(alone)) => (path, alone),
+                (path, alone) => {
+                    assert_eq!(path.as_ref().err(), alone.as_ref().err());
+                    continue;
+                }
+            };
+            let (a, b) = (cost(path), cost(alone));
+            assert!((a - b).abs() < 0.03 + b * 1e-4, "round {round}: {a} and {b}\n{path:?}\n{alone:?}");
+            let ends = |path: &Path| [path.stops[0].at, path.stops[path.stops.len() - 1].at];
+            assert_eq!(ends(path), ends(alone), "round {round}");
+            assert!(path.stops.windows(2).all(|leg| leg[0].link.is_some() || mesh.is_clear(leg[0].at, leg[1].at, 0.)));
+            compared += 1;
+            links += path.stops.iter().filter(|stop| stop.link.is_some()).count();
+        }
+        // It ends where it was told to, and what it found until then is the same.
+        let few = mesh.find_paths(&from, goal, &Costs::new(), 100);
+        assert!(!few.is_empty() && few[..] == together[..few.len()]);
+    }
+    assert!(compared > 1000 && links > 50 && work[0] < work[1], "{compared} ways, {links} links, {work:?} places");
+}
+
 /// Walkers are often pushed against a corner, and there every angle is a matter of rounding.
 #[test]
 fn a_path_can_begin_and_end_beside_any_corner() {

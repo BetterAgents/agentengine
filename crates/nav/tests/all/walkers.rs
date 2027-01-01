@@ -429,20 +429,34 @@ fn searches_are_spread_over_ticks() {
 
 #[test]
 fn a_large_group_begins_to_walk_at_once() {
-    let pillars = (0..36).map(|i| block(18. + (i % 6) as f32 * 12., 0., 18. + (i / 6) as f32 * 12., 3., 3., 3.));
+    // How many ticks it takes until nobody waits for a way.
+    let order = |ground: &dyn Ground, goal: &dyn Fn(usize) -> Vec3| {
+        let mut world = world();
+        for i in 0..1000 {
+            let from = v(2. + (i % 40) as f32, 0., 2. + (i / 40) as f32);
+            add(&mut world, "one", from, Walker::default().with_goal(goal(i)));
+        }
+        let waiting = |world: &World| world.all::<Walker>().any(|(_, walker)| walker.state == WalkerState::Planning);
+        let ticks = (1..100).find(|_| {
+            navigate(&mut world, ground, TICK);
+            !waiting(&world)
+        });
+        ticks.unwrap()
+    };
+    let corner = |i: usize, far: f32| 18. + i as f32 * far;
+    let pillars = (0..36).map(|i| block(corner(i % 6, 12.), 0., corner(i / 6, 12.), 3., 3., 3.));
     let floor = block(0., -1., 0., 100., 1., 100.);
     let pieces = std::iter::once(floor).chain(pillars).enumerate().map(|(i, piece)| (i.to_string(), piece));
     let mesh = NavMesh::build(NavSettings::default(), pieces).unwrap();
-    let mut world = world();
-    for i in 0..1000 {
-        let place = |x: f32, z: f32| v(x + (i % 40) as f32, 0., z + (i / 40) as f32);
-        add(&mut world, "one", place(2., 2.), Walker::default().with_goal(place(58., 73.)));
+    assert!(order(&mesh, &|i| v(58. + (i % 40) as f32, 0., 73. + (i / 40) as f32)) <= 10);
+    assert!(order(&mesh, &|_| v(92., 0., 92.)) <= 5);
+    let mut grid = Grid::new(100, 100).with_origin(Vec2::new(0., -100.)).with_radius(0.4);
+    for cell in
+        grid.cells().filter(|cell| [cell.x, 99 - cell.y].iter().all(|a| (18..81).contains(a) && (a - 18) % 12 < 3))
+    {
+        grid.block(cell);
     }
-    for _ in 0..10 {
-        navigate(&mut world, &mesh, TICK);
-    }
-    let waiting = world.all::<Walker>().filter(|(_, walker)| walker.state == WalkerState::Planning).count();
-    assert_eq!(waiting, 0);
+    assert!(order(&grid, &|_| v(92., 0., 92.)) <= 5);
 }
 
 #[test]

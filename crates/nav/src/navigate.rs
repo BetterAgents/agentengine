@@ -37,6 +37,8 @@ pub struct Options<'a> {
     ///
     /// The default lets a group of 1,000 begin to walk 80 m within 10 ticks, so an order seems to be obeyed at once. Such
     /// a tick takes up to 3 ms longer on one thread and less than 1 ms on four. Where nobody needs a path it costs nothing.
+    /// Walkers with exactly the same goal share their searches. 1,000 of them all walk after 4 ticks, and after 8 on a mesh
+    /// if it is 220 m away. A goal for each takes 5 and 24 ticks there, and on a grid 14 and 88.
     pub work: u32,
     /// Which walkers to move. The others are only in the way. For a game that has one mesh for people and another one
     /// for giants, and calls this once for each.
@@ -349,5 +351,50 @@ fn a_crowd_walks_the_same_way_with_any_number_of_threads() {
     for threads in [1, 2, 3, 5, 8] {
         let team = Team::new(threads);
         assert!(team.threads() == threads && walk(Some(&team)) == one, "{threads} threads walk another way");
+    }
+}
+
+/// A group goes to one place, which takes several ticks and is another place soon after.
+#[test]
+fn a_group_to_one_place_walks_the_same_way_with_any_number_of_threads() {
+    use crate::{Grid, NavMesh, NavSettings, Piece};
+    use agentengine_core::{Aabb, Vec2, Vec2i};
+    use agentengine_reflect::state_hash;
+
+    let v = Vec3::new;
+    let pillar = |i: i32| (4 + i % 6 * 6, 4 + i / 6 * 6);
+    let block = |x, y, z, wide, high| Piece::block(Aabb::new(v(x, y, z), v(wide, high, wide)));
+    let pieces = (0..36).map(|i| (format!("{i}"), block(pillar(i).0 as f32, 0., pillar(i).1 as f32, 2., 3.)));
+    let floor = ("floor".to_owned(), block(0., -1., 0., 40., 1.));
+    let mesh = NavMesh::build(NavSettings::default(), pieces.chain([floor])).unwrap();
+    let mut grid = Grid::new(40, 40).with_origin(Vec2::new(0., -40.)).with_radius(0.4);
+    for (i, side) in (0..36).flat_map(|i| (0..4).map(move |side| (i, side))) {
+        grid.block(Vec2i::new(pillar(i).0 + side % 2, 39 - pillar(i).1 - side / 2));
+    }
+    for (ground, work) in [(&mesh as &dyn Ground, 1000), (&grid, 2500)] {
+        let walk = |team: Option<&Team>| {
+            let mut world = World::new();
+            let all: Vec<_> = (0..600).map(|_| world.spawn_unnamed()).collect();
+            for (i, one) in all.iter().copied().enumerate() {
+                let walker = Walker { radius: [0.2, 0.3, 0.4][i % 3], ..Walker::default() };
+                world.with(one, Transform::at(v(1. + (i % 40) as f32 * 0.9, 0., 1. + (i / 40) as f32 * 0.9)));
+                world.with(one, walker.with_goal(v(36., 0., 38.)));
+            }
+            let (options, mut waiting) = (Options { work, ..Options::default() }, Vec::new());
+            for tick in 0..60 {
+                if tick == 2 {
+                    let goal = Some(Goal::Point(v(3., 0., 38.)));
+                    all.iter().for_each(|one| world.get_mut::<Walker>(*one).unwrap().goal = goal);
+                }
+                navigate_on(&mut world, ground, 1. / 30., &options, team);
+                waiting.push(world.all::<Walker>().filter(|(_, one)| one.state == WalkerState::Planning).count());
+            }
+            (state_hash(&world), waiting)
+        };
+        let one = walk(None);
+        assert!(one.1[0] > 0 && one.1[2] > one.1[1] && one.1[59] == 0, "{:?}", one.1);
+        for threads in [2, 4, 7] {
+            assert_eq!(walk(Some(&Team::new(threads))), one, "{threads} threads");
+        }
     }
 }

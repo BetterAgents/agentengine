@@ -34,6 +34,26 @@ impl Bits {
         if y < 0 || y >= self.height { u64::MAX } else { self.words[y as usize * self.stride + word] }
     }
 
+    /// Which single steps from a cell nothing is in the way of, a bit for each in the order of `STEPS`. A diagonal one
+    /// needs both cells beside it too.
+    #[inline]
+    pub fn free_around(&self, x: i32, y: i32) -> u32 {
+        // Three cells of a row, from x - 1 on.
+        let three = |y: i32| {
+            if x % 64 == 0 || x % 64 == 63 {
+                return (0..3).fold(0, |bits, i| bits | u32::from(!self.blocked(x - 1 + i, y)) << i);
+            }
+            !(self.word(x as usize / 64, y) >> (x % 64 - 1)) as u32 & 7
+        };
+        let (below, here, above) = (three(y - 1), three(y), three(y + 1));
+        let (right, left, up, down) = (here >> 2 & 1, here & 1, above >> 1 & 1, below >> 1 & 1);
+        let diagonal = [above >> 2 & right & up, above & left & up, below & left & down, below >> 2 & right & down];
+        diagonal
+            .iter()
+            .enumerate()
+            .fold(right | up << 1 | left << 2 | down << 3, |all, (i, one)| all | (one & 1) << (4 + i))
+    }
+
     /// From `x`, which is open, towards higher numbers: the next cell where a search has to stop. Either it
     /// is blocked, or a blocked cell beside the row has just ended there, so that a way to the side begins.
     #[inline]
@@ -121,6 +141,12 @@ fn scans_agree_with_a_look_at_every_cell() {
             bits.blocked(x, 1) || begins(0) || begins(2)
         };
         for x in 0..width {
+            let free = |x: i32, y: i32| !bits.blocked(x, y);
+            let steps = super::search::STEPS
+                .iter()
+                .map(|s| free(x + s.x, 1 + s.y) && (s.x == 0 || s.y == 0 || free(x + s.x, 1) && free(x, 1 + s.y)));
+            let steps = steps.enumerate().fold(0, |all, (i, free)| all | u32::from(free) << i);
+            assert_eq!(bits.free_around(x, 1), steps, "around {x} of {width}");
             assert_eq!(bits.stop_after(x, 1), (x + 1..).find(|x| stops(*x, 1)).unwrap(), "after {x} of {width}");
             assert_eq!(bits.stop_before(x, 1), (0..x).rev().find(|x| stops(*x, -1)).unwrap_or(-1), "before {x}");
             for to in x..width {
