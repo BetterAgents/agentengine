@@ -53,6 +53,10 @@ fn pose(m: &Motor) -> Transform {
   another moving body, has a parent, uses a different shape or stands on an unnamed collider. Use
   separate collision layers for independent players. Moving platforms, body pushing, root motion,
   freeze and animation limits require a richer replay context. Use a sampled pose alone for those.
+- **Digging ahead.** After `plan.character(..)`, `plan.acts(|game, physics, who, input, tick| ..)` has the rule for what a
+  hand does to [blocks](../crates/game/Blocks.md#in-a-room). The guest calls it once per input, before it walks, and the
+  host does the same in `step`. Cells of `Blocks` are put right by the host. Nothing else is, so do not take
+  from a bag there. `physics` has the ground and what stands still, and no other player.
 - A teleport calls `step.cut(entity)`. Corrections smaller than the chosen distance ease out over
   six ticks. Set the distance to zero where an offset can take the camera through a wall.
   `Multiplayer::present` runs once per guest update to select a camera or change local cosmetics.

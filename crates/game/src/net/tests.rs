@@ -1,6 +1,8 @@
 #[cfg(feature = "p2p")]
 use super::Room;
 use super::*;
+#[cfg(feature = "physics")]
+mod blocks;
 #[cfg(feature = "mods")]
 pub(super) mod coded;
 mod crew;

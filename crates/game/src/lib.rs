@@ -231,6 +231,19 @@ pub use agentengine_ui as ui;
 /// Entities and their components, and what a component needs that brings parts: [`Maker`](world::Maker).
 pub use agentengine_world as world;
 
+/// Items for a game with the feature `multiplayer`. Without it they are left out, so that one file serves both.
+#[cfg(feature = "multiplayer")]
+#[macro_export]
+macro_rules! with_multiplayer {
+    ($($item:item)*) => { $($item)* };
+}
+/// Items for a game with the feature `multiplayer`. Without it they are left out, so that one file serves both.
+#[cfg(not(feature = "multiplayer"))]
+#[macro_export]
+macro_rules! with_multiplayer {
+    ($($item:item)*) => {};
+}
+
 /// What almost every file of a game needs: `use agentengine_game::prelude::*;`
 pub mod prelude {
     #[cfg(all(feature = "multiplayer", not(feature = "packaged")))]

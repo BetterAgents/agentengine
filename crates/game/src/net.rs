@@ -2,7 +2,7 @@
 //! receives the view the host chose for it. [`NetPlay`] drives all of them from one test.
 use crate::{Controls, Game, Start};
 use agentengine_core::Result;
-pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message};
+pub use agentengine_net::{Conditions, HOST, InputStats, PLAYERS, PeerId, Traffic, Wire, message, take};
 #[cfg(any(feature = "physics", feature = "physics-flat"))]
 mod character;
 pub(crate) mod crew;
@@ -10,6 +10,7 @@ mod crowd;
 mod cue;
 mod doll;
 mod figure;
+mod ground;
 pub use crew::Who;
 pub(crate) use cue::Effect;
 #[cfg(feature = "p2p")]

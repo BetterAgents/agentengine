@@ -289,6 +289,7 @@ impl<G: Multiplayer> Plan<G> {
             format!("input {}\nview {}", G::Input::schema(), G::View::schema()),
             "host 1 owns state, net_owner names the player supplying movement".into(),
             "input and view use datagrams, requests to the host and events to guests are reliable".into(),
+            "the cells of blocks are sent without registration, as far as they differ from those of the replica".into(),
             "Spawn and Change are ordered, Sample uses absolute datagrams, every third tick while it changes and seldom while it stands".into(),
             "the figure of a root moves by its place, and its state, layers and ground are sent without registration".into(),
             "a figure of a root that goes limp is sent without registration, and its owner predicts nothing while it is down"

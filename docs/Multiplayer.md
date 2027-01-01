@@ -241,6 +241,8 @@ net::message! { struct Used { times: u16 } }
   The host steps the join next. `room.leave(peer)?` clears that connection. A leave before the first step
   produces no membership commands. Run `room.check()?` after exercising either case.
 
+- Ground of [`blocks`](../crates/game/Blocks.md#in-a-room) needs no line in the plan: each guest gets what is dug and built.
+
 ### When there is much to see
 
 No size of the world sends a guest away. What does not fit comes later or is left out, and the log of the host says so.

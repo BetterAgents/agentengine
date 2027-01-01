@@ -92,6 +92,15 @@ tunnels one block wide make the ground in `new` with `NavSettings { step: 1., ra
 `agentengine_game::nav`, and give each walker `character.step_height = 1` and `walker.radius = 0.3`. The point to
 aim with is in the recipe `first-person`, and `game/Blocks.md` of the engine has all that blocks can do.
 
+In a [room](multiplayer.md) the ground needs nothing: what the host digs, everybody has, also whoever comes later. Let
+players send what their hands do in `Input`, with the direction of their view, because the host has no camera of them, and
+dig in `step` for the player who sent it. To see the own hole at once and not after the way to the host and back, give the
+same function to the plan, after `plan.character(..)`:
+
+    plan.acts(|game, physics, who, input, _| hand(&mut game.world, physics, who, input));
+
+The piece `system/dig` has all of this ready: `agentengine kits system/dig` shows its lines for a room.
+
 ```sh
 agentengine run "set world/player/transform/position [-14.5, 0, 8]; step 5; press 'mouse left'; step 2; press 'mouse left'; step 2; press 'mouse left'; step 2; send look pitch=-25; step 2; press 'mouse left'; step 2; press 'mouse left'; step 2; expect bag == ['earth', 'earth', 'earth', 'earth', 'earth']; shot; press 'mouse right'; step 2; expect bag == ['earth', 'earth', 'earth', 'earth']"
 ```

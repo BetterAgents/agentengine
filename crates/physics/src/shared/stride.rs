@@ -89,40 +89,47 @@ impl Physics {
     }
 
     /// Prepare a private copy of static collision geometry once per controlled lifetime.
-    /// Recreate it if the game changes the scenery, units, layers or gravity.
+    /// Recreate it if the game changes the units, layers or gravity, and use [`Walking::scene`] for other scenery.
     pub fn walking(&self, world: &World, entity: Entity) -> Result<Walking> {
-        if !world.contains(entity) || world.parent(entity).is_some() {
-            return Err(missing(world, entity));
-        }
-        let mut scene = world.clone();
+        let mut world = scenery(world, entity)?;
         let mut physics = Self::with_unit(self.unit);
         physics.gravity = self.gravity;
         physics.state.models = self.state.models.clone();
         physics.state.layers = self.state.layers.clone();
-        // A body may own colliders on other entities. Exclude those too, using the unmodified world.
-        for e in world.entities() {
-            scene.remove::<Joint>(e);
-            if e == entity {
-                continue;
-            }
-            let moving =
-                |e| world.has::<Character>(e) || world.get::<Body>(e).is_some_and(|b| b.kind != BodyKind::Fixed);
-            let mut carrier = Some(e);
-            while let Some(c) = carrier {
-                if moving(c) || world.has::<Body>(c) {
-                    break;
-                }
-                carrier = world.parent(c);
-            }
-            if carrier.is_some_and(moving) {
-                scene.remove::<Collider>(e);
-                scene.remove::<Body>(e);
-                scene.remove::<Character>(e);
-            }
-        }
-        physics.sync(&mut scene);
-        Ok(Walking { physics, world: scene, entity })
+        physics.state.tiles = self.state.tiles.clone().without_colliders();
+        physics.work.shapes = self.work.shapes.clone();
+        physics.sync(&mut world);
+        Ok(Walking { physics, world, entity, stood: None })
     }
+}
+
+/// A copy of the world with this character and all that stands still.
+fn scenery(world: &World, entity: Entity) -> Result<World> {
+    if !world.contains(entity) || world.parent(entity).is_some() {
+        return Err(missing(world, entity));
+    }
+    let mut scene = world.clone();
+    // A body may own colliders on other entities. Exclude those too, using the unmodified world.
+    for e in world.entities() {
+        scene.remove::<Joint>(e);
+        if e == entity {
+            continue;
+        }
+        let moving = |e| world.has::<Character>(e) || world.get::<Body>(e).is_some_and(|b| b.kind != BodyKind::Fixed);
+        let mut carrier = Some(e);
+        while let Some(c) = carrier {
+            if moving(c) || world.has::<Body>(c) {
+                break;
+            }
+            carrier = world.parent(c);
+        }
+        if carrier.is_some_and(moving) {
+            scene.remove::<Collider>(e);
+            scene.remove::<Body>(e);
+            scene.remove::<Character>(e);
+        }
+    }
+    Ok(scene)
 }
 
 /// A reusable movement query for an independent character. The scratch world and handles are local.
@@ -131,20 +138,33 @@ pub struct Walking {
     physics: Physics,
     world: World,
     entity: Entity,
+    /// Ground can have many colliders, and a stride only says whose it is. This is the last one.
+    stood: Option<ColliderHandle>,
 }
 impl Walking {
+    /// The copy of the static scenery and its physics, to ask who is in the way, or to change the scenery between two
+    /// calls of [`advance`](Self::advance).
+    pub fn scene(&mut self) -> (&mut World, &mut Physics) {
+        (&mut self.world, &mut self.physics)
+    }
+    /// Take the scenery of this world from now on. Only what is new there costs time.
+    pub fn renew(&mut self, world: &World) -> Result {
+        self.world = scenery(world, self.entity)?;
+        self.physics.sync(&mut self.world);
+        Ok(())
+    }
     pub fn advance(&mut self, stride: &mut Stride) -> Result {
-        let Self { physics, world, entity } = self;
+        let Self { physics, world, entity, stood } = self;
         let entity = *entity;
         stride.install(world, entity)?;
         physics.sync(world);
         let lookup = |name: &str| -> Result<ColliderHandle> {
             let entity = world.find(name).ok_or_else(|| support(name))?;
-            physics
-                .link(entity)
-                .and_then(|link| link.collider.as_ref())
-                .and_then(|c| c.handle)
-                .ok_or_else(|| support(name))
+            let is_of = |handle: &ColliderHandle| {
+                let solid = physics.state.colliders.get(*handle);
+                solid.is_some_and(|solid| solid.user_data as u64 == entity.to_bits())
+            };
+            stood.filter(is_of).or_else(|| physics.handles(entity).next()).ok_or_else(|| support(name))
         };
         let walker = Walker {
             ground: stride.ground.as_deref().map(lookup).transpose()?,
@@ -162,6 +182,7 @@ impl Walking {
         physics.sync(world);
         physics.clear_away();
         physics.walk(world);
+        *stood = physics.link(entity).and_then(|link| link.walker.ground);
         *stride = physics.stride(world, entity)?;
         Ok(())
     }

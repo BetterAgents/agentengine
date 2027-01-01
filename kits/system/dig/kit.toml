@@ -1,5 +1,5 @@
 about = "Dig in ground of blocks and build with it: kinds that take their time or a tool, cracks that grow, crumbs, a bag with a bar for it, and dynamite. For a mine, a building game, or walls that break."
-tags = ["dig", "mine", "mining", "build", "block", "blocks", "voxel", "minecraft", "pickaxe", "hardness", "hotbar", "dynamite", "explosion", "cave", "ore", "sandbox", "tunnel", "destructible"]
+tags = ["dig", "mine", "mining", "build", "block", "blocks", "voxel", "minecraft", "pickaxe", "hardness", "hotbar", "dynamite", "explosion", "cave", "ore", "multiplayer", "sandbox", "tunnel", "destructible"]
 world = "space"
 needs = ["system/moves", "sound/world", "sound/shots"]
 use = """
@@ -76,6 +76,20 @@ send.extend(wishes.into_iter().map(Command::Dig));
 // Somebody else digs when the game says so in a tick: `digger = { at = { Point = [3, 1, 0] } }` and `digger.wish.dig = true`.
 // `gives = "coin"` puts something into the bag that is no block. Only what is in `blocks.kinds` or lies there can be built.
 // A kind with `like` or a picture needs `crumbs = "#8a6244"` and `picture = "textures/dirt/color.webp"` in its `hardness`.
+// In a room (`features = ["multiplayer"]`, `docs/Multiplayer.md` of the engine) everybody has the same ground without a
+// line. The prefab of a player has `digger = { .. }` without `player`, and `layers = "player", hits = "!player"` in its
+// collider, so that it walks and digs ahead of the host. Its camera is at its eyes. In place of the lines for `Command::Dig`:
+net::message! {
+    #[derive(Clone, Copy, Default, PartialEq, Reflect)]
+    pub struct Input { walk: [i8; 2], hand: dig::Hand }                     // `walk` is yours.
+}
+Input { walk, hand: dig::Hand::read(&self.world, controls) }                // In `input`.
+input.hand.give(&mut self.world, who);                                      // In `step`, for the player who sent it.
+plan.prefab::<Miner>("miner").sample::<Transform>().owner_only::<dig::Digger>();    // In `network`. Each gets the own bag.
+plan.character::<Miner>(|game| &game.physics, drive);
+plan.acts(|game, physics, who, input, _| dig::ahead(&mut game.world, physics, who, input.hand));
+// `dig::draw` and `dig::bar` show those of the own player. A click on the bar stays on this computer, so choose with the
+// keys. Sounds and crumbs stay at the host, as all of them: tell guests with `step.event` what `dig::step` has returned.
 // Hills and caves from a seed: `Blocks` and `land::Noise` in `game/Blocks.md` of the engine.
 """
 

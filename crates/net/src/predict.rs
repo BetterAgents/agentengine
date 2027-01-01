@@ -31,11 +31,13 @@ pub struct Prediction<I> {
     frames: VecDeque<Frame<I>>,
     current: Option<Vec<u8>>,
     first: Option<Tick>,
+    /// The steps could come out otherwise now.
+    doubts: bool,
     stats: PredictionStats,
 }
 impl<I> Default for Prediction<I> {
     fn default() -> Self {
-        Self { frames: VecDeque::new(), current: None, first: None, stats: PredictionStats::default() }
+        Self { frames: VecDeque::new(), current: None, first: None, doubts: false, stats: PredictionStats::default() }
     }
 }
 impl<I: Default> Prediction<I> {
@@ -72,6 +74,11 @@ impl<I: Default> Prediction<I> {
             frame.after = None;
         }
     }
+    /// What the steps depend on is not the same any more, such as ground that somebody has dug. So the next checkpoint
+    /// is replayed even if it is as expected.
+    pub fn doubt(&mut self) {
+        self.doubts = true;
+    }
     fn forget_pose(&mut self) {
         self.current = None;
         self.stats.confirmed = None;
@@ -95,17 +102,20 @@ impl<I: Default> Prediction<I> {
         let mut corrected = false;
         let mut replay = false;
         let previous = self.stats.predicted;
+        let mut doubted = None;
         if let Some((tick, state)) = checkpoint.filter(|(tick, _)| self.stats.confirmed.is_none_or(|old| *tick > old)) {
             let known = self.frames.iter().find(|f| f.tick == tick).and_then(|f| f.after.as_ref());
             let same = known.is_some_and(|s| *s == state);
-            if !same || self.stats.waiting {
+            let doubts = std::mem::take(&mut self.doubts);
+            if !same || doubts || self.stats.waiting {
                 corrected = known.is_some() && !same;
                 self.stats.corrections += u64::from(corrected);
                 if self.stats.waiting || previous.is_some_and(|p| p < tick) {
                     self.stats.resyncs += 1;
                 }
                 replay = previous.is_some_and(|p| p > tick);
-                self.current = Some(state);
+                let before = self.current.replace(state);
+                doubted = before.filter(|_| doubts && same && replay);
                 self.stats.predicted = Some(tick);
             }
             self.stats.waiting = false;
@@ -139,6 +149,10 @@ impl<I: Default> Prediction<I> {
             self.current = Some(after);
             at = tick;
             self.stats.predicted = Some(at);
+        }
+        if doubted.is_some_and(|before| self.current.as_ref() != Some(&before)) {
+            corrected = true;
+            self.stats.corrections += 1;
         }
         self.stats.deepest = self.stats.deepest.max(self.stats.last_replay);
         self.stats.replayed += self.stats.last_replay as u64;
