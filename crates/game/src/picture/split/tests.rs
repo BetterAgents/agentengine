@@ -11,6 +11,9 @@ const SIZE: [u32; 2] = [480, 270];
 #[derive(Clone, Reflect)]
 struct Yard {
     world: World,
+    flat: bool,
+    /// Whether each player has their name in their view.
+    names: bool,
 }
 #[derive(Clone, Reflect)]
 enum Do {
@@ -25,6 +28,16 @@ const COLORS: [Color; 4] =
 impl Yard {
     fn join(&mut self, who: u8) {
         let world = &mut self.world;
+        if self.flat {
+            let (hero, at) = (world.spawn(&format!("hero{who}")), Vec2::new(f32::from(who) * 30., 0.));
+            let form = Form::Circle { radius: 1. };
+            let shape = Shape2 { form, fill: COLORS[usize::from(who) - 1], ..Shape2::default() };
+            world.with(hero, Transform2::at(at)).with(hero, shape);
+            let eye = world.spawn(&format!("camera{who}"));
+            let look = Camera2 { follow: Some(hero), player: who, ..Camera2::new(9.) };
+            world.with(eye, Transform2::at(at)).with(eye, look);
+            return;
+        }
         let hero = world.spawn(&format!("hero{who}"));
         let at = Vec3::new(f32::from(who) * 3. - 5., 0.8, f32::from(who) * -2.);
         world.with(hero, Transform::at(at)).with(hero, Mesh::cuboid(0.5, 1.6, 0.4));
@@ -37,8 +50,22 @@ impl Yard {
 impl Game for Yard {
     const NAME: &str = "yard";
     type Command = Do;
+    fn scenes() -> Vec<String> {
+        vec!["yard".into(), "flat".into()]
+    }
     fn new(start: &mut Start) -> Result<Self> {
         let mut world = start.world();
+        if start.scene.as_deref() == Some("flat") {
+            for i in 0..40 {
+                let form = Form::Rect { size: Vec2::new(0.5, 3.), corner: 0. };
+                let post = world.spawn("post");
+                world.with(post, Transform2::at(Vec2::new(i as f32 * 4., -2.)));
+                world.with(post, Shape2 { form, fill: Color::rgb(0.5, 0.5, 0.6), ..Shape2::default() });
+            }
+            let mut yard = Self { world, flat: true, names: false };
+            yard.join(1);
+            return Ok(yard);
+        }
         let ground = world.spawn("ground");
         world.with(ground, Mesh::plane(40., 40.)).with(ground, Material::color(Color::rgb(0.4, 0.45, 0.4)));
         for i in 0..12 {
@@ -51,7 +78,7 @@ impl Game for Yard {
         world.with(lamp, light).with(lamp, Transform::at(Vec3::new(1., 3., -5.)));
         let sky = world.spawn("sky");
         world.with(sky, Sky::default());
-        let mut yard = Self { world };
+        let mut yard = Self { world, flat: false, names: false };
         yard.join(1);
         Ok(yard)
     }
@@ -87,6 +114,15 @@ impl Game for Yard {
     fn world_mut(&mut self) -> Option<&mut World> {
         Some(&mut self.world)
     }
+    fn ui(&self, ui: &mut Ui, _: &mut Vec<Do>) {
+        for who in 1..=4 {
+            if self.names && self.world.find(&format!("hero{who}")).is_some() {
+                ui.in_view(who, |ui| {
+                    ui.anchor(Anchor::BottomRight).id("name").panel(|ui| ui.label(format!("Player {who}")));
+                });
+            }
+        }
+    }
     fn draw(&self, frame: &mut Frame) {
         let color = COLORS[frame.player.saturating_sub(1).min(3)];
         frame.canvas.draw_rect(Rect2::new(Vec2::ZERO, Vec2::new(frame.size.x * 0.2, 30.)), color, true, -1., false);
@@ -94,8 +130,11 @@ impl Game for Yard {
 }
 
 fn yard(players: u8) -> Host<Yard> {
+    place("yard", players)
+}
+fn place(scene: &str, players: u8) -> Host<Yard> {
     let folder = tempfile::tempdir().unwrap();
-    let mut host = Host::new(Session::<Yard>::new(1, None, folder.path().into()).unwrap());
+    let mut host = Host::new(Session::<Yard>::new(1, Some(scene), folder.path().into()).unwrap());
     (2..=players).for_each(|who| host.session.send(Do::Join(who)));
     (0..30).for_each(|_| host.step());
     host
@@ -221,5 +260,84 @@ fn what_a_view_gathers_over_time_is_its_own() -> Result<()> {
         let alone = shown(&mut alone, &Shot { player: Some(who), ..Shot::new(area.size) }, 12)?;
         assert!(alone == cut(&all, *area), "view {who}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_flat_game_is_divided_too() -> Result<()> {
+    let mut host = place("flat", 3);
+    let all = host.take(&Shot::new(SIZE))?;
+    keep("split_flat.png", &all);
+    for (who, area) in (1..).zip(areas(SIZE, 3)) {
+        let alone = host.take(&Shot { player: Some(who), ..Shot::new(area.size) })?;
+        assert!(alone.rgba == cut(&all, area), "view {who}");
+    }
+    // The pointer is on the world of the view that it is over.
+    let third = areas(SIZE, 3)[2];
+    let middle = [0, 1].map(|i| (third.corner[i] + third.size[i] / 2) as f32);
+    host.size = SIZE;
+    host.pointer(middle.into())?;
+    let at = host.session.controls.pointer2();
+    assert!((at - Vec2::new(90., 0.)).length() < 0.1, "{at:?}");
+    let seen = host.inspect(&Shot::new(SIZE), 100)?;
+    assert_eq!(seen["views"].as_array().unwrap().len(), 3);
+    let hero = seen["entities"].as_array().unwrap().iter().find(|one| one["entity"] == "hero3").unwrap().clone();
+    assert_eq!(hero["player"], 3);
+    let picked = host.pick(&Shot::new(SIZE), middle.into())?;
+    assert!(picked.to_string().contains("hero3"), "{picked} {hero}");
+    Ok(())
+}
+
+#[test]
+fn each_player_points_hears_and_reads_in_their_own_view() -> Result<()> {
+    let mut host = yard(2);
+    host.session.state.game.names = true;
+    host.size = SIZE;
+    let areas = areas(SIZE, 2);
+    for (who, area) in (1..).zip(&areas) {
+        let world = &host.session.state.game.world;
+        // Their head, because the picture ends above the feet.
+        let hero = world.global(world.find(&format!("hero{who}")).unwrap()).origin + Vec3::UP * 0.7;
+        let eye = crate::Eye::of_player(world, who).unwrap();
+        let own = Vec2::new(area.size[0] as f32, area.size[1] as f32);
+        let pixel = eye.project(hero, own).unwrap() + Vec2::new(area.corner[0] as f32, area.corner[1] as f32);
+        host.pointer(pixel)?;
+        let picked = host.pick(&Shot::new(SIZE), pixel)?;
+        assert!(picked[0].to_string().contains(&format!("hero{who}")), "{picked}");
+        let near = |ray: Option<(Vec3, Vec3)>| {
+            let (from, way) = ray.unwrap();
+            (from + way * from.distance_to(hero)).distance_to(hero) < 0.05
+        };
+        let controls = &host.session.controls;
+        assert!(near(controls.ray()), "view {who}");
+        assert!(near(controls.player(who).ray()), "view {who}");
+        let other = controls.player(3 - who);
+        assert!(!near(other.ray()), "the other one has another camera");
+        assert!(!(0. ..other.size.x).contains(&other.pointer().x), "and the pointer is beside their view");
+    }
+    host.prepare(&Shot::new(SIZE))?;
+    assert_eq!(host.ears.len(), 2);
+    host.describe_ui(SIZE, true)?;
+    let ui = host.menu.ui()?;
+    let scale = f64::from(ui.view().x.x);
+    for (who, area) in (1..).zip(&areas) {
+        let rect = ui.get(&format!("view-{who}/name"))?.rect;
+        let end = rect.end() * scale - Vec2::new(area.corner[0] as f32, area.corner[1] as f32);
+        let free = Vec2::new(area.size[0] as f32, area.size[1] as f32) - end;
+        assert!((1. ..30.).contains(&free.x) && (1. ..30.).contains(&free.y), "{who}: {rect:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fifth_player_is_told_and_not_drawn() -> Result<()> {
+    let mut host = yard(4);
+    let world = &mut host.session.state.game.world;
+    let (eye, fifth) = (world.find("camera1").unwrap(), world.spawn("camera5"));
+    let camera = world.get::<Camera>(eye).unwrap().clone();
+    world.with(fifth, Transform::default()).with(fifth, Camera { player: 5, ..camera });
+    let picture = host.compose(&Shot::new(SIZE))?;
+    assert_eq!(picture.panes.len(), 4);
+    assert!(picture.faults.iter().any(|fault| fault.cause.contains("5 players")), "{:?}", picture.faults);
     Ok(())
 }

@@ -701,7 +701,8 @@ mod tests {
         let corner =
             Layout { place: Place::Parent(Anchor::BottomRight), offset: Vec2::new(3., 4.), ..Layout::default() };
         let menu = Layout { place: Place::Beside(1), offset: Vec2::new(0., 2.), ..Layout::default() };
-        let mut nodes = tree(&[(0, Layout::default(), [0.; 2]), (1, corner, [20., 10.]), (1, menu, [5., 30.])]);
+        let root = Layout { pad: [8.; 4], ..Layout::default() };
+        let mut nodes = tree(&[(0, root, [0.; 2]), (1, corner, [20., 10.]), (1, menu, [5., 30.])]);
         let area = Area { size: [200., 100.], inset: [8., 8., 8., 8.], scale: 1. };
         Solver::default().solve(&mut nodes, area, |_, _, _| None);
         assert_eq!(nodes[1].position, [200. - 8. - 20. - 3., 100. - 8. - 10. - 4.]);
