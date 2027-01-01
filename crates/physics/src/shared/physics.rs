@@ -262,7 +262,13 @@ impl Physics {
     pub fn start_over(&mut self) {
         let State { layers, models, tiles, .. } = std::mem::take(&mut *self.state);
         *self.state = State { layers, models, tiles: tiles.without_colliders(), ..State::default() };
-        self.work = Workspace { shapes: self.work.shapes.take(), ..Workspace::default() };
+        self.forget_work();
+    }
+
+    /// Forget what was only kept to save time. It belongs to the state that was there until now.
+    pub(super) fn forget_work(&mut self) {
+        let Workspace { shapes, team, .. } = std::mem::take(&mut self.work);
+        self.work = Workspace { shapes, team, ..Workspace::default() };
         self.colliders_seen = None;
         self.most_extra = 0;
     }

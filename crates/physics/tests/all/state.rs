@@ -197,6 +197,36 @@ fn a_body_put_to_sleep_and_a_blow_to_its_neighbour_survive_a_save() {
 }
 
 #[test]
+fn walls_that_came_with_a_loaded_state_stop_what_is_fast() {
+    let game = |walls: &[f32]| {
+        let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };
+        let level = game.world.spawn("level");
+        for x in walls {
+            let wall = game.add("wall", at(*x, 0., 0.), None, Collider::cuboid(Vec3::new(0.05, 4., 4.)));
+            game.world.attach(wall, Some(level)).unwrap();
+        }
+        let body = Body { velocity: Vec3::new(900., 0., 0.), gravity_scale: 0., ..Body::dynamic() };
+        let bullet = game.add("bullet", at(0., 0., 0.), Some(body), Collider::ball(0.05));
+        game.physics.sync(&mut game.world);
+        (game, bullet)
+    };
+    // It moves by 15 metres in a step, and nobody changes anything between two of them.
+    for (before, now) in [(&[300.][..], &[22.][..]), (&[300., 310., 320.], &[22.]), (&[], &[22.]), (&[300.], &[])] {
+        let ((mut old, _), (mut new, bullet)) = (game(before), game(now));
+        (0..3).for_each(|_| old.physics.step(&mut old.world));
+        new.physics.step(&mut new.world);
+        old.world = new.world.clone();
+        old.physics.set_at(&["state"], &new.physics.to_save()["state"], &mut Reader::tolerant());
+        for _ in 0..4 {
+            old.physics.step(&mut old.world);
+            new.physics.step(&mut new.world);
+            assert_eq!(state_hash(&old), state_hash(&new), "{before:?} {now:?}");
+        }
+        assert_eq!(new.world.get::<Transform>(bullet).unwrap().position.x < 22.1, !now.is_empty());
+    }
+}
+
+#[test]
 fn a_pile_put_to_sleep_while_it_tumbles_rests_from_then_on() {
     for before in [25, 70, 150] {
         let mut game = Game { world: World::new(), physics: Physics::new(), tick: 0 };

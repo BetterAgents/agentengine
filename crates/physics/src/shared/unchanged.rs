@@ -30,7 +30,7 @@ fn versions(world: &World) -> [u64; 5] {
 
 impl Unchanged {
     // Only after a sync and a fastening that both found nothing to do.
-    // A parented link is always inspected by sync, so none can be here.
+    // Nobody notices here when something without physics above a parented link gets another parent, so none can be here.
     fn of(state: &State, world: &World, suspended: &[Entity]) -> Option<Box<Self>> {
         let mut roots = Vec::new();
         let mut driven = false;
