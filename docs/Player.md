@@ -94,7 +94,7 @@ assert_eq!((play.game().level, play.preferences().music), (2, 0.5));
   buttons have. `kits ui/prompts` has the pictures.
 - `step.keep(name, value)`, `step.kept(name)`, `start.kept(name)`, `ui.kept(name)`, `frame.kept(name)`, `play.kept(name)`.
 - `step.rumble(strength, seconds)` gives a `Rumble` to change: `strong` and `weak` are the two motors. Several at once add
-  up, and never to more than all. `play.rumbles()` tells a test what was asked for. It works on Windows and Linux. The
+  up, and never to more than all. `step.rumble(0.5, 0.2).player = Some(2)` is for one of several people. `play.rumbles()` tells a test what was asked for. It works on Windows and Linux. The
   library for gamepads has none on a Mac, and the row of the page is grey there.
 
 ## Saved games

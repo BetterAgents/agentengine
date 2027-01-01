@@ -813,7 +813,7 @@ impl<G: Game> Screen<G> {
         output.acquire(self.host.size)
     }
 
-    fn input(&mut self, mut event: Input) {
+    pub(crate) fn input(&mut self, mut event: Input) {
         if let Input::Move { delta, .. } = &mut event
             && self.socket.as_ref().is_some_and(Socket::is_held)
         {
@@ -829,7 +829,8 @@ impl<G: Game> Screen<G> {
             return;
         }
         // The panel for whoever makes the game comes first, then the interface. What the window is like concerns all.
-        let used = (self.live.is_none() && self.host.panel_window(event)) || self.host.menu.window(event);
+        let used = (self.live.is_none() && self.host.panel_window(event))
+            || !(self.host.session.controls.comes(event) && !self.host.menu.writes()) && self.host.menu.window(event);
         #[cfg(all(feature = "voice", feature = "p2p"))]
         if let Some(chat) = self.live.as_mut().and_then(|live| live.chat())
             && chat.event(event, used)
@@ -999,8 +1000,13 @@ impl<G: Game> Screen<G> {
             self.shaker.stop();
         }
         let share = session.preferences().rumble;
-        let [strong, weak] = self.shaker.go_on(new, elapsed.as_secs_f64()).map(|motor| motor * share);
-        desktop.rumble(None, [strong, weak]);
+        self.shaker.go_on(new, elapsed.as_secs_f64());
+        desktop.rumble(None, self.shaker.of(None).map(|motor| motor * share));
+        for who in session.controls.players() {
+            if let Some(pad) = session.controls.pad_for(who) {
+                desktop.rumble(Some(pad), self.shaker.of(Some(who)).map(|motor| motor * share));
+            }
+        }
     }
 
     /// The ticks that are due.

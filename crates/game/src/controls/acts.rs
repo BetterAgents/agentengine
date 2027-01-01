@@ -63,8 +63,8 @@ impl Controls {
         acts.extend(gone.map(|name| Act::Axis(name.clone())));
         let by_name = |pad: u8, stick: usize| {
             let is_it = |act: &Act| match act {
-                Act::Axis(name) if pad == 0 => {
-                    matches!(Range::parse(name), Ok(Range::Stick(axis, _)) if parts(stick).contains(&usize::from(axis)))
+                Act::Axis(name) if self.pad_of(name) == Some(pad) => {
+                    matches!(Range::parse(self.whose(name).1), Ok(Range::Stick(axis, _)) if parts(stick).contains(&usize::from(axis)))
                 }
                 Act::Key(Source::Trigger(own, axis)) => *own == pad && parts(stick).contains(&usize::from(*axis)),
                 _ => false,
@@ -160,8 +160,9 @@ impl Controls {
                     Some(value) => self.axes.insert(name.clone(), *value),
                     None => self.axes.remove(name),
                 };
-                if let Ok(Range::Stick(axis, _)) = Range::parse(name) {
-                    self.input(&Input::PadAxis { pad: 0, axis, value: before.sticks(0)[usize::from(axis)] as f32 });
+                if let Ok(Range::Stick(axis, _)) = Range::parse(self.whose(name).1) {
+                    let pad = self.pad_of(name).unwrap_or(0);
+                    self.input(&Input::PadAxis { pad, axis, value: before.sticks(pad)[usize::from(axis)] as f32 });
                 }
             }
             Act::Stick(pad, stick) => self.pads.entry(*pad).or_default().sticks[parts(*stick)]
@@ -186,8 +187,8 @@ impl Controls {
     /// As in a script: `space`, `jump` or `pad left x`.
     pub(crate) fn name_of(&self, act: &Act) -> String {
         match act {
-            Act::Key(source) | Act::Again(source) => source.name(),
-            Act::Up(source) => format!("release {}", source.name()),
+            Act::Key(source) | Act::Again(source) => self.name_of_source(*source),
+            Act::Up(source) => format!("release {}", self.name_of_source(*source)),
             Act::Name(name) => name.clone(),
             Act::NameUp(name) => format!("release {name}"),
             Act::Axis(name) => match self.axes.get(name) {
@@ -198,7 +199,7 @@ impl Controls {
                 let moved = |axis: usize| self.sticks(*pad)[axis].abs() >= REST;
                 let named = |axis: usize| STICKS.iter().find(|(_, own, _)| usize::from(*own) == axis);
                 let names = parts(*stick).filter(|axis| moved(*axis)).filter_map(named).map(|(name, ..)| *name);
-                format!("pad {}", names.collect::<Vec<_>>().join(", "))
+                format!("{}pad {}", self.by(*pad), names.collect::<Vec<_>>().join(", "))
             }
             Act::Mouse => "the mouse".into(),
             Act::Wheel => "the wheel".into(),
@@ -206,8 +207,25 @@ impl Controls {
         }
     }
 
+    /// The gamepad that has done it, or the keyboard with its mouse.
+    pub(super) fn pad_of_act(&self, act: &Act) -> Option<u8> {
+        match act {
+            Act::Key(source) | Act::Up(source) | Act::Again(source) => source.pad(),
+            Act::Name(own) | Act::NameUp(own) | Act::Axis(own) => self.pad_of(own),
+            Act::Stick(pad, _) => Some(*pad),
+            Act::Mouse | Act::Wheel | Act::Text => None,
+        }
+    }
+    /// Take the place away that somebody only got by this. `before` are the hands of the tick before it.
+    pub(crate) fn undo_place(&self, act: &Act, before: &Self) {
+        before.entered_by(act).into_iter().for_each(|hand| self.gets_up(hand));
+    }
     /// Whether an action or an axis, or a key by which the game asks, has this in it.
-    fn has_act(&self, name: &str, act: &Act) -> bool {
+    pub(super) fn has_act(&self, name: &str, act: &Act) -> bool {
+        let (who, name) = self.whose(name);
+        if !self.is_by(who, self.pad_of_act(act)) {
+            return false;
+        }
         let keys = |source: &Source| match self.parsed.actions.get(name) {
             Some(all) => all.contains(&source.of_any()),
             None => Source::parse(name).is_ok_and(|own| own == source.of_any()),
@@ -224,8 +242,9 @@ impl Controls {
                     |range: &Range| matches!(range, Range::Pair(a, b) if [a, b].contains(&&Some(source.of_any())));
                 keys(source) || axes(&|range| pair(range) || trigger(range))
             }
-            Act::Name(own) | Act::NameUp(own) => own == name,
+            Act::Name(own) | Act::NameUp(own) => self.whose(own).1 == name,
             Act::Axis(own) => {
+                let own = self.whose(own).1;
                 let is_it = |axis: u8| usize::from(axis)..usize::from(axis) + 1;
                 let named = Range::parse(own).ok().filter(|_| !self.parsed.axes.contains_key(own));
                 own == name || matches!(named, Some(Range::Stick(axis, _)) if axes(&|range| stick(range, is_it(axis))))
@@ -260,10 +279,12 @@ impl Controls {
                 self.sticks(*pad)[parts(*stick)].iter().fold(0., |most: f64, one| most.max(one.abs()))
             }
             // The game gets that of an axis as it is, and a stick is only a name for one.
-            Act::Axis(name) if !self.parsed.axes.contains_key(name) => match Range::parse(name) {
-                Ok(Range::Stick(axis, _)) => self.stick_at(usize::from(axis)).abs(),
-                _ => return None,
-            },
+            Act::Axis(name) if !self.parsed.axes.contains_key(self.whose(name).1) => {
+                match Range::parse(self.whose(name).1) {
+                    Ok(Range::Stick(axis, _)) => self.stick_at(usize::from(axis)).abs(),
+                    _ => return None,
+                }
+            }
             _ => return None,
         };
         let dead = self.bindings.dead;
@@ -277,6 +298,6 @@ impl Controls {
     }
     /// The keys of an action, or nothing.
     pub(crate) fn keys_of(&self, action: &str) -> &[String] {
-        self.bindings.actions.get(action).map_or(&[], Vec::as_slice)
+        self.bindings.actions.get(self.whose(action).1).map_or(&[], Vec::as_slice)
     }
 }

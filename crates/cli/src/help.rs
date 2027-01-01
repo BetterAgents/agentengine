@@ -646,6 +646,9 @@ input text TEXT
   `press jump; step 20` is 21 ticks. In a test of cargo `play.press(\"jump\")` lets none pass, only the `step`
   after it does. So write no script from a test by hand: `play.record(\"tests/way.replay\")?` keeps what was
   played. KEY is an action of the game or a key or button: `press jump`, `hold shift`, `press pad south`.
+  Of several people before one picture, `press 'player 2 jump'`, `axis 'player 2 right' 1` and
+  `press 'player 2 pad south'` are the second one. `release 'player 2'` is the battery of their gamepad that
+  dies, and `hold 'player 2'` brings it back.
   `axis right 1` moves an axis until another VALUE from -1 to 1, or none, comes. What is held stays so in
   `until` and after `load`, and `restart` lets go. `input motion 40 0` moves the mouse 40 points to the right,
   which turns the camera of a `rig` in a game that has captured it. `controls` lists what this game uses,

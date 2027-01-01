@@ -1052,10 +1052,19 @@ impl<C> Step<'_, C> {
     /// Let the gamepad rumble for so many seconds, from 0 to 1: `step.rumble(0.5, 0.2)`. The two motors and the curve
     /// can be changed in what comes back: `step.rumble(1., 0.6).curve = RumbleCurve::Fade;`
     ///
+    /// `step.rumble(0.5, 0.2).player = Some(2)` is only for the gamepad of one player, see
+    /// [`Controls::player`].
+    ///
     /// Players can turn it off, see [`Preferences::rumble`]. Windows and Linux have it, macOS does not.
     pub fn rumble(&mut self, strength: f32, seconds: f64) -> &mut Rumble {
         let at = self.told.rumbles.len();
-        self.told.rumbles.push(Rumble { strong: strength, weak: strength, seconds, curve: RumbleCurve::Steady });
+        self.told.rumbles.push(Rumble {
+            strong: strength,
+            weak: strength,
+            seconds,
+            curve: RumbleCurve::Steady,
+            player: None,
+        });
         &mut self.told.rumbles[at]
     }
 

@@ -10,6 +10,8 @@ pub struct Rumble {
     pub weak: f32,
     pub seconds: f64,
     pub curve: RumbleCurve,
+    /// Only the gamepad of this one, see [`Controls::player`](crate::Controls::player). `None` is all of them.
+    pub player: Option<usize>,
 }
 
 /// How strong a [`Rumble`] is over its time.
@@ -46,19 +48,23 @@ pub(crate) struct Shaker {
     all: Vec<(Rumble, f64)>,
 }
 impl Shaker {
-    /// Take new ones, and let time pass. Returns the strong and the weak motor.
-    pub fn go_on(&mut self, new: impl IntoIterator<Item = Rumble>, seconds: f64) -> [f32; 2] {
+    /// Take new ones, and let time pass.
+    pub fn go_on(&mut self, new: impl IntoIterator<Item = Rumble>, seconds: f64) {
         self.all.iter_mut().for_each(|(_, since)| *since += seconds);
         let long = |rumble: Rumble| Rumble { seconds: rumble.seconds.max(SHORTEST), ..rumble };
         self.all.extend(new.into_iter().filter(|rumble| rumble.seconds.is_finite()).map(|new| (long(new), 0.)));
         self.all.retain(|(rumble, since)| *since < rumble.seconds);
+    }
+    /// The strong and the weak motor for one player, or for whoever has no place.
+    pub fn of(&self, player: Option<usize>) -> [f32; 2] {
         // Two weak ones are stronger than one, and never more than all.
         let mix = |motor: fn(&Rumble) -> f32| {
             let calm = |(rumble, since): &(Rumble, f64)| {
                 let now = motor(rumble) * rumble.curve.at(*since, rumble.seconds);
                 if now.is_finite() { 1. - now.clamp(0., 1.) } else { 1. }
             };
-            1. - self.all.iter().map(calm).product::<f32>()
+            let own = self.all.iter().filter(|(rumble, _)| rumble.player.is_none() || rumble.player == player);
+            1. - own.map(calm).product::<f32>()
         };
         [mix(|rumble| rumble.strong), mix(|rumble| rumble.weak)]
     }
@@ -69,8 +75,22 @@ impl Shaker {
 
 #[test]
 fn shakes_follow_their_curves_add_up_and_end() {
-    let one = |strong: f32, seconds: f64, curve: RumbleCurve| Rumble { strong, weak: strong * 0.5, seconds, curve };
-    let mut shaker = Shaker::default();
+    let one = |strong: f32, seconds: f64, curve: RumbleCurve| Rumble {
+        strong,
+        weak: strong * 0.5,
+        seconds,
+        curve,
+        player: None,
+    };
+    #[derive(Default)]
+    struct Alone(Shaker);
+    impl Alone {
+        fn go_on(&mut self, new: impl IntoIterator<Item = Rumble>, seconds: f64) -> [f32; 2] {
+            self.0.go_on(new, seconds);
+            self.0.of(None)
+        }
+    }
+    let mut shaker = Alone::default();
     assert_eq!(shaker.go_on([one(0.5, 0.2, RumbleCurve::Steady)], 0.), [0.5, 0.25]);
     assert_eq!(shaker.go_on([one(0.5, 0.1, RumbleCurve::Steady)], 0.05), [0.75, 0.4375]);
     assert_eq!(shaker.go_on([], 0.1), [0.5, 0.25], "only the first goes on");
@@ -86,6 +106,14 @@ fn shakes_follow_their_curves_add_up_and_end() {
     // Too short for the drivers, and nonsense.
     assert_eq!(shaker.go_on([one(1., 0.001, RumbleCurve::Steady)], 0.)[0], 1.);
     assert_eq!(shaker.go_on([one(f32::NAN, 1., RumbleCurve::Steady)], 0.05)[0], 1.);
-    shaker.stop();
+    let own = Rumble { player: Some(2), ..one(0.5, 0.2, RumbleCurve::Steady) };
+    shaker.0.stop();
+    shaker.0.go_on([own, one(0.5, 0.2, RumbleCurve::Steady)], 0.);
+    assert_eq!(
+        [None, Some(1), Some(2)].map(|who| shaker.0.of(who)[0]),
+        [0.5, 0.5, 0.75],
+        "one of them is for player 2"
+    );
+    shaker.0.stop();
     assert_eq!(shaker.go_on([one(9., 1., RumbleCurve::Steady)], 0.)[0], 1.);
 }

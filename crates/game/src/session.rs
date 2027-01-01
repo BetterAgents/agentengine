@@ -1318,7 +1318,7 @@ impl Session<dyn AnyGame> {
         }
         #[cfg(not(feature = "packaged"))]
         if self.heeded.is_some() {
-            self.controls.asks.get_mut().heard = Some(Heard::default());
+            self.controls.asks.get().heard = Some(Heard::default());
         }
         match &mut self.script {
             Some(script) => {
@@ -1402,7 +1402,7 @@ impl Session<dyn AnyGame> {
         }
         #[cfg(not(feature = "packaged"))]
         if let Some(heeded) = &mut self.heeded {
-            heeded.listen(&told, self.controls.asks.get_mut());
+            heeded.listen(&told, &self.controls.asks.get());
         }
         let world = self.state.game.world();
         let library = &self.state.base.library;
@@ -2030,6 +2030,7 @@ impl Session<dyn AnyGame> {
         self.trail.begin(self.state.game.world(), self.tick);
         // Whoever plays by names begins with free hands.
         self.controls.let_go();
+        self.controls.clear_places();
         self.now.end_lines();
         // Everything begins anew, the music too.
         self.now = Now::default();
@@ -2431,7 +2432,7 @@ impl Session<dyn AnyGame> {
 
     /// What the game has asked of the keys while it looked at them.
     pub(crate) fn answer_controls(&mut self) {
-        let asks = std::mem::take(self.controls.asks.get_mut());
+        let asks = std::mem::take(&mut *self.controls.asks.get());
         for name in asks.unknown {
             self.once(&self.controls.unknown(&name));
         }
@@ -2452,6 +2453,7 @@ impl Session<dyn AnyGame> {
             device: self.controls.device(),
             gamepad: self.controls.gamepad(),
             bindings: self.controls.share_bindings(),
+            players: self.controls.grips(),
             labels: Arc::new(self.player.profile.labels.clone()),
         }
     }
@@ -2464,6 +2466,7 @@ impl Session<dyn AnyGame> {
             labels: Arc::new(self.player.profile.labels.clone()),
             device: self.controls.device(),
             gamepad: self.controls.gamepad(),
+            players: self.controls.grips(),
             preferences: self.player.profile.preferences,
             kept: self.state.kept.clone(),
             saves: self.saves.clone(),
@@ -2486,7 +2489,13 @@ impl Session<dyn AnyGame> {
             self.player.change(|profile| profile.preferences = lent.preferences);
             if before.rumble != lent.preferences.rumble {
                 // So that they feel what they choose.
-                self.rumbles.push(Rumble { strong: 0.6, weak: 0.6, seconds: 0.2, curve: RumbleCurve::Steady });
+                self.rumbles.push(Rumble {
+                    strong: 0.6,
+                    weak: 0.6,
+                    seconds: 0.2,
+                    curve: RumbleCurve::Steady,
+                    player: None,
+                });
             }
         }
         self.write_player();

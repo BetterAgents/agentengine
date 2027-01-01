@@ -274,6 +274,10 @@ impl Menu {
             Cursor::Grab => CursorIcon::Grabbing,
         }
     }
+    /// Somebody writes a text, or chooses a new key.
+    pub fn writes(&self) -> bool {
+        self.ui.as_ref().is_some_and(|ui| ui.caret().is_some() || ui.waits_for_key())
+    }
     /// Where text is written, in pixels.
     pub fn caret(&self) -> Option<Vec2> {
         let rect = self.ui.as_ref()?.caret()?;

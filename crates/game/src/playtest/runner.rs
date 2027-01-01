@@ -147,9 +147,9 @@ impl<G: Game> Runner<G> {
         let mut heard = Heard::default();
         // Some questions come only after the answer to another one was yes: where is the pointer, if the button is down?
         for _ in 0..3 {
-            controls.asks.get_mut().heard = Some(Heard::default());
+            controls.asks.get().heard = Some(Heard::default());
             let asked = guard(|| self.game().controls(&controls, &mut Vec::new()));
-            let new = controls.asks.get_mut().heard.take().unwrap_or_default();
+            let new = controls.asks.get().heard.take().unwrap_or_default();
             // And others only when it was no.
             if asked.is_err() || !heard.add(new) {
                 break;

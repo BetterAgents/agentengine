@@ -48,9 +48,17 @@ pub struct Grip {
     pub gamepad: Gamepad,
     pub(crate) bindings: Arc<Bindings>,
     pub(crate) labels: Arc<BTreeMap<String, String>>,
+    pub(crate) players: BTreeMap<usize, (Device, Gamepad)>,
 }
 
 impl Grip {
+    /// The same for one of several people at this computer, by the number of [`Controls::player`](crate::Controls::player):
+    /// the buttons of the gamepad that they hold. Before somebody has the place it is what was used last.
+    #[must_use]
+    pub fn player(&self, number: usize) -> Self {
+        let (device, gamepad) = self.players.get(&number).copied().unwrap_or((self.device, self.gamepad));
+        Self { device, gamepad, ..self.clone() }
+    }
     /// All keys, buttons and sticks of an action or an axis as the player has them now: `["space", "pad south"]`, or
     /// `["a/d", "pad left x"]`. Nothing if there is no such action.
     pub fn bound(&self, name: &str) -> &[String] {
@@ -85,6 +93,10 @@ fn a_hint_follows_the_player() {
     assert_eq!((grip.first("jump"), grip.first("walk")), (Some("pad south"), Some("pad left x")));
     assert_eq!((grip.first("map"), grip.first("fly")), (Some("m"), None), "better a key than nothing");
     assert_eq!((grip.written("space"), grip.written("y")), ("Space".into(), "Y".into()));
+    grip.players = [(1, (Device::Keyboard, Gamepad::Letters)), (2, (Device::Pad, Gamepad::Shapes))].into();
+    let of = |who| (grip.player(who).device, grip.player(who).gamepad);
+    assert_eq!((of(1).0, of(2)), (Device::Keyboard, (Device::Pad, Gamepad::Shapes)));
+    assert_eq!(grip.player(3).device, grip.device, "nobody has that place");
     grip.labels = Arc::new([("y".to_owned(), "z".to_owned())].into());
     assert_eq!(grip.written("y"), "Z");
     assert_eq!(

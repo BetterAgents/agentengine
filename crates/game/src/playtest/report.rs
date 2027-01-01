@@ -245,11 +245,11 @@ impl Report {
         if let Some(start) = archive.cells.first().and_then(|cell| cell.node.moment.lock().ok()?.clone()) {
             drop(start);
             let bindings = crate::game::Settings::of::<G>().bindings;
+            // Also when it asks only for that of one player.
+            let is_it = |heard: &String, name: &String| heard == name || crate::controls::split(heard).1 == name;
             let heard = |name: &String| {
-                archive
-                    .cells
-                    .iter()
-                    .any(|cell| cell.node.seen.heard.actions.contains(name) || cell.node.seen.heard.axes.contains(name))
+                let mut all = archive.cells.iter().map(|cell| &cell.node.seen.heard);
+                all.any(|heard| heard.actions.iter().chain(&heard.axes).any(|heard| is_it(heard, name)))
             };
             let unheard: Vec<String> = bindings
                 .actions()
