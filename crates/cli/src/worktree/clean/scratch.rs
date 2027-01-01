@@ -41,9 +41,9 @@ fn repositories(scratch: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     Ok((checkouts, stores))
 }
 
-/// Refuse while there is work in the trials of this build that is nowhere else.
-pub fn kept(target: &Path) -> Result<()> {
-    trials(target).iter().try_for_each(|folder| kept_in(folder))
+/// Refuse while there is work in one of these folders that is nowhere else.
+pub fn kept(folders: &[PathBuf]) -> Result<()> {
+    folders.iter().try_for_each(|folder| kept_in(folder))
 }
 
 fn kept_in(scratch: &Path) -> Result<()> {

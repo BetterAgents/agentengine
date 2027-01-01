@@ -762,8 +762,8 @@ worktree NAME [--branch B]      a git worktree in ../NAME, on the branch B or NA
                                 not at `origin`, it begins at the commit of here. A NAME with a / is a path
 worktree                        all of them with the size of build and scratch, what is merged or not committed, and
                                 the command that cleans each finished one
-worktree --clean NAME           remove only the target of a finished worktree. Give a path for an ambiguous name, and
-                                `.` for the one you stand in, at the end of your work
+worktree --clean NAME           remove target of a finished worktree, and what its games make again in .x. Give a path
+                                for an ambiguous name, and `.` for the one you stand in, at the end of your work
 worktree --remove NAME          remove ../NAME, or else the only one that is called so. The branch stays
   The new worktree gets its own build folders. On APFS and Linux with reflinks, copies share space until they
   change. On Linux without reflinks, a plain copy of at most 20 GB can start if it leaves at least 15 GiB free.
@@ -778,7 +778,9 @@ worktree --remove NAME          remove ../NAME, or else the only one that is cal
   of builds.
   --clean needs a merged branch, a clean worktree, no job and no program of it that runs, and no build activity for
   24 hours. Only the one you stand in need not rest. It checks local git history, including whole changes that landed
-  in a squash, so `git fetch origin main` first. It leaves sources, .x and the branch alone.
+  in a squash, so `git fetch origin main` first. It leaves sources and the branch alone.
+  In the .x of each game it removes what commands and games make again, such as cooked files, pictures and reports.
+  Saved games, crashes, recordings that were replaced and all that it does not know stay there, and it names them.
   Clones, trial games, logs and pictures belong in target/scratch: git ignores it, and both --clean and --remove take
   it along. They refuse while a repository in it, or in target/tmp of the tests, has work that is not committed or on
   no remote.

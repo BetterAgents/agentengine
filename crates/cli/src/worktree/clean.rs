@@ -1,5 +1,6 @@
 //! A cleanup suggestion and the explicit command have the same requirements. Never infer a
 //! finished build from a name, a missing branch, or the timestamp of the top directory alone.
+mod games;
 mod guard;
 mod inventory;
 mod list;
@@ -26,7 +27,10 @@ struct Build {
     bytes: u64,
     /// How much of it is in `scratch`.
     scratch: u64,
-    trials: [PathBuf; 2],
+    /// How much of it lies in `.x` of games.
+    games: u64,
+    /// Folders of which only those who work here know what is in them: links are nothing unusual there.
+    trials: Vec<PathBuf>,
     /// Whether it has to rest for a day. Who cleans the worktree one stands in knows that its work has ended.
     rests: bool,
     locks: Vec<File>,
@@ -105,7 +109,8 @@ fn idle(one: &Worktree, busy: &Busy) -> Result<()> {
     for (number, path) in &busy.programs {
         // Windows keeps the file of a program that runs. Elsewhere this one can take itself away.
         let is_own = *number == std::process::id();
-        if path.starts_with(&target) && (!is_own || cfg!(windows)) {
+        let is_in_game = path.strip_prefix(&one.place).is_ok_and(|path| path.iter().any(|part| part == games::FOLDER));
+        if (path.starts_with(&target) || is_in_game) && (!is_own || cfg!(windows)) {
             let fix = if is_own { "call an `agentengine` from elsewhere" } else { "let it end first" };
             return Err(Problem::no(format!("process {number} still uses {}", path.display())).fix(fix));
         }
@@ -398,13 +403,14 @@ fn cargo_lock(path: &Path) -> bool {
     LOCKS.iter().any(|name| path.ends_with(name))
 }
 
-fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) -> Result<Build> {
+fn old_build(target: &Path, games: &[PathBuf], rests: bool, mut inventory: Option<&mut Inventory>) -> Result<Build> {
     no_mounts(target)?;
     let now = SystemTime::now();
     let mut build = Build {
         bytes: 0,
         scratch: 0,
-        trials: scratch::trials(target),
+        games: 0,
+        trials: [&scratch::trials(target), games].concat(),
         rests,
         locks: Vec::new(),
         #[cfg(target_os = "linux")]
@@ -413,7 +419,7 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
             mount_id(checkout, &checked(checkout)?)?
         },
     };
-    let mut open = vec![target.to_owned()];
+    let mut open = [&[target.to_owned()], games].concat();
     // A lock in a trial says nothing about the rest. The folder can also hold nothing but `scratch`.
     let mut is_known = false;
     let mut is_other = false;
@@ -421,7 +427,7 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
         let fail = |e| Problem::file(&path, &e);
         let data = build.entry(&path, now)?;
         let is_trial = build.is_trial(&path);
-        is_other |= !is_trial && path != target && path != build.trials[0];
+        is_other |= !is_trial && path != target && path != build.trials[0] && !games.contains(&path);
         if !is_trial && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case(".git")) {
             return Err(Problem::no(format!("{} belongs to a repository", path.display())).fix("choose another build"));
         }
@@ -445,6 +451,8 @@ fn old_build(target: &Path, rests: bool, mut inventory: Option<&mut Inventory>) 
             build.bytes = build.bytes.saturating_add(data.len());
             if path.starts_with(&build.trials[0]) {
                 build.scratch = build.scratch.saturating_add(data.len());
+            } else if !path.starts_with(target) {
+                build.games = build.games.saturating_add(data.len());
             }
             if cargo_lock(&path) && !linked(&data) {
                 let lock = open_entry(&path, &data, false)?;
@@ -551,6 +559,7 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     let name = if name == "." { &*own } else { name };
     let one = resolve(context, &here, main, &trees[1..], name, true)?;
     let target = one.place.join("target");
+    let found = games::of(&one.place)?;
     let inspect = || {
         let input = meant(context, &here, name);
         let marker = one.place.join(".git");
@@ -579,11 +588,16 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
         };
         unchanged()?;
         let lock = exclusive(&one.place)?;
-        let mut entries = Inventory::new(&one.place)?;
-        let mut build = old_build(&target, rests(&here, one), Some(&mut entries))?;
+        let mut entries = Inventory::new(&one.place, &found.again)?;
+        let mut build = old_build(&target, &found.again, rests(&here, one), Some(&mut entries))?;
         build.locks.push(lock);
         // Whatever changes in it from now on, the inventory finds.
-        scratch::kept(&target)?;
+        scratch::kept(&build.trials)?;
+        if games::of(&one.place)? != found {
+            return Err(
+                Problem::no("a game in this worktree changed during the check").fix("try again when it is idle")
+            );
+        }
         // Git can still switch or lock this checkout while we walk a large build.
         unchanged()?;
         entries.verify(&build)?;
@@ -623,8 +637,16 @@ pub fn clean(context: &mut Context, name: &str) -> Result<()> {
     index.release()?;
     entries.interrupt.check()?;
     removed?;
-    let text = format!("removed {} with {}. The worktree and branch stay", target.display(), size(build.bytes));
-    context.answer(vec![text], &json!({"cleaned":target, "bytes":build.bytes, "scratch":build.scratch}), "");
+    let games =
+        if build.games > 0 { format!(", {} of it from `.x` of games", size(build.games)) } else { String::new() };
+    let mut text =
+        vec![format!("removed {} with {}{games}. The worktree and branch stay", target.display(), size(build.bytes))];
+    text.extend(found.told(&one.place));
+    let value = json!({
+        "cleaned": target, "bytes": build.bytes, "scratch": build.scratch, "games": build.games,
+        "kept": found.kept.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+    });
+    context.answer(text, &value, "");
     Ok(())
 }
 
@@ -636,8 +658,8 @@ fn ready(here: &Path, main: &Path, one: &Worktree, busy: &Busy) -> Result<Build>
     }
     drop(exclusive(&one.place)?);
     let target = one.place.join("target");
-    let build = old_build(&target, rests(here, one), None)?;
-    scratch::kept(&target)?;
+    let build = old_build(&target, &games::of(&one.place)?.again, rests(here, one), None)?;
+    scratch::kept(&build.trials)?;
     Ok(build)
 }
 
@@ -730,7 +752,7 @@ fn a_different_mount_is_refused_even_if_the_path_check_misses_it() {
         let later = path.metadata().unwrap().modified().unwrap() + DAY;
         assert!(same_disk(root.path(), path));
         let mut build =
-            Build { bytes: 0, scratch: 0, trials: scratch::trials(root.path()), rests: true, locks: Vec::new(), mount };
+            Build { bytes: 0, scratch: 0, games: 0, trials: Vec::new(), rests: true, locks: Vec::new(), mount };
         build.entry(path, later).unwrap();
         // Model a bind on the same device, where only the mount number differs.
         build.mount ^= 1;

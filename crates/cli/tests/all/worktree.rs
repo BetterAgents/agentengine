@@ -1051,6 +1051,65 @@ fn an_agent_cleans_its_own_build_with_clones_and_trials_at_once() {
 }
 
 #[test]
+fn what_games_make_again_goes_with_the_build_and_what_they_saved_stays() {
+    use std::os::unix::fs::symlink;
+    let one = Repository::new();
+    let root = &one.root;
+    write(root, ".gitignore", "target\n.x/\n");
+    write(root, "zoo/game/Cargo.toml", "");
+    write(root, "sure/.x/assets/tracked", "safe");
+    good(root, "git", &["add", "-f", "sure/.x/assets/tracked"]);
+    commit(root);
+    let two = finished(root, "two");
+    // One before `target` by its name, one after it, and one that hides its folder by itself, as in a new game.
+    write(&two, "kits/.x/assets/blobs/1", "cooked");
+    write(&two, "zoo/game/.x/start/cards/.x/assets/.cargo-lock", "cooked");
+    write(&two, "zoo/game/.x/start/cards/src/main.rs", "copy");
+    symlink(root.join("note.txt"), two.join("zoo/game/.x/start/cards/src/linked.rs")).unwrap();
+    write(&two, "zoo/game/.x/run.lock", "");
+    fs::create_dir_all(two.join("zoo/game/.x/crash")).unwrap();
+    let x = [two.join("kits/.x"), two.join("zoo/game/.x")];
+    let gone = |is_gone: bool| {
+        let parts = [x[0].join("assets"), x[1].join("start")];
+        assert!(parts.iter().all(|part| part.exists() != is_gone), "{parts:?}");
+    };
+    // Others wait for a day, also for a game that ran since the last build.
+    says(&refused(root, CLEAN), &["kept", "last 24 hours"]);
+    gone(false);
+    x.iter().for_each(|x| age(x));
+    let row = || -> serde_json::Value {
+        let value: serde_json::Value = serde_json::from_str(&tool(root, &["worktree", "--json"])).unwrap();
+        value["worktrees"].as_array().unwrap().iter().find(|row| row["branch"] == "two").unwrap().clone()
+    };
+    assert_eq!(
+        row()["build"],
+        4 + 6 + 6 + 4 + fs::read_link(x[1].join("start/cards/src/linked.rs")).unwrap().as_os_str().len()
+    );
+    // Somebody has played one of the copies, and a repository can be anywhere.
+    write(&x[1], "start/cards/.x/saves/one.json", "saved");
+    write(&x[0], "saves/two.json", "saved");
+    write(&x[0], "my.play", "step 5");
+    good(&x[0].join("assets"), "git", &["init", "-q", "made"]);
+    write(&x[0], "assets/made/idea", "work");
+    let clean = &["worktree", "--clean", "."];
+    says(&refused(&two, clean), &["assets/made has work that is not committed"]);
+    fs::remove_dir_all(x[0].join("assets/made")).unwrap();
+    let said = tool(&two, clean);
+    says(&said, &["removed", "two/target", "0 MB of it from `.x`", "Left", "kits/.x/my.play, kits/.x/saves, "]);
+    says(&said, &["zoo/game/.x/start because of zoo/game/.x/start/cards/.x/saves"]);
+    assert!(!said.contains(".x/crash") && !said.contains("run.lock") && !two.join("target").exists(), "{said}");
+    assert!(!x[0].join("assets").exists() && x[1].join("start/cards/src/main.rs").is_file());
+    assert_eq!(fs::read_to_string(x[0].join("saves/two.json")).unwrap(), "saved");
+    // Without the saved game in it, the copy goes too.
+    fs::remove_dir_all(x[1].join("start/cards/.x/saves")).unwrap();
+    write(&two, "target/debug/.cargo-lock", "");
+    assert!(!tool(&two, clean).contains("start"));
+    gone(true);
+    assert_eq!(fs::read_to_string(two.join("sure/.x/assets/tracked")).unwrap(), "safe");
+    assert!(two.join("zoo/game/Cargo.toml").is_file() && root.join("note.txt").is_file());
+}
+
+#[test]
 fn work_in_the_scratch_folder_that_is_nowhere_else_stays() {
     let one = Repository::new();
     let root = &one.root;

@@ -1,6 +1,6 @@
 //! All worktrees with what they hold, and the command that cleans each finished one.
 use super::super::each;
-use super::{GIT, Result, Worktree, all, busy, changed, idle, merged, plain, ready, scratch, size, top};
+use super::{GIT, Result, Worktree, all, busy, changed, games, idle, merged, plain, ready, scratch, size, top};
 use crate::compile::many;
 use crate::out::Context;
 use crate::show;
@@ -9,7 +9,7 @@ use std::fs;
 use std::path::Path;
 
 /// The bytes below a folder, without following links. What cannot be read counts nothing.
-fn bytes(folder: &Path) -> u64 {
+pub(super) fn bytes(folder: &Path) -> u64 {
     let mut open = vec![folder.to_owned()];
     let mut sum = 0;
     while let Some(path) = open.pop() {
@@ -44,7 +44,9 @@ pub fn list(context: &mut Context) -> Result<()> {
     let look = |one: &Worktree| {
         let target = one.place.join("target");
         let scratch = bytes(&scratch::folder(&target));
-        let build = bytes(&target).saturating_sub(scratch);
+        // What games have made beside it goes away with it.
+        let games = games::of(&one.place).map_or(0, |found| found.again.iter().map(|folder| bytes(folder)).sum());
+        let build = bytes(&target).saturating_sub(scratch) + games;
         let is_main = one.place == *main;
         let mut value = json!({
             "folder": one.place, "branch": one.branch, "build": build, "scratch": scratch,

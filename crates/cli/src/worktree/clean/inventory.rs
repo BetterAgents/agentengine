@@ -10,8 +10,9 @@ use std::time::SystemTime;
 
 pub(super) struct Inventory {
     pub(super) interrupt: Interrupt,
-    checkout: File,
     target: PathBuf,
+    /// The build and what games have made, each with the open folder in which it lies.
+    roots: BTreeMap<PathBuf, File>,
     entries: BTreeMap<PathBuf, Entry>,
     profiles: BTreeSet<PathBuf>,
 }
@@ -123,24 +124,35 @@ impl Entry {
 }
 
 impl Inventory {
-    pub(super) fn new(checkout: &Path) -> Result<Self> {
+    pub(super) fn new(checkout: &Path, games: &[PathBuf]) -> Result<Self> {
+        let target = checkout.join("target");
+        let roots = [target.clone()].into_iter().chain(games.iter().cloned()).map(|root| {
+            let around = directory(root.parent().unwrap_or(checkout))?;
+            Ok((root, around))
+        });
         Ok(Self {
             interrupt: Interrupt::default(),
-            checkout: directory(checkout)?,
-            target: checkout.join("target"),
+            roots: roots.collect::<Result<_>>()?,
+            target,
             entries: BTreeMap::new(),
             profiles: BTreeSet::new(),
         })
     }
 
     fn is_trial(&self, path: &Path) -> bool {
-        super::scratch::trials(&self.target).iter().any(|folder| path.starts_with(folder))
+        !path.starts_with(&self.target)
+            || super::scratch::trials(&self.target).iter().any(|folder| path.starts_with(folder))
+    }
+
+    /// The open folder around the build, or around what a game has made.
+    fn around(&self, root: &Path) -> Result<&File> {
+        self.roots.get(root).ok_or_else(|| changed(root))
     }
 
     pub(super) fn record(&mut self, path: PathBuf, data: Metadata) -> Result<()> {
         let item = Entry::new(&path, data)?;
         let parent = path.parent().and_then(|p| self.entries.get(p));
-        if path != self.target && parent.is_none_or(|entry| !entry.data.is_dir()) {
+        if !self.roots.contains_key(&path) && parent.is_none_or(|entry| !entry.data.is_dir()) {
             return Err(changed(&path));
         }
         // A copied profile has build/ but neither lock. Custom profiles and
@@ -177,12 +189,17 @@ impl Inventory {
             if missing.peek().is_none() {
                 continue;
             }
-            let chain: Vec<_> = profile.ancestors().take_while(|p| p.starts_with(&self.target)).collect();
+            let root = self.roots.keys().find(|root| profile.starts_with(root)).ok_or_else(|| changed(profile))?;
+            let chain: Vec<_> = profile.ancestors().take_while(|p| p.starts_with(root)).collect();
             let mut parents = Vec::new();
             for path in chain.into_iter().rev() {
                 let entry = self.entries.get(path).ok_or_else(|| changed(path))?;
-                let parent = parents.last().unwrap_or(&self.checkout);
-                parents.push(entry.open(parent, path, build, entry.version)?);
+                let parent = match parents.last() {
+                    Some(dir) => dir,
+                    None => self.around(path)?,
+                };
+                let open = entry.open(parent, path, build, entry.version)?;
+                parents.push(open);
             }
             let dir = parents.last().ok_or_else(|| changed(profile))?;
             let guards = missing.map(|path| Guard::cargo(dir, path)).collect::<Result<Vec<_>>>()?;
@@ -238,17 +255,19 @@ impl Inventory {
     pub(super) fn remove(&self, build: &Build, mut reserved: Reservations) -> Result<()> {
         let mut parents: Vec<Directory<'_>> = Vec::new();
         let mut unlinked = Unlinked::new();
-        // The trials first. What tells that this is a build stays until they are gone, so one can go on after a stop.
-        let is_first = |path: &PathBuf| *path == self.target || self.is_trial(path);
-        let first = self.entries.iter().filter(|(path, _)| is_first(path));
-        for (path, before) in first.chain(self.entries.iter().filter(|(path, _)| !is_first(path))) {
+        // What games have made first, then the trials. What tells that this is a build stays until they are gone, so one
+        // can go on after a stop.
+        let order = |path: &Path| match path {
+            path if !path.starts_with(&self.target) => 0,
+            path if *path == self.target || self.is_trial(path) => 1,
+            _ => 2,
+        };
+        let part = |number| self.entries.iter().filter(move |(path, _)| order(path) == number);
+        for (path, before) in (0..3).flat_map(part) {
             while parents.last().is_some_and(|dir| Some(dir.path) != path.parent()) {
                 self.finish_directory(&mut parents, build, &mut unlinked, &mut reserved)?;
             }
             self.interrupt.check()?;
-            if parents.is_empty() && *path != self.target {
-                return Err(changed(path));
-            }
             if before.data.is_file()
                 && cargo_lock(path)
                 && let Some(dir) = parents.last_mut()
@@ -257,7 +276,10 @@ impl Inventory {
                 dir.locks.push((path, before));
                 continue;
             }
-            let parent = parents.last().map_or(&self.checkout, |dir| &dir.open);
+            let parent = match parents.last() {
+                Some(dir) => &dir.open,
+                None => self.around(path)?,
+            };
             if before.data.is_dir() {
                 let open = before.open(parent, path, build, before.version)?;
                 parents.push(Directory { path, open, locks: Vec::new() });
@@ -288,7 +310,10 @@ impl Inventory {
                 guard.release()?;
             }
         }
-        let parent = parents.last().map_or(&self.checkout, |dir| &dir.open);
+        let parent = match parents.last() {
+            Some(dir) => &dir.open,
+            None => self.around(dir.path)?,
+        };
         platform::remove(parent, dir.path, &dir.open, true)
             .map_err(|e| Problem::file(dir.path, &e).fix("check for new files in the build folder"))
     }
@@ -471,8 +496,8 @@ mod tests {
         for path in [&lock, &file, &deps, &debug, &target] {
             age(path);
         }
-        let mut entries = Inventory::new(root.path()).unwrap();
-        let build = super::super::old_build(&target, true, Some(&mut entries)).unwrap();
+        let mut entries = Inventory::new(root.path(), &[]).unwrap();
+        let build = super::super::old_build(&target, &[], true, Some(&mut entries)).unwrap();
         entries.verify(&build).unwrap();
         (root, entries, build)
     }
@@ -493,10 +518,10 @@ mod tests {
             age(path);
         }
         let paths = LOCKS.map(|name| profile.join(name));
-        super::super::old_build(&target, true, None).unwrap();
+        super::super::old_build(&target, &[], true, None).unwrap();
         assert!(paths.iter().all(|p| !p.exists()));
-        let mut entries = Inventory::new(root.path()).unwrap();
-        let build = super::super::old_build(&target, true, Some(&mut entries)).unwrap();
+        let mut entries = Inventory::new(root.path(), &[]).unwrap();
+        let build = super::super::old_build(&target, &[], true, Some(&mut entries)).unwrap();
         entries.verify(&build).unwrap();
         let guards = entries.reserve_profiles(&build).unwrap();
         entries.verify_locks(&guards).unwrap();
@@ -623,8 +648,7 @@ fn even_matching_timestamps_and_length_cannot_override_a_different_windows_file_
     fs::write(&path, "new").unwrap();
     let before = Entry { data: super::checked(&path).unwrap(), version };
     let parent = platform::open(None, root.path()).unwrap();
-    let build =
-        Build { bytes: 0, scratch: 0, trials: super::scratch::trials(root.path()), rests: true, locks: Vec::new() };
+    let build = Build { bytes: 0, scratch: 0, games: 0, trials: Vec::new(), rests: true, locks: Vec::new() };
     assert!(before.remove_file(&parent, &path, &build, &mut Unlinked::new()).unwrap_err().cause.contains("changed"));
     assert_eq!(fs::read_to_string(path).unwrap(), "new");
 }
@@ -636,8 +660,7 @@ fn windows_refuses_same_file_rewrites_and_writers_and_can_remove_readonly_artifa
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("code.o");
     let parent = directory(root.path()).unwrap();
-    let build =
-        Build { bytes: 0, scratch: 0, trials: super::scratch::trials(root.path()), rests: true, locks: Vec::new() };
+    let build = Build { bytes: 0, scratch: 0, games: 0, trials: Vec::new(), rests: true, locks: Vec::new() };
     let write = |text| {
         fs::write(&path, text).unwrap();
         let old = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
