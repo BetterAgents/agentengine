@@ -648,7 +648,7 @@ impl Stage {
             let left = match thin {
                 _ if self.is_unseen => 1.,
                 Some(left) => left,
-                None => self.left((world, places, weight), entity, mesh, &roofs, library),
+                None => self.left((world, places, weight), (entity, place), mesh, &roofs, library),
             };
             let left = Left { part: left, sieve: thin.is_some() };
             self.is_fading = left.part < 0.995;
@@ -847,7 +847,8 @@ impl Stage {
         let made = described.iter().map(|(entity, mesh)| (*entity, mesh));
         for (entity, mesh) in world.all::<Mesh>().chain(made) {
             let Some((holder, _)) = veil::holder(world, entity) else { continue };
-            let one = around(places.global(world, entity, weight), self.box_of(entity, mesh, library));
+            let bounds = self.box_of(entity, mesh, library);
+            let one = self.around_of(entity, places.global(world, entity, weight), bounds);
             if one.is_finite() {
                 all.entry(holder).and_modify(|all| *all = all.merge(one)).or_insert(one);
             }
@@ -874,13 +875,12 @@ impl Stage {
     fn left(
         &mut self,
         (world, places, weight): (&World, &Places, f64),
-        entity: Entity,
+        (entity, place): (Entity, Transform3D),
         mesh: &Mesh,
         roofs: &BTreeMap<Entity, Aabb>,
         library: &Library,
     ) -> f32 {
         let Some((line, [target, camera])) = self.fading else { return 1. };
-        let place = places.global(world, entity, weight);
         if matches!(mesh, Mesh::Plane { .. }) || !place.is_finite() {
             return 1.;
         }
@@ -898,7 +898,8 @@ impl Stage {
         if let Some(one) = somebody {
             return if self.over.is_empty() { 1. } else { self.over(places.global(world, one, weight).origin) };
         }
-        let own = line.left(place, self.box_of(entity, mesh, library));
+        let bounds = self.box_of(entity, mesh, library);
+        let own = line.left(place, bounds, self.around_of(entity, place, bounds));
         if !roofs.is_empty()
             && let Some((holder, how)) = veil::holder(world, entity)
         {
@@ -908,6 +909,13 @@ impl Stage {
             });
         }
         own.min(self.over(place.origin))
+    }
+
+    /// [`around`], which is known already of what stands where it stood in the picture before.
+    fn around_of(&self, entity: Entity, place: Transform3D, bounds: Aabb) -> Aabb {
+        let known = self.seen.get(entity.index()).and_then(Option::as_ref).map(|seen| &seen.item);
+        let same = known.filter(|item| item.entity == entity && item.place == place && item.bounds == bounds);
+        same.map_or_else(|| around(place, bounds), Item::around)
     }
 
     /// The box around a mesh, before its place.

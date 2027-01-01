@@ -48,15 +48,14 @@ pub struct Line {
 }
 
 impl Line {
-    /// How much is left of something without [`Fades`]: its box, before `place`.
-    pub fn left(&self, place: Transform3D, bounds: Aabb) -> f32 {
-        let world = crate::stage::around(place, bounds);
+    /// How much is left of something without [`Fades`]: its box, before `place`, and the box around that in the world.
+    pub fn left(&self, place: Transform3D, bounds: Aabb, world: Aabb) -> f32 {
         let feet = f64::from(self.feet.y);
         let middle = self.feet + Vec3::new(0., MIDDLE as f32, 0.);
         if f64::from(world.end().y) < feet + LOW || world.has_point(middle) {
             return 1.;
         }
-        self.mixed(LEFT, self.between(place, bounds))
+        self.mixed(LEFT, if self.is_beside(world) { 0. } else { self.between(place, bounds) })
     }
 
     /// The same for a thing with [`Fades`], which has this box with all its parts.
@@ -64,7 +63,7 @@ impl Line {
         if own.to >= 1. || f64::from(whole.end().y) < f64::from(self.feet.y) + LOW {
             return 1.;
         }
-        let mut gone = self.between(Transform3D::IDENTITY, whole);
+        let mut gone = if self.is_beside(whole) { 0. } else { self.between(Transform3D::IDENTITY, whole) };
         if own.crown && whole.has_point(self.feet + Vec3::new(0., MIDDLE as f32, 0.)) {
             gone *= smoothstep(0., 1., f64::from(self.eye.y) - f64::from(whole.end().y));
         }
@@ -89,6 +88,17 @@ impl Line {
 
     fn mixed(&self, to: f32, gone: f64) -> f32 {
         1. - (1. - to.clamp(0., 1.)) * gone as f32
+    }
+
+    /// Whether a box in the world is so far from the line that [`between`](Self::between) gives 0. Most of a level is, and
+    /// this is much cheaper. What is skewed seems nearer to `between` than it is, by a factor of at most the root of 3.
+    /// What has a scale of 0 seems to be everywhere, and would fade wherever it is.
+    fn is_beside(&self, world: Aabb) -> bool {
+        let middle = self.feet + Vec3::new(0., MIDDLE as f32, 0.);
+        let line = Aabb::new(self.eye, Vec3::ZERO).expand(middle);
+        let (ahead, behind) = (world.position - line.end(), line.position - world.end());
+        let gap = (0..3).map(|i| ahead[i].max(behind[i])).fold(0., f32::max);
+        self.radius > 0. && f64::from(gap) > self.radius * 2.
     }
 
     /// From 0 for what is beside the line to 1 for what it goes through. Close to the target the line is thin, so that
@@ -149,7 +159,7 @@ mod tests {
         let line = Line { eye: Vec3::new(0., 8., 6.), feet: Vec3::ZERO, radius: 1. };
         let left = |x, y, z, size| {
             let (place, bounds) = cube(x, y, z, size);
-            line.left(place, bounds)
+            line.left(place, bounds, crate::stage::around(place, bounds))
         };
         assert!((left(0., 4., 2.8, 1.) - LEFT).abs() < 1e-3, "in the way");
         assert_eq!(left(3., 4., 2.8, 1.), 1., "beside the line");
@@ -164,6 +174,32 @@ mod tests {
             last = now;
         }
         assert_eq!(last, 1.);
+    }
+
+    #[test]
+    fn what_is_beside_the_line_would_lose_nothing() {
+        let mut random = agentengine_world::Random::new(3);
+        let (mut beside, mut gone) = (0, 0);
+        for _ in 0..40_000 {
+            let mut one = |far: f64| random.range(-far, far) as f32;
+            let mut any = |far: f64| Vec3::new(one(far), one(far), one(far));
+            // Turned, stretched, mirrored and skewed.
+            let basis = Basis::from_columns(any(2.), any(2.), any(2.));
+            let place = Transform3D { basis, origin: any(6.) };
+            let bounds = Aabb::new(any(2.), any(2.).abs());
+            let line = Line { eye: any(8.), feet: any(8.), radius: f64::from(any(3.).x.abs()) };
+            let all = line.between(place, bounds);
+            gone += u32::from(all > 0.);
+            if line.is_beside(crate::stage::around(place, bounds)) {
+                beside += 1;
+                assert_eq!(all, 0., "{line:?} {place:?} {bounds:?}");
+            }
+        }
+        assert!(beside > 1000 && gone > 1000, "{beside} {gone}");
+        let line = Line { eye: Vec3::new(0., 8., 6.), feet: Vec3::ZERO, radius: 1. };
+        let flat = Transform3D { basis: Basis::from_scale(Vec3::new(1., 0., 1.)), origin: Vec3::new(50., 3., 0.) };
+        let bounds = Aabb::new(Vec3::splat(-0.5), Vec3::ONE);
+        assert_eq!(line.left(flat, bounds, crate::stage::around(flat, bounds)), 1.);
     }
 
     #[test]
@@ -190,7 +226,7 @@ mod tests {
         assert!((line(1., high).left_of(crown, tree) - LEFT).abs() < 1e-3, "it hides whoever is below it");
         assert_eq!(line(1., behind).left_of(crown, tree), 1., "an eye behind somebody is below it too");
         assert_eq!(line(8., high).left_of(crown, tree), 1.);
-        assert_eq!(line(1., high).left(Transform3D::IDENTITY, tree), 1., "without `fades` it is a hall");
+        assert_eq!(line(1., high).left(Transform3D::IDENTITY, tree, tree), 1., "without `fades` it is a hall");
     }
 
     #[test]
