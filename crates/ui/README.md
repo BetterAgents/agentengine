@@ -59,7 +59,7 @@ assert!(ui.problems().is_empty());
   cell of a board. Delete, the right button or X on a gamepad empties a `binding`.
 - **Many things:** `list` and `table` describe only the rows in view. `branch`: part of a tree. `reveal` goes to a row.
 - **Above the page:** `tip`, `tooltip`, `context_menu`, `toast`.
-- **Several players:** `for_player(2, |ui| ..)` is for player 2 alone, with a focus of their own. See `players`, `act_by`.
+- **Several players:** `for_player(2, |ui| ..)` is for player 2 alone, with a focus of their own. See `players`, `act_by`. `in_view(2, |ui| ..)` also takes their part of a split screen for the window, which `views` has told.
 - `lend(value)` before `frame` gives widgets of your own what is not in the state. They call `take_lent::<T>()`.
 - `Theme` is data. A TOML file names only what differs: `[colors]`, `accent = "#40c0ff"`. `[fonts]` has files, or
   the names `inter` and `space-grotesk`, for `text`, `title` and `fallback`, for whoever makes the `Fonts`. With `[pictures]` parts of one image replace the surfaces:

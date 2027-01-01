@@ -14,13 +14,15 @@ use agentengine_world::{Entity, World};
 use std::sync::Arc;
 
 /// Only this setting needs the tick before in a game without a window.
-pub(crate) fn shutter_camera(world: &World) -> Option<Entity> {
-    let (_, sky) = world.first::<Sky>()?;
-    (sky.shutter() > 0.).then(|| rig::front(world).map(|(entity, _)| entity))?
+pub(crate) fn shutter_cameras(world: &World) -> Vec<Entity> {
+    if world.first::<Sky>().is_none_or(|(_, sky)| sky.shutter() <= 0.) {
+        return Vec::new();
+    }
+    rig::views(world).iter().filter_map(|who| Some(rig::seen(world, *who)?.0)).collect()
 }
 
 pub(crate) fn motion(
-    session: &Session<dyn AnyGame>,
+    (session, who): (&Session<dyn AnyGame>, u8),
     shot: &Shot,
     eye: &Eye,
     stage: &Stage,
@@ -30,12 +32,12 @@ pub(crate) fn motion(
 ) -> Option<Arc<Motion>> {
     let fraction = fraction.filter(|share| *share > 0. && shot.sight == Sight::Game)?;
     let world = session.world()?;
-    let (camera, _) = rig::front(world)?;
+    let (camera, _) = rig::seen(world, who)?;
     let places = &session.places;
     // Prepare even the first, still picture. A cut of the eye or its target has
     // no first sample, including when a film draws this tick again later.
     let still = || Some(Arc::new(Motion { camera: [eye.pose(); 2], movers: vec![], fraction, part: 1. }));
-    if places.shutter != Some(camera) {
+    if !places.shutter.contains(&camera) {
         return still();
     }
     if !session.cuts.is_empty() {
@@ -45,7 +47,7 @@ pub(crate) fn motion(
         }
     }
     let first = |weight| {
-        if let Some(rig) = rig::shown(&session.state.game, library, weight, mouse, session.preferences().shake) {
+        if let Some(rig) = rig::shown(&session.state.game, who, library, weight, mouse, session.preferences().shake) {
             (rig.eye.place, rig.place)
         } else {
             let place = places.global(world, camera, weight);

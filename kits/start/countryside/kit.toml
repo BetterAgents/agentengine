@@ -1,7 +1,7 @@
 about = "Follow a striped balloon across a square kilometre of meadow. Walk into a cottage, a windmill and an observatory and ring the three bells. Land and rooms stream around two moving anchors."
 tags = ["start", "3d", "first-person", "walk", "map", "streaming", "open-world", "interior", "countryside", "terrain", "exploration"]
 world = "space"
-needs = ["move/first-person", "level/wayside"]
+needs = ["move/first-person", "level/wayside", "system/footfalls"]
 made = "art/balloon.py builds the balloon and art/chime.py synthesizes the sound of the bells."
 use = """
 agentengine new fields --start countryside

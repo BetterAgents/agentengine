@@ -81,8 +81,8 @@ fn surface(material: Option<&Material>) -> Surface {
     if own.texture.as_deref().is_some_and(|name| PATTERNS.contains(&name)) && own.over.is_none() {
         return Surface::Pattern;
     }
-    // A file of `assets/materials` has pictures, or somebody has chosen it.
-    if own.like.is_some() {
+    // A file of `assets/materials` has pictures, or somebody has chosen it. A function of the game draws what it likes.
+    if own.like.is_some() || own.shader.is_some() {
         return Surface::Made;
     }
     let pictures = [&own.texture, &own.normal, &own.orm, &own.emission_texture, &own.height];
@@ -360,5 +360,6 @@ impl Art {
 fn a_material_of_a_file_is_no_plain_color() {
     let named = |name: &str| Material { like: Some(name.into()), ..Material::default() };
     assert!(surface(Some(&named("castle"))) == Surface::Made);
+    assert!(surface(Some(&Material { shader: Some("waves".into()), ..Material::default() })) == Surface::Made);
     assert!(surface(Some(&Material { roughness: 0.5, ..Material::default() })) == Surface::Plain);
 }

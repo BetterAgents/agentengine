@@ -72,7 +72,7 @@ impl Response {
     pub fn steps(&self) -> i32 {
         self.steps
     }
-    /// Where it was in the last frame, in logical pixels.
+    /// Where it was in the last frame, in logical pixels of the window or of the [view](Ui::in_view) it is in.
     pub fn rect(&self) -> Rect2 {
         self.rect
     }
@@ -111,7 +111,11 @@ impl Ui {
             hovered: self.hovered == Some(id),
             focused: self.seat.focus == Some(id),
             held: press.map(|press| (self.now - press.since) as f32),
-            rect: self.old.find(id).map(|i| self.old.nodes[i].rect()).unwrap_or_default(),
+            rect: self
+                .old
+                .find(id)
+                .map(|i| self.old.nodes[i].rect())
+                .map_or(Rect2::default(), |rect| Rect2 { position: rect.position - self.room().position, ..rect }),
             ..Response::default()
         }
     }

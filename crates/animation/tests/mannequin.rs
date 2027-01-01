@@ -21,6 +21,33 @@ fn it_is_described_without_a_warning() {
     assert!(!text.contains("warnings:") && !text.contains("left out:"), "{text}");
 }
 
+/// Far away it has fewer triangles, which face the same way.
+#[test]
+fn its_levels_look_like_it() {
+    let model = mannequin();
+    let surfaces = &model.meshes[0].surfaces;
+    let most = surfaces.iter().map(|surface| surface.indices / 3).sum::<u32>();
+    let least = surfaces.iter().map(|surface| surface.lods.last().unwrap().indices / 3).sum::<u32>();
+    assert!(most > 25_000 && least < 1500, "{most} {least}");
+    for surface in surfaces {
+        let (points, normals) = (model.points(surface), model.directions(surface));
+        let outward = |first, count| {
+            let faces = model.corners(first, count);
+            let all = faces.as_chunks::<3>().0.iter().map(|face| {
+                let [a, b, c] = face.map(|i| points[i as usize]);
+                (c - a).cross(b - a).dot(normals[face[0] as usize])
+            });
+            all.sum::<f64>()
+        };
+        let whole = outward(surface.first_index, surface.indices);
+        for lod in &surface.lods {
+            let share = outward(lod.first_index, lod.indices) / whole;
+            // Large facets stand at an angle to the normal of a corner. The wrong way round it is below 0.
+            assert!((0.5..1.1).contains(&share), "{share}");
+        }
+    }
+}
+
 /// While a foot is on the ground it moves back as fast as the figure goes forward.
 #[test]
 fn feet_do_not_slide() {

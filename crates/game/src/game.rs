@@ -165,7 +165,7 @@ pub trait Game: Reflect + Clone + 'static {
     /// Which way the player looks, if the mouse turns that. [`Frame::view`] is this one at the moment of a picture.
     /// Without a word from the game it is that of the [`Rig`](crate::Rig).
     fn view(&self) -> Option<View> {
-        rig::view(self.world())
+        rig::view(self.world(), 0)
     }
 
     /// What `agentengine playtest` cannot know: when the game is won or lost, what counts, and if you like, what a
@@ -1124,19 +1124,20 @@ impl<C> Step<'_, C> {
     /// Shake the camera: 0.2 for a step of a giant, 1 for an explosion. It adds up to 1 and fades by itself. The place
     /// is where the cause is, a `Vec3`, or a `Vec2` in a flat world: what is far away shakes less. `()` is everywhere.
     ///
-    /// It is for the [`Rig`](crate::Rig) or `camera2` that is seen. How far and how long are fields of these.
+    /// It is for the [`Rig`](crate::Rig) or `camera2` that is seen, in a split screen for each of them. How far and how
+    /// long are fields of these.
     pub fn shake(&mut self, world: &mut World, trauma: f32, place: impl Into<Place>) {
         rig::shake(world, trauma, place.into());
     }
     /// Jerk the [`Rig`](crate::Rig) that is seen so many degrees up and to the left, as a shot does. It comes back by
-    /// itself.
+    /// itself. In a split screen it is for all, and `world.get_mut::<Rig>(camera)` has the same `kick` for one.
     pub fn kick(&mut self, world: &mut World, up: f32, left: f32) {
-        rig::active_mut(world).into_iter().for_each(|rig| rig.kick(up, left));
+        rig::each(world, |rig| rig.kick(up, left));
     }
     /// Show everything larger for a moment, by a tenth with 0.1, for a hit or a dash. A negative number shows more
     /// around it. To aim, set `zoom` of the [`Rig`](crate::Rig), which stays.
     pub fn punch(&mut self, world: &mut World, larger: f32) {
-        rig::active_mut(world).into_iter().for_each(|rig| rig.punch(larger));
+        rig::each(world, |rig| rig.punch(larger));
     }
     /// See the scene through this camera from now on: it gets the highest `priority`. If both have a
     /// [`Rig`](crate::Rig), the picture moves there in so many seconds. 0 is a cut.

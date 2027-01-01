@@ -1230,8 +1230,9 @@ impl Hud {
             }
             if angle.is_none() && !text.is_empty() {
                 let wide = pen.wide(TEXT, &text, 14.) + 16.;
-                pen.plate([-wide * 0.5, 24., wide, 21.], 10., colors.ground);
-                pen.text((TEXT, &text), [0., 34.5], 14., colors.text, Side::Center, 0.);
+                let middle = shifted(spot.x / unit, wide, window.x / unit);
+                pen.plate([middle - wide * 0.5, 24., wide, 21.], 10., colors.ground);
+                pen.text((TEXT, &text), [middle, 34.5], 14., colors.text, Side::Center, 0.);
             }
         }
     }
@@ -1499,6 +1500,18 @@ fn thousands(points: f64) -> String {
     }
     out
 }
+/// How far to the side a text has to go that stands below a sign, or it is cut off at the side of the window.
+fn shifted(here: f32, wide: f32, window: f32) -> f32 {
+    let (least, most) = (10. + wide * 0.5, window - 10. - wide * 0.5);
+    if least > most { 0. } else { here.clamp(least, most) - here }
+}
+#[test]
+fn the_text_of_a_mark_stays_in_the_window() {
+    assert_eq!(shifted(400., 120., 1280.), 0.);
+    assert_eq!([shifted(20., 120., 1280.), shifted(1270., 120., 1280.)], [50., -60.]);
+    assert_eq!(shifted(50., 120., 100.), 0., "there is no room anyway");
+}
+
 fn clock(seconds: f64) -> String {
     let whole = seconds.max(0.) as u64;
     let (hours, minutes, seconds) = (whole / 3600, whole / 60 % 60, whole % 60);

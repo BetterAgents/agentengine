@@ -124,6 +124,9 @@ pub struct Frame<'a> {
     /// size of a widget beside it, in a small window too, and for a player who likes the interface larger:
     /// `frame.text("3 / 10", at, 20. * frame.unit, Color::WHITE)`.
     pub unit: f32,
+    /// Whose view this is, by the `player` of its [`Camera`](crate::Camera), or 0 for the camera of nobody. In a split
+    /// screen `draw` is called for each view, and `size` is that of the view.
+    pub player: usize,
     pub tick: Tick,
     /// The moment of the picture in seconds. In a window it lies between two ticks.
     pub time: f64,

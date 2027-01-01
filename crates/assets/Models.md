@@ -13,8 +13,9 @@
 
 ## Coarser versions
 
-A file with 10,000 triangles or more gets them by itself: up to three for each surface from 256 triangles on. A file
-that brings `extras.lods` keeps its own and gets no others. `lods` in `[[model]]` turns it on or off.
+A file with 10,000 triangles or more gets them by itself: up to three for each surface from 256 triangles on. A figure,
+which has bones or morph targets, gets them from 2,000 on. A file that brings `extras.lods` keeps its own and gets no
+others. `lods` in `[[model]]` turns it on or off. A program that does not cook calls `coarser_levels(&mut model)`.
 
 - They use the vertices of the file, so they cost only corners: about a third more, and a seventh more bytes in
   the pack.
@@ -22,7 +23,7 @@ that brings `extras.lods` keeps its own and gets no others. `lods` in `[[model]]
   the version is made, and a loose piece that is left out counts with its whole length. The renderer takes a version
   when that is less than a pixel on the screen. `lod_bias` of a node moves that point.
 - A picture on the surface must not slide, and shades of normals and colors must not move, by more than the surface
-  itself. A surface with bones is measured with bent joints too, and morph targets count at their full strength.
+  itself. A surface with bones is measured with bent joints too, and with each morph target at its full strength.
 - Open edges shrink only along themselves. Where two surfaces of a model meet, the edge stays as it is, so there are no
   gaps. Seams of a picture stay closed.
 - A version that saves less than three tenths is not made. A surface that cannot shrink says why in `Model::notes`, and
@@ -32,6 +33,9 @@ What it saves, on an Apple M5 Pro at 1920 x 1080 with four samples: 60 heavy mod
 between 12 and 150 metres away were 3.9 million triangles and 7.7 million for the shadows, and are 0.9 and 1.7 million.
 The graphics card took 9.0 ms for a picture and takes 5.6 ms. A million triangles are about 0.4 ms, so 30 copies of a
 model just below the limit cost less than 0.4 ms with their shadows, and versions of it would save a part of that.
+
+256 walking `mannequin()`, which has 27,125 triangles, between 2 and 60 metres away took the card 6.2 ms for a picture
+and take 2.9 ms. Of these, 1.3 ms bend them, whatever version is drawn. A figure of 9,509 triangles: 4.7 and 2.7 ms.
 
 Each copy of a model with 2,000 triangles or more is a draw of its own, so that it is as fine as it needs. 200 draws
 more did not show in the time of the processor. The copies of a smaller one share a draw, and the nearest decides.

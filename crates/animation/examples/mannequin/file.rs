@@ -150,13 +150,22 @@ fn primitive(store: &mut Store, part: &Part) -> Value {
         })
         .collect();
     let weights = store.add(&weights, count, json!({"componentType": 5121, "normalized": true, "type": "VEC4"}));
-    let corners: Vec<u8> = part.corners.iter().flat_map(|c| (*c as u16).to_le_bytes()).collect();
-    let corners = store.add(&corners, part.corners.len(), json!({"componentType": 5123, "type": "SCALAR"}));
-    json!({
+    let mut add = |corners: &[u32]| {
+        let bytes: Vec<u8> = corners.iter().flat_map(|c| (*c as u16).to_le_bytes()).collect();
+        store.add(&bytes, corners.len(), json!({"componentType": 5123, "type": "SCALAR"}))
+    };
+    let corners = add(&part.corners);
+    let levels: Vec<Value> =
+        part.levels.iter().map(|(edge, corners)| json!({"edge": edge, "indices": add(corners)})).collect();
+    let mut primitive = json!({
         "attributes": {"POSITION": points, "NORMAL": normals, "JOINTS_0": joints, "WEIGHTS_0": weights},
         "indices": corners,
         "material": part.material,
-    })
+    });
+    if !levels.is_empty() {
+        primitive["extras"] = json!({"lods": levels});
+    }
+    primitive
 }
 
 fn animation(store: &mut Store, movement: &Movement) -> Value {

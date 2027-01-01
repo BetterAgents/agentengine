@@ -1,4 +1,4 @@
-//! A yard to drive around in.
+//! A yard to drive around in. Whoever presses the handbrake on a second gamepad gets a car and half of the window.
 use crate::kit::car::{self, Car, Event, Wish};
 use agentengine_game::prelude::*;
 
@@ -12,6 +12,8 @@ pub struct Demo {
 #[derive(Clone, Reflect)]
 pub enum Command {
     Move(Wish),
+    /// What the second player wants, or that there is none.
+    Second(Option<Wish>),
     Look(Gaze),
 }
 
@@ -33,6 +35,25 @@ impl Game for Demo {
         for command in step.commands {
             match command {
                 Command::Move(wish) => wish.give(&mut self.world),
+                Command::Second(Some(wish)) => {
+                    let here = self.world.find("player-2").or_else(|| {
+                        let car = json!({"transform": {"position": [4, 0, 52]}, "car": {}});
+                        let camera = json!({"camera": {"player": 2}, "rig": {"target": "player-2"}});
+                        let here = step.spawn(&mut self.world, "car/kart", "player-2", car);
+                        step.spawn(&mut self.world, "car-camera", "camera-2", camera);
+                        here
+                    });
+                    if let Some(car) = here.and_then(|car| self.world.get_mut::<Car>(car)) {
+                        car.wish = *wish;
+                    }
+                }
+                Command::Second(None) => {
+                    for name in ["camera-2", "player-2"] {
+                        if let Some(gone) = self.world.find(name) {
+                            self.world.despawn(gone);
+                        }
+                    }
+                }
                 Command::Look(look) => look.turn(&mut self.world),
             }
         }
@@ -46,14 +67,23 @@ impl Game for Demo {
         Some(&mut self.world)
     }
     fn controls(&self, input: &Controls, send: &mut Vec<Command>) {
-        send.extend(Wish::read(&self.world, input).map(Command::Move));
-        send.extend(Gaze::read(&self.world, input).map(Command::Look));
+        input.join("drift", 2);
+        let (first, second) = (input.player(1), input.player(2));
+        send.extend(Wish::read(&self.world, &first).map(Command::Move));
+        send.push(Command::Second(Wish::read(&self.world, &second).filter(|_| second.here())));
+        for input in [first, second] {
+            send.extend(Gaze::read(&self.world, &input).map(Command::Look));
+        }
     }
     fn ui(&self, ui: &mut Ui, _: &mut Vec<Command>) {
-        let Some((_, car)) = self.world.all::<Car>().find(|(_, car)| car.player) else { return };
-        ui.anchor(Anchor::BottomRight).id("speed").panel(|ui| {
-            ui.heading(format!("{:.0} km/h", car.kmh()));
-        });
+        for (who, name) in [(1, "player"), (2, "player-2")] {
+            let Some(car) = self.world.find(name).and_then(|car| self.world.get::<Car>(car)) else { continue };
+            ui.in_view(who, |ui| {
+                ui.anchor(Anchor::BottomRight).id("speed").panel(|ui| {
+                    ui.heading(format!("{:.0} km/h", car.kmh()));
+                });
+            });
+        }
     }
 }
 
@@ -225,5 +255,20 @@ mod tests {
             play.release("drift").axis("steer", -0.6).step(60).axis("steer", 0.).step(60);
         })?;
         motion.check()
+    }
+
+    #[test]
+    fn a_second_player_comes_in_with_a_car_and_half_of_the_window() -> Result<()> {
+        let mut play = at(0., 52., 0.)?;
+        play.step(30);
+        play.press("player 2 drift").step(2);
+        play.axis("player 1 gas", 1.).axis("player 2 gas", 1.).axis("player 2 steer", -1.).step(60);
+        let (first, second) = (play.get("world/player/car/now/speed")?, play.get("world/player-2/car/now/speed")?);
+        assert!(first > 5. && second > 5., "{first} and {second}");
+        assert!(play.ui()?.contains("view-2"), "{}", play.ui()?);
+        if let Ok(file) = std::env::var("KEEP_PICTURES") {
+            play.shot(file)?;
+        }
+        play.check()
     }
 }

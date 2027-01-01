@@ -474,7 +474,7 @@ impl<G: Game> Watch<G> {
         let mut look = |session: &mut Session<G>| -> Result<f64> {
             let began = Instant::now();
             let fonts = composer.fonts_for(session)?;
-            menu.frame(session, fonts, shot.size, false, false)?;
+            menu.frame(session, fonts, (shot.size, shot.player), false, false)?;
             composer.compose(session, &shot, &[(&menu, shot.size)])?;
             Ok(milliseconds(began.elapsed()))
         };
@@ -503,7 +503,7 @@ impl<G: Game> Watch<G> {
     }
 
     fn shot(&self, weight: f64) -> Shot {
-        Shot { weight, exact: false, ..Shot::new(self.log.size) }
+        Shot { weight, exact: false, ..Shot::first(self.log.size) }
     }
 
     /// As a window does it, with the interface, but nothing that the interface wants is done.
@@ -612,7 +612,7 @@ impl<G: Game> Watch<G> {
                 let place = session.places.global(world, *lens, END);
                 matches!(self.log.views[beat.picture], View::Space(eye) if eye.place == place)
             });
-            let flat = world.all::<Camera2>().find(|(_, camera)| camera.active);
+            let flat = agentengine_sprite::seen(world, 0).and_then(|one| Some((one, world.get::<Camera2>(one)?)));
             beat.halts = crate::freeze::left(world) > 0;
             beat.shakes = flat.is_some_and(|(_, camera)| camera.trauma > 0.);
             self.log.follows = flat.and_then(|(_, camera)| camera.follow).or(self.log.follows);

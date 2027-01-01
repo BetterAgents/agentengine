@@ -94,8 +94,8 @@ impl Ui {
         self.next.wrap = true;
         self
     }
-    /// Keep to an edge, a corner or the middle: of the window for what is not in a container, otherwise of the
-    /// container. It takes no room from the others.
+    /// Keep to an edge, a corner or the middle: of the window or [view](Self::in_view) for what is not in a container,
+    /// otherwise of the container. It takes no room from the others.
     pub fn anchor(&mut self, anchor: Anchor) -> &mut Self {
         self.next.anchor = Some(anchor);
         self
@@ -105,8 +105,8 @@ impl Ui {
         self.next.offset = Vec2::new(plain(x), plain(y));
         self
     }
-    /// Its upper left corner at this place of the window, in the units of [`size`](Self::size): for what stands over a
-    /// thing of the world. An [`anchor`](Self::anchor) with an [`offset`](Self::offset) counts from the edge that the
+    /// Its upper left corner at this place of the window, or of the [view](Self::in_view) it is in, in the units of
+    /// [`size`](Self::size): for what stands over a thing of the world. An [`anchor`](Self::anchor) with an [`offset`](Self::offset) counts from the edge that the
     /// margin and the safe area of the screen leave, this counts from the corner of the window. Not in a container.
     ///
     /// ```
@@ -116,7 +116,7 @@ impl Ui {
     /// # }
     /// ```
     pub fn at(&mut self, x: impl Into<f64>, y: impl Into<f64>) -> &mut Self {
-        let [left, top, ..] = self.area.inset.map(f64::from);
+        let [left, top, ..] = self.inset().map(f64::from);
         self.anchor(Anchor::TopLeft).offset(x.into() - left, y.into() - top)
     }
 

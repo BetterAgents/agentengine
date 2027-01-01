@@ -73,7 +73,7 @@ In a script `player 2` stands before a name, for a player without a gamepad, and
 dies. `player 3` always means the place 3. What another gamepad gets, such as the place of whoever is away, is tried
 with `press 'new pad south'`. For hints `ui.grip().player(2)` knows the buttons, as does `player: Some(2)` of the piece `ui/prompts`. Two people
 at one keyboard are in `agentengine recipes two-players`, and `agentengine recipes camera-two-players` keeps both in the
-picture.
+picture. A view for each of them is `agentengine recipes split-screen`.
 
 ```sh
 agentengine run "hold d; step 5; release d; expect world/player/transform2/position/x > 3; press space; step 30; expect second == false; press 'player 2 jump'; expect second == true; step 60; axis 'player 1 right' -1; axis 'player 2 right' 1; step 20; expect world/player/transform2/position/x < 3; expect world/player-2/transform2/position/x > 6; controls; release 'player 2'; step 2; expect second == false; hold 'player 2'; step 2; expect second == true; shot"

@@ -204,8 +204,15 @@ impl Host<dyn AnyGame> {
     }
     /// A light has no picture of its own, but it is somewhere.
     fn point_of(&mut self, name: &str) -> Option<Vec2> {
-        let size = Vec2::new(self.size[0] as f32, self.size[1] as f32);
-        let picture = self.look_only(|host| host.compose(&Shot::new(host.size))).ok()?;
+        let whole = self.look_only(|host| host.compose(&Shot::new(host.size))).ok()?;
+        let views = whole.panes.iter().map(|pane| (&pane.picture, pane.area.corner));
+        let views = views.chain(whole.panes.is_empty().then_some((&whole, [0; 2])));
+        views
+            .into_iter()
+            .find_map(|(picture, [x, y])| Some(self.point_in(picture, name)? + Vec2::new(x as f32, y as f32)))
+    }
+    fn point_in(&self, picture: &crate::picture::Composed, name: &str) -> Option<Vec2> {
+        let size = Vec2::new(picture.size[0] as f32, picture.size[1] as f32);
         let live = self.session.live();
         let world = live.world?;
         let at = match crate::sound::place_of(world, world.find(name)?) {

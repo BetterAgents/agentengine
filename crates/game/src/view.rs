@@ -106,9 +106,15 @@ impl Eye {
     /// From where the last tick shows the scene: the [`Camera`] with the highest priority. A [`Rig`](crate::Rig) does
     /// not shake here, so this is what a shot in `step` begins with:
     /// `physics.ray(eye.place.origin, eye.ahead(), 100., &Filter::all().without(player))`.
+    /// In a split screen it is that of the first view.
     pub fn of(world: &World) -> Option<Self> {
-        rig::eye(world).or_else(|| {
-            let (entity, lens) = rig::front(world)?;
+        Self::of_player(world, 0)
+    }
+    /// The same for the view of this player, by the number of [`Controls::player`](crate::Controls::player).
+    pub fn of_player(world: &World, player: usize) -> Option<Self> {
+        let player = u8::try_from(player).unwrap_or(u8::MAX - 1);
+        rig::eye(world, player).or_else(|| {
+            let (entity, lens) = rig::seen(world, player)?;
             Some(Self { place: world.global(entity), lens: *lens })
         })
     }
@@ -203,7 +209,12 @@ impl View {
     /// That of the [`Rig`](crate::Rig) that is seen, so that `View::of(&self.world).along(walk)` goes where the player
     /// looks. Without one it looks along -Z.
     pub fn of(world: &World) -> Self {
-        rig::view(Some(world)).unwrap_or_default()
+        Self::of_player(world, 0)
+    }
+    /// The same for the [`Rig`](crate::Rig) of this player in a split screen, by the number of
+    /// [`Controls::player`](crate::Controls::player).
+    pub fn of_player(world: &World, player: usize) -> Self {
+        rig::view(Some(world), u8::try_from(player).unwrap_or(u8::MAX - 1)).unwrap_or_default()
     }
     /// How far the mouse has turned it since the last tick, as yaw and pitch for a command.
     pub fn turned(&self, input: &Controls) -> Option<[f32; 2]> {

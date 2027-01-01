@@ -42,7 +42,7 @@ pub fn is_strewn(world: &World, entity: Entity) -> bool {
 /// is called like that.
 pub fn player(world: &World) -> Option<Entity> {
     let rig = rig::front(world).and_then(|(camera, _)| world.get::<Rig>(camera)).and_then(|rig| rig.target);
-    let flat = || world.all::<Camera2>().find(|(_, camera)| camera.active).and_then(|(_, camera)| camera.follow);
+    let flat = || world.get::<Camera2>(agentengine_sprite::seen(world, 0)?)?.follow;
     let named = || ["player", "hero"].iter().find_map(|name| world.find(name));
     let marked = || {
         let mut all = world.entities().filter(|one| {

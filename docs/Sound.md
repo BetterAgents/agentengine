@@ -32,6 +32,9 @@ surface = "wood"                                   # Whoever has `sounds` walks 
 **Several files for one name.** `bark` is `bark.ogg`, or `bark-1.ogg`, `bark-2.ogg` and so on. They take turns by
 chance, none comes twice in a row, and the order is the same in each run.
 
+In a [split screen](recipes/split-screen.md) each sound comes once, as the nearest of the players hears it, through
+walls too. There it takes no way around corners, and `doppler` and `late` rest.
+
 ## Hear a sound through a door
 
 The first scene of a new game has `hearing = { doors = true }`. In an older game write it on the sky. Leave `walls` on.

@@ -119,11 +119,11 @@ impl<G: Game> Host<G> {
         let live = std::mem::replace(&mut self.session, first);
         let menu = std::mem::take(&mut self.menu);
         let aside = self.aside.replace(Vec::new());
-        let seen = (self.size, self.framed.clone(), self.spent.clone(), self.ear);
+        let seen = (self.size, self.framed.clone(), self.spent.clone(), self.ears.clone());
         // A panic in `draw` of the game comes through here too.
         let done = self.look_only(|host| catch_unwind(AssertUnwindSafe(|| work(host, &live))));
         (self.session, self.menu) = (live, menu);
-        (self.size, self.framed, self.spent, self.ear) = seen;
+        (self.size, self.framed, self.spent, self.ears) = seen;
         let faults = std::mem::replace(&mut self.aside, aside).unwrap_or_default();
         self.tell(faults);
         if let Some(painter) = self.opened() {

@@ -45,8 +45,8 @@ A model comes from Blender or any other tool that writes glTF 2.0: skins, animat
 data and images inside the file. An image in there is the asset `robot.glb#name of the image`. `read_gltf(name, bytes,
 file)` reads a model without cooking.
 
-A file with 10,000 triangles or more gets up to three coarser versions while it is cooked, and the renderer takes the
-one that nobody can tell from the file at that distance. A rule changes that:
+A file with 10,000 triangles or more, or one that bends with 2,000, gets up to three coarser versions while it is cooked,
+and the renderer takes the one that nobody can tell from the file at that distance. A rule changes that:
 
 ```toml
 [[model]]

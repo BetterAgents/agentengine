@@ -68,7 +68,7 @@ Most files need no rule. Those that do have one in `assets/assets.toml`, and a l
 
     [[model]]
     files = ["statues/*.glb"]
-    lods = false               # No coarser versions for the distance. `true` makes them below 10,000 triangles too.
+    lods = false               # No coarser versions for the distance. `true`: for a small file too.
     compress = true            # Large pictures inside in blocks: a quarter of the memory.
     [[texture]]
     files = ["paint/*.png"]

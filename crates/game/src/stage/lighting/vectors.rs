@@ -19,8 +19,8 @@ use std::sync::Arc;
 
 type Identity = (Entity, Option<Entity>);
 
-fn identity(world: &World) -> Option<Identity> {
-    let (camera, _) = rig::front(world)?;
+fn identity(world: &World, who: u8) -> Option<Identity> {
+    let (camera, _) = rig::seen(world, who)?;
     let subject = world.get::<Rig>(camera).and_then(|rig| rig.target).or_else(|| world.parent(camera));
     Some((camera, subject))
 }
@@ -36,14 +36,18 @@ pub(crate) struct History {
     figures: Figures,
     /// Those of a picture that is drawn and may be presented.
     pub drawn: Figures,
-    before: Option<Identity>,
+    /// Of each view before the tick.
+    before: Vec<Identity>,
     shown: bool,
     cuts: Vec<Entity>,
 }
 
 impl History {
     pub fn remember(&mut self, world: Option<&World>, interpolating: bool) {
-        self.before = world.filter(|_| interpolating).and_then(identity);
+        self.before.clear();
+        if let Some(world) = world.filter(|_| interpolating) {
+            self.before.extend(rig::views(world).iter().filter_map(|who| identity(world, *who)));
+        }
     }
 
     pub fn cut(&mut self, cuts: &[Entity]) {
@@ -91,9 +95,11 @@ fn starts(world: &World, cuts: &[Entity], (camera, subject): Identity) -> bool {
 }
 
 /// Give each figure its pose in the picture before: for the window in the last presented one, for a shot in the
-/// tick before. It starts still without one, after a cut, and in a view that is not the player's own.
+/// tick before. It starts still without one, after a cut, and in a view that is not the player's own. A figure has one pose
+/// for all views of a split screen: a view that starts anew looks at none, so there it does not matter.
 pub(crate) fn bend(
-    session: &Session<dyn AnyGame>,
+    (session, who): (&Session<dyn AnyGame>, u8),
+    shares: bool,
     stage: &Stage,
     library: &Library,
     window: Option<bool>,
@@ -102,7 +108,7 @@ pub(crate) fn bend(
     let Some(world) = session.world() else { return Ok(()) };
     let history = &session.motion_history;
     let cuts = if window == Some(true) { &history.cuts } else { &session.cuts };
-    let window = window.filter(|_| identity(world).is_some_and(|id| !starts(world, cuts, id)));
+    let window = window.filter(|_| shares || identity(world, who).is_some_and(|id| !starts(world, cuts, id)));
     // Without interpolation nobody has kept the poses of the tick before.
     let past = past.and_then(|game| game.world()).filter(|_| window == Some(false) && !session.smooth);
     let mut stood: HashMap<Entity, Shown> = past.map_or_else(HashMap::new, |past| {
@@ -144,7 +150,7 @@ fn place(world: &World, places: &Places, entity: Entity, mount: Option<(Entity, 
 
 /// The game in the tick before, for what a shot needs of it and the session has not kept.
 pub(crate) fn earlier(session: &Session<dyn AnyGame>, stage: &Stage) -> Option<Box<dyn AnyGame>> {
-    if session.smooth || session.places.shutter.is_some() && stage.dressed().next().is_none() {
+    if session.smooth || !session.places.shutter.is_empty() && stage.dressed().next().is_none() {
         return None;
     }
     let replay = session.recorded()?;
@@ -188,7 +194,7 @@ fn copies(stage: &Stage, mut visit: impl FnMut(NodeId, u32, usize, Transform3D, 
 /// Reconstruct only a requested shot, never all the poses on every headless
 /// step. The old world is needed only if that step kept no interpolation data.
 fn shot_sample(
-    session: &Session<dyn AnyGame>,
+    (session, who): (&Session<dyn AnyGame>, u8),
     stage: &Stage,
     library: &Library,
     mouse: Vec2,
@@ -201,21 +207,21 @@ fn shot_sample(
     }
     let current = session.world()?;
     let plain;
-    let (world, places) = if session.smooth || session.places.shutter.is_some() {
-        if session.motion_history.before != Some(id) {
+    let (world, places) = if session.smooth || !session.places.shutter.is_empty() {
+        if !session.motion_history.before.contains(&id) {
             return None;
         }
         (current, &session.places)
     } else {
         let world = past?.world()?;
-        if identity(world) != Some(id) {
+        if identity(world, who) != Some(id) {
             return None;
         }
         plain = Places::default();
         (world, &plain)
     };
     let camera = id.0;
-    let rig = rig::shown(&session.state.game, library, 0., mouse, session.preferences().shake);
+    let rig = rig::shown(&session.state.game, who, library, 0., mouse, session.preferences().shake);
     let mount = rig.as_ref().map(|one| (camera, one.place));
     let eye = rig.map_or_else(|| place(world, places, camera, None), |one| one.eye.place);
     let mut instances = Vec::new();
@@ -254,7 +260,7 @@ fn shot_sample(
 }
 
 pub(crate) fn request(
-    session: &Session<dyn AnyGame>,
+    (session, who): (&Session<dyn AnyGame>, u8),
     shot: &Shot,
     stage: &Stage,
     library: &Library,
@@ -274,7 +280,7 @@ pub(crate) fn request(
         return Arc::new(vectors);
     }
     let Some(world) = session.world() else { return Arc::new(vectors) };
-    let Some(id @ (camera, subject)) = identity(world) else { return Arc::new(vectors) };
+    let Some(id @ (camera, subject)) = identity(world, who) else { return Arc::new(vectors) };
     vectors.camera = camera.to_bits();
     vectors.subject = subject.map(|entity| entity.to_bits());
     let history = &session.motion_history;
@@ -292,7 +298,7 @@ pub(crate) fn request(
             }
         });
     } else {
-        vectors.previous = shot_sample(session, stage, library, mouse, id, past, &mut vectors);
+        vectors.previous = shot_sample((session, who), stage, library, mouse, id, past, &mut vectors);
         vectors.cut = vectors.previous.is_none();
     }
     Arc::new(vectors)

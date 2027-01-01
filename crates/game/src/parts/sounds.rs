@@ -749,7 +749,7 @@ fn a_scene_without_a_camera_has_the_ear_of_its_usual_view() {
     let (_folder, mut host) = game(&format!("{ground}[entities.fire]\nat = [1, 1, 0]\nsound.file = \"fire\""));
     step(&mut host, 1);
     let told = heard(&mut host)[0]["distance"].as_f64().unwrap();
-    let Ear::Space(ear) = host.compose(&with(&[])).unwrap().ear() else { panic!("no ear") };
+    let Ear::Space(ear) = host.compose(&with(&[])).unwrap().ears()[0] else { panic!("no ear") };
     assert!((ear.origin.distance_to(vec3(1., 1., 0.)) - told).abs() < 0.01, "{told}");
 
     let top = Sight::parse(&json!("top"), host.session.world()).unwrap();

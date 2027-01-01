@@ -303,16 +303,22 @@ impl Kept {
     }
 }
 
+/// The layers of several scenes are not one picture.
+fn one_view(shot: &Shot) -> Shot {
+    Shot { player: shot.player.or(Some(0)), ..shot.clone() }
+}
+
 impl Host<dyn AnyGame> {
-    /// The numbers behind the solid surfaces of a picture: what they are made of, the light on them, how far away they
-    /// are, and which entity each pixel belongs to. For whoever measures instead of looking.
+    /// The numbers behind the solid surfaces of a picture, in a split screen of its first view: what they are made of, the
+    /// light on them, how far away they are, and which entity each pixel belongs to. For whoever measures instead of
+    /// looking.
     ///
     /// ```ignore
     /// let seen = host.values(&Shot::new([640, 360]), Asked { light: true, surface: true, ..Asked::default() })?;
     /// let bright = seen.values.light.iter().map(|light| light[1]).fold(0., f32::max);
     /// ```
     pub fn values(&mut self, shot: &Shot, asked: Asked) -> Result<Measured> {
-        let picture = self.compose(shot)?;
+        let picture = self.compose(&one_view(shot))?;
         let kept = Kept::of(&picture).ok_or_else(|| Fault::new(FLAT))?;
         self.paint(picture)?;
         let values = self.painter()?.measure(&kept, Asked { through: false, ..asked })?;
@@ -324,6 +330,7 @@ impl Host<dyn AnyGame> {
         if let Sight::Alone(what) = &shot.sight {
             return Err(super::only_drawn(what).fix("put it into a scene, and take `--pass` with `--around` it there"));
         }
+        let shot = &one_view(shot);
         let mut picture = self.compose(&Shot { caption: String::new(), ..shot.clone() })?;
         self.tell(std::mem::take(&mut picture.faults));
         let named = |pass: Pass| match (shot.caption.as_str(), pass) {

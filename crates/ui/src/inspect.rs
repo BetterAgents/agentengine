@@ -720,7 +720,6 @@ impl Ui {
 
     fn find_misplaced(&self, add: &mut dyn FnMut(ProblemKind, usize, String, &str)) {
         let nodes = &self.scene.nodes;
-        let window = Rect2 { position: Vec2::ZERO, size: self.area.size.into() };
         let mut told: Vec<usize> = Vec::new();
         for i in (1..nodes.len()).filter(|i| self.matters(*i) || nodes[*i].role == Role::Panel) {
             let node = &nodes[i];
@@ -761,8 +760,12 @@ impl Ui {
                     format!("sticks out of `{}` by {:.0} pixels", self.path_of(home), beyond(nodes[home].rect()));
                 add(ProblemKind::Overflow, i, cause, "make what it is in larger, or put it into `scroll`");
                 told.push(i);
-            } else if !scrolls && beyond(window) > 1.5 {
-                let cause = format!("is outside of the window by {:.0} pixels", beyond(window));
+                continue;
+            }
+            let out = beyond(nodes[node.home as usize].rect());
+            if !scrolls && out > 1.5 {
+                let what = if node.home == 0 { "window" } else { "view" };
+                let cause = format!("is outside of the {what} by {out:.0} pixels");
                 add(ProblemKind::OffScreen, i, cause, "use `scroll`, `wrap` or an `anchor` at an edge");
                 told.push(i);
             }

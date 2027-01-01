@@ -22,7 +22,8 @@ anchor = {}
 character = {}
 collider = { shape.capsule = { radius = 0.29, height = 1.74 }, offset = [0, 0.87, 0] }
 first_person = { player = true, eyes = 1.58, dip = 0.04, wide = 0.98, lean = 0.82, legs = { walk = 2.1, run = 4.8, sprint = 8, gain = 32, brake = 49, slide = 0, dodge = 0 } }
-sounds.volume = 0.6
+sounds = { footstep = "", land = "" }
+footfalls.volume = 0.6
 
 [entities.camera]
 prefab = "camera-eyes"

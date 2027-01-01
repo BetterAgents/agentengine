@@ -14,6 +14,8 @@ use std::collections::HashMap;
 
 /// A file with fewer triangles than this is drawn as it is.
 pub(crate) const LIMIT: u32 = 10_000;
+/// The same for a file that bends. Many figures of one file stand in a scene, and nothing takes their place far away.
+const FIGURE: u32 = 2000;
 /// Triangles of a surface that is worth the effort, in a heavy file and in one whose rule asks for levels.
 const WORTH: [u32; 2] = [256, 32];
 /// Triangles of a surface without levels that are worth a note.
@@ -133,8 +135,8 @@ struct Shape<'a> {
     /// A small patch of a joined material can share an edge with an entirely different material.
     keep_seams: bool,
     planes: Vec<Planes>,
-    /// What each vertex has besides its place: `slides` lengths, for pictures and the bent pose, then normals and
-    /// colors.
+    /// What each vertex has besides its place: `slides` lengths, for pictures, the bent pose and the morph targets, then
+    /// normals and colors.
     values: Vec<f64>,
     each: usize,
     slides: usize,
@@ -500,17 +502,31 @@ impl Shape<'_> {
         }
     }
 
-    /// The largest distance between this and the `whole` surface, both ways, as it is and with bent joints.
+    /// The largest distance between this and the `whole` surface, both ways, as it is, with bent joints and with each
+    /// morph target at its full strength.
     fn distance(&mut self, whole: &[[u32; 3]], centres: bool) -> (f64, f64) {
-        let far = self.distance_here(whole, centres);
-        if self.bent.is_empty() {
-            return far;
+        let mut far = self.distance_here(whole, centres);
+        let mut pose = |shape: &mut Self, other: &mut Vec<P>| {
+            std::mem::swap(&mut shape.at, other);
+            let more = shape.distance_here(whole, centres);
+            std::mem::swap(&mut shape.at, other);
+            far = (larger(far.0, more.0), larger(far.1, more.1));
+        };
+        if !self.bent.is_empty() {
+            // So bent it is about as far off as an elbow at 55 degrees, as the corners between two bones shrink together.
+            let mut bent = std::mem::take(&mut self.bent);
+            pose(self, &mut bent);
+            self.bent = bent;
         }
-        std::mem::swap(&mut self.at, &mut self.bent);
-        let more = self.distance_here(whole, centres);
-        std::mem::swap(&mut self.at, &mut self.bent);
-        // So bent it is about as far off as an elbow at 55 degrees, as the corners between two bones shrink together.
-        (larger(far.0, more.0), larger(far.1, more.1))
+        for target in 0..self.targets {
+            let mut moved = self.at.clone();
+            for (place, offsets) in self.place.iter().zip(self.morphs.chunks(self.targets)) {
+                let (still, by) = (self.at[*place as usize], offsets[target]);
+                moved[*place as usize] = std::array::from_fn(|i| still[i] + by[i]);
+            }
+            pose(self, &mut moved);
+        }
+        far
     }
 
     fn distance_here(&self, whole: &[[u32; 3]], centres: bool) -> (f64, f64) {
@@ -847,6 +863,12 @@ fn shape<'a>(
         lists.extend((0..3).map(|k| vertices().map(|v| posed[v][k] * POSE).collect::<Vec<_>>()));
         vertices().zip(&welded.place).for_each(|(v, place)| bent[*place as usize] = posed[v]);
     }
+    let targets = offsets(model, mesh, index);
+    if !targets.is_empty() {
+        // All at once stand for each: what one of them lifts keeps its outline.
+        let all = |v: usize, k: usize| targets.iter().map(|target| sane(target[v][k])).fold(0., |a, b| a + b);
+        lists.extend((0..3).map(|k| vertices().map(|v| all(v, k) / size).collect::<Vec<_>>()));
+    }
     let count = lists.len();
     for part in [|n: Vec3| n.x, |n: Vec3| n.y, |n: Vec3| n.z] {
         lists.push(vertices().map(|v| sane(part(normals[v])) * NORMAL).collect());
@@ -854,7 +876,6 @@ fn shape<'a>(
     if colors.iter().any(|color| *color != colors[0]) {
         lists.extend((0..4).map(|k| vertices().map(|v| f64::from(colors[v][k]) / 255. * COLOR).collect::<Vec<_>>()));
     }
-    let targets = offsets(model, mesh, index);
     let morph = |v: usize| targets.iter().map(move |target| times(target[v].map(sane), 1. / size));
     let shape = Shape {
         original: &welded.points,
@@ -1004,19 +1025,33 @@ fn reason(welded: &Welded, open: &[bool]) -> &'static str {
     }
 }
 
-/// Give the surfaces of a heavy model up to three coarser levels. With `asked` it does so for any model, or for none.
+/// Give the surfaces of a heavy model, or of a figure, up to three coarser levels. With `asked` it does so for any model, or for none.
 /// A file that brings levels keeps them and gets no others.
 pub(crate) fn make(model: &mut Model, asked: Option<bool>) {
-    if !asked.unwrap_or_else(|| heavy(model)) || authored(model) {
+    let bends = model.bends || !model.morphs.is_empty();
+    let limit = if bends { FIGURE } else { LIMIT };
+    if !asked.unwrap_or_else(|| triangles(model) >= limit) || authored(model) {
         return;
     }
     let worth = WORTH[usize::from(asked == Some(true))];
     append(model, versions(model, worth, Goal::Standard));
 }
 
-pub(crate) fn heavy(model: &Model) -> bool {
+/// Give a model from [`crate::read_gltf`] the coarser levels that the cooker makes, whatever it weighs. For a program that
+/// writes or shows a model without cooking it.
+pub fn coarser_levels(model: &mut Model) -> Result<()> {
+    model.check_geometry()?;
+    make(model, Some(true));
+    Ok(())
+}
+
+fn triangles(model: &Model) -> u32 {
     let surfaces = model.meshes.iter().flat_map(|mesh| &mesh.surfaces);
-    surfaces.map(|surface| surface.indices / 3).fold(0, u32::saturating_add) >= LIMIT
+    surfaces.map(|surface| surface.indices / 3).fold(0, u32::saturating_add)
+}
+
+pub(crate) fn heavy(model: &Model) -> bool {
+    triangles(model) >= LIMIT
 }
 
 pub(crate) fn authored(model: &Model) -> bool {
@@ -1445,6 +1480,31 @@ mod tests {
         }
     }
 
+    /// Flat at rest, so nothing but the morph target says which corners it needs.
+    #[test]
+    fn a_level_is_as_exact_when_a_morph_target_lifts_a_part() {
+        let mut plate = hills(50, 0.);
+        plate.at.iter_mut().for_each(|p| p[2] = 0.);
+        let lift = |p: &[f32; 3]| {
+            let out = ((p[0] - 1.) * (p[0] - 1.) + (p[1] - 1.) * (p[1] - 1.)).sqrt();
+            [0., 0., 0.2 * ((0.54 - out) / 0.04).clamp(0., 1.)]
+        };
+        plate.moves = plate.at.iter().map(lift).collect();
+        let mut model = file(&[plate]);
+        make(&mut model, None);
+        let (surface, at) = (&surfaces(&model)[0], |p: Vec3| [p.x, p.y, p.z].map(f64::from));
+        let moves = model.morph_offsets(model.morph(0).unwrap(), 0, 0);
+        let lifted: Vec<P> = model.points(surface).iter().zip(&moves).map(|(p, by)| at(*p + by.0)).collect();
+        let whole = faces(&model, surface.first_index, surface.indices);
+        for lod in &surface.lods {
+            let far = gap(&lifted, &whole, &faces(&model, lod.first_index, lod.indices));
+            assert!(far <= f64::from(lod.edge) * 1.1, "{far} and not {}", lod.edge);
+        }
+        // It keeps the outline of what is lifted, and does not only say how wrong it is.
+        let first = surface.lods[0];
+        assert!(first.indices / 3 < 1000 && first.edge < 0.02, "{first:?}");
+    }
+
     #[test]
     fn only_heavy_files_and_those_asked_for_change() {
         let (light, heavy) = (file(&[ball(28)]), file(&[ball(29)]));
@@ -1462,6 +1522,21 @@ mod tests {
         assert_eq!((made.positions(), made.attributes()), (heavy.positions(), heavy.attributes()));
         assert!(made.index_data().starts_with(heavy.index_data()));
         assert_eq!(after(&made, Some(true)), made);
+    }
+
+    #[test]
+    fn a_figure_has_levels_from_fewer_triangles_on() {
+        let after = |mut model: Model, asked| {
+            make(&mut model, asked);
+            surfaces(&model)[0].lods.len()
+        };
+        let (mut bent, mut moved) = (arm(13), arm(13));
+        bent.moves.clear();
+        moved.follows.clear();
+        let fewer = file(&[arm(12)]);
+        assert_eq!((surfaces(&fewer)[0].indices / 3, surfaces(&file(&[arm(13)]))[0].indices / 3), (1728, 2028));
+        assert!(after(file(&[bent.clone()]), None) > 0 && after(file(&[moved]), None) > 0);
+        assert_eq!((after(fewer, None), after(file(&[bent]), Some(false))), (0, 0));
     }
 
     #[test]
@@ -1522,6 +1597,6 @@ mod tests {
             blake3::hash(&[format!("{lods:?}").as_bytes(), &model.data].concat()).to_hex()[..16].to_owned()
         };
         let all = [hash(&[ball(20)]), hash(&[hills(30, -2.), hills(30, 0.)]), hash(&[arm(16)])];
-        assert_eq!(all, ["f7d94527d1855446", "2f413f65199d5847", "96c81c716be9e492"]);
+        assert_eq!(all, ["f7d94527d1855446", "2f413f65199d5847", "c58ab79637e36ccb"]);
     }
 }

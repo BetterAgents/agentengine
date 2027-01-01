@@ -16,6 +16,7 @@ use crate::hints;
 use crate::look::Flash;
 use crate::order::Order;
 use crate::pages::Lent;
+use crate::picture::split::Window;
 use crate::places::Places;
 use crate::plane;
 #[cfg(not(feature = "packaged"))]
@@ -380,6 +381,7 @@ pub struct Moment<G: Game> {
 /// What the graphics card needs beside a composed picture.
 #[derive(Clone, Copy)]
 pub(crate) struct Live<'a> {
+    pub session: &'a Session<dyn AnyGame>,
     pub world: Option<&'a World>,
     pub past: &'a Past,
     pub trail: &'a Trail,
@@ -884,6 +886,11 @@ impl Session<dyn AnyGame> {
     }
     /// Ask what somebody hears from a place: `ask` gets the world with its walls and rooms.
     pub fn heard_from<R>(&self, ear: Ear, ask: impl FnOnce(&Around) -> R) -> R {
+        self.heard_by(&[ear], ask)
+    }
+    /// The same for several who divide the picture. Each sound is heard by the nearest of them.
+    pub fn heard_by<R>(&self, ears: &[Ear], ask: impl FnOnce(&Around) -> R) -> R {
+        let (ear, more) = ears.split_first().map_or((Ear::Nowhere, ears), |(ear, more)| (*ear, more));
         let game = &self.state.game;
         let world = game.world();
         self.now.refresh_followers(world);
@@ -892,6 +899,7 @@ impl Session<dyn AnyGame> {
         ask(&Around {
             world,
             ear,
+            more,
             walls: &walls,
             hits: &hits,
             motion: self.now.motion.as_deref(),
@@ -902,7 +910,7 @@ impl Session<dyn AnyGame> {
     }
     /// What a picture takes from the game itself.
     pub fn live(&self) -> Live<'_> {
-        Live { world: self.world(), past: &self.past, trail: &self.trail }
+        Live { session: self, world: self.world(), past: &self.past, trail: &self.trail }
     }
 
     /// A recording gives the commands, and nobody else.
@@ -1074,7 +1082,7 @@ impl Session<dyn AnyGame> {
             self.look_at_files();
         }
         self.places.for_picture(self.state.game.world(), self.smooth);
-        self.motion_history.remember(self.state.game.world(), self.smooth || self.places.shutter.is_some());
+        self.motion_history.remember(self.state.game.world(), self.smooth || !self.places.shutter.is_empty());
         if self.smooth {
             if let Some(world) = self.state.game.world() {
                 self.past.remember(world);
@@ -1153,11 +1161,10 @@ impl Session<dyn AnyGame> {
         self.aim();
         let size = self.controls.size;
         let shown = |place: Vec3| format!("{:.2}, {:.2}, {:.2}", place.x(), place.y(), place.z());
-        let at = match (&self.controls.flat, &self.controls.eye) {
-            (Some(flat), _) => Some(flat.to_canvas(Vec2::new(place.x() as f32, place.y() as f32))),
-            (None, Some(eye)) => eye.project(place, size),
-            (None, None) => return Err(Fault::new("nobody looks at this world").fix("give the scene a camera")),
-        };
+        if self.controls.flat.is_none() && self.controls.eye.is_none() {
+            return Err(Fault::new("nobody looks at this world").fix("give the scene a camera"));
+        }
+        let at = self.controls.on_canvas(place);
         at.filter(|at| (0. ..=size.x()).contains(&at.x()) && (0. ..=size.y()).contains(&at.y())).ok_or_else(|| {
             Fault::new(format!("the place {} is not in the picture", shown(place))).fix("`shot` shows what is")
         })
@@ -1166,13 +1173,15 @@ impl Session<dyn AnyGame> {
     /// Nobody draws, or nobody has yet, and an agent points into the scene all the same.
     fn aim(&mut self) {
         let Some(world) = self.state.game.world() else { return };
+        let canvas = self.settings.canvas;
+        self.controls.views = Window::aim(world, &self.controls.views, self.controls.size, canvas, self.smooth);
         // What a picture has shown counts more than a plain camera: `draw` can have taken another one.
         if self.controls.eye == self.aimed {
-            self.aimed = rig::placed(world);
+            self.aimed = rig::placed(world, 0);
             self.controls.eye = self.aimed;
         }
         if !self.smooth {
-            self.controls.eye = rig::eye(world).or(self.controls.eye);
+            self.controls.eye = rig::eye(world, 0).or(self.controls.eye);
             if world.first::<Camera2>().is_some() {
                 let size = self.controls.size;
                 let look = View2::of(world, None, [size.x as u32, size.y as u32]);
@@ -1433,6 +1442,7 @@ impl Session<dyn AnyGame> {
         }
         let moving = hearing.is_some_and(|hearing| hearing.doppler > 0. || hearing.late)
             || self.now.source_motion(self.state.game.world());
+        let moving = moving && self.controls.views.is_empty();
         let routes = hearing.is_some_and(sound::Hearing::routes);
         if !routes {
             self.now.forget_paths();
@@ -1837,7 +1847,7 @@ impl<G: Game> Session<G> {
         self.script = copy.script;
         self.jump(Box::new(copy.state.game), Some(copy.state.kept), copy.tick, copy.seed);
         // A rewind comes with both samples of this tick. An ordinary load has only one.
-        if copy.places.shutter.is_some() {
+        if !copy.places.shutter.is_empty() {
             self.places = copy.places;
             self.cuts = copy.cuts;
         }
@@ -2715,7 +2725,7 @@ impl<G: Game> Session<G> {
             state.state.mods_go_on(self.state.mods_memory());
         }
         state.places = self.places.for_copy();
-        if state.places.shutter.is_some() {
+        if !state.places.shutter.is_empty() {
             state.cuts.clone_from(&self.cuts);
         }
         state.queue.list_mut().clone_from(self.queue.list::<G::Command>());

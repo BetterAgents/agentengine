@@ -52,6 +52,8 @@ pub struct Part {
     /// Counter-clockwise from outside.
     pub corners: Vec<u32>,
     pub weights: Vec<[(usize, f32); 4]>,
+    /// For a figure farther away: by how much each is off, and its corners.
+    pub levels: Vec<(f32, Vec<u32>)>,
 }
 
 /// Between a shell and what is next to it.
@@ -289,7 +291,14 @@ pub fn parts() -> Vec<Part> {
 
 impl Part {
     pub(super) fn empty(material: usize) -> Self {
-        Self { material, points: Vec::new(), normals: Vec::new(), corners: Vec::new(), weights: Vec::new() }
+        Self {
+            material,
+            points: Vec::new(),
+            normals: Vec::new(),
+            corners: Vec::new(),
+            weights: Vec::new(),
+            levels: Vec::new(),
+        }
     }
 
     /// Add a surface without the points that no face uses.

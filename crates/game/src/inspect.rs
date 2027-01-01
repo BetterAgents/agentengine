@@ -332,6 +332,10 @@ pub fn rect([left, top, right, bottom]: [f32; 4], size: [u32; 2]) -> Value {
 pub fn inspect(composer: &mut Composer, picture: &Composed, live: Live, places: &Places, most: usize) -> Value {
     let size = picture.size;
     let mut out = json!({"size": size});
+    if !picture.panes.is_empty() {
+        divided(composer, picture, live, places, most, &mut out);
+        return out;
+    }
     let world = live.world;
     let art = composer.library.art();
     let shot = picture.plane(live, &art);
@@ -364,6 +368,48 @@ pub fn inspect(composer: &mut Composer, picture: &Composed, live: Live, places: 
     }
     out["texts"] = texts(composer, picture);
     out
+}
+
+/// Of a split screen: the same lists with all that the views show, each with the player whose view it is, and where it is
+/// in the whole picture.
+fn divided(composer: &mut Composer, picture: &Composed, live: Live, places: &Places, most: usize, out: &mut Value) {
+    let mut views = Vec::new();
+    let mut all: [Vec<Value>; 4] = Default::default();
+    const LISTS: [&str; 4] = ["entities", "hidden", "outside", "texts"];
+    composer.each_pane(picture, live, |composer, pane| {
+        let mut own = inspect(composer, &pane.picture, live, places, most);
+        let [x, y] = pane.area.corner;
+        for (list, name) in all.iter_mut().zip(LISTS) {
+            let Value::Array(found) = own[name].take() else { continue };
+            list.extend(found.into_iter().map(|mut one| {
+                one["player"] = pane.player.into();
+                for key in ["rect", "at"] {
+                    for (i, by) in [x, y].into_iter().enumerate() {
+                        if let Some(at) = one.get(key).and_then(|at| at[i].as_i64()) {
+                            one[key][i] = (at + i64::from(by)).into();
+                        }
+                    }
+                }
+                one
+            }));
+        }
+        let mut view = json!({"player": pane.player, "rect": [x, y, pane.area.size[0], pane.area.size[1]]});
+        for key in ["camera", "camera2", "note", "more"] {
+            if let Some(told) = own.get(key) {
+                view[key] = told.clone();
+            }
+        }
+        views.push(view);
+    });
+    out["views"] = views.into();
+    if let Value::Array(over) = texts(composer, picture) {
+        all[3].extend(over);
+    }
+    for (name, list) in LISTS.into_iter().zip(all) {
+        if !list.is_empty() || matches!(name, "entities" | "texts") {
+            out[name] = list.into();
+        }
+    }
 }
 
 fn space(stage: &Stage, world: &World, eye: &Eye, size: [u32; 2], out: &mut Value) -> [Vec<Value>; 3] {

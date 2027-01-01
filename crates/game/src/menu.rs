@@ -64,7 +64,7 @@ impl Menu {
         &mut self,
         session: &mut Session<dyn AnyGame>,
         fonts: &mut Fonts,
-        size: [u32; 2],
+        (size, player): ([u32; 2], Option<usize>),
         still: bool,
         live: bool,
     ) -> Result<Vec<Value>> {
@@ -105,6 +105,7 @@ impl Menu {
         let on = |device| if device == Grips::Pad { Device::Gamepad } else { Device::Keyboard };
         let seated: Vec<_> = session.controls.seated().into_iter().map(|(who, device)| (who, on(device))).collect();
         ui.players(&seated);
+        ui.views(&session.world().map_or_else(Vec::new, |world| crate::picture::split::shares(world, size, player)));
         let game = &session.state.game;
         let describe = |ui: &mut Ui| {
             #[cfg(feature = "p2p")]

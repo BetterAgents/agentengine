@@ -11,6 +11,7 @@ sky.fog = 95
 sky.smoothing = "best"
 sky.halo = 0.7
 sky.occlusion = 1.2
+music = { name = "explore", heat = 0.35 }
 
 [entities.base]
 at = [0, -0.58, 0]
@@ -25,7 +26,7 @@ material = { color = "#2dfff4", emission = "#44d9d3", energy = 1.1 }
 [entities.deck]
 at = [0, -0.11, 0]
 mesh.rounded_box = { size = [19.55, 0.22, 9.55], radius = 0.09 }
-material = { color = "#467796", roughness = 0.55 }
+material = { shader = "deck", color = "#467796", roughness = 0.55 }
 
 [entities.row]
 at = [[0,0,-4],[0,0,-2],[0,0,0],[0,0,2],[0,0,4]]
@@ -65,7 +66,7 @@ at = [-1, 0, 0]
 [entities.mist]
 at = [0,-18,0]
 mesh.box.size = [250, 1, 250]
-material.color = "#6399bd"
+material = { shader = "clouds", color = "#6399bd" }
 
 [entities.tower]
 at = [[-16,-11,-9],[-14,-15,-6],[-12,-17,-12],[-7,-15,-16],[3,-12,-15],[9,-16,-13],[14,-12,-7],[16,-13,-11],[15,-12,2],[12,-16,3],[-14,-15,2],[-17,-13,1],[-11,-14,10],[9,-16,10]]

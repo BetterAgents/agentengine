@@ -1,6 +1,6 @@
 //! Pages that belong to one of several players.
 use crate::common::*;
-use agentengine_core::Vec2;
+use agentengine_core::{Rect2, Vec2};
 use agentengine_ui::*;
 
 const PADS: [(usize, Device); 2] = [(1, Device::Gamepad), (2, Device::Gamepad)];
@@ -395,4 +395,120 @@ fn the_mouse_changes_nothing_on_the_page_of_another_player() {
     assert!(stage.ui.input(Event::Wheel(Vec2::new(0., -2.))));
     stage.wait(1., |ui| _ = page(ui));
     assert!(stage.center("p2/rows/row-0") != before);
+}
+
+/// What a player has on the screen: at the edges, over a thing of the world, and a dialog.
+fn hud(ui: &mut Ui, open: bool, seen: &mut Vec<(Vec2, Option<Vec2>)>) {
+    seen.push((ui.size(), ui.pointer()));
+    ui.anchor(Anchor::TopRight).panel(|ui| ui.label("Health"));
+    ui.anchor(Anchor::BottomRight).panel(|ui| {
+        let mut color = 1;
+        ui.width(200).tip("Of the coat").dropdown("Colour", &mut color, &["Red", "Blue", "Green"]);
+    });
+    ui.at(40, 90).panel(|ui| ui.label("here"));
+    ui.panel(|ui| ui.label("In the corner"));
+    ui.modal("Bag", &mut { open }, |ui| {
+        ui.paragraph("A long line, that has to be broken where the view ends and not where the window ends.");
+        let _ = ui.button("Drop");
+    });
+}
+
+#[test]
+fn a_view_is_a_window_of_its_own() {
+    // Beside each other, and the second one reaches the edges of the screen that are not safe.
+    let parts = [[0., 0., 635., 720.], [645., 0., 635., 720.]]
+        .map(|[x, y, w, h]| Rect2 { position: Vec2::new(x, y), size: Vec2::new(w, h) });
+    let rects = |stage: &Stage, start: &str| -> Vec<_> {
+        let tree = stage.ui.tree();
+        tree.0.iter().filter_map(|w| Some((w.path.strip_prefix(start)?.to_owned(), w.rect))).collect()
+    };
+    for open in [false, true] {
+        let mut both = stage();
+        both.screen.safe = [0., 10., 50., 30.];
+        both.ui.views(&[(1, parts[0]), (2, parts[1])]);
+        both.ui.players(&PADS);
+        let mut seen = Vec::new();
+        both.ui.input(Event::Pointer(Vec2::new(700., 300.)));
+        both.frame(|ui| {
+            seen.clear();
+            for who in [1, 2] {
+                ui.in_view(who, |ui| hud(ui, open, &mut seen));
+            }
+            assert_eq!(ui.in_view(3, |_| ()), None, "there is no part for a third one");
+            assert_eq!(ui.size(), Vec2::new(1280., 720.));
+        });
+        assert_eq!(seen, [(parts[0].size, None), (parts[1].size, Some(Vec2::new(55., 300.)))]);
+        assert!(both.ui.problems().is_empty(), "{:?}", both.ui.problems());
+        for (at, safe) in [[0., 10., 0., 30.], [0., 10., 50., 30.]].into_iter().enumerate() {
+            let mut alone = stage();
+            (alone.screen.size, alone.screen.safe) = (parts[at].size, safe);
+            alone.frame(|ui| hud(ui, open, &mut Vec::new()));
+            let mut wanted = rects(&alone, "");
+            wanted.iter_mut().for_each(|(_, rect)| rect.position += parts[at].position);
+            assert_eq!(rects(&both, &format!("view-{}/", at + 1)), wanted);
+            assert!(wanted.len() >= 4 && wanted.iter().any(|(path, _)| path.contains("drop")) == open, "{wanted:?}");
+        }
+    }
+}
+
+#[test]
+fn what_opens_in_a_view_stays_in_it() {
+    let parts = [[0., 0., 640., 355.], [0., 365., 640., 355.]]
+        .map(|[x, y, w, h]| Rect2 { position: Vec2::new(x, y), size: Vec2::new(w, h) });
+    let mut stage = stage();
+    stage.ui.views(&[(1, parts[0]), (2, parts[1])]);
+    stage.ui.players(&PADS);
+    let mut page = |ui: &mut Ui| {
+        for who in [1, 2] {
+            ui.in_view(who, |ui| hud(ui, false, &mut Vec::new()));
+        }
+    };
+    stage.frame(&mut page);
+    stage.wait(2., &mut page);
+    // An explanation and a menu at the lower edge of the upper view have no room below.
+    let tree = stage.ui.tree();
+    let tip = tree.0.iter().find(|w| w.role == Role::Tooltip && w.player == 1).unwrap();
+    assert!(tip.rect.end().y < 269., "{tree}");
+    stage.pad_of(1, Pad::A);
+    stage.wait(1., &mut page);
+    let tree = stage.ui.tree();
+    let rect = |name: &str| tree.0.iter().find(|w| w.path == format!("view-1/colour{name}")).map(|w| w.rect);
+    let (field, red, green) = (rect("").unwrap(), rect("/red").unwrap(), rect("/green").unwrap());
+    assert!(red.position.y > 0. && green.end().y <= field.position.y, "{tree}");
+    assert!(stage.ui.problems().is_empty(), "{:?}", stage.ui.problems());
+
+    // What sticks out of it is found, although it lies in the window.
+    stage.frame(|ui| {
+        ui.in_view(1, |ui| ui.at(500, 100).width(300).button("Too wide").clicked());
+    });
+    let problems = stage.ui.problems();
+    assert!(problems.iter().any(|p| p.cause.contains("outside of the view by 160 pixels")), "{problems:?}");
+
+    // And without views it has the whole window, under the same name.
+    stage.ui.views(&[]);
+    stage.frame(&mut page);
+    let view = stage.ui.tree().0.iter().find(|w| w.path == "view-2").map(|w| w.rect.size);
+    assert_eq!(view, Some(Vec2::new(1280., 720.)));
+}
+
+#[test]
+fn a_player_can_have_two_pages_in_their_view() {
+    let part = Rect2 { position: Vec2::ZERO, size: Vec2::new(640., 720.) };
+    let mut stage = stage();
+    stage.ui.views(&[(1, part), (2, Rect2 { position: Vec2::new(640., 0.), ..part })]);
+    let mut show = |name: Option<&str>| {
+        stage.frame(|ui| {
+            ui.in_view(1, |ui| ui.at(20, 20).button("Go").clicked());
+            if let Some(name) = name {
+                ui.id(name);
+            }
+            ui.in_view(1, |ui| ui.at(20, 90).button("Go").clicked());
+        });
+        let names: Vec<_> = stage.ui.tree().0.iter().map(|w| w.path.clone()).collect();
+        (names, stage.ui.problems())
+    };
+    let (names, problems) = show(Some("bag"));
+    assert!(names.contains(&"view-1/go".into()) && names.contains(&"bag/go".into()), "{names:?}");
+    assert!(problems.is_empty(), "{problems:?}");
+    assert!(show(None).1.iter().any(|one| one.fix.contains("`id`")), "one name for both is told");
 }

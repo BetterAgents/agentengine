@@ -1,7 +1,7 @@
-# How do I keep two players in one picture, or split the screen?
+# How do I keep two players in one picture?
 
 <!-- world: flat -->
-<!-- words: camera, two targets, multiple targets, split screen, splitscreen, CinemachineTargetGroup, target group, zoom out, both players, shared camera, viewport, SubViewport, fit -->
+<!-- words: camera, two targets, multiple targets, CinemachineTargetGroup, target group, zoom out, both players, shared camera, one camera for both, fit -->
 
 Let the camera follow an entity between the two and make its picture as large as they are apart. In space one word does
 it: `rig.also = ["player-2"]` on a rig of the kind `top`, `side` or `orbit`.
@@ -30,8 +30,7 @@ if let (Some(a), Some(b), Some(middle)) = (place("player"), place("player-2"), s
 }
 ```
 
-The picture grows when they part and shrinks again. There is one camera for each picture: a split screen is not possible
-yet.
+The picture grows when they part and shrinks again. A view for each of them is in `agentengine recipes split-screen`.
 
 ```sh
 agentengine run "step 60; expect world/camera/camera2/height < 9.5; set world/player-2/transform2/position [26, 4]; step 120; expect world/camera/camera2/height > 14; shot"

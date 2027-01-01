@@ -18,7 +18,8 @@ when the host confirms the touch. Try the [prediction comparison](recipes/predic
 Open two copies with `cargo run`. On **This computer**, choose **Host a room** in the first, **Copy invite**,
 then **Join from clipboard** in the second. Each guest needs a fresh private invitation within two minutes.
 **Revoke** cancels unused invitations. Escape or a gamepad's back button moves focus to the room controls.
-The simulation continues. Leaving as host ends the match for everyone. **Play solo** opens no connection.
+The game goes on meanwhile. Leaving as host ends the match for everyone. **Play solo** opens no connection, and there the
+game waits while Escape shows the controls.
 A room has the [mods](Mods.md#in-a-room) of its host. Each guest needs the same files of them, and their code runs at the
 host alone.
 

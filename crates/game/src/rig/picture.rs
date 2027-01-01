@@ -33,22 +33,29 @@ pub struct Shown {
 
 /// `weight` goes from the tick before, 0, to the last one, 1. `motion` is what the mouse did and no tick has seen.
 /// `share` is how much of shaking, kicks and steps the player wants to see.
-pub fn shown(game: &dyn AnyGame, library: &Library, weight: f64, motion: Vec2, share: f32) -> Option<Shown> {
+pub fn shown(
+    game: &dyn AnyGame,
+    player: u8,
+    library: &Library,
+    weight: f64,
+    motion: Vec2,
+    share: f32,
+) -> Option<Shown> {
     let world = game.world()?;
-    active(world)?;
-    with_physics(game, |physics| one(world, physics, library, weight, motion, share))
+    active(world, player)?;
+    with_physics(game, |physics| one((world, player), physics, library, weight, motion, share))
 }
 
 #[cfg_attr(not(feature = "physics"), allow(unused_variables))]
 fn one(
-    world: &World,
+    (world, player): (&World, u8),
     physics: Option<&Physics>,
     library: &Library,
     weight: f64,
     motion: Vec2,
     share: f32,
 ) -> Option<Shown> {
-    let (camera, rig) = active(world)?;
+    let (camera, rig) = active(world, player)?;
     let lens = world.get::<Camera>(camera)?;
     let first;
     let rig: &Rig = if rig.now.active {

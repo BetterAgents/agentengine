@@ -1,5 +1,6 @@
 //! Follow the balloon or find the bells in any order.
 use crate::kit::first_person::{self, Wish};
+use crate::kit::footfalls;
 use agentengine_game::math::real;
 use agentengine_game::prelude::*;
 
@@ -165,6 +166,7 @@ impl Game for State {
         self.animate(step);
         first_person::step(&mut self.map.world, step);
         step.physics(&mut self.map.world, &mut self.physics);
+        let _ = footfalls::step(&mut self.map.world, step, &self.physics);
     }
 
     fn ui(&self, ui: &mut Ui, send: &mut Vec<Command>) {
@@ -173,20 +175,23 @@ impl Game for State {
         }
         let mut open = true;
         ui.id("pause").width(420.).modal("Three bells", &mut open, |ui| {
-            ui.label("Follow the balloon or visit the houses in any order.");
+            ui.paragraph("Follow the balloon or visit the houses in any order.");
             ui.space(8.);
             ui.caption("WASD   Walk      Mouse or IJKL   Look");
             ui.caption("Shift   Run      Space   Jump      C   Crouch");
             ui.caption("E   Ring a bell      R   Replay after the third bell");
+            ui.preferences(&[Preference::Volume]);
             if ui.id("play").primary().autofocus().button("Continue").clicked() {
                 ui.close();
             }
-            if ui.id("home").button("Return to the lane").clicked() {
-                send.push(Command::Home);
-            }
-            if ui.id("again").button("Start again").clicked() {
-                send.push(Command::Again);
-            }
+            ui.row(|ui| {
+                if ui.id("home").grow(1).button("Return to the lane").clicked() {
+                    send.push(Command::Home);
+                }
+                if ui.id("again").grow(1).button("Start again").clicked() {
+                    send.push(Command::Again);
+                }
+            });
             if ui.id("quit").button("Quit").clicked() {
                 send.push(Command::Quit);
             }
@@ -390,7 +395,7 @@ impl State {
             "Returning to the lane"
         } else if self.reachable().is_some() {
             "E    Ring the bell"
-        } else if goal.is_none() && (self.swing > 0 || self.hint > 0) {
+        } else if goal.is_none() {
             "Three bells in harmony     R    Start again"
         } else if self.swing > 70 {
             "Bell rung"

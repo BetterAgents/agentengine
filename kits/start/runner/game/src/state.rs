@@ -640,6 +640,9 @@ impl Game for State {
         bot.lost(is_over && self.run.ends == Some(Ending::Down));
         bot.score(self.run.metres);
         bot.value("gems", self.run.gems);
+        if self.menus.page == Page::Title {
+            return bot.click("title/entries/play");
+        }
         if let Some(runner) = self.runner() {
             bot.player(runner, &self.world);
         }

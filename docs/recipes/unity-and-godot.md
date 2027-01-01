@@ -108,6 +108,7 @@ in Unity, apart from what stands below the table. `agentengine recipes thinking`
 | Packages | Asset Store, Package Manager | Asset Library, addons | `agentengine kits`, `agentengine add NAME`: copied, and yours | `sword-fight` |
 | Give it to players | Build Settings | Export templates | `cargo run -- --export dist` | `export` |
 | Several players on one screen | `PlayerInputManager` | Input Map per player | `input.join("jump", 2)`, `input.player(2)` | `two-gamepads`, `two-players` |
+| A view for each player | Split-Screen of `PlayerInputManager`, `Camera.rect` | A `SubViewport` each | `camera.player = 2` | `split-screen` |
 | Several players over a network | Netcode, Mirror | `MultiplayerSpawner`, RPC | `net::Plan`, `request`, `event`, `net::lobby` | `multiplayer` |
 | Responsive network movement | Client anticipation | `MultiplayerSynchronizer`, prediction | `plan.predict`, `predict2`, `character`, `character2` | `prediction` |
 

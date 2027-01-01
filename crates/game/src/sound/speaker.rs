@@ -538,7 +538,12 @@ impl Budget {
     fn wall(&self, around: &Around, place: Place) -> f32 {
         #[cfg(feature = "voice")]
         if self.shared {
-            return around.bounded_wall(around.head(), place, &self.spent, around.hearing().map_or(0, |h| h.rays));
+            return around.bounded_wall(
+                around.head_for(place),
+                place,
+                &self.spent,
+                around.hearing().map_or(0, |h| h.rays),
+            );
         }
         around.wall(place, &self.spent)
     }
@@ -858,7 +863,7 @@ impl Speaker {
                 // It can be over before the next picture, so it has to be right from the start.
                 let hearing = around.hearing();
                 let spent = Cell::new(0);
-                let near = self.ear.hears(&sound).loud > QUIET;
+                let near = around.hears(&sound).loud > QUIET;
                 if near && hearing.is_some_and(|hearing| hearing.walls) {
                     way.goal = around.wall(sound.place, &spent);
                 }
@@ -1019,7 +1024,7 @@ impl Speaker {
             Some(place) => one.play.playing().then(|| (place.get(), 0.5)),
             None => Some((one.sound.place, 0.5)),
         });
-        let going = self.going.iter().map(|one| (one.sound.place, self.ear.hears(&one.sound).loud));
+        let going = self.going.iter().map(|one| (one.sound.place, around.hears(&one.sound).loud));
         let mut best: Option<(f64, Answer)> = None;
         // Speech starts after room selection so the very first block uses this picture's mute.
         let pending = self.pending_lines.iter().filter(|cue| cue.current());
@@ -1130,8 +1135,8 @@ impl Speaker {
         let short = self.short.iter_mut().map(|one| (&one.play, &one.sound, &mut one.way, true));
         let going = self.going.iter_mut().map(|one| {
             let near = match head {
-                Some(_) => ear.hears(&Motion::sounding(around, &one.sound, head)),
-                None => ear.hears(&one.sound),
+                Some(_) => around.hears(&Motion::sounding(around, &one.sound, head)),
+                None => around.hears(&one.sound),
             };
             let near = near.loud > QUIET;
             (&one.play, &one.sound, &mut one.way, near)
@@ -1255,7 +1260,7 @@ impl Speaker {
                 let arrival = self.space.arrival(around, rooms, &sound, 0., track);
                 own.air = way.arrival(around, track, arrival);
             } else {
-                if around.hearing().is_some_and(|hearing| hearing.walls) && self.ear.hears(&sound).loud > QUIET {
+                if around.hearing().is_some_and(|hearing| hearing.walls) && around.hears(&sound).loud > QUIET {
                     let wall = budget.wall(around, sound.place);
                     way = Way { wall, goal: wall, asked: self.space.picture, ..way };
                 }
@@ -1394,7 +1399,7 @@ impl Speaker {
                 break;
             }
             // Nobody hears one that is too far away. It begins when somebody comes near.
-            if self.ear.hears(&sound).loud <= 0. && sound.volume > 0. {
+            if around.hears(&sound).loud <= 0. && sound.volume > 0. {
                 continue;
             }
             let delayed = around.delays(&sound);
@@ -1550,6 +1555,9 @@ impl Space {
             .filter(|m| m.late > 0.)
             .map_or(sound.place, |m| super::motion::located(sound.place, m.place));
         let mut air = self.air(around, rooms, place, wall);
+        if !around.more.is_empty() {
+            air.from = Some(around.moved(place)).filter(|moved| *moved != place).map(at);
+        }
         if let Some(path) = path {
             // The mixer already multiplies the room sends by gain.
             air.gain *= path.air.gain;
@@ -1587,9 +1595,19 @@ impl Space {
                 }
             }
         }
+        // With several ears only the rooms that the nearest one is in, which hears this sound.
+        let near = (!around.more.is_empty()).then(|| around.nearest(place));
+        let in_rooms = near.and_then(|_| around.head_for(place)).map(|(head, _)| around.parts(rooms, head));
         let mut dull = 0f32;
         for (slot, send) in self.slots.iter().zip(&mut sends) {
-            let Some(slot) = slot else { continue };
+            let Some(mut slot) = *slot else { continue };
+            if let Some(parts) = &in_rooms {
+                let room = |own: &&(usize, f32)| Whose::Room(rooms[own.0].entity) == slot.answer.whose;
+                slot.part = match slot.answer.whose {
+                    Whose::Measured(_) if near == Some(around.ear) => slot.part,
+                    _ => slot.part.min(parts.iter().find(room).map_or(0., |(_, part)| *part)),
+                };
+            }
             if slot.response && (!slot.admitted || slot.scene.is_some() && slot.answer.part == 0.) {
                 *send = 0.;
                 continue;
