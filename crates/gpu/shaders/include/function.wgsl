@@ -13,4 +13,8 @@ fn fs(in: Varyings, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     at.time = frame.time;
     let look = surface(at);
 #include "function_look.wgsl"
+    if m.unshaded != 0u {
+        return unlit();
+    }
+    return soft_lit(light);
 }

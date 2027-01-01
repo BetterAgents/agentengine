@@ -6,7 +6,7 @@ mod pages;
 mod rooms;
 use crate::dye;
 use crate::figures;
-use crate::functions::{self, Called, Drawn};
+use crate::functions::{self, Called, Drawn, is_clear};
 use crate::library::Library;
 use crate::look::{Finish, Flash, Hidden, Light, Look, Material, Mesh, NoReflection};
 use crate::places::Places;
@@ -167,7 +167,7 @@ impl Skin {
         let lit = look.finish == Finish::Lit && rich.is_none();
         Self {
             finish: look.finish,
-            polish: look.polish && look.finish == Finish::Lit,
+            polish: look.polish && look.finish == Finish::Lit && !function.as_ref().is_some_and(|own| own.clear),
             texture: look.texture.clone().filter(|_| !look.finish.transparent() && rich.is_none()),
             normal: look.normal.clone().filter(|_| lit).map(|file| (file, 1f32.to_bits())),
             orm: look.orm.clone().filter(|_| function.is_some()),
@@ -179,6 +179,10 @@ impl Skin {
         }
     }
 
+    /// What is behind it can be seen, by its finish or by the function of the game.
+    fn is_clear(&self) -> bool {
+        self.finish.transparent() || self.function.as_ref().is_some_and(|function| function.clear)
+    }
     /// The function of the game moves its points.
     fn moves(&self) -> bool {
         self.function.as_ref().is_some_and(|function| function.reach().is_some())
@@ -326,6 +330,8 @@ struct Dressed {
     material: Option<Material>,
     /// The same with all that the files of materials bring.
     whole: Option<Material>,
+    /// One can see through that.
+    clear: bool,
     look: Option<Look>,
     /// One for each surface, in place of those of the model.
     outfit: Vec<Option<render::Material>>,
@@ -1077,11 +1083,13 @@ impl Stage {
             };
             mesh.surfaces().iter().map(other).collect()
         });
+        let whole = material.map(|own| library.materials().whole(own).into_owned());
         Some(Dressed {
             model: key.0,
             bending,
             material: material.cloned(),
-            whole: material.map(|own| library.materials().whole(own).into_owned()),
+            clear: whole.as_ref().is_some_and(|own| is_clear(own, library)),
+            whole,
             look: look.cloned(),
             outfit: outfit.unwrap_or_default(),
             flash: None,
@@ -1627,7 +1635,7 @@ impl Stage {
             }));
         }
         for one in self.figures.values().filter(|one| !one.unseen && bent(one.owner)) {
-            let own = one.whole.as_ref().map(|own| own.finish.transparent());
+            let own = one.whole.as_ref().map(|_| one.clear);
             let glass = |surface: &Surface| surface.material.as_ref().is_some_and(|m| m.shader() == "soft_model_blend");
             all.extend(one.mesh.surfaces().iter().enumerate().map(|(i, surface)| Shell {
                 owner: one.owner,
@@ -1778,7 +1786,7 @@ impl Stage {
                             place: piece.place,
                             color: Color::WHITE,
                             custom: [0.; 4],
-                            look: self.faded(wet.as_ref().unwrap_or(look), None),
+                            look: self.faded(wet.as_ref().unwrap_or(look), look.finish.transparent(), None),
                         }
                     }
                     None => {
@@ -1860,8 +1868,8 @@ impl Stage {
         } else {
             look
         };
-        let glass = look.finish.transparent();
         let mut skin = Skin::of(look, wind, library);
+        let glass = skin.is_clear();
         let weather = self.weather.current.filter(|w| w.applies(self.meshes.get(&form)));
         if let Some(weather) = weather {
             skin.rich = Some(Rich::weathered(look, weather));
@@ -1869,12 +1877,16 @@ impl Stage {
         }
         let group = self.group(entity, form, offset, skin, (glass, look.shadow), place, library);
         let (color, custom) = pigment(look);
-        Part { group, place: offset, color, custom, look: self.faded(look, weather) }
+        Part { group, place: offset, color, custom, look: self.faded(look, glass, weather) }
     }
 
     /// What the material of a veil needs to know, if there is to be one.
-    fn faded(&self, look: &Material, weather: Option<crate::materials::Treatment>) -> Option<Arc<surface::Fading>> {
-        let glass = look.finish.transparent();
+    fn faded(
+        &self,
+        look: &Material,
+        glass: bool,
+        weather: Option<crate::materials::Treatment>,
+    ) -> Option<Arc<surface::Fading>> {
         (self.is_fading && !glass).then(|| Arc::new(surface::Fading::new(look, weather)))
     }
 
@@ -2250,7 +2262,7 @@ fn leaves(file: &agentengine_assets::Model, i: usize) -> Option<Material> {
 /// The material that somebody has given to a figure, for all of its parts.
 fn whole(own: &Material, library: &Library) -> render::Material {
     let mut material = figure_material(own, library);
-    material.polish = own.polish && own.finish == Finish::Lit;
+    material.polish = own.polish && own.finish == Finish::Lit && !is_clear(own, library);
     material
 }
 

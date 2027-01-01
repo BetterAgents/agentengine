@@ -5,7 +5,7 @@ pub(super) fn interior(key: &Key, mesh: &render::Mesh, library: &Library) -> Opt
     key.cell.as_ref()?;
     if key.unseen
         || key.apart != 0
-        || key.skin.finish.transparent()
+        || key.skin.is_clear()
         || key.skin.rich.is_some()
         || key.skin.band.is_some()
         || key.skin.bank.is_some()

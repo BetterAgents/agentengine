@@ -1,6 +1,6 @@
 //! Keep a setting from silently doing nothing, both in files and when set by a game.
 use super::{Air, MirrorRoom, Sky};
-use crate::{Finish, Material, library::Library};
+use crate::{Finish, Material, functions::is_clear, library::Library};
 use agentengine_core::Fault;
 use agentengine_reflect::{Reader, Value};
 use agentengine_world::World;
@@ -57,6 +57,13 @@ pub(crate) fn check(world: &World, sky: &Sky, materials: Option<&Library>, fault
         });
         for (entity, part, own) in own.chain(blocks).filter(|(.., own)| known.polishes(own)) {
             let look = known.whole(own);
+            let clear = look.polish && look.finish == Finish::Lit && materials.is_some_and(|l| is_clear(&look, l));
+            if clear {
+                faults.push(
+                    Fault::new(format!("`{}` has `{part}` on a shader with `look.alpha`", world.label(entity)))
+                        .fix("leave out one of them: only solid, lit surfaces can have a polish"),
+                );
+            }
             if look.polish && look.finish != Finish::Lit {
                 let finish = format!("{:?}", look.finish).to_lowercase();
                 faults.push(

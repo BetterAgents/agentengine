@@ -132,7 +132,11 @@ pub(crate) fn collect(
                 return Err(Fault::new(cause).fix(fix));
             }
             let look = materials.whole(own);
-            if look.finish.transparent() || look.cut > 0. || look.color.a < 1. || look.flow != Vec2::ZERO {
+            if crate::functions::is_clear(&look, library)
+                || look.cut > 0.
+                || look.color.a < 1.
+                || look.flow != Vec2::ZERO
+            {
                 return Ok(None);
             }
             let material = match (&own.like, &look.texture, look.finish) {

@@ -397,7 +397,7 @@ pub fn problems(world: &World, base: &Base) -> Vec<Fault> {
     for (entity, scatter) in world.all::<Scatter>() {
         if let Some(own) = scatter_material(world, entity, scatter) {
             let name = world.label(entity);
-            if library.materials().whole(own).finish.transparent() {
+            if crate::functions::is_clear(&library.materials().whole(own), library) {
                 faults.push(
                     Fault::new(format!("the scattered models of `{name}` have a transparent material"))
                         .fix("use an opaque material, `material.cut` for holes, or `scatter.prefabs` for glass"),

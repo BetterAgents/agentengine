@@ -99,7 +99,7 @@ impl Models {
     ) -> Result<()> {
         let file = &self.files[kind as usize];
         let whole = self.paint.as_ref().map(|own| library.materials().whole(own));
-        let paint = whole.as_deref().filter(|m| !m.finish.transparent());
+        let paint = whole.as_deref().filter(|m| !crate::functions::is_clear(m, library));
         let mut faults = Vec::new();
         let shape = super::super::loaded(
             file,
