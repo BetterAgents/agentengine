@@ -43,12 +43,15 @@ impl Game for Yard {
         let hero = world.find("hero").unwrap();
         match how.as_str() {
             "without a pace" => world.get_mut::<Animator>(hero).unwrap().graph = "plain".into(),
-            "wrong speed" => world.get_mut::<Animator>(hero).unwrap().graph = "own".into(),
+            "wrong speed" | "large" | "large and told" => world.get_mut::<Animator>(hero).unwrap().graph = "own".into(),
             "in the ground" => {
                 let place = Vec3::UP * 0.8;
                 world.with(hero, Collider { offset: place, ..Collider::capsule(0.3, 1.8) });
             }
             _ => {}
+        }
+        if how.starts_with("large") {
+            world.get_mut::<Transform>(hero).unwrap().scale = Vec3::ONE * 1.4;
         }
         let random = start.random.clone();
         Ok(Self {
@@ -74,13 +77,19 @@ impl Game for Yard {
         for (_, command) in now {
             match command {
                 Command::Walk { x, y } => walk = Vec3::new(x, 0., -y).limit_length(1.) * 4.5,
+                Command::Jump if how == "opens by itself" => {}
                 Command::Jump => jump = if how == "floaty" { 5. } else { 9. },
                 Command::Blast => self.shake = 1.,
-                Command::Door if how == "another world" => {
+                Command::Door if how.starts_with("another world") => {
                     let mut world = step.start(0, None).world();
                     assert!(step.load_scene(&mut world, "yard"));
                     (self.world, self.physics) = (world, Physics::new());
-                    step.cut_all();
+                    if how == "another world" {
+                        step.cut_all();
+                    } else {
+                        // Its things are somewhere else.
+                        self.world.each::<&mut Transform>(|_, place| place.position += Vec3::new(9., 0., 7.));
+                    }
                     self.world.get_mut::<Transform>(hero).unwrap().position += Vec3::new(-12., 3., 3.);
                 }
                 Command::Door => {
@@ -102,6 +111,10 @@ impl Game for Yard {
             let place = self.world.get_mut::<Transform>(hero).unwrap();
             *place = place.look_at(place.position + walk);
         }
+        // How far it has come by then is written on the page.
+        if how == "opens by itself" && step.tick.0 == 80 {
+            self.shake = 2. + self.world.get::<Transform>(hero).unwrap().position.x;
+        }
         let lift = self.world.find("lift").unwrap();
         let height = 0.5 + 0.5 * agentengine_core::math::real::sin(step.tick.seconds() * 1.5);
         let place = self.world.get_mut::<Transform>(lift).unwrap();
@@ -114,6 +127,11 @@ impl Game for Yard {
         }
         if how == "wrong speed" {
             self.world.get_mut::<Animator>(hero).unwrap().set("pace", 1.6);
+        }
+        if how.starts_with("large") {
+            let speed = self.world.get::<Character>(hero).unwrap().velocity.length();
+            let told = if how == "large" { speed } else { speed / 1.4 };
+            self.world.get_mut::<Animator>(hero).unwrap().set("pace", told);
         }
         if how == "slow step" && step.tick.0.is_multiple_of(40) {
             std::thread::sleep(std::time::Duration::from_millis(25));
@@ -154,10 +172,14 @@ impl Game for Yard {
     }
     fn ui(&self, ui: &mut Ui, _: &mut Vec<Command>) {
         // It closes at once, and what it was opened for comes later.
-        if self.how == "late behind a page" && self.late.is_empty() {
+        let opens = self.how == "opens by itself" && self.shake != 0.;
+        if opens || self.how == "late behind a page" && self.late.is_empty() {
             ui.anchor(Anchor::Center).panel(|ui| {
                 for name in ["Play", "Levels", "Settings", "Quit"] {
                     let _ = ui.button(name);
+                }
+                if opens {
+                    ui.label(format!("{:.1} m", self.shake));
                 }
             });
         }
@@ -229,6 +251,7 @@ struct Plane {
     before: Vec2,
     /// From where to where a stone goes, and for how many ticks already.
     way: Option<(Vec2, Vec2, u32)>,
+    hop: u32,
 }
 
 impl Game for Plane {
@@ -241,11 +264,19 @@ impl Game for Plane {
     fn new(start: &mut Start) -> Result<Self> {
         let how = start.scene.clone().unwrap_or_default();
         let world = start.load(&how)?;
-        Ok(Self { world, physics: Physics2::new(), how, ball: Vec2::ZERO, before: Vec2::ZERO, way: None })
+        Ok(Self { world, physics: Physics2::new(), how, ball: Vec2::ZERO, before: Vec2::ZERO, way: None, hop: 0 })
     }
     fn step(&mut self, step: &mut Step<Command>) {
         self.before = self.ball;
         let hero = self.world.find("hero").unwrap();
+        if self.how.starts_with("cart") {
+            // Slowly over a hill.
+            self.hop = if self.hop > 0 || step.commands.contains(&Command::Jump) { self.hop + 1 } else { 0 };
+            let seconds = self.hop as f32 / 60.;
+            let place = &mut self.world.get_mut::<Transform2>(hero).unwrap().position;
+            *place = Vec2::new(place.x + 0.05, 0.5 + (seconds * (3.4 - seconds)).max(0.));
+            return;
+        }
         if let Some(character) = self.world.get_mut::<Character2>(hero) {
             (character.walk, character.gravity_scale) = (Vec2::ZERO, if self.how == "flat floaty" { 0.3 } else { 1. });
             for command in step.commands {
@@ -336,6 +367,21 @@ at = [0, 0]
 shape2.form.circle.radius = 0.4
 "##;
 
+/// A wheel is what is seen of it.
+const CART: &str = r##"
+[entities.post]
+at = { line = 20, from = [-20, 1], to = [60, 1] }
+shape2.form.rect.size = [0.3, 2]
+[entities.hero]
+at = [0, 0.5]
+[entities.hero.parts.wheel]
+at = [0, 0]
+shape2.form.circle.radius = 0.5
+[entities.hero.parts.eye]
+at = [0, 2]
+camera2.height = 12
+"##;
+
 /// Nothing of it can be seen.
 const PAGE: &str = "[entities.hero]\nat = [0, 0]\n";
 
@@ -380,6 +426,8 @@ fn act<G: Game>(play: &mut Play<G>, script: &str) {
         match words.split_once(' ').unwrap() {
             ("step", ticks) => play.step(ticks.parse().unwrap()),
             ("press", action) => play.press(action),
+            ("hold", action) => play.hold(action),
+            ("release", action) => play.release(action),
             ("set", change) => {
                 let (path, value) = change.split_once(' ').unwrap();
                 play.set(path, value.parse::<f64>().unwrap()).unwrap();
@@ -422,6 +470,8 @@ fn each_fault_is_found_with_its_cause() {
         ("snaps", "right 1; step 30; right -1; step 30", (About::Figures, hero, "snaps", "at once")),
         ("without a pace", walks, (About::Feet, hero, "slides", "pace")),
         ("wrong speed", walks, (About::Feet, hero, "slides", "`pace`")),
+        // It was once the clip that got the blame.
+        ("large", walks, (About::Feet, hero, "slides", "1.40 times as large")),
         ("in the ground", walks, (About::Feet, hero, "floats", "collider")),
         (
             "late answer",
@@ -440,6 +490,7 @@ fn good_movement_is_left_alone() {
     for (how, script) in [
         ("stands", "step 60"),
         ("walks", "right 1; step 70"),
+        ("large and told", "right 1; step 70"),
         ("blows", "right 1; step 100"),
         ("slowly", "right 0.3; step 120"),
         ("turns", &format!("{around}; ahead 0; {around}")),
@@ -467,6 +518,13 @@ fn a_flat_world_a_board_and_a_canvas_are_judged_too() {
     }
     let floaty = plane("flat floaty", LEVEL, "press jump; step 260");
     finds(&floaty, "flat floaty", (About::Jump, "hero", "floats", "less than on the earth"));
+    // The same of a wheel, and of one that belongs to a car. That did not jump, and nobody can jump off faster with it.
+    let hop = "step 20; press jump; step 230";
+    let wheel = plane("cart", CART, hop);
+    finds(&wheel, "cart", (About::Jump, "hero.wheel", "floats", "less than on the earth"));
+    let body = CART.replace("at = [0, 0.5]", "at = [0, 0.5]\nbody2.kind = \"kinematic\"");
+    let wheel = plane("cart with a body", &body, hop);
+    assert!(wheel.jumps.is_empty() && wheel.is_good(), "{wheel}");
     let ball = plane("ball in ticks", PAGE, "step 100");
     finds(&ball, "ball in ticks", (About::Figures, "circle 1 of draw", "trembles", "takes its place from the state"));
     // A stone that goes at once can be meant like that, and who is still in the air has no jump yet.
@@ -486,8 +544,10 @@ fn a_leap_is_a_fault_until_the_game_calls_it_a_cut() {
     }
     assert_eq!(yard("cut", script).camera.unwrap().cuts, 1);
     // Whoever has the same number in the next level did not fly there, and not jump.
-    let other = yard("another world", "step 10; press door; step 60");
-    assert!(other.jumps.is_empty() && other.findings.iter().all(|one| !one.bad), "{other}");
+    for how in ["another world", "another world untold"] {
+        let other = yard(how, "step 10; press door; step 60");
+        assert!(other.jumps.is_empty() && other.findings.iter().all(|one| !one.bad), "{other}");
+    }
 }
 
 #[test]
@@ -512,6 +572,17 @@ fn a_jump_and_an_answer_have_numbers() {
     assert!(!blames(&page) && page.answers[0].first.as_ref().unwrap().0 < 3, "{page}");
     // After `set` things can still fall, so the same is no fault of the game.
     let moved = "set world/hero/transform/position/x 1; ";
+    // The page would have come without the key too, which has only shown that somebody plays with keys.
+    for key in ["jump", "space", "backspace", "mouse right"] {
+        let other = yard("opens by itself", &format!("step 50; press {key}; step 40"));
+        assert!(!blames(&other), "{key}: {other}");
+        // What is let go in the same tick is no answer to the key.
+        for (hold, release) in [("right 1", "right 0"), ("hold d", "release d")] {
+            let other = yard("opens by itself", &format!("{hold}; step 50; {release}; press {key}; step 40"));
+            let answer = other.answers.last().unwrap();
+            assert!(answer.first.is_none() && !blames(&other), "{key}, {release}: {other}");
+        }
+    }
     let soon = yard("late answer", &format!("{moved}press jump; step 60"));
     assert!(soon.answers[0].edited && !blames(&soon), "{soon}");
     assert!(blames(&yard("late answer", &format!("{moved}step 40; press jump; step 60"))));

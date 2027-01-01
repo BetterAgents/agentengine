@@ -80,6 +80,11 @@ impl Rig {
         self.feet.into_iter().chain(self.others.filter(|_| self.feet.is_some())).flatten()
     }
 
+    /// Whether it has legs to walk with.
+    pub fn has_feet(&self) -> bool {
+        self.feet.is_some()
+    }
+
     /// Add a clip for this skeleton. One with the same name is replaced.
     pub fn add_clip(&mut self, clip: Clip) {
         let facts = self.learn(&clip);

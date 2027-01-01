@@ -6,11 +6,12 @@ use super::text::whole;
 use super::{Flaw, Flaws, Topic};
 use crate::Water;
 use crate::any::AnyGame;
+use crate::game::Game;
 use crate::host::Host;
 use crate::inspect::Seen;
-use crate::look::{Light, Material};
+use crate::look::{Hidden, Light, Material, Mesh};
 use crate::motion::record::figures;
-use crate::picture::Shot;
+use crate::picture::{Pixels, Shot};
 #[cfg(feature = "physics")]
 use crate::rig::with_physics;
 use crate::stage::Item;
@@ -321,7 +322,7 @@ impl Grounds {
     /// Two surfaces in one place take turns with each step of the camera. So the picture is drawn once more from a
     /// place beside it that nobody would notice, and where the two differ much, a look at the scene says what lies
     /// there.
-    pub fn flickers(&mut self, host: &mut Host<dyn AnyGame>, shot: &Shot, flaws: &mut Flaws) -> Result<()> {
+    pub fn flickers<G: Game>(&mut self, host: &mut Host<G>, shot: &Shot, flaws: &mut Flaws) -> Result<()> {
         if self.twice >= 3 {
             return Ok(());
         }
@@ -329,11 +330,7 @@ impl Grounds {
         let first = host.compose(shot)?;
         let Some(eye) = first.eye else { return Ok(()) };
         let before = host.develop(first)?;
-        let mut second = host.compose(shot)?;
-        if let Some(eye) = &mut second.eye {
-            eye.place.origin += eye.place.basis.column(0).normalized() * 0.002 + eye.place.basis.column(1) * 0.001;
-        }
-        let after = host.develop(second)?;
+        let after = host.beside(shot)?;
         let (w, h) = (before.width as usize, before.height as usize);
         const CELL: usize = 24;
         let columns = w.div_ceil(CELL);
@@ -346,40 +343,127 @@ impl Grounds {
         }
         let mut worst: Vec<&Vec<Vec2>> = cells.iter().filter(|cell| cell.len() >= 24).collect();
         worst.sort_by_key(|cell| std::cmp::Reverse(cell.len()));
-        let Some(world) = host.session.world() else { return Ok(()) };
         let tick = host.session.tick.0;
         // Where something stands on the ground the two are at one place too, but only along a line.
         const ASKED: usize = 5;
-        for cell in worst.into_iter().take(12) {
-            let mut pairs: BTreeMap<[String; 2], Vec<Vec2>> = BTreeMap::new();
-            for at in (0..ASKED).map(|i| cell[i * (cell.len() - 1) / (ASKED - 1)]) {
+        // Two things, with the pixels in which they are at one place.
+        let mut found: BTreeMap<[String; 2], Vec<Vec2>> = BTreeMap::new();
+        {
+            let Some(world) = host.session.world() else { return Ok(()) };
+            // Which two are at one place there, in the order of their names.
+            let at_one_place = |at: Vec2| {
                 let hits = crate::inspect::pick(&host.composer.stage, world, &eye, shot.size, at);
                 let far = |i: usize| hits.get(i).and_then(|hit| hit["distance"].as_f64());
-                let (Some(near), Some(next)) = (far(0), far(1)) else { continue };
+                let (near, next) = (far(0)?, far(1)?);
                 // The depth of a picture tells less apart the further something is away.
-                if next - near < 0.0003 * near.max(1.) {
-                    let mut pair = [0, 1].map(|i| hits[i]["entity"].as_str().unwrap_or_default().to_owned());
-                    pair.sort();
-                    pairs.entry(pair).or_default().push(at);
+                let mut pair = [0, 1].map(|i| hits[i]["entity"].as_str().unwrap_or_default().to_owned());
+                pair.sort();
+                (next - near < 0.0003 * near.max(1.)).then_some(pair)
+            };
+            for cell in worst.into_iter().take(12) {
+                let asked = |many: usize| (0..many).map(move |i| cell[i * (cell.len() - 1) / (many - 1)]);
+                let mut pairs: BTreeMap<[String; 2], usize> = BTreeMap::new();
+                for pair in asked(ASKED).filter_map(at_one_place) {
+                    *pairs.entry(pair).or_default() += 1;
                 }
+                let Some((pair, count)) = pairs.into_iter().max_by_key(|(_, count)| *count) else { continue };
+                let known = found.get(&pair).map_or(0, Vec::len);
+                if count * 5 < ASKED * 3 || known >= PROOF || known == 0 && found.len() >= PAIRS {
+                    continue;
+                }
+                let more: Vec<Vec2> = asked(PROOF / 2).filter(|at| at_one_place(*at).as_ref() == Some(&pair)).collect();
+                found.entry(pair).or_default().extend(more);
             }
-            let Some(([a, b], places)) = pairs.into_iter().max_by_key(|(_, places)| places.len()) else { continue };
-            if places.len() * 5 < ASKED * 3 {
-                continue;
+        }
+        let mut told = 0;
+        for ([a, b], places) in found {
+            if told >= TOLD {
+                break;
             }
-            let at = places[places.len() / 2];
+            let Some(at) = places.get(places.len() / 2).copied() else { continue };
+            // A ray cannot tell two surfaces apart that lie one close above the other, and the picture can: there the upper
+            // one always wins, and only its pattern has moved.
+            let (seen, sure) = match host.changes_hands([&a, &b], [&before, &after], &places, shot)? {
+                Some([changed, all]) if changed >= 6 && changed * 5 >= all => {
+                    (format!("{changed} of {all} pixels that show the other one from 2 mm beside"), 0.9)
+                }
+                Some([_, all]) if all * 4 >= places.len() => continue,
+                // Without the one the other can look different too, such as a floor on which the sun falls then.
+                _ => ("two pictures, 2 mm beside each other".into(), 0.5),
+            };
             let (x, y) = (at.x as i32, at.y as i32);
+            told += 1;
             flaws.add(
-                Flaw::new(Topic::World, "flickers", 0.5, 0.85)
+                Flaw::new(Topic::World, "flickers", 0.5, sure)
                     .of(a.clone())
+                    .with(b.clone())
                     .at(tick, Some([x - 24, y - 24, 48, 48]))
                     .what(format!(
                         "`{a}` and `{b}` have surfaces in the same place, and they flicker when the camera moves"
                     ))
+                    .seen(seen)
                     .fix("move one of them by a centimetre, or cut away what lies below"),
             );
         }
         Ok(())
+    }
+}
+
+/// So many pixels are asked which of two surfaces they show, and of so many pairs.
+const PROOF: usize = 48;
+const PAIRS: usize = 6;
+/// So many that flicker are enough for one picture.
+const TOLD: usize = 3;
+
+impl<G: Game> Host<G> {
+    /// The picture from two millimetres beside.
+    fn beside(&mut self, shot: &Shot) -> Result<Pixels> {
+        let mut picture = self.compose(shot)?;
+        if let Some(eye) = &mut picture.eye {
+            eye.place.origin += eye.place.basis.column(0).normalized() * 0.002 + eye.place.basis.column(1) * 0.001;
+        }
+        self.develop(picture)
+    }
+
+    /// In how many of these pixels the one of two entities is seen, and from beside the other one, and of how many it is
+    /// known which one is seen. For that the same two pictures are drawn without each of them. `None` if the game does
+    /// not let anybody take something away.
+    fn changes_hands(
+        &mut self,
+        pair: [&str; 2],
+        now: [&Pixels; 2],
+        places: &[Vec2],
+        shot: &Shot,
+    ) -> Result<Option<[usize; 2]>> {
+        let mut without: Vec<[Pixels; 2]> = Vec::new();
+        for name in pair {
+            let mut copy = self.session.copy()?;
+            let Some(world) = copy.state.game.world_mut() else { return Ok(None) };
+            let Some(entity) = world.find(name) else { return Ok(None) };
+            // Its parts stay, for the other one can be one of them.
+            if world.remove::<Mesh>(entity).is_none() {
+                world.insert(entity, Hidden);
+            }
+            without.push(self.on_copy(&mut copy, |host| {
+                let picture = host.compose(shot)?;
+                Ok([host.develop(picture)?, host.beside(shot)?])
+            })?);
+        }
+        // Whoever is seen leaves something else behind, and without the other one nothing changes.
+        let seen = |from: usize, at: Vec2| {
+            let (now, i) = (now[from], (at.y as usize * now[from].width as usize + at.x as usize) * 4);
+            let differs = |one: usize| (0..3).map(|k| now.rgba[i + k].abs_diff(without[one][from].rgba[i + k])).max();
+            match [0, 1].map(|one| differs(one).unwrap_or(0)) {
+                [a, b] if a > 14 && b < a / 2 => Some(0),
+                [a, b] if b > 14 && a < b / 2 => Some(1),
+                // Both look the same there, so nobody sees which one it is.
+                [0..=14, 0..=14] => Some(2),
+                _ => None,
+            }
+        };
+        let known = places.iter().filter_map(|at| seen(0, *at).zip(seen(1, *at)));
+        let differ = |(a, b): (i32, i32)| usize::from(a + b == 1);
+        Ok(Some(known.fold([0, 0], |[changed, all], both| [changed + differ(both), all + 1])))
     }
 }
 

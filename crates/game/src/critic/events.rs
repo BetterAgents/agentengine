@@ -4,16 +4,17 @@ use super::sources::Sources;
 use super::tape::Moment;
 use super::{Facts, Flaw, Flaws, Topic, kind};
 use crate::any::AnyGame;
+use crate::figures::with_model;
 use crate::game::Place;
 use crate::host::Host;
-use crate::look::{Flash, Material, Mesh};
+use crate::look::{Flash, Hidden, Material, Mesh};
 use crate::motion::record::{Walk, figures, flat_height, walk};
 use crate::sound::SoundSource;
 use agentengine_animation::{Animator, Pose, footing};
 use agentengine_core::{Transform3D, Vec2, Vec3};
 use agentengine_particles::Emitter;
 use agentengine_sprite::{Sprite, SpriteAnimation};
-use agentengine_world::{Entity, Transform2, World};
+use agentengine_world::{Entity, Transform, Transform2, World};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A sound belongs to what happened so many ticks before or after it.
@@ -21,6 +22,8 @@ const BEFORE: u64 = 3;
 const AFTER: u64 = 14;
 /// A foe raises its weapon first, so that somebody can get out of the way, and the blade sounds when it comes down.
 const RAISES: u64 = 75;
+/// The sound of a landing can be that of a step on stone. Only so near to it, or it is the next step.
+const LANDS: std::ops::RangeInclusive<i64> = -1..=3;
 /// What is taken flies to its taker first, and leaves its place so softly that nobody can say when.
 const FLIES: u64 = 24;
 /// Metres to a sound that has no owner.
@@ -110,11 +113,20 @@ struct Past {
     skin: Vec<f32>,
     /// Ticks on foot, and what was heard of it then.
     steps: (u64, u64),
-    model: bool,
+    model: Option<Body>,
     /// The pose when it was last looked at, and how long it has not changed while the figure went.
     pose: Option<(u64, Vec3, Form)>,
     stiff: (u64, f64),
     dies: u64,
+}
+
+/// What a figure without an `animator` consists of, beside plain shapes.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Body {
+    /// Nothing that could walk: a boat, a drum, a ghost.
+    Whole,
+    /// A model with feet or clips, which somebody has made to be moved.
+    Limbs,
 }
 
 /// How something looks, to see whether it changes.
@@ -164,6 +176,8 @@ pub struct Events {
     heard: Vec<Heard>,
     /// Which component of a type holds life, by the name of the component.
     lives: BTreeMap<&'static str, Option<&'static str>>,
+    /// What each model without an animator could do, by its file.
+    models: BTreeMap<String, Body>,
     music: BTreeSet<String>,
     ambience: BTreeSet<String>,
     names: BTreeSet<String>,
@@ -310,9 +324,20 @@ impl Events {
             let life = self.life(world, *walks);
             let skin = skin(world, *walks);
             let Some(old) = self.figures.get_mut(walks) else {
-                let model = drawn().any(|one| {
-                    matches!(world.get::<Mesh>(one), Some(Mesh::Model { .. })) || world.mesh_source(one).is_some()
+                // The one that could move the most.
+                let models = &mut self.models;
+                let model = drawn().filter_map(|one| match world.get::<Mesh>(one) {
+                    // Nobody has read its bones yet if no animator asks for them.
+                    Some(Mesh::Model { file, .. }) => Some(*models.entry(file.clone()).or_insert_with(|| {
+                        let rig = with_model(file, &host.composer.library, agentengine_animation::Rig::of);
+                        match rig.is_some_and(|rig| rig.has_feet() || !rig.clips.is_empty()) {
+                            true => Body::Limbs,
+                            false => Body::Whole,
+                        }
+                    })),
+                    _ => world.mesh_source(one).map(|_| Body::Whole),
                 });
+                let model = model.max();
                 self.states.extend(states.iter().cloned());
                 let past = Past {
                     name: world.label(*walks),
@@ -537,7 +562,8 @@ impl Events {
                     sound.tick + before >= tick
                         && sound.tick <= tick + after
                         && (near || own)
-                        && !sound.name.contains("step")
+                        && (!sound.name.contains("step")
+                            || one.kind == Kind::Land && LANDS.contains(&(sound.tick as i64 - one.tick as i64)))
                 })
             };
             when((one.tick, one.at), BEFORE) || one.from.is_some_and(|from| when(from, FLIES))
@@ -569,6 +595,7 @@ impl Events {
                 .of(first.name.clone())
                 .at(first.tick, None)
                 .what(format!("`{}` {words}, and nothing is heard{how}", first.name))
+                .seen(format!("every sound from {BEFORE} ticks before to {AFTER} after, by it or within {NEAR:.0} m"))
                 .fix(fix)
                 .seek(format!("sound {seek}"));
             // One entity can be silent in several ways, and each has another cure.
@@ -577,7 +604,12 @@ impl Events {
         for past in self.figures.values().filter(|past| past.steps.0 >= 90 && past.steps.1 == 0) {
             let own = past.name == player;
             // The sound of a step comes from the clip of a figure or a sprite sheet, and plain shapes have none.
-            let feet = past.pose.is_some();
+            let feet = match &past.pose {
+                Some((.., Form::Feet(_) | Form::Bones(_))) => true,
+                // A sprite sheet can have them. What only rolls or hovers has none.
+                Some((.., Form::Picture(_))) => past.model.is_none(),
+                None => false,
+            };
             let fix = if feet {
                 "give it `sounds = {}`; what stands on wood or grass sounds like that with a `surface`"
             } else {
@@ -739,11 +771,12 @@ impl Events {
             let animated = world.get::<Animator>(*entity).is_some()
                 || world.children(*entity).iter().any(|one| world.has::<Animator>(*one));
             let flat = world.has::<Transform2>(*entity);
-            if !animated && !flat && !past.model {
+            if !animated && !flat && past.model.is_none() {
                 // Made of shapes, which is told already.
                 continue;
             }
             let tick = past.pose.as_ref().map_or(0, |(tick, ..)| tick.saturating_sub(past.stiff.0));
+            let walks = animated || flat || past.model == Some(Body::Limbs);
             let (what, fix) = if animated || flat {
                 (
                     format!("`{}` goes {:.1} m without moving its legs", past.name, past.stiff.1 / self.unit),
@@ -753,18 +786,28 @@ impl Events {
                         "its graph needs a transition such as `speed > 0.1` to a clip for walking"
                     },
                 )
-            } else {
+            } else if walks {
                 (
-                    format!("`{}` slides around like a statue: it has a model, but no `animator`", past.name),
+                    format!(
+                        "`{}` slides around like a statue: its model has feet or clips, but it has no `animator`",
+                        past.name
+                    ),
                     "give it `animator = { model = \"NAME.glb\", graph = \"person\" }` in place of `mesh.model`",
                 )
+            } else {
+                (
+                    format!("`{}` goes {:.1} m, and no part of it moves", past.name, past.stiff.1 / self.unit),
+                    "if it rolls, walks or sways, turn or move a part of it while it goes. A boat or a ghost can be so",
+                )
             };
-            let flaw = Flaw::new(Topic::Animation, "stiff", 0.75, 0.9)
-                .of(past.name.clone())
-                .at(tick, None)
-                .what(what)
-                .fix(fix)
-                .seek("animation walk");
+            let flaw =
+                Flaw::new(Topic::Animation, "stiff", if walks { 0.75 } else { 0.3 }, if walks { 0.9 } else { 0.5 })
+                    .of(past.name.clone())
+                    .at(tick, None)
+                    .what(what)
+                    .seen(format!("how it and its parts stood every {APART} ticks for {} ticks", past.stiff.0))
+                    .fix(fix)
+                    .seek("animation walk");
             flaws.add(flaw);
         }
     }
@@ -776,26 +819,53 @@ fn number(item: &dyn agentengine_reflect::Reflect, field: &str) -> Option<f64> {
     found
 }
 
-/// What a flat figure shows: its image, the frame, and how it is bent.
+/// What a figure without bones shows: its image, the frame, how it is bent, and how its parts stand. Somebody can move
+/// them by hand, such as the drum of a roller.
 fn picture(world: &World, entity: Entity) -> Option<String> {
     let mut all = String::new();
-    let mut any = false;
-    for one in world.children(entity).iter().copied().chain([entity]) {
-        if let Some(sprite) = world.get::<Sprite>(one) {
-            any = true;
-            all += &format!("{} {:?} {:?} ", sprite.image, sprite.frame, sprite.region);
-        }
-        any |= matches!(world.get::<Mesh>(one), Some(Mesh::Model { .. })) || world.mesh_source(one).is_some();
-        if world.has::<Emitter>(one) {
-            all += "particles ";
-        }
-        if let Some(place) = world.get::<Transform2>(one) {
-            // Whatever squashes and stretches it is a movement too.
-            all += &format!("{:.2} {:.2} ", place.scale.x.abs(), place.scale.y.abs());
-            if one != entity {
-                all += &format!("{:.1} {:.2} {:.2}", place.degrees, place.position.x, place.position.y);
-            }
+    parts(world, entity, true, &mut all).then_some(all)
+}
+
+/// Whether something of it is drawn. Only then it matters where it stands: nobody sees a camera turn.
+fn parts(world: &World, one: Entity, is_whole: bool, all: &mut String) -> bool {
+    // The same text for 0 and -0.
+    let near = |value: f32, parts: f32| (value * parts).round() as i64;
+    let begin = all.len();
+    let mut any = world.has::<Mesh>(one);
+    for part in world.children(one) {
+        any |= parts(world, *part, false, all);
+    }
+    if let Some(sprite) = world.get::<Sprite>(one) {
+        any = true;
+        *all += &format!("{} {:?} {:?} ", sprite.image, sprite.frame, sprite.region);
+    }
+    if let Some(kind) = world.mesh_source(one) {
+        any = true;
+        *all += &format!("{:?} ", kind.hash(world, one));
+    }
+    if world.has::<Emitter>(one) {
+        any = true;
+        *all += "particles ";
+    }
+    if !any || world.has::<Hidden>(one) {
+        all.truncate(begin);
+        return false;
+    }
+    if let Some(place) = world.get::<Transform>(one) {
+        let own = place.matrix();
+        // Who turns to another side is still a statue, and who tilts is not.
+        let axes = if is_whole { vec![own.basis.column(1)] } else { (0..3).map(|i| own.basis.column(i)).collect() };
+        for at in axes.into_iter().chain((!is_whole).then_some(own.origin)) {
+            *all += &format!("{} {} {} ", near(at.x, 100.), near(at.y, 100.), near(at.z, 100.));
         }
     }
-    any.then_some(all)
+    if let Some(place) = world.get::<Transform2>(one) {
+        // Whatever squashes and stretches it is a movement too.
+        *all += &format!("{} {} ", near(place.scale.x.abs(), 100.), near(place.scale.y.abs(), 100.));
+        if !is_whole {
+            let at = place.position;
+            *all += &format!("{} {} {} ", near(place.degrees, 10.), near(at.x, 100.), near(at.y, 100.));
+        }
+    }
+    true
 }

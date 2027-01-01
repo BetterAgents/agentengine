@@ -20,6 +20,10 @@ const MUCH: f64 = 0.75;
 const TICK: f64 = 6.;
 const MOMENTS: usize = 8;
 const AGAIN: usize = 3;
+/// The game is played so many times for it, and more often as long as a picture is too slow: then it can still have been
+/// another program that draws.
+const ROUNDS: usize = 2;
+const MOST: usize = 5;
 /// A program that was built for developing describes its pictures several times slower than the one that players get.
 const DEBUG: bool = cfg!(debug_assertions);
 
@@ -52,16 +56,21 @@ impl<G: Game> Host<G> {
         let every = (count / MOMENTS).max(1);
         let mut ticks: BTreeMap<u64, f64> = BTreeMap::new();
         let mut all: Vec<Drawn> = Vec::new();
-        for _ in 0..2 {
+        for round in 0..MOST {
+            let slow: Vec<u64> = all.iter().filter(|one| one.is_slow()).map(|one| one.tick).collect();
+            if round >= ROUNDS && slow.is_empty() {
+                break;
+            }
             self.replay(tape, &mut |host: &mut Self, moment: Moment| {
                 let took = host.session.last_time().as_secs_f64() * 1e3;
                 // In the first one everything is made and loaded, and no picture was shown before it.
                 if !moment.first {
                     ticks.entry(moment.tick).and_modify(|old| *old = old.min(took)).or_insert(took);
                 }
-                if !software && moment.left % every == every / 2 {
+                let is_one = moment.left % every == every / 2;
+                if !software && is_one && (round < ROUNDS || slow.contains(&moment.tick)) {
                     let one = host.draw_often(moment.tick)?;
-                    // The second time another program may be quiet.
+                    // Another program may be quiet by now.
                     match all.iter_mut().find(|old| old.tick == one.tick) {
                         Some(old) => old.better(one),
                         None => all.push(one),
@@ -70,11 +79,9 @@ impl<G: Game> Host<G> {
                 Ok(true)
             })?;
         }
-        // Only what is far too slow says something about the processor then.
-        all.iter_mut().filter(|_| DEBUG).for_each(|one| one.compose *= 0.4);
-        let slower = all.iter().max_by(|a, b| a.card.max(a.compose).total_cmp(&b.card.max(b.compose)));
-        if let Some(one) = slower.filter(|one| one.card.max(one.compose) > PICTURE * MUCH) {
-            let busy = one.worst > one.card.max(one.compose) * 2.;
+        let slower = all.iter().max_by(|a, b| a.takes().total_cmp(&b.takes()));
+        if let Some(one) = slower.filter(|one| one.is_slow()) {
+            let busy = one.worst > one.takes() * 2.;
             let by_card = one.card >= one.compose;
             let (took, side) = if by_card { (one.card, "graphics card") } else { (one.compose, "processor") };
             let (cause, fix) = one.cause(by_card);
@@ -147,7 +154,8 @@ impl Host<dyn AnyGame> {
         let lamps = || world.into_iter().flat_map(|world| world.all::<Light>());
         Ok(Drawn {
             tick,
-            compose,
+            // Only what is far too slow says something about the processor then.
+            compose: if DEBUG { compose * 0.4 } else { compose },
             card,
             worst,
             passes,
@@ -161,6 +169,12 @@ impl Host<dyn AnyGame> {
 }
 
 impl Drawn {
+    fn takes(&self) -> f64 {
+        self.card.max(self.compose)
+    }
+    fn is_slow(&self) -> bool {
+        self.takes() > PICTURE * MUCH
+    }
     /// Keep the shorter times of the two.
     fn better(&mut self, other: Self) {
         self.compose = self.compose.min(other.compose);
