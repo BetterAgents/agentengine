@@ -3,7 +3,7 @@ use super::judge::{self, Scene, TREMBLE};
 use super::path::Path;
 use super::record::{Id, Log};
 use super::{About, Finding, Motion, feet};
-use crate::frame::fonts;
+use crate::letters::OWN;
 use crate::picture::Pixels;
 use agentengine_canvas::{Align, Canvas, Fonts, StyleBox, Tessellator, rasterize};
 use agentengine_core::{Color, Rect2, Result, Transform2D, Vec2};
@@ -204,13 +204,13 @@ struct Pen<'a> {
 
 impl Pen<'_> {
     fn wide(&mut self, text: &str, size: u16) -> f32 {
-        self.fonts.get_string_size(fonts::TEXT, text, Align::Left, -1., size).map_or(0., |size| size.x)
+        self.fonts.get_string_size(OWN.body, text, Align::Left, -1., size).map_or(0., |size| size.x)
     }
     /// `at` is the left end of its base line, or the right one.
     fn write(&mut self, text: &str, at: Vec2, size: u16, ink: u32, right: bool) -> f32 {
         let wide = self.wide(text, size);
         let left = if right { at.x - wide } else { at.x };
-        self.canvas.draw_string(fonts::TEXT, Vec2::new(left, at.y), text, Align::Left, -1., size, color(ink));
+        self.canvas.draw_string(OWN.body, Vec2::new(left, at.y), text, Align::Left, -1., size, color(ink));
         wide
     }
     fn line(&mut self, from: Vec2, to: Vec2, ink: u32, width: f32) {

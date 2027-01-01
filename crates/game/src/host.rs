@@ -328,7 +328,8 @@ impl Host<dyn AnyGame> {
 
     /// Describe the interface, so that it is as the state wants it. Returns the commands that came of it.
     pub fn describe_ui(&mut self, size: [u32; 2], still: bool) -> Result<Vec<Value>> {
-        self.menu.frame(&mut self.session, self.composer.fonts()?, size, still, !self.ahead)
+        let fonts = self.composer.fonts_for(&self.session)?;
+        self.menu.frame(&mut self.session, fonts, size, still, !self.ahead)
     }
 
     /// Everything of a picture that needs no graphics card.

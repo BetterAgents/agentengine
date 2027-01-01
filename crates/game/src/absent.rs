@@ -57,7 +57,8 @@ pub fn mistakes(base: &Base) -> (Vec<Fault>, Vec<Fault>) {
         return own.chain(base.check()).partition(|fault| !is_warning(fault));
     }
     let named = crate::names::mistakes(base);
-    let all = base.check().into_iter().chain(named).chain(look(base));
+    let letters = crate::letters::mistakes(base, &isolated(base));
+    let all = base.check().into_iter().chain(named).chain(letters).chain(look(base));
     let (mut warnings, mut errors): (Vec<Fault>, Vec<Fault>) = all.partition(is_warning);
     #[cfg(not(feature = "packaged"))]
     errors.extend(crate::critic::lookdev::mistakes(base));

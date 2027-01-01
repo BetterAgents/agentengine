@@ -2,7 +2,8 @@
 #[cfg(all(test, not(feature = "packaged")))]
 mod tests;
 
-use super::{Align, Camera, Canvas, Eye, Fonts, caption, fonts};
+use super::{Align, Camera, Canvas, Eye, Fonts, caption};
+use crate::letters::OWN;
 use agentengine_core::{Color, Rect2, Tick, Vec2, Vec3};
 use agentengine_scene::{Anchor, Cell, Map};
 use std::collections::BTreeMap;
@@ -94,7 +95,7 @@ struct Labels<'a> {
 
 impl Labels<'_> {
     fn width(&mut self, text: &str) -> f32 {
-        self.fonts.get_string_size(fonts::TEXT, text, Align::Left, -1., self.size as u16).map_or(0., |s| s.x)
+        self.fonts.get_string_size(OWN.body, text, Align::Left, -1., self.size as u16).map_or(0., |s| s.x)
     }
 
     fn key(&mut self, map: &Map, detail: &str, ink: Color) {
@@ -112,7 +113,7 @@ impl Labels<'_> {
             (ANCHOR, "● anchor"),
             (Color::WHITE, "□ door"),
         ] {
-            self.canvas.draw_string(fonts::TEXT, at, text, Align::Left, -1., size as u16, ink);
+            self.canvas.draw_string(OWN.body, at, text, Align::Left, -1., size as u16, ink);
             at.x += self.width(text) + size;
         }
         let title = format!("{}    tick {}    {} m / cell", map.name(), map.tick().0, map.cell_size());
@@ -121,7 +122,7 @@ impl Labels<'_> {
             let x = edge - self.width(text);
             if x >= at.x && !text.is_empty() {
                 let base = Vec2::new(x, at.y);
-                self.canvas.draw_string(fonts::TEXT, base, text, Align::Left, -1., size as u16, ink);
+                self.canvas.draw_string(OWN.body, base, text, Align::Left, -1., size as u16, ink);
                 edge = x - size * 2.;
             }
         }

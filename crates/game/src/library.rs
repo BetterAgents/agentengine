@@ -1017,6 +1017,13 @@ impl Library {
     pub(crate) fn find<T: Asset>(&self, name: &str) -> Result<(String, Arc<T>)> {
         self.0.stock.find(name)
     }
+    pub(crate) fn folder(&self) -> &Path {
+        &self.0.stock.root
+    }
+    /// A font, and whether it came with the game. C code must never read one of a stranger.
+    pub(crate) fn font(&self, name: &str) -> Result<(Arc<agentengine_assets::Font>, bool)> {
+        self.0.stock.find_from(name).map(|(_, font, stock)| (font, stock))
+    }
     /// The path that a name stands for, if it is that of one file.
     pub(crate) fn path(&self, kind: Kind, name: &str) -> Option<String> {
         let mut paths = self.0.stock.lookup(kind, name, false)?.paths;

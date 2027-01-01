@@ -3,9 +3,10 @@ use crate::any::AnyGame;
 use crate::effects::{Effects, Spray};
 use crate::figures;
 use crate::focus;
-use crate::frame::{self, Frame, Marks, fonts};
+use crate::frame::{self, Frame, Marks};
 use crate::framing::{self, Framed};
 use crate::game::Mouse;
+use crate::letters::{Letters, OWN};
 use crate::library::Library;
 use crate::look::{Camera, Light, Sky, Smoothing};
 use crate::map_shaders::{Brings, Own, Reach};
@@ -328,6 +329,9 @@ pub struct Composer {
     map: Option<MapShaders>,
     brought: Option<Brought>,
     fonts: Option<Fonts>,
+    letters: Letters,
+    /// How often somebody has used the fonts since they were made.
+    used: u32,
     pub(crate) weather: Weather,
 }
 
@@ -361,7 +365,16 @@ pub(crate) fn blind() -> Fault {
 
 impl Composer {
     pub fn new(library: Library) -> Self {
-        Self { library, stage: Stage::default(), map: None, brought: None, fonts: None, weather: Weather::default() }
+        Self {
+            library,
+            stage: Stage::default(),
+            map: None,
+            brought: None,
+            fonts: None,
+            letters: Letters::default(),
+            used: 0,
+            weather: Weather::default(),
+        }
     }
 
     /// A run recorded before a file edit has its own models, textures and
@@ -377,17 +390,24 @@ impl Composer {
     /// Reading the fonts takes a few milliseconds, which a game without a picture does not spend.
     pub fn fonts(&mut self) -> Result<&mut Fonts> {
         if self.fonts.is_none() {
-            let mut fonts = Fonts::new()?;
-            for (bytes, wanted) in [
-                (include_bytes!("../../canvas/fonts/inter.ttf").as_slice(), fonts::TEXT),
-                (include_bytes!("../../canvas/fonts/space-grotesk.ttf").as_slice(), fonts::TITLE),
-            ] {
-                let font = fonts.add(Arc::from(bytes), 0)?;
-                debug_assert_eq!(font, wanted);
-            }
-            self.fonts = Some(fonts);
+            self.fonts = Some(self.letters.fonts(&self.library)?);
+            self.used = 0;
         }
         self.fonts.as_mut().ok_or_else(|| Fault::new("no fonts"))
+    }
+
+    /// The same with the files that the theme of this game names, as they are now.
+    pub fn fonts_for(&mut self, session: &Session<dyn AnyGame>) -> Result<&mut Fonts> {
+        // A mod can change the theme.
+        #[cfg(feature = "mods")]
+        let _tables = session.base().tables();
+        self.used = self.used.saturating_add(1);
+        // The font of a mod has room for so many letters. Then it starts again, but not for every picture.
+        let is_crowded = self.used > 1200 && self.fonts.as_ref().is_some_and(Fonts::is_crowded);
+        if self.letters.look(session.settings.theme, &self.library) || is_crowded {
+            self.fonts = None;
+        }
+        self.fonts()
     }
 
     /// `menus` are the interfaces over the picture, from below, with the size that they were described for.
@@ -497,7 +517,7 @@ impl Composer {
         });
         let sky = scene.and_then(|world| world.first::<Sky>()).map_or_else(Sky::default, |(_, sky)| sky.clone());
         let tick = session.tick.seconds() - (1. - shot.weight) * agentengine_core::Tick::DT;
-        self.fonts()?;
+        self.fonts_for(session)?;
         let Some(fonts) = &mut self.fonts else { return Err(Fault::new("no fonts")) };
         let now = game.view().unwrap_or_default();
         let view = match &follows {
@@ -1166,7 +1186,7 @@ pub fn only_drawn(what: &crate::alone::Alone) -> Fault {
 /// A text on a dark ground that can be read on everything. `at` is the lower middle or the lower left.
 fn caption(canvas: &mut Canvas, fonts: &mut Fonts, text: &str, at: Vec2, size: f32, color: Color, align: Align) {
     let size = size.round().max(6.);
-    let width = fonts.get_string_size(fonts::TEXT, text, Align::Left, -1., size as u16).map_or(0., |s| s.x) + size;
+    let width = fonts.get_string_size(OWN.body, text, Align::Left, -1., size as u16).map_or(0., |s| s.x) + size;
     let left = if align == Align::Center { at.x - width * 0.5 } else { at.x };
     let rect = Rect2 { position: Vec2::new(left, at.y - size * 1.5), size: Vec2::new(width, size * 1.5) };
     let style = StyleBox {
@@ -1177,7 +1197,7 @@ fn caption(canvas: &mut Canvas, fonts: &mut Fonts, text: &str, at: Vec2, size: f
     };
     canvas.draw_style_box(&style, rect);
     let base = Vec2::new(left + size * 0.5, at.y - size * 0.42);
-    canvas.draw_string(fonts::TEXT, base, text, Align::Left, -1., size as u16, color);
+    canvas.draw_string(OWN.body, base, text, Align::Left, -1., size as u16, color);
 }
 
 /// Several lines on a dark ground.
@@ -1194,7 +1214,7 @@ fn notice(canvas: &mut Canvas, text: &str, pixels: Vec2, unit: f32) {
     let style = StyleBox { fill: Color::new(0.05, 0.06, 0.08, 0.88), radius: [size * 0.5; 4], ..Default::default() };
     canvas.draw_style_box(&style, rect);
     let base = rect.position + Vec2::new(size, size * 2.);
-    canvas.draw_multiline_string(fonts::TEXT, base, text, Align::Left, width, size as u16, -1, Color::WHITE);
+    canvas.draw_multiline_string(OWN.body, base, text, Align::Left, width, size as u16, -1, Color::WHITE);
 }
 
 /// A finished picture in main memory.

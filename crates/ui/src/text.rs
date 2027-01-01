@@ -64,6 +64,8 @@ pub(crate) struct Measure {
     lines: Map<Lines>,
     /// Ascent and descent.
     metrics: Vec<(Font, u16, [f32; 2])>,
+    /// Of the fonts that all this was measured with.
+    edition: u64,
 }
 
 fn key(font: Font, size: u16, text: &str) -> u64 {
@@ -71,8 +73,11 @@ fn key(font: Font, size: u16, text: &str) -> u64 {
 }
 
 impl Measure {
-    /// Forget everything when much has gathered, for example by a text field.
-    pub fn trim(&mut self) {
+    /// Forget everything when much has gathered, for example by a text field, or when there are other fonts.
+    pub fn trim(&mut self, fonts: &Fonts) {
+        if self.edition != fonts.edition() {
+            *self = Self { edition: fonts.edition(), ..Self::default() };
+        }
         if self.widths.len() > 16384 {
             self.widths.clear();
         }

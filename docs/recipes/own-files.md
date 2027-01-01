@@ -1,6 +1,6 @@
 # How do I use my own pictures, models and sounds?
 
-<!-- words: import, import settings, asset, assets, own model, 3d model, my own picture, own image, texture, png, webp, jpg, svg, glb, gltf, fbx, obj, Blender, ogg, wav, mp3, font, ttf, load, Resources.Load, preload, res://, Addressables, Asset Store, download, scale, too big, too small, material -->
+<!-- words: import, import settings, asset, assets, own model, 3d model, my own picture, own image, texture, png, webp, jpg, svg, glb, gltf, fbx, obj, Blender, ogg, wav, mp3, font, fonts, ttf, otf, typeface, pixel font, TextMeshPro, load, Resources.Load, preload, res://, Addressables, Asset Store, download, scale, too big, too small, material -->
 
 Put the file into `assets` and write its name. There is no import: the engine reads it as it is, and again when it
 changes while the game runs. The names of what comes with the engine work the same way, and a file of the same name
@@ -20,8 +20,21 @@ assets/fonts/title.ttf        text2 = { text = "Hello", font = "fonts/title.ttf"
 - **Models**: glb and gltf, a unit is a metre, up is Y, and whoever walks looks to -Z. From an fbx or a blend make a glb
   with Blender: `blender hero.blend -b --python-expr "import bpy; bpy.ops.export_scene.gltf(filepath='hero.glb')"`.
 - **Sounds**: ogg and wav. An mp3 becomes an ogg with `ffmpeg -i bark.mp3 bark.ogg`.
-- **Fonts**: ttf and otf, for a `text2` in the world, and a mod can replace them. The interface has its own two.
+- **Fonts**: ttf and otf. `font` is for a `text2` in the world, and the theme names those of everything over the picture,
+  see below. A mod can replace them. A variable font of the game is drawn in its regular weight, one of a mod as it begins.
 - Whoever has made a file says what others may do with it. Write that down in `CREDITS.md` beside `Cargo.toml`.
+
+**Your own letters for menus, HUD and dialogue**: the theme names them, and every `ui`, `frame.write` and piece of `kits`
+follows. Without a name it is Inter, and Space Grotesk for titles. A letter that a font lacks comes from the next one.
+
+```text
+theme.toml                    [fonts]
+                              text = "fonts/body.ttf"            # below `assets`
+                              title = "fonts/poster.ttf"
+                              fallback = ["fonts/symbols.ttf"]   # asked in this order, and then Inter
+src/state.rs                  static THEME: Tuning<Theme> = Tuning::new("theme.toml", include_str!("../theme.toml"));
+  in `settings`               settings.theme = Some(&THEME);
+```
 
 ```sh
 agentengine check

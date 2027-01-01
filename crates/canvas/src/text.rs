@@ -3,6 +3,7 @@ use super::{geometry::corners, safe, *};
 use agentengine_core::{Fault, Result};
 use freetype::{Library, RenderMode, StrokerLineCap, StrokerLineJoin, face::LoadFlag};
 use harfbuzz_rs as hb;
+use skrifa::MetadataProvider;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -65,6 +66,18 @@ struct Native {
 enum Face {
     Trusted(Native),
     Untrusted(Box<safe::Face>),
+}
+/// Many variable fonts begin at their thinnest, and nobody means that who names the file. So this is where the font is on
+/// each of its axes at weight 400, or as near as it comes. Nothing if it is there by itself.
+fn regular(font: &skrifa::FontRef<'_>) -> Vec<(skrifa::Tag, f32)> {
+    let axes = font.axes();
+    let all = axes.iter().map(|axis| {
+        let by_itself = axis.default_value();
+        let weight = 400f32.max(axis.min_value()).min(axis.max_value());
+        (axis.tag(), by_itself, if axis.tag() == *b"wght" { weight } else { by_itself })
+    });
+    let moved = all.clone().any(|(_, by_itself, wanted)| by_itself != wanted);
+    all.filter(|_| moved).map(|(tag, _, wanted)| (tag, wanted)).collect()
 }
 fn ft_error(e: freetype::Error) -> Fault {
     Fault::new(format!("FreeType: {e}")).fix("Check the font file, face index and size")
@@ -236,7 +249,10 @@ pub struct Fonts {
     library: Library,
     faces: Vec<Face>,
     system: Option<System>,
-    resolved: HashMap<char, Font>,
+    /// Where each font looks for a letter that it lacks.
+    chains: HashMap<Font, Vec<Font>>,
+    resolved: HashMap<(Font, char), Font>,
+    edition: u64,
     paths: HashMap<(PathBuf, u32), Font>,
     cache: cache::Shapes,
     generation: u64,
@@ -263,7 +279,7 @@ unsafe impl Send for Fonts {}
 const _: () = {
     const fn moves<T: Send>() {}
     moves::<Option<System>>();
-    moves::<HashMap<char, Font>>();
+    moves::<(HashMap<Font, Vec<Font>>, HashMap<(Font, char), Font>)>();
     moves::<HashMap<(PathBuf, u32), Font>>();
     moves::<cache::Shapes>();
     moves::<(safe::Face, Vec<Shaped>)>();
@@ -276,7 +292,9 @@ impl Fonts {
             library: Library::init().map_err(ft_error)?,
             faces: Vec::new(),
             system: None,
+            chains: HashMap::new(),
             resolved: HashMap::new(),
+            edition: 0,
             paths: HashMap::new(),
             cache: cache::Shapes::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -305,8 +323,21 @@ impl Fonts {
     /// The bytes are read by C code. Add a font that did not come with the game with [`add_untrusted`](Self::add_untrusted).
     pub fn add(&mut self, data: Arc<[u8]>, index: u32) -> Result<Font> {
         let ft = self.library.new_memory_face2(data.clone(), index as isize).map_err(ft_error)?;
+        let read = skrifa::FontRef::from_index(&data, index).ok();
+        if read.as_ref().is_some_and(|font| font.charmap().mappings().next().is_none()) {
+            return Err(
+                Fault::new("the font has no letters that Unicode knows").fix("Export it again with its Unicode codes")
+            );
+        }
+        let place = read.as_ref().map(regular).unwrap_or_default();
+        let mut variations = Vec::new();
+        if !place.is_empty() {
+            ft.set_design_coordinates(&place.iter().map(|(_, at)| *at).collect::<Vec<_>>()).map_err(ft_error)?;
+            variations.extend(place.iter().map(|(tag, at)| hb::Variation::new(&tag.to_be_bytes(), *at)));
+        }
         let blob = hb::Blob::with_bytes_owned(data, |b| b.as_ref());
-        let hb = hb::Font::new(hb::Face::new(blob, index));
+        let mut hb = hb::Font::new(hb::Face::new(blob, index));
+        hb.set_variations(&variations);
         self.push(Face::Trusted(Native { ft, hb, adjustments: HashMap::new() }))
     }
     /// Add a font that did not come with the game, such as one of a mod. Only safe Rust reads its bytes, within limits
@@ -314,6 +345,14 @@ impl Fonts {
     /// Everything else works as with [`add`](Self::add).
     pub fn add_untrusted(&mut self, bytes: &[u8], index: u32) -> Result<Font> {
         self.push(Face::Untrusted(Box::new(safe::Face::new(Arc::new(safe::open(bytes, index)?)))))
+    }
+    /// Whether an untrusted font has filled all pages that it may have, so that each new glyph of it is a box. Make the
+    /// fonts again then, but not for every picture.
+    pub fn is_crowded(&self) -> bool {
+        let owners = self.atlases.iter().filter_map(Atlas::owner);
+        let mut counts = HashMap::new();
+        owners.for_each(|owner| *counts.entry(owner).or_insert(0) += 1);
+        counts.values().any(|count| *count >= PAGES) || counts.values().sum::<usize>() >= UNTRUSTED_PAGES
     }
     /// How many fonts C code reads, and how many only safe Rust reads.
     pub fn readers(&self) -> [usize; 2] {
@@ -323,7 +362,22 @@ impl Fonts {
     fn push(&mut self, face: Face) -> Result<Font> {
         let font = Font(u16::try_from(self.faces.len()).map_err(|_| Fault::new("too many fonts"))?);
         self.faces.push(face);
+        self.edition = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         Ok(font)
+    }
+    /// Take the letters that `font` lacks from these, the first one that has it. Only then the system is asked.
+    pub fn fall_back(&mut self, font: Font, others: &[Font]) -> Result<()> {
+        others.iter().try_for_each(|other| self.face(*other).map(drop))?;
+        self.face(font)?;
+        self.chains.insert(font, others.to_vec());
+        self.resolved.clear();
+        self.cache = cache::Shapes::default();
+        self.edition = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+    /// A number that no other fonts have, and that changes with them. What was measured with another one may be wrong.
+    pub fn edition(&self) -> u64 {
+        self.edition
     }
     /// A change invalidates every previously uploaded layer and its geometry.
     pub fn generation(&self) -> u64 {
@@ -436,11 +490,13 @@ impl Fonts {
         if ch.is_control() || self.faces[f.0 as usize].index(ch).is_some() {
             return f;
         }
-        if let Some(&font) = self.resolved.get(&ch) {
+        if let Some(&font) = self.resolved.get(&(f, ch)) {
             return font;
         }
-        let font = self.system_face(ch).unwrap_or(SYMBOLS);
-        self.resolved.insert(ch, font);
+        let has = |other: &&Font| self.faces[other.0 as usize].index(ch).is_some();
+        let other = self.chains.get(&f).and_then(|chain| chain.iter().find(has)).copied();
+        let font = other.or_else(|| self.system_face(ch)).unwrap_or(SYMBOLS);
+        self.resolved.insert((f, ch), font);
         font
     }
     fn scalar(&mut self, f: Font, ch: char) -> Result<(Font, u32)> {

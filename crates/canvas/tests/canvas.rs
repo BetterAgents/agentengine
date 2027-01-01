@@ -341,3 +341,64 @@ fn groups_and_resolved_lists() -> Result<()> {
     assert!(b.resolved().all(|r| r.to_string().lines().count() == 1));
     Ok(())
 }
+
+/// How wide a letter is drawn, and with which font.
+fn ink(f: &mut Fonts, font: Font, ch: char) -> Result<(Font, usize)> {
+    let drawn = f.shape(font, &ch.to_string(), 20)?[0].font;
+    Ok((drawn, f.glyph_bitmap(font, ch, 20)?.width))
+}
+
+#[test]
+fn a_font_takes_the_letters_that_it_lacks_from_the_first_that_has_them() -> Result<()> {
+    use agentengine_testkit::block_font;
+    let block = |width| [100, 0, width, 700];
+    let mut f = Fonts::new()?;
+    let main = f.add(block_font(&[('a', block(100))]).into(), 0)?;
+    let first = f.add(block_font(&[('a', block(200)), ('海', block(300))]).into(), 0)?;
+    // One of a stranger can stand behind one of the game.
+    let second = f.add_untrusted(&block_font(&[('海', block(400)), ('字', block(500))]), 0)?;
+    let before = f.shape(main, "海", 20)?[0].font;
+    assert!(before != first && before != second);
+    let edition = f.edition();
+    f.fall_back(main, &[first, second])?;
+    assert_ne!(f.edition(), edition);
+    assert_eq!(ink(&mut f, main, 'a')?, (main, 2));
+    assert_eq!(ink(&mut f, main, '海')?, (first, 6));
+    assert_eq!(ink(&mut f, main, '字')?, (second, 10));
+    // Each font has its own way.
+    f.fall_back(first, &[main, second])?;
+    f.fall_back(main, &[second, first])?;
+    assert_eq!(ink(&mut f, main, '海')?, (second, 8));
+    assert_eq!(ink(&mut f, first, '海')?, (first, 6));
+    assert!(f.fall_back(main, &[Font(99)]).is_err());
+    Ok(())
+}
+
+/// A block that is 100 wide at weight 100, where the font begins, 400 at weight 400 and 900 at weight 900.
+fn variable(instances: bool) -> Vec<u8> {
+    use agentengine_testkit::{block_font, font_with};
+    let words = |words: &[u16]| words.iter().flat_map(|word| word.to_be_bytes()).collect::<Vec<u8>>();
+    let long = |numbers: &[u32]| numbers.iter().flat_map(|number| number.to_be_bytes()).collect::<Vec<u8>>();
+    let weight = |weight: u32| weight << 16;
+    let fvar = [
+        words(&[1, 0, 16, 2, 1, 20, if instances { 2 } else { 0 }, 8]),
+        b"wght".to_vec(),
+        long(&[weight(100), weight(100), weight(900), 256]),
+        if instances { words(&[2, 0, 100, 0, 2, 0, 400, 0]) } else { Vec::new() },
+    ];
+    // Of the glyphs for nothing, the space and `a` only the last one changes: its right side moves by 800.
+    let change = [words(&[1, 10, 9, 0xa000, 0x4000]), vec![0, 0x81, 0x41, 3, 32, 3, 32, 0x83, 0x87, 0]].concat();
+    let gvar = [words(&[1, 0, 1, 0, 0, 36, 3, 1]), long(&[36, 0, 0, 0, change.len() as u32]), change];
+    font_with(&block_font(&[('a', [0, 0, 100, 700])]), &[(b"fvar", fvar.concat()), (b"gvar", gvar.concat())])
+}
+
+#[test]
+fn a_variable_font_is_regular_and_not_at_its_thinnest() -> Result<()> {
+    // Not every font has a name for that weight.
+    for instances in [true, false] {
+        let mut f = Fonts::new()?;
+        let font = f.add(variable(instances).into(), 0)?;
+        assert_eq!(ink(&mut f, font, 'a')?, (font, 8), "{instances}");
+    }
+    Ok(())
+}

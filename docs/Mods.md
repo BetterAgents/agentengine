@@ -997,10 +997,10 @@ in the mod. Enable mods in order from lowest to highest priority. A declaration 
 - A spoken line lasts as long as the recording of the mod. Put its `.mouth.toml` beside it, made with
   `agentengine mouths mods/NAME/hello.wav --text "..."`. Without it the mouth follows the recording of the game, and
   `Play::mistakes` leaves it out, because that is only a warning.
-- A `.ttf` or `.otf` takes the place of the font of the game with the same path and ending, if a `text2` names it:
-  `title.otf` does not replace `title.ttf`. It can also be one for the texts of the mod. A letter that it lacks is a
-  box, so in place of a font of the game it needs the letters of all languages of the game.
-  The pages of the game and its own words over the picture keep the fonts of the engine.
+- A `.ttf` or `.otf` takes the place of the font of the game with the same path and ending, if a `text2` or `[fonts]`
+  of the theme names it: `title.otf` does not replace `title.ttf`. It can also be one for the texts of the mod. In a
+  `text2` a letter that it lacks is a box, so in place of a font of the game it needs the letters of all languages of
+  the game. A variable font is drawn as it begins, often at its thinnest: export the weight that you mean.
 - Numbered sound variants stay together. If the last mod supplies just `tap-1.wav`, an earlier
   `tap-2.wav` stays out of the group.
 

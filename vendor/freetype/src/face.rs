@@ -198,6 +198,18 @@ impl<BYTES> Face<BYTES> {
         }
     }
 
+    /// Where a variable font stands on each of its axes, in units of the axis.
+    pub fn set_design_coordinates(&self, coordinates: &[f32]) -> FtResult<()> {
+        let fixed: Vec<ffi::FT_Fixed> = coordinates.iter().map(|at| (at * 65536.) as ffi::FT_Fixed).collect();
+        // SAFETY: FreeType reads as many numbers as it is told, and keeps none of them.
+        let err = unsafe { ffi::FT_Set_Var_Design_Coordinates(self.raw, fixed.len() as ffi::FT_UInt, fixed.as_ptr()) };
+        if err == ffi::FT_Err_Ok {
+            Ok(())
+        } else {
+            Err(err.into())
+        }
+    }
+
     pub fn load_glyph(&self, glyph_index: u32, load_flags: LoadFlag) -> FtResult<()> {
         let err = unsafe { ffi::FT_Load_Glyph(self.raw, glyph_index, load_flags.bits()) };
         if err == ffi::FT_Err_Ok {

@@ -292,6 +292,15 @@ impl Layers {
         Some(format!("mods/{name}/{source}"))
     }
 
+    /// The file and the line of the last mod that writes `value` at `key` of this text.
+    pub(crate) fn line_of(&self, path: &str, key: &str, value: &str) -> Option<(String, u32)> {
+        self.documents.get(tables::relative(path))?.iter().rev().find_map(|(name, source, text)| {
+            let line = crate::tuning::line(&text.0, key, None);
+            let is_it = text.0.contains(value) && line > 0;
+            is_it.then(|| (format!("mods/{name}/{source}"), line))
+        })
+    }
+
     pub(crate) fn text(&self, path: &str) -> Option<&String> {
         self.texts.get(path).or_else(|| self.gameplay.get()?.stock.get(path))
     }

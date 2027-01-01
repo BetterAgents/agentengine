@@ -58,6 +58,7 @@ mod host;
 mod hot;
 mod inspect;
 mod last;
+mod letters;
 mod library;
 mod look;
 mod made;

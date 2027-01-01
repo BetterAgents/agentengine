@@ -3,11 +3,12 @@ use crate::assets::Asset;
 use crate::blob;
 use crate::manifest::Kind;
 use agentengine_core::{Fault, Result};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Font {
-    /// The TrueType or OpenType file.
-    pub data: Vec<u8>,
+    /// The TrueType or OpenType file. Whoever draws with it shares these bytes.
+    pub data: Arc<[u8]>,
 }
 
 pub(crate) fn cook(bytes: Vec<u8>) -> Result<Vec<u8>> {
@@ -65,6 +66,6 @@ impl Asset for Font {
     fn decode(_path: &str, bytes: &[u8]) -> Result<Self> {
         let ((), data) = blob::unpack(bytes)?;
         check(&data)?;
-        Ok(Self { data })
+        Ok(Self { data: data.into() })
     }
 }

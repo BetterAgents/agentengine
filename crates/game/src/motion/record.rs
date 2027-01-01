@@ -454,7 +454,8 @@ impl<G: Game> Watch<G> {
         let shot = self.shot(END);
         let mut look = |session: &mut Session<G>| -> Result<f64> {
             let began = Instant::now();
-            menu.frame(session, composer.fonts()?, shot.size, false, false)?;
+            let fonts = composer.fonts_for(session)?;
+            menu.frame(session, fonts, shot.size, false, false)?;
             composer.compose(session, &shot, &[(&menu, shot.size)])?;
             Ok(milliseconds(began.elapsed()))
         };

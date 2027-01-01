@@ -1,9 +1,9 @@
 //! The whole run on one picture, with a number at each place that has a flaw. The numbers are those of the report.
 use super::tape::Moment;
 use super::{Critique, Flaw};
-use crate::frame::fonts;
 use crate::game::Game;
 use crate::host::Host;
+use crate::letters::OWN;
 use crate::picture::{Pixels, Shot};
 use agentengine_canvas::{Align, Canvas, Fonts, StyleBox, Tessellator, rasterize};
 use agentengine_core::{Color, Fault, Rect2, Result, Transform2D, Vec2};
@@ -93,10 +93,10 @@ pub(super) struct Pen<'a> {
 }
 impl Pen<'_> {
     pub fn wide(&mut self, text: &str, size: u16) -> f32 {
-        self.fonts.get_string_size(fonts::TEXT, text, Align::Left, -1., size).map_or(0., |size| size.x)
+        self.fonts.get_string_size(OWN.body, text, Align::Left, -1., size).map_or(0., |size| size.x)
     }
     pub fn write(&mut self, text: &str, at: Vec2, size: u16, color: Color) {
-        self.canvas.draw_string(fonts::TEXT, at, text, Align::Left, -1., size, color);
+        self.canvas.draw_string(OWN.body, at, text, Align::Left, -1., size, color);
     }
     /// A number in a filled circle, with its middle here.
     fn number(&mut self, number: usize, at: Vec2, color: Color) {

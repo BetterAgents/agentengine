@@ -14,6 +14,8 @@ pub struct Theme {
     pub motion: Motion,
     #[reflect(added)]
     pub pictures: Pictures,
+    #[reflect(added)]
+    pub fonts: FontFiles,
 }
 
 #[derive(Clone, Debug, PartialEq, Reflect)]
@@ -246,6 +248,18 @@ impl Default for Pictures {
             fill: none,
         }
     }
+}
+
+/// The letters of everything over the picture, from ttf and otf files below `assets`, such as `fonts/body.ttf`.
+#[derive(Clone, Debug, Default, PartialEq, Reflect)]
+#[reflect(default)]
+pub struct FontFiles {
+    /// For everything that has to be read. Empty: Inter, which is part of the engine.
+    pub text: String,
+    /// For titles. Empty: Space Grotesk, which is part of the engine.
+    pub title: String,
+    /// Asked in this order for a letter that the others lack. A title first asks `text`, and Inter comes last.
+    pub fallback: Vec<String>,
 }
 
 /// A part of the image that fits to every size: its corners stay as they are, and what is between them is stretched.

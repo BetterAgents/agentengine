@@ -14,7 +14,7 @@ use agentengine_world::{Entity, Transform2, World};
 use std::any::Any;
 use std::cell::RefCell;
 
-/// The fonts that every canvas has.
+/// The fonts that every canvas has. `[fonts]` in the theme of the game puts files of its own in their place.
 pub mod fonts {
     use agentengine_canvas::Font;
     /// Inter, for everything that has to be read.

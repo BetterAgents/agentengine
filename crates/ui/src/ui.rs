@@ -552,6 +552,7 @@ impl Ui {
         mut describe: impl FnMut(&mut Ui),
     ) -> Result<()> {
         self.start(screen);
+        self.measure.trim(fonts);
         let mut looked = false;
         for pass in 1.. {
             let told = !self.told.is_empty() || self.again;
@@ -794,7 +795,6 @@ impl Ui {
         self.cues = std::mem::take(&mut self.ringing);
         let (frame, now, stay) = (self.frame, self.now, f64::from(self.theme.motion.toast));
         self.toasts.retain(|toast| now - toast.since < stay);
-        self.measure.trim();
         // Where a page was scrolled is kept while other pages are open, but not without end.
         if self.memory.len() > 4096 {
             self.memory.retain(|_, memory| memory.seen + 600 > frame);
