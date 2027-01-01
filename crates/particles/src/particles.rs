@@ -833,7 +833,7 @@ impl Run {
         }
     }
 
-    /// Everything that the shader needs to know about one step, from this tick to the next one.
+    /// Everything that the shader needs to know about one step of each stream, from this tick to the next one.
     fn fill(&self, baked: &Baked, now: i64, anchor: &mut [f64; 3], seen_from: Option<[f64; 3]>, steps: &mut [Step]) {
         let track = &self.track;
         let (from, to) = (track.pose(now), track.pose(now + 1));
@@ -849,9 +849,8 @@ impl Run {
         let scale = scale_of(&to, track.flat);
         let body = to.orthonormal();
         let into = body.inverse();
-        for (stream, source) in self.streams.iter().zip(&baked.sources) {
+        for ((stream, source), step) in self.streams.iter().zip(&baked.sources).zip(steps) {
             let s = &source.source;
-            let step = &mut steps[stream.kind as usize];
             let births = source.timing.between(&before, &after).fit(stream.capacity);
             // A step without any time in it changes nothing.
             step.runs = u32::from(dt > 0. || (births.count() > 0 && source.parent.is_none()));
@@ -1254,6 +1253,35 @@ mod tests {
         // A hundred ordinary ones are far below the limit.
         let usual = baked.needs(&wanted(0), &tails, MOST);
         assert!(usual.iter().map(Need::bytes).sum::<u64>() * 100 < MOST_BYTES / 4);
+    }
+
+    #[test]
+    fn one_that_catches_up_costs_nothing_for_the_others() -> Result<()> {
+        let gpu = Gpu::headless()?;
+        let mut particles = Particles::new(&gpu, 60)?;
+        particles.read("it", "one.toml", "[emitters.a]\nrate = 1\nlifetime = 6\n").unwrap();
+        let mut world = World::new();
+        let spawn = |world: &mut World| {
+            let id = world.spawn("");
+            world.insert(id, Transform::at(Vec3::ZERO));
+            world.insert(id, Emitter::new("it", 0));
+        };
+        (0..300).for_each(|_| spawn(&mut world));
+        // All begin with the first birth, and a step of each takes 352 bytes.
+        for tick in 1..=61 {
+            particles.follow(&world, tick);
+            particles.update(&gpu)?;
+        }
+        particles.follow(&world, 400);
+        let before = particles.simulation.sent;
+        particles.update(&gpu)?;
+        let all = particles.simulation.sent - before;
+        spawn(&mut world);
+        particles.follow(&world, 401);
+        particles.update(&gpu)?;
+        let late = particles.simulation.sent - before - all;
+        assert!(all > 300 * 300 && (600..1100).contains(&late), "{all} {late}");
+        Ok(())
     }
 
     #[test]

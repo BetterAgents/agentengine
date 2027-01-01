@@ -21,6 +21,8 @@ struct Step {
     seen_x: vec4f, seen_y: vec4f, seen_z: vec4f, pad: vec4f,
 }
 struct Round { block: u32, step: u32, }
+// The places of a kind that one workgroup takes, and which of the steps of a round is that of the kind.
+struct Block { kind: u32, number: u32, row: u32, }
 struct Seen {
     view: mat4x4f,
     clip: mat4x4f,
@@ -31,7 +33,7 @@ struct Seen {
 @group(0) @binding(1) var<storage, read_write> points: array<vec4f>;
 @group(0) @binding(2) var<storage, read> steps: array<Step>;
 @group(0) @binding(3) var<storage, read> kinds: array<Kind>;
-@group(0) @binding(4) var<storage, read> blocks: array<vec2u>;
+@group(0) @binding(4) var<storage, read> blocks: array<Block>;
 @group(0) @binding(5) var<storage, read> tables: array<vec4f>;
 @group(0) @binding(6) var<storage, read> surfaces: array<vec4f>;
 @group(0) @binding(7) var<uniform> round: Round;
@@ -406,10 +408,10 @@ fn shift_points(offset: u32) {
 @compute @workgroup_size(64)
 fn step(@builtin(workgroup_id) group: vec3u, @builtin(local_invocation_index) local: u32) {
     let block = blocks[round.block + group.x];
-    KIND = block.x;
-    STEP = round.step + block.x;
+    KIND = block.kind;
+    STEP = round.step + block.row;
     let capacity = kinds[KIND].capacity;
-    let offset = block.y * 64u + local;
+    let offset = block.number * 64u + local;
     if steps[STEP].runs == 0u || offset >= capacity {
         return;
     }

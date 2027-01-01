@@ -66,7 +66,7 @@ pub(crate) const STRIDE: u64 = 256;
 /// Workgroups of one dispatch.
 pub(crate) const GROUPS: u32 = 65535;
 /// More steps or particles than this go into another submission, so that the card can do other work in between.
-const ROUNDS: i64 = 256;
+const ROUNDS: u32 = 256;
 const AT_ONCE: u64 = 48 << 20;
 const STEP_BYTES: u64 = 16 << 20;
 
@@ -89,10 +89,14 @@ pub(crate) struct Simulation {
     /// The depth of the last picture, and where that had its zero in the world.
     depth: TextureView,
     pub seen_from: Option<[f64; 3]>,
-    listed: Vec<[u32; 2]>,
+    /// Kind, number and row of each block.
+    listed: Vec<[u32; 3]>,
     revision: u64,
     graph: Graph,
     timed: bool,
+    /// Steps of one stream that went to the card so far.
+    #[cfg(test)]
+    pub sent: usize,
     pub frames: Vec<Frame>,
 }
 
@@ -141,6 +145,8 @@ impl Simulation {
             revision: 0,
             graph: Graph::new(gpu, 0)?,
             timed: false,
+            #[cfg(test)]
+            sent: 0,
             frames: Vec::new(),
         })
     }
@@ -160,8 +166,8 @@ impl Simulation {
         gpu.queue.write_buffer(&self.seen, 0, bytemuck::bytes_of(seen));
     }
 
-    /// Bring all emitters to `now`. `fill` writes the step of one entity at a tick into the list, by kind. `leave` is
-    /// that of [`Store::flush`].
+    /// Bring all emitters to `now`. `fill` writes the steps of one entity at a tick, one for each of its streams. `leave`
+    /// is that of [`Store::flush`].
     #[allow(clippy::too_many_arguments)]
     pub fn run(
         &mut self,
@@ -180,61 +186,76 @@ impl Simulation {
             let bytes = u64::from(range.end - range.start) * PARTICLE;
             self.graph.encoder.clear_buffer(&store.particles, u64::from(range.start) * PARTICLE, Some(bytes));
         }
-        // Those that are far behind come first in the list of each generation, so that a step needs only its beginning.
+        // Those that are far behind come first, in the steps of a round and in the blocks of each generation. So a round
+        // needs only the beginning of both: one that appears among hundreds may have to catch up for many ticks.
+        let mut order: Vec<usize> = (0..behind.len()).collect();
+        order.sort_by_key(|&i| behind[i].from);
+        let mut rows = Vec::with_capacity(behind.len());
+        let mut end = 0;
+        for &i in &order {
+            rows.push(end);
+            end += behind[i].streams.len();
+        }
         let levels = behind.iter().flat_map(|b| &b.streams).map(|s| s.2 + 1).max().unwrap_or(0);
         let mut listed = Vec::new();
         let mut parts: Vec<Vec<(i64, u32, u32)>> = Vec::new();
         for level in 0..levels {
-            let mut own: Vec<_> = behind
-                .iter()
-                .flat_map(|b| b.streams.iter().filter(|s| s.2 == level).map(|s| (b.from, s.0, s.1)))
-                .collect();
-            own.sort_by_key(|s| s.0);
             let mut ends = Vec::new();
             let first = listed.len() as u32;
-            for (from, kind, blocks) in own {
-                listed.extend((0..blocks).map(|block| [kind, block]));
-                ends.push((from, first, listed.len() as u32));
+            for (one, row) in order.iter().map(|&i| &behind[i]).zip(&rows) {
+                for (at, (kind, blocks, _)) in one.streams.iter().enumerate().filter(|(_, s)| s.2 == level) {
+                    listed.extend((0..*blocks).map(|block| [*kind, block, (row + at) as u32]));
+                    ends.push((one.from, first, listed.len() as u32));
+                }
             }
             parts.push(ends);
         }
         if listed.is_empty() {
             return if clear.is_empty() && !leave { Ok(()) } else { self.submit(gpu) };
         }
-        let mut new = enlarge(gpu, &mut self.blocks, "particle blocks", listed.len() as u64 * 8)?;
+        let mut new = enlarge(gpu, &mut self.blocks, "particle blocks", size_of_val(&listed[..]) as u64)?;
         if listed != self.listed || new {
             gpu.queue.write_buffer(&self.blocks, 0, bytemuck::cast_slice(&listed));
             self.listed = listed;
         }
-        let kinds = store.list.len();
-        let row = (kinds * size_of::<Step>()) as u64;
-        let work = self.listed.len() as u64 * u64::from(BLOCK);
-        let most = ROUNDS.min((STEP_BYTES / row).max(1) as i64).min((AT_ONCE / work).max(1) as i64);
         let mut tick = behind.iter().map(|b| b.from).min().unwrap_or(now);
         while tick < now {
-            let count = (now - tick).min(most);
-            let mut steps = vec![Step::zeroed(); kinds * count as usize];
+            let mut steps: Vec<Step> = Vec::new();
             let mut jobs: Vec<(Job, u32)> = Vec::new();
-            for (round, steps) in steps.chunks_exact_mut(kinds).enumerate() {
-                let tick = tick + round as i64;
-                for (i, one) in behind.iter().enumerate().filter(|(_, b)| b.from <= tick) {
-                    debug_assert!(!one.streams.is_empty());
-                    fill(i, tick, steps);
+            // The last two are of the last round.
+            let (mut count, mut work, mut last, mut bytes) = (0, 0, 0, 0);
+            while tick < now
+                && count < ROUNDS
+                && (count == 0 || size_of_val(&steps[..]) as u64 + bytes <= STEP_BYTES && work + last <= AT_ONCE)
+            {
+                last = 0;
+                let begin = steps.len();
+                for &i in order.iter().take_while(|&&i| behind[i].from <= tick) {
+                    let own = steps.len();
+                    steps.resize(own + behind[i].streams.len(), Step::zeroed());
+                    fill(i, tick, &mut steps[own..]);
                 }
                 for ends in &parts {
-                    let Some(last) = ends.iter().rfind(|(from, ..)| *from <= tick) else { continue };
-                    let mut first = last.1;
-                    while first < last.2 {
-                        let groups = (last.2 - first).min(GROUPS);
+                    let Some(part) = ends.iter().rfind(|(from, ..)| *from <= tick) else { continue };
+                    let mut first = part.1;
+                    last += u64::from(part.2 - first) * u64::from(BLOCK);
+                    while first < part.2 {
+                        let groups = (part.2 - first).min(GROUPS);
                         // The shader calls them `block` and `step`.
-                        let job = Job { first, count: (round * kinds) as u32, ..Job::default() };
+                        let job = Job { first, count: begin as u32, ..Job::default() };
                         jobs.push((job, groups));
                         first += groups;
                     }
                 }
+                bytes = size_of_val(&steps[begin..]) as u64;
+                (tick, count, work) = (tick + 1, count + 1, work + last);
             }
             new |= enlarge(gpu, &mut self.steps, "particle steps", steps.len() as u64 * size_of::<Step>() as u64)?;
             new |= enlarge(gpu, &mut self.rounds, "particle rounds", jobs.len() as u64 * STRIDE)?;
+            #[cfg(test)]
+            {
+                self.sent += steps.len();
+            }
             gpu.queue.write_buffer(&self.steps, 0, bytemuck::cast_slice(&steps));
             gpu.queue.write_buffer(&self.rounds, 0, &strided(jobs.iter().map(|j| j.0)));
             self.revision += u64::from(std::mem::take(&mut new));
@@ -248,7 +269,6 @@ impl Simulation {
                 }
             }
             self.submit(gpu)?;
-            tick += count;
         }
         Ok(())
     }

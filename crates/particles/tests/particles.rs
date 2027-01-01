@@ -371,6 +371,38 @@ fn after_loading_nothing_compiles() -> Result<()> {
 }
 
 #[test]
+fn who_comes_late_catches_up_among_others() -> Result<()> {
+    // The second takes more steps than go to the card at once.
+    let long = "[emitters.a]\nrate = 20\nlifetime = 7\nspeed = 0.3\nspread = 90\nsize = 0.1\n\
+                turbulence = { strength = 1, size = 0.4 }";
+    for (text, end) in [(EVERYTHING, 90), (long, 400)] {
+        let (mut stage, mut particles, mut world, _) = setup(text, [0., 0.2, 0.])?;
+        stage.look([0., 1.2, 5.], [0., 0.8, 0.]);
+        for tick in 1..=end {
+            for (i, _) in [70, 69, 30, 1].iter().enumerate().filter(|(_, left)| end - **left == tick) {
+                let one = world.spawn("late");
+                world.insert(one, Transform::at(Vec3::new(i as f32 * 0.5 - 1., 0.1, 0.)));
+                world.insert(one, Emitter::new("it", 0).seed(i as u32 + 2));
+            }
+            particles.follow(&world, tick);
+            particles.update(&stage.gpu)?;
+        }
+        let played = stage.draw(&mut particles)?;
+        let mut together = Particles::new(&stage.gpu, 60)?;
+        together.for_scene(&stage.gpu, &stage.renderer, 1)?;
+        together.add("it", effect(text));
+        // A few ticks at a time, so that nothing is split.
+        for tick in (1..end).step_by(50).chain([end]) {
+            together.follow(&world, tick);
+            together.update(&stage.gpu)?;
+        }
+        assert_eq!(difference(&stage.draw(&mut together)?, &played), 0);
+        assert!(alive(&mut together, &stage)? > 100);
+    }
+    Ok(())
+}
+
+#[test]
 fn particles_outlive_their_entity() -> Result<()> {
     let text = "[emitters.a]\nrate = 60\nlifetime = 1\nspeed = 0";
     let (stage, mut particles, mut world, entity) = setup(text, [0.; 3])?;
