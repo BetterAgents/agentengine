@@ -542,6 +542,13 @@ impl Ui {
                 if !self.scene.nodes[to].is(is::DROP) {
                     return Err(Fault::new(format!("nothing can be dropped on `{target}`")).fix("use a slot"));
                 }
+                let other = self.scene.nodes[to].who;
+                if other > 0 && by > 0 && usize::from(other) != by {
+                    return Err(Fault::new(format!(
+                        "`{target}` belongs to player {other}, and player {by} cannot use it"
+                    ))
+                    .fix("drop it on something of theirs, or on what is for anybody"));
+                }
                 let end = self.reach(to).map_err(|cover| self.covered(&target, to, cover))?;
                 self.point(by, at);
                 self.input_by(by, Event::Button { button: Button::Left, down: true });
@@ -864,9 +871,11 @@ impl Ui {
         }
         let all: Vec<usize> = self.focusable(seat).collect();
         if all.is_empty() {
-            if self.scope_is_modal(seat) {
+            let scope = self.scope_node(seat);
+            let others = self.scene.below(scope).any(|i| nodes[i].who != seat.who && nodes[i].takes_focus());
+            if self.scope_is_modal(seat) && !others {
                 let cause = "has nothing that can have the focus".to_owned();
-                add(ProblemKind::Unreachable, self.scope_node(seat), cause, "give it a button that closes it");
+                add(ProblemKind::Unreachable, scope, cause, "give it a button that closes it");
             }
             return;
         }

@@ -142,7 +142,14 @@ impl Ui {
             return None;
         }
         let (id, since) = match self.seat.device {
-            Device::Mouse => (self.hovered?, self.hovered_since),
+            Device::Mouse => {
+                let id = self.hovered?;
+                let whose = self.old.find(id).map(|i| self.old.nodes[i].who);
+                if whose.is_some_and(|who| who != self.seat.who) {
+                    return None;
+                }
+                (id, self.hovered_since)
+            }
             _ if self.seat.focus_visible => (self.seat.focus?, self.seat.focused_since),
             _ => return None,
         };

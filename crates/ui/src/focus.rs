@@ -13,22 +13,25 @@ const PATIENCE: f64 = 1.;
 impl Ui {
     /// The topmost dialog or menu of a seat, or the page.
     pub(crate) fn scope_node(&self, seat: &Seat) -> usize {
-        self.topmost_modal(|who| who == seat.who).map_or(0, |(_, i)| i)
+        self.topmost_modal(|i| self.is_inside(seat, i)).unwrap_or(0)
     }
     pub(crate) fn scope_is_modal(&self, seat: &Seat) -> bool {
-        self.topmost_modal(|who| who == seat.who).is_some()
+        self.topmost_modal(|i| self.is_inside(seat, i)).is_some()
     }
-    /// With its height among the layers.
-    fn topmost_modal(&self, whose: impl Fn(u8) -> bool) -> Option<(usize, usize)> {
-        let layers = self.scene.layers.iter().map(|i| *i as usize).enumerate().rev();
-        layers.into_iter().find(|(_, i)| self.scene.nodes[*i].is(is::MODAL) && whose(self.scene.nodes[*i].who))
+    fn topmost_modal(&self, is_it: impl Fn(usize) -> bool) -> Option<usize> {
+        let layers = self.scene.layers.iter().rev().map(|i| *i as usize);
+        layers.filter(|i| self.scene.nodes[*i].is(is::MODAL)).find(|i| is_it(*i))
+    }
+    /// Whether the pages of a seat go on in this dialog: it is theirs, or for anybody with something of theirs in it.
+    fn is_inside(&self, seat: &Seat, modal: usize) -> bool {
+        let who = self.scene.nodes[modal].who;
+        who == seat.who || who == 0 && self.scene.below(modal).any(|i| self.scene.nodes[i].who == seat.who)
     }
     /// What is for anybody lies below a dialog of somebody, or the other way round. Two players do not stand in the way of
     /// each other.
     fn is_blocked(&self, seat: &Seat) -> bool {
-        let own = self.topmost_modal(|who| who == seat.who);
-        let over = self.topmost_modal(|who| (who == 0) != (seat.who == 0));
-        over.is_some_and(|(over, _)| own.is_none_or(|(own, _)| own < over))
+        let counts = |i: usize| seat.who == 0 || [0, seat.who].contains(&self.scene.nodes[i].who);
+        self.topmost_modal(counts).is_some_and(|i| !self.is_inside(seat, i))
     }
     pub(crate) fn scope_nodes(&self, seat: &Seat) -> impl Iterator<Item = usize> + '_ {
         let who = seat.who;
@@ -87,6 +90,8 @@ impl Ui {
     pub(crate) fn settle_focus(&mut self) {
         self.seat.blocked = self.is_blocked(&self.seat);
         if self.seat.blocked {
+            // What was held lies below it.
+            (self.seat.press, self.seat.held) = (None, None);
             return;
         }
         let scope = self.scope_node(&self.seat);

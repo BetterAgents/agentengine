@@ -6,7 +6,8 @@
 `ui.for_player(2, |ui| ..)` gives what it describes to player 2, by the place that `input.join` gave them. Only their
 gamepad or keyboard moves the focus there, presses and goes back, and each player has a focus of their own. So four
 pages can stand side by side. `ui.back()`, `ui.device()` and `ui.grip()` in it are theirs too, and so the piece
-`ui/prompts` shows the buttons of their gamepad. The mouse is in the hands of whoever has the keyboard.
+`ui/prompts` shows the buttons of their gamepad. The mouse is in the hands of whoever has the keyboard. If nobody has it,
+it can use all pages.
 
 ```rust
 // In `struct State`:
@@ -52,7 +53,8 @@ if self.ready != [true; 2] {
 ```
 
 `ui.whose()` is the player who has the page, or 0 if anybody can use it. That is so before they have come in, and while
-their gamepad is away: then everybody can press in it, and no page is ever stuck. When they are back it is theirs again.
+their gamepad is away. Then the mouse can press in it, and whoever has no page of their own open. So a pause whose player
+has gone is closed by the others. When they are back it is theirs again.
 
 A pause that only one may close is the same: keep who has pressed it, by `input.player(who).pressed("pause")`, and
 describe the page in `ui.for_player(self.paused, ..)`. The menus of `system/menus` do this by themselves. A `modal` in

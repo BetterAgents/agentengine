@@ -1,7 +1,7 @@
 //! Several people before one picture. A page can belong to one of them: then only their gamepad or keyboard moves in it,
 //! and each has a focus of their own.
 use crate::{
-    input::{Device, Dir, Event, Key},
+    input::{Device, Dir, Event, Key, Pad},
     ui::{Came, Carry, Held, Popup, Press, Source, Ui},
 };
 use agentengine_core::{Rect2, Vec2};
@@ -42,6 +42,10 @@ pub(crate) struct Seat {
     pub asks_keys: Vec<Key>,
     /// The left and the right stick in the hands of this player, whichever page hears them.
     pub sticks: [Vec2; 2],
+    /// They have just come in, and the sticks are what somebody without a place had pushed: mostly the same person.
+    pub lent: [bool; 2],
+    /// What somebody without a place held then, which will come up under this number.
+    pub came_with: Vec<Pad>,
     /// They have a page that hears their sticks.
     pub own: bool,
 }
@@ -73,6 +77,8 @@ impl Default for Seat {
             asks_back: false,
             asks_keys: Vec::new(),
             sticks: [Vec2::ZERO; 2],
+            lent: [false; 2],
+            came_with: Vec::new(),
             own: false,
         }
     }
@@ -110,9 +116,12 @@ impl Ui {
     /// ```
     ///
     /// While this player is not [there](Self::players), because nobody has the place or their gamepad is away, anybody can
-    /// use the page, so that it never gets stuck. Number 0 is anybody too. The mouse is in the hands of whoever has the
-    /// keyboard. A player with a page of their own can use what is for anybody only with the buttons that their page has no
-    /// use for, and with the mouse.
+    /// use the page, so that it never gets stuck. Number 0 is anybody too. A player with a page of their own can use what is
+    /// for anybody only with the buttons that their page has no use for, and with the mouse. That is in the hands of whoever
+    /// has the keyboard, and if nobody has, it can use all pages.
+    ///
+    /// A [`modal`](Self::modal) of one player lies over what is for anybody, and not over the pages of others. One that is for
+    /// anybody can have pages of several players in it.
     pub fn for_player<R>(&mut self, number: usize, describe: impl FnOnce(&mut Ui) -> R) -> R {
         let (outer, own) = (self.seat.who, self.present(number));
         self.sit(own);
@@ -133,10 +142,15 @@ impl Ui {
             if who == 0 || wanted(who).is_some() {
                 continue;
             }
-            // Their pages are for anybody now, who goes on where they were. Nothing that they held comes up any more.
+            // Their pages are for anybody now, who goes on where they were. Nothing that they held comes up any more, and
+            // what they have pressed already counts.
             self.let_all_go(who);
             self.sit(who);
             let gone = std::mem::take(&mut self.seat);
+            let heirs = [(gone.back_id(), self.seat.back_id()), (gone.key_id(), self.seat.key_id())];
+            for (from, to) in heirs {
+                self.told.iter_mut().filter(|(id, _)| *id == from).for_each(|(id, _)| *id = to);
+            }
             self.seat.who = who;
             self.sit(0);
             self.others.retain(|seat| seat.who != who);
@@ -149,10 +163,12 @@ impl Ui {
         for (number, device) in here {
             let Some(who) = u8::try_from(*number).ok().filter(|who| *who > 0) else { continue };
             if self.present(*number) == 0 {
-                // What they held until now was in the hands of nobody in particular.
-                self.let_all_go(0);
-                let history = self.seat.history.clone();
-                self.others.push(Seat { who, history, device: *device, ..Seat::default() });
+                // What they hold since then was in the hands of nobody in particular.
+                let (history, sticks) = (self.seat.history.clone(), std::mem::take(&mut self.seat.sticks));
+                let lent = sticks.map(|stick| stick != Vec2::ZERO);
+                let pad = |source: &Source| if let Source::Pad(0, button) = source { Some(*button) } else { None };
+                let came_with = self.owned.iter().filter_map(pad).collect();
+                self.others.push(Seat { who, history, device: *device, sticks, lent, came_with, ..Seat::default() });
             }
             self.sit(who);
             self.holds(*device);
@@ -203,12 +219,21 @@ impl Ui {
     }
     /// Whether the mouse can use a widget of this seat.
     pub(crate) fn is_for_pointer(&self, who: u8) -> bool {
-        who == 0 || who == self.pointer_by
+        self.is_for_hand(self.pointer_by, who)
+    }
+    /// The same if it is this player who has it. If nobody has a place with it, it is for all pages.
+    pub(crate) fn is_for_hand(&self, by: u8, who: u8) -> bool {
+        by == 0 || who == 0 || who == by
     }
 
     /// Nothing that somebody has in the hands is held any more, because they are gone or are somebody else now.
-    fn let_all_go(&mut self, by: u8) {
-        let theirs = |source: Source| matches!(source, Source::Pad(who, _) if who == by);
+    pub(crate) fn let_all_go(&mut self, by: u8) {
+        let leaves = self.others.iter_mut().find(|seat| seat.who == by);
+        let came_with = leaves.map(|seat| std::mem::take(&mut seat.came_with)).unwrap_or_default();
+        let theirs = |source: Source| match source {
+            Source::Pad(who, button) => who == by || who == 0 && came_with.contains(&button),
+            _ => false,
+        };
         self.owned.retain(|source| !theirs(*source));
         self.each_seat(|ui| {
             ui.seat.held = ui.seat.held.filter(|held| !theirs(held.source));
@@ -220,6 +245,21 @@ impl Ui {
         self.each_seat(Self::sticks_rest);
     }
 
+    /// Who it was when a button went down that comes up now: somebody without a place can have got one since.
+    pub(crate) fn who_pressed(&mut self, by: u8, event: &Event) -> u8 {
+        let Event::Pad { button, down } = event else { return by };
+        let Some(seat) = self.others.iter_mut().find(|seat| seat.who == by) else { return by };
+        let count = seat.came_with.len();
+        seat.came_with.retain(|other| other != button);
+        if !down && seat.came_with.len() < count { 0 } else { by }
+    }
+    /// Somebody without a place moves a stick, so it was not that of whoever has just come in.
+    pub(crate) fn nobody_has_lent(&mut self, side: usize) {
+        for seat in self.others.iter_mut().filter(|seat| seat.lent[side]) {
+            (seat.lent[side], seat.sticks[side]) = (false, Vec2::ZERO);
+        }
+    }
+
     /// Where a stick is for these pages. One that lies on the table does not hold back the one in the hands.
     pub(crate) fn stick_for_page(&self, side: usize) -> Vec2 {
         let who = self.seat.who;
@@ -228,7 +268,7 @@ impl Ui {
         heard.map(|seat| seat.sticks[side]).max_by(far).unwrap_or_default()
     }
     /// The sticks of these pages are in other hands. What is pushed already does not move anything.
-    fn sticks_rest(&mut self) {
+    pub(crate) fn sticks_rest(&mut self) {
         let stick = self.stick_for_page(0);
         let dir = Dir::of_stick(stick, self.seat.stick.is_some());
         (self.seat.stick, self.seat.stick_at) = (dir, stick);

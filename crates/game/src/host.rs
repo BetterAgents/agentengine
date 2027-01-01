@@ -767,6 +767,9 @@ impl Host<dyn AnyGame> {
     /// Press or release an action or a key. The interface gets a key first, as in a window. An action goes to the
     /// game at once.
     pub fn key(&mut self, name: &str, down: bool, ticks: Option<u32>) -> Result<Value> {
+        if down && name.starts_with("new pad ") && self.menu.writes() {
+            return Err(Fault::new("a text field is open, and it gets the next press").fix("leave the field first"));
+        }
         let new = if down { self.session.controls.newcomer(name)? } else { None };
         let name = new.as_deref().unwrap_or(name);
         let plain = self.session.controls.plain(name);

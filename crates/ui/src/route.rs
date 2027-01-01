@@ -67,6 +67,7 @@ impl Ui {
     /// pages of this player, and else to those that are for anybody.
     pub fn input_by(&mut self, player: usize, mut event: Event) -> bool {
         let by = self.present(player);
+        let by = self.who_pressed(by, &event);
         // Shift is a modifier, not another key.
         if let Event::Key { key: Key::Char(c), .. } = &mut event {
             *c = c.to_lowercase().next().unwrap_or(*c);
@@ -153,7 +154,7 @@ impl Ui {
         let find = |id: u64| self.scene.find(id).unwrap_or(0);
         let on = |at: Vec2| {
             let (i, why) = self.over(at)?;
-            let theirs = ![0, by].contains(&self.scene.nodes[i].who);
+            let theirs = !self.is_for_hand(by, self.scene.nodes[i].who);
             Some((i, if theirs { Why::Theirs } else { why }))
         };
         match event {
@@ -171,7 +172,10 @@ impl Ui {
                     .or_else(|| self.pointer.and_then(on))
                     .or_else(|| popup().map(|popup| (find(popup.owner), Why::Popup)))
             }
-            Event::Wheel(_) => self.pointer.and_then(|at| self.hit_by_wheel(at)).map(|i| (i, Why::Pointer)),
+            Event::Wheel(_) => self.pointer.and_then(|at| self.hit_by_wheel(at)).map(|i| {
+                let own = self.is_for_hand(by, self.scene.nodes[i].who);
+                (i, if own { Why::Pointer } else { Why::Theirs })
+            }),
             _ => self.heard_by(by).find_map(|seat| self.takes_in(seat, event)),
         }
     }
@@ -322,20 +326,35 @@ impl Ui {
             Event::Pad { button, down: false } => self.let_go(Source::Pad(by, *button)),
             Event::Stick(stick) | Event::RightStick(stick) => {
                 let side = usize::from(matches!(event, Event::RightStick(_)));
+                if self.present(by.into()) != by {
+                    return; // They have gone since.
+                }
+                if by == 0 {
+                    self.nobody_has_lent(side);
+                }
                 self.sit(by);
-                self.seat.sticks[side] = *stick;
+                (self.seat.sticks[side], self.seat.lent[side]) = (*stick, false);
                 if !self.seat.own {
                     self.sit(0);
                 }
                 let stick = self.stick_for_page(side);
-                if side == 0 { self.push_stick(stick) } else { self.push_right_stick(stick) }
+                if self.seat.blocked {
+                    self.sticks_rest();
+                } else if side == 0 {
+                    self.push_stick(stick)
+                } else {
+                    self.push_right_stick(stick)
+                }
             }
             _ => {
                 let taker = self.heard_by(by).find(|seat| self.takes_in(seat, event).is_some());
                 let home = || if self.seat_of(by).own { by } else { 0 };
                 let page = taker.map_or_else(home, |seat| seat.who);
                 self.sit(page);
-                self.hear(by, event);
+                // Somebody else has a dialog over it.
+                if !self.seat.blocked {
+                    self.hear(by, event);
+                }
             }
         }
         self.sit(outer);
@@ -433,8 +452,9 @@ impl Ui {
             }
         }
         let hit = self.hit(at);
-        let who = hit.map_or_else(|| self.home_of_pointer().who, |i| self.scene.nodes[i].who);
-        if who != 0 && who != by {
+        let on = hit.or_else(|| self.bar_at(at).map(|(i, _)| i));
+        let who = on.map_or_else(|| self.home_of_pointer().who, |i| self.scene.nodes[i].who);
+        if !self.is_for_hand(by, who) {
             if hit.is_some_and(|i| self.scene.nodes[i].is(is::ACTIVE)) {
                 self.cue(Cue::Refuse);
             }
@@ -546,7 +566,10 @@ impl Ui {
         let press = self.seat.press.take_if(|press| press.source == Source::Button(Button::Left));
         if let Some(carry) = self.seat.carry.take_if(|carry| carry.pointer) {
             // What is dragged lies under the pointer, but does not take part.
-            let target = self.hit(at).filter(|i| self.scene.nodes[*i].flags & (is::DROP | is::DISABLED) == is::DROP);
+            let target = self.hit(at).filter(|i| {
+                let node = &self.scene.nodes[*i];
+                node.flags & (is::DROP | is::DISABLED) == is::DROP && self.is_for_pointer(node.who)
+            });
             match target.map(|i| self.scene.nodes[i].id) {
                 Some(id) if id != carry.id => self.tell(id, Told::Drop(carry.number)),
                 _ => self.cue(Cue::Refuse),
@@ -666,7 +689,8 @@ impl Ui {
         loop {
             let node = &self.scene.nodes[i];
             let (id, parent, last) = (node.id, node.parent as usize, i == 0 || node.is(is::LAYER));
-            let (scrolls, content, size) = ([node.scrolls(0), node.scrolls(1)], node.content, node.size);
+            let own = self.is_for_pointer(node.who);
+            let (scrolls, content, size) = ([0, 1].map(|axis| own && node.scrolls(axis)), node.content, node.size);
             for axis in 0..2 {
                 let most = content[axis] - size[axis];
                 if !scrolls[axis] || lines[axis] == 0. {
@@ -918,6 +942,7 @@ impl Ui {
             }
         }
         if self.seat.right_stick != Vec2::ZERO
+            && !self.seat.blocked
             && let Some(i) = self.focused_scroll(&self.seat)
         {
             let node = &self.scene.nodes[i];

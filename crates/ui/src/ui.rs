@@ -724,12 +724,19 @@ impl Ui {
     fn go_on(&mut self) {
         while !self.turning() {
             match self.queue.pop_front() {
-                Some(Queued::Event(by, event)) => self.route(by, &event),
-                Some(Queued::Repeat(who, dir)) => {
+                Some(Queued::Event(by, event)) => {
+                    self.route(by, &event);
+                    // What somebody began who has gone since never comes up.
+                    if self.present(by.into()) != by {
+                        self.let_all_go(by);
+                    }
+                }
+                Some(Queued::Repeat(who, dir)) if self.present(who.into()) == who => {
                     self.sit(who);
                     self.steer(dir, true);
                     self.sit(0);
                 }
+                Some(Queued::Repeat(..)) => {}
                 Some(Queued::Told(id, told)) => self.tell(id, told),
                 Some(Queued::Act(by, path, act)) => self.act_in_turn(by, &path, act),
                 None => break,
@@ -839,7 +846,9 @@ impl Ui {
             let i = seat.focus.and_then(|id| self.scene.find(id))?;
             (self.scene.nodes[i].is(is::EDIT) && (seat.focus_visible || seat.device != Device::Gamepad)).then_some(i)
         };
-        let i = self.all_seats().find_map(writes)?;
+        // Whoever has the keyboard, if several are in a field.
+        let writing = self.all_seats().filter(|seat| !seat.blocked).filter_map(|seat| Some((seat, writes(seat)?)));
+        let (_, i) = writing.max_by_key(|(seat, _)| (seat.device != Device::Gamepad, seat.who))?;
         let node = &self.scene.nodes[i];
         let field = self.edit_part(i)?;
         let edit = self.memory.get(&node.id)?.edit.as_ref()?;
