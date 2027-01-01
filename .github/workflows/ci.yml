@@ -140,7 +140,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, test]
+        # Both build the same program, and take about the same time.
+        part: [mods, rooms]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
